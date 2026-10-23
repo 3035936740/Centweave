@@ -1,0 +1,39 @@
+{
+  "formatVersion": 1,
+  "resources": [
+    {
+      "name": "FreePats Upright Piano KW small",
+      "version": "20190703",
+      "source": "https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html",
+      "archiveUrl": "https://freepats.zenvoid.org/Piano/UprightPianoKW/UprightPianoKW-small-SF2-20190703.7z",
+      "archiveSha256": "3bd025e7c2ffa9e6f3f99215ce383c9cebbac991cfbf9be1453cdb4328ec3492",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "soundfonts/UprightPianoKW-readme.txt",
+        "soundfonts/CC0-1.0.txt"
+      ],
+      "file": "soundfonts/UprightPianoKW-small.sf2",
+      "sha256": "cf2a98eb38a32c4954b4b6e2caae4112d62dd8e892eceefdd7942b0e7d01ac2f",
+      "size": 9456310,
+      "validation": "RIFF sfbk verified; package CC0 verified; actual piano load/audio test passed 2026-10-09"
+    },
+    {
+      "name": "Centweave Sans SC Regular (derived from Noto Sans SC)",
+      "file": "fonts/CentweaveSansSC-Regular.ttf",
+      "source": "https://github.com/google/fonts/tree/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosanssc",
+      "downloadUrl": "https://cdn.jsdelivr.net/gh/google/fonts@2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+      "license": "OFL-1.1",
+      "licenseEvidence": [
+        "fonts/OFL.txt"
+      ],
+      "sha256": "ac61864e7649a09b991ef07002664c2932e5dee689956666e4504e6e669dc1dc",
+      "size": 10595980,
+      "modified": true,
+      "commit": "2894aab31764f10f29c421bdfd2340d3b382d384",
+      "gitBlobSha": "fb0637bafbcd804fe32152370a1225990745b4bc",
+      "sourceSha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
+      "modification": "Pinned Noto Sans SC variable font instantiated at wght=400 with fontTools 4.53.1; renamed family and PostScript names to Centweave Sans SC; no outline edits; preserved original head timestamps for reproducible output",
+      "generator": "tools/build_font.py"
+    }
+  ]
+}

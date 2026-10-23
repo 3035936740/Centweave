@@ -1,0 +1,46 @@
+{
+  "audible": true,
+  "blockFrames": 256,
+  "busPeaks": [
+    0.10000000149011612
+  ],
+  "inputSignal": "440 Hz stereo sine, amplitude 0.1",
+  "latencyFrames": 0,
+  "noteAccepted": true,
+  "noteHz": 440.0,
+  "noteKey": 69,
+  "ok": true,
+  "outputs": [
+    {
+      "channels": 2,
+      "id": 0,
+      "main": true,
+      "name": "Main Out",
+      "stableId": false
+    }
+  ],
+  "parameterCount": 3,
+  "parameters": [
+    {
+      "id": 0,
+      "name": "Pitch",
+      "value": 0.5
+    },
+    {
+      "id": 1,
+      "name": "Formant",
+      "value": 0.5
+    },
+    {
+      "id": 2,
+      "name": "Volume",
+      "value": 0.5
+    }
+  ],
+  "path": "C:/Program Files/Common Files/VST3/Celemony/Melodyne/Melodyne.vst3",
+  "peak": 0.10000000149011612,
+  "pitchSupport": "VST3 initial note tuning only; plugin accuracy unverified, glide unsupported",
+  "sampleRate": 48000,
+  "stateBytes": 13687,
+  "stateParameterError": 0.0
+}

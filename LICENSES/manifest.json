@@ -1,0 +1,755 @@
+{
+  "applicationLicense": "MIT",
+  "applicationCopyright": "Copyright (c) 2026 BingAlpha",
+  "dependencies": [
+    {
+      "name": "sdl",
+      "version": "release-3.4.18",
+      "license": "zlib",
+      "notices": [
+        "SDL-zlib.txt",
+        "SDL-yuv2rgb-BSD3.txt",
+        "Khronos-platform-MIT.txt",
+        "bundled/SDL-libm/e_atan2.c.txt",
+        "bundled/SDL-libm/e_exp.c.txt",
+        "bundled/SDL-libm/e_fmod.c.txt",
+        "bundled/SDL-libm/e_log.c.txt",
+        "bundled/SDL-libm/e_log10.c.txt",
+        "bundled/SDL-libm/e_pow.c.txt",
+        "bundled/SDL-libm/e_rem_pio2.c.txt",
+        "bundled/SDL-libm/e_sqrt.c.txt",
+        "bundled/SDL-libm/k_cos.c.txt",
+        "bundled/SDL-libm/k_rem_pio2.c.txt",
+        "bundled/SDL-libm/k_sin.c.txt",
+        "bundled/SDL-libm/k_tan.c.txt",
+        "bundled/SDL-libm/math_libm.h.txt",
+        "bundled/SDL-libm/math_private.h.txt",
+        "bundled/SDL-libm/s_atan.c.txt",
+        "bundled/SDL-libm/s_copysign.c.txt",
+        "bundled/SDL-libm/s_cos.c.txt",
+        "bundled/SDL-libm/s_fabs.c.txt",
+        "bundled/SDL-libm/s_floor.c.txt",
+        "bundled/SDL-libm/s_isnan.c.txt",
+        "bundled/SDL-libm/s_isnanf.c.txt",
+        "bundled/SDL-libm/s_modf.c.txt",
+        "bundled/SDL-libm/s_scalbn.c.txt",
+        "bundled/SDL-libm/s_sin.c.txt",
+        "bundled/SDL-libm/s_tan.c.txt",
+        "SDL-stb_image-MIT-or-PD.txt",
+        "SDL-qsort-zlib.txt"
+      ]
+    },
+    {
+      "name": "imgui",
+      "version": "v1.92.9b-docking",
+      "license": "MIT",
+      "notices": [
+        "ImGui-MIT.txt",
+        "ImGui-gl3w-Unlicense.txt",
+        "ImGui-stb_rectpack-MIT-or-PD.txt",
+        "ImGui-stb_textedit-MIT-or-PD.txt",
+        "ImGui-stb_truetype-MIT-or-PD.txt"
+      ]
+    },
+    {
+      "name": "fluidsynth",
+      "version": "v2.6.1",
+      "license": "LGPL-2.1-or-later",
+      "notices": [
+        "FluidSynth-LGPL.txt"
+      ]
+    },
+    {
+      "name": "sndfile",
+      "version": "1.2.2",
+      "license": "LGPL-2.1-or-later",
+      "notices": [
+        "libsndfile-LGPL.txt",
+        "libsndfile-ALAC-Apache2.txt",
+        "libsndfile-ALAC-copyright.txt",
+        "libsndfile-GSM-COPYRIGHT.txt",
+        "libsndfile-G72x-Sun-notice.txt"
+      ]
+    },
+    {
+      "name": "json",
+      "version": "v3.12.0",
+      "license": "MIT",
+      "notices": [
+        "JSON-MIT.txt"
+      ]
+    },
+    {
+      "name": "miniz",
+      "version": "3.0.2",
+      "license": "MIT",
+      "notices": [
+        "miniz-MIT.txt"
+      ]
+    },
+    {
+      "name": "gcem",
+      "version": "v1.18.0",
+      "license": "Apache-2.0",
+      "notices": [
+        "GCEM-Apache2.txt",
+        "GCEM-NOTICE.txt"
+      ]
+    },
+    {
+      "name": "miniaudio",
+      "version": "0.11.25",
+      "license": "MIT-0",
+      "notices": [
+        "miniaudio-MIT0-and-PublicDomain.txt"
+      ]
+    },
+    {
+      "name": "clap",
+      "version": "a47f6badb49d948fd009998f28309cdab78979c9",
+      "license": "MIT",
+      "notices": [
+        "CLAP-MIT.txt"
+      ]
+    },
+    {
+      "name": "vst3/pluginterfaces",
+      "version": "4f547e8e102b47de4a8b8aaf343c73b700786372",
+      "license": "MIT",
+      "notices": [
+        "VST3-Pluginterfaces-MIT.txt"
+      ]
+    },
+    {
+      "name": "kissfft",
+      "version": "131.1.0",
+      "license": "BSD-3-Clause",
+      "notices": [
+        "KISS-FFT-BSD3.txt"
+      ]
+    },
+    {
+      "name": "samplerate",
+      "version": "0.2.2",
+      "license": "BSD-2-Clause",
+      "notices": [
+        "libsamplerate-BSD2.txt"
+      ]
+    },
+    {
+      "name": "signalsmith-basics",
+      "version": "369e906e03760ec219d07b06fa06dc4fd099f377",
+      "license": "MIT",
+      "notices": [
+        "signalsmith-basics-MIT.txt"
+      ]
+    },
+    {
+      "name": "signalsmith-dsp",
+      "version": "v1.7.1",
+      "license": "MIT",
+      "notices": [
+        "signalsmith-dsp-MIT.txt"
+      ]
+    },
+    {
+      "name": "ebur128",
+      "version": "67b33abe1558160ed76ada1322329b0e9e058b02",
+      "license": "MIT AND BSD-3-Clause",
+      "notices": [
+        "libebur128-MIT.txt",
+        "libebur128-queue-BSD3.txt",
+        "libebur128-R128Scan-MIT.txt"
+      ]
+    }
+  ],
+  "resources": [
+    {
+      "name": "FreePats Upright Piano KW small",
+      "license": "CC0-1.0",
+      "notices": [
+        "FreePats-UprightPianoKW-CC0.txt",
+        "FreePats-UprightPianoKW-readme.txt"
+      ]
+    },
+    {
+      "name": "Centweave Sans SC / Noto Sans SC",
+      "license": "OFL-1.1",
+      "notices": [
+        "NotoSansSC-OFL.txt"
+      ]
+    }
+  ],
+  "designReferences": [
+    {
+      "name": "MusicBoxDesigner",
+      "license": "MIT",
+      "notices": [
+        "MusicBoxDesigner-MIT.txt"
+      ]
+    }
+  ],
+  "optionalDevelopmentTools": [
+    {
+      "name": "backports_zstd-1.7.0.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/backports_zstd-1.7.0.dist-info/licenses/LICENSE.txt",
+        "development/backports_zstd-1.7.0.dist-info/licenses/LICENSE_zstd.txt"
+      ]
+    },
+    {
+      "name": "brotli-1.2.0.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/brotli-1.2.0.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "inflate64-1.0.4.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/inflate64-1.0.4.dist-info/licenses/COPYING"
+      ]
+    },
+    {
+      "name": "multivolumefile-0.2.3.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/multivolumefile-0.2.3.dist-info/LICENSE"
+      ]
+    },
+    {
+      "name": "psutil-7.2.2.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/psutil-7.2.2.dist-info/LICENSE"
+      ]
+    },
+    {
+      "name": "py7zr-1.1.3.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/py7zr-1.1.3.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "pybcj-1.0.8.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/pybcj-1.0.8.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "pycryptodomex-3.24.0.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/pycryptodomex-3.24.0.dist-info/LICENSE.rst"
+      ]
+    },
+    {
+      "name": "pyppmd-1.3.1.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/pyppmd-1.3.1.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "texttable-1.7.0.dist-info",
+      "scope": "optional development resource extraction; not shipped code",
+      "notices": [
+        "development/texttable-1.7.0.dist-info/LICENSE"
+      ]
+    }
+  ],
+  "notices": [
+    {
+      "file": "SDL-zlib.txt",
+      "sha256": "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
+      "source": "third_party/sources/sdl/LICENSE.txt",
+      "sourceSha256": "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
+      "extracted": false
+    },
+    {
+      "file": "ImGui-MIT.txt",
+      "sha256": "173506a2d6f7fb67990d257fb2507f188690eca39060c39469ae7bef43aae2a3",
+      "source": "third_party/sources/imgui/LICENSE.txt",
+      "sourceSha256": "173506a2d6f7fb67990d257fb2507f188690eca39060c39469ae7bef43aae2a3",
+      "extracted": false
+    },
+    {
+      "file": "FluidSynth-LGPL.txt",
+      "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95",
+      "source": "third_party/sources/fluidsynth/LICENSE",
+      "sourceSha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95",
+      "extracted": false
+    },
+    {
+      "file": "libsndfile-LGPL.txt",
+      "sha256": "ad01ea5cd2755f6048383c8d54c88459cd6fcb17757c5c8892f8c5ea060f6140",
+      "source": "third_party/sources/sndfile/COPYING",
+      "sourceSha256": "ad01ea5cd2755f6048383c8d54c88459cd6fcb17757c5c8892f8c5ea060f6140",
+      "extracted": false
+    },
+    {
+      "file": "JSON-MIT.txt",
+      "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
+      "source": "third_party/sources/json/LICENSE.MIT",
+      "sourceSha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
+      "extracted": false
+    },
+    {
+      "file": "miniz-MIT.txt",
+      "sha256": "0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3",
+      "source": "third_party/sources/miniz/LICENSE",
+      "sourceSha256": "0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3",
+      "extracted": false
+    },
+    {
+      "file": "GCEM-Apache2.txt",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "source": "third_party/sources/gcem/LICENSE",
+      "sourceSha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "extracted": false
+    },
+    {
+      "file": "miniaudio-MIT0-and-PublicDomain.txt",
+      "sha256": "457f1b500e0adf6bc059edddfa78a2f62012e7c3bb43476c20e0bd23b25ba0eb",
+      "source": "third_party/sources/miniaudio/LICENSE",
+      "sourceSha256": "457f1b500e0adf6bc059edddfa78a2f62012e7c3bb43476c20e0bd23b25ba0eb",
+      "extracted": false
+    },
+    {
+      "file": "CLAP-MIT.txt",
+      "sha256": "da7cee3f00825d45db7cad8e0c65abf150faad60f4acb0ab46137887ba536abe",
+      "source": "third_party/sources/clap/LICENSE",
+      "sourceSha256": "da7cee3f00825d45db7cad8e0c65abf150faad60f4acb0ab46137887ba536abe",
+      "extracted": false
+    },
+    {
+      "file": "VST3-Pluginterfaces-MIT.txt",
+      "sha256": "b99e03d84202686308ba0c6556fcdff70885897cab8a87c02e75e4964a29aa76",
+      "source": "third_party/sources/vst3/pluginterfaces/LICENSE.txt",
+      "sourceSha256": "b99e03d84202686308ba0c6556fcdff70885897cab8a87c02e75e4964a29aa76",
+      "extracted": false
+    },
+    {
+      "file": "KISS-FFT-BSD3.txt",
+      "sha256": "a2840585f8411be8e6826a31ef15ae65c950bd74a2437a73b013398a934ad0c6",
+      "source": "third_party/sources/kissfft/COPYING",
+      "sourceSha256": "a2840585f8411be8e6826a31ef15ae65c950bd74a2437a73b013398a934ad0c6",
+      "extracted": false
+    },
+    {
+      "file": "libsamplerate-BSD2.txt",
+      "sha256": "2c1f76ce2effdddb425018405d5690c0b1ab4e6976e35296b0a6db65c5e1a55d",
+      "source": "third_party/sources/samplerate/COPYING",
+      "sourceSha256": "2c1f76ce2effdddb425018405d5690c0b1ab4e6976e35296b0a6db65c5e1a55d",
+      "extracted": false
+    },
+    {
+      "file": "signalsmith-basics-MIT.txt",
+      "sha256": "b81eab3abab58e20eb74c74e70b8f3cbf7160ae3b3f1951b8f5e6692b52d10b5",
+      "source": "third_party/sources/signalsmith-basics/LICENSE.txt",
+      "sourceSha256": "b81eab3abab58e20eb74c74e70b8f3cbf7160ae3b3f1951b8f5e6692b52d10b5",
+      "extracted": false
+    },
+    {
+      "file": "signalsmith-dsp-MIT.txt",
+      "sha256": "8b7cb3437bcbe89c4bd5c51da3c1a67f71fa7e9026a89670e9e499189225aff8",
+      "source": "third_party/sources/signalsmith-dsp/LICENSE.txt",
+      "sourceSha256": "8b7cb3437bcbe89c4bd5c51da3c1a67f71fa7e9026a89670e9e499189225aff8",
+      "extracted": false
+    },
+    {
+      "file": "libebur128-MIT.txt",
+      "sha256": "d6b4754bb67bdd08b97d5d11b2d7434997a371585a78fe77007149df3af8d09c",
+      "source": "third_party/sources/ebur128/COPYING",
+      "sourceSha256": "d6b4754bb67bdd08b97d5d11b2d7434997a371585a78fe77007149df3af8d09c",
+      "extracted": false
+    },
+    {
+      "file": "GCEM-NOTICE.txt",
+      "sha256": "b9184798c812dd98d754be0101d600cac3d83ee703e994d3320fcfc9662090ec",
+      "source": "third_party/sources/gcem/NOTICE.txt",
+      "sourceSha256": "b9184798c812dd98d754be0101d600cac3d83ee703e994d3320fcfc9662090ec",
+      "extracted": false
+    },
+    {
+      "file": "libsndfile-ALAC-Apache2.txt",
+      "sha256": "232efbd83786e157286b0b96c68ebb673541b69b33036287bf1e5ec5067a49d9",
+      "source": "third_party/sources/sndfile/src/ALAC/LICENSE",
+      "sourceSha256": "232efbd83786e157286b0b96c68ebb673541b69b33036287bf1e5ec5067a49d9",
+      "extracted": false
+    },
+    {
+      "file": "SDL-yuv2rgb-BSD3.txt",
+      "sha256": "f7d74004cc75778cae46c5f0139f244d67c07ef64cf51937e8272352197dcb18",
+      "source": "third_party/sources/sdl/src/video/yuv2rgb/LICENSE",
+      "sourceSha256": "f7d74004cc75778cae46c5f0139f244d67c07ef64cf51937e8272352197dcb18",
+      "extracted": false
+    },
+    {
+      "file": "libebur128-queue-BSD3.txt",
+      "sha256": "70cf9b4c1aabf50c12a0bba3d352459d05fb379a047dac5ecc6a9f74e38ed5ef",
+      "source": "third_party/sources/ebur128/doc/license/queue.txt",
+      "sourceSha256": "70cf9b4c1aabf50c12a0bba3d352459d05fb379a047dac5ecc6a9f74e38ed5ef",
+      "extracted": false
+    },
+    {
+      "file": "libebur128-R128Scan-MIT.txt",
+      "sha256": "58dbf3729fc6e48fff1125c7e86a5a004105ef8628d2373bba0ea01f044d5335",
+      "source": "third_party/sources/ebur128/doc/license/R128Scan.txt",
+      "sourceSha256": "58dbf3729fc6e48fff1125c7e86a5a004105ef8628d2373bba0ea01f044d5335",
+      "extracted": false
+    },
+    {
+      "file": "FreePats-UprightPianoKW-CC0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "source": "resources/soundfonts/CC0-1.0.txt",
+      "sourceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "extracted": false
+    },
+    {
+      "file": "FreePats-UprightPianoKW-readme.txt",
+      "sha256": "176d252d3192c4cb1576c88512f94e981f6208aedec65b9ec5174280c02dc534",
+      "source": "resources/soundfonts/UprightPianoKW-readme.txt",
+      "sourceSha256": "176d252d3192c4cb1576c88512f94e981f6208aedec65b9ec5174280c02dc534",
+      "extracted": false
+    },
+    {
+      "file": "NotoSansSC-OFL.txt",
+      "sha256": "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9",
+      "source": "resources/fonts/OFL.txt",
+      "sourceSha256": "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9",
+      "extracted": false
+    },
+    {
+      "file": "libsndfile-ALAC-copyright.txt",
+      "sha256": "8ad6c0e330e4ed065c154b6676953d37b50a5619d06d9b5f8f13d78b0f35f98d",
+      "source": "third_party/sources/sndfile/src/ALAC/ALACBitUtilities.h",
+      "sourceSha256": "830715f8f1b76f6120c1706dac34fc6c81be5a9dcb2d20094d24a4fb7952b70a",
+      "extracted": true
+    },
+    {
+      "file": "Khronos-platform-MIT.txt",
+      "sha256": "438187dca092de4032c1a16524aa4c34c71a0f985a71251a675aad54e77ed561",
+      "source": "third_party/sources/sdl/src/video/khronos/KHR/khrplatform.h",
+      "sourceSha256": "7b1e01aaa7ad8f6fc34b5c7bdf79ebf5189bb09e2c4d2e79fc5d350623d11e83",
+      "extracted": true
+    },
+    {
+      "file": "ImGui-gl3w-Unlicense.txt",
+      "sha256": "8805b5abf8f7a7407f2cc7392912c938439e0ee48be6e9379919e43b36d0fc22",
+      "source": "third_party/sources/imgui/backends/imgui_impl_opengl3_loader.h",
+      "sourceSha256": "d3aa3e1f3d23c8c88817832e17d8dd0f2d0b599ae28430067c3fad563b8b7cd5",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/e_atan2.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/e_atan2.c",
+      "sourceSha256": "8a2d246e2090ba5b64a5cc146a6615c2ed13ec8414eb3070503a21c83dfb63fe",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/e_exp.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/e_exp.c",
+      "sourceSha256": "674972ccb5ef13ad2680ce5f6a6f7bba910868c7e03e84ea1c77706bea6a5f31",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/e_fmod.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/e_fmod.c",
+      "sourceSha256": "f5a261b1920399f24922a2581c64a185d9ac07d56ea6bfd661c78df78d13e1f5",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/e_log.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/e_log.c",
+      "sourceSha256": "46e694952cfad1263b20e706f88ee0894d969a0a30b3c06b618572cebd1670e4",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/e_log10.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/e_log10.c",
+      "sourceSha256": "be24b2773e1bf4d081928458631f84a40d4d0efa53d0b57fa3365cbba5e07b97",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/e_pow.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/e_pow.c",
+      "sourceSha256": "578d56b5c8511c436368b2f370689c3bba78f77e5b7c54435737951bafcf95bf",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/e_rem_pio2.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/e_rem_pio2.c",
+      "sourceSha256": "9cee3e1c5f452d484afa3791bd546f7998b6cd7d8604422dda05bae4e6db18d7",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/e_sqrt.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/e_sqrt.c",
+      "sourceSha256": "db2ec3e18ef578f426986c68f15d67556b8685d9c15786c9dcef2ce8aa18b993",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/k_cos.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/k_cos.c",
+      "sourceSha256": "812d7b768a5599b2735de255bfe87d8e5c4bc39cc7da4f9a44e182d845aa28f1",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/k_rem_pio2.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/k_rem_pio2.c",
+      "sourceSha256": "f59983970ddf8b8c4d2307f4776801e28a33b5c9e03ec81cf4b2d7f52d31b7b8",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/k_sin.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/k_sin.c",
+      "sourceSha256": "34ed2b1bb059c49ce91a76ca9a86de6f64533763e4f0b8356498af736dbe80a8",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/k_tan.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/k_tan.c",
+      "sourceSha256": "bb3984d0446cef4e5c2669356f5de27d8462c0be6c4304847d60b07a6f22f577",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/math_libm.h.txt",
+      "sha256": "9ffcfd798ec40121bd85b12780a83b4638b7bd4e382d554aa243e870d352bdf5",
+      "source": "third_party/sources/sdl/src/libm/math_libm.h",
+      "sourceSha256": "d7d5e3f1786e45c687f5a6c07c57eb282391919e4e151c86e2900bcc6bcfbfb0",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/math_private.h.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/math_private.h",
+      "sourceSha256": "272824bc6b5e66632e15cd9639250c33a2ab6c7868bd296c4d3233c3cd3d43b5",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_atan.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_atan.c",
+      "sourceSha256": "f2b83387b1a60ab5ae81118414ac7f7c5439d9093c6abef3086abed8a205dd75",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_copysign.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_copysign.c",
+      "sourceSha256": "774b72f76728be5296ade91592bb55d54154fa14d4d8f621a953dde8dc5fcc80",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_cos.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_cos.c",
+      "sourceSha256": "035a03bfbcba98d0eed589ffa702d87faf4b496beeef636ec9395d04fcfd8df0",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_fabs.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_fabs.c",
+      "sourceSha256": "b9acaee6242eb61f8b56eb180fdc562e7863f82ea875f8eb5e2524b31d029a2a",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_floor.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_floor.c",
+      "sourceSha256": "5a607cf49677bea1a1dee7e69ab015ba85b7e42e2389f5a0e3cbee1ccd410f64",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_isnan.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_isnan.c",
+      "sourceSha256": "1fd472f94e62583c58d997cb2189a44b26e0abcf6a70e94cd27520ea584a8aa8",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_isnanf.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_isnanf.c",
+      "sourceSha256": "1763e39f70db8846d3d63cd16932b5ae4a0b696e9368ec767360ff5085457c07",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_modf.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_modf.c",
+      "sourceSha256": "2eda119771935b931c88c12ce3924853fba30bb4c8c4584748ced2781126a28e",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_scalbn.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_scalbn.c",
+      "sourceSha256": "4b962d5e7d18e1e7b88135f988b87d8d94a227f9e0a96e13b5b1049ed3e56dd4",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_sin.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_sin.c",
+      "sourceSha256": "765b8964025c9eaa98f7a5a495e37c0721f5bb97f52261d50327639cf3550d11",
+      "extracted": true
+    },
+    {
+      "file": "bundled/SDL-libm/s_tan.c.txt",
+      "sha256": "565eff8b979411888b4fc163ba49daf7ad9beba47ee485942f032edcefd17948",
+      "source": "third_party/sources/sdl/src/libm/s_tan.c",
+      "sourceSha256": "7ff0875f6e7466861f52daeb3053f4b5a2600277cbfc9abf1b4ab0b0eb46ae96",
+      "extracted": true
+    },
+    {
+      "file": "development/backports_zstd-1.7.0.dist-info/licenses/LICENSE.txt",
+      "sha256": "b0e25a78cffb43f4d92de8b61ccfa1f1f98ecbc22330b54b5251e7b6ba010231",
+      "source": "downloads/python/backports_zstd-1.7.0.dist-info/licenses/LICENSE.txt",
+      "sourceSha256": "b0e25a78cffb43f4d92de8b61ccfa1f1f98ecbc22330b54b5251e7b6ba010231",
+      "extracted": false
+    },
+    {
+      "file": "development/backports_zstd-1.7.0.dist-info/licenses/LICENSE_zstd.txt",
+      "sha256": "836cbda972f74261a12b706adaa7c73daea536ea9640c9a0dcb77b68105be051",
+      "source": "downloads/python/backports_zstd-1.7.0.dist-info/licenses/LICENSE_zstd.txt",
+      "sourceSha256": "836cbda972f74261a12b706adaa7c73daea536ea9640c9a0dcb77b68105be051",
+      "extracted": false
+    },
+    {
+      "file": "development/brotli-1.2.0.dist-info/licenses/LICENSE",
+      "sha256": "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
+      "source": "downloads/python/brotli-1.2.0.dist-info/licenses/LICENSE",
+      "sourceSha256": "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
+      "extracted": false
+    },
+    {
+      "file": "development/inflate64-1.0.4.dist-info/licenses/COPYING",
+      "sha256": "1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531",
+      "source": "downloads/python/inflate64-1.0.4.dist-info/licenses/COPYING",
+      "sourceSha256": "1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531",
+      "extracted": false
+    },
+    {
+      "file": "development/multivolumefile-0.2.3.dist-info/LICENSE",
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "source": "downloads/python/multivolumefile-0.2.3.dist-info/LICENSE",
+      "sourceSha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "extracted": false
+    },
+    {
+      "file": "development/psutil-7.2.2.dist-info/LICENSE",
+      "sha256": "c7adc4d5d1337a548b967421f1fbe258b93033a0417708fd6f4e38f8ecbceb80",
+      "source": "downloads/python/psutil-7.2.2.dist-info/LICENSE",
+      "sourceSha256": "c7adc4d5d1337a548b967421f1fbe258b93033a0417708fd6f4e38f8ecbceb80",
+      "extracted": false
+    },
+    {
+      "file": "development/py7zr-1.1.3.dist-info/licenses/LICENSE",
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "source": "downloads/python/py7zr-1.1.3.dist-info/licenses/LICENSE",
+      "sourceSha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "extracted": false
+    },
+    {
+      "file": "development/pybcj-1.0.8.dist-info/licenses/LICENSE",
+      "sha256": "1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531",
+      "source": "downloads/python/pybcj-1.0.8.dist-info/licenses/LICENSE",
+      "sourceSha256": "1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531",
+      "extracted": false
+    },
+    {
+      "file": "development/pycryptodomex-3.24.0.dist-info/LICENSE.rst",
+      "sha256": "60b8958a9ef9b7ec512087b725555372175ed2b02b969f8725b8534fde48acdd",
+      "source": "downloads/python/pycryptodomex-3.24.0.dist-info/LICENSE.rst",
+      "sourceSha256": "60b8958a9ef9b7ec512087b725555372175ed2b02b969f8725b8534fde48acdd",
+      "extracted": false
+    },
+    {
+      "file": "development/pyppmd-1.3.1.dist-info/licenses/LICENSE",
+      "sha256": "1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531",
+      "source": "downloads/python/pyppmd-1.3.1.dist-info/licenses/LICENSE",
+      "sourceSha256": "1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531",
+      "extracted": false
+    },
+    {
+      "file": "development/texttable-1.7.0.dist-info/LICENSE",
+      "sha256": "4ba7bdab54504a3bc44eb33ecca873a26a63ab902822101a87bb46235da63594",
+      "source": "downloads/python/texttable-1.7.0.dist-info/LICENSE",
+      "sourceSha256": "4ba7bdab54504a3bc44eb33ecca873a26a63ab902822101a87bb46235da63594",
+      "extracted": false
+    },
+    {
+      "file": "MusicBoxDesigner-MIT.txt",
+      "sha256": "fba930847ea74c7ea7efd7107ad9605b67bd5d99bccddb490493567370888bd4",
+      "sourceUrl": "https://github.com/BiologyHazard/music-box-designer/blob/56531b9e8319b58311a8c1b7cd2dd02c59d2303d/LICENSE"
+    },
+    {
+      "file": "ImGui-stb_rectpack-MIT-or-PD.txt",
+      "sha256": "7587efcca32db8f95bf5860dea6dfa4be410ee723e1964db3689c8ddf2a2e4a9",
+      "source": "third_party/sources/imgui/imstb_rectpack.h",
+      "sourceSha256": "889b396795202d1457560a797a7242e96f6f132d4b88ca2d69be58bf05e1771f",
+      "extracted": true
+    },
+    {
+      "file": "ImGui-stb_textedit-MIT-or-PD.txt",
+      "sha256": "7587efcca32db8f95bf5860dea6dfa4be410ee723e1964db3689c8ddf2a2e4a9",
+      "source": "third_party/sources/imgui/imstb_textedit.h",
+      "sourceSha256": "a985f5fa0ed97353d493b497961e9eef52082edcd045cf6954b69990ec9d0741",
+      "extracted": true
+    },
+    {
+      "file": "ImGui-stb_truetype-MIT-or-PD.txt",
+      "sha256": "7587efcca32db8f95bf5860dea6dfa4be410ee723e1964db3689c8ddf2a2e4a9",
+      "source": "third_party/sources/imgui/imstb_truetype.h",
+      "sourceSha256": "c51a0f7e7ea760f2366bd3752635ec58e21fccfec4a832501639990ba6ce0528",
+      "extracted": true
+    },
+    {
+      "file": "SDL-stb_image-MIT-or-PD.txt",
+      "sha256": "7587efcca32db8f95bf5860dea6dfa4be410ee723e1964db3689c8ddf2a2e4a9",
+      "source": "third_party/sources/sdl/src/video/stb_image.h",
+      "sourceSha256": "6741ecbd17740f45aa2fac0c9dc82d3079fe28860630a2755fe001827cc06ba5",
+      "extracted": true
+    },
+    {
+      "file": "SDL-qsort-zlib.txt",
+      "sha256": "3841982ebbf6579f1f473f7de0f173210b7c32d14808db97148ceb1114b9b534",
+      "source": "third_party/sources/sdl/src/stdlib/SDL_qsort.c",
+      "sourceSha256": "edfdd99506d8e71ed7d53ba485daf9240b7669786755f086c58a25245c122760",
+      "extracted": true
+    },
+    {
+      "file": "libsndfile-GSM-COPYRIGHT.txt",
+      "sha256": "1bbe7119b1bcd1489e0f36cb95b8902f7f0ceec9a2f3a67394bc9f4709a4e0a7",
+      "source": "third_party/sources/sndfile/src/GSM610/COPYRIGHT",
+      "sourceSha256": "1bbe7119b1bcd1489e0f36cb95b8902f7f0ceec9a2f3a67394bc9f4709a4e0a7",
+      "extracted": false
+    },
+    {
+      "file": "libsndfile-G72x-Sun-notice.txt",
+      "sha256": "4647b6cc906edc577e16b8984357f94adb1439b7abe72afe8d353422cfab7085",
+      "source": "third_party/sources/sndfile/src/G72x/g72x.c",
+      "sourceSha256": "bde63a43cb6165fe27a802ba53eb59b973e2099934d111de9742753cf77a3f43",
+      "extracted": true
+    }
+  ]
+}

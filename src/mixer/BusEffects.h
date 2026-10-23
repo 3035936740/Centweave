@@ -1,0 +1,58 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#pragma once
+#include "core/Model.h"
+#include "core/EqAutomationTarget.h"
+#include <atomic>
+#include <memory>
+namespace cw {
+class BusEffects {
+    struct Spatial;
+    std::unique_ptr<Spatial> spatial_;
+    MixerStrip lastSettings_;
+    std::atomic<bool> reverbEnabled_{false},limiterEnabled_{false};
+    std::atomic<double> reverbMix_{.2};
+    std::atomic<float> limiterReduction_{0};
+    struct Band {
+        std::atomic<double> frequency{1000}, gain{0}, q{.707};
+        double oldFrequency = -1, oldGain = -100, oldQ = -1;
+        std::array<double,3> automation{};unsigned automationMask=0;
+        double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+        std::array<double, 2> z1{}, z2{};
+        std::array<double,5> target{}, step{};
+        int smoothingLeft = 0;
+    };
+    std::array<Band, 3> bands_;
+    std::vector<float> delayBuffer_;
+    std::size_t delayWrite_ = 0;
+    std::atomic<bool> delayEnabled_{false};
+    std::atomic<double> delayMs_{375}, delayFeedback_{.3}, delayMix_{.2};
+    double sampleRate_ = 48000, envelope_ = 0;
+    std::atomic<bool> eq_{false}, comp_{false};
+    std::atomic<double> threshold_{-18}, ratio_{4}, attack_{10}, release_{150};
+    std::atomic<int> sidechain_{-1};
+    std::atomic<float> reduction_{0};
+
+  public:
+    BusEffects();
+    ~BusEffects();
+    void prepare(double sr,const MixerStrip &initial={});
+    void reset(); // Device stopped; recreates optional DSP to clear every upstream buffer.
+    void update(const MixerStrip &);
+    bool setEqAutomation(std::size_t band,EqParameter parameter,double value) noexcept;
+    bool setEqManualParameter(std::size_t band,EqParameter parameter,double value) noexcept;
+    void clearEqAutomation() noexcept {for(auto &band:bands_)band.automationMask=0;}
+    void eq(float *stereo, int frames);
+    void delay(float *stereo, int frames);
+    void processCompression(float *stereo, int frames, const float *detector);
+    void reverb(float *,int);
+    void limit(float *,int);
+    std::uint32_t latencyFrames() const;
+    float limiterReduction() const {return limiterReduction_.load(std::memory_order_relaxed);}
+    int sidechain() const {
+        return sidechain_.load(std::memory_order_relaxed);
+    }
+    float reduction() const {
+        return reduction_.load(std::memory_order_relaxed);
+    }
+};
+} // namespace cw

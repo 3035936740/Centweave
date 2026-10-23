@@ -1,0 +1,146 @@
+﻿[
+    {
+        "key":  36,
+        "ok":  true,
+        "peak":  0.6448547840118408,
+        "activeBuses":  [
+                            0
+                        ],
+        "error":  null
+    },
+    {
+        "key":  37,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    },
+    {
+        "key":  38,
+        "ok":  true,
+        "peak":  0.5433783531188965,
+        "activeBuses":  [
+                            0
+                        ],
+        "error":  null
+    },
+    {
+        "key":  39,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    },
+    {
+        "key":  40,
+        "ok":  true,
+        "peak":  0.6038811206817627,
+        "activeBuses":  [
+                            0
+                        ],
+        "error":  null
+    },
+    {
+        "key":  41,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    },
+    {
+        "key":  42,
+        "ok":  true,
+        "peak":  0.5317984819412231,
+        "activeBuses":  [
+                            0
+                        ],
+        "error":  null
+    },
+    {
+        "key":  43,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    },
+    {
+        "key":  44,
+        "ok":  true,
+        "peak":  0.6291311383247375,
+        "activeBuses":  [
+                            0
+                        ],
+        "error":  null
+    },
+    {
+        "key":  45,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    },
+    {
+        "key":  46,
+        "ok":  true,
+        "peak":  0.6419020891189575,
+        "activeBuses":  [
+                            0
+                        ],
+        "error":  null
+    },
+    {
+        "key":  47,
+        "ok":  true,
+        "peak":  0.6434029340744019,
+        "activeBuses":  [
+                            0
+                        ],
+        "error":  null
+    },
+    {
+        "key":  48,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    },
+    {
+        "key":  49,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    },
+    {
+        "key":  50,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    },
+    {
+        "key":  51,
+        "ok":  true,
+        "peak":  0.0,
+        "activeBuses":  [
+
+                        ],
+        "error":  null
+    }
+]

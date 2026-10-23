@@ -1,0 +1,1 @@
+Generated mathematical sine, 440 Hz root, 44 kHz sample rate. No external samples. Generator Copyright (c) 2026 BingAlpha, MIT. This generated test sound data is dedicated under CC0-1.0. Not a default piano.

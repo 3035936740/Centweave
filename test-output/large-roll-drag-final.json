@@ -1,0 +1,22 @@
+{
+  "cpuDrawMaxMs": 21.5154,
+  "cpuDrawP50Ms": 15.469,
+  "cpuDrawP95Ms": 17.2191,
+  "editDrawMaxMs": 67.4318,
+  "editDrawTimesMs": [
+    67.4318,
+    30.4412,
+    32.8234,
+    13.6096,
+    13.7405,
+    13.9121,
+    14.1689
+  ],
+  "editVerified": true,
+  "fixtureVisibleNotes": 5000,
+  "labelCacheEnabled": true,
+  "noteWidthPixels": 25,
+  "samples": 113,
+  "scope": "AppShell draw CPU only; excludes OpenGL rendering, presentation and device audio",
+  "totalNotes": 100000
+}

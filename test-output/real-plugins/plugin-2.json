@@ -1,0 +1,28 @@
+{
+  "audible": true,
+  "blockFrames": 256,
+  "busPeaks": [
+    0.4015747904777527
+  ],
+  "latencyFrames": 0,
+  "noteAccepted": true,
+  "noteHz": 440.0,
+  "noteKey": 69,
+  "ok": true,
+  "outputs": [
+    {
+      "channels": 2,
+      "id": 0,
+      "main": true,
+      "name": "Output",
+      "stableId": false
+    }
+  ],
+  "parameterCount": 512,
+  "path": "C:/Program Files/Common Files/VST3/Magical8bitPlug2/Magical8bitPlug2.vst3",
+  "peak": 0.4015747904777527,
+  "pitchSupport": "VST3 initial note tuning only; plugin accuracy unverified, glide unsupported",
+  "sampleRate": 48000,
+  "stateBytes": 1371,
+  "stateParameterError": 0.0
+}

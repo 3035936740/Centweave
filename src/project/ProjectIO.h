@@ -1,0 +1,14 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#pragma once
+#include "core/Model.h"
+#include <atomic>
+#include <filesystem>
+namespace cw {
+void saveProject(const Document &, const std::filesystem::path &);
+// Creates a new portable folder; never overwrites an existing destination.
+std::filesystem::path collectProject(const Document &, const std::filesystem::path &folder,
+                                     const std::filesystem::path &resourceBase,
+                                     const std::atomic<bool> *cancel = nullptr);
+Document loadProject(const std::filesystem::path &);
+std::string documentJson(const Document &);
+} // namespace cw

@@ -1,0 +1,9 @@
+{
+  "cpuDrawMaxMs": 13.7126,
+  "cpuDrawP50Ms": 12.456,
+  "cpuDrawP95Ms": 13.1655,
+  "fixtureVisibleNotes": 5000,
+  "samples": 120,
+  "scope": "AppShell draw CPU only; excludes OpenGL rendering, presentation and device audio",
+  "totalNotes": 100000
+}

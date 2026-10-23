@@ -1,0 +1,271 @@
+﻿[
+    {
+        "exitCode":  0,
+        "path":  "C:/Program Files/Common Files/VST3/GB DrumBox/GB DrumBox.vst3",
+        "sha256":  "FDA09917626475A2089B287B11A42208FB29BE8015A035E32AA7A8619FFBE99E",
+        "status":  "passed",
+        "report":  {
+                       "audible":  false,
+                       "blockFrames":  256,
+                       "busPeaks":  [
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0
+                                    ],
+                       "latencyFrames":  0,
+                       "noteAccepted":  true,
+                       "noteHz":  440.0,
+                       "noteKey":  69,
+                       "ok":  true,
+                       "outputs":  [
+                                       {
+                                           "channels":  2,
+                                           "id":  0,
+                                           "main":  true,
+                                           "name":  "Output 1",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  1,
+                                           "main":  true,
+                                           "name":  "Output 2",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  2,
+                                           "main":  true,
+                                           "name":  "Output 3",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  3,
+                                           "main":  true,
+                                           "name":  "Output 4",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  4,
+                                           "main":  true,
+                                           "name":  "Output 5",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  5,
+                                           "main":  true,
+                                           "name":  "Output 6",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  6,
+                                           "main":  true,
+                                           "name":  "Output 7",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  7,
+                                           "main":  true,
+                                           "name":  "Output 8",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  8,
+                                           "main":  true,
+                                           "name":  "Output 9",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  9,
+                                           "main":  true,
+                                           "name":  "Output 10",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  10,
+                                           "main":  true,
+                                           "name":  "Output 11",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  11,
+                                           "main":  true,
+                                           "name":  "Output 12",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  12,
+                                           "main":  true,
+                                           "name":  "Output 13",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  13,
+                                           "main":  true,
+                                           "name":  "Output 14",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  14,
+                                           "main":  true,
+                                           "name":  "Output 15",
+                                           "stableId":  false
+                                       },
+                                       {
+                                           "channels":  2,
+                                           "id":  15,
+                                           "main":  true,
+                                           "name":  "Output 16",
+                                           "stableId":  false
+                                       }
+                                   ],
+                       "parameterCount":  512,
+                       "path":  "C:/Program Files/Common Files/VST3/GB DrumBox/GB DrumBox.vst3",
+                       "peak":  0.0,
+                       "pitchSupport":  "VST3 initial note tuning only; plugin accuracy unverified, glide unsupported",
+                       "sampleRate":  48000,
+                       "stateBytes":  5496,
+                       "stateParameterError":  0.0
+                   }
+    },
+    {
+        "exitCode":  1,
+        "path":  "C:/Program Files/Common Files/VST3/FAMISYNTH-II/into VST3 folder/FAMISYNTH-II/FAMISYNTH-II.vst3",
+        "sha256":  "0BB4411ED1333CBD71FF45BC89AF10E5633006AE3346CE71DA25AC96380FF0F8",
+        "status":  "failed",
+        "report":  {
+                       "blockFrames":  256,
+                       "error":  "VST3 processing activation failed (result=-2147467263)",
+                       "ok":  false,
+                       "path":  "C:/Program Files/Common Files/VST3/FAMISYNTH-II/into VST3 folder/FAMISYNTH-II/FAMISYNTH-II.vst3",
+                       "sampleRate":  48000
+                   }
+    },
+    {
+        "exitCode":  0,
+        "path":  "C:/Program Files/Common Files/VST3/Magical8bitPlug2/Magical8bitPlug2.vst3",
+        "sha256":  "C6CDA704D91883F3668C50E1D874ECA0037F8E26537B266D406CC4B696A481B7",
+        "status":  "passed",
+        "report":  {
+                       "audible":  true,
+                       "blockFrames":  256,
+                       "busPeaks":  [
+                                        0.4015747904777527
+                                    ],
+                       "latencyFrames":  0,
+                       "noteAccepted":  true,
+                       "noteHz":  440.0,
+                       "noteKey":  69,
+                       "ok":  true,
+                       "outputs":  [
+                                       {
+                                           "channels":  2,
+                                           "id":  0,
+                                           "main":  true,
+                                           "name":  "Output",
+                                           "stableId":  false
+                                       }
+                                   ],
+                       "parameterCount":  512,
+                       "path":  "C:/Program Files/Common Files/VST3/Magical8bitPlug2/Magical8bitPlug2.vst3",
+                       "peak":  0.4015747904777527,
+                       "pitchSupport":  "VST3 initial note tuning only; plugin accuracy unverified, glide unsupported",
+                       "sampleRate":  48000,
+                       "stateBytes":  1371,
+                       "stateParameterError":  0.0
+                   }
+    },
+    {
+        "exitCode":  0,
+        "path":  "C:/Program Files/Common Files/CLAP/MIDI Lens.clap",
+        "sha256":  "E4A7A56FAC5A5E12C22C3B7FFE18911C3FB7B8F2BC657FBF6D931A569B20D468",
+        "status":  "passed",
+        "report":  {
+                       "audible":  false,
+                       "blockFrames":  256,
+                       "busPeaks":  [
+                                        0.0
+                                    ],
+                       "latencyFrames":  0,
+                       "noteAccepted":  true,
+                       "noteHz":  440.0,
+                       "noteKey":  69,
+                       "ok":  true,
+                       "outputs":  [
+                                       {
+                                           "channels":  2,
+                                           "id":  0,
+                                           "main":  true,
+                                           "name":  "Output",
+                                           "stableId":  true
+                                       }
+                                   ],
+                       "parameterCount":  0,
+                       "path":  "C:/Program Files/Common Files/CLAP/MIDI Lens.clap",
+                       "peak":  0.0,
+                       "pitchSupport":  "CLAP per-note expression (plugin response requires verification)",
+                       "sampleRate":  48000,
+                       "stateBytes":  336,
+                       "stateParameterError":  0.0
+                   }
+    },
+    {
+        "exitCode":  0,
+        "path":  "C:/Program Files/Common Files/VST3/MIDI Lens.vst3",
+        "sha256":  "E4A7A56FAC5A5E12C22C3B7FFE18911C3FB7B8F2BC657FBF6D931A569B20D468",
+        "status":  "passed",
+        "report":  {
+                       "audible":  false,
+                       "blockFrames":  256,
+                       "busPeaks":  [
+                                        0.0
+                                    ],
+                       "latencyFrames":  0,
+                       "noteAccepted":  true,
+                       "noteHz":  440.0,
+                       "noteKey":  69,
+                       "ok":  true,
+                       "outputs":  [
+                                       {
+                                           "channels":  2,
+                                           "id":  0,
+                                           "main":  true,
+                                           "name":  "Output",
+                                           "stableId":  false
+                                       }
+                                   ],
+                       "parameterCount":  512,
+                       "path":  "C:/Program Files/Common Files/VST3/MIDI Lens.vst3",
+                       "peak":  0.0,
+                       "pitchSupport":  "VST3 per-note tuning expression (plugin response requires verification)",
+                       "sampleRate":  48000,
+                       "stateBytes":  332,
+                       "stateParameterError":  0.0
+                   }
+    }
+]

@@ -1,0 +1,17 @@
+{
+  "files": [
+    {
+      "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\src\\SynthEngine.h",
+      "sha256": "0e1014444eaa1895406d9546a877b567f10dfec99f571243b6b2206fd5b2719a"
+    },
+    {
+      "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\src\\SynthEngine.cpp",
+      "sha256": "422924e46009175b33ea30d3ba14aa2426700f4ba67576f3e27d3ed7aac57921"
+    },
+    {
+      "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\src\\PresetLibrary.h",
+      "sha256": "696178d5fe39058bd8605865d3714ef95a66db21708cc1c61c63f232f1f7d23f"
+    }
+  ],
+  "adaptation": "User-authorized DSP migration; JUCE buffers/math removed. No factory banks, skins or third-party assets copied. Centweave releaseAllNotes releases active voices without resetting DSP for latency post-roll. MIDI loop capture can release scheduled IDs while preserving high-ID live voices. Live editing queries held-note identity; setPitch and repeated noteOff exclude existing release tails so replacement notes do not modify them."
+}

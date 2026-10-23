@@ -1,0 +1,149 @@
+{
+  "formatVersion": 1,
+  "dependencies": [
+    {
+      "name": "sdl",
+      "repository": "libsdl-org/SDL",
+      "tag": "release-3.4.18",
+      "license": "zlib",
+      "url": "https://codeload.github.com/libsdl-org/SDL/zip/refs/tags/release-3.4.18",
+      "sha256": "8a93da90d4fb8f7797acc626a15078bc106655dfc44102f920b5af478222b797",
+      "kind": "zip"
+    },
+    {
+      "name": "imgui",
+      "repository": "ocornut/imgui",
+      "tag": "v1.92.9b-docking",
+      "license": "MIT",
+      "url": "https://codeload.github.com/ocornut/imgui/zip/refs/tags/v1.92.9b-docking",
+      "sha256": "0434445157a575f452ff0f2d1681fdd90ea8939e0c6983e6f8e47c51fba1bccd",
+      "kind": "zip"
+    },
+    {
+      "name": "fluidsynth",
+      "repository": "FluidSynth/fluidsynth",
+      "tag": "v2.6.1",
+      "license": "LGPL-2.1-or-later",
+      "url": "https://codeload.github.com/FluidSynth/fluidsynth/zip/refs/tags/v2.6.1",
+      "sha256": "0965a1132bf2dd20135687bee8b2034c110664b4b561fbacc9d515a92cad6031",
+      "kind": "zip",
+      "localModifications": [
+        {
+          "file": "cmake/FluidSynthContinuousPitch.cmake",
+          "sha256": "2c90bbce0a0d5b80647cbcd9ab0b1627154b8e0b52c3e261b8fcbdc8256a283d",
+          "upstreamSource": "src/rvoice/fluid_rvoice.c",
+          "upstreamSourceSha256": "fbc266fa8b48c7458dbcf87634c863b61c2dca525d74453656dff680b90c42cd",
+          "license": "LGPL-2.1-or-later"
+        }
+      ]
+    },
+    {
+      "name": "sndfile",
+      "repository": "libsndfile/libsndfile",
+      "tag": "1.2.2",
+      "license": "LGPL-2.1-or-later",
+      "url": "https://codeload.github.com/libsndfile/libsndfile/zip/refs/tags/1.2.2",
+      "sha256": "14899cc522be3442df041ba74d6477bd91619a9be508e5097176e054d0b7ed5c",
+      "kind": "zip"
+    },
+    {
+      "name": "json",
+      "repository": "nlohmann/json",
+      "tag": "v3.12.0",
+      "license": "MIT",
+      "url": "https://codeload.github.com/nlohmann/json/zip/refs/tags/v3.12.0",
+      "sha256": "34660b5e9a407195d55e8da705ed26cc6d175ce5a6b1fb957e701fb4d5b04022",
+      "kind": "zip"
+    },
+    {
+      "name": "miniz",
+      "repository": "richgel999/miniz",
+      "tag": "3.0.2",
+      "license": "MIT",
+      "url": "https://codeload.github.com/richgel999/miniz/zip/refs/tags/3.0.2",
+      "sha256": "1b4fac7144a64d8d26c4642c25bd5b237599071eaf7c12fc6eaff294af31e931",
+      "kind": "zip"
+    },
+    {
+      "name": "gcem",
+      "repository": "kthohr/gcem",
+      "tag": "v1.18.0",
+      "license": "Apache-2.0",
+      "url": "https://codeload.github.com/kthohr/gcem/zip/refs/tags/v1.18.0",
+      "sha256": "7260ba7a04c750cf9b92477e21c4f283e202a0a3fc1f07d3369509ee0e527f34",
+      "kind": "zip"
+    },
+    {
+      "name": "miniaudio",
+      "repository": "mackron/miniaudio",
+      "tag": "0.11.25",
+      "license": "MIT-0",
+      "url": "https://raw.githubusercontent.com/mackron/miniaudio/0.11.25/miniaudio.h",
+      "sha256": "ac7af4de748b7e26b777f37e01cee313a308a7296a3eb080e2906b320cc55c89",
+      "kind": "header"
+    },
+    {
+      "name": "clap",
+      "repository": "free-audio/clap",
+      "tag": "a47f6badb49d948fd009998f28309cdab78979c9",
+      "license": "MIT",
+      "url": "https://codeload.github.com/free-audio/clap/zip/a47f6badb49d948fd009998f28309cdab78979c9",
+      "sha256": "a38893bc34006b2480f6690403ca0710e1900b3267a765327458f30d9823d04c",
+      "kind": "zip"
+    },
+    {
+      "name": "vst3/pluginterfaces",
+      "repository": "steinbergmedia/vst3_pluginterfaces",
+      "tag": "4f547e8e102b47de4a8b8aaf343c73b700786372",
+      "license": "MIT",
+      "url": "https://codeload.github.com/steinbergmedia/vst3_pluginterfaces/zip/4f547e8e102b47de4a8b8aaf343c73b700786372",
+      "sha256": "6c7ee5e567e9c84f22a5bd037bbd58e3dc922e985e4ab27b583e7dacaef51409",
+      "kind": "zip"
+    },
+    {
+      "name": "kissfft",
+      "repository": "mborgerding/kissfft",
+      "tag": "131.1.0",
+      "license": "BSD-3-Clause",
+      "url": "https://codeload.github.com/mborgerding/kissfft/zip/refs/tags/131.1.0",
+      "sha256": "9c2e19cc34ed910dcb509fd8ab561a523b923b6578703ace8c8f37f5a286bb25",
+      "kind": "zip"
+    },
+    {
+      "name": "samplerate",
+      "repository": "libsndfile/libsamplerate",
+      "tag": "0.2.2",
+      "license": "BSD-2-Clause",
+      "url": "https://codeload.github.com/libsndfile/libsamplerate/zip/refs/tags/0.2.2",
+      "sha256": "7bd06fabd57027e9c0fa22e6bd873e4916ab96ea132d6cb1b76e7fdd2ade1d20",
+      "kind": "zip"
+    },
+    {
+      "name": "signalsmith-basics",
+      "repository": "Signalsmith-Audio/basics",
+      "tag": "369e906e03760ec219d07b06fa06dc4fd099f377",
+      "license": "MIT",
+      "url": "https://codeload.github.com/Signalsmith-Audio/basics/zip/369e906e03760ec219d07b06fa06dc4fd099f377",
+      "sha256": "098f8b308d5a978705c173ad52d67ac206b5f58c9c0d8c8d6ffe41a0ac06c068",
+      "kind": "zip"
+    },
+    {
+      "name": "signalsmith-dsp",
+      "repository": "Signalsmith-Audio/dsp",
+      "tag": "v1.7.1",
+      "license": "MIT",
+      "url": "https://codeload.github.com/Signalsmith-Audio/dsp/zip/refs/tags/v1.7.1",
+      "sha256": "fa9ebe820fb28e89cb52c7b5da10b4d7a41d4ba28ee45d96dfc8371cd70e7035",
+      "kind": "zip"
+    },
+    {
+      "name": "ebur128",
+      "repository": "jiixyj/libebur128",
+      "tag": "67b33abe1558160ed76ada1322329b0e9e058b02",
+      "license": "MIT AND BSD-3-Clause",
+      "url": "https://codeload.github.com/jiixyj/libebur128/zip/67b33abe1558160ed76ada1322329b0e9e058b02",
+      "sha256": "d937ec68d83db083e39950d30b96676dfe81d6add78101d3477b061696a75459",
+      "kind": "zip"
+    }
+  ]
+}

@@ -1,0 +1,347 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/Model.h"
+#include <algorithm>
+#include <limits>
+#include <sstream>
+#include <iomanip>
+#include <locale>
+namespace cw {
+static double intervalCents(const std::string &token) {
+    auto parse = [](const std::string &s) {
+        std::size_t used = 0;
+        double v = std::stod(s, &used);
+        if (used != s.size() || !std::isfinite(v))
+            throw std::runtime_error("Invalid scale interval");
+        return v;
+    };
+    auto slash = token.find('/');
+    if (slash != std::string::npos) {
+        if (token.find('/', slash + 1) != std::string::npos)
+            throw std::runtime_error("Invalid scale ratio");
+        auto n = parse(token.substr(0, slash)), d = parse(token.substr(slash + 1));
+        if (n <= 0 || d <= 0 || std::floor(n) != n || std::floor(d) != d)
+            throw std::runtime_error("Scale ratios require positive integers");
+        return 1200 * (std::log2(n) - std::log2(d));
+    }
+    auto value = parse(token);
+    if (token.find('.') != std::string::npos)
+        return value;
+    if (value <= 0 || std::floor(value) != value)
+        throw std::runtime_error("Invalid integer scale ratio");
+    return 1200 * std::log2(value);
+}
+std::vector<double> scaleCents(const TuningScale &scale) {
+    if (scale.mode != "just" && scale.mode != "scala")
+        throw std::runtime_error("Unknown ratio scale mode");
+    if (scale.intervals.empty() || scale.intervals.size() > 4096)
+        throw std::runtime_error("Scale must contain 1 to 4096 intervals");
+    std::vector<double> values{0};
+    for (auto &token : scale.intervals) {
+        auto c = intervalCents(token);
+        if (!std::isfinite(c) || std::abs(c) > 120000)
+            throw std::runtime_error("Scale interval out of range");
+        values.push_back(c);
+    }
+    if (values.back() < 1 || values.back() > 120000)
+        throw std::runtime_error("Scale repeat interval must be positive (>=1 cent)");
+    return values;
+}
+TuningScale parseScala(const std::string &text) {
+    if (text.size() > 1024 * 1024)
+        throw std::runtime_error("Scala file exceeds 1 MiB");
+    auto content = text;
+    if (content.starts_with("\xef\xbb\xbf"))
+        content.erase(0, 3);
+    std::istringstream stream(content);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        auto first = line.find_first_not_of(" \t");
+        if (first != std::string::npos && line[first] == '!')
+            continue;
+        lines.push_back(line);
+    }
+    if (lines.size() < 2)
+        throw std::runtime_error("Scala header missing");
+    if (lines[0].starts_with("\xef\xbb\xbf"))
+        lines[0].erase(0, 3);
+    std::istringstream countLine(lines[1]);
+    int count = 0;
+    if (!(countLine >> count) || count < 1 || count > 4096)
+        throw std::runtime_error("Scala note count must be 1 to 4096");
+    TuningScale scale{"scala", lines[0], {}, -900};
+    for (std::size_t i = 2; i < lines.size() && scale.intervals.size() < std::size_t(count); ++i) {
+        std::istringstream entry(lines[i]);
+        std::string token;
+        if (entry >> token)
+            scale.intervals.push_back(token);
+    }
+    if (scale.intervals.size() != std::size_t(count))
+        throw std::runtime_error("Scala interval count mismatch");
+    scaleCents(scale);
+    return scale;
+}
+std::string serializeScala(const Document &d) {
+    auto scale=d.tuning;
+    if(scale.mode=="edo") {
+        if(d.edo<1 || d.edo>4096) throw std::invalid_argument("Invalid EDO divisions");
+        scale.mode="scala";scale.name=std::to_string(d.edo)+"-EDO";scale.intervals.clear();
+        for(int i=1;i<=d.edo;++i) {
+            std::ostringstream token;token.imbue(std::locale::classic());
+            token<<std::fixed<<std::setprecision(17)<<1200.*i/d.edo;
+            scale.intervals.push_back(token.str());
+        }
+    }
+    scaleCents(scale);
+    if(scale.name.find('\0')!=std::string::npos) throw std::invalid_argument("Invalid scale name");
+    for(auto &c:scale.name) if(c=='\r'||c=='\n') c=' ';
+    auto first=scale.name.find_first_not_of(" \t");
+    if(first==std::string::npos) scale.name="Centweave scale";
+    else if(scale.name[first]=='!') scale.name="Centweave: "+scale.name;
+    std::ostringstream text;text.imbue(std::locale::classic());
+    text<<"! Exported by Centweave; intervals only (no root frequency or keyboard mapping).\n";
+    text<<scale.name<<"\n"<<scale.intervals.size()<<"\n!\n";
+    for(auto &token:scale.intervals) text<<token<<"\n";
+    auto result=text.str();if(result.size()>1024*1024) throw std::runtime_error("Scala file exceeds 1 MiB");
+    return result;
+}
+static std::int64_t floorDivide(std::int64_t value, std::int64_t divisor) {
+    auto q = value / divisor, r = value % divisor;
+    return q - (r < 0 ? 1 : 0);
+}
+static std::optional<std::int64_t> keyboardDegree(const KeyboardMapping &m, int key) {
+    const auto offset = std::int64_t(key) - m.middleKey;
+    if (!m.size)
+        return offset;
+    const auto repeat = floorDivide(offset, m.size);
+    const auto slot = std::size_t(offset - repeat * m.size);
+    if (!m.degrees[slot])
+        return std::nullopt;
+    return std::int64_t(*m.degrees[slot]) + repeat * m.formalOctave;
+}
+void validateKeyboardMapping(const KeyboardMapping &m) {
+    if (m.size < 0 || m.size > 4096 || m.firstKey < 0 || m.lastKey > 127 ||
+        m.firstKey > m.lastKey || m.middleKey < 0 || m.middleKey > 127 || m.referenceKey < 0 ||
+        m.referenceKey > 127 || !std::isfinite(m.referenceHz) || m.referenceHz < 1 ||
+        m.referenceHz > 1000000 || std::abs(std::int64_t(m.formalOctave)) > 1000000 ||
+        m.degrees.size() != std::size_t(m.size))
+        throw std::runtime_error("Invalid Scala keyboard mapping");
+    for (auto degree : m.degrees)
+        if (degree && std::abs(std::int64_t(*degree)) > 1000000)
+            throw std::runtime_error("Keyboard mapping degree out of range");
+    if (!keyboardDegree(m, m.referenceKey))
+        throw std::runtime_error("Keyboard mapping reference key is unmapped");
+}
+KeyboardMapping parseKeyboardMapping(const std::string &text) {
+    if (text.size() > 1024 * 1024)
+        throw std::runtime_error("Scala file exceeds 1 MiB");
+    auto content = text;
+    if (content.starts_with("\xef\xbb\xbf"))
+        content.erase(0, 3);
+    std::istringstream stream(content);
+    std::vector<std::string> tokens;
+    std::string line;
+    while (std::getline(stream, line)) {
+        auto comment = line.find('!');
+        if (comment != std::string::npos)
+            line.resize(comment);
+        std::istringstream entry(line);
+        std::string token;
+        if (entry >> token)
+            tokens.push_back(token);
+    }
+    if (tokens.size() < 7)
+        throw std::runtime_error("Keyboard mapping header missing");
+    auto integer = [](const std::string &token) {
+        std::size_t used = 0;
+        auto value = std::stoll(token, &used);
+        if (used != token.size() || value < -1000000 || value > 1000000)
+            throw std::runtime_error("Invalid keyboard mapping integer");
+        return int(value);
+    };
+    KeyboardMapping m;
+    m.size = integer(tokens[0]);
+    m.firstKey = integer(tokens[1]);
+    m.lastKey = integer(tokens[2]);
+    m.middleKey = integer(tokens[3]);
+    m.referenceKey = integer(tokens[4]);
+    std::size_t used = 0;
+    m.referenceHz = std::stod(tokens[5], &used);
+    if (used != tokens[5].size())
+        throw std::runtime_error("Invalid keyboard mapping frequency");
+    m.formalOctave = integer(tokens[6]);
+    if (m.size < 0 || m.size > 4096 || tokens.size() > std::size_t(m.size) + 7)
+        throw std::runtime_error("Keyboard mapping size mismatch");
+    m.degrees.resize(std::size_t(m.size)); // Omitted trailing entries are unmapped.
+    for (std::size_t i = 7; i < tokens.size(); ++i)
+        if (tokens[i] != "x" && tokens[i] != "X")
+            m.degrees[i - 7] = integer(tokens[i]);
+    validateKeyboardMapping(m);
+    return m;
+}
+static double degreeCents(const std::vector<double> &values, std::int64_t degree) {
+    auto size = std::int64_t(values.size() - 1);
+    auto repeat = floorDivide(degree, size);
+    return repeat * values.back() + values[std::size_t(degree - repeat * size)];
+}
+static std::optional<double> resolveMappedKey(const KeyboardMapping &m,
+                                              const std::vector<double> &values, int key) {
+    if (key < m.firstKey || key > m.lastKey)
+        return std::nullopt;
+    auto degree = keyboardDegree(m, key);
+    if (!degree)
+        return std::nullopt;
+    auto reference = *keyboardDegree(m, m.referenceKey);
+    const double cents = degreeCents(values, *degree) - degreeCents(values, reference);
+    const auto hz = m.referenceHz * std::exp2(cents / 1200);
+    if (!std::isfinite(hz) || hz <= 0)
+        throw std::runtime_error("Keyboard mapping frequency out of range");
+    return hz;
+}
+std::optional<double> mappedKeyHz(const TuningScale &scale, int key) {
+    if (!scale.keyboardMapping)
+        return std::nullopt;
+    validateKeyboardMapping(*scale.keyboardMapping);
+    return resolveMappedKey(*scale.keyboardMapping, scaleCents(scale), key);
+}
+std::vector<std::pair<int, double>> mappedKeyFrequencies(const TuningScale &scale) {
+    std::vector<std::pair<int, double>> result;
+    if (!scale.keyboardMapping)
+        return result;
+    const auto &m = *scale.keyboardMapping;
+    validateKeyboardMapping(m);
+    const auto values = scaleCents(scale);
+    for (int key = m.firstKey; key <= m.lastKey; ++key)
+        if (auto hz = resolveMappedKey(m, values, key))
+            result.emplace_back(key, *hz);
+    return result;
+}
+void importKeyboardMapping(Document &d, const std::string &text) {
+    if (d.tuning.mode == "edo")
+        throw std::runtime_error("Load a ratio scale before importing .kbm");
+    auto scale = d.tuning;
+    scale.keyboardMapping = parseKeyboardMapping(text);
+    if (mappedKeyFrequencies(scale).empty())
+        throw std::runtime_error("Keyboard mapping has no playable keys");
+    d.tuning = std::move(scale);
+}
+TuningScale justScale() {
+    return {
+        "just",
+        "5-limit chromatic",
+        {"16/15", "9/8", "6/5", "5/4", "4/3", "45/32", "3/2", "8/5", "5/3", "9/5", "15/8", "2/1"},
+        -900};
+}
+static std::vector<double> normalizedDegrees(const TuningScale &scale, double &period) {
+    auto values = scaleCents(scale);
+    period = values.back();
+    values.pop_back();
+    for (auto &c : values)
+        c -= std::floor(c / period) * period;
+    std::sort(values.begin(), values.end());
+    return values;
+}
+double tuningSnap(double hz, const Document &d) {
+    if (d.tuning.mode == "edo")
+        return edoSnap(hz, d.edo, d.referenceHz);
+    if (d.tuning.keyboardMapping) {
+        double best = hz, distance = std::numeric_limits<double>::infinity();
+        for (auto [key, candidate] : mappedKeyFrequencies(d.tuning)) {
+            auto delta = std::abs(hzToCents(hz, candidate));
+            if (delta < distance) {
+                distance = delta;
+                best = candidate;
+            }
+        }
+        if (!std::isfinite(distance))
+            throw std::runtime_error("Keyboard mapping has no playable keys");
+        return best;
+    }
+    double period = 0;
+    auto degrees = normalizedDegrees(d.tuning, period);
+    auto cents = hzToCents(hz, d.referenceHz) - d.tuning.rootCents;
+    double best = 0, distance = std::numeric_limits<double>::infinity();
+    for (auto c : degrees) {
+        auto candidate = c + std::round((cents - c) / period) * period;
+        if (std::abs(candidate - cents) < distance) {
+            distance = std::abs(candidate - cents);
+            best = candidate;
+        }
+    }
+    return d.referenceHz * std::exp2((d.tuning.rootCents + best) / 1200);
+}
+std::vector<double> tuningGrid(const Document &d, double low, double high) {
+    std::vector<double> grid;
+    auto lo = hzToCents(low, d.referenceHz), hi = hzToCents(high, d.referenceHz);
+    if (d.tuning.mode == "edo") {
+        for (int k = int(std::floor(lo * d.edo / 1200)); k <= int(std::ceil(hi * d.edo / 1200));
+             ++k)
+            grid.push_back(d.referenceHz * std::exp2(double(k) / d.edo));
+    } else if (d.tuning.keyboardMapping) {
+        for (auto [key, hz] : mappedKeyFrequencies(d.tuning))
+            if (hz >= low && hz <= high)
+                grid.push_back(hz);
+        std::sort(grid.begin(), grid.end());
+        grid.erase(std::unique(grid.begin(), grid.end()), grid.end());
+    } else {
+        double period = 0;
+        auto degrees = normalizedDegrees(d.tuning, period);
+        auto first = int(std::floor((lo - d.tuning.rootCents) / period)) - 1;
+        auto last = int(std::ceil((hi - d.tuning.rootCents) / period)) + 1;
+        for (int repeat = first; repeat <= last && grid.size() < 20000; ++repeat)
+            for (auto c : degrees) {
+                auto pitch = d.tuning.rootCents + repeat * period + c;
+                if (pitch >= lo && pitch <= hi)
+                    grid.push_back(d.referenceHz * std::exp2(pitch / 1200));
+            }
+    }
+    return grid;
+}
+MeterPosition meterAt(const Document &d, double beat) {
+    MeterPosition p;
+    std::vector<const Marker *> changes;
+    for (auto &m : d.markers)
+        if (m.type == "meter" && m.at.value() <= beat)
+            changes.push_back(&m);
+    std::stable_sort(changes.begin(), changes.end(),
+                     [](auto a, auto b) { return a->at.value() < b->at.value(); });
+    double origin = 0;
+    for (auto m : changes) {
+        double length = p.numerator * 4. / p.denominator;
+        p.bar += int(std::ceil((m->at.value() - origin) / length - 1e-9));
+        origin = m->at.value();
+        p.numerator = m->numerator;
+        p.denominator = m->denominator;
+    }
+    double length = p.numerator * 4. / p.denominator;
+    int offset = int(std::floor((beat - origin) / length + 1e-9));
+    p.bar += offset;
+    p.barStart = origin + offset * length;
+    return p;
+}
+TuningScale modeScale(const std::string &name, int root) {
+    std::vector<int> steps;
+    if (name == "Major")
+        steps = {2, 4, 5, 7, 9, 11, 12};
+    else if (name == "Minor")
+        steps = {2, 3, 5, 7, 8, 10, 12};
+    else if (name == "Dorian")
+        steps = {2, 3, 5, 7, 9, 10, 12};
+    else if (name == "Phrygian")
+        steps = {1, 3, 5, 7, 8, 10, 12};
+    else if (name == "Lydian")
+        steps = {2, 4, 6, 7, 9, 11, 12};
+    else if (name == "Mixolydian")
+        steps = {2, 4, 5, 7, 9, 10, 12};
+    else if (name == "Locrian")
+        steps = {1, 3, 5, 6, 8, 10, 12};
+    else
+        throw std::runtime_error("Unknown mode");
+    TuningScale scale{"scala", name, {}, (root - 9) * 100.};
+    for (auto step : steps)
+        scale.intervals.push_back(std::to_string(step * 100) + ".0");
+    return scale;
+}
+} // namespace cw

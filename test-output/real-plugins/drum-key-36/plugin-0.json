@@ -1,0 +1,148 @@
+{
+  "audible": true,
+  "blockFrames": 256,
+  "busPeaks": [
+    0.6448547840118408,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "latencyFrames": 0,
+  "noteAccepted": true,
+  "noteHz": 65.40639132514966,
+  "noteKey": 36,
+  "ok": true,
+  "outputs": [
+    {
+      "channels": 2,
+      "id": 0,
+      "main": true,
+      "name": "Output 1",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 1,
+      "main": true,
+      "name": "Output 2",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 2,
+      "main": true,
+      "name": "Output 3",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 3,
+      "main": true,
+      "name": "Output 4",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 4,
+      "main": true,
+      "name": "Output 5",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 5,
+      "main": true,
+      "name": "Output 6",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 6,
+      "main": true,
+      "name": "Output 7",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 7,
+      "main": true,
+      "name": "Output 8",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 8,
+      "main": true,
+      "name": "Output 9",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 9,
+      "main": true,
+      "name": "Output 10",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 10,
+      "main": true,
+      "name": "Output 11",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 11,
+      "main": true,
+      "name": "Output 12",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 12,
+      "main": true,
+      "name": "Output 13",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 13,
+      "main": true,
+      "name": "Output 14",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 14,
+      "main": true,
+      "name": "Output 15",
+      "stableId": false
+    },
+    {
+      "channels": 2,
+      "id": 15,
+      "main": true,
+      "name": "Output 16",
+      "stableId": false
+    }
+  ],
+  "parameterCount": 512,
+  "path": "C:/Program Files/Common Files/VST3/GB DrumBox/GB DrumBox.vst3",
+  "peak": 0.6448547840118408,
+  "pitchSupport": "VST3 initial note tuning only; plugin accuracy unverified, glide unsupported",
+  "sampleRate": 48000,
+  "stateBytes": 5496,
+  "stateParameterError": 0.0
+}

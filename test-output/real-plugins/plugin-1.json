@@ -1,0 +1,7 @@
+{
+  "blockFrames": 256,
+  "error": "VST3 processing activation failed (result=-2147467263)",
+  "ok": false,
+  "path": "C:/Program Files/Common Files/VST3/FAMISYNTH-II/into VST3 folder/FAMISYNTH-II/FAMISYNTH-II.vst3",
+  "sampleRate": 48000
+}

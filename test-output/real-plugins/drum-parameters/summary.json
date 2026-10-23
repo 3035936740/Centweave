@@ -1,0 +1,2716 @@
+﻿{
+    "exitCode":  0,
+    "path":  "C:/Program Files/Common Files/VST3/GB DrumBox/GB DrumBox.vst3",
+    "sha256":  "FDA09917626475A2089B287B11A42208FB29BE8015A035E32AA7A8619FFBE99E",
+    "status":  "passed",
+    "report":  {
+                   "audible":  true,
+                   "blockFrames":  256,
+                   "busPeaks":  [
+                                    0.6448547840118408,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                ],
+                   "latencyFrames":  0,
+                   "noteAccepted":  true,
+                   "noteHz":  65.40639132514966,
+                   "noteKey":  36,
+                   "ok":  true,
+                   "outputs":  [
+                                   {
+                                       "channels":  2,
+                                       "id":  0,
+                                       "main":  true,
+                                       "name":  "Output 1",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  1,
+                                       "main":  true,
+                                       "name":  "Output 2",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  2,
+                                       "main":  true,
+                                       "name":  "Output 3",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  3,
+                                       "main":  true,
+                                       "name":  "Output 4",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  4,
+                                       "main":  true,
+                                       "name":  "Output 5",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  5,
+                                       "main":  true,
+                                       "name":  "Output 6",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  6,
+                                       "main":  true,
+                                       "name":  "Output 7",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  7,
+                                       "main":  true,
+                                       "name":  "Output 8",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  8,
+                                       "main":  true,
+                                       "name":  "Output 9",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  9,
+                                       "main":  true,
+                                       "name":  "Output 10",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  10,
+                                       "main":  true,
+                                       "name":  "Output 11",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  11,
+                                       "main":  true,
+                                       "name":  "Output 12",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  12,
+                                       "main":  true,
+                                       "name":  "Output 13",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  13,
+                                       "main":  true,
+                                       "name":  "Output 14",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  14,
+                                       "main":  true,
+                                       "name":  "Output 15",
+                                       "stableId":  false
+                                   },
+                                   {
+                                       "channels":  2,
+                                       "id":  15,
+                                       "main":  true,
+                                       "name":  "Output 16",
+                                       "stableId":  false
+                                   }
+                               ],
+                   "parameterCount":  512,
+                   "parameters":  [
+                                      {
+                                          "id":  0,
+                                          "name":  "Attack",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  1,
+                                          "name":  "Decay",
+                                          "value":  1.0
+                                      },
+                                      {
+                                          "id":  2,
+                                          "name":  "Sustain",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  3,
+                                          "name":  "Release",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  4,
+                                          "name":  "Filter Cutoff Frequency",
+                                          "value":  1.0
+                                      },
+                                      {
+                                          "id":  5,
+                                          "name":  "Bypass",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  1886548852,
+                                          "name":  "Program",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  7,
+                                          "name":  "MIDI CC 0|0",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  8,
+                                          "name":  "MIDI CC 0|1",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  9,
+                                          "name":  "MIDI CC 0|2",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  10,
+                                          "name":  "MIDI CC 0|3",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  11,
+                                          "name":  "MIDI CC 0|4",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  12,
+                                          "name":  "MIDI CC 0|5",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  13,
+                                          "name":  "MIDI CC 0|6",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  14,
+                                          "name":  "MIDI CC 0|7",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  15,
+                                          "name":  "MIDI CC 0|8",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  16,
+                                          "name":  "MIDI CC 0|9",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  17,
+                                          "name":  "MIDI CC 0|10",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  18,
+                                          "name":  "MIDI CC 0|11",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  19,
+                                          "name":  "MIDI CC 0|12",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  20,
+                                          "name":  "MIDI CC 0|13",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  21,
+                                          "name":  "MIDI CC 0|14",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  22,
+                                          "name":  "MIDI CC 0|15",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  23,
+                                          "name":  "MIDI CC 0|16",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  24,
+                                          "name":  "MIDI CC 0|17",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  25,
+                                          "name":  "MIDI CC 0|18",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  26,
+                                          "name":  "MIDI CC 0|19",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  27,
+                                          "name":  "MIDI CC 0|20",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  28,
+                                          "name":  "MIDI CC 0|21",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  29,
+                                          "name":  "MIDI CC 0|22",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  30,
+                                          "name":  "MIDI CC 0|23",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  31,
+                                          "name":  "MIDI CC 0|24",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  32,
+                                          "name":  "MIDI CC 0|25",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  33,
+                                          "name":  "MIDI CC 0|26",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  34,
+                                          "name":  "MIDI CC 0|27",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  35,
+                                          "name":  "MIDI CC 0|28",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  36,
+                                          "name":  "MIDI CC 0|29",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  37,
+                                          "name":  "MIDI CC 0|30",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  38,
+                                          "name":  "MIDI CC 0|31",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  39,
+                                          "name":  "MIDI CC 0|32",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  40,
+                                          "name":  "MIDI CC 0|33",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  41,
+                                          "name":  "MIDI CC 0|34",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  42,
+                                          "name":  "MIDI CC 0|35",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  43,
+                                          "name":  "MIDI CC 0|36",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  44,
+                                          "name":  "MIDI CC 0|37",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  45,
+                                          "name":  "MIDI CC 0|38",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  46,
+                                          "name":  "MIDI CC 0|39",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  47,
+                                          "name":  "MIDI CC 0|40",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  48,
+                                          "name":  "MIDI CC 0|41",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  49,
+                                          "name":  "MIDI CC 0|42",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  50,
+                                          "name":  "MIDI CC 0|43",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  51,
+                                          "name":  "MIDI CC 0|44",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  52,
+                                          "name":  "MIDI CC 0|45",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  53,
+                                          "name":  "MIDI CC 0|46",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  54,
+                                          "name":  "MIDI CC 0|47",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  55,
+                                          "name":  "MIDI CC 0|48",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  56,
+                                          "name":  "MIDI CC 0|49",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  57,
+                                          "name":  "MIDI CC 0|50",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  58,
+                                          "name":  "MIDI CC 0|51",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  59,
+                                          "name":  "MIDI CC 0|52",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  60,
+                                          "name":  "MIDI CC 0|53",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  61,
+                                          "name":  "MIDI CC 0|54",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  62,
+                                          "name":  "MIDI CC 0|55",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  63,
+                                          "name":  "MIDI CC 0|56",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  64,
+                                          "name":  "MIDI CC 0|57",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  65,
+                                          "name":  "MIDI CC 0|58",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  66,
+                                          "name":  "MIDI CC 0|59",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  67,
+                                          "name":  "MIDI CC 0|60",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  68,
+                                          "name":  "MIDI CC 0|61",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  69,
+                                          "name":  "MIDI CC 0|62",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  70,
+                                          "name":  "MIDI CC 0|63",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  71,
+                                          "name":  "MIDI CC 0|64",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  72,
+                                          "name":  "MIDI CC 0|65",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  73,
+                                          "name":  "MIDI CC 0|66",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  74,
+                                          "name":  "MIDI CC 0|67",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  75,
+                                          "name":  "MIDI CC 0|68",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  76,
+                                          "name":  "MIDI CC 0|69",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  77,
+                                          "name":  "MIDI CC 0|70",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  78,
+                                          "name":  "MIDI CC 0|71",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  79,
+                                          "name":  "MIDI CC 0|72",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  80,
+                                          "name":  "MIDI CC 0|73",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  81,
+                                          "name":  "MIDI CC 0|74",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  82,
+                                          "name":  "MIDI CC 0|75",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  83,
+                                          "name":  "MIDI CC 0|76",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  84,
+                                          "name":  "MIDI CC 0|77",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  85,
+                                          "name":  "MIDI CC 0|78",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  86,
+                                          "name":  "MIDI CC 0|79",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  87,
+                                          "name":  "MIDI CC 0|80",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  88,
+                                          "name":  "MIDI CC 0|81",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  89,
+                                          "name":  "MIDI CC 0|82",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  90,
+                                          "name":  "MIDI CC 0|83",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  91,
+                                          "name":  "MIDI CC 0|84",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  92,
+                                          "name":  "MIDI CC 0|85",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  93,
+                                          "name":  "MIDI CC 0|86",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  94,
+                                          "name":  "MIDI CC 0|87",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  95,
+                                          "name":  "MIDI CC 0|88",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  96,
+                                          "name":  "MIDI CC 0|89",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  97,
+                                          "name":  "MIDI CC 0|90",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  98,
+                                          "name":  "MIDI CC 0|91",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  99,
+                                          "name":  "MIDI CC 0|92",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  100,
+                                          "name":  "MIDI CC 0|93",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  101,
+                                          "name":  "MIDI CC 0|94",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  102,
+                                          "name":  "MIDI CC 0|95",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  103,
+                                          "name":  "MIDI CC 0|96",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  104,
+                                          "name":  "MIDI CC 0|97",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  105,
+                                          "name":  "MIDI CC 0|98",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  106,
+                                          "name":  "MIDI CC 0|99",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  107,
+                                          "name":  "MIDI CC 0|100",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  108,
+                                          "name":  "MIDI CC 0|101",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  109,
+                                          "name":  "MIDI CC 0|102",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  110,
+                                          "name":  "MIDI CC 0|103",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  111,
+                                          "name":  "MIDI CC 0|104",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  112,
+                                          "name":  "MIDI CC 0|105",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  113,
+                                          "name":  "MIDI CC 0|106",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  114,
+                                          "name":  "MIDI CC 0|107",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  115,
+                                          "name":  "MIDI CC 0|108",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  116,
+                                          "name":  "MIDI CC 0|109",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  117,
+                                          "name":  "MIDI CC 0|110",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  118,
+                                          "name":  "MIDI CC 0|111",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  119,
+                                          "name":  "MIDI CC 0|112",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  120,
+                                          "name":  "MIDI CC 0|113",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  121,
+                                          "name":  "MIDI CC 0|114",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  122,
+                                          "name":  "MIDI CC 0|115",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  123,
+                                          "name":  "MIDI CC 0|116",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  124,
+                                          "name":  "MIDI CC 0|117",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  125,
+                                          "name":  "MIDI CC 0|118",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  126,
+                                          "name":  "MIDI CC 0|119",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  127,
+                                          "name":  "MIDI CC 0|120",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  128,
+                                          "name":  "MIDI CC 0|121",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  129,
+                                          "name":  "MIDI CC 0|122",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  130,
+                                          "name":  "MIDI CC 0|123",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  131,
+                                          "name":  "MIDI CC 0|124",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  132,
+                                          "name":  "MIDI CC 0|125",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  133,
+                                          "name":  "MIDI CC 0|126",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  134,
+                                          "name":  "MIDI CC 0|127",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  135,
+                                          "name":  "MIDI CC 0|128",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  136,
+                                          "name":  "MIDI CC 0|129",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  137,
+                                          "name":  "MIDI CC 1|0",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  138,
+                                          "name":  "MIDI CC 1|1",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  139,
+                                          "name":  "MIDI CC 1|2",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  140,
+                                          "name":  "MIDI CC 1|3",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  141,
+                                          "name":  "MIDI CC 1|4",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  142,
+                                          "name":  "MIDI CC 1|5",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  143,
+                                          "name":  "MIDI CC 1|6",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  144,
+                                          "name":  "MIDI CC 1|7",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  145,
+                                          "name":  "MIDI CC 1|8",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  146,
+                                          "name":  "MIDI CC 1|9",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  147,
+                                          "name":  "MIDI CC 1|10",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  148,
+                                          "name":  "MIDI CC 1|11",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  149,
+                                          "name":  "MIDI CC 1|12",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  150,
+                                          "name":  "MIDI CC 1|13",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  151,
+                                          "name":  "MIDI CC 1|14",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  152,
+                                          "name":  "MIDI CC 1|15",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  153,
+                                          "name":  "MIDI CC 1|16",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  154,
+                                          "name":  "MIDI CC 1|17",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  155,
+                                          "name":  "MIDI CC 1|18",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  156,
+                                          "name":  "MIDI CC 1|19",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  157,
+                                          "name":  "MIDI CC 1|20",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  158,
+                                          "name":  "MIDI CC 1|21",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  159,
+                                          "name":  "MIDI CC 1|22",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  160,
+                                          "name":  "MIDI CC 1|23",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  161,
+                                          "name":  "MIDI CC 1|24",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  162,
+                                          "name":  "MIDI CC 1|25",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  163,
+                                          "name":  "MIDI CC 1|26",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  164,
+                                          "name":  "MIDI CC 1|27",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  165,
+                                          "name":  "MIDI CC 1|28",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  166,
+                                          "name":  "MIDI CC 1|29",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  167,
+                                          "name":  "MIDI CC 1|30",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  168,
+                                          "name":  "MIDI CC 1|31",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  169,
+                                          "name":  "MIDI CC 1|32",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  170,
+                                          "name":  "MIDI CC 1|33",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  171,
+                                          "name":  "MIDI CC 1|34",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  172,
+                                          "name":  "MIDI CC 1|35",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  173,
+                                          "name":  "MIDI CC 1|36",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  174,
+                                          "name":  "MIDI CC 1|37",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  175,
+                                          "name":  "MIDI CC 1|38",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  176,
+                                          "name":  "MIDI CC 1|39",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  177,
+                                          "name":  "MIDI CC 1|40",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  178,
+                                          "name":  "MIDI CC 1|41",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  179,
+                                          "name":  "MIDI CC 1|42",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  180,
+                                          "name":  "MIDI CC 1|43",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  181,
+                                          "name":  "MIDI CC 1|44",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  182,
+                                          "name":  "MIDI CC 1|45",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  183,
+                                          "name":  "MIDI CC 1|46",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  184,
+                                          "name":  "MIDI CC 1|47",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  185,
+                                          "name":  "MIDI CC 1|48",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  186,
+                                          "name":  "MIDI CC 1|49",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  187,
+                                          "name":  "MIDI CC 1|50",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  188,
+                                          "name":  "MIDI CC 1|51",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  189,
+                                          "name":  "MIDI CC 1|52",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  190,
+                                          "name":  "MIDI CC 1|53",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  191,
+                                          "name":  "MIDI CC 1|54",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  192,
+                                          "name":  "MIDI CC 1|55",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  193,
+                                          "name":  "MIDI CC 1|56",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  194,
+                                          "name":  "MIDI CC 1|57",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  195,
+                                          "name":  "MIDI CC 1|58",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  196,
+                                          "name":  "MIDI CC 1|59",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  197,
+                                          "name":  "MIDI CC 1|60",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  198,
+                                          "name":  "MIDI CC 1|61",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  199,
+                                          "name":  "MIDI CC 1|62",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  200,
+                                          "name":  "MIDI CC 1|63",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  201,
+                                          "name":  "MIDI CC 1|64",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  202,
+                                          "name":  "MIDI CC 1|65",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  203,
+                                          "name":  "MIDI CC 1|66",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  204,
+                                          "name":  "MIDI CC 1|67",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  205,
+                                          "name":  "MIDI CC 1|68",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  206,
+                                          "name":  "MIDI CC 1|69",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  207,
+                                          "name":  "MIDI CC 1|70",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  208,
+                                          "name":  "MIDI CC 1|71",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  209,
+                                          "name":  "MIDI CC 1|72",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  210,
+                                          "name":  "MIDI CC 1|73",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  211,
+                                          "name":  "MIDI CC 1|74",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  212,
+                                          "name":  "MIDI CC 1|75",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  213,
+                                          "name":  "MIDI CC 1|76",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  214,
+                                          "name":  "MIDI CC 1|77",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  215,
+                                          "name":  "MIDI CC 1|78",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  216,
+                                          "name":  "MIDI CC 1|79",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  217,
+                                          "name":  "MIDI CC 1|80",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  218,
+                                          "name":  "MIDI CC 1|81",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  219,
+                                          "name":  "MIDI CC 1|82",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  220,
+                                          "name":  "MIDI CC 1|83",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  221,
+                                          "name":  "MIDI CC 1|84",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  222,
+                                          "name":  "MIDI CC 1|85",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  223,
+                                          "name":  "MIDI CC 1|86",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  224,
+                                          "name":  "MIDI CC 1|87",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  225,
+                                          "name":  "MIDI CC 1|88",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  226,
+                                          "name":  "MIDI CC 1|89",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  227,
+                                          "name":  "MIDI CC 1|90",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  228,
+                                          "name":  "MIDI CC 1|91",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  229,
+                                          "name":  "MIDI CC 1|92",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  230,
+                                          "name":  "MIDI CC 1|93",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  231,
+                                          "name":  "MIDI CC 1|94",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  232,
+                                          "name":  "MIDI CC 1|95",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  233,
+                                          "name":  "MIDI CC 1|96",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  234,
+                                          "name":  "MIDI CC 1|97",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  235,
+                                          "name":  "MIDI CC 1|98",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  236,
+                                          "name":  "MIDI CC 1|99",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  237,
+                                          "name":  "MIDI CC 1|100",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  238,
+                                          "name":  "MIDI CC 1|101",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  239,
+                                          "name":  "MIDI CC 1|102",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  240,
+                                          "name":  "MIDI CC 1|103",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  241,
+                                          "name":  "MIDI CC 1|104",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  242,
+                                          "name":  "MIDI CC 1|105",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  243,
+                                          "name":  "MIDI CC 1|106",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  244,
+                                          "name":  "MIDI CC 1|107",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  245,
+                                          "name":  "MIDI CC 1|108",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  246,
+                                          "name":  "MIDI CC 1|109",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  247,
+                                          "name":  "MIDI CC 1|110",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  248,
+                                          "name":  "MIDI CC 1|111",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  249,
+                                          "name":  "MIDI CC 1|112",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  250,
+                                          "name":  "MIDI CC 1|113",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  251,
+                                          "name":  "MIDI CC 1|114",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  252,
+                                          "name":  "MIDI CC 1|115",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  253,
+                                          "name":  "MIDI CC 1|116",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  254,
+                                          "name":  "MIDI CC 1|117",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  255,
+                                          "name":  "MIDI CC 1|118",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  256,
+                                          "name":  "MIDI CC 1|119",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  257,
+                                          "name":  "MIDI CC 1|120",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  258,
+                                          "name":  "MIDI CC 1|121",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  259,
+                                          "name":  "MIDI CC 1|122",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  260,
+                                          "name":  "MIDI CC 1|123",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  261,
+                                          "name":  "MIDI CC 1|124",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  262,
+                                          "name":  "MIDI CC 1|125",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  263,
+                                          "name":  "MIDI CC 1|126",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  264,
+                                          "name":  "MIDI CC 1|127",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  265,
+                                          "name":  "MIDI CC 1|128",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  266,
+                                          "name":  "MIDI CC 1|129",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  267,
+                                          "name":  "MIDI CC 2|0",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  268,
+                                          "name":  "MIDI CC 2|1",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  269,
+                                          "name":  "MIDI CC 2|2",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  270,
+                                          "name":  "MIDI CC 2|3",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  271,
+                                          "name":  "MIDI CC 2|4",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  272,
+                                          "name":  "MIDI CC 2|5",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  273,
+                                          "name":  "MIDI CC 2|6",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  274,
+                                          "name":  "MIDI CC 2|7",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  275,
+                                          "name":  "MIDI CC 2|8",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  276,
+                                          "name":  "MIDI CC 2|9",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  277,
+                                          "name":  "MIDI CC 2|10",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  278,
+                                          "name":  "MIDI CC 2|11",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  279,
+                                          "name":  "MIDI CC 2|12",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  280,
+                                          "name":  "MIDI CC 2|13",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  281,
+                                          "name":  "MIDI CC 2|14",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  282,
+                                          "name":  "MIDI CC 2|15",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  283,
+                                          "name":  "MIDI CC 2|16",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  284,
+                                          "name":  "MIDI CC 2|17",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  285,
+                                          "name":  "MIDI CC 2|18",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  286,
+                                          "name":  "MIDI CC 2|19",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  287,
+                                          "name":  "MIDI CC 2|20",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  288,
+                                          "name":  "MIDI CC 2|21",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  289,
+                                          "name":  "MIDI CC 2|22",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  290,
+                                          "name":  "MIDI CC 2|23",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  291,
+                                          "name":  "MIDI CC 2|24",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  292,
+                                          "name":  "MIDI CC 2|25",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  293,
+                                          "name":  "MIDI CC 2|26",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  294,
+                                          "name":  "MIDI CC 2|27",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  295,
+                                          "name":  "MIDI CC 2|28",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  296,
+                                          "name":  "MIDI CC 2|29",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  297,
+                                          "name":  "MIDI CC 2|30",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  298,
+                                          "name":  "MIDI CC 2|31",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  299,
+                                          "name":  "MIDI CC 2|32",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  300,
+                                          "name":  "MIDI CC 2|33",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  301,
+                                          "name":  "MIDI CC 2|34",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  302,
+                                          "name":  "MIDI CC 2|35",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  303,
+                                          "name":  "MIDI CC 2|36",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  304,
+                                          "name":  "MIDI CC 2|37",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  305,
+                                          "name":  "MIDI CC 2|38",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  306,
+                                          "name":  "MIDI CC 2|39",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  307,
+                                          "name":  "MIDI CC 2|40",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  308,
+                                          "name":  "MIDI CC 2|41",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  309,
+                                          "name":  "MIDI CC 2|42",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  310,
+                                          "name":  "MIDI CC 2|43",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  311,
+                                          "name":  "MIDI CC 2|44",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  312,
+                                          "name":  "MIDI CC 2|45",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  313,
+                                          "name":  "MIDI CC 2|46",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  314,
+                                          "name":  "MIDI CC 2|47",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  315,
+                                          "name":  "MIDI CC 2|48",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  316,
+                                          "name":  "MIDI CC 2|49",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  317,
+                                          "name":  "MIDI CC 2|50",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  318,
+                                          "name":  "MIDI CC 2|51",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  319,
+                                          "name":  "MIDI CC 2|52",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  320,
+                                          "name":  "MIDI CC 2|53",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  321,
+                                          "name":  "MIDI CC 2|54",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  322,
+                                          "name":  "MIDI CC 2|55",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  323,
+                                          "name":  "MIDI CC 2|56",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  324,
+                                          "name":  "MIDI CC 2|57",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  325,
+                                          "name":  "MIDI CC 2|58",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  326,
+                                          "name":  "MIDI CC 2|59",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  327,
+                                          "name":  "MIDI CC 2|60",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  328,
+                                          "name":  "MIDI CC 2|61",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  329,
+                                          "name":  "MIDI CC 2|62",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  330,
+                                          "name":  "MIDI CC 2|63",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  331,
+                                          "name":  "MIDI CC 2|64",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  332,
+                                          "name":  "MIDI CC 2|65",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  333,
+                                          "name":  "MIDI CC 2|66",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  334,
+                                          "name":  "MIDI CC 2|67",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  335,
+                                          "name":  "MIDI CC 2|68",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  336,
+                                          "name":  "MIDI CC 2|69",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  337,
+                                          "name":  "MIDI CC 2|70",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  338,
+                                          "name":  "MIDI CC 2|71",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  339,
+                                          "name":  "MIDI CC 2|72",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  340,
+                                          "name":  "MIDI CC 2|73",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  341,
+                                          "name":  "MIDI CC 2|74",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  342,
+                                          "name":  "MIDI CC 2|75",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  343,
+                                          "name":  "MIDI CC 2|76",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  344,
+                                          "name":  "MIDI CC 2|77",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  345,
+                                          "name":  "MIDI CC 2|78",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  346,
+                                          "name":  "MIDI CC 2|79",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  347,
+                                          "name":  "MIDI CC 2|80",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  348,
+                                          "name":  "MIDI CC 2|81",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  349,
+                                          "name":  "MIDI CC 2|82",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  350,
+                                          "name":  "MIDI CC 2|83",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  351,
+                                          "name":  "MIDI CC 2|84",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  352,
+                                          "name":  "MIDI CC 2|85",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  353,
+                                          "name":  "MIDI CC 2|86",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  354,
+                                          "name":  "MIDI CC 2|87",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  355,
+                                          "name":  "MIDI CC 2|88",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  356,
+                                          "name":  "MIDI CC 2|89",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  357,
+                                          "name":  "MIDI CC 2|90",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  358,
+                                          "name":  "MIDI CC 2|91",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  359,
+                                          "name":  "MIDI CC 2|92",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  360,
+                                          "name":  "MIDI CC 2|93",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  361,
+                                          "name":  "MIDI CC 2|94",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  362,
+                                          "name":  "MIDI CC 2|95",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  363,
+                                          "name":  "MIDI CC 2|96",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  364,
+                                          "name":  "MIDI CC 2|97",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  365,
+                                          "name":  "MIDI CC 2|98",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  366,
+                                          "name":  "MIDI CC 2|99",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  367,
+                                          "name":  "MIDI CC 2|100",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  368,
+                                          "name":  "MIDI CC 2|101",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  369,
+                                          "name":  "MIDI CC 2|102",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  370,
+                                          "name":  "MIDI CC 2|103",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  371,
+                                          "name":  "MIDI CC 2|104",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  372,
+                                          "name":  "MIDI CC 2|105",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  373,
+                                          "name":  "MIDI CC 2|106",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  374,
+                                          "name":  "MIDI CC 2|107",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  375,
+                                          "name":  "MIDI CC 2|108",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  376,
+                                          "name":  "MIDI CC 2|109",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  377,
+                                          "name":  "MIDI CC 2|110",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  378,
+                                          "name":  "MIDI CC 2|111",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  379,
+                                          "name":  "MIDI CC 2|112",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  380,
+                                          "name":  "MIDI CC 2|113",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  381,
+                                          "name":  "MIDI CC 2|114",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  382,
+                                          "name":  "MIDI CC 2|115",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  383,
+                                          "name":  "MIDI CC 2|116",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  384,
+                                          "name":  "MIDI CC 2|117",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  385,
+                                          "name":  "MIDI CC 2|118",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  386,
+                                          "name":  "MIDI CC 2|119",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  387,
+                                          "name":  "MIDI CC 2|120",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  388,
+                                          "name":  "MIDI CC 2|121",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  389,
+                                          "name":  "MIDI CC 2|122",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  390,
+                                          "name":  "MIDI CC 2|123",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  391,
+                                          "name":  "MIDI CC 2|124",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  392,
+                                          "name":  "MIDI CC 2|125",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  393,
+                                          "name":  "MIDI CC 2|126",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  394,
+                                          "name":  "MIDI CC 2|127",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  395,
+                                          "name":  "MIDI CC 2|128",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  396,
+                                          "name":  "MIDI CC 2|129",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  397,
+                                          "name":  "MIDI CC 3|0",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  398,
+                                          "name":  "MIDI CC 3|1",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  399,
+                                          "name":  "MIDI CC 3|2",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  400,
+                                          "name":  "MIDI CC 3|3",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  401,
+                                          "name":  "MIDI CC 3|4",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  402,
+                                          "name":  "MIDI CC 3|5",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  403,
+                                          "name":  "MIDI CC 3|6",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  404,
+                                          "name":  "MIDI CC 3|7",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  405,
+                                          "name":  "MIDI CC 3|8",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  406,
+                                          "name":  "MIDI CC 3|9",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  407,
+                                          "name":  "MIDI CC 3|10",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  408,
+                                          "name":  "MIDI CC 3|11",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  409,
+                                          "name":  "MIDI CC 3|12",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  410,
+                                          "name":  "MIDI CC 3|13",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  411,
+                                          "name":  "MIDI CC 3|14",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  412,
+                                          "name":  "MIDI CC 3|15",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  413,
+                                          "name":  "MIDI CC 3|16",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  414,
+                                          "name":  "MIDI CC 3|17",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  415,
+                                          "name":  "MIDI CC 3|18",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  416,
+                                          "name":  "MIDI CC 3|19",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  417,
+                                          "name":  "MIDI CC 3|20",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  418,
+                                          "name":  "MIDI CC 3|21",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  419,
+                                          "name":  "MIDI CC 3|22",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  420,
+                                          "name":  "MIDI CC 3|23",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  421,
+                                          "name":  "MIDI CC 3|24",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  422,
+                                          "name":  "MIDI CC 3|25",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  423,
+                                          "name":  "MIDI CC 3|26",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  424,
+                                          "name":  "MIDI CC 3|27",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  425,
+                                          "name":  "MIDI CC 3|28",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  426,
+                                          "name":  "MIDI CC 3|29",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  427,
+                                          "name":  "MIDI CC 3|30",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  428,
+                                          "name":  "MIDI CC 3|31",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  429,
+                                          "name":  "MIDI CC 3|32",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  430,
+                                          "name":  "MIDI CC 3|33",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  431,
+                                          "name":  "MIDI CC 3|34",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  432,
+                                          "name":  "MIDI CC 3|35",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  433,
+                                          "name":  "MIDI CC 3|36",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  434,
+                                          "name":  "MIDI CC 3|37",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  435,
+                                          "name":  "MIDI CC 3|38",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  436,
+                                          "name":  "MIDI CC 3|39",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  437,
+                                          "name":  "MIDI CC 3|40",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  438,
+                                          "name":  "MIDI CC 3|41",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  439,
+                                          "name":  "MIDI CC 3|42",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  440,
+                                          "name":  "MIDI CC 3|43",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  441,
+                                          "name":  "MIDI CC 3|44",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  442,
+                                          "name":  "MIDI CC 3|45",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  443,
+                                          "name":  "MIDI CC 3|46",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  444,
+                                          "name":  "MIDI CC 3|47",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  445,
+                                          "name":  "MIDI CC 3|48",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  446,
+                                          "name":  "MIDI CC 3|49",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  447,
+                                          "name":  "MIDI CC 3|50",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  448,
+                                          "name":  "MIDI CC 3|51",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  449,
+                                          "name":  "MIDI CC 3|52",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  450,
+                                          "name":  "MIDI CC 3|53",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  451,
+                                          "name":  "MIDI CC 3|54",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  452,
+                                          "name":  "MIDI CC 3|55",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  453,
+                                          "name":  "MIDI CC 3|56",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  454,
+                                          "name":  "MIDI CC 3|57",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  455,
+                                          "name":  "MIDI CC 3|58",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  456,
+                                          "name":  "MIDI CC 3|59",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  457,
+                                          "name":  "MIDI CC 3|60",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  458,
+                                          "name":  "MIDI CC 3|61",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  459,
+                                          "name":  "MIDI CC 3|62",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  460,
+                                          "name":  "MIDI CC 3|63",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  461,
+                                          "name":  "MIDI CC 3|64",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  462,
+                                          "name":  "MIDI CC 3|65",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  463,
+                                          "name":  "MIDI CC 3|66",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  464,
+                                          "name":  "MIDI CC 3|67",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  465,
+                                          "name":  "MIDI CC 3|68",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  466,
+                                          "name":  "MIDI CC 3|69",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  467,
+                                          "name":  "MIDI CC 3|70",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  468,
+                                          "name":  "MIDI CC 3|71",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  469,
+                                          "name":  "MIDI CC 3|72",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  470,
+                                          "name":  "MIDI CC 3|73",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  471,
+                                          "name":  "MIDI CC 3|74",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  472,
+                                          "name":  "MIDI CC 3|75",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  473,
+                                          "name":  "MIDI CC 3|76",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  474,
+                                          "name":  "MIDI CC 3|77",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  475,
+                                          "name":  "MIDI CC 3|78",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  476,
+                                          "name":  "MIDI CC 3|79",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  477,
+                                          "name":  "MIDI CC 3|80",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  478,
+                                          "name":  "MIDI CC 3|81",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  479,
+                                          "name":  "MIDI CC 3|82",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  480,
+                                          "name":  "MIDI CC 3|83",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  481,
+                                          "name":  "MIDI CC 3|84",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  482,
+                                          "name":  "MIDI CC 3|85",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  483,
+                                          "name":  "MIDI CC 3|86",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  484,
+                                          "name":  "MIDI CC 3|87",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  485,
+                                          "name":  "MIDI CC 3|88",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  486,
+                                          "name":  "MIDI CC 3|89",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  487,
+                                          "name":  "MIDI CC 3|90",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  488,
+                                          "name":  "MIDI CC 3|91",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  489,
+                                          "name":  "MIDI CC 3|92",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  490,
+                                          "name":  "MIDI CC 3|93",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  491,
+                                          "name":  "MIDI CC 3|94",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  492,
+                                          "name":  "MIDI CC 3|95",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  493,
+                                          "name":  "MIDI CC 3|96",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  494,
+                                          "name":  "MIDI CC 3|97",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  495,
+                                          "name":  "MIDI CC 3|98",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  496,
+                                          "name":  "MIDI CC 3|99",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  497,
+                                          "name":  "MIDI CC 3|100",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  498,
+                                          "name":  "MIDI CC 3|101",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  499,
+                                          "name":  "MIDI CC 3|102",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  500,
+                                          "name":  "MIDI CC 3|103",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  501,
+                                          "name":  "MIDI CC 3|104",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  502,
+                                          "name":  "MIDI CC 3|105",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  503,
+                                          "name":  "MIDI CC 3|106",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  504,
+                                          "name":  "MIDI CC 3|107",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  505,
+                                          "name":  "MIDI CC 3|108",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  506,
+                                          "name":  "MIDI CC 3|109",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  507,
+                                          "name":  "MIDI CC 3|110",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  508,
+                                          "name":  "MIDI CC 3|111",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  509,
+                                          "name":  "MIDI CC 3|112",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  510,
+                                          "name":  "MIDI CC 3|113",
+                                          "value":  0.0
+                                      },
+                                      {
+                                          "id":  511,
+                                          "name":  "MIDI CC 3|114",
+                                          "value":  0.0
+                                      }
+                                  ],
+                   "path":  "C:/Program Files/Common Files/VST3/GB DrumBox/GB DrumBox.vst3",
+                   "peak":  0.6448547840118408,
+                   "pitchSupport":  "VST3 initial note tuning only; plugin accuracy unverified, glide unsupported",
+                   "sampleRate":  48000,
+                   "stateBytes":  5496,
+                   "stateParameterError":  0.0
+               }
+}

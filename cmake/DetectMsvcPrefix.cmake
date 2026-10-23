@@ -1,0 +1,10 @@
+# Preserve the compiler's native output bytes for Ninja's localized /showIncludes parser.
+if(MSVC)
+ file(WRITE "${CMAKE_BINARY_DIR}/msvc-prefix-probe.h" "/* dependency prefix probe */\n")
+ file(WRITE "${CMAKE_BINARY_DIR}/msvc-prefix-probe.cpp" "#include \"${CMAKE_BINARY_DIR}/msvc-prefix-probe.h\"\n")
+ execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /nologo /showIncludes /c "${CMAKE_BINARY_DIR}/msvc-prefix-probe.cpp" "/Fo${CMAKE_BINARY_DIR}/msvc-prefix-probe.obj" OUTPUT_VARIABLE prefix_output ERROR_VARIABLE prefix_errors ENCODING NONE RESULT_VARIABLE prefix_result)
+ if(prefix_result EQUAL 0)
+  string(REGEX MATCH "[^\r\n]*msvc-prefix-probe.h" prefix_line "${prefix_output}")
+  string(REGEX REPLACE "[A-Za-z]:[/\\\\].*msvc-prefix-probe.h" "" CMAKE_CL_SHOWINCLUDES_PREFIX "${prefix_line}")
+ endif()
+endif()

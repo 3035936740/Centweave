@@ -1,0 +1,7 @@
+﻿{
+    "worker":  "E:\\datas\\programmingLanguage\\lang\\cpp\\Centweave\\build\\windows-ninja\\bin\\Release\\Centweave-rt-worker-fe54b3065bd24d9f9c4eb67c9d424534.exe",
+    "workerSha256":  "8F663E062DDD85BD35DA6A946C1532849DD880CF8C7C5363BF64F205E1A5560D",
+    "probe":  "E:\\datas\\programmingLanguage\\lang\\cpp\\Centweave\\build\\windows-ninja\\bin\\Release\\centweave_rt_probe.exe",
+    "probeSha256":  "429770CF5D51E77EBE78B2E112B4F0313DA1A3404D7262FF7125ABFA676F729B",
+    "created":  "2026-10-17T18:54:48.0394806+08:00"
+}

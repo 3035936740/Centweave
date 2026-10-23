@@ -1,0 +1,57 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#pragma once
+#include "engine/PlaybackCompiler.h"
+inline void playbackCompilerTests(const std::filesystem::path &plugin){
+    auto base=[] {auto d=demoDocument();d.channels[0].kind="raster";for(auto &p:d.patterns)p.notes.clear();return d;};
+    auto wait=[](PlaybackCompiler &compiler,std::uint64_t ticket){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+        for(;;){if(auto result=compiler.take()){check(result->ticket==ticket,"Superseded playback result leaked");return result;}check(std::chrono::steady_clock::now()<until,"Playback compiler result timed out");std::this_thread::sleep_for(std::chrono::milliseconds(1));}};
+    test("Playback updates compile on a worker and preserve the synchronous event plan",[&]{
+        auto before=std::make_shared<const Document>(base());auto after=std::make_shared<Document>(*before);after->patterns[0].notes={{newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,431},.8}};
+        after->patterns[0].notes[0].pitchCurve={{Beat(0),32},{Beat(1,2),57}};after->patterns[0].notes[0].pressureCurve={{Beat(0),.25},{Beat(1,2),.75}};
+        auto engine=std::make_unique<AudioEngine>();engine->prepare(*before,std::filesystem::path(CW_SOURCE_DIR),48000);const auto context=engine->playbackCompileContext();
+        PlaybackCompiler compiler;const auto ticket=compiler.submit(before,after,context);std::array<float,512> running{};engine->process(running.data(),256);
+        auto result=wait(compiler,ticket);check(result->error.empty() && result->update && result->compilerThread!=std::this_thread::get_id(),"Compilation ran on caller or failed");
+        check(result->update->plan.events==compilePlayback(*after,48000).events && result->update->safeUntil==144000,"Background plan differs from direct compiler");
+        check(engine->queueCompiledPlayback(result->update,result->generation)==PlaybackQueueResult::Queued && !result->update,"Compiled plan ownership did not transfer");
+        std::cout<<"  compiler thread differs from caller; future update "<<result->milliseconds<<" ms\n";
+    });
+    test("Latest playback request supersedes an in-flight 100000-note compilation and cancellation joins",[&]{
+        const auto before=std::make_shared<const Document>(base());auto large=std::make_shared<Document>(*before);large->patterns[0].notes.reserve(100000);large->clips[0].length=Beat(100010);
+        for(unsigned i=0;i<100000;++i)large->patterns[0].notes.push_back({"compile-note-"+std::to_string(i),Beat(i+1),Beat(1,4),Pitch{PitchBinding::AbsoluteHz,431},.5});
+        auto small=std::make_shared<Document>(*before);small->patterns[0].notes={{newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,442},.8}};
+        PlaybackCompileContext context{48000,17,std::make_shared<const PlaybackBindings>()};PlaybackCompiler compiler;
+        auto active=[&](PlaybackCompiler &worker,std::uint64_t ticket){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);while(worker.runningTicket()!=ticket){check(std::chrono::steady_clock::now()<until,"Large compilation never became active");std::this_thread::yield();}};
+        const auto first=compiler.submit(before,large,context);active(compiler,first);const auto latest=compiler.submit(before,small,context);
+        auto result=wait(compiler,latest);check(result->error.empty() && result->after==small && result->update->plan.events.size()==2 && compiler.cancelledJobs()>0,"In-flight request was not cancelled/coalesced");
+        const auto pending=compiler.submit(before,large,context);active(compiler,pending);compiler.cancel();const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);while(compiler.runningTicket()){check(std::chrono::steady_clock::now()<until,"Cancellation did not leave worker idle");std::this_thread::yield();}check(!compiler.take(),"Cancelled result remained available");
+        const auto start=std::chrono::steady_clock::now();{PlaybackCompiler closing;const auto job=closing.submit(before,large,context);active(closing,job);}check(std::chrono::steady_clock::now()-start<std::chrono::seconds(5),"Compiler destruction failed to cancel/join");
+    });
+    test("Prepared generation and busy ownership guard background publication; late edits reconcile",[&]{
+        auto before=std::make_shared<const Document>(base());auto after=std::make_shared<Document>(*before);after->patterns[0].notes={{newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,431},.8}};
+        auto engine=std::make_unique<AudioEngine>();engine->prepare(*before,std::filesystem::path(CW_SOURCE_DIR),48000);PlaybackCompiler compiler;
+        auto first=wait(compiler,compiler.submit(before,after,engine->playbackCompileContext()));engine->seek(0);
+        check(engine->queueCompiledPlayback(first->update,first->generation)==PlaybackQueueResult::Stale && first->update,"Seek accepted a stale plan");
+        first=wait(compiler,compiler.submit(before,after,engine->playbackCompileContext()));auto next=std::make_shared<Document>(*after);next->patterns[0].notes[0].pitch.value=442;
+        auto second=wait(compiler,compiler.submit(after,next,engine->playbackCompileContext()));
+        check(engine->queueCompiledPlayback(first->update,first->generation)==PlaybackQueueResult::Queued,"First publication failed");
+        check(engine->queueCompiledPlayback(second->update,second->generation)==PlaybackQueueResult::Busy && second->update,"Busy publisher consumed a newer plan");std::array<float,512> audio{};engine->process(audio.data(),256);
+        check(engine->queueCompiledPlayback(second->update,second->generation)==PlaybackQueueResult::Queued,"Retired ownership did not unlock publication");engine->process(audio.data(),256);
+        auto past=std::make_shared<Document>(*next);past->patterns[0].notes[0].start=Beat(0);auto late=wait(compiler,compiler.submit(next,past,engine->playbackCompileContext()));
+        check(engine->queueCompiledPlayback(late->update,late->generation)==PlaybackQueueResult::Queued,"Late plan was not scheduled for current-state reconciliation");engine->process(audio.data(),256);check(!engine->takePlanRejection() && engine->position()==768,"Late plan reset transport");
+        auto invalid=std::make_shared<Document>(*next);invalid->patterns[0].notes[0].pitch.value=std::numeric_limits<double>::quiet_NaN();auto error=wait(compiler,compiler.submit(next,invalid,engine->playbackCompileContext()));check(!error->error.empty() && !error->update,"Invalid model did not return worker error");
+        auto recovered=wait(compiler,compiler.submit(next,next,engine->playbackCompileContext()));check(recovered->error.empty() && recovered->update,"Compiler did not recover after an error");
+    });
+    test("Background automation retains graph latency bindings and sample-identical audio",[&]{
+        auto document=base();document.channels[0].kind="clap";document.channels[0].asset=pathToUtf8(plugin);document.mixer[1].effects.push_back({newId(),pathToUtf8(plugin),{},0,true});document.mixer[1].eqEnabled=true;
+        document.mixer[0].limiterEnabled=true;document.mixer[0].limiterLookaheadMs=1;
+        document.automation={{newId(),document.mixer[1].effects[0].id,"plugin:0",true,false,{{newId(),Beat(0),.5},{newId(),Beat(4),1}}},{newId(),"",eqAutomationKey({1,1,EqParameter::GainDb}),true,false,{{newId(),Beat(0),0},{newId(),Beat(4),6}}}};
+        document.patterns[0].notes={{newId(),Beat(0),Beat(1),Pitch{PitchBinding::AbsoluteHz,431},.5}};auto before=std::make_shared<const Document>(document);auto after=std::make_shared<Document>(document);after->patterns[0].notes.push_back({newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,442},.5});
+        auto a=std::make_unique<AudioEngine>(),b=std::make_unique<AudioEngine>();a->prepare(*before,std::filesystem::path(CW_SOURCE_DIR),48000);b->prepare(*after,std::filesystem::path(CW_SOURCE_DIR),48000);
+        PlaybackCompiler compiler;auto result=wait(compiler,compiler.submit(before,after,a->playbackCompileContext()));check(result->error.empty(),"Bound automation compilation failed");
+        check(result->update->plan.pluginAutomation[0].latencyOffset==a->effectInputLatencyFrames(1,0) && result->update->plan.eqAutomation[0].latencyOffset==a->eqInputLatencyFrames(1),"Worker lost automation PDC binding");
+        check(a->queueCompiledPlayback(result->update,result->generation)==PlaybackQueueResult::Queued,"Automation plan publication failed");std::array<float,512> x{},y{};double difference=0;
+        for(unsigned i=0;i<760;++i){a->process(x.data(),256);b->process(y.data(),256);for(unsigned j=0;j<x.size();++j)difference=std::max(difference,std::abs(double(x[j])-y[j]));}
+        near(difference,0,1e-6,"Background automation/audio differs from cold reference");check(!a->takePluginProcessingError() && !b->takePluginProcessingError(),"Automation fixture processing failed");
+        auto mixed=*after;mixed.channels[0].gain=.4;mixed.mixer[1].eq[1].gainDb=3;mixed.masterGain=.6;check(compatiblePlaybackDocuments(*after,mixed),"Atomic mix change incorrectly invalidated future updates");mixed.mixer[0].limiterLookaheadMs=2;check(!compatiblePlaybackDocuments(*after,mixed),"Latency-changing mix edit bypassed graph rebuild");
+    });
+}

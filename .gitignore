@@ -1,0 +1,12 @@
+/bin/
+/docs/
+build/
+bin/
+downloads/
+third_party/sources/
+*.user
+*.pdb
+*.wav
+*.cwv
+__pycache__/
+/*.log

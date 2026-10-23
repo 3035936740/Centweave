@@ -1,0 +1,2 @@
+status	exitCode	sha256	noteKey	exact	plugin	stdout	stderr
+passed	0	FDA09917626475A2089B287B11A42208FB29BE8015A035E32AA7A8619FFBE99E	36	False	C:/Program Files/Common Files/VST3/GB DrumBox/GB DrumBox.vst3	E:\datas\programmingLanguage\lang\cpp\Centweave\test-output\worker-state-drums\plugin-0.stdout.log	E:\datas\programmingLanguage\lang\cpp\Centweave\test-output\worker-state-drums\plugin-0.stderr.log

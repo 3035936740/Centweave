@@ -1,0 +1,15 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#pragma once
+#include "core/Model.h"
+#include <algorithm>
+namespace cw {
+template<class Point,class Value> inline double noteCurveValueAt(const std::vector<Point> &points,double elapsed,double fallback,Value value) noexcept {
+    if(points.empty())return fallback;
+    auto next=std::upper_bound(points.begin(),points.end(),elapsed,[](double at,const auto &p){return at<p.at.value();});
+    if(next==points.begin()){const auto time=next->at.value();return time>0?fallback+(value(*next)-fallback)*std::max(0.,elapsed)/time:value(*next);}
+    const auto &previous=*(next-1);if(next==points.end() || previous.stepToNext)return value(previous);
+    return value(previous)+(value(*next)-value(previous))*(elapsed-previous.at.value())/(next->at.value()-previous.at.value());
+}
+inline double notePitchCurveAt(const Note &note,double elapsed) noexcept {return noteCurveValueAt(note.pitchCurve,elapsed,0.,[](const auto &p){return p.cents;});}
+inline double noteExpressionCurveAt(const std::vector<NoteExpressionPoint> &points,double elapsed,double fallback) noexcept {return noteCurveValueAt(points,elapsed,fallback,[](const auto &p){return p.value;});}
+}

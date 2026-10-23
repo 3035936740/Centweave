@@ -1,0 +1,28 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "instruments/BuiltinFactory.h"
+#include "instruments/sampler/SamplerInstrument.h"
+#include "instruments/sf2/Sf2Instrument.h"
+#include "instruments/raster/RasterInstrument.h"
+#include "core/Paths.h"
+#include <algorithm>
+namespace cw {
+namespace {class SilentInstrument final:public IInstrument {
+public:
+    bool noteOn(std::uint64_t,double,double) override{return false;}
+    void noteOff(std::uint64_t) override{}
+    void releaseAllNotes(std::uint64_t=UINT64_MAX) override{}
+    void silence() override{}
+    void render(float *out,int frames) override{std::fill_n(out,frames*2,0.f);}
+    std::size_t logicalVoices() const override{return 0;}
+};}
+bool isBuiltinInstrument(const Channel &c) noexcept{return c.kind=="sampler" || c.kind=="sf2" || c.kind=="raster";}
+bool sameInstrumentSource(const Channel &a,const Channel &b) noexcept{return a.kind==b.kind && a.asset==b.asset && a.bank==b.bank && a.preset==b.preset && a.sampler==b.sampler && a.pluginState==b.pluginState;}
+std::unique_ptr<IInstrument> makeBuiltinInstrument(const Channel &c,const std::filesystem::path &root,double rate,bool offline,const std::filesystem::path &overrideFile){
+    if(!isBuiltinInstrument(c))throw std::invalid_argument("Source requires a native plugin owner");
+    if(c.kind=="raster")return std::make_unique<RasterInstrument>(rate,c.preset,c.sampler);
+    if(c.kind=="sampler" && c.asset.empty() && overrideFile.empty())return std::make_unique<SilentInstrument>();
+    auto path=overrideFile.empty()?pathFromUtf8(c.asset):overrideFile;if(path.is_relative())path=root/path;
+    if(c.kind=="sf2")return std::make_unique<Sf2Instrument>(path,rate,c.bank,c.preset);
+    return std::make_unique<SamplerInstrument>(path,rate,c.sampler,offline);
+}
+}
