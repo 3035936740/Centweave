@@ -7,9 +7,9 @@
 #include <array>
 #include <algorithm>
 namespace cw {
-std::vector<float> SampleAsset::waveform(const std::filesystem::path &path,std::size_t bins,const std::atomic<bool> *cancel){
+std::vector<float> SampleAsset::waveform(const std::filesystem::path &path,std::size_t bins,const std::atomic<bool> *cancel,std::uint64_t firstFrame,std::uint64_t frameCount){
     if(bins<1 || bins>4096)throw std::invalid_argument("Invalid waveform bin count");
-    const auto metadata=inspect(path);SF_INFO info{};
+    const auto metadata=inspect(path);if(firstFrame>=metadata.frames || (frameCount && frameCount>metadata.frames-firstFrame))throw std::invalid_argument("Invalid waveform source range");const auto frames=frameCount?frameCount:metadata.frames-firstFrame;SF_INFO info{};
 #ifdef _WIN32
     auto *file=sf_wchar_open(path.c_str(),SFM_READ,&info);
 #else
@@ -18,14 +18,15 @@ std::vector<float> SampleAsset::waveform(const std::filesystem::path &path,std::
     if(!file)throw std::runtime_error("Cannot open waveform source");
     struct Close {SNDFILE *file;~Close(){sf_close(file);}} close{file};
     if(info.frames!=sf_count_t(metadata.frames) || info.channels!=metadata.channels || info.samplerate!=metadata.sampleRate)throw std::runtime_error("Waveform source changed during open");
+    if(firstFrame && sf_seek(file,sf_count_t(firstFrame),SEEK_SET)!=sf_count_t(firstFrame))throw std::runtime_error("Cannot seek waveform source");
     std::array<float,16384> buffer{};std::vector<float> result(bins,0);std::uint64_t offset=0;
-    while(offset<metadata.frames){
+    while(offset<frames){
         if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("Waveform loading cancelled");
-        const auto count=sf_count_t(std::min<std::uint64_t>(8192,metadata.frames-offset));
+        const auto count=sf_count_t(std::min<std::uint64_t>(8192,frames-offset));
         if(sf_readf_float(file,buffer.data(),count)!=count)throw std::runtime_error("Incomplete waveform decode");
         for(sf_count_t i=0;i<count;++i){const auto left=buffer[std::size_t(i)*info.channels],right=buffer[std::size_t(i)*info.channels+(info.channels==2?1:0)];
             if(!std::isfinite(left) || !std::isfinite(right))throw std::runtime_error("Non-finite sample data");
-            const auto bin=std::min(bins-1,std::size_t((offset+std::uint64_t(i))*bins/metadata.frames));result[bin]=std::max(result[bin],std::max(std::abs(left),std::abs(right)));
+            const auto bin=std::min(bins-1,std::size_t((offset+std::uint64_t(i))*bins/frames));result[bin]=std::max(result[bin],std::max(std::abs(left),std::abs(right)));
         }offset+=std::uint64_t(count);
     }return result;
 }

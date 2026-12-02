@@ -7,7 +7,7 @@
 #include <new>
 namespace {
 thread_local cw::probe::Allocations *active=nullptr;
-void allocated(std::size_t n) noexcept {if(active){active->allocations.fetch_add(1,std::memory_order_relaxed);active->bytes.fetch_add(n,std::memory_order_relaxed);}}
+void allocated(std::size_t n) {if(active){const auto attempt=active->allocations.fetch_add(1,std::memory_order_relaxed);active->bytes.fetch_add(n,std::memory_order_relaxed);if(attempt==active->failAt.load(std::memory_order_relaxed))throw std::bad_alloc();}}
 void freed(void *p) noexcept {if(p && active)active->deallocations.fetch_add(1,std::memory_order_relaxed);}
 }
 namespace cw::probe {void enter(Allocations *value) noexcept {active=value;}void leave() noexcept {active=nullptr;}}

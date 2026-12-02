@@ -1,10 +1,36 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/PlaybackCompiler.h"
+#include "engine/Sf2RestorePreparation.h"
+#include "engine/SamplerTempoPreparation.h"
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
 namespace cw {
+bool onlyMidiEventsAndPluginRoutesChanged(const Document &before,const Document &after){
+    if(before.patterns.size()!=after.patterns.size() || before.channels.size()!=after.channels.size() ||
+       before.mixer.size()!=after.mixer.size())return false;
+    const auto sameEvents=[](const Pattern &a,const Pattern &b){return a.midiControls==b.midiControls;};
+    if(std::equal(before.patterns.begin(),before.patterns.end(),after.patterns.begin(),sameEvents))return false;
+    // Compare the rest of the authored document on the compiler thread.
+    auto normalized=after;
+    for(std::size_t i=0;i<before.patterns.size();++i)
+        normalized.patterns[i].midiControls=before.patterns[i].midiControls;
+    for(std::size_t channel=0;channel<before.channels.size();++channel){
+        const auto &prior=before.channels[channel];
+        auto &next=normalized.channels[channel];
+        next.pluginOutputRoutes=prior.pluginOutputRoutes;
+        next.pluginOutputIds=prior.pluginOutputIds;
+        next.vst3OutputIdentities=prior.vst3OutputIdentities;
+    }
+    for(std::size_t bus=0;bus<before.mixer.size();++bus){
+        const auto &prior=before.mixer[bus].effects;
+        auto &next=normalized.mixer[bus].effects;
+        if(prior.size()!=next.size())return false;
+        for(std::size_t slot=0;slot<prior.size();++slot)next[slot].inputRoutes=prior[slot].inputRoutes;
+    }
+    return normalized==before;
+}
 struct PlaybackCompiler::Impl {
     struct Request {
         std::uint64_t ticket;
@@ -32,12 +58,19 @@ struct PlaybackCompiler::Impl {
                 if(stopping)return;request=std::move(pending);pending.reset();}
             running.store(request->ticket,std::memory_order_release);
             auto result=std::make_unique<Result>();result->ticket=request->ticket;result->generation=request->context.generation;
-            result->loopBoundary=request->loopBoundary;result->sourceChange=!compatiblePlaybackDocuments(*request->before,*request->after) && compatiblePlaybackUpdate(*request->before,*request->after,request->context.allowNative);result->after=request->after;result->compilerThread=std::this_thread::get_id();
+            result->loopBoundary=request->loopBoundary;result->sourceChange=request->context.prepareLoopActivation || (!compatiblePlaybackDocuments(*request->before,*request->after) && compatiblePlaybackUpdate(*request->before,*request->after,request->context.allowNative));result->after=request->after;result->compilerThread=std::this_thread::get_id();
             const auto start=std::chrono::steady_clock::now();
             try{
+                result->midiEventsOnly=!request->loopBoundary && !result->sourceChange &&
+                                       onlyMidiEventsAndPluginRoutesChanged(*request->before,*request->after);
                 result->update=compilePlaybackChange(*request->before,*request->after,request->context,request->loopBoundary,{&revision,request->ticket});
+                if(result->update)prepareBuiltinSourceReplacement(*result->update,*request->before,request->context,{&revision,request->ticket});
+                if(result->update)prepareAutomaticSf2Restore(*result->update,*request->before,*request->after,request->context,{&revision,request->ticket});
+                if(result->update)prepareLinearTempoOnsets(*result->update,*request->after,request->context,{&revision,request->ticket});
                 if(!result->update)result->error="Playback update requires a compatible source and routing graph.";
             }catch(const PlaybackCompileCancelled &){cancelled.fetch_add(1,std::memory_order_relaxed);result.reset();}
+            catch(const SourceLoopWindowMiss &miss){result->retryMidi=true;result->retryAfterLoop=miss.cursor;}
+            catch(const PlaybackCompileStale &){result->retryMidi=true;}
             catch(const std::exception &e){result->error=e.what();}
             if(result)result->milliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             std::unique_ptr<Result> displaced;
@@ -66,4 +99,74 @@ std::unique_ptr<PlaybackCompiler::Result> PlaybackCompiler::take(){
 }
 std::uint64_t PlaybackCompiler::runningTicket() const noexcept {return impl_->running.load(std::memory_order_acquire);}
 std::uint64_t PlaybackCompiler::cancelledJobs() const noexcept {return impl_->cancelled.load(std::memory_order_relaxed);}
+LoopPlaybackPreview::LoopPlaybackPreview(AudioEngine &engine,std::shared_ptr<const Document> actual,Kind kind)
+    :engine_(engine),kind_(kind),actual_(std::move(actual)),desired_(actual_),generation_(engine.playbackGeneration()){
+    if(!actual_)throw std::invalid_argument("Missing loop preview baseline");
+}
+LoopPlaybackPreview::~LoopPlaybackPreview(){compiler_.cancel();if(queued_)queued_->cancel();}
+void LoopPlaybackPreview::fail(std::string error){compiler_.cancel();ticket_=0;ready_.reset();if(queued_)queued_->cancel();error_=std::move(error);}
+void LoopPlaybackPreview::request(std::shared_ptr<const Document> desired,bool cancelUnapplied){
+    if(!desired)throw std::invalid_argument("Missing loop preview snapshot");
+    if(*desired_==*desired)return;
+    desired_=std::move(desired);error_.clear();restoring_=false;
+    if(cancelUnapplied){
+        compiler_.cancel();ticket_=0;ready_.reset();
+        if(queued_)queued_->cancel();
+    }
+}
+void LoopPlaybackPreview::restore(std::shared_ptr<const Document> baseline){
+    if(!baseline)throw std::invalid_argument("Missing loop preview restoration");
+    if(restoring_ && *desired_==*baseline)return;
+    desired_=std::move(baseline);restoring_=true;error_.clear();
+    compiler_.cancel();ticket_=0;ready_.reset();if(queued_)queued_->cancel();
+}
+void LoopPlaybackPreview::retry(){error_.clear();}
+void LoopPlaybackPreview::resetStopped(){
+    compiler_.cancel();ticket_=0;ready_.reset();
+    if(queued_){if(queued_->phase()==LoopPlaybackPublication::Phase::Adopted){actual_=queuedAfter_;++adoptions_;queued_.reset();}else queued_->cancel();}
+    if(!engine_.playbackUpdatePending())queued_.reset();
+    if(!queued_)queuedAfter_.reset();
+    desired_=actual_;restoring_=false;error_.clear();generation_=engine_.playbackGeneration();
+}
+void LoopPlaybackPreview::pump(){
+    // Only this owner pumps SDK control callbacks/reclamation. Audio never waits.
+    try{engine_.mainThreadTick();}catch(const std::exception &e){fail(e.what());return;}
+    if(engine_.playbackGeneration()!=generation_){fail("Loop preview engine changed; stop and prepare the committed project.");if(queued_)queued_->cancel();return;}
+    if(queued_){
+        using Phase=LoopPlaybackPublication::Phase;
+        // Cancel the displaced preview, not the replacement restoration plan.
+        // Result::after retains the exact desired snapshot submitted to compile.
+        if(restoring_ && queuedAfter_!=desired_)queued_->cancel();
+        const auto phase=queued_->phase();
+        if(phase==Phase::Queued || phase==Phase::Applying || (phase==Phase::Cancelled && engine_.playbackUpdatePending()))return;
+        if(phase==Phase::Adopted){actual_=queuedAfter_;++adoptions_;}
+        const bool failed=phase==Phase::Failed,unexpected=phase==Phase::Rejected && !restoring_;
+        queued_.reset();queuedAfter_.reset();
+        if(failed){fail("Loop preview audio failed; stop and prepare the committed project.");return;}
+        if(unexpected){fail("Loop preview publication rejected; original playback retained.");return;}
+    }
+    if(!error_.empty())return;
+    if(auto result=compiler_.take())if(result->ticket==ticket_)ready_=std::move(result);
+    if(ready_){
+        if(ready_->retryMidi){ready_.reset();ticket_=0;}
+        else if(!ready_->error.empty()){fail(ready_->error);return;}
+        else {
+            try{
+                if(!ready_->update)throw std::runtime_error("Loop preview has no compiled plan");
+                if(!ready_->update->loopPublication)ready_->update->loopPublication=std::make_shared<LoopPlaybackPublication>();
+                ready_->update->automationOnlyLoop=kind_==Kind::Automation;
+                const auto receipt=ready_->update->loopPublication;
+                const auto result=engine_.queueCompiledPlayback(ready_->update,ready_->generation);
+                if(result==PlaybackQueueResult::Busy)return;
+                if(result==PlaybackQueueResult::Queued){queued_=receipt;queuedAfter_=ready_->after;ready_.reset();ticket_=0;return;}
+                if(result==PlaybackQueueResult::Stale){ready_.reset();ticket_=0;}
+                else {fail("Loop preview exceeds the current playback graph; snapshot retained.");return;}
+            }catch(const std::exception &e){fail(e.what());return;}
+        }
+    }
+    if(ticket_ || engine_.playbackUpdatePending())return;
+    if(*actual_==*desired_){restoring_=false;return;}
+    try{auto context=engine_.playbackCompileContext();ticket_=compiler_.submit(actual_,desired_,std::move(context),true);}
+    catch(const std::exception &e){fail(e.what());}
+}
 }

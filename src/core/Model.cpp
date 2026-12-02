@@ -1,9 +1,13 @@
+#include "core/AdditiveSettings.h"
+#include "core/RasterSettings.h"
 #include "core/EqAutomationTarget.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
+#include "core/MidiSysExData.h"
 #include "core/PluginAutomationTarget.h"
 #include <algorithm>
 #include <iomanip>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -109,8 +113,43 @@ void validateSampler(const SamplerSettings &s) {
         (s.endSeconds != 0 && s.endSeconds <= s.startSeconds) || !std::isfinite(s.attack) ||
         s.attack < 0 || s.attack > 60 || !std::isfinite(s.decay) || s.decay < 0 || s.decay > 60 ||
         !std::isfinite(s.release) || s.release < 0 || s.release > 60 || !std::isfinite(s.sustain) ||
-        s.sustain < 0 || s.sustain > 1 || s.resamplingQuality<0 || s.resamplingQuality>1)
+        s.sustain < 0 || s.sustain > 1 || s.resamplingQuality<0 || s.resamplingQuality>1 || !std::isfinite(s.sourceBpm) || s.sourceBpm<20 || s.sourceBpm>999 || s.tempoVoices<1 || s.tempoVoices>32)
         throw std::invalid_argument("Invalid sampler settings");
+}
+void validateRecordedAudioTakes(const RecordedAudioTakes &g){
+    if(g.id.empty() || g.patternId.empty() || g.noteId.empty() || g.id.size()>128 || g.patternId.size()>128 || g.noteId.size()>128 ||
+       g.rate<8000 || g.rate>384000 || g.sourceFrames<2 || g.sourceFrames>33554432 || g.regions.empty() || g.regions.size()>512 ||
+       g.selected>=g.regions.size() || g.at.value()<0 || g.length.value()<=0 || g.at.value()+g.length.value()>1000000)
+        throw std::invalid_argument("Invalid recorded audio takes");
+    std::unordered_set<std::string> ids;
+    std::uint64_t end=0,previousPass=0;bool first=true;
+    for(const auto &r:g.regions){
+        if(r.id.empty() || r.id.size()>128 || !ids.insert(r.id).second || r.frames<2 || r.firstFrame>g.sourceFrames ||
+           r.frames>g.sourceFrames-r.firstFrame || r.pass>=512 || r.offset.value()<0 || r.length.value()<=0 ||
+           r.offset.value()+r.length.value()>g.length.value()+1e-6 || (!first && (r.firstFrame<end || r.pass<=previousPass)))
+            throw std::invalid_argument("Invalid recorded audio take region");
+        end=r.firstFrame+r.frames;previousPass=r.pass;first=false;
+    }
+}
+std::uint64_t compTakeFrames(const CompTake &take,unsigned rate){
+    if(take.rate<8000 || take.rate>384000 || rate<8000 || rate>384000 || take.frames<2 || take.frames>1000000000000ull || take.firstFrame>1000000000000ull-take.frames)
+        throw std::invalid_argument("Invalid comp take range");
+    const auto frames=static_cast<long double>(take.frames)*rate/take.rate;
+    if(frames<2 || frames>1000000000000.L)throw std::invalid_argument("Invalid comp take duration");return std::uint64_t(std::floor(frames));
+}
+void validateAudioComp(const AudioComp &c){
+    auto validId=[](const auto &id){return !id.empty() && id.size()<=128;};
+    if(!validId(c.id) || !validId(c.channelId) || !validId(c.patternId) || !validId(c.noteId) || c.name.size()>512 || c.at.value()<0 || c.at.value()>1000000 || c.frames<2 || c.frames>33554432 || c.takes.empty() || c.takes.size()>512 || c.sections.empty() || c.sections.size()>512 || c.muteChannels.size()>128 || !std::isfinite(c.fadeMs) || c.fadeMs<0 || c.fadeMs>200)
+        throw std::invalid_argument("Invalid audio comp");
+    std::unordered_set<std::string> ids;ids.insert(c.id);
+    for(const auto &take:c.takes){compTakeFrames(take,c.rate);if(!validId(take.id) || !ids.insert(take.id).second || take.name.size()>512 || take.asset.empty() || take.asset.size()>32768 || !std::isfinite(take.timelineSeconds) || std::abs(take.timelineSeconds)>1000000)throw std::invalid_argument("Invalid comp source");}
+    std::uint64_t end=0;
+    for(const auto &section:c.sections){
+        const auto take=std::find_if(c.takes.begin(),c.takes.end(),[&](const auto &t){return t.id==section.takeId;});
+        if(!validId(section.id) || !ids.insert(section.id).second || take==c.takes.end() || section.first!=end || section.end<=section.first || section.end>c.frames || section.end-section.first<2 || !std::isfinite(section.gain) || section.gain<0 || section.gain>4)throw std::invalid_argument("Invalid comp section");
+        const auto capacity=compTakeFrames(*take,c.rate);if(section.source>capacity || section.end-section.first>capacity-section.source)throw std::invalid_argument("Comp section exceeds its take");end=section.end;
+    }
+    if(end!=c.frames)throw std::invalid_argument("Comp sections must cover the output");
 }
 void copyBuiltinEffects(const MixerStrip &source,MixerStrip &destination){
     destination.reverbEnabled=source.reverbEnabled;destination.limiterEnabled=source.limiterEnabled;
@@ -154,6 +193,11 @@ void validate(const Document &d) {
         if (s.empty() || !ids.insert(s).second)
             throw std::invalid_argument("Missing or duplicate ID");
     };
+    if(d.audioComps.size()>64)throw std::invalid_argument("Audio comp limit exceeded");
+    if(d.spectralMasks.size()>8)throw std::invalid_argument("At most 8 spectral masks are supported per project");
+    for(const auto &mask:d.spectralMasks){validateSpectralMaskEdit(mask);id(mask.id);}
+    std::unordered_set<std::string> compChannels;
+    for(const auto &comp:d.audioComps){validateAudioComp(comp);id(comp.id);for(const auto &take:comp.takes)id(take.id);for(const auto &section:comp.sections)id(section.id);if(!compChannels.insert(comp.channelId).second)throw std::invalid_argument("Comp output tracks share an identity");}
     if (d.mixer.empty() || d.mixer.size() > 33)
         throw std::invalid_argument("Invalid mixer strip count");
     for (auto &strip : d.mixer)
@@ -175,6 +219,13 @@ void validate(const Document &d) {
             if (fx.asset.empty() || fx.index < 0 || fx.index > 127 ||
                 fx.state.size() > 128 * 1024 * 1024)
                 throw std::runtime_error("Invalid plugin effect");
+            if(fx.inputRoutes.size()>31)throw std::runtime_error("Too many plugin auxiliary input routes");
+            std::unordered_set<std::uint64_t> routed;
+            for(const auto &route:fx.inputRoutes){
+                const auto key=(std::uint64_t(route.stableId)<<32)|route.input;
+                if(route.source<1 || route.source>=int(d.mixer.size()) || route.input==UINT32_MAX || (!route.stableId && (route.input==0 || route.input>=32)) || !routed.insert(key).second)
+                    throw std::runtime_error("Invalid plugin auxiliary input route");
+            }
         }
         for (auto &b : m.eq)
             if (!std::isfinite(b.hz) || b.hz < 20 || b.hz > 20000 || !std::isfinite(b.gainDb) ||
@@ -191,8 +242,21 @@ void validate(const Document &d) {
         id(c.id);
         channels.insert(c.id);
         validateSampler(c.sampler);
+        if(c.sampler.tempoSync && c.kind!="sampler")throw std::invalid_argument("Tempo synchronization requires a sampler channel");
+        if(c.recordedTakes){
+            const auto &g=*c.recordedTakes;validateRecordedAudioTakes(g);
+            if(c.kind!="sampler")throw std::invalid_argument("Recorded audio takes require a sampler");
+            id(g.id);for(const auto &region:g.regions)id(region.id);
+            for(const auto &other:d.channels)if(&other!=&c && other.recordedTakes &&
+                (other.recordedTakes->patternId==g.patternId || other.recordedTakes->noteId==g.noteId))
+                throw std::invalid_argument("Recorded takes share an editing identity");
+            for(const auto &pattern:d.patterns)for(const auto &note:pattern.notes)if(note.id==g.noteId &&
+                (pattern.id!=g.patternId || note.channelId!=c.id))throw std::invalid_argument("Recorded take note belongs to another track");
+        }
+        if(c.kind=="additive"){readAdditiveSettings(c.pluginState);if(!c.asset.empty() || c.bank || c.preset)throw std::invalid_argument("Additive instrument has no external asset or MIDI preset");}
+        if(c.kind=="raster"){const auto settings=readRasterSettings(c.pluginState);if(c.preset>18 || (c.preset>=15 && !settings.customTones))throw std::invalid_argument("RasterTone custom oscillator requires a tone bank");}
         if (c.kind != "sf2" && c.kind != "sampler" && c.kind != "raster" && c.kind != "clap" &&
-            c.kind != "vst3")
+            c.kind != "vst3" && c.kind != "additive")
             throw std::invalid_argument("Unsupported instrument kind");
         if (c.mixer < 0 || std::size_t(c.mixer) >= d.mixer.size())
             throw std::invalid_argument("Invalid mixer route");
@@ -202,18 +266,105 @@ void validate(const Document &d) {
             auto ids=c.pluginOutputIds;std::sort(ids.begin(),ids.end());
             if(ids.back()==0xffffffffu || std::adjacent_find(ids.begin(),ids.end())!=ids.end())throw std::invalid_argument("Invalid output IDs");
         }
+        if(!c.vst3OutputIdentities.empty()){
+            if(c.kind!="vst3" || c.vst3OutputIdentities.size()!=c.pluginOutputRoutes.size())
+                throw std::invalid_argument("Invalid named VST3 output routes");
+            auto identities=c.vst3OutputIdentities;
+            for(const auto &port:identities)
+                if(port.name.empty() || !port.channels || port.channels>64)
+                    throw std::invalid_argument("Invalid VST3 output identity");
+            std::sort(identities.begin(),identities.end());
+            if(std::adjacent_find(identities.begin(),identities.end())!=identities.end())
+                throw std::invalid_argument("Duplicate VST3 output identity");
+        }
         for(int route:c.pluginOutputRoutes)if(route<-1 || route>=int(d.mixer.size()))throw std::invalid_argument("Invalid plugin output route");
         if (!std::isfinite(c.gain) || c.gain < 0 || c.gain > 2 || !std::isfinite(c.pan) ||
             c.pan < -1 || c.pan > 1 || c.bank < 0 || c.preset < 0)
             throw std::invalid_argument("Invalid channel");
     }
+    std::size_t sysExBytes=0,pluginInputBytes=0,pluginInputControls=0;
     for (auto &p : d.patterns) {
         id(p.id);
         patterns.insert(p.id);
+        if(p.pluginInputStates.size()>32)throw std::invalid_argument("Plugin input state count exceeds limit");
+        std::unordered_set<std::string> initialChannels;
+        for(const auto &s:p.pluginInputStates){
+            if(!channels.contains(s.channelId) || !initialChannels.insert(s.channelId).second ||
+               (s.sourceKind!="clap" && s.sourceKind!="vst3") || s.sourceAsset.empty() || s.sourceAsset.size()>32768 || s.sourceIndex<0 ||
+               s.origin.size()>16*1024*1024 || s.origin.size()>64*1024*1024-pluginInputBytes ||
+               s.controls.size()>4096 || s.controls.size()>65536-pluginInputControls)
+                throw std::invalid_argument("Invalid plugin input initial state");
+            pluginInputBytes+=s.origin.size();pluginInputControls+=s.controls.size();
+            for(const auto &c:s.controls){
+                using Kind=Pattern::PluginInputControl::Kind;
+                if(c.channel>15 || !std::isfinite(c.value) ||
+                   (c.kind==Kind::Controller && (c.number>127 || c.value<0 || c.value>127 || c.value!=std::floor(c.value))) ||
+                   (c.kind==Kind::Program && (c.number>127 || c.value!=0)) ||
+                   (c.kind==Kind::Parameter && (c.channel!=0 || c.number==UINT32_MAX || c.value<0 || c.value>1)) ||
+                   (c.kind!=Kind::Controller && c.kind!=Kind::Program && c.kind!=Kind::Parameter))
+                    throw std::invalid_argument("Invalid plugin input initial control");
+            }
+        }
+        if(p.masterExpression.size()>65536)throw std::invalid_argument("Master expression event limit exceeded");
+        double lastMasterExpression=-1;
+        for(const auto &e:p.masterExpression){
+            id(e.id);const auto at=e.at.value();
+            if(!std::isfinite(at) || at<0 || at>1000000 || at<lastMasterExpression || !channels.contains(e.channelId) ||
+               e.midiChannel>15 || !std::isfinite(e.value) || e.value<0 || e.value>1)
+                throw std::invalid_argument("Invalid master expression event");
+            lastMasterExpression=at;
+        }
+        if(p.masterPitch.size()>65536)throw std::invalid_argument("Master pitch event limit exceeded");
+        double lastMaster=-1;
+        for(const auto &e:p.masterPitch){
+            id(e.id);const auto at=e.at.value();
+            if(!std::isfinite(at) || at<0 || at>1000000 || at<lastMaster || !channels.contains(e.channelId) ||
+               e.midiChannel>15 || !std::isfinite(e.cents) || std::abs(e.cents)>12800)
+                throw std::invalid_argument("Invalid master pitch event");
+            lastMaster=at;
+        }
+        if(p.midiControls.size()>65536)throw std::invalid_argument("MIDI controller event limit exceeded");
+        if(p.midiCaptureId.size()>128)throw std::invalid_argument("Invalid MIDI capture identity");
+        std::unordered_set<std::uint64_t> midiOrders;
+        double lastControl=-1;
+        if(p.midiSysEx.size()>maxPatternSysExEvents)throw std::invalid_argument("SysEx pattern event limit exceeded");
+        double lastSysEx=-1;
+        for(const auto &e:p.midiSysEx){
+            id(e.id);const auto at=e.at.value();
+            if(!std::isfinite(at) || at<0 || at>1000000 || at<lastSysEx || !channels.contains(e.channelId) || !validMidiSysExData(e.bytes))throw std::invalid_argument("Invalid project SysEx event");
+            if(e.bytes.size()>maxProjectSysExBytes-sysExBytes)throw std::invalid_argument("Project SysEx byte limit exceeded");
+            sysExBytes+=e.bytes.size();lastSysEx=at;
+            if((!e.order && e.orderAt!=Beat{}) || e.order>1000000 || (e.order && (p.midiCaptureId.empty() || !midiOrders.insert(e.order).second || e.orderAt.value()<0 || e.orderAt.value()>1000000)))throw std::invalid_argument("Invalid SysEx capture order");
+        }
+        for(const auto &control:p.midiControls){
+            id(control.id);const auto at=control.at.value();
+            if(!std::isfinite(at) || at<0 || at>1000000 || at<lastControl || !channels.contains(control.channelId) || control.midiChannel>15 || control.controller>127 || control.value>127 || (control.kind!=MidiControlKind::Controller && control.kind!=MidiControlKind::ProgramChange) || (control.kind==MidiControlKind::ProgramChange && (control.value!=0 || control.consumed)))throw std::invalid_argument("Invalid MIDI controller event");
+            if((!control.order && control.orderAt!=Beat{}) || control.order>1000000 || (control.order && (!midiOrders.insert(control.order).second || control.orderAt.value()<0 || control.orderAt.value()>1000000)))throw std::invalid_argument("Invalid MIDI event order");
+            lastControl=at;
+        }
         for (auto &n : p.notes) {
             id(n.id);
             n.pitch.hz(d.referenceHz);
-            if (n.start.value() < 0 || n.duration.value() <= 0 || !channels.contains(n.channelId) ||
+            if(!std::isfinite(n.sampleOffsetSeconds) || n.sampleOffsetSeconds<0 || n.sampleOffsetSeconds>86400)throw std::invalid_argument("Invalid note sample offset");
+            if((!n.midiOrder && n.midiOrderAt!=Beat{}) || (!n.midiOrder && !n.midiOffOrder && !n.midiKeyRelease && !n.midiCaptureId.empty()) ||
+               ((n.midiOrder || n.midiOffOrder || n.midiKeyRelease) && (n.midiCaptureId.empty() || n.midiCaptureId.size()>128)) ||
+               n.midiOrder>1000000 || (n.midiOrder && (n.midiOrderAt.value()<0 || n.midiOrderAt.value()>1000000 || (n.midiCaptureId==p.midiCaptureId && midiOrders.contains(n.midiOrder)))))throw std::invalid_argument("Invalid MIDI note order");
+            if((!n.midiOffOrder && n.midiOffOrderAt!=Beat{}) || n.midiOffOrder>1000000 ||
+               (n.midiOffOrder && (n.midiOffOrder<=n.midiOrder || n.midiOffOrderAt.value()<n.midiOrderAt.value() ||
+                n.midiOffOrderAt.value()>1000000 || (n.midiCaptureId==p.midiCaptureId && midiOrders.contains(n.midiOffOrder)))))
+                throw std::invalid_argument("Invalid MIDI release capture order");
+            if(n.midiKeyRelease){const auto &release=*n.midiKeyRelease;
+                if(!release.order || release.order>1000000 || release.order<=n.midiOrder || release.velocity>127 ||
+                   (release.zeroVelocityNoteOn && release.velocity) || release.startAnchor.value()<0 || release.startAnchor.value()>1000000 ||
+                   release.at.value()<release.startAnchor.value() || release.at.value()>1000000 ||
+                   (n.midiCaptureId==p.midiCaptureId && midiOrders.contains(release.order)) ||
+                   (n.midiOffOrder && (release.order!=n.midiOffOrder || release.at!=n.midiOffOrderAt)))
+                    throw std::invalid_argument("Invalid MIDI physical release");
+                if(release.logicalEndAnchor && (release.logicalEndAnchor->value()<release.at.value() || release.logicalEndAnchor->value()>1000000))
+                    throw std::invalid_argument("Invalid MIDI physical release");
+            }
+
+            if (n.start.value() < 0 || n.duration.value() <= 0 || n.midiChannel>15 || !channels.contains(n.channelId) ||
                 !std::isfinite(n.velocity) || n.velocity < 0 || n.velocity > 1)
                 throw std::invalid_argument("Invalid note");
             for(const auto *curve:{&n.pressureCurve,&n.brightnessCurve}){
@@ -223,7 +374,7 @@ void validate(const Document &d) {
             if(n.pitchCurve.size()>4096)throw std::invalid_argument("Note pitch curve limit exceeded");
             double lastPitchTime=-1;
             for(const auto &point:n.pitchCurve){const auto at=point.at.value();
-                if(!std::isfinite(at) || at<0 || at>1000000 || at<=lastPitchTime || !std::isfinite(point.cents) || std::abs(point.cents)>12800)throw std::invalid_argument("Invalid note pitch curve");
+                if(!std::isfinite(at) || at<0 || at>1000000 || at<=lastPitchTime || !std::isfinite(point.cents) || std::abs(point.cents)>25600)throw std::invalid_argument("Invalid note pitch curve");
                 lastPitchTime=at;
             }
             if (!std::isfinite(n.glideCents) || std::abs(n.glideCents) > 9600 ||
@@ -245,7 +396,7 @@ void validate(const Document &d) {
         if (!patterns.contains(c.patternId) || c.start.value() < 0 || c.length.value() <= 0 ||
             c.sourceOffset.value() < 0 || c.sourceOffset.value() > 1000000 ||
             c.loopLength.value() <= 0 || c.loopLength.value() > 1000000 ||
-            (c.repeat && std::ceil(c.length.value() / c.loopLength.value()) > 4096) || c.row < 0 ||
+            clipCycleCount(c)>4096 || c.row < 0 ||
             c.row > 127 || (!c.channelId.empty() && !channels.contains(c.channelId)))
             throw std::invalid_argument("Invalid clip");
     }
@@ -295,6 +446,18 @@ void validate(const Document &d) {
             (m.denominator & (m.denominator - 1)))
             throw std::invalid_argument("Invalid marker");
     }
+    // Output references may be absent in a draft, but may never alias another
+    // entity or another recipe's reserved output. Keep deleted-track recipes
+    // recoverable without allowing apply to overwrite unrelated notes.
+    std::unordered_set<std::string> compOutputs;
+    for(const auto &comp:d.audioComps){
+        for(const auto *ref:{&comp.channelId,&comp.patternId,&comp.noteId})if(!compOutputs.insert(*ref).second)throw std::invalid_argument("Comp outputs share an identity");
+        if((ids.contains(comp.channelId) && !channels.contains(comp.channelId)) || (ids.contains(comp.patternId) && !patterns.contains(comp.patternId)))throw std::invalid_argument("Comp output reference has the wrong type");
+        if(std::find(comp.muteChannels.begin(),comp.muteChannels.end(),comp.channelId)!=comp.muteChannels.end())throw std::invalid_argument("Comp output cannot replace an original track");
+        bool ownNote=false;for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.id==comp.noteId)ownNote=p.id==comp.patternId && n.channelId==comp.channelId;
+        if(ids.contains(comp.noteId) && !ownNote)throw std::invalid_argument("Comp output note belongs to another track");
+        std::unordered_set<std::string> originals;for(const auto &ref:comp.muteChannels)if(ref.empty() || ref.size()>128 || !originals.insert(ref).second)throw std::invalid_argument("Invalid comp original track reference");
+    }
 }
 TempoMap::TempoMap(const Document &d) {
     segments_[0].bpm=d.bpm;
@@ -329,12 +492,44 @@ double TempoMap::bpmAt(double beat) const noexcept {
     const auto &s=next==segments_.begin()?segments_.front():*(next-1);
     return s.bpm+s.slope*std::max(0.,beat-s.beat);
 }
+std::optional<double> TempoMap::firstDifferentBeat(const TempoMap &other) const noexcept {
+    std::size_t left=0,right=0;
+    double beat=0;
+    for(;;){
+        const auto &a=segments_[left],&b=other.segments_[right];
+        if(a.slope!=b.slope || bpmAt(beat)!=other.bpmAt(beat))return beat;
+        const auto end=std::numeric_limits<double>::infinity();
+        const auto nextLeft=left+1<segments_.size()?segments_[left+1].beat:end;
+        const auto nextRight=right+1<other.segments_.size()?other.segments_[right+1].beat:end;
+        beat=std::min(nextLeft,nextRight);
+        if(beat==end)return std::nullopt;
+        if(beat==nextLeft)++left;
+        if(beat==nextRight)++right;
+    }
+}
+unsigned clipCycleCount(const Clip &clip) {
+    if(!clip.repeat)return 1;
+    const auto &length=clip.length;
+    const auto &period=clip.loopLength;
+    if(length.numerator<=0 || period.numerator<=0 || length.denominator<=0 || period.denominator<=0)
+        throw std::invalid_argument("Invalid clip repetition time");
+    const auto estimate=unsigned(std::min(4096.,std::floor(length.value()/period.value())));
+    // Compare cross-products as two base-2^32 digits. Beat denominators
+    // fit in 32 bits, but the full products need more than 64 bits.
+    auto product=[](std::uint64_t numerator,std::uint32_t denominator){
+        const auto lower=std::uint64_t(std::uint32_t(numerator))*denominator;
+        return std::pair{(numerator>>32)*denominator+(lower>>32),std::uint32_t(lower)};
+    };
+    return estimate+(product(length.numerator,std::uint32_t(period.denominator))>
+        product(std::uint64_t(period.numerator)*estimate,std::uint32_t(length.denominator)));
+}
 std::vector<ClipNote> clipNotes(const Clip &clip, const Pattern &pattern) {
     std::vector<ClipNote> result;
     double length = clip.length.value(), period = clip.repeat ? clip.loopLength.value() : length;
-    if (period <= 0 || length <= 0 || std::ceil(length / period) > 4096)
+    const auto cycles=clipCycleCount(clip);
+    if (period <= 0 || length <= 0 || cycles > 4096)
         throw std::invalid_argument("Too many clip repetitions");
-    for (int cycle = 0; cycle < int(std::ceil(length / period)); ++cycle) {
+    for (unsigned cycle = 0; cycle < cycles; ++cycle) {
         double base = cycle * period, window = std::min(period, length - base);
         for (auto &note : pattern.notes) {
             double relative = note.start.value() - clip.sourceOffset.value();

@@ -19,7 +19,9 @@ function Invoke-BuildCommand {
     $taskSavedPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue' # Native diagnostics on stderr are not a failure unless the exit code is nonzero.
     try {
-        & $Program @Arguments 2>&1 | Tee-Object -FilePath $taskLog
+        # PS 5 wraps native stderr in ErrorRecord. Log the original message,
+        # without a misleading PowerShell exception header; retain the exit code.
+        & $Program @Arguments 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $taskLog
         $taskCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $taskSavedPreference }
     if ($taskCode -ne 0) { throw "$Label failed (exit $taskCode). Log: $taskLog" }
@@ -62,7 +64,7 @@ try {
 
     $taskBin = Join-Path $taskRoot 'bin'
     Invoke-BuildCommand 'publish' 'cmake.exe' @('--install', (Join-Path $taskBuildRoot 'windows-ninja'), '--config', $Configuration, '--prefix', $taskBin, '--component', 'CentweaveRuntime')
-    foreach ($taskRuntimeFile in @('Centweave.exe', 'libfluidsynth-3.dll', 'sndfile.dll', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES\manifest.json', 'resources\resource_manifest.json')) {
+    foreach ($taskRuntimeFile in @('Centweave.exe', 'centweave_window_guard.dll', 'libfluidsynth-3.dll', 'sndfile.dll', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES\manifest.json', 'resources\resource_manifest.json')) {
         if (!(Test-Path -LiteralPath (Join-Path $taskBin $taskRuntimeFile))) { throw "Published runtime file missing: $taskRuntimeFile" }
     }
     Write-Host "`nBuild succeeded. Run: $taskBin\Centweave.exe" -ForegroundColor Green

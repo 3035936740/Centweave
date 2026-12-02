@@ -603,7 +603,7 @@ struct UiSmoke {
             auto takeOnly = saved;
             for (auto &clip : takeOnly.clips)
                 clip.muted = clip.id != saved.clips.back().id;
-            AudioEngine replay;
+            auto replayOwner = std::make_unique<AudioEngine>(); auto &replay = *replayOwner;
             replay.prepare(takeOnly, app.base_, 48000);
             replay.seek(72000);
             std::vector<float> samples(24000);
@@ -1013,7 +1013,7 @@ struct UiSmoke {
             io.AddMouseButtonEvent(0, true);
         };
         if (frame == 1) {
-            app.latencyProfile_.reset();
+            app.latencyProfiles_.clear();
             original = app.document_;
             app.seekBeat_ = 3;
             click(app.recordButtonBox_);
@@ -1227,7 +1227,7 @@ struct UiSmoke {
         if(frame==167){require(app.latencyMeasurement_ && app.latencyMeasurement_->stable && app.latencyMeasurement_->frames==137 && app.inputRunning_,"Loopback analysis or monitor restore failed");}
         if(frame==168)hover(app.latencyApplyBox_);
         if(frame==169)click(app.latencyApplyBox_);
-        if(frame==172){require(app.latencyProfile_ && app.latencyProfile_->measured && app.latencyProfile_->advanceFrames==137 && app.latencyProfile_->device==app.latencyDeviceKey(),"Measured latency profile not saved");}
+        if(frame==172){require(!app.latencyProfiles_.empty() && app.latencyProfiles_.front().measured && app.latencyProfiles_.front().advanceFrames==137 && app.latencyProfiles_.front().device==app.latencyDeviceKey(),"Measured latency profile not saved");}
         if(frame==173)hover(app.latencyManualBox_);
         if(frame==174)click(app.latencyManualBox_);
         if(frame==175){io.AddMouseButtonEvent(0,false);io.AddKeyEvent(ImGuiMod_Ctrl,true);io.AddKeyEvent(ImGuiKey_A,true);}
@@ -1235,10 +1235,10 @@ struct UiSmoke {
         if(frame==177)io.AddKeyEvent(ImGuiKey_Enter,false);
         if(frame==179)hover(app.latencySaveBox_);
         if(frame==180)click(app.latencySaveBox_);
-        if(frame==183){require(app.latencyProfile_ && !app.latencyProfile_->measured && app.latencyProfile_->advanceFrames==-5,"Manual signed frame input failed");}
+        if(frame==183){require(!app.latencyProfiles_.empty() && !app.latencyProfiles_.front().measured && app.latencyProfiles_.front().advanceFrames==-5,"Manual signed frame input failed");}
         if(frame==184)hover(app.latencyApplyBox_);
         if(frame==185)click(app.latencyApplyBox_);
-        if(frame==188){require(loadLatencyProfile(app.user_/"recording-latency.json").advanceFrames==137,"Saved measured profile roundtrip failed");app.latencyPanelOpen_=app.inputPanelOpen_=false;app.seekBeat_=0;app.document_.mixer[0].limiterEnabled=true;app.document_.mixer[0].limiterLookaheadMs=1;original=app.document_;}
+        if(frame==188){require(loadLatencyProfiles(app.user_/"recording-latency.json").at(0).advanceFrames==137,"Saved measured profile roundtrip failed");app.latencyPanelOpen_=app.inputPanelOpen_=false;app.seekBeat_=0;app.document_.mixer[0].limiterEnabled=true;app.document_.mixer[0].limiterLookaheadMs=1;original=app.document_;}
         if(frame==189)hover(app.recordButtonBox_);
         if(frame==190)click(app.recordButtonBox_);
         if(frame==193){require(app.recordingOpen_,"Compensated recording modal missing");app.recordingAccompaniment_=true;hover(app.recordStartBox_);}
@@ -1253,17 +1253,17 @@ struct UiSmoke {
             const auto added=app.document_;app.restoreHistory(false);require(app.document_==original,"Compensated take cannot undo");app.restoreHistory(true);require(app.document_==added,"Compensated take cannot redo");app.saveTo(app.user_/"compensated-recording.cwv");require(loadProject(app.user_/"compensated-recording.cwv")==added,"Compensated take save changed trim");
             auto only=added;for(auto &c:only.channels)c.muted=true;only.channels.back().muted=false;auto audible=std::make_unique<AudioEngine>();audible->prepare(only,app.base_,48000);std::array<float,512> audio{};audible->process(audio.data(),256);require(audible->latencyFrames()==48 && std::abs(audio[96])>.01,"Compensated onset did not play at the compensated output frame");
             require(std::llround(TempoMap(app.document_).secondsAt(app.document_.clips.back().length.value())*48000)==1000,"Tail compensation shortened the musical recording");
-            require(app.latencyProfile_->advanceFrames==137,"Mixer latency was saved into the hardware profile");
+            require(app.latencyProfiles_.front().advanceFrames==137,"Mixer latency was saved into the hardware profile");
             std::cout<<"UI LATENCY CALIBRATION PASS: explicit probe, synthetic loopback, analysis, measured/manual profile, frame input, dry WAV, compensated onset, checkpoint, undo/redo and save\n";
             hover(app.recordCloseBox_);
         }
         if(frame==204)click(app.recordCloseBox_);
-        if(frame==208){app.closeInputSession();app.latencyProfile_.reset();app.inputPanelOpen_=app.latencyPanelOpen_=false;}
+        if(frame==208){app.closeInputSession();app.latencyProfiles_.clear();app.inputPanelOpen_=app.latencyPanelOpen_=false;}
         if(frame==209){app.startLatencyCalibration();std::array<float,32> input{};std::array<float,64> output{};app.headlessInput_->process(input.data(),output.data(),32);app.stop();require(!app.latencyProbe_ && !app.inputRunning_ && !app.latencyFuture_.valid(),"Stop left calibration callback attached");}
         if(frame==210)app.closeInputSession();
         auto punchSample=[](unsigned frame){return float(int(frame%8192)-4096)/8192.f;};
         auto feedPunch=[&](unsigned first,unsigned count){std::vector<float> input(count),output(std::size_t(count)*2);for(unsigned i=0;i<count;++i)input[i]=punchSample(first+i);app.headlessInput_->process(input.data(),output.data(),count);};
-        if(frame==212){app.document_.mixer[0].limiterEnabled=false;app.latencyProfile_.reset();app.document_.loopRange=true;app.document_.loopStart=Beat(1);app.document_.loopEnd=Beat(2);app.seekBeat_=0;app.loop_=true;hover(app.recordButtonBox_);}
+        if(frame==212){app.document_.mixer[0].limiterEnabled=false;app.latencyProfiles_.clear();app.document_.loopRange=true;app.document_.loopStart=Beat(1);app.document_.loopEnd=Beat(2);app.seekBeat_=0;app.loop_=true;hover(app.recordButtonBox_);}
         if(frame==213)click(app.recordButtonBox_);
         if(frame==214 || frame==218 || frame==222 || frame==234 || frame==248 || frame==258 || frame==263 || frame==270 || frame==276 || frame==281)io.AddMouseButtonEvent(0,false);
         if(frame==216)hover(app.punchEnableBox_);
@@ -1295,7 +1295,7 @@ struct UiSmoke {
         if(frame==251)io.AddKeyEvent(ImGuiKey_Space,false);
         if(frame==252 && app.recordingFuture_.valid())app.recordingFuture_.wait();
         if(frame==254){require(!app.recordingFuture_.valid() && !app.recordingPartial_ && app.document_==original && readRecordingTake(recordingJournalPath(app.recordingPath_)).acknowledged,"Pre-Punch cancel changed project or left empty recovery");std::cout<<"UI PUNCH CANCEL PASS: Space cancels waiting capture without empty take import\n";}
-        if(frame==256){app.document_.mixer[0].limiterEnabled=true;app.document_.mixer[0].limiterLookaheadMs=1;app.latencyProfile_=loadLatencyProfile(app.user_/"recording-latency.json");app.punchInBeat_=1;app.punchOutBeat_=2.5;app.seekBeat_=0;original=app.document_;hover(app.recordStartBox_);}
+        if(frame==256){app.document_.mixer[0].limiterEnabled=true;app.document_.mixer[0].limiterLookaheadMs=1;app.latencyProfiles_=loadLatencyProfiles(app.user_/"recording-latency.json");app.punchInBeat_=1;app.punchOutBeat_=2.5;app.seekBeat_=0;original=app.document_;hover(app.recordStartBox_);}
         if(frame==257)click(app.recordStartBox_);
         if(frame==260){require(app.recorder_ && app.headlessInput_->recordingWindow().first==24185 && app.headlessInput_->recordingWindow().last==60185,"Punch did not shift input window by hardware plus Mixer latency");feedPunch(0,30000);require(app.recorder_->frames()==5815,"Compensated Punch frame count wrong");}
         if(frame==261)hover(app.recordStopBox_);
@@ -1310,10 +1310,10 @@ struct UiSmoke {
         if(frame==278)require(!app.recordingPunchEnabled_,"Punch checkbox cannot be disabled");
         if(frame==279)hover(app.recordCloseBox_);
         if(frame==280)click(app.recordCloseBox_);
-        if(frame==283){app.latencyProfile_.reset();app.stop();std::cout<<"UI PUNCH RANGE GUARD PASS: invalid bounds preserve project and leave capture stopped\n";}
+        if(frame==283){app.latencyProfiles_.clear();app.stop();std::cout<<"UI PUNCH RANGE GUARD PASS: invalid bounds preserve project and leave capture stopped\n";}
         if(frame==284){app.recordingPunchEnabled_=true;app.punchInBeat_=1;app.punchOutBeat_=2.5;app.firstBeat_=0;app.playlistVisible_=true;}
         if(frame==285)app.recordingPunchEnabled_=false;
-        if(frame==286){app.latencyProfile_=loadLatencyProfile(app.user_/"recording-latency.json");app.document_.mixer[0].limiterEnabled=true;app.document_.mixer[0].limiterLookaheadMs=1;app.seekBeat_=0;original=app.document_;hover(app.recordButtonBox_);}
+        if(frame==286){app.latencyProfiles_=loadLatencyProfiles(app.user_/"recording-latency.json");app.document_.mixer[0].limiterEnabled=true;app.document_.mixer[0].limiterLookaheadMs=1;app.seekBeat_=0;original=app.document_;hover(app.recordButtonBox_);}
         if(frame==287)click(app.recordButtonBox_);
         if(frame==288 || frame==291 || frame==297 || frame==307)io.AddMouseButtonEvent(0,false);
         if(frame==289)hover(app.recordStartBox_);
@@ -2344,14 +2344,14 @@ struct UiSmoke {
         if (frame == 11)
             require(app.playing_ && app.engine_.position() > 0, "Space did not start playback");
         if (frame == 15) {
-            require(!app.playing_ && app.paused_, "Space did not pause");
+            require(!app.playing_ && !app.paused_, "Space did not stop");
             pausedPosition = app.engine_.position();
         }
         if (frame == 17)
             require(app.engine_.position() == pausedPosition, "Paused transport advanced");
         if (frame == 18)
-            require(app.playing_ && app.engine_.position() > pausedPosition,
-                    "Space resumed from wrong position");
+            require(app.playing_ && app.engine_.position() == pausedPosition + 256,
+                    "Space restarted from wrong position");
         if (frame == 28) {
             require(app.document_.channels[0].kind == "sampler" &&
                         pathFromUtf8(app.document_.channels[0].asset) == asset,
@@ -2398,7 +2398,7 @@ struct UiSmoke {
 
         if (frame == 39)
             std::cout << "UI interaction PASS: keyboard audio/release, cursor-centered Alt zoom, "
-                         "Space pause/resume, browser drag replacement, typed mixer dB\n";
+                         "Space stop/restart, browser drag replacement, typed mixer dB\n";
     }
 };
 } // namespace cw

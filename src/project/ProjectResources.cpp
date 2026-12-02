@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Paths.h"
 #include "project/ProjectIO.h"
+#include "project/ProjectPublication.h"
 #include <array>
 #include <fstream>
 #include <map>
@@ -76,33 +77,43 @@ std::filesystem::path collectProject(const Document &document, const std::filesy
         auto p = pathFromUtf8(reference);
         return std::filesystem::absolute(p.is_relative() ? resourceBase / p : p).lexically_normal();
     };
-    for (auto &channel : portable.channels) {
-        checkCancel(cancel);
-        if (channel.kind == "sampler" || channel.kind == "sf2") {
-            const auto source = absolute(channel.asset);
+    auto collectAsset=[&](std::string &reference,const std::string &name){
+            const auto source = absolute(reference);
             if (!std::filesystem::is_regular_file(source))
-                throw std::runtime_error("Missing resource for " + channel.name + ": " +
+                throw std::runtime_error("Missing resource for " + name + ": " +
                                          pathToUtf8(source));
             const auto canonical = std::filesystem::canonical(source);
             auto found = copied.find(canonical);
             if (found != copied.end()) {
-                channel.asset = found->second;
-                continue;
+                reference = found->second;
+                return;
             }
             const auto relative =
                 std::filesystem::path("project-assets") /
                 (std::to_string(copied.size() + 1) + "-" + pathToUtf8(source.filename()));
             copyVerified(source, staging / relative, cancel);
-            channel.asset = pathToUtf8(relative);
-            copied.emplace(canonical, channel.asset);
-            resources.push_back({{"file", channel.asset},
+            reference = pathToUtf8(relative);
+            copied.emplace(canonical, reference);
+            resources.push_back({{"file", reference},
                                  {"source", pathToUtf8(source)},
                                  {"bytes", std::filesystem::file_size(staging / relative)}});
+    };
+    for (auto &channel : portable.channels) {
+        checkCancel(cancel);
+        const auto previousAsset=channel.asset;
+        if(channel.kind=="sampler" && channel.asset.empty())continue; // An intentional silent placeholder has no resource to collect.
+        if (channel.kind == "sampler" || channel.kind == "sf2") {
+            collectAsset(channel.asset,channel.name);
         } else if (!channel.asset.empty()) {
             channel.asset = pathToUtf8(absolute(channel.asset));
             plugins.push_back(channel.asset);
         }
+        for(auto &pattern:portable.patterns)for(auto &state:pattern.pluginInputStates)
+            if(state.channelId==channel.id && state.sourceKind==channel.kind && state.sourceAsset==previousAsset && state.sourceIndex==channel.preset)
+                state.sourceAsset=channel.asset;
     }
+    for(auto &comp:portable.audioComps)for(auto &take:comp.takes){checkCancel(cancel);collectAsset(take.asset,take.name);}
+    for(auto &mask:portable.spectralMasks){checkCancel(cancel);collectAsset(mask.asset,"Spectral mask");}
     for (auto &strip : portable.mixer)
         for (auto &effect : strip.effects) {
             effect.asset = pathToUtf8(absolute(effect.asset));
@@ -125,13 +136,15 @@ std::filesystem::path collectProject(const Document &document, const std::filesy
     saveProject(portable, staging / "Project.cwv");
     auto loaded = loadProject(staging / "Project.cwv");
     for (auto &channel : loaded.channels)
-        if ((channel.kind == "sf2" || channel.kind == "sampler") &&
+        if ((channel.kind == "sf2" || (channel.kind == "sampler" && !channel.asset.empty())) &&
             !std::filesystem::is_regular_file(pathFromUtf8(channel.asset)))
             throw std::runtime_error("Collected project resource validation failed");
+    for(const auto &mask:loaded.spectralMasks)if(!std::filesystem::is_regular_file(pathFromUtf8(mask.asset)))throw std::runtime_error("Collected mask source validation failed");
+    for(const auto &comp:loaded.audioComps)for(const auto &take:comp.takes)if(!std::filesystem::is_regular_file(pathFromUtf8(take.asset)))throw std::runtime_error("Collected comp source validation failed");
     checkCancel(cancel);
     if (std::filesystem::exists(destination))
         throw std::runtime_error("Destination already exists");
-    std::filesystem::rename(staging, destination);
+    detail::publishProjectCollection(staging,destination,cancel);
     cleanup.committed = true;
     return destination / "Project.cwv";
 }

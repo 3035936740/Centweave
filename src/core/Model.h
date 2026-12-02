@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include "core/SpectralMask.h"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -33,6 +34,14 @@ struct Pitch {
 };
 struct NotePitchPoint {Beat at;double cents=0;bool stepToNext=false;bool operator==(const NotePitchPoint &) const = default;};
 struct NoteExpressionPoint {Beat at;double value=0;bool stepToNext=false;bool operator==(const NoteExpressionPoint &) const = default;};
+struct NoteKeyRelease {
+    Beat at,startAnchor;
+    std::uint64_t order=0;
+    unsigned velocity=0;
+    bool zeroVelocityNoteOn=false;
+    std::optional<Beat> logicalEndAnchor; // Original pedal-extended endpoint; edits invalidate physical scheduling.
+    bool operator==(const NoteKeyRelease &) const=default;
+};
 struct Note {
     std::string id;
     Beat start, duration{1};
@@ -42,6 +51,12 @@ struct Note {
     double glideCents = 0, glideBeats = 1;
     std::vector<NotePitchPoint> pitchCurve; // Linear cents offsets, relative to note start.
     std::vector<NoteExpressionPoint> pressureCurve,brightnessCurve;
+    unsigned midiChannel=0; // Original input channel; continuous pitch remains authoritative.
+    std::uint64_t midiOrder=0;Beat midiOrderAt;std::string midiCaptureId; // Shared capture identity; input edges have independent time anchors.
+    double sampleOffsetSeconds=0; // Physical source offset at note onset; does not age its envelope.
+    std::uint64_t midiOffOrder=0;Beat midiOffOrderAt; // Direct input release order, active only at its original note endpoint.
+    std::optional<NoteKeyRelease> midiKeyRelease; // Physical input edge, independent of the pedal-extended visible duration.
+    bool mpeMember=false; // The source channel belonged to an MPE zone at Note On.
     bool operator==(const Note &) const = default;
 };
 struct Marker {
@@ -56,9 +71,34 @@ struct SamplerSettings {
     double attack = .005, decay = .1, sustain = 1, release = .05;
     bool loop = false, reverse = false;
     int resamplingQuality=0; // 0: legacy linear, 1: libsamplerate band-limited sinc.
+    bool tempoSync=false;
+    double sourceBpm=120;
+    unsigned tempoVoices=8; // Preallocated spectral processors, used only in tempo mode.
     bool operator==(const SamplerSettings &) const = default;
 };
 void validateSampler(const SamplerSettings &);
+// Non-destructive alternatives in one continuous recording asset.
+struct AudioTakeRegion {
+    std::string id;
+    std::uint64_t firstFrame=0,frames=0,pass=0;
+    Beat offset,length;
+    bool operator==(const AudioTakeRegion &) const=default;
+};
+struct RecordedAudioTakes {
+    std::string id,patternId,noteId;
+    unsigned rate=0,selected=0;
+    std::uint64_t sourceFrames=0;
+    Beat at,length;
+    std::vector<AudioTakeRegion> regions;
+    bool operator==(const RecordedAudioTakes &) const=default;
+};
+void validateRecordedAudioTakes(const RecordedAudioTakes &);
+struct Vst3OutputIdentity {
+    std::string name;
+    std::uint32_t channels=0;
+    bool main=false;
+    auto operator<=>(const Vst3OutputIdentity &) const=default;
+};
 struct Channel {
     std::string id = "piano", name = "Upright Piano KW", kind = "sf2",
                 asset = "resources/soundfonts/UprightPianoKW-small.sf2";
@@ -70,11 +110,82 @@ struct Channel {
     bool solo = false;
     std::vector<int> pluginOutputRoutes; // Empty: legacy sum. Otherwise one route per output bus; -1 disables a bus.
     std::vector<std::uint32_t> pluginOutputIds; // CLAP stable IDs paired with saved routes.
+    std::optional<RecordedAudioTakes> recordedTakes;
+    std::vector<Vst3OutputIdentity> vst3OutputIdentities; // Optional names, widths and roles paired with saved routes.
     bool operator==(const Channel &) const = default;
+};
+enum class MidiControlKind : std::uint8_t {Controller,ProgramChange};
+struct MidiControlCommand {
+    unsigned controller=0,value=0;MidiControlKind kind=MidiControlKind::Controller;
+    bool operator==(const MidiControlCommand &) const=default;
+};
+struct MidiControlEvent {
+    std::string id;
+    Beat at;
+    std::string channelId;
+    unsigned midiChannel=0,controller=0,value=0;
+    bool consumed=false; // Already translated into note lifetime/pitch/expression.
+    MidiControlKind kind=MidiControlKind::Controller; // Program uses controller as its zero-based number, value=0.
+    std::uint64_t order=0;Beat orderAt;
+    bool operator==(const MidiControlEvent &) const = default;
 };
 struct Pattern {
     std::string id = "pattern-1", name = "Pattern 1";
     std::vector<Note> notes;
+    std::vector<MidiControlEvent> midiControls;
+    std::string midiCaptureId;
+    struct SysExEvent {
+        std::string id;
+        Beat at;
+        std::string channelId;
+        std::vector<std::uint8_t> bytes;
+        std::uint64_t order=0;
+        Beat orderAt;
+        bool operator==(const SysExEvent &) const=default;
+    };
+    std::vector<SysExEvent> midiSysEx;
+    // Note-free input state at the start of a take. Sequence order is
+    // authoritative: a Program may reset parameters set before it.
+    struct PluginInputControl {
+        enum class Kind : std::uint8_t {Controller,Program,Parameter};
+        Kind kind=Kind::Controller;
+        unsigned channel=0;
+        std::uint32_t number=0;
+        double value=0;
+        bool operator==(const PluginInputControl &) const=default;
+    };
+    struct PluginInputState {
+        std::string channelId,sourceKind,sourceAsset;
+        int sourceIndex=0;
+        std::string origin;
+        std::vector<PluginInputControl> controls;
+        bool operator==(const PluginInputState &) const=default;
+    };
+    std::vector<PluginInputState> pluginInputStates;
+    // Independent, stepped master component for one logical input channel.
+    // Zone capture projects a manager change onto its affected member lanes;
+    // note pitch curves contain the member component only in such projects.
+    struct MasterPitchEvent {
+        std::string id;
+        Beat at;
+        std::string channelId;
+        unsigned midiChannel=0;
+        double cents=0;
+        bool operator==(const MasterPitchEvent &) const=default;
+    };
+    std::vector<MasterPitchEvent> masterPitch;
+    // Independent stepped manager expression. With this data, note curves
+    // retain the member component; consumers must combine only at the receiver.
+    struct MasterExpressionEvent {
+        std::string id;
+        Beat at;
+        std::string channelId;
+        unsigned midiChannel=0;
+        double value=0;
+        bool brightness=false;
+        bool operator==(const MasterExpressionEvent &) const=default;
+    };
+    std::vector<MasterExpressionEvent> masterExpression;
     bool operator==(const Pattern &) const = default;
 };
 struct Clip {
@@ -93,15 +204,21 @@ struct ClipNote {
     double start, end, elapsed;
     unsigned repeatIndex=0;
 };
+unsigned clipCycleCount(const Clip &);
 std::vector<ClipNote> clipNotes(const Clip &, const Pattern &);
 struct EqBand {
     double hz = 1000, gainDb = 0, q = .707;
     bool operator==(const EqBand &) const = default;
 };
+struct PluginInputRoute {
+    std::uint32_t input=1;int source=1;bool stableId=false;
+    bool operator==(const PluginInputRoute &) const = default;
+};
 struct PluginSlot {
     std::string id, asset, state;
     int index = 0;
     bool enabled = true;
+    std::vector<PluginInputRoute> inputRoutes;
     bool operator==(const PluginSlot &) const = default;
 };
 struct MixerStrip {
@@ -167,11 +284,33 @@ struct TempoPoint {
     bool linearToNext = false;
     bool operator==(const TempoPoint &) const = default;
 };
+struct CompTake {
+    std::string id,name,asset;
+    unsigned rate=48000;std::uint64_t firstFrame=0,frames=0;
+    double timelineSeconds=0; // Alignment relative to the comp start, for take-lane selection.
+    bool operator==(const CompTake &) const=default;
+};
+struct CompSection {
+    std::string id,takeId;
+    std::uint64_t first=0,end=0,source=0; // Output-rate frames; source relative to the allowed take range.
+    double gain=1;
+    bool operator==(const CompSection &) const=default;
+};
+struct AudioComp {
+    std::string id,name,channelId,patternId,noteId;
+    Beat at;unsigned rate=48000;std::uint64_t frames=0;
+    double fadeMs=5;bool equalPower=false,fadeEdges=true,muteOriginals=true;
+    std::vector<CompTake> takes;std::vector<CompSection> sections;
+    std::vector<std::string> muteChannels;
+    bool operator==(const AudioComp &) const=default;
+};
+std::uint64_t compTakeFrames(const CompTake &,unsigned outputRate);
+void validateAudioComp(const AudioComp &);
 struct Document {
     double bpm = 120, referenceHz = 440, masterGain = .7;
     int edo = 12;
     TuningScale tuning;
-    bool timeSnap = true, pitchSnap = true;
+    bool timeSnap = true, pitchSnap = false;
     bool loopRange = false;
     Beat loopStart, loopEnd{8};
     std::vector<Channel> channels{Channel{}};
@@ -180,12 +319,15 @@ struct Document {
     std::vector<Marker> markers;
     std::vector<AutomationLane> automation;
     std::vector<TempoPoint> tempo;
+    std::vector<AudioComp> audioComps;
     std::vector<MixerStrip> mixer = std::vector<MixerStrip>(9);
+    std::vector<SpectralMaskEdit> spectralMasks;
     bool operator==(const Document &) const = default;
 };
 class TempoMap {
     struct Segment {
         double beat, seconds, bpm, slope = 0;
+        bool operator==(const Segment &) const = default;
     };
     std::vector<Segment> segments_{{0, 0, 120}};
 
@@ -195,6 +337,8 @@ class TempoMap {
     double secondsAt(double beat) const noexcept;
     double beatAt(double seconds) const noexcept;
     double bpmAt(double beat) const noexcept;
+    std::optional<double> firstDifferentBeat(const TempoMap &other) const noexcept;
+    bool operator==(const TempoMap &) const = default;
 };
 std::string newId();
 Document demoDocument();

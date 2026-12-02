@@ -3,7 +3,11 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <memory>
+#include <span>
+#include <stdexcept>
 #include <pluginterfaces/vst/ivstparameterchanges.h>
 namespace cw {
 using namespace Steinberg;
@@ -35,7 +39,8 @@ class ParamQueue final : public IParamValueQueue {
     std::array<Point,256> points{};
     int32 pointCount=0, maximumOffset=255;
     ParamValue value = 0; // Last point for latest-value feedback.
-    void reset(ParamID parameter,int32 limit=255){id=parameter;pointCount=0;maximumOffset=limit;value=0;}
+    std::uint64_t authoredSerial = 0; // Input provenance, ignored by the SDK.
+    void reset(ParamID parameter,int32 limit=255){id=parameter;pointCount=0;maximumOffset=limit;value=0;authoredSerial=0;}
     ParamID PLUGIN_API getParameterId() override {
         return id;
     }
@@ -60,9 +65,37 @@ class ParamQueue final : public IParamValueQueue {
     }
 };
 class Parameters final : public IParameterChanges {
+    std::unique_ptr<ParamQueue[]> storage_;
+    std::size_t storageCapacity_=0;
   public:
     CW_PARAMETER_UNKNOWN(IParameterChanges)
-    std::array<ParamQueue, 128> values;
+    std::span<ParamQueue> values;
+    explicit Parameters(std::size_t capacity=128){reserve(capacity);}
+    // Control owner only, while SDK processing is detached. Keep audio queues fixed.
+    void reserve(std::size_t capacity){
+        if(capacity<=values.size())return;
+        reserveStorage(capacity);
+        values={storage_.get(),capacity};
+    }
+    // Prepare backing without changing how many parameter IDs the queue accepts.
+    void reserveStorage(std::size_t capacity){
+        if(capacity<=storageCapacity_)return;
+        if(capacity>512)throw std::runtime_error("VST3 parameter transaction capacity exceeded");
+        auto next=std::make_unique<ParamQueue[]>(capacity);
+        for(int32 i=0;i<count;++i){
+            auto &to=next[i];
+            const auto &from=values[i];
+            to.id=from.id;
+            to.points=from.points;
+            to.pointCount=from.pointCount;
+            to.maximumOffset=from.maximumOffset;
+            to.value=from.value;
+            to.authoredSerial=from.authoredSerial;
+        }
+        storage_.swap(next);
+        storageCapacity_=capacity;
+        values={storage_.get(),values.size()};
+    }
     int32 count = 0,maximumOffset=255;
     int32 PLUGIN_API getParameterCount() override {
         return count;

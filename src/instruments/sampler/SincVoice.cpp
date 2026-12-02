@@ -2,6 +2,8 @@
 #include "instruments/sampler/SincVoice.h"
 #include <samplerate.h>
 #include <cmath>
+#include <limits>
+#include <algorithm>
 #include <stdexcept>
 namespace cw {
 SincVoice::SincVoice(const SampleAsset &sample,std::size_t first,std::size_t end,bool loop,bool reverse)
@@ -30,6 +32,11 @@ long SincVoice::feed(void *opaque,float **data){
 }
 bool SincVoice::reset(double position,double step) noexcept {
     if(!std::isfinite(position) || position<first_ || position>=end_ || !supportsStep(step) || src_reset(state_))return false;
+    // Equivalent pitch-history/source-offset calculations can straddle an
+    // integer by a few ULPs. Canonicalise that phase before filter priming:
+    // fraction ~1 and fraction 0 must not use different initial filter ratios.
+    const auto nearest=std::round(position);
+    if(nearest>=first_ && nearest<end_ && std::abs(position-nearest)<=8*std::numeric_limits<double>::epsilon()*std::max(1.,std::abs(position)))position=nearest;
     const auto base=reverse_?std::ceil(position):std::floor(position);
     const auto fraction=reverse_?base-position:position-base;
     cursor_=std::int64_t(base)+(reverse_?1:-1);streamHint_=-1;feedFailed_=false;

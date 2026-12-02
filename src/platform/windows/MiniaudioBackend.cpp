@@ -51,7 +51,7 @@ struct MiniaudioBackend::Impl {
             std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
         }else if(self.input)self.input->process(static_cast<const float *>(input),static_cast<float *>(output),frames);
         else self.engine->process(static_cast<float *>(output),frames);
-        if(self.observer)self.observer->leave(static_cast<const float *>(output),frames);
+        if(self.observer)self.observer->leave(static_cast<float *>(output),frames);
         if(self.timingEnabled){self.timing.record(frames,device->sampleRate,now()-start,self.previousStart && start>=self.previousStart?start-self.previousStart:0);self.previousStart=start;}
     }
 };
@@ -186,6 +186,7 @@ void MiniaudioBackend::start() {
     if (ma_device_start(&impl_->device) != MA_SUCCESS)
         throw std::runtime_error("Audio device start failed");
 }
+bool MiniaudioBackend::running() const {return ma_device_is_started(&impl_->device)!=0;}
 bool MiniaudioBackend::stop() {
     if(!ma_device_is_started(&impl_->device))return impl_->stopAcknowledged.load(std::memory_order_acquire);
     impl_->stopRequested.store(true,std::memory_order_release);

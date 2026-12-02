@@ -47,6 +47,11 @@ class BusEffects {
     void reverb(float *,int);
     void limit(float *,int);
     std::uint32_t latencyFrames() const;
+    bool hasPreparedReverb() const noexcept; // Stable until stopped prepare/reset.
+    bool hasPreparedLimiter() const noexcept; // Bypass keeps its configured PDC.
+    bool canUpdateLimiterLookahead(double ms) const noexcept;
+    double activeLimiterLookaheadMs() const noexcept;
+    void reclaimLimiterUpdates(); // GUI owner; never destroys DSP on audio.
     float limiterReduction() const {return limiterReduction_.load(std::memory_order_relaxed);}
     int sidechain() const {
         return sidechain_.load(std::memory_order_relaxed);

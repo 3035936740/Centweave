@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <variant>
 namespace cw {
-enum class ResourceTarget { Instrument, Effect };
+enum class ResourceTarget { Instrument, Effect, CompTake, SpectralMask };
 enum class ResourceStatus { Found, Missing, Unavailable };
 struct ProjectResource {
     ResourceTarget target=ResourceTarget::Instrument;
@@ -21,7 +21,7 @@ ResourceSearchResult findResourceCandidates(const ProjectResource &,const std::f
                                             const std::atomic<bool> *cancel=nullptr,std::size_t maxEntries=10000);
 struct ResourceRelinkPlan {
     ProjectResource resource;
-    std::variant<Channel,PluginSlot> expected;
+    std::variant<Channel,PluginSlot,CompTake,SpectralMaskEdit> expected;
     std::filesystem::path replacement;
 };
 ResourceRelinkPlan planResourceRelink(const Document &,const ProjectResource &,const std::filesystem::path &);

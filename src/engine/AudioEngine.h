@@ -1,20 +1,58 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include "plugins/IsolatedDiagnostics.h"
+#include "plugins/PluginHost.h"
 #include "core/Model.h"
 #include "core/MidiRecordingClock.h"
+#include "core/MidiInput.h"
 #include "core/WavEncoding.h"
 #include "engine/ClickTrack.h"
+#include "engine/DevicePreviewClock.h"
+#include "engine/PlaybackCursor.h"
+#include "engine/MidiControlTimeline.h"
 #include "instruments/IInstrument.h"
 #include "plugins/NativeSourceStaging.h"
+#include "plugins/LivePluginProgramInput.h"
+#include "instruments/sampler/TempoAuditionInput.h"
+#include "plugins/PluginInputHistory.h"
 #include "mixer/BusEffects.h"
 #include "mixer/LatencyDelay.h"
+#include "mixer/LatencyLayout.h"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <span>
 namespace cw {
+bool onlyMidiEventsAndPluginRoutesChanged(const Document &before,const Document &after);
+struct LatencyLayout;
+inline constexpr std::uint32_t directVst3PlaybackProtectionFrames=4096;
+inline constexpr std::uint32_t directVst3PlaybackProtectionShortFrames=3072;
 class MainThreadTasks;
+class EngineProgramSources;
+class PreparedProgramPosition;
+class MixerBusObserver {
+public:
+    virtual ~MixerBusObserver()=default;
+    virtual void capture(std::uint64_t firstFrame,unsigned frames,
+                         std::span<const std::array<float,512>> buses) noexcept=0;
+    enum class SourceRestartStage { Adopted, OutgoingReleased };
+    virtual void sourceRestart(std::size_t, SourceRestartStage, std::uint64_t) noexcept {}
+    virtual bool deferPrimedSourceRestart(std::uint64_t, unsigned) noexcept { return false; }
+    // Diagnostic hook on the control owner, before the final loop position starts.
+    virtual bool deferLastLoopSourcePosition(std::uint32_t,unsigned,unsigned) noexcept { return false; }
+    // Diagnostic hook on the control owner, after replay and before publishing.
+    virtual void beforePrimedSourceRestartPublication(std::uint64_t) noexcept {}
+};
+class Sf2Instrument;
+class EngineProgramSourcesUpdate;
+class EngineProgramLoopUpdate;
+struct CompiledPluginSysEx;
+struct TempoOnsetBatch;
+struct PluginInputDeviceControl;
+struct MidiGatePoint {std::uint64_t frame=0;MidiGateState state{};};
 struct PlaybackEvent {
     std::uint64_t frame, id;
     double hz, velocity;
@@ -28,27 +66,84 @@ struct PlaybackEvent {
     std::int64_t pitchOriginFrame=0;
     std::uint64_t pitchAnchorFrame=0;
     double frequencySeconds=0;
+    MidiControlAddress midi{};
+    bool midiReleased=false,midiSostenuto=false; // Chase-only flags; source note data is unchanged.
+    std::optional<MidiProgramSelection> midiProgram; // Preset at original source Note On, not at seek time.
+    double sampleOffsetSeconds=0;
+    PlaybackVoiceIdentity playback;
+    std::int64_t expressionFrame=INT64_MIN,pressureFrame=INT64_MIN,brightnessFrame=INT64_MIN;
+    std::uint64_t pluginProgramReceiver=0; // Bound source epoch; zero keeps the ordinary instrument path.
+    std::uint64_t captureOrder=0; // Valid source Note On anchor, scoped by Clip and MIDI channel.
+    std::optional<double> inputMasterCents; // Complete-Hz onset's separate manager component.
+    bool mpeMember=false;
+    bool tempoPitchFromIdentity=false;
     NotePlaybackHistory historyAt(std::uint64_t at,double rate) const noexcept {
-        if(!hasPitchHistory){const auto age=elapsedSeconds+double(at-frame)/rate;return {age,hz*age};}
-        return {(double(at)-double(pitchOriginFrame))/rate,frequencySeconds+hz*(double(at)-double(pitchAnchorFrame))/rate};
+        if(!hasPitchHistory){const auto age=elapsedSeconds+double(at-frame)/rate;return {age,hz*age,sampleOffsetSeconds};}
+        return {(double(at)-double(pitchOriginFrame))/rate,frequencySeconds+hz*(double(at)-double(pitchAnchorFrame))/rate,sampleOffsetSeconds};
     }
     bool operator==(const PlaybackEvent &) const = default;
 };
 struct CompiledAutomation {
     struct Point {
-        double frame, value;
+        double frame, value, beat=0;
+        bool operator==(const Point &) const = default;
     };
     bool step = false;
-    double musicalSampleRate = 0;
+    double musicalSampleRate = 0, musicalFrameOffset = 0;
     TempoMap musicalTempo;
     std::vector<Point> points;
     double valueAt(double frame, double fallback) const noexcept;
+    bool operator==(const CompiledAutomation &) const = default;
 };
 struct RenderPlan {
+    struct MidiEvent {
+        std::uint64_t frame=0;std::size_t channel=0;MidiControlAddress address{};
+        unsigned kind=0,controller=0,value=0; // 0 channel message, 1 begin, 2 end, 3 independent master pitch, 4 manager pressure, 5 manager brightness.
+        MidiControlKind messageKind=MidiControlKind::Controller;
+        std::int64_t pressureReset=INT64_MIN,brightnessReset=INT64_MIN;
+        std::uint64_t pluginProgramReceiver=0;
+        std::uint64_t captureOrder=0;
+        double sourceBeat=-1; // Original source position, for sub-sample mixed-event order.
+        std::uint64_t sourceIndex=UINT64_MAX;
+        double masterCents=0,masterValue=0;
+        bool lazyControlScope=false;
+        bool operator==(const MidiEvent &) const=default;
+    };
+    struct MidiInitial {std::size_t channel=0;std::vector<MidiControlCommand> prefix;std::vector<std::uint8_t> state;unsigned midiChannel=0;double prefixKillBeat=-1;bool lazyControlScope=false;bool operator==(const MidiInitial &)const=default;};
+    struct MidiSnapshot {std::size_t channel=0;MidiControlAddress address{};unsigned sostenuto=0;std::vector<std::uint8_t> state;std::int64_t pressureReset=INT64_MIN,brightnessReset=INT64_MIN;};
     std::vector<PlaybackEvent> events;
+    std::vector<MidiEvent> midiEvents;
+    std::vector<MidiInitial> midiInitial;
+    std::vector<MidiSnapshot> loopMidi;
+    struct PluginProgramInput {
+        Pattern::PluginInputState state;
+        std::vector<MidiControlEvent> events; // All source channels, in the same take.
+        bool operator==(const PluginProgramInput &)const=default;
+    };
+    struct PluginProgramHistory {
+        std::size_t channel=0;unsigned midiChannel=0;std::string patternId,captureId;std::vector<MidiControlEvent> events;
+        std::shared_ptr<const PluginProgramInput> input; // Shared across source-channel receivers.
+        bool operator==(const PluginProgramHistory &b)const{
+            return channel==b.channel && midiChannel==b.midiChannel && patternId==b.patternId && captureId==b.captureId && events==b.events &&
+                (input==b.input || (input && b.input && *input==*b.input));
+        }
+    };
+    struct PluginProgramReceiver {
+        std::uint64_t key=0;std::size_t channel=0;MidiControlAddress address{};std::size_t history=0,event=SIZE_MAX;
+        std::uint64_t selectedAt=UINT64_MAX,retireAt=UINT64_MAX,lastNoteOn=0,notes=0,audibleAt=0;
+        std::string clipId;unsigned cycle=0;bool globalNotes=false;std::uint16_t modeChannels=0;bool modePrograms=false;
+        bool operator==(const PluginProgramReceiver &)const=default;
+    };
+    double sourceTransportBeatOffset=0; // Private replay origin; never serialized.
+    std::int64_t sourceTransportFrameOffset=0;
+    std::vector<PluginProgramHistory> pluginProgramHistories;
+    std::vector<PluginProgramReceiver> pluginProgramReceivers;
+    struct PluginDispatch {std::uint64_t frame=0;std::size_t index=0;bool midi=false,captureOrdered=false,sysEx=false;};
+    std::vector<PluginDispatch> pluginDispatch;
+    std::shared_ptr<const CompiledPluginSysEx> pluginSysEx;
     std::array<std::array<CompiledAutomation, 2>, 32> automation;
     CompiledAutomation masterAutomation;
-    struct PluginCurve {std::size_t channel;std::uint32_t parameter;CompiledAutomation curve;std::size_t bus=SIZE_MAX,slot=SIZE_MAX;std::uint32_t latencyOffset=0;bool isEffect() const {return bus!=SIZE_MAX;}};
+    struct PluginCurve {std::size_t channel;std::uint32_t parameter;CompiledAutomation curve;std::size_t bus=SIZE_MAX,slot=SIZE_MAX;std::uint32_t latencyOffset=0;bool isEffect() const {return bus!=SIZE_MAX;}bool operator==(const PluginCurve &)const=default;};
     std::vector<PluginCurve> pluginAutomation;
     struct EqCurve {EqAutomationTarget target;CompiledAutomation curve;std::uint32_t latencyOffset=0;};
     std::vector<EqCurve> eqAutomation;
@@ -59,9 +154,20 @@ struct RenderPlan {
     std::vector<std::uint64_t> tempoFrames;
     std::vector<Marker> meters;
     std::uint64_t loopStart = 0, loopEnd = 0;
+    bool explicitLoopRange = false;
     std::size_t loopEvent = 0;
     std::vector<PlaybackEvent> loopHeld;
     std::vector<std::pair<double, double>> channels;
+};
+struct PreparedMidiPlayback {
+    std::uint32_t pitchRetargetMask=0;
+    std::uint32_t gateEditMask=0,velocityEditMask=0,reconstructMask=0,controlRetargetMask=0;
+    std::vector<RenderPlan::MidiEvent> events;
+    std::vector<RenderPlan::MidiInitial> initial;
+    std::vector<RenderPlan::MidiSnapshot> loop;
+};
+class PlaybackCompileStale final : public std::exception {
+public: const char *what() const noexcept override {return "Playback controller snapshot changed; retry after publication";}
 };
 class PlaybackCompileCancelled final : public std::exception {
 public: const char *what() const noexcept override {return "Playback compilation cancelled";}
@@ -75,7 +181,39 @@ struct PlaybackBindings {
     struct Plugin {std::size_t channel,bus,slot;std::uint32_t parameter,latency;};
     struct Eq {EqAutomationTarget target;std::uint32_t latency;};
     std::vector<Plugin> plugins;
+    std::vector<Plugin> availableEffects;
     std::vector<Eq> eq;
+};
+struct Sf2LoopDirectEdits {
+    static constexpr std::size_t capacity=128;
+    struct Restore {std::uint64_t id=0;bool replaceExisting=false;};
+    template<class Edit> struct Batch {
+        struct Range {std::size_t first=0,count=0;};
+        std::array<Edit,capacity> entries{};
+        std::array<Range,32> ranges{};
+        std::size_t count=0;
+        bool fits(std::size_t size) const noexcept {return size<=entries.size()-count;}
+        void append(std::size_t channel,std::span<const Edit> edits) noexcept {
+            if(edits.empty())return;
+            ranges[channel]={count,edits.size()};
+            std::copy(edits.begin(),edits.end(),entries.begin()+count);
+            count+=edits.size();
+        }
+        std::span<const Edit> at(std::size_t channel) const noexcept {
+            const auto range=ranges[channel];
+            return {entries.data()+range.first,range.count};
+        }
+    };
+    Batch<MidiControlEdit> controls;
+    Batch<MidiVoiceEdit> voices;
+    Batch<PlaybackTailEdit> tails;
+    Batch<Restore> restores;
+    Batch<std::uint64_t> exhausted;
+    std::uint32_t restoredMask=0,idleHistoryMask=0;
+    bool empty() const noexcept {return !controls.count && !voices.count && !tails.count && !restoredMask;}
+    void retainState(); // Control owner, before retiring the originating update.
+private:
+    std::vector<std::uint8_t> state_;
 };
 struct PlaybackCompileContext {
     double rate=48000;
@@ -90,29 +228,171 @@ struct PlaybackCompileContext {
     std::array<std::shared_ptr<PreparedPluginSource>,32> nativeSources;
     bool allowNative=false;
     std::uint32_t bridgeFrames=512;
+    std::shared_ptr<const PreparedMidiPlayback> midi;
+    std::shared_ptr<const PlaybackCursorMailbox> renderCursor;
+    std::array<std::array<std::vector<PluginInputBus>,8>,33> effectInputs;
+    std::array<std::vector<PluginOutputBus>,32> sourceOutputs; // GUI-cached metadata, never SDK calls on the compiler.
+    std::uint32_t programMask=0;
+    std::uint32_t restartingSource=0;
+    std::uint32_t sourcePreviewControlMask=0; // Private input state is outside the authored replay.
+    std::uint32_t untrackedAuditionMask=0; // Input outside the supported audition handoff.
+    PrimaryLatencyHistory primaryHistory;
+    struct Sf2LoopPlan {
+        std::uint64_t revision=0;
+        std::shared_ptr<const RenderPlan> plan;
+        std::shared_ptr<const std::vector<Channel>> sources;
+        std::shared_ptr<const std::vector<Sf2LoopHistory::PitchRetarget>> pitchRetargets;
+        std::shared_ptr<const Sf2LoopDirectEdits> directEdits;
+    };
+    std::array<Sf2LoopPlan,16> retiredSf2LoopPlans;
+    bool prepareLoopActivation=false;
+    const Sf2LoopPlan *retiredSf2Plan(std::uint64_t revision) const noexcept;
+    std::shared_ptr<const RenderPlan> retiredSf2LoopPlan(std::uint64_t iteration,
+        std::shared_ptr<const std::vector<Channel>> *sources=nullptr) const noexcept;
+};
+class Sf2PreparedRestore;
+// Optional control/audio handshake for loop previews. Claim and cancel race
+// through one CAS: a successful cancel cannot later become an adopted plan.
+class LoopPlaybackPublication {
+public:
+    enum class Phase {Queued,Applying,Adopted,Rejected,Cancelled,Failed,ObsoleteHistory,CancelledKeepingOutgoing};
+private:
+    std::atomic<Phase> phase_{Phase::Queued};
+public:
+    Phase phase()const noexcept{
+        const auto p=phase_.load(std::memory_order_acquire);
+        return p==Phase::CancelledKeepingOutgoing?Phase::Cancelled:p;
+    }
+    bool keepsOutgoingPlayback()const noexcept{
+        return phase_.load(std::memory_order_acquire)==Phase::CancelledKeepingOutgoing;
+    }
+    bool cancelKeepingOutgoingPlayback()noexcept{
+        auto p=Phase::Queued;
+        return phase_.compare_exchange_strong(p,Phase::CancelledKeepingOutgoing,std::memory_order_acq_rel);
+    }
+    bool cancel()noexcept{
+        auto p=Phase::Queued;
+        if(phase_.compare_exchange_strong(p,Phase::Cancelled,std::memory_order_acq_rel))return true;
+        if(p==Phase::CancelledKeepingOutgoing)
+            phase_.compare_exchange_strong(p,Phase::Cancelled,std::memory_order_acq_rel);
+        return false;
+    }
+    bool claim()noexcept{auto p=Phase::Queued;return phase_.compare_exchange_strong(p,Phase::Applying,std::memory_order_acq_rel);}
+    void obsoleteHistory()noexcept{auto p=Phase::Queued;phase_.compare_exchange_strong(p,Phase::ObsoleteHistory,std::memory_order_release);}
+    void retry()noexcept{auto p=Phase::Applying;phase_.compare_exchange_strong(p,Phase::Queued,std::memory_order_release);}
+    void finish(bool adopted,bool fatal=false)noexcept{auto p=Phase::Applying;phase_.compare_exchange_strong(p,fatal?Phase::Failed:adopted?Phase::Adopted:Phase::Rejected,std::memory_order_release);}
+    void reject()noexcept{auto p=Phase::Queued;if(!phase_.compare_exchange_strong(p,Phase::Rejected,std::memory_order_acq_rel) && p==Phase::Applying)finish(false);}
 };
 struct PlaybackPlanUpdate {
+    std::shared_ptr<LoopPlaybackPublication> loopPublication;
+    std::optional<std::uint64_t> loopSourcePublicationIteration;
+    ~PlaybackPlanUpdate();
+    std::uint64_t requiredLimiterMask=0; // Prepared DSP must survive a live bypass toggle.
+    std::uint64_t lookaheadChangeMask=0;std::array<double,33> requestedLookahead{};
+    std::array<std::uint8_t,33> requiredEffects{};
+    std::shared_ptr<Sf2PreparedRestore> sf2Restore;
+    std::uint32_t requiredSf2RepeatRestore=0;
+    std::shared_ptr<const RenderPlan> programReplay;
+    std::uint64_t programReplayPrefix=0;
+    std::shared_ptr<EngineProgramSourcesUpdate> programNotes;
+    std::shared_ptr<EngineProgramLoopUpdate> programLoop;
+    bool automationOnlyLoop=false;
+    std::uint32_t rebuiltLoopProgramMask=0,createdLoopProgramMask=0;
+    // Optional exact adoption time for worker-prepared state. The anchor is a
+    // coherent audio-owner observation, not a reservation. Late/stale work is
+    // retired without applying it; storage is reclaimed by the GUI owner.
+    struct AdoptionTime {
+        PlaybackCursorSnapshot anchor;
+        std::uint64_t frame=0;
+        // Exclusive onset coverage. Nonzero only for retargetable sampler batches.
+        std::uint64_t preparedTempoOnsetsThrough=0;
+        // Prepared plugin restart audio can cross ordinary loop wraps.
+        std::uint64_t restartTransportFrame=0;
+    };
+    std::optional<AdoptionTime> adoptionTime;
     struct Voice {
         PlaybackEvent on{};
         std::uint64_t end=0;
         std::size_t onIndex=SIZE_MAX,offIndex=SIZE_MAX;
+        std::vector<MidiGatePoint> gates;
         std::array<std::vector<PlaybackEvent>,3> values; // Pitch, pressure, brightness.
         double valueAt(unsigned lane,std::uint64_t frame,double fallback) const noexcept;
         NotePlaybackHistory historyAt(std::uint64_t frame,double rate) const noexcept;
     };
-    struct Delta {std::uint64_t id;Voice before,after;};
+    struct Delta {std::uint64_t id;Voice before,after;bool midiPitchOnly=false,midiGateEdit=false,retireSf2Voice=false;};
     struct Interval {std::uint64_t start,end,maxEnd;std::size_t delta;};
     RenderPlan plan;
+    std::uint64_t retiredSf2LoopPlanRevision=0;
+    std::array<Sf2LoopHistory::PitchRetarget,128> sf2LoopPitchRetargets{};
+    std::size_t sf2LoopPitchCount=0;
+    std::uint32_t sf2LoopPitchOverflow=0;
+    std::unique_ptr<Sf2LoopDirectEdits> sf2LoopDirectEdits;
     std::uint64_t safeUntil=UINT64_MAX;
-    bool loopBoundary=false;
-    std::uint32_t sourceWarmFrames=0;
-    std::shared_ptr<const PlaybackBindings> bindings;
+    bool sourceOnsetBoundary=false; // The audio owner may adopt at safeUntil before dispatch.
+    std::uint64_t previousLinearEnd=UINT64_MAX;
+    bool loopBoundary=false,requiresUnchangedPrefix=false,hasMidiPitchRetarget=false,hasMidiGateEdits=false;
+    std::shared_ptr<const PreparedMidiPlayback> midi,replacementMidi;
+    std::uint32_t midiControlMask=0,futureMidiMask=0,sf2CurrentIterationMask=0,sf2ControlHistoryMask=0;bool midiAdopted=false;
+    std::uint32_t futureNativeControlMask=0;
+    bool futureMidiPublication=false; // GUI retains the old plan until the audio receipt settles.
+    struct TempoLoopOnsets {std::size_t channel;std::shared_ptr<TempoOnsetBatch> batch;};
+    std::vector<TempoLoopOnsets> tempoLoopOnsets;
+    bool loopRangeEdit=false,futureTempoEdit=false;
+    std::optional<ClickTrack> retimedClick;
+    std::optional<std::uint64_t> loopActivationToken;
+    bool activatesPreparedLoop() const noexcept {return loopBoundary && loopRangeEdit && loopActivationToken.has_value();}
+    struct LoopRangeTempo {std::size_t channel;std::unique_ptr<IInstrument> preparation;};
+    std::vector<LoopRangeTempo> loopRangeTempo;
+    unsigned tempoLoopOpeningFrames=0; // Zero for updates without a realtime onset window.
+    bool hasTimedTempoOnsets() const noexcept {return !loopBoundary && !linearProgramReplacement && !tempoLoopOnsets.empty();}
+    bool futureNativeVoiceEvents=false;
+    bool hasGuardedNativeUpdate() const noexcept {
+        return replaySourceMask || futureNativeControlMask || futureNativeVoiceEvents || hasTimedTempoOnsets() || loopRangeEdit || futureTempoEdit;
+    }
+    std::vector<MidiControlTimeline> controlTimelines;
+    std::vector<std::uint64_t> removedControlScopes;
+    std::vector<std::size_t> controlLookup;
+    std::uint32_t sourceWarmFrames=0,automationTailFrames=0;
+    std::shared_ptr<const PlaybackBindings> bindings,replacementBindings;
+    std::shared_ptr<const PlaybackBindings> sourceGrowthBindings;
+    std::uint32_t sourceLatencyGrowth=0;
+    std::unique_ptr<std::atomic<bool>[]> replacementAutomationReads;
+    struct EffectRestore {PlaybackBindings::Plugin binding;bool pending=true;};
+    std::vector<EffectRestore> effectRestores;
+    bool automationBindingsAdopted=false,changedEffectBindings=false;
     std::vector<Delta> deltas; // Sorted by stable runtime ID; compiled off the audio thread.
     std::vector<Interval> intervals; // Balanced implicit tree, sorted by start.
     struct Source {
-        std::size_t channel;Channel descriptor;std::unique_ptr<IInstrument> instrument;IInstrument *previous=nullptr;bool previousFailed=false;
+        std::vector<Vst3OutputIdentity> previousAdditionalOutputs;
+        std::size_t channel;Channel descriptor;std::unique_ptr<IInstrument> instrument;IInstrument *previous=nullptr;bool previousFailed=false,previousQuiesced=false;
+        bool sf2AuditionControlsCarried=false;
+        bool tempoAuditionPrepared=false; // Retains the input clock and staged controls across adoption.
+        bool tempoAuditionCarry=false; // A single audition render feeds both sides of the crossfade.
+        std::unique_ptr<IInstrument> outgoingTempoWorkspaces; // Privately prepared for a different waveform.
+        struct ControllerCheckpoint {
+            std::size_t consumed=0;
+            MidiControlAddress address;
+            std::vector<std::uint8_t> state;
+        };
+        std::array<std::vector<ControllerCheckpoint>,16> restartControllers;
+        bool preparePresetControllers=false; // Ordinary live VST3 preset replacement.
+        std::optional<std::uint64_t> replayFrame;
         std::shared_ptr<PreparedPluginSource> native;
+        std::vector<PluginInputBus> restartInputs; // Bound input layout for a plugin restart.
+        struct DirectShadowBinding {
+            const IInstrument *retiring,*incoming;
+            std::uint32_t retiringLatency,incomingLatency;
+            std::uint64_t retiringEditRevision,incomingEditRevision;
+        };
+        std::optional<DirectShadowBinding> directShadowBinding;
+        bool capturedRestartState=false; // Descriptor state was captured from the outgoing instance.
+        std::shared_ptr<PreparedProgramPosition> manualMirror; // Old storage retires with this source update.
         std::vector<int> routes; // New resolved routes; becomes old routes during audio adoption.
+        std::uint32_t delayFrames=0;
+        unsigned previousRestartDrain=0,previousRestartPadding=0; // Audio owner, after source handoff.
+        unsigned primedFadeFrames=0; // Valid compensated old PCM after the primed adoption point.
+        std::uint64_t primedReadRevision=0;
+        std::uint64_t delayHistoryBytes=0;
         std::unique_ptr<std::array<LatencyDelay,32>> delays=std::make_unique<std::array<LatencyDelay,32>>();
         Source(std::size_t c,Channel d,std::unique_ptr<IInstrument> i,std::shared_ptr<PreparedPluginSource> n={}):channel(c),descriptor(std::move(d)),instrument(std::move(i)),native(std::move(n)){}
         Source(Source &&)=default;
@@ -121,68 +401,391 @@ struct PlaybackPlanUpdate {
     };
     struct PreviousEvent {PlaybackEvent event;std::size_t index;};
     std::vector<PreviousEvent> previousSourceEvents;
+    struct PreviousMidiEvent {RenderPlan::MidiEvent event;std::size_t index;};
+    std::vector<PreviousMidiEvent> previousSourceMidi;
     std::vector<Source> sources; // Worker prepares; GUI reclaims after the audio transition.
-    std::uint32_t sourceMask=0;
+    std::uint32_t sourceMask=0,replaySourceMask=0;
+    std::uint32_t auditionReplayMask=0;
+    bool conflictsWithLiveControls(std::uint32_t live,std::uint32_t untracked) const noexcept {
+        const auto history=replaySourceMask|(linearProgramReplacement?(rebuiltLoopProgramMask|midiControlMask):0u);
+        return (live&history&(~auditionReplayMask|untracked))!=0;
+    }
+    bool primedSourceRestart=false; // All sources were replayed up to adoptionTime.
+    bool primedSourceReadChanged=false; // Audio invalidated the prepared automation history.
+    unsigned primedSourceRestartRetries=0;
+    bool preserveDirectShadows=false;
+    std::uint32_t tempoPreparationChanges=UINT32_MAX; // Score tracks whose prepared onsets must be retired.
+    std::uint32_t crossfadeSourceMask() const noexcept {return sourceMask&~programSourceReplacementMask;}
+    std::uint32_t programSourceReplacementMask=0;
+    bool linearProgramReplacement=false;
+    std::uint32_t unchangedLoopProgramMask=0;
     bool sourcesAdopted=false;
+    struct LiveProgramRouting {
+        std::array<std::uint8_t,32> outputOrder{};
+        std::array<int,32> auditionRoutes{};
+        std::uint32_t auditionOnlyOutputs=0;
+        std::uint64_t epoch=0;
+    };
+    std::optional<LiveProgramRouting> liveProgramRouting;
+    struct OutputRoutes {
+        std::size_t channel;
+        std::vector<int> resolved,document;
+        std::vector<std::uint32_t> documentIds;
+        std::vector<Vst3OutputIdentity> documentVst3Identities;
+        std::vector<Vst3OutputIdentity> additionalPorts,audioAdditionalPorts;
+        std::vector<LatencyDelay> additionalDelays;
+        std::uint64_t addedHistoryBytes=0;
+    };
+    std::vector<OutputRoutes> outputRoutes;
+    bool routesAdopted=false;
+    struct AuxiliarySources {struct Target{std::size_t input;int source;};std::size_t bus,slot;std::vector<Target> targets;std::vector<PluginInputRoute> document;};
+    std::vector<AuxiliarySources> auxiliarySources;
+    bool auxiliaryAdopted=false;
 };
 enum class PlaybackQueueResult {Queued,Busy,Unsafe,Stale};
+struct PluginRestartRequests {
+    std::uint32_t sources=0;
+    std::uint32_t replaySources=0; // Private playback receivers, not editable plugin instances.
+    std::array<std::uint32_t,33> effects{};
+    bool intersects(const PluginRestartRequests &other) const noexcept {
+        if ((sources|replaySources) & (other.sources|other.replaySources)) return true;
+        for (std::size_t bus=0; bus<effects.size(); ++bus)
+            if (effects[bus] & other.effects[bus]) return true;
+        return false;
+    }
+    void merge(const PluginRestartRequests &other) noexcept {
+        sources |= other.sources;
+        replaySources |= other.replaySources;
+        for (std::size_t bus=0; bus<effects.size(); ++bus)
+            effects[bus] |= other.effects[bus];
+    }
+    explicit operator bool()const noexcept{
+        return sources || replaySources || std::any_of(effects.begin(),effects.end(),[](auto slots){return slots!=0;});
+    }
+};
+struct ProgramRestartEdit {
+    std::uint32_t id;
+    double value;
+    bool read, flag;
+};
+struct ProgramRestartOverride {
+    std::uint32_t id;
+    double value;
+    bool hasValue;
+    std::uint64_t remainingFrames;
+    bool verifiedNonLane=false;
+};
+struct ProgramRestartEdits {
+    std::string channelId, asset;
+    int pluginIndex;
+    std::vector<ProgramRestartOverride> overrides;
+    std::vector<ProgramRestartEdit> edits;
+};
 RenderPlan compilePlayback(const Document &,double sampleRate,const PlaybackCancellation & = {});
+bool onlyTempoMapChanged(const Document &,const Document &);
 bool compatiblePlaybackDocuments(const Document &,const Document &);
 bool compatiblePlaybackUpdate(const Document &,const Document &,bool native=false); // Also permits prepared zero-latency builtins.
 std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChange(const Document &,const Document &,const PlaybackCompileContext &,bool loopBoundary=false,const PlaybackCancellation & = {});
 class AudioEngine {
     std::vector<std::unique_ptr<IInstrument>> instruments_;
+    std::unique_ptr<LivePluginProgramInput> livePrograms_;
+    std::vector<LatencyDelay> liveProgramDelays_; // Audio-owned audition compensation after preparation.
+    PlaybackPlanUpdate::LiveProgramRouting liveProgramRouting_;
+    std::uint32_t liveProgramLatencyBudget(std::size_t channel,const IInstrument &seed)const;
+    void prepareLiveProgramDelays(std::size_t channel,const LivePluginProgramInput &);
+    std::array<std::unique_ptr<TempoAuditionInput>,32> tempoAudition_;
+    std::array<std::optional<std::string>,32> liveProgramOrigins_;
+    std::vector<std::uint8_t> liveHistoryAccepted_;
+    bool liveProgramsPrimed_=false;
+    std::size_t liveProgramsChannel_=SIZE_MAX;
+    void adoptPluginInput(std::unique_ptr<LivePluginProgramInput>,std::size_t,std::uint32_t); // Control owner; ingress/audio detached.
+    std::shared_ptr<EngineProgramSources> programSources_; // Stable during playback; channel views are published inside the root.
+    std::uint32_t programSourceMask()const noexcept;
     std::vector<Channel> preparedChannels_;
     auto audioSources() noexcept {return std::span(audioInstruments_.data(),instruments_.size());}
     std::array<std::vector<int>,32> audioRoutes_;
+    std::array<std::vector<Vst3OutputIdentity>,32> additionalOutputPorts_,audioAdditionalOutputPorts_;
+    struct OutputRouteFade {int previous=-1;unsigned remaining=0,waitRemaining=0;};
+    std::array<std::array<OutputRouteFade,32>,32> outputRouteFades_{};
+    std::atomic<std::uint32_t> outputRouteFadeMask_{0};
     std::array<IInstrument *,32> audioInstruments_{}; // Audio owner; GUI never mutates these while processing.
     std::filesystem::path sourceRoot_,sourceOverride_;
     bool offline_=false;
     std::string overrideKind_,overrideAsset_;
     std::uint32_t sourceLatencyBudget_=0;
+    PrimaryLatencyHistory primaryHistory_; // Control owner, updated when a source transition is reclaimed.
+    struct SourceHistoryGrowth;
+    std::unique_ptr<SourceHistoryGrowth> sourceHistoryGrowth_;
+    std::atomic<SourceHistoryGrowth *> pendingSourceHistoryGrowth_{nullptr};
+    struct RestartStandby;
+    std::unique_ptr<RestartStandby> restartStandby_,spareRestartStandby_; // Control owner.
+    std::future<std::unique_ptr<RestartStandby>> restartStandbyBuild_;
+    std::array<std::unique_ptr<RestartStandby>,2> surgeRestartStandbys_; // Loaded only when preparing a larger isolated graph.
+    std::chrono::steady_clock::time_point restartStandbyDeadline_{};
+    bool reserveSecondRestartWorker_=false;
+    struct DirectVst3RestartReserve {
+        std::filesystem::path path;
+        int index=0;
+        std::unique_ptr<IInstrument> instrument;
+    };
+    std::optional<DirectVst3RestartReserve> directVst3RestartReserve_; // Metadata owner only.
+    bool directVst3RestartReserveEnabled_=false;
+    struct DirectVst3Shadow;
+    // Prepared stopped, then owned by the audio callback.
+    std::array<std::unique_ptr<DirectVst3Shadow>,32> directVst3Shadows_;
+    std::array<std::atomic<std::uint64_t>,32> directVst3ShadowFrames_{};
+    bool directVst3ShadowEnabled_=false,directVst3ShadowExtended_=false;
+    bool directVst3ShadowGraphEligible_=false;
+    bool directVst3ShadowPristine_=false; // The native instances have not processed yet.
+    void prepareDirectVst3RestartOpening(std::uint64_t startFrame);
+    // A restart burst can replace every instrument while earlier workers are
+    // still exiting. Keep one retirement slot per supported instrument track.
+    std::array<std::future<void>,std::tuple_size_v<decltype(audioInstruments_)>> retiringRestartWorkers_;
+    void retireRestartWorker(std::unique_ptr<IInstrument> &) noexcept;
+    // Keep stopped native receivers on their GUI owner until idle service.
+    static constexpr std::size_t maxSourceRestartCohort=4;
+    std::array<std::unique_ptr<IInstrument>,std::tuple_size_v<decltype(audioInstruments_)>> deferredNativeRestartRetirements_;
+    std::uint64_t nativeRestartRetirementsServiced_=0;
+    std::size_t nativeRestartRetirementPeak_=0;
+    std::size_t nativeRestartRetirementDepth() const noexcept;
+    bool nativeRestartRetirementHasRoom() const noexcept;
+    bool waitingForNativeRestartRetirement(std::size_t) const noexcept;
+    bool livePluginRestartNeedsService() const noexcept;
+    void collectRestartStandby();
+    std::unique_ptr<RestartStandby> takeRestartStandby();
+    void replenishRestartStandby(bool includeSpare=false);
+    struct RestartSourceCandidate;
+    struct RestartSourceSnapshot {
+        std::string state;
+        std::optional<std::uint64_t> projectEditWatermark;
+    };
+    static RestartSourceSnapshot captureSourceRestartSnapshot(IInstrument &,bool activateLatency=false);
+    enum class RestartWorkerLoad { Synchronous, PreferAsync, AsyncOnly };
+    std::array<std::unique_ptr<RestartSourceCandidate>,32> followingRestarts_; // Control owner.
+    bool waitingForFollowingRestart(std::size_t);
+    std::unique_ptr<RestartSourceCandidate> stageRestartSource(const Channel &,std::size_t,bool,bool,
+                                                              bool latencyOnly=false,
+                                                              std::optional<RestartSourceSnapshot> capturedState={},
+                                                              std::optional<std::uint64_t> quietFrame={},
+                                                              RestartWorkerLoad workerLoad=RestartWorkerLoad::Synchronous);
     std::filesystem::path sourceWorkerExecutable_;
     std::uint32_t sourceBridgeFrames_=512;
     std::array<std::vector<std::unique_ptr<IInstrument>>, 33> effects_;
+    std::array<std::array<IInstrument *,8>,33> audioEffects_{};
+    struct EffectReplacement;
+    std::unique_ptr<EffectReplacement> effectReplacement_;
+    std::atomic<EffectReplacement *> pendingEffectReplacement_{nullptr}, adoptedEffectReplacement_{nullptr};
+    struct EffectControlEdit {
+        std::size_t bus=0,slot=0;
+        std::uint32_t parameter=0;
+        double value=0;
+        std::uint64_t token=0,settleFrame=0;
+        bool pending=false;
+        const IInstrument *projectEditOwner=nullptr;
+        std::uint64_t projectEditSerial=0;
+    } effectControlEdit_; // Control owner.
+    // Low nine bits address a mixer slot. The serial prevents an old audio
+    // block from acknowledging a new edit of the same slot.
+    static constexpr std::uint64_t effectControlSlotMask=511;
+    std::uint64_t effectControlSerial_=0;
+    std::atomic<std::uint64_t> effectControlToken_{0},effectControlDry_{0};
+    void clearEffectControlEdit() noexcept;
+    bool stageEffectControlEdit(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value);
+    std::atomic<int> requestedEffectQuiescence_{-1}, acknowledgedEffectQuiescence_{-1}, drainedEffectQuiescence_{-1};
+    int audioQuiescedEffect_=-1;
+    std::atomic<int> sourceRestartRequest_{-1},sourceRestartAck_{-1};
+    std::uint64_t sourceRestartRequestedFrame_=0; // Control owner.
+    std::atomic<std::uint64_t> sourceRestartQuiescedFrame_{0},sourceRestartAdoptedFrame_{0};
+    int audioQuiescedSource_=-1; // The only source eligible for graph publication.
+    std::atomic<std::uint32_t> restartPreflightMask_{0}; // Audio owner publishes suspended sources.
+    std::atomic<std::uint32_t> restartNeedsNativeStopMask_{0}; // Audio released it; GUI still owes setProcessing(false).
+    bool stopReleasedNativeRestartSource(std::size_t) noexcept; // Control owner.
+    std::array<std::uint64_t,32> restartPreflightFrames_{};
+    std::uint32_t suspendedOrdinarySources_=0,suspendedOriginSources_=0; // Observed by the current audio callback.
+    struct ProgramOriginReplacement;
+    std::unique_ptr<ProgramOriginReplacement> programOriginReplacement_;
+    std::atomic<ProgramOriginReplacement *> pendingProgramOrigin_{nullptr}, completedProgramOrigin_{nullptr};
+    ProgramOriginReplacement *drainingProgramOrigin_=nullptr; // Audio owner after adoption.
+    void adoptProgramOriginReplacement()noexcept;
+    void finishProgramOriginReplacement(bool stopped=false)noexcept;
+    void reclaimProgramOriginReplacement(bool stopped=false);
+    std::array<unsigned,32> sourceRestartDrainRemaining_{}; // Audio owner; bounded by each old source latency.
+    bool audioSourceQuiesced(std::size_t channel) const noexcept {
+        return channel<32 && (audioQuiescedSource_==int(channel) ||
+            (restartPreflightMask_.load(std::memory_order_relaxed)&(std::uint32_t(1)<<channel)));
+    }
+    struct RestartPreviewControls {
+        std::array<MidiCCMessage,256> values{};
+        std::array<bool,16> damper{},sostenuto{};
+        std::size_t count=0;
+        bool overflow=false;
+        void remember(MidiCCMessage) noexcept;
+        void forget(unsigned midiChannel) noexcept;
+        void clear() noexcept {count=0;overflow=false;damper.fill(false);sostenuto.fill(false);}
+    };
+    std::array<RestartPreviewControls,32> restartPreviewControls_{};
+    void rememberRestartPreviewControl(std::size_t track,unsigned midiChannel,unsigned cc,unsigned value,bool program)noexcept;
+    void setRestartPreviewSostenuto(std::size_t track,unsigned midiChannel,bool down)noexcept;
+    bool effectQuiesced(std::size_t bus,std::size_t slot)const noexcept {
+        return audioQuiescedEffect_==int(bus*8+slot);
+    }
+    void reclaimEffectReplacement(bool stopped=false);
+    void adoptEffectReplacement() noexcept;
+    struct PreparedEffectBypasses;
+    std::unique_ptr<PreparedEffectBypasses> effectBypasses_;
+    std::array<std::array<std::atomic<bool>,8>,33> effectEnabled_{};
     std::vector<std::vector<PluginSlot>> preparedEffects_;
     RenderPlan plan_;
     std::unique_ptr<std::atomic<bool>[]> pluginAutomationReads_;
+    std::atomic<bool> automationBindingTransition_{false};
     std::array<std::atomic<bool>,32> nativeTouchReads_{};
+    std::array<std::atomic<std::uint64_t>,32> sourceReadRevisions_{};
     std::array<std::array<std::atomic<bool>,8>,33> effectTouchReads_{};
     std::array<std::array<std::uint32_t,8>,33> effectInputLatency_{};
+    struct PreparedAuxInput {std::size_t input=0;int source=0,previousSource=0;LatencyHistoryTap delay;unsigned waitRemaining=0,fadeRemaining=0;std::array<float,512> audio{};};
+    struct PreparedAuxiliaryInputs {
+        std::array<std::array<float,512>,33> taps{};
+        std::array<std::vector<float>,33> history;
+        std::size_t historyFrames=256,writeFrame=0;
+        LatencyHistoryWindow historyWindow; // Audio-owner; excludes full-block padding.
+        std::array<std::array<std::vector<PreparedAuxInput>,8>,33> routes;
+    };
+    std::unique_ptr<PreparedAuxiliaryInputs> auxiliaryInputs_;
+    std::atomic<bool> auxiliaryInputError_{false},auxiliaryRouteFading_{false};
+    std::size_t auxiliaryRouteFadeCount_=0; // Audio owner; routes share source-aligned history.
+    void prepareAuxiliaryInputs(const Document &,const LatencyLayout &);
+    static void initializeAuxiliaryHistory(PreparedAuxiliaryInputs &,std::uint32_t maxDelay,std::size_t buses);
+    struct EffectAutomationParameter {
+        std::atomic<bool> read{true};
+        std::atomic<double> manual{0};
+        bool latencyControl=false;
+        double observedManual=0,automationValue=0; // Audio owner while playing.
+    };
+    struct EffectAutomationReads {
+        std::vector<std::uint32_t> parameters;
+        std::unique_ptr<EffectAutomationParameter[]> values;
+    };
+    std::array<std::array<EffectAutomationReads,8>,33> effectAutomationReads_;
+    EffectAutomationParameter *effectAutomationParameter(std::size_t bus,std::size_t slot,std::uint32_t parameter) noexcept;
+    void restoreEffectAutomationParameter(PlaybackPlanUpdate::EffectRestore &) noexcept;
     std::array<std::array<std::atomic<bool>,9>,33> eqAutomationReads_{};
     std::array<std::uint32_t,33> eqInputLatency_{};
     using PlanUpdate=PlaybackPlanUpdate;
     std::shared_ptr<const PlaybackBindings> playbackBindings_;
+    std::shared_ptr<const PreparedMidiPlayback> playbackMidi_;
+    // Low bits reject replay; high bits require a VST3 controller replay.
+    std::atomic<std::uint64_t> restartMidiCompatibility_{UINT32_MAX};
+    bool canQuiesceOrdinarySource(std::size_t channel) const noexcept;
+    void setPlaybackMidi(std::shared_ptr<const PreparedMidiPlayback>) noexcept;
     std::atomic<std::uint64_t> playbackGeneration_{0};
+    std::shared_ptr<PlaybackCursorMailbox> renderCursor_=std::make_shared<PlaybackCursorMailbox>();
+    std::uint64_t renderEpoch_=0,playbackPlanRevision_=0;
+    std::optional<Sf2LoopHistory> sf2RecordingLoopStart_;
+    bool activePlanHasCompletedSf2Loop_=false; // Audio owner.
+    std::array<PlaybackCompileContext::Sf2LoopPlan,16> retiredSf2LoopPlans_; // Control owner.
+    std::size_t nextRetiredSf2LoopPlan_=0;
+    friend struct PlaybackCursorEngineTestAccess;
+    struct PlanCursors {std::size_t note,midi;};
+    void adoptPlaybackPlan(PlanUpdate &,std::optional<PlanCursors> replayCursors={}) noexcept;
+    void applyPlaybackRoutes(PlanUpdate &) noexcept;
+    bool recordSf2LoopPlanChange(PlanUpdate &,std::optional<PlanCursors>) noexcept;
+    void publishSf2TailSnapshot(std::size_t channel,Sf2Instrument &,std::uint64_t generation) noexcept;
+    void recordSf2LoopOpening() noexcept;
+    void recordSf2LoopCompletion() noexcept;
+    std::uint64_t tempoAuditionRevision_=0; // Source/input lifetime, independent of note-plan edits.
+    std::uint64_t tempoPreparationRevision_=0; // Audio-owned plan revision; loops keep it stable.
+    std::array<std::uint64_t,32> tempoTrackRevisions_{};
+    void invalidateTempoPreparation(std::uint32_t tracks=UINT32_MAX) noexcept {
+        ++tempoPreparationRevision_;
+        for(std::size_t ch=0;ch<tempoTrackRevisions_.size();++ch)
+            if(tracks&(std::uint32_t(1)<<ch))tempoTrackRevisions_[ch]=tempoPreparationRevision_;
+    }
+    std::uint64_t sf2ReplayFrame_=0;
+    std::uint32_t historyReplayMask_=0,sf2NoteReplayMask_=0;
+    std::atomic<std::uint32_t> sourcePreviewControlMask_{0},untrackedAuditionMask_{0};
+    Sf2ReplayOrigin sf2ReplayOrigin_=Sf2ReplayOrigin::Linear;
+    bool cursorRunning_=false;
+    PlaybackCursorMode lastCursorMode_=PlaybackCursorMode::Unprepared;
+    void publishRenderCursor(std::uint32_t frames,bool running) noexcept;
     std::atomic<PlanUpdate *> pendingPlan_{nullptr}, retiredPlan_{nullptr};
+    std::atomic<PlanUpdate *> missedPrimedSourceRestart_{nullptr};
     std::atomic<bool> automationError_{false};
+    PluginRestartRequests pendingPluginRestarts_; // Control owner, until handled or the graph is replaced.
     std::atomic<bool> planRejected_{false}, planUpdateBusy_{false};
     void clearPlanUpdates() noexcept; // Audio device must be stopped.
-    void reclaimPlaybackUpdate(PlanUpdate *) noexcept; // GUI owner; adopted source ownership handoff.
+    void reclaimPlaybackUpdate(PlanUpdate *,bool duringPlayback=false) noexcept; // GUI owner.
+    void installProgramSourceReplacement(PlanUpdate &) noexcept;
+    PlanUpdate *automationTransition_=nullptr; // Audio owner until delayed input for the old curves drains.
+    std::uint64_t automationTransitionStart_=0;
     PlanUpdate *sourceTransition_=nullptr; // Audio owner until all old-source rendering completes.
     unsigned sourceFadeCursor_=0;
-    std::uint64_t sourceOldEvent_=0;
+    std::uint64_t sourceOldEvent_=0,sourceOldMidiEvent_=0;
     bool sourceHadAudio_=false;
     std::atomic<bool> sourceProcessingError_{false},previousSourceError_{false};
     std::atomic<std::uint32_t> sourceTransitionMask_{0};
     struct RetiredSourceState {Channel before,after;std::string state,error;};
     std::vector<RetiredSourceState> retiredSourceStates_;
+    std::uint32_t replacedRestartOwners_=0; // Control owner, after successful source adoption.
     bool retirementStateLost_=false;
     std::uint64_t sourceWaitFrames_=0,renderedFrames_=0;
     bool collectPlaybackDeltas(const PlanUpdate &,std::size_t &) noexcept;
     NoteReadiness sourcesReady(PlanUpdate &) noexcept;
+    bool stageSourceReplayAudition(PlanUpdate::Source &) noexcept;
     void installSources(PlanUpdate &) noexcept;
-    void finishSourceTransition() noexcept;
+    void finishSourceTransition(std::uint64_t frame) noexcept;
     void dispatchPreviousSource(const PlaybackEvent &);
-    struct LivePreview {std::uint64_t id=0,first=0;double hz=440,velocity=.8,pressure=-1,brightness=-1;std::size_t channel=0;std::uint64_t pitchFrame=0;double frequencySeconds=0;
+    struct LivePreview {std::uint64_t id=0,first=0;double hz=440,velocity=.8,pressure=-1,brightness=-1;std::size_t channel=0;std::uint64_t pitchFrame=0;double frequencySeconds=0;unsigned midiChannel=0;bool mpeMember=false,released=false,sostenutoCaptured=false;
         NotePlaybackHistory historyAt(std::uint64_t at,double rate) const noexcept {return {double(at-first)/rate,frequencySeconds+hz*double(at-pitchFrame)/rate};}
     };
     std::unique_ptr<std::array<LivePreview,256>> livePreview_=std::make_unique<std::array<LivePreview,256>>();
     std::unique_ptr<std::array<std::size_t,8192>> liveEditScratch_=std::make_unique<std::array<std::size_t,8192>>();
-    bool reconcilePlayback(const PlanUpdate &) noexcept;
+    bool reconcilePlayback(PlanUpdate &, std::uint32_t restartingSources, bool deferUnchangedBoundary) noexcept;
+    bool primeSourceRestart(PlanUpdate &,const PlanUpdate::AdoptionTime *resume=nullptr);
+    void retryPrimedSourceRestart();
+    bool advancePrimedSourceRestart(PlanUpdate &,const PlanUpdate::AdoptionTime &);
+    bool resetPrimedSourceRestart(PlanUpdate &);
+    bool sourceRestartReadsUnchanged(const PlanUpdate &) const noexcept;
+    bool canGrowSourceLatency(std::uint32_t) const noexcept;
+    bool prepareSourceHistoryGrowth(std::uint32_t growth,std::size_t restartChannel=SIZE_MAX);
+    void finishSourceHistoryGrowth() noexcept;
+    void reclaimSourceHistoryGrowth(bool stopped=false) noexcept;
+    void retargetSourceLatency(std::uint32_t growth,std::uint32_t replacedSources,std::uint32_t fade=64) noexcept;
+    void commitSourceLatencyGrowth(std::uint32_t,std::shared_ptr<const PlaybackBindings>) noexcept;
+    void adoptSourceLatencyGrowth(PlanUpdate &) noexcept;
+    bool retargetMidiPlayback(PlanUpdate &) noexcept;
+    NoteReadiness midiPitchReadiness(const PlanUpdate &) noexcept;
+    std::unique_ptr<std::array<MidiVoiceEdit,4096>> midiVoiceEdits_=std::make_unique<std::array<MidiVoiceEdit,4096>>();
+    std::array<std::size_t,33> midiVoiceEditOffsets_{};
+    std::unique_ptr<std::array<MidiControlEdit,4096>> midiControlEdits_=std::make_unique<std::array<MidiControlEdit,4096>>();
+    std::array<std::size_t,33> midiControlEditOffsets_{};
+    std::unique_ptr<std::array<PlaybackVoiceRef,128>> playbackVoiceScratch_=std::make_unique<std::array<PlaybackVoiceRef,128>>();
+    std::unique_ptr<std::array<std::size_t,8192>> controlIndexSet_=std::make_unique<std::array<std::size_t,8192>>();
+    std::unique_ptr<std::array<PlaybackTailEdit,4096>> playbackTailEdits_=std::make_unique<std::array<PlaybackTailEdit,4096>>();
+    std::array<std::size_t,33> playbackTailOffsets_{};
+    void applyPlaybackTailBatch(std::uint32_t skipMask=0) noexcept;
+    bool prepareMidiControlBatch(const PlanUpdate &) noexcept;
+    void applyMidiControlBatch(std::uint32_t skipMask=0) noexcept;
+    NoteReadiness prepareMidiVoiceBatch(const PlanUpdate &) noexcept;
+    void applyMidiVoiceBatch(std::uint32_t skipMask=0) noexcept;
+    bool stageSf2Restore(PlanUpdate &) noexcept;
+    bool cursorConsumed() const noexcept;
+
     void dispatchPlaybackEvent(const PlaybackEvent &);
+    void dispatchMidiEvent(const RenderPlan::MidiEvent &);
+    void restoreMidiNotes(const std::vector<PlaybackEvent> &,const std::vector<RenderPlan::MidiSnapshot> &,std::uint64_t);
 
     std::array<std::array<LatencyDelay,32>,32> sourceDelays_;
+    struct ProgramDelayChange {std::uint32_t remaining=0,target=0;};
+    std::array<ProgramDelayChange,32> programDelayChanges_{};
+    std::atomic<std::uint32_t> programDelayChangeMask_{0};
+    void advanceProgramDelayChanges(std::uint32_t frames) noexcept;
+    struct SourceRestartFade {
+        std::array<std::array<float,2>,32> last{};
+        unsigned remaining=0,additionalRemaining=0;
+        unsigned incomingWarm=0,incomingFade=0; // Resume envelope once the outgoing source has retired.
+        bool suspended=false,additionalGap=false;
+    };
+    std::array<SourceRestartFade,32> sourceRestartFades_{};
     std::array<LatencyDelay, 33> busDelays_,limiterDelays_;
     LatencyDelay inputDelay_;
     std::atomic<bool> monitorEnabled_{false},inputOnly_{false};
@@ -194,7 +797,8 @@ class AudioEngine {
     bool countInRender_=false,postroll_=false; // Audio-owner state; display remains at the cut.
     std::uint32_t masterLimiterLatency_=0;
     std::atomic<std::uint64_t> builtinTailFrames_{144000};
-    std::uint32_t latency_ = 0, automationLatency_ = 0;
+    std::atomic<std::uint32_t> latency_{0};
+    std::uint32_t automationLatency_ = 0;
     struct AtomicStrip {
         std::atomic<float> gain{1}, pan{0};
         std::atomic<bool> muted{false}, solo{false};
@@ -213,25 +817,91 @@ class AudioEngine {
         std::size_t channel = 0;
         bool on = false;
         unsigned expression = 0; // 0 note, 1 pressure, 2 brightness, 3 pitch.
+        unsigned midiChannel=0,controller=0;
+        std::uint64_t timestampNs=0; // steady_clock; zero requests the next audio boundary.
+        std::uint64_t parameterEpoch=0; // Input epoch for 7; playback generation for 14/15.
+        double memberValue=-1; // Separate raw member expression for actual MPE receivers.
+        std::uint64_t midiIngressSequence=0; // Audio-owned queue order, independent of driver time.
+        std::uint64_t midiTargetNs=0; // Lead-adjusted driver time before note gate ordering.
+        bool mpeMember=false;
     };
-    std::array<PreviewEvent, 256> previewQueue_{};
+    std::unique_ptr<std::array<PreviewEvent,256>> previewQueue_=std::make_unique<std::array<PreviewEvent,256>>();
     std::atomic<unsigned> previewWrite_{0}, previewRead_{0};
     std::atomic<bool> previewPanic_{false}, auditionOnly_{false};
-    void drainPreview() noexcept;
+    // Audio-owned storage fits a full batch from both 256-slot ingress queues.
+    using PendingPreviewStorage=std::array<PreviewEvent,512>;
+    std::unique_ptr<PendingPreviewStorage> pendingPreview_=std::make_unique<PendingPreviewStorage>();
+    // One bounded Write-arm transaction; queue owns access until execution or discard.
+    struct TimelineParameterBatch {std::array<std::pair<std::uint32_t,double>,512> values{};std::size_t count=0;};
+    std::unique_ptr<TimelineParameterBatch> timelineParameterBatch_=std::make_unique<TimelineParameterBatch>();
+    std::atomic<bool> timelineParameterBatchBusy_{false};
+    void releaseTimelineBatch(const PreviewEvent &e)noexcept {if(e.expression==16)timelineParameterBatchBusy_.store(false,std::memory_order_release);}
+    unsigned pendingPreviewFirst_=0,pendingPreviewCount_=0;
+    std::span<PreviewEvent> pendingPreviewEvents() noexcept {
+        return std::span(*pendingPreview_).subspan(pendingPreviewFirst_,pendingPreviewCount_);
+    }
+    void clearPendingPreview() noexcept;
+    std::uint64_t previewBlockNs_=0,previewBlockFrame_=0;
+    double previewBlockRate_=48000,previewDeviceFrameNs_=0,previewDevicePhaseNs_=0;
+    std::atomic<std::uint64_t> latePreviewEvents_{0},droppedPreviewEvents_{0};
+    std::atomic<std::uint64_t> inputParameterEpoch_{1},staleInputParameters_{0};
+    std::uint64_t inputParameterSinceNs_=0; // Control owner, set while callback is detached.
+    std::uint32_t nextPreviewFrames(std::uint32_t limit) const noexcept;
+    std::uint32_t framesUntilPreview(std::uint64_t timestampNs,std::uint32_t limit) const noexcept;
+    struct RealtimeMidi {
+        MidiMessageQueue queue;
+        MidiPerformance performance;
+        std::array<double,128> keyHz{};
+        std::array<std::uint64_t,16*128> lastGateNs{}; // Audio owner, one entry per wire channel and key.
+        std::size_t channel=0;
+        std::uint64_t leadNs=0,ingressSequence=0;
+        std::atomic<bool> cancel{false},failed{false},blocked{false};
+        std::atomic<std::uint64_t> received{0},dispatched{0},late{0},maxLatenessNs{0},rejectedNotes{0};
+        void clearTiming() noexcept {received=0;dispatched=0;late=0;maxLatenessNs=0;rejectedNotes=0;} // Producer detached, audio stopped.
+    };
+    std::unique_ptr<RealtimeMidi> realtimeMidi_=std::make_unique<RealtimeMidi>();
+    void insertPreview(PreviewEvent) noexcept;
+    void dispatchPreview(const PreviewEvent &) noexcept;
+    void dispatchRealtimeMidi(std::uint32_t,std::uint64_t inputOrder) noexcept;
+    void cancelRealtimeMidi(bool preservePrograms=false) noexcept;
+    void drainPreview(bool collect=false,bool flushStopped=false) noexcept;
+    std::size_t primePluginInputHistoryImpl(std::size_t,std::span<const PluginPresetControl>,bool,std::span<const std::uint64_t>,std::uint64_t);
 
     std::size_t event_ = 0;
+    std::size_t midiEvent_=0;
     std::size_t prefetchEvent_=0;
+    std::uint64_t prefetchLoopEnd_=UINT64_MAX;
+    std::array<std::optional<std::size_t>,32> pendingTempoPrefetch_{};
+    void resetPrefetchCursor(std::size_t next) noexcept {
+        prefetchEvent_=next;
+        prefetchLoopEnd_=UINT64_MAX;
+        pendingTempoPrefetch_.fill(std::nullopt);
+    }
+    struct LoopTempoPrefetch {
+        std::optional<std::pair<std::uint64_t,std::uint64_t>> key; // Plan revision and unfolded cycle.
+        std::array<std::size_t,32> offsets{}; // Offsets across loopHeld and this cycle's events.
+    };
+    std::array<LoopTempoPrefetch,8> loopTempoPrefetch_{};
     bool streamingSources_=false;
     std::string processingErrorReason_;
-    void prefetchSources();
+    void prefetchSources(unsigned callbackFrames);
     std::uint64_t position_ = 0, endFrame_ = 0,loopOffset_=0;
+    PlaybackAutomationClock automationClock_;
     std::atomic<std::uint64_t> capturePosition_{0};
     std::atomic<bool> midiLoopRecording_{false};
+    std::atomic<bool> midiLoopPublicationAllowed_{true};
     std::atomic<std::uint64_t> displayedPosition_{0};
     std::atomic<float> peak_{0};
-    std::atomic<bool> loop_{false}, finished_{false};
-    void renderSegment(float *, int);
-    void processAt(float *,std::uint32_t,std::uint64_t) noexcept;
+    // Bit 0 is the active mode. Explicit controls advance the other bits so
+    // a prepared range can only arm playback if no newer control supersedes it.
+    std::atomic<std::uint64_t> loopMode_{0};
+    std::atomic<bool> finished_{false};
+    MixerBusObserver *mixerBusObserver_=nullptr;
+    void renderSegment(float *, int, std::uint32_t stagedAutomationSources=0);
+    void claimObservedSourceQuiescence(std::uint32_t retiringRestartMask=0) noexcept;
+    bool beginRequestedSourceQuiescence() noexcept;
+    void allowRestartPreflight(bool nativeStopAvailable) noexcept;
+    void processAt(float *,std::uint32_t,std::uint64_t,PreviewClockBlock={},bool deferTimedUpdate=false) noexcept;
     MidiRecordingClock midiClock_;
     // Fixed history allocated once before processing; do not inflate stack-resident engines.
     std::unique_ptr<MidiRecordingClock> captureClock_=std::make_unique<MidiRecordingClock>();
@@ -242,36 +912,59 @@ class AudioEngine {
 
   public:
     std::uint64_t midiEventFirstTimestamp(bool unfolded=false) const noexcept {return (unfolded?*captureClock_:midiClock_).firstTimestamp();}
-    std::int64_t midiEventFrameAt(std::uint64_t ns,bool unfolded=false) const noexcept {return (unfolded?*captureClock_:midiClock_).frameAt(ns);}
-    std::uint32_t latencyFrames() const {
-        return latency_;
+    bool latestMidiCallback(PluginEventClock::Snapshot &result) const noexcept {
+        return midiClock_.latestBlock(result);
     }
+    std::int64_t midiEventFrameAt(std::uint64_t ns,bool unfolded=false,bool permitWait=false) const noexcept {
+        return (unfolded?*captureClock_:midiClock_).frameAt(ns,permitWait);
+    }
+    std::uint32_t latencyFrames() const {
+        return latency_.load(std::memory_order_acquire);
+    }
+    AudioEngine();
     ~AudioEngine();
     void setMetronome(bool enabled) {metronome_.store(enabled,std::memory_order_relaxed);}
     void beginCountIn(int bars,int numerator,int denominator); // Device stopped.
     std::uint64_t countInRemaining() const {return countInRemaining_.load(std::memory_order_relaxed);}
     bool queuePlaybackUpdate(const Document &before, const Document &after,bool loopBoundary=false);
-    PlaybackCompileContext playbackCompileContext() const {PlaybackCompileContext result{sampleRate_,playbackGeneration_.load(std::memory_order_relaxed),playbackBindings_,sourceRoot_,sourceOverride_,offline_,position(),overrideKind_,overrideAsset_,sourceLatencyBudget_,sourceWorkerExecutable_};result.bridgeFrames=sourceBridgeFrames_;return result;} // GUI owner.
+    PlaybackCompileContext playbackCompileContext() const {PlaybackCompileContext result{sampleRate_,playbackGeneration_.load(std::memory_order_relaxed),playbackBindings_,sourceRoot_,sourceOverride_,offline_,position(),overrideKind_,overrideAsset_,sourceLatencyBudget_,sourceWorkerExecutable_};result.bridgeFrames=sourceBridgeFrames_;result.primaryHistory=primaryHistory_;result.programMask=programSourceMask();result.sourcePreviewControlMask=sourcePreviewControlMask_.load(std::memory_order_acquire);result.untrackedAuditionMask=untrackedAuditionMask_.load(std::memory_order_acquire);result.midi=playbackMidi_;result.renderCursor=renderCursor_;result.retiredSf2LoopPlans=retiredSf2LoopPlans_;for(std::size_t i=0;i<instruments_.size();++i)if(auto *source=renderInstrument(i)){result.sourceOutputs[i]=source->outputBusInfo();if(result.sourceOutputs[i].empty() && source->outputBusCount()==1)result.sourceOutputs[i].push_back({0,"Main",2,true,false});}for(std::size_t bus=0;bus<effects_.size();++bus)for(std::size_t slot=0;slot<effects_[bus].size();++slot)if(effects_[bus][slot])result.effectInputs[bus][slot]=effects_[bus][slot]->inputBusInfo();return result;} // GUI owner.
+    std::optional<PlaybackCursorSnapshot> playbackCursorSnapshot() const noexcept {return renderCursor_->read();}
     PlaybackQueueResult queueCompiledPlayback(std::unique_ptr<PlaybackPlanUpdate> &,std::uint64_t generation); // GUI owner; never compiles.
     bool hasUnappliedPlaybackUpdate(bool sourcesOnly=false) const noexcept {const auto *p=pendingPlan_.load(std::memory_order_acquire);return p && (!sourcesOnly || p->sourceMask!=0);}
-    bool playbackUpdatePending() const noexcept {return planUpdateBusy_.load(std::memory_order_acquire);}
+    bool playbackUpdatePending() const noexcept {return pendingSourceHistoryGrowth_.load(std::memory_order_acquire) || planUpdateBusy_.load(std::memory_order_acquire) || programDelayChangeMask_.load(std::memory_order_acquire)!=0 || outputRouteFadeMask_.load(std::memory_order_acquire)!=0 || auxiliaryRouteFading_.load(std::memory_order_acquire);}
     std::uint64_t playbackGeneration() const noexcept {return playbackGeneration_.load(std::memory_order_relaxed);}
-    void setMidiLoopRecording(bool enabled) noexcept {midiLoopRecording_.store(enabled,std::memory_order_relaxed);}
+    void setMidiLoopRecording(bool enabled) noexcept {
+        midiLoopPublicationAllowed_.store(enabled,std::memory_order_release);
+        midiLoopRecording_.store(enabled,std::memory_order_relaxed);
+    }
+    bool supportsPluginLoopPublication(std::size_t channel)const noexcept;
+    void deferMidiLoopPublication() noexcept {midiLoopPublicationAllowed_.store(false,std::memory_order_release);}
     std::uint64_t capturePosition() const noexcept {return capturePosition_.load(std::memory_order_relaxed);}
     bool takePlanRejection() {
         return planRejected_.exchange(false);
     }
-    void prepare(const Document &, const std::filesystem::path &asset, double sampleRate, bool offline = false, const std::filesystem::path &workerExecutable = {},std::uint32_t bridgeFrames=512);
+    void prepare(const Document &,const std::filesystem::path &asset,double sampleRate,bool offline=false,
+                 const std::filesystem::path &workerExecutable={},std::uint32_t bridgeFrames=512,
+                 bool protectDirectVst3Playback=false,
+                 std::uint32_t directVst3ProtectionFrames=directVst3PlaybackProtectionFrames,
+                 bool deferDirectVst3RestartOpening=false);
     void process(float *, std::uint32_t frames) noexcept;
     // Single audio owner. Input remains valid only for this call; dry capture is upstream.
-    void processInputAt(const float *input,unsigned channels,float *output,std::uint32_t frames,std::uint64_t clockNs) noexcept;
+    void processInputAt(const float *input,unsigned channels,float *output,std::uint32_t frames,
+                        std::uint64_t clockNs,PreviewClockBlock previewClock={}) noexcept;
     void setInputMonitor(bool enabled,int route,double gainDb) noexcept;
     void setInputOnly(bool enabled) noexcept {inputOnly_.store(enabled,std::memory_order_relaxed);}
     void beginPostroll() noexcept; // Audio owner: release held notes, suppress future events, retain DSP/PDC.
     void stopProcessing(); // Audio thread, no concurrent process.
-    void setLoop(bool x) {
-        loop_.store(x, std::memory_order_relaxed);
+    // Attach or detach with the device stopped. Samples are valid only for capture().
+    void attachMixerBusObserver(MixerBusObserver *observer) noexcept {mixerBusObserver_=observer;}
+    void setLoop(bool x);
+    std::uint64_t loopModeToken() const noexcept {return loopMode_.load(std::memory_order_relaxed);}
+    bool loopEnabled(std::memory_order order=std::memory_order_relaxed) const noexcept {return (loopMode_.load(order)&1)!=0;}
+    void cancelLoopActivation(std::uint64_t token) noexcept {
+        loopMode_.compare_exchange_strong(token,token+2,std::memory_order_relaxed);
     }
+    IInstrument *renderInstrument(std::size_t) const noexcept; // Playback metadata; instrument() remains the editable preset.
     std::uint64_t position() const {
         return displayedPosition_.load(std::memory_order_relaxed);
     }
@@ -282,13 +975,63 @@ class AudioEngine {
         return peak_.load(std::memory_order_relaxed);
     }
     void reset();
+    std::vector<ProgramRestartEdits> captureProgramRestartEdits() const; // Device stopped, before reset.
+    void restoreProgramRestartEdits(std::span<const ProgramRestartEdits>); // Device stopped, after seek.
     void releasePrepared(); // Owner thread, audio device stopped; retain document state externally.
-    void seek(std::uint64_t frame); // Device must be stopped.
+    void seek(std::uint64_t frame,unsigned openingFrames=256); // Device must be stopped.
     void updateMix(const Document &);
-    void captureStates(Document &);
+    void captureStates(Document &,bool preserveRestartRoutes=false,const PluginRestartRequests *requests=nullptr,
+                       bool requireStableGraph=false,std::uint32_t *changedLayouts=nullptr);
     void captureUnchangedStates(Document &,const Document &baseline);
+    bool queueEffectReplacement(std::size_t bus,std::size_t slot,PluginSlot &replacement,
+                                PluginSlot *mirror=nullptr,bool requireConfigurationChange=false,
+                                bool stateFromQuiescedEffect=false);
+    bool canCarryLiveProgramInput(std::size_t channel) const noexcept;
+    bool requestSourceQuiescence(std::size_t channel);
+    bool sourceReadyForRestartCapture(std::size_t channel)const noexcept;
+    bool waitingForSourceRestartStandby(std::size_t channel); // Control owner.
+    void setDirectVst3RestartReserve(bool enabled) noexcept {directVst3RestartReserveEnabled_=enabled;} // Before prepare.
+    void setDirectVst3ShadowCover(bool enabled,bool extend=false) noexcept {
+        directVst3ShadowEnabled_=enabled;directVst3ShadowExtended_=enabled && extend;
+    } // Stopped control owner, before prepare.
+    std::uint64_t directVst3ShadowFrames() const noexcept;
+    std::uint64_t directVst3ShadowFrames(std::size_t channel) const noexcept;
+    struct SourceRestartTiming {
+        double captureMs=0, instanceMs=0, prepareMs=0;
+        IsolatedStartupTiming worker{};
+        Vst3RestartPreparationTiming directVst3{};
+        std::size_t channel=SIZE_MAX;
+        std::uint64_t requestFrame=0, quiescedFrame=0, prepareStartFrame=0, publishFrame=0, queueFrame=0;
+        std::optional<std::uint64_t> primedFrame;
+        bool preparedDuringPreviousHandoff=false;
+        bool preloadedWorker=false;
+        bool preloadedDirectVst3=false;
+        bool cachedDirectVst3Automation=false;
+        double automationMetadataMs=0;
+            bool initializedFromActivatedState=false;
+    };
+    bool prepareNativeRestartGroup(const Document &,std::size_t primary,std::uint32_t requested,bool measure);
+    void preloadIsolatedRestartGroup(const Document &,std::size_t primary,std::uint32_t requested,bool measure);
+    void stageFollowingSourceRestart(const Document &,std::uint32_t requested,bool measure,
+                                     std::size_t justQueued=SIZE_MAX);
+    // Only the control owner that tracks the installed document may request
+    // reuse of its prepared score. Otherwise compile the supplied baseline.
+    bool queueSourceRestart(const Document &before,Document &after,std::size_t channel,
+                            SourceRestartTiming *timing=nullptr,bool requireConfigurationChange=false,
+                            bool anotherPluginWaiting=false,bool latencyOnly=false,std::uint32_t followingSources=0,
+                            std::uint32_t *publishedSources=nullptr,std::span<SourceRestartTiming> timings={},
+                            bool usePreparedScore=false);
+    bool sourceRestartHistoryPending(std::size_t channel) const noexcept;
+    std::uint64_t sourceRestartAdoptedFrame() const noexcept {
+        return sourceRestartAdoptedFrame_.load(std::memory_order_acquire);
+    }
+    bool requestEffectQuiescence(std::size_t bus,std::size_t slot);
+    bool effectReadyForRestartCapture(std::size_t bus,std::size_t slot)const noexcept;
+    bool effectRestartAudioDrained(std::size_t bus,std::size_t slot)const noexcept;
+    bool effectReplacementPending()const noexcept{return bool(effectReplacement_);}
+    bool programOriginRestartPending()const noexcept{return bool(programOriginReplacement_);}
     void preserveRetiredSourceStates(History &,Document &,std::string &error);
-    bool takePreviousSourceError(){return previousSourceError_.exchange(false);}
+    bool takePreviousSourceError();
     bool sourceMatches(std::size_t,const Channel &) const; // Stopped; preserve explicit state edits.
     // Main thread; prepare/rebuild requires the device to be stopped.
     bool setNativeTouchReadGuard(std::size_t channel, bool enabled);
@@ -298,10 +1041,18 @@ class AudioEngine {
     std::uint32_t eqInputLatencyFrames(std::size_t bus) const {return bus<busCount_?eqInputLatency_[bus]:0;}
     std::uint32_t effectInputLatencyFrames(std::size_t bus,std::size_t slot) const {return bus<busCount_ && slot<8?effectInputLatency_[bus][slot]:0;}
     bool setEffectParameterAutomationRead(std::size_t bus,std::size_t slot,std::uint32_t parameter,bool enabled);
+    bool editLiveEffectParameter(std::size_t bus,std::size_t slot,const PluginParameter &,double value);
+    bool settleEffectControlEdit(bool deviceStopped=false);
+    bool queueEffectEditorParameter(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value,bool deviceStopped);
+    bool effectControlEditPending() const noexcept {return effectControlEdit_.pending;}
+    void rememberEffectManualParameter(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value) noexcept;
+    bool restoreEffectManualLive(std::size_t bus,std::size_t slot,std::uint32_t parameter);
     bool setParameterAutomationRead(std::size_t channel, std::uint32_t parameter, bool enabled);
     void mainThreadTick();
     bool takePluginStateDirty();
-    bool takePluginRestartRequest();
+    PluginRestartRequests observePluginRestartRequests(); // Collect without losing the notification for recovery.
+    PluginRestartRequests takePluginRestartRequests();
+    bool takePluginRestartRequest(){return bool(takePluginRestartRequests());}
     bool takePluginProcessingError();
     const std::string &processingErrorReason() const {return processingErrorReason_;}
     IInstrument *instrument(std::size_t i) {
@@ -312,13 +1063,75 @@ class AudioEngine {
                                                                     : nullptr;
     }
     bool previewNote(std::uint64_t id, std::size_t channel, double hz, double velocity,
-                     bool on) noexcept;
-    bool previewPitch(std::uint64_t id,std::size_t channel,double hz) noexcept;
-    bool previewExpression(std::uint64_t id,std::size_t channel,double value,bool brightness) noexcept;
+                     bool on,unsigned midiChannel=0,std::uint64_t timestampNs=0,bool mpeMember=false) noexcept;
+    bool previewControlChange(std::size_t channel,unsigned midiChannel,unsigned controller,unsigned value,std::uint64_t timestampNs=0,std::uint64_t inputOrder=0) noexcept;
+    bool previewProgramChange(std::size_t channel,unsigned midiChannel,unsigned program,std::uint64_t timestampNs=0,std::uint64_t inputOrder=0) noexcept;
+    // GUI producer. Capture the epoch before editing; zero means no attached input session.
+    std::uint64_t pluginInputParameterEpoch(std::size_t channel)const noexcept;
+    bool pluginInputSourceMatches(std::size_t channel,const Channel &source)const noexcept {
+        return channel<preparedChannels_.size() && preparedChannels_[channel].id==source.id && preparedChannels_[channel].kind==source.kind && preparedChannels_[channel].asset==source.asset && preparedChannels_[channel].preset==source.preset;
+    }
+    bool supportsLiveParameterInput(std::size_t channel,std::uint32_t id)const noexcept;
+    bool pluginRestartNeedsService()const noexcept; // Control owner.
+    bool deferredNativeRestartRetirementPending() const noexcept; // Control owner.
+    std::uint64_t nativeRestartRetirementsServiced() const noexcept {return nativeRestartRetirementsServiced_;}
+    std::size_t nativeRestartRetirementPeak() const noexcept {return nativeRestartRetirementPeak_;}
+    std::size_t nativeRestartRetirementCapacity() const noexcept {return deferredNativeRestartRetirements_.size();}
+    std::uint32_t takeReplacedRestartOwners() noexcept; // Control owner.
+    bool linearRestartNeedsService()const noexcept;
+    bool linearPlaybackRestartPending()const noexcept;
+    bool hasPreparedProgramSource(std::size_t channel)const noexcept;
+    bool hasPreparedProgramSources() const noexcept {return programSourceMask()!=0;}
+    bool previewTimelineParameter(std::size_t channel,std::uint32_t id,double value,bool hold,std::uint64_t timestampNs=0)noexcept;
+    bool previewTimelineParameters(std::size_t channel,std::span<const std::pair<std::uint32_t,double>> values)noexcept;
+    bool previewTimelineRead(std::size_t channel,std::uint32_t id,bool enabled,std::uint64_t timestampNs=0)noexcept;
+    bool previewPluginInputParameter(std::size_t channel,std::uint32_t id,double value,std::uint64_t epoch,std::uint64_t timestampNs=0)noexcept;
+    std::uint64_t staleInputParameters()const noexcept{return staleInputParameters_.load(std::memory_order_relaxed);}
+    bool previewPitch(std::uint64_t id,std::size_t channel,double hz,std::uint64_t timestampNs=0) noexcept;
+    bool previewMpeMasterExpression(std::size_t channel,unsigned source,double value,bool brightness)noexcept;
+    bool previewMpeMasterPitch(std::size_t channel,unsigned source,double cents)noexcept;
+    bool previewMidiPhysicalRelease(std::uint64_t id,std::size_t channel)noexcept;
+    bool previewMidiPedal(std::size_t channel,unsigned source,unsigned cc,unsigned value)noexcept;
+    bool previewExpression(std::uint64_t id,std::size_t channel,double value,bool brightness,std::uint64_t timestampNs=0,double memberValue=-1) noexcept;
+    // Both audio callback and driver sink must be stopped/detached during configuration.
+    void configureMidiInput(std::size_t,const std::array<double,128> &,const MidiPerformance &,unsigned leadFrames);
+    std::size_t primePluginInputHistory(std::size_t,std::span<const PluginPresetControl>,bool preserveHistory=false); // Control owner, device stopped; returns skipped count.
+    std::size_t primePluginInputDeviceHistory(std::size_t,std::span<const PluginInputDeviceControl>,std::uint64_t deviceSession); // Exact history and accepted/rejected device receipts.
+    PluginInputContinuation capturePluginInputContinuation(std::size_t,bool flushQueued=false); // Control owner, ingress/audio detached; optionally settle accepted queued input without advancing transport.
+    void primePluginInputContinuation(std::size_t,const PluginInputContinuation &); // Transactional candidate; explicitly chosen plugin track.
+    bool pluginInputPrimed(std::size_t channel)const noexcept{return liveProgramsPrimed_ && liveProgramsChannel_==channel && livePrograms_ && livePrograms_->accepting();}
+    std::span<const std::uint8_t> acceptedPluginInputHistory()const noexcept{return liveHistoryAccepted_;}
+    bool enqueueMidiInput(const MidiStampedMessage &) noexcept; // Independent driver producer.
+    bool invalidatePluginInputHistory(std::size_t channel,const char *reason); // Control owner; callback performs scoped cancellation.
+    void cancelMidiInput() noexcept {realtimeMidi_->cancel.store(true,std::memory_order_release);}
+    bool takeMidiInputFailure() noexcept {return realtimeMidi_->failed.exchange(false,std::memory_order_acq_rel);}
+    bool supportsLiveProgramInput(std::size_t channel)const noexcept{return livePrograms_ && channel==liveProgramsChannel_ && livePrograms_->supportsPrograms();}
+    bool supportsLiveControllerInput(std::size_t track,unsigned channel,unsigned cc)const noexcept{return livePrograms_ && track==liveProgramsChannel_ && livePrograms_->supportsController(channel,cc);}
+    bool journalsLiveControllerInput(std::size_t track,unsigned channel,unsigned cc) const noexcept;
+    std::optional<LivePluginProgramInput::Status> liveProgramInputStatus()const{return livePrograms_?std::optional(livePrograms_->status()):std::nullopt;}
+    struct TempoAuditionStatus {std::uint64_t delayFrames;bool waiting,failed;double sampleRate;};
+    std::optional<TempoAuditionStatus> tempoAuditionStatus(std::size_t channel)const noexcept {
+        if(channel>=tempoAudition_.size() || !tempoAudition_[channel] || !tempoAudition_[channel]->enabled())return {};
+        const auto &input=*tempoAudition_[channel];return TempoAuditionStatus{input.delayFrames(),input.waiting(),input.failed(),sampleRate_};
+    }
+
+    struct MidiInputTiming {std::uint64_t received,dispatched,late,maxLatenessNs,rejectedNotes;};
+    // Independent diagnostic counters; a live snapshot is not an atomic transaction.
+    MidiInputTiming midiInputTiming() const noexcept {
+        const auto &m=*realtimeMidi_;
+        return {m.received.load(std::memory_order_relaxed),m.dispatched.load(std::memory_order_relaxed),
+                m.late.load(std::memory_order_relaxed),m.maxLatenessNs.load(std::memory_order_relaxed),m.rejectedNotes.load(std::memory_order_relaxed)};
+    }
+    std::uint64_t latePreviewEvents() const noexcept {return latePreviewEvents_.load(std::memory_order_relaxed);}
+    std::uint64_t droppedPreviewEvents() const noexcept {return droppedPreviewEvents_.load(std::memory_order_relaxed);}
     void setAuditionOnly(bool value) {
         auditionOnly_.store(value, std::memory_order_relaxed);
     }
 
+    bool hasPreparedReverb(std::size_t i) const noexcept {return i<busCount_ && busEffects_[i].hasPreparedReverb();}
+    bool hasPreparedLimiter(std::size_t i) const noexcept {return i<busCount_ && busEffects_[i].hasPreparedLimiter();}
+    bool canUpdateLimiterLookahead(std::size_t bus,double ms) const noexcept {return bus<busCount_ && busEffects_[bus].canUpdateLimiterLookahead(ms);}
+    double activeLimiterLookaheadMs(std::size_t bus)const noexcept {return bus<busCount_?busEffects_[bus].activeLimiterLookaheadMs():0;}
     float limiterReduction(std::size_t i) const {return i<busEffects_.size()?busEffects_[i].limiterReduction():0;}
     float gainReduction(std::size_t i) const {
         return i < busEffects_.size() ? busEffects_[i].reduction() : 0;
@@ -332,5 +1145,6 @@ bool exportWav(const Document &, const std::filesystem::path &sf2,
                const std::filesystem::path &output, double sampleRate = 48000,
                const std::atomic<bool> *cancel = nullptr, double tailSeconds = 3,
                WavEncoding encoding = WavEncoding::Float32, bool automaticTail = false, double silenceThresholdDb = -100,
-               double silenceWindowSeconds = .5, MainThreadTasks *mainThreadTasks = nullptr, const std::filesystem::path &workerExecutable = {});
+               double silenceWindowSeconds = .5, MainThreadTasks *mainThreadTasks = nullptr, const std::filesystem::path &workerExecutable = {},
+               double fromBeat = 0, double toBeat = -1);
 } // namespace cw

@@ -1,0 +1,255 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+// Built-in file browser used when the platform has no native dialog.
+#include "core/Paths.h"
+#include "ui/AppShell.h"
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+namespace cw {
+using gui::Icon;
+using gui::Rect;
+FileDialogSpec fileDialogSpec(FileDialogKind kind) {
+    switch(kind) {
+    case FileDialogKind::AudioFile: return {false, false, {".wav", ".sf2", ".flac", ".ogg", ".mp3", ".aif", ".aiff"}, {}};
+    case FileDialogKind::PluginFile: return {false, false, {".clap", ".vst3"}, {}};
+    case FileDialogKind::RasterSfx: return {false,false,{".json",".jsonl"},{}};
+    case FileDialogKind::RasterToneBank: return {false,false,{".vstpreset",".xml",".bin",".json"},{}};
+    case FileDialogKind::ScaleFile: return {false, false, {".scl"}, {}};
+    case FileDialogKind::KeyboardMappingFile: return {false, false, {".kbm"}, {}};
+    case FileDialogKind::ScaleExport: return {true, false, {".scl"}, ".scl"};
+    case FileDialogKind::KeyboardMappingExport: return {true, false, {".kbm"}, ".kbm"};
+    case FileDialogKind::ProjectOpen: return {false, false, {".cwv"}, {}};
+    case FileDialogKind::ProjectSave: return {true, false, {".cwv"}, ".cwv"};
+    case FileDialogKind::ExportFile: return {true, false, {".wav", ".ogg", ".mp3", ".mid"}, ".wav"};
+    case FileDialogKind::SpectralWav: return {true, false, {".wav"}, ".wav"};
+    case FileDialogKind::SysExSave: return {true, false, {".syx"}, ".syx"};
+    case FileDialogKind::Folder: return {false, true, {}, {}};
+    }
+    return {};
+}
+namespace {
+std::string lower(std::string s) {
+    for(auto &c : s)c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+const char *dialogTitle(FileDialogKind kind) {
+    switch(kind) {
+    case FileDialogKind::AudioFile: return "Choose audio file";
+    case FileDialogKind::PluginFile: return "Choose plugin";
+    case FileDialogKind::RasterSfx: return "Import RasterTone SFX";
+    case FileDialogKind::RasterToneBank: return "Import RasterTone tone bank";
+    case FileDialogKind::ScaleFile: return "Import Scala .scl";
+    case FileDialogKind::KeyboardMappingFile: return "Import Scala .kbm";
+    case FileDialogKind::ScaleExport: return "Export Scala .scl";
+    case FileDialogKind::KeyboardMappingExport: return "Export Scala .kbm";
+    case FileDialogKind::ProjectOpen: return "Open .cwv";
+    case FileDialogKind::ProjectSave: return "Save as...";
+    case FileDialogKind::ExportFile: return "Export";
+    case FileDialogKind::SpectralWav: return "Save WAV";
+    case FileDialogKind::SysExSave: return "Save received SysEx";
+    case FileDialogKind::Folder: return "Choose folder";
+    }
+    return "";
+}
+Icon entryIcon(const std::filesystem::directory_entry &entry) {
+    const auto ext = lower(pathToUtf8(entry.path().extension()));
+    if(ext == ".vst3" || ext == ".clap")return Icon::Plugin;
+    if(entry.is_directory())return Icon::Folder;
+    if(ext == ".sf2")return Icon::SoundFont;
+    if(ext == ".cwv")return Icon::Note;
+    if(ext == ".scl" || ext == ".kbm")return Icon::Tuning;
+    if(ext == ".mid")return Icon::Midi;
+    return ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".aif" || ext == ".aiff" ? Icon::AudioFile : Icon::File;
+}
+} // namespace
+void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::filesystem::path &)> done) {
+    fileOverwrite_.reset();
+    fileRequest_.reset();
+    try {
+        if(auto native = fileChooser_(kind)) {
+            if(!native->empty())done(*native);
+            return;
+        }
+    } catch(const std::exception &e) {
+        status_ = e.what();
+        return;
+    }
+    fileRequest_ = FileRequest{kind, std::move(done)};
+    std::error_code error;
+    if(fileDirectory_.empty() || !std::filesystem::is_directory(fileDirectory_, error)) {
+        const char *home = std::getenv("HOME");
+        fileDirectory_ = home && *home ? pathFromUtf8(home) : base_;
+    }
+    fileName_.clear();
+    if(kind == FileDialogKind::ProjectSave && !projectPath_.empty())fileName_ = pathToUtf8(pathFromUtf8(projectPath_).filename());
+    fileSelection_ = -1;
+    fileScroll_ = 0;
+    refreshFileDialog();
+}
+void AppShell::refreshFileDialog() {
+    fileEntries_.clear();
+    fileError_.clear();
+    if(!fileRequest_)return;
+    const auto spec = fileDialogSpec(fileRequest_->kind);
+    std::error_code error;
+    for(std::filesystem::directory_iterator it(fileDirectory_, std::filesystem::directory_options::skip_permission_denied, error), end;
+        !error && it != end; it.increment(error)) {
+        const auto name = pathToUtf8(it->path().filename());
+        if(name.empty() || name[0] == '.')continue;
+        std::error_code typeError;
+        const bool directory = it->is_directory(typeError);
+        const auto ext = lower(pathToUtf8(it->path().extension()));
+        const bool bundle = ext == ".vst3";
+        if(directory && !(bundle && fileRequest_->kind == FileDialogKind::PluginFile)) {
+            fileEntries_.push_back(*it);
+            continue;
+        }
+        if(spec.folder)continue;
+        if(spec.extensions.empty() || std::find(spec.extensions.begin(), spec.extensions.end(), ext) != spec.extensions.end())
+            fileEntries_.push_back(*it);
+    }
+    if(error)fileError_ = error.message();
+    std::sort(fileEntries_.begin(), fileEntries_.end(), [](const auto &a, const auto &b) {
+        std::error_code e;
+        const bool da = a.is_directory(e) && a.path().extension() != ".vst3", db = b.is_directory(e) && b.path().extension() != ".vst3";
+        if(da != db)return da;
+        return lower(pathToUtf8(a.path().filename())) < lower(pathToUtf8(b.path().filename()));
+    });
+}
+void AppShell::fileDialogPanel() {
+    if(!fileRequest_)return;
+    auto complete = [&](const std::filesystem::path &path) {
+        auto done = std::move(fileRequest_->done);
+        fileRequest_.reset();fileOverwrite_.reset();fileName_.clear();
+        try {done(path);} catch(const std::exception &e) {status_ = e.what();}
+    };
+    if(fileOverwrite_) {
+        bool open = true, replace = false;
+        if(g().beginModal("overwrite-file", L("Replace existing file?"), 480, 160, &open)) {
+            const auto c = g().windowContent().shrink(12);
+            g().label(c.takeTop(24), L("This file already exists. Replace it?"));
+            g().label({c.x, c.y + 28, c.w, 24}, pathToUtf8(fileOverwrite_->filename()), g().theme().textDim);
+            gui::Row buttons({c.x, c.bottom() - 28, c.w, 24}, 6);
+            if(g().button(L("Cancel"), buttons.fromRight(86)))open = false;
+            replace = g().button(L("Replace"), buttons.fromRight(110), gui::ButtonStyle::Danger);
+            if(g().key(gui::Key::Escape))open = false;
+        }
+        g().endModal();
+        if(replace) {
+            const auto path = *fileOverwrite_;
+            complete(path);
+        } else if(!open)fileOverwrite_.reset();
+        return;
+    }
+    const auto spec = fileDialogSpec(fileRequest_->kind);
+    bool open = true;
+    std::optional<std::filesystem::path> chosen;
+    auto navigate = [&](const std::filesystem::path &folder) {
+        fileDirectory_ = folder;
+        fileSelection_ = -1;
+        fileScroll_ = 0;
+        refreshFileDialog();
+    };
+    if(g().beginModal("file-dialog", L(dialogTitle(fileRequest_->kind)), std::min(680.f, g().width() - 40), std::min(480.f, g().height() - 40), &open)) {
+        const auto &t = g().theme();
+        const Rect c = g().windowContent().shrink(10);
+        gui::Row top({c.x, c.y, c.w, 24}, 4);
+        if(g().iconButton("up", Icon::Up, top.next(24), false, L("Parent folder")) && fileDirectory_.has_parent_path())
+            navigate(fileDirectory_.parent_path());
+        if(g().iconButton("home", Icon::Home, top.next(24), false, L("Home folder"))) {
+            const char *home = std::getenv("HOME");
+            navigate(home && *home ? pathFromUtf8(home) : base_);
+        }
+        if(g().iconButton("resources", Icon::SoundFont, top.next(24), false, L("Bundled resources")))navigate(base_ / "resources");
+        std::string path = pathToUtf8(fileDirectory_);
+        if(g().textField("path", top.rest(), path, {}, true, true)) {
+            std::error_code error;
+            const auto target = pathFromUtf8(path);
+            if(std::filesystem::is_directory(target, error))navigate(target);
+            else fileError_ = L("Folder not found");
+        }
+        const float bottom = 64;
+        const Rect list{c.x, c.y + 30, c.w, c.h - 30 - bottom};
+        g().inset(list);
+        const float rowH = 22;
+        const auto origin = g().beginScroll("entries", list.shrink(1), float(fileEntries_.size()) * rowH + 4, fileScroll_);
+        const Rect visible = list.shrink(1);
+        for(std::size_t i = 0; i < fileEntries_.size(); ++i) {
+            const Rect row{origin.x + 2, origin.y + 2 + float(i) * rowH, visible.w - 14, rowH};
+            if(row.bottom() < visible.y || row.y > visible.bottom())continue;
+            const auto &entry = fileEntries_[i];
+            gui::Gui::Scope scope(g(), std::uint64_t(i));
+            const auto name = pathToUtf8(entry.path().filename());
+            std::error_code error;
+            const bool directory = entry.is_directory(error) && !(fileRequest_->kind == FileDialogKind::PluginFile && entry.path().extension() == ".vst3");
+            const auto press = g().behavior(g().id("entry"), row);
+            if(int(i) == fileSelection_) {g().dl().fill(row, t.selection);g().dl().fill({row.x, row.y, 2, row.h}, t.accent);}
+            else if(press.hovered)g().dl().fill(row, t.hover);
+            g().icon({row.x + 6, row.y + 4, 14, 14}, entryIcon(entry), directory ? t.accent : t.textDim);
+            g().label({row.x + 26, row.y, row.w - 120, row.h}, name, int(i) == fileSelection_ ? t.textBright : t.text);
+            if(!directory) {
+                const auto size = entry.file_size(error);
+                if(!error) {
+                    char text[32];
+                    if(size >= 1 << 20)std::snprintf(text, sizeof(text), "%.1f MB", double(size) / (1 << 20));
+                    else std::snprintf(text, sizeof(text), "%.0f KB", std::ceil(double(size) / 1024));
+                    g().label({row.right() - 90, row.y, 84, row.h}, text, t.textDim, t.smallFont, gui::Align::Right);
+                }
+            }
+            if(press.pressed) {
+                fileSelection_ = int(i);
+                if(!directory || spec.folder)fileName_ = name;
+            }
+            if(press.doubleClicked) {
+                if(directory)navigate(entry.path());
+                else chosen = entry.path();
+                break;
+            }
+        }
+        g().endScroll();
+        if(fileEntries_.empty())g().label(list, L(spec.folder ? "No sub-folders" : "No matching files"), t.textDim, 0, gui::Align::Center);
+        const float fy = list.bottom() + 8;
+        g().label({c.x, fy, 70, 24}, L(spec.folder ? "Folder" : "File name"), t.textDim);
+        const bool enter = g().textField("name", {c.x + 74, fy, c.w - 74, 24}, fileName_, spec.folder ? L("Current folder") : "", true, true);
+        if(!fileError_.empty())g().label({c.x, fy + 30, c.w - 200, 24}, fileError_, t.red, t.smallFont);
+        else if(!spec.extensions.empty()) {
+            std::string filter;
+            for(const auto &ext : spec.extensions)filter += (filter.empty() ? "*" : "  *") + ext;
+            g().label({c.x, fy + 30, c.w - 200, 24}, filter, t.textDim, t.smallFont);
+        }
+        gui::Row buttons({c.x, fy + 30, c.w, 24}, 6);
+        if(g().button(L("Cancel"), buttons.fromRight(86)))open = false;
+        const bool ok = g().button(L(spec.save ? "Save" : spec.folder ? "Choose folder" : "Open"), buttons.fromRight(110), gui::ButtonStyle::Accent);
+        if((ok || enter) && !chosen) {
+            if(spec.folder) {
+                chosen = fileName_.empty() ? fileDirectory_ : fileDirectory_ / pathFromUtf8(fileName_);
+            } else if(!fileName_.empty()) {
+                auto target = pathFromUtf8(fileName_);
+                if(target.is_relative())target = fileDirectory_ / target;
+                std::error_code error;
+                if(std::filesystem::is_directory(target, error) && !(fileRequest_->kind == FileDialogKind::PluginFile && target.extension() == ".vst3"))navigate(target);
+                else if(spec.save) {
+                    const auto ext = lower(pathToUtf8(target.extension()));
+                    if(!spec.defaultExtension.empty() && std::find(spec.extensions.begin(), spec.extensions.end(), ext) == spec.extensions.end())
+                        target += spec.defaultExtension;
+                    chosen = target;
+                } else if(std::filesystem::exists(target, error))chosen = target;
+                else fileError_ = L("File not found");
+            }
+        }
+        if(g().key(gui::Key::Escape))open = false;
+    }
+    g().endModal();
+    if(chosen) {
+        std::error_code error;
+        if(spec.folder && !std::filesystem::is_directory(*chosen, error)) {
+            fileError_ = L("Folder not found");
+        } else if(spec.save && std::filesystem::exists(*chosen, error)) {
+            fileOverwrite_ = *chosen;
+        } else if(error)fileError_ = error.message();
+        else complete(*chosen);
+    } else if(!open)fileRequest_.reset();
+}
+} // namespace cw

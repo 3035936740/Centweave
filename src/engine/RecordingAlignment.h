@@ -6,11 +6,20 @@
 #include <cstdint>
 namespace cw {
 struct RecordingPlacement {double beat=0,sourceOffsetSeconds=0;};
+inline RecordingPlacement recordingPlacementAtFrame(const TempoMap &tempo,std::uint64_t armedFrame,
+                                                     unsigned rate,std::int64_t advanceFrames){
+    if(rate<8000 || rate>384000 || advanceFrames< -std::int64_t(rate)*60 || advanceFrames>std::int64_t(rate)*60 ||
+       armedFrame>std::uint64_t(INT64_MAX)-std::uint64_t(rate)*60)
+        throw std::invalid_argument("Invalid recording compensation");
+    const auto frame=std::int64_t(armedFrame)-advanceFrames;
+    return {tempo.beatAt(double(std::max(std::int64_t(0),frame))/rate),
+            double(std::max(std::int64_t(0),-frame))/rate};
+}
 inline RecordingPlacement recordingPlacement(const Document &d,double origin,unsigned rate,std::int64_t advanceFrames){
     if(!std::isfinite(origin) || origin<0 || origin>1000000 || rate<8000 || rate>384000 || advanceFrames< -std::int64_t(rate)*60 || advanceFrames>std::int64_t(rate)*60)throw std::invalid_argument("Invalid recording compensation");
     if(!advanceFrames)return {origin,0};
-    const TempoMap tempo(d);const double frame=std::floor(tempo.secondsAt(origin)*rate)-double(advanceFrames);
-    return {tempo.beatAt(std::max(0.,frame)/rate),std::max(0.,-frame)/rate};
+    const TempoMap tempo(d);
+    return recordingPlacementAtFrame(tempo,std::uint64_t(tempo.secondsAt(origin)*rate),rate,advanceFrames);
 }
 struct PunchRecordingPlan {RecordingWindow window;double beat=0;std::uint64_t frames=0;};
 inline PunchRecordingPlan compilePunchRecording(const Document &d,unsigned rate,std::uint64_t playbackStart,double inBeat,double outBeat,std::int64_t advanceFrames,std::uint64_t maximumFrames){

@@ -11,13 +11,14 @@
       "kind": "zip"
     },
     {
-      "name": "imgui",
-      "repository": "ocornut/imgui",
-      "tag": "v1.92.9b-docking",
-      "license": "MIT",
-      "url": "https://codeload.github.com/ocornut/imgui/zip/refs/tags/v1.92.9b-docking",
-      "sha256": "0434445157a575f452ff0f2d1681fdd90ea8939e0c6983e6f8e47c51fba1bccd",
-      "kind": "zip"
+      "name": "stb",
+      "repository": "nothings/stb",
+      "tag": "2c980bb59875b0d32144a71867fbdebb2f77cd20",
+      "license": "MIT OR Unlicense",
+      "url": "https://raw.githubusercontent.com/nothings/stb/2c980bb59875b0d32144a71867fbdebb2f77cd20/stb_truetype.h",
+      "sha256": "ecd30b05e0dd4fea3a13c26810dd9e1992dc379049482c393d5a19e6b5090aab",
+      "kind": "header",
+      "file": "stb_truetype.h"
     },
     {
       "name": "fluidsynth",
@@ -30,7 +31,7 @@
       "localModifications": [
         {
           "file": "cmake/FluidSynthContinuousPitch.cmake",
-          "sha256": "2c90bbce0a0d5b80647cbcd9ab0b1627154b8e0b52c3e261b8fcbdc8256a283d",
+          "sha256": "78bc71f7a4df6737a5194287f7fa6168f1337f37f4fa01885d8646304f68e2b9",
           "upstreamSource": "src/rvoice/fluid_rvoice.c",
           "upstreamSourceSha256": "fbc266fa8b48c7458dbcf87634c863b61c2dca525d74453656dff680b90c42cd",
           "license": "LGPL-2.1-or-later"
@@ -80,7 +81,8 @@
       "license": "MIT-0",
       "url": "https://raw.githubusercontent.com/mackron/miniaudio/0.11.25/miniaudio.h",
       "sha256": "ac7af4de748b7e26b777f37e01cee313a308a7296a3eb080e2906b320cc55c89",
-      "kind": "header"
+      "kind": "header",
+      "file": "miniaudio.h"
     },
     {
       "name": "clap",
@@ -144,6 +146,51 @@
       "url": "https://codeload.github.com/jiixyj/libebur128/zip/67b33abe1558160ed76ada1322329b0e9e058b02",
       "sha256": "d937ec68d83db083e39950d30b96676dfe81d6add78101d3477b061696a75459",
       "kind": "zip"
+    },
+    {
+      "name": "signalsmith-stretch",
+      "repository": "Signalsmith-Audio/signalsmith-stretch",
+      "tag": "a670068d9aeb64913331d5cc29337b19a457a7df",
+      "license": "MIT",
+      "url": "https://codeload.github.com/Signalsmith-Audio/signalsmith-stretch/zip/a670068d9aeb64913331d5cc29337b19a457a7df",
+      "sha256": "892fcc9158043daf3de6a3be2d5988436ba840df8e71ab480731fe8e3b6653aa",
+      "kind": "zip",
+      "localModifications": [
+        {
+          "file": "cmake/SignalsmithPrecision.cmake",
+          "sha256": "400fc7b9ed3861768dd1cde3dc91025ea850056490778ec4ef4790c82daaa773",
+          "upstreamSource": "signalsmith-stretch.h",
+          "upstreamSourceSha256": "1188667959ac19dd40c0a6abbce694e44705615ec4f0e8db8af0f1cfb4c5dea7",
+          "license": "MIT"
+        }
+      ]
+    },
+    {
+      "name": "signalsmith-linear",
+      "repository": "Signalsmith-Audio/linear",
+      "tag": "0.6.6",
+      "license": "MIT",
+      "url": "https://codeload.github.com/Signalsmith-Audio/linear/zip/0.6.6",
+      "sha256": "da5364a38855be934c69109d7223f2f06400dd91d8e2a527c3f668a28d1f56b5",
+      "kind": "zip"
+    },
+    {
+      "name": "pffft",
+      "repository": "marton78/pffft",
+      "tag": "b3344191adc040a0f4c8553a168ab38b3ef04367",
+      "url": "https://codeload.github.com/marton78/pffft/zip/b3344191adc040a0f4c8553a168ab38b3ef04367",
+      "sha256": "cc31af6d425da47830ae426b378575a23e8539a5fce313f39b1f95d938fedf89",
+      "kind": "zip",
+      "license": "BSD-3-Clause",
+      "localModifications": [
+        {
+          "file": "cmake/PffftAlignedAllocator.cmake",
+          "sha256": "5ec675b2195223356f5d5814e2fcbcaf580334ea0398b3dbd7e6175dbd5b1b73",
+          "upstreamSource": "src/pffft_common.c",
+          "upstreamSourceSha256": "3e89b8c5d345227f5e8f3a35ba04c6713b119687c752834784cdf48823ed0467",
+          "license": "BSD-3-Clause"
+        }
+      ]
     }
   ]
 }

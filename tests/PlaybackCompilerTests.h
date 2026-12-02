@@ -43,7 +43,7 @@ inline void playbackCompilerTests(const std::filesystem::path &plugin){
     });
     test("Background automation retains graph latency bindings and sample-identical audio",[&]{
         auto document=base();document.channels[0].kind="clap";document.channels[0].asset=pathToUtf8(plugin);document.mixer[1].effects.push_back({newId(),pathToUtf8(plugin),{},0,true});document.mixer[1].eqEnabled=true;
-        document.mixer[0].limiterEnabled=true;document.mixer[0].limiterLookaheadMs=1;
+        document.mixer[0].limiterEnabled=true;document.mixer[0].limiterLookaheadMs=2;document.mixer[0].limiterReleaseMs=5;
         document.automation={{newId(),document.mixer[1].effects[0].id,"plugin:0",true,false,{{newId(),Beat(0),.5},{newId(),Beat(4),1}}},{newId(),"",eqAutomationKey({1,1,EqParameter::GainDb}),true,false,{{newId(),Beat(0),0},{newId(),Beat(4),6}}}};
         document.patterns[0].notes={{newId(),Beat(0),Beat(1),Pitch{PitchBinding::AbsoluteHz,431},.5}};auto before=std::make_shared<const Document>(document);auto after=std::make_shared<Document>(document);after->patterns[0].notes.push_back({newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,442},.5});
         auto a=std::make_unique<AudioEngine>(),b=std::make_unique<AudioEngine>();a->prepare(*before,std::filesystem::path(CW_SOURCE_DIR),48000);b->prepare(*after,std::filesystem::path(CW_SOURCE_DIR),48000);
@@ -52,6 +52,34 @@ inline void playbackCompilerTests(const std::filesystem::path &plugin){
         check(a->queueCompiledPlayback(result->update,result->generation)==PlaybackQueueResult::Queued,"Automation plan publication failed");std::array<float,512> x{},y{};double difference=0;
         for(unsigned i=0;i<760;++i){a->process(x.data(),256);b->process(y.data(),256);for(unsigned j=0;j<x.size();++j)difference=std::max(difference,std::abs(double(x[j])-y[j]));}
         near(difference,0,1e-6,"Background automation/audio differs from cold reference");check(!a->takePluginProcessingError() && !b->takePluginProcessingError(),"Automation fixture processing failed");
-        auto mixed=*after;mixed.channels[0].gain=.4;mixed.mixer[1].eq[1].gainDb=3;mixed.masterGain=.6;check(compatiblePlaybackDocuments(*after,mixed),"Atomic mix change incorrectly invalidated future updates");mixed.mixer[0].limiterLookaheadMs=2;check(!compatiblePlaybackDocuments(*after,mixed),"Latency-changing mix edit bypassed graph rebuild");
+        a->seek(0);
+        const auto latency=a->latencyFrames();
+        const auto *receiver=a->instrument(0);
+        auto mixed=std::make_shared<Document>(*after);
+        mixed->channels[0].gain=.4;
+        mixed->mixer[1].eq[1].gainDb=3;
+        mixed->masterGain=.6;
+        mixed->mixer[0].limiterLookaheadMs=3;
+        check(compatiblePlaybackDocuments(*after,*mixed),"Lookahead incorrectly changed routing topology");
+        auto outsideBudget=wait(compiler,compiler.submit(after,mixed,a->playbackCompileContext()));
+        check(outsideBudget->update && outsideBudget->update->lookaheadChangeMask==1 &&
+              outsideBudget->update->requestedLookahead[0]==3,"Worker dropped the lookahead requirement");
+        check(a->queueCompiledPlayback(outsideBudget->update,outsideBudget->generation)==PlaybackQueueResult::Unsafe &&
+              outsideBudget->update && !a->playbackUpdatePending() && a->latencyFrames()==latency &&
+              a->activeLimiterLookaheadMs(0)==2,"Over-budget lookahead altered the prepared graph");
+
+        auto inside=std::make_shared<Document>(*mixed);
+        inside->mixer[0].limiterLookaheadMs=1;
+        auto insideBudget=wait(compiler,compiler.submit(after,inside,a->playbackCompileContext()));
+        check(insideBudget->update && insideBudget->update->lookaheadChangeMask==1 &&
+              insideBudget->update->requestedLookahead[0]==1,"Worker lost the within-budget lookahead");
+        a->updateMix(*inside);
+        check(a->queueCompiledPlayback(insideBudget->update,insideBudget->generation)==PlaybackQueueResult::Queued,
+              "Within-budget lookahead blocked the playback plan");
+        for(unsigned i=0;i<16;++i)a->process(x.data(),256);
+        check(a->activeLimiterLookaheadMs(0)==1,"Within-budget limiter did not finish warming and adopt");
+        check(a->latencyFrames()==latency && a->instrument(0)==receiver,"Live lookahead changed PDC or the plugin instance");
+        check(a->position()==4096 && !a->takePlanRejection() && !a->takePluginProcessingError(),
+              "Live lookahead interrupted transport or rejected the prepared plan");
     });
 }

@@ -1,0 +1,105 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#pragma once
+#include <memory>
+#include "engine/RecordingWindow.h"
+#include "engine/LatencyProfile.h"
+#include "engine/CallbackTiming.h"
+#include <optional>
+#include <array>
+#include <string>
+#include <vector>
+namespace cw {
+class AudioEngine;
+class AudioRecorder;
+class AudioInputBridge;
+class LatencyCalibration;
+struct AudioInputSettings {std::string inputId;unsigned channels=1;};
+struct AudioDeviceSettings {
+    std::string outputId; // Empty selects the Windows default endpoint.
+    unsigned sampleRate = 48000;
+    unsigned bufferFrames = 256;
+};
+struct AudioOutputDevice {
+    std::string id, name;
+    bool isDefault = false;
+};
+#ifdef CW_WASAPI_PADDING_PROBE
+struct WasapiClockSample {
+    std::uint64_t positionUnits=0;
+    std::uint64_t qpc100ns=0;
+};
+struct WasapiDuplexClockSamples {
+    std::optional<WasapiClockSample> input,output,inputPacket;
+};
+struct WasapiCapturePacket {
+    std::uint64_t position=0,qpc100ns=0;
+    unsigned frames=0,flags=0;
+    bool disrupted=false;
+    std::optional<std::uint64_t> gapFrames;
+};
+struct WasapiCapturePacketTrace {
+    std::array<WasapiCapturePacket,16> first{};
+    std::uint64_t packets=0,discontinuityFlags=0,timestampErrors=0,unflaggedDiscontinuities=0;
+};
+struct WasapiRenderPaddingSnapshot {
+    std::uint64_t samples=0,empty=0,belowPeriod=0,queryFailures=0,maximumQueryNs=0;
+    std::uint32_t minimumFrames=0;
+};
+enum class WasapiEndpointProbeEvent { UnrelatedRemoval, Active, Disabled, Unplugged, Removed };
+#endif
+class MiniaudioBackend {
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+  public:
+    explicit MiniaudioBackend(AudioEngine &, const AudioDeviceSettings & = {},const std::optional<AudioInputSettings> & = {});
+    static std::vector<AudioOutputDevice> outputs();
+    static std::vector<AudioOutputDevice> inputs();
+    unsigned nativeSampleRate() const;
+    std::string name() const;
+    ~MiniaudioBackend();
+    void start();
+    bool running() const;
+    bool stop(); // False if the handshake or device stop failed.
+    double sampleRate() const;
+    unsigned period() const;
+    unsigned playbackServiceFrames() const; // Startup lookahead in engine frames, including WASAPI buffer fill.
+    unsigned pluginBridgeFrames() const; // Prepared device timing, at engine sample rate.
+    bool duplex() const;
+    void attachRecorder(AudioRecorder *,const RecordingWindow & = {},const RecordingPostroll & = {}); // Device stopped; validates exact capture format.
+    AudioInputBridge *inputBridge() const;
+    std::string inputName() const;
+    void attachCalibration(LatencyCalibration *); // Device stopped.
+    std::string inputEndpoint() const;
+    std::string outputEndpoint() const;
+    unsigned nativeInputSampleRate() const;
+    std::optional<LatencyDeviceKey> recordingLatencyKey() const;
+    void enableTiming(bool); // Device stopped; previous samples remain available.
+    CallbackTiming::Snapshot callbackTiming() const noexcept;
+    AudioDeviceEvents::Snapshot deviceEvents() const noexcept;
+#ifdef CW_WASAPI_PADDING_PROBE
+    std::array<unsigned,2> nativeDuplexChannels() const noexcept;
+    bool prepareDuplexClockProbe(); // Control owner, stopped and fixed endpoints.
+    std::array<std::uint64_t,2> duplexClockFrequencies() const noexcept;
+    WasapiDuplexClockSamples sampleDuplexClocks() const noexcept;
+    WasapiCapturePacketTrace capturePacketTrace() const noexcept; // After successful stop only.
+    bool injectEndpointProbeEvent(bool input,WasapiEndpointProbeEvent) const noexcept;
+    void observeRenderPadding(bool enabled) noexcept;
+    std::optional<bool> wasapiCallbackMmcss() const noexcept;
+    WasapiRenderPaddingSnapshot renderPadding() const noexcept;
+#endif
+    void attachObserver(AudioCallbackObserver *); // Device stopped; non-owning, observer outlives backend.
+};
+class MiniaudioCapture {
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+  public:
+    MiniaudioCapture(AudioRecorder &, const std::string &inputId, unsigned rate, unsigned channels,
+                     unsigned bufferFrames);
+    ~MiniaudioCapture();
+    void start();
+    void stop();
+    unsigned sampleRate() const;
+};
+} // namespace cw

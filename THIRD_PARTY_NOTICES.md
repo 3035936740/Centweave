@@ -1,5 +1,111 @@
 # Third-party notices
 
+## Optional independent MIDI validation
+
+Development tests can use mido 1.3.3 (MIT), with packaging 24.1
+(Apache-2.0 or BSD-2-Clause). Their complete original notices are retained in
+`LICENSES/development/mido-1.3.3-MIT.txt` and
+`LICENSES/development/packaging-24.1-LICENSE*`. These optional Python modules
+are not linked into Centweave or bundled in the runtime package.
+
+## Signalsmith Stretch and Linear
+
+Pitch-preserving offline and realtime time stretching uses Signalsmith Stretch,
+commit `a670068d9aeb64913331d5cc29337b19a457a7df`, and its required Signalsmith
+Linear 0.6.6 backend. Both retain their MIT license. Stretch is Copyright
+(c) 2022 Geraint Luff / Signalsmith Audio Ltd.; Linear is Copyright (c) 2025
+Signalsmith Audio. Full texts: `LICENSES/signalsmith-stretch-MIT.txt` and
+`LICENSES/signalsmith-linear-MIT.txt`. Sources:
+[Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch/tree/a670068d9aeb64913331d5cc29337b19a457a7df),
+[Linear](https://github.com/Signalsmith-Audio/linear/tree/0.6.6).
+Archive SHA-256 values are pinned in `dependencies.lock.json`. Only the C++
+headers are used; web bindings and examples are not compiled or distributed.
+The supported PFFFT single-precision backend is used for synthesis. Existing
+KISS FFT double-precision analysis and Signalsmith effects remain separate
+consumers; Linear is required by Stretch's current API.
+
+The realtime and offline consumers share a generated local precision patch from
+`cmake/SignalsmithPrecision.cmake`: input intervals differing by even one sample
+are reanalysed rather than reusing a previous spectrum. The downloaded source
+remain unchanged. Both consumers use identical template/backend definitions
+to avoid C++ ODR mismatches. The patch verifies the locked header
+SHA-256 and retains the upstream MIT text in the generated header. Modification
+Copyright (c) 2026 BingAlpha, MIT; this does not replace upstream copyrights.
+
+The realtime sampler also copies the mutable state of a completed spectral
+onset into a separately configured voice when their source, seek, and pitch
+match. The generated Stretch and Linear STFT headers contain this change.
+Centweave can prepare source spectra, energy, peaks and input phase angles for
+constant-tempo onsets within a shared 2 MiB budget. Each voice uses its own
+pitch mapping and computes the output frequency at render time. A voice
+that leaves shared rendering also carries the current energy smoothing state.
+For constant-tempo starts, a worker can publish an independent mid-preroll copy
+of the STFT state and source-prefix cursor. The audio thread can finish this
+preroll from the snapshot. Simultaneous voices sharing a rendered stream keep
+separate envelopes and copy the required DSP history when their paths diverge.
+
+The generated patch optionally shares input FFT spectra and input frequency twists when every input channel is bit-identical. Centweave detects this property once in the immutable source analysis. Both synthesis channels and their independent output histories, energy sums and phase locking are retained. The feature defaults to disabled for other consumers.
+
+During faster playback with a small pitch shift, the generated Stretch patch can
+batch mapped phase recovery, input interpolation and phase mixing for four
+bands on SSE2. The
+original scalar path handles slower playback, wider shifts, custom maps and
+bins near classification or floating-point rounding boundaries. The Centweave
+implementation is in `src/engine/SpectralPhaseBatch.h`, copyright (c) 2026
+BingAlpha, MIT.
+
+Sampler voices can also reuse an input FFT for the same immutable source,
+channel and source-frame interval. The source cache and its integration
+are Centweave modifications, copyright (c) 2026 BingAlpha, MIT.
+
+The generated Linear derivative adds direct single-frame output from the
+selected STFT ring. The build checks the locked Linear header SHA-256 and
+retains its original MIT text in the generated header. Modification Copyright
+(c) 2026 BingAlpha, MIT.
+
+The generated patch also enables the existing silence path after a reset and
+a full, exactly silent seek, using steady zero-history window normalization.
+Partial seeks and intervening processing do not take this shortcut. Upstream
+downloaded headers and their original copyright/license remain unchanged.
+
+The generated Linear header also exposes separate window normalization,
+inverse transform and overlap-add passes for the realtime scheduler. These
+changes retain the same synthesis windows and output ring.
+
+An optional CMake probe adds spectral stage timing to the generated header
+for Windows callback diagnostics. The default production build omits it.
+
+The generated header also exposes an explicit random-seed reset used by
+Centweave's tempo voice seeks. Fresh, recycled and background-prepared voices
+therefore start from the same seed, including extreme stretch ratios where the
+upstream algorithm randomizes phase predictions. This extension does not change
+the original archive or strip its notice.
+
+The generated Stretch derivative also replaces four floor-to-integer band-index
+conversions with equivalent truncation and negative-fraction correction. The
+original finite, int-representable index domain is retained. The previous
+precision/seed implementation is generated under a separate namespace solely
+for differential tests; it is not included in the application executable.
+
+## PFFFT single-precision synthesis backend
+
+PFFFT is pinned to commit `b3344191adc040a0f4c8553a168ab38b3ef04367`
+from [marton78/pffft](https://github.com/marton78/pffft/tree/b3344191adc040a0f4c8553a168ab38b3ef04367).
+Its FFTPACK/UCAR BSD-style three-clause license, complete original copyrights
+and the selected source/header notices are retained under `LICENSES/PFFFT/`.
+The runtime uses pffft.c and pffft_common.c plus their float SIMD headers;
+benchmarks, examples, PFDSP, convolution and double-precision FFT are not built.
+Windows x64 uses the normal SSE backend; AVX2 is not required. Existing KISS FFT
+is retained for analysis, rather than replaced with a float synthesis engine.
+
+`cmake/PffftAlignedAllocator.cmake` produces a local allocator derivative with
+a zero-size/overflow guard. This prevents an allocation retained by the Linear
+adapter's zero-size destruction path. Original source bytes stay unchanged,
+and the generated source retains the upstream license and local modification
+notice. The patch and immutable input hashes are recorded in the dependency
+lock. The Centweave integration scripts and wrappers are Copyright (c) 2026
+BingAlpha, MIT; upstream copyrights and BSD obligations remain in force.
+
 ## libebur128 1.2.6
 
 Loudness and true-peak measurements for offline export use unmodified libebur128,
@@ -22,8 +128,8 @@ MusicBoxDesigner: Copyright (c) 2023 BioHazard, MIT, pinned commit 56531b9e8319b
 
 | Component | Version | License / text | Use |
 |---|---|---|---|
-| SDL3 | 3.4.18 | zlib, LICENSES/SDL-zlib.txt | window/input; audio disabled |
-| Dear ImGui | 1.92.9b docking | MIT, LICENSES/ImGui-MIT.txt | controls, drawing, official SDL/OpenGL backends |
+| SDL3 | 3.4.18 | zlib, LICENSES/SDL-zlib.txt | window/input and optional Direct3D 11 texture presentation; audio disabled |
+| stb_truetype | 1.26, commit 2c980bb59875b0d32144a71867fbdebb2f77cd20 | MIT OR Unlicense (MIT selected), LICENSES/stb_truetype-MIT-or-Unlicense.txt | font rasterization for Centweave's software-rendered UI |
 | miniaudio | 0.11.25 | MIT-0 option, LICENSES/miniaudio-MIT0-and-PublicDomain.txt | WASAPI device only |
 | FluidSynth | 2.6.1 | LGPL-2.1-or-later, LICENSES/FluidSynth-LGPL.txt | dynamically linked SF2 engine |
 | libsndfile | 1.2.2 | LGPL-2.1-or-later, LICENSES/libsndfile-LGPL.txt | dynamically linked WAV I/O |
@@ -39,10 +145,16 @@ Full dependency URLs/hashes: dependencies.lock.json. Resource source/hashes: res
 
 LGPL DLLs remain replaceable. Release packaging must provide corresponding library source (including the FluidSynth modification), build options and all notices, or another compliant source access arrangement. A private development folder is not a completed release-compliance package. The application's MIT license does not waive LGPL or any SDK/plugin licensing.
 
-OpenGL uses system drivers; Windows SDK/MSVC build tools are not redistributed. No ASIO SDK, JUCE, Qt, commercial FL artwork, or Lovely Composer sound resources are included. Python extraction tooling is a development-only dependency, not part of the runtime package.
+SDL 3.4.18 Windows builds use altered, generated copies of src/video/windows/SDL_windowsevents.c and src/video/windows/SDL_windowswindow.c. Centweave adds the client drop position to the legacy WM_DROPFILES path. The OLE path rejects points outside the native client area, ends an active drag when it leaves that area, and releases the format enumerator and target device descriptors. The generated window source prefers CF_HDROP over plain text, preserves the OLE release modifiers during event dispatch, accepts copies only when the source offers that effect, and exposes the SDL drop target to the in-process regression test. Both generated files retain the original zlib notice and identify the modifications.
+
+The current UI uses CPU rasterization and default SDL window-surface presentation, without ImGui or OpenGL. Optional Direct3D 11 texture transport uses the pinned SDL renderer/shader sources under the same SDL zlib license; system Direct3D libraries are not bundled. Old ImGui notices remain for historical provenance and do not indicate a current build dependency. Windows SDK/MSVC build tools are not redistributed. No ASIO SDK, JUCE, Qt, commercial FL artwork, or Lovely Composer sound resources are included. Python extraction tooling is a development-only dependency, not part of the runtime package.
 
 Calibration SF2: generated sine data under CC0-1.0, no external samples. Generator code belongs to Centweave under MIT. KISS FFT is used for background analysis. CLAP/VST3 interfaces are pinned in dependencies.lock.json and their full original notices are included. The CLAP test module is Centweave-owned test code, not a bundled third-party instrument.
 
+
+## miniaudio WASAPI capture modification
+
+The Windows build generates a modified miniaudio header from the pinned upstream file. `cmake/MiniaudioCaptureContinuity.cmake` exposes WASAPI capture packet flags and forwards loss of a pinned duplex endpoint to the host's interruption callback. The generated header retains the upstream MIT-0 notice. The vendored header is kept intact.
 
 ## User-owned RasterTone migration
 
@@ -54,7 +166,25 @@ OGG/MP3 uses a user-installed FFmpeg executable. FFmpeg is not distributed in th
 
 ## FluidSynth continuous-pitch local modification
 
-FluidSynth 2.6.1 `src/rvoice/fluid_rvoice.c` retains its original LGPL-2.1-or-later copyright/license. Centweave modifies only sample phase-increment cents-to-Hz conversion to retain fractional cents, via `cmake/FluidSynthContinuousPitch.cmake`; Copyright (c) 2026 BingAlpha, LGPL-2.1-or-later. The downloaded upstream source is unchanged. The corresponding modified build source is `build/<preset>/generated/fluidsynth/fluid_rvoice.c`; source distribution must include the fixed upstream source and patch/build instructions. Modified FluidSynth remains a replaceable shared library. This local library modification remains LGPL and is not relicensed to MIT.
+FluidSynth 2.6.1 `src/rvoice/fluid_rvoice.c` retains its original LGPL-2.1-or-later copyright/license. Centweave modifies sample phase-increment cents-to-Hz conversion to retain fractional cents, via `cmake/FluidSynthContinuousPitch.cmake`; Copyright (c) 2026 BingAlpha, LGPL-2.1-or-later. The downloaded upstream source is unchanged. The corresponding modified build source is `build/<preset>/generated/fluidsynth/fluid_rvoice.c`; source distribution must include the fixed upstream source and patch/build instructions. Modified FluidSynth remains a replaceable shared library. This local library modification remains LGPL and is not relicensed to MIT.
+
+`src/instruments/sf2/FluidMidiState.c` is an additional LGPL-2.1-or-later extension (Copyright (c) 2026 BingAlpha), compiled into the same shared library by `cmake/FluidSynthMidiState.cmake`. It copies pointer-free channel controller state between preallocated private channels and transient runtime snapshots, reusing FluidSynth's CC/RPN/NRPN implementation. It does not copy presets, tuning objects, voice ownership or GUI resources. The active-voice retarget entry point updates existing modulators/generators without replacing their presets, preserves the host continuous-pitch offsets, and explicitly commits the DSP events. The transport-reset helper completes queued voice-off events using one fixed, discarded silent block; it is not used for active-playback retargeting. The build checks ten audited upstream internal-header hashes (channel, synth, voice, event handler, render voice, IIR filter, SoundFont sample, modulator, ADSR and LFO); corresponding source packages must include this extension and build script. These private snapshots are process-local and are never persisted as project/plugin state.
+
+The LGPL-2.1-or-later extension `src/instruments/sf2/FluidVoiceTransfer.c` (Copyright (c) 2026 BingAlpha) adds an experimental, bounded transfer of matching private-channel DSP voice states between separately owned synths loaded with identical SoundFont contents. It preserves destination sample/filter-table/channel/modulator/callback pointers and rejects pending events, partial output quanta, mismatched layers and overflow voices. The caller must validate identical asset contents. This primitive is not yet integrated into playback reconstruction and is not part of the currently published runtime. Corresponding source distributions must include it and the additional header checks.
+
+`src/instruments/sf2/FluidVoiceStem.c` is an additional LGPL-2.1-or-later extension (Copyright (c) 2026 BingAlpha). It includes the unchanged, pinned FluidSynth mixer implementation in place of its original translation unit, retaining the upstream copyright and reusing the private mixing routine for worker-only, per-channel audio preview. The build verifies the mixer source and header hashes and rejects duplicate or missing mixer objects. Source packages must include this extension, the upstream mixer and `cmake/FluidSynthMidiState.cmake`. It does not relicense FluidSynth to MIT. These native helpers participate in the guarded SF2 restoration path; universal reconstruction capability remains disabled.
+
+The same LGPL extensions now also provide non-mutating controller-state equality (excluding the owner-local sostenuto allocation counter), empty-channel physical capacity checks and exclusive-owner DSP-event synchronization at an exhausted cache boundary. The MIT application receiver in `Sf2VoiceRestore.cpp` retains destination sample/table ownership and original sample-selection tuning. It is experimental and not yet connected to asynchronous playback updates or published in `bin`. Original LGPL notices and corresponding sources must remain included.
+
+`FluidVoiceTransfer.c` also exposes a separate fresh-only subset transfer for partially ended layered notes. It validates all surviving layers before finishing unmatched, never-rendered provisional layers through the original FluidSynth DSP event mechanism. The original strict equal-layer transfer remains available. Native cache guards follow upstream empty-cache semantics, including the initial `cur=64, curmax=0` sentinel. These changes remain LGPL-2.1-or-later; include their corresponding sources and unchanged original notices. The partial-layer calibration SF2 uses CC0 mathematical samples generated by the MIT test tool `tools/generate_partial_layer_sf2.py`; it is not an installed instrument resource.
+
+`FluidVoiceStem.c` additionally supports exclusive-owner rollback of provisional private-channel voices without rendering audio. It reuses the upstream finished-voice queue and ownership accounting, and snapshots/restores owner-local idle voice mixing ramps so that later note attacks remain unchanged after a failed batch. Its rollback scratch is allocated during instrument loading. These internal snapshots are not portable assets or project state. This extension remains LGPL-2.1-or-later; corresponding source distributions must include it and the pinned upstream mixer implementation. The application-side batch receiver remains MIT; its guarded asynchronous SF2 restoration is used by the published runtime.
+
+The same LGPL extension can reconcile scalar mixing-ramp history in the ordered free native-voice pools of a receiver and its complete private replay. Only equal-size, exclusively owned pools with drained caches/events and matching configuration are copied; active DSP and owner pointers are untouched. A staged transaction's existing idle-buffer snapshot also rolls this change back on later failure. Unequal free-pool populations remain an explicitly unsupported alignment case. This helper is part of the corresponding modified FluidSynth source, not MIT application code.
+
+The LGPL-2.1-or-later extension `FluidMidiState.c` also prepares owner-local shadow-channel controller commits. It resolves resident presets and copies controller data during staging; the exclusively owned synth and its immutable default-loader presets must remain unchanged until commit. Prepared records contain receiver-local native identities and never cross synth owners or enter project files. The MIT application code in `Sf2RestoreControls.cpp` stages context allocation, retirement and controller metadata. Include both extensions and their unchanged upstream dependencies in corresponding-source distributions; this does not relicense FluidSynth to MIT.
+
+The same LGPL adapters also expose exclusive-owner cached-frame inspection and pointer-free channel/snapshot comparison for the MIT `Sf2VoiceHandoff` coordinator. Native voice completion is reconciled through FluidSynth's existing public API before preview or boundary synchronization; DSP phase and cached audio are not advanced by this housekeeping. Include the corresponding C adapter sources and original notices in source distributions. The coordinator is not yet connected to published engine playback updates.
 
 ## KISS FFT 131.1.0
 
@@ -73,3 +203,8 @@ FDN reverb and lookahead limiter from Signalsmith Basics, commit 369e906e03760ec
 DSP support headers v1.7.1, MIT, Copyright (c) 2021 Geraint Luff / Signalsmith Audio Ltd. Source https://github.com/Signalsmith-Audio/dsp/tree/v1.7.1 ; archive SHA-256 fa9ebe820fb28e89cb52c7b5da10b4d7a41d4ba28ee45d96dfc8371cd70e7035.
 
 Upstream sources unmodified. Full notices in LICENSES/signalsmith-basics-MIT.txt and LICENSES/signalsmith-dsp-MIT.txt. Only reverb, limiter and required DSP headers instantiated; upstream plugins, GUI, analyser, linear and Hilbert components are not built.
+
+The generated Signalsmith patch corrects mapped phase advance using the nearest
+source bin instantaneous frequency while preserving prediction magnitude. The
+reset/floor differential reference shares this correction and is not unmodified
+upstream. This correction increases processing cost when transposing.

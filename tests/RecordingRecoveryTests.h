@@ -18,13 +18,55 @@ inline void recordingRecoveryTests(const std::filesystem::path &out){
         acknowledgeRecording(journal);check(scanRecordings(folder).takes.empty() && std::filesystem::exists(wav),"Acknowledgement removed audio or kept pending notice");
         rejects([&]{AudioRecorder duplicate(wav,48000,1);});
     });
+    test("Final recovery checkpoint preserves device interruption and optional gap",[&]{
+        for(const RecordingDeviceInterruption &interruption:{
+                RecordingDeviceInterruption{},RecordingDeviceInterruption{RecordingCaptureGap{44100,0}},
+                RecordingDeviceInterruption{RecordingCaptureGap{44100,32}},
+                RecordingDeviceInterruption{RecordingCaptureGap{48000,std::nullopt}}}){
+            const auto wav=out/("capture-gap-"+newId()+".wav");
+            AudioRecorder recorder(wav,48000,1,64,64);
+            std::array<float,16> audio;
+            audio.fill(.125f);
+            recorder.push(audio.data(),audio.size());
+            const auto journal=recordingJournalPath(wav);
+            check(!readRecordingTake(journal).deviceInterruption,"Active checkpoint unexpectedly reported an interruption");
+            recorder.finish(interruption);
+            const auto take=readRecordingTake(journal);
+            check(take.closed && take.deviceInterruption &&
+                  take.deviceInterruption->captureGap==interruption.captureGap &&
+                  take.confirmed==16 && !take.dropped && !take.paddedInput,
+                  "Final checkpoint lost device gap or counted it as captured audio");
+            const auto recovered=recoverRecording(journal,out/("gap-recovered-"+newId()+".wav"));
+            const auto sample=SampleAsset::load(recovered.path);
+            check(sample.frames()==audio.size() &&
+                  std::all_of(sample.stereo.begin(),sample.stereo.end(),[](float value){return value==.125f;}),
+                  "Device gap metadata changed recovered PCM");
+            if(interruption.captureGap){
+                auto json=nlohmann::json::parse(std::ifstream(journal));
+                json.erase("deviceInterrupted");
+                {std::ofstream file(journal);file<<json;}
+                const auto legacy=readRecordingTake(journal);
+                check(legacy.deviceInterruption && legacy.deviceInterruption->captureGap==interruption.captureGap,
+                      "Previous gap-only checkpoint lost its interruption");
+            }
+        }
+    });
     test("Checkpoint readers do not block periodic atomic publication",[&]{
         const auto folder=std::filesystem::absolute(out/("checkpoint-readers-"+newId()));std::filesystem::create_directory(folder);const auto wav=folder/"take.wav";
         AudioRecorder recorder(wav,48000,1,96000,65536);std::atomic<bool> okay{true};std::vector<std::jthread> readers;
-        for(unsigned i=0;i<2;++i)readers.emplace_back([&](std::stop_token stop){while(!stop.stop_requested()){try{const auto take=readRecordingTake(recordingJournalPath(wav));if(take.confirmed>take.captured)okay.store(false);}catch(...){okay.store(false);}}});
-        std::vector<float> data(48000,.125f);recorder.push(data.data(),48000);const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        for(unsigned i=0;i<2;++i)readers.emplace_back([&](std::stop_token stop){while(!stop.stop_requested()){try{const auto take=readRecordingTake(recordingJournalPath(wav));if(take.confirmed>take.captured || take.paddedInput>take.captured)okay.store(false);}catch(...){okay.store(false);}}});
+        std::vector<float> data(24000,.125f);recorder.push(data.data(),24000);recorder.push(nullptr,24000);const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
         while(recorder.checkpointedFrames()<48000){if(!recorder.recoveryHealthy()){for(auto &reader:readers)reader.request_stop();for(auto &reader:readers)reader.join();recorder.finish();}check(std::chrono::steady_clock::now()<deadline,"Concurrent reader prevented recording checkpoint");std::this_thread::sleep_for(std::chrono::milliseconds(2));}
         for(auto &reader:readers)reader.request_stop();for(auto &reader:readers)reader.join();recorder.finish();check(okay.load() && recorder.recoveryHealthy(),"Reader observed partial metadata or blocked publication");
+        const auto journal=recordingJournalPath(wav);
+        check(readRecordingTake(journal).paddedInput==24000,"Checkpoint lost the missing-input count");
+        auto json=nlohmann::json::parse(std::ifstream(journal));
+        json["paddedInput"]=48001u;
+        {std::ofstream file(journal);file<<json;}
+        rejects([&]{readRecordingTake(journal);});
+        json.erase("paddedInput");
+        {std::ofstream file(journal);file<<json;}
+        check(readRecordingTake(journal).paddedInput==0,"Legacy checkpoint did not default to zero input padding");
     });
     test("Killed recording process recovers confirmed raw audio despite damaged WAV header",[&]{
         struct Handle {HANDLE value=nullptr;~Handle(){if(value && value!=INVALID_HANDLE_VALUE)CloseHandle(value);}};

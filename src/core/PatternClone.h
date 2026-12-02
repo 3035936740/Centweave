@@ -1,0 +1,38 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#pragma once
+#include "core/Model.h"
+#include <algorithm>
+namespace cw {
+// A copied part owns new editing identities; capture order/provenance stays intact.
+inline void renewPatternIds(Pattern &p){
+    p.id=newId();for(auto &n:p.notes)n.id=newId();
+    for(auto &e:p.masterPitch)e.id=newId();
+    for(auto &e:p.masterExpression)e.id=newId();
+    for(auto &e:p.midiControls)e.id=newId();
+    for(auto &e:p.midiSysEx)e.id=newId();
+}
+inline void retargetPattern(Pattern &p,const std::string &channel){
+    if(p.pluginInputStates.size()>1)throw std::runtime_error("Cannot merge independent plugin input origins into one track");
+    for(auto &n:p.notes)n.channelId=channel;
+    for(auto &e:p.masterPitch)e.channelId=channel;
+    for(auto &e:p.masterExpression)e.channelId=channel;
+    for(auto &e:p.midiControls)e.channelId=channel;
+    for(auto &e:p.midiSysEx)e.channelId=channel;
+    for(auto &s:p.pluginInputStates)s.channelId=channel;
+}
+inline void retargetPattern(Pattern &p,const Channel &channel){
+    if(std::count_if(p.pluginInputStates.begin(),p.pluginInputStates.end(),[&](const auto &s){return s.sourceKind==channel.kind && s.sourceAsset==channel.asset && s.sourceIndex==channel.preset;})>1)
+        throw std::runtime_error("Cannot merge independent plugin input origins into one track");
+    std::erase_if(p.pluginInputStates,[&](const auto &s){return s.sourceKind!=channel.kind || s.sourceAsset!=channel.asset || s.sourceIndex!=channel.preset;});
+    retargetPattern(p,channel.id);
+}
+// Explicit source replacements discard source-specific take presets. The
+// command's before-document retains them for Undo; note data stays untouched.
+inline void forgetReplacedPluginInputs(const Document &before,Document &after){
+    std::vector<std::string> replaced;
+    for(const auto &c:after.channels){const auto old=std::find_if(before.channels.begin(),before.channels.end(),[&](const auto &v){return v.id==c.id;});
+        if(old!=before.channels.end() && (old->kind!=c.kind || old->asset!=c.asset || old->preset!=c.preset))replaced.push_back(c.id);}
+    if(replaced.empty())return;
+    for(auto &p:after.patterns)std::erase_if(p.pluginInputStates,[&](const auto &s){return std::find(replaced.begin(),replaced.end(),s.channelId)!=replaced.end();});
+}
+} // namespace cw

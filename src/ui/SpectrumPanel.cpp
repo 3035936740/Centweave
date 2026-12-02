@@ -1,13 +1,14 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
-#include "platform/windows/FileDialogs.h"
+#include "platform/FileDialogs.h"
 #include "core/Paths.h"
-#include <imgui.h>
+#include <cstdio>
 #include <algorithm>
 #include <cmath>
 namespace cw {
-void AppShell::startSpectrumAnalysis(){
+void AppShell::startSpectrumAnalysis(const std::string &maskId){
     if(spectrumFuture_.valid() || spectralRenderFuture_.valid())return;
+    spectralMaskId_=maskId;spectralMaskWork_.reset();spectralMaskGesture_.reset();spectralMaskDragging_=spectralMaskSelecting_=false;spectralMaskHasSelection_=false;spectralMaskPixelsDirty_=true;
     const auto path=spectrumPath_;const auto settings=spectrumSettings_;spectrumError_.clear();spectrumResult_.reset();spectrumSelection_.clear();spectrumFrame_=-1;spectrumSelectionFrame_=-2;spectrumResultPath_=path;
     spectralRegions_.clear();spectralRegionUndo_.clear();spectralRegionRedo_.clear();spectralRegionIndex_=-1;spectralRegionDragging_=false;spectralRenderedPath_.clear();
     spectrumFuture_=std::async(std::launch::async,[path,settings]{return analyzeSpectrum(SampleAsset::load(path),settings);});
@@ -42,6 +43,8 @@ void AppShell::startSpectralRender(const std::filesystem::path &output){
     settings.fftSize=spectrumResult_->fftSize;settings.startSeconds=spectrumResult_->times.front();
     settings.durationSeconds=spectrumResult_->analyzedSeconds;
     settings.lowerHz=spectralLowerHz_;settings.upperHz=spectralUpperHz_;settings.gainDb=spectralGainDb_;settings.regions=spectralRegions_;
+    if(prepareSpectralMask())settings.mask=*spectralMaskWork_;
+    spectralMaskRenderChanged_=false;
     spectralCancel_.store(false);spectrumError_.clear();spectralRenderedPath_.clear();
     spectralRenderFuture_=std::async(std::launch::async,[input,output,settings,this]{
         auto result=resynthesizeSpectrum(SampleAsset::load(input),settings,&spectralCancel_);
@@ -56,106 +59,222 @@ void AppShell::importSpectralAudio(){
 }
 
 void AppShell::spectrumPanel(){
-    if(spectrumFuture_.valid() && spectrumFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){try{spectrumResult_=spectrumFuture_.get();spectrumSelection_.assign(spectrumResult_->peaks.size(),true);}catch(const std::exception &e){spectrumError_=e.what();}}
-    if(spectralRenderFuture_.valid() && spectralRenderFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){try{spectralRenderedPath_=spectralRenderFuture_.get();spectralRenderedStale_=false;}catch(const std::exception &e){spectrumError_=e.what();}}
-    if(!spectrumOpen_){spectralRegionPanel();return;}
-    ImGui::SetNextWindowSize(ImVec2(760,820),ImGuiCond_FirstUseEver);
-    if(!ImGui::Begin(L("Spectrum analysis"),&spectrumOpen_)){ImGui::End();spectralRegionPanel();return;}
-    const bool busy=spectrumFuture_.valid() || spectralRenderFuture_.valid();ImGui::BeginDisabled(busy);
-    if(ImGui::Button(L("Choose audio for analysis"))){auto path=chooseAudioFile();if(!path.empty())spectrumPath_=path;}
-    ImGui::SameLine();if(ImGui::Button(L("Use current sample")) && document_.channels[channelIndex_].kind=="sampler")spectrumPath_=sf2Path();
-    ImGui::TextWrapped("%s",pathToUtf8(spectrumPath_).c_str());
-    ImGui::SetNextItemWidth(140);ImGui::InputDouble(L("Analysis start / seconds"),&spectrumSettings_.startSeconds);ImGui::SameLine();ImGui::SetNextItemWidth(140);ImGui::InputDouble(L("Analysis duration / seconds"),&spectrumSettings_.durationSeconds);
-    const char *sizes[]{"2048","4096","8192","16384","32768","65536"};int selected=0;for(int i=0;i<6;++i)if(spectrumSettings_.fftSize==(2048u<<i))selected=i;
-    ImGui::SetNextItemWidth(140);if(ImGui::Combo("FFT",&selected,sizes,6)){spectrumSettings_.fftSize=2048u<<selected;spectrumSettings_.hop=spectrumSettings_.fftSize/4;}
-    ImGui::SameLine();ImGui::SetNextItemWidth(140);ImGui::InputDouble(L("Peak threshold / dB"),&spectrumSettings_.thresholdDb);
-    ImGui::SetNextItemWidth(140);ImGui::InputDouble(L("Track match / cents"),&spectrumSettings_.tracking.toleranceCents);
-    ImGui::BeginDisabled(spectrumPath_.empty());if(ImGui::Button(L("Analyze spectrum")))try{startSpectrumAnalysis();}catch(const std::exception &e){spectrumError_=e.what();}ImGui::EndDisabled();ImGui::EndDisabled();
-    if(busy)ImGui::TextUnformatted(L(spectralRenderFuture_.valid()?"Resynthesizing in background...":"Analyzing in background..."));if(!spectrumError_.empty())ImGui::TextWrapped("%s",spectrumError_.c_str());
-    if(spectrumResult_){const auto &r=*spectrumResult_;const auto bins=r.averageDb.size();const auto low=std::max(20.,spectrumSettings_.minimumHz),high=std::min(spectrumSettings_.maximumHz,r.sampleRate*.5);
-        ImGui::TextWrapped("%s: %s",L("Analyzed audio"),pathToUtf8(spectrumResultPath_).c_str());
-        ImGui::Text("%s: %zu / %s: %.3f Hz",L("STFT windows"),r.times.size(),L("Bin width"),double(r.sampleRate)/r.fftSize);
-        ImGui::SameLine();ImGui::Text("%s: %zu",L("Tracked notes"),r.tracks.size());
-        if(r.truncated)ImGui::TextWrapped("%s",L("Analysis window limit reached; shorten range or increase FFT size"));
-        ImGui::SetNextItemWidth(250);ImGui::SliderInt(L("STFT frame (-1 = average)"),&spectrumFrame_,-1,int(r.times.size())-1);selectSpectrumFrame(spectrumFrame_);
-        if(spectrumFrame_>=0)ImGui::Text("%s: %.6f s",L("Window start"),r.times[std::size_t(spectrumFrame_)]);
-        const auto *values=spectrumFrame_<0?r.averageDb.data():r.stftDb.data()+std::size_t(spectrumFrame_)*bins;
-        if(ImGui::BeginTabBar("##spectrum-view")){
-        if(ImGui::BeginTabItem(L("Spectrum"))){
-        if(high>low){
-            ImGui::InvisibleButton("##spectrum-graph",ImVec2(ImGui::GetContentRegionAvail().x,160));const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();auto *draw=ImGui::GetWindowDrawList();draw->AddRectFilled(a,b,ImGui::GetColorU32(ImGuiCol_FrameBg),4);
-            for(int db=-100;db<=0;db+=20){const auto y=b.y-(b.y-a.y)*(db+100)/100;draw->AddLine(ImVec2(a.x,y),ImVec2(b.x,y),ImGui::GetColorU32(ImGuiCol_Border));}
-            for(double hz:{20.,50.,100.,200.,500.,1000.,2000.,5000.,10000.,20000.})if(hz>=low && hz<=high){const auto x=a.x+float(std::log(hz/low)/std::log(high/low))*(b.x-a.x);draw->AddLine(ImVec2(x,a.y),ImVec2(x,b.y),ImGui::GetColorU32(ImGuiCol_Border));const auto label=std::to_string(int(hz));draw->AddText(ImVec2(std::min(x+2,b.x-ImGui::CalcTextSize(label.c_str()).x),b.y-15),ImGui::GetColorU32(ImGuiCol_TextDisabled),label.c_str());}
-            ImVec2 previous{};for(int x=0;x<512;++x){const auto hz=low*std::pow(high/low,double(x)/511);const auto bin=std::min(bins-1,std::size_t(hz*r.fftSize/r.sampleRate));const ImVec2 point(a.x+(b.x-a.x)*x/511,b.y-(b.y-a.y)*float((std::clamp(values[bin],-100.f,0.f)+100)/100));if(x)draw->AddLine(previous,point,ImGui::GetColorU32(ImGuiCol_CheckMark),1.5);previous=point;}
-            ImGui::Text("%.0f - %.0f Hz / -100 - 0 dB",low,high);
+    using gui::Rect;
+    using gui::Vec2;
+    if(spectrumFuture_.valid() && spectrumFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){try{spectrumResult_=spectrumFuture_.get();spectrumSelection_.assign(spectrumResult_->peaks.size(),true);spectrogramSource_=nullptr;}catch(const std::exception &e){spectrumError_=e.what();}}
+    if(spectralRenderFuture_.valid() && spectralRenderFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){const bool preview=spectralMaskPreviewPending_;spectralMaskPreviewPending_=false;try{spectralRenderedPath_=spectralRenderFuture_.get();spectralRenderedStale_=spectralMaskRenderChanged_;if(preview && !spectralRenderedStale_)previewAsset(spectralRenderedPath_,true);}catch(const std::exception &e){spectrumError_=e.what();}}
+    {
+        auto regions=dialog("spectral-regions",L("Time-frequency regions"),spectralRegionOpen_,560);
+        if(regions)spectralRegionPanel(*regions);
+        endDialog("spectral-regions",regions);
+    }
+    spectralMaskPanel();
+    auto f=dialog("spectrum",L("Spectrum analysis"),spectrumOpen_,700,720);
+    if(!f){endDialog("spectrum",f,720);return;}
+    const auto &t=g().theme();
+    auto &dl=g().dl();
+    const bool busy=spectrumFuture_.valid() || spectralRenderFuture_.valid();
+    f->pushDisabled(busy);
+    if(f->button(L("Choose audio for analysis")))requestFile(FileDialogKind::AudioFile,[this](const std::filesystem::path &path){spectrumPath_=path;});
+    f->sameLine();
+    if(f->button(L("Use current sample")) && document_.channels[channelIndex_].kind=="sampler")spectrumPath_=sf2Path();
+    f->wrapped(spectrumPath_.empty()?std::string(L("No audio selected")):pathToUtf8(spectrumPath_),t.textDim);
+    f->number(L("Analysis start / seconds"),spectrumSettings_.startSeconds,0,1e6,.1,"%.3f","s");
+    f->number(L("Analysis duration / seconds"),spectrumSettings_.durationSeconds,0,1e6,.1,"%.3f","s");
+    f->number(L("Analysis low / Hz"),spectrumSettings_.minimumHz,1,384000,1,"%.2f");
+    f->number(L("Analysis high / Hz"),spectrumSettings_.maximumHz,1,384000,1,"%.2f");
+    {
+        int selected=0;for(int i=0;i<6;++i)if(spectrumSettings_.fftSize==(2048u<<i))selected=i;
+        if(f->combo("FFT",selected,{"2048","4096","8192","16384","32768","65536"})){spectrumSettings_.fftSize=2048u<<selected;spectrumSettings_.hop=spectrumSettings_.fftSize/4;}
+    }
+    f->number(L("Peak threshold / dB"),spectrumSettings_.thresholdDb,-200,0,1,"%.1f");
+    f->number(L("Track match / cents"),spectrumSettings_.tracking.toleranceCents,0,1200,1,"%.1f");
+    f->pushDisabled(spectrumPath_.empty());
+    if(f->button(L("Analyze spectrum"),gui::ButtonStyle::Accent))try{startSpectrumAnalysis();}catch(const std::exception &e){spectrumError_=e.what();}
+    f->popDisabled();
+    f->popDisabled();
+    if(busy)f->text(L(spectralRenderFuture_.valid()?"Resynthesizing in background...":"Analyzing in background..."),t.accent);
+    if(!spectrumError_.empty())f->text(spectrumError_,t.red);
+    if(spectrumResult_){
+        const auto &r=*spectrumResult_;
+        const auto bins=r.averageDb.size();
+        const auto low=std::max(20.,spectrumSettings_.minimumHz),high=std::min(spectrumSettings_.maximumHz,r.sampleRate*.5);
+        char text[192];
+        f->separator();
+        f->valueRow(L("Analyzed audio"),pathToUtf8(spectrumResultPath_.filename()));
+        std::snprintf(text,sizeof(text),"%zu | %s: %.3f Hz | %s: %zu",r.times.size(),L("Bin width"),double(r.sampleRate)/r.fftSize,L("Tracked notes"),r.tracks.size());
+        f->valueRow(L("STFT windows"),text);
+        if(r.truncated)f->warning(L("Analysis window limit reached; shorten range or increase FFT size"));
+        {
+            int frame=spectrumFrame_;
+            if(f->integer(L("STFT frame (-1 = average)"),frame,-1,std::max(-1,int(r.times.size())-1)))spectrumFrame_=frame;
         }
-        ImGui::EndTabItem();}
-        const bool heatmap=ImGui::BeginTabItem(L("Spectrogram"));{const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();spectrumHeatmapTabBox_={a.x,a.y,b.x,b.y};}
-        if(heatmap){
-            ImGui::InvisibleButton("##spectrogram-canvas",ImVec2(ImGui::GetContentRegionAvail().x,160));const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();spectrumHeatmapBox_={a.x,a.y,b.x,b.y};auto *draw=ImGui::GetWindowDrawList();
-            std::vector<double> boundaries(r.times.size()+1);boundaries.back()=r.analyzedSeconds;
-            for(std::size_t i=1;i<r.times.size();++i)boundaries[i]=std::min(r.analyzedSeconds,(r.times[i-1]+r.times[i])*.5-r.times.front()+double(r.fftSize)/(2*r.sampleRate));
-            for(std::size_t frame=0;frame<r.times.size();++frame)for(unsigned row=0;row<r.heatmapRows;++row){const auto intensity=std::clamp((r.heatmapDb[frame*r.heatmapRows+row]+100)/100,0.f,1.f);const auto blend=intensity<.5f?intensity*2:(intensity-.5f)*2;const ImVec4 first=intensity<.5f?ImVec4(.04f,.06f,.1f,1):ImVec4(.18f,.3f,.65f,1),last=intensity<.5f?ImVec4(.18f,.3f,.65f,1):ImVec4(1,.82f,.24f,1);const auto color=ImGui::ColorConvertFloat4ToU32(ImVec4(first.x+(last.x-first.x)*blend,first.y+(last.y-first.y)*blend,first.z+(last.z-first.z)*blend,1));const auto left=a.x+(b.x-a.x)*float(boundaries[frame]/r.analyzedSeconds),right=a.x+(b.x-a.x)*float(boundaries[frame+1]/r.analyzedSeconds);const auto bottom=b.y-(b.y-a.y)*row/r.heatmapRows,top=b.y-(b.y-a.y)*(row+1)/r.heatmapRows;draw->AddRectFilled(ImVec2(left,top),ImVec2(right+.2f,bottom+.2f),color);}
-            if(r.maximumHz>r.minimumHz)for(double hz:{100.,1000.,10000.})if(hz>=r.minimumHz && hz<=r.maximumHz){const auto y=b.y-float((std::log(hz)-std::log(r.minimumHz))/(std::log(r.maximumHz)-std::log(r.minimumHz)))*(b.y-a.y);draw->AddLine(ImVec2(a.x,y),ImVec2(b.x,y),IM_COL32(220,230,245,40));const auto label=std::to_string(int(hz))+" Hz";draw->AddText(ImVec2(a.x+3,y-13),IM_COL32(220,230,245,220),label.c_str());}
+        selectSpectrumFrame(spectrumFrame_);
+        if(spectrumFrame_>=0){std::snprintf(text,sizeof(text),"%.6f s",r.times[std::size_t(spectrumFrame_)]);f->valueRow(L("Window start"),text);}
+        const auto *values=spectrumFrame_<0?r.averageDb.data():r.stftDb.data()+std::size_t(spectrumFrame_)*bins;
+        {
+            const std::string_view tabs[]={L("Spectrum"),L("Spectrogram")};
+            spectrumTab_=g().segmented("spectrum-tab",f->row(24),tabs,spectrumTab_);
+        }
+        if(spectrumTab_==0){
+            if(high>low){
+                const Rect graph=f->row(180);
+                dl.fill(graph,t.lcd);dl.stroke(graph,t.border);
+                for(int db=-100;db<=0;db+=20)dl.hline(graph.x,graph.right(),std::floor(graph.bottom()-graph.h*float(db+100)/100),t.lcdGhost);
+                for(double hz:{20.,50.,100.,200.,500.,1000.,2000.,5000.,10000.,20000.})if(hz>=low && hz<=high){
+                    const float x=graph.x+float(std::log(hz/low)/std::log(high/low))*graph.w;
+                    dl.vline(std::floor(x),graph.y,graph.bottom(),t.lcdGhost);
+                    dl.text(g().font(),std::min(x+2,graph.right()-34),graph.bottom()-14,std::to_string(int(hz)),t.lcdLabel,t.smallFont);
+                }
+                std::vector<Vec2> points(512);
+                for(int x=0;x<512;++x){
+                    const auto hz=low*std::pow(high/low,double(x)/511);
+                    const auto bin=std::min(bins-1,std::size_t(hz*r.fftSize/r.sampleRate));
+                    points[std::size_t(x)]={graph.x+graph.w*float(x)/511,graph.bottom()-graph.h*float((std::clamp(values[bin],-100.f,0.f)+100)/100)};
+                }
+                dl.pushClip(graph);dl.polyline(points.data(),points.size(),t.lcdText,1.5f);dl.popClip();
+                std::snprintf(text,sizeof(text),"%.0f - %.0f Hz / -100 - 0 dB",low,high);
+                f->dim(text);
+            }
+        }else{
+            const Rect canvas=f->row(200);
+            prepareSpectrogramPixels(r);
+            if(!r.times.empty() && r.heatmapRows)dl.image(canvas,spectrogramPixels_.data(),int(r.times.size()),int(r.heatmapRows));
+            dl.stroke(canvas,t.border);
             const auto rangeLow=std::log(r.minimumHz),rangeWidth=std::log(r.maximumHz)-rangeLow;
+            if(rangeWidth>0)for(double hz:{100.,1000.,10000.})if(hz>=r.minimumHz && hz<=r.maximumHz){
+                const float y=canvas.bottom()-float((std::log(hz)-rangeLow)/rangeWidth)*canvas.h;
+                dl.hline(canvas.x,canvas.right(),y,gui::rgba(220,230,245,40));
+                dl.text(g().font(),canvas.x+3,y-13,std::to_string(int(hz))+" Hz",gui::rgba(220,230,245,220),t.smallFont);
+            }
             auto drawRegion=[&](const SpectralRegion &region,bool draft){
                 if(rangeWidth<=0 || !region.enabled || region.upperHz<r.minimumHz || region.lowerHz>r.maximumHz || region.endSeconds<=0 || region.startSeconds>=r.analyzedSeconds)return;
-                const auto left=a.x+float(std::clamp(region.startSeconds/r.analyzedSeconds,0.,1.))*(b.x-a.x),right=a.x+float(std::clamp(region.endSeconds/r.analyzedSeconds,0.,1.))*(b.x-a.x);
-                const auto top=b.y-float((std::log(std::clamp(region.upperHz,r.minimumHz,r.maximumHz))-rangeLow)/rangeWidth)*(b.y-a.y),bottom=b.y-float((std::log(std::clamp(region.lowerHz,r.minimumHz,r.maximumHz))-rangeLow)/rangeWidth)*(b.y-a.y);
-                const auto color=region.gainDb<0?IM_COL32(255,110,90,190):IM_COL32(80,230,150,190);draw->AddRectFilled(ImVec2(left,top),ImVec2(right,bottom),color&IM_COL32(255,255,255,45));draw->AddRect(ImVec2(left,top),ImVec2(right,bottom),color,0,0,draft?2.f:1.f);
+                const float left=canvas.x+float(std::clamp(region.startSeconds/r.analyzedSeconds,0.,1.))*canvas.w,right=canvas.x+float(std::clamp(region.endSeconds/r.analyzedSeconds,0.,1.))*canvas.w;
+                const float top=canvas.bottom()-float((std::log(std::clamp(region.upperHz,r.minimumHz,r.maximumHz))-rangeLow)/rangeWidth)*canvas.h;
+                const float bottom=canvas.bottom()-float((std::log(std::clamp(region.lowerHz,r.minimumHz,r.maximumHz))-rangeLow)/rangeWidth)*canvas.h;
+                const gui::Rgba color=region.gainDb<0?gui::rgba(255,110,90,190):gui::rgba(80,230,150,190);
+                const Rect box{left,top,right-left,bottom-top};
+                dl.fill(box,gui::withAlpha(color,.18f));dl.stroke(box,color,draft?2.f:1.f);
             };
-            for(const auto &region:spectralRegions_)drawRegion(region,false);if(spectralRegionDragging_)drawRegion(spectralRegionDraft_,true);
-            const auto seconds=std::clamp(double((ImGui::GetIO().MousePos.x-a.x)/(b.x-a.x)),0.,1.)*r.analyzedSeconds;
-            const auto vertical=std::clamp(double((b.y-ImGui::GetIO().MousePos.y)/(b.y-a.y)),0.,.999999);
-            const auto hz=std::exp(rangeLow+vertical*rangeWidth);
-            if(ImGui::IsItemHovered()){
-                const auto frame=std::min(r.times.size()-1,std::size_t(std::upper_bound(boundaries.begin(),boundaries.end(),seconds)-boundaries.begin()-1));
-                const auto row=std::min(r.heatmapRows-1,unsigned(vertical*r.heatmapRows));ImGui::SetTooltip("%.6f s / %.2f Hz / %.1f dB",r.times.front()+seconds,hz,r.heatmapDb[frame*r.heatmapRows+row]);
-                if(ImGui::IsMouseClicked(0)){
-                    if(ImGui::GetIO().KeyShift && !busy){spectralRegionAnchor_={seconds,hz};spectralRegionDragging_=true;spectralRegionDraft_={seconds,seconds,hz,hz,-12,0,true};spectralRegionIndex_=-1;}
+            for(const auto &region:spectralRegions_)drawRegion(region,false);
+            if(spectralRegionDragging_)drawRegion(spectralRegionDraft_,true);
+            const auto mouse=g().mouse();
+            const double seconds=std::clamp(double((mouse.x-canvas.x)/canvas.w),0.,1.)*r.analyzedSeconds;
+            const double vertical=std::clamp(double((canvas.bottom()-mouse.y)/canvas.h),0.,.999999);
+            const double hz=std::exp(rangeLow+vertical*rangeWidth);
+            const auto press=g().behavior(g().id("spectrogram"),canvas);
+            if(press.hovered && !r.times.empty()){
+                const auto frame=std::min(r.times.size()-1,std::size_t(seconds/r.analyzedSeconds*double(r.times.size())));
+                const auto row=std::min(r.heatmapRows-1,unsigned(vertical*r.heatmapRows));
+                std::snprintf(text,sizeof(text),"%.6f s / %.2f Hz / %.1f dB",r.times.front()+seconds,hz,r.heatmapDb[frame*r.heatmapRows+row]);
+                g().hint(text);
+                g().setCursor(gui::Cursor::Crosshair);
+                if(press.pressed){
+                    if(g().shift() && !busy){spectralRegionAnchor_={seconds,hz};spectralRegionDragging_=true;spectralRegionDraft_={seconds,seconds,hz,hz,-12,0,true};spectralRegionIndex_=-1;}
                     else selectSpectrumFrame(int(frame));
                 }
             }
             if(spectralRegionDragging_){
-                spectralRegionDraft_.startSeconds=std::min(seconds,spectralRegionAnchor_[0]);spectralRegionDraft_.endSeconds=std::max(seconds,spectralRegionAnchor_[0]);spectralRegionDraft_.lowerHz=std::min(hz,spectralRegionAnchor_[1]);spectralRegionDraft_.upperHz=std::max(hz,spectralRegionAnchor_[1]);
-                if(!ImGui::IsMouseDown(0)){spectralRegionDragging_=false;spectralRegionOpen_=true;}
+                spectralRegionDraft_.startSeconds=std::min(seconds,spectralRegionAnchor_[0]);spectralRegionDraft_.endSeconds=std::max(seconds,spectralRegionAnchor_[0]);
+                spectralRegionDraft_.lowerHz=std::min(hz,spectralRegionAnchor_[1]);spectralRegionDraft_.upperHz=std::max(hz,spectralRegionAnchor_[1]);
+                if(!g().down(0)){spectralRegionDragging_=false;spectralRegionOpen_=true;}
             }
-            if(spectrumFrame_>=0){const auto frame=std::size_t(spectrumFrame_);const auto x=a.x+(b.x-a.x)*float((boundaries[frame]+boundaries[frame+1])*.5/r.analyzedSeconds);draw->AddLine(ImVec2(x,a.y),ImVec2(x,b.y),IM_COL32(220,235,245,220),2);}
-            ImGui::Text("%.3f - %.3f s / %.0f - %.0f Hz",r.times.front(),r.times.front()+r.analyzedSeconds,r.minimumHz,r.maximumHz);ImGui::TextWrapped("%s",L("Shift-drag to select a time-frequency region; the heatmap shows source audio."));ImGui::EndTabItem();
-        }ImGui::EndTabBar();}
-        const bool spectralControls=ImGui::CollapsingHeader(L("Spectral resynthesis"));
-        {const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();spectralHeaderBox_={a.x,a.y,b.x,b.y};}
-        if(spectralControls){
-            ImGui::BeginDisabled(busy);
-            ImGui::SetNextItemWidth(100);if(ImGui::InputDouble(L("Band from / Hz"),&spectralLowerHz_))spectralRenderedStale_=true;ImGui::SameLine();
-            ImGui::SetNextItemWidth(100);if(ImGui::InputDouble(L("Band to / Hz"),&spectralUpperHz_))spectralRenderedStale_=true;
-            ImGui::SetNextItemWidth(100);if(ImGui::InputDouble(L("Band gain / dB"),&spectralGainDb_))spectralRenderedStale_=true;
-            if(ImGui::Button(L("Resynthesize to WAV...")))try{const auto path=chooseSpectralWavFile();if(!path.empty())startSpectralRender(path);}catch(const std::exception &e){spectrumError_=e.what();}
-            ImGui::SameLine();if(ImGui::Button(L("Time-frequency regions...")))spectralRegionOpen_=true;
-            ImGui::EndDisabled();
-            if(spectralRenderFuture_.valid()){ImGui::SameLine();if(ImGui::Button(L("Cancel resynthesis")))spectralCancel_.store(true);}
-            ImGui::TextWrapped("%s",L("0 dB reconstructs the source; band edits preserve stereo phase. Source file is read again."));
+            if(spectrumFrame_>=0 && !r.times.empty()){
+                const float x=canvas.x+canvas.w*(float(spectrumFrame_)+.5f)/float(r.times.size());
+                dl.vline(x,canvas.y,canvas.bottom(),gui::rgba(220,235,245,220),2);
+            }
+            std::snprintf(text,sizeof(text),"%.3f - %.3f s / %.0f - %.0f Hz",r.times.empty()?0.:r.times.front(),(r.times.empty()?0.:r.times.front())+r.analyzedSeconds,r.minimumHz,r.maximumHz);
+            f->dim(text);
+            f->dim(L("Shift-drag to select a time-frequency region; the heatmap shows source audio."));
         }
+        if(f->button(L("Free spectral mask...")))spectralMaskOpen_=true;
+        f->heading(L("Spectral resynthesis"));
+        f->pushDisabled(busy);
+        if(f->number(L("Band from / Hz"),spectralLowerHz_,0,1e6,1,"%.1f"))spectralRenderedStale_=true;
+        if(f->number(L("Band to / Hz"),spectralUpperHz_,0,1e6,1,"%.1f"))spectralRenderedStale_=true;
+        if(f->number(L("Band gain / dB"),spectralGainDb_,-120,24,.1,"%.2f"))spectralRenderedStale_=true;
+        if(f->button(L("Resynthesize to WAV...")))requestFile(FileDialogKind::SpectralWav,[this](const std::filesystem::path &path){try{startSpectralRender(path);}catch(const std::exception &e){spectrumError_=e.what();}});
+        f->sameLine();
+        if(f->button(L("Time-frequency regions...")))spectralRegionOpen_=true;
+        f->popDisabled();
+        if(spectralRenderFuture_.valid()){f->sameLine();if(f->button(L("Cancel resynthesis")))spectralCancel_.store(true);}
+        f->dim(L("0 dB reconstructs the source; band edits preserve stereo phase. Source file is read again."));
         if(!spectralRenderedPath_.empty()){
-            if(spectralRenderedStale_)ImGui::TextWrapped("%s",L("Previous rendered audio; render again to apply edits."));
-            ImGui::TextWrapped("%s",pathToUtf8(spectralRenderedPath_).c_str());
-            ImGui::BeginDisabled(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || busy);
-            if(ImGui::Button(L("Preview resynthesis")))previewAsset(spectralRenderedPath_,true);
-            ImGui::SameLine();if(ImGui::Button(L("Import resynthesized audio")))try{importSpectralAudio();}catch(const std::exception &e){spectrumError_=e.what();}
-            {const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();spectralAudioImportBox_={a.x,a.y,b.x,b.y};}
-            ImGui::EndDisabled();
+            if(spectralRenderedStale_)f->warning(L("Previous rendered audio; render again to apply edits."));
+            f->wrapped(pathToUtf8(spectralRenderedPath_),t.textDim);
+            f->pushDisabled(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || busy);
+            if(f->button(L("Preview resynthesis")))previewAsset(spectralRenderedPath_,true);
+            f->sameLine();
+            if(f->button(L("Import resynthesized audio")))try{importSpectralAudio();}catch(const std::exception &e){spectrumError_=e.what();}
+            f->popDisabled();
         }
         const auto &peaks=spectrumFrame_<0?r.peaks:r.framePeaks[std::size_t(spectrumFrame_)];
-        ImGui::TextUnformatted(L(spectrumFrame_<0?"Peaks from average spectrum":"Peaks from selected STFT frame"));
-        if(ImGui::BeginTable("##spectral-peaks",3,ImGuiTableFlags_Borders|ImGuiTableFlags_RowBg|ImGuiTableFlags_ScrollY,ImVec2(0,130))){ImGui::TableSetupColumn(L("Select"));ImGui::TableSetupColumn("Hz");ImGui::TableSetupColumn("dB");ImGui::TableHeadersRow();for(std::size_t i=0;i<peaks.size();++i){ImGui::PushID(int(i));ImGui::TableNextRow();ImGui::TableNextColumn();bool chosen=spectrumSelection_[i];if(ImGui::Checkbox("##peak",&chosen))spectrumSelection_[i]=chosen;ImGui::TableNextColumn();ImGui::Text("%.6f",peaks[i].hz);ImGui::TableNextColumn();ImGui::Text("%.2f",peaks[i].db);ImGui::PopID();}ImGui::EndTable();}
-        ImGui::BeginDisabled(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || busy || peaks.empty());
-        if(ImGui::Button(L("Import selected peaks as notes")))try{importSpectralPeaks();}catch(const std::exception &e){spectrumError_=e.what();}
-        {const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();spectrumImportBox_={a.x,a.y,b.x,b.y};}ImGui::EndDisabled();
-        ImGui::SameLine();ImGui::BeginDisabled(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || busy || r.tracks.empty());
-        if(ImGui::Button(L("Import tracked notes")))try{importSpectralTracks();}catch(const std::exception &e){spectrumError_=e.what();}
-        {const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();spectrumTrackImportBox_={a.x,a.y,b.x,b.y};}ImGui::EndDisabled();ImGui::TextWrapped("%s",L("Peak import creates a chord; tracked import estimates timing and pitch curves"));
+        f->heading(L(spectrumFrame_<0?"Peaks from average spectrum":"Peaks from selected STFT frame"));
+        if(spectrumSelection_.size()<peaks.size())spectrumSelection_.resize(peaks.size(),true);
+        for(std::size_t i=0;i<peaks.size() && i<256;++i){
+            gui::Gui::Scope scope(g(),std::uint64_t(i));
+            const Rect row=f->row(20);
+            bool chosen=spectrumSelection_[i];
+            if(g().checkbox("##peak",{row.x,row.y,22,20},chosen))spectrumSelection_[i]=chosen;
+            std::snprintf(text,sizeof(text),"%.6f Hz",peaks[i].hz);g().label({row.x+28,row.y,160,20},text,t.text,t.smallFont);
+            std::snprintf(text,sizeof(text),"%.2f dB",peaks[i].db);g().label({row.x+200,row.y,100,20},text,t.textDim,t.smallFont);
+        }
+        f->pushDisabled(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || busy || peaks.empty());
+        if(f->button(L("Import selected peaks as notes")))try{importSpectralPeaks();}catch(const std::exception &e){spectrumError_=e.what();}
+        f->popDisabled();
+        f->sameLine();
+        f->pushDisabled(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || busy || r.tracks.empty());
+        if(f->button(L("Import tracked notes")))try{importSpectralTracks();}catch(const std::exception &e){spectrumError_=e.what();}
+        f->popDisabled();
+        f->dim(L("Peak import creates a chord; tracked import estimates timing and pitch curves"));
+        f->separator();f->heading(L("Fundamental and harmonic groups"));
+        const auto &families=spectrumFrame_<0?r.harmonics:r.frameHarmonics.at(std::size_t(spectrumFrame_));
+        std::snprintf(text,sizeof(text),"%zu | %s: %.1f dB | %s: %zu",families.groups.size(),L("Estimated noise floor"),families.noiseFloorDb,L("Unassigned peaks"),families.residual.size());
+        f->valueRow(L("Detected groups"),text);
+        for(const auto &group:families.groups){
+            std::snprintf(text,sizeof(text),"%.6f Hz | %s | %s",group.hz,L(group.confirmed?"Harmonic support":"Isolated peak"),L(group.observedFundamental?"Fundamental observed":"Missing fundamental inferred"));
+            f->text(text,group.confirmed?t.accent:t.textDim);
+            std::string members;
+            for(const auto &partial:group.partials){char item[80];std::snprintf(item,sizeof(item),"%s%u: %.3f Hz (%+.2f cents)",members.empty()?"":"; ",partial.number,peaks.at(partial.peak).hz,partial.errorCents);members+=item;}
+            f->wrapped(members,t.textDim);
+        }
+        f->pushDisabled(busy || recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || families.groups.empty());
+        if(f->button(L("Import detected fundamentals")))try{
+            std::vector<SpectralPeak> roots;for(const auto &group:families.groups){double level=-180;for(const auto &partial:group.partials)level=std::max(level,peaks.at(partial.peak).db);roots.push_back({group.hz,level});}
+            commitSpectralNotes(spectralPeakNotes(roots,document_.channels[channelIndex_].id),L("Detected fundamentals"));
+        }catch(const std::exception &e){spectrumError_=e.what();}
+        f->popDisabled();
+        f->dim(L("Harmonic groups explain peaks, not separated audio sources. Shared harmonics, octaves and short/noisy frames can be ambiguous."));
+        f->valueRow(L("Fundamental tracks"),std::to_string(r.fundamentalTracks.size()));
+        f->pushDisabled(busy || recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || r.fundamentalTracks.empty());
+        if(f->button(L("Import fundamental tracks")))try{commitSpectralNotes(spectralTrackNotes(r.fundamentalTracks,document_.channels[channelIndex_].id,TempoMap(document_),std::max(0.,seekBeat_)),L("Fundamental tracks"));}catch(const std::exception &e){spectrumError_=e.what();}
+        f->popDisabled();
     }
-    ImGui::End();
-    spectralRegionPanel();
+    f->separator();f->heading(L("Harmonic analysis settings"));f->pushDisabled(busy);
+    auto &harmonics=spectrumSettings_.harmonics;
+    f->checkbox(L("Predict pitch motion"),spectrumSettings_.tracking.predictMotion);
+    f->checkbox(L("Correct opening octave"),spectrumSettings_.tracking.correctInitialOctave);
+    f->dim(L("Opening octave correction uses later evidence for short inferred attacks; disable it for intentional missing-root octave changes."));
+    int gap=int(spectrumSettings_.tracking.maxGapFrames),minimum=int(spectrumSettings_.tracking.minFrames);
+    if(f->integer(L("Allowed missing frames"),gap,0,16))spectrumSettings_.tracking.maxGapFrames=unsigned(gap);
+    if(f->integer(L("Min. track frames"),minimum,1,256))spectrumSettings_.tracking.minFrames=unsigned(minimum);
+    f->number(L("Fundamental from / Hz"),harmonics.minimumHz,1,1e6,1,"%.2f");
+    f->number(L("Fundamental to / Hz"),harmonics.maximumHz,1,1e6,1,"%.2f");
+    f->number(L("Harmonic match / cents"),harmonics.toleranceCents,1,100,1,"%.1f");
+    f->number(L("Minimum peak SNR / dB"),harmonics.minimumSnrDb,0,60,1,"%.1f");
+    f->integer(L("Max. groups"),harmonics.maximumGroups,1,16);
+    f->integer(L("Max. harmonic order"),harmonics.maximumPartial,2,32);
+    f->integer(L("Min. harmonic matches"),harmonics.minimumMatches,2,32);
+    f->pushDisabled(spectrumPath_.empty());
+    if(f->button(L("Apply harmonic settings and analyze")))try{startSpectrumAnalysis();}catch(const std::exception &e){spectrumError_=e.what();}
+    f->popDisabled();f->popDisabled();
+    f->dim(L("Settings apply on Analyze. Isolated peaks have no harmonic confirmation; inferred fundamentals are not quantized."));
+    if(!document_.spectralMasks.empty()){
+        f->separator();f->heading(L("Saved spectral masks"));f->pushDisabled(busy);
+        for(std::size_t i=0;i<document_.spectralMasks.size();++i){const auto &mask=document_.spectralMasks[i];gui::Gui::Scope scope(g(),mask.id);const auto name=pathToUtf8(pathFromUtf8(mask.asset).filename())+" / "+std::to_string(mask.startSeconds)+" s / "+std::to_string(mask.grid.minimumHz)+"-"+std::to_string(mask.grid.maximumHz)+" Hz";
+            if(f->button(name))try{loadSpectralMask(i);}catch(const std::exception &e){spectrumError_=e.what();}
+        }f->popDisabled();
+    }
+    endDialog("spectrum",f,720);
 }
 }

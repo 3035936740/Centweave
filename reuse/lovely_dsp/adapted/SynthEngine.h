@@ -2,6 +2,7 @@
 
 #include "PresetLibrary.h"
 #include <cstdint>
+#include <limits>
 #include <array>
 
 namespace lovely
@@ -11,6 +12,10 @@ class SynthEngine
 public:
     void prepare(double newSampleRate);
     void reset();
+    // Centweave: configure while stopped; only a rate change resets DSP history.
+    void configureRendering(double internalRate,int bits,int extension,bool smoothing);
+    void configureIntervalTuning(int divisions); // Non-realtime, before notes.
+    void setTiming(double bpm,double bars,double bpmIncrement=0) noexcept;
     void render(float *, int, const Preset &, float gain, float attack, float release,
                 float decay = 0, float sustain = 1);
     bool noteOn(std::uint64_t id, double hz, float velocity, const Preset &);
@@ -24,11 +29,13 @@ private:
     struct Voice
     {
         std::uint64_t noteId = 0;
-        float targetCents = 0;
+        float targetCents = 0,targetHz=0;
         bool active = false;
         bool releasing = false;
+        bool keyReleased = false; // Native cell tails outlive their host note identity.
         int midiNote = 60, inputNote = 60, tone = 0, effect = 0, volume = 4, expression = 12;
-        int pan = 0, envelopeType = 0, owner = 0, lane = -1;
+        int pan = 0, envelopeType = 0, lane = -1;
+        std::uint64_t owner=0;
         float velocity = 1.0f, env = 0.0f, releaseStart = 1.0f;
         // phase is a sample counter modulo the currently latched period,
         // matching Pyxel/Doxel 1.3.2's Oscillator::Output.
@@ -36,7 +43,8 @@ private:
         float latchedHz = 0.0f;
         double volumeTableAge = 0.0;
         float releaseSecondsOverride = -1.0f;
-        float slideFromNote = 60.0f;
+        float slideFromNote = 60.0f,slideCentsFrom=0;
+        bool nativeSlide=false;
         uint32_t noise = 0x8000u;
         int noiseOutput = 0;
         float noiseSample = 0.0f;
@@ -53,7 +61,11 @@ private:
     struct Sequence
     {
         bool active = false;
-        int owner = 0, inputNote = 60, nextEvent = 0;
+        std::uint64_t owner=0,noteId=0;
+        bool keyReleased=false;
+        int transpose=0,nextEvent=0;
+        double rootCents=0,rootHz=0,referenceHz=440;
+        float targetCents=0,velocity=1;
         double samplePosition = 0.0;
     };
 
@@ -65,18 +77,22 @@ private:
     double outputSampleRate = 44100.0;
     double renderAccumulator = 1.0;
     float heldLeft = 0.0f, heldRight = 0.0f;
-    int quantizationBits = 16;
-    int ownerCounter = 1;
-    int lastInstrumentNote = -1;
+    int quantizationBits = 16,intervalDivisions_=12;
+    int lastNativeAnchor_=69;
+    float lastNativeCents_=std::numeric_limits<float>::quiet_NaN();
+    int noteExtensionMode_=-1; // -1 preserves Centweave's earlier gated Note Off.
+    double tempoBpm_=120,tempoBars_=4,tempoIncrement_=0;
+    std::uint64_t ownerCounter = 1;
+    double lastInstrumentNote = std::numeric_limits<double>::quiet_NaN();
     double tempoScale = 1.0;
     int instrumentExtensionMode = 0;
     bool connectionSmoothingEnabled = false;
 
     Voice& allocateVoice();
-    void startVoice(int note, int inputNote, float velocity, int tone, int volume, int effect,
-                    int expression, int pan, int envelope, int owner, int lane);
+    Voice& startVoice(int note, int inputNote, float velocity, int tone, int volume, int effect,
+                    int expression, int pan, int envelope, std::uint64_t owner, int lane);
     void releaseNote(int inputNote, int extensionMode);
-    void startSequence(int inputNote, const Preset&);
+    bool startSequence(std::uint64_t id,double hz,float velocity,const Preset&);
     void updateSequences(const Preset&, int sampleOffset);
     std::pair<float, float> renderVoice(Voice&, const Preset&, float attack, float decay,
                                        float sustain, float release,

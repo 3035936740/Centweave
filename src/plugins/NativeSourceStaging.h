@@ -1,10 +1,11 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/Model.h"
-#include "instruments/IInstrument.h"
+#include "plugins/PluginHost.h"
 #include <atomic>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <thread>
 namespace cw {
 struct PreparedPluginSource {
@@ -17,6 +18,7 @@ struct PreparedPluginSource {
     std::atomic<Phase> phase{Phase::Pending};
     std::uint32_t latency=0;
     std::uint32_t bridgeFrames=512;
+    std::optional<Vst3RestartEditRoute> restartProjectEdits; // Compatible ordinary direct VST3.
     std::vector<PluginOutputBus> outputs;
     std::vector<std::uint32_t> automation;
     std::string error;

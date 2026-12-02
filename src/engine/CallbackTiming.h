@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 namespace cw {
 // One callback writer; bounded GUI snapshot retries. No I/O or dynamic storage.
 class CallbackTiming {
@@ -48,11 +49,95 @@ public:
         return s;
     }
 };
+enum class AudioDeviceEvent : unsigned {Started,Stopped,Rerouted,InterruptionBegan,InterruptionEnded,Unlocked,CaptureDiscontinuity};
+class CapturePacketContinuity {
+    bool seenPacket_=false;
+    std::optional<std::uint64_t> expectedPosition_;
+public:
+    struct Packet {
+        bool disrupted=false;
+        std::optional<std::uint64_t> gapFrames;
+    };
+    void reset() noexcept {
+        seenPacket_=false;
+        expectedPosition_.reset();
+    }
+    Packet observe(unsigned frames,bool flagged,std::optional<std::uint64_t> position) noexcept {
+        if(!frames)return {};
+        // The first packet establishes a baseline even if it carries the flag.
+        Packet result;
+        // Some devices can advance or reset their position without setting the flag.
+        const bool positionJump=position && expectedPosition_ && *position!=*expectedPosition_;
+        result.disrupted=seenPacket_ && (flagged || positionJump);
+        if(result.disrupted && position && expectedPosition_ && *position>=*expectedPosition_)
+            result.gapFrames=*position-*expectedPosition_;
+        seenPacket_=true;
+        // An untrusted timestamp does not invalidate the packet's frame
+        // count. Carry the expected boundary forward until the device
+        // reports a trustworthy position again. A discontinuity without a
+        // position breaks that prediction and must establish a new baseline.
+        if(!position && !flagged)position=expectedPosition_;
+        expectedPosition_.reset();
+        if(position && *position<=UINT64_MAX-frames)expectedPosition_=*position+frames;
+        return result;
+    }
+};
+// Notifications may originate on different backend threads. Each independent
+// counter is atomic; this snapshot does not promise a transactional event log.
+class AudioDeviceEvents {
+    std::array<std::atomic<std::uint64_t>,7> counts_{};
+    std::atomic<std::uint64_t> unexpectedStops_{0};
+    std::atomic<bool> expectingStart_{false};
+    std::atomic<bool> disrupted_{false};
+    std::atomic<std::uint64_t> captureGapFrames_{UINT64_MAX};
+public:
+    struct Snapshot {
+        std::uint64_t started=0,stopped=0,rerouted=0,interruptionBegan=0,interruptionEnded=0,unlocked=0,unexpectedStops=0,captureDiscontinuities=0;
+
+        bool disrupted=false;
+        std::optional<std::uint64_t> captureGapFrames;
+        bool streamDisrupted() const noexcept {return disrupted;}
+    };
+    // The backend can notify Started after its start call has returned.
+    void expectStart() noexcept {expectingStart_.store(true,std::memory_order_release);}
+    void cancelExpectedStart() noexcept {expectingStart_.store(false,std::memory_order_release);}
+    void record(AudioDeviceEvent event,bool stopRequested=false) noexcept {
+        const auto index=unsigned(event);if(index>=counts_.size())return;
+        const auto previous=counts_[index].fetch_add(1,std::memory_order_relaxed);
+        const bool unexpectedStop=event==AudioDeviceEvent::Stopped && !stopRequested;
+        const bool unexpectedRestart=event==AudioDeviceEvent::Started &&
+            !expectingStart_.exchange(false,std::memory_order_acq_rel) && previous;
+        if(unexpectedStop)unexpectedStops_.fetch_add(1,std::memory_order_relaxed);
+        if(unexpectedStop || unexpectedRestart ||
+           event==AudioDeviceEvent::Rerouted || event==AudioDeviceEvent::InterruptionBegan ||
+           event==AudioDeviceEvent::InterruptionEnded || event==AudioDeviceEvent::CaptureDiscontinuity)
+            disrupted_.store(true,std::memory_order_release);
+    }
+    // WASAPI capture packet observations have one producer per device.
+    void recordCaptureDiscontinuity(std::optional<std::uint64_t> gap) noexcept {
+        if(counts_[unsigned(AudioDeviceEvent::CaptureDiscontinuity)].load(std::memory_order_relaxed)==0 && gap)
+            captureGapFrames_.store(*gap,std::memory_order_relaxed);
+        record(AudioDeviceEvent::CaptureDiscontinuity);
+    }
+    bool streamDisrupted() const noexcept {return disrupted_.load(std::memory_order_acquire);}
+    Snapshot snapshot() const noexcept {
+        const auto disrupted=streamDisrupted();
+        const auto gap=captureGapFrames_.load(std::memory_order_relaxed);
+        return {counts_[0].load(std::memory_order_relaxed),counts_[1].load(std::memory_order_relaxed),
+            counts_[2].load(std::memory_order_relaxed),counts_[3].load(std::memory_order_relaxed),
+            counts_[4].load(std::memory_order_relaxed),counts_[5].load(std::memory_order_relaxed),
+            unexpectedStops_.load(std::memory_order_relaxed),counts_[6].load(std::memory_order_relaxed),disrupted,
+            gap==UINT64_MAX?std::nullopt:std::optional(gap)};
+    }
+};
 // Optional test/profiling observer. Must be attached while the device is stopped,
 // outlive the backend, and perform no waits or allocation in either callback.
+// The observer may silence the rendered buffer before it reaches the device.
+struct PreviewClockBlock;
 struct AudioCallbackObserver {
     virtual ~AudioCallbackObserver()=default;
+    virtual void previewClock(const PreviewClockBlock &,std::uint64_t) noexcept {}
     virtual void enter() noexcept=0;
-    virtual void leave(const float *stereo,std::uint32_t frames) noexcept=0;
+    virtual void leave(float *stereo,std::uint32_t frames) noexcept=0;
 };
 }

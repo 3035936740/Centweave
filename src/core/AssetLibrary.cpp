@@ -31,12 +31,12 @@ std::vector<AssetEntry> listAssets(const std::filesystem::path &root) {
     });
     return entries;
 }
-std::size_t assignAsset(Document &document, const std::filesystem::path &file,
-                        std::optional<std::size_t> replace) {
+namespace {
+std::size_t setAsset(Document &next, const std::filesystem::path &file,
+                     std::optional<std::size_t> replace) {
     auto kind = assetKind(file);
     if (kind.empty() || !std::filesystem::is_regular_file(file))
         throw std::invalid_argument("Select an existing WAV or SF2 file");
-    auto next = document;
     std::size_t index = replace ? *replace : next.channels.size();
     if (replace && index >= next.channels.size())
         throw std::invalid_argument("Instrument channel no longer exists");
@@ -53,13 +53,32 @@ std::size_t assignAsset(Document &document, const std::filesystem::path &file,
     auto &channel = next.channels[index];
     channel.asset = pathToUtf8(std::filesystem::absolute(file));
     channel.kind = kind;
-    channel.pluginState.clear();channel.pluginOutputRoutes.clear();channel.pluginOutputIds.clear();
+    channel.recordedTakes.reset();
+    channel.pluginState.clear();channel.pluginOutputRoutes.clear();channel.pluginOutputIds.clear();channel.vst3OutputIdentities.clear();
     channel.name = pathToUtf8(file.stem());
     channel.bank = 0;
     channel.preset = 0;
     channel.sampler.startSeconds = 0;
     channel.sampler.endSeconds = 0;
+    return index;
+}
+}
+std::size_t assignAsset(Document &document, const std::filesystem::path &file,
+                        std::optional<std::size_t> replace) {
+    auto next = document;
+    const auto index = setAsset(next, file, replace);
     validate(next);
+    document = std::move(next);
+    return index;
+}
+std::size_t appendAssets(Document &document, std::span<const std::filesystem::path> files) {
+    if (files.empty())
+        throw std::invalid_argument("Select an existing WAV or SF2 file");
+    auto next = document;
+    for (const auto &file : files)
+        setAsset(next, file, std::nullopt);
+    validate(next);
+    const auto index = next.channels.size() - 1;
     document = std::move(next);
     return index;
 }

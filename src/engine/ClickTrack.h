@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <utility>
 namespace cw {
 class ClickPulse {
     double rate_ = 48000, hz_ = 1120;
@@ -80,10 +81,23 @@ class ClickTrack {
         pulse_.prepare(rate);
         seek(0);
     }
-    void seek(std::uint64_t frame) noexcept {
+    void reset() noexcept {
         pulse_.reset();
-        schedule(tempo_.beatAt(double(frame) / rate_));
         lastFrame_ = std::numeric_limits<std::uint64_t>::max();
+    }
+    void seek(std::uint64_t frame) noexcept {
+        reset();
+        // Include a tick that rounded to this sample, even if its exact
+        // time falls just before the cursor's integer sample position.
+        const auto beat=tempo_.beatAt(std::max(0.,double(frame)-.5)/rate_);
+        schedule(beat);
+        if(nextFrame_<frame)schedule(nextBeat_+1e-7);
+    }
+    void retime(ClickTrack &prepared) noexcept {
+        // A shared-prefix update keeps any click already in flight. Only
+        // the next scheduled beat needs to be projected onto the new map.
+        std::swap(tempo_,prepared.tempo_);
+        nextFrame_=std::uint64_t(std::llround(tempo_.secondsAt(nextBeat_)*rate_));
     }
     float sample(std::uint64_t frame) noexcept {
         if (lastFrame_ == std::numeric_limits<std::uint64_t>::max() || frame != lastFrame_ + 1)

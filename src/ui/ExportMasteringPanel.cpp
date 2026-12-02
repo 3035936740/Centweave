@@ -1,30 +1,25 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
-#include <imgui.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 namespace cw {
-void AppShell::exportMasteringControls(){
-    auto box=[](auto &bounds){const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();bounds={a.x,a.y,b.x,b.y};};
-    const bool open=ImGui::CollapsingHeader(L("Loudness and dither"));box(exportMasteringBox_);if(!open)return;
-    const char *labels[]={"Off","True-peak normalization","Integrated loudness (LUFS)"};
+void AppShell::exportMasteringControls(Form &f){
+    f.heading(L("Loudness and dither"));
+    static const char *labels[]={"Off","True-peak normalization","Integrated loudness (LUFS)"};
     int selected=static_cast<int>(exportMastering_.normalization);
-    ImGui::SetNextItemWidth(210);const bool combo=ImGui::BeginCombo(L("Normalization"),L(labels[selected]));box(exportNormalizationBox_);
-    if(combo){for(int i=0;i<3;++i){if(ImGui::Selectable(L(labels[i]),selected==i))exportMastering_.normalization=static_cast<ExportNormalization>(i);box(exportNormalizationItems_[i]);}ImGui::EndCombo();}
-    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar,true);
-    if(exportMastering_.normalization==ExportNormalization::IntegratedLoudness){
-        ImGui::SetNextItemWidth(140);ImGui::InputDouble(L("Target loudness (LUFS)"),&exportMastering_.targetLufs,0,0,"%.1f");box(exportLufsBox_);
-        exportMastering_.targetLufs=std::isfinite(exportMastering_.targetLufs)?std::clamp(exportMastering_.targetLufs,-70.,0.):-14.;
-    }
+    if(f.combo(L("Normalization"),selected,{L(labels[0]),L(labels[1]),L(labels[2])}))exportMastering_.normalization=static_cast<ExportNormalization>(std::clamp(selected,0,2));
+    if(exportMastering_.normalization==ExportNormalization::IntegratedLoudness)
+        f.number(L("Target loudness (LUFS)"),exportMastering_.targetLufs,-70,0,.1,"%.1f");
     if(exportMastering_.normalization!=ExportNormalization::None){
-        ImGui::SetNextItemWidth(140);ImGui::InputDouble(L("True-peak ceiling (dBTP)"),&exportMastering_.targetPeakDbtp,0,0,"%.1f");box(exportPeakCeilingBox_);
-        exportMastering_.targetPeakDbtp=std::isfinite(exportMastering_.targetPeakDbtp)?std::clamp(exportMastering_.targetPeakDbtp,-60.,0.):-1.;
-        ImGui::TextWrapped("%s",L("Applies one gain to the rendered mix. The true-peak ceiling may limit the loudness target; dynamics are preserved."));
+        f.number(L("True-peak ceiling (dBTP)"),exportMastering_.targetPeakDbtp,-60,0,.1,"%.1f");
+        f.dim(L("Applies one gain to the rendered mix. The true-peak ceiling may limit the loudness target; dynamics are preserved."));
     }
-    ImGui::PopItemFlag();bool dither=exportMastering_.dither==ExportDither::Tpdf;
-    ImGui::BeginDisabled(exportEncodingIndex_==0);if(ImGui::Checkbox(L("TPDF dither (PCM WAV)"),&dither))exportMastering_.dither=dither?ExportDither::Tpdf:ExportDither::None;box(exportDitherBox_);ImGui::EndDisabled();
-    ImGui::TextWrapped("%s",L("Dither is applied once after normalization for 16/24-bit PCM WAV. Audio processing precedes lossy encoding; MIDI is unchanged. Lossy encoding may change true peaks."));
+    bool dither=exportMastering_.dither==ExportDither::Tpdf;
+    f.pushDisabled(exportEncodingIndex_==0);
+    if(f.checkbox(L("TPDF dither (PCM WAV)"),dither))exportMastering_.dither=dither?ExportDither::Tpdf:ExportDither::None;
+    f.popDisabled();
+    f.dim(L("Dither is applied once after normalization for 16/24-bit PCM WAV. Audio processing precedes lossy encoding; MIDI is unchanged. Lossy encoding may change true peaks."));
 }
 void AppShell::appendMasteringResult(){
     const auto &report=exportMasteringReport_;if(!report.completed)return;

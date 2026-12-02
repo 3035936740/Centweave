@@ -44,6 +44,15 @@ inline void inputMonitoringTests(const std::filesystem::path &sine,const std::fi
         check(std::all_of(output.begin(),output.end(),[](float x){return x==0;}),"Missing input reused old samples");
         input[0]=std::numeric_limits<float>::quiet_NaN();input[1]=std::numeric_limits<float>::infinity();bridge.process(input.data(),output.data(),1513);
         check(output[0]==0 && output[1]==0 && std::all_of(output.begin(),output.end(),[](float x){return std::isfinite(x);}),"Nonfinite input escaped Mixer");
+        position=engine.position();
+        bridge.process(input.data(),output.data(),1513,true);
+        check(bridge.missingFrames()==3026 && bridge.peak()==0 && engine.position()==position+1513,
+              "Disruption did not mute input while keeping the transport running");
+        check(std::all_of(output.begin(),output.end(),[](float x){return x==0;}),"Disrupted input reached the Mixer");
+        AudioInputBridge restarted(engine,48000,2);
+        restarted.process(input.data(),output.data(),1513);
+        check(restarted.missingFrames()==0 && restarted.peak()>0 && output[4]==input[4],
+              "Restarting a healthy input did not restore monitoring");
     });
     test("Input monitoring continues through count-in boundary without changing dry capture",[&]{
         auto d=document();d.bpm=1000;AudioEngine engine;engine.prepare(d,std::filesystem::path(CW_SOURCE_DIR),48000);engine.setInputMonitor(true,1,0);engine.beginCountIn(1,1,64);

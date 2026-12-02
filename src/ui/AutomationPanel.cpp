@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <imgui.h>
 namespace cw {
 void AppShell::selectEffectAutomation(const std::string &id,std::uint32_t parameter,double value){
     stop();
@@ -25,88 +24,79 @@ void AppShell::selectEqAutomation(EqAutomationTarget target){
     if(std::none_of(next.automation.begin(),next.automation.end(),[&](const auto &lane){return lane.channelId.empty() && lane.parameter==key;}))next.automation.push_back({newId(),"",key,true,false,{{newId(),Beat{},value},{newId(),Beat(8),value}}});
     validate(next);document_=std::move(next);automationEq_=target;automationParameter_=5;automationVisible_=true;automationPoint_.clear();changed(before);
 }
-void AppShell::automationPanel() {
-    if (automationDragging_ && !ImGui::IsMouseDown(0)) {
-        automationDragging_ = false;
-        changed(automationBefore_);
-    }
-    ImGui::Separator();
+void AppShell::finishAutomationDrag() {
+    if (!automationDragging_)
+        return;
+    automationDragging_ = false;
+    changed(automationBefore_);
+}
+void AppShell::automationPanel(gui::Rect area) {
+    using gui::Rect;
+    using gui::Vec2;
+    const auto &t = g().theme();
+    auto &dl = g().dl();
+    if (!g().down(0))
+        finishAutomationDrag();
+    dl.fill(area, t.panelDark);
+    dl.hline(area.x, area.right(), area.y, t.border, 2);
     const auto channelId = automationParameter_ == 4 ? automationEffectId_ : (automationParameter_ == 2 || automationParameter_==5) ? std::string{} : document_.channels[channelIndex_].id;
     const std::string parameter = automationParameter_==5 ? eqAutomationKey(automationEq_) : automationParameter_>=3 ? "plugin:"+std::to_string(automationPluginId_) : automationParameter_ == 1 ? "pan" : "gainDb";
-    ImGui::Text("%s / %s", L("Automation"), automationParameter_ == 2 ? L("Master") : automationParameter_==5 ? L("EQ automation") : automationParameter_==4 ? L("Effect automation") : document_.channels[channelIndex_].name.c_str());
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(120);
-    const char *labels[]{L("Volume dB"), L("Pan"), L("Master volume dB"),L("Parameter automation"),L("Effect automation"),L("EQ automation")};
-    if (ImGui::Combo("##automation-param", &automationParameter_, labels, 6)) {
-        automationPoint_.clear();
-        return;
+    static const char *labelKeys[]{"Volume dB", "Pan", "Master volume dB", "Parameter automation", "Effect automation", "EQ automation"};
+    gui::Row bar({area.x + 6, area.y + 5, area.w - 12, 22}, 4);
+    {
+        const std::string owner = automationParameter_ == 2 ? L("Master") : automationParameter_==5 ? L("EQ automation") : automationParameter_==4 ? L("Effect automation") : document_.channels[channelIndex_].name;
+        g().icon({bar.x, bar.area.y + 4, 14, 14}, gui::Icon::Automation, t.accent);
+        bar.next(16);
+        g().label(bar.next(112), owner, t.textBright, t.smallFont);
+        std::vector<std::string> items;
+        for (auto *key : labelKeys) items.push_back(L(key));
+        if (g().combo("automation-param", bar.next(150), automationParameter_, std::span<const std::string>(items))) {
+            automationPoint_.clear();
+            return;
+        }
     }
-    if(automationParameter_==4 && !effectLocation(document_,automationEffectId_)){
-        ImGui::TextDisabled("%s",L("Choose a parameter in the mixer effect panel."));return;
+    const Rect info{area.x + 6, area.y + 30, area.w - 12, 22};
+    auto message = [&](const char *text) {g().label(info, L(text), t.textDim, t.smallFont);};
+    if(automationParameter_==4 && !effectLocation(document_,automationEffectId_)){message("Choose a parameter in the mixer effect panel.");return;}
+    if(automationParameter_==3 && document_.channels[channelIndex_].kind!="clap" && document_.channels[channelIndex_].kind!="vst3"){message("Choose a parameter in the plugin panel.");return;}
+    if(automationParameter_==5 && automationEq_.bus>=document_.mixer.size()){message("Choose an EQ parameter in the mixer.");return;}
+    {
+        char target[96]{};
+        if(automationParameter_==5)std::snprintf(target,sizeof(target),"%s %u / EQ %u / %s",L("Insert"),unsigned(automationEq_.bus),unsigned(automationEq_.band+1),automationEq_.parameter==EqParameter::Frequency?"Hz":automationEq_.parameter==EqParameter::GainDb?"dB":"Q");
+        else if(automationParameter_>=3)std::snprintf(target,sizeof(target),"ID %u",automationPluginId_);
+        if(target[0])g().label(bar.next(140),target,t.textDim,t.smallFont);
     }
-    if(automationParameter_==3 && document_.channels[channelIndex_].kind!="clap" && document_.channels[channelIndex_].kind!="vst3"){
-        ImGui::TextDisabled("%s",L("Choose a parameter in the plugin panel."));return;
-    }
-    if(automationParameter_==5){if(automationEq_.bus>=document_.mixer.size()){ImGui::TextDisabled("%s",L("Choose an EQ parameter in the mixer."));return;}
-        ImGui::Text("%s %u / EQ %u / %s",L("Insert"),unsigned(automationEq_.bus),unsigned(automationEq_.band+1),automationEq_.parameter==EqParameter::Frequency?"Hz":automationEq_.parameter==EqParameter::GainDb?"dB":"Q");
-    }else if(automationParameter_>=3)ImGui::Text("ID %u",automationPluginId_);
-    auto lane =
-        std::find_if(document_.automation.begin(), document_.automation.end(),
-                     [&](auto &v) { return v.channelId == channelId && v.parameter == parameter; });
-    ImGui::SameLine();
-    ImGui::BeginDisabled(lane==document_.automation.end());
-    if(ImGui::SmallButton(L("Copy curve"))) {automationClipboard_=*lane;status_=L("Curve copied.");}
-    {auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();automationCopyBox_={a.x,a.y,b.x,b.y};}
-    ImGui::EndDisabled();ImGui::SameLine();
+    auto lane = std::find_if(document_.automation.begin(), document_.automation.end(), [&](auto &v) { return v.channelId == channelId && v.parameter == parameter; });
+    const bool hasLane = lane != document_.automation.end();
+    if(g().button(L("Copy curve"), bar.next(80), gui::ButtonStyle::Normal, hasLane)) {automationClipboard_=*lane;status_=L("Curve copied.");}
     const bool compatible=automationClipboard_ && automationClipboard_->parameter==parameter;
-    ImGui::BeginDisabled(!compatible);
-    bool paste=ImGui::SmallButton(L(lane==document_.automation.end() ? "Paste curve" : "Replace curve"));
-    {auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();automationPasteBox_={a.x,a.y,b.x,b.y};}
-    ImGui::EndDisabled();
-    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s",L("Copies the full curve with independent points. Only matching parameters can be pasted; replacement can be undone."));
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!compatible || automationClipboard_->points.empty());
-    bool pasteAtCursor=ImGui::SmallButton(L(lane==document_.automation.end() ? "Paste at cursor" : "Replace at cursor"));
-    {auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();automationPasteCursorBox_={a.x,a.y,b.x,b.y};}
-    ImGui::EndDisabled();
-    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s",L("Aligns the first copied point to the playhead and replaces the full target curve. Earlier positions hold the first value."));
+    const bool paste=g().button(L(hasLane ? "Replace curve" : "Paste curve"), bar.next(96), gui::ButtonStyle::Normal, compatible,
+                                L("Copies the full curve with independent points. Only matching parameters can be pasted; replacement can be undone."));
+    const bool pasteAtCursor=g().button(L(hasLane ? "Replace at cursor" : "Paste at cursor"), bar.next(116), gui::ButtonStyle::Normal, compatible && !automationClipboard_->points.empty(),
+                                        L("Aligns the first copied point to the playhead and replaces the full target curve. Earlier positions hold the first value."));
     if(paste || pasteAtCursor) {
         auto before=document_;
         try {pasteAutomation(document_,*automationClipboard_,channelId,parameter,pasteAtCursor ? std::optional<Beat>{Beat::fromDouble(playbackBeat())} : std::nullopt);automationPoint_.clear();changed(before);}
         catch(const std::exception &e) {status_=L(e.what());}
         return;
     }
-    if (lane == document_.automation.end()) {
-        if(automationParameter_>=3){ImGui::TextDisabled("%s",L(automationParameter_==5?"Choose an EQ parameter in the mixer.":automationParameter_==4?"Choose a parameter in the mixer effect panel.":"Choose a parameter in the plugin panel."));return;}
-        if (ImGui::Button(L("Create curve"))) {
+    if (!hasLane) {
+        if(automationParameter_>=3){message(automationParameter_==5?"Choose an EQ parameter in the mixer.":automationParameter_==4?"Choose a parameter in the mixer effect panel.":"Choose a parameter in the plugin panel.");return;}
+        if (g().button(L("Create curve"), {info.x, info.y, 110, 22}, gui::ButtonStyle::Accent)) {
             auto before = document_;
             stop();
-            double value =
-                parameter == "pan"
-                    ? document_.channels[channelIndex_].pan
-                    : std::clamp(
-                          20 * std::log10(std::max(.001, automationParameter_ == 2 ? document_.masterGain : document_.channels[channelIndex_].gain)),
-                          -60., 12.);
-            document_.automation.push_back({newId(),
-                                            channelId,
-                                            parameter,
-                                            true,
-                                            false,
-                                            {{newId(), Beat{}, value}, {newId(), Beat(8), value}}});
+            const double value = parameter == "pan" ? document_.channels[channelIndex_].pan
+                : std::clamp(20 * std::log10(std::max(.001, automationParameter_ == 2 ? document_.masterGain : document_.channels[channelIndex_].gain)), -60., 12.);
+            document_.automation.push_back({newId(), channelId, parameter, true, false, {{newId(), Beat{}, value}, {newId(), Beat(8), value}}});
             changed(before);
         }
-        {auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();automationCreateBox_={a.x,a.y,b.x,b.y};}
-        ImGui::TextDisabled("%s", L("Draw automation points; drag to edit; right-click removes."));
+        g().label({info.x + 120, info.y, info.w - 120, 22}, L("Draw automation points; drag to edit; right-click removes."), t.textDim, t.smallFont);
         return;
     }
-    ImGui::Checkbox(L("Read automation"), &lane->enabled);
-    {auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();automationReadBox_={a.x,a.y,b.x,b.y};}
-    ImGui::SameLine();
-    ImGui::Checkbox(L("Step curve"), &lane->step);
-    ImGui::SameLine();
-    if (ImGui::SmallButton(L("Delete curve"))) {
+    gui::Row tools(info, 4);
+    g().checkbox(L("Read automation"), tools.next(130), lane->enabled);
+    g().checkbox(L("Step curve"), tools.next(100), lane->step);
+    if (g().button(L("Delete curve"), tools.next(90), gui::ButtonStyle::Danger)) {
         auto before = document_;
         stop();
         document_.automation.erase(lane);
@@ -114,174 +104,137 @@ void AppShell::automationPanel() {
         changed(before);
         return;
     }
-    ImGui::SameLine();ImGui::BeginDisabled(lane->points.empty());
-    if(ImGui::SmallButton(L("Transform curve"))) {
+    const Rect transformButton = tools.next(110);
+    if(g().button(L("Transform curve"), transformButton, gui::ButtonStyle::Normal, !lane->points.empty())) {
         automationTransformOrigin_=lane->points.front().at;automationTransformStart_=automationTransformOrigin_.value();
-        automationTransformNumerator_=automationTransformDenominator_=1;ImGui::OpenPopup("##automation-transform");
+        automationTransformNumerator_=automationTransformDenominator_=1;g().openPopup("automation-transform");
     }
-    {auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();automationTransformBox_={a.x,a.y,b.x,b.y};}
-    ImGui::EndDisabled();
-    if(ImGui::BeginPopup("##automation-transform")) {
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+440);
-        ImGui::TextWrapped("%s",L("Moves the first point and scales all later distances. Values, point IDs and other curves stay unchanged."));
-        ImGui::PopTextWrapPos();
-        ImGui::SetNextItemWidth(140);ImGui::InputDouble(L("Curve start beat"),&automationTransformStart_,0,0,"%.6f");
-        ImGui::SetNextItemWidth(120);ImGui::InputInt(L("Time scale numerator"),&automationTransformNumerator_);
-        ImGui::SetNextItemWidth(120);ImGui::InputInt(L("Time scale denominator"),&automationTransformDenominator_);
-        ImGui::TextDisabled("%s",L("Time ratio: 2/1 doubles duration; 1/2 halves it. Both integers must be 1-1024."));
-        std::optional<Document> candidate;std::string error;
+    if(g().beginPopup("automation-transform", transformButton, 420, 236)) {
+        Form f(g(), g().popupContent().shrink(10), 170);
+        f.dim(L("Moves the first point and scales all later distances. Values, point IDs and other curves stay unchanged."));
+        f.number(L("Curve start beat"),automationTransformStart_,0,1000000,.25,"%.6f");
+        f.integer(L("Time scale numerator"),automationTransformNumerator_,1,1024);
+        f.integer(L("Time scale denominator"),automationTransformDenominator_,1,1024);
+        std::optional<Document> candidate;
         try {
-            if(automationTransformNumerator_<1 || automationTransformNumerator_>1024 || automationTransformDenominator_<1 || automationTransformDenominator_>1024)
-                throw std::invalid_argument("Invalid automation time scale");
             auto start=automationTransformStart_==automationTransformOrigin_.value() ? automationTransformOrigin_ : Beat::fromDouble(automationTransformStart_);
             candidate=document_;transformAutomation(*candidate,lane->id,start,Beat(automationTransformNumerator_,automationTransformDenominator_));
             const auto &points=std::find_if(candidate->automation.begin(),candidate->automation.end(),[&](const auto &v){return v.id==lane->id;})->points;
-            ImGui::Text(L("Preview range: %.6f - %.6f beats"),points.front().at.value(),points.back().at.value());
-        } catch(const std::exception &e) {candidate.reset();error=L(e.what());}
-        if(!error.empty()) ImGui::TextWrapped("%s",error.c_str());
+            char text[128];std::snprintf(text,sizeof(text),L("Preview range: %.6f - %.6f beats"),points.front().at.value(),points.back().at.value());
+            f.text(text);
+        } catch(const std::exception &e) {candidate.reset();f.warning(L(e.what()));}
         bool applied=false;
-        ImGui::BeginDisabled(!candidate || *candidate==document_);
-        if(ImGui::Button(L("Apply transform"))) {
-            auto before=document_;document_=std::move(*candidate);changed(before);applied=true;ImGui::CloseCurrentPopup();
-        }
-        {auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();automationTransformApplyBox_={a.x,a.y,b.x,b.y};}
-        ImGui::EndDisabled();ImGui::SameLine();
-        if(ImGui::Button(L("Cancel"))) ImGui::CloseCurrentPopup();
-        {auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();automationTransformCancelBox_={a.x,a.y,b.x,b.y};}
-        ImGui::EndPopup();if(applied) return;
+        f.pushDisabled(!candidate || *candidate==document_);
+        if(f.button(L("Apply transform"),gui::ButtonStyle::Accent)) {auto before=document_;document_=std::move(*candidate);changed(before);applied=true;g().closePopup();}
+        f.popDisabled();
+        f.sameLine();
+        if(f.button(L("Cancel")))g().closePopup();
+        g().endPopup();
+        if(applied)return;
     }
     const auto eqBand=automationParameter_==5?document_.mixer[automationEq_.bus].eq[automationEq_.band]:EqBand{};
     const double staticValue=automationParameter_==5 ? (automationEq_.parameter==EqParameter::Frequency?eqBand.hz:automationEq_.parameter==EqParameter::GainDb?eqBand.gainDb:eqBand.q) : automationParameter_>=3 ? .5 : parameter=="pan" ? document_.channels[channelIndex_].pan :
         20*std::log10(std::max(1e-30,automationParameter_==2 ? document_.masterGain : document_.channels[channelIndex_].gain));
     automationPreview_=automationValueAtBeat(*lane,playbackBeat(),staticValue);
-    ImGui::Text(L("Cursor preview: %.2f %s | %s"),automationPreview_,automationParameter_==5 ? (automationEq_.parameter==EqParameter::Frequency?"Hz":automationEq_.parameter==EqParameter::GainDb?"dB":"Q") : automationParameter_>=3 ? L("Normalized value") : parameter=="pan" ? L("Pan") : "dB",
-        L(lane->enabled && !lane->points.empty() ? "Curve reading" : "Static value"));
-    if(lane->enabled && !lane->points.empty())
-        ImGui::TextDisabled("%s",L("Curve replaces the static control during playback/export; disable reading to use the static value."));
-    else ImGui::TextDisabled("%s",L("Curve is retained; playback/export uses the static value."));
-    if(ImGui::IsItemHovered()) ImGui::SetTooltip("%s",L("Cursor preview is before plugin latency compensation, mute and downstream processing; it is not an audio meter."));
-    auto available = ImGui::GetContentRegionAvail();
-    auto origin = ImGui::GetCursorScreenPos();
-    const float left = origin.x + 126, top = origin.y + 5, height = 90;
-    const float right = origin.x + std::max(180.f, available.x);
+    const char *unit = automationParameter_==5 ? (automationEq_.parameter==EqParameter::Frequency?"Hz":automationEq_.parameter==EqParameter::GainDb?"dB":"Q") : automationParameter_>=3 ? L("Normalized value") : parameter=="pan" ? L("Pan") : "dB";
     double minimum = automationParameter_>=3 ? 0 : parameter == "pan" ? -1 : -60, maximum = automationParameter_>=3 ? 1 : parameter == "pan" ? 1 : 12;
     if(automationParameter_==5){minimum=automationEq_.parameter==EqParameter::Frequency?20:automationEq_.parameter==EqParameter::GainDb?-24:.1;maximum=automationEq_.parameter==EqParameter::Frequency?20000:automationEq_.parameter==EqParameter::GainDb?24:10;}
-    auto x = [&](double beat) { return left + float(beat - firstBeat_) * beatWidth_; };
-    auto y = [&](double value) {
-        return top + float((maximum - value) / (maximum - minimum)) * height;
-    };
-    ImGui::InvisibleButton("##automation-canvas", ImVec2(available.x, height + 12),
-                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    bool hovered = ImGui::IsItemHovered();
-    auto mouse = ImGui::GetIO().MousePos;
-    auto *draw = ImGui::GetWindowDrawList();
-    automationBox_ = {left, top, right, top + height};
-    draw->AddRectFilled(ImVec2(left, top), ImVec2(right, top + height),
-                        light_ ? IM_COL32(226, 235, 240, 255) : IM_COL32(19, 42, 51, 255));
-    draw->AddText(origin, IM_COL32(137, 174, 186, 255), labels[automationParameter_]);
+    auto selected = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return p.id == automationPoint_; });
+    if (selected != lane->points.end() && tools.remaining() > 200) {
+        double at = selected->at.value(), value = selected->value;
+        const double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
+        const double high = selected + 1 == lane->points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
+        g().label(tools.next(34), L("Beat"), t.textDim, t.smallFont);
+        if (g().number("point-beat", tools.next(84), at, low, std::max(low, high), .25, "%.3f"))
+            selected->at = Beat::fromDouble(std::clamp(at, low, high));
+        if (g().number("point-value", tools.next(84), value, minimum, maximum, (maximum - minimum) / 200, "%.2f", true, unit))
+            selected->value = value;
+    }
+    {
+        char text[160];
+        std::snprintf(text, sizeof(text), L("Cursor preview: %.2f %s | %s"), automationPreview_, unit, L(lane->enabled && !lane->points.empty() ? "Curve reading" : "Static value"));
+        const Rect r = tools.rest();
+        g().label(r, text, t.textDim, t.smallFont, gui::Align::Right);
+        if (g().hoverable(r))
+            g().tooltip(std::string(L(lane->enabled && !lane->points.empty() ? "Curve replaces the static control during playback/export; disable reading to use the static value." : "Curve is retained; playback/export uses the static value.")) + "\n" +
+                        L("Cursor preview is before plugin latency compensation, mute and downstream processing; it is not an audio meter."));
+    }
+    // ----- curve canvas aligned with the playlist grid
+    const float header = 126;
+    const Rect canvas{area.x, area.y + 58, area.w, std::max(30.f, area.h - 62)};
+    const Rect plot{canvas.x + header, canvas.y + 4, canvas.w - header, canvas.h - 8};
+    dl.fill(plot, t.lcd);
+    auto x = [&](double beat) { return plot.x + float(beat - playlistFirstBeat_) * playlistBeatWidth_; };
+    auto y = [&](double value) { return plot.y + float((maximum - value) / (maximum - minimum)) * plot.h; };
+    g().label({canvas.x + 6, plot.y, header - 50, 16}, L(labelKeys[automationParameter_]), t.textDim, t.smallFont);
     for (int i = 0; i <= 4; ++i) {
-        float yy = top + height * i / 4;
+        const float yy = plot.y + plot.h * float(i) / 4;
         char label[32];
         std::snprintf(label, sizeof(label), automationParameter_>=3 ? "%.2f" : "%.0f", maximum - (maximum - minimum) * i / 4);
-        draw->AddText(ImVec2(origin.x + 80, yy - 5), IM_COL32(137, 174, 186, 255), label);
-        draw->AddLine(ImVec2(left, yy), ImVec2(right, yy), IM_COL32(77, 108, 118, 150));
+        dl.textIn(g().font(), {canvas.x + header - 46, yy - 7, 40, 14}, label, t.textDim, t.smallFont, gui::Align::Right);
+        dl.hline(plot.x, plot.right(), std::floor(yy), t.lcdGhost);
     }
-    draw->PushClipRect(ImVec2(left, top - 5), ImVec2(right, top + height + 5), true);
+    dl.pushClip(plot.grow(4));
     int hit = -1;
-    for (size_t i = 0; i < lane->points.size(); ++i) {
-        auto &p = lane->points[i];
-        auto here = ImVec2(x(p.at.value()), y(p.value));
-        if (i) {
-            auto &prior = lane->points[i - 1];
-            auto previous = ImVec2(x(prior.at.value()), y(prior.value));
-            if (lane->step) {
-                draw->AddLine(previous, ImVec2(here.x, previous.y), IM_COL32(143, 218, 181, 255),
-                              2);
-                draw->AddLine(ImVec2(here.x, previous.y), here, IM_COL32(143, 218, 181, 255), 2);
-            } else
-                draw->AddLine(previous, here, IM_COL32(143, 218, 181, 255), 2);
-        }
-        draw->AddCircleFilled(here, p.id == automationPoint_ ? 5.f : 4.f,
-                              IM_COL32(186, 169, 239, 255));
-        if (std::abs(mouse.x - here.x) < 9 && std::abs(mouse.y - here.y) < 9)
-            hit = int(i);
+    const auto mouse = g().mouse();
+    std::vector<Vec2> line;
+    if (!lane->points.empty()) line.push_back({plot.x, y(lane->points.front().value)});
+    for (std::size_t i = 0; i < lane->points.size(); ++i) {
+        const auto &p = lane->points[i];
+        const Vec2 here{x(p.at.value()), y(p.value)};
+        if (i && lane->step) line.push_back({here.x, line.back().y});
+        line.push_back(here);
+        if (std::abs(mouse.x - here.x) < 9 && std::abs(mouse.y - here.y) < 9) hit = int(i);
     }
-    if (!lane->points.empty()) {
-        draw->AddLine(ImVec2(left, y(lane->points.front().value)),
-                      ImVec2(x(lane->points.front().at.value()), y(lane->points.front().value)),
-                      IM_COL32(143, 218, 181, 255), 2);
-        draw->AddLine(ImVec2(x(lane->points.back().at.value()), y(lane->points.back().value)),
-                      ImVec2(right, y(lane->points.back().value)), IM_COL32(143, 218, 181, 255), 2);
+    if (!lane->points.empty()) line.push_back({plot.right(), y(lane->points.back().value)});
+    if (line.size() > 1) dl.polyline(line.data(), line.size(), t.lcdText, 2);
+    for (const auto &p : lane->points) {
+        const bool on = p.id == automationPoint_;
+        dl.circle({x(p.at.value()), y(p.value)}, on ? 5.f : 4.f, on ? t.accent : t.lcdText);
     }
-    double cursor = playbackBeat();
-    draw->AddLine(ImVec2(x(cursor), top), ImVec2(x(cursor), top + height),
-                  IM_COL32(242, 192, 98, 255));
-    draw->PopClipRect();
-    bool inCanvas = hovered && mouse.x >= left && mouse.x <= right;
+    dl.vline(x(playbackBeat()), plot.y, plot.bottom(), t.playhead);
+    dl.popClip();
+    const auto press = g().behavior(g().id("automation-canvas"), plot);
     auto beatAt = [&] {
-        double beat = std::max(0., double(firstBeat_ + (mouse.x - left) / beatWidth_));
-        return document_.timeSnap && !ImGui::GetIO().KeyAlt ? std::round(beat * 4) / 4 : beat;
+        const double beat = std::max(0., double(playlistFirstBeat_ + (mouse.x - plot.x) / playlistBeatWidth_));
+        return document_.timeSnap && !g().alt() ? std::round(beat * 4) / 4 : beat;
     };
-    auto valueAt = [&] {
-        return std::clamp(maximum - (mouse.y - top) / height * (maximum - minimum), minimum,
-                          maximum);
-    };
-    if (inCanvas && ImGui::IsMouseClicked(1) && hit >= 0) {
+    auto valueAt = [&] {return std::clamp(maximum - (mouse.y - plot.y) / plot.h * (maximum - minimum), minimum, maximum);};
+    if (press.hovered) {
+        g().setCursor(hit >= 0 ? gui::Cursor::Move : gui::Cursor::Crosshair);
+        g().hint(L("Draw automation points; drag to edit; right-click removes."));
+    }
+    if (press.rightClicked && hit >= 0) {
         auto before = document_;
         stop();
         lane->points.erase(lane->points.begin() + hit);
         changed(before);
         automationPoint_.clear();
+        return;
     }
-    if (inCanvas && ImGui::IsMouseClicked(0)) {
+    if (press.pressed) {
         automationBefore_ = document_;
         stop();
         if (hit < 0 && lane->points.size() < 10000) {
-            double beat = beatAt();
-            auto existing = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) {
-                return std::abs(p.at.value() - beat) < 1e-6;
-            });
+            const double beat = beatAt();
+            auto existing = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return std::abs(p.at.value() - beat) < 1e-6; });
             if (existing != lane->points.end())
                 automationPoint_ = existing->id;
             else {
                 lane->points.push_back({newId(), Beat::fromDouble(beat), valueAt()});
                 automationPoint_ = lane->points.back().id;
-                std::sort(lane->points.begin(), lane->points.end(),
-                          [](auto &a, auto &b) { return a.at.value() < b.at.value(); });
+                std::sort(lane->points.begin(), lane->points.end(), [](auto &a, auto &b) { return a.at.value() < b.at.value(); });
             }
         } else if (hit >= 0)
-            automationPoint_ = lane->points[hit].id;
+            automationPoint_ = lane->points[std::size_t(hit)].id;
         automationDragging_ = !automationPoint_.empty();
+        selected = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return p.id == automationPoint_; });
     }
-    auto selected = std::find_if(lane->points.begin(), lane->points.end(),
-                                 [&](auto &p) { return p.id == automationPoint_; });
-    if (automationDragging_ && selected != lane->points.end()) {
-        if (ImGui::IsMouseDown(0)) {
-            double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
-            double high =
-                selected + 1 == lane->points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
-            selected->at = Beat::fromDouble(std::clamp(beatAt(), low, high));
-            selected->value = valueAt();
-        } else {
-            automationDragging_ = false;
-            changed(automationBefore_);
-        }
+    if (automationDragging_ && selected != lane->points.end() && g().down(0)) {
+        const double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
+        const double high = selected + 1 == lane->points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
+        selected->at = Beat::fromDouble(std::clamp(beatAt(), low, high));
+        selected->value = valueAt();
     }
-    if (selected != lane->points.end()) {
-        double at = selected->at.value(), value = selected->value;
-        ImGui::SetNextItemWidth(90);
-        if (ImGui::InputDouble(L("Beat"), &at, 0, 0, "%.3f") && std::isfinite(at)) {
-            double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
-            double high =
-                selected + 1 == lane->points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
-            selected->at = Beat::fromDouble(std::clamp(at, low, high));
-        }
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(90);
-        if (ImGui::InputDouble(parameter == "pan" ? L("Pan") : "dB", &value, 0, 0, "%.2f") &&
-            std::isfinite(value))
-            selected->value = std::clamp(value, minimum, maximum);
-    } else
-        ImGui::TextDisabled("%s", L("Draw automation points; drag to edit; right-click removes."));
 }
 } // namespace cw

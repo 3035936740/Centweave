@@ -1,37 +1,80 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginHost.h"
 #include "core/Model.h"
-#include "plugins/NativeEditor.h"
+#include "core/Paths.h"
+#include "platform/Process.h"
 #include <algorithm>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <cmath>
+#include <unordered_map>
 #include <unordered_set>
 namespace cw {
+namespace {
+constexpr std::string_view snapshotPrefix="cwv-plugin-state:";
+
+int snapshotVersion(const nlohmann::json &saved){
+    const auto &version=saved.at("version");
+    if(!version.is_number_integer() || (version!=1 && version!=2 && version!=3))
+        throw std::runtime_error("Unsupported plugin snapshot");
+    return version.get<int>();
+}
+std::optional<std::uint32_t> snapshotAudioConfiguration(const nlohmann::json &saved){
+    const auto version=snapshotVersion(saved);
+    if(version!=3){
+        if(saved.contains("audioConfiguration"))throw std::runtime_error("Audio layout requires plugin snapshot version 3");
+        return {};
+    }
+    const auto &id=saved.at("audioConfiguration");
+    if(!id.is_number_integer() || id<0 || id>=UINT32_MAX)
+        throw std::runtime_error("Invalid saved plugin audio layout");
+    return id.get<std::uint32_t>();
+}
+std::optional<MpeOutputConfig> snapshotMpeOutput(const nlohmann::json &saved){
+    const auto version=snapshotVersion(saved);
+    if(version==1){
+        if(saved.contains("mpeOutput"))throw std::runtime_error("MPE output requires plugin snapshot version 2 or later");
+        return {};
+    }
+    if(version==3 && !saved.contains("mpeOutput"))return {};
+    const auto &packed=saved.at("mpeOutput");
+    if(!packed.is_number_integer() || packed<0 || packed>UINT32_MAX)
+        throw std::runtime_error("Invalid plugin MPE output configuration");
+    auto result=MpeOutputConfig::unpack(packed.get<std::uint32_t>());
+    if(!result)throw std::runtime_error("Invalid plugin MPE output configuration");
+    return result;
+}
+nlohmann::json parsePluginSnapshot(const std::string &state){
+    if(state.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
+    return nlohmann::json::parse(std::string_view(state).substr(snapshotPrefix.size()));
+}
+class SnapshotParameterLookup {
+    const std::vector<PluginParameter> &parameters_;
+    std::unordered_map<std::uint32_t,const PluginParameter *> byId_;
+public:
+    explicit SnapshotParameterLookup(const std::vector<PluginParameter> &parameters):parameters_(parameters) {
+        if(parameters_.size()<=32)return;
+        byId_.reserve(parameters_.size());
+        for(const auto &parameter:parameters_)byId_.try_emplace(parameter.id,&parameter);
+    }
+    const PluginParameter *find(std::uint32_t id) const {
+        if(!byId_.empty()){
+            const auto found=byId_.find(id);
+            return found==byId_.end()?nullptr:found->second;
+        }
+        const auto found=std::ranges::find(parameters_,id,&PluginParameter::id);
+        return found==parameters_.end()?nullptr:&*found;
+    }
+};
+}
 void scanPluginIsolated(const std::filesystem::path &path, const std::filesystem::path &cache) {
     std::filesystem::create_directories(cache);
     auto report = cache / (newId() + ".json");
-    wchar_t executable[32768]{};
-    GetModuleFileNameW(nullptr, executable, 32768);
-    std::wstring command = L"\"" + std::wstring(executable) + L"\" --scan-plugin \"" +
-                           path.wstring() + L"\" \"" + report.wstring() + L"\"";
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                        nullptr, nullptr, &startup, &process))
+    const auto scan = runProcess(currentExecutable(), {"--scan-plugin", pathToUtf8(path), pathToUtf8(report)}, 15000);
+    if (!scan.started)
         throw std::runtime_error("Cannot start isolated plugin scanner");
-    auto wait = WaitForSingleObject(process.hProcess, 15000);
-    DWORD code = 1;
-    if (wait == WAIT_TIMEOUT) {
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, 1000);
-    } else
-        GetExitCodeProcess(process.hProcess, &code);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    if (code || !std::filesystem::exists(report))
+    if (scan.timedOut || scan.exitCode || !std::filesystem::exists(report))
         throw std::runtime_error(
             "Plugin scanner failed, timed out or crashed; main application was protected");
     std::ifstream input(report);
@@ -65,49 +108,129 @@ std::vector<std::uint8_t> decodePluginState(const std::string &text) {
     return data;
 }
 // Non-processing thread only: native save flushes pending controller updates.
-std::string capturePluginState(IInstrument &plugin) {
-    const auto state=plugin.saveState();
+static std::string captureState(IInstrument &plugin,const std::vector<std::uint8_t> &state,bool actual,
+                                std::span<const std::uint32_t> pending={}) {
     if(state.size()>64*1024*1024)throw std::runtime_error("Plugin native state too large");
-    const auto parameters=plugin.parameters();
-    if(parameters.size()>512)throw std::runtime_error("Plugin parameter snapshot too large");
+    const auto parameters=actual?plugin.parameters():plugin.projectParameters();
+    if(parameters.size()>pluginParameterCapacity)throw std::runtime_error("Plugin parameter snapshot too large");
     std::unordered_set<std::uint32_t> ids;
     nlohmann::json saved={{"version",1},{"native",encodePluginState(state)},{"parameters",nlohmann::json::array()}};
+    if(const auto mpe=plugin.mpeOutputConfiguration();mpe && *mpe!=MpeOutputConfig{}){
+        if(!mpe->valid())throw std::runtime_error("Invalid plugin MPE output configuration");
+        saved["version"]=2;saved["mpeOutput"]=mpe->packed();
+    }
+    if(const auto configuration=plugin.audioConfiguration()){
+        saved["version"]=3;
+        saved["audioConfiguration"]=*configuration;
+    }
     for(const auto &parameter:parameters) {
-        if(!std::isfinite(parameter.value) || parameter.value<0 || parameter.value>1 || !ids.insert(parameter.id).second)throw std::runtime_error("Invalid plugin parameter snapshot");
-        saved["parameters"].push_back({{"id",parameter.id},{"value",parameter.value}});
+        if(!ids.insert(parameter.id).second)throw std::runtime_error("Duplicate plugin snapshot parameter");
+        if(parameter.readOnly)continue;
+        if(!std::isfinite(parameter.value) || parameter.value<0 || parameter.value>1)throw std::runtime_error("Invalid plugin parameter snapshot");
+        auto &entry=saved["parameters"].emplace_back(nlohmann::json{{"id",parameter.id},{"value",parameter.value}});
+        if(std::find(pending.begin(),pending.end(),parameter.id)!=pending.end())entry["pending"]=true;
     }
     auto text="cwv-plugin-state:"+saved.dump();
     if(text.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
     return text;
 }
+std::string capturePluginState(IInstrument &plugin){return captureState(plugin,plugin.saveState(),false);}
+std::optional<std::string> captureStoppedDirectVst3ShadowState(IInstrument &plugin){
+    if(auto state=captureStoppedDirectVst3ShadowNativeState(plugin))return captureState(plugin,*state,false);
+    return std::nullopt;
+}
+std::string capturePluginRestartState(IInstrument &plugin,bool activateLatency){
+    if(activateLatency && !activateSuspendedVst3LatencyForSnapshot(plugin))
+        throw std::runtime_error("VST3 could not activate its pending latency before snapshot");
+    deactivateClapForRestartCapture(plugin);
+    std::vector<std::uint32_t> pending;
+    if(auto native=captureSuspendedVst3State(plugin,pending))return captureState(plugin,*native,false,pending);
+    return capturePluginState(plugin);
+}
+std::string capturePluginActualState(IInstrument &plugin,const std::vector<std::uint8_t> &native){return captureState(plugin,native,true);}
+std::optional<MpeOutputConfig> pluginMpeOutputState(const std::string &state){
+    return state.starts_with(snapshotPrefix)?snapshotMpeOutput(parsePluginSnapshot(state)):std::nullopt;
+}
+std::string pluginStateWithoutMpeOutput(const std::string &state){
+    if(!state.starts_with(snapshotPrefix))return state;
+    auto saved=parsePluginSnapshot(state);
+    if(!snapshotMpeOutput(saved))return state;
+    saved.erase("mpeOutput");
+    if(snapshotVersion(saved)==2)saved["version"]=1;
+    return std::string(snapshotPrefix)+saved.dump();
+}
+std::string pluginStateWithAudioConfiguration(const std::string &state,std::uint32_t configuration){
+    if(state.empty() || configuration==UINT32_MAX)
+        throw std::runtime_error("A plugin snapshot and a valid audio layout are required");
+    auto saved=state.starts_with(snapshotPrefix)?parsePluginSnapshot(state):
+        nlohmann::json{{"version",1},{"native",state},{"parameters",nlohmann::json::array()}};
+    (void)snapshotMpeOutput(saved);
+    (void)snapshotAudioConfiguration(saved);
+    saved["version"]=3;
+    saved["audioConfiguration"]=configuration;
+    auto result=std::string(snapshotPrefix)+saved.dump();
+    if(result.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
+    return result;
+}
+bool pluginStateHasParameterSnapshot(std::string_view state) noexcept{return state.starts_with(snapshotPrefix);}
 void restorePluginState(IInstrument &plugin,const std::string &state) {
-    constexpr std::string_view prefix="cwv-plugin-state:";
-    if(!state.starts_with(prefix)){plugin.loadState(decodePluginState(state));return;}
-    if(state.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
-    const auto saved=nlohmann::json::parse(state.substr(prefix.size()));
-    if(!saved.at("version").is_number_integer() || saved.at("version")!=1 || !saved.at("parameters").is_array() || saved.at("parameters").size()>512)throw std::runtime_error("Unsupported plugin snapshot");
-    std::vector<PluginParameter> values;std::unordered_set<std::uint32_t> ids;
+    if(!pluginStateHasParameterSnapshot(state)){plugin.loadState(decodePluginState(state));return;}
+    const auto saved=parsePluginSnapshot(state);
+    const auto mpe=snapshotMpeOutput(saved);
+    const auto configuration=snapshotAudioConfiguration(saved);
+    if(mpe && !plugin.mpeOutputConfiguration())throw std::runtime_error("Plugin does not support saved MPE output configuration");
+    if(!saved.at("parameters").is_array() || saved.at("parameters").size()>pluginParameterCapacity)throw std::runtime_error("Unsupported plugin snapshot");
+    struct SavedParameter {std::uint32_t id;double value;bool pending;};
+    std::vector<SavedParameter> values;std::unordered_set<std::uint32_t> ids;
     for(const auto &entry:saved.at("parameters")) {
         if(!entry.at("id").is_number_integer())throw std::runtime_error("Invalid plugin snapshot parameter ID");
         const auto raw=entry.at("id").get<std::uint64_t>();const auto value=entry.at("value").get<double>();
         if(raw>UINT32_MAX || !std::isfinite(value) || value<0 || value>1 || !ids.insert(std::uint32_t(raw)).second)throw std::runtime_error("Invalid plugin snapshot parameter");
-        values.push_back({std::uint32_t(raw),{},value});
+        const auto pending=entry.find("pending");
+        if(pending!=entry.end() && !pending->is_boolean())throw std::runtime_error("Invalid pending plugin parameter flag");
+        values.push_back({std::uint32_t(raw),value,pending!=entry.end() && pending->get<bool>()});
     }
-    plugin.loadState(decodePluginState(saved.at("native").get<std::string>()));
-    const auto restored=plugin.parameters();bool applied=false;
-    for(const auto &parameter:values) {
-        const auto found=std::find_if(restored.begin(),restored.end(),[&](const auto &p){return p.id==parameter.id;});
-        if(found==restored.end() || !std::isfinite(found->value) || found->value<0 || found->value>1)throw std::runtime_error("Saved plugin parameter unavailable");
-        if(std::abs(found->value-parameter.value)>1e-5){plugin.setParameter(parameter.id,parameter.value);applied=true;}
-    }
-    if(applied) {
-        plugin.saveState(); // Flush queued parameter edits; never runs on the audio callback.
-        const auto current=plugin.parameters();
-        for(const auto &parameter:values) {
-            const auto found=std::find_if(current.begin(),current.end(),[&](const auto &p){return p.id==parameter.id;});
-            if(found==current.end() || !std::isfinite(found->value) || std::abs(found->value-parameter.value)>1e-5)throw std::runtime_error("Plugin parameter snapshot restore failed");
+    const auto native=decodePluginState(saved.at("native").get<std::string>());
+    if(configuration)plugin.loadStateWithAudioConfiguration(native,*configuration);
+    else plugin.loadState(native);
+    const auto restored=plugin.parameters();
+    const SnapshotParameterLookup restoredById{restored};
+    bool applied=false;unsigned queued=0;
+    for(auto &parameter:values) {
+        const auto *found=restoredById.find(parameter.id);
+        if(!found)throw std::runtime_error("Saved plugin parameter unavailable");
+        // Old snapshots can contain meter values. The plugin owns those
+        // outputs and computes them from its audio, so accept the receipt.
+        if(found->readOnly){
+            if(parameter.pending)throw std::runtime_error("Read-only plugin parameter cannot have a pending edit");
+            continue;
+        }
+        if(!std::isfinite(found->value) || found->value<0 || found->value>1)throw std::runtime_error("Saved plugin parameter unavailable");
+        if(parameter.pending || std::abs(found->value-parameter.value)>1e-5){
+            const auto accepted=plugin.applyProjectParameter(parameter.id,parameter.value);
+            if(!accepted || !std::isfinite(*accepted) || *accepted<0 || *accepted>1)
+                throw std::runtime_error("Plugin rejected snapshot parameter ID "+std::to_string(parameter.id));
+            parameter.value=*accepted;
+            applied=true;
+            // Adapter edit queues hold 127 pending updates. Drain smaller
+            // batches on this exclusive non-audio owner during restoration.
+            if(++queued==64){plugin.flushRestoredParameterEdits();queued=0;}
         }
     }
+    if(applied) {
+        if(queued)plugin.flushRestoredParameterEdits(); // Drain the final partial batch off audio.
+        const auto current=plugin.parameters();
+        const SnapshotParameterLookup currentById{current};
+        for(const auto &parameter:values) {
+            const auto *found=currentById.find(parameter.id);
+            if(!found || (!found->readOnly &&
+                (!std::isfinite(found->value) || std::abs(found->value-parameter.value)>1e-5)))
+                throw std::runtime_error("Plugin parameter snapshot restore failed for ID "+std::to_string(parameter.id));
+        }
+    }
+    plugin.setMidiControlPreparation(true);
+    plugin.setMidiControlPreparation(false);
+    if((mpe || plugin.mpeOutputConfiguration()) && !plugin.configureMpeOutput(mpe.value_or(MpeOutputConfig{})))throw std::runtime_error("Plugin rejected saved MPE output configuration");
 }
 std::unique_ptr<IInstrument> makePlugin(const std::filesystem::path &path, double sr, int index,
                                         const std::string &state) {
@@ -117,6 +240,8 @@ std::unique_ptr<IInstrument> makePlugin(const std::filesystem::path &path, doubl
     auto instrument = ext == ".clap" ? makeClap(path, sr, index) : makeVst3(path, sr, index);
     if (!state.empty())
         restorePluginState(*instrument,state);
+    instrument->setMidiControlPreparation(true);
+    instrument->setMidiControlPreparation(false);
     return instrument;
 }
 } // namespace cw

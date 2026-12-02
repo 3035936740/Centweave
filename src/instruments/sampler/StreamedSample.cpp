@@ -153,4 +153,10 @@ void StreamedSample::warm(std::uint64_t first,std::uint64_t end,bool pin){
 }
 std::uint64_t StreamedSample::underruns() const noexcept {return impl_->misses.load(std::memory_order_relaxed);}
 bool StreamedSample::failed() const noexcept {return impl_->error.load(std::memory_order_acquire);}
+void StreamedSample::startRealtime(){
+    if(!impl_->offline)return;
+    impl_->worker=std::thread([owner=impl_.get()]{owner->run();});
+    impl_->offline=false;
+}
+bool StreamedSample::realtime() const noexcept {return !impl_->offline;}
 }

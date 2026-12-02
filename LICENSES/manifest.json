@@ -40,15 +40,11 @@
       ]
     },
     {
-      "name": "imgui",
-      "version": "v1.92.9b-docking",
-      "license": "MIT",
+      "name": "stb",
+      "version": "2c980bb59875b0d32144a71867fbdebb2f77cd20",
+      "license": "MIT OR Unlicense",
       "notices": [
-        "ImGui-MIT.txt",
-        "ImGui-gl3w-Unlicense.txt",
-        "ImGui-stb_rectpack-MIT-or-PD.txt",
-        "ImGui-stb_textedit-MIT-or-PD.txt",
-        "ImGui-stb_truetype-MIT-or-PD.txt"
+        "stb_truetype-MIT-or-Unlicense.txt"
       ]
     },
     {
@@ -161,6 +157,40 @@
         "libebur128-queue-BSD3.txt",
         "libebur128-R128Scan-MIT.txt"
       ]
+    },
+    {
+      "name": "signalsmith-stretch",
+      "version": "a670068d9aeb64913331d5cc29337b19a457a7df",
+      "license": "MIT",
+      "notices": [
+        "signalsmith-stretch-MIT.txt"
+      ]
+    },
+    {
+      "name": "signalsmith-linear",
+      "version": "0.6.6",
+      "license": "MIT",
+      "notices": [
+        "signalsmith-linear-MIT.txt"
+      ]
+    },
+    {
+      "name": "pffft",
+      "version": "b3344191adc040a0f4c8553a168ab38b3ef04367",
+      "license": "BSD-3-Clause",
+      "notices": [
+        "PFFFT/LICENSE.txt",
+        "PFFFT/src-pffft.c.txt",
+        "PFFFT/src-pffft_priv_impl.h.txt",
+        "PFFFT/include-pffft-pffft.h.txt",
+        "PFFFT/src-simd-pf_altivec_float.h.txt",
+        "PFFFT/src-simd-pf_float.h.txt",
+        "PFFFT/src-simd-pf_neon_float.h.txt",
+        "PFFFT/src-simd-pf_rvv_float.h.txt",
+        "PFFFT/src-simd-pf_scalar_float.h.txt",
+        "PFFFT/src-simd-pf_sse1_float.h.txt",
+        "PFFFT/src-simd-pf_wasm_float.h.txt"
+      ]
     }
   ],
   "resources": [
@@ -260,6 +290,24 @@
       "notices": [
         "development/texttable-1.7.0.dist-info/LICENSE"
       ]
+    },
+    {
+      "name": "mido",
+      "version": "1.3.3",
+      "scope": "optional independent MIDI export verification; Python module not bundled",
+      "notices": [
+        "development/mido-1.3.3-MIT.txt"
+      ]
+    },
+    {
+      "name": "packaging",
+      "version": "24.1",
+      "scope": "optional mido test dependency; module not bundled",
+      "notices": [
+        "development/packaging-24.1-LICENSE",
+        "development/packaging-24.1-LICENSE.APACHE",
+        "development/packaging-24.1-LICENSE.BSD"
+      ]
     }
   ],
   "notices": [
@@ -321,16 +369,16 @@
     },
     {
       "file": "CLAP-MIT.txt",
-      "sha256": "da7cee3f00825d45db7cad8e0c65abf150faad60f4acb0ab46137887ba536abe",
+      "sha256": "ced49f9ef950277afdb56199369ea6e8165ebfdbfbb37ebfe1827e0de892088d",
       "source": "third_party/sources/clap/LICENSE",
-      "sourceSha256": "da7cee3f00825d45db7cad8e0c65abf150faad60f4acb0ab46137887ba536abe",
+      "sourceSha256": "ced49f9ef950277afdb56199369ea6e8165ebfdbfbb37ebfe1827e0de892088d",
       "extracted": false
     },
     {
       "file": "VST3-Pluginterfaces-MIT.txt",
-      "sha256": "b99e03d84202686308ba0c6556fcdff70885897cab8a87c02e75e4964a29aa76",
+      "sha256": "e86d79e19e4a33ebc442d2e0d083887dfc75a2a8de9fe17eeddedb84810ad74e",
       "source": "third_party/sources/vst3/pluginterfaces/LICENSE.txt",
-      "sourceSha256": "b99e03d84202686308ba0c6556fcdff70885897cab8a87c02e75e4964a29aa76",
+      "sourceSha256": "e86d79e19e4a33ebc442d2e0d083887dfc75a2a8de9fe17eeddedb84810ad74e",
       "extracted": false
     },
     {
@@ -749,6 +797,128 @@
       "sha256": "4647b6cc906edc577e16b8984357f94adb1439b7abe72afe8d353422cfab7085",
       "source": "third_party/sources/sndfile/src/G72x/g72x.c",
       "sourceSha256": "bde63a43cb6165fe27a802ba53eb59b973e2099934d111de9742753cf77a3f43",
+      "extracted": true
+    },
+    {
+      "file": "stb_truetype-MIT-or-Unlicense.txt",
+      "sha256": "7587efcca32db8f95bf5860dea6dfa4be410ee723e1964db3689c8ddf2a2e4a9",
+      "source": "third_party/sources/stb/stb_truetype.h",
+      "sourceSha256": "ecd30b05e0dd4fea3a13c26810dd9e1992dc379049482c393d5a19e6b5090aab",
+      "extracted": true
+    },
+    {
+      "file": "signalsmith-stretch-MIT.txt",
+      "sha256": "ee2ef82481ffb445ecdd4b3a4c1f82c0cddb2da8fe39d8e8dc384fffb3e7f06f",
+      "source": "third_party/sources/signalsmith-stretch/LICENSE.txt",
+      "sourceSha256": "ee2ef82481ffb445ecdd4b3a4c1f82c0cddb2da8fe39d8e8dc384fffb3e7f06f",
+      "extracted": false
+    },
+    {
+      "file": "signalsmith-linear-MIT.txt",
+      "sha256": "072b5e9eb5b22880bdf6256324654cf3ce53dba828edb911921121e1be09d9c3",
+      "source": "third_party/sources/signalsmith-linear/LICENSE.txt",
+      "sourceSha256": "072b5e9eb5b22880bdf6256324654cf3ce53dba828edb911921121e1be09d9c3",
+      "extracted": false
+    },
+    {
+      "file": "development/mido-1.3.3-MIT.txt",
+      "sha256": "bd038e5ad24b8d703970b51c070669e8ab0d06f4efb008665261b0183af7eb1c",
+      "sourceUrl": "https://github.com/mido/mido/blob/1.3.3/LICENSE",
+      "scope": "optional independent MIDI test parser; Python module not bundled"
+    },
+    {
+      "file": "development/packaging-24.1-LICENSE",
+      "sha256": "cad1ef5bd340d73e074ba614d26f7deaca5c7940c3d8c34852e65c4909686c48",
+      "sourceUrl": "https://github.com/pypa/packaging/blob/24.1/LICENSE",
+      "scope": "optional MIDI verification dependency; module not bundled"
+    },
+    {
+      "file": "development/packaging-24.1-LICENSE.APACHE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "sourceUrl": "https://github.com/pypa/packaging/blob/24.1/LICENSE.APACHE",
+      "scope": "optional MIDI verification dependency; module not bundled"
+    },
+    {
+      "file": "development/packaging-24.1-LICENSE.BSD",
+      "sha256": "b70e7e9b742f1cc6f948b34c16aa39ffece94196364bc88ff0d2180f0028fac5",
+      "sourceUrl": "https://github.com/pypa/packaging/blob/24.1/LICENSE.BSD",
+      "scope": "optional MIDI verification dependency; module not bundled"
+    },
+    {
+      "file": "PFFFT/LICENSE.txt",
+      "sha256": "6c99fce38c991ff104307ecebe20ff014b5e1f5d9e3426da292da8417c7a78cd",
+      "source": "third_party/sources/pffft/LICENSE.txt",
+      "sourceSha256": "6c99fce38c991ff104307ecebe20ff014b5e1f5d9e3426da292da8417c7a78cd",
+      "extracted": false
+    },
+    {
+      "file": "PFFFT/src-pffft.c.txt",
+      "sha256": "812b815a6802e5cead3714bd31a903f5b18d4a6f341aac95048d9da4307e3b97",
+      "source": "third_party/sources/pffft/src/pffft.c",
+      "sourceSha256": "9da0908e94261feca20a0d407a3a33e8318d1a66f953d92bee01baaa334d74ca",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/src-pffft_priv_impl.h.txt",
+      "sha256": "8e074ec9fc78ff2e610c4d2c0a7460080ca2f4dcc16f258763d8d3e617908e08",
+      "source": "third_party/sources/pffft/src/pffft_priv_impl.h",
+      "sourceSha256": "c2d07ced60648e2a968633f3b461fa6b15171e77390ea474391c5c8e277afba7",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/include-pffft-pffft.h.txt",
+      "sha256": "e3110ad10958b81436d9491c798823b46e2e73dd9dddab47bc1230f164065e62",
+      "source": "third_party/sources/pffft/include/pffft/pffft.h",
+      "sourceSha256": "0935379f8b7904b1140050b2c6196c1b86dc08b11fc67da8773df965678469fb",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/src-simd-pf_altivec_float.h.txt",
+      "sha256": "87a912271d81f22fbe244e08da5f642a6e2e945af057d15bd3517c2ba0287329",
+      "source": "third_party/sources/pffft/src/simd/pf_altivec_float.h",
+      "sourceSha256": "f22b6305df70b2ae51b88f51248b62c844fe261f34f6e4179dafa340c94966ce",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/src-simd-pf_float.h.txt",
+      "sha256": "87a912271d81f22fbe244e08da5f642a6e2e945af057d15bd3517c2ba0287329",
+      "source": "third_party/sources/pffft/src/simd/pf_float.h",
+      "sourceSha256": "901c7f141c3ef1c089eaff001b977cb6b9a39a4056bff3a478b3e7a76468a8fc",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/src-simd-pf_neon_float.h.txt",
+      "sha256": "87a912271d81f22fbe244e08da5f642a6e2e945af057d15bd3517c2ba0287329",
+      "source": "third_party/sources/pffft/src/simd/pf_neon_float.h",
+      "sourceSha256": "ded855ee423c9fa0d08429aca9073c686b5877500e1f99bd3223ffe3153bbe0e",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/src-simd-pf_rvv_float.h.txt",
+      "sha256": "4110aaddc751154869bd722ddc9f5ead7fb0cec549d7394785f53dad03a1b5a6",
+      "source": "third_party/sources/pffft/src/simd/pf_rvv_float.h",
+      "sourceSha256": "18cbe005e61100562aec0b2ba9f409d603d11be435b5af9490505e04f20df536",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/src-simd-pf_scalar_float.h.txt",
+      "sha256": "5fc0c96ac8325e820482cce990eabf0464f87103436a3ead55508a8e9ef7ca98",
+      "source": "third_party/sources/pffft/src/simd/pf_scalar_float.h",
+      "sourceSha256": "3e7d89db89bdb8d32d30dcdcd76912b849d70e12cf74879acb578bb4610f16f2",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/src-simd-pf_sse1_float.h.txt",
+      "sha256": "87a912271d81f22fbe244e08da5f642a6e2e945af057d15bd3517c2ba0287329",
+      "source": "third_party/sources/pffft/src/simd/pf_sse1_float.h",
+      "sourceSha256": "bfbb4a05feb094e5b967fe4db4312e82b02d716fb0d52fe561fad1cb31c585cd",
+      "extracted": true
+    },
+    {
+      "file": "PFFFT/src-simd-pf_wasm_float.h.txt",
+      "sha256": "7bbc86490111c160bce4dd18c8ff191863c99fc33db92595b3b6473b74110933",
+      "source": "third_party/sources/pffft/src/simd/pf_wasm_float.h",
+      "sourceSha256": "c4e380e765755ecae3ad1bf40cf253e9dca5f29cc2bd4a5f9b1b060d7cce5c6f",
       "extracted": true
     }
   ]

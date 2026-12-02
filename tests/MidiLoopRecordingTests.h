@@ -9,15 +9,15 @@ inline void midiLoopRecordingTests(){
         }
         d.loopRange=false;rejects([&]{MidiLoopRecording bad(d,48000);});d.loopRange=true;d.loopEnd=d.loopStart;rejects([&]{MidiLoopRecording bad(d,48000);});
     });
-    test("MIDI loop folding splits held notes and interpolates pitch pressure and brightness across passes",[&]{
+    test("MIDI loop folding splits held notes and preserves stepped pitch pressure and brightness across passes",[&]{
         const auto d=document();const MidiLoopRecording loop(d,48000);MidiTakeRecorder take("piano",1);
         take.capture({1,69,.75,true},1.5,431);take.capturePitch(1,0,1.5);take.captureExpression({1,69,0,false},1.5);take.captureExpression({1,69,.25,true},1.5);
         take.capturePitch(1,600,2.5);take.captureExpression({1,69,1,false},2.5);take.captureExpression({1,69,.75,true},2.5);
         const auto preview=loop.fold(take.snapshot(2),1,2);check(preview.size()==1,"Unfinished pass entered loop snapshot");near(preview[0].duration.value(),.5,1e-6,"Snapshot held note duration");
         const auto raw=take.finish(3.25);const auto notes=loop.fold(raw,1,3.25);check(notes.size()==3,"Held note not split into three passes");
         check(notes[0].start==Beat(1,2) && notes[0].duration==Beat(1,2) && notes[1].start==Beat(0) && notes[1].duration==Beat(1) && notes[2].duration==Beat(1,4),"Loop segment bounds wrong");
-        near(notePitchCurveAt(notes[1],0),300,1e-9,"Bend at loop start lost");near(noteExpressionCurveAt(notes[1].pressureCurve,0,0),.5,1e-12,"Pressure continuation lost");near(noteExpressionCurveAt(notes[1].brightnessCurve,0,0),.5,1e-12,"Brightness continuation lost");
-        near(notePitchCurveAt(notes[0],.5),300,1e-9,"Curve endpoint was held instead of interpolated");near(notePitchCurveAt(notes[2],0),600,1e-9,"Last bend did not carry");
+        near(notePitchCurveAt(notes[1],0),0,1e-9,"Bend at loop start lost");near(noteExpressionCurveAt(notes[1].pressureCurve,0,0),0,1e-12,"Pressure continuation lost");near(noteExpressionCurveAt(notes[1].brightnessCurve,0,0),.25,1e-12,"Brightness continuation lost");
+        near(notePitchCurveAt(notes[0],.5),0,1e-9,"Future recorded bend leaked into the previous pass");near(notePitchCurveAt(notes[2],0),600,1e-9,"Last bend did not carry");
         check(notes[0].id==preview[0].id && notes[0].id!=notes[1].id && notes[0].pitch.value==431 && notes[1].velocity==.75,"Loop IDs, absolute Hz or velocity changed");
         check(raw[0].duration==Beat(7,4),"Snapshot destructively closed held note");rejects([&]{loop.fold(raw,1,loop.limit(1)+1);});
     });

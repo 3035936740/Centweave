@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cmath>
 #include <numbers>
+#include <stdexcept>
 namespace lovely {
 template<class T> T limit(T low, T high, T x) { return std::clamp(x, low, high); }
 static float map(float x, float lo, float hi, float a, float b) { return a + (x-lo)*(b-a)/(hi-lo); }
@@ -73,11 +74,28 @@ void SynthEngine::prepare(double newSampleRate)
     reset();
 }
 
+void SynthEngine::configureRendering(double rate,int bits,int extension,bool smoothing) {
+    if(!std::isfinite(rate) || rate<8000 || rate>192000 || (bits!=8 && bits!=16 && bits!=32 && bits!=64) || extension< -1 || extension>2)throw std::invalid_argument("Invalid RasterTone rendering parameters");
+    if(std::abs(rate-sampleRate)>=.5){sampleRate=rate;reset();}
+    quantizationBits=bits;noteExtensionMode_=extension;instrumentExtensionMode=std::max(0,extension);connectionSmoothingEnabled=smoothing;
+}
+void SynthEngine::configureIntervalTuning(int divisions){
+    if(divisions<0 || divisions>93)throw std::invalid_argument("Invalid RasterTone interval tuning");
+    if(intervalDivisions_!=divisions){intervalDivisions_=divisions;reset();}
+}
+void SynthEngine::setTiming(double bpm,double bars,double increment) noexcept {
+    tempoBpm_=std::isfinite(bpm)?std::clamp(bpm,1.,1000.):120.;
+    tempoBars_=std::isfinite(bars)?std::clamp(bars,1./256,256.):4.;
+    tempoIncrement_=std::isfinite(increment)?increment:0;
+    tempoScale=tempoBpm_/120*tempoBars_/4;
+}
+
 void SynthEngine::reset()
 {
     for (auto& v : voices) v = {};
     for (auto& s : sequences) s = {};
-    lastInstrumentNote = -1;
+    ownerCounter=1;lastNativeAnchor_=69;lastNativeCents_=std::numeric_limits<float>::quiet_NaN();
+    lastInstrumentNote = std::numeric_limits<double>::quiet_NaN();
     renderAccumulator = 1.0;
     heldLeft = heldRight = 0.0f;
 }
@@ -89,26 +107,26 @@ SynthEngine::Voice& SynthEngine::allocateVoice()
     return *std::max_element(voices.begin(), voices.end(), [](const auto& a, const auto& b) { return a.age < b.age; });
 }
 
-void SynthEngine::startVoice(int note, int inputNote, float velocity, int tone, int volume, int effect,
-                             int expression, int pan, int envelope, int owner, int lane)
+SynthEngine::Voice& SynthEngine::startVoice(int note, int inputNote, float velocity, int tone, int volume, int effect,
+                             int expression, int pan, int envelope, std::uint64_t owner, int lane)
 {
-    float slideFrom = (float) note;
+    float slideFrom = (float) note,slideCents=0;bool previousLane=false;
     if (owner == 0)
     {
-        if (effect == 1 && lastInstrumentNote >= 0) slideFrom = (float) lastInstrumentNote;
+        if (effect == 1 && std::isfinite(lastInstrumentNote)) slideFrom = (float) lastInstrumentNote;
         lastInstrumentNote = note;
     }
     if (owner != 0 && lane >= 0)
         for (auto& old : voices)
-            if (old.active && old.owner == owner && old.lane == lane)
+            if (old.active && !old.releasing && old.owner == owner && old.lane == lane)
             {
-                slideFrom = (float) old.midiNote;
-                old.releasing = true;
+                slideFrom = (float) old.midiNote;slideCents=old.targetCents;previousLane=true;
+                old.releasing = true;old.releaseStart=old.env;old.keyReleased=true;
             }
     auto& v = allocateVoice();
     v = {};
     v.active = true;
-    v.midiNote = limit(0, 127, note);
+    v.midiNote = note;v.targetHz=noteFrequency(float(note),intervalDivisions_,0,440);
     v.inputNote = inputNote;
     v.velocity = velocity;
     v.tone = limit(0, 18, tone);
@@ -119,10 +137,11 @@ void SynthEngine::startVoice(int note, int inputNote, float velocity, int tone, 
     v.envelopeType = envelope;
     v.owner = owner;
     v.lane = lane;
-    v.slideFromNote = slideFrom;
+    v.slideFromNote = slideFrom;v.slideCentsFrom=slideCents;v.nativeSlide=previousLane;
     // Doxel retains Pyxel's 0x8000 LFSR seed for both noise tones. Their
     // character differs through the feedback tap, not through different seeds.
     v.noise = 0x8000u;
+    return v;
 }
 
 void SynthEngine::releaseNote(int inputNote, int extensionMode)
@@ -150,15 +169,19 @@ void SynthEngine::releaseNote(int inputNote, int extensionMode)
         }
 }
 
-void SynthEngine::startSequence(int inputNote, const Preset&)
+bool SynthEngine::startSequence(std::uint64_t id,double hz,float velocity,const Preset& preset)
 {
-    auto* slot = &sequences.front();
-    if (auto it = std::find_if(sequences.begin(), sequences.end(), [](const auto& s) { return ! s.active; }); it != sequences.end())
-        slot = &*it;
-    *slot = {};
-    slot->active = true;
-    slot->inputNote = inputNote;
-    slot->owner = ++ownerCounter;
+    if(preset.events.empty())return false;
+    const int anchor=int(std::clamp(std::round(69+(intervalDivisions_?intervalDivisions_:12)*(std::log2(hz)-std::log2(440.))),-2048.,2048.));
+    const float reference=noteFrequency(float(anchor),intervalDivisions_,0,440);if(!std::isfinite(reference) || reference<=0)return false;
+    const double rootCents=1200*(std::log2(double(reference))-std::log2(440.));
+    if(ownerCounter==UINT64_MAX)reset();
+    auto *slot=&*std::max_element(sequences.begin(),sequences.end(),[](const auto &a,const auto &b){return a.samplePosition<b.samplePosition;});
+    if(auto free=std::find_if(sequences.begin(),sequences.end(),[](const auto &s){return !s.active;});free!=sequences.end())slot=&*free;
+    if(slot->active)for(auto &v:voices)if(v.owner==slot->owner)v.active=false;
+    *slot={};slot->active=true;slot->owner=++ownerCounter;slot->noteId=id;slot->velocity=velocity;
+    slot->rootCents=rootCents;slot->rootHz=hz;slot->referenceHz=reference;slot->transpose=anchor-preset.rootNote;slot->targetCents=float(1200*(std::log2(hz)-std::log2(440.))-rootCents);
+    return true;
 }
 
 void SynthEngine::updateSequences(const Preset& preset, int)
@@ -171,9 +194,11 @@ void SynthEngine::updateSequences(const Preset& preset, int)
         while (seq.nextEvent < (int) preset.events.size() && preset.events[(size_t) seq.nextEvent].tick <= currentTick)
         {
             const auto& e = preset.events[(size_t) seq.nextEvent++];
-            const int transposed = e.note + (seq.inputNote - preset.rootNote);
-            startVoice(transposed, seq.inputNote, 1.0f, e.tone, e.volume, e.effect,
-                       e.expression, e.pan, e.envelope, seq.owner, e.lane);
+            const int note=e.note+seq.transpose;
+            const double hz=noteFrequency(float(note),intervalDivisions_,0,440)*float(seq.rootHz/seq.referenceHz);
+            if(!std::isfinite(hz) || hz<=0 || hz>=sampleRate*.49 || hz>=outputSampleRate*.5){for(auto &v:voices)if(v.active && v.owner==seq.owner && v.lane==e.lane){v.releasing=true;v.releaseStart=v.env;}continue;}
+            auto &v=startVoice(note,note,seq.velocity,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope,seq.owner,e.lane);
+            v.noteId=seq.noteId;v.targetCents=seq.targetCents;v.targetHz=float(hz);v.keyReleased=seq.keyReleased;
         }
         // LC2's event grid follows its internal BARS/BPM clock rather than
         // wall-clock seconds. The plug-in's BARS control is deliberately
@@ -182,7 +207,7 @@ void SynthEngine::updateSequences(const Preset& preset, int)
         if (currentTick >= preset.lengthTicks)
         {
             for (auto& v : voices)
-                if (v.active && v.owner == seq.owner) { v.releasing = true; v.releaseStart = v.env; }
+                if (v.active && v.owner == seq.owner) { v.releasing = true; v.releaseStart = v.env; v.keyReleased=true; }
             seq.active = false;
         }
     }
@@ -272,6 +297,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
                                                   int equalDivisions, float centsOffset, float referenceHz)
 {
     float semitone = (float) v.midiNote;
+    float effectiveCents=centsOffset;
     const float fxTime = (float) v.effectAge;
     const lovely::CustomToneSettings* custom = nullptr;
     if (v.tone >= 15 && v.tone <= 18)
@@ -289,6 +315,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
         {
             const float slide = std::min(1.0f, fxProgress);
             semitone = v.slideFromNote + ((float) v.midiNote - v.slideFromNote) * slide;
+            if(v.nativeSlide)effectiveCents=v.slideCentsFrom+(centsOffset-v.slideCentsFrom)*slide;
             break;
         }
         case 2: break;                                                                         // vibrato below
@@ -338,12 +365,15 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
         semitone += custom->pitch[(size_t) customStep] * (float) custom->pitchDepth;
     }
 
-    float requestedHz = noteFrequency(semitone, equalDivisions, centsOffset, referenceHz);
+    float requestedHz = noteFrequency(semitone, equalDivisions, effectiveCents, referenceHz);
+    // Preserve the supplied carrier directly; log2/pow roundtrips can move a
+    // stepped waveform boundary by one native tick despite unchanged Hz.
+    if(semitone==float(v.midiNote) && effectiveCents==centsOffset)requestedHz=v.targetHz;
     if (activeEffect == 2)
     {
         // Pyxel/Doxel 1.3.2 Channel::Update: pitch + Lfo(time) *
         // (NoteToPitch(note + .5) - pitch). Its LFO first bends downward.
-        const float halfStepHz = noteFrequency(semitone + 0.5f, equalDivisions, centsOffset, referenceHz);
+        const float halfStepHz = noteFrequency(semitone + 0.5f, equalDivisions, effectiveCents, referenceHz);
         requestedHz += -lc2Triangle(fxTime * 8.0f) * (halfStepHz - requestedHz);
     }
     requestedHz = limit(0.0f, (float) sampleRate * 0.49f, requestedHz);
@@ -576,39 +606,56 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
 }
 
 bool SynthEngine::noteOn(std::uint64_t id, double hz, float velocity, const Preset &p) {
-    if (!id || !std::isfinite(hz) || hz <= 0 || hz >= sampleRate * .49) return false;
-    auto &v = allocateVoice();
-    v = {}; v.active = true; v.noteId = id; v.midiNote = v.inputNote = 69;
-    v.targetCents = float(1200 * std::log2(hz / 440));
-    v.velocity = velocity; v.tone = p.tone; v.volume = p.volume;
-    v.effect = p.effect; v.expression = p.expression; v.pan = p.pan; v.envelopeType = p.envelope;
-    v.slideFromNote = 69; v.noise = 0x8000u;
-    return true;
+    if (!id || !std::isfinite(hz) || hz <= 0 || hz >= sampleRate * .49 || hz >= outputSampleRate * .5) return false;
+    if(p.kind!=PresetKind::instrument)return startSequence(id,hz,velocity,p);
+    const int anchor=int(std::clamp(std::round(69+(intervalDivisions_?intervalDivisions_:12)*(std::log2(hz)-std::log2(440.))),-2048.,2048.));
+    const float reference=noteFrequency(float(anchor),intervalDivisions_,0,440);if(!std::isfinite(reference) || reference<=0)return false;
+    const float cents=float(1200*(std::log2(hz)-std::log2(double(reference))));
+    auto &v=allocateVoice();v={};v.active=true;v.noteId=id;v.midiNote=v.inputNote=anchor;v.targetCents=cents;v.targetHz=float(hz);v.velocity=velocity;v.tone=p.tone;v.volume=p.volume;v.effect=p.effect;v.expression=p.expression;v.pan=p.pan;v.envelopeType=p.envelope;
+    v.nativeSlide=true;v.slideFromNote=std::isfinite(lastNativeCents_)?float(lastNativeAnchor_):float(anchor);v.slideCentsFrom=std::isfinite(lastNativeCents_)?lastNativeCents_:cents;lastNativeAnchor_=anchor;lastNativeCents_=cents;v.noise=0x8000u;return true;
 }
+
 void SynthEngine::noteOff(std::uint64_t id) {
-    for (auto &v : voices) if (v.active && !v.releasing && v.noteId == id) {
+    for(auto &seq:sequences)if(seq.active && seq.noteId==id)seq.keyReleased=true;
+    for(auto &v:voices)if(v.active && v.owner && v.noteId==id)v.keyReleased=true;
+    for (auto &v : voices) if (v.active && !v.owner && !v.releasing && !v.keyReleased && v.noteId == id) {
+        v.keyReleased = true;
+        if(noteExtensionMode_==0)continue;
         v.releasing = true; v.releaseStart = v.env;
+        if(noteExtensionMode_==2)v.releaseSecondsOverride=lc2NativeNoteUnits/float(std::max(.0001,tempoScale));
     }
 }
 void SynthEngine::releaseAllNotes(std::uint64_t throughId) {
-    for (auto &v : voices) if (v.active && v.noteId<=throughId && !v.releasing) {
+    for(auto &seq:sequences)if(seq.active && seq.noteId<=throughId)seq.keyReleased=true;
+    for(auto &v:voices)if(v.active && v.owner && v.noteId<=throughId)v.keyReleased=true;
+    for (auto &v : voices) if (v.active && !v.owner && v.noteId<=throughId && !v.releasing && !v.keyReleased) {
+        v.keyReleased = true;
+        if(noteExtensionMode_==0)continue;
         v.releasing = true; v.releaseStart = v.env;
+        if(noteExtensionMode_==2)v.releaseSecondsOverride=lc2NativeNoteUnits/float(std::max(.0001,tempoScale));
     }
 }
 void SynthEngine::setPitch(std::uint64_t id, double hz) {
-    if (!std::isfinite(hz) || hz <= 0 || hz >= sampleRate * .49) return;
-    for (auto &v : voices) if (v.active && !v.releasing && v.noteId == id) v.targetCents = float(1200 * std::log2(hz / 440));
+    if (!std::isfinite(hz) || hz <= 0 || hz >= sampleRate * .49 || hz >= outputSampleRate * .5) return;
+    for(auto &seq:sequences)if(seq.active && !seq.keyReleased && seq.noteId==id){
+        // Preserve event intervals and avoid accumulating rounding drift on repeated edits.
+        const float next=float(1200*(std::log2(hz)-std::log2(440.))-seq.rootCents);
+        seq.targetCents=next;seq.rootHz=hz;for(auto &v:voices)if(v.active && !v.releasing && v.owner==seq.owner){v.targetCents=next;v.targetHz=noteFrequency(float(v.midiNote),intervalDivisions_,0,440)*float(hz/seq.referenceHz);}
+    }
+    for (auto &v : voices) if (v.active && !v.owner && !v.releasing && !v.keyReleased && v.noteId == id){const double reference=noteFrequency(float(v.midiNote),intervalDivisions_,0,440);v.targetCents=float(1200*(std::log2(hz)-std::log2(reference)));v.targetHz=float(hz);}
 }
 std::size_t SynthEngine::logicalVoices() const {
-    return std::count_if(voices.begin(), voices.end(), [](auto &v) { return v.active && !v.releasing; });
+    return std::count_if(voices.begin(), voices.end(), [](auto &v) { return v.active && !v.owner && !v.releasing && !v.keyReleased; })+std::count_if(sequences.begin(),sequences.end(),[](const auto &s){return s.active && !s.keyReleased;});
 }
 void SynthEngine::render(float *out, int frames, const Preset &preset, float gain, float attack,
                          float release, float decay, float sustain) {
     for (int sample = 0; sample < frames; ++sample) {
+        tempoScale=std::clamp(tempoBpm_+tempoIncrement_*sample,1.,1000.)/120*tempoBars_/4;
         while (renderAccumulator >= 1.) {
+            if(preset.kind!=PresetKind::instrument)updateSequences(preset,sample);
             float l = 0, r = 0;
             for (auto &v : voices) if (v.active) {
-                auto pair = renderVoice(v, preset, attack, decay, sustain, release, 12, v.targetCents, 440);
+                auto pair = renderVoice(v, preset, attack, decay, sustain, release, intervalDivisions_, v.targetCents, 440);
                 l += pair.first; r += pair.second;
             }
             heldLeft = doxelPcm(l * gain, quantizationBits);
@@ -621,4 +668,4 @@ void SynthEngine::render(float *out, int frames, const Preset &preset, float gai
 }
 } // namespace lovely
 
-namespace lovely {bool SynthEngine::isNoteHeld(std::uint64_t id) const {return id && std::any_of(voices.begin(),voices.end(),[&](const auto &v){return v.active && !v.releasing && v.noteId==id;});}}
+namespace lovely {bool SynthEngine::isNoteHeld(std::uint64_t id) const {return id && (std::any_of(voices.begin(),voices.end(),[&](const auto &v){return v.active && !v.owner && !v.releasing && !v.keyReleased && v.noteId==id;}) || std::any_of(sequences.begin(),sequences.end(),[&](const auto &s){return s.active && !s.keyReleased && s.noteId==id;}));}}

@@ -2,7 +2,7 @@
 #include "ui/AppShell.h"
 #include "core/Paths.h"
 #include <algorithm>
-#include <imgui.h>
+#include <cstdio>
 namespace cw {
 void AppShell::refreshRecordingRecovery(bool autoOpen){
     if(recordingRecoveryFuture_.valid())return;
@@ -22,7 +22,11 @@ void AppShell::startRecordingRecovery(){
 void AppShell::addRecoveredRecording(){
     if(!recoveredRecording_ || recordingRecoveryFuture_.valid())return;
     if(recorder_ || recordingFuture_.valid() || midiTake_ || pluginTake_ || exportFuture_.valid() || pendingProjectAction_!=ProjectAction::None)throw std::runtime_error("Finish the active operation before adding recovered audio");
-    const auto recovered=*recoveredRecording_;importAudioClip(recovered.path,recovered.beat,0,recovered.sourceOffsetSeconds);playlistVisible_=true;recoveredRecording_.reset();
+    const auto recovered=*recoveredRecording_;
+    if(recovered.loop)importLoopRecordedTake(recovered.path,*recovered.loop,recovered.rate,recovered.compensationFrames,recovered.snapshot);
+    else if(recovered.punch)importPunchRecordedTake(recovered.path,*recovered.punch,recovered.rate,recovered.compensationFrames,recovered.punchBoundaries,recovered.snapshot);
+    else importAudioClips({&recovered.path,1},recovered.beat,recovered.sourceOffsetSeconds,/*recordedTake=*/true);
+    playlistVisible_=true;recoveredRecording_.reset();
     try{confirmRecordingAdded(recovered.path);acknowledgeRecording(recoveredJournal_);refreshRecordingRecovery();status_="Recovered recording added; save the project.";}
     catch(const std::exception &e){recordingRecoveryError_=std::string(L("Take added; checkpoint kept: "))+e.what();}
 }
@@ -37,52 +41,81 @@ void AppShell::recordingRecoveryPanel(){
         }}catch(const std::exception &e){if(!recordingRecoveryCancel_->load())recordingRecoveryError_=L(e.what());}
         recordingRecoveryAutoOpen_=false;
     }
-    if(!recordingRecoveryOpen_)return;
-    ImGui::SetNextWindowSize(ImVec2(720,570),ImGuiCond_FirstUseEver);
-    if(!ImGui::Begin(L("Recording recovery"),&recordingRecoveryOpen_)){ImGui::End();return;}
-    auto run=[&](auto action){try{action();}catch(const std::exception &e){recordingRecoveryError_=L(e.what());}};
-    auto box=[](){auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();return std::array<float,4>{a.x,a.y,b.x,b.y};};
-    const bool busy=recordingRecoveryFuture_.valid();ImGui::BeginDisabled(busy);
-    if(ImGui::Button(L("Rescan recordings")))run([&]{refreshRecordingRecovery();});ImGui::EndDisabled();
-    if(busy){ImGui::SameLine();if(ImGui::Button(L("Cancel recording recovery")))recordingRecoveryCancel_->store(true);ImGui::TextUnformatted(L("Checking or copying recording data..."));}
-    ImGui::TextWrapped("%s",L("Recovery creates a new WAV. Original audio and project snapshots are retained."));
-    ImGui::TextWrapped("%s",L("Only checkpointed frames are recovered; the newest audio may be missing."));
-    ImGui::BeginDisabled(recordingRecoveryFuture_.valid());
-    if(ImGui::BeginChild("##recording-takes",ImVec2(0,130),ImGuiChildFlags_Borders)){
-        for(std::size_t i=0;i<recordingRecoveryRows_.size();++i){const auto &take=recordingRecoveryRows_[i];ImGui::PushID(int(i));
-            const auto name=pathToUtf8((take.wav.empty()?take.journal:take.wav).filename());
-            if(ImGui::Selectable(name.c_str(),int(i)==recordingRecoveryRow_)){recordingRecoveryRow_=int(i);recoveredRecording_.reset();recordingRecoveryError_.clear();}
-            ImGui::SameLine();ImGui::TextDisabled("%s",L(take.active?"Recording in progress":take.closed?"Closed take":"Interrupted take"));ImGui::PopID();
+    auto f=dialog("recording-recovery",L("Recording recovery"),recordingRecoveryOpen_,620,540);
+    if(f){
+        const auto &t=g().theme();
+        auto run=[&](auto action){try{action();}catch(const std::exception &e){recordingRecoveryError_=L(e.what());}};
+        const bool busy=recordingRecoveryFuture_.valid();
+        f->pushDisabled(busy);
+        if(f->button(L("Rescan recordings")))run([&]{refreshRecordingRecovery();});
+        f->popDisabled();
+        if(busy){f->sameLine();if(f->button(L("Cancel recording recovery")))recordingRecoveryCancel_->store(true);f->text(L("Checking or copying recording data..."),t.accent);}
+        f->dim(L("Recovery creates a new WAV. Original audio and project snapshots are retained."));
+        f->dim(L("Only checkpointed frames are recovered; the newest audio may be missing."));
+        f->pushDisabled(busy);
+        {
+            const float rowH=22;
+            const gui::Rect box=f->row(140);
+            g().inset(box);
+            const gui::Rect list=box.shrink(1);
+            const auto origin=g().beginScroll("takes",list,float(recordingRecoveryRows_.size())*rowH,recordingRecoveryScroll_);
+            for(std::size_t i=0;i<recordingRecoveryRows_.size();++i){
+                const auto &take=recordingRecoveryRows_[i];
+                gui::Gui::Scope scope(g(),std::uint64_t(i));
+                const gui::Rect row{list.x,origin.y+float(i)*rowH,list.w-10,rowH};
+                if(row.bottom()<list.y || row.y>list.bottom())continue;
+                const auto name=pathToUtf8((take.wav.empty()?take.journal:take.wav).filename());
+                if(g().selectable(name+"##take",row,int(i)==recordingRecoveryRow_,f->enabled(),gui::Icon::Wave)){recordingRecoveryRow_=int(i);recoveredRecording_.reset();recordingRecoveryError_.clear();}
+                g().label({row.right()-170,row.y,164,rowH},L(take.active?"Recording in progress":take.closed?"Closed take":"Interrupted take"),take.active?t.red:t.textDim,t.smallFont,gui::Align::Right);
+            }
+            g().endScroll();
+            if(recordingRecoveryRows_.empty())g().label(box,L("No unfinished recordings found."),t.textDim,0,gui::Align::Center);
         }
-        if(recordingRecoveryRows_.empty())ImGui::TextUnformatted(L("No unfinished recordings found."));
-    }ImGui::EndChild();
-    if(recordingRecoveryTruncated_)ImGui::TextWrapped("%s",L("Recording scan limit reached; some files were not listed."));
-    if(recordingRecoveryRow_>=0 && std::size_t(recordingRecoveryRow_)<recordingRecoveryRows_.size()){
-        const auto take=recordingRecoveryRows_[std::size_t(recordingRecoveryRow_)];
-        ImGui::TextWrapped("%s",pathToUtf8(take.wav).c_str());
-        ImGui::Text("%s: %.6f",L(take.placementSpecified?"Target beat":"Original beat"),take.beat);
-        ImGui::Text("%s: %llu / %llu",L("Checkpointed / captured frames"),static_cast<unsigned long long>(take.confirmed),static_cast<unsigned long long>(take.captured));
-        if(take.compensationFrames)ImGui::Text("%s: %lld | %s: %.6f s",L("Recording advance frames"),static_cast<long long>(take.compensationFrames),L("Source trim"),take.sourceOffsetSeconds);
-        if(take.rate)ImGui::Text("%.3f s | %u Hz | %u ch",double(take.confirmed)/take.rate,take.rate,take.channels);
-        ImGui::Text("%s: %llu",L("Dropped frames"),static_cast<unsigned long long>(take.dropped));
-        if(!take.error.empty())ImGui::TextWrapped("%s",L(take.error.c_str()));
-        const bool active=recorder_ || recordingFuture_.valid() || midiTake_ || pluginTake_ || exportFuture_.valid() || pendingProjectAction_!=ProjectAction::None;
-        ImGui::BeginDisabled(active || take.active || take.confirmed<2 || !take.error.empty());
-        if(ImGui::Button(L("Recover WAV copy")))run([&]{startRecordingRecovery();});recordingRecoveryStartBox_=box();ImGui::EndDisabled();
-        ImGui::SameLine();ImGui::BeginDisabled(active || take.active || take.snapshot.empty());
-        if(ImGui::Button(L("Open recording project snapshot")))run([&]{requestProjectAction(ProjectAction::Open,take.snapshot);});recordingRecoverySnapshotBox_=box();ImGui::EndDisabled();
-        if(recoveredRecording_){
-            ImGui::TextWrapped("%s",pathToUtf8(recoveredRecording_->path).c_str());
-            ImGui::Text("%s: %llu",L("Recovered frames"),static_cast<unsigned long long>(recoveredRecording_->frames));
-            if(recoveredRecording_->missingFrames)ImGui::Text("%s: %llu",L("Missing checkpointed frames"),static_cast<unsigned long long>(recoveredRecording_->missingFrames));
-            ImGui::BeginDisabled(active || document_.channels.size()>=32);
-            if(ImGui::Button(L("Add recovered recording")))run([&]{addRecoveredRecording();});recordingRecoveryAddBox_=box();ImGui::EndDisabled();
+        if(recordingRecoveryTruncated_)f->warning(L("Recording scan limit reached; some files were not listed."));
+        if(recordingRecoveryRow_>=0 && std::size_t(recordingRecoveryRow_)<recordingRecoveryRows_.size()){
+            const auto take=recordingRecoveryRows_[std::size_t(recordingRecoveryRow_)];
+            char text[160];
+            f->wrapped(pathToUtf8(take.wav),t.textDim);
+            std::snprintf(text,sizeof(text),"%.6f",take.beat);f->valueRow(L(take.placementSpecified?"Target beat":"Original beat"),text);
+            std::snprintf(text,sizeof(text),"%llu / %llu",static_cast<unsigned long long>(take.confirmed),static_cast<unsigned long long>(take.captured));f->valueRow(L("Checkpointed / captured frames"),text);
+            if(take.compensationFrames){std::snprintf(text,sizeof(text),"%lld | %s: %.6f s",static_cast<long long>(take.compensationFrames),L("Source trim"),take.sourceOffsetSeconds);f->valueRow(L("Recording advance frames"),text);}
+            if(take.rate){std::snprintf(text,sizeof(text),"%.3f s | %u Hz | %u ch",double(take.confirmed)/take.rate,take.rate,take.channels);f->text(text);}
+            f->valueRow(L("Dropped frames"),std::to_string(take.dropped));
+            if(take.paddedInput)f->valueRow(L("Silence-filled frames in captured take"),std::to_string(take.paddedInput));
+            if(take.deviceInterruption){
+                f->warning(L("Audio device interrupted the recording. WAV retained for review."));
+                if(const auto &gap=take.deviceInterruption->captureGap;gap){
+                    if(gap->frames && gap->nativeRate){
+                        std::snprintf(text,sizeof(text),L("First device capture gap: %llu frames at %u Hz"),
+                                      static_cast<unsigned long long>(*gap->frames),gap->nativeRate);
+                        f->warning(text);
+                    }else f->warning(L("The device reported a capture discontinuity without a reliable gap size."));
+                }
+            }
+            if(!take.error.empty())f->warning(L(take.error.c_str()));
+            const bool active=recorder_ || recordingFuture_.valid() || midiTake_ || pluginTake_ || exportFuture_.valid() || pendingProjectAction_!=ProjectAction::None;
+            f->pushDisabled(active || take.active || take.confirmed<2 || !take.error.empty());
+            if(f->button(L("Recover WAV copy"),gui::ButtonStyle::Accent))run([&]{startRecordingRecovery();});
+            f->popDisabled();
+            f->sameLine();
+            f->pushDisabled(active || take.active || take.snapshot.empty());
+            if(f->button(L("Open recording project snapshot")))run([&]{requestProjectAction(ProjectAction::Open,take.snapshot);});
+            f->popDisabled();
+            if(recoveredRecording_){
+                f->wrapped(pathToUtf8(recoveredRecording_->path),t.green);
+                f->valueRow(L("Recovered frames"),std::to_string(recoveredRecording_->frames));
+                if(recoveredRecording_->missingFrames)f->valueRow(L("Missing checkpointed frames"),std::to_string(recoveredRecording_->missingFrames));
+                f->pushDisabled(active || document_.channels.size()>=32);
+                if(f->button(L("Add recovered recording")))run([&]{addRecoveredRecording();});
+                f->popDisabled();
+            }
+            f->pushDisabled(active || take.active);
+            if(f->button(L("Keep recording files only")))run([&]{acknowledgeRecording(take.journal);refreshRecordingRecovery();});
+            f->popDisabled();
         }
-        ImGui::BeginDisabled(active || take.active);
-        if(ImGui::Button(L("Keep recording files only")))run([&]{acknowledgeRecording(take.journal);refreshRecordingRecovery();});recordingRecoveryKeepBox_=box();ImGui::EndDisabled();
+        f->popDisabled();
+        if(!recordingRecoveryError_.empty())f->text(recordingRecoveryError_,t.red);
     }
-    ImGui::EndDisabled();
-    if(!recordingRecoveryError_.empty())ImGui::TextWrapped("%s",recordingRecoveryError_.c_str());
-    ImGui::End();
+    endDialog("recording-recovery",f,540);
 }
 }

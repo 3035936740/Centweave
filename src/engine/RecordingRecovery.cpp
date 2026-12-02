@@ -112,6 +112,11 @@ std::uint64_t dataOffset(const std::filesystem::path &path){
     }throw std::runtime_error("Recording WAV data section missing");
 }
 }
+void validateRecordingLoop(const RecordingLoopOrigin &loop,unsigned rate){
+    require(rate>=8000 && rate<=384000 && std::isfinite(loop.startBeat) && std::isfinite(loop.endBeat) &&
+            loop.startBeat>=0 && loop.endBeat>loop.startBeat && loop.endBeat<=1000000 &&
+            loop.frames>=2 && loop.frames<=33554432 && loop.firstFrame<=UINT64_MAX-loop.frames,"Invalid audio recording loop");
+}
 std::filesystem::path recordingJournalPath(const std::filesystem::path &wav){auto result=wav;result+=".cwr.json";return result;}
 SNDFILE *createRecordingWav(const std::filesystem::path &path,unsigned rate,unsigned channels){
 #ifdef _WIN32
@@ -130,6 +135,9 @@ SNDFILE *createRecordingWav(const std::filesystem::path &path,unsigned rate,unsi
         std::error_code ec;std::filesystem::remove(path,ec);throw std::runtime_error("Cannot create recording WAV");
     }return file;
 }
+void validateRecordingPunch(const RecordingPunchOrigin &p,unsigned rate){
+    require(rate>=8000 && rate<=384000 && p.playbackStartFrame<=std::uint64_t(rate)*6000000,"Invalid manual Punch recording origin");
+}
 struct RecordingJournal::Impl {
     std::filesystem::path wav,journal;std::unique_ptr<TakeLock> lock;Json value;bool ready=false;
     Impl(const std::filesystem::path &path,unsigned rate,unsigned channels,std::uint64_t maximum,const RecordingOrigin &origin){
@@ -139,19 +147,45 @@ struct RecordingJournal::Impl {
         require(std::isfinite(origin.sourceOffsetSeconds) && origin.sourceOffsetSeconds>=0 && origin.sourceOffsetSeconds<=60 && origin.compensationFrames>=-std::int64_t(rate)*60 && origin.compensationFrames<=std::int64_t(rate)*60,"Invalid recording compensation");
         lock=std::make_unique<TakeLock>(lockPath(journal),true);
         value={{"application","Centweave"},{"version",1},{"encoding","float32-le"},{"file",pathToUtf8(wav.filename())},{"rate",rate},{"channels",channels},{"maximum",maximum},{"beat",origin.beat},{"snapshot",origin.snapshot},{"acknowledged",false},{"closed",false}};
-        if(origin.placementSpecified || origin.compensationFrames || origin.sourceOffsetSeconds){value["version"]=2;value["sourceOffsetSeconds"]=origin.sourceOffsetSeconds;value["compensationFrames"]=origin.compensationFrames;}
+        if(origin.placementSpecified || origin.compensationFrames || origin.sourceOffsetSeconds || origin.loop){value["version"]=2;value["sourceOffsetSeconds"]=origin.sourceOffsetSeconds;value["compensationFrames"]=origin.compensationFrames;}
+        require(!(origin.loop && origin.punch),"Loop recording and manual Punch are mutually exclusive");
+        if(origin.loop){
+            validateRecordingLoop(*origin.loop,rate);
+            require(!origin.snapshot.empty(),"Loop recording requires a project snapshot");
+            const auto &loop=*origin.loop;value["version"]=3;
+            value["loop"]={{"startBeat",loop.startBeat},{"endBeat",loop.endBeat},{"firstFrame",loop.firstFrame},{"frames",loop.frames}};
+        }
+        if(origin.punch){
+            validateRecordingPunch(*origin.punch,rate);require(!origin.snapshot.empty(),"Manual Punch recording requires a project snapshot");
+            value["version"]=4;value["sourceOffsetSeconds"]=origin.sourceOffsetSeconds;value["compensationFrames"]=origin.compensationFrames;
+            value["punch"]={{"playbackStartFrame",origin.punch->playbackStartFrame}};value["punchBoundaries"]=Json::array();
+        }
     }
 };
 RecordingJournal::RecordingJournal(const std::filesystem::path &p,unsigned rate,unsigned channels,std::uint64_t maximum,const RecordingOrigin &origin):impl_(std::make_unique<Impl>(p,rate,channels,maximum,origin)){}
 RecordingJournal::~RecordingJournal()=default;
 void RecordingJournal::initialise(){impl_->value["dataOffset"]=dataOffset(impl_->wav);impl_->ready=true;checkpoint(0,0,0,false);}
-void RecordingJournal::checkpoint(std::uint64_t confirmed,std::uint64_t captured,std::uint64_t dropped,bool closed){
+void RecordingJournal::checkpoint(std::uint64_t confirmed,std::uint64_t captured,std::uint64_t dropped,bool closed,std::span<const std::uint64_t> punchBoundaries,std::uint64_t paddedInput,const std::optional<RecordingDeviceInterruption> &interruption){
     if(!impl_->ready)return;auto &value=impl_->value;value["confirmed"]=confirmed;value["captured"]=captured;value["dropped"]=dropped;value["closed"]=closed;
+    if(paddedInput)value["paddedInput"]=paddedInput;
+    if(interruption){
+        value["deviceInterrupted"]=true;
+        if(const auto &captureGap=interruption->captureGap;captureGap){
+            auto &gap=value["captureGap"];
+            gap["nativeRate"]=captureGap->nativeRate;
+            if(captureGap->frames)gap["frames"]=*captureGap->frames;
+        }
+    }
+    if(value.contains("punch")){
+        require(punchBoundaries.size()<=1024,"Manual Punch boundary limit exceeded");
+        std::uint64_t prior=0;for(auto frame:punchBoundaries){require(frame>=prior && frame<=captured,"Invalid manual Punch boundary");prior=frame;}
+        value["punchBoundaries"]=std::vector<std::uint64_t>(punchBoundaries.begin(),punchBoundaries.end());
+    }else require(punchBoundaries.empty(),"Unexpected manual Punch boundaries");
     value["updated"]=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();atomicJson(impl_->journal,value);
 }
 void RecordingJournal::releaseLock(){impl_->lock.reset();}
 RecordingTake readRecordingTake(const std::filesystem::path &path){
-    const auto j=readJson(path);require(j.at("application")=="Centweave" && (j.at("version")==1 || j.at("version")==2) && j.at("encoding")=="float32-le","Unsupported recording checkpoint");
+    const auto j=readJson(path);require(j.at("application")=="Centweave" && (j.at("version")==1 || j.at("version")==2 || j.at("version")==3 || j.at("version")==4) && j.at("encoding")=="float32-le","Unsupported recording checkpoint");
     for(const auto *field:{"rate","channels","confirmed","captured","dropped","dataOffset","maximum"})require(j.at(field).is_number_unsigned(),"Invalid recording checkpoint integer");
     RecordingTake take;take.journal=std::filesystem::absolute(path).lexically_normal();const auto name=j.at("file").get<std::string>(),snapshot=j.value("snapshot",std::string{});
     require(filenameOnly(name) && (snapshot.empty() || filenameOnly(snapshot)),"Invalid recording checkpoint path");take.wav=take.journal.parent_path()/pathFromUtf8(name);
@@ -160,11 +194,38 @@ RecordingTake readRecordingTake(const std::filesystem::path &path){
     require(j.at("rate").get<std::uint64_t>()<=384000 && j.at("channels").get<std::uint64_t>()<=2,"Invalid recording checkpoint values");
     take.rate=j.at("rate").get<unsigned>();take.channels=j.at("channels").get<unsigned>();take.confirmed=j.at("confirmed").get<std::uint64_t>();take.captured=j.at("captured").get<std::uint64_t>();take.dropped=j.at("dropped").get<std::uint64_t>();take.dataOffset=j.at("dataOffset").get<std::uint64_t>();take.beat=j.at("beat").get<double>();take.closed=j.at("closed").get<bool>();take.acknowledged=j.at("acknowledged").get<bool>();
     const auto maximum=j.at("maximum").get<std::uint64_t>();require(take.rate>=8000 && take.rate<=384000 && take.channels>=1 && take.channels<=2 && maximum>0 && maximum<=33554432 && take.confirmed<=take.captured && take.captured<=maximum && take.dataOffset>=44 && take.dataOffset<=1048576 && !(take.dataOffset&1) && std::isfinite(take.beat) && take.beat>=0 && take.beat<=1000000,"Invalid recording checkpoint values");
-    take.placementSpecified=j.at("version")==2;
+    if(const auto padded=j.find("paddedInput");padded!=j.end()){
+        require(padded->is_number_unsigned(),"Invalid recording input padding count");
+        take.paddedInput=padded->get<std::uint64_t>();
+        require(take.paddedInput<=take.captured,"Invalid recording input padding count");
+    }
+    if(j.value("deviceInterrupted",false))take.deviceInterruption.emplace();
+    if(const auto gap=j.find("captureGap");gap!=j.end()){
+        auto &interruption=take.deviceInterruption.emplace();
+        const auto &rate=gap->at("nativeRate");
+        require(rate.is_number_unsigned() && rate.get<std::uint64_t>()<=UINT32_MAX,"Invalid device capture rate");
+        interruption.captureGap=RecordingCaptureGap{rate.get<unsigned>(),std::nullopt};
+        if(const auto frames=gap->find("frames");frames!=gap->end()){
+            require(frames->is_number_unsigned(),"Invalid device capture gap");
+            interruption.captureGap->frames=frames->get<std::uint64_t>();
+        }
+    }
+    take.placementSpecified=j.at("version")>=2;
     if(take.placementSpecified){
         require(j.at("compensationFrames").is_number_integer() && j.at("compensationFrames").get<double>()>=-double(take.rate)*60 && j.at("compensationFrames").get<double>()<=double(take.rate)*60,"Invalid recording compensation");take.compensationFrames=j.at("compensationFrames").get<std::int64_t>();take.sourceOffsetSeconds=j.at("sourceOffsetSeconds").get<double>();
         require(std::isfinite(take.sourceOffsetSeconds) && take.sourceOffsetSeconds>=0 && take.sourceOffsetSeconds<=60 && take.compensationFrames>=-std::int64_t(take.rate)*60 && take.compensationFrames<=std::int64_t(take.rate)*60,"Invalid recording compensation");
     }else require(!j.contains("compensationFrames") && !j.contains("sourceOffsetSeconds"),"Invalid recording compensation");
+    if(j.at("version")==3){
+        const auto &loop=j.at("loop");
+        require(loop.at("firstFrame").is_number_unsigned() && loop.at("frames").is_number_unsigned() && !snapshot.empty(),"Invalid loop recording checkpoint");
+        take.loop=RecordingLoopOrigin{loop.at("startBeat"),loop.at("endBeat"),loop.at("firstFrame"),loop.at("frames")};validateRecordingLoop(*take.loop,take.rate);
+    }else require(!j.contains("loop"),"Loop recording requires checkpoint version 3");
+    if(j.at("version")==4){
+        const auto &origin=j.at("punch");require(!snapshot.empty() && origin.at("playbackStartFrame").is_number_unsigned(),"Invalid manual Punch checkpoint");
+        take.punch=RecordingPunchOrigin{origin.at("playbackStartFrame")};validateRecordingPunch(*take.punch,take.rate);
+        const auto &boundaries=j.at("punchBoundaries");require(boundaries.is_array() && boundaries.size()<=1024,"Invalid manual Punch boundaries");
+        std::uint64_t prior=0;for(const auto &frame:boundaries){require(frame.is_number_unsigned(),"Invalid manual Punch boundary integer");const auto at=frame.get<std::uint64_t>();require(at>=prior && at<=take.captured,"Invalid manual Punch boundary");take.punchBoundaries.push_back(at);prior=at;}
+    }else require(!j.contains("punch") && !j.contains("punchBoundaries"),"Manual Punch recording requires checkpoint version 4");
     require(!std::filesystem::is_symlink(std::filesystem::symlink_status(take.wav)),"Recording links are not supported");return take;
 }
 RecordingScan scanRecordings(const std::filesystem::path &folder,const std::atomic<bool> *cancel){
@@ -203,7 +264,7 @@ RecoveredRecording recoverRecording(const std::filesystem::path &journal,const s
 #else
     require(::link(temporary.c_str(),target.c_str())==0,"Cannot publish recovered WAV");
 #endif
-    return {target,frames,take.confirmed-frames,take.beat,take.sourceOffsetSeconds};
+    return {target,frames,take.confirmed-frames,take.beat,take.sourceOffsetSeconds,take.rate,take.compensationFrames,take.loop,take.snapshot,take.punch,take.punchBoundaries};
 }
 void acknowledgeRecording(const std::filesystem::path &journal){TakeLock lock(lockPath(journal),true);readRecordingTake(journal);auto value=readJson(journal);value["acknowledged"]=true;atomicJson(journal,value);}
 }

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "engine/RecordingWindow.h"
+#include "engine/DevicePreviewClock.h"
 #include <atomic>
 #include <cstdint>
 namespace cw {
@@ -28,7 +29,8 @@ class AudioInputBridge {
     void attachRecorder(AudioRecorder *,const RecordingWindow & = {},const RecordingPostroll & = {});
     bool requestPostroll() noexcept; // GUI producer; cut is acknowledged at the next callback boundary.
     void attachCalibration(LatencyCalibration *);
-    void process(const float *,float *,std::uint32_t frames) noexcept;
+    void process(const float *,float *,std::uint32_t frames,bool streamDisrupted=false,
+                 std::uint64_t callbackNs=0,PreviewClockBlock previewClock={}) noexcept;
     std::uint64_t frames() const noexcept {return frames_.load(std::memory_order_relaxed);}
     std::uint64_t missingFrames() const noexcept {return missing_.load(std::memory_order_relaxed);}
     float peak() const noexcept {return peak_.load(std::memory_order_relaxed);}

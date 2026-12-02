@@ -11,7 +11,96 @@
     {
       "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\src\\PresetLibrary.h",
       "sha256": "696178d5fe39058bd8605865d3714ef95a66db21708cc1c61c63f232f1f7d23f"
+    },
+    {
+      "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\src\\PresetLibrary.cpp",
+      "sha256": "324f5123f211ff0f3f2fe4d1be2b1a425bfefc4b30f3e5355aa2b8d9e0376b14",
+      "adapted": "src/core/RasterPresets.cpp",
+      "scope": "Named instrument definitions, envelope metadata and JSON mapping; no factory assets copied."
     }
   ],
-  "adaptation": "User-authorized DSP migration; JUCE buffers/math removed. No factory banks, skins or third-party assets copied. Centweave releaseAllNotes releases active voices without resetting DSP for latency post-roll. MIDI loop capture can release scheduled IDs while preserving high-ID live voices. Live editing queries held-note identity; setPitch and repeated noteOff exclude existing release tails so replacement notes do not modify them."
+  "adaptation": "User-authorized DSP migration; JUCE buffers/math removed. No factory banks, skins or third-party assets copied. Centweave releaseAllNotes releases active voices without resetting DSP for latency post-roll. MIDI loop capture can release scheduled IDs while preserving high-ID live voices. Live editing queries held-note identity; setPitch and repeated noteOff exclude existing release tails so replacement notes do not modify them. Centweave 2026-10-24: expose validated native rendering rate, PCM quantization, gain, tone volume/effect/expression/pan, extension modes, BARS/tempo clock and connection smoothing. Preserve empty-state gated-note defaults. Previous-note slide origin now uses continuous pitch; original unused envelope metadata is retained without a fake DSP control. No factory banks or skins added. Native cell Note Off now releases host key identity independently of oscillator lifetime; reused IDs cannot retune old cell tails. Individual and group release tested against unique-ID audio. Four custom tone slots now map to existing native oscillator/modulation DSP; core state and new UI edit all waveform/pitch/volume tables and original table controls. Default tables follow read-only setDefaultWaves. No preset assets copied. Import four custom tone slots from original STATE/customToneData payload versions 1 and 2, JUCE native state and VST3 Comp chunks using an independently written bounded data reader. No JUCE runtime or source code copied. Real original RasterTone native-state and changed-bank roundtrip verified. Named instrument definitions and envelope metadata are now directly adapted from user-owned PresetLibrary.cpp into src/core/RasterPresets.cpp. Existing sequence clock/startVoice/oscillator paths reused with continuous Hz root, stable per-trigger identity and bounded 12-trigger/64-voice pools. User-selectable compact/JSONL SFX import embeds selected event data only. No factory resource is bundled. Native interval divisions 0/1..93 now reuse noteFrequency with frozen per-note reference anchors and Hz compensation, sequence transposition and independent slide cents. Target note Hz is not re-quantized. Original module comparison: 79 presets x 4 temperaments at A4/neutral envelope/22050/16bit produced identical samples in all 316 cases; Subsequent expanded matrices and parameter boundaries passed; see parameterAudit.nativeAudioMatrices. All temperaments now freeze their native reference anchor and preserve an explicit target-Hz carrier; no-modulation path avoids logarithm/exponent roundtrip boundary errors. SFX preserves rootHz/referenceHz separately. Source files unchanged.",
+  "parameterAudit": {
+    "date": "2026-10-24",
+    "referenceFiles": [
+      {
+        "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\src\\PluginProcessor.cpp",
+        "sha256": "034e2720334598cdea87c4f704ae52bb550a197733769525ab7c6696f446b87f",
+        "reuse": "read-only reference; not copied"
+      },
+      {
+        "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\src\\PresetLibrary.cpp",
+        "sha256": "324f5123f211ff0f3f2fe4d1be2b1a425bfefc4b30f3e5355aa2b8d9e0376b14",
+        "reuse": "InstrumentDef table and envelopeForInstrument directly adapted into src/core/RasterPresets.cpp; JSON mapping ported to existing nlohmann/json. No factory asset copied."
+      }
+    ],
+    "sourceFilesUnchanged": true,
+    "remaining": [],
+    "nativeImportReference": {
+      "plugin": "D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3",
+      "sha256": "5da8fca5f305fef7e963c31d4d06512dff3e55334937eefb0f749dc85f9bbd6f",
+      "use": "local compatibility test only; binary not distributed"
+    },
+    "formatReferences": [
+      {
+        "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\build\\_deps\\juce-src\\modules\\juce_core\\memory\\juce_MemoryBlock.cpp",
+        "sha256": "fcb4d78208736e19c5c95d283e5e2486180380bcc6a514a85f793e1610edaf27",
+        "reuse": "format reference only; not copied or linked"
+      },
+      {
+        "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\build\\_deps\\juce-src\\modules\\juce_audio_processors_headless\\processors\\juce_AudioProcessor.cpp",
+        "sha256": "f4eb3e84bff5ae33c17a367e67058f53dfd6129557e6b3ca9d81c89cf2026cf4",
+        "reuse": "format reference only; not copied or linked"
+      },
+      {
+        "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\build\\_deps\\juce-src\\modules\\juce_audio_plugin_client\\juce_audio_plugin_client_VST3.cpp",
+        "sha256": "d3cc34141a1ecdbd6c50546e00d4f50c0ff037823a8272e0834c6fe9c04e9014",
+        "reuse": "format reference only; not copied or linked"
+      }
+    ],
+    "factorySfxTestReference": {
+      "source": "D:\\Tools\\Lovely Composer 2.0.0\\app\\lovely-vst\\assets\\factory_sfx_compact.json",
+      "sha256": "c68cd9fb33f1bd5f7f177d6448e5ce3b9109b0fb8b1c5abc51decce641adaeb6",
+      "presetCount": 16,
+      "use": "Local import/audio tests only; not copied into resources or packaged."
+    },
+    "nativeAudioBaseline": {
+      "cases": 316,
+      "presets": 79,
+      "temperaments": [
+        12,
+        0,
+        19,
+        31
+      ],
+      "key": 69,
+      "maximumSampleDifference": 0,
+      "conditions": "A4=440, velocity1, neutral ADSR, gain0.25, internal22050/16bit, output48000, smoothing off, bars4/bpm120, 8192 frames per case",
+      "report": "build/test-output/raster-native-reference/native-reference.json",
+      "referenceBinarySha256": "5da8fca5f305fef7e963c31d4d06512dff3e55334937eefb0f749dc85f9bbd6f"
+    },
+    "migrationComplete": true,
+    "assetDecision": "Exclusion from distribution; user-import supported. See docs/raster-resource-audit.json; future bundling requires separate applicable permission.",
+    "nativeAudioMatrices": [
+      {
+        "path": "build/test-output/raster-native-all-keys/native-reference.json",
+        "sha256": "e336d1dfb5dcb49d5034c7f07c0e5b6a04ad0b0d3a31d2fab9bed2708ddacd76",
+        "records": 41712,
+        "audioComparisons": 41238,
+        "rejections": 474,
+        "exactAudio": 41222,
+        "peakError": 3.0517578125e-05
+      },
+      {
+        "path": "build/test-output/raster-native-corners/native-reference.json",
+        "sha256": "e38ad61ca0677a65a89889ab7dd5b1b64561c060af2185c43206daab14f54162",
+        "records": 935,
+        "audioComparisons": 935,
+        "rejections": 0,
+        "exactAudio": 935,
+        "peakError": 0.0
+      }
+    ],
+    "completionEvidence": "docs/RASTERTONE_VALIDATION.md"
+  }
 }

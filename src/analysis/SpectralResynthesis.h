@@ -2,6 +2,8 @@
 #pragma once
 #include "instruments/sampler/SampleAsset.h"
 #include <atomic>
+#include "core/SpectralMask.h"
+#include <optional>
 namespace cw {
 struct SpectralRegion {
     double startSeconds=0,endSeconds=1,lowerHz=0,upperHz=20000,gainDb=-12,fadeSeconds=0;
@@ -16,6 +18,7 @@ struct SpectralResynthesisSettings {
     double startSeconds=0,durationSeconds=5;
     double lowerHz=0,upperHz=20000,gainDb=0;
     std::vector<SpectralRegion> regions;
+    std::optional<SpectralMaskEdit> mask;
 };
 // Independent stereo complex STFT, band gain, inverse STFT and normalized overlap-add.
 SampleAsset resynthesizeSpectrum(const SampleAsset &,const SpectralResynthesisSettings &,

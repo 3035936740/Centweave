@@ -1,5 +1,6 @@
 from pathlib import Path
-import hashlib,json,struct
+import hashlib,json,struct,zipfile
+from license_inventory import validate_dependency_inventory
 root=Path(__file__).resolve().parents[1]
 manifest=json.loads((root/'resources/resource_manifest.json').read_text())
 for resource in manifest['resources']:
@@ -24,7 +25,10 @@ assert 'THE SOFTWARE IS PROVIDED "AS IS"' in application_license
 license_manifest=json.loads((root/'LICENSES/manifest.json').read_text(encoding='utf-8'))
 assert license_manifest['applicationLicense']=='MIT'
 locked=json.loads((root/'dependencies.lock.json').read_text(encoding='utf-8'))['dependencies']
-assert {d['name'] for d in locked}=={d['name'] for d in license_manifest['dependencies']}
+try:
+ validate_dependency_inventory(locked,license_manifest['dependencies'])
+except ValueError as error:
+ raise SystemExit(str(error)) from None
 notice_names={n['file'] for n in license_manifest['notices']}
 for group in ('dependencies','resources','designReferences','optionalDevelopmentTools'):
  for component in license_manifest[group]:
@@ -49,8 +53,8 @@ for dep in json.loads((root/'dependencies.lock.json').read_text())['dependencies
   assert hashlib.sha256((root/patch['file']).read_bytes()).hexdigest()==patch['sha256'], 'Local patch hash mismatch'
   original=root/'third_party/sources'/dep['name']/patch['upstreamSource']
   assert hashlib.sha256(original.read_bytes()).hexdigest()==patch['upstreamSourceSha256'], 'Patched upstream source mismatch'
-  assert patch['license']=='LGPL-2.1-or-later'
-print('PASS local FluidSynth patch source and license manifest')
+  assert patch['license']==dep['license'], 'Local patch must retain the component license'
+print('PASS local dependency patch sources and license manifest')
 
 assert "Copyright (c) 2003-2010 Mark Borgerding" in (root/"LICENSES/KISS-FFT-BSD3.txt").read_text()
 assert hashlib.sha256((root/"downloads/kissfft-131.1.0.zip").read_bytes()).hexdigest()=="9c2e19cc34ed910dcb509fd8ab561a523b923b6578703ace8c8f37f5a286bb25"
@@ -73,3 +77,14 @@ assert hashlib.sha256((root/'downloads'/('ebur128-'+ebur['tag']+'.zip')).read_by
 for source,name in [('COPYING','libebur128-MIT.txt'),('doc/license/queue.txt','libebur128-queue-BSD3.txt'),('doc/license/R128Scan.txt','libebur128-R128Scan-MIT.txt')]:
  assert (root/'LICENSES'/name).read_bytes()==(root/'third_party/sources/ebur128'/source).read_bytes()
 print('PASS libebur128 immutable archive, MIT and BSD queue notices')
+
+pffft=next(dep for dep in json.loads((root/'dependencies.lock.json').read_text())['dependencies'] if dep['name']=='pffft')
+archive=root/'downloads'/('pffft-'+pffft['tag']+'.zip')
+assert hashlib.sha256(archive.read_bytes()).hexdigest()==pffft['sha256']
+with zipfile.ZipFile(archive) as source_zip:
+ prefix=source_zip.namelist()[0].split('/')[0]+'/'
+ for entry in source_zip.infolist():
+  relative=entry.filename[len(prefix):]
+  if entry.is_dir() or not relative.startswith(('src/','include/')):continue
+  assert (root/'third_party/sources/pffft'/relative).read_bytes()==source_zip.read(entry), 'PFFFT extracted source drift: '+relative
+print('PASS PFFFT pinned archive, extracted synthesis sources and full BSD notices')

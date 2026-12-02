@@ -19,7 +19,7 @@ struct SampleAsset {
     }
     static SampleAsset load(const std::filesystem::path &);
     static SampleFileInfo inspect(const std::filesystem::path &);
-    static std::vector<float> waveform(const std::filesystem::path &,std::size_t bins=256,const std::atomic<bool> *cancel=nullptr);
+    static std::vector<float> waveform(const std::filesystem::path &,std::size_t bins=256,const std::atomic<bool> *cancel=nullptr,std::uint64_t firstFrame=0,std::uint64_t frameCount=0);
     static SampleAsset loadForPlayback(const std::filesystem::path &,bool offline=false,SampleLoadMode=SampleLoadMode::Automatic);
     bool readFrame(std::size_t index,float &left,float &right,int &hint) const noexcept;
 };

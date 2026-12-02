@@ -2,18 +2,65 @@
 #include "core/Paths.h"
 #include "plugins/NativeEditor.h"
 #include "plugins/PluginHost.h"
+#include "platform/Process.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <charconv>
 #include <clap/clap.h>
+#include <clap/ext/audio-ports-config.h>
+#include <clap/ext/timer-support.h>
 #include <cmath>
 #include <cstring>
 #include <thread>
 #include <chrono>
 #include <exception>
+#include <string_view>
+#include <utility>
+#ifdef _WIN32
+#include <bcrypt.h>
+#include <fstream>
+#endif
 namespace cw {
+#ifdef _WIN32
+namespace {
+bool isObtuseGlobalBendV011(const std::filesystem::path &module,std::string_view pluginId) {
+    // These releases have no descriptor version. Match only binaries verified to bend globally.
+    struct KnownRelease {
+        std::string_view id;
+        std::size_t size;
+        std::array<unsigned char,32> sha;
+    };
+    constexpr std::array<KnownRelease,2> releases{{
+        {"obtuse.synthfm",361984,{
+            0xc6,0xf4,0xa2,0xae,0x85,0xe3,0xb2,0x97,0x90,0xb3,0x64,0xbe,0xa3,0x74,0xee,0x28,
+            0xa7,0x94,0xa2,0xb4,0xb9,0x05,0x2f,0x12,0xbe,0x4b,0x35,0x39,0xfb,0xd4,0xfa,0xcc
+        }},
+        {"obtuse.sampler",4753408,{
+            0xdc,0x54,0x4a,0xad,0x21,0xf0,0x4b,0x39,0xa1,0xc3,0x10,0xae,0x5e,0x0a,0x0c,0xf6,
+            0x9e,0x44,0x5a,0x72,0x7f,0x70,0x5c,0x68,0x8e,0x6c,0x1f,0x45,0xa5,0xd5,0x1e,0xde
+        }}
+    }};
+    const auto release=std::find_if(releases.begin(),releases.end(),[&](const auto &build){return build.id==pluginId;});
+    if(release==releases.end())return false;
+    std::ifstream input(module,std::ios::binary|std::ios::ate);
+    if(!input || input.tellg()!=static_cast<std::streamoff>(release->size))return false;
+    std::vector<unsigned char> bytes(release->size);
+    input.seekg(0);
+    if(!input.read(reinterpret_cast<char *>(bytes.data()),bytes.size()))return false;
+    BCRYPT_ALG_HANDLE provider=nullptr;
+    if(BCryptOpenAlgorithmProvider(&provider,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return false;
+    std::array<unsigned char,32> hash{};
+    const auto status=BCryptHash(provider,nullptr,0,bytes.data(),static_cast<ULONG>(bytes.size()),
+                                 hash.data(),static_cast<ULONG>(hash.size()));
+    BCryptCloseAlgorithmProvider(provider,0);
+    return status>=0 && hash==release->sha;
+}
+}
+#endif
 class ClapInstrument final : public IInstrument {
-    DWORD mainThread_ = GetCurrentThreadId();
+    std::uint64_t mainThread_ = currentThreadId();
     inline static thread_local const ClapInstrument *audioThreadOwner_ = nullptr;
     struct AudioThreadScope {
         const ClapInstrument *previous;
@@ -21,8 +68,170 @@ class ClapInstrument final : public IInstrument {
         ~AudioThreadScope() {audioThreadOwner_ = previous;}
     };
     bool offlineRender_=false;
-    std::atomic<std::uint64_t> guiResize_{0};std::atomic<unsigned> guiVisibility_{0};std::atomic<bool> guiHints_{false},guiDestroyed_{false};
-    HMODULE module_ = nullptr;
+    bool dexed101_=false,nativeStateRestored_=false;
+    std::atomic<bool> dexedRestoreFeedbackPending_{false};
+    std::int64_t dexedRestoreFeedbackEndFrame_=0; // Set while stopped or by the audio owner.
+    bool playbackPreparing_=false;
+    bool stopTransportOnProgramRetirement_=false;
+    bool sixSines121_=false;
+    bool exakt140_=false;
+    bool dsynth010_=false;
+    bool polyphone273_=false;
+    bool globalPitchBendOnly_=false;
+    MpeDamperMembers mpeDamper_;
+    MpeDeferredPedals deferredPedals_;
+    unsigned dexedMpeRange_=0;
+    static constexpr unsigned dexedQuantum=64;
+    unsigned dexedPhase_=0;
+    bool dexedTimelineAligned_=false;
+    bool dexedDumpQueued_=false;
+    using DexedDumpClock=std::chrono::steady_clock;
+    std::atomic<DexedDumpClock::duration::rep> dexedDumpFeedbackUntil_{0};
+    bool hasDexedDumpFeedback() const noexcept {
+        const auto until=dexedDumpFeedbackUntil_.load(std::memory_order_acquire);
+        return until && DexedDumpClock::now().time_since_epoch().count()<until;
+    }
+    std::atomic<std::uint32_t> preparedLatency_{0};
+    // Called only by the main-thread activation owner, before processing starts.
+    // Readers must not query a live SDK instance to plan a different PDC graph.
+    std::uint32_t activatedLatency() const {
+        auto *latency=static_cast<const clap_plugin_latency_t *>(plugin_->get_extension(plugin_,CLAP_EXT_LATENCY));
+        return latency?latency->get(plugin_):0;
+    }
+    void publishActivatedLatency() {
+        preparedLatency_.store(activatedLatency(),std::memory_order_release);
+    }
+    std::atomic<std::uint64_t> guiResize_{0},guiVisibility_{0},guiHints_{0},guiDestroyed_{0};
+    std::atomic<std::uint32_t> guiGeneration_{0}; // Odd: creating/live; even: no GUI. Never wrap.
+    bool guiSizing_=false; // Main-thread SDK size transaction; reentrant requests are queued.
+    float guiScale_=0,pendingGuiScale_=0;
+    std::uint32_t pendingGuiScaleGeneration_=0;
+    bool queueGuiRequest(std::atomic<std::uint64_t> &slot,std::uint32_t value,std::uint32_t generation) noexcept {
+        if(!(generation&1))return false;
+        auto previous=slot.load(std::memory_order_relaxed);
+        const auto request=(std::uint64_t(generation)<<32)|value;
+        for(unsigned attempt=0;attempt<4;++attempt){
+            if(guiGeneration_.load(std::memory_order_acquire)!=generation || (previous>>32)>generation)return false;
+            if(slot.compare_exchange_weak(previous,request,std::memory_order_release,std::memory_order_relaxed))return true;
+        }
+        return false;
+    }
+    bool currentGuiRequest(std::uint64_t request) const noexcept {
+        const auto generation=guiGeneration_.load(std::memory_order_acquire);
+        return request && (generation&1) && std::uint32_t(request>>32)==generation;
+    }
+    bool beginGuiGeneration() noexcept {
+        const auto generation=guiGeneration_.load(std::memory_order_relaxed);
+        if((generation&1) || generation>=UINT32_MAX-1)return false;
+        guiScale_=pendingGuiScale_=0;pendingGuiScaleGeneration_=0;
+        guiGeneration_.store(generation+1,std::memory_order_release);return true;
+    }
+    void destroyGui(){
+        const auto generation=guiGeneration_.load(std::memory_order_relaxed);
+        if(generation&1)guiGeneration_.store(generation+1,std::memory_order_release);
+        guiScale_=pendingGuiScale_=0;pendingGuiScaleGeneration_=0;
+        const bool created=guiCreated_;guiCreated_=false;
+        if(created && gui_)gui_->destroy(plugin_);
+        editor_.hide();
+    }
+    void updateGuiScale(float scale,bool resizeParent=true){
+        if(currentThreadId()!=mainThread_ || !guiCreated_ || !gui_ || !gui_->set_scale || !std::isfinite(scale) || scale<=0)return;
+        if(guiSizing_){pendingGuiScale_=scale;pendingGuiScaleGeneration_=guiGeneration_.load(std::memory_order_acquire);return;}
+        pendingGuiScale_=0;pendingGuiScaleGeneration_=0;
+        guiSizing_=true;struct Finish {bool &flag;~Finish(){flag=false;}}finish{guiSizing_};
+        const auto readSize=[&]() -> std::optional<std::array<std::uint32_t,2>> {
+            std::uint32_t width=0,height=0;
+            if(!gui_->get_size || !gui_->get_size(plugin_,&width,&height) || !width || !height || width>16384 || height>16384)return {};
+            return std::array{width,height};
+        };
+        const float oldScale=guiScale_;
+        const bool correctSixSines=resizeParent && sixSines121_ && gui_->set_size && oldScale>0 && oldScale!=scale;
+        const auto oldSize=correctSixSines?readSize():std::nullopt;
+        if(oldScale!=scale){
+            // Detach the old request before calling the plugin. A request
+            // posted during set_scale can have the same generation and size.
+            const auto previous=guiResize_.exchange(0,std::memory_order_acq_rel);
+            if(!gui_->set_scale(plugin_,scale)){
+                if(currentGuiRequest(previous)){
+                    std::uint64_t empty=0;
+                    guiResize_.compare_exchange_strong(empty,previous,std::memory_order_acq_rel,std::memory_order_acquire);
+                }
+                return;
+            }
+            guiScale_=scale;
+        }
+        if(!resizeParent)return;
+        auto size=readSize();
+        // This Six Sines shim feeds its transformed dimensions back into its
+        // unscaled container. Preserve its current editor zoom across DPI
+        // steps, unless the plugin requested a new size during set_scale.
+        if(oldSize && size && !currentGuiRequest(guiResize_.load(std::memory_order_acquire))){
+            const double ratio=double(scale)/oldScale;
+            const double width=std::round(double((*oldSize)[0])*ratio);
+            const double height=std::round(double((*oldSize)[1])*ratio);
+            if(width>=1 && height>=1 && width<=16384 && height<=16384 &&
+               (std::abs(width-(*size)[0])>1 || std::abs(height-(*size)[1])>1) &&
+               gui_->set_size(plugin_,std::uint32_t(width),std::uint32_t(height))){
+                if(const auto corrected=readSize())size=corrected;
+            }
+        }
+        if(size)editor_.resizeClient(int((*size)[0]),int((*size)[1]));
+    }
+    bool canUserResizeGui() const {
+        if(!guiCreated_ || !gui_ || !gui_->can_resize || !gui_->can_resize(plugin_))return false;
+        clap_gui_resize_hints_t hints{};
+        return !gui_->get_resize_hints || !gui_->get_resize_hints(plugin_,&hints) || hints.can_resize_horizontally || hints.can_resize_vertically;
+    }
+    bool canMaximizeGui() const {
+        clap_gui_resize_hints_t hints{};
+        return !gui_ || !gui_->get_resize_hints || !gui_->get_resize_hints(plugin_,&hints) ||
+            (hints.can_resize_horizontally && hints.can_resize_vertically && !hints.preserve_aspect_ratio);
+    }
+    bool constrainGuiSize(int &width,int &height,int priorWidth=0,int priorHeight=0){
+        if(currentThreadId()!=mainThread_ || !guiCreated_ || !gui_ || !gui_->adjust_size ||
+           !gui_->can_resize || width<=0 || height<=0 || width>16384 || height>16384)return false;
+        const bool previous=guiSizing_;guiSizing_=true;struct Finish {bool &flag;bool previous;~Finish(){flag=previous;}}finish{guiSizing_,previous};
+        if(!gui_->can_resize(plugin_))return false;
+        clap_gui_resize_hints_t hints{};const bool known=gui_->get_resize_hints && gui_->get_resize_hints(plugin_,&hints);
+        int currentWidth=priorWidth,currentHeight=priorHeight;
+        if(known){
+            if((!hints.can_resize_horizontally && !hints.can_resize_vertically) ||
+               ((!currentWidth || !currentHeight) && !editor_.clientSize(currentWidth,currentHeight)) ||
+               currentWidth<=0 || currentHeight<=0 || currentWidth>16384 || currentHeight>16384)return false;
+            if(!hints.can_resize_horizontally)width=currentWidth;
+            if(!hints.can_resize_vertically)height=currentHeight;
+            // CLAP ignores aspect hints when either direction is locked.
+            if(hints.can_resize_horizontally && hints.can_resize_vertically && hints.preserve_aspect_ratio){
+                if(!hints.aspect_ratio_width || !hints.aspect_ratio_height)return false;
+                const auto ratio=double(hints.aspect_ratio_width)/hints.aspect_ratio_height;
+                if(std::abs(double(width-currentWidth))>=std::abs(double(height-currentHeight))*ratio){
+                    const auto adjusted=std::round(width/ratio);if(adjusted<1 || adjusted>16384)return false;height=int(adjusted);
+                }else{
+                    const auto adjusted=std::round(height*ratio);if(adjusted<1 || adjusted>16384)return false;width=int(adjusted);
+                }
+            }
+        }
+        auto w=std::uint32_t(width),h=std::uint32_t(height);
+        if(!gui_->adjust_size(plugin_,&w,&h) || !w || !h || w>16384 || h>16384)return false;
+        if(known && ((!hints.can_resize_horizontally && w!=unsigned(currentWidth)) || (!hints.can_resize_vertically && h!=unsigned(currentHeight))))return false;
+        width=int(w);height=int(h);return true;
+    }
+    void commitUserGuiSize(int width,int height){
+        if(guiSizing_ || !guiCreated_ || !gui_ || !gui_->set_size || !gui_->get_size)return;
+        guiSizing_=true;struct Finish {bool &flag;~Finish(){flag=false;}}finish{guiSizing_};
+        std::uint32_t oldWidth=0,oldHeight=0;
+        if(!gui_->get_size(plugin_,&oldWidth,&oldHeight) || !oldWidth || !oldHeight || oldWidth>16384 || oldHeight>16384)return;
+        const auto proposedWidth=width,proposedHeight=height;
+        if(!constrainGuiSize(width,height,int(oldWidth),int(oldHeight))){editor_.restoreClientSize(int(oldWidth),int(oldHeight));return;}
+        if((width!=proposedWidth || height!=proposedHeight) && !editor_.restoreClientSize(width,height)){
+            editor_.restoreClientSize(int(oldWidth),int(oldHeight));return;
+        }
+        if(!gui_->set_size(plugin_,unsigned(width),unsigned(height))){
+            editor_.restoreClientSize(int(oldWidth),int(oldHeight));
+            gui_->set_size(plugin_,oldWidth,oldHeight);
+        }
+    }
+    SharedLibrary module_;
     const clap_plugin_entry_t *entry_ = nullptr;
     const clap_plugin_t *plugin_ = nullptr;
     clap_host_t host_{};
@@ -35,15 +244,20 @@ class ClapInstrument final : public IInstrument {
     unsigned outputFrames_=0;
     std::uint64_t outputStartNs_=0;
     struct OutputScope {
-        ClapInstrument &owner;
-        OutputScope(ClapInstrument &self,unsigned frames):owner(self){
+        ClapInstrument &owner;unsigned frames_;bool anchored_;
+        OutputScope(ClapInstrument &self,unsigned frames):owner(self),frames_(frames),anchored_(self.callbackNs_ && self.callbackConsumed_<self.callbackFrames_ && frames<=self.callbackFrames_-self.callbackConsumed_){
             owner.acceptingOutput_=true;owner.outputFrames_=frames;
-            owner.outputStartNs_=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            // SDK offsets belong to the submitted audio block, not the wall
+            // time spent executing DSP. Fast sub-blocks and delayed callbacks
+            // must not move a recorded gesture backwards in musical time.
+            owner.outputStartNs_=anchored_?self.callbackNs_+std::uint64_t(double(self.callbackConsumed_)/self.rate_*1e9):
+                std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
         }
-        ~OutputScope(){owner.acceptingOutput_=false;}
+        ~OutputScope(){if(anchored_)owner.callbackConsumed_+=frames_;owner.acceptingOutput_=false;}
     };
     bool acceptOutput(const clap_event_header_t *header){
-        if(audioThreadOwner_!=this || !acceptingOutput_ || !header || header->size<sizeof(clap_event_header_t) || header->space_id!=CLAP_CORE_EVENT_SPACE_ID || (outputFrames_ ? header->time>=outputFrames_ : header->time!=0))return false;
+        const bool outputThread=audioThreadOwner_==this || (currentThreadId()==mainThread_ && !activated_);
+        if(!outputThread || !acceptingOutput_ || !header || header->size<sizeof(clap_event_header_t) || header->space_id!=CLAP_CORE_EVENT_SPACE_ID || (outputFrames_ ? header->time>=outputFrames_ : header->time!=0))return false;
         clap_id id=CLAP_INVALID_ID;double value=0;PluginEditKind kind=PluginEditKind::Value;
         if(header->type==CLAP_EVENT_PARAM_VALUE){
             if(header->size<sizeof(clap_event_param_value_t))return false;
@@ -69,22 +283,53 @@ class ClapInstrument final : public IInstrument {
         if(!(header->flags&CLAP_EVENT_DONT_RECORD))edits_.push({kind,id,value,outputStartNs_+std::uint64_t(double(header->time)/rate_*1e9),0,header->time,steady_+header->time,projectFrame_<0?-1:projectFrame_+header->time});
         return true;
     }
-    std::array<clap_event_param_value_t,128> automationValues_{};
+    std::array<clap_event_param_value_t,512> automationValues_{};
+    std::array<unsigned,512> automationPositions_{};
     unsigned automationCount_=0;
+    bool parameterTouchGuard_=false;
     const clap_plugin_state_t *state_ = nullptr;
+    const clap_plugin_tail_t *tail_ = nullptr;
     const clap_plugin_gui_t *gui_ = nullptr;
+    const clap_plugin_timer_support_t *timerSupport_=nullptr;
+    using TimerClock=std::chrono::steady_clock;
+    struct Timer {
+        clap_id id=CLAP_INVALID_ID;
+        std::chrono::milliseconds period{};
+        TimerClock::time_point next{};
+    };
+    std::array<Timer,32> timers_{};
+    clap_id nextTimerId_=1;
+    unsigned registeredTimers_=0;
     std::atomic<bool> callback_{false}, restart_{false}, flushRequested_{false}, stateDirty_{false}, tailChanged_{false};
+    std::atomic<bool> metadataReactivation_{false}, latencyRefresh_{false};
+    std::atomic<bool> allowDeferredRestart_{false},deferredRestart_{false};
+    bool metadataSuspended() const noexcept {
+        return metadataReactivation_.load(std::memory_order_acquire) ||
+               latencyRefresh_.load(std::memory_order_acquire);
+    }
+    std::atomic<bool> presentationChanged_{false};
+    bool stateRestoreFault_=false;
+    bool activating_=false, activationRescan_=false; // Main-thread CLAP activation and rescan callbacks.
     bool stateResetPending_ = false;
+    bool renderStarted_ = false;
     bool initialized_ = false, activated_ = false, processing_ = false, guiCreated_ = false,
          nativeNotes_ = false, midiNotes_ = false, mpeNotes_ = false, mpeZoneConfigured_ = false;
     double rate_ = 48000;
+    std::optional<unsigned> projectMidiSource_;
+    bool privateAllDialects_=false;
+    MpeOutputConfig mpeOutput_;
+    double mpeMasterPitchCents_=0;
+    std::optional<double> mpeMasterPressure_,mpeMasterBrightness_;
+    MpeMidiSelector userSelector_;
     std::int64_t steady_ = 0, projectFrame_ = -1;
+    std::uint64_t callbackNs_=0;std::uint32_t callbackFrames_=0,callbackConsumed_=0;
     void setEventProjectFrame(std::int64_t frame) override {projectFrame_=frame;}
     int nextId_ = 1;
     std::array<const float *,32> inputSources_{};
     struct Voice {
         std::uint64_t id = 0;
         int noteId = 0, key = 0, channel = 0;
+        double hz=0;
     };
     std::array<Voice, 128> voices_{};
     union Event {
@@ -93,9 +338,15 @@ class ClapInstrument final : public IInstrument {
         clap_event_note_expression_t expression;
         clap_event_param_value_t param;
         clap_event_midi_t midi;
+        clap_event_midi_sysex_t sysex;
     };
-    std::array<Event, 1024> events_{};
+    // Two zone RPNs, manager sensitivity and bend, pressure/brightness,
+    // and up to two messages restoring the user's RPN/NRPN selector.
+    static constexpr unsigned mpeZoneSetupCapacity=17+2+2;
+    std::array<Event,mpeOrdinaryEventCapacity+mpeZoneSetupCapacity> events_{};
     std::uint32_t eventCount_ = 0;
+    unsigned mpeZoneSetupQueued_=0;
+    MidiSysExBuffer sysex_;
     struct ParamChange {
         clap_id id;
         double value;
@@ -105,68 +356,124 @@ class ClapInstrument final : public IInstrument {
     std::atomic<unsigned> paramRead_{0}, paramWrite_{0};
     std::vector<clap_audio_buffer_t> inputs_, outputs_;
     std::vector<PluginOutputBus> inputInfo_, outputInfo_;
+    struct AudioPortConfiguration {
+        std::uint32_t flags;
+        clap_id inPlacePair;
+        std::string type;
+        bool operator==(const AudioPortConfiguration &) const = default;
+    };
+    std::vector<AudioPortConfiguration> inputPortConfiguration_, outputPortConfiguration_;
+    std::vector<PluginAudioConfiguration> audioConfigurations_;
+    std::optional<std::uint32_t> audioConfiguration_;
+    std::atomic<bool> portNamesPending_{false};
+    bool portNamesChanged_=false; // Plugin main thread.
     std::array<std::array<float, 256>, 128> audio_{};
     std::array<float *, 128> pointers_{};
     NativeEditor editor_;
     clap_input_events_t inEvents_{};
     clap_output_events_t outEvents_{};
+    unsigned availableEvents() const noexcept {return mpeOrdinaryEventCapacity+mpeZoneSetupQueued_-eventCount_;}
     bool add(Event e) {
-        if (eventCount_ == events_.size())
+        if (!availableEvents())
             return false;
         events_[eventCount_++] = e;
         return true;
     }
     void clear() {
+        dexedDumpQueued_=false;
         eventCount_ = 0;
+        mpeZoneSetupQueued_=0;
+        sysex_.clear();
+        automationCount_=0;
     }
     std::int16_t notePort_=0;
-    void midiEvent(int status,int a,int b) {
-        Event e{};e.midi.header={sizeof(clap_event_midi_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_MIDI,0};
-        e.midi.port_index=static_cast<std::uint16_t>(notePort_);e.midi.data[0]=std::uint8_t(status);e.midi.data[1]=std::uint8_t(a);e.midi.data[2]=std::uint8_t(b);
-        if(!add(e))processingError_.store(true);
+    bool acceptsMidiCC_=false;
+    std::uint8_t midiStatus(int status) const noexcept {
+        // These receivers keep their MPE manager on channel 1. Mirror the
+        // private upper-zone MIDI stream at the plugin boundary so member
+        // ordering is retained and the reserved manager stays separate.
+        if((sixSines121_ || dexed101_ || dsynth010_ || exakt140_) && mpeNotes_ && !nativeNotes_ && mpeOutput_.upper)
+            status^=15;
+        return static_cast<std::uint8_t>(status);
     }
-    void configureMpeChannel(int channel) {
-        // Lower zone: channel 1 is manager, channels 2..16 are members (zero based here).
+    bool midiEvent(int status,int a,int b) {
+        Event e{};e.midi.header={sizeof(clap_event_midi_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_MIDI,0};
+        e.midi.port_index=static_cast<std::uint16_t>(notePort_);e.midi.data[0]=midiStatus(status);e.midi.data[1]=std::uint8_t(a);e.midi.data[2]=std::uint8_t(b);
+        if(add(e))return true;
+        processingError_.store(true);return false;
+    }
+    bool needsMpeZoneSetup() const {
+        return mpeNotes_ && !nativeNotes_ && !mpeZoneConfigured_ && !defersMpeNoteOffForPedals();
+    }
+    void configureMpeZone() {
+        if(defersMpeNoteOffForPedals()){mpeZoneConfigured_=true;return;}
         if(!mpeZoneConfigured_){
-            midiEvent(0xb0,101,0);midiEvent(0xb0,100,6);midiEvent(0xb0,6,15);
-            midiEvent(0xb0,101,127);midiEvent(0xb0,100,127);
+            const auto before=eventCount_;
+            mpeZoneSetupQueued_=mpeZoneSetupCapacity;
+            const int manager=int(mpeOutput_.manager()),other=15-manager;
+            auto zone=[&](int channel,unsigned members){midiEvent(0xb0|channel,101,0);midiEvent(0xb0|channel,100,6);midiEvent(0xb0|channel,6,int(members));midiEvent(0xb0|channel,101,127);midiEvent(0xb0|channel,100,127);};
+            zone(other,0);zone(manager,mpeOutput_.members);
+            midiEvent(0xb0|manager,101,0);midiEvent(0xb0|manager,100,0);midiEvent(0xb0|manager,6,2);midiEvent(0xb0|manager,38,0);midiEvent(0xb0|manager,101,127);midiEvent(0xb0|manager,100,127);
+            const auto bend=std::clamp(int(std::lround(8192+mpeMasterPitchCents_*8192/200)),0,16383);
+            midiEvent(0xe0|manager,bend&127,bend>>7);
+            if(mpeMasterPressure_)midiEvent(0xd0|manager,int(std::lround(*mpeMasterPressure_*127)),0);
+            if(mpeMasterBrightness_)midiEvent(0xb0|manager,74,int(std::lround(*mpeMasterBrightness_*127)));
+              // A dialect change may occur after user RPN/NRPN selectors.
+              // Restore the selection, never replay Data Entry/increments.
+              if(userSelector_.selected){const int msb=userSelector_.nrpn?userSelector_.nrpnMsb:userSelector_.rpnMsb,lsb=userSelector_.nrpn?userSelector_.nrpnLsb:userSelector_.rpnLsb;
+                  if(msb>=0)midiEvent(0xb0|manager,userSelector_.nrpn?99:101,msb);
+                  if(lsb>=0)midiEvent(0xb0|manager,userSelector_.nrpn?98:100,lsb);}
+            mpeZoneSetupQueued_=eventCount_-before;
             mpeZoneConfigured_=true;
         }
+    }
+    void configureMpeChannel(int channel) {
+        configureMpeZone();
+        if(defersMpeNoteOffForPedals())return;
         midiEvent(0xb0|channel,101,0);midiEvent(0xb0|channel,100,0);
-        midiEvent(0xb0|channel,6,48);midiEvent(0xb0|channel,38,0);
+        midiEvent(0xb0|channel,6,int(mpeOutput_.bendSemitones));midiEvent(0xb0|channel,38,0);
         midiEvent(0xb0|channel,101,127);midiEvent(0xb0|channel,100,127);
+        if(!sixSines121_ && !exakt140_)resetMemberExpression(channel);
+    }
+    void resetMemberExpression(int channel) {
         // Member channels are reused: expressions must not leak from the old note.
         midiEvent(0xd0|channel,0,0);
         midiEvent(0xb0|channel,74,64);
     }
-    void noteEvent(const Voice &v, double velocity, bool on) {
+    bool noteEvent(const Voice &v, double velocity, bool on) {
         Event e{};
         if (!nativeNotes_ && (midiNotes_ || mpeNotes_)) {
             e.midi.header = {sizeof(clap_event_midi_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0};
             e.midi.port_index = static_cast<std::uint16_t>(notePort_);
-            e.midi.data[0] = std::uint8_t((on ? 0x90 : 0x80) | v.channel);
+            e.midi.data[0] = midiStatus((on ? 0x90 : 0x80) | v.channel);
             e.midi.data[1] = std::uint8_t(v.key);
             e.midi.data[2] = on ? std::uint8_t(std::clamp(std::lround(velocity * 127), 1l, 127l)) : 0;
-            if(!add(e))processingError_.store(true);return;
+            if(!add(e)){processingError_.store(true);return false;}return true;
         }
         e.note.header = {sizeof(clap_event_note_t), 0, CLAP_CORE_EVENT_SPACE_ID,
                          std::uint16_t(on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF), 0};
         e.note.note_id = v.noteId;
         e.note.port_index = notePort_;
-        e.note.channel = 0;
+        e.note.channel = std::int16_t(v.channel);
         e.note.key = std::int16_t(v.key);
         e.note.velocity = velocity;
-        if(!add(e))processingError_.store(true);
+        if(!add(e)){processingError_.store(true);return false;}return true;
     }
-    void pitchEvent(const Voice &v, double hz) {
+    std::optional<int> mpeMemberBend(const Voice &voice,double hz,double masterCents) const noexcept {
+        if(hz>=rate_/2)return {};
+        const double offset=69+12*std::log2(hz/440)-voice.key+masterCents/100;
+        // A held MIDI note keeps its key and its last playable bend.
+        if(std::abs(offset)>mpeOutput_.bendSemitones)return {};
+        return std::clamp(int(std::lround(8192+offset*8192/mpeOutput_.bendSemitones)),0,16383);
+    }
+    bool pitchEvent(const Voice &v, double hz) {
         if (!nativeNotes_) {
-            if(mpeNotes_){
-                const double offset=69+12*std::log2(hz/440)-v.key;
-                if(offset < -48 || offset > 48){processingError_.store(true);return;}
-                const int bend=std::clamp(int(std::lround(8192+offset*8192/48)),0,16383);
-                midiEvent(0xe0|v.channel,bend&127,bend>>7);
-            }
-            return;
+            if(!mpeNotes_)return false;
+            const bool deferred=defersMpeNoteOffForPedals();
+            const auto bend=mpeMemberBend(v,hz,deferred?mpeMasterPitchCents_:0);
+            if(!bend)return false;
+            if(!deferred && !availableEvents())return false;
+            return midiEvent(0xe0|v.channel,*bend&127,*bend>>7);
         }
         Event e{};
         e.expression.header = {sizeof(clap_event_note_expression_t), 0, CLAP_CORE_EVENT_SPACE_ID,
@@ -174,45 +481,170 @@ class ClapInstrument final : public IInstrument {
         e.expression.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
         e.expression.note_id = v.noteId;
         e.expression.port_index = notePort_;
-        e.expression.channel = 0;
+        e.expression.channel = std::int16_t(v.channel);
         e.expression.key = std::int16_t(v.key);
         e.expression.value = 69 + 12 * std::log2(hz / 440) - v.key;
-        if(!add(e))processingError_.store(true);
+        if(add(e))return true;
+        processingError_.store(true);return false;
+    }
+    std::uint32_t parameterCount() const {
+        const auto count=params_?params_->count(plugin_):0;
+        if(count>pluginParameterCapacity)throw std::runtime_error("Plugin parameter capacity exceeded");
+        return count;
+    }
+    clap_param_info_t parameterInfo(std::uint32_t index) const {
+        clap_param_info_t info{};
+        if(!params_->get_info(plugin_,index,&info))throw std::runtime_error("CLAP parameter metadata query failed");
+        if(info.id==CLAP_INVALID_ID || !std::isfinite(info.min_value) || !std::isfinite(info.max_value) ||
+           info.max_value<info.min_value || !std::isfinite(info.max_value-info.min_value) ||
+           !std::isfinite(info.default_value) || info.default_value<info.min_value || info.default_value>info.max_value ||
+           std::find(std::begin(info.name),std::end(info.name),'\0')==std::end(info.name))
+            throw std::runtime_error("Invalid CLAP parameter metadata");
+        return info;
     }
     void scanParameters() {
-        outputParameters_.clear();
-        automatable_.clear();
-        if(params_)for(std::uint32_t i=0;i<params_->count(plugin_);++i){
-            clap_param_info_t info{};
-            if(params_->get_info(plugin_,i,&info) && info.id!=CLAP_INVALID_ID && std::isfinite(info.min_value) && std::isfinite(info.max_value) && info.max_value>info.min_value && std::isfinite(info.max_value-info.min_value)){
-                outputParameters_.push_back({info,false});
-                if((info.flags&CLAP_PARAM_IS_AUTOMATABLE) && !(info.flags&CLAP_PARAM_IS_READONLY))automatable_.push_back(info);
-            }
+        if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter metadata requires owner thread");
+        const auto count=parameterCount();
+        std::vector<OutputParameter> outputs;std::vector<clap_param_info_t> automatable;
+        std::vector<clap_id> ids;outputs.reserve(count);automatable.reserve(count);ids.reserve(count);
+        for(std::uint32_t i=0;i<count;++i){
+            const auto info=parameterInfo(i);ids.push_back(info.id);
+            if(info.max_value==info.min_value)continue; // Constant parameters cannot be normalized.
+            outputs.push_back({info,false});
+            if((info.flags&CLAP_PARAM_IS_AUTOMATABLE) && !(info.flags&CLAP_PARAM_IS_READONLY))automatable.push_back(info);
         }
-        std::sort(outputParameters_.begin(),outputParameters_.end(),[](const auto &a,const auto &b){return a.info.id<b.info.id;});
-        if(std::adjacent_find(outputParameters_.begin(),outputParameters_.end(),[](const auto &a,const auto &b){return a.info.id==b.info.id;})!=outputParameters_.end())throw std::runtime_error("CLAP duplicate parameter ID");
+        std::sort(ids.begin(),ids.end());
+        if(std::adjacent_find(ids.begin(),ids.end())!=ids.end())throw std::runtime_error("CLAP duplicate parameter ID");
+        std::sort(outputs.begin(),outputs.end(),[](const auto &a,const auto &b){return a.info.id<b.info.id;});
+        // Retain the prepared tables if any SDK query or allocation fails.
+        outputParameters_.swap(outputs);automatable_.swap(automatable);
     }
-    void scanNotePorts() {
-        nativeNotes_=midiNotes_=mpeNotes_=false;
+    struct NotePortChoice {
+        int rank=0;
+        std::int16_t port=0;
+        std::uint32_t supportedDialects=0;
+        clap_id id=CLAP_INVALID_ID;
+        bool uniqueId=false;
+        bool operator==(const NotePortChoice &) const = default;
+    };
+    NotePortChoice automaticNotePort_,midiMpeNotePort_;
+    void selectNotePort(const NotePortChoice &choice)noexcept{
+        notePort_=choice.port;
+        nativeNotes_=choice.rank==3;
+        // The verified Obtuse release reads MIDI note messages on its MPE port,
+        // but sends every channel's bend to the same synth-wide pitch control.
+        mpeNotes_=choice.rank==2 && !globalPitchBendOnly_;
+        midiNotes_=choice.rank==1 || (choice.rank==2 && globalPitchBendOnly_);
+        acceptsMidiCC_=(choice.supportedDialects&(CLAP_NOTE_DIALECT_MIDI|CLAP_NOTE_DIALECT_MIDI_MPE))!=0;
         mpeZoneConfigured_=false;
-        notePort_=0;
+    }
+    static unsigned dexedMpeRange(std::span<const std::uint8_t> bytes) noexcept {
+        if(bytes.empty())return 0;
+        const std::string_view text(reinterpret_cast<const char *>(bytes.data()),bytes.size());
+        const auto tag=text.find("<dexedState ");
+        const auto end=text.find('>',tag);
+        if(tag==text.npos || end==text.npos)return 0;
+        const auto root=text.substr(tag,end-tag);
+        if(root.find(" mpeEnabled=\"1\"")==root.npos || root.find(" monoMode=\"0\"")==root.npos)return 0;
+        constexpr std::string_view field=" mpePitchBendRange=\"";
+        const auto offset=root.find(field);
+        if(offset==root.npos)return 0;
+        const auto *last=root.data()+root.size();
+        unsigned range=0;
+        const auto parsed=std::from_chars(root.data()+offset+field.size(),last,range);
+        return parsed.ec==std::errc{} && parsed.ptr<last && *parsed.ptr=='"' && range>=1 && range<=96?range:0;
+    }
+    void scanNotePorts(ClapNotePortScan *scan) {
+        const auto previousAutomaticId=automaticNotePort_.uniqueId?automaticNotePort_.id:CLAP_INVALID_ID;
+        const auto previousMpeId=midiMpeNotePort_.uniqueId?midiMpeNotePort_.id:CLAP_INVALID_ID;
+        automaticNotePort_={};midiMpeNotePort_={};
+        NotePortChoice manualMidiPort;
         auto *ports = static_cast<const clap_plugin_note_ports_t *>(
             plugin_->get_extension(plugin_, CLAP_EXT_NOTE_PORTS));
+        if(scan){
+            scan->hasNotePorts=ports!=nullptr;
+            scan->inputs.clear();
+            scan->selectedInput.reset();
+        }
         if (ports) {
             const auto count=ports->count(plugin_,true);
             if(count>32768)throw std::runtime_error("CLAP exceeds note port index range");
-            int best=0;
+            NotePortChoice previousAutomatic,previousMpe,previousManualMidi;
+            std::vector<clap_id> ids;
+            ids.reserve(count);
+            if(scan)scan->inputs.reserve(count);
             for(std::uint32_t index=0;index<count;++index){
                 clap_note_port_info_t info{};
                 if(!ports->get(plugin_,index,true,&info))throw std::runtime_error("CLAP note port query failed");
+                if(scan){
+                    const auto end=std::find(std::begin(info.name),std::end(info.name),'\0');
+                    scan->inputs.push_back({index,info.id,std::string(info.name,end),
+                                            info.supported_dialects,info.preferred_dialect});
+                }
+                ids.push_back(info.id);
                 const int rank=(info.supported_dialects&CLAP_NOTE_DIALECT_CLAP)?3:(info.supported_dialects&CLAP_NOTE_DIALECT_MIDI_MPE)?2:(info.supported_dialects&CLAP_NOTE_DIALECT_MIDI)?1:0;
-                if(rank<=best)continue;
-                best=rank;notePort_=static_cast<std::int16_t>(index);
-                nativeNotes_=rank==3;mpeNotes_=rank==2;midiNotes_=rank==1;
+                const auto port=static_cast<std::int16_t>(index);
+                const NotePortChoice candidate{rank,port,info.supported_dialects,info.id};
+                if(rank>automaticNotePort_.rank)automaticNotePort_=candidate;
+                if(info.id==previousAutomaticId)previousAutomatic=candidate;
+                auto midiCandidate=candidate;midiCandidate.rank=2;
+                if(info.supported_dialects&CLAP_NOTE_DIALECT_MIDI_MPE){
+                    if(!midiMpeNotePort_.rank)midiMpeNotePort_=midiCandidate;
+                    if(info.id==previousMpeId)previousMpe=midiCandidate;
+                }
+                if(info.supported_dialects&CLAP_NOTE_DIALECT_MIDI){
+                    if(!manualMidiPort.rank)manualMidiPort=midiCandidate;
+                    if(info.id==previousMpeId)previousManualMidi=midiCandidate;
+                }
             }
+            // A stable ID breaks ties after a rescan, unless the plugin uses it
+            // for more than one input. New receivers still take the first match.
+            const auto unique=[&](clap_id id){return id!=CLAP_INVALID_ID && std::count(ids.begin(),ids.end(),id)==1;};
+            if(previousAutomatic.rank && previousAutomatic.rank==automaticNotePort_.rank && unique(previousAutomaticId))
+                automaticNotePort_=previousAutomatic;
+            if(unique(previousMpeId)){
+                if(previousMpe.rank)midiMpeNotePort_=previousMpe;
+                if(previousManualMidi.rank)manualMidiPort=previousManualMidi;
+            }
+            automaticNotePort_.uniqueId=unique(automaticNotePort_.id);
+            midiMpeNotePort_.uniqueId=unique(midiMpeNotePort_.id);
+            manualMidiPort.uniqueId=unique(manualMidiPort.id);
+        }
+        // Some instruments accept MIDI-MPE only after enabling it in their
+        // editor. Use raw MIDI for that explicit override, after declared MPE.
+        if(!midiMpeNotePort_.rank)midiMpeNotePort_=manualMidiPort;
+        if(mpeOutput_.useMidiMpe && (!midiMpeNotePort_.rank || (dexed101_ && mpeOutput_.bendSemitones!=dexedMpeRange_)))
+            throw std::runtime_error("CLAP no longer supports the selected MIDI-MPE output configuration");
+        const auto &selected=mpeOutput_.useMidiMpe?midiMpeNotePort_:automaticNotePort_;
+        selectNotePort(selected);
+        if(scan && selected.rank){
+            const std::uint32_t dialect=selected.rank==3?CLAP_NOTE_DIALECT_CLAP:
+                selected.rank==2?CLAP_NOTE_DIALECT_MIDI_MPE:CLAP_NOTE_DIALECT_MIDI;
+            scan->selectedInput=ClapNotePortScan::SelectedInput{std::uint32_t(selected.port),selected.id,dialect};
         }
     }
+    const clap_plugin_audio_ports_config_t *scanAudioConfigurations() {
+        audioConfigurations_.clear();
+        const auto *extension=static_cast<const clap_plugin_audio_ports_config_t *>(
+            plugin_->get_extension(plugin_,CLAP_EXT_AUDIO_PORTS_CONFIG));
+        if(!extension || !extension->count || !extension->get || !extension->select)return nullptr;
+        const auto count=std::min<std::uint32_t>(extension->count(plugin_),pluginAudioConfigurationCapacity);
+        for(std::uint32_t i=0;i<count;++i){
+            clap_audio_ports_config_t config{};
+            if(!extension->get(plugin_,i,&config) || config.id==CLAP_INVALID_ID ||
+               !config.output_port_count || config.output_port_count>32 || config.input_port_count>32)continue;
+            if(std::any_of(audioConfigurations_.begin(),audioConfigurations_.end(),[&](const auto &other){return other.id==config.id;}))
+                throw std::runtime_error("Duplicate CLAP audio layout ID");
+            const auto end=std::find(std::begin(config.name),std::end(config.name),'\0');
+            if(end==std::begin(config.name) || end==std::end(config.name))continue;
+            audioConfigurations_.push_back({config.id,std::string(std::begin(config.name),end),
+                                            config.input_port_count,config.output_port_count});
+        }
+        return extension;
+    }
     void audioPorts(bool input) {
+        auto &configuration = input ? inputPortConfiguration_ : outputPortConfiguration_;
+        configuration.clear();
         auto *ext = static_cast<const clap_plugin_audio_ports_t *>(
             plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS));
         if (!ext)
@@ -237,6 +669,7 @@ class ClapInstrument final : public IInstrument {
                 if(info.id==CLAP_INVALID_ID || std::any_of(metadata.begin(),metadata.end(),[&](const auto &bus){return bus.id==info.id;}))throw std::runtime_error("CLAP invalid or duplicate audio port ID");
                 const auto end=std::find(std::begin(info.name),std::end(info.name),'\0');
                 metadata.push_back({info.id,std::string(std::begin(info.name),end),info.channel_count,bool(info.flags&CLAP_AUDIO_PORT_IS_MAIN),true});
+                configuration.push_back({info.flags, info.in_place_pair, info.port_type ? info.port_type : ""});
             }
             auto &buffer = buffers[i];
             buffer.channel_count = info.channel_count;
@@ -246,10 +679,73 @@ class ClapInstrument final : public IInstrument {
             offset += info.channel_count;
         }
     }
+    bool registerTimer(std::uint32_t milliseconds,clap_id *assigned) noexcept {
+        if(currentThreadId()!=mainThread_ || !milliseconds || !assigned || nextTimerId_==CLAP_INVALID_ID)
+            return false;
+        const auto available=std::find_if(timers_.begin(),timers_.end(),
+                                          [](const Timer &timer){return timer.id==CLAP_INVALID_ID;});
+        if(available==timers_.end())return false;
+        const auto period=std::chrono::milliseconds(std::max(milliseconds,16u));
+        *available={nextTimerId_++,period,TimerClock::now()+period};
+        *assigned=available->id;
+        ++registeredTimers_;
+        return true;
+    }
+    bool unregisterTimer(clap_id id) noexcept {
+        if(currentThreadId()!=mainThread_ || id==CLAP_INVALID_ID)return false;
+        const auto timer=std::find_if(timers_.begin(),timers_.end(),
+                                     [id](const Timer &candidate){return candidate.id==id;});
+        if(timer==timers_.end())return false;
+        *timer={};
+        --registeredTimers_;
+        return true;
+    }
+    void tickTimers() {
+        if(!registeredTimers_ || !timerSupport_ || !timerSupport_->on_timer ||
+           currentThreadId()!=mainThread_)return;
+        const auto now=TimerClock::now();
+        for(auto &timer:timers_){
+            if(timer.id==CLAP_INVALID_ID || timer.next>now)continue;
+            const auto id=timer.id;
+            // Skip elapsed periods and advance before calling into the plugin,
+            // which may unregister this timer or start a new one.
+            timer.next+=((now-timer.next)/timer.period+1)*timer.period;
+            timerSupport_->on_timer(plugin_,id);
+        }
+    }
+    void scanStoppedLayout(ClapNotePortScan *scan) {
+        inputSources_.fill(nullptr);
+        inputs_.clear();
+        outputs_.clear();
+        inputInfo_.clear();
+        outputInfo_.clear();
+        audioPorts(true);
+        audioPorts(false);
+        scanNotePorts(scan);
+        scanParameters();
+    }
+    bool activateWithLayout(ClapNotePortScan *scan=nullptr) {
+        for(int attempt=0;attempt<2;++attempt){
+            scanStoppedLayout(scan);
+            activationRescan_=false;
+            activating_=true;
+            const bool active=plugin_->activate(plugin_,rate_,1,256);
+            activating_=false;
+            if(!active)return false;
+            activated_=true;
+            if(!activationRescan_){
+                if(outputs_.empty())throw std::runtime_error("CLAP has no audio output");
+                return true;
+            }
+            // A late structural scan must still run while deactivated, before audio starts.
+            activated_=false;
+            plugin_->deactivate(plugin_);
+        }
+        throw std::runtime_error("CLAP changed its layout repeatedly during activation");
+    }
     void cleanup() {
         if (plugin_) {
-            if (guiCreated_ && gui_)
-                gui_->destroy(plugin_);
+            destroyGui();
             if (processing_) {
                 AudioThreadScope scope(this);
                 plugin_->stop_processing(plugin_);
@@ -261,19 +757,16 @@ class ClapInstrument final : public IInstrument {
         }
         if (initialized_ && entry_)
             entry_->deinit();
-        if (module_)
-            FreeLibrary(module_);
-        module_ = nullptr;
+        module_.reset();
     }
 
   public:
-    ClapInstrument(const std::filesystem::path &path, double sr, int index) : rate_(sr) {
+    ClapInstrument(const std::filesystem::path &path, double sr, int index,ClapNotePortScan *scan=nullptr) : rate_(sr) {
         try {
-            module_ = LoadLibraryW(path.c_str());
-            if (!module_)
+            module_ = SharedLibrary(path);
+            if (!module_.loaded())
                 throw std::runtime_error("Cannot load x64 CLAP module");
-            entry_ = static_cast<const clap_plugin_entry_t *>(
-                reinterpret_cast<void *>(GetProcAddress(module_, "clap_entry")));
+            entry_ = static_cast<const clap_plugin_entry_t *>(module_.symbol("clap_entry"));
             if (!entry_ || !clap_version_is_compatible(entry_->clap_version) ||
                 !entry_->init(pathToUtf8(path).c_str()))
                 throw std::runtime_error("CLAP entry initialization failed");
@@ -282,7 +775,35 @@ class ClapInstrument final : public IInstrument {
                 entry_->get_factory(CLAP_PLUGIN_FACTORY_ID));
             if (!factory || index < 0 || std::uint32_t(index) >= factory->get_plugin_count(factory))
                 throw std::runtime_error("CLAP descriptor unavailable");
-            auto *desc = factory->get_plugin_descriptor(factory, index);
+            const auto *desc = factory->get_plugin_descriptor(factory, index);
+            if(!desc || !desc->id)throw std::runtime_error("CLAP descriptor unavailable");
+            const std::string_view pluginId=desc->id;
+            if(scan){
+                scan->descriptorId=pluginId;
+                scan->descriptorVersion=desc->version?desc->version:"";
+            }
+            stopTransportOnProgramRetirement_=pluginId=="io.github.cadeli.ordrumbox";
+            // Six Sines 1.2.1 applies member bends only to voices that already exist.
+            sixSines121_=desc->version && std::string_view(desc->version)=="1.2.0.18ecb36" &&
+                (pluginId=="org.baconpaul.six-sines" || pluginId=="org.baconpaul.six-sines.seven-outs");
+            // Exakt 1.4.0 handles member pitch only after it has a voice.
+            exakt140_=pluginId=="com.Sonicbits.Exakt" && desc->version &&
+                std::string_view(desc->version)=="v1.4.0";
+            // dsuite v0.1.3 reports dsynth 0.1.0 in its CLAP descriptor.
+            // Sustain keeps each release sensitive to its member channel.
+            dsynth010_=pluginId=="com.dustify.dsynth" && desc->version &&
+                std::string_view(desc->version)=="0.1.0";
+            // Polyphone retains key state per MIDI member under sustain.
+            polyphone273_=pluginId=="io.polyphone.plugin" && desc->version &&
+                std::string_view(desc->version)=="2.7.3";
+#ifdef _WIN32
+            globalPitchBendOnly_=(!desc->version || !*desc->version) && isObtuseGlobalBendV011(path,pluginId);
+            dexed101_=desc->name && desc->vendor && desc->version &&
+                std::string_view(desc->id)=="com.digital-suburban.dexed" &&
+                std::string_view(desc->name)=="Dexed" &&
+                std::string_view(desc->vendor)=="Digital Suburban" &&
+                std::string_view(desc->version)=="1.0.1";
+#endif
             host_.clap_version = CLAP_VERSION;
             host_.host_data = this;
             host_.name = "Centweave";
@@ -291,20 +812,66 @@ class ClapInstrument final : public IInstrument {
             host_.version = "0.4.0";
             host_.get_extension = [](const clap_host_t *, const char *id) -> const void * {
                 static const clap_host_tail_t tail{[](const clap_host_t *h) {
-                    static_cast<ClapInstrument *>(h->host_data)->tailChanged_.store(true,std::memory_order_relaxed);
+                    static_cast<ClapInstrument *>(h->host_data)->tailChanged_.store(true,std::memory_order_release);
                 }};
                 if(std::strcmp(id,CLAP_EXT_TAIL)==0)return &tail;
                 static const clap_host_latency_t latency{[](const clap_host_t *h) {
                     auto *self = static_cast<ClapInstrument *>(h->host_data);
-                    if (self->activated_) self->restart_.store(true);
+                    if(self->activated_){
+                        if(currentThreadId()==self->mainThread_ &&
+                           (self->dexedRestoreFeedbackPending_.load(std::memory_order_acquire) ||
+                            self->hasDexedDumpFeedback()) && self->activatedLatency()==self->latencyFrames())
+                            return;
+                        if(self->dexed101_)self->latencyRefresh_.store(true);
+                        else self->metadataReactivation_.store(true);
+                        self->restart_.store(true);
+                    }
                 }};
                 static const clap_host_thread_check_t threads{
-                    [](const clap_host_t *h) {return GetCurrentThreadId() == static_cast<ClapInstrument *>(h->host_data)->mainThread_;},
+                    [](const clap_host_t *h) {return currentThreadId() == static_cast<ClapInstrument *>(h->host_data)->mainThread_;},
                     [](const clap_host_t *h) {return audioThreadOwner_ == static_cast<ClapInstrument *>(h->host_data);}
                 };
                 static const clap_host_params_t hostParams{
-                    [](const clap_host_t *h, clap_param_rescan_flags) {static_cast<ClapInstrument *>(h->host_data)->restart_.store(true);},
-                    [](const clap_host_t *h, clap_id, clap_param_clear_flags) {static_cast<ClapInstrument *>(h->host_data)->restart_.store(true);},
+                    [](const clap_host_t *h, clap_param_rescan_flags flags) {
+                        auto &self=*static_cast<ClapInstrument *>(h->host_data);
+                        constexpr auto presentation=CLAP_PARAM_RESCAN_TEXT|CLAP_PARAM_RESCAN_INFO;
+                        if(flags & presentation)self.presentationChanged_.store(true,std::memory_order_release);
+                        // Dexed repeats its native restore's values and presentation
+                        // notification on the Windows message loop after activation.
+                        // The restored values already belong to this instance.
+                        if(self.activated_ && currentThreadId()==self.mainThread_ &&
+                           self.dexedRestoreFeedbackPending_.load(std::memory_order_acquire) &&
+                           (flags&CLAP_PARAM_RESCAN_VALUES) &&
+                           !(flags&~(CLAP_PARAM_RESCAN_VALUES|presentation))){
+                            if(flags&CLAP_PARAM_RESCAN_INFO)
+                                self.dexedRestoreFeedbackPending_.store(false,std::memory_order_release);
+                            return;
+                        }
+                        // A private Dexed receiver already owns the voice dump
+                        // event in its history. These nonstructural notifications
+                        // describe that event; they do not invalidate the replay.
+                        if(self.activated_ && currentThreadId()==self.mainThread_ &&
+                           self.hasDexedDumpFeedback() &&
+                           (flags&CLAP_PARAM_RESCAN_VALUES) &&
+                           !(flags&~(CLAP_PARAM_RESCAN_VALUES|presentation))){
+                            if(flags&CLAP_PARAM_RESCAN_INFO)self.dexedDumpFeedbackUntil_.store(0,std::memory_order_release);
+                            self.stateDirty_.store(true,std::memory_order_release);
+                            return;
+                        }
+                        // INFO changes names/module/hidden/periodic only. The UI
+                        // queries those live; audio-owned ranges/cookies and
+                        // automation capabilities remain immutable. VALUES may
+                        // represent an opaque preset, so retains the history barrier.
+                        if(self.activating_ && (flags&CLAP_PARAM_RESCAN_ALL))self.activationRescan_=true;
+                        if(self.activated_ && (flags & ~presentation)){
+                            // A values rescan can represent a preset change,
+                            // even when it does not alter the port metadata.
+                            self.allowDeferredRestart_.store(false,std::memory_order_release);
+                            if(flags & ~(CLAP_PARAM_RESCAN_VALUES|presentation))self.metadataReactivation_.store(true);
+                            self.restart_.store(true);
+                        }
+                    },
+                    [](const clap_host_t *h, clap_id, clap_param_clear_flags) {auto &self=*static_cast<ClapInstrument *>(h->host_data);if(self.activated_){self.metadataReactivation_.store(true);self.restart_.store(true);}},
                     [](const clap_host_t *h) {static_cast<ClapInstrument *>(h->host_data)->flushRequested_.store(true);}
                 };
                 static const clap_host_audio_ports_t hostAudioPorts{
@@ -314,7 +881,12 @@ class ClapInstrument final : public IInstrument {
                     },
                     [](const clap_host_t *h, std::uint32_t flags) {
                         // Never resize buffers in a plugin callback. Re-query only after deactivation.
-                        if(flags)static_cast<ClapInstrument *>(h->host_data)->restart_.store(true);
+                        auto &self=*static_cast<ClapInstrument *>(h->host_data);
+                        if(self.activating_ && (flags&~CLAP_AUDIO_PORTS_RESCAN_NAMES))
+                            self.activationRescan_=true;
+                        if(flags==CLAP_AUDIO_PORTS_RESCAN_NAMES && self.activated_)
+                            self.portNamesPending_.store(true,std::memory_order_release);
+                        else if(flags && self.activated_){self.metadataReactivation_.store(true);self.restart_.store(true);}
                     }
                 };
                 if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &hostAudioPorts;
@@ -322,35 +894,63 @@ class ClapInstrument final : public IInstrument {
                     [](const clap_host_t *) -> std::uint32_t {return CLAP_NOTE_DIALECT_CLAP|CLAP_NOTE_DIALECT_MIDI|CLAP_NOTE_DIALECT_MIDI_MPE;},
                     [](const clap_host_t *h,std::uint32_t flags){
                         auto &self=*static_cast<ClapInstrument *>(h->host_data);
-                        // During init the constructor scans after init returns. Never mutate
-                        // the audio-owned mapping while active, even for a malformed rescan.
-                        if(self.activated_ && (flags&CLAP_NOTE_PORTS_RESCAN_ALL))self.restart_.store(true);
+                        if(flags&CLAP_NOTE_PORTS_RESCAN_ALL){
+                            if(self.activating_)self.activationRescan_=true;
+                            if(self.activated_){self.metadataReactivation_.store(true);self.restart_.store(true);}
+                        }
                         // Names are not used in the current single-port instrument interface.
                     }
                 };
                 if(std::strcmp(id,CLAP_EXT_NOTE_PORTS)==0)return &hostNotePorts;
                 static const clap_host_gui_t hostGui{
-                    [](const clap_host_t *h){static_cast<ClapInstrument *>(h->host_data)->guiHints_.store(true);},
+                    [](const clap_host_t *h){auto &self=*static_cast<ClapInstrument *>(h->host_data);self.queueGuiRequest(self.guiHints_,1,self.guiGeneration_.load(std::memory_order_acquire));},
                     [](const clap_host_t *h,std::uint32_t width,std::uint32_t height){
                         auto &self=*static_cast<ClapInstrument *>(h->host_data);if(!width || !height || width>16384 || height>16384)return false;
-                        if(GetCurrentThreadId()==self.mainThread_)return self.guiCreated_ && self.editor_.resizeClient(width,height);
-                        self.guiResize_.store((std::uint64_t(width)<<32)|height);return true;
+                        const auto generation=self.guiGeneration_.load(std::memory_order_acquire);if(!(generation&1))return false;
+                        if(currentThreadId()==self.mainThread_ && self.guiCreated_ && !self.guiSizing_){
+                            // This synchronous request supersedes sizes already
+                            // acknowledged on a background thread. Clear before
+                            // resizing so requests arriving during the call survive.
+                            const auto previous=self.guiResize_.exchange(0,std::memory_order_acq_rel);
+                            const bool accepted=self.editor_.resizeClient(width,height);
+                            if(!accepted && self.currentGuiRequest(previous)){
+                                std::uint64_t empty=0;self.guiResize_.compare_exchange_strong(empty,previous,std::memory_order_acq_rel,std::memory_order_acquire);
+                            }
+                            return accepted;
+                        }
+                        return self.queueGuiRequest(self.guiResize_,(width<<16)|height,generation);
                     },
-                    [](const clap_host_t *h){static_cast<ClapInstrument *>(h->host_data)->guiVisibility_.store(1);return true;},
-                    [](const clap_host_t *h){static_cast<ClapInstrument *>(h->host_data)->guiVisibility_.store(2);return true;},
-                    [](const clap_host_t *h,bool destroyed){auto &self=*static_cast<ClapInstrument *>(h->host_data);if(destroyed)self.guiDestroyed_.store(true);self.guiVisibility_.store(2);}
+                    [](const clap_host_t *h){auto &self=*static_cast<ClapInstrument *>(h->host_data);return self.queueGuiRequest(self.guiVisibility_,1,self.guiGeneration_.load(std::memory_order_acquire));},
+                    [](const clap_host_t *h){auto &self=*static_cast<ClapInstrument *>(h->host_data);return self.queueGuiRequest(self.guiVisibility_,2,self.guiGeneration_.load(std::memory_order_acquire));},
+                    [](const clap_host_t *h,bool destroyed){auto &self=*static_cast<ClapInstrument *>(h->host_data);const auto generation=self.guiGeneration_.load(std::memory_order_acquire);if(destroyed)self.queueGuiRequest(self.guiDestroyed_,1,generation);self.queueGuiRequest(self.guiVisibility_,2,generation);}
                 };
                 if(std::strcmp(id,CLAP_EXT_GUI)==0)return &hostGui;
                 static const clap_host_state_t hostState{[](const clap_host_t *h) {
                     static_cast<ClapInstrument *>(h->host_data)->stateDirty_.store(true);
                 }};
                 if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &hostState;
+                static const clap_host_timer_support_t hostTimers{
+                    [](const clap_host_t *h,std::uint32_t period,clap_id *timer){
+                        return static_cast<ClapInstrument *>(h->host_data)->registerTimer(period,timer);
+                    },
+                    [](const clap_host_t *h,clap_id timer){
+                        return static_cast<ClapInstrument *>(h->host_data)->unregisterTimer(timer);
+                    }
+                };
+                if (std::strcmp(id, CLAP_EXT_TIMER_SUPPORT) == 0) return &hostTimers;
                 if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &hostParams;
                 if (std::strcmp(id, CLAP_EXT_THREAD_CHECK) == 0) return &threads;
                 return std::strcmp(id, CLAP_EXT_LATENCY) == 0 ? &latency : nullptr;
             };
             host_.request_restart = [](const clap_host_t *h) {
-                static_cast<ClapInstrument *>(h->host_data)->restart_.store(true);
+                auto &self=*static_cast<ClapInstrument *>(h->host_data);
+                // CLAP allows request_restart to be deferred while the old
+                // activation is still usable. Active rescans and latency
+                // changes use their separate, immediate suspension latch.
+                if(self.allowDeferredRestart_.load(std::memory_order_acquire))
+                    self.deferredRestart_.store(true,std::memory_order_release);
+                else self.metadataReactivation_.store(true,std::memory_order_release);
+                self.restart_.store(true,std::memory_order_release);
             };
             host_.request_process = [](const clap_host_t *) {};
             host_.request_callback = [](const clap_host_t *h) {
@@ -359,21 +959,19 @@ class ClapInstrument final : public IInstrument {
             plugin_ = factory->create_plugin(factory, &host_, desc->id);
             if (!plugin_ || !plugin_->init(plugin_))
                 throw std::runtime_error("CLAP plugin initialization failed");
+            tail_=static_cast<const clap_plugin_tail_t *>(plugin_->get_extension(plugin_,CLAP_EXT_TAIL));
+            timerSupport_=static_cast<const clap_plugin_timer_support_t *>(
+                plugin_->get_extension(plugin_,CLAP_EXT_TIMER_SUPPORT));
+            scanAudioConfigurations();
             params_ = static_cast<const clap_plugin_params_t *>(
                 plugin_->get_extension(plugin_, CLAP_EXT_PARAMS));
-            scanParameters();
             state_ = static_cast<const clap_plugin_state_t *>(
                 plugin_->get_extension(plugin_, CLAP_EXT_STATE));
             gui_ = static_cast<const clap_plugin_gui_t *>(
                 plugin_->get_extension(plugin_, CLAP_EXT_GUI));
-            scanNotePorts();
-            audioPorts(true);
-            audioPorts(false);
-            if (outputs_.empty())
-                throw std::runtime_error("CLAP has no audio output");
-            if (!plugin_->activate(plugin_, sr, 1, 256))
+            if (!activateWithLayout(scan))
                 throw std::runtime_error("CLAP activation failed");
-            activated_ = true;
+            publishActivatedLatency();
             inEvents_.ctx = this;
             inEvents_.size = [](const clap_input_events_t *q) {
                 return static_cast<const ClapInstrument *>(q->ctx)->eventCount_;
@@ -402,82 +1000,448 @@ class ClapInstrument final : public IInstrument {
             processing_=false;
         }
     }
+    void setPlaybackPreparation(bool enabled,std::stop_token,bool) override {
+        playbackPreparing_=enabled;
+        // Seek can replay seconds of history before the native owner gets
+        // its first message. Start the remaining window at audio handoff.
+        if(!enabled && dexedRestoreFeedbackPending_.load(std::memory_order_acquire))
+            dexedRestoreFeedbackEndFrame_=steady_+std::int64_t(std::ceil(rate_*.050));
+    }
     void setOfflineRender(bool offline) override {
         auto *render = static_cast<const clap_plugin_render_t *>(plugin_->get_extension(plugin_, CLAP_EXT_RENDER));
         if (!render) {offlineRender_=offline;return;}
+        if (offline == offlineRender_) return;
+        if (currentThreadId()!=mainThread_ || processing_ || !activated_ || metadataSuspended())
+            throw std::runtime_error("CLAP render mode change requires a stable stopped plugin");
         if (offline && render->has_hard_realtime_requirement(plugin_))
             throw std::runtime_error("CLAP plugin requires realtime processing; offline export unavailable");
+        // Some CLAP implementations read the requested mode during activate.
+        // Apply it while inactive so offline rendering is reliable from block one.
+        stateRestoreFault_=true;
+        activated_=false;
+        plugin_->deactivate(plugin_);
         if (!render->set(plugin_, offline ? CLAP_RENDER_OFFLINE : CLAP_RENDER_REALTIME))
             throw std::runtime_error("CLAP plugin rejected render mode");
+        if (!activateWithLayout())
+            throw std::runtime_error("CLAP render mode activation failed");
+        publishActivatedLatency();
         if (takeRestartRequest())
-            throw std::runtime_error("CLAP render mode requested restart; offline reactivation unsupported");
+            throw std::runtime_error("CLAP render mode change requested another restart");
         offlineRender_=offline;
+        stateRestoreFault_=false;
     }
     std::atomic<bool> processingError_{false};
     bool takeProcessingError() override {return processingError_.exchange(false);}
     bool takeStateDirty() override {return stateDirty_.exchange(false);}
+    void allowDeferredRestart() noexcept {allowDeferredRestart_.store(true,std::memory_order_release);}
+    bool canRenderDeferredRestart() const noexcept {
+        return deferredRestart_.load(std::memory_order_acquire) &&
+               allowDeferredRestart_.load(std::memory_order_acquire) && !metadataSuspended();
+    }
+    void deactivateForRestartCapture() {
+        if(!activated_ || (!metadataReactivation_.load(std::memory_order_acquire) &&
+                           !deferredRestart_.load(std::memory_order_acquire)))return;
+        if(currentThreadId()!=mainThread_)
+            throw std::runtime_error("CLAP restart capture requires the owner thread");
+        stopProcessing(); // Headless owners may not have an audio stop callback.
+        allowDeferredRestart_.store(false,std::memory_order_release);
+        deferredRestart_.store(false,std::memory_order_release);
+        // A plugin may commit pending ports and preset only on deactivation.
+        // Keep old route metadata for the engine to reconcile.
+        activated_=false;
+        plugin_->deactivate(plugin_);
+    }
     bool takeRestartRequest() override {return restart_.exchange(false);}
-    bool noteOn(std::uint64_t id, double hz, double velocity) override {
+    bool processingSuspendedForRestart() const noexcept override {return metadataSuspended();}
+    bool takeParameterPresentationChange() override {return presentationChanged_.exchange(false,std::memory_order_acq_rel);}
+    bool takeAudioPortNameChange() override {
+        const bool changed=portNamesChanged_;
+        portNamesChanged_=false;
+        return changed;
+    }
+    bool refreshStoppedMetadata(bool keepPorts) override {
+        if(keepPorts)return false;
+        if(currentThreadId()!=mainThread_ || !activated_ || stateRestoreFault_ || processing_ || logicalVoices() || eventCount_ || automationCount_ || paramRead_.load()!=paramWrite_.load())return false;
+        if(deferredRestart_.exchange(false,std::memory_order_acq_rel)){
+            allowDeferredRestart_.store(false,std::memory_order_release);
+            metadataReactivation_.store(true,std::memory_order_release);
+        }
+        // CLAP reports latency changes on the main thread. A stopped
+        // receiver can confirm a redundant notification without resetting DSP.
+        // Keep structural requests and actual latency changes on the original
+        // reactivation path.
+        if(latencyRefresh_.exchange(false,std::memory_order_acq_rel) && activatedLatency()!=latencyFrames())
+            metadataReactivation_.store(true,std::memory_order_release);
+        if(metadataReactivation_.load()){
+            // A new instance can settle before any audio or input history
+            // exists. Later reactivation is restricted to private receivers.
+            if((renderStarted_ && !projectMidiSource_) || guiCreated_)return false;
+            const auto oldAutomaticNotePort=automaticNotePort_,oldMidiMpeNotePort=midiMpeNotePort_;
+            const auto oldInputs=inputInfo_,oldOutputs=outputInfo_;
+            const auto oldInputConfiguration=inputPortConfiguration_,oldOutputConfiguration=outputPortConfiguration_;
+            const auto oldLatency=latencyFrames();
+            stateRestoreFault_=true;activated_=false;plugin_->deactivate(plugin_);
+            metadataReactivation_.store(false);restart_.store(false);
+            if(!activateWithLayout())return false;
+            const bool noteInputChanged=oldAutomaticNotePort!=automaticNotePort_ || oldMidiMpeNotePort!=midiMpeNotePort_;
+            const auto same=[](const auto &a,const auto &b){return a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin(),[](const auto &x,const auto &y){return x.id==y.id && x.channels==y.channels && x.main==y.main && x.stableId==y.stableId;});};
+            if(!same(oldInputs,inputInfo_) || !same(oldOutputs,outputInfo_) ||
+               oldInputConfiguration!=inputPortConfiguration_ || oldOutputConfiguration!=outputPortConfiguration_)return false;
+            const auto latency=activatedLatency();
+            if((renderStarted_ && !noteInputChanged && latency==oldLatency) ||
+               restart_.load(std::memory_order_acquire) || metadataSuspended())return false;
+            preparedLatency_.store(latency,std::memory_order_release);
+            dexedPhase_=0;dexedTimelineAligned_=false;
+            stateRestoreFault_=false;
+        }
+        restart_.store(false,std::memory_order_release);scanParameters();
+        return !restart_.load(std::memory_order_acquire) && !metadataSuspended();
+    }
+    MidiCCCapabilities midiCCCapabilities() const override {
+        MidiCCCapabilities result;
+        if(acceptsMidiCC_)for(auto &channel:result.channels)channel.fill(UINT64_MAX);
+        else if(nativeNotes_)for(unsigned channel=0;channel<result.channels.size();++channel){
+            result.enable(channel,120);
+            result.enable(channel,123);
+        }
+        return result;
+    }
+    bool midiSysExTransportSupported() const override {return activated_ && acceptsMidiCC_;}
+    bool sendMidiSysExBatch(std::span<const MidiSysExView> batch) override {
+        if(batch.empty())return true;
+        if(!midiSysExTransportSupported() || batch.size()>availableEvents() || !sysex_.canAppend(batch))return false;
+        for(const auto &m:batch){
+            const auto bytes=sysex_.appendValidated(m);Event event{};
+            if(dexed101_ && projectMidiSource_ && (bytes.size()==163 || bytes.size()==4104) &&
+               bytes[1]==0x43 && bytes[2]<0x10){
+                const bool singleVoice=bytes.size()==163 && bytes[3]==0 && bytes[4]==1 && bytes[5]==27;
+                const bool cartridge=bytes.size()==4104 && bytes[3]==9 && bytes[4]==0x20 && bytes[5]==0;
+                if(singleVoice || cartridge){
+                    // Voice data and checksum must sum to zero mod 128.
+                    unsigned sum=0;
+                    for(auto at=bytes.begin()+6;at!=bytes.end()-1;++at)sum+=*at;
+                    dexedDumpQueued_|=(sum&0x7f)==0;
+                }
+            }
+            event.sysex.header={sizeof(clap_event_midi_sysex_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_MIDI_SYSEX,0};
+            event.sysex.port_index=std::uint16_t(notePort_);event.sysex.buffer=bytes.data();event.sysex.size=std::uint32_t(bytes.size());
+            add(event);
+        }
+        return true;
+    }
+    MidiProgramCapabilities midiProgramCapabilities() const override {
+        MidiProgramCapabilities result;
+        if(acceptsMidiCC_){
+            result.counts.fill(128);
+            result.stopTransportOnRetirement=stopTransportOnProgramRetirement_;
+            // This Dexed build ignores Program Change briefly after restoring
+            // native state. Only the non-realtime preparation owner waits.
+            if(dexed101_ && nativeStateRestored_)result.restoreSettleMs=2100;
+        }
+        return result;
+    }
+    bool configureProjectMidiSource(unsigned channel,bool allDialects=false) override {
+        if(channel>15 || eventCount_ || logicalVoices())return false;
+        projectMidiSource_=channel;privateAllDialects_=allDialects;return true;
+    }
+    std::optional<MpeOutputConfig> mpeOutputConfiguration() const override {return mpeOutput_;}
+    bool configureMpeOutput(MpeOutputConfig config) override {
+        if(currentThreadId()!=mainThread_ || stateRestoreFault_ || !config.valid() || logicalVoices() || eventCount_ || automationCount_)return false;
+        if(config.useMidiMpe && (!midiMpeNotePort_.rank || (dexed101_ && config.bendSemitones!=dexedMpeRange_)))return false;
+        if(config!=mpeOutput_){
+            if(processing_)return false;
+            silence();mpeOutput_=config;userSelector_={};
+            selectNotePort(config.useMidiMpe?midiMpeNotePort_:automaticNotePort_);
+        }
+        return true;
+    }
+    bool sendMidiProgramBatch(std::span<const MidiProgramMessage> messages) override {
+        if(messages.empty())return true;
+        if(!acceptsMidiCC_ || messages.size()>maxMidiCCBatch)return false;
+        for(const auto &message:messages)if(!message.valid())return false;
+        const bool scoped=projectMidiSource_ && (privateAllDialects_ || (mpeNotes_ && !nativeNotes_));
+        const auto forwarded=std::size_t(std::count_if(messages.begin(),messages.end(),[&](const auto &m){return !scoped || m.channel==*projectMidiSource_;}));
+        if(forwarded>availableEvents())return false;
+        if(forwarded && needsMpeZoneSetup())configureMpeZone();
+        for(const auto &message:messages)if(!scoped || message.channel==*projectMidiSource_)
+            midiEvent(0xc0|int(scoped?(mpeNotes_ && !nativeNotes_?mpeOutput_.manager():0):message.channel),int(message.program),0);
+        return true;
+    }
+    bool sendMidiCC(MidiCCMessage message) override {return sendMidiCCBatch({&message,1});}
+    bool sendDexedMpeControls(std::span<const MidiCCMessage> messages) {
+        auto next=deferredPedals_;
+        auto selector=userSelector_;
+        unsigned active=0;
+        for(const auto &voice:voices_)if(voice.id)active|=1u<<voice.channel;
+        const auto manager=mpeOutput_.manager();
+        std::array<MpeDeferredPedals::Control,maxMidiCCBatch> steps{};
+        std::size_t needed=0;
+        for(std::size_t i=0;i<messages.size();++i){
+            const auto &message=messages[i];
+            auto &step=steps[i];
+            if(projectMidiSource_ && message.channel!=*projectMidiSource_){step.forward=false;continue;}
+            const auto channel=projectMidiSource_?manager:message.channel;
+            const bool config=projectMidiSource_ && selector.blocksInput(message.controller);
+            step=next.control(channel,manager,message.controller,message.value,active);
+            step.forward&=!config;
+            if(channel==manager)selector.observe(message.controller,message.value);
+            active&=~(step.release|step.choke);
+            needed+=std::popcount(step.release)+unsigned(step.forward);
+        }
+        if(needed>availableEvents())return false;
+        for(std::size_t i=0;i<messages.size();++i){
+            const auto &step=steps[i];
+            for(auto &voice:voices_)if(voice.id && ((step.release|step.choke)&(1u<<voice.channel))){
+                if(step.release&(1u<<voice.channel))noteEvent(voice,0,false);
+                voice={};
+            }
+            if(step.forward){
+                const auto &message=messages[i];
+                midiEvent(0xb0|int(projectMidiSource_?manager:message.channel),message.controller,message.value);
+            }
+        }
+        deferredPedals_=next;
+        userSelector_=selector;
+        return true;
+    }
+    bool sendMidiCCBatch(std::span<const MidiCCMessage> messages) override {
+        if(messages.empty())return true;
+        if(messages.size()>maxMidiCCBatch)return false;
+        // Native CLAP voices own note IDs. Some receivers apply raw CC123
+        // only to MIDI voices, so deliver the actual key releases in CLAP.
+        const auto nativeAllNotesOff=[this](unsigned controller){return nativeNotes_ && controller==123;};
+        const auto nativeSoundOff=[this](unsigned controller){return nativeNotes_ && controller==120;};
+        for(const auto &message:messages)
+            if(!message.validForPlayback() || (!acceptsMidiCC_ &&
+               !nativeAllNotesOff(message.controller) && !nativeSoundOff(message.controller)))return false;
+        if(defersMpeNoteOffForPedals())return sendDexedMpeControls(messages);
+        const bool rawMpe=mpeNotes_ && !nativeNotes_;
+        const bool scoped=projectMidiSource_ && (privateAllDialects_ || rawMpe);
+        const unsigned manager=rawMpe?mpeOutput_.manager():0;
+        const bool trackDamper=reservesMpeDamperMembers();
+        const bool trackSostenuto=reservesMpeSostenutoMembers();
+        const auto channelsForMode=[&](unsigned channel){
+            return rawMpe && channel==manager?0xffffu:1u<<channel;
+        };
+        const auto needsExplicitRelease=[&](unsigned controller){
+            return controller>=124 || nativeAllNotesOff(controller) || (controller==123 && rawMpe);
+        };
+        MpeMidiCcPlan plan;
+        if(rawMpe){
+            unsigned activeMembers=0;
+            for(const auto &voice:voices_)if(voice.id)activeMembers|=1u<<voice.channel;
+            plan=planMpeMidiCc(messages,mpeOutput_,projectMidiSource_,userSelector_,mpeDamper_,
+                              trackDamper,trackSostenuto,activeMembers);
+        }else{
+            plan.selector=userSelector_;
+            unsigned endedChannels=0,explicitReleaseChannels=0;
+            for(std::size_t i=0;i<messages.size();++i){
+                const auto &message=messages[i];
+                if(scoped && message.channel!=*projectMidiSource_)continue;
+                const auto channel=scoped?manager:message.channel;
+                plan.forward[i]=true;
+                if(nativeSoundOff(message.controller))++plan.eventCount;
+                if(acceptsMidiCC_ && !nativeAllNotesOff(message.controller))++plan.eventCount;
+                if(channel==manager)plan.selector.observe(message.controller,message.value);
+                if(message.controller==120 || message.controller>=123){
+                    const auto channels=channelsForMode(channel);
+                    if(needsExplicitRelease(message.controller))explicitReleaseChannels|=channels & ~endedChannels;
+                    endedChannels|=channels;
+                }
+            }
+            if(explicitReleaseChannels)plan.eventCount+=std::size_t(std::count_if(voices_.begin(),voices_.end(),[&](const auto &voice){
+                return voice.id && (explicitReleaseChannels&(1u<<voice.channel));
+            }));
+        }
+        if(plan.eventCount>availableEvents())return false;
+        // Initialize before user selectors/data entry, not at the first note:
+        // configuring RPN 6 later would destroy the project's NRPN selection.
+        if(plan.addressed && needsMpeZoneSetup())configureMpeZone();
+        for(std::size_t i=0;i<messages.size();++i)if(plan.forward[i]){
+            const auto &message=messages[i];
+            const unsigned channel=scoped?manager:message.channel;
+            if(message.controller==120 || message.controller>=123){
+                const auto channels=channelsForMode(channel);
+                for(auto &voice:voices_)if(voice.id && (channels&(1u<<voice.channel))){
+                    // MPE notes need a release on their allocated member. An
+                    // explicit Note Off also keeps the receiver's pedal tails.
+                    if(needsExplicitRelease(message.controller)){
+                        noteEvent(voice,0,false);
+                        mpeDamper_.release(unsigned(voice.channel));
+                    }
+                    voice={};
+                }
+            }
+            if(nativeSoundOff(message.controller)){
+                // The receiver also owns already released voices. Choke the
+                // entire addressed channel, including tails without host IDs.
+                Event choke{};
+                choke.note.header={sizeof(clap_event_note_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_NOTE_CHOKE,0};
+                choke.note.port_index=notePort_;
+                choke.note.channel=std::int16_t(channel);
+                choke.note.key=-1;
+                choke.note.note_id=-1;
+                add(choke);
+            }
+            // Some receivers leave pedal tails sounding after CC121 alone.
+            if(trackDamper){
+                const auto reset=mpeDamper_.resetPedals(channel,manager,message.controller,trackSostenuto);
+                if(reset&MpeDamperMembers::damperUp)midiEvent(0xb0|int(channel),64,0);
+                if(reset&MpeDamperMembers::sostenutoUp)midiEvent(0xb0|int(channel),66,0);
+            }
+            // Mixed ports may also have MIDI-side sound or older wrappers.
+            if(acceptsMidiCC_ && !nativeAllNotesOff(message.controller))
+                midiEvent(0xb0|int(channel),int(message.controller),int(message.value));
+            if(trackDamper){
+                unsigned active=0;
+                if(trackSostenuto && message.controller==66 && message.value>=64)
+                    for(const auto &voice:voices_)if(voice.id)active|=1u<<voice.channel;
+                mpeDamper_.control(channel,manager,message.controller,message.value,trackSostenuto,active);
+            }
+        }
+        userSelector_=plan.selector;
+        return true;
+    }
+    std::uint32_t midiNoteChannelMask() const override {return nativeNotes_ || midiNotes_?0xffffu:0;}
+    bool noteOn(std::uint64_t id,double hz,double velocity) override {return startNote(id,hz,velocity,0,false);}
+    bool noteOnMidiChannel(std::uint64_t id,double hz,double velocity,unsigned channel) override {
+        if(channel>15 || (!nativeNotes_ && mpeNotes_))return false; // MPE member allocation has a separate contract.
+        return startNote(id,hz,velocity,int(channel),true);
+    }
+    bool startNote(std::uint64_t id, double hz, double velocity,int requestedChannel,bool explicitChannel) {
+        if(projectMidiSource_ && privateAllDialects_ && (nativeNotes_ || midiNotes_)){
+            if(explicitChannel && requestedChannel!=int(*projectMidiSource_))return false;
+            requestedChannel=0;
+        }
         if ((!nativeNotes_ && !midiNotes_ && !mpeNotes_) || !id || !std::isfinite(velocity) || velocity < 0 || velocity > 1 || !std::isfinite(hz) || hz <= 0 || hz >= rate_ / 2 ||
-            eventCount_ > events_.size()-(mpeNotes_ && !nativeNotes_ ? 14u : 4u))
+            availableEvents() < (mpeNotes_ && !nativeNotes_ ? mpeNoteOnAdmission : 4u))
             return false;
         auto it = std::find_if(voices_.begin(), voices_.end(), [](auto &v) { return !v.id; });
         if (it == voices_.end())
             return false;
-        const double roundedKey = std::round(69 + 12 * std::log2(hz / 440));
-        if (!std::isfinite(roundedKey) || roundedKey < 0 || roundedKey > 127)
-            return false;
-        const int key = int(roundedKey);
-        if (key < 0 || key > 127)
-            return false;
+        const double semitones=69+12*std::log2(hz/440);
+        const double nearest=std::round(semitones);
+        const auto baseKey=mpeNotes_ && !nativeNotes_ ? mpeOutput_.keyForPitch(
+            semitones+(defersMpeNoteOffForPedals()?mpeMasterPitchCents_/100:0)) :
+            (nearest>=0 && nearest<=127 ? std::optional<int>(int(nearest)) : std::nullopt);
+        if(!baseKey)return false;
+        const int key=*baseKey;
         if (!nativeNotes_ && !mpeNotes_) {
-            if (velocity <= 0 || std::abs(69 + 12 * std::log2(hz / 440) - key) > 1e-7) return false;
-            if (std::any_of(voices_.begin(), voices_.end(), [&](const auto &v){return v.id && v.key == key;})) return false;
+            if (velocity <= 0 || !standardMidiKeyForPitch(semitones)) return false;
+            if (std::any_of(voices_.begin(), voices_.end(), [&](const auto &v){return v.id && v.key == key && v.channel==requestedChannel;})) return false;
         }
         if(std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id;}))return false;
-        int channel=0;
-        if(!nativeNotes_ && mpeNotes_){
+        int channel=requestedChannel;
+        if(!explicitChannel && !nativeNotes_ && mpeNotes_){
             if(velocity<=0)return false;
-            for(channel=1;channel<=15;++channel)
-                if(std::none_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id && v.channel==channel;}))break;
-            if(channel>15)return false;
+            unsigned occupied=mpeDamper_.reserved;
+            for(const auto &voice:voices_)if(voice.id)occupied|=1u<<voice.channel;
+            const auto member=mpeOutput_.freeMember(occupied);
+            if(!member)return false;
+            channel=int(*member);
         }
-        *it = {id, nextId_++, key, channel};
-        if(!nativeNotes_ && mpeNotes_){configureMpeChannel(channel);pitchEvent(*it,hz);}
+        *it = {id, nextId_++, key, channel,hz};
+        const bool pitchAfterNote=sixSines121_ || exakt140_ || defersMpeNoteOffForPedals();
+        if(!nativeNotes_ && mpeNotes_){
+            configureMpeChannel(channel);
+            if(!pitchAfterNote)pitchEvent(*it,hz);
+        }
         noteEvent(*it, velocity, true);
-        if(nativeNotes_)pitchEvent(*it, hz);
+        if(nativeNotes_ || (mpeNotes_ && pitchAfterNote))pitchEvent(*it,hz);
+        // These receivers apply member controls to an already allocated voice.
+        if((sixSines121_ && reservesMpeDamperMembers()) || (exakt140_ && mpeNotes_ && !nativeNotes_))
+            resetMemberExpression(channel);
         return true;
     }
     void noteOff(std::uint64_t id) override {
+        if(!id)return;
         for (auto &v : voices_)
             if (v.id == id) {
-                noteEvent(v, 0, false);
-                v = {};
+                // Keep the key/member lease until its actual Note Off is queued.
+                // A full buffer must not make the held voice unreachable.
+                if(defersMpeNoteOffForPedals() && !deferredPedals_.release(1u<<v.channel))break;
+                if(noteEvent(v, 0, false)){
+                    mpeDamper_.release(unsigned(v.channel));
+                    v = {};
+                }
             }
     }
     void setPitch(std::uint64_t id, double hz) override {
-        if (hz <= 0 || !std::isfinite(hz))
+        if (!id || hz <= 0 || !std::isfinite(hz))
             return;
         for (auto &v : voices_)
-            if (v.id == id)
-                pitchEvent(v, hz);
+            if (v.id == id){
+                if(pitchEvent(v,hz))v.hz=hz;
+                return;
+            }
     }
-    bool supportsPressure() const override{return nativeNotes_ || mpeNotes_;}
+    bool supportsPressure() const override{return nativeNotes_ || (mpeNotes_ && !dexed101_);}
     bool isNoteHeld(std::uint64_t id) const override{return id && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id;});}
     bool supportsLivePitch() const override{return nativeNotes_ || mpeNotes_;}
-    bool supportsBrightness() const override{return nativeNotes_ || mpeNotes_;}
+    bool supportsMpeMasterPitch() const override{return mpeNotes_ && !nativeNotes_;}
+    bool reservesMpeDamperMembers() const override{
+        return (sixSines121_ || dsynth010_ || polyphone273_) && supportsMpeMasterPitch();
+    }
+    bool reservesMpeSostenutoMembers() const override{return polyphone273_ && supportsMpeMasterPitch();}
+    bool defersMpeNoteOffForPedals() const override{return dexed101_ && mpeOutput_.useMidiMpe && mpeNotes_ && !nativeNotes_;}
+    bool isMpeNoteOffDeferred(std::uint64_t id) const override {
+        return id && deferredPedals_.pending && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){
+            return v.id==id && (deferredPedals_.pending&(1u<<v.channel));
+        });
+    }
+    bool setMpeMasterPitch(double cents) override {
+        const bool hostEmulated=defersMpeNoteOffForPedals();
+        if(stateRestoreFault_ || !supportsMpeMasterPitch() || !validMpeMasterPitch(cents,hostEmulated))return false;
+        if(hostEmulated){
+            // There is at most one active or pedal-held voice per MIDI member.
+            std::array<std::pair<int,int>,16> bends{};
+            unsigned count=0;
+            for(const auto &voice:voices_)if(voice.id)
+                if(const auto bend=mpeMemberBend(voice,voice.hz,cents))bends[count++]={voice.channel,*bend};
+            if(count>availableEvents())return false;
+            // Out-of-range members stay at their previous playable bend.
+            mpeMasterPitchCents_=cents;
+            for(unsigned i=0;i<count;++i){
+                const auto [channel,bend]=bends[i];
+                midiEvent(0xe0|channel,bend&127,bend>>7);
+            }
+            return true;
+        }
+        if(!availableEvents())return false;
+        mpeMasterPitchCents_=cents;
+        if(!mpeZoneConfigured_){
+            configureMpeZone();
+            --mpeZoneSetupQueued_; // The first bend shares a message with zone setup.
+        }else {const auto bend=std::clamp(int(std::lround(8192+cents*8192/200)),0,16383);midiEvent(0xe0|int(mpeOutput_.manager()),bend&127,bend>>7);}
+        return true;
+    }
+    bool supportsMpeMasterExpression(bool) const override{return mpeNotes_ && !nativeNotes_ && !dexed101_;}
+    bool setMpeMasterExpression(double value,bool brightness) override {
+        if(stateRestoreFault_ || !supportsMpeMasterExpression(brightness) || !std::isfinite(value) || value<0 || value>1)return false;
+        auto &cached=brightness?mpeMasterBrightness_:mpeMasterPressure_;
+        if(!availableEvents())return false;
+        cached=value;
+        if(!mpeZoneConfigured_){
+            configureMpeZone();
+            --mpeZoneSetupQueued_;
+        }else if(brightness)midiEvent(0xb0|int(mpeOutput_.manager()),74,int(std::lround(value*127)));
+        else midiEvent(0xd0|int(mpeOutput_.manager()),int(std::lround(value*127)),0);
+        return true;
+    }
+    bool supportsBrightness() const override{return nativeNotes_ || (mpeNotes_ && !dexed101_);}
     bool setPressure(std::uint64_t id,double value) override {
-        if(!id || !std::isfinite(value) || value<0 || value>1)return false;
+        if(!supportsPressure() || !id || !std::isfinite(value) || value<0 || value>1)return false;
         for(const auto &voice:voices_)if(voice.id==id){
             Event event{};
             if(nativeNotes_){
                 event.expression.header={sizeof(clap_event_note_expression_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_NOTE_EXPRESSION,0};
                 event.expression.expression_id=CLAP_NOTE_EXPRESSION_PRESSURE;
                 event.expression.note_id=voice.noteId;event.expression.port_index=notePort_;
-                event.expression.channel=0;event.expression.key=std::int16_t(voice.key);event.expression.value=value;
+                event.expression.channel=std::int16_t(voice.channel);event.expression.key=std::int16_t(voice.key);event.expression.value=value;
             }else if(mpeNotes_){
+                if(!availableEvents())return false;
                 event.midi.header={sizeof(clap_event_midi_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_MIDI,0};
-                event.midi.port_index=std::uint16_t(notePort_);event.midi.data[0]=std::uint8_t(0xd0|voice.channel);
+                event.midi.port_index=std::uint16_t(notePort_);event.midi.data[0]=midiStatus(0xd0|voice.channel);
                 event.midi.data[1]=std::uint8_t(std::lround(value*127));
             }else return false;
             if(add(event))return true;
@@ -486,17 +1450,18 @@ class ClapInstrument final : public IInstrument {
         return false;
     }
     bool setBrightness(std::uint64_t id,double value) override {
-        if(!id || !std::isfinite(value) || value<0 || value>1)return false;
+        if(!supportsBrightness() || !id || !std::isfinite(value) || value<0 || value>1)return false;
         for(const auto &voice:voices_)if(voice.id==id){
             Event event{};
             if(nativeNotes_){
                 event.expression.header={sizeof(clap_event_note_expression_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_NOTE_EXPRESSION,0};
                 event.expression.expression_id=CLAP_NOTE_EXPRESSION_BRIGHTNESS;
                 event.expression.note_id=voice.noteId;event.expression.port_index=notePort_;
-                event.expression.channel=0;event.expression.key=std::int16_t(voice.key);event.expression.value=value;
+                event.expression.channel=std::int16_t(voice.channel);event.expression.key=std::int16_t(voice.key);event.expression.value=value;
             }else if(mpeNotes_){
+                if(!availableEvents())return false;
                 event.midi.header={sizeof(clap_event_midi_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_MIDI,0};
-                event.midi.port_index=std::uint16_t(notePort_);event.midi.data[0]=std::uint8_t(0xb0|voice.channel);
+                event.midi.port_index=std::uint16_t(notePort_);event.midi.data[0]=midiStatus(0xb0|voice.channel);
                 event.midi.data[1]=74;event.midi.data[2]=std::uint8_t(std::lround(value*127));
             }else return false;
             if(add(event))return true;
@@ -511,30 +1476,39 @@ class ClapInstrument final : public IInstrument {
         renderedOutputFrames_=0;
         clear();
         voices_ = {};
+        mpeDamper_={};deferredPedals_={};
         mpeZoneConfigured_=false;
+        mpeMasterPitchCents_=0;
+        if(mpeMasterPressure_)mpeMasterPressure_=0;
+        if(mpeMasterBrightness_)mpeMasterBrightness_=64./127;
         if (plugin_ && activated_) {
             AudioThreadScope scope(this);
             plugin_->reset(plugin_);
         }
     }
-    bool takeTailChange() override {return tailChanged_.exchange(false,std::memory_order_relaxed);}
+    bool takeTailChange() override {return tailChanged_.exchange(false,std::memory_order_acquire);}
+    bool takeAudioTailChange(std::optional<std::uint32_t> &frames) noexcept override {
+        if(!takeTailChange())return false;
+        AudioThreadScope scope(this);
+        frames=tailFrames();
+        return true;
+    }
     std::optional<std::uint32_t> tailFrames() const override {
-        auto *tail=static_cast<const clap_plugin_tail_t *>(plugin_->get_extension(plugin_,CLAP_EXT_TAIL));
-        if(!tail)return std::nullopt;
-        const auto frames=tail->get(plugin_);
+        if(!tail_)return std::nullopt;
+        const auto frames=tail_->get(plugin_);
         return frames>=0x7fffffffu ? 0xffffffffu : frames;
     }
     std::uint32_t latencyFrames() const override {
-        auto *latency = static_cast<const clap_plugin_latency_t *>(
-            plugin_->get_extension(plugin_, CLAP_EXT_LATENCY));
-        return latency ? latency->get(plugin_) : 0;
+        return preparedLatency_.load(std::memory_order_acquire);
     }
     std::size_t logicalVoices() const override {
         return std::count_if(voices_.begin(), voices_.end(), [](auto &v) { return v.id != 0; });
     }
+    bool usesGlobalPitchBendOnly() const override{return globalPitchBendOnly_ && midiNotes_;}
     const char *pitchSupport() const override {
+        if(usesGlobalPitchBendOnly())return globalPitchBendOnlyStatus;
         return nativeNotes_ ? "CLAP per-note expression (plugin response requires verification)"
-                            : mpeNotes_ ? "CLAP MPE: 15 members, +/-48 semitone bend (plugin response requires verification)"
+                            : mpeNotes_ ? "CLAP MPE: configured zone and bend range (plugin response requires verification)"
                             : midiNotes_ ? "CLAP MIDI: 12-EDO only, no per-note tuning or same-key overlap"
                                          : "CLAP note dialect unsupported";
     }
@@ -566,8 +1540,12 @@ class ClapInstrument final : public IInstrument {
         inputSources_[bus]=input;return true;
     }
     int renderedOutputFrames_=0;
+    bool completedAudio_=false;
+    bool completedAudioBeforeRestart() const noexcept override {return completedAudio_;}
     std::size_t outputBusCount() const override {return outputs_.size();}
     std::vector<PluginOutputBus> outputBusInfo() const override {return outputInfo_;}
+    std::span<const PluginAudioConfiguration> audioConfigurations() const override{return audioConfigurations_;}
+    std::optional<std::uint32_t> audioConfiguration() const override{return audioConfiguration_;}
     bool copyOutputBus(std::size_t index,float *out,int frames) const override {
         if(!out || index>=outputs_.size() || frames<1 || frames>renderedOutputFrames_)return false;
         const auto &bus=outputs_[index];
@@ -575,14 +1553,58 @@ class ClapInstrument final : public IInstrument {
         for(int i=0;i<frames;++i){out[2*i]=bus.data32[0][i];out[2*i+1]=bus.data32[bus.channel_count>1?1:0][i];}
         return true;
     }
+    bool alignDexedTimeline() {
+        if(!dexed101_ || dexedTimelineAligned_ || !inputs_.empty() || projectFrame_<0 ||
+            !(transport_.flags&CLAP_TRANSPORT_IS_PLAYING))return true;
+        // Private preset preparation may already have processed a small
+        // control block. Align that DSP phase to the arrangement once, before
+        // sending timed events. The prefix contributes no project audio.
+        const auto target=unsigned(projectFrame_%dexedQuantum);
+        const auto prefix=(target+dexedQuantum-dexedPhase_)%dexedQuantum;
+        if(prefix){
+            for(auto &channel:audio_)std::fill_n(channel.data(),prefix,0.f);
+            const clap_input_events_t noInput{nullptr,
+                [](const clap_input_events_t *) -> std::uint32_t {return 0;},
+                [](const clap_input_events_t *,std::uint32_t) -> const clap_event_header_t * {return nullptr;}};
+            const clap_output_events_t discard{nullptr,
+                [](const clap_output_events_t *,const clap_event_header_t *) {return true;}};
+            clap_process_t process{};
+            process.steady_time=steady_;
+            process.frames_count=prefix;
+            process.audio_outputs=outputs_.data();
+            process.audio_outputs_count=std::uint32_t(outputs_.size());
+            process.in_events=&noInput;
+            process.out_events=&discard;
+            if(plugin_->process(plugin_,&process)==CLAP_PROCESS_ERROR)return false;
+            steady_+=prefix;
+        }
+        dexedPhase_=target;
+        dexedTimelineAligned_=true;
+        return true;
+    }
     void render(float *out, int frames) override {
         renderedOutputFrames_=0;
+        completedAudio_=false;
         std::fill_n(out, frames * 2, 0.f);
         if (frames < 1 || frames > 256)
             return;
-        if (!activated_) {
+        renderStarted_=true;
+        if(!playbackPreparing_ && dexedRestoreFeedbackPending_.load(std::memory_order_acquire) &&
+           steady_>=dexedRestoreFeedbackEndFrame_)
+            dexedRestoreFeedbackPending_.store(false,std::memory_order_release);
+        if (!activated_ || stateRestoreFault_) {
             inputSources_.fill(nullptr);
             processingError_.store(true);
+            return;
+        }
+        // A full rescan/reactivation request suspends this instance until the
+        // control owner has joined audio and rebuilt/refreshed it. Keep this
+        // latch separate from the consumable notification: another sub-block
+        // must not process the old layout after takeRestartRequest().
+        if(metadataSuspended()){
+            for(auto &channel:audio_)std::fill_n(channel.data(),frames,0.f);
+            renderedOutputFrames_=frames; // Every declared output is valid silence.
+            inputSources_.fill(nullptr);
             return;
         }
         AudioThreadScope scope(this);
@@ -601,6 +1623,9 @@ class ClapInstrument final : public IInstrument {
                 [](const clap_input_events_t *, std::uint32_t) -> const clap_event_header_t * {return nullptr;}};
             OutputScope outputs(*this,0);params_->flush(plugin_, &empty, &outEvents_);
         }
+        if(!alignDexedTimeline()){
+            processingError_.store(true);clear();inputSources_.fill(nullptr);return;
+        }
         for (auto &channel : audio_)
             std::fill_n(channel.data(), frames, 0.f);
         for(std::size_t bus=0;bus<inputs_.size();++bus)if(const auto *source=inputSources_[bus])
@@ -609,6 +1634,15 @@ class ClapInstrument final : public IInstrument {
                     inputs_[bus].data32[ch][i]=inputs_[bus].channel_count==1 ? .5f*(source[2*i]+source[2*i+1]) : source[2*i+std::min(ch,1u)];
         auto read = paramRead_.load(std::memory_order_relaxed),
              write = paramWrite_.load(std::memory_order_acquire);
+        const auto guiCount=(write+128-read)%128;
+
+        const bool prepend=automationCount_ && guiCount;
+        if(prepend){
+            if(guiCount>availableEvents()){processingError_.store(true);clear();inputSources_.fill(nullptr);return;}
+            std::move_backward(events_.begin(),events_.begin()+eventCount_,events_.begin()+eventCount_+guiCount);
+            eventCount_+=guiCount;for(unsigned i=0;i<automationCount_;++i)automationPositions_[i]+=guiCount;
+        }
+        unsigned guiIndex=0;
         while (read != write) {
             auto p = parameterQueue_[read];
             Event e{};
@@ -620,12 +1654,19 @@ class ClapInstrument final : public IInstrument {
             e.param.channel = -1;
             e.param.key = -1;
             e.param.value = p.value;
-            add(e);
+            if(prepend)events_[guiIndex++]=e;else if(!add(e))processingError_.store(true);
             read = (read + 1) % 128;
         }
         paramRead_.store(read, std::memory_order_release);
-        for(unsigned i=0;i<automationCount_;++i){Event e{};e.param=automationValues_[i];if(!add(e))processingError_.store(true);}
-        automationCount_=0;
+        // A flush can start a native gesture after the host queued this
+        // block's automation. Keep the editor value for the touched parameter.
+        if(parameterTouchGuard_ && automationCount_){
+            const auto end=std::remove_if(events_.begin(),events_.begin()+eventCount_,[this](const Event &event){
+                return event.header.space_id==CLAP_CORE_EVENT_SPACE_ID && event.header.type==CLAP_EVENT_PARAM_VALUE &&
+                       (event.header.flags&CLAP_EVENT_DONT_RECORD) && parameterGestureActive(event.param.param_id);
+            });
+            eventCount_=unsigned(end-events_.begin());
+        }
         clap_process_t process{};
         process.steady_time = steady_;
         process.transport = &transport_;
@@ -637,47 +1678,106 @@ class ClapInstrument final : public IInstrument {
         process.in_events = &inEvents_;
         process.out_events = &outEvents_;
         OutputScope outputs(*this,unsigned(frames));
+        // Dexed can deliver its voice-dump feedback through the native message loop.
+        // Expire the exception if the final INFO notification never arrives.
+        if(dexedDumpQueued_){
+            const auto until=DexedDumpClock::now()+std::chrono::milliseconds(250);
+            dexedDumpFeedbackUntil_.store(until.time_since_epoch().count(),std::memory_order_release);
+        }
         if (plugin_->process(plugin_, &process) != CLAP_PROCESS_ERROR) {
             renderedOutputFrames_=frames;
+            completedAudio_=true;
             for (auto &buffer : outputs_)
                 for (int i = 0; i < frames; ++i) {
                     out[2 * i] += buffer.data32[0][i];
                     out[2 * i + 1] += buffer.data32[buffer.channel_count > 1 ? 1 : 0][i];
                 }
-        } else processingError_.store(true);
+        } else {
+            if(dexedDumpQueued_)dexedDumpFeedbackUntil_.store(0,std::memory_order_release);
+            processingError_.store(true);
+        }
         steady_ += frames;
+        if(dexed101_)dexedPhase_=(dexedPhase_+unsigned(frames))%dexedQuantum;
         clear();
         inputSources_.fill(nullptr);
     }
+    void setParameterTouchGuard(bool enabled) override {parameterTouchGuard_=enabled;}
     bool parameterGestureActive(std::uint32_t id) const override {
         const auto found=std::lower_bound(outputParameters_.begin(),outputParameters_.end(),id,[](const auto &p,clap_id target){return p.info.id<target;});
         return found!=outputParameters_.end() && found->info.id==id && found->editing;
     }
+    void publishUiEventClock(std::int64_t,std::uint32_t frames,double rate,std::uint64_t stamp) override {
+        // Remote packets may share one device callback; keep their sub-block cursor.
+        if(stamp!=callbackNs_ || frames!=callbackFrames_){callbackNs_=stamp;callbackFrames_=rate==rate_?frames:0;callbackConsumed_=0;}
+    }
     bool popPluginEdit(PluginEditEvent &event) override {return edits_.pop(event);}
     bool takePluginEditOverflow() override {return edits_.takeOverflow();}
     void mainThreadTick() override {
-        if(guiDestroyed_.exchange(false) && guiCreated_){gui_->destroy(plugin_);guiCreated_=false;editor_.hide();}
-        if(guiHints_.exchange(false) && guiCreated_)editor_.setUserResizable(gui_->can_resize && gui_->can_resize(plugin_));
-        if(const auto size=guiResize_.exchange(0);size && guiCreated_){
-            if(!editor_.resizeClient(int(size>>32),int(size&UINT32_MAX))){int width=0,height=0;if(editor_.clientSize(width,height) && gui_->set_size)gui_->set_size(plugin_,width,height);}
+        if(const auto closed=guiDestroyed_.exchange(0);currentGuiRequest(closed) && guiCreated_)destroyGui();
+        if(const auto hints=guiHints_.exchange(0);currentGuiRequest(hints) && guiCreated_)editor_.setUserResizable(canUserResizeGui(),canMaximizeGui());
+        if(pendingGuiScale_ && guiCreated_ && pendingGuiScaleGeneration_==guiGeneration_.load(std::memory_order_acquire)){
+            const auto scale=pendingGuiScale_;pendingGuiScale_=0;pendingGuiScaleGeneration_=0;updateGuiScale(scale);
         }
-        const auto visibility=guiVisibility_.exchange(0);if(visibility==1)showEditor();else if(visibility==2)hideEditor();
+        if(const auto size=guiResize_.exchange(0);currentGuiRequest(size) && guiCreated_){
+            if(!editor_.resizeClient(int((size>>16)&65535),int(size&65535))){int width=0,height=0;if(editor_.clientSize(width,height) && gui_->set_size)gui_->set_size(plugin_,width,height);}
+        }
+        const auto visibility=guiVisibility_.exchange(0);if(currentGuiRequest(visibility)){if(std::uint32_t(visibility)==1)showEditor();else if(std::uint32_t(visibility)==2)hideEditor();}
         if (callback_.exchange(false))
             plugin_->on_main_thread(plugin_);
+        tickTimers();
+        if(portNamesPending_.exchange(false,std::memory_order_acq_rel) && !metadataSuspended()){
+            auto *ports=static_cast<const clap_plugin_audio_ports_t *>(plugin_->get_extension(plugin_,CLAP_EXT_AUDIO_PORTS));
+            auto queryNames=[&](bool input,const auto &layout,const auto &configuration,auto &names){
+                if(!ports || ports->count(plugin_,input)!=layout.size())return false;
+                for(std::uint32_t index=0;index<layout.size();++index){
+                    clap_audio_port_info_t info{};
+                    const auto &bus=layout[index];
+                    const auto &port=configuration[index];
+                    if(!ports->get(plugin_,index,input,&info) || info.id!=bus.id ||
+                       info.channel_count!=bus.channels || info.flags!=port.flags ||
+                       info.in_place_pair!=port.inPlacePair || port.type!=(info.port_type ? info.port_type : ""))
+                        return false;
+                    const auto end=std::find(std::begin(info.name),std::end(info.name),'\0');
+                    if(end==std::end(info.name))return false;
+                    names[index].assign(std::begin(info.name),end);
+                }
+                return true;
+            };
+            std::array<std::string,32> inputs,outputs;
+            if(!queryNames(true,inputInfo_,inputPortConfiguration_,inputs) ||
+               !queryNames(false,outputInfo_,outputPortConfiguration_,outputs)){
+                metadataReactivation_.store(true);restart_.store(true);
+            }else{
+                for(std::size_t i=0;i<inputInfo_.size();++i)inputInfo_[i].name.swap(inputs[i]);
+                for(std::size_t i=0;i<outputInfo_.size();++i)outputInfo_[i].name.swap(outputs[i]);
+                portNamesChanged_=true;
+            }
+        }
     }
     std::vector<PluginParameter> parameters() override {
+        if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter query requires owner thread");
         std::vector<PluginParameter> list;
         if (!params_)
             return list;
-        auto count = std::min(params_->count(plugin_), 512u);
-        for (std::uint32_t i = 0; i < count; ++i) {
-            clap_param_info_t info{};
-            double value = 0;
-            if (params_->get_info(plugin_, i, &info) &&
-                params_->get_value(plugin_, info.id, &value) && info.max_value > info.min_value)
-                list.push_back({info.id, info.name,
-                                (value - info.min_value) / (info.max_value - info.min_value)});
+        const auto count=parameterCount();
+        std::vector<clap_id> ids;ids.reserve(count);list.reserve(count);
+        for(std::uint32_t i=0;i<count;++i){
+            const auto info=parameterInfo(i);ids.push_back(info.id);
+            if(info.max_value==info.min_value)continue;
+            double value=0;
+            if(!params_->get_value(plugin_,info.id,&value) || !std::isfinite(value) || value<info.min_value || value>info.max_value)
+                throw std::runtime_error("CLAP parameter value query failed");
+            // Owner-thread accepted edits may be waiting in the ordinary editor
+            // while an independent prepared receiver owns timeline playback.
+            // Keep the UI's value until its audio consumer applies that edit.
+            const auto pendingEnd=paramWrite_.load(std::memory_order_acquire);
+            for(auto at=paramRead_.load(std::memory_order_acquire);at!=pendingEnd;at=(at+1)%128)
+                if(parameterQueue_[at].id==info.id)value=parameterQueue_[at].value;
+            list.push_back({info.id,info.name,(value-info.min_value)/(info.max_value-info.min_value),
+                false,bool(info.flags&CLAP_PARAM_IS_HIDDEN),bool(info.flags&CLAP_PARAM_IS_READONLY)});
         }
+        std::sort(ids.begin(),ids.end());
+        if(std::adjacent_find(ids.begin(),ids.end())!=ids.end())throw std::runtime_error("CLAP duplicate parameter ID");
         return list;
     }
     bool supportsParameterAutomation(std::uint32_t id) const override {
@@ -691,18 +1791,23 @@ class ClapInstrument final : public IInstrument {
             e.param.note_id=-1;e.param.port_index=-1;e.param.channel=-1;e.param.key=-1;
             e.param.value=info.min_value+value*(info.max_value-info.min_value);
             if(info.flags&CLAP_PARAM_IS_STEPPED)e.param.value=std::clamp(std::round(e.param.value),info.min_value,info.max_value);
-            for(unsigned i=0;i<automationCount_;++i)if(automationValues_[i].param_id==id){automationValues_[i]=e.param;return true;}
+            for(unsigned i=0;i<automationCount_;++i)if(automationValues_[i].param_id==id){
+                if(automationPositions_[i]+1==eventCount_){events_[automationPositions_[i]]=e;automationValues_[i]=e.param;return true;}
+                if(!add(e))return false;automationPositions_[i]=eventCount_-1;automationValues_[i]=e.param;return true;
+            }
             if(automationCount_==automationValues_.size())return false;
-            automationValues_[automationCount_++]=e.param;return true;
+            if(!add(e))return false;automationPositions_[automationCount_]=eventCount_-1;automationValues_[automationCount_++]=e.param;return true;
         }
         return false;
     }
     void setParameter(std::uint32_t id, double value) override {
+        if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter edit requires owner thread");
         if (!params_ || !std::isfinite(value))
             return;
-        clap_param_info_t info{};
-        for (std::uint32_t i = 0; i < params_->count(plugin_); ++i)
-            if (params_->get_info(plugin_, i, &info) && info.id == id) {
+        const auto count=parameterCount();
+        for(std::uint32_t i=0;i<count;++i){
+            const auto info=parameterInfo(i);
+            if(info.id==id){
                 auto write = paramWrite_.load(), next = (write + 1) % 128;
                 if (next == paramRead_.load(std::memory_order_acquire))
                     return;
@@ -713,6 +1818,7 @@ class ClapInstrument final : public IInstrument {
                 paramWrite_.store(next, std::memory_order_release);
                 return;
             }
+        }
     }
     // Caller must suspend audio processing before state capture (as AudioEngine/UI do).
     void flushBeforeSave() {
@@ -738,15 +1844,21 @@ class ClapInstrument final : public IInstrument {
         const bool requested=flushRequested_.exchange(false);
         std::exception_ptr error;
         try {
-            std::thread worker([&] {
-                AudioThreadScope scope(this);
-                try {OutputScope outputs(*this,0);params_->flush(plugin_, &input, &outEvents_);} catch (...) {error=std::current_exception();}
-            });
-            worker.join();
+            if(activated_){
+                std::thread worker([&] {
+                    AudioThreadScope scope(this);
+                    try {OutputScope outputs(*this,0);params_->flush(plugin_, &input, &outEvents_);} catch (...) {error=std::current_exception();}
+                });
+                worker.join();
+            }else{
+                OutputScope outputs(*this,0);
+                params_->flush(plugin_, &input, &outEvents_);
+            }
             if (error) std::rethrow_exception(error);
         } catch (...) {if (requested) flushRequested_.store(true);throw;}
         paramRead_.store(write,std::memory_order_release);
     }
+    void flushRestoredParameterEdits() override {flushBeforeSave();}
     std::vector<std::uint8_t> saveState() override {
         flushBeforeSave();
         std::vector<std::uint8_t> bytes;
@@ -767,6 +1879,19 @@ class ClapInstrument final : public IInstrument {
         return bytes;
     }
     void loadState(const std::vector<std::uint8_t> &bytes) override {
+        restoreState(bytes,audioConfiguration_);
+    }
+    void loadStateWithAudioConfiguration(const std::vector<std::uint8_t> &bytes,std::uint32_t configuration) override {
+        restoreState(bytes,configuration);
+    }
+    void restoreState(const std::vector<std::uint8_t> &bytes,std::optional<std::uint32_t> configuration) {
+        stateRestoreFault_=true;metadataReactivation_.store(false);latencyRefresh_.store(false);restart_.store(false);
+        allowDeferredRestart_.store(false,std::memory_order_release);
+        deferredRestart_.store(false,std::memory_order_release);userSelector_={};mpeMasterPitchCents_=0;
+        dexedDumpQueued_=false;dexedDumpFeedbackUntil_.store(0,std::memory_order_release);
+        dexedRestoreFeedbackPending_.store(false,std::memory_order_release);
+        if(mpeMasterPressure_)mpeMasterPressure_=0;
+        if(mpeMasterBrightness_)mpeMasterBrightness_=64./127;
         if (!state_)
             throw std::runtime_error("CLAP state extension unavailable");
         if (processing_)
@@ -776,9 +1901,10 @@ class ClapInstrument final : public IInstrument {
             activated_ = false;
         }
         // State replacement invalidates pending playback events and voices.
-        eventCount_=0;
+        eventCount_=0;mpeZoneSetupQueued_=0;sysex_.clear();
         automationCount_=0;
         voices_={};
+        mpeDamper_={};deferredPedals_={};
         paramRead_.store(paramWrite_.load(std::memory_order_acquire),std::memory_order_release);
         inputSources_.fill(nullptr);
         struct Reader {
@@ -795,47 +1921,106 @@ class ClapInstrument final : public IInstrument {
             }};
         if (!state_->load(plugin_, &stream))
             throw std::runtime_error("CLAP state load failed");
-        scanParameters();
-        scanNotePorts();
-        // Audio port metadata may change with native state. Scan while inactive,
-        // rebuilding buffer pointers before activating the restored instance.
-        inputSources_.fill(nullptr);
-        inputs_.clear();
-        outputs_.clear();
-        inputInfo_.clear();
-        outputInfo_.clear();
-        audioPorts(true);
-        audioPorts(false);
-        if (!plugin_->activate(plugin_, rate_, 1, 256))
+        dexedMpeRange_=dexed101_?dexedMpeRange(bytes):0;
+        // A restore may request a flush to apply parameters and port changes.
+        // Service it while inactive, before taking the restored metadata snapshot.
+        if(params_ && params_->flush && flushRequested_.load())flushBeforeSave();
+        const auto *layouts=scanAudioConfigurations();
+        if(configuration && (!layouts ||
+           std::none_of(audioConfigurations_.begin(),audioConfigurations_.end(),[&](const auto &layout){return layout.id==*configuration;}) ||
+           !layouts->select(plugin_,*configuration)))
+            throw std::runtime_error("CLAP rejected the saved audio layout");
+        if (!activateWithLayout())
             throw std::runtime_error("CLAP restored state activation failed");
-        activated_ = true;
+        if(configuration){
+            const auto selected=std::find_if(audioConfigurations_.begin(),audioConfigurations_.end(),
+                [&](const auto &layout){return layout.id==*configuration;});
+            if(inputs_.size()!=selected->inputs || outputs_.size()!=selected->outputs)
+                throw std::runtime_error("CLAP selected audio layout differs from its declaration");
+        }
+        publishActivatedLatency();
         stateResetPending_=true;
+        dexedPhase_=0;dexedTimelineAligned_=false;
+        nativeStateRestored_=true;
+#ifdef _WIN32
+        if(dexed101_ && !guiCreated_){
+            // Leave room for the native owner to dispatch the message
+            // after activation. Preparation audio doesn't use this window.
+            dexedRestoreFeedbackEndFrame_=steady_+std::int64_t(std::ceil(rate_*.050));
+            dexedRestoreFeedbackPending_.store(true,std::memory_order_release);
+        }
+#endif
+        audioConfiguration_=configuration;
+        stateRestoreFault_=false;
     }
     void hideEditor() override{if(guiCreated_ && gui_ && gui_->hide)gui_->hide(plugin_);editor_.hide();}
     bool showEditor() override {
         if(offlineRender_)return false;
+#ifndef _WIN32
+        return false; // Embedded editors need a native parent window; Win32 only for now.
+#else
         if (!gui_ || !gui_->is_api_supported(plugin_, CLAP_WINDOW_API_WIN32, false))
             return false;
+        dexedRestoreFeedbackPending_.store(false,std::memory_order_release);
+        int currentWidth=0,currentHeight=0;
+        if(guiCreated_ && !editor_.clientSize(currentWidth,currentHeight)){
+            destroyGui();
+        }
         if (!guiCreated_) {
-            if (!gui_->create(plugin_, CLAP_WINDOW_API_WIN32, false))
-                return false;
+            if(!beginGuiGeneration())return false;
+            if (!gui_->create(plugin_, CLAP_WINDOW_API_WIN32, false)){
+                destroyGui();return false;
+            }
             guiCreated_ = true;
+            const auto initialScale=editor_.scale();
+            updateGuiScale(initialScale,false);
             std::uint32_t width = 640, height = 480;
-            if(!gui_->get_size || !gui_->get_size(plugin_, &width, &height) || !width || !height || width>16384 || height>16384){gui_->destroy(plugin_);guiCreated_=false;return false;}
+            const auto readSize=[&]{
+                return gui_->get_size && gui_->get_size(plugin_,&width,&height) && width && height && width<=16384 && height<=16384;
+            };
+            if(!readSize()){destroyGui();return false;}
             editor_.context=this;editor_.closed=[](void *context){static_cast<ClapInstrument *>(context)->hideEditor();};
-            editor_.constrain=[](void *context,int &width,int &height){auto &self=*static_cast<ClapInstrument *>(context);if(!self.guiCreated_ || !self.gui_->adjust_size)return false;auto w=std::uint32_t(std::clamp(width,1,16384)),h=std::uint32_t(std::clamp(height,1,16384));if(!self.gui_->adjust_size(self.plugin_,&w,&h) || !w || !h || w>16384 || h>16384)return false;width=int(w);height=int(h);return true;};
-            editor_.resized=[](void *context,int width,int height){auto &self=*static_cast<ClapInstrument *>(context);if(!self.guiCreated_ || !self.gui_->set_size)return;if(!self.gui_->set_size(self.plugin_,width,height)){std::uint32_t w=0,h=0;if(self.gui_->get_size(self.plugin_,&w,&h))self.editor_.resizeClient(w,h);}};
+            editor_.constrain=[](void *context,int &width,int &height){return static_cast<ClapInstrument *>(context)->constrainGuiSize(width,height);};
+            editor_.resized=[](void *context,int width,int height){static_cast<ClapInstrument *>(context)->commitUserGuiSize(width,height);};
             clap_window_t window{};
             window.api = CLAP_WINDOW_API_WIN32;
-            window.win32 = editor_.create(width, height);
-            if (!window.win32 || !gui_->set_parent(plugin_, &window)){gui_->destroy(plugin_);guiCreated_=false;editor_.hide();return false;}
-            editor_.setUserResizable(gui_->can_resize && gui_->can_resize(plugin_));editor_.resizeClient(width,height);
-        } else
-            editor_.show();
-        return gui_->show(plugin_);
+            // An SDK refusal must not leave a visible empty parent behind.
+            editor_.scaleChanged=nullptr;
+            window.win32 = editor_.create(width, height, false);
+            if(!window.win32){destroyGui();return false;}
+            // Recreating a parent on another display may change the actual
+            // DPI. Give CLAP the recovered viewport before attaching its GUI.
+            if(const auto recoveredScale=editor_.scale();recoveredScale!=initialScale){
+                updateGuiScale(recoveredScale,false);
+                if(!readSize() || !editor_.resizeClient(int(width),int(height))){destroyGui();return false;}
+            }
+            editor_.scaleChanged=[](void *context,float scale){static_cast<ClapInstrument *>(context)->updateGuiScale(scale);};
+            if (!gui_->set_parent(plugin_, &window)){destroyGui();return false;}
+            editor_.setUserResizable(canUserResizeGui(),canMaximizeGui());editor_.resizeClient(width,height);
+            editor_.scaleChanged(this,editor_.scale());
+        }
+        if(!gui_->show(plugin_)){
+            if(gui_->hide)gui_->hide(plugin_);
+            editor_.hide();return false;
+        }
+        if(!editor_.show()){if(gui_->hide)gui_->hide(plugin_);return false;}return true;
+#endif
     }
 };
+void deactivateClapForRestartCapture(IInstrument &source) {
+    if(auto *clap=dynamic_cast<ClapInstrument *>(&source))clap->deactivateForRestartCapture();
+}
+void allowDeferredClapRestart(IInstrument &source) noexcept {
+    if(auto *clap=dynamic_cast<ClapInstrument *>(&source))clap->allowDeferredRestart();
+}
+bool canRenderDeferredClapRestart(const IInstrument &source) noexcept {
+    const auto *clap=dynamic_cast<const ClapInstrument *>(&source);
+    return clap && clap->canRenderDeferredRestart();
+}
 std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &path, double rate, int index) {
     return std::make_unique<ClapInstrument>(path, rate, index);
+}
+std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &path,double rate,int index,ClapNotePortScan &scan) {
+    return std::make_unique<ClapInstrument>(path,rate,index,&scan);
 }
 } // namespace cw

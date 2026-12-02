@@ -23,6 +23,9 @@ class StreamedSample {
     bool readyRange(std::uint64_t first,std::uint64_t end) const noexcept;
     // Before publication or device stopped; only a non-processing owner may wait for the disk worker.
     void warm(std::uint64_t first,std::uint64_t end,bool pin=false);
+    // Exclusive owner, before the prepared stream is published to audio.
+    void startRealtime();
+    bool realtime() const noexcept;
     std::uint64_t underruns() const noexcept;
     bool failed() const noexcept;
 };

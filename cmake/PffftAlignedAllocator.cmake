@@ -1,0 +1,18 @@
+# Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+# Keep upstream bytes pristine; the generated derivative retains its BSD text.
+set(cw_pffft_original "${DEPS}/pffft/src/pffft_common.c")
+file(SHA256 "${cw_pffft_original}" cw_pffft_sha)
+if(NOT cw_pffft_sha STREQUAL "3e89b8c5d345227f5e8f3a35ba04c6713b119687c752834784cdf48823ed0467")
+ message(FATAL_ERROR "PFFFT allocator patch requires the locked source")
+endif()
+file(READ "${cw_pffft_original}" cw_pffft_common)
+set(cw_pffft_anchor "static void * Valigned_malloc(size_t nb_bytes) {")
+string(FIND "${cw_pffft_common}" "${cw_pffft_anchor}" cw_pffft_match)
+if(cw_pffft_match LESS 0)
+ message(FATAL_ERROR "PFFFT allocator patch anchor missing")
+endif()
+string(REPLACE "${cw_pffft_anchor}" "${cw_pffft_anchor}\n  if (nb_bytes == 0 || nb_bytes > SIZE_MAX - EXTRA_BYTES_FOR_ALIGNMENT_AND_A_POINTER) return NULL;" cw_pffft_common "${cw_pffft_common}")
+file(READ "${DEPS}/pffft/LICENSE.txt" cw_pffft_license)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/pffft")
+set(CW_PFFFT_COMMON_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/pffft/pffft_common.c")
+file(WRITE "${CW_PFFFT_COMMON_SOURCE}" "/*\n${cw_pffft_license}\nCentweave local change (c) 2026 BingAlpha: zero/overflow allocation guard.\n*/\n${cw_pffft_common}")

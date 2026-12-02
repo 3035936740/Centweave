@@ -18,8 +18,9 @@ def main():
  for dep in lock['dependencies']:
   target=ROOT/'third_party/sources'/dep['name']
   if dep['kind']=='header':
-   download(dep['url'],target/'miniaudio.h',dep['sha256'])
-   notice=ROOT/'LICENSES/miniaudio-MIT0-and-PublicDomain.txt';(target/'LICENSE').write_bytes(notice.read_bytes())
+   download(dep['url'],target/dep['file'],dep['sha256'])
+   if dep['name']=='miniaudio':
+    notice=ROOT/'LICENSES/miniaudio-MIT0-and-PublicDomain.txt';(target/'LICENSE').write_bytes(notice.read_bytes())
   else:
    archive=ROOT/'downloads'/f"{dep['name'].replace('/', '-')}-{dep['tag']}.zip";download(dep['url'],archive,dep['sha256'])
    with zipfile.ZipFile(archive) as z:

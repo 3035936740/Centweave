@@ -4,7 +4,7 @@
 #include <atomic>
 #include <cstdint>
 namespace cw {
-enum class PluginEditKind {Begin,Value,End,GroupBegin,GroupEnd};
+enum class PluginEditKind {Begin,Value,End,GroupBegin,GroupEnd,DeferredValue};
 struct PluginEditEvent {
     PluginEditKind kind=PluginEditKind::Value;
     std::uint32_t parameter=0;
@@ -22,11 +22,11 @@ class PluginEditEvents {
     std::atomic<unsigned> write_{0},read_{0};
     std::atomic<bool> overflow_{false};
 public:
-    void push(const PluginEditEvent &event) {
+    bool push(const PluginEditEvent &event) {
         const auto write=write_.load(std::memory_order_relaxed);
         const auto next=(write+1)%events_.size();
-        if(next==read_.load(std::memory_order_acquire)){overflow_.store(true);return;}
-        events_[write]=event;write_.store(unsigned(next),std::memory_order_release);
+        if(next==read_.load(std::memory_order_acquire)){overflow_.store(true);return false;}
+        events_[write]=event;write_.store(unsigned(next),std::memory_order_release);return true;
     }
     bool pop(PluginEditEvent &event) {
         const auto read=read_.load(std::memory_order_relaxed);

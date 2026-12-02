@@ -1,0 +1,3 @@
+# Preserve audited license/source bytes: Git newline conversion invalidates hashes.
+/LICENSES/** -text
+/cmake/FluidSynthContinuousPitch.cmake text eol=lf

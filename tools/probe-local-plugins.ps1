@@ -1,7 +1,10 @@
 # Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 param(
-    [string]$Executable = "$PSScriptRoot/../build/windows-ninja/bin/Release/Centweave-recording.exe",
-    [string]$ReportDirectory = "$PSScriptRoot/../test-output/real-plugins",
+    [string]$Executable = "$PSScriptRoot/../bin/Centweave.exe",
+    [string]$ReportDirectory = "$PSScriptRoot/../build/test-output/real-plugins",
+    [switch]$Isolated,
+    [switch]$ProjectStateRoundTrip,
+    [ValidateRange(5,300)][int]$TimeoutSeconds=30,
     [ValidateRange(0,127)][int]$NoteKey = 69,
     [switch]$SineInput,
     [Nullable[uint32]]$ParameterId,
@@ -27,12 +30,32 @@ foreach($pluginPath in $PluginPaths){
     if($report.Contains('"')){throw 'Invalid quote in report path'}
     if(Test-Path -LiteralPath $report){Remove-Item -LiteralPath $report}
     $arguments='--probe-plugin "'+$pluginPath+'" "'+$report+'" '+$NoteKey
+    if($Isolated){$arguments+=' --isolated'}
+    if($ProjectStateRoundTrip){$arguments+=' --project-state-roundtrip'}
     if($SineInput){$arguments+=' --sine-input'}
     if($null -ne $ParameterId){$arguments+=' --parameter '+$ParameterId+' '+$ParameterValue.ToString([Globalization.CultureInfo]::InvariantCulture)}
-    $process=Start-Process -FilePath $Executable -ArgumentList $arguments -WindowStyle Hidden -PassThru
-    $finished=$process.WaitForExit(15000)
+    $stdout=Join-Path $ReportDirectory "plugin-$ordinal.stdout.log"
+    $stderr=Join-Path $ReportDirectory "plugin-$ordinal.stderr.log"
+    # Own the process handle from Start through ExitCode. Start-Process -PassThru
+    # can lose the exit code for short-lived processes in Windows PowerShell.
+    $startInfo=New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName=$Executable
+    $startInfo.Arguments=$arguments
+    $startInfo.UseShellExecute=$false
+    $startInfo.CreateNoWindow=$true
+    $startInfo.RedirectStandardOutput=$true
+    $startInfo.RedirectStandardError=$true
+    $process=New-Object System.Diagnostics.Process
+    $process.StartInfo=$startInfo
+    if(!$process.Start()){throw 'Could not start plugin probe'}
+    $stdoutRead=$process.StandardOutput.ReadToEndAsync()
+    $stderrRead=$process.StandardError.ReadToEndAsync()
+    $finished=$process.WaitForExit($TimeoutSeconds*1000)
     if(!$finished){$process.Kill();$process.WaitForExit();$status='timeout'}else{$status=if($process.ExitCode -eq 0){'passed'}else{'failed'}}
-    $entry=@{path=$pluginPath;status=$status;exitCode=$process.ExitCode;sha256=(Get-FileHash -LiteralPath $pluginPath -Algorithm SHA256).Hash}
+    [IO.File]::WriteAllText($stdout,$stdoutRead.GetAwaiter().GetResult())
+    [IO.File]::WriteAllText($stderr,$stderrRead.GetAwaiter().GetResult())
+    $hash=if(!(Get-Item -LiteralPath $pluginPath).PSIsContainer){(Get-FileHash -LiteralPath $pluginPath -Algorithm SHA256).Hash}else{''}
+    $entry=@{path=$pluginPath;status=$status;exitCode=$process.ExitCode;sha256=$hash;isolated=[bool]$Isolated;projectStateRoundTrip=[bool]$ProjectStateRoundTrip;noteKey=$NoteKey;executableSha256=(Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash;stdout=$stdout;stderr=$stderr}
     if(Test-Path -LiteralPath $report){$entry.report=Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json}
     $process.Dispose();$results+=$entry
 }

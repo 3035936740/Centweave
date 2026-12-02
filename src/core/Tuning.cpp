@@ -245,7 +245,7 @@ static std::vector<double> normalizedDegrees(const TuningScale &scale, double &p
 }
 double tuningSnap(double hz, const Document &d) {
     if (d.tuning.mode == "edo")
-        return edoSnap(hz, d.edo, d.referenceHz);
+        return edoSnap(hz, d.edo, d.referenceHz * std::exp2(d.tuning.rootCents / 1200));
     if (d.tuning.keyboardMapping) {
         double best = hz, distance = std::numeric_limits<double>::infinity();
         for (auto [key, candidate] : mappedKeyFrequencies(d.tuning)) {
@@ -276,9 +276,10 @@ std::vector<double> tuningGrid(const Document &d, double low, double high) {
     std::vector<double> grid;
     auto lo = hzToCents(low, d.referenceHz), hi = hzToCents(high, d.referenceHz);
     if (d.tuning.mode == "edo") {
-        for (int k = int(std::floor(lo * d.edo / 1200)); k <= int(std::ceil(hi * d.edo / 1200));
-             ++k)
-            grid.push_back(d.referenceHz * std::exp2(double(k) / d.edo));
+        const double root = d.tuning.rootCents;
+        for (int k = int(std::floor((lo - root) * d.edo / 1200));
+             k <= int(std::ceil((hi - root) * d.edo / 1200)); ++k)
+            grid.push_back(d.referenceHz * std::exp2(root / 1200 + double(k) / d.edo));
     } else if (d.tuning.keyboardMapping) {
         for (auto [key, hz] : mappedKeyFrequencies(d.tuning))
             if (hz >= low && hz <= high)

@@ -1,0 +1,146 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "plugins/PluginProgramInputEpoch.h"
+#include <stdexcept>
+namespace cw {
+struct PluginProgramInputEpoch::Impl {
+    PluginProgramVoices &bank;Config config;Request request;
+    const std::thread::id owner=std::this_thread::get_id();
+    std::unique_ptr<DeferredProgramInput> input=std::make_unique<DeferredProgramInput>();
+    PluginProgramAdmissionQueue queue;std::unique_ptr<PluginPresetPreparationJob> job;
+    std::optional<PluginProgramAdmissionQueue::Token> submitted;
+    ReceiverView view;std::atomic<Preparation> preparation{Preparation::Idle};std::atomic<Playback> playback{Playback::Waiting};
+    std::atomic<Error> error{Error::None};std::atomic<bool> cancelled{false},retired{false};
+    std::atomic<unsigned> queued{0},held{0};std::atomic<std::uint64_t> delay{0};
+    std::size_t completed=0,total=0;unsigned refreshes=0;std::string reason;
+    bool accepted=false,pumping=false; // Control owner.
+    bool admitted=false;std::uint64_t frame=0; // Processing owner.
+    Impl(PluginProgramVoices &b,Config c,Request r):bank(b),config(std::move(c)),request(r){}
+    void control()const{if(std::this_thread::get_id()!=owner)throw std::logic_error("Program input epoch requires its control owner");}
+    void publish()noexcept{queued.store(input->queued(),std::memory_order_relaxed);held.store(input->held(),std::memory_order_relaxed);delay.store(input->delayFrames(),std::memory_order_relaxed);}
+    void fail(const char *text){reason=text;preparation.store(Preparation::Failed,std::memory_order_release);cancelled.store(true,std::memory_order_release);}
+};
+PluginProgramInputEpoch::PluginProgramInputEpoch(PluginProgramVoices &bank,Config config,Request request):impl_(std::make_unique<Impl>(bank,std::move(config),request)){
+    if(!impl_->config.receiverKey || (request.program && *request.program>127) || !impl_->input->begin(request.ticket,request.address,request.frame))throw std::invalid_argument("Invalid program input epoch");
+}
+PluginProgramInputEpoch::~PluginProgramInputEpoch(){if(std::this_thread::get_id()!=impl_->owner)std::terminate();}
+bool PluginProgramInputEpoch::start(std::span<const PluginPresetControl> history){
+    auto &s=*impl_;s.control();if(s.preparation.load()!=Preparation::Idle || s.cancelled.load())return false;
+    try{
+        for(const auto &event:history)if(!std::visit([](const auto &m){return m.valid();},event))throw std::invalid_argument("Invalid program input history");
+        if(s.request.program){const auto *last=history.empty()?nullptr:std::get_if<MidiProgramMessage>(&history.back());if(!last || last->channel!=s.request.address.channel || last->program!=*s.request.program)throw std::invalid_argument("Program input history does not end at the requested Program");}
+        s.job=std::make_unique<PluginPresetPreparationJob>(s.config.plugin,s.config.rate,s.config.index,s.config.origin,history,s.request.ticket.generation,s.config.worker,s.config.bridgeFrames,std::stop_token{},PluginPresetPreparationJob::UnavailablePolicy::Fail,PluginPresetPreparationJob::ReceiverMode::PreserveControls,s.config.offline,s.config.projectMidiSource);
+        s.total=history.size();s.preparation.store(Preparation::Loading,std::memory_order_release);return true;
+    }catch(const std::exception &e){s.fail(e.what());return false;}
+}
+void PluginProgramInputEpoch::cancel()noexcept{impl_->cancelled.store(true,std::memory_order_release);}
+void PluginProgramInputEpoch::pump(){
+    auto &s=*impl_;s.control();if(s.pumping)return;s.pumping=true;struct Guard {bool &v;~Guard(){v=false;}} guard{s.pumping};
+    try{
+        const bool cancelled=s.cancelled.load(std::memory_order_acquire);
+        if(s.job){
+            if(cancelled)s.job->cancel();s.job->pump();const auto status=s.job->status();s.completed=status.completed;s.refreshes=status.metadataRefreshes;
+            if(status.phase==PluginPresetPreparationJob::Phase::Failed){s.fail(status.error.c_str());s.job.reset();}
+            else if(status.phase==PluginPresetPreparationJob::Phase::Cancelled){if(s.preparation.load()!=Preparation::Failed)s.preparation.store(Preparation::Cancelled,std::memory_order_release);s.job.reset();}
+            else if(status.phase==PluginPresetPreparationJob::Phase::Ready){
+                auto ready=s.job->takeReceiver(s.request.ticket.generation);
+                if(!ready)return;
+                if(s.cancelled.load()){s.preparation.store(Preparation::Cancelled,std::memory_order_release);s.job.reset();return;}
+                // Preparation already used the final render mode. Switching
+                // modes now could reactivate/reset the retained DSP instance.
+                if(ready->instrument->takeRestartRequest())throw std::runtime_error("Program input metadata changed before submission");
+                // prepareReceiver reads the final tail while still stopped.
+                (void)ready->instrument->takeTailChange();
+                if(s.request.program && ready->instrument->latencyFrames()>s.bank.latencyFrames()){
+                    s.job.reset();
+                    s.preparation.store(Preparation::LatencyRejected,std::memory_order_release);
+                    return;
+                }
+                s.view.instrument=ready->instrument.get();s.view.controls=ready->instrument->midiCCCapabilities();
+                if(auto mapping=ready->instrument->midiParameterMap()){
+                    s.view.mapped=true;s.view.parameters=(*mapping)[s.request.address.channel];
+                    for(unsigned ch=0;ch<16;++ch)s.view.pedalParameters[ch]={(*mapping)[ch][64].id,(*mapping)[ch][66].id};
+                    for(unsigned ch=0;ch<16;++ch)for(unsigned cc=0;cc<128;++cc){const auto id=(*mapping)[ch][cc].id;s.view.mappedParameterIds[ch][cc]=id;if(id==UINT32_MAX)continue;
+                        for(unsigned gate=0;gate<16;++gate){if((*mapping)[gate][64].id==id)s.view.pedalAliases[ch][cc]|=1;if((*mapping)[gate][66].id==id)s.view.pedalAliases[ch][cc]|=2;}}
+                }
+                s.view.pitch=ready->instrument->supportsLivePitch();s.view.pressure=ready->instrument->supportsPressure();s.view.brightness=ready->instrument->supportsBrightness();s.view.inputs=ready->instrument->inputBusCount();
+                PluginProgramVoices::Receiver receiver{s.config.receiverKey,std::move(ready->instrument)};
+                receiver.followTailChanges=true;
+                auto envelope=s.bank.prepareReceiver(std::move(receiver),true);
+                s.submitted=s.queue.submit(envelope,s.request.address,s.request.program.value_or(0));
+                if(!s.submitted)throw std::runtime_error("Program input admission queue is full");
+                s.preparation.store(Preparation::Submitted,std::memory_order_release);s.job.reset();
+            }
+        }
+        if(s.cancelled.load() && s.submitted)s.queue.cancel(*s.submitted);
+        if(auto result=s.queue.take()){
+            s.accepted=result->completion.outcome==PluginProgramAdmissionQueue::Outcome::Accepted;
+            if(s.accepted){auto old=result->envelope->takeRetired();old.reset();if(s.preparation.load()!=Preparation::Failed)s.preparation.store(s.cancelled.load()?Preparation::Cancelled:Preparation::Active,std::memory_order_release);}
+            else if(result->completion.outcome==PluginProgramAdmissionQueue::Outcome::Refused)s.fail("Program input receiver was refused");
+            else if(s.preparation.load()!=Preparation::Failed)s.preparation.store(Preparation::Cancelled,std::memory_order_release);
+        }
+        if(s.accepted && !s.retired.load(std::memory_order_acquire) && !s.cancelled.load()){
+            s.view.instrument->mainThreadTick();
+            if(s.view.instrument->takeRestartRequest())s.fail("Live plugin metadata changed; reprepare MIDI input");
+        }
+        if(s.cancelled.load() && s.preparation.load()==Preparation::Idle)s.preparation.store(Preparation::Cancelled,std::memory_order_release);
+    }catch(const std::exception &e){s.fail(e.what());}
+    catch(...){s.fail("Program input preparation callback failed");}
+}
+PluginProgramInputEpoch::Status PluginProgramInputEpoch::status()const{
+    const auto &s=*impl_;s.control();return {s.preparation.load(),s.playback.load(),s.error.load(),s.completed,s.total,s.refreshes,s.queued.load(),s.held.load(),s.delay.load(),s.reason};
+}
+bool PluginProgramInputEpoch::append(const DeferredProgramInput::Event &event)noexcept{
+    auto &s=*impl_;const auto phase=s.playback.load(std::memory_order_relaxed);
+    if((phase!=Playback::Waiting && phase!=Playback::Playing && !(phase==Playback::Releasing && (event.kind==DeferredProgramInput::Kind::MasterPitch || event.kind==DeferredProgramInput::Kind::MasterPressure || event.kind==DeferredProgramInput::Kind::MasterBrightness))) || s.cancelled.load(std::memory_order_acquire))return false;
+    const bool accepted=s.input->append(event);s.publish();return accepted;
+}
+std::optional<PluginProgramAdmissionQueue::Completion> PluginProgramInputEpoch::pollAdmission()noexcept{return impl_->queue.processOne(impl_->bank);}
+bool PluginProgramInputEpoch::acceptAdmission(const PluginProgramAdmissionQueue::Completion &result,std::uint64_t frame)noexcept{
+    auto &s=*impl_;s.frame=frame;
+    if(result.outcome!=PluginProgramAdmissionQueue::Outcome::Accepted){abort(result.outcome==PluginProgramAdmissionQueue::Outcome::Refused?Error::AdmissionFailed:Error::Cancelled,frame);return false;}
+    s.admitted=true;
+    if(s.cancelled.load(std::memory_order_acquire)){abort(Error::Cancelled,frame);return false;}
+    if(!s.bank.activate(s.config.receiverKey) || !s.bank.retain(s.config.receiverKey,true) || !s.input->ready(s.request.ticket,frame)){abort(Error::InputFailed,frame);return false;}
+    s.playback.store(Playback::Playing,std::memory_order_release);s.publish();return true;
+}
+void PluginProgramInputEpoch::acknowledge(PluginProgramAdmissionQueue::Token token)noexcept{if(!impl_->queue.acknowledge(token))abort(Error::AdmissionFailed,impl_->frame);}
+void PluginProgramInputEpoch::abort(Error error,std::uint64_t frame)noexcept{
+    auto &s=*impl_;if(s.retired.load())return;
+    if(s.admitted)s.bank.abandonReceiver(s.config.receiverKey);
+    s.input->cancel(s.request.ticket);s.input->releaseStarted(frame,[](const DeferredProgramInput::Event &,std::uint64_t)noexcept{return true;});
+    s.cancelled.store(true,std::memory_order_release);s.error.store(error);s.playback.store(error==Error::Cancelled?Playback::Cancelled:Playback::Failed,std::memory_order_release);s.publish();
+}
+bool PluginProgramInputEpoch::beforeDispatch(std::uint64_t frame)noexcept{
+    auto &s=*impl_;s.frame=frame;if(s.retired.load())return false;
+    const auto preparation=s.preparation.load(std::memory_order_acquire);
+    if(preparation==Preparation::LatencyRejected){abort(Error::Cancelled,frame);return false;}
+    if(preparation==Preparation::Failed){abort(Error::PreparationFailed,frame);return false;}
+    if(s.cancelled.load(std::memory_order_acquire)){const auto phase=s.playback.load();if(phase!=Playback::Cancelled && phase!=Playback::Failed)abort(Error::Cancelled,frame);return false;}
+    if(s.input->phase()==DeferredProgramInput::Phase::Failed){abort(Error::InputFailed,frame);return false;}
+    if(s.playback.load()==Playback::Releasing && s.bank.finished(s.config.receiverKey))s.playback.store(Playback::Finished,std::memory_order_release);
+    return s.playback.load()==Playback::Playing || s.playback.load()==Playback::Releasing;
+}
+void PluginProgramInputEpoch::afterDispatch(std::uint64_t frame)noexcept{
+    if(impl_->input->phase()==DeferredProgramInput::Phase::Failed)abort(Error::InputFailed,frame);impl_->publish();
+}
+bool PluginProgramInputEpoch::finish(std::uint64_t frame,bool released)noexcept{
+    auto &s=*impl_;if(frame<s.frame || s.playback.load()!=Playback::Playing || s.input->queued() || s.input->held() || !released)return false;
+    if(!s.bank.retire(s.config.receiverKey) || !s.bank.retain(s.config.receiverKey,false)){abort(Error::InputFailed,frame);return false;}
+    s.playback.store(Playback::Releasing,std::memory_order_release);return true;
+}
+bool PluginProgramInputEpoch::catchUp(std::uint64_t frame,bool released)noexcept{auto &s=*impl_;const bool result=s.input->catchUp(s.request.ticket,frame,released);s.publish();return result;}
+bool PluginProgramInputEpoch::retireRouting(std::uint64_t key)noexcept{
+    auto &s=*impl_;if(key!=s.config.receiverKey)return false;
+    s.retired.store(true,std::memory_order_release);s.cancelled.store(true,std::memory_order_release);
+    s.input->cancel(s.request.ticket);s.input->releaseStarted(s.frame,[](const DeferredProgramInput::Event &,std::uint64_t)noexcept{return true;});s.playback.store(Playback::Retired,std::memory_order_release);s.publish();return true;
+}
+DeferredProgramInput &PluginProgramInputEpoch::pending()noexcept{return *impl_->input;}
+const PluginProgramInputEpoch::ReceiverView &PluginProgramInputEpoch::receiver()const noexcept{return impl_->view;}
+const PluginProgramInputEpoch::ReceiverView *PluginProgramInputEpoch::view()const noexcept{
+    const auto &s=*impl_;const auto phase=s.playback.load();return !s.retired.load() && (phase==Playback::Playing || phase==Playback::Releasing)?&s.view:nullptr;
+}
+std::uint64_t PluginProgramInputEpoch::receiverKey()const noexcept{return impl_->config.receiverKey;}
+PluginProgramInputEpoch::Playback PluginProgramInputEpoch::playbackPhase()const noexcept{return impl_->playback.load(std::memory_order_acquire);}
+bool PluginProgramInputEpoch::latencyRejected()const noexcept{return impl_->preparation.load(std::memory_order_acquire)==Preparation::LatencyRejected;}
+std::optional<std::uint64_t> PluginProgramInputEpoch::nextFrame()const noexcept{return impl_->input->nextFrame();}
+}

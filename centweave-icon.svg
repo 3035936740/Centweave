@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Centweave</title>
+  <rect x="15.3" y="16.6" width="225.4" height="224.4" rx="30" fill="#080B1F"/>
+  <path fill="#8595F4" d="
+    M48.4 97.5 H75.1
+    C96.5 97.5 110.3 107.5 124.7 120.3
+    L116.6 127.8
+    C103.2 115.2 91.2 109.1 75.1 109.1
+    H48.4 A5.8 5.8 0 0 1 48.4 97.5 Z"/>
+  <path fill="#8595F4" d="
+    M137.5 131.6
+    C149.8 142.6 161.1 147.3 176.5 147.3
+    H207.5 A5.9 5.9 0 0 1 207.5 159.1 H176.5
+    C157.1 159.1 143.4 151.9 129 139.2 Z"/>
+  <path fill="none" stroke="#B8F9D3" stroke-width="11.7" stroke-linecap="round" d="
+    M48.2 153.2 H75.5
+    C99.6 153.2 113 142 128 128.3
+    S158 103.3 179 103.3
+    H207.4"/>
+</svg>

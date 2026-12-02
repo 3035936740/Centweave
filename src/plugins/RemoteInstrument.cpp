@@ -3,22 +3,28 @@
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginEventClock.h"
+#include "plugins/MidiParameterState.h"
+#include "plugins/OutputRouting.h"
 #include "engine/AudioEngine.h"
 #include "core/Paths.h"
 #include "core/PluginAutomationTake.h"
 #include "mixer/LatencyDelay.h"
 #include "project/Export.h"
+#include "project/ProjectIO.h"
 #include <sndfile.h>
 #include <nlohmann/json.hpp>
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <chrono>
 #include <thread>
 #include <iostream>
+#include <fstream>
+#include <unordered_map>
 namespace cw {
 namespace {
 class RemoteInstrument final:public IInstrument {
@@ -26,11 +32,50 @@ class RemoteInstrument final:public IInstrument {
     PluginRenderPipeline pipeline_;
     std::unique_ptr<worker::Wire> request_=std::make_unique<worker::Wire>();
     std::array<std::uint64_t,512> notes_{};
+    std::array<MidiControlAddress,512> noteOwners_{};
+    std::array<unsigned,512> mpeMembers_{};
+    std::array<int,512> standardMidiKeys_{};
+    MpeDamperMembers mpeDamper_;
+    MpeDeferredPedals deferredPedals_;
+    MpeMidiSelector mpeSelector_;
+    std::size_t pendingMpeEvents_=0;
+    double deferredPedalMasterCents_=0;
+    std::optional<unsigned> projectMidiSource_;
+    bool privateAllDialects_=false;
+    MidiParameterState midiControls_;bool mappedMidi_=false;
+    bool midiControlOrderRejected_=false;
+    unsigned pendingNoteChannels_=0;
+    std::vector<PluginParameter> projectEdits_;
+    void rememberProjectEdit(std::uint32_t id,double value){auto it=std::find_if(projectEdits_.begin(),projectEdits_.end(),[&](const auto &p){return p.id==id;});if(it!=projectEdits_.end())it->value=value;else if(projectEdits_.size()<pluginParameterCapacity)projectEdits_.push_back({id,{},value});else feedbackLost_=true;}
+    void adoptMidiMap(){const auto map=client_.midiParameterMap();mappedMidi_=bool(map);if(map)midiControls_.configure(*map);projectEdits_.clear();}
+    bool obsoleteMappedParameter(std::uint32_t id) const {
+        if(mappedMidi_ && !client_.midiMetadataValid())for(const auto &channel:midiControls_.mapping())for(const auto &entry:channel)if(entry.id!=UINT32_MAX && entry.id==id)return true;
+        return false;
+    }
+    bool rejectMappedMidi(){
+        // Restart can invalidate the worker mapping between the caller's
+        // suspension check and a controller operation. Only buffered audio
+        // can still come from this receiver; score events are chased on its replacement.
+        if(!processingSuspendedForRestart())error_.store(true,std::memory_order_release);
+        return false;
+    }
+    bool midiAddressAvailable(MidiControlAddress address) const {
+        if(!mappedMidi_ || !client_.midiMetadataValid() || !midiControls_.available(address))return false;
+        for(std::size_t i=0;i<notes_.size();++i)if(notes_[i] && noteOwners_[i]!=address && (noteOwners_[i].channel==address.channel || midiControls_.aliases(noteOwners_[i].channel,address.channel)))return false;
+        return true;
+    }
+    bool enqueueMapped(std::span<const MidiParameterValue> values){
+        if(failed_ || values.size()>maxMidiCCBatch || values.size()>request_->events.size()-request_->eventCount)return false;
+        for(const auto &value:values)if(!std::isfinite(value.value) || value.value<0 || value.value>1 || !supportsMidiParameter(value.id))return false;
+        for(const auto &value:values)request_->events[request_->eventCount++]={value.id,11,0,value.value,0};return true;
+    }
     const double rate_;
     const std::thread::id owner_=std::this_thread::get_id();
-    const float *input_=nullptr;
+    std::array<const float *,16> inputSources_{};
+    std::uint64_t transportLoopOffset_=0;
     std::atomic<bool> error_{false},feedbackLost_{false};
-    bool failed_=false,offline_=false;
+    bool failed_=false,offline_=false,processedAudio_=false;
+    bool preparing_=false,replayAhead_=false;std::stop_token preparationCancel_;
     enum class Failure {None,Processing,Events,Exit,Timeout,Transport,Plugin,Deadline,Block,Drain};
     std::atomic<Failure> failure_{Failure::None};
     std::atomic<bool> liveFailed_{false},guiDirty_{false};
@@ -42,17 +87,44 @@ class RemoteInstrument final:public IInstrument {
         while(read!=write){if(!append(controls_[read]))break;read=(read+1)%controls_.size();}
         controlRead_.store(read,std::memory_order_release);
     }
-    std::array<LatencyDelay,17> offlineDelays_;std::array<std::array<float,512>,16> offlineBuses_{};unsigned offlineFrames_=0;
+    std::array<LatencyDelay,worker::maxOutputBuses+1> offlineDelays_;
+    std::array<std::array<float,512>,worker::maxOutputBuses> offlineBuses_{};
+    unsigned offlineFrames_=0,offlineRestartPrefix_=0;
+    std::optional<unsigned> offlineRestartRemaining_;
+    bool budgetsRawMpe() const {return supportsMpeMasterPitch() && !defersMpeNoteOffForPedals();}
+    bool hasRawMpeRoom(std::size_t count) const {return !budgetsRawMpe() || count<=mpeOrdinaryEventCapacity-pendingMpeEvents_;}
+    void addRawMpeEvents(std::size_t count) {if(budgetsRawMpe())pendingMpeEvents_+=count;}
+    unsigned activeMpeMembers() const {
+        unsigned active=0;
+        for(std::size_t i=0;i<notes_.size();++i)if(notes_[i])active|=1u<<mpeMembers_[i];
+        return active;
+    }
     bool append(worker::NoteEvent event){
         if(failed_)return false;
+        const auto cost=event.type==1?mpeNoteOnEventCount(false):event.type==4?0u:1u;
+        if(!hasRawMpeRoom(cost))return false;
         if(request_->eventCount==request_->events.size()){fail(Failure::Events);return false;}
-        request_->events[request_->eventCount++]=event;return true;
+        request_->events[request_->eventCount++]=event;
+        addRawMpeEvents(cost);
+        return true;
+    }
+    bool appendNoteEvent(worker::NoteEvent event,unsigned channel){
+        if(!append(event))return false;
+        pendingNoteChannels_|=1u<<channel;
+        return true;
+    }
+    void clearPendingEvents(){
+        request_->eventCount=0;
+        pendingMpeEvents_=0;
+        request_->sysex.clear();
+        pendingNoteChannels_=0;
     }
     void fail(Failure reason=Failure::Processing){
         if(reason==Failure::Processing){
             const auto pipeline=pipeline_.failureReason();const auto client=client_.failureReason();
             if(pipeline==PluginRenderPipeline::Failure::DeadlineMiss)reason=Failure::Deadline;
             else if(pipeline==PluginRenderPipeline::Failure::DrainTimeout)reason=Failure::Drain;
+            else if(pipeline==PluginRenderPipeline::Failure::PreparationTimeout)reason=Failure::Timeout;
             else if(pipeline==PluginRenderPipeline::Failure::InvalidBlock)reason=Failure::Block;
             else if(pipeline==PluginRenderPipeline::Failure::QueueOverflow)reason=Failure::Events;
             else if(client==PluginWorkerAudioClient::Failure::ProcessExit)reason=Failure::Exit;
@@ -61,47 +133,189 @@ class RemoteInstrument final:public IInstrument {
             else if(client==PluginWorkerAudioClient::Failure::PluginError)reason=Failure::Plugin;
         }
         auto expected=Failure::None;failure_.compare_exchange_strong(expected,reason,std::memory_order_release);
-        failed_=true;liveFailed_.store(true,std::memory_order_release);error_.store(true);feedbackLost_.store(true);notes_.fill(0);request_->eventCount=0;}
-    void control(){
-        if(std::this_thread::get_id()!=owner_)throw std::runtime_error("Remote control requires owner thread");
-        if(failed_)throw std::runtime_error("Remote plugin pipeline failed");
-        offlineFrames_=0;
+        failed_=true;liveFailed_.store(true,std::memory_order_release);error_.store(true);feedbackLost_.store(true);notes_.fill(0);clearPendingEvents();}
+    void resetStoppedPipeline(){
+        inputSources_.fill(nullptr);
+        offlineFrames_=offlineRestartPrefix_=0;
         try{if(!pipeline_.drainAndReset()){fail();throw std::runtime_error("Remote plugin pipeline failed");}}
         catch(...){if(pipeline_.failureReason()!=PluginRenderPipeline::Failure::None)fail();throw;}
+    }
+    void control(bool replacePending=false){
+        if(std::this_thread::get_id()!=owner_)throw std::runtime_error("Remote control requires owner thread");
+        if(failed_)throw std::runtime_error("Remote plugin pipeline failed");
+        if(replacePending){
+            // Loading replaces the pending performance. Queries/saves still
+            // drain it, but must not start old notes just before a restore.
+            const bool initialPanic=!processedAudio_ && std::any_of(request_->events.begin(),request_->events.begin()+request_->eventCount,
+                [](const auto &event){return event.type==4;});
+            clearPendingEvents();
+            if(initialPanic)append({0,4,0,0,0});
+        }
+        resetStoppedPipeline();
         drainControls();if(failed_)throw std::runtime_error("Remote control queue could not be applied");
-        // Local events have not been rendered yet. Do not silently drop them for state operations.
-        if(request_->eventCount){
-            auto &wire=*request_;wire.frames=1;wire.input.fill(0);
+        // Queries/saves retain unrendered events; an explicit replacement cancels them above.
+        // Initial reset is delivered with the first audio block. State queries
+        // must not advance DSP just to deliver this panic, but keep it queued
+        // so even a plugin restoring active voices is silenced before note-on.
+        const bool initialPanic=!processedAudio_ && request_->eventCount==1 && request_->events[0].type==4;
+        if(request_->eventCount && !initialPanic){
+            auto &wire=*request_;wire.frames=1;wire.input.fill(0);for(auto &input:wire.auxiliaryInputs)input.fill(0);
+            processedAudio_=true;
             if(!client_.submit(wire))throw std::runtime_error("Remote pending events submission failed");
             std::array<float,512> discard{};std::uint32_t voices=0;
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
-            for(;;){auto result=client_.poll(discard.data(),voices);if(result==PluginWorkerAudioClient::Result::Ready)break;
-                if(result==PluginWorkerAudioClient::Result::Failed || std::chrono::steady_clock::now()>=deadline){fail();throw std::runtime_error("Remote pending events failed");}
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // This is the stopped control owner. Wait on the response
+            // event so a short request is not delayed by a scheduler tick.
+            for(;;){
+                const auto result=client_.wait(discard.data(),voices,5);
+                if(result==PluginWorkerAudioClient::Result::Ready)break;
+                if(result==PluginWorkerAudioClient::Result::Failed || std::chrono::steady_clock::now()>=deadline){
+                    fail();
+                    throw std::runtime_error("Remote pending events failed");
+                }
             }
-            wire.eventCount=0;client_.stopRemoteProcessing();
+            clearPendingEvents();client_.stopRemoteProcessing();
         }
     }
 public:
-    RemoteInstrument(const std::filesystem::path &exe,const std::filesystem::path &plugin,double rate,int index,std::uint32_t bridgeFrames):client_(exe,plugin,rate,index),pipeline_(client_,bridgeFrames),rate_(rate){
-        for(auto &delay:offlineDelays_)delay.prepare(pipeline_.latencyFrames());
+    RemoteInstrument(const std::filesystem::path &exe,const std::filesystem::path &plugin,double rate,int index,
+                     std::uint32_t bridgeFrames,const std::string &state,PluginWorkerAudioClient::Standby *standby,
+                     PluginRenderStandby *renderStandby)
+        :client_(exe,plugin,rate,index,5000,state,standby),pipeline_(client_,bridgeFrames,renderStandby),rate_(rate){
+        adoptMidiMap();
+        for(std::size_t bus=0;bus<=client_.outputBusInfo().size();++bus)
+            offlineDelays_[bus].prepare(pipeline_.latencyFrames());
         if(client_.latencyFrames()>UINT32_MAX-pipeline_.latencyFrames())throw std::runtime_error("Remote latency overflow");
         auto &w=*request_;w.rate=rate;w.clockRate=rate;w.bpm=120;w.beat=0;w.projectFrame=0;w.numerator=4;w.denominator=4;w.playing=0;w.looping=0;w.tempoIncrement=0;
     }
-    void setOfflineRender(bool offline) override{control();client_.setOfflineRender(offline);if(client_.latencyFrames()>UINT32_MAX-pipeline_.latencyFrames()){fail();throw std::runtime_error("Remote mode latency overflow");}offline_=offline;offlineFrames_=0;for(auto &delay:offlineDelays_)delay.reset();}
-    bool showEditor() override{control();return client_.showEditor();}
+    void setOfflineRender(bool offline) override{control();client_.setOfflineRender(offline);if(client_.latencyFrames()>UINT32_MAX-pipeline_.latencyFrames()){fail();throw std::runtime_error("Remote mode latency overflow");}offline_=offline;offlineFrames_=offlineRestartPrefix_=0;offlineRestartRemaining_.reset();for(auto &delay:offlineDelays_)delay.reset();}
+    void setPlaybackPreparation(bool enabled,std::stop_token cancel={},bool replayAhead=false)override{
+        const auto finishingReplay=preparing_ && replayAhead_ && !offline_ && !enabled;
+        const auto replayCancel=preparationCancel_;
+        preparing_=enabled;
+        replayAhead_=enabled && replayAhead;
+        preparationCancel_=enabled?cancel:std::stop_token{};
+        if(finishingReplay && !replayCancel.stop_requested() && !pipeline_.finishPreparingReplay(replayCancel)){
+            const auto reason=pipeline_.failureReason();
+            if(reason==PluginRenderPipeline::Failure::PreparationCancelled)return;
+            fail();
+            const auto diagnostic=pipeline_.diagnostics();
+            const char *detail="The worker could not finish a queued render request.";
+            switch(reason){
+                case PluginRenderPipeline::Failure::PreparationSuspended:detail="The plugin suspended audio processing during replay.";break;
+                case PluginRenderPipeline::Failure::PreparationTimeout:detail="Waiting for the queued render requests timed out.";break;
+                case PluginRenderPipeline::Failure::DeadlineMiss:detail="A queued audio block missed its deadline.";break;
+                default:break;
+            }
+            throw std::runtime_error(std::string("Isolated plugin replay could not complete before handoff. ")+detail+
+                " Bridge requests completed: "+std::to_string(diagnostic.completed)+"/"+std::to_string(diagnostic.submitted)+".");
+        }
+    }
+    bool configureProjectMidiSource(unsigned channel,bool allDialects=false) override{
+        if(channel>15 || logicalVoices() || request_->eventCount)return false;
+        control();
+        if(!client_.configureProjectMidiSource(channel,allDialects))return false;
+        projectMidiSource_=channel;
+        // CLAP exposes output-zone configuration even when using native notes.
+        // VST3 accepts the base source hint without remapping its channels.
+        privateAllDialects_=allDialects && mpeOutputConfiguration().has_value();
+        return true;
+    }
+    std::optional<MpeOutputConfig> mpeOutputConfiguration() const override{return client_.mpeOutputConfiguration();}
+    std::span<const PluginAudioConfiguration> audioConfigurations() const override{return client_.audioConfigurations();}
+    std::optional<std::uint32_t> audioConfiguration() const override{return client_.audioConfiguration();}
+    bool configureMpeOutput(MpeOutputConfig config) override {
+        if(!config.valid() || logicalVoices() || request_->eventCount)return false;
+        const bool changed=client_.mpeOutputConfiguration()!=config;
+        control();if(!client_.configureMpeOutput(config))return false;
+        if(changed){mpeDamper_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=0;}
+        return true;
+    }
+    std::atomic<bool> editorEventProcessing_{false};
+    bool requiresIdleEventProcessing() const noexcept override{return editorEventProcessing_.load(std::memory_order_acquire);}
+    bool showEditor() override{control();const bool opened=client_.showEditor();if(opened)editorEventProcessing_.store(true,std::memory_order_release);return opened;}
     void hideEditor() override{control();client_.hideEditor();}
-    bool popPluginEdit(PluginEditEvent &event) override{return client_.popPluginEdit(event);}
+    void deferEditorParameter(std::uint32_t id) override{control();client_.deferEditorParameter(id);}
+    bool popPluginEdit(PluginEditEvent &event) override{if(!client_.popPluginEdit(event))return false;if(event.kind==PluginEditKind::Value)rememberProjectEdit(event.parameter,event.value);return true;}
     bool takePluginEditOverflow() override{const bool lost=feedbackLost_.exchange(false);return client_.takePluginEditOverflow() || lost;}
     bool takeStateDirty() override{const bool gui=guiDirty_.exchange(false);return client_.takeStateDirty() || gui;}
+    bool confirmReplayControls(std::chrono::steady_clock::time_point deadline){
+        if(std::this_thread::get_id()!=owner_ || failed_)return false;
+        const auto remaining=[&]{return std::chrono::duration_cast<std::chrono::milliseconds>(deadline-
+            std::chrono::steady_clock::now()).count();};
+        const auto drainMs=remaining();
+        // Submit the last partial packet without resetting the output ring.
+        if(drainMs<10 || !pipeline_.drainForSnapshot(std::uint32_t(drainMs)) || client_.restartPending())return false;
+        const auto controlMs=remaining();
+        return controlMs>0 && client_.confirmReplayControls(std::uint32_t(controlMs));
+    }
+    void allowDeferredClapRestart(){
+        // The prepared owner has joined replay. Preserve its partial packet
+        // and delay ring while waiting for the last published worker reply.
+        if(!pipeline_.waitForRestartSnapshot())
+            throw std::runtime_error("Isolated CLAP restart policy could not settle the worker");
+        client_.allowDeferredClapRestart();
+    }
+    bool canRenderDeferredClapRestart() const noexcept {
+        return client_.deferredRestartPending() && !pipeline_.processingSuspendedForRestart();
+    }
+    bool takeRestartRequest() override{return client_.takeRestartRequest();}
+    bool processingSuspendedForRestart() const noexcept override {
+        return pipeline_.processingSuspendedForRestart();
+    }
+    bool takeTailChange() override{return client_.takeTailChange();}
+    bool takeAudioTailChange(std::optional<std::uint32_t> &frames) noexcept override {
+        if(!client_.takeTailChange())return false;
+        frames=client_.tailFrames();
+        return true;
+    }
+    std::optional<std::uint32_t> announcedRestartLatency() const override {
+        const auto reported=client_.announcedRestartLatency();
+        if(!client_.restartPending() || !reported || *reported>UINT32_MAX-pipeline_.latencyFrames())
+            return {};
+        return *reported+pipeline_.latencyFrames();
+    }
+    bool refreshStoppedMetadata(bool keepPorts) override{
+        if(std::this_thread::get_id()!=owner_ || logicalVoices() || request_->eventCount)return false;
+        const bool latencyOnly=announcedRestartLatency().has_value();
+        std::vector<MidiParameterValue> pending;
+        if(latencyOnly){
+            if(failed_)return false;
+            // Let the bridge finish acknowledgements without submitting new
+            // changes to the suspended worker. Refresh resets its edit cache.
+            resetStoppedPipeline();
+            pending=client_.pendingParameterValues();
+            if(pending.size()>=controls_.size() || pending.size()>UINT64_MAX-controlSerial_)return false;
+        }else control();
+        const auto previousLatency=client_.latencyFrames();
+        const bool restarting=client_.restartPending();
+        if(!client_.refreshStoppedMetadata(keepPorts))return false;
+        offlineRestartRemaining_.reset();
+        const auto latency=client_.latencyFrames();
+        if(latency>UINT32_MAX-pipeline_.latencyFrames()){fail();throw std::runtime_error("Remote refreshed latency overflow");}
+        if(restarting || latency!=previousLatency){
+            // The caller can drain completed PCM before accepting a restart.
+            // Once accepted, no samples from before the restart belong to
+            // the refreshed timeline, even if the reported latency is unchanged.
+            for(auto &delay:offlineDelays_)delay.reset();
+            offlineBuses_={};
+            offlineFrames_=0;
+        }
+        adoptMidiMap();
+        if(latencyOnly){
+            controlRead_.store(controlWrite_.load(std::memory_order_acquire),std::memory_order_release);
+            for(const auto &edit:pending)if(!setLiveParameter(edit.id,edit.value))return false;
+        }
+        return true;
+    }
     std::vector<PluginParameter> parameterSnapshot() override{return client_.parameterSnapshot();}
     bool supportsLiveParameter(std::uint32_t id) const override{return client_.supportsParameterAutomation(id);}
     bool setLiveParameter(std::uint32_t id,double value) override{
-        if(std::this_thread::get_id()!=owner_ || liveFailed_.load(std::memory_order_acquire) || !client_.supportsParameterAutomation(id) || !std::isfinite(value) || value<0 || value>1 || controlSerial_==UINT64_MAX)return false;
+        if(std::this_thread::get_id()!=owner_ || liveFailed_.load(std::memory_order_acquire) || obsoleteMappedParameter(id) || !client_.supportsParameterAutomation(id) || !std::isfinite(value) || value<0 || value>1 || controlSerial_==UINT64_MAX)return false;
         const unsigned write=controlWrite_.load(std::memory_order_relaxed),next=unsigned((write+1)%controls_.size());
         if(next==controlRead_.load(std::memory_order_acquire)){feedbackLost_.store(true);return false;}
         const auto serial=++controlSerial_;if(!client_.requestParameter(id,value,serial))return false;
-        controls_[write]={id,8,0,value,0,serial};controlWrite_.store(unsigned(next),std::memory_order_release);guiDirty_.store(true);return true;
+        controls_[write]={id,8,0,value,0,serial};controlWrite_.store(unsigned(next),std::memory_order_release);guiDirty_.store(true);rememberProjectEdit(id,value);return true;
     }
     void publishUiEventClock(std::int64_t frame,std::uint32_t frames,double rate,std::uint64_t stamp) override{
         eventClock_.publish(frame,frames,rate,stamp);request_->clockFrame=frame;request_->clockFrames=frames;request_->clockRate=rate;request_->clockStamp=stamp;
@@ -110,63 +324,423 @@ public:
     void setParameterTouchGuard(bool enabled) override{request_->touchGuard=enabled;}
     bool parameterGestureActive(std::uint32_t id) const override{return client_.parameterGestureActive(id);}
     bool supportsParameterAutomation(std::uint32_t id) const override{return client_.supportsParameterAutomation(id);}
-    bool setAutomationParameter(std::uint32_t id,double value) override{if(!supportsParameterAutomation(id) || !std::isfinite(value) || value<0 || value>1)return false;return append({id,5,0,value,0});}
+    bool setAutomationParameter(std::uint32_t id,double value) override{if(!client_.midiMetadataValid() || !supportsParameterAutomation(id) || !std::isfinite(value) || value<0 || value>1)return false;return append({id,5,0,value,0});}
     std::uint32_t schedulingFlags() const{return client_.audioSchedulingFlags();}
     IsolatedDiagnostics diagnostics() const{return pipeline_.diagnostics();}
+    std::optional<std::uint64_t> restartTransportCut() const noexcept {return pipeline_.restartTransportCut();}
+    IsolatedStartupTiming startupTiming() const noexcept {
+        auto timing=client_.startupTiming();
+        timing.bridgeSetupMs=pipeline_.setupMs();
+        timing.bridgePreallocated=pipeline_.usedStandby();
+        return timing;
+    }
     std::uint32_t latencyFrames() const override{return client_.latencyFrames()+pipeline_.latencyFrames();}
     std::optional<std::uint32_t> tailFrames() const override{return client_.tailFrames();}
     std::size_t outputBusCount() const override{return client_.outputBusInfo().size();}
-    std::vector<PluginOutputBus> outputBusInfo() const override{return client_.outputBusInfo();}
+    std::vector<PluginOutputBus> outputBusInfo() const override{return client_.portInfoWithNames(false);}
     bool copyOutputBus(std::size_t bus,float *out,int frames) const override{
         if(!offline_)return !failed_ && pipeline_.copyOutputBus(bus,out,frames);
         if(failed_ || !out || bus>=outputBusCount() || frames<1 || unsigned(frames)>offlineFrames_)return false;std::copy_n(offlineBuses_[bus].begin(),frames*2,out);return true;
     }
-    const char *pitchSupport() const override{return "Remote plugin pitch events; actual capability depends on plugin";}
+    bool usesGlobalPitchBendOnly() const override{return !failed_ && client_.usesGlobalPitchBendOnly();}
+    const char *pitchSupport() const override{
+        return usesGlobalPitchBendOnly()?globalPitchBendOnlyStatus:"Remote plugin pitch events; actual capability depends on plugin";
+    }
+    std::optional<int> availableStandardMidiKey(double hz,double velocity,unsigned channel) const noexcept {
+        if(velocity<=0)return std::nullopt;
+        const auto key=standardMidiKeyForPitch(69+12*std::log2(hz/440));
+        if(!key)return std::nullopt;
+        for(std::size_t i=0;i<notes_.size();++i)
+            if(notes_[i] && noteOwners_[i].channel==channel && standardMidiKeys_[i]==*key)return std::nullopt;
+        return key;
+    }
     bool noteOn(std::uint64_t id,double hz,double velocity) override{
-        if(failed_ || !id || !std::isfinite(hz) || hz<=0 || hz>=rate_/2 || !std::isfinite(velocity) || velocity<0 || velocity>1)return false;
+        if(failed_ || request_->eventCount==request_->events.size() || !id || !std::isfinite(hz) || hz<=0 || hz>=rate_/2 || !std::isfinite(velocity) || velocity<0 || velocity>1)return false;
         if(std::find(notes_.begin(),notes_.end(),id)!=notes_.end())return false;
         const auto free=std::find(notes_.begin(),notes_.end(),0);if(free==notes_.end())return false;
-        if(!append({id,1,0,hz,velocity}))return false;*free=id;return true;
+        if(supportsMpeMasterPitch()){
+            const auto zone=mpeOutputConfiguration();
+            if(!zone || velocity<=0 || !hasRawMpeRoom(mpeNoteOnAdmission))return false;
+            const auto key=zone->keyForPitch(69+12*std::log2(hz/440)+deferredPedalMasterCents_/100);
+            const auto member=zone->freeMember(mpeDamper_.reserved|activeMpeMembers());
+            if(!key)return false;
+            if(!member)return false;
+            mpeMembers_[free-notes_.begin()]=*member;
+            standardMidiKeys_[free-notes_.begin()]=*key;
+        }
+        const auto channel=privateAllDialects_?projectMidiSource_.value_or(0):0;
+        if(usesGlobalPitchBendOnly()){
+            const auto key=availableStandardMidiKey(hz,velocity,channel);
+            if(!key)return false;
+            standardMidiKeys_[free-notes_.begin()]=*key;
+        }
+        if(!appendNoteEvent({id,1,0,hz,velocity},0))return false;
+        noteOwners_[free-notes_.begin()]={UINT64_MAX,channel};
+        *free=id;
+        return true;
     }
-    void noteOff(std::uint64_t id) override{auto found=std::find(notes_.begin(),notes_.end(),id);if(!id || found==notes_.end())return;if(append({id,2,0,0,0}))*found=0;}
-    void setPitch(std::uint64_t id,double hz) override{if(!id)return;if(std::find(notes_.begin(),notes_.end(),id)==notes_.end())return;if(!std::isfinite(hz) || hz<=0 || hz>=rate_/2){fail();return;}append({id,3,0,hz,0});}
+    bool noteOnMidiChannel(std::uint64_t id,double hz,double velocity,unsigned channel) override {
+        if(channel>15 || failed_ || request_->eventCount==request_->events.size() ||
+           supportsMpeMasterPitch() || !(midiNoteChannelMask()&(1u<<channel)) ||
+           (privateAllDialects_ && projectMidiSource_!=channel) || !id || !std::isfinite(hz) || hz<=0 || hz>=rate_/2 ||
+           !std::isfinite(velocity) || velocity<0 || velocity>1)return false;
+        if(std::find(notes_.begin(),notes_.end(),id)!=notes_.end())return false;
+        const auto free=std::find(notes_.begin(),notes_.end(),0);if(free==notes_.end())return false;
+        if(usesGlobalPitchBendOnly()){
+            const auto key=availableStandardMidiKey(hz,velocity,channel);
+            if(!key)return false;
+            standardMidiKeys_[free-notes_.begin()]=*key;
+        }
+        if(!appendNoteEvent({id,10,0,hz,velocity,channel},channel))return false;noteOwners_[free-notes_.begin()]={UINT64_MAX,channel};*free=id;return true;
+    }
+    void noteOff(std::uint64_t id) override{
+        if(!id)return;
+        const auto found=std::find(notes_.begin(),notes_.end(),id);
+        if(found==notes_.end())return;
+        releaseNote(std::size_t(found-notes_.begin()));
+    }
+    void releaseNote(std::size_t index){
+        auto &id=notes_[index];
+        if(!hasRawMpeRoom(1)){fail(Failure::Events);return;}
+        if(!appendNoteEvent({id,2,0,0,0},noteOwners_[index].channel))return;
+        if(defersMpeNoteOffForPedals() && !deferredPedals_.release(1u<<mpeMembers_[index]))return;
+        mpeDamper_.release(mpeMembers_[index]);
+        id=0;
+    }
+    void setPitch(std::uint64_t id,double hz) override {
+        // A receiver without note tuning ignores pitch updates in-process.
+        // Skip the matching worker event so it cannot block a later mode CC.
+        if(!id || !supportsLivePitch())return;
+        const auto found=std::find(notes_.begin(),notes_.end(),id);
+        if(found==notes_.end())return;
+        // The worker accepts only frequencies below Nyquist. An MPE bend
+        // beyond that limit leaves the held note at its last playable pitch.
+        if(std::isfinite(hz) && hz>=rate_/2 && supportsMpeMasterPitch())return;
+        if(!std::isfinite(hz) || hz<=0 || hz>=rate_/2){fail();return;}
+        const auto index=std::size_t(found-notes_.begin());
+        if(budgetsRawMpe()){
+            const auto zone=mpeOutputConfiguration();
+            if(!zone || std::abs(69+12*std::log2(hz/440)-standardMidiKeys_[index])>zone->bendSemitones ||
+               request_->eventCount==request_->events.size())return;
+        }
+        appendNoteEvent({id,3,0,hz,0},noteOwners_[index].channel);
+    }
     // Success acknowledges bounded enqueue; unsupported SDK expressions surface as processing errors.
     bool isNoteHeld(std::uint64_t id) const override{return id && !failed_ && std::find(notes_.begin(),notes_.end(),id)!=notes_.end();}
     bool supportsLivePitch() const override{return !failed_ && client_.supportsLivePitch();}
+    bool supportsMpeMasterPitch() const override{return !failed_ && client_.supportsMpeMasterPitch();}
+    bool reservesMpeDamperMembers() const override{return !failed_ && client_.reservesMpeDamperMembers();}
+    bool reservesMpeSostenutoMembers() const override{return !failed_ && client_.reservesMpeSostenutoMembers();}
+    bool defersMpeNoteOffForPedals() const override{return !failed_ && client_.defersMpeNoteOffForPedals();}
+    bool isMpeNoteOffDeferred(std::uint64_t id) const override {
+        if(!id || failed_ || !deferredPedals_.pending)return false;
+        const auto found=std::find(notes_.begin(),notes_.end(),id);
+        return found!=notes_.end() && (deferredPedals_.pending&(1u<<mpeMembers_[found-notes_.begin()]));
+    }
+    bool setMpeMasterPitch(double cents) override {
+        const bool hostEmulated=defersMpeNoteOffForPedals();
+        if(!supportsMpeMasterPitch() || !validMpeMasterPitch(cents,hostEmulated) ||
+           request_->eventCount>=request_->events.size())return false;
+        if(!append({0,14,0,cents,0}))return false;
+        if(hostEmulated)deferredPedalMasterCents_=cents;
+        return true;
+    }
+    bool supportsMpeMasterExpression(bool brightness) const override{return !failed_ && client_.supportsMpeMasterExpression(brightness);}
+    bool setMpeMasterExpression(double value,bool brightness) override {
+        if(!supportsMpeMasterExpression(brightness) || !std::isfinite(value) || value<0 || value>1 || request_->eventCount>=request_->events.size())return false;
+        return append({0,brightness?16u:15u,0,value,0});
+    }
     bool supportsPressure() const override{return !failed_ && client_.supportsPressure();}
     bool supportsBrightness() const override{return !failed_ && client_.supportsBrightness();}
     bool setPressure(std::uint64_t id,double value) override{return supportsPressure() && expression(id,value,6);}
     bool setBrightness(std::uint64_t id,double value) override{return supportsBrightness() && expression(id,value,7);}
-    bool expression(std::uint64_t id,double value,std::uint32_t type){
-        if(!id || !std::isfinite(value) || value<0 || value>1 || std::find(notes_.begin(),notes_.end(),id)==notes_.end())return false;
-        return append({id,type,0,value,0});
+    std::uint32_t midiNoteChannelMask() const override{return client_.midiNoteChannelMask();}
+    MidiCCCapabilities midiCCCapabilities() const override{return failed_?MidiCCCapabilities{}:client_.midiCCCapabilities();}
+    bool midiSysExTransportSupported() const override{return !failed_ && client_.midiSysExTransportSupported();}
+    bool sendMidiSysExBatch(std::span<const MidiSysExView> batch) override {
+        if(batch.empty())return true;
+        if(!midiSysExTransportSupported() || batch.size()>request_->events.size()-request_->eventCount ||
+           !hasRawMpeRoom(batch.size()) || !request_->sysex.canAppend(batch))return false;
+        for(const auto &message:batch)worker::appendSysEx(*request_,message);
+        addRawMpeEvents(batch.size());
+        return true;
     }
-    void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override{for(auto &id:notes_)if(id && id<=throughId && append({id,2,0,0,0}))id=0;}
-    void silence() override{notes_.fill(0);request_->eventCount=0;append({0,4,0,0,0});}
+    std::optional<MidiParameterMap> midiParameterMap() const override{return mappedMidi_ && client_.midiMetadataValid()?std::optional<MidiParameterMap>(midiControls_.mapping()):std::nullopt;}
+    bool supportsMidiParameter(std::uint32_t id) const override{if(!mappedMidi_ || !client_.midiMetadataValid() || id==UINT32_MAX)return false;for(const auto &channel:midiControls_.mapping())for(const auto &entry:channel)if(entry.id==id)return true;return false;}
+    bool sendMidiParameterBatch(std::span<const MidiParameterValue> values) override{return enqueueMapped(values);}
+    void setMidiControlPreparation(bool enabled) override{if(enabled){control();client_.refreshMidiParameterMap();adoptMidiMap();}midiControls_.preparation(enabled);}
+    bool supportsMidiController(unsigned cc) const override{return mappedMidi_ && client_.midiMetadataValid() && midiControls_.supports(cc);}
+    bool beginMidiControls(MidiControlAddress address) override{
+        if(midiAddressAvailable(address) && midiControls_.begin(address))return true;
+        return rejectMappedMidi();
+    }
+    bool canAcceptMidiContext(MidiControlAddress address) const override {return !mappedMidi_ || midiAddressAvailable(address);}
+    bool controlChange(MidiControlAddress address,unsigned cc,unsigned value) override{
+        if(!MidiCCMessage{address.channel,cc,value}.validForPlayback()){error_=true;return false;}
+        if(midiAddressAvailable(address)){
+            if(cc==123){
+                if(midiControls_.change(address,cc,value,[&](auto){return sendMidiCC({address.channel,cc,value});}))return true;
+                return rejectMappedMidi();
+            }
+            if(cc==120 || (cc>=124 && cc<=127)){if(value<=127 && midiCCCapabilities().supports(address.channel,cc) &&
+                (midiControls_.preparing() || sendMidiCC({address.channel,cc,value})) && midiControls_.begin(address))return true;}
+            else if(midiControls_.change(address,cc,value,[&](auto values){return enqueueMapped(values);}))return true;
+        }
+        return rejectMappedMidi();
+    }
+    void endMidiControls(MidiControlAddress address) override{
+        if(processingSuspendedForRestart() || !midiControls_.active(address))return;
+        if(!midiControls_.end(address,[&](auto values){return enqueueMapped(values);})){
+            rejectMappedMidi();
+            return;
+        }
+        for(std::size_t i=0;i<notes_.size();++i)if(notes_[i] && noteOwners_[i]==address)noteOff(notes_[i]);
+    }
+    void clearMidiControls(bool playbackOnly=false) override{for(unsigned c=0;c<16;++c)if(auto lease=midiControls_.lease(c);lease && (!playbackOnly || lease->context))endMidiControls(*lease);}
+    std::vector<std::uint8_t> midiControlState(MidiControlAddress address) const override{
+        if(!client_.midiMetadataValid())throw std::runtime_error("Remote MIDI mapping invalidated before context capture");
+        return mappedMidi_?midiControls_.capture(address):std::vector<std::uint8_t>{};
+    }
+    bool restoreMidiControlState(MidiControlAddress address,std::span<const std::uint8_t> bytes) override{
+        if(midiAddressAvailable(address) && midiControls_.restore(address,bytes,[&](auto values){return enqueueMapped(values);}))return true;
+        return rejectMappedMidi();
+    }
+    bool noteOnWithMidi(std::uint64_t id,double hz,double velocity,MidiControlAddress address) override{
+        if(!mappedMidi_)return IInstrument::noteOnWithMidi(id,hz,velocity,address);
+        // Note-only clip scopes may coexist until a mapped CC leases the channel.
+        // Match the in-process VST3 path: controller changes still check voices.
+        if(!client_.midiMetadataValid() || !midiControls_.available(address))return false;
+        if(!noteOnMidiChannel(id,hz,velocity,address.channel))return false;
+        noteOwners_[std::find(notes_.begin(),notes_.end(),id)-notes_.begin()]=address;return true;
+    }
+    bool restoreMidiNoteState(std::uint64_t id,bool released,bool sostenuto) override {
+        if(!mappedMidi_ || sostenuto || !isNoteHeld(id))return false;
+        if(!released)return true;
+        const auto found=std::find(notes_.begin(),notes_.end(),id);
+        const auto channel=noteOwners_[found-notes_.begin()].channel;
+        if(request_->eventCount==request_->events.size() || !appendNoteEvent({id,2,0,0,0},channel))return false;
+        *found=0;
+        return true;
+    }
+    MidiProgramCapabilities midiProgramCapabilities() const override{return failed_?MidiProgramCapabilities{}:client_.midiProgramCapabilities();}
+    bool sendMidiProgramBatch(std::span<const MidiProgramMessage> messages) override {
+        if(failed_ || messages.size()>maxMidiCCBatch)return false;
+        const auto caps=midiProgramCapabilities();
+        const bool scoped=projectMidiSource_ && (privateAllDialects_ || supportsMpeMasterPitch());
+        const auto addressed=[&](const MidiProgramMessage &message){return !scoped || message.channel==*projectMidiSource_;};
+        std::size_t count=0;
+        for(const auto &message:messages){
+            if(!message.valid() || !caps.supports(message.channel,message.program))return false;
+            count+=addressed(message);
+        }
+        if(count>request_->events.size()-request_->eventCount || !hasRawMpeRoom(count))return false;
+        for(const auto &message:messages)if(addressed(message))
+            request_->events[request_->eventCount++]={message.packed(),12,0,0,0};
+        addRawMpeEvents(count);
+        return true;
+    }
+    bool sendMidiCC(MidiCCMessage message) override {return sendMidiCCBatch({&message,1});}
+    bool takeMidiControlOrderRejection() noexcept override {
+        const bool rejected=midiControlOrderRejected_;
+        midiControlOrderRejected_=false;
+        return rejected;
+    }
+    bool sendMidiCCBatch(std::span<const MidiCCMessage> messages) override {
+        midiControlOrderRejected_=false;
+        if(failed_ || messages.size()>maxMidiCCBatch)return false;
+        const auto zone=supportsMpeMasterPitch()?mpeOutputConfiguration():std::nullopt;
+        const bool scoped=projectMidiSource_ && (zone || privateAllDialects_);
+        const auto addressed=[&](const MidiCCMessage &message){return !scoped || message.channel==*projectMidiSource_;};
+        const auto capabilities=midiCCCapabilities();
+        std::size_t remaining=0;
+        for(const auto &message:messages){
+            if(!message.validForPlayback() || !capabilities.supports(message.channel,message.controller))return false;
+            remaining+=addressed(message);
+        }
+        // A private CLAP receiver discards foreign controls. Keep the same
+        // capacity available for its notes and expressions across the bridge.
+        if(remaining>request_->events.size()-request_->eventCount)return false;
+        if(!remaining)return true;
+        if(mappedMidi_ && pendingNoteChannels_){
+            auto pending=pendingNoteChannels_;
+            for(const auto &message:messages){
+                if(!addressed(message))continue;
+                if(message.controller==120)pending&=~(1u<<message.channel);
+                else if(message.controller>=123 && pending){
+                    midiControlOrderRejected_=true;
+                    return false;
+                }
+            }
+        }
+        const bool trackDamper=zone && reservesMpeDamperMembers();
+        const bool trackSostenuto=trackDamper && reservesMpeSostenutoMembers();
+        const bool budget=budgetsRawMpe();
+        const auto ccPlan=budget?std::optional(planMpeMidiCc(messages,*zone,projectMidiSource_,mpeSelector_,mpeDamper_,
+                                                             trackDamper,trackSostenuto,activeMpeMembers())):std::nullopt;
+        if(ccPlan && !hasRawMpeRoom(ccPlan->eventCount))return false;
+        std::array<unsigned,maxMidiCCBatch> pedalResets{};
+        if(trackDamper){
+            auto damper=mpeDamper_;
+            for(std::size_t i=0;i<messages.size();++i){
+                const auto &message=messages[i];
+                if(!addressed(message))continue;
+                const auto channel=scoped?zone->manager():message.channel;
+                pedalResets[i]=damper.resetPedals(channel,zone->manager(),message.controller,trackSostenuto);
+                remaining+=std::popcount(pedalResets[i]);
+                damper.control(channel,zone->manager(),message.controller,message.value,trackSostenuto);
+            }
+            // Explicit pedal releases also keep the worker from expanding CC121 again.
+            if(remaining>maxMidiCCBatch || remaining>request_->events.size()-request_->eventCount)return false;
+        }
+        for(std::size_t i=0;i<messages.size();++i){
+            const auto &message=messages[i];
+            if(!addressed(message))continue;
+            if(pedalResets[i]&MpeDamperMembers::damperUp){
+                const MidiCCMessage release{message.channel,64,0};
+                request_->events[request_->eventCount++]={release.packed(),9,0,0,0,remaining--};
+            }
+            if(pedalResets[i]&MpeDamperMembers::sostenutoUp){
+                const MidiCCMessage release{message.channel,66,0};
+                request_->events[request_->eventCount++]={release.packed(),9,0,0,0,remaining--};
+            }
+            request_->events[request_->eventCount++]={message.packed(),9,0,0,0,remaining--};
+            // VST3 All Sound Off removes queued note events for this channel.
+            // Keep the host's preflight in sync for the next submitted batch.
+            if(message.controller==120)pendingNoteChannels_&=~(1u<<message.channel);
+        }
+        if(ccPlan){
+            mpeSelector_=ccPlan->selector;
+            addRawMpeEvents(ccPlan->eventCount);
+        }else if(mpeOutputConfiguration()){
+            const auto manager=zone?zone->manager():0;
+            for(const auto &message:messages)
+                if(addressed(message) && (scoped || message.channel==manager))mpeSelector_.observe(message.controller,message.value);
+        }
+        if(zone && defersMpeNoteOffForPedals()){
+            unsigned active=0;
+            for(std::size_t i=0;i<notes_.size();++i)if(notes_[i])active|=1u<<mpeMembers_[i];
+            for(const auto &message:messages){
+                if(!addressed(message))continue;
+                const auto changed=deferredPedals_.control(scoped?zone->manager():message.channel,
+                    zone->manager(),message.controller,message.value,active);
+                active&=~(changed.release|changed.choke);
+            }
+            for(std::size_t i=0;i<notes_.size();++i)
+                if(notes_[i] && !(active&(1u<<mpeMembers_[i])))notes_[i]=0;
+            return true;
+        }
+        for(const auto &message:messages){
+            if(!addressed(message))continue;
+            if(trackDamper){
+                unsigned active=0;
+                if(trackSostenuto && message.controller==66 && message.value>=64)
+                    for(std::size_t i=0;i<notes_.size();++i)if(notes_[i])active|=1u<<mpeMembers_[i];
+                mpeDamper_.control(scoped?zone->manager():message.channel,zone->manager(),
+                                  message.controller,message.value,trackSostenuto,active);
+            }
+            if(message.controller!=120 && message.controller<123)continue;
+            const bool wholeZone=zone && (scoped || message.channel==zone->manager());
+            for(std::size_t i=0;i<notes_.size();++i){
+                const auto channel=zone?mpeMembers_[i]:noteOwners_[i].channel;
+                if(notes_[i] && (wholeZone || channel==message.channel)){
+                    if(message.controller>=123)mpeDamper_.release(channel);
+                    notes_[i]=0;
+                }
+            }
+        }
+        return true;
+    }
+    bool expression(std::uint64_t id,double value,std::uint32_t type){
+        if(!id || !std::isfinite(value) || value<0 || value>1)return false;
+        if(budgetsRawMpe() && request_->eventCount==request_->events.size())return false;
+        const auto found=std::find(notes_.begin(),notes_.end(),id);
+        return found!=notes_.end() && appendNoteEvent({id,type,0,value,0},noteOwners_[found-notes_.begin()].channel);
+    }
+    void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override{
+        for(std::size_t i=0;i<notes_.size();++i)if(notes_[i] && notes_[i]<=throughId)releaseNote(i);
+    }
+    void silence() override{
+        notes_.fill(0);mpeDamper_={};deferredPedals_={};deferredPedalMasterCents_=0;clearPendingEvents();
+        append({0,4,0,0,0});
+    }
     std::size_t logicalVoices() const override{return std::count_if(notes_.begin(),notes_.end(),[](auto id){return id!=0;});}
-    void setAudioInput(const float *input) override{input_=input;}
+    void setAudioInput(const float *input) override{setAudioInputBus(0,input);}
+    std::size_t inputBusCount() const override{return client_.inputBusInfo().size();}
+    std::vector<PluginInputBus> inputBusInfo() const override{return client_.portInfoWithNames(true);}
+    bool setAudioInputBus(std::size_t bus,const float *input) override{
+        if(bus>=inputBusCount())return false;inputSources_[bus]=input;return true;
+    }
     void setTransport(double bpm,double beat,int numerator,int denominator,bool playing,bool looping,double begin,double end) override{
         auto &w=*request_;w.bpm=bpm;w.beat=beat;w.numerator=static_cast<std::uint32_t>(numerator);w.denominator=static_cast<std::uint32_t>(denominator);w.playing=playing;w.looping=looping;w.loopBegin=begin;w.loopEnd=end;
     }
     void setTempoIncrement(double increment) override{request_->tempoIncrement=increment;}
     void setEventProjectFrame(std::int64_t frame) override{request_->projectFrame=std::max(std::int64_t(0),frame);}
+    void setTransportSamplePosition(std::optional<std::int64_t> frame) override{request_->transportSample=frame.value_or(worker::unsetTransportSample);}
+    void setTransportLoopOffset(std::uint64_t offset) override{transportLoopOffset_=offset;}
     void render(float *out,int frames) override{
+        const auto loopOffset=std::exchange(transportLoopOffset_,0);
         if(!out || frames<=0)return;
         std::fill_n(out,std::size_t(frames)*2,0.f);
         if(failed_)return;if(frames>256){fail(Failure::Block);return;}
+        if(offline_ && client_.restartPending()){
+            // The old worker cannot process another request. Advance only the
+            // host delay lines containing the last successful reply.
+            offlineRestartPrefix_=takeRestartAudio(out,unsigned(frames));
+            offlineFrames_=unsigned(frames);
+            for(std::size_t bus=0;bus<outputBusCount();++bus)
+                std::fill(offlineBuses_[bus].begin()+2*offlineRestartPrefix_,
+                          offlineBuses_[bus].begin()+2*frames,0.f);
+            inputSources_.fill(nullptr);
+            clearPendingEvents();
+            return;
+        }
+        processedAudio_=true;
         drainControls();if(failed_)return;
         auto &w=*request_;w.frames=static_cast<std::uint32_t>(frames);
-        if(input_)std::copy_n(input_,frames*2,w.input.begin());else std::fill_n(w.input.begin(),frames*2,0.f);input_=nullptr;
+        struct ClearTransportSample {std::int64_t &value;~ClearTransportSample(){value=worker::unsetTransportSample;}} clear{w.transportSample};
+        if(inputSources_[0])std::copy_n(inputSources_[0],frames*2,w.input.begin());else std::fill_n(w.input.begin(),frames*2,0.f);
+        for(std::size_t bus=1;bus<inputBusCount();++bus){auto &target=w.auxiliaryInputs[bus-1];if(inputSources_[bus])std::copy_n(inputSources_[bus],frames*2,target.begin());else std::fill_n(target.begin(),frames*2,0.f);}
+        inputSources_.fill(nullptr);
         if(offline_){
             offlineFrames_=0;if(!client_.submit(w)){fail();return;}
             std::uint32_t voices=0;
-            for(;;){const auto result=client_.poll(out,voices);if(result==PluginWorkerAudioClient::Result::Ready)break;if(result==PluginWorkerAudioClient::Result::Failed){fail();return;}std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+            // Offline rendering owns the client and may wait. Reuse the bounded
+            // response event instead of a fixed sleep after every small block.
+            for(;;){const auto result=client_.wait(out,voices,5);if(result==PluginWorkerAudioClient::Result::Ready)break;if(result==PluginWorkerAudioClient::Result::Failed){fail();return;}}
             for(std::size_t bus=0;bus<outputBusCount();++bus){if(!client_.copyOutputBus(bus,offlineBuses_[bus].data(),frames)){std::fill_n(out,frames*2,0.f);fail();return;}offlineDelays_[bus+1].process(offlineBuses_[bus].data(),frames);}
             offlineDelays_[0].process(out,frames);offlineFrames_=frames;
-        }else if(!pipeline_.process(w,out))fail();w.eventCount=0;
+            if(client_.restartPending() && !offlineRestartRemaining_)
+                offlineRestartRemaining_=pipeline_.latencyFrames()+client_.renderedFrames();
+            offlineRestartPrefix_=offlineRestartRemaining_?std::min(unsigned(frames),*offlineRestartRemaining_):unsigned(frames);
+            if(offlineRestartRemaining_)*offlineRestartRemaining_-=offlineRestartPrefix_;
+        }else if(!(preparing_?pipeline_.processPreparing(w,out,preparationCancel_,5000,replayAhead_,loopOffset):pipeline_.process(w,out,loopOffset)))fail();
+        clearPendingEvents();
     }
     // Audio-thread lifecycle hook is intentionally nonblocking; owner-thread controls drain later.
     void stopProcessing() override{}
+    unsigned restartRenderPrefix() const noexcept override {
+        return failed_?0:offline_?offlineRestartPrefix_:pipeline_.lastRenderPrefix();
+    }
+    unsigned takeRestartAudio(float *output,unsigned frames) noexcept override {
+        if(failed_ || frames>256)return 0;
+        if(!offline_)return pipeline_.takeRestartAudio(output,frames);
+        // A GUI control can request a restart between render replies. In
+        // that case the bridge contains only previously completed PCM.
+        if(!offlineRestartRemaining_ && processedAudio_ && client_.restartPending())
+            offlineRestartRemaining_=pipeline_.latencyFrames();
+        const auto valid=std::min(frames,offlineRestartRemaining_.value_or(0));
+        offlineFrames_=valid;
+        if(!valid)return 0;
+        *offlineRestartRemaining_-=valid;
+        std::fill_n(output,2*valid,0.f);
+        offlineDelays_[0].process(output,int(valid));
+        for(std::size_t bus=0;bus<outputBusCount();++bus){
+            auto &samples=offlineBuses_[bus];
+            std::fill_n(samples.data(),2*valid,0.f);
+            offlineDelays_[bus+1].process(samples.data(),int(valid));
+        }
+        return valid;
+    }
     bool takeProcessingError() override{return error_.exchange(false);}
     const char *processingErrorReason() const override {
         switch(failure_.load(std::memory_order_acquire)){
@@ -182,19 +756,619 @@ public:
         }
     }
     std::vector<PluginParameter> parameters() override{control();return client_.parameters();}
-    void setParameter(std::uint32_t id,double value) override{control();client_.setParameter(id,value);}
+    std::vector<PluginParameter> projectParameters() override{
+        auto list=parameters();auto replace=[&](std::uint32_t id,double value){auto it=std::find_if(list.begin(),list.end(),[&](const auto &p){return p.id==id;});if(it==list.end())list.push_back({id,{},value});else it->value=value;};
+        if(mappedMidi_)midiControls_.projectBaseline([&](const auto &entry){replace(entry.id,entry.value);});for(const auto &entry:projectEdits_)replace(entry.id,entry.value);return list;
+    }
+    void setParameter(std::uint32_t id,double value) override {applyProjectParameter(id,value);}
+    std::optional<double> applyProjectParameter(std::uint32_t id,double value) override{
+        if(obsoleteMappedParameter(id))throw std::runtime_error("Remote MIDI parameter mapping requires stopped refresh");
+        control();
+        const auto accepted=client_.setParameter(id,value);
+        rememberProjectEdit(id,accepted);
+        return accepted;
+    }
     std::vector<std::uint8_t> saveState() override{
         control();const auto snapshot=client_.saveProjectState();constexpr std::string_view prefix="cwv-plugin-state:";
         if(!snapshot.starts_with(prefix))throw std::runtime_error("Remote snapshot format invalid");
         const auto json=nlohmann::json::parse(snapshot.substr(prefix.size()));return decodePluginState(json.at("native").get<std::string>());
     }
-    void loadState(const std::vector<std::uint8_t> &state) override{control();notes_.fill(0);for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=0;client_.loadProjectState(encodePluginState(state));}
+    void loadState(const std::vector<std::uint8_t> &state) override{control(true);notes_.fill(0);mpeDamper_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=offlineRestartPrefix_=0;offlineRestartRemaining_.reset();client_.loadProjectState(encodePluginState(state));adoptMidiMap();}
+    std::string captureSuspendedProjectState(){
+        // Keep unsent events for the first resumed audio block. A dummy
+        // render here would advance the plugin delay without the bridge.
+        // Explicit UI edits are already stored in the project parameter
+        // overlay and reapplied when the snapshot is restored.
+        if(!pipeline_.drainForSnapshot()){fail();throw std::runtime_error("Remote plugin snapshot drain failed");}
+        return projectSnapshot(client_.saveProjectState(),false);
+    }
+    std::string captureRestartState(bool preserveBridge,bool activateLatency){
+        // The worker snapshot pairs native state with the plugin's own project
+        // parameters. Pending GUI mirrors can predate a plugin's restart edits.
+        if(preserveBridge)waitForRestartState();
+        else control();
+        return projectSnapshot(client_.saveProjectState(true,activateLatency),true);
+    }
+    void beginRestartStateCapture(){
+        waitForRestartState();
+        client_.beginProjectStateCapture(true);
+    }
+    std::string finishRestartStateCapture(){
+        return projectSnapshot(client_.finishProjectStateCapture(),true);
+    }
+private:
+    void waitForRestartState(){
+        // Offline processing has no outstanding RPC after its render call.
+        // Its delay lines still belong to the render owner.
+        if(!offline_ && !pipeline_.waitForRestartSnapshot())
+            throw std::runtime_error("Remote restart snapshot drain failed");
+    }
+    std::string projectSnapshot(std::string snapshot,bool restarting){
+        const auto pending=client_.pendingParameterValues();
+        if(restarting && !mappedMidi_ && pending.empty())return snapshot;
+
+        // Mapped playback CC is translated by this host before sending it to
+        // the worker. Only those performed IDs need the host project baseline.
+        std::unordered_map<std::uint32_t,double> baseline;
+        midiControls_.projectBaseline([&](const auto &entry){baseline.insert_or_assign(entry.id,entry.value);});
+        if(restarting && baseline.empty() && pending.empty())return snapshot;
+        for(const auto &entry:projectEdits_){
+            if(!restarting)baseline.insert_or_assign(entry.id,entry.value);
+            else if(auto found=baseline.find(entry.id);found!=baseline.end())found->second=entry.value;
+        }
+
+        if(baseline.empty() && pending.empty())return snapshot;
+        constexpr std::string_view prefix="cwv-plugin-state:";
+        if(!snapshot.starts_with(prefix))throw std::runtime_error("Remote snapshot format invalid");
+        auto saved=nlohmann::json::parse(std::string_view(snapshot).substr(prefix.size()));
+        for(auto &parameter:saved.at("parameters")){
+            const auto id=parameter.at("id").get<std::uint32_t>();
+            if(const auto found=baseline.find(id);found!=baseline.end())parameter["value"]=found->second;
+            if(const auto edit=std::find_if(pending.begin(),pending.end(),[id](const auto &entry){return entry.id==id;});
+               edit!=pending.end()){
+                parameter["value"]=edit->value;
+                parameter["pending"]=true;
+            }
+        }
+        return std::string(prefix)+saved.dump();
+    }
 };
+}
+std::string captureRestartingPluginState(IInstrument &source,bool preserveBridge,bool activateLatency){
+    if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))return remote->captureRestartState(preserveBridge,activateLatency);
+    return capturePluginRestartState(source,activateLatency);
+}
+void captureRestartingPluginStates(std::span<RestartStateCapture> captures){
+    std::vector<RemoteInstrument *> pending(captures.size());
+    for(std::size_t i=0;i<captures.size();++i){
+        auto &capture=captures[i];
+        capture.state.reset();
+        try{
+            if(auto *remote=dynamic_cast<RemoteInstrument *>(capture.source)){
+                remote->beginRestartStateCapture();
+                pending[i]=remote;
+            }else if(capture.source)capture.state=capturePluginRestartState(*capture.source,false);
+        }catch(const std::exception &){ /* This source can recover separately. */ }
+    }
+    for(std::size_t i=0;i<captures.size();++i)if(auto *remote=pending[i]){
+        try{captures[i].state=remote->finishRestartStateCapture();}
+        catch(const std::exception &){ /* Take the remaining replies even if one failed. */ }
+    }
+}
+std::string captureSuspendedProjectPluginState(IInstrument &source){
+    if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))return remote->captureSuspendedProjectState();
+    return capturePluginState(source);
 }
 std::optional<std::uint32_t> isolatedSchedulingFlags(const IInstrument &source){if(const auto *remote=dynamic_cast<const RemoteInstrument *>(&source))return remote->schedulingFlags();return {};}
 std::optional<IsolatedDiagnostics> isolatedDiagnostics(const IInstrument &source){if(const auto *remote=dynamic_cast<const RemoteInstrument *>(&source))return remote->diagnostics();return {};}
-std::unique_ptr<IInstrument> makeRemotePlugin(const std::filesystem::path &exe,const std::filesystem::path &plugin,double rate,int index,const std::string &state,std::uint32_t bridgeFrames){
-    auto result=std::make_unique<RemoteInstrument>(exe,plugin,rate,index,bridgeFrames);if(!state.empty())restorePluginState(*result,state);return result;
+std::optional<std::uint64_t> isolatedRestartTransportCut(const IInstrument &source) noexcept {
+    if(const auto *remote=dynamic_cast<const RemoteInstrument *>(&source))return remote->restartTransportCut();
+    return {};
+}
+IsolatedStartupTiming isolatedStartupTiming(const IInstrument &source) noexcept {
+    const auto *remote=dynamic_cast<const RemoteInstrument *>(&source);
+    return remote?remote->startupTiming():IsolatedStartupTiming{};
+}
+bool confirmRemoteReplayControls(IInstrument &source,std::chrono::steady_clock::time_point deadline){
+    auto *remote=dynamic_cast<RemoteInstrument *>(&source);
+    return !remote || remote->confirmReplayControls(deadline);
+}
+void allowDeferredIsolatedClapRestart(IInstrument &source){
+    if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))remote->allowDeferredClapRestart();
+}
+bool canRenderDeferredIsolatedClapRestart(const IInstrument &source) noexcept{
+    const auto *remote=dynamic_cast<const RemoteInstrument *>(&source);
+    return remote && remote->canRenderDeferredClapRestart();
+}
+std::unique_ptr<IInstrument> makeRemotePlugin(const std::filesystem::path &exe,const std::filesystem::path &plugin,double rate,int index,
+                                              const std::string &state,std::uint32_t bridgeFrames,
+                                              PluginWorkerAudioClient::Standby *standby,PluginRenderStandby *renderStandby){
+    return std::make_unique<RemoteInstrument>(exe,plugin,rate,index,bridgeFrames,state,standby,renderStandby);
+}
+void probePluginSidechain(const std::filesystem::path &exe,const std::filesystem::path &plugin,const std::filesystem::path &output){
+    auto check=[](bool okay,const char *message){if(!okay)throw std::runtime_error(message);};
+    std::filesystem::create_directories(output);nlohmann::json report={{"rate",48000},{"frames",8192},{"cases",nlohmann::json::array()}};
+    auto document=demoDocument();document.patterns[0].notes.clear();
+    auto metadata=makePlugin(plugin,48000,0,{});const auto inputs=metadata->inputBusInfo();
+    check(inputs.size()==2,"Sidechain calibration requires two inputs");
+    const PluginInputRoute auxiliary{inputs[1].stableId?inputs[1].id:1u,2,inputs[1].stableId};metadata.reset();
+    auto &first=document.channels[0];first.kind=plugin.extension()==".clap"?"clap":"vst3";first.asset=pathToUtf8(plugin);first.mixer=1;
+    auto second=first;second.id="sidechain-source";second.mixer=2;document.channels.push_back(second);document.mixer[2].gain=0;
+    for(const auto &channel:document.channels){Note note;note.id=newId();note.channelId=channel.id;note.start=Beat(0);note.duration=Beat(4);note.pitch={PitchBinding::AbsoluteHz,440,{}};note.velocity=.8;document.patterns[0].notes.push_back(note);}
+    for(unsigned profile=0;profile<3;++profile)for(unsigned graph=0;graph<4;++graph){
+        if(profile==2 && graph!=1)continue;const bool isolated=profile!=0,offline=profile!=2;
+        const unsigned targetBus=graph<2?1:0,slot=graph==1 || graph==3?1:0;
+        const unsigned stages=graph==0?1:2;const unsigned expected=(stages+1)*(isolated?576u:64u);const double ratio=graph==0?3:5;
+        auto render=[&](bool routed){
+            auto take=document;
+            if(graph==0 || graph==1)for(unsigned i=0;i<=slot;++i)take.mixer[1].effects.push_back({newId(),pathToUtf8(plugin),{},0,true});
+            else{if(graph==2)take.mixer[1].effects.push_back({newId(),pathToUtf8(plugin),{},0,true});for(unsigned i=0;i<=slot;++i)take.mixer[0].effects.push_back({newId(),pathToUtf8(plugin),{},0,true});}
+            if(routed)take.mixer[targetBus].effects[slot].inputRoutes={auxiliary};
+            auto engine=std::make_unique<AudioEngine>();engine->prepare(take,exe.parent_path(),48000,offline,isolated?exe:std::filesystem::path{});
+            check(engine->latencyFrames()==expected,"Sidechain changed graph compensation budget");
+            std::vector<float> audio(8192*2);
+            for(unsigned block=0;block<32;++block){
+                if(block==16){take.mixer[2].muted=true;engine->updateMix(take);}
+                if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                engine->process(audio.data()+block*512,256);
+                check(!engine->takePluginProcessingError() && !engine->takePluginRestartRequest(),"Sidechain graph processing failed");
+            }
+            engine->stopProcessing();return audio;
+        };
+        const auto baseline=render(false),routed=render(true);unsigned onset=8192;double error=0,mutedError=0,peak=0;
+        for(unsigned i=0;i<routed.size();++i){check(std::isfinite(routed[i]) && std::isfinite(baseline[i]),"Sidechain nonfinite audio");if(i<8192)error=std::max(error,std::abs(double(routed[i])-ratio*baseline[i]));if(i/2>4096+expected+256)mutedError=std::max(mutedError,std::abs(double(routed[i])-baseline[i]));if(std::abs(routed[i])>1e-7)onset=std::min(onset,i/2);peak=std::max(peak,std::abs(double(routed[i])));}
+        nlohmann::json row={{"isolated",isolated},{"offline",offline},{"graph",graph},{"latencyFrames",expected},{"firstAudible",onset},{"ratioBeforeSourceMute",ratio},{"alignmentError",error},{"sourceMuteError",mutedError},{"peak",peak}};report["cases"].push_back(row);std::ofstream(output/"sidechain.json")<<report.dump(2);std::cout<<row.dump()<<std::endl;
+        check(onset==expected+1 && peak>1e-5 && error<=1e-6 && mutedError<=1e-6,"Auxiliary source, compensation, pre-fader or mute behavior incorrect");
+    }
+
+    // Exercise the real plan queue with held voices, rather than calling a
+    // private route setter. Compare every sample against an independent static
+    // graph and the fixture's documented linear input response.
+    for(bool isolated:{false,true})for(bool sidechain:{false,true}){
+        auto take=document;
+        std::vector<PluginOutputBus> outputPorts;
+        if(sidechain){
+            take.mixer[1].effects={{newId(),pathToUtf8(plugin),{},0,true},{newId(),pathToUtf8(plugin),{},0,true}};
+            take.mixer[1].effects[1].inputRoutes={auxiliary};
+        }else{
+            auto metadata=makePlugin(plugin,48000,0,{});
+            take.channels[0].pluginOutputRoutes.assign(metadata->outputBusCount(),1);
+            if(plugin.extension()==".clap"){
+                outputPorts=metadata->outputBusInfo();
+                auto &channel=take.channels[0];
+                check(!outputPorts.empty() && outputPorts.size()<32,"Missing CLAP stable output fixture");
+                auto missing=UINT32_MAX-1;
+                for(const auto &port:outputPorts){
+                    check(port.stableId,"CLAP fixture output has no stable ID");
+                    channel.pluginOutputIds.push_back(port.id);
+                }
+                while(std::find(channel.pluginOutputIds.begin(),channel.pluginOutputIds.end(),missing)!=channel.pluginOutputIds.end())--missing;
+                channel.pluginOutputIds.push_back(missing);
+                channel.pluginOutputRoutes.push_back(-1);
+            }
+        }
+        auto changed=take;
+        if(sidechain)changed.mixer[1].effects[1].inputRoutes[0].source=3;
+        else{
+            changed.mixer[3].gain=0;take.mixer[3].gain=0;
+            if(!outputPorts.empty())changed.channels[0]=reconcileOutputPorts(take.channels[0],outputPorts,true);
+            std::fill(changed.channels[0].pluginOutputRoutes.begin(),changed.channels[0].pluginOutputRoutes.end(),3);
+        }
+        auto removed=take;
+        if(sidechain)removed.mixer[1].effects[1].inputRoutes.clear();else std::fill(removed.channels[0].pluginOutputRoutes.begin(),removed.channels[0].pluginOutputRoutes.end(),-1);
+        auto remapped=removed;
+        if(!outputPorts.empty()){
+            // Leave all destinations unchanged, but make the saved IDs absent
+            // so the same transition must silence every connected output.
+            remapped=take;
+            auto unused=remapped.channels[0].pluginOutputIds.back()-1;
+            for(std::size_t i=0;i<outputPorts.size();++i){
+                while(std::any_of(outputPorts.begin(),outputPorts.end(),[&](const auto &port){return port.id==unused;}))--unused;
+                remapped.channels[0].pluginOutputIds[i]=unused--;
+            }
+        }
+        auto referenceDocument=sidechain?changed:take;
+        auto engine=std::make_unique<AudioEngine>(),reference=std::make_unique<AudioEngine>();
+        const auto worker=isolated?exe:std::filesystem::path{};
+        engine->prepare(take,exe.parent_path(),48000,true,worker);reference->prepare(referenceDocument,exe.parent_path(),48000,true,worker);
+        auto *source=engine->instrument(0);auto *effect=sidechain?engine->effect(1,1):nullptr;
+        const auto generation=engine->playbackGeneration(),latency=std::uint64_t(engine->latencyFrames());
+        check(compatiblePlaybackDocuments(take,changed),"Existing route destination edit rejected as graph replacement");
+        auto topology=changed;
+        if(sidechain)topology.mixer[1].effects[1].enabled=false;
+        else{topology.channels[0].pluginOutputRoutes.clear();topology.channels[0].pluginOutputIds.clear();}
+        check(compatiblePlaybackDocuments(take,topology)!=sidechain,"Unexpected compatibility for route mode or effect removal");
+        constexpr unsigned blocks[]={1,17,64,7,256};
+        std::array<float,512> actual{},expected{};unsigned frame=0,block=0;double error=0;
+        const unsigned downstream=sidechain?2u*(isolated?576u:64u):0;
+        while(frame<24576){
+            if(frame==4096)check(engine->queuePlaybackUpdate(take,changed),"Live route edit could not be queued");
+            if(frame==8192)check(engine->queuePlaybackUpdate(changed,take),"Live route undo could not be queued");
+            if(frame==12288)check(engine->queuePlaybackUpdate(take,removed),"Live send removal could not be queued");
+            if(frame==16384)check(engine->queuePlaybackUpdate(removed,sidechain?take:topology),"Live route restoration could not be queued");
+            if(frame==20480)check(engine->queuePlaybackUpdate(sidechain?take:topology,remapped),"Live send removal or ID-only edit could not be queued");
+            unsigned count=std::min(blocks[block++%5],24576-frame);
+            for(unsigned boundary:{4096u,8192u,12288u,16384u,20480u})if(frame<boundary)count=std::min(count,boundary-frame);
+            engine->process(actual.data(),count);reference->process(expected.data(),count);
+            engine->mainThreadTick();reference->mainThreadTick();
+            check(!engine->takePluginProcessingError() && !engine->takePluginRestartRequest(),"Live route update failed DSP or requested restart");
+            check(engine->instrument(0)==source && (!sidechain || engine->effect(1,1)==effect) && engine->playbackGeneration()==generation && engine->latencyFrames()==latency,"Live routing replaced DSP or changed its clock/PDC");
+            for(unsigned i=0;i<count;++i){
+                const auto at=frame+i;
+                double changedWeight=0;
+                if(at>=4096+downstream)changedWeight=std::min(1.,double(at-(4096+downstream)+1)/64);
+                if(at>=8192+downstream)changedWeight=1-std::min(1.,double(at-(8192+downstream)+1)/64);
+                if(at>=12288+downstream)changedWeight=std::min(1.,double(at-(12288+downstream)+1)/64);
+                if(at>=16384+downstream)changedWeight=1-std::min(1.,double(at-(16384+downstream)+1)/64);
+                if(at>=20480+downstream)changedWeight=std::min(1.,double(at-(20480+downstream)+1)/64);
+                const double factor=sidechain?5-4*changedWeight:1-changedWeight;
+                for(unsigned side=0;side<2;++side){const auto n=2*i+side;check(std::isfinite(actual[n]),"Nonfinite live routing output");error=std::max(error,std::abs(double(actual[n])-factor*expected[n]));}
+            }
+            frame+=count;
+        }
+        engine->stopProcessing();reference->stopProcessing();
+        check(!engine->playbackUpdatePending(),"Live routing transition or retirement remained stuck");
+        nlohmann::json row={{"liveRoute",sidechain?"auxiliary-source":"output-destination"},{"stableOutputMap",!outputPorts.empty()},
+            {"isolated",isolated},{"samples",49152},{"maxError",error},{"latencyFrames",latency}};
+        report["cases"].push_back(row);std::ofstream(output/"sidechain.json")<<report.dump(2);std::cout<<row.dump()<<std::endl;
+        check(error<=3e-6,"Live route fade, held-state continuity or delay alignment differs from independent PCM expectation");
+    }
+
+    std::cout<<"PASS plugin sidechain: pre-FX/pre-fader sends, source mute, insert/master upstream compensation\n";
+}
+void probeRemoteInputs(const std::filesystem::path &exe,const std::filesystem::path &plugin,bool stateChange){
+    auto check=[](bool okay,const char *message){if(!okay)throw std::runtime_error(message);};
+    if(stateChange){
+        auto original=makePlugin(plugin,48000,0,{});check(original->inputBusCount()==2,"Input state fixture missing initial ports");
+        const auto before=original->saveState();const bool vst3=plugin.extension()==".vst3";
+        if(vst3){
+            // This calibration module exposes its alternate setup only through
+            // native state, independent of the host parameter machinery.
+            auto alternate=before;check(alternate.size()==12 && alternate[0]==8 && alternate[8]==0,"Unexpected VST3 calibration state");
+            alternate[8]=1;original->loadState(alternate);
+            check(original->inputBusCount()==0 && original->outputBusCount()==2 && original->latencyFrames()==128,"Native VST3 state layout not rescanned");
+        }else original->setParameter(0,.25);
+        const auto state=capturePluginState(*original);
+        auto restored=makeRemotePlugin(exe,plugin,48000,0,state);
+        check(restored->inputBusCount()==0 && restored->inputBusInfo().empty() && !restored->setAudioInputBus(0,nullptr),"Initial state retained removed inputs");
+        if(vst3)check(restored->outputBusCount()==2 && restored->latencyFrames()==640 && !restored->outputBusInfo()[1].stableId,"VST3 restored output/latency preparation lost");
+        restored->setOfflineRender(true);check(restored->noteOn(1,440,.8),"Zero-input note rejected");std::array<float,512> audio{};double peak=0;
+        std::array<float,512> main{},aux{};double outputError=0;
+        for(unsigned block=0;block<12;++block){restored->render(audio.data(),256);check(!restored->takeProcessingError(),"Zero-input restored instrument failed");for(auto value:audio){check(std::isfinite(value),"Zero-input nonfinite audio");peak=std::max(peak,std::abs(double(value)));}
+            if(vst3){
+                check(restored->copyOutputBus(0,main.data(),256) && restored->copyOutputBus(1,aux.data(),256),"Restored VST3 output copy failed");
+                for(unsigned i=0;i<audio.size();++i){check(std::isfinite(main[i]) && std::isfinite(aux[i]),"Restored VST3 output nonfinite");outputError=std::max({outputError,std::abs(double(aux[i])+.25*main[i]),std::abs(double(audio[i])-main[i]-aux[i])});}
+            }
+        }
+        check(peak>1e-5,"Zero-input restored instrument silent");
+        if(vst3)check(outputError<=1e-6,"Restored VST3 auxiliary output mixed or aliased");
+        bool rejected=false;try{restored->loadState(before);}catch(const std::exception &error){
+            // The worker checks outputs before inputs. This VST3 state changes
+            // both, whereas the CLAP input fixture only changes its inputs.
+            rejected=std::string(error.what()).find(vst3?"restored output layout changed":"restored input layout changed")!=std::string::npos;
+        }
+        check(rejected && !restored->copyOutputBus(0,audio.data(),256),"Published input layout changed or stale output remained");
+        if(vst3){
+            auto document=demoDocument();document.patterns[0].notes.clear();auto &channel=document.channels[0];
+            channel.kind="vst3";channel.asset=pathToUtf8(plugin);channel.pluginState=state;channel.pluginOutputRoutes={1,2};channel.pluginOutputIds.clear();
+            Note note;note.id=newId();note.channelId=channel.id;note.start=Beat(0);note.duration=Beat(4);note.pitch={PitchBinding::AbsoluteHz,440,{}};note.velocity=.8;document.patterns[0].notes.push_back(note);
+            for(bool isolated:{false,true}){
+                const unsigned latency=isolated?640:128;
+                auto render=[&](int selected){
+                    auto take=document;if(selected==0)take.channels[0].pluginOutputRoutes={1,-1};else if(selected==1)take.channels[0].pluginOutputRoutes={-1,2};
+                    auto engine=std::make_unique<AudioEngine>();engine->prepare(take,exe.parent_path(),48000,true,isolated?exe:std::filesystem::path{});
+                    check(engine->latencyFrames()==latency,"Restored VST3 source budget used pre-state latency");std::vector<float> result(4096*2);
+                    for(unsigned block=0;block<16;++block){engine->process(result.data()+block*512,256);check(!engine->takePluginProcessingError() && !engine->takePluginRestartRequest(),"Restored VST3 routed engine failed");}
+                    engine->stopProcessing();return result;
+                };
+                const auto mainOnly=render(0),auxOnly=render(1),both=render(2);double error=0,routedPeak=0;unsigned onset=4096;
+                for(unsigned i=0;i<both.size();++i){check(std::isfinite(both[i]) && std::isfinite(mainOnly[i]) && std::isfinite(auxOnly[i]),"Restored VST3 route nonfinite");error=std::max({error,std::abs(double(auxOnly[i])+.25*mainOnly[i]),std::abs(double(both[i])-mainOnly[i]-auxOnly[i])});routedPeak=std::max(routedPeak,std::abs(double(both[i])));if(std::abs(both[i])>1e-7)onset=std::min(onset,i/2);}
+                check(error<=1e-6 && routedPeak>1e-5 && onset==latency+1,"Restored VST3 independent routes or audio compensation incorrect");
+                std::cout<<"VST3 restored graph isolated="<<isolated<<" inputs=0 outputs=2 latency="<<latency<<" firstAudible="<<onset<<" routingError="<<error<<std::endl;
+            }
+            const auto output=std::filesystem::temp_directory_path()/pathFromUtf8("centweave-vst3-state-"+newId()+".cwv");
+            struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code error;std::filesystem::remove(path,error);}} cleanup{output};
+            saveProject(document,output);check(loadProject(output)==document,"VST3 restored routes/state project roundtrip failed");
+            std::cout<<"PASS VST3 initial state: inputs 2-to-0, outputs 1-to-2, latency 64-to-128, indexed routes and project roundtrip\n";return;
+        }
+        for(bool isolated:{false,true}){
+            auto document=demoDocument();
+            auto &effect=document.mixer[1].effects.emplace_back(PluginSlot{newId(),pathToUtf8(plugin),{},0,true,{{1,1,false}}});
+            auto engine=std::make_unique<AudioEngine>();
+            const auto worker=isolated?exe:std::filesystem::path{};
+            engine->prepare(document,exe.parent_path(),48000,true,worker);
+            const auto oldPorts=engine->effect(1,0)->inputBusInfo();
+            check(oldPorts.size()==2 && oldPorts[1].stableId,"Sidechain restart fixture lost the original input identity");
+            effect.inputRoutes={{1,2,false}};
+            engine->effect(1,0)->setParameter(0,.25);
+            engine->captureStates(document,true);
+            const std::vector<PluginInputRoute> expected{{oldPorts[1].id,2,true}};
+            check(document.mixer[1].effects[0].inputRoutes==expected,"Staged legacy send was not pinned to the removed input");
+            engine->prepare(document,exe.parent_path(),48000,true,worker);
+            check(engine->effect(1,0)->inputBusInfo().empty(),"Restored effect retained removed sidechain inputs");
+            engine->process(audio.data(),256);
+            check(!engine->takePluginProcessingError(),"Removed sidechain caused a processing error");
+            engine->stopProcessing();
+            engine->captureStates(document);
+            check(document.mixer[1].effects[0].inputRoutes==expected,"Missing sidechain configuration was discarded after rebuild");
+            std::cout<<"CLAP sidechain rebuild isolated="<<isolated<<" removedInputs=2 preservedPort="<<oldPorts[1].id<<std::endl;
+        }
+        std::cout<<"PASS isolated input state: two-to-zero preparation, instrument audio, post-publication guard\n";return;
+    }
+    for(bool offline:{true,false}){
+        auto local=makePlugin(plugin,48000,0,{}),remote=makeRemotePlugin(exe,plugin,48000,0);
+        local->setOfflineRender(offline);remote->setOfflineRender(offline);
+        const auto ports=remote->inputBusInfo();
+        const auto nativePorts=local->inputBusInfo();
+        check(ports.size()==2 && remote->inputBusCount()==2 && nativePorts.size()==ports.size(),"Remote auxiliary input count lost");
+        for(std::size_t i=0;i<ports.size();++i)check(ports[i].id==nativePorts[i].id && ports[i].stableId==nativePorts[i].stableId && ports[i].name==nativePorts[i].name && ports[i].main==nativePorts[i].main && ports[i].channels==2 && ports[i].channels==nativePorts[i].channels,"Remote auxiliary input metadata lost");
+        check(!remote->setAudioInputBus(2,nullptr) && !remote->setAudioInputBus(16,nullptr),"Out-of-range input accepted");
+        constexpr unsigned total=8192;const unsigned sizes[]{32,64,96,128,256};
+        std::vector<float> reference(total*2),actual(total*2),mixed(total*2);std::array<float,512> main{},auxiliary{},bus{};
+        unsigned cursor=0,block=0,omittedAuxiliary=0;
+        while(cursor<total){
+            const unsigned frames=std::min(sizes[block%5],total-cursor);
+            for(unsigned frame=0;frame<frames;++frame){const auto at=cursor+frame;main[frame*2]=float(.1*std::sin(at*.03));main[frame*2+1]=float(-.07*std::cos(at*.021));auxiliary[frame*2]=float(.005*(at%73));auxiliary[frame*2+1]=float(-.003*(at%41));}
+            for(unsigned i=0;i<frames*2;++i)mixed[cursor*2+i]=(block%7!=3?main[i]*.5f:0.f)+(block%5!=2?auxiliary[i]:0.f);
+            if(block%7!=3){local->setAudioInput(main.data());remote->setAudioInput(main.data());}
+            if(block%5!=2){check(local->setAudioInputBus(1,auxiliary.data()) && remote->setAudioInputBus(1,auxiliary.data()),"Auxiliary input refused");}else ++omittedAuxiliary;
+            for(auto *source:{local.get(),remote.get()}){source->setEventProjectFrame(cursor);source->setTransport(120,cursor/24000.,4,4,true,false,0,4);}
+            local->render(reference.data()+cursor*2,int(frames));
+            if(!offline)std::this_thread::sleep_for(std::chrono::milliseconds((frames*1000+47999)/48000+1));
+            remote->render(actual.data()+cursor*2,int(frames));
+            check(!local->takeProcessingError() && !remote->takeProcessingError() && !remote->takeRestartRequest(),"Multi-input processing failed");
+            check(remote->copyOutputBus(0,bus.data(),int(frames)),"Multi-input output bus unavailable");
+            for(unsigned i=0;i<frames*2;++i)check(bus[i]==actual[cursor*2+i],"Multi-input copied output differs");
+            cursor+=frames;++block;
+        }
+        double maximumError=0,oracleError=0,peak=0;
+        for(unsigned i=0;i<actual.size();++i){check(std::isfinite(actual[i]) && std::isfinite(reference[i]),"Multi-input nonfinite audio");const double expected=i<1024?0:reference[i-1024];maximumError=std::max(maximumError,std::abs(double(actual[i])-expected));oracleError=std::max(oracleError,std::abs(double(reference[i])-(i<128?0:mixed[i-128])));peak=std::max(peak,std::abs(double(actual[i])));}
+        std::cout<<"Multi-input "<<(offline?"offline":"realtime")<<" frames="<<total<<" omittedAuxBlocks="<<omittedAuxiliary<<" nativeOracleError="<<oracleError<<" maxError="<<maximumError<<" peak="<<peak<<std::endl;
+        check(omittedAuxiliary && peak>1e-5 && maximumError<=1e-6 && oracleError<=1e-6,"Auxiliary input lost, stale or misaligned across packets");
+    }
+}
+void probeRemoteLatencyAudio(const std::filesystem::path &exe,const std::filesystem::path &plugin,const std::filesystem::path &output){
+    auto check=[](bool okay,const char *message){if(!okay)throw std::runtime_error(message);};
+    std::filesystem::create_directories(output);
+    auto source=makePlugin(plugin,48000,0,{});const auto high=capturePluginState(*source);
+    source->setParameter(0,.25);const auto low=capturePluginState(*source);
+    auto document=demoDocument();document.patterns[0].notes.clear();
+    auto &first=document.channels[0];first.kind="clap";first.asset=pathToUtf8(plugin);first.pluginState=high;first.mixer=1;
+    auto second=first;second.id="latency-second";second.mixer=2;document.channels.push_back(second);
+    for(const auto &channel:document.channels){Note note;note.id=newId();note.channelId=channel.id;note.start=Beat(0);note.duration=Beat(4);note.pitch={PitchBinding::AbsoluteHz,440,{}};note.velocity=.8;document.patterns[0].notes.push_back(note);}
+    nlohmann::json report={{"rate",48000},{"frames",8192},{"cases",nlohmann::json::array()}};
+    for(unsigned profile=0;profile<3;++profile)for(bool effect:{false,true}){
+        const bool isolated=profile!=0,offline=profile!=2;
+        auto graph=document;
+        if(effect)graph.mixer[2].effects.push_back({newId(),pathToUtf8(plugin),low,0,true});
+        else graph.channels[1].pluginState=low;
+        const unsigned expected=effect?(isolated?1216u:192u):(isolated?640u:128u);
+        auto render=[&](unsigned muted){
+            auto take=graph;take.channels[muted].muted=true;
+            auto engine=std::make_unique<AudioEngine>();engine->prepare(take,exe.parent_path(),48000,offline,isolated?exe:std::filesystem::path{});
+            check(engine->latencyFrames()==expected,"Restored graph compensation metadata incorrect");
+            std::vector<float> samples(8192*2);
+            for(unsigned block=0;block<32;++block){
+                if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                engine->process(samples.data()+block*512,256);
+                check(!engine->takePluginProcessingError() && !engine->takePluginRestartRequest(),"Restored latency graph processing failed");
+            }
+            engine->stopProcessing();for(auto value:samples)check(std::isfinite(value),"Latency graph nonfinite audio");return samples;
+        };
+        const auto a=render(1),b=render(0);const double normalization=effect?4:2;
+        unsigned onsetA=8192,onsetB=8192;double maximumError=0,peak=0;
+        for(unsigned i=0;i<a.size();++i){
+            maximumError=std::max(maximumError,std::abs(double(a[i])-normalization*b[i]));peak=std::max(peak,std::abs(double(a[i])));
+            if(std::abs(a[i])>1e-7)onsetA=std::min(onsetA,i/2);
+            if(std::abs(b[i])>1e-7)onsetB=std::min(onsetB,i/2);
+        }
+        const nlohmann::json row={{"hosting",isolated?"isolated":"native"},{"offline",offline},{"graph",effect?"source and restored insert effect":"two restored sources"},{"latencyFrames",expected},{"firstAudibleA",onsetA},{"firstAudibleB",onsetB},{"normalization",normalization},{"maximumError",maximumError},{"peak",peak}};
+        report["cases"].push_back(row);std::ofstream(output/"alignment.json")<<report.dump(2);std::cout<<row.dump()<<std::endl;
+        check(peak>1e-5 && onsetA==expected+1 && onsetB==expected+1,"Restored actual audio latency does not match compensation");
+        check(maximumError<=1e-6,"Restored source/effect signals are not sample aligned");
+    }
+    std::cout<<"PASS actual restored latency: native/isolated offline and isolated realtime source/effect sample alignment\n";
+}
+void probeRemoteInitialLayout(const std::filesystem::path &exe,const std::filesystem::path &plugin){
+    auto check=[](bool okay,const char *message){if(!okay)throw std::runtime_error(message);};
+    auto original=makePlugin(plugin,48000,0,{});
+    check(original->outputBusCount()==2,"Initial layout fixture not stereo pair of buses");
+    const auto oldState=original->saveState();
+    original->setParameter(0,.25);const auto state=capturePluginState(*original);
+    const auto native=encodePluginState(original->saveState());
+    std::array<float,512> audio{},aux{};
+    for(const auto &saved:{state,native}){
+        auto restored=makeRemotePlugin(exe,plugin,48000,0,saved);
+        const auto ports=restored->outputBusInfo();
+        check(ports.size()==3 && ports[0].id==100 && ports[1].id==102 && ports[2].id==101 && ports[2].channels==2,"Restored layout was not published before returning source");
+        check(!restored->takeRestartRequest(),"Inactive state rescan caused a stale rebuild request");
+        restored->setOfflineRender(true);
+        for(unsigned block=0;block<8;++block){restored->render(audio.data(),256);check(!restored->takeProcessingError() && !restored->takeRestartRequest(),"Restored multi-output audio failed or requested stale restart");}
+        check(restored->copyOutputBus(1,aux.data(),256) && std::abs(aux[0]-.3f)<1e-6 && std::abs(aux[1]-.4f)<1e-6,"New output audio identity lost");
+        check(restored->copyOutputBus(2,aux.data(),256) && std::abs(aux[0]-.125f)<1e-6 && std::abs(aux[1]+.25f)<1e-6,"Reordered auxiliary audio identity lost");
+        bool rejected=false;try{restored->loadState(oldState);}catch(const std::exception &error){rejected=std::string(error.what()).find("restored output layout changed")!=std::string::npos;}
+        check(rejected && !restored->copyOutputBus(0,aux.data(),256),"Published source accepted unsafe layout replacement or stale audio");
+    }
+    for(const bool isolated:{false,true}){
+        auto source=isolated?makeRemotePlugin(exe,plugin,48000,0,state):makePlugin(plugin,48000,0,state);
+        source->setOfflineRender(true);
+        const auto latency=source->latencyFrames();
+        check(source->noteOn(1,440,.8),"Port title fixture note rejected");
+        for(unsigned block=0;block<4;++block)source->render(audio.data(),256);
+        for(const bool renamed:{true,false}){
+            source->setParameter(0,renamed?.625:.375);
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            bool updated=false;
+            while(!updated && std::chrono::steady_clock::now()<deadline){
+                source->render(audio.data(),256);
+                source->mainThreadTick();
+                check(!source->takeProcessingError() && !source->takeRestartRequest() && source->latencyFrames()==latency,
+                      "Port title change interrupted the source");
+                const auto in=source->inputBusInfo(),out=source->outputBusInfo();
+                check(in.size()==1 && out.size()==3 && out[0].id==100 && out[1].id==102 && out[2].id==101,
+                      "Port title change altered routing identities");
+                updated=in[0].name==(renamed?"Renamed input":"Main") &&
+                    out[0].name==(renamed?"Renamed output":"Main") && out[1].name==(renamed?"Renamed output":"Additional");
+                if(!updated)std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+            check(updated,"Port title update did not reach the host");
+            check(source->logicalVoices()>0,"Port title update dropped held voices");
+            check(source->copyOutputBus(1,aux.data(),256) && std::abs(aux[0]-.3f)<1e-6,
+                  "Port title update lost auxiliary audio");
+        }
+        for(const double gain:{.6875,.8125,.9375}){
+            auto changed=isolated?makeRemotePlugin(exe,plugin,48000,0,state):makePlugin(plugin,48000,0,state);
+            changed->setOfflineRender(true);
+            const auto oldInputs=changed->inputBusInfo(),oldOutputs=changed->outputBusInfo();
+            changed->setParameter(0,gain);
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            bool requested=false;
+            do {
+                changed->render(audio.data(),256);
+                changed->mainThreadTick();
+                requested=changed->takeRestartRequest();
+                if(!requested)std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }while(!requested && std::chrono::steady_clock::now()<deadline);
+            const auto samePorts=[](const auto &before,const auto &after){
+                return std::equal(before.begin(),before.end(),after.begin(),after.end(),[](const auto &a,const auto &b){
+                    return a.id==b.id && a.name==b.name && a.channels==b.channels &&
+                           a.main==b.main && a.stableId==b.stableId;
+                });
+            };
+            check(requested && samePorts(oldInputs,changed->inputBusInfo()) && samePorts(oldOutputs,changed->outputBusInfo()),
+                  "Misreported CLAP port configuration change did not request restart or published unsafe titles");
+        }
+    }
+    auto document=demoDocument();auto &channel=document.channels[0];channel.kind="clap";channel.asset=pathToUtf8(plugin);channel.pluginState=state;
+    channel.pluginOutputIds={101};channel.pluginOutputRoutes={2};
+    const auto unchanged=document;
+    AudioEngine engine;engine.prepare(document,exe.parent_path(),48000,true,exe);
+    double peak=0;for(unsigned block=0;block<8;++block){engine.process(audio.data(),256);check(!engine.takePluginProcessingError(),"Restored routed engine failed");for(auto value:audio)peak=std::max(peak,std::abs(double(value)));}
+    check(peak>1e-5,"Stable-ID route did not survive restored port growth/reorder");
+    document.mixer[2].muted=true;engine.updateMix(document);
+    for(unsigned block=0;block<8;++block){engine.process(audio.data(),256);check(!engine.takePluginProcessingError(),"Muted restored route processing failed");}
+    for(auto value:audio)check(value==0,"Unassigned new output leaked past muted routed insert");
+    engine.stopProcessing();document.mixer[2].muted=false;check(document==unchanged,"Preparation changed saved routing or notes");
+    auto separated=document;
+    separated.mixer[2].muted=true;
+    auto combined=separated;
+    combined.channels[0].pluginOutputIds.clear();combined.channels[0].pluginOutputRoutes.clear();
+    for(const bool isolated:{false,true}){
+        auto actual=std::make_unique<AudioEngine>(),reference=std::make_unique<AudioEngine>();
+        const auto worker=isolated?exe:std::filesystem::path{};
+        actual->prepare(combined,exe.parent_path(),48000,true,worker);
+        reference->prepare(combined,exe.parent_path(),48000,true,worker);
+        const auto *source=actual->instrument(0);
+        const auto generation=actual->playbackGeneration(),latency=std::uint64_t(actual->latencyFrames());
+        double error=0,peak=0;
+        for(unsigned at=0;at<12288;at+=256){
+            if(at==4096)check(actual->queuePlaybackUpdate(combined,separated),"Could not enable separate output routes during playback");
+            if(at==8192)check(actual->queuePlaybackUpdate(separated,combined),"Could not restore combined output during playback");
+            actual->process(audio.data(),256);reference->process(aux.data(),256);
+            actual->mainThreadTick();
+            check(!actual->takePluginProcessingError() && !actual->takePluginRestartRequest() &&
+                actual->instrument(0)==source && actual->playbackGeneration()==generation &&
+                actual->latencyFrames()==latency && actual->position()==at+256,"Live output mode replaced the source or changed its transport");
+            for(unsigned frame=0;frame<256;++frame){
+                const auto sample=at+frame;
+                const double blend=sample<4096?1.:sample<8192?1.-std::min(1.,double(sample-4096+1)/64):
+                    std::min(1.,double(sample-8192+1)/64);
+                for(unsigned i=2*frame;i<2*frame+2;++i){
+                    peak=std::max(peak,std::abs(double(aux[i])));
+                    error=std::max(error,std::abs(double(audio[i])-blend*aux[i]));
+                }
+            }
+        }
+        check(peak>1e-5 && error<=3e-6 && !actual->playbackUpdatePending(),"Live multi-output transition differed from its PCM reference");
+        std::cout<<"PASS three-output mode switch "<<(isolated?"isolated":"native")<<", 24576 PCM values, max error "<<error<<"\n";
+    }
+    const auto output=std::filesystem::temp_directory_path()/pathFromUtf8("centweave-layout-"+newId()+".cwv");
+    struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code error;std::filesystem::remove(path,error);}} cleanup{output};
+    saveProject(document,output);check(loadProject(output)==document,"Restored layout project roundtrip failed");
+    std::cout<<"PASS isolated initial layout: native/project state, 2-to-3 outputs, stable-ID reorder/routing, new output disabled, post-publication guard and project roundtrip\n";
+}
+void probeRemoteRestart(const std::filesystem::path &exe,const std::filesystem::path &plugin){
+    auto check=[](bool okay,const char *message){if(!okay)throw std::runtime_error(message);};
+    {
+        auto initial=makePlugin(plugin,48000,0,{});
+        initial->setParameter(0,.25);
+        const auto state=capturePluginState(*initial);
+        PluginWorkerAudioClient client(exe,plugin,48000,0,5000,state);
+        auto packet=std::make_unique<worker::RenderRequest>();
+        packet->frames=256;
+        packet->eventCount=4;
+        // Process the first segment with the restored receiver. The gain edit
+        // requests a restart on the next process call, at the note-off edge.
+        packet->events[0]={1,1,0,440,.8};
+        packet->events[1]={0,5,0,.5,0};
+        packet->events[2]={1,2,128,0,0};
+        packet->events[3]={0,5,192,.5,0};
+        check(client.submit(*packet),"Split restart fixture packet rejected");
+        std::array<float,512> audio{};
+        std::uint32_t voices=0;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        for(;;){
+            const auto result=client.wait(audio.data(),voices,5);
+            if(result==PluginWorkerAudioClient::Result::Ready)break;
+            check(result==PluginWorkerAudioClient::Result::Pending && std::chrono::steady_clock::now()<deadline,
+                  "Split restart fixture did not return audio");
+        }
+        check(client.takeRestartRequest() && !voices && client.renderedFrames()==192,
+              "Split restart lost the triggering segment or did not retire the receiver");
+        const auto checkSegment=[&](const auto &samples){
+            return std::any_of(samples.begin(),samples.begin()+256,[](float value){return std::abs(value)>1e-5f;}) &&
+                std::all_of(samples.begin()+384,samples.end(),[](float value){return value==0;});
+        };
+        check(checkSegment(audio),"Restart discarded completed audio or emitted an unsafe suffix");
+        for(std::size_t bus=0;bus<client.outputBusInfo().size();++bus)
+            check(client.copyOutputBus(bus,audio.data(),256) && checkSegment(audio),
+                  "Restart discarded completed bus audio or emitted an unsafe bus suffix");
+    }
+    for(bool offline:{false,true}){
+        auto source=makeRemotePlugin(exe,plugin,48000,0);source->setOfflineRender(offline);
+        check(source->noteOn(1,440,.8),"Restart fixture note rejected");
+        std::array<float,512> audio{};bool notified=false;
+        for(unsigned block=0;block<60 && !notified;++block){
+            source->render(audio.data(),256);
+            check(!source->takeProcessingError(),"Restart notification became processing failure");
+            notified=source->takeRestartRequest();
+            if(!offline)std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        }
+        check(notified && !source->takeRestartRequest(),"Restart notification missing or not consumed");
+        // The triggering block can still be in flight at notification time.
+        // After its bridge window, the suspended instance must be silent.
+        const auto drainBlocks=(source->latencyFrames()+255)/256;
+        for(unsigned block=0;block<12;++block){
+            source->render(audio.data(),256);
+            check(!source->takeProcessingError(),"Pending reconfiguration resumed the old instance");
+            if(block>=drainBlocks)
+                for(auto value:audio)check(value==0,"Pending reconfiguration emitted audio after the bridge drained");
+            if(!offline)std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        }
+        const auto saved=capturePluginState(*source);
+        check(!source->takeRestartRequest(),"Control calls repeated the same restart request");
+        auto restored=makeRemotePlugin(exe,plugin,48000,0,saved);restored->setOfflineRender(offline);
+        const auto parameters=restored->parameters();
+        check(!parameters.empty() && parameters[0].id==0 && std::abs(parameters[0].value-.25)<1e-9,"Restart lost changed state");
+        check(restored->noteOn(2,440,.8),"Rebuilt plugin note rejected");double peak=0;
+        for(unsigned block=0;block<24;++block){
+            restored->render(audio.data(),256);
+            check(!restored->takeProcessingError() && !restored->takeRestartRequest(),"Rebuilt state failed or requested restart again");
+            for(auto value:audio){check(std::isfinite(value),"Rebuilt plugin nonfinite output");peak=std::max(peak,std::abs(double(value)));}
+            if(!offline)std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        }
+        check(peak>1e-5,"Rebuilt plugin remained silent");
+        std::cout<<"PASS isolated restart "<<(offline?"offline":"realtime")<<": notification, gating, changed state and rebuilt audio\n";
+    }
+    auto document=demoDocument();document.channels[0].kind="clap";document.channels[0].asset=pathToUtf8(plugin);
+    const auto output=std::filesystem::temp_directory_path()/pathFromUtf8("centweave-restart-"+newId()+".wav");
+    auto temporary=output;temporary+=".tmp";
+    struct Cleanup {std::filesystem::path output,temporary;~Cleanup(){std::error_code error;std::filesystem::remove(output,error);std::filesystem::remove(temporary,error);}} cleanup{output,temporary};
+    ExportOptions options;options.workerExecutable=exe;options.tailSeconds=0;
+    bool rejected=false;try{exportProject(document,exe.parent_path(),output,nullptr,options);}
+    catch(const std::exception &error){rejected=std::string(error.what()).find("restart during offline export")!=std::string::npos;}
+    check(rejected && !std::filesystem::exists(output) && !std::filesystem::exists(temporary),"Isolated export restart published incomplete audio");
+    std::cout<<"PASS isolated export restart: aborted without final or partial WAV\n";
 }
 void probeRemoteInstrument(const std::filesystem::path &exe,const std::filesystem::path &plugin,bool expectCrash){
     auto check=[](bool value,const char *error){if(!value)throw std::runtime_error(error);};
@@ -202,6 +1376,13 @@ void probeRemoteInstrument(const std::filesystem::path &exe,const std::filesyste
     check(remote->noteOn(7,440,.8) && remote->noteOn(8,442,.8),"Remote note allocation failed");check(remote->logicalVoices()==2,"Remote logical voice count wrong");
     const auto fixtureName=pathToUtf8(plugin.filename());
     if(fixtureName.find("-port")!=std::string::npos){
+        const bool mpe=fixtureName.find("-mpe-port")!=std::string::npos;
+        for(bool brightness:{false,true}){
+            check(remote->supportsMpeMasterExpression(brightness)==mpe,"Remote manager expression confused native notes with MIDI-MPE");
+            check(remote->setMpeMasterExpression(brightness?64./127:0,brightness)==mpe,"Remote manager expression capability not enforced");
+        }
+        check(remote->supportsMpeMasterPitch()==mpe,"Remote MPE master capability confused native expression with MIDI-MPE");
+        check(mpe?remote->setMpeMasterPitch(0):!remote->setMpeMasterPitch(0),"Remote MPE master capability not enforced");
         check(remote->supportsLivePitch() && remote->supportsPressure() && remote->supportsBrightness(),"Remote expression capability missing");
         check(remote->setPressure(7,.25) && remote->setPressure(8,.75) && remote->setBrightness(7,.2) && remote->setBrightness(8,.8),"Remote expression enqueue failed");
         check(!remote->setPressure(99,.5) && !remote->setBrightness(7,2) && !remote->setPressure(0,.5),"Remote invalid expression accepted");
@@ -225,6 +1406,19 @@ void probeRemoteInstrument(const std::filesystem::path &exe,const std::filesyste
     check(restored->latencyFrames()==local->latencyFrames()+PluginRenderPipeline::bridgeLatencyFrames,"Restored worker retained initial latency metadata");
     const auto originalParameters=remote->parameters();check(originalParameters.size()==1 && std::abs(originalParameters[0].value-.25)<1e-5,"Remote parameter edit lost");
     for(auto *instrument:{local.get(),restored.get()}){const auto values=instrument->parameters();check(values.size()==originalParameters.size(),"Remote snapshot parameter count differs");for(std::size_t i=0;i<values.size();++i)check(values[i].id==originalParameters[i].id && std::abs(values[i].value-originalParameters[i].value)<1e-5,"Remote snapshot parameter value differs");}
+    if(local->outputBusCount()==worker::maxOutputBuses){
+        const auto nativePorts=local->outputBusInfo(),restoredPorts=restored->outputBusInfo();
+        check(std::equal(nativePorts.begin(),nativePorts.end(),restoredPorts.begin(),restoredPorts.end(),samePluginPortAtIndex),
+              "Restored worker lost high output IDs");
+        restored->setOfflineRender(true);
+        for(unsigned block=0;block<4;++block)restored->render(audio.data(),256);
+        const auto last=worker::maxOutputBuses-1;
+        check(!restored->takeProcessingError() && restored->copyOutputBus(last,bus.data(),256),
+              "Restored offline worker could not copy its last output");
+        for(unsigned frame=0;frame<256;++frame)
+            check(std::abs(bus[2*frame]-float(last)/100)<1e-7 &&
+                  std::abs(bus[2*frame+1]+float(last)/50)<1e-7,"Offline worker changed the last output's PCM");
+    }
     std::cout<<"Remote IInstrument PASS: notes/pitch/off/panic, bridge latency, buses, portable state\n";
 }
 }
@@ -334,7 +1528,13 @@ void probeRemoteOffline(const std::filesystem::path &exe,const std::filesystem::
         document.automation={{newId(),document.channels[0].id,"plugin:"+std::to_string(found->id),true,false,{{newId(),Beat{},0},{newId(),Beat(1,16),1}}}};
         std::cout<<"Offline automation parameter: "<<found->id<<" "<<found->name<<"\n";
     }
-    auto read=[](const std::filesystem::path &path){SF_INFO info{};auto *file=sf_wchar_open(path.c_str(),SFM_READ,&info);if(!file)throw std::runtime_error("Offline test WAV read failed");struct Close{SNDFILE *file;~Close(){sf_close(file);}}close{file};if(info.channels!=2 || info.samplerate!=48000 || info.frames!=6000)throw std::runtime_error("Offline WAV content length differs");std::vector<float> samples(std::size_t(info.frames)*2);if(sf_readf_float(file,samples.data(),info.frames)!=info.frames)throw std::runtime_error("Offline WAV short read");return samples;};
+    auto read=[](const std::filesystem::path &path){SF_INFO info{};
+#ifdef _WIN32
+        auto *file=sf_wchar_open(path.c_str(),SFM_READ,&info);
+#else
+        auto *file=sf_open(path.c_str(),SFM_READ,&info);
+#endif
+        if(!file)throw std::runtime_error("Offline test WAV read failed");struct Close{SNDFILE *file;~Close(){sf_close(file);}}close{file};if(info.channels!=2 || info.samplerate!=48000 || info.frames!=6000)throw std::runtime_error("Offline WAV content length differs");std::vector<float> samples(std::size_t(info.frames)*2);if(sf_readf_float(file,samples.data(),info.frames)!=info.frames)throw std::runtime_error("Offline WAV short read");return samples;};
     const auto directory=std::filesystem::current_path()/"test-output"/("remote-offline-"+newId());std::filesystem::create_directories(directory);
     ExportOptions options;options.tailSeconds=0;exportProject(document,plugin,directory/"local.wav",nullptr,options);options.workerExecutable=exe;exportProject(document,plugin,directory/"remote.wav",nullptr,options);
     const auto local=read(directory/"local.wav"),remote=read(directory/"remote.wav");double peak=0;
@@ -356,14 +1556,17 @@ void probeRemoteExpressionState(const std::filesystem::path &exe,const std::file
         for(int i=0;i<12;++i){remote->render(audio.data(),256);check(!remote->takeProcessingError(),"Restored expression processing failed");for(float x:audio)peak=std::max(peak,std::abs(double(x)));}
         check(peak>1e-5,"Restored expression instrument silent");};
     check(!remote->supportsLivePitch() && !remote->supportsPressure() && !remote->supportsBrightness(),"Plain MIDI advertised per-note expression");
+    check(remote->midiNoteChannelMask()==0xffffu,"Plain MIDI receiver lost explicit source channels");
     const auto plain=remote->saveState();
     check(remote->noteOn(1,440,.8) && !remote->setPressure(1,.5) && !remote->setBrightness(1,.5),"Plain MIDI expression not rejected locally");audible();
     remote->setParameter(0,.25);const auto mpe=remote->saveState();remote->loadState(mpe);silent();
     check(remote->logicalVoices()==0 && remote->supportsLivePitch() && remote->supportsPressure() && remote->supportsBrightness(),"Restored MPE metadata or voices stale");
     check(!remote->setPressure(1,.5),"State restore retained old note ID");
-    check(remote->noteOn(2,440,.8) && remote->noteOn(3,441,.8),"MPE same-key notes rejected");
+    check(remote->midiNoteChannelMask()==0,"MPE receiver exposed direct-channel routing instead of member allocation");
+    check(remote->noteOnWithMidi(2,440,.8,{0,2}) && remote->noteOnWithMidi(3,441,.8,{0,11}),"MPE same-key performance notes rejected");
     check(remote->setPressure(2,.25) && remote->setPressure(3,.75) && remote->setBrightness(2,.2) && remote->setBrightness(3,.8),"Restored MPE expressions rejected");audible();
     remote->loadState(plain);silent();check(remote->logicalVoices()==0 && !remote->supportsLivePitch() && !remote->supportsPressure() && !remote->supportsBrightness(),"Restored plain MIDI metadata or voices stale");
+    check(remote->midiNoteChannelMask()==0xffffu,"Restored plain MIDI source channels stale");
     check(remote->noteOn(4,440,.8) && !remote->setPressure(4,.5) && !remote->setBrightness(4,.5),"Restored plain MIDI expression accepted");audible();
     remote->loadState(mpe);check(remote->supportsLivePitch() && remote->supportsPressure() && remote->supportsBrightness() && remote->logicalVoices()==0,"Repeated MPE restore failed");
     std::cout<<"Remote expression state PASS: plain MIDI/MPE/plain MIDI, child values, stale IDs, audible rejected-expression recovery\n";

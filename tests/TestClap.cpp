@@ -9,23 +9,53 @@
 #include <algorithm>
 #include <atomic>
 #include <thread>
+#include <chrono>
 #include <array>
 #include <clap/clap.h>
+#include <clap/ext/timer-support.h>
 #include <cmath>
 #include <cstring>
 #include <numbers>
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+#include "EditorLifecycleFixture.h"
+#include <limits>
+static unsigned parameterMetadataFault=0;
+static std::array<unsigned,3> parameterMetadataCalls{};
+extern "C" CLAP_EXPORT unsigned cw_test_parameter_metadata(unsigned fault,unsigned query){
+    if(!query){parameterMetadataFault=fault;parameterMetadataCalls={};return 0;}
+    return query<=3?parameterMetadataCalls[query-1]:0;
+}
+#endif
 static const clap_host_t *testHost = nullptr;
 static std::atomic<unsigned> liveInstances{0},mainThreadDestructions{0},wrongThreadDestructions{0},wrongThreadStops{0};
+static std::atomic<bool> renderGateArmed{false},renderGateEntered{false},renderGateReleased{true};
+// Test-only deterministic in-process render stall. Inert unless explicitly
+// armed; existing plugin classes and descriptors are unchanged.
+extern "C" CLAP_EXPORT unsigned cw_test_render_gate(unsigned action){
+    if(action==1){renderGateEntered.store(false);renderGateReleased.store(false);renderGateArmed.store(true);}
+    if(action==2){renderGateReleased.store(true);renderGateArmed.store(false);}
+    return renderGateEntered.load()?1u:0u;
+}
 extern "C" CLAP_EXPORT unsigned cw_test_lifecycle(unsigned index){
     return index==0?liveInstances.load():index==1?mainThreadDestructions.load():index==2?wrongThreadDestructions.load():wrongThreadStops.load();
 }
 static bool processThreadValid = false;
-#if defined(CW_WORKER_EXPRESSION_STATE_TEST)
+#if defined(CW_WORKER_MULTIINPUT_TEST)
+static unsigned renderPolicy = 536870912, renderMode = CLAP_RENDER_REALTIME;
+#elif defined(CW_WORKER_INPUT_STATE_TEST)
+static unsigned renderPolicy = 1073741824, renderMode = CLAP_RENDER_REALTIME;
+#elif defined(CW_WORKER_LAYOUT_STATE_TEST)
+static unsigned renderPolicy = 262144, renderMode = CLAP_RENDER_REALTIME;
+#elif defined(CW_WORKER_EXPRESSION_STATE_TEST)
 static unsigned renderPolicy = 512|134217728, renderMode = CLAP_RENDER_REALTIME;
 #elif defined(CW_WORKER_NATIVE_PORT_TEST)
 static unsigned renderPolicy = 16777216, renderMode = CLAP_RENDER_REALTIME;
 #elif defined(CW_WORKER_MPE_PORT_TEST)
 static unsigned renderPolicy = 16777216|131072, renderMode = CLAP_RENDER_REALTIME;
+#elif defined(CW_WORKER_MPE_SOURCE_TEST)
+static unsigned renderPolicy = 16777216|131072, renderMode = CLAP_RENDER_REALTIME;
+#elif defined(CW_WORKER_DYNAMIC_MPE_SOURCE_TEST)
+static unsigned renderPolicy = 134217728, renderMode = CLAP_RENDER_REALTIME;
 #elif defined(CW_WORKER_TOUCH_TEST)
 static unsigned renderPolicy = 32768, renderMode = CLAP_RENDER_REALTIME;
 #elif defined(CW_WORKER_EDITS_TEST)
@@ -94,16 +124,59 @@ extern "C" CLAP_EXPORT bool cw_test_dirty() {
 struct TestPlugin {
     const clap_host_t *host;
     clap_plugin_t plugin{};
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+    static constexpr double nativeWithMpeGain = .8125;
+    static constexpr double nativeOnlyGain = .625;
+    static constexpr double separateMpeGain = .875;
+    static constexpr double replacedSeparateMpeGain = .9375;
+    static constexpr double reorderedSeparateMpeGain = .96875;
+    static bool hasSeparateMpePort(double gain) {
+        return gain==separateMpeGain || gain==replacedSeparateMpeGain || gain==reorderedSeparateMpeGain;
+    }
+    double rate = 48000, gain = .75, pendingGain=.75;
+    bool pendingNoteMode=false,active=false,dynamicMono=false,pendingMono=false,reorderedMpeRoute=false;
+    std::array<unsigned,16> nrpnValue=[] {std::array<unsigned,16> v{};v.fill(16383);return v;}();
+    std::array<double,16> toneScale=[] {std::array<double,16> v{};v.fill(1);return v;}();
+    std::array<unsigned,16> relativeValue=[] {std::array<unsigned,16> v{};v.fill(128);return v;}();
+    std::array<double,16> relativeScale=[] {std::array<double,16> v{};v.fill(1);return v;}();
+#else
     double rate = 48000, gain = .5;
+#endif
     bool outputGesture=false;
-    bool reversedAux=false,tripleOutputs=false,manyOutputs=false;
+    bool reversedAux=false,tripleOutputs=false,manyOutputs=false,layoutRestorePending=false;
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+    std::atomic<unsigned> portNameRequest{0};
+    unsigned lastPortNameRequest=0;
+    bool renamedPorts=false,layoutActive=false,allowLiveNameQuery=false;
+    clap_id layoutTimer=CLAP_INVALID_ID;
+    unsigned portConfigurationChange=0;
+#endif
     struct Voice {
         int id = -1, key = 69;
         double phase = 0, hz = 440, velocity = 0;
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+        int sourceChannel=0;
+        double pressure=0,brightness=64./127;
+#elif defined(CW_WORKER_STATE_LATENCY_TEST) && !defined(CW_WORKER_RESTART_TEST)
+        int sourceChannel=0;
+#endif
     };
     std::array<Voice, 128> voices;
     std::array<int,16> bend{},bendRange{},rpnMsb{},rpnLsb{};
+#if defined(CW_WORKER_MPE_SOURCE_TEST) || defined(CW_WORKER_DYNAMIC_MPE_SOURCE_TEST)
+    std::array<double,16> channelVolume=[] {std::array<double,16> values{};values.fill(1);return values;}();
+    std::array<unsigned,16> sourceNrpnMsb{},sourceNrpnLsb{},sourceDataMsb{},sourceDataLsb{};
+    std::array<bool,16> sourceNrpn{};
+#endif
+#ifdef CW_WORKER_STATE_LATENCY_TEST
+    std::array<std::array<float, 128>, 2> delay{};
+    unsigned activeLatency=64;
+#ifndef CW_WORKER_RESTART_TEST
+    std::array<double,16> channelVolume=[] {std::array<double,16> values{};values.fill(1);return values;}();
+#endif
+#else
     std::array<std::array<float, 64>, 2> delay{};
+#endif
     unsigned delayIndex = 0, processCount = 0;
     std::thread::id processingThread;
     bool restartSent = false;
@@ -130,10 +203,30 @@ struct TestPlugin {
     static TestPlugin &self(const clap_plugin_t *p) {
         return *static_cast<TestPlugin *>(p->plugin_data);
     }
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+    static void auditGuiThread(const clap_plugin_t *p){auto &s=self(p);auto *threads=static_cast<const clap_host_thread_check_t *>(s.host->get_extension(s.host,CLAP_EXT_THREAD_CHECK));if(!threads || !threads->is_main_thread(s.host))++editor_fixture::clapWrongThread;}
+#endif
     static clap_process_status process(const clap_plugin_t *p, const clap_process_t *data) {
+        if(renderGateArmed.exchange(false)){renderGateEntered.store(true);while(!renderGateReleased.load())std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         auto &s = self(p);
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+        if(!s.active)return CLAP_PROCESS_ERROR;
+#endif
         s.processingThread=std::this_thread::get_id();
         ++s.processCount;
+#ifdef CW_WORKER_RESTART_TEST
+        // After asking for a rebuild the adapter must stop calling process on
+        // this instance. The changed gain is persisted by the normal state API.
+        if(s.restartSent)return CLAP_PROCESS_ERROR;
+#ifdef CW_WORKER_STATE_LATENCY_TEST
+        // Gain .625 is the mixer fixture: let the dry history fill before requesting restart.
+        const bool restartDue=s.gain==.625?s.processCount>=24:
+            renderMode!=CLAP_RENDER_OFFLINE || s.processCount>=2;
+#else
+        constexpr bool restartDue=true;
+#endif
+        if(restartDue && s.gain!=.25){s.gain=.25;s.restartSent=true;s.host->request_restart(s.host);}
+#endif
 #ifdef CW_WORKER_TRANSPORT_TEST
         const auto *t=data->transport;
         if(!t || t->tsig_num!=7 || t->tsig_denom!=8 || !(t->flags&CLAP_TRANSPORT_IS_PLAYING) || !(t->flags&CLAP_TRANSPORT_IS_LOOP_ACTIVE) || std::abs(t->tempo_inc-.001)>1e-12 || t->loop_start_beats!=4*CLAP_BEATTIME_FACTOR || t->loop_end_beats!=12*CLAP_BEATTIME_FACTOR)return CLAP_PROCESS_ERROR;
@@ -207,21 +300,102 @@ struct TestPlugin {
                 if((h->type==CLAP_EVENT_NOTE_ON || h->type==CLAP_EVENT_NOTE_OFF) && reinterpret_cast<const clap_event_note_t *>(h)->port_index!=expectedPort)return CLAP_PROCESS_ERROR;
                 if(h->type==CLAP_EVENT_NOTE_EXPRESSION && reinterpret_cast<const clap_event_note_expression_t *>(h)->port_index!=expectedPort)return CLAP_PROCESS_ERROR;
             }
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+            if(hasSeparateMpePort(s.gain)){
+                if(h->type==CLAP_EVENT_MIDI){
+                    const auto &event=*reinterpret_cast<const clap_event_midi_t *>(h);
+                    const auto status=event.data[0]&0xf0;
+                    const auto expectedMpePort=s.reorderedMpeRoute?2u:1u;
+                    if((event.port_index!=0 && event.port_index!=expectedMpePort) ||
+                       (event.port_index==0 && status!=0xc0 && (status!=0xb0 || event.data[1]!=7)))
+                        return CLAP_PROCESS_ERROR;
+                }
+                if((h->type==CLAP_EVENT_NOTE_ON || h->type==CLAP_EVENT_NOTE_OFF) &&
+                   reinterpret_cast<const clap_event_note_t *>(h)->port_index!=0)return CLAP_PROCESS_ERROR;
+                if(h->type==CLAP_EVENT_NOTE_EXPRESSION &&
+                   reinterpret_cast<const clap_event_note_expression_t *>(h)->port_index!=0)return CLAP_PROCESS_ERROR;
+            } else
+#endif
             if (renderPolicy & 134217728) {
                 const bool mpe=s.gain<.5;
                 if(mpe && (h->type==CLAP_EVENT_NOTE_ON || h->type==CLAP_EVENT_NOTE_OFF || h->type==CLAP_EVENT_NOTE_EXPRESSION))return CLAP_PROCESS_ERROR;
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                if(s.gain==nativeOnlyGain && (h->type==CLAP_EVENT_MIDI || h->type==CLAP_EVENT_MIDI_SYSEX))
+                    return CLAP_PROCESS_ERROR;
+                if(!mpe && s.gain!=nativeWithMpeGain && h->type==CLAP_EVENT_MIDI){
+                    const auto status=reinterpret_cast<const clap_event_midi_t *>(h)->data[0]&0xf0;
+                    if(status!=0xb0 && status!=0xc0)return CLAP_PROCESS_ERROR;
+                }
+#else
                 if(!mpe && !(renderPolicy&512) && h->type==CLAP_EVENT_MIDI)return CLAP_PROCESS_ERROR;
+#endif
             }
             if (h->type == CLAP_EVENT_MIDI) {
                 auto *m = reinterpret_cast<const clap_event_midi_t *>(h);
                 const int channel=m->data[0]&15,status=m->data[0]&0xf0;
                 if(status==0xb0){
-                    if(m->data[1]==74)observedBrightness[channel]=m->data[2]/127.;
+#if defined(CW_WORKER_MPE_SOURCE_TEST) || defined(CW_WORKER_DYNAMIC_MPE_SOURCE_TEST)
+                    if(m->data[1]==7)s.channelVolume[channel]=m->data[2]/127.;
+                    if(m->data[1]==99){s.sourceNrpnMsb[channel]=m->data[2];s.sourceNrpn[channel]=true;}
+                    if(m->data[1]==98){s.sourceNrpnLsb[channel]=m->data[2];s.sourceNrpn[channel]=true;}
+                    if(m->data[1]==100 || m->data[1]==101)s.sourceNrpn[channel]=false;
+                    if(m->data[1]==6)s.sourceDataMsb[channel]=m->data[2];
+                    if(m->data[1]==38)s.sourceDataLsb[channel]=m->data[2];
+                    if((m->data[1]==6 || m->data[1]==38) && s.sourceNrpn[channel] && s.sourceNrpnMsb[channel]==1 && s.sourceNrpnLsb[channel]==2){
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                        auto &value=s.nrpnValue[channel];value=m->data[1]==6?((value&127)|(unsigned(m->data[2])<<7)):((value&16256)|m->data[2]);s.toneScale[channel]=value/16383.;
+#else
+                        s.gain=(128*s.sourceDataMsb[channel]+s.sourceDataLsb[channel])/16383.;
+#endif
+                    }
+                    if(m->data[1]==120)for(auto &voice:s.voices)if(channel==0 || (voice.id>>8)==channel)voice.id=-1;
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                    if((m->data[1]==96 || m->data[1]==97) && s.sourceNrpn[channel] && s.sourceNrpnMsb[channel]==1 && s.sourceNrpnLsb[channel]==3){auto &value=s.relativeValue[channel];value=m->data[1]==96?std::min(16383u,value+1):(value?value-1:0);s.relativeScale[channel]=value/128.;}
+#endif
+#endif
+#if defined(CW_WORKER_STATE_LATENCY_TEST) && !defined(CW_WORKER_RESTART_TEST)
+                    if(m->data[1]==7)s.channelVolume[channel]=m->data[2]/127.;
+#endif
+                    if(m->data[1]==74){
+                        observedBrightness[channel]=m->data[2]/127.;
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                        for(auto &v:s.voices)if(v.id>=0 && v.sourceChannel==channel)v.brightness=observedBrightness[channel];
+#endif
+                    }
                     if(m->data[1]==101)s.rpnMsb[channel]=m->data[2];
                     if(m->data[1]==100)s.rpnLsb[channel]=m->data[2];
                     if(m->data[1]==6 && channel==0 && s.rpnMsb[channel]==0 && s.rpnLsb[channel]==6)++mpeZoneCount;
                     if(m->data[1]==6 && s.rpnMsb[channel]==0 && s.rpnLsb[channel]==0)s.bendRange[channel]=m->data[2];
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+                } else if(status==0xc0){
+                    const bool expanded=m->data[1]==1;
+                    if(expanded!=s.tripleOutputs){s.gain=expanded?.25:.5;s.host->request_restart(s.host);}
+#endif
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                } else if(status==0xc0){
+                    s.pendingGain=m->data[1]==1?.25:.75;
+                    if(m->data[1]==2){s.pendingGain=.25;s.pendingMono=true;}
+                    // Program 3 replaces the MIDI-MPE port at the same index.
+                    if(m->data[1]==3)s.pendingGain=.375;
+                    // Program 4 withdraws raw MIDI without replacing the native port.
+                    if(m->data[1]==4)s.pendingGain=nativeOnlyGain;
+                    // Program 5 replaces only the separately declared MPE input.
+                    if(m->data[1]==5 && hasSeparateMpePort(s.gain))s.pendingGain=replacedSeparateMpeGain;
+                    // Program 6 swaps two MPE inputs without changing their IDs.
+                    if(m->data[1]==6 && s.gain==replacedSeparateMpeGain)s.pendingGain=reorderedSeparateMpeGain;
+                    const bool portReplaced=((s.pendingGain==.375)!=(s.gain==.375)) ||
+                        ((s.pendingGain==replacedSeparateMpeGain)!=(s.gain==replacedSeparateMpeGain)) ||
+                        ((s.pendingGain==reorderedSeparateMpeGain)!=(s.gain==reorderedSeparateMpeGain));
+                    const bool dialectsChanged=(s.pendingGain<.5)!=(s.gain<.5) ||
+                        (s.pendingGain==nativeOnlyGain)!=(s.gain==nativeOnlyGain) ||
+                        (s.pendingGain==nativeWithMpeGain)!=(s.gain==nativeWithMpeGain) ||
+                        hasSeparateMpePort(s.pendingGain)!=hasSeparateMpePort(s.gain);
+                    if(dialectsChanged || portReplaced){s.pendingNoteMode=true;s.host->request_restart(s.host);}else s.gain=s.pendingGain;
+#endif
                 } else if(status==0xd0){observedPressure[channel]=m->data[1]/127.;
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                    for(auto &v:s.voices)if(v.id>=0 && v.sourceChannel==channel)v.pressure=observedPressure[channel];
+#endif
                 } else if(status==0xe0){
                     s.bend[channel]=(m->data[1]|(m->data[2]<<7))-8192;
                     for(auto &v:s.voices)if(v.id>=0 && (v.id>>8)==channel)
@@ -229,7 +403,11 @@ struct TestPlugin {
                 } else {
                     const bool on=status==0x90 && m->data[2]!=0;
                     const int id=(channel<<8)|m->data[1];
-                    if(on){for(auto &v:s.voices)if(v.id<0){v={id,m->data[1],0,440*std::exp2((m->data[1]-69+s.bend[channel]*s.bendRange[channel]/8192.)/12.),m->data[2]/127.};break;}}
+                    if(on){for(auto &v:s.voices)if(v.id<0){v={id,m->data[1],0,440*std::exp2((m->data[1]-69+s.bend[channel]*s.bendRange[channel]/8192.)/12.),m->data[2]/127.};
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                        v.sourceChannel=channel;
+#endif
+                        break;}}
                     else if(status==0x80 || status==0x90)for(auto &v:s.voices)if(v.id==id)v.id=-1;
                 }
                 observedMpeHz={};for(const auto &v:s.voices)if(v.id>=0)observedMpeHz[v.id>>8]=v.hz;
@@ -239,6 +417,9 @@ struct TestPlugin {
                     if (v.id < 0) {
                         v = {n->note_id, n->key, 0, 440 * std::exp2((n->key - 69) / 12.),
                              n->velocity};
+#if defined(CW_WORKER_DYNAMIC_MPE_SOURCE_TEST) || (defined(CW_WORKER_STATE_LATENCY_TEST) && !defined(CW_WORKER_RESTART_TEST))
+                        v.sourceChannel=n->channel;
+#endif
                         break;
                     }
             } else if (h->type == CLAP_EVENT_NOTE_OFF) {
@@ -250,6 +431,12 @@ struct TestPlugin {
                 auto *n = reinterpret_cast<const clap_event_note_expression_t *>(h);
                 if(n->expression_id==CLAP_NOTE_EXPRESSION_BRIGHTNESS && n->note_id>=0 && n->note_id<16)observedBrightness[n->note_id]=n->value;
                 if(n->expression_id==CLAP_NOTE_EXPRESSION_PRESSURE && n->note_id>=0 && n->note_id<16)observedPressure[n->note_id]=n->value;
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                for(auto &v:s.voices)if(v.id==n->note_id){
+                    if(n->expression_id==CLAP_NOTE_EXPRESSION_PRESSURE)v.pressure=n->value;
+                    if(n->expression_id==CLAP_NOTE_EXPRESSION_BRIGHTNESS)v.brightness=n->value;
+                }
+#endif
                 if(n->expression_id==CLAP_NOTE_EXPRESSION_TUNING)
                 for (auto &v : s.voices)
                     if (v.id == n->note_id)
@@ -279,7 +466,15 @@ struct TestPlugin {
             double x = 0;
             for (auto &v : s.voices)
                 if (v.id >= 0) {
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                    x += std::sin(v.phase)*v.velocity*.2*s.channelVolume[v.sourceChannel]*s.toneScale[v.sourceChannel]*s.relativeScale[v.sourceChannel]*(1+v.pressure)*(1+v.brightness-64./127)*(s.gain<.5?s.channelVolume[0]*s.toneScale[0]*s.relativeScale[0]:1);
+#elif defined(CW_WORKER_MPE_SOURCE_TEST)
+                    x += std::sin(v.phase)*v.velocity*.2*s.channelVolume[0]*s.channelVolume[v.id>>8];
+#elif defined(CW_WORKER_STATE_LATENCY_TEST) && !defined(CW_WORKER_RESTART_TEST)
+                    x += std::sin(v.phase)*v.velocity*.2*s.channelVolume[v.sourceChannel];
+#else
                     x += std::sin(v.phase) * v.velocity * .2;
+#endif
                     v.phase += 2 * std::numbers::pi * v.hz / s.rate;
                 }
             if ((renderPolicy & 33554432) && (data->audio_outputs_count != 1 ||
@@ -299,47 +494,146 @@ struct TestPlugin {
                 if(s.reversedAux)for(int ch=0;ch<2;++ch)std::swap(data->audio_outputs[1].data32[ch][i],data->audio_outputs[2].data32[ch][i]);
             }
             for(std::uint32_t output=3;output<data->audio_outputs_count;++output){data->audio_outputs[output].data32[0][i]=float(output)/100;data->audio_outputs[output].data32[1][i]=-float(output)/50;}
+#ifdef CW_WORKER_STATE_LATENCY_TEST
+            s.delayIndex = (s.delayIndex + 1) % s.activeLatency;
+#else
             s.delayIndex = (s.delayIndex + 1) % 64;
+#endif
         }
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+        const unsigned portName=s.gain==.625?1u:s.gain==.375?2u:
+            s.gain==.6875?3u:s.gain==.8125?4u:s.gain==.9375?5u:0u;
+        if(portName && portName!=s.lastPortNameRequest){
+            s.lastPortNameRequest=portName;
+            s.portNameRequest.store(portName,std::memory_order_release);
+            s.host->request_callback(s.host);
+        }
+#endif
         return CLAP_PROCESS_CONTINUE;
     }
     static const void *extension(const clap_plugin_t *, const char *id) {
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+        static const clap_plugin_timer_support_t timers{
+            [](const clap_plugin_t *p,clap_id id){
+                auto &ports=self(p);
+                const auto *threads=static_cast<const clap_host_thread_check_t *>(ports.host->get_extension(ports.host,CLAP_EXT_THREAD_CHECK));
+                const auto *owner=static_cast<const clap_host_timer_support_t *>(ports.host->get_extension(ports.host,CLAP_EXT_TIMER_SUPPORT));
+                if(id!=ports.layoutTimer || !threads || !threads->is_main_thread(ports.host) ||
+                   !owner || !owner->unregister_timer(ports.host,id))return;
+                ports.layoutTimer=CLAP_INVALID_ID;
+                if(const auto request=ports.portNameRequest.exchange(0,std::memory_order_acq_rel)){
+                    ports.renamedPorts=request!=2;
+                    ports.allowLiveNameQuery=true;
+                    ports.portConfigurationChange=request;
+                    const auto *audio=static_cast<const clap_host_audio_ports_t *>(ports.host->get_extension(ports.host,CLAP_EXT_AUDIO_PORTS));
+                    if(audio)audio->rescan(ports.host,CLAP_AUDIO_PORTS_RESCAN_NAMES);
+                }
+            }
+        };
+        if(!std::strcmp(id,CLAP_EXT_TIMER_SUPPORT))return &timers;
+#endif
         static const clap_plugin_audio_ports_t audio{
-            [](const clap_plugin_t *p, bool input) -> std::uint32_t { return input && (renderPolicy&1073741824)?(self(p).gain<.5?0:2):input && (renderPolicy&536870912)?2:!input && self(p).manyOutputs?16:!input && self(p).tripleOutputs?3:!input && (renderPolicy&262144)?2:1; },
+            [](const clap_plugin_t *p, bool input) -> std::uint32_t {
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+                if(self(p).layoutActive && !self(p).allowLiveNameQuery)return 0;
+#endif
+                return input && (renderPolicy&1073741824)?(self(p).gain<.5?0:2):input && (renderPolicy&536870912)?2:!input && self(p).manyOutputs?32:!input && self(p).tripleOutputs?3:!input && (renderPolicy&262144)?2:1;
+            },
             [](const clap_plugin_t *p, std::uint32_t i, bool input, clap_audio_port_info_t *info) {
-                if (i >= (input && (renderPolicy&1073741824)?(self(p).gain<.5?0u:2u):input && (renderPolicy&536870912)?2u:!input && self(p).manyOutputs?16u:!input && self(p).tripleOutputs?3u:!input && (renderPolicy&262144)?2u:1u))
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+                if(self(p).layoutActive && !self(p).allowLiveNameQuery)return false;
+#endif
+                if (i >= (input && (renderPolicy&1073741824)?(self(p).gain<.5?0u:2u):input && (renderPolicy&536870912)?2u:!input && self(p).manyOutputs?32u:!input && self(p).tripleOutputs?3u:!input && (renderPolicy&262144)?2u:1u))
                     return false;
                 *info = {};
                 const auto identity=!input && self(p).tripleOutputs && self(p).reversedAux && i>0?3-i:i;
                 info->id = 100+identity;
                 std::strcpy(info->name,identity==0?"Main":identity==1?"Auxiliary":"Additional");
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+                if(self(p).renamedPorts)std::strcpy(info->name,input?"Renamed input":"Renamed output");
+#endif
                 info->flags = i?0:CLAP_AUDIO_PORT_IS_MAIN;
                 if(input && i==1 && (renderPolicy&2147483648u))info->flags=CLAP_AUDIO_PORT_IS_MAIN;
                 info->channel_count = 2;
                 info->port_type = CLAP_PORT_STEREO;
                 info->in_place_pair = 0;
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+                if(!input && i==0){
+                    if(self(p).portConfigurationChange==3)info->flags|=CLAP_AUDIO_PORT_SUPPORTS_64BITS;
+                    if(self(p).portConfigurationChange==4)info->port_type=nullptr;
+                    if(self(p).portConfigurationChange==5)info->in_place_pair=CLAP_INVALID_ID;
+                }
+#endif
                 if ((renderPolicy & 33554432) && self(p).gain < .5) {
                     info->id = 200 + identity;
                     info->channel_count = 1;
                     info->port_type = CLAP_PORT_MONO;
                 }
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                if(self(p).dynamicMono){info->channel_count=1;info->port_type=CLAP_PORT_MONO;}
+#endif
                 return true;
             }};
         static const clap_plugin_note_ports_t notes{
-            [](const clap_plugin_t *, bool input) -> std::uint32_t { return input ? ((renderPolicy&(16777216|67108864))?2:1) : 0; },
+            []([[maybe_unused]] const clap_plugin_t *p, bool input) -> std::uint32_t {
+                if(!input)return 0;
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                if(hasSeparateMpePort(self(p).gain))return self(p).gain==separateMpeGain?2:3;
+#endif
+                return (renderPolicy&(16777216|67108864))?2:1;
+            },
             [](const clap_plugin_t *p, std::uint32_t i, bool input, clap_note_port_info_t *info) {
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                if(!input || self(p).active)return false; // Full scans require deactivation.
+                const auto gain=self(p).gain;
+                if(i>0 && i<(gain==separateMpeGain?2u:3u) && hasSeparateMpePort(gain)){
+                    *info={};
+                    const unsigned selectedPort=gain==reorderedSeparateMpeGain?2u:1u;
+                    info->id=gain==separateMpeGain?91u:(i==selectedPort?101u:102u);
+                    info->supported_dialects=info->preferred_dialect=CLAP_NOTE_DIALECT_MIDI_MPE;
+                    return true;
+                }
+#endif
                 if (i>=((renderPolicy&(16777216|67108864))?2u:1u) || !input)
                     return false;
                 *info = {};
                 info->id = 90+i;
+#ifdef CW_WORKER_MPE_PORT_TEST
+                std::strcpy(info->name,i==0?"MIDI 2 input":"MIDI-MPE input");
+#endif
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                if(self(p).gain==.375)info->id+=10;
+#endif
                 if((renderPolicy&67108864) && i!=(self(p).gain<.5?1u:0u)){info->supported_dialects=info->preferred_dialect=CLAP_NOTE_DIALECT_MIDI2;return true;}
                 if((renderPolicy&16777216) && i==0){info->supported_dialects=info->preferred_dialect=CLAP_NOTE_DIALECT_MIDI2;return true;}
                 info->supported_dialects = info->preferred_dialect = ((renderPolicy & 131072) || ((renderPolicy & 134217728) && self(p).gain<.5)) ? CLAP_NOTE_DIALECT_MIDI_MPE : (renderPolicy & 512) ? CLAP_NOTE_DIALECT_MIDI : CLAP_NOTE_DIALECT_CLAP;
+#if defined(CW_WORKER_LAYOUT_STATE_TEST) || (defined(CW_WORKER_STATE_LATENCY_TEST) && !defined(CW_WORKER_RESTART_TEST))
+                info->supported_dialects|=CLAP_NOTE_DIALECT_MIDI;
+#endif
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+                if(gain>=.5){
+                    info->supported_dialects=CLAP_NOTE_DIALECT_CLAP;
+                    info->preferred_dialect=CLAP_NOTE_DIALECT_CLAP;
+                    if(gain==nativeWithMpeGain)info->supported_dialects|=CLAP_NOTE_DIALECT_MIDI_MPE;
+                    else if(gain!=nativeOnlyGain)info->supported_dialects|=CLAP_NOTE_DIALECT_MIDI;
+                }
+#endif
                 return true;
             }};
         static const clap_plugin_params_t params{
-            [](const clap_plugin_t *) -> std::uint32_t { return 1; },
+            [](const clap_plugin_t *p) -> std::uint32_t {
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);++parameterMetadataCalls[0];
+                if(parameterMetadataFault==1)return 8193; // One more than the host inventory limit.
+                if(parameterMetadataFault==2)return UINT32_MAX;
+#endif
+                return 1;
+            },
             [](const clap_plugin_t *p, std::uint32_t i, clap_param_info_t *info) {
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);++parameterMetadataCalls[1];
+                if(parameterMetadataFault==3)return false;
+#endif
                 if (i)
                     return false;
                 *info = {};
@@ -351,12 +645,26 @@ struct TestPlugin {
                 if(renderPolicy&4096)info->min_value=-20;
                 info->default_value = .5;
                 if (renderPolicy & 2048) info->flags |= CLAP_PARAM_REQUIRES_PROCESS;
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                if(parameterMetadataFault==4)info->id=CLAP_INVALID_ID;
+                if(parameterMetadataFault==5)info->min_value=std::numeric_limits<double>::quiet_NaN();
+                if(parameterMetadataFault==6)std::fill(std::begin(info->name),std::end(info->name),'x');
+                if(parameterMetadataFault==7)info->default_value=2;
+#endif
                 return true;
             },
             [](const clap_plugin_t *p, clap_id id, double *v) {
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);++parameterMetadataCalls[2];
+                if(parameterMetadataFault==8)return false;
+#endif
                 if (id)
                     return false;
                 *v = self(p).gain;
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                if(parameterMetadataFault==9)*v=std::numeric_limits<double>::quiet_NaN();
+                if(parameterMetadataFault==10)*v=2;
+#endif
                 return true;
             },
             nullptr,
@@ -382,24 +690,88 @@ struct TestPlugin {
                 if (s->read(s, &gain, sizeof(gain)) != sizeof(gain) || !std::isfinite(gain) || gain < 0 || gain > 1)
                     return false;
                 self(p).gain = gain;
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+                self(p).layoutRestorePending=true;
+#endif
+#ifdef CW_WORKER_INPUT_STATE_TEST
+                auto *ports=static_cast<const clap_host_audio_ports_t *>(self(p).host->get_extension(self(p).host,CLAP_EXT_AUDIO_PORTS));
+                if(ports)ports->rescan(self(p).host,CLAP_AUDIO_PORTS_RESCAN_LIST);
+#endif
                 return true;
             }};
 #ifdef CW_WORKER_GUI_TEST
         static const clap_plugin_gui_t gui{
             [](const clap_plugin_t *,const char *api,bool floating){return api && !std::strcmp(api,CLAP_WINDOW_API_WIN32) && !floating;},
             [](const clap_plugin_t *,const char **api,bool *floating){*api=CLAP_WINDOW_API_WIN32;*floating=false;return true;},
-            [](const clap_plugin_t *,const char *,bool){return true;},
-            [](const clap_plugin_t *p){auto &s=self(p);if(s.guiWindow)DestroyWindow(s.guiWindow);s.guiWindow=nullptr;s.guiParent=nullptr;},
-            [](const clap_plugin_t *,double){return true;},
-            [](const clap_plugin_t *p,std::uint32_t *width,std::uint32_t *height){*width=self(p).guiWidth;*height=self(p).guiHeight;return true;},
+            [](const clap_plugin_t *p,const char *,bool){
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);
+                if(editor_fixture::fault==5){auto &s=self(p);auto *g=static_cast<const clap_host_gui_t *>(s.host->get_extension(s.host,CLAP_EXT_GUI));g->request_resize(s.host,900,500);g->request_hide(s.host);g->closed(s.host,true);return false;}
+                self(p).guiWidth=640;self(p).guiHeight=320;
+                if(editor_fixture::fault==1)return false;++editor_fixture::created;
+#endif
+                return true;},
+            [](const clap_plugin_t *p){auto &s=self(p);if(s.guiWindow)DestroyWindow(s.guiWindow);s.guiWindow=nullptr;s.guiParent=nullptr;
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);
+                if(editor_fixture::clapMode&256){auto *g=static_cast<const clap_host_gui_t *>(s.host->get_extension(s.host,CLAP_EXT_GUI));editor_fixture::clapDestroyAccept=unsigned(g->request_resize(s.host,950,550))|(unsigned(g->request_show(s.host))<<1)|(unsigned(g->request_hide(s.host))<<2);g->closed(s.host,true);}
+                ++editor_fixture::destroyed;
+#endif
+            },
+            [](const clap_plugin_t *p,double scale){
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);++editor_fixture::clapScaleCalls;if((editor_fixture::clapMode&512) && !editor_fixture::clapScaleRejected){editor_fixture::clapScaleRejected=true;return false;}editor_fixture::clapAcceptedScale=unsigned(scale*1000);
+                if(editor_fixture::clapMode&1024){auto &s=self(p);auto *g=static_cast<const clap_host_gui_t *>(s.host->get_extension(s.host,CLAP_EXT_GUI));if(g->request_resize(s.host,760,380)){s.guiWidth=760;s.guiHeight=380;}}
+                if(editor_fixture::clapMode&4096){
+                    const auto &s=self(p);
+                    const auto *hostGui=static_cast<const clap_host_gui_t *>(s.host->get_extension(s.host,CLAP_EXT_GUI));
+                    // The plugin still reports its current viewport while its new size is queued.
+                    return hostGui->request_resize(s.host,760,380);
+                }
+#endif
+                return true;},
+            [](const clap_plugin_t *p,std::uint32_t *width,std::uint32_t *height){
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);
+                if(editor_fixture::fault==2)return false;
+#endif
+                *width=self(p).guiWidth;*height=self(p).guiHeight;return true;},
             [](const clap_plugin_t *){return true;},
-            [](const clap_plugin_t *,clap_gui_resize_hints_t *hints){*hints={true,true,false,0,0};return true;},
-            [](const clap_plugin_t *,std::uint32_t *width,std::uint32_t *height){*width=std::clamp(*width,320u,1200u);*height=std::clamp(*height,200u,800u);return true;},
-            [](const clap_plugin_t *p,std::uint32_t width,std::uint32_t height){auto &s=self(p);s.guiWidth=width;s.guiHeight=height;if(s.guiWindow)SetWindowPos(s.guiWindow,nullptr,0,0,width,height,SWP_NOZORDER|SWP_NOACTIVATE);return true;},
-            [](const clap_plugin_t *p,const clap_window_t *window){auto &s=self(p);s.guiParent=static_cast<HWND>(window->win32);WNDCLASSW cls{};cls.lpfnWndProc=guiProc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"CentweaveWorkerGuiFixture";RegisterClassW(&cls);s.guiWindow=CreateWindowExW(0,cls.lpszClassName,L"Worker editor fixture",WS_CHILD|WS_VISIBLE,0,0,s.guiWidth,s.guiHeight,s.guiParent,nullptr,cls.hInstance,&s);return s.guiWindow!=nullptr;},
+            [](const clap_plugin_t *,clap_gui_resize_hints_t *hints){*hints={true,true,false,0,0};
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                const auto mode=editor_fixture::clapMode;if(mode&1)hints->can_resize_vertically=false;if(mode&2)hints->can_resize_horizontally=false;if(mode&4){hints->preserve_aspect_ratio=true;hints->aspect_ratio_width=16;hints->aspect_ratio_height=9;}if(mode&8)hints->can_resize_horizontally=hints->can_resize_vertically=false;
+#endif
+                return true;},
+            [](const clap_plugin_t *,std::uint32_t *width,std::uint32_t *height){*width=std::clamp(*width,320u,1200u);*height=std::clamp(*height,200u,800u);
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                if(editor_fixture::clapMode&16)++*width;
+#endif
+                return true;},
+            [](const clap_plugin_t *p,std::uint32_t width,std::uint32_t height){auto &s=self(p);
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);++editor_fixture::clapSetCalls;if((editor_fixture::clapMode&32) && !editor_fixture::clapSetRejected){editor_fixture::clapSetRejected=true;return false;}
+#endif
+                s.guiWidth=width;s.guiHeight=height;if(s.guiWindow)SetWindowPos(s.guiWindow,nullptr,0,0,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                if(!editor_fixture::clapReentrySent && (editor_fixture::clapMode&(64|2048))){editor_fixture::clapReentrySent=true;if(editor_fixture::clapMode&64){auto *g=static_cast<const clap_host_gui_t *>(s.host->get_extension(s.host,CLAP_EXT_GUI));if(g->request_resize(s.host,width+16,height+8)){s.guiWidth=width+16;s.guiHeight=height+8;}}if(editor_fixture::clapMode&2048){RECT outer{};GetWindowRect(s.guiParent,&outer);SendMessageW(s.guiParent,WM_DPICHANGED,MAKELONG(144,144),reinterpret_cast<LPARAM>(&outer));}}
+#endif
+                return true;},
+            [](const clap_plugin_t *p,const clap_window_t *window){auto &s=self(p);s.guiParent=static_cast<HWND>(window->win32);
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                editor_fixture::parent=s.guiParent;if(IsWindowVisible(s.guiParent))++editor_fixture::visibleAtAttach;
+                if(editor_fixture::fault==3)return false;
+#endif
+                WNDCLASSW cls{};cls.lpfnWndProc=guiProc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"CentweaveWorkerGuiFixture";RegisterClassW(&cls);s.guiWindow=CreateWindowExW(0,cls.lpszClassName,L"Worker editor fixture",WS_CHILD|WS_VISIBLE,0,0,s.guiWidth,s.guiHeight,s.guiParent,nullptr,cls.hInstance,&s);return s.guiWindow!=nullptr;},
             [](const clap_plugin_t *,const clap_window_t *){return false;},
             [](const clap_plugin_t *,const char *){},
-            [](const clap_plugin_t *p){auto &s=self(p);if(!s.guiWindow)return false;ShowWindow(s.guiWindow,SW_SHOW);return SetTimer(s.guiWindow,1,50,nullptr)!=0;},
+            [](const clap_plugin_t *p){auto &s=self(p);if(!s.guiWindow)return false;
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                if(editor_fixture::fault==4)return false;
+                ShowWindow(s.guiWindow,SW_SHOW);return true;
+#else
+                ShowWindow(s.guiWindow,SW_SHOW);return SetTimer(s.guiWindow,1,50,nullptr)!=0;
+#endif
+            },
             [](const clap_plugin_t *p){auto &s=self(p);s.guiHideSeen=true;if(s.guiWindow){KillTimer(s.guiWindow,1);ShowWindow(s.guiWindow,SW_HIDE);}return true;}
         };
         if(!std::strcmp(id,CLAP_EXT_GUI))return &gui;
@@ -409,7 +781,7 @@ struct TestPlugin {
         static const clap_plugin_latency_t latency{
             [](const clap_plugin_t *p) -> std::uint32_t {
 #ifdef CW_WORKER_STATE_LATENCY_TEST
-                return self(p).gain<.5?128:64; // Metadata-only fixture; no audio rendered after restore.
+                return self(p).activeLatency; // Matches the prepared audio delay above.
 #else
                 return 64;
 #endif
@@ -438,8 +810,25 @@ struct TestPlugin {
         ++liveInstances;
         plugin.desc = d;
         plugin.plugin_data = this;
-        plugin.init = [](const clap_plugin_t *) { return true; };
+        plugin.init = [](const clap_plugin_t *p) {
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+            editor_fixture::clapPlugin=p;
+            editor_fixture::clapAction=[](unsigned action,unsigned value)->std::uintptr_t{
+                auto *plugin=static_cast<const clap_plugin_t *>(editor_fixture::clapPlugin);if(!plugin)return 0;auto &s=self(plugin);auto *g=static_cast<const clap_host_gui_t *>(s.host->get_extension(s.host,CLAP_EXT_GUI));if(!g)return 0;
+                switch(action){case 20:{const auto width=value&65535,height=value>>16;const bool accepted=g->request_resize(s.host,width,height);if(accepted){s.guiWidth=width;s.guiHeight=height;}return accepted;}
+                    case 21:return g->request_show(s.host);case 22:return g->request_hide(s.host);case 23:g->closed(s.host,value!=0);return 1;case 24:g->resize_hints_changed(s.host);return 1;
+                    case 25:return s.guiWidth|(s.guiHeight<<16);case 26:editor_fixture::clapMode=value;editor_fixture::clapSetRejected=editor_fixture::clapScaleRejected=editor_fixture::clapReentrySent=false;return 0;
+                    case 27:return editor_fixture::clapSetCalls;case 28:return editor_fixture::clapScaleCalls;case 29:return editor_fixture::clapAcceptedScale;case 30:return editor_fixture::clapDestroyAccept;case 32:return editor_fixture::clapWrongThread;
+                    // Producer-only path: do not mutate the fixture GUI model.
+                    case 34:return g->request_resize(s.host,value&65535,value>>16);
+                    default:return 0;}
+            };
+#endif
+            return true; };
         plugin.destroy = [](const clap_plugin_t *p) {
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+            if(editor_fixture::clapPlugin==p){editor_fixture::clapPlugin=nullptr;editor_fixture::clapAction=nullptr;}
+#endif
             auto &instance=self(p);
             auto *threads=static_cast<const clap_host_thread_check_t *>(instance.host->get_extension(instance.host,CLAP_EXT_THREAD_CHECK));
             if(threads && threads->is_main_thread(instance.host))++mainThreadDestructions;
@@ -449,11 +838,47 @@ struct TestPlugin {
         };
         plugin.activate = [](const clap_plugin_t *p, double sr, std::uint32_t, std::uint32_t) {
             self(p).rate = sr;
-            auto *latency = static_cast<const clap_host_latency_t *>(testHost->get_extension(testHost, CLAP_EXT_LATENCY));
-            if (latency) latency->changed(testHost);
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+            auto &layout=self(p);
+            layout.layoutActive=true;
+            if(layout.layoutRestorePending){
+                layout.layoutRestorePending=false;
+                layout.tripleOutputs=layout.reversedAux=layout.gain<.5;
+                const auto *ports=static_cast<const clap_host_audio_ports_t *>(layout.host->get_extension(layout.host,CLAP_EXT_AUDIO_PORTS));
+                if(ports)ports->rescan(layout.host,CLAP_AUDIO_PORTS_RESCAN_LIST);
+            }
+#endif
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+            auto *threads=static_cast<const clap_host_thread_check_t *>(self(p).host->get_extension(self(p).host,CLAP_EXT_THREAD_CHECK));if(!threads || !threads->is_main_thread(self(p).host))return false;self(p).active=true;
+#endif
+#ifdef CW_WORKER_STATE_LATENCY_TEST
+            // Parameter changes request rebuilding; the prepared DSP latency
+            // changes only at activation, never in the middle of a live block.
+            self(p).activeLatency=self(p).gain<.5?128:64;
+            self(p).delay={};self(p).delayIndex=0;
+#ifdef CW_WORKER_RESTART_TEST
+            self(p).restartSent=false;
+#endif
+#endif
+            const auto *host=self(p).host;
+            auto *latency=static_cast<const clap_host_latency_t *>(host->get_extension(host,CLAP_EXT_LATENCY));
+            if(latency)latency->changed(host);
             return true;
         };
-        plugin.deactivate = [](const clap_plugin_t *) {};
+        plugin.deactivate = [](const clap_plugin_t *p) {
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+            self(p).layoutActive=self(p).allowLiveNameQuery=false;
+#endif
+#ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
+            auto &s=self(p);s.active=false;
+            if(s.pendingNoteMode){
+                s.reorderedMpeRoute=s.gain==replacedSeparateMpeGain && s.pendingGain==reorderedSeparateMpeGain;
+                s.gain=s.pendingGain;s.dynamicMono=s.pendingMono;s.pendingNoteMode=false;
+                auto *ports=static_cast<const clap_host_note_ports_t *>(s.host->get_extension(s.host,CLAP_EXT_NOTE_PORTS));
+                if(ports)ports->rescan(s.host,CLAP_NOTE_PORTS_RESCAN_ALL);
+            }
+#endif
+        };
         plugin.start_processing = [](const clap_plugin_t *p) {
             if (renderPolicy & 256) self(p).host->request_restart(self(p).host);
             return !(renderPolicy & 128);
@@ -487,6 +912,13 @@ struct TestPlugin {
 #endif
         plugin.get_extension = extension;
         plugin.on_main_thread = [](const clap_plugin_t *p) {
+#ifdef CW_WORKER_LAYOUT_STATE_TEST
+            auto &ports=self(p);
+            if(ports.portNameRequest.load(std::memory_order_acquire) && ports.layoutTimer==CLAP_INVALID_ID){
+                const auto *timers=static_cast<const clap_host_timer_support_t *>(ports.host->get_extension(ports.host,CLAP_EXT_TIMER_SUPPORT));
+                if(timers)timers->register_timer(ports.host,20,&ports.layoutTimer);
+            }
+#endif
 #ifdef CW_WORKER_MAIN_STALL_TEST
             auto &s=self(p);auto *check=static_cast<const clap_host_thread_check_t *>(s.host->get_extension(s.host,CLAP_EXT_THREAD_CHECK));
             s.mainThreadValid.store(check && check->is_main_thread(s.host));s.mainStalled.store(true);Sleep(300);s.mainStalled.store(false);

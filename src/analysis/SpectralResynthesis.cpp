@@ -42,6 +42,7 @@ SampleAsset resynthesizeSpectrum(const SampleAsset &sample,const SpectralResynth
     if(s.fftSize<256 || s.fftSize>65536 || (s.fftSize&(s.fftSize-1)) || !std::isfinite(s.startSeconds) || s.startSeconds<0 || s.startSeconds>=double(sample.frames())/sample.sampleRate || !std::isfinite(s.durationSeconds) || s.durationSeconds<=0 || s.durationSeconds>600 || !std::isfinite(s.lowerHz) || s.lowerHz<0 || !std::isfinite(s.upperHz) || s.upperHz<=s.lowerHz || s.upperHz>384000 || !std::isfinite(s.gainDb) || s.gainDb< -120 || s.gainDb>24)
         throw std::invalid_argument("Invalid spectral resynthesis settings");
     validateSpectralRegions(s.regions);
+    if(s.mask){validateSpectralMaskEdit(*s.mask);if(s.mask->sourceRate!=unsigned(sample.sampleRate) || s.mask->sourceFrames!=sample.frames() || s.mask->fingerprint!=spectralSourceFingerprint(sample.sampleRate,sample.stereo) || std::abs(s.mask->startSeconds-s.startSeconds)>1./sample.sampleRate || std::abs(s.mask->grid.durationSeconds-s.durationSeconds)>1./sample.sampleRate)throw std::runtime_error("Spectral mask source changed; analyze the original audio again");}
     auto checkCancel=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("Spectral resynthesis cancelled");};checkCancel();
     const auto first=std::size_t(std::llround(s.startSeconds*sample.sampleRate));
     if(first>=sample.frames())throw std::invalid_argument("Resynthesis start is outside sample");
@@ -65,9 +66,10 @@ SampleAsset resynthesizeSpectrum(const SampleAsset &sample,const SpectralResynth
             frameGain=gain;
             const auto seconds=std::clamp((double(start)+n*.5)/sample.sampleRate,0.,double(frames-1)/sample.sampleRate);
             // Region time envelopes are evaluated at the center of each synthesis window.
-            if(!s.regions.empty()){
+            if(!s.regions.empty() || s.mask){
                 frameDb=baseDb;
                 for(const auto &region:s.regions){const auto db=spectralRegionGainDb(region,seconds,region.lowerHz);if(db==0 || region.lowerHz>sample.sampleRate*.5)continue;const auto firstBin=unsigned(std::ceil(region.lowerHz*n/sample.sampleRate)),lastBin=std::min(bins-1,unsigned(std::floor(region.upperHz*n/sample.sampleRate)));for(unsigned k=firstBin;k<=lastBin;++k)frameDb[k]+=db;}
+                if(s.mask)for(unsigned k=0;k<bins;++k)frameDb[k]+=spectralMaskGainDb(s.mask->grid,seconds,double(k)*sample.sampleRate/n);
                 for(unsigned k=0;k<bins;++k)frameGain[k]=std::pow(10.,std::clamp(frameDb[k],-120.,24.)/20);
             }
             for(unsigned i=0;i<n;++i){const auto at=start+i;double value=0;if(at>=0 && at<std::int64_t(frames))value=sample.stereo[2*(first+std::size_t(at))+channel];if(!std::isfinite(value))throw std::invalid_argument("Non-finite resynthesis input");input[i]=value*window[i];}

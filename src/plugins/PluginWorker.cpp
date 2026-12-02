@@ -1,12 +1,14 @@
 #include "plugins/WorkerOutputLayout.h"
-#include "platform/windows/RealtimeScheduling.h"
+#include "platform/RealtimeScheduling.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #define NOMINMAX
 #include <windows.h>
+#include "platform/windows/WindowOwner.h"
 #include <objbase.h>
 #include "plugins/PluginWorker.h"
 #include "plugins/PluginWorkerProtocol.h"
 #include "plugins/PluginHost.h"
+static_assert(cw::worker::Wire{}.parameters.size()==cw::pluginParameterCapacity);
 #include "core/Model.h"
 #include "core/Paths.h"
 #include <array>
@@ -20,152 +22,650 @@
 #include <iostream>
 #include <chrono>
 #include <algorithm>
+#include <bit>
+#include <cwctype>
 namespace cw {
 namespace {
 struct Handle {HANDLE value=nullptr;~Handle(){if(value)CloseHandle(value);}Handle(const Handle &)=delete;Handle(HANDLE h):value(h){}};
 using worker::Wire;
+using worker::RestartNotification;
+constexpr unsigned standbyReadyCommand=27;
 struct View {Wire *value;~View(){if(value)UnmapViewOfFile(value);}};
 void require(bool okay,const char *message){if(!okay)throw std::runtime_error(message);}
+std::uint32_t expressionFlags(const IInstrument &plugin) {
+    return (plugin.supportsPressure()?1u:0u)|(plugin.supportsBrightness()?2u:0u)|
+           (plugin.supportsLivePitch()?4u:0u)|(plugin.supportsMpeMasterPitch()?8u:0u)|
+           (plugin.supportsMpeMasterExpression(false)?16u:0u)|(plugin.supportsMpeMasterExpression(true)?32u:0u)|
+           (plugin.reservesMpeDamperMembers()?worker::mpeDamperMembersFlag:0u)|
+           (plugin.defersMpeNoteOffForPedals()?worker::mpeDeferredPedalsFlag:0u)|
+           (plugin.reservesMpeSostenutoMembers()?worker::mpeSostenutoMembersFlag:0u)|
+           (plugin.usesGlobalPitchBendOnly()?worker::globalPitchBendOnlyFlag:0u);
+}
+DWORD waitControlHandles(const HANDLE *handles,DWORD count,DWORD timeout){
+    if(!applicationWindowOwner())return WaitForMultipleObjects(count,handles,FALSE,timeout);
+    const auto deadline=GetTickCount64()+timeout;
+    for(;;){
+        const auto now=GetTickCount64();
+        if(now>=deadline)return WaitForMultipleObjects(count,handles,FALSE,0);
+        const auto result=MsgWaitForMultipleObjectsEx(count,handles,DWORD(deadline-now),QS_SENDMESSAGE,MWMO_INPUTAVAILABLE);
+        if(result!=WAIT_OBJECT_0+count)return result;
+        // Service synchronous owner/activation messages, not queued user input.
+        // PM_NOREMOVE also leaves WM_QUIT for the outer SDL event loop.
+        MSG message{};PeekMessageW(&message,nullptr,0,0,PM_NOREMOVE|PM_QS_SENDMESSAGE);
+    }
+}
 }
 struct PluginWorkerAudioClient::Impl {
+    using Clock=std::chrono::steady_clock;
+    struct Vst3Load {
+        std::filesystem::path plugin;
+        std::string state;
+        double rate;
+        int index;
+        Clock::time_point requested;
+        Result result=Result::Pending;
+    };
+    std::optional<Vst3Load> vst3Load;
+    std::uint64_t projectStateCaptureDeadline=0;
     Handle mapping{nullptr},request{nullptr},response{nullptr},process{nullptr},directAudio{nullptr};
-    View view{nullptr};bool pending=false;std::atomic<bool> failed{false};std::uint32_t frames=0,resultFrames=0,latency=0,expressionMask=0;
+    View view{nullptr};bool pending=false,preparing=true,pairedReplay=false,vst3=false;std::atomic<bool> failed{false};std::uint32_t frames=0,resultFrames=0,validFrames=0,latency=0,expressionMask=0;
     std::uint32_t audioScheduling=0;
-    std::optional<std::uint32_t> tail;std::vector<PluginOutputBus> buses;std::vector<std::uint32_t> automatable;
+    IsolatedStartupTiming startup{};
+    bool midiSysEx=false;MidiCCCapabilities midiCC{};MidiProgramCapabilities midiPrograms{};std::atomic<bool> programMetadataInvalid{false},deferredClapRestart{false};std::uint32_t midiNoteChannels=0;std::optional<MidiParameterMap> midiParameters;
+    std::optional<MpeOutputConfig> mpeOutput;
+    std::vector<PluginAudioConfiguration> audioConfigurations;
+    std::optional<std::uint32_t> audioConfiguration,announcedRestartLatency;
+    void readAudioConfigurations(){
+        const auto &wire=*view.value;
+        require(wire.audioConfigurationCount<=wire.audioConfigurations.size(),"Invalid worker audio layout count");
+        audioConfigurations.clear();
+        for(std::uint32_t i=0;i<wire.audioConfigurationCount;++i){
+            const auto &layout=wire.audioConfigurations[i];
+            require(layout.id!=UINT32_MAX && layout.name.front()!=0 && layout.name.back()==0 &&
+                    layout.inputs<=32 && layout.outputs>0 && layout.outputs<=worker::maxOutputBuses &&
+                    std::none_of(audioConfigurations.begin(),audioConfigurations.end(),
+                                 [&](const auto &entry){return entry.id==layout.id;}),"Invalid worker audio layout");
+            audioConfigurations.push_back({layout.id,layout.name.data(),layout.inputs,layout.outputs});
+        }
+        audioConfiguration.reset();
+        if(wire.audioConfiguration!=UINT32_MAX){
+            require(std::any_of(audioConfigurations.begin(),audioConfigurations.end(),
+                               [&](const auto &entry){return entry.id==wire.audioConfiguration;}),
+                    "Worker selected an unknown audio layout");
+            audioConfiguration=wire.audioConfiguration;
+        }
+    }
+    void readMidiParameters(){const auto &w=*view.value;mpeOutput=w.mpeOutput?MpeOutputConfig::unpack(w.mpeOutput):std::nullopt;require(!w.mpeOutput || mpeOutput.has_value(),"Invalid worker MPE output metadata");require(w.midiSysEx<=1,"Invalid worker SysEx metadata");midiSysEx=w.midiSysEx!=0;require(w.midiPrograms.valid(),"Invalid worker Program Change capabilities");midiPrograms=w.midiPrograms;require(w.midiParameterModel<=1,"Invalid worker MIDI parameter model");midiParameters.reset();if(!w.midiParameterModel)return;
+        for(unsigned c=0;c<16;++c)for(unsigned cc=0;cc<128;++cc){const auto &v=w.midiParameters[c][cc];require(std::isfinite(v.value) && v.value>=0 && v.value<=1 && (v.id!=UINT32_MAX || v.value==0) && (v.id!=UINT32_MAX)==w.midiCC.supports(c,cc),"Invalid worker MIDI parameter mapping");}
+        midiParameters=w.midiParameters;
+    }
+    std::atomic<std::uint64_t> tail{0};std::vector<PluginOutputBus> buses;std::vector<PluginInputBus> inputs;std::vector<std::uint32_t> automatable;
+    void setTail(std::optional<std::uint32_t> value){tail.store(value?((std::uint64_t(1)<<32)|*value):0,std::memory_order_release);}
     std::uint32_t timeoutMs=5000;ULONGLONG submittedAt=0;std::atomic<Failure> reason{Failure::None};
-    std::array<std::array<float,512>,16> audio{};
-    PluginEditEvents edits;std::atomic<bool> dirty{false};std::array<std::uint32_t,512> gestures{};unsigned gestureCount=0;
-    std::array<std::atomic<bool>,512> gestureActive{};
+    std::array<std::array<float,512>,worker::maxOutputBuses> audio{};
+    PluginEditEvents edits;std::atomic<bool> dirty{false},restart{false},tailChanged{false};std::array<std::uint32_t,512> gestures{};unsigned gestureCount=0;
+    std::array<std::atomic<bool>,pluginParameterCapacity> gestureActive{};
     std::vector<PluginParameter> cachedParameters;
+    std::uint64_t presentationEpoch=0; // GUI only, paired with the last full list.
+    std::uint64_t portNameEpoch=0;
+    std::optional<worker::PortNames> latestPortNames; // GUI only.
+    void drainPortNames(){
+        auto &wire=*view.value;
+        const auto read=std::atomic_ref(wire.portNameRead).load(std::memory_order_relaxed);
+        const auto write=std::atomic_ref(wire.portNameWrite).load(std::memory_order_acquire);
+        require(read<wire.portNames.size() && write<wire.portNames.size(),"Invalid worker port name queue");
+        if(read==write)return;
+        const auto &next=wire.portNames[read];
+        if(next.epoch==portNameEpoch){
+            require(matchesWorkerBusLayout(next.inputs,next.inputCount,inputs) &&
+                    matchesWorkerBusLayout(next.outputs,next.outputCount,buses),"Worker port names changed the layout");
+            for(std::size_t i=0;i<inputs.size();++i)require(next.inputs[i].name.back()==0,"Invalid worker input name");
+            for(std::size_t i=0;i<buses.size();++i)require(next.outputs[i].name.back()==0,"Invalid worker output name");
+            latestPortNames=next;
+        }
+        std::atomic_ref(wire.portNameRead).store(write,std::memory_order_release);
+    }
+    void drainPresentation(){
+        auto &wire=*view.value;
+        auto read=std::atomic_ref(wire.presentationRead).load(std::memory_order_relaxed);
+        const auto write=std::atomic_ref(wire.presentationWrite).load(std::memory_order_acquire);
+        require(read<wire.presentation.size() && write<wire.presentation.size(),"Invalid worker presentation queue");
+        while(read!=write){const auto &event=wire.presentation[read];
+            if(event.epoch==presentationEpoch){
+                require(event.hidden<=1 && event.name.back()==0,"Invalid worker parameter presentation");
+                const auto slot=std::lower_bound(parameterSlots.begin(),parameterSlots.end(),event.id,[](const auto &a,auto id){return a.first<id;});
+                require(slot!=parameterSlots.end() && slot->first==event.id,"Unknown worker presentation parameter");
+                cachedParameters[slot->second].name=event.name.data();cachedParameters[slot->second].hidden=event.hidden!=0;
+            }
+            read=unsigned((read+1)%wire.presentation.size());
+            std::atomic_ref(wire.presentationRead).store(read,std::memory_order_release);
+        }
+    }
     std::vector<std::pair<std::uint32_t,std::size_t>> parameterSlots;
-    std::array<std::atomic<double>,512> actualValues{},requestedValues{};
-    std::array<std::atomic<std::uint64_t>,512> requestedSerials{},acknowledgedSerials{};
+    std::array<std::atomic<double>,pluginParameterCapacity> actualValues{},requestedValues{};
+    std::array<std::atomic<std::uint64_t>,pluginParameterCapacity> requestedSerials{},acknowledgedSerials{};
     void acknowledge(std::uint32_t id,double value,std::uint64_t serial=0){
         const auto slot=std::lower_bound(parameterSlots.begin(),parameterSlots.end(),id,[](const auto &a,auto id){return a.first<id;});
         if(slot==parameterSlots.end() || slot->first!=id)return;const auto i=slot->second;
         actualValues[i].store(value,std::memory_order_relaxed);
         if(serial>acknowledgedSerials[i].load(std::memory_order_relaxed))acknowledgedSerials[i].store(serial,std::memory_order_release);
     }
-    const std::thread::id owner=std::this_thread::get_id();
-    bool receiveFeedback(){
+    std::thread::id owner;
+    void readInputs(){
+        const auto &wire=*view.value;require(wire.inputBusCount<=wire.inputBuses.size(),"Invalid worker input count");
+        std::vector<PluginInputBus> next;
+        for(std::uint32_t i=0;i<wire.inputBusCount;++i){const auto &bus=wire.inputBuses[i];require(bus.name.back()==0 && bus.channels>0 && bus.channels<=8 && bus.main<=1 && bus.stableId<=1,"Invalid worker input bus");
+            if(bus.stableId)for(const auto &before:next)require(!before.stableId || before.id!=bus.id,"Duplicate stable input ID");
+            next.push_back({bus.id,bus.name.data(),bus.channels,bus.main!=0,bus.stableId!=0});
+        }
+        inputs=std::move(next);
+    }
+    void publishRestart(RestartNotification notification) noexcept {
+        if(notification==RestartNotification::None)return;
+        if(notification==RestartNotification::Suspend){
+            programMetadataInvalid.store(true,std::memory_order_release);
+            deferredClapRestart.store(false,std::memory_order_release);
+        }else deferredClapRestart.store(true,std::memory_order_release);
+        restart.store(true,std::memory_order_release);
+    }
+    bool receiveFeedback(RestartNotification *restartReply=nullptr){
         const auto &wire=*view.value;
-        if(wire.editCount>wire.edits.size() || wire.gestureCount>wire.gestures.size() || wire.editOverflow>1 || wire.stateDirty>1 || wire.gestureSnapshot>1)return false;
-        for(unsigned i=0;i<wire.editCount;++i){const auto &event=wire.edits[i];if(event.kind<PluginEditKind::Begin || event.kind>PluginEditKind::GroupEnd || event.projectFrame< -1 || event.sampleFrame< -1 || (event.kind==PluginEditKind::Value && (!std::isfinite(event.value) || event.value<0 || event.value>1)))return false;}
+        if(wire.editCount>wire.edits.size() || wire.gestureCount>wire.gestures.size() || wire.editOverflow>1 || wire.stateDirty>1 || wire.gestureSnapshot>1 || wire.restartRequested>std::uint32_t(RestartNotification::KeepPlaying) || wire.tailChanged>1 || wire.metadataRefreshed>1)return false;
+        for(unsigned i=0;i<wire.editCount;++i){const auto &event=wire.edits[i];if(event.kind<PluginEditKind::Begin || event.kind>PluginEditKind::DeferredValue || event.projectFrame< -1 || event.sampleFrame< -1 || ((event.kind==PluginEditKind::Value || event.kind==PluginEditKind::DeferredValue) && (!std::isfinite(event.value) || event.value<0 || event.value>1)))return false;}
         if(wire.command==2){
             if(wire.eventCount>wire.events.size())return false;
-            for(unsigned i=0;i<wire.events.size();++i)if(wire.parameterApplied[i/64]&(std::uint64_t(1)<<(i%64))){
-                if(i>=wire.eventCount)return false;const auto &event=wire.events[i];
-                if((event.type!=5 && event.type!=8) || event.id>UINT32_MAX || !std::isfinite(event.hz) || event.hz<0 || event.hz>1 || (event.type==8 && !event.serial))return false;
+            for(std::size_t word=0;word<wire.parameterApplied.size();++word){
+                for(auto applied=wire.parameterApplied[word];applied;applied&=applied-1){
+                    const auto i=word*64+std::countr_zero(applied);
+                    if(i>=wire.eventCount)return false;
+                    const auto &event=wire.events[i];
+                    if((event.type!=5 && event.type!=8) || event.id>UINT32_MAX ||
+                       !std::isfinite(event.hz) || event.hz<0 || event.hz>1 ||
+                       (event.type==8 && !event.serial))return false;
+                }
             }
             for(unsigned i=0;i<wire.eventCount;++i)if(wire.parameterApplied[i/64]&(std::uint64_t(1)<<(i%64)))acknowledge(std::uint32_t(wire.events[i].id),wire.events[i].hz,wire.events[i].serial);
         }
         for(unsigned i=0;i<wire.editCount;++i)if(wire.edits[i].kind==PluginEditKind::Value)acknowledge(wire.edits[i].parameter,wire.edits[i].value);
         for(unsigned i=0;i<wire.editCount;++i)edits.push(wire.edits[i]);if(wire.editOverflow)edits.markOverflow();if(wire.stateDirty)dirty.store(true,std::memory_order_release);
-        if(wire.gestureSnapshot){gestureCount=wire.gestureCount;std::copy_n(wire.gestures.begin(),gestureCount,gestures.begin());
-            for(const auto &[id,slot]:parameterSlots)gestureActive[slot].store(std::find(gestures.begin(),gestures.begin()+gestureCount,id)!=gestures.begin()+gestureCount,std::memory_order_release);}
+        if(wire.gestureSnapshot && (gestureCount || wire.gestureCount)){
+            gestureCount=wire.gestureCount;
+            std::copy_n(wire.gestures.begin(),gestureCount,gestures.begin());
+            const auto end=gestures.begin()+gestureCount;
+            for(const auto &[id,slot]:parameterSlots)
+                gestureActive[slot].store(std::find(gestures.begin(),end,id)!=end,std::memory_order_release);
+        }
+        const auto notification=static_cast<RestartNotification>(wire.restartRequested);
+        if(restartReply)*restartReply=notification;
+        else publishRestart(notification);
+        if(wire.tailChanged){if(wire.tailKnown>1)return false;setTail(wire.tailKnown?std::optional<std::uint32_t>(wire.tail):std::nullopt);tailChanged.store(true,std::memory_order_release);}
         return true;
     }
-    void checkControl(){require(std::this_thread::get_id()==owner,"Worker control requires owner thread");require(!pending,"Worker control requires idle audio client");require(!failed,"Worker client failed");}
-    void control(unsigned command){
-        checkControl();view.value->command=command;MemoryBarrier();
+    void checkControl(){require(std::this_thread::get_id()==owner,"Worker control requires owner thread");require(!pending && !projectStateCaptureDeadline,"Worker control requires idle audio client");require(!failed,"Worker client failed");}
+    void sendControl(unsigned command){
+        view.value->command=command;MemoryBarrier();
         if(!SetEvent(request.value)){failed=true;resultFrames=0;reason=Failure::TransportError;edits.markOverflow();gestureCount=0;throw std::runtime_error("Worker control signal failed");}
-        HANDLE waits[]{process.value,response.value};const auto result=WaitForMultipleObjects(2,waits,FALSE,5000);
+    }
+    void finishControl(DWORD timeoutMs){
+        HANDLE waits[]{process.value,response.value};const auto result=waitControlHandles(waits,2,timeoutMs);
         if(result!=WAIT_OBJECT_0+1){failed=true;resultFrames=0;reason=result==WAIT_OBJECT_0?Failure::ProcessExit:(result==WAIT_TIMEOUT?Failure::Timeout:Failure::TransportError);edits.markOverflow();gestureCount=0;throw std::runtime_error("Worker control exited or timed out");}
         MemoryBarrier();if(!receiveFeedback()){failed=true;reason=Failure::TransportError;resultFrames=0;edits.markOverflow();throw std::runtime_error("Invalid worker feedback");}
         if(view.value->status!=1)edits.markOverflow();require(view.value->status==1,view.value->error.data());
     }
+    void control(unsigned command,DWORD timeoutMs=5000){
+        checkControl();sendControl(command);finishControl(timeoutMs);
+    }
+    void launch(const std::filesystem::path &executable);
+    bool sendLoad(const std::filesystem::path &plugin,double rate,int index,const std::string &state);
+    std::vector<PluginParameter> readParameters();
     ~Impl(){if(process.value && WaitForSingleObject(process.value,0)==WAIT_TIMEOUT){
-        if(!pending && !failed && view.value){view.value->command=4;MemoryBarrier();SetEvent(request.value);}
-        if(WaitForSingleObject(process.value,1000)==WAIT_TIMEOUT){TerminateProcess(process.value,1);WaitForSingleObject(process.value,1000);}
+        if(!pending && !projectStateCaptureDeadline && !failed && view.value){view.value->command=4;MemoryBarrier();SetEvent(request.value);}
+        const HANDLE handles[]{process.value};
+        const auto waitForExit=[&]{return std::this_thread::get_id()==owner?
+            waitControlHandles(handles,1,1000):WaitForSingleObject(process.value,1000);};
+        if(waitForExit()==WAIT_TIMEOUT){TerminateProcess(process.value,1);waitForExit();}
     }}
 };
-PluginWorkerAudioClient::PluginWorkerAudioClient(const std::filesystem::path &executable,const std::filesystem::path &plugin,double rate,int index,std::uint32_t timeoutMs):impl_(std::make_unique<Impl>()){
-    auto &p=*impl_;require(timeoutMs>=10 && timeoutMs<=60000,"Invalid worker timeout");p.timeoutMs=timeoutMs;const auto key=L"Local\\CentweaveWorker-"+pathFromUtf8(newId()).wstring();
-    require(index>=0 && std::isfinite(rate) && rate>=8000 && rate<=384000,"Invalid worker client configuration");
-    p.mapping.value=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Wire),key.c_str());require(p.mapping.value,"Worker client mapping failed");
-    p.view.value=static_cast<Wire *>(MapViewOfFile(p.mapping.value,FILE_MAP_ALL_ACCESS,0,0,sizeof(Wire)));require(p.view.value,"Worker client map failed");
-    auto &wire=*new(p.view.value) Wire;wire.parent=GetCurrentProcessId();wire.rate=rate;wire.index=static_cast<std::uint32_t>(index);
-    const auto path=pathToUtf8(plugin);require(path.size()<wire.path.size(),"Worker client path too long");std::memcpy(wire.path.data(),path.c_str(),path.size()+1);
-    p.request.value=CreateEventW(nullptr,FALSE,FALSE,(key+L".request").c_str());p.response.value=CreateEventW(nullptr,FALSE,FALSE,(key+L".response").c_str());p.directAudio.value=CreateEventW(nullptr,FALSE,FALSE,(key+L".audio").c_str());require(p.request.value && p.response.value && p.directAudio.value,"Worker client events failed");
+void PluginWorkerAudioClient::Impl::launch(const std::filesystem::path &executable){
+    const auto key=L"Local\\CentweaveWorker-"+pathFromUtf8(newId()).wstring();
+    mapping.value=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Wire),key.c_str());require(mapping.value,"Worker client mapping failed");
+    view.value=static_cast<Wire *>(MapViewOfFile(mapping.value,FILE_MAP_ALL_ACCESS,0,0,sizeof(Wire)));require(view.value,"Worker client map failed");
+    auto &wire=*new(view.value) Wire;wire.parent=GetCurrentProcessId();
+    request.value=CreateEventW(nullptr,FALSE,FALSE,(key+L".request").c_str());
+    response.value=CreateEventW(nullptr,FALSE,FALSE,(key+L".response").c_str());
+    directAudio.value=CreateEventW(nullptr,FALSE,FALSE,(key+L".audio").c_str());
+    require(request.value && response.value && directAudio.value,"Worker client events failed");
     std::wstring command=L"\""+executable.wstring()+L"\" --plugin-worker \""+key+L"\"";
-    STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION child{};
-    require(CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&child)!=0,"Worker client launch failed");
-    p.process.value=child.hProcess;Handle thread(child.hThread);
-    wire.command=1;MemoryBarrier();SetEvent(p.request.value);HANDLE waits[]{p.process.value,p.response.value};
-    require(WaitForMultipleObjects(2,waits,FALSE,5000)==WAIT_OBJECT_0+1,"Worker client prepare exited or timed out");MemoryBarrier();require(wire.status==1,wire.error.data());
-    require(wire.expressionMask<=7,"Invalid worker expression metadata");p.expressionMask=wire.expressionMask;
+    STARTUPINFOW startupInfo{};startupInfo.cb=sizeof(startupInfo);PROCESS_INFORMATION child{};
+    const auto started=std::chrono::steady_clock::now();
+    require(CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startupInfo,&child)!=0,"Worker client launch failed");
+    process.value=child.hProcess;Handle thread(child.hThread);
+    startup.launchMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+}
+PluginWorkerAudioClient::Standby::Standby(const std::filesystem::path &executable,bool waitUntilReady)
+    :executable_(executable),impl_(std::make_unique<Impl>()){
+    auto &p=*impl_;
+    p.launch(executable_);
+    if(!waitUntilReady)return;
+    // Creating the process isn't enough. Wait off the control thread until
+    // the child has actually entered its command loop.
+    p.pending=true;
+    p.view.value->command=standbyReadyCommand;
+    MemoryBarrier();
+    require(SetEvent(p.request.value)!=0,"Worker standby signal failed");
+    HANDLE waits[]{p.process.value,p.response.value};
+    require(WaitForMultipleObjects(2,waits,FALSE,500)==WAIT_OBJECT_0+1,"Worker standby exited or timed out");
+    MemoryBarrier();
+    p.pending=false;
+    require(p.view.value->status==1,p.view.value->error.data());
+}
+PluginWorkerAudioClient::Standby::~Standby()=default;
+
+namespace {
+std::wstring lowerExtension(const std::filesystem::path &plugin){
+    auto extension=plugin.extension().wstring();
+    std::transform(extension.begin(),extension.end(),extension.begin(),[](wchar_t ch){return wchar_t(std::towlower(ch));});
+    return extension;
+}
+}
+bool PluginWorkerAudioClient::Impl::sendLoad(const std::filesystem::path &plugin,double rate,int index,const std::string &state){
+    const auto path=pathToUtf8(plugin);
+    auto &wire=*view.value;
+    require(path.size()<wire.path.size(),"Worker client path too long");
+    wire.rate=rate;wire.index=static_cast<std::uint32_t>(index);
+    wire.editorOwner=reinterpret_cast<std::uintptr_t>(applicationWindowOwner());
+    std::memcpy(wire.path.data(),path.c_str(),path.size()+1);
+    vst3=lowerExtension(plugin)==L".vst3";
+    const bool inlineState=vst3 && !state.empty() && state.size()<=wire.stateChunk.size();
+    if(inlineState){
+        wire.initialState=1;
+        wire.stateBytes=static_cast<std::uint32_t>(state.size());
+        std::memcpy(wire.stateChunk.data(),state.data(),state.size());
+    }
+    wire.command=1;
+    MemoryBarrier();
+    require(SetEvent(request.value)!=0,"Worker client load signal failed");
+    return inlineState;
+}
+bool PluginWorkerAudioClient::Standby::beginVst3Load(const std::filesystem::path &plugin,double rate,int index,const std::string &state){
+    if(!impl_ || impl_->vst3Load || impl_->pending || lowerExtension(plugin)!=L".vst3" ||
+       state.empty() || state.size()>impl_->view.value->stateChunk.size() ||
+       index<0 || !std::isfinite(rate) || rate<8000 || rate>384000)return false;
+    auto &p=*impl_;
+    p.vst3Load.emplace(Impl::Vst3Load{plugin,state,rate,index,Impl::Clock::now()});
+    p.owner=std::this_thread::get_id();
+    p.sendLoad(plugin,rate,index,state);
+    p.pending=true;
+    return true;
+}
+PluginWorkerAudioClient::Result PluginWorkerAudioClient::Standby::pollVst3Load() noexcept {
+    if(!impl_ || !impl_->vst3Load || impl_->owner!=std::this_thread::get_id())return Result::Failed;
+    auto &p=*impl_;
+    auto &load=*p.vst3Load;
+    if(load.result!=Result::Pending)return load.result;
+    HANDLE waits[]{p.process.value,p.response.value};
+    const auto reply=WaitForMultipleObjects(2,waits,FALSE,0);
+    const auto now=Impl::Clock::now();
+    if(reply==WAIT_TIMEOUT && now-load.requested<std::chrono::seconds(5))return Result::Pending;
+    if(reply==WAIT_OBJECT_0+1){
+        MemoryBarrier();
+        p.pending=false;
+        p.startup.replyMs=std::chrono::duration<double,std::milli>(now-load.requested).count();
+        if(p.view.value->status==1 && p.view.value->initialState==2)return load.result=Result::Ready;
+    }else p.failed=true;
+    return load.result=Result::Failed;
+}
+
+PluginWorkerAudioClient::PluginWorkerAudioClient(const std::filesystem::path &executable,const std::filesystem::path &plugin,double rate,int index,std::uint32_t timeoutMs,const std::string &initialState,Standby *standby){
+    require(timeoutMs>=10 && timeoutMs<=60000 && index>=0 && std::isfinite(rate) && rate>=8000 && rate<=384000,
+        "Invalid worker client configuration");
+    const bool loaded=standby && standby->impl_ && standby->impl_->vst3Load;
+    if(loaded){
+        const auto &load=*standby->impl_->vst3Load;
+        require(executable==standby->executable_ && plugin==load.plugin && rate==load.rate &&
+                index==load.index && initialState==load.state &&
+                standby->pollVst3Load()==Result::Ready,"Prepared worker load does not match the requested VST3");
+    }
+    if(standby && standby->executable_==executable && standby->impl_ &&
+       WaitForSingleObject(standby->impl_->process.value,0)==WAIT_TIMEOUT){
+        impl_=std::move(standby->impl_);
+        impl_->startup.launchMs=0; // Process creation was outside the handoff.
+    }
+    if(!impl_){require(!loaded,"Prepared VST3 worker exited");impl_=std::make_unique<Impl>();impl_->launch(executable);}
+    // Empty processes have no plugin state, window or host control owner.
+    auto &p=*impl_;p.owner=std::this_thread::get_id();p.timeoutMs=timeoutMs;
+    auto &wire=*p.view.value;
+    const auto extension=lowerExtension(plugin);
+    // CLAP may need a separate startup restart settled before state restore.
+    // Small VST3 states fit in the startup request and need no upload RPCs.
+    const auto requested=Impl::Clock::now();
+    const bool inlineState=loaded || p.sendLoad(plugin,rate,index,initialState);
+    if(!loaded){
+        HANDLE waits[]{p.process.value,p.response.value};
+        require(WaitForMultipleObjects(2,waits,FALSE,5000)==WAIT_OBJECT_0+1,"Worker client prepare exited or timed out");
+        MemoryBarrier();
+        require(wire.status==1,wire.error.data());
+        p.startup.replyMs=std::chrono::duration<double,std::milli>(Impl::Clock::now()-requested).count();
+    }
+    const auto replied=Impl::Clock::now();
+    p.vst3Load.reset();
+    const auto milliseconds=[](auto duration){return std::chrono::duration<double,std::milli>(duration).count();};
+    p.startup.pluginMs=double(wire.startupPluginNs)/1e6;
+    p.startup.workerSetupMs=double(wire.startupSetupNs)/1e6;
+    require(!inlineState || wire.initialState==2,"Worker did not acknowledge startup state restore");
+    require(wire.expressionMask<=worker::allExpressionFlags,"Invalid worker expression metadata");p.expressionMask=wire.expressionMask;require(wire.midiNoteChannels<=0xffffu,"Invalid worker MIDI note channel mask");p.midiNoteChannels=wire.midiNoteChannels;p.midiCC=wire.midiCC;p.readMidiParameters();
     require(wire.audioScheduling==1 || wire.audioScheduling==3 || wire.audioScheduling==4,"Invalid worker scheduler metadata");p.audioScheduling=wire.audioScheduling;
     require(wire.directAudio==1,"Worker did not enable independent audio RPC");
-    require(wire.busCount>0 && wire.busCount<=wire.buses.size(),"Invalid worker output metadata");p.latency=wire.latency;if(wire.tailKnown)p.tail=wire.tail;
+    require(wire.busCount>0 && wire.busCount<=wire.buses.size(),"Invalid worker output metadata");p.latency=wire.latency;p.setTail(wire.tailKnown?std::optional<std::uint32_t>(wire.tail):std::nullopt);
     for(std::uint32_t i=0;i<wire.busCount;++i){const auto &bus=wire.buses[i];require(bus.name.back()==0 && bus.channels>0 && bus.main<=1 && bus.stableId<=1,"Invalid worker output bus");p.buses.push_back({bus.id,bus.name.data(),bus.channels,bus.main!=0,bus.stableId!=0});}
-    parameters();
-
+    require(p.receiveFeedback(),"Invalid worker startup feedback");
+    p.readInputs();
+    p.readAudioConfigurations();
+    if(extension==L".vst3"){
+        require(wire.presentationEpoch!=0,"Worker did not publish startup parameters");
+        p.readParameters();
+    }else parameters();
+    // The worker may process a CLAP startup callback while querying its
+    // parameters. Settle that restart before exposing the first receiver.
+    if(extension==L".clap" && p.programMetadataInvalid.load(std::memory_order_acquire))
+        (void)refreshStoppedMetadata();
+    if(!initialState.empty() && !inlineState){
+        loadProjectState(initialState);
+        // Some CLAP plugins request a second restart while publishing a restored preset.
+        if(extension==L".clap" && p.programMetadataInvalid.load(std::memory_order_acquire))
+            (void)refreshStoppedMetadata();
+    }
+    p.preparing=false;
+    p.startup.clientMs=milliseconds(Impl::Clock::now()-replied);
 }
 PluginWorkerAudioClient::~PluginWorkerAudioClient()=default;
 bool PluginWorkerAudioClient::submit(const worker::Wire &request){
-    auto &p=*impl_;if(p.pending || p.failed || request.frames<1 || request.frames>256 || request.eventCount>request.events.size())return false;
-    auto &wire=*p.view.value;wire.frames=request.frames;wire.eventCount=request.eventCount;wire.events=request.events;wire.input=request.input;
-    wire.bpm=request.bpm;wire.beat=request.beat;wire.tempoIncrement=request.tempoIncrement;wire.loopBegin=request.loopBegin;wire.loopEnd=request.loopEnd;wire.projectFrame=request.projectFrame;
+    return submitBlock(request);
+}
+bool PluginWorkerAudioClient::submit(const worker::RenderRequest &request,const worker::RenderRequest *replaySuccessor){
+    return submitBlock(request,replaySuccessor);
+}
+template<class Request>
+bool PluginWorkerAudioClient::submitBlock(const Request &request,const worker::RenderRequest *replaySuccessor){
+    auto &p=*impl_;if(p.pending || p.projectStateCaptureDeadline || p.failed || request.frames<1 || request.frames>256 || request.eventCount>request.events.size() || !worker::validSysExPayload(request) || (request.sysex.messages && !midiSysExTransportSupported()))return false;
+    auto &wire=*p.view.value;
+    // Offline VST3 must publish controller feedback before the next block.
+    // A latency request reported by the controller otherwise depends on
+    // when the worker's independent GUI timer next services that feedback.
+    const bool settleController=p.vst3 && wire.offlineMode;
+    if(settleController && replaySuccessor)return false;
+    wire.frames=request.frames;wire.eventCount=request.eventCount;
+    std::copy_n(request.events.begin(),request.eventCount,wire.events.begin());
+    std::copy_n(request.input.begin(),request.frames*2,wire.input.begin());
+    wire.sysex.size=request.sysex.size;wire.sysex.messages=request.sysex.messages;std::copy_n(request.sysex.data.begin(),request.sysex.size,wire.sysex.data.begin());
+    for(std::size_t input=1;input<p.inputs.size();++input)std::copy_n(request.auxiliaryInputs[input-1].begin(),request.frames*2,wire.auxiliaryInputs[input-1].begin());
+    wire.bpm=request.bpm;wire.beat=request.beat;wire.tempoIncrement=request.tempoIncrement;wire.loopBegin=request.loopBegin;wire.loopEnd=request.loopEnd;wire.projectFrame=request.projectFrame;wire.transportSample=request.transportSample;
     wire.numerator=request.numerator;wire.denominator=request.denominator;wire.playing=request.playing;wire.looping=request.looping;wire.touchGuard=request.touchGuard;
     wire.clockFrame=request.clockFrame;wire.clockStamp=request.clockStamp;wire.clockFrames=request.clockFrames;wire.clockRate=request.clockRate;wire.parameterApplied.fill(0);
-    p.frames=request.frames;p.pending=true;p.submittedAt=GetTickCount64();wire.command=2;MemoryBarrier();if(!SetEvent(p.directAudio.value)){p.failed=true;p.reason=Failure::TransportError;return false;}return true;
+    p.pairedReplay=replaySuccessor!=nullptr;
+    wire.pairedReplay=p.pairedReplay;
+    wire.replayBlocks=0;
+    if(replaySuccessor)wire.replayNextBeat=replaySuccessor->beat;
+    p.frames=request.frames;p.pending=true;p.submittedAt=GetTickCount64();wire.command=2;
+    const auto signal=settleController?p.request.value:p.directAudio.value;
+    MemoryBarrier();
+    if(!SetEvent(signal)){p.failed=true;p.reason=Failure::TransportError;return false;}
+    return true;
 }
 PluginWorkerAudioClient::Result PluginWorkerAudioClient::poll(float *stereo,std::uint32_t &activeNotes){
     return wait(stereo,activeNotes,0);
 }
-PluginWorkerAudioClient::Result PluginWorkerAudioClient::wait(float *stereo,std::uint32_t &activeNotes,std::uint32_t waitMs){
+PluginWorkerAudioClient::Result PluginWorkerAudioClient::wait(float *stereo,std::uint32_t &activeNotes,std::uint32_t waitMs,
+                                                             RestartNotification *restartReply,std::span<std::array<float,512>> outputBuses,
+                                                             ReplaySuccessor *replaySuccessor){
     auto &p=*impl_;auto fail=[&](Failure reason){p.failed=true;p.pending=false;p.resultFrames=0;p.reason=reason;p.edits.markOverflow();p.gestureCount=0;activeNotes=0;if(stereo)std::fill_n(stereo,p.frames*2,0.f);return Result::Failed;};
     if(p.failed)return fail(p.reason.load());if(!p.pending)return Result::Pending;
-    const auto alive=WaitForSingleObject(p.process.value,0);if(alive!=WAIT_TIMEOUT)return fail(alive==WAIT_OBJECT_0?Failure::ProcessExit:Failure::TransportError);
-    const auto result=WaitForSingleObject(p.response.value,std::min(waitMs,5u));if(result==WAIT_TIMEOUT){if(GetTickCount64()-p.submittedAt>=p.timeoutMs)return fail(Failure::Timeout);return Result::Pending;}
-    if(result!=WAIT_OBJECT_0)return fail(Failure::TransportError);MemoryBarrier();
+    if((!outputBuses.empty() && outputBuses.size()!=p.buses.size()) ||
+       (p.pairedReplay && (!replaySuccessor || replaySuccessor->outputBuses.size()!=p.buses.size())))
+        return fail(Failure::TransportError);
+    if(replaySuccessor){replaySuccessor->processed=false;replaySuccessor->frames=0;}
+    HANDLE handles[]{p.process.value,p.response.value};
+    const auto result=WaitForMultipleObjects(2,handles,FALSE,std::min(waitMs,5u));
+    if(result==WAIT_TIMEOUT){if(GetTickCount64()-p.submittedAt>=p.timeoutMs)return fail(Failure::Timeout);return Result::Pending;}
+    if(result!=WAIT_OBJECT_0+1)return fail(result==WAIT_OBJECT_0?Failure::ProcessExit:Failure::TransportError);
+    MemoryBarrier();
     const auto &wire=*p.view.value;if(wire.status!=1)return fail(Failure::PluginError);
-    if(!p.receiveFeedback())return fail(Failure::TransportError);
-    if(stereo)std::memcpy(stereo,wire.output.data(),p.frames*2*sizeof(float));activeNotes=wire.activeNotes;for(std::size_t i=0;i<p.buses.size();++i)std::memcpy(p.audio[i].data(),wire.busAudio[i].data(),p.frames*2*sizeof(float));p.resultFrames=p.frames;p.pending=false;return Result::Ready;
+    if(wire.renderedFrames>p.frames || wire.replayBlocks<1 ||
+       wire.replayBlocks>(p.pairedReplay?2u:1u) || !p.receiveFeedback(restartReply))
+        return fail(Failure::TransportError);
+    const bool two=wire.replayBlocks==2;
+    p.validFrames=two?p.frames:wire.renderedFrames;
+    const auto sampleBytes=p.frames*2*sizeof(float);
+    const auto &first=two?wire.replayFirstOutput:wire.output;
+    const auto &firstBuses=two?wire.replayFirstBuses:wire.busAudio;
+    if(stereo)std::memcpy(stereo,first.data(),sampleBytes);
+    activeNotes=wire.activeNotes;
+    const auto outputs=outputBuses.empty()?std::span(p.audio).first(p.buses.size()):outputBuses;
+    for(std::size_t i=0;i<outputs.size();++i)
+        std::memcpy(outputs[i].data(),firstBuses[i].data(),sampleBytes);
+    if(two){
+        replaySuccessor->processed=true;
+        replaySuccessor->frames=wire.renderedFrames;
+        if(replaySuccessor->stereo)std::memcpy(replaySuccessor->stereo,wire.output.data(),sampleBytes);
+        for(std::size_t i=0;i<outputs.size();++i)
+            std::memcpy(replaySuccessor->outputBuses[i].data(),wire.busAudio[i].data(),sampleBytes);
+    }
+    p.resultFrames=outputBuses.empty()?p.frames:0;
+    p.pending=false;
+    return Result::Ready;
 }
 PluginWorkerAudioClient::Failure PluginWorkerAudioClient::failureReason() const{return impl_->reason;}
+IsolatedStartupTiming PluginWorkerAudioClient::startupTiming() const noexcept{return impl_->startup;}
 std::uint32_t PluginWorkerAudioClient::audioSchedulingFlags() const{return impl_->audioScheduling;}
 std::uint32_t PluginWorkerAudioClient::workerProcessId() const{return GetProcessId(impl_->process.value);}
-std::vector<PluginParameter> PluginWorkerAudioClient::parameters(){
-    auto &p=*impl_;p.control(5);const auto &wire=*p.view.value;require(wire.parameterCount<=wire.parameters.size(),"Invalid worker parameter count");
+std::vector<PluginParameter> PluginWorkerAudioClient::Impl::readParameters(){
+    const auto &wire=*view.value;
+    require(wire.parameterCount<=wire.parameters.size(),"Invalid worker parameter count");
     std::vector<PluginParameter> result;result.reserve(wire.parameterCount);
-    std::vector<std::uint32_t> automatable;automatable.reserve(wire.parameterCount);
-    for(std::uint32_t i=0;i<wire.parameterCount;++i){const auto &parameter=wire.parameters[i];require(parameter.name.back()==0 && std::isfinite(parameter.value) && parameter.value>=0 && parameter.value<=1 && parameter.automation<=1,"Invalid worker parameter response");result.push_back({parameter.id,parameter.name.data(),parameter.value});if(parameter.automation)automatable.push_back(parameter.id);}
-    for(std::size_t i=0;i<result.size();++i){
-        for(std::size_t j=0;j<i;++j)require(result[i].id!=result[j].id,"Duplicate worker parameter ID");
-        p.actualValues[i].store(result[i].value);p.requestedValues[i].store(result[i].value);p.requestedSerials[i].store(0);p.acknowledgedSerials[i].store(0);
+    std::vector<std::uint32_t> nextAutomatable;nextAutomatable.reserve(wire.parameterCount);
+    decltype(parameterSlots) slots;slots.reserve(wire.parameterCount);
+    for(std::uint32_t i=0;i<wire.parameterCount;++i){
+        const auto &parameter=wire.parameters[i];
+        require(parameter.name.back()==0 && std::isfinite(parameter.value) &&
+            parameter.value>=0 && parameter.value<=1 && parameter.automation<=15,"Invalid worker parameter response");
+        result.push_back({parameter.id,parameter.name.data(),parameter.value,
+            bool(parameter.automation&2),bool(parameter.automation&4),bool(parameter.automation&8)});
+        if(parameter.automation&1)nextAutomatable.push_back(parameter.id);
+        slots.emplace_back(parameter.id,i);
     }
-    p.parameterSlots.clear();p.parameterSlots.reserve(result.size());for(std::size_t i=0;i<result.size();++i)p.parameterSlots.emplace_back(result[i].id,i);std::sort(p.parameterSlots.begin(),p.parameterSlots.end());
-    std::sort(automatable.begin(),automatable.end());p.cachedParameters=result;p.automatable=std::move(automatable);return result;
+    std::sort(slots.begin(),slots.end());
+    require(std::adjacent_find(slots.begin(),slots.end(),[](const auto &a,const auto &b){return a.first==b.first;})==slots.end(),
+        "Duplicate worker parameter ID");
+    std::sort(nextAutomatable.begin(),nextAutomatable.end());
+    cachedParameters=result;
+    parameterSlots=std::move(slots);
+    automatable=std::move(nextAutomatable);
+    presentationEpoch=wire.presentationEpoch;
+    for(std::size_t i=0;i<result.size();++i){
+        actualValues[i].store(result[i].value);requestedValues[i].store(result[i].value);
+        requestedSerials[i].store(0);acknowledgedSerials[i].store(0);
+    }
+    return result;
+}
+std::vector<PluginParameter> PluginWorkerAudioClient::parameters(){
+    impl_->control(5);
+    return impl_->readParameters();
 }
 std::vector<PluginParameter> PluginWorkerAudioClient::parameterSnapshot() const {
-    const auto &p=*impl_;require(std::this_thread::get_id()==p.owner,"Worker snapshot requires owner thread");auto values=p.cachedParameters;
+    auto &p=*impl_;require(std::this_thread::get_id()==p.owner,"Worker snapshot requires owner thread");p.drainPresentation();auto values=p.cachedParameters;
     for(std::size_t i=0;i<values.size();++i){const auto requested=p.requestedSerials[i].load(std::memory_order_acquire),ack=p.acknowledgedSerials[i].load(std::memory_order_acquire);
         values[i].value=requested>ack?p.requestedValues[i].load(std::memory_order_relaxed):p.actualValues[i].load(std::memory_order_relaxed);}
     return values;
+}
+std::vector<MidiParameterValue> PluginWorkerAudioClient::pendingParameterValues() const {
+    const auto &p=*impl_;
+    require(std::this_thread::get_id()==p.owner,"Worker pending parameters require owner thread");
+    std::vector<MidiParameterValue> pending;
+    for(std::size_t i=0;i<p.cachedParameters.size();++i){
+        if(p.requestedSerials[i].load(std::memory_order_acquire)>p.acknowledgedSerials[i].load(std::memory_order_acquire))
+            pending.push_back({p.cachedParameters[i].id,p.requestedValues[i].load(std::memory_order_relaxed)});
+    }
+    return pending;
 }
 bool PluginWorkerAudioClient::requestParameter(std::uint32_t id,double value,std::uint64_t serial){
     auto &p=*impl_;if(std::this_thread::get_id()!=p.owner || !serial || !std::isfinite(value) || value<0 || value>1)return false;
     for(std::size_t i=0;i<p.cachedParameters.size();++i)if(p.cachedParameters[i].id==id){p.requestedValues[i].store(value,std::memory_order_relaxed);p.requestedSerials[i].store(serial,std::memory_order_release);return true;}
     return false;
 }
-void PluginWorkerAudioClient::setParameter(std::uint32_t id,double value){auto &p=*impl_;p.checkControl();require(std::isfinite(value) && value>=0 && value<=1,"Invalid worker client parameter value");p.view.value->parameterId=id;p.view.value->parameterValue=value;p.control(6);}
-std::string PluginWorkerAudioClient::saveProjectState(){
-    auto &p=*impl_;p.control(7);auto &wire=*p.view.value;const auto bytes=wire.stateBytes;require(bytes>0 && bytes<=128u*1024*1024,"Invalid worker state response size");std::string state(bytes,'\0');
-    for(std::uint32_t offset=0;offset<bytes;){wire.stateOffset=offset;wire.chunkBytes=std::min<std::uint32_t>(static_cast<std::uint32_t>(wire.stateChunk.size()),bytes-offset);p.control(8);std::memcpy(state.data()+offset,wire.stateChunk.data(),wire.chunkBytes);offset+=wire.chunkBytes;}return state;
+double PluginWorkerAudioClient::setParameter(std::uint32_t id,double value){
+    auto &p=*impl_;
+    p.checkControl();
+    require(std::isfinite(value) && value>=0 && value<=1,"Invalid worker client parameter value");
+    auto &wire=*p.view.value;
+    wire.parameterId=id;
+    wire.parameterValue=value;
+    p.control(6);
+    require(std::isfinite(wire.parameterValue) && wire.parameterValue>=0 && wire.parameterValue<=1,
+            "Invalid worker parameter readback");
+    return wire.parameterValue;
+}
+std::string PluginWorkerAudioClient::saveProjectState(bool restarting,bool activateLatency){
+    beginProjectStateCapture(restarting,activateLatency);
+    return finishProjectStateCapture();
+}
+void PluginWorkerAudioClient::beginProjectStateCapture(bool restarting,bool activateLatency){
+    auto &p=*impl_;
+    p.checkControl();
+    auto &wire=*p.view.value;
+    require(!activateLatency || restarting,"Latency activation requires a restart snapshot");
+    wire.restartSnapshot=activateLatency?worker::activatedLatencySnapshot:std::uint32_t(restarting);
+    p.announcedRestartLatency.reset();
+    p.sendControl(7);
+    p.projectStateCaptureDeadline=GetTickCount64()+5000;
+}
+std::string PluginWorkerAudioClient::finishProjectStateCapture(){
+    auto &p=*impl_;
+    require(std::this_thread::get_id()==p.owner && p.projectStateCaptureDeadline,
+            "Worker state capture requires a pending request on the owner thread");
+    const auto now=GetTickCount64();
+    const auto remaining=now<p.projectStateCaptureDeadline?DWORD(p.projectStateCaptureDeadline-now):0;
+    try{p.finishControl(remaining);}
+    catch(...){p.projectStateCaptureDeadline=0;throw;}
+    p.projectStateCaptureDeadline=0;
+    auto &wire=*p.view.value;
+    if(wire.restartSnapshot && wire.announcedRestartLatency!=UINT32_MAX)
+        p.announcedRestartLatency=wire.announcedRestartLatency;
+    const auto bytes=wire.stateBytes;
+    require(bytes>0 && bytes<=128u*1024*1024,"Invalid worker state response size");
+    const auto capacity=static_cast<std::uint32_t>(wire.stateChunk.size());
+    const auto first=std::min(bytes,capacity);
+    require(wire.stateOffset==0 && wire.chunkBytes==first,"Invalid worker snapshot prefix");
+    std::string state(wire.stateChunk.data(),first);
+    if(first==bytes)return state;
+    state.resize(bytes);
+    for(auto offset=first;offset<bytes;){
+        const auto count=std::min(capacity,bytes-offset);
+        wire.stateOffset=offset;
+        wire.chunkBytes=count;
+        p.control(8);
+        require(wire.stateOffset==offset && wire.chunkBytes==count,"Invalid worker snapshot continuation");
+        std::memcpy(state.data()+offset,wire.stateChunk.data(),count);
+        offset+=count;
+    }
+    return state;
 }
 void PluginWorkerAudioClient::loadProjectState(const std::string &state){
-    auto &p=*impl_;p.checkControl();require(!state.empty() && state.size()<=128u*1024*1024,"Invalid worker client state size");auto &wire=*p.view.value;p.expressionMask=0;p.resultFrames=0;wire.stateBytes=static_cast<std::uint32_t>(state.size());p.control(9);
-    try{for(std::uint32_t offset=0;offset<state.size();){wire.stateOffset=offset;wire.chunkBytes=std::min<std::uint32_t>(static_cast<std::uint32_t>(wire.stateChunk.size()),static_cast<std::uint32_t>(state.size()-offset));std::memcpy(wire.stateChunk.data(),state.data()+offset,wire.chunkBytes);p.control(10);offset+=wire.chunkBytes;}p.control(11);p.latency=wire.latency;p.tail=wire.tailKnown?std::optional<std::uint32_t>(wire.tail):std::nullopt;require(wire.expressionMask<=7,"Invalid restored expression metadata");p.expressionMask=wire.expressionMask;p.resultFrames=0;parameters();}
+    auto &p=*impl_;
+    p.checkControl();
+    require(!state.empty() && state.size()<=128u*1024*1024,"Invalid worker client state size");
+    auto &wire=*p.view.value;
+    p.expressionMask=0;p.midiCC={};p.midiSysEx=false;p.midiPrograms={};p.midiNoteChannels=0;p.resultFrames=0;
+    wire.stateBytes=static_cast<std::uint32_t>(state.size());
+    wire.initialState=p.preparing;
+    p.deferredClapRestart.store(false,std::memory_order_release);
+    try{
+        if(state.size()<=wire.stateChunk.size()){
+            std::memcpy(wire.stateChunk.data(),state.data(),state.size());
+            p.control(worker::restoreInlineState);
+        }else{
+            p.control(9);
+            for(std::uint32_t offset=0;offset<wire.stateBytes;offset+=wire.chunkBytes){
+                wire.stateOffset=offset;
+                wire.chunkBytes=std::min(static_cast<std::uint32_t>(wire.stateChunk.size()),wire.stateBytes-offset);
+                std::memcpy(wire.stateChunk.data(),state.data()+offset,wire.chunkBytes);
+                p.control(10);
+            }
+            p.control(11);
+        }
+        p.latency=wire.latency;p.setTail(wire.tailKnown?std::optional<std::uint32_t>(wire.tail):std::nullopt);require(wire.expressionMask<=worker::allExpressionFlags,"Invalid restored expression metadata");p.expressionMask=wire.expressionMask;require(wire.midiNoteChannels<=0xffffu,"Invalid worker MIDI note channel mask");p.midiNoteChannels=wire.midiNoteChannels;p.midiCC=wire.midiCC;p.readMidiParameters();p.resultFrames=0;
+        if(p.preparing){
+            require(wire.busCount>0 && wire.busCount<=wire.buses.size(),"Invalid restored worker output count");
+            std::vector<PluginOutputBus> restored;
+            for(std::uint32_t i=0;i<wire.busCount;++i){const auto &bus=wire.buses[i];require(bus.name.back()==0 && bus.channels>0 && bus.channels<=8 && bus.main<=1 && bus.stableId<=1,"Invalid restored worker output bus");restored.push_back({bus.id,bus.name.data(),bus.channels,bus.main!=0,bus.stableId!=0});}
+            p.buses=std::move(restored);
+            p.readInputs();
+        }
+        p.portNameEpoch=wire.portNameEpoch;p.latestPortNames.reset();
+        p.readAudioConfigurations();
+        parameters();}
     catch(...){if(!p.failed){try{p.control(12);}catch(...){p.failed=true;}}throw;}
 }
-void PluginWorkerAudioClient::setOfflineRender(bool offline){auto &p=*impl_;p.checkControl();p.view.value->offlineMode=offline;p.control(19);require(p.view.value->expressionMask<=7,"Invalid offline expression metadata");p.expressionMask=p.view.value->expressionMask;p.latency=p.view.value->latency;p.tail=p.view.value->tailKnown?std::optional<std::uint32_t>(p.view.value->tail):std::nullopt;}
-bool PluginWorkerAudioClient::showEditor(){impl_->control(17);require(impl_->view.value->editorOpened<=1,"Invalid editor response");return impl_->view.value->editorOpened!=0;}
+void PluginWorkerAudioClient::setOfflineRender(bool offline){auto &p=*impl_;p.checkControl();p.view.value->offlineMode=offline;p.control(19);require(p.view.value->expressionMask<=worker::allExpressionFlags,"Invalid offline expression metadata");p.expressionMask=p.view.value->expressionMask;require(p.view.value->midiNoteChannels<=0xffffu,"Invalid offline MIDI note channel mask");p.midiNoteChannels=p.view.value->midiNoteChannels;p.midiCC=p.view.value->midiCC;p.readMidiParameters();p.latency=p.view.value->latency;p.setTail(p.view.value->tailKnown?std::optional<std::uint32_t>(p.view.value->tail):std::nullopt);}
+bool PluginWorkerAudioClient::configureProjectMidiSource(unsigned channel,bool allDialects){if(channel>15)return false;auto &p=*impl_;p.checkControl();p.view.value->parameterId=channel|(allDialects?16u:0u);p.control(22);return true;}
+std::optional<MpeOutputConfig> PluginWorkerAudioClient::mpeOutputConfiguration() const{return impl_->mpeOutput;}
+bool PluginWorkerAudioClient::configureMpeOutput(MpeOutputConfig config){
+    if(!config.valid() || !midiMetadataValid() || !impl_->mpeOutput)return false;
+    auto &p=*impl_;p.checkControl();auto &wire=*p.view.value;
+    wire.parameterId=config.packed();p.control(23);
+    require(wire.expressionMask<=worker::allExpressionFlags && wire.midiNoteChannels<=0xffffu,"Invalid worker MPE metadata");
+    p.expressionMask=wire.expressionMask;p.midiNoteChannels=wire.midiNoteChannels;p.midiCC=wire.midiCC;
+    p.readMidiParameters();return p.mpeOutput==config;
+}
+bool PluginWorkerAudioClient::showEditor(){auto &p=*impl_;p.checkControl();p.view.value->editorOwner=reinterpret_cast<std::uintptr_t>(applicationWindowOwner());p.control(17);require(p.view.value->editorOpened<=1,"Invalid editor response");return p.view.value->editorOpened!=0;}
 void PluginWorkerAudioClient::hideEditor(){impl_->control(18);}
 void PluginWorkerAudioClient::stopRemoteProcessing(){auto &p=*impl_;p.control(14);p.resultFrames=0;}
+void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t id){
+    auto &p=*impl_;p.checkControl();
+    p.view.value->parameterId=id;
+    p.control(worker::deferEditorParameter);
+}
 bool PluginWorkerAudioClient::popPluginEdit(PluginEditEvent &event){return impl_->edits.pop(event);}
 bool PluginWorkerAudioClient::takePluginEditOverflow(){return impl_->edits.takeOverflow();}
 bool PluginWorkerAudioClient::takeStateDirty(){return impl_->dirty.exchange(false);}
+void PluginWorkerAudioClient::publishRestart(RestartNotification reply) noexcept{impl_->publishRestart(reply);}
+bool PluginWorkerAudioClient::confirmReplayControls(std::uint32_t timeoutMs){
+    impl_->control(worker::confirmReplayControls,timeoutMs);
+    return !restartPending();
+}
+bool PluginWorkerAudioClient::takeRestartRequest(){return impl_->restart.exchange(false);}
+bool PluginWorkerAudioClient::restartPending() const noexcept{return impl_->programMetadataInvalid.load(std::memory_order_acquire);}
+bool PluginWorkerAudioClient::deferredRestartPending() const noexcept{
+    return impl_->deferredClapRestart.load(std::memory_order_acquire) && !restartPending();
+}
+void PluginWorkerAudioClient::allowDeferredClapRestart(){impl_->control(worker::enableDeferredClapRestart);}
+unsigned PluginWorkerAudioClient::renderedFrames() const noexcept{return impl_->validFrames;}
+bool PluginWorkerAudioClient::takeTailChange(){return impl_->tailChanged.exchange(false);}
+bool PluginWorkerAudioClient::refreshStoppedMetadata(bool keepPorts){
+    auto &p=*impl_;p.checkControl();
+    try{
+        p.control(keepPorts?worker::refreshStoppedKeepingPorts:21);
+        const auto &wire=*p.view.value;
+        if(!wire.metadataRefreshed || wire.restartRequested)return false;
+        require(matchesWorkerOutputLayout(wire,p.buses) && matchesWorkerInputLayout(wire,p.inputs),"Worker stopped refresh changed bus layout");
+        require(wire.expressionMask<=worker::allExpressionFlags && wire.midiNoteChannels<=0xffffu,"Invalid refreshed worker expression metadata");
+        p.readParameters();
+        p.expressionMask=wire.expressionMask;
+        p.midiNoteChannels=wire.midiNoteChannels;
+        p.midiCC=wire.midiCC;
+        p.readMidiParameters();
+        p.latency=wire.latency;
+        p.setTail(wire.tailKnown?std::optional<std::uint32_t>(wire.tail):std::nullopt);
+        p.resultFrames=0;
+        p.restart.store(false,std::memory_order_release);
+        p.deferredClapRestart.store(false,std::memory_order_release);
+        p.tailChanged.store(false,std::memory_order_release);
+        p.programMetadataInvalid.store(false,std::memory_order_release);
+        return true;
+    }catch(...){
+        p.programMetadataInvalid.store(true,std::memory_order_release);
+        throw;
+    }
+}
 bool PluginWorkerAudioClient::parameterGestureActive(std::uint32_t id) const{
     const auto &p=*impl_;if(p.failed.load())return false;
     const auto found=std::lower_bound(p.parameterSlots.begin(),p.parameterSlots.end(),id,[](const auto &item,auto key){return item.first<key;});
@@ -173,11 +673,48 @@ bool PluginWorkerAudioClient::parameterGestureActive(std::uint32_t id) const{
 }
 bool PluginWorkerAudioClient::supportsParameterAutomation(std::uint32_t id) const{return std::binary_search(impl_->automatable.begin(),impl_->automatable.end(),id);}
 bool PluginWorkerAudioClient::supportsLivePitch() const{return !impl_->failed && (impl_->expressionMask&4)!=0;}
+bool PluginWorkerAudioClient::usesGlobalPitchBendOnly() const{return !impl_->failed && (impl_->expressionMask&worker::globalPitchBendOnlyFlag)!=0;}
+bool PluginWorkerAudioClient::supportsMpeMasterPitch() const{return !impl_->failed && !impl_->programMetadataInvalid && (impl_->expressionMask&8)!=0;}
+bool PluginWorkerAudioClient::reservesMpeDamperMembers() const {
+    return supportsMpeMasterPitch() && (impl_->expressionMask&worker::mpeDamperMembersFlag)!=0;
+}
+bool PluginWorkerAudioClient::reservesMpeSostenutoMembers() const {
+    return reservesMpeDamperMembers() && (impl_->expressionMask&worker::mpeSostenutoMembersFlag)!=0;
+}
+bool PluginWorkerAudioClient::defersMpeNoteOffForPedals() const {
+    return !impl_->failed && !impl_->programMetadataInvalid && (impl_->expressionMask&worker::mpeDeferredPedalsFlag)!=0;
+}
+bool PluginWorkerAudioClient::supportsMpeMasterExpression(bool brightness) const{return !impl_->failed && !impl_->programMetadataInvalid && (impl_->expressionMask&(brightness?32u:16u))!=0;}
 bool PluginWorkerAudioClient::supportsPressure() const{return !impl_->failed && (impl_->expressionMask&1)!=0;}
 bool PluginWorkerAudioClient::supportsBrightness() const{return !impl_->failed && (impl_->expressionMask&2)!=0;}
+bool PluginWorkerAudioClient::midiMetadataValid() const{return !impl_->failed && !impl_->programMetadataInvalid.load(std::memory_order_acquire);}
+std::optional<MidiParameterMap> PluginWorkerAudioClient::midiParameterMap() const{return midiMetadataValid()?impl_->midiParameters:std::nullopt;}
+void PluginWorkerAudioClient::refreshMidiParameterMap(){auto &p=*impl_;p.checkControl();require(midiMetadataValid(),"Worker MIDI mapping requires stopped metadata refresh");p.control(20);p.readMidiParameters();}
+bool PluginWorkerAudioClient::midiSysExTransportSupported() const{return !impl_->failed && !impl_->programMetadataInvalid.load(std::memory_order_acquire) && impl_->midiSysEx;}
+MidiCCCapabilities PluginWorkerAudioClient::midiCCCapabilities() const{return midiMetadataValid()?impl_->midiCC:MidiCCCapabilities{};}
+MidiProgramCapabilities PluginWorkerAudioClient::midiProgramCapabilities() const{return impl_->failed || impl_->programMetadataInvalid.load(std::memory_order_acquire)?MidiProgramCapabilities{}:impl_->midiPrograms;}
+std::uint32_t PluginWorkerAudioClient::midiNoteChannelMask() const{return impl_->failed?0:impl_->midiNoteChannels;}
 std::uint32_t PluginWorkerAudioClient::latencyFrames() const{return impl_->latency;}
-std::optional<std::uint32_t> PluginWorkerAudioClient::tailFrames() const{return impl_->tail;}
+std::optional<std::uint32_t> PluginWorkerAudioClient::announcedRestartLatency() const {
+    return impl_->announcedRestartLatency;
+}
+std::optional<std::uint32_t> PluginWorkerAudioClient::tailFrames() const{const auto tail=impl_->tail.load(std::memory_order_acquire);return (tail>>32)?std::optional<std::uint32_t>(std::uint32_t(tail)):std::nullopt;}
 const std::vector<PluginOutputBus> &PluginWorkerAudioClient::outputBusInfo() const{return impl_->buses;}
+std::span<const PluginAudioConfiguration> PluginWorkerAudioClient::audioConfigurations() const{return impl_->audioConfigurations;}
+std::optional<std::uint32_t> PluginWorkerAudioClient::audioConfiguration() const{return impl_->audioConfiguration;}
+const std::vector<PluginInputBus> &PluginWorkerAudioClient::inputBusInfo() const{return impl_->inputs;}
+std::vector<PluginOutputBus> PluginWorkerAudioClient::portInfoWithNames(bool input) const{
+    auto &p=*impl_;
+    auto result=input?p.inputs:p.buses;
+    if(std::this_thread::get_id()!=p.owner)return result;
+    p.drainPortNames();
+    if(p.latestPortNames){
+        const auto names=input?std::span<const worker::OutputBus>(p.latestPortNames->inputs):
+                               std::span<const worker::OutputBus>(p.latestPortNames->outputs);
+        for(std::size_t i=0;i<result.size();++i)result[i].name=names[i].name.data();
+    }
+    return result;
+}
 bool PluginWorkerAudioClient::copyOutputBus(std::size_t bus,float *stereo,int frames) const{
     const auto &p=*impl_;if(!stereo || bus>=p.buses.size() || frames<1 || static_cast<std::uint32_t>(frames)>p.resultFrames || p.failed)return false;
     std::memcpy(stereo,p.audio[bus].data(),frames*2*sizeof(float));return true;
@@ -191,13 +728,13 @@ void probePluginWorkerAsync(const std::filesystem::path &executable,const std::f
     if(expectCrash){require(await()==PluginWorkerAudioClient::Result::Failed,"Async worker crash not detected");require(!client.submit(*request),"Async failed worker accepted request");for(auto value:audio)require(value==0,"Async worker failure output not silent");std::cout<<"Async worker failure detected; parent survived\n";return;}
     require(await()==PluginWorkerAudioClient::Result::Ready && notes==1,"Async worker response lost");double peak=0;for(auto value:audio)peak=std::max(peak,std::abs(double(value)));require(peak>1e-5,"Async worker silent");
     if(verifyBuses){
-        require(client.latencyFrames()==64 && client.tailFrames()==240000 && client.outputBusInfo().size()==16,"Async worker latency/tail/bus metadata lost");
+        require(client.latencyFrames()==64 && client.tailFrames()==240000 && client.outputBusInfo().size()==worker::maxOutputBuses,"Async worker latency/tail/bus metadata lost");
         std::array<float,512> busAudio{},sum{};
-        for(std::size_t bus=0;bus<16;++bus){const auto &info=client.outputBusInfo()[bus];require(info.id==100+bus && info.channels==2 && info.stableId && info.main==(bus==0),"Async worker output bus identity lost");require(client.copyOutputBus(bus,busAudio.data(),256),"Async worker output bus unavailable");
+        for(std::size_t bus=0;bus<worker::maxOutputBuses;++bus){const auto &info=client.outputBusInfo()[bus];require(info.id==100+bus && info.channels==2 && info.stableId && info.main==(bus==0),"Async worker output bus identity lost");require(client.copyOutputBus(bus,busAudio.data(),256),"Async worker output bus unavailable");
             for(unsigned frame=0;frame<256;++frame){const float left=bus==1?.125f:bus==2?.3f:float(bus)/100;const float right=bus==1?-.25f:bus==2?.4f:-float(bus)/50;if(bus!=0)require(std::abs(busAudio[frame*2]-left)<1e-7 && std::abs(busAudio[frame*2+1]-right)<1e-7,"Async worker independent bus audio mixed");sum[frame*2]+=busAudio[frame*2];sum[frame*2+1]+=busAudio[frame*2+1];}
         }
         for(std::size_t sample=0;sample<sum.size();++sample)require(std::abs(sum[sample]-audio[sample])<1e-6,"Async worker bus sum differs from default mix");
-        require(!client.copyOutputBus(16,busAudio.data(),256) && !client.copyOutputBus(0,busAudio.data(),257),"Async worker invalid bus copy accepted");
+        require(!client.copyOutputBus(worker::maxOutputBuses,busAudio.data(),256) && !client.copyOutputBus(0,busAudio.data(),257),"Async worker invalid bus copy accepted");
     }
     request->events[0]={91,2,0,0,0};require(client.submit(*request),"Async worker resubmission rejected");require(await()==PluginWorkerAudioClient::Result::Ready && notes==0,"Async worker note off lost");
     if(verifyControls){
@@ -207,6 +744,15 @@ void probePluginWorkerAsync(const std::filesystem::path &executable,const std::f
         client.setParameter(0,0);request->eventCount=0;require(client.submit(*request),"Worker client parameter processing rejected");require(await()==PluginWorkerAudioClient::Result::Ready,"Worker client parameter processing failed");require(client.parameters()[0].value==0,"Worker client gain not applied");
         bool rejected=false;try{client.loadProjectState("!");}catch(const std::exception &){rejected=true;}require(rejected,"Worker client corrupt state accepted");require(!client.copyOutputBus(0,audio.data(),256),"Worker client failed restore retained cached audio");
         client.loadProjectState(state);require(client.parameters()[0].value==.25,"Worker client saved gain not restored");
+        const auto inlineLimit=std::tuple_size_v<decltype(Wire::stateChunk)>;
+        require(state.size()<inlineLimit,"Worker control fixture state must be small");
+        auto padded=state;
+        for(const auto size:{inlineLimit,inlineLimit+1}){
+            padded.resize(size,' '); // Whitespace after JSON preserves the original plugin state.
+            client.setParameter(0,0);
+            client.loadProjectState(padded);
+            require(client.parameters()[0].value==.25,"Worker state restore failed at the inline size boundary");
+        }
         request->eventCount=1;request->events[0]={92,1,0,440,.8};require(client.submit(*request),"Worker client restored render rejected");require(await()==PluginWorkerAudioClient::Result::Ready,"Worker client restored render failed");double restoredPeak=0;for(auto sample:audio)restoredPeak=std::max(restoredPeak,std::abs(double(sample)));require(restoredPeak>1e-5,"Worker client restored audio silent");
         client.stopRemoteProcessing();require(!client.copyOutputBus(0,audio.data(),256),"Worker client stopped audio cache retained");
         request->events[0]={92,2,0,0,0};require(client.submit(*request),"Worker client resume rejected");require(await()==PluginWorkerAudioClient::Result::Ready && notes==0,"Worker client resume note off lost");
@@ -276,6 +822,9 @@ void probePluginWorkerOrphan(const std::filesystem::path &executable,const std::
     std::cout<<"Hung worker parent-death supervisor PASS\n";
 }
 int runPluginWorker(const std::filesystem::path &name){
+    // Workers start before SDL video initialization. Use the same DPI mode as
+    // the main window before COM or a plugin can create native windows.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);require(SUCCEEDED(com),"Worker COM initialization failed");
     struct ComScope{~ComScope(){CoUninitialize();}} comScope;
 
@@ -286,7 +835,8 @@ int runPluginWorker(const std::filesystem::path &name){
     Handle request(OpenEventW(SYNCHRONIZE,FALSE,(key+L".request").c_str()));
     Handle response(OpenEventW(EVENT_MODIFY_STATE,FALSE,(key+L".response").c_str()));
     Handle directAudio(OpenEventW(SYNCHRONIZE,FALSE,(key+L".audio").c_str()));
-    Handle parent(OpenProcess(SYNCHRONIZE,FALSE,wire.parent));require(request.value && response.value && parent.value,"Worker events/parent unavailable");
+    const DWORD parentProcess=wire.parent;
+    Handle parent(OpenProcess(SYNCHRONIZE,FALSE,parentProcess));require(request.value && response.value && parent.value,"Worker events/parent unavailable");
     Handle supervisorStop(CreateEventW(nullptr,TRUE,FALSE,nullptr));require(supervisorStop.value,"Worker supervisor event failed");
     std::thread supervisor([&]{HANDLE signals[]{supervisorStop.value,parent.value};if(WaitForMultipleObjects(2,signals,FALSE,INFINITE)==WAIT_OBJECT_0+1)TerminateProcess(GetCurrentProcess(),0x43575044u);});
     struct SupervisorJoin{std::thread &thread;HANDLE stop;~SupervisorJoin(){SetEvent(stop);thread.join();}} supervisorJoin{supervisor,supervisorStop.value};
@@ -295,9 +845,103 @@ int runPluginWorker(const std::filesystem::path &name){
     std::atomic<bool> finish=false;std::function<void()> job;std::exception_ptr failure;
     std::unique_ptr<IInstrument> plugin;
     std::string savedState,pendingState;std::uint32_t expectedStateBytes=0;bool uploading=false,stateFault=false;std::vector<std::uint32_t> parameterIds;
-    auto resetReply=[&]{wire.status=0;wire.error.fill(0);wire.editCount=0;wire.editOverflow=0;wire.stateDirty=0;wire.gestureSnapshot=0;wire.gestureCount=0;wire.parameterApplied.fill(0);};
-    auto collectFeedback=[&]{
+    bool restartPending=false,restartReported=false,deferredRestartReported=false;
+    bool rendered=false,initialStateUsed=false,initialStateRestore=false;
+    bool stoppedMetadataNeedsPublication=false;
+    static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
+    std::vector<PluginParameter> presentationPending;std::size_t presentationAt=0;
+    auto publishParameters=[&]{
+        const auto parameters=plugin->parameters();
+        require(parameters.size()<=wire.parameters.size(),"Worker parameter capacity exceeded");
+        for(const auto &parameter:parameters)require(std::isfinite(parameter.value) && parameter.value>=0 && parameter.value<=1 && parameter.name.size()<wire.parameters[0].name.size(),"Invalid worker parameter metadata");
+        parameterIds.clear();for(const auto &parameter:parameters)parameterIds.push_back(parameter.id);
+        require(wire.presentationEpoch!=UINT64_MAX,"Worker presentation generation exhausted");
+        ++wire.presentationEpoch;presentationPending.clear();presentationAt=0;
+        wire.parameterCount=static_cast<std::uint32_t>(parameters.size());
+        for(std::size_t i=0;i<parameters.size();++i){
+            const auto &parameter=parameters[i];
+            auto &out=wire.parameters[i];out={};out.id=parameter.id;out.value=parameter.value;
+            out.automation=unsigned(plugin->supportsParameterAutomation(parameter.id))|
+                (parameter.programSelector?2u:0u)|(parameter.hidden?4u:0u)|(parameter.readOnly?8u:0u);
+            std::memcpy(out.name.data(),parameter.name.c_str(),parameter.name.size()+1);
+        }
+    };
+    auto publishPresentation=[&]{
+        if(!plugin)return;
+        if(plugin->takeParameterPresentationChange()){
+            auto next=plugin->parameters();require(next.size()<=pluginParameterCapacity,"Worker presentation capacity exceeded");
+            for(const auto &parameter:next)require(parameter.name.size()<256,"Worker parameter presentation name exceeds limit");
+            presentationPending=std::move(next);presentationAt=0;
+        }
+        while(presentationAt<presentationPending.size()){
+            const auto write=std::atomic_ref(wire.presentationWrite).load(std::memory_order_relaxed);
+            const auto read=std::atomic_ref(wire.presentationRead).load(std::memory_order_acquire);
+            require(write<wire.presentation.size() && read<wire.presentation.size(),"Invalid worker presentation queue");
+            const auto next=unsigned((write+1)%wire.presentation.size());if(next==read)break;
+            const auto &parameter=presentationPending[presentationAt++];auto &event=wire.presentation[write];event={};
+            event.epoch=wire.presentationEpoch;event.id=parameter.id;event.hidden=parameter.hidden;
+            std::memcpy(event.name.data(),parameter.name.c_str(),parameter.name.size()+1);
+            std::atomic_ref(wire.presentationWrite).store(next,std::memory_order_release);
+        }
+        if(presentationAt==presentationPending.size()){presentationPending.clear();presentationAt=0;}
+    };
+    bool portNamesPending=false;
+    auto publishPortNames=[&]{
+        portNamesPending=plugin->takeAudioPortNameChange() || portNamesPending;
+        if(!portNamesPending || uploading || stateFault)return;
+        const auto write=std::atomic_ref(wire.portNameWrite).load(std::memory_order_relaxed);
+        const auto read=std::atomic_ref(wire.portNameRead).load(std::memory_order_acquire);
+        require(read<wire.portNames.size() && write<wire.portNames.size(),"Invalid worker port name queue");
+        const auto next=std::uint32_t((write+1)%wire.portNames.size());
+        if(next==read)return;
+        const auto inputs=plugin->inputBusInfo(),outputs=plugin->outputBusInfo();
+        auto &names=wire.portNames[write];
+        require(matchesWorkerInputLayout(wire,inputs) && matchesWorkerOutputLayout(wire,outputs) &&
+                writeWorkerBusLayout(names.inputs,names.inputCount,inputs,true) &&
+                writeWorkerBusLayout(names.outputs,names.outputCount,outputs,false),"Invalid worker port name update");
+        names.epoch=wire.portNameEpoch;
+        std::atomic_ref(wire.portNameWrite).store(next,std::memory_order_release);
+        portNamesPending=false;
+    };
+    auto tickPlugin=[&]{if(plugin){plugin->mainThreadTick();publishPresentation();publishPortNames();}};
+    auto publishMidiParameters=[&]{const auto mpe=plugin->mpeOutputConfiguration();require(!mpe || mpe->valid(),"Invalid plugin MPE output metadata");wire.mpeOutput=mpe?mpe->packed():0;wire.midiSysEx=plugin->midiSysExTransportSupported()?1u:0u;wire.midiPrograms=plugin->midiProgramCapabilities();require(wire.midiPrograms.valid(),"Invalid plugin Program Change capabilities");const auto map=plugin->midiParameterMap();wire.midiParameterModel=map?1u:0u;wire.midiParameters=map.value_or(MidiParameterMap{});};
+    auto publishAudioConfigurations=[&]{
+        const auto layouts=plugin->audioConfigurations();
+        require(layouts.size()<=wire.audioConfigurations.size(),"Worker audio layout catalog is too large");
+        for(std::size_t i=0;i<layouts.size();++i){
+            auto &target=wire.audioConfigurations[i];
+            const auto &layout=layouts[i];
+            require(layout.name.size()<target.name.size(),"Worker audio layout name too long");
+            target={};target.id=layout.id;target.inputs=layout.inputs;target.outputs=layout.outputs;
+            std::copy(layout.name.begin(),layout.name.end(),target.name.begin());
+        }
+        wire.audioConfigurationCount=static_cast<std::uint32_t>(layouts.size());
+        wire.audioConfiguration=plugin->audioConfiguration().value_or(UINT32_MAX);
+    };
+    auto resetReply=[&]{wire.status=0;wire.renderedFrames=0;wire.error.fill(0);wire.editCount=0;wire.editOverflow=0;wire.stateDirty=0;wire.gestureSnapshot=0;wire.gestureCount=0;wire.restartRequested=0;wire.metadataRefreshed=0;wire.tailChanged=0;wire.parameterApplied.fill(0);};
+    auto observeRestart=[&]{
+        if(!plugin->takeRestartRequest())return false;
+        stoppedMetadataNeedsPublication=false;
+        if(!restartPending && canRenderDeferredClapRestart(*plugin)){
+            if(!deferredRestartReported){
+                deferredRestartReported=true;
+                wire.restartRequested=std::uint32_t(RestartNotification::KeepPlaying);
+            }
+            return false;
+        }
+        restartPending=true;
+        return true;
+    };
+    auto collectFeedback=[&](bool audioOwner=false){
         if(plugin){
+            observeRestart();
+            std::optional<std::uint32_t> tail;
+            const bool tailChanged=audioOwner?plugin->takeAudioTailChange(tail):plugin->takeTailChange();
+            if(tailChanged){
+                if(!audioOwner)tail=plugin->tailFrames();
+                wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);wire.tailChanged=1;
+            }
+            if(restartPending && !restartReported){wire.restartRequested=std::uint32_t(RestartNotification::Suspend);restartReported=true;}
             PluginEditEvent edit;for(unsigned i=0;i<wire.edits.size() && plugin->popPluginEdit(edit);++i)wire.edits[wire.editCount++]=edit;
             if(plugin->popPluginEdit(edit))wire.editOverflow=1;
             wire.editOverflow=wire.editOverflow || plugin->takePluginEditOverflow();wire.stateDirty=plugin->takeStateDirty();
@@ -307,34 +951,122 @@ int runPluginWorker(const std::filesystem::path &name){
                 require(!uploading,"Worker state upload in progress");
                 require(!stateFault,"Worker state fault; restore valid state or reload plugin");
                 require(plugin && wire.frames>0 && wire.frames<=256,"Invalid worker render");
+                require(wire.inputBusCount<=wire.inputBuses.size() && wire.inputBusCount==plugin->inputBusCount(),"Worker input count mismatch");
+                rendered=true;
                 require(wire.eventCount<=wire.events.size(),"Invalid worker event count");
+                require(validSysExPayload(wire),"Invalid worker SysEx payload");
                 require(std::isfinite(wire.bpm) && wire.bpm>0 && std::isfinite(wire.beat) && std::isfinite(wire.tempoIncrement) && wire.bpm+wire.tempoIncrement*wire.frames>0 && std::isfinite(wire.bpm+wire.tempoIncrement*wire.frames),"Invalid worker tempo");
                 require(wire.numerator>0 && wire.numerator<=65535 && wire.denominator>0 && wire.denominator<=65535 && wire.playing<=1 && wire.looping<=1 && wire.touchGuard<=1,"Invalid worker meter or flags");
                 require(std::abs(wire.beat)<=1e9 && std::abs(wire.loopBegin)<=1e9 && std::abs(wire.loopEnd)<=1e9 && wire.bpm<=1e6 && wire.bpm+wire.tempoIncrement*wire.frames<=1e6,"Worker transport outside supported range");
-                require(std::isfinite(wire.loopBegin) && std::isfinite(wire.loopEnd) && (!wire.looping || wire.loopEnd>wire.loopBegin) && wire.projectFrame>=0 && wire.projectFrame<=INT64_MAX-wire.frames,"Invalid worker timeline");
+                require(std::isfinite(wire.loopBegin) && std::isfinite(wire.loopEnd) && (!wire.looping || wire.loopEnd>wire.loopBegin) && wire.projectFrame>=0 && wire.projectFrame<=INT64_MAX-wire.frames && wire.transportSample<=INT64_MAX-wire.frames,"Invalid worker timeline");
+                std::size_t remainingCC=0;
                 for(std::uint32_t i=0;i<wire.eventCount;++i){
                     const auto &event=wire.events[i];
-                    require(event.type>=1 && event.type<=8 && event.offset<wire.frames && (!i || event.offset>=wire.events[i-1].offset),"Invalid worker event type or offset");
-                    require(event.type==4 || event.type==5 || event.type==8 || event.id!=0,"Invalid worker note ID");
-                    if(event.type==1 || event.type==3)require(std::isfinite(event.hz) && event.hz>0 && event.hz<wire.rate*.5,"Invalid worker frequency");
-                    if(event.type==5 || event.type==8)require(event.id<=UINT32_MAX && std::isfinite(event.hz) && event.hz>=0 && event.hz<=1 && plugin->supportsParameterAutomation(static_cast<std::uint32_t>(event.id)),"Invalid worker automation event");
+                    if(remainingCC){
+                        require(event.type==9 && event.offset==wire.events[i-1].offset && event.serial==remainingCC,"Broken worker CC batch boundary");
+                    }else if(event.type==9){
+                        require(event.serial && event.serial<=maxMidiCCBatch && event.serial<=wire.eventCount-i,"Invalid worker CC batch size");
+                        remainingCC=std::size_t(event.serial);
+                    }
+                    if(remainingCC)--remainingCC;
+                    require(event.type>=1 && event.type<=16 && event.offset<wire.frames && (!i || event.offset>=wire.events[i-1].offset),"Invalid worker event type or offset");
+                    require(event.type==4 || event.type==5 || event.type==8 || event.type==9 || event.type==11 || event.type==12 || event.type==13 || event.type==14 || event.type==15 || event.type==16 || event.id!=0,"Invalid worker note ID");
+                    if(event.type==15 || event.type==16)require(event.id==0 && event.velocity==0 && std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker MPE manager expression");
+                    if(event.type==14)require(event.id==0 && event.velocity==0 && validMpeMasterPitch(event.hz,true),"Invalid worker MPE master pitch");
+                    if(event.type==11)require(event.id<UINT32_MAX && std::isfinite(event.hz) && event.hz>=0 && event.hz<=1 && event.velocity==0,"Invalid worker normalized MIDI parameter");
+                    if(event.type==12){MidiProgramMessage m;require(MidiProgramMessage::unpack(event.id,m) && event.hz==0 && event.velocity==0,"Invalid worker Program Change");}
+                    if(event.type==9){MidiCCMessage message;require(MidiCCMessage::unpack(event.id,message) && message.validForPlayback() && event.hz==0 && event.velocity==0,"Invalid worker CC");}
+                    if(event.type==1 || event.type==3 || event.type==10)require(std::isfinite(event.hz) && event.hz>0 && event.hz<wire.rate*.5,"Invalid worker frequency");
+                    if(event.type==5 || event.type==8)require(event.id<=UINT32_MAX && std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker automation event");
                     if(event.type==6 || event.type==7)require(std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker expression value");
-                    require(event.type==8?event.serial!=0:event.serial==0,"Invalid worker parameter serial");
-                    if(event.type==1)require(std::isfinite(event.velocity) && event.velocity>=0 && event.velocity<=1,"Invalid worker velocity");
+                    require(event.type==9 || (event.type==8?event.serial!=0:(event.type==10?event.serial<16:event.serial==0)),"Invalid worker parameter serial");
+                    if(event.type==1 || event.type==10)require(std::isfinite(event.velocity) && event.velocity>=0 && event.velocity<=1,"Invalid worker velocity");
                 }
                 require(wire.clockFrame>=-1 && std::isfinite(wire.clockRate) && (wire.clockFrame<0 || (wire.clockRate==wire.rate && wire.clockFrames && wire.clockFrame<=INT64_MAX-wire.clockFrames)),"Invalid worker UI clock");
+                    auto muteForRestart=[&](std::uint32_t completed=0){
+                        plugin->stopProcessing();
+                        require(!plugin->takeProcessingError(),"Worker plugin stop failed during reconfiguration");
+                        std::fill(wire.output.begin()+completed*2,wire.output.end(),0.f);
+                        for(auto &bus:wire.busAudio)std::fill(bus.begin()+completed*2,bus.end(),0.f);
+                        wire.activeNotes=0;
+                        // Events in the suspended interval were only queued;
+                        // keep the parent's edits pending for the replacement.
+                        for(unsigned i=0;i<wire.eventCount;++i)if(wire.events[i].offset>=completed)
+                            wire.parameterApplied[i/64]&=~(std::uint64_t(1)<<(i%64));
+                    };
+                    observeRestart();
+                    if(restartPending){muteForRestart();return;}
+                    // SDK capabilities may already be invalidated while a packet
+                    // compiled against the previous metadata is still in flight.
+                    bool supported=true;
+                    for(std::uint32_t i=0;i<wire.eventCount && supported;++i){
+                        const auto &event=wire.events[i];
+                        switch(event.type){
+                            case 5: case 8: supported=plugin->supportsParameterAutomation(std::uint32_t(event.id));break;
+                            case 6: supported=plugin->supportsPressure();break;
+                            case 7: supported=plugin->supportsBrightness();break;
+                            case 9: {MidiCCMessage m;MidiCCMessage::unpack(event.id,m);supported=plugin->midiCCCapabilities().supports(m.channel,m.controller);break;}
+                            case 11: supported=plugin->supportsMidiParameter(std::uint32_t(event.id));break;
+                            case 12: {MidiProgramMessage m;MidiProgramMessage::unpack(event.id,m);supported=plugin->midiProgramCapabilities().supports(m.channel,m.program);break;}
+                            case 13: supported=plugin->midiSysExTransportSupported();break;
+                            case 14:
+                                supported=plugin->supportsMpeMasterPitch() &&
+                                    validMpeMasterPitch(event.hz,plugin->defersMpeNoteOffForPedals());
+                                break;
+                            case 15: case 16: supported=plugin->supportsMpeMasterExpression(event.type==16);break;
+                        }
+                    }
+                    observeRestart();
+                    if(restartPending){muteForRestart();return;}
+                    require(supported,"Worker event unsupported by current plugin capabilities");
                     plugin->publishUiEventClock(wire.clockFrame,wire.clockFrames,wire.clockRate,wire.clockStamp);
+                    plugin->setParameterTouchGuard(wire.touchGuard);
                     std::uint32_t cursor=0,index=0;
                     while(cursor<wire.frames){
                         while(index<wire.eventCount && wire.events[index].offset==cursor){
                             const auto &event=wire.events[index++];
-                            if(event.type==6 || event.type==7)require(std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker expression value");
-                    if(event.type==1)require(plugin->noteOn(event.id,event.hz,event.velocity),"Worker note rejected");
+                            if(event.type==1)require(plugin->noteOn(event.id,event.hz,event.velocity),"Worker note rejected");
+                            else if(event.type==10)require(plugin->noteOnMidiChannel(event.id,event.hz,event.velocity,unsigned(event.serial)),"Worker channel note rejected");
                             else if(event.type==2)plugin->noteOff(event.id);
                             else if(event.type==3)plugin->setPitch(event.id,event.hz);
+                            else if(event.type==15 || event.type==16)require(plugin->setMpeMasterExpression(event.hz,event.type==16),"Worker MPE manager expression rejected");
+                            else if(event.type==14)require(plugin->setMpeMasterPitch(event.hz),"Worker MPE master pitch rejected");
                             else if(event.type==4)plugin->silence();
-                            else if(event.type==6)require(plugin->setPressure(event.id,event.hz),"Worker pressure rejected");
-                            else if(event.type==7)require(plugin->setBrightness(event.id,event.hz),"Worker brightness rejected");
+                            else if(event.type==6 || event.type==7){
+                                const bool accepted=event.type==6?plugin->setPressure(event.id,event.hz)
+                                                                 :plugin->setBrightness(event.id,event.hz);
+                                if(!accepted && observeRestart()){
+                                    // A controller may invalidate its expression IDs after preflight.
+                                    restartPending=true;muteForRestart(cursor);return;
+                                }
+                                require(accepted,event.type==6?"Worker pressure rejected":"Worker brightness rejected");
+                            }
+                            else if(event.type==13){
+                                std::array<MidiSysExView,maxMidiSysExBatchMessages> batch{};std::size_t count=1;batch[0]=sysExView(wire,event);
+                                while(index<wire.eventCount && wire.events[index].offset==cursor && wire.events[index].type==13){require(count<batch.size(),"Worker SysEx batch overflow");batch[count++]=sysExView(wire,wire.events[index++]);}
+                                require(plugin->sendMidiSysExBatch({batch.data(),count}),"Worker SysEx batch rejected");
+                            }
+                            else if(event.type==11){
+                                std::array<MidiParameterValue,maxMidiCCBatch> batch{};std::size_t count=1;batch[0]={std::uint32_t(event.id),event.hz};
+                                while(index<wire.eventCount && wire.events[index].offset==cursor && wire.events[index].type==11){const auto &next=wire.events[index++];batch[count++]={std::uint32_t(next.id),next.hz};}
+                                require(plugin->sendMidiParameterBatch({batch.data(),count}),"Worker normalized MIDI batch rejected");
+                            }
+                            else if(event.type==12){
+                                std::array<MidiProgramMessage,maxMidiCCBatch> batch{};std::size_t count=1;
+                                require(MidiProgramMessage::unpack(event.id,batch[0]),"Invalid worker Program Change");
+                                while(index<wire.eventCount && wire.events[index].offset==cursor && wire.events[index].type==12){
+                                    require(count<batch.size() && MidiProgramMessage::unpack(wire.events[index++].id,batch[count]),"Invalid worker Program Change batch");++count;
+                                }
+                                require(plugin->sendMidiProgramBatch({batch.data(),count}),"Worker Program Change batch rejected");
+                            }
+                            else if(event.type==9){
+                                std::array<MidiCCMessage,maxMidiCCBatch> batch{};
+                                const auto count=std::size_t(event.serial);
+                                require(MidiCCMessage::unpack(event.id,batch[0]),"Invalid worker CC");
+                                for(std::size_t i=1;i<count;++i)
+                                    require(MidiCCMessage::unpack(wire.events[index++].id,batch[i]),"Invalid worker CC batch");
+                                require(plugin->sendMidiCCBatch({batch.data(),count}),"Worker CC batch rejected");
+                            }
                             else if(event.type==8 || !(wire.touchGuard && plugin->parameterGestureActive(static_cast<std::uint32_t>(event.id)))){
                                 require(plugin->setAutomationParameter(static_cast<std::uint32_t>(event.id),event.hz),"Worker automation rejected");
                                 wire.parameterApplied[(index-1)/64]|=std::uint64_t(1)<<((index-1)%64);
@@ -345,23 +1077,36 @@ int runPluginWorker(const std::filesystem::path &name){
                         plugin->setTransport(wire.bpm+wire.tempoIncrement*cursor,segmentBeat,int(wire.numerator),int(wire.denominator),wire.playing!=0,wire.looping!=0,wire.loopBegin,wire.loopEnd);
                         plugin->setTempoIncrement(wire.tempoIncrement);
                         plugin->setEventProjectFrame(wire.projectFrame+cursor);
-                        plugin->setAudioInput(wire.input.data()+cursor*2);
+                        const auto sample=worker::transportSampleAt(wire.transportSample,cursor);
+                        plugin->setTransportSamplePosition(sample==worker::unsetTransportSample?std::nullopt:std::optional(sample));
+                        for(std::size_t input=0;input<wire.inputBusCount;++input){const auto *source=input?wire.auxiliaryInputs[input-1].data():wire.input.data();require(plugin->setAudioInputBus(input,source+cursor*2),"Worker input bus rejected");}
                         plugin->render(wire.output.data()+cursor*2,int(end-cursor));
+                        require(!plugin->takeProcessingError(),"Worker plugin processing failed");
+                        const bool requestedRestart=observeRestart();
+                        if(requestedRestart && !plugin->completedAudioBeforeRestart()){
+                            restartPending=true;muteForRestart(cursor);return;
+                        }
                         for(std::uint32_t bus=0;bus<wire.busCount;++bus){auto *out=wire.busAudio[bus].data()+cursor*2;require(plugin->copyOutputBus(bus,out,int(end-cursor)),"Worker output bus copy failed");for(std::uint32_t i=0;i<(end-cursor)*2;++i)require(std::isfinite(out[i]),"Worker nonfinite bus audio");}
 
                         cursor=end;
+                        wire.renderedFrames=cursor;
+                        if(requestedRestart){
+                            for(std::size_t i=0;i<cursor*2;++i)require(std::isfinite(wire.output[i]),"Worker nonfinite audio");
+                            restartPending=true;muteForRestart(cursor);return;
+                        }
                     }
                     wire.gestureSnapshot=1;for(auto id:parameterIds)if(plugin->parameterGestureActive(id))wire.gestures[wire.gestureCount++]=id;
                     wire.activeNotes=static_cast<std::uint32_t>(plugin->logicalVoices());
                     require(!plugin->takeProcessingError(),"Worker plugin processing failed");
                     for(std::size_t i=0;i<wire.frames*2;++i)require(std::isfinite(wire.output[i]),"Worker nonfinite audio");
-                require(!plugin->takeRestartRequest(),"Worker plugin requested unsupported reconfiguration");
     };
     std::atomic<std::uint32_t> audioScheduling{0};
     // Audio RPCs bypass the normal-priority GUI message loop. One parent RPC is
     // in flight; control requests are externally quiescent and still run on GUI.
     std::thread audio([&]{
-        RealtimeScheduling scheduling;audioScheduling.store(scheduling.flags(),std::memory_order_release);
+        RealtimeScheduling scheduling;
+        audioScheduling.store(scheduling.flags(),std::memory_order_release);
+        audioScheduling.notify_one();
         HANDLE signals[]{audioRequest.value,directAudio.value};
         for(;;){
             const auto event=WaitForMultipleObjects(directAudio.value?2:1,signals,FALSE,INFINITE);
@@ -372,24 +1117,57 @@ int runPluginWorker(const std::filesystem::path &name){
                 try{job();}catch(...){failure=std::current_exception();}
                 InterlockedExchange(reinterpret_cast<volatile LONG *>(&wire.processingPhase),2);MemoryBarrier();SetEvent(audioDone.value);
             }else{
-                resetReply();
-                try{require(wire.command==2,"Invalid direct audio command");renderPacket();wire.status=1;}
-                catch(const std::exception &e){wire.status=2;std::snprintf(wire.error.data(),wire.error.size(),"%s",e.what());}
-                collectFeedback();InterlockedExchange(reinterpret_cast<volatile LONG *>(&wire.processingPhase),2);MemoryBarrier();SetEvent(response.value);
+                auto renderReply=[&]{
+                    resetReply();
+                    try{renderPacket();wire.status=1;}
+                    catch(const std::exception &e){wire.status=2;std::snprintf(wire.error.data(),wire.error.size(),"%s",e.what());}
+                    collectFeedback(true);
+                };
+                wire.replayBlocks=1;
+                if(wire.command!=2 || wire.pairedReplay>1 ||
+                   (wire.pairedReplay && (wire.frames!=256 || wire.eventCount || wire.touchGuard ||
+                    wire.tempoIncrement!=0 || !std::isfinite(wire.replayNextBeat) ||
+                    wire.projectFrame>INT64_MAX-512 || wire.transportSample>INT64_MAX-512))){
+                    resetReply();
+                    wire.status=2;
+                }else{
+                    renderReply();
+                    if(wire.pairedReplay && wire.status==1 && wire.renderedFrames==wire.frames &&
+                       !wire.restartRequested && !wire.editCount && !wire.editOverflow &&
+                       !wire.stateDirty && wire.gestureSnapshot && !wire.gestureCount && !wire.tailChanged &&
+                       wire.busCount<=wire.replayFirstBuses.size()){
+                        wire.replayFirstOutput=wire.output;
+                        std::copy_n(wire.busAudio.begin(),wire.busCount,wire.replayFirstBuses.begin());
+                        wire.projectFrame+=wire.frames;
+                        wire.transportSample=worker::transportSampleAt(wire.transportSample,wire.frames);
+                        wire.beat=wire.replayNextBeat;
+                        renderReply();
+                        wire.replayBlocks=2;
+                    }
+                }
+                InterlockedExchange(reinterpret_cast<volatile LONG *>(&wire.processingPhase),2);MemoryBarrier();SetEvent(response.value);
             }
         }
     });
     struct Join {std::thread &thread;std::atomic<bool> &finish;HANDLE signal;~Join(){finish=true;SetEvent(signal);thread.join();}} join{audio,finish,audioRequest.value};
-    while(!audioScheduling.load(std::memory_order_acquire))std::this_thread::sleep_for(std::chrono::milliseconds(1));
     auto process=[&](std::function<void()> task){job=std::move(task);failure=nullptr;MemoryBarrier();SetEvent(audioRequest.value);require(WaitForSingleObject(audioDone.value,INFINITE)==WAIT_OBJECT_0,"Worker audio wait failed");MemoryBarrier();if(failure)std::rethrow_exception(failure);};
     auto stop=[&]{if(plugin)process([&]{plugin->stopProcessing();});};
+    auto beginStateRestore=[&]{
+        require(wire.initialState<=1 && (!wire.initialState || (!rendered && !initialStateUsed)),"Initial layout restore requires unpublished instance");
+        initialStateRestore=wire.initialState!=0;
+        if(initialStateRestore)initialStateUsed=true;
+        stoppedMetadataNeedsPublication=false;
+        deferredRestartReported=false;
+        stop();
+    };
     HANDLE waits[]{parent.value,request.value};
     for(;;){
-        const auto event=MsgWaitForMultipleObjectsEx(2,waits,16,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        // A spare has no plugin editor or parameter feedback to poll.
+        const auto event=MsgWaitForMultipleObjectsEx(2,waits,plugin?16:INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         if(event==WAIT_OBJECT_0){stop();return 0;}
         if(event==WAIT_OBJECT_0+2 || event==WAIT_TIMEOUT){
             MSG message{};for(unsigned count=0;count<64 && PeekMessageW(&message,nullptr,0,0,PM_REMOVE);++count){if(message.message==WM_QUIT){stop();return 0;}TranslateMessage(&message);DispatchMessageW(&message);}
-            if(plugin)plugin->mainThreadTick();continue;
+            tickPlugin();continue;
         }
         require(event==WAIT_OBJECT_0+1,"Worker request wait failed");MemoryBarrier();
         resetReply();
@@ -397,30 +1175,54 @@ int runPluginWorker(const std::filesystem::path &name){
             // Controls run only after the parent drains audio. Synchronize controller
             // feedback here; an immediate parameter read/save cannot rely on the
             // next 16-ms GUI tick after the direct audio response.
-            if(plugin && wire.command!=2)plugin->mainThreadTick();
-            if(wire.command==1){
+            if(wire.command!=2)tickPlugin();
+            if(wire.command==standbyReadyCommand){
+                require(!plugin,"Worker standby is already prepared");
+            }else if(wire.command==1){
                 require(!plugin,"Worker already prepared");
-                wire.audioScheduling=audioScheduling.load(std::memory_order_acquire);wire.directAudio=directAudio.value?1u:0u;
+                require(setExternalEditorWindowOwner(reinterpret_cast<HWND>(std::uintptr_t(wire.editorOwner)),parentProcess),"Invalid worker editor owner");
+                restartPending=false;restartReported=false;deferredRestartReported=false;stoppedMetadataNeedsPublication=false;rendered=false;initialStateUsed=false;
                 require(wire.path.back()==0 && std::isfinite(wire.rate) && wire.rate>=8000 && wire.rate<=384000,"Invalid worker configuration");
-                plugin=makePlugin(pathFromUtf8(wire.path.data()),wire.rate,int(wire.index),{});
-                wire.expressionMask=(plugin->supportsPressure()?1u:0u)|(plugin->supportsBrightness()?2u:0u)|(plugin->supportsLivePitch()?4u:0u);wire.latency=plugin->latencyFrames();const auto tail=plugin->tailFrames();wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);
+                require(wire.initialState<=1,"Invalid worker startup state mode");
+                std::string initial;
+                if(wire.initialState){
+                    require(wire.stateBytes>0 && wire.stateBytes<=wire.stateChunk.size(),"Invalid worker startup state size");
+                    initial.assign(wire.stateChunk.data(),wire.stateBytes);
+                    initialStateUsed=true;
+                }
+                const auto pluginPath=pathFromUtf8(wire.path.data());
+                using Clock=std::chrono::steady_clock;
+                const auto startPlugin=Clock::now();
+                plugin=makePlugin(pluginPath,wire.rate,int(wire.index),initial);
+                const auto pluginReady=Clock::now();
+                if(wire.initialState)wire.initialState=2;
+                publishMidiParameters();wire.midiNoteChannels=plugin->midiNoteChannelMask();wire.midiCC=plugin->midiCCCapabilities();wire.expressionMask=expressionFlags(*plugin);wire.latency=plugin->latencyFrames();const auto tail=plugin->tailFrames();wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);
                 auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});
-                require(!buses.empty() && buses.size()<=wire.buses.size() && buses.size()==plugin->outputBusCount(),"Worker output bus capacity or metadata mismatch");
-                wire.busCount=static_cast<std::uint32_t>(buses.size());
-                for(std::size_t i=0;i<buses.size();++i){const auto &bus=buses[i];require(bus.channels>0 && bus.name.size()<wire.buses[i].name.size(),"Invalid worker output bus metadata");auto &out=wire.buses[i];out={};out.id=bus.id;out.channels=bus.channels;out.main=bus.main;out.stableId=bus.stableId;std::memcpy(out.name.data(),bus.name.c_str(),bus.name.size()+1);}
+                const auto inputs=plugin->inputBusInfo();
+                require(buses.size()==plugin->outputBusCount() && inputs.size()==plugin->inputBusCount() && writeWorkerLayouts(wire,inputs,buses),"Worker I/O capacity or metadata mismatch");
+                publishAudioConfigurations();
+                // The audio thread registers independently while the control
+                // owner loads the plugin. Only the startup reply needs both.
+                audioScheduling.wait(0,std::memory_order_acquire);
+                wire.audioScheduling=audioScheduling.load(std::memory_order_acquire);
+                wire.directAudio=directAudio.value?1u:0u;
+                auto extension=pluginPath.extension().wstring();
+                std::transform(extension.begin(),extension.end(),extension.begin(),[](wchar_t ch){return wchar_t(std::towlower(ch));});
+                if(extension==L".vst3"){
+                    tickPlugin();
+                    publishParameters();
+                }
+                wire.startupPluginNs=std::chrono::duration_cast<std::chrono::nanoseconds>(pluginReady-startPlugin).count();
+                wire.startupSetupNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-pluginReady).count();
 
             }else if(wire.command==2){
-                // Raw protocol probes without a direct event retain the legacy path.
-                process(renderPacket);plugin->mainThreadTick();
-                require(!plugin->takeRestartRequest(),"Worker plugin requested unsupported reconfiguration");
+                // Offline VST3 and raw protocol probes wait for the owner
+                // to settle the controller before collecting the reply.
+                wire.replayBlocks=1;
+                process(renderPacket);tickPlugin();
             }else if(wire.command==5){
                 require(bool(plugin),"Worker not prepared");
-                const auto parameters=plugin->parameters();
-                require(parameters.size()<=wire.parameters.size(),"Worker parameter capacity exceeded");
-                for(const auto &parameter:parameters)require(std::isfinite(parameter.value) && parameter.value>=0 && parameter.value<=1 && parameter.name.size()<wire.parameters[0].name.size(),"Invalid worker parameter metadata");
-                parameterIds.clear();for(const auto &parameter:parameters)parameterIds.push_back(parameter.id);
-                wire.parameterCount=static_cast<std::uint32_t>(parameters.size());
-                for(std::size_t i=0;i<parameters.size();++i){auto &out=wire.parameters[i];out={};out.id=parameters[i].id;out.value=parameters[i].value;out.automation=plugin->supportsParameterAutomation(parameters[i].id);std::memcpy(out.name.data(),parameters[i].name.c_str(),parameters[i].name.size()+1);}
+                publishParameters();
             }else if(wire.command==6){
                 require(!uploading,"Worker state upload in progress");
                 require(bool(plugin),"Worker not prepared");
@@ -428,31 +1230,104 @@ int runPluginWorker(const std::filesystem::path &name){
                 const auto parameters=plugin->parameters();bool found=false;
                 for(const auto &parameter:parameters)if(parameter.id==wire.parameterId){found=true;break;}
                 require(found,"Unknown worker parameter ID");
-                plugin->setParameter(wire.parameterId,wire.parameterValue);
+                const auto accepted=plugin->applyProjectParameter(wire.parameterId,wire.parameterValue);
+                require(accepted.has_value(),"Worker plugin rejected parameter edit");
+                wire.parameterValue=*accepted;
             }else if(wire.command==7){
-                require(plugin && !uploading && !stateFault,"Worker state capture unavailable");stop();
-                auto state=capturePluginState(*plugin);savedState=std::move(state);
+                require(plugin && !uploading && !stateFault && wire.restartSnapshot<=worker::activatedLatencySnapshot,"Worker state capture unavailable");stop();
+                savedState=wire.restartSnapshot?capturePluginRestartState(*plugin,wire.restartSnapshot==worker::activatedLatencySnapshot):capturePluginState(*plugin);
+                wire.announcedRestartLatency=wire.restartSnapshot?plugin->announcedRestartLatency().value_or(UINT32_MAX):UINT32_MAX;
+                require(!savedState.empty() && savedState.size()<=128u*1024*1024,"Invalid worker state response size");
                 wire.stateBytes=static_cast<std::uint32_t>(savedState.size());
+                wire.stateOffset=0;
+                wire.chunkBytes=std::min(wire.stateBytes,static_cast<std::uint32_t>(wire.stateChunk.size()));
+                std::memcpy(wire.stateChunk.data(),savedState.data(),wire.chunkBytes);
             }else if(wire.command==8){
                 require(!savedState.empty(),"Worker state snapshot unavailable");
                 require(wire.chunkBytes>0 && wire.chunkBytes<=wire.stateChunk.size() && wire.stateOffset<=savedState.size() && wire.chunkBytes<=savedState.size()-wire.stateOffset,"Invalid worker state read range");
                 std::memcpy(wire.stateChunk.data(),savedState.data()+wire.stateOffset,wire.chunkBytes);
             }else if(wire.command==9){
                 require(plugin && !uploading && wire.stateBytes>0 && wire.stateBytes<=128u*1024*1024,"Invalid worker state upload size");
-                stop();pendingState.clear();pendingState.reserve(wire.stateBytes);expectedStateBytes=wire.stateBytes;uploading=true;
+                beginStateRestore();
+                pendingState.clear();pendingState.reserve(wire.stateBytes);expectedStateBytes=wire.stateBytes;uploading=true;
             }else if(wire.command==10){
                 require(uploading && wire.stateOffset==pendingState.size() && wire.chunkBytes>0 && wire.chunkBytes<=wire.stateChunk.size() && wire.chunkBytes<=expectedStateBytes-pendingState.size(),"Invalid worker state upload range");
                 pendingState.append(wire.stateChunk.data(),wire.chunkBytes);
-            }else if(wire.command==11){
-                require(plugin && uploading && pendingState.size()==expectedStateBytes,"Worker state upload incomplete");
-                try{restorePluginState(*plugin,pendingState);auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});require(plugin->outputBusCount()==wire.busCount && matchesWorkerOutputLayout(wire,buses),"Worker restored output layout changed");wire.expressionMask=(plugin->supportsPressure()?1u:0u)|(plugin->supportsBrightness()?2u:0u)|(plugin->supportsLivePitch()?4u:0u);wire.latency=plugin->latencyFrames();const auto tail=plugin->tailFrames();wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);}catch(...){stateFault=true;throw;}
+            }else if(wire.command==11 || wire.command==worker::restoreInlineState){
+                if(wire.command==worker::restoreInlineState){
+                    require(plugin && !uploading && wire.stateBytes>0 && wire.stateBytes<=wire.stateChunk.size(),"Invalid inline worker state");
+                    beginStateRestore();
+                    pendingState.assign(wire.stateChunk.data(),wire.stateBytes);
+                    // The streamed path services owner callbacks between stop and commit.
+                    tickPlugin();
+                }else require(plugin && uploading && pendingState.size()==expectedStateBytes,"Worker state upload incomplete");
+                try{restorePluginState(*plugin,pendingState);auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});
+                    const auto inputs=plugin->inputBusInfo();
+                    if(initialStateRestore)require(buses.size()==plugin->outputBusCount() && inputs.size()==plugin->inputBusCount() && writeWorkerLayouts(wire,inputs,buses),"Invalid initial restored I/O layout");
+                    else{require(plugin->outputBusCount()==wire.busCount && matchesWorkerOutputLayout(wire,buses),"Worker restored output layout changed");require(plugin->inputBusCount()==wire.inputBusCount && matchesWorkerInputLayout(wire,inputs),"Worker restored input layout changed");}
+                    publishMidiParameters();wire.midiNoteChannels=plugin->midiNoteChannelMask();wire.midiCC=plugin->midiCCCapabilities();wire.expressionMask=expressionFlags(*plugin);wire.latency=plugin->latencyFrames();const auto tail=plugin->tailFrames();wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);}catch(...){stateFault=true;throw;}
+                publishAudioConfigurations();
+                ++wire.portNameEpoch;
+                portNamesPending=!initialStateRestore;
                 pendingState.clear();uploading=false;stateFault=false;
             }else if(wire.command==12){pendingState.clear();uploading=false;expectedStateBytes=0;}
-            else if(wire.command==17){require(bool(plugin) && !uploading && !stateFault,"Worker editor unavailable");wire.editorOpened=plugin->showEditor();}
-            else if(wire.command==19){require(bool(plugin) && !uploading && !stateFault && wire.offlineMode<=1,"Worker render mode unavailable");stop();if(wire.offlineMode)plugin->hideEditor();plugin->setOfflineRender(wire.offlineMode!=0);auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});require(plugin->outputBusCount()==wire.busCount && matchesWorkerOutputLayout(wire,buses),"Worker offline output layout changed");wire.expressionMask=(plugin->supportsPressure()?1u:0u)|(plugin->supportsBrightness()?2u:0u)|(plugin->supportsLivePitch()?4u:0u);wire.latency=plugin->latencyFrames();const auto tail=plugin->tailFrames();wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);}
+            else if(wire.command==17){require(bool(plugin) && !uploading && !stateFault,"Worker editor unavailable");
+                wire.editorOpened=setExternalEditorWindowOwner(reinterpret_cast<HWND>(std::uintptr_t(wire.editorOwner)),parentProcess) && plugin->showEditor();}
+            else if(wire.command==19){require(bool(plugin) && !uploading && !stateFault && wire.offlineMode<=1,"Worker render mode unavailable");stop();if(wire.offlineMode)plugin->hideEditor();plugin->setOfflineRender(wire.offlineMode!=0);auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});require(plugin->outputBusCount()==wire.busCount && matchesWorkerOutputLayout(wire,buses),"Worker offline output layout changed");require(plugin->inputBusCount()==wire.inputBusCount && matchesWorkerInputLayout(wire,plugin->inputBusInfo()),"Worker offline input layout changed");publishMidiParameters();wire.midiNoteChannels=plugin->midiNoteChannelMask();wire.midiCC=plugin->midiCCCapabilities();wire.expressionMask=expressionFlags(*plugin);wire.latency=plugin->latencyFrames();const auto tail=plugin->tailFrames();wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);}
+            else if(wire.command==20){require(bool(plugin) && !uploading && !stateFault,"Worker MIDI preparation unavailable");stop();plugin->setMidiControlPreparation(true);plugin->setMidiControlPreparation(false);publishMidiParameters();}
+            else if(wire.command==21 || wire.command==worker::refreshStoppedKeepingPorts){
+                const bool keepPorts=wire.command==worker::refreshStoppedKeepingPorts;
+                require(plugin && !uploading && !stateFault,"Worker stopped metadata refresh unavailable");stop();
+                try{
+                    if(stoppedMetadataNeedsPublication && plugin->takeRestartRequest()){
+                        stoppedMetadataNeedsPublication=false;
+                        restartReported=false;
+                    }
+                    if(!plugin->logicalVoices() &&
+                       (stoppedMetadataNeedsPublication?!keepPorts:plugin->refreshStoppedMetadata(keepPorts))){
+                        // If the plugin rescan succeeded, retry only the
+                        // failed publication unless it requests another rescan.
+                        stoppedMetadataNeedsPublication=true;
+                        restartPending=true;
+                        tickPlugin();
+                        const auto outputs=plugin->outputBusInfo();const auto inputs=plugin->inputBusInfo();
+                        require(matchesWorkerOutputLayout(wire,outputs) && matchesWorkerInputLayout(wire,inputs),"Worker stopped refresh changed bus layout");
+                        publishMidiParameters();wire.midiCC=plugin->midiCCCapabilities();wire.midiNoteChannels=plugin->midiNoteChannelMask();
+                        wire.expressionMask=expressionFlags(*plugin);
+                        wire.latency=plugin->latencyFrames();const auto tail=plugin->tailFrames();wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);
+                        publishParameters();
+                        restartPending=plugin->takeRestartRequest();
+                        restartReported=false;
+                        deferredRestartReported=false;
+                        stoppedMetadataNeedsPublication=false;
+                        wire.metadataRefreshed=!restartPending;
+                    }
+                }catch(...){
+                    restartPending=true;
+                    throw;
+                }
+            }
+            else if(wire.command==22){require(plugin && !uploading && !stateFault && wire.parameterId<32,"Worker MIDI source unavailable");stop();require(plugin->configureProjectMidiSource(wire.parameterId&15,(wire.parameterId&16)!=0),"Worker rejected project MIDI source binding");}
+            else if(wire.command==23){const auto config=MpeOutputConfig::unpack(wire.parameterId);require(plugin && !uploading && !stateFault && !restartPending && config.has_value(),"Worker MPE configuration unavailable");stop();require(plugin->configureMpeOutput(*config),"Worker rejected MPE output configuration");publishMidiParameters();
+                wire.midiNoteChannels=plugin->midiNoteChannelMask();wire.midiCC=plugin->midiCCCapabilities();
+                wire.expressionMask=expressionFlags(*plugin);
+            }
+            else if(wire.command==worker::enableDeferredClapRestart){
+                require(plugin && !uploading && !stateFault && !restartPending,"Worker deferred restart policy unavailable");
+                allowDeferredClapRestart(*plugin);
+            }
+            else if(wire.command==worker::deferEditorParameter){
+                require(plugin && !uploading && !stateFault,"Worker editor parameter unavailable");
+                plugin->deferEditorParameter(wire.parameterId);
+            }
+            else if(wire.command==worker::confirmReplayControls){
+                // The owner tick above handles DSP feedback. The response
+                // below publishes any resulting metadata notification.
+                require(plugin && !uploading && !stateFault,"Worker replay confirmation unavailable");
+            }
             else if(wire.command==18){require(bool(plugin),"Worker editor unavailable");plugin->hideEditor();wire.editorOpened=0;}
             else if(wire.command==14){require(bool(plugin),"Worker not prepared");stop();}
-            else if(wire.command==3){stop();plugin.reset();savedState.clear();pendingState.clear();uploading=false;stateFault=false;}
+            else if(wire.command==3){stop();plugin.reset();savedState.clear();pendingState.clear();uploading=false;stateFault=false;restartPending=false;restartReported=false;deferredRestartReported=false;stoppedMetadataNeedsPublication=false;}
 
             else if(wire.command==4){stop();plugin.reset();wire.status=1;MemoryBarrier();SetEvent(response.value);return 0;}
             else throw std::runtime_error("Unknown worker command");
@@ -505,6 +1380,9 @@ void probePluginWorker(const std::filesystem::path &executable,const std::filesy
     wire.eventCount=static_cast<std::uint32_t>(wire.events.size()+1);bool rejected=false;
     try{send(2);}catch(const std::exception &e){rejected=std::string(e.what())=="Invalid worker event count";}
     require(rejected,"Worker oversized event batch accepted");
+    wire.eventCount=0;wire.sysex.size=1;wire.sysex.data[0]=0xff;rejected=false;
+    try{send(2);}catch(const std::exception &e){rejected=std::string(e.what())=="Invalid worker SysEx payload";}
+    require(rejected,"Worker orphan SysEx payload accepted");wire.sysex.clear();
     wire.eventCount=0;wire.bpm=0;rejected=false;
     try{send(2);}catch(const std::exception &e){rejected=std::string(e.what())=="Invalid worker tempo";}
     require(rejected,"Worker invalid tempo accepted");wire.bpm=123;
@@ -513,7 +1391,10 @@ void probePluginWorker(const std::filesystem::path &executable,const std::filesy
         wire.eventCount=0;wire.parameterId=0;wire.parameterValue=.25;send(6);send(2);send(7);
         const auto total=wire.stateBytes;require(total>0 && total<=128u*1024*1024,"Worker captured state size invalid");
         std::string state(total,'\0');
+        require(wire.stateOffset==0 && wire.chunkBytes==std::min<std::size_t>(total,wire.stateChunk.size()),"Worker did not return the first snapshot chunk");
+        const std::string inlineState(wire.stateChunk.data(),wire.chunkBytes);
         for(std::uint32_t offset=0;offset<total;){wire.stateOffset=offset;wire.chunkBytes=std::min<std::uint32_t>(17,total-offset);send(8);std::memcpy(state.data()+offset,wire.stateChunk.data(),wire.chunkBytes);offset+=wire.chunkBytes;}
+        require(state.compare(0,inlineState.size(),inlineState)==0,"Inline state differs from chunked state");
         wire.stateOffset=total;wire.chunkBytes=1;bool bad=false;try{send(8);}catch(const std::exception &e){bad=std::string(e.what())=="Invalid worker state read range";}require(bad,"Worker state read overrun accepted");
         wire.parameterValue=0;send(6);send(2);send(2);send(5);require(wire.parameters[0].value==0,"Worker pre-restore value not changed");
         wire.stateBytes=total;send(9);bad=false;try{send(11);}catch(const std::exception &e){bad=std::string(e.what())=="Worker state upload incomplete";}require(bad,"Worker partial state committed");

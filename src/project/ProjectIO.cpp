@@ -3,7 +3,9 @@
 #include "core/EffectAutomationTarget.h"
 #include "core/EqAutomationTarget.h"
 #include "project/ProjectIO.h"
+#include "project/MidiSysExCodec.h"
 #include "core/Paths.h"
+#include "core/RasterSettings.h"
 #include <fstream>
 #include <miniz.h>
 #include <nlohmann/json.hpp>
@@ -14,15 +16,43 @@
 #endif
 namespace cw {
 using nlohmann::json;
+// Shared read/write policy. Large note projects exceed the old 16 MiB JSON
+// ceiling; enforce a finite archive and decompressed limit before allocation.
+static constexpr std::uint64_t projectSizeLimit=256ull*1024*1024;
 static json beatJson(Beat b) {
     return json{{"n", std::to_string(b.numerator)}, {"d", std::to_string(b.denominator)}};
 }
 static Beat readBeat(const json &j) {
     return Beat(std::stoll(j.at("n").get<std::string>()), std::stoll(j.at("d").get<std::string>()));
 }
+static constexpr int newestProjectVersion=49;
+static int requiredProjectVersion(const Document &d){
+    for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.mpeMember)return 49;
+    for(const auto &c:d.channels)if(!c.vst3OutputIdentities.empty())return 48;
+    for(const auto &p:d.patterns)if(!p.masterExpression.empty())return 47;
+    for(const auto &p:d.patterns)if(!p.masterPitch.empty())return 46;
+    for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.midiKeyRelease && n.midiKeyRelease->logicalEndAnchor)return 45;
+    for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.midiKeyRelease)return 44;
+    for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.midiOffOrder && !n.midiOrder)return 43;
+    for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.midiOffOrder)return 42;
+    for(const auto &c:d.channels)if(c.sampler.tempoSync || c.sampler.sourceBpm!=120 || c.sampler.tempoVoices!=8)return 41;
+    for(const auto &c:d.channels)if(c.kind=="additive")return 40;
+    if(!d.spectralMasks.empty())return 39;
+    for(const auto &p:d.patterns)if(!p.pluginInputStates.empty())return 38;
+    for(const auto &p:d.patterns)if(!p.midiSysEx.empty())return 37;
+    if(!d.audioComps.empty())return 36;
+    for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.sampleOffsetSeconds)return 35;
+    for(const auto &c:d.channels)if(c.recordedTakes)return 34;
+    for(const auto &p:d.patterns){if(!p.midiCaptureId.empty())return 33;for(const auto &e:p.midiControls)if(e.order)return 33;for(const auto &n:p.notes)if(n.midiOrder)return 33;}
+    for(const auto &p:d.patterns)for(const auto &event:p.midiControls)if(event.kind==MidiControlKind::ProgramChange)return 33;
+    int rasterVersion=0;for(const auto &c:d.channels)if(c.kind=="raster" && !c.pluginState.empty()){const auto s=readRasterSettings(c.pluginState);rasterVersion=std::max(rasterVersion,s.intervalDivisions!=12?32:(s.sequence || s.namedPreset>=0)?31:s.customTones?30:29);}
+    if(rasterVersion)return rasterVersion;
+    for(const auto &p:d.patterns){if(!p.midiControls.empty())return 28;for(const auto &n:p.notes)if(n.midiChannel)return 28;}
+    return 27;
+}
 std::string documentJson(const Document &d) {
     validate(d);
-    json j = {{"formatVersion", 25},
+    json j = {{"formatVersion", requiredProjectVersion(d)},
               {"bpm", d.bpm},
               {"referenceHz", d.referenceHz},
               {"masterGain", d.masterGain},
@@ -33,6 +63,22 @@ std::string documentJson(const Document &d) {
               {"patterns", json::array()},
               {"clips", json::array()},
               {"markers", json::array()}};
+    if(!d.audioComps.empty()){
+        j["audioComps"]=json::array();
+        for(const auto &comp:d.audioComps){
+            json value={{"id",comp.id},{"name",comp.name},{"channelId",comp.channelId},{"patternId",comp.patternId},{"noteId",comp.noteId},{"at",beatJson(comp.at)},{"rate",comp.rate},{"frames",comp.frames},{"fadeMs",comp.fadeMs},{"equalPower",comp.equalPower},{"fadeEdges",comp.fadeEdges},{"muteOriginals",comp.muteOriginals},{"muteChannels",comp.muteChannels},{"takes",json::array()},{"sections",json::array()}};
+            for(const auto &t:comp.takes)value["takes"].push_back({{"id",t.id},{"name",t.name},{"asset",t.asset},{"rate",t.rate},{"firstFrame",t.firstFrame},{"frames",t.frames},{"timelineSeconds",t.timelineSeconds}});
+            for(const auto &r:comp.sections)value["sections"].push_back({{"id",r.id},{"takeId",r.takeId},{"first",r.first},{"end",r.end},{"source",r.source},{"gain",r.gain}});
+            j["audioComps"].push_back(std::move(value));
+        }
+    }
+    if(!d.spectralMasks.empty()){
+        j["spectralMasks"]=json::array();
+        for(const auto &mask:d.spectralMasks){const auto &g=mask.grid;json runs=json::array();
+            for(std::size_t at=0;at<g.gain.size();){auto end=at+1;while(end<g.gain.size() && g.gain[end]==g.gain[at])++end;runs.push_back({end-at,g.gain[at]});at=end;}
+            j["spectralMasks"].push_back({{"id",mask.id},{"asset",mask.asset},{"fingerprint",mask.fingerprint},{"sourceRate",mask.sourceRate},{"sourceFrames",mask.sourceFrames},{"fftSize",mask.fftSize},{"startSeconds",mask.startSeconds},{"width",g.width},{"height",g.height},{"durationSeconds",g.durationSeconds},{"minimumHz",g.minimumHz},{"maximumHz",g.maximumHz},{"gainRuns",std::move(runs)}});
+        }
+    }
     j["tempo"] = json::array();
     for (auto &point : d.tempo)
         j["tempo"].push_back({{"id", point.id}, {"at", beatJson(point.at)}, {"bpm", point.bpm}, {"linearToNext",point.linearToNext}});
@@ -75,12 +121,14 @@ std::string documentJson(const Document &d) {
         for (auto &b : m.eq)
             eq.push_back({{"hz", b.hz}, {"gainDb", b.gainDb}, {"q", b.q}});
         json effects = json::array();
-        for (auto &fx : m.effects)
+        for (auto &fx : m.effects){
+            json inputs=json::array();for(const auto &route:fx.inputRoutes)inputs.push_back({{"input",route.input},{"source",route.source},{"stableId",route.stableId}});
             effects.push_back({{"id", fx.id},
                                {"asset", fx.asset},
                                {"state", fx.state},
                                {"index", fx.index},
-                               {"enabled", fx.enabled}});
+                               {"enabled", fx.enabled},{"inputRoutes",inputs}});
+        }
         j["mixer"].push_back({{"effects", effects},
                               {"gain", m.gain},
                               {"pan", m.pan},
@@ -114,7 +162,7 @@ std::string documentJson(const Document &d) {
                               {"releaseMs", m.releaseMs},
                               {"sidechain", m.sidechain}});
     }
-    for (auto &c : d.channels)
+    for (auto &c : d.channels) {
         j["channels"].push_back({{"id", c.id},
                                  {"name", c.name},
                                  {"kind", c.kind},
@@ -140,9 +188,54 @@ std::string documentJson(const Document &d) {
                                    {"release", c.sampler.release},
                                    {"loop", c.sampler.loop},
                                    {"reverse", c.sampler.reverse},
-                                   {"resamplingQuality", c.sampler.resamplingQuality}}}});
+                                   {"resamplingQuality", c.sampler.resamplingQuality},{"tempoSync",c.sampler.tempoSync},{"sourceBpm",c.sampler.sourceBpm},{"tempoVoices",c.sampler.tempoVoices}}}});
+        if(!c.vst3OutputIdentities.empty()){
+            auto &ports=j["channels"].back()["vst3OutputIdentities"]=json::array();
+            for(const auto &port:c.vst3OutputIdentities)
+                ports.push_back({{"name",port.name},{"channels",port.channels},{"main",port.main}});
+        }
+        if(c.recordedTakes){
+            const auto &g=*c.recordedTakes;
+            json saved={{"id",g.id},{"patternId",g.patternId},{"noteId",g.noteId},{"rate",g.rate},{"selected",g.selected},
+                        {"sourceFrames",g.sourceFrames},{"at",beatJson(g.at)},{"length",beatJson(g.length)},{"regions",json::array()}};
+            for(const auto &r:g.regions)saved["regions"].push_back({{"id",r.id},{"firstFrame",r.firstFrame},{"frames",r.frames},{"pass",r.pass},{"offset",beatJson(r.offset)},{"length",beatJson(r.length)}});
+            j["channels"].back()["recordedTakes"]=std::move(saved);
+        }
+    }
     for (auto &p : d.patterns) {
         json jp = {{"id", p.id}, {"name", p.name}, {"notes", json::array()}};
+        if(!p.midiCaptureId.empty())jp["midiCaptureId"]=p.midiCaptureId;
+        if(!p.pluginInputStates.empty()){
+            jp["pluginInputStates"]=json::array();
+            for(const auto &s:p.pluginInputStates){
+                json state={{"channelId",s.channelId},{"sourceKind",s.sourceKind},{"sourceAsset",s.sourceAsset},
+                    {"sourceIndex",s.sourceIndex},{"origin",s.origin},{"controls",json::array()}};
+                for(const auto &c:s.controls){using Kind=Pattern::PluginInputControl::Kind;
+                    state["controls"].push_back({{"kind",c.kind==Kind::Controller?"controller":c.kind==Kind::Program?"program":"parameter"},
+                        {"channel",c.channel},{"number",c.number},{"value",c.value}});}
+                jp["pluginInputStates"].push_back(std::move(state));
+            }
+        }
+        if(!p.midiSysEx.empty()){
+            jp["midiSysEx"]=json::array();
+            for(const auto &e:p.midiSysEx){json saved={{"id",e.id},{"at",beatJson(e.at)},{"channelId",e.channelId},{"bytes",encodeSysEx(e.bytes)}};
+                if(e.order){saved["order"]=e.order;saved["orderAt"]=beatJson(e.orderAt);}jp["midiSysEx"].push_back(std::move(saved));}
+        }
+        if(!p.masterExpression.empty()){
+            jp["masterExpression"]=json::array();
+            for(const auto &e:p.masterExpression)jp["masterExpression"].push_back({{"id",e.id},{"at",beatJson(e.at)},{"channelId",e.channelId},{"midiChannel",e.midiChannel},{"value",e.value},{"brightness",e.brightness}});
+        }
+        if(!p.masterPitch.empty()){
+            jp["masterPitch"]=json::array();
+            for(const auto &e:p.masterPitch)jp["masterPitch"].push_back({{"id",e.id},{"at",beatJson(e.at)},{"channelId",e.channelId},{"midiChannel",e.midiChannel},{"cents",e.cents}});
+        }
+        if(!p.midiControls.empty()){
+            jp["midiControls"]=json::array();
+            for(const auto &c:p.midiControls){json event={{"id",c.id},{"at",beatJson(c.at)},{"channelId",c.channelId},{"midiChannel",c.midiChannel},{"controller",c.controller},{"value",c.value},{"consumed",c.consumed}};
+                if(c.kind==MidiControlKind::ProgramChange)event["kind"]="programChange";
+                if(c.order){event["order"]=c.order;event["orderAt"]=beatJson(c.orderAt);}
+                jp["midiControls"].push_back(std::move(event));}
+        }
         for (auto &n : p.notes) {
             json pitch = {
                 {"binding", n.pitch.binding == PitchBinding::AbsoluteHz ? "absolute" : "relative"},
@@ -158,6 +251,17 @@ std::string documentJson(const Document &d) {
                                    {"glideCents", n.glideCents},
                                    {"glideBeats", n.glideBeats},
                                    {"channelId", n.channelId}});
+            if(n.midiChannel)jp["notes"].back()["midiChannel"]=n.midiChannel;
+            if(n.mpeMember)jp["notes"].back()["mpeMember"]=true;
+            if(n.sampleOffsetSeconds)jp["notes"].back()["sampleOffsetSeconds"]=n.sampleOffsetSeconds;
+            if(n.midiOrder){auto &saved=jp["notes"].back();saved["midiOrder"]=n.midiOrder;saved["midiOrderAt"]=beatJson(n.midiOrderAt);saved["midiCaptureId"]=n.midiCaptureId;}
+            if(n.midiOffOrder){auto &saved=jp["notes"].back();saved["midiOffOrder"]=n.midiOffOrder;saved["midiOffOrderAt"]=beatJson(n.midiOffOrderAt);saved["midiCaptureId"]=n.midiCaptureId;}
+            if(n.midiKeyRelease){const auto &release=*n.midiKeyRelease;auto &saved=jp["notes"].back();
+                saved["midiKeyRelease"]={{"at",beatJson(release.at)},{"startAnchor",beatJson(release.startAnchor)},
+                    {"order",release.order},{"velocity",release.velocity},{"zeroVelocityNoteOn",release.zeroVelocityNoteOn}};
+                saved["midiCaptureId"]=n.midiCaptureId;
+                if(release.logicalEndAnchor)saved["midiKeyRelease"]["logicalEndAnchor"]=beatJson(*release.logicalEndAnchor);
+            }
             jp["notes"].back()["pitchCurve"]=json::array();
             for(const auto &point:n.pitchCurve)jp["notes"].back()["pitchCurve"].push_back({{"at",beatJson(point.at)},{"cents",point.cents},{"stepToNext",point.stepToNext}});
             for(auto pair:{std::pair{"pressureCurve",&n.pressureCurve},std::pair{"brightnessCurve",&n.brightnessCurve}}){auto &array=jp["notes"].back()[pair.first];array=json::array();for(const auto &point:*pair.second)array.push_back({{"at",beatJson(point.at)},{"value",point.value},{"stepToNext",point.stepToNext}});}
@@ -187,11 +291,27 @@ std::string documentJson(const Document &d) {
 }
 static Document parseDocument(const std::string &text) {
     auto j = json::parse(text);
-    auto version = j.at("formatVersion").get<int>();
+    const auto &format=j.at("formatVersion");
+    if(!format.is_number_integer())throw std::runtime_error("Unsupported project version; original file preserved");
+    int version=0;
+    if(format.is_number_unsigned()){const auto raw=format.get<std::uint64_t>();if(raw<1 || raw>newestProjectVersion)throw std::runtime_error("Unsupported project version; original file preserved");version=int(raw);}
+    else{const auto raw=format.get<std::int64_t>();if(raw<1 || raw>newestProjectVersion)throw std::runtime_error("Unsupported project version; original file preserved");version=int(raw);}
+    if(version<27)for(const auto &pattern:j.at("patterns"))for(const auto &note:pattern.at("notes"))if(note.contains("pitchCurve"))for(const auto &point:note.at("pitchCurve"))if(std::abs(point.at("cents").get<double>())>12800)throw std::runtime_error("Extended note pitch curves require project format 27");
     if(version<23) for(const auto &pattern:j.at("patterns")) for(const auto &note:pattern.at("notes")) for(const auto *name:{"pitchCurve","pressureCurve","brightnessCurve"}) if(note.contains(name)) for(const auto &point:note.at(name)) if(point.value("stepToNext",false)) throw std::runtime_error("Step note curves require project format 23");
-    if (version < 1 || version > 25)
+    if (version < 1 || version > newestProjectVersion)
         throw std::runtime_error("Unsupported project version; original file preserved");
     Document d;
+    if(j.contains("spectralMasks")){
+        if(version<39 || !j["spectralMasks"].is_array() || j["spectralMasks"].size()>8)throw std::runtime_error("Spectral masks require project format 39 and at most 8 entries");
+        auto number=[](const json &v,const char *key,std::uint64_t maximum){if(!v.at(key).is_number_unsigned())throw std::runtime_error("Invalid spectral mask integer");const auto n=v.at(key).get<std::uint64_t>();if(n>maximum)throw std::runtime_error("Spectral mask integer exceeds limit");return n;};
+        for(const auto &v:j["spectralMasks"]){SpectralMaskEdit mask;auto &g=mask.grid;
+            mask.id=v.at("id");mask.asset=v.at("asset");mask.fingerprint=v.at("fingerprint");mask.sourceRate=unsigned(number(v,"sourceRate",384000));mask.sourceFrames=number(v,"sourceFrames",33554432);mask.fftSize=unsigned(number(v,"fftSize",65536));mask.startSeconds=v.at("startSeconds");
+            g.width=unsigned(number(v,"width",1024));g.height=unsigned(number(v,"height",512));g.durationSeconds=v.at("durationSeconds");g.minimumHz=v.at("minimumHz");g.maximumHz=v.at("maximumHz");
+            const auto cells=std::uint64_t(g.width)*g.height;if(g.width<2 || g.height<2 || cells>131072 || !v.at("gainRuns").is_array() || v.at("gainRuns").size()>cells)throw std::runtime_error("Invalid spectral mask grid or runs");g.gain.clear();g.gain.reserve(std::size_t(cells));
+            for(const auto &run:v["gainRuns"]){if(!run.is_array() || run.size()!=2 || !run[0].is_number_unsigned() || !run[1].is_number_integer())throw std::runtime_error("Invalid spectral mask run");const auto count=run[0].get<std::uint64_t>();std::int64_t value=0;if(run[1].is_number_unsigned()){const auto raw=run[1].get<std::uint64_t>();if(raw>2400)throw std::runtime_error("Invalid spectral mask run gain");value=std::int64_t(raw);}else value=run[1].get<std::int64_t>();if(!count || count>cells-g.gain.size() || value< -12000 || value>2400)throw std::runtime_error("Spectral mask run exceeds bounds");g.gain.insert(g.gain.end(),std::size_t(count),std::int16_t(value));}
+            validateSpectralMaskEdit(mask);d.spectralMasks.push_back(std::move(mask));
+        }
+    }
     d.bpm = j.at("bpm");
     d.referenceHz = j.at("referenceHz");
     d.masterGain = j.at("masterGain");
@@ -262,8 +382,38 @@ static Document parseDocument(const std::string &text) {
                               x.at("preset"), x.at("mixer"), x.at("gain"), x.at("pan"),
                               x.at("muted")});
         d.channels.back().pluginState = x.value("pluginState", std::string{});
+        if(version<40 && d.channels.back().kind=="additive")throw std::runtime_error("Additive instrument requires project format 40");
+        if(version<32 && d.channels.back().kind=="raster" && readRasterSettings(d.channels.back().pluginState).intervalDivisions!=12)throw std::runtime_error("RasterTone interval tuning requires project format 32");
+        if(version<31 && d.channels.back().kind=="raster"){const auto s=readRasterSettings(d.channels.back().pluginState);if(s.sequence || s.namedPreset>=0)throw std::runtime_error("RasterTone presets and sequences require project format 31");}
+        if(version<30 && d.channels.back().kind=="raster" && readRasterSettings(d.channels.back().pluginState).customTones)throw std::runtime_error("RasterTone custom tables require project format 30");
+        if(version<29 && d.channels.back().kind=="raster" && !d.channels.back().pluginState.empty())throw std::runtime_error("RasterTone parameters require project format 29");
+        if(x.contains("recordedTakes")){
+            if(version<34)throw std::runtime_error("Recorded audio takes require project format 34");
+            const auto &saved=x.at("recordedTakes");
+            for(const auto *field:{"rate","selected","sourceFrames"})if(!saved.at(field).is_number_unsigned())throw std::runtime_error("Invalid recorded audio take integer");
+            if(saved.at("rate").get<std::uint64_t>()>384000 || saved.at("selected").get<std::uint64_t>()>=512 ||
+               !saved.at("regions").is_array() || saved.at("regions").size()>512)throw std::runtime_error("Invalid recorded audio takes");
+            RecordedAudioTakes g{saved.at("id"),saved.at("patternId"),saved.at("noteId"),saved.at("rate"),saved.at("selected"),saved.at("sourceFrames"),readBeat(saved.at("at")),readBeat(saved.at("length"))};
+            for(const auto &r:saved.at("regions")){
+                for(const auto *field:{"firstFrame","frames","pass"})if(!r.at(field).is_number_unsigned())throw std::runtime_error("Invalid recorded audio region integer");
+                g.regions.push_back({r.at("id"),r.at("firstFrame"),r.at("frames"),r.at("pass"),readBeat(r.at("offset")),readBeat(r.at("length"))});
+            }
+            validateRecordedAudioTakes(g);d.channels.back().recordedTakes=std::move(g);
+        }
         d.channels.back().pluginOutputRoutes=x.value("pluginOutputRoutes",std::vector<int>{});
         d.channels.back().pluginOutputIds=x.value("pluginOutputIds",std::vector<std::uint32_t>{});
+        if(x.contains("vst3OutputIdentities")){
+            const auto &ports=x.at("vst3OutputIdentities");
+            if(version<48 || !ports.is_array() || ports.empty() || ports.size()>32)
+                throw std::runtime_error("Invalid format 48 VST3 output identities");
+            for(const auto &port:ports){
+                const auto &width=port.at("channels");
+                if(!width.is_number_unsigned() || width.get<std::uint64_t>()>64)
+                    throw std::runtime_error("Invalid VST3 output channel count");
+                d.channels.back().vst3OutputIdentities.push_back({port.at("name").get<std::string>(),
+                    width.get<std::uint32_t>(),port.at("main").get<bool>()});
+            }
+        }
         if(version<19 && !d.channels.back().pluginOutputIds.empty())throw std::runtime_error("Stable output routes require format 19");
         if(version<20 && d.channels.back().pluginOutputRoutes.size()>8)throw std::runtime_error("Expanded output routes require format 20");
         if(version<18 && !d.channels.back().pluginOutputRoutes.empty())throw std::runtime_error("Plugin output routes require format 18");
@@ -276,13 +426,80 @@ static Document parseDocument(const std::string &text) {
                          v.at("sustain"),   v.at("release"),      v.at("loop"),
                          v.at("reverse")};
             c.sampler.resamplingQuality=v.value("resamplingQuality",0);
+            c.sampler.tempoSync=v.value("tempoSync",false);c.sampler.sourceBpm=v.value("sourceBpm",120.);
+            if(v.contains("tempoVoices")){const auto &count=v.at("tempoVoices");if(!count.is_number_integer() || (count.is_number_unsigned()?count.get<std::uint64_t>()>32:(count.get<std::int64_t>()<1 || count.get<std::int64_t>()>32)))throw std::runtime_error("Invalid tempo voice count");c.sampler.tempoVoices=count.get<unsigned>();}
+            if(version<41 && (c.sampler.tempoSync || c.sampler.sourceBpm!=120 || c.sampler.tempoVoices!=8))throw std::runtime_error("Tempo sample playback requires project format 41");
             if(version<24 && c.sampler.resamplingQuality!=0)throw std::runtime_error("Sinc resampling requires project format 24");
         }
     }
+    std::size_t remainingSysEx=maxProjectSysExBytes;
     for (auto &x : j.at("patterns")) {
         Pattern p;
         p.id = x.at("id");
         p.name = x.at("name");
+        if(x.contains("pluginInputStates")){
+            const auto &states=x.at("pluginInputStates");
+            if(!states.is_array() || states.size()>32)throw std::runtime_error("Invalid plugin input initial state array");
+            if(version<38 && !states.empty())throw std::runtime_error("Plugin input initial state requires project format 38");
+            for(const auto &s:states){
+                auto uintField=[](const json &v,std::uint64_t max){
+                    if(!v.is_number_integer() || v<0 || v>max)throw std::runtime_error("Invalid plugin input initial integer");
+                    return v.get<std::uint32_t>();
+                };
+                Pattern::PluginInputState state{s.at("channelId"),s.at("sourceKind"),s.at("sourceAsset"),int(uintField(s.at("sourceIndex"),INT_MAX)),s.at("origin")};
+                const auto &controls=s.at("controls");
+                if(!controls.is_array() || controls.size()>4096)throw std::runtime_error("Invalid plugin input initial controls");
+                for(const auto &c:controls){
+                    using Kind=Pattern::PluginInputControl::Kind;const auto kind=c.at("kind").get<std::string>();
+                    if(kind!="controller" && kind!="program" && kind!="parameter")throw std::runtime_error("Unknown plugin input initial control kind");
+                    if(!c.at("value").is_number())throw std::runtime_error("Invalid plugin input initial value");
+                    state.controls.push_back({kind=="controller"?Kind::Controller:kind=="program"?Kind::Program:Kind::Parameter,
+                        uintField(c.at("channel"),15),uintField(c.at("number"),UINT32_MAX),c.at("value").get<double>()});
+                }
+                p.pluginInputStates.push_back(std::move(state));
+            }
+        }
+        p.midiCaptureId=x.value("midiCaptureId",std::string{});if(version<33 && !p.midiCaptureId.empty())throw std::runtime_error("MIDI capture order requires project format 33");
+        if(x.contains("midiSysEx")){
+            const auto &events=x.at("midiSysEx");
+            if(!events.is_array() || events.size()>maxPatternSysExEvents)throw std::runtime_error("Invalid SysEx event array");
+            if(version<37 && !events.empty())throw std::runtime_error("SysEx events require project format 37");
+            for(const auto &saved:events){
+                if(!saved.at("bytes").is_string())throw std::runtime_error("Invalid SysEx bytes field");
+                Pattern::SysExEvent e{saved.at("id"),readBeat(saved.at("at")),saved.at("channelId"),decodeSysEx(saved.at("bytes").get_ref<const std::string&>(),remainingSysEx)};
+                if(saved.contains("order")){if(!saved.at("order").is_number_unsigned() && !saved.at("order").is_number_integer())throw std::runtime_error("Invalid SysEx order");if(saved.at("order")<0 || saved.at("order")>1000000)throw std::runtime_error("Invalid SysEx order");e.order=saved.at("order");if(e.order || saved.contains("orderAt"))e.orderAt=readBeat(saved.at("orderAt"));}
+                p.midiSysEx.push_back(std::move(e));
+            }
+        }
+        if(x.contains("masterExpression")){
+            if(version<47)throw std::runtime_error("Master expression events require project format 47");
+            const auto &events=x.at("masterExpression");
+            if(!events.is_array() || events.size()>65536)throw std::runtime_error("Invalid master expression array");
+            for(const auto &e:events){
+                const auto &channel=e.at("midiChannel");const auto &value=e.at("value");const auto &brightness=e.at("brightness");
+                if(!channel.is_number_integer() || channel<0 || channel>15 || !value.is_number() || !brightness.is_boolean())throw std::runtime_error("Invalid master expression fields");
+                p.masterExpression.push_back({e.at("id"),readBeat(e.at("at")),e.at("channelId"),channel.get<unsigned>(),value.get<double>(),brightness.get<bool>()});
+            }
+        }
+        if(x.contains("masterPitch")){
+            if(version<46)throw std::runtime_error("Master pitch events require project format 46");
+            const auto &events=x.at("masterPitch");
+            if(!events.is_array() || events.size()>65536)throw std::runtime_error("Invalid master pitch array");
+            for(const auto &e:events){
+                const auto &channel=e.at("midiChannel");const auto &cents=e.at("cents");
+                if(!channel.is_number_integer() || channel<0 || channel>15 || !cents.is_number())throw std::runtime_error("Invalid master pitch fields");
+                p.masterPitch.push_back({e.at("id"),readBeat(e.at("at")),e.at("channelId"),channel.get<unsigned>(),cents.get<double>()});
+            }
+        }
+        if(x.contains("midiControls")){
+            const auto &controls=x.at("midiControls");
+            if(!controls.is_array() || controls.size()>65536)throw std::runtime_error("Invalid MIDI controller array");
+            if(version<28 && !controls.empty())throw std::runtime_error("MIDI controller events require project format 28");
+            for(const auto &c:controls){const auto kind=c.value("kind",std::string("controller"));if(kind!="controller" && kind!="programChange")throw std::runtime_error("Unknown MIDI channel event kind");
+                if(kind=="programChange" && version<33)throw std::runtime_error("Program Change events require project format 33");
+                p.midiControls.push_back({c.at("id"),readBeat(c.at("at")),c.at("channelId"),c.at("midiChannel"),c.at("controller"),c.at("value"),c.at("consumed"),kind=="programChange"?MidiControlKind::ProgramChange:MidiControlKind::Controller});
+                if(c.contains("order")){if(!c["order"].is_number_integer())throw std::runtime_error("Invalid MIDI event order");auto &event=p.midiControls.back();event.order=c.at("order");if(event.order){if(version<33)throw std::runtime_error("MIDI capture order requires project format 33");event.orderAt=readBeat(c.at("orderAt"));}}}
+        }
         for (auto &y : x.at("notes")) {
             auto &z = y.at("pitch");
             auto binding = z.at("binding").get<std::string>();
@@ -297,6 +514,35 @@ static Document parseDocument(const std::string &text) {
             p.notes.push_back({y.at("id"), readBeat(y.at("start")), readBeat(y.at("duration")),
                                pitch, y.at("velocity"), y.at("channelId"),
                                y.value("glideCents", 0.), y.value("glideBeats", 1.)});
+            p.notes.back().midiChannel=y.value("midiChannel",0u);
+            if(y.contains("mpeMember")){
+                const auto &member=y.at("mpeMember");
+                if(version<49 || !member.is_boolean())throw std::runtime_error("MPE member notes require project format 49");
+                p.notes.back().mpeMember=member.get<bool>();
+            }
+            if(y.contains("sampleOffsetSeconds")){if(version<35)throw std::runtime_error("Note sample offsets require project format 35");p.notes.back().sampleOffsetSeconds=y.at("sampleOffsetSeconds");}
+            if(y.contains("midiOrder")){if(!y["midiOrder"].is_number_integer())throw std::runtime_error("Invalid MIDI note order");auto &note=p.notes.back();note.midiOrder=y.at("midiOrder");if(note.midiOrder){if(version<33)throw std::runtime_error("MIDI capture order requires project format 33");note.midiOrderAt=readBeat(y.at("midiOrderAt"));note.midiCaptureId=y.at("midiCaptureId");}}
+            if(y.contains("midiOffOrder") || y.contains("midiOffOrderAt")){
+                if(version<42 || !y.at("midiOffOrder").is_number_integer())throw std::runtime_error("MIDI release order requires project format 42");
+                auto &note=p.notes.back();note.midiOffOrder=y.at("midiOffOrder");note.midiOffOrderAt=readBeat(y.at("midiOffOrderAt"));note.midiCaptureId=y.at("midiCaptureId");
+                if(note.midiOffOrder && !note.midiOrder && version<43)throw std::runtime_error("Independent MIDI release order requires project format 43");
+            }
+            if(y.contains("midiKeyRelease")){
+                if(version<44)throw std::runtime_error("Physical MIDI releases require project format 44");
+                const auto &release=y.at("midiKeyRelease");
+                if(!release.at("order").is_number_integer() || !release.at("velocity").is_number_integer() || !release.at("zeroVelocityNoteOn").is_boolean())
+                    throw std::runtime_error("Invalid MIDI physical release");
+                const auto order=release.at("order").get<std::int64_t>(),velocity=release.at("velocity").get<std::int64_t>();
+                if(order<1 || order>1000000 || velocity<0 || velocity>127)throw std::runtime_error("Invalid MIDI physical release");
+                auto &note=p.notes.back();note.midiKeyRelease=NoteKeyRelease{readBeat(release.at("at")),readBeat(release.at("startAnchor")),std::uint64_t(order),unsigned(velocity),release.at("zeroVelocityNoteOn").get<bool>()};
+                if(release.contains("logicalEndAnchor")){
+                    if(version<45)throw std::runtime_error("Physical MIDI end anchors require project format 45");
+                    note.midiKeyRelease->logicalEndAnchor=readBeat(release.at("logicalEndAnchor"));
+                }
+                note.midiCaptureId=y.at("midiCaptureId");
+            }
+
+            if(version<28 && p.notes.back().midiChannel)throw std::runtime_error("MIDI source channels require project format 28");
             for(auto pair:{std::pair{"pressureCurve",&p.notes.back().pressureCurve},std::pair{"brightnessCurve",&p.notes.back().brightnessCurve}})if(y.contains(pair.first)){
                 const auto &array=y.at(pair.first);if(!array.is_array() || array.size()>4096)throw std::runtime_error("Invalid expression curve array");
                 if(version<22 && !array.empty())throw std::runtime_error("Normalized expression curves require project format 22");
@@ -344,9 +590,20 @@ static Document parseDocument(const std::string &text) {
             auto &v = j["mixer"][i];
             auto &m = d.mixer[i];
             if (v.contains("effects"))
-                for (auto &fx : v["effects"])
+                for (auto &fx : v["effects"]){
                     m.effects.push_back({version<15 && fx.at("id").get<std::string>().empty()?newId():fx.at("id").get<std::string>(), fx.at("asset"), fx.at("state"),
                                          fx.at("index"), fx.at("enabled")});
+                    if(fx.contains("inputRoutes")){
+                        const auto &routes=fx.at("inputRoutes");
+                        if(!routes.is_array() || routes.size()>31)throw std::runtime_error("Invalid plugin auxiliary input routes");
+                        if(version<26 && !routes.empty())throw std::runtime_error("Plugin auxiliary inputs require project format 26");
+                        for(const auto &route:routes){
+                            const auto &input=route.at("input"),&source=route.at("source");
+                            if(!input.is_number_integer() || input.get<std::int64_t>()<0 || input.get<std::uint64_t>()>=UINT32_MAX || !source.is_number_integer() || source.get<std::int64_t>()<1 || source.get<std::uint64_t>()>=d.mixer.size() || !route.at("stableId").is_boolean())throw std::runtime_error("Invalid plugin auxiliary input route");
+                            m.effects.back().inputRoutes.push_back({input.get<std::uint32_t>(),source.get<int>(),route.at("stableId").get<bool>()});
+                        }
+                    }
+                }
             MixerStrip defaults;
             m.reverbEnabled=v.value("reverbEnabled",defaults.reverbEnabled);
             m.limiterEnabled=v.value("limiterEnabled",defaults.limiterEnabled);
@@ -384,12 +641,24 @@ static Document parseDocument(const std::string &text) {
         }
     if(version<15)for(const auto &lane:d.automation)
         if(pluginAutomationId(lane.parameter) && effectLocation(d,lane.channelId))throw std::runtime_error("Effect automation requires project format 15");
+    if(j.contains("audioComps")){
+        if(version<36)throw std::runtime_error("Audio comp recipes require project format 36");
+        if(!j["audioComps"].is_array() || j["audioComps"].size()>64)throw std::runtime_error("Invalid audio comp array");
+        auto integer=[](const json &v,const char *key){if(!v.at(key).is_number_unsigned())throw std::runtime_error("Invalid audio comp integer");return v.at(key).get<std::uint64_t>();};
+        for(const auto &v:j["audioComps"]){
+            AudioComp c;c.id=v.at("id");c.name=v.at("name");c.channelId=v.at("channelId");c.patternId=v.at("patternId");c.noteId=v.at("noteId");c.at=readBeat(v.at("at"));const auto rate=integer(v,"rate");if(rate>384000)throw std::runtime_error("Invalid comp rate");c.rate=unsigned(rate);c.frames=integer(v,"frames");c.fadeMs=v.at("fadeMs");c.equalPower=v.at("equalPower");c.fadeEdges=v.at("fadeEdges");c.muteOriginals=v.at("muteOriginals");c.muteChannels=v.at("muteChannels").get<std::vector<std::string>>();
+            if(!v.at("takes").is_array() || v.at("takes").size()>512 || !v.at("sections").is_array() || v.at("sections").size()>512)throw std::runtime_error("Invalid comp section array");
+            for(const auto &t:v["takes"]){const auto sr=integer(t,"rate");if(sr>384000)throw std::runtime_error("Invalid comp take rate");c.takes.push_back({t.at("id"),t.at("name"),t.at("asset"),unsigned(sr),integer(t,"firstFrame"),integer(t,"frames"),t.at("timelineSeconds")});}
+            for(const auto &r:v["sections"])c.sections.push_back({r.at("id"),r.at("takeId"),integer(r,"first"),integer(r,"end"),integer(r,"source"),r.at("gain")});
+            validateAudioComp(c);d.audioComps.push_back(std::move(c));
+        }
+    }
     validate(d);
     return d;
 }
 static Document readProjectArchive(const std::filesystem::path &path) {
-    if (std::filesystem::file_size(path) > 64 * 1024 * 1024)
-        throw std::runtime_error("Project exceeds MVP size limit");
+    if (std::filesystem::file_size(path) > projectSizeLimit)
+        throw std::runtime_error("Project archive exceeds 256 MiB limit");
     std::ifstream input(path, std::ios::binary);
     if (!input)
         throw std::runtime_error("Cannot open project");
@@ -406,7 +675,7 @@ static Document readProjectArchive(const std::filesystem::path &path) {
     int index = mz_zip_reader_locate_file(&zip, "document.json", nullptr, 0);
     mz_zip_archive_file_stat stat{};
     if (index < 0 || !mz_zip_reader_file_stat(&zip, index, &stat) ||
-        stat.m_uncomp_size > 16 * 1024 * 1024)
+        stat.m_uncomp_size > projectSizeLimit)
         throw std::runtime_error("Missing or oversized document");
     std::string text(static_cast<size_t>(stat.m_uncomp_size), '\0');
     if (!mz_zip_reader_extract_to_mem(&zip, index, text.data(), text.size(), 0))
@@ -428,6 +697,8 @@ Document loadProject(const std::filesystem::path &path) {
                 std::filesystem::absolute(path.parent_path() / asset).lexically_normal());
         }
     }
+    for(auto &comp:d.audioComps)for(auto &take:comp.takes){auto asset=pathFromUtf8(take.asset);if(collectedPath(asset)){for(const auto &part:asset)if(part=="..")throw std::runtime_error("Invalid collected resource path");take.asset=pathToUtf8(std::filesystem::absolute(path.parent_path()/asset).lexically_normal());}}
+    for(auto &mask:d.spectralMasks){auto asset=pathFromUtf8(mask.asset);if(collectedPath(asset)){for(const auto &part:asset)if(part=="..")throw std::runtime_error("Invalid collected resource path");mask.asset=pathToUtf8(std::filesystem::absolute(path.parent_path()/asset).lexically_normal());}}
     return d;
 }
 void saveProject(const Document &d, const std::filesystem::path &path) {
@@ -441,14 +712,16 @@ void saveProject(const Document &d, const std::filesystem::path &path) {
                 channel.asset = pathToUtf8(relative);
         }
     }
+    for(auto &comp:stored.audioComps)for(auto &take:comp.takes){const auto asset=pathFromUtf8(take.asset);if(asset.is_absolute()){const auto relative=asset.lexically_normal().lexically_relative(root);if(collectedPath(relative))take.asset=pathToUtf8(relative);}}
+    for(auto &mask:stored.spectralMasks){const auto asset=pathFromUtf8(mask.asset);if(asset.is_absolute()){const auto relative=asset.lexically_normal().lexically_relative(root);if(collectedPath(relative))mask.asset=pathToUtf8(relative);}}
     auto text = documentJson(stored);
+    if(text.size()>projectSizeLimit)throw std::runtime_error("Project document exceeds 256 MiB limit");
     auto temporary = path;
     temporary += ".tmp";
     mz_zip_archive zip{};
     if (!mz_zip_writer_init_heap(&zip, 0, 0))
         throw std::runtime_error("Cannot create project archive");
-    const std::string manifest =
-        "{\"formatVersion\":25,\"application\":\"Centweave\",\"version\":\"0.4.0\"}";
+    const std::string manifest=json{{"formatVersion",requiredProjectVersion(stored)},{"application","Centweave"},{"version","0.4.0"}}.dump();
     bool ok = mz_zip_writer_add_mem(&zip, "manifest.json", manifest.data(), manifest.size(),
                                     MZ_BEST_SPEED) &&
               mz_zip_writer_add_mem(&zip, "document.json", text.data(), text.size(), MZ_BEST_SPEED);
@@ -457,6 +730,7 @@ void saveProject(const Document &d, const std::filesystem::path &path) {
     if (ok)
         ok = mz_zip_writer_finalize_heap_archive(&zip, &data, &size);
     mz_zip_writer_end(&zip);
+    if(ok && size>projectSizeLimit){mz_free(data);throw std::runtime_error("Project archive exceeds 256 MiB limit");}
     if (ok) {
         std::ofstream output(temporary, std::ios::binary);
         output.write(static_cast<const char *>(data), size);

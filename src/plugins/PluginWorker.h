@@ -2,51 +2,115 @@
 #pragma once
 #include <filesystem>
 #include <memory>
+#include <span>
 #include "instruments/IInstrument.h"
 #include "plugins/PluginWorkerProtocol.h"
+#include "plugins/IsolatedDiagnostics.h"
 namespace cw {
 // Construct/destroy on a non-audio thread. One request may be in flight.
 // submit/poll have no waits or heap allocation; caller is the sole render owner.
 class PluginWorkerAudioClient {
+    struct Impl;
  public:
     enum class Result {Pending,Ready,Failed};
     enum class Failure {None,ProcessExit,TransportError,PluginError,Timeout};
-    PluginWorkerAudioClient(const std::filesystem::path &executable,const std::filesystem::path &plugin,double rate=48000,int index=0,std::uint32_t timeoutMs=5000);
+    class Standby {
+    public:
+        explicit Standby(const std::filesystem::path &executable,bool waitUntilReady=false);
+        ~Standby();
+        bool available() const noexcept { return bool(impl_); }
+        // Submit a small VST3 state to this child. The control owner still
+        // constructs its client from the completed reply.
+        bool beginVst3Load(const std::filesystem::path &plugin,double rate,int index,const std::string &state);
+        Result pollVst3Load() noexcept;
+    private:
+        friend class PluginWorkerAudioClient;
+        std::filesystem::path executable_;
+        std::unique_ptr<Impl> impl_;
+    };
+    PluginWorkerAudioClient(const std::filesystem::path &executable,const std::filesystem::path &plugin,double rate=48000,int index=0,std::uint32_t timeoutMs=5000,const std::string &initialState={},Standby *standby=nullptr);
     ~PluginWorkerAudioClient();
     PluginWorkerAudioClient(const PluginWorkerAudioClient &)=delete;
     bool submit(const worker::Wire &request);
+    bool submit(const worker::RenderRequest &request,const worker::RenderRequest *replaySuccessor=nullptr);
+    struct ReplaySuccessor {
+        float *stereo=nullptr;
+        std::span<std::array<float,512>> outputBuses;
+        unsigned frames=0; // Valid frames of the second reply.
+        bool processed=false;
+    };
     Result poll(float *stereo,std::uint32_t &activeNotes);
-    // Dedicated bridge thread only; bounded wait, never call from device callback.
-    Result wait(float *stereo,std::uint32_t &activeNotes,std::uint32_t waitMs);
+    // Dedicated bridge thread or offline render owner; bounded wait, never
+    // call from a real-time device callback.
+    // With outputBuses, the reply is copied directly to the caller's pages
+    // instead of being stored for copyOutputBus().
+    Result wait(float *stereo,std::uint32_t &activeNotes,std::uint32_t waitMs,worker::RestartNotification *restartReply=nullptr,
+                std::span<std::array<float,512>> outputBuses={},ReplaySuccessor *replaySuccessor=nullptr);
+    void publishRestart(worker::RestartNotification) noexcept;
     Failure failureReason() const; // Render-owner thread or while externally quiescent.
+    IsolatedStartupTiming startupTiming() const noexcept;
     std::uint32_t audioSchedulingFlags() const; // Immutable initialization metadata.
     std::uint32_t workerProcessId() const; // Diagnostics; child created by this client.
     // Owner thread only, with rendering externally suspended; may wait and allocate.
     std::vector<PluginParameter> parameters();
-    void setParameter(std::uint32_t id,double normalized);
+    double setParameter(std::uint32_t id,double normalized);
     std::vector<PluginParameter> parameterSnapshot() const; // GUI; cached atomics only, no IPC.
+    std::vector<MidiParameterValue> pendingParameterValues() const; // Unacknowledged host edits at a stopped handoff.
     bool requestParameter(std::uint32_t,double,std::uint64_t serial); // GUI; publishes optimistic value until acknowledged.
-    std::string saveProjectState();
+    std::string saveProjectState(bool restarting=false,bool activateLatency=false);
+    void beginProjectStateCapture(bool restarting,bool activateLatency=false);
+    std::string finishProjectStateCapture();
+    std::optional<std::uint32_t> announcedRestartLatency() const;
     void loadProjectState(const std::string &state);
     void stopRemoteProcessing();
     void setOfflineRender(bool); // Owner thread, rendering externally suspended.
+    bool configureProjectMidiSource(unsigned,bool allDialects=false);
     bool showEditor(); // Owner thread, rendering externally suspended.
     void hideEditor();
+    void deferEditorParameter(std::uint32_t);
     bool popPluginEdit(PluginEditEvent &); // Main-thread consumer.
     bool takePluginEditOverflow();
     bool takeStateDirty();
+    bool takeRestartRequest(); // Coalesced notification; does not mean worker failure.
+    bool restartPending() const noexcept;
+    bool confirmReplayControls(std::uint32_t timeoutMs);
+    bool deferredRestartPending() const noexcept;
+    void allowDeferredClapRestart();
+    unsigned renderedFrames() const noexcept;
+    bool takeTailChange();
+    bool refreshStoppedMetadata(bool keepPorts=false);
     bool parameterGestureActive(std::uint32_t id) const; // Render-owner thread.
     bool supportsParameterAutomation(std::uint32_t id) const; // Immutable preparation metadata.
     bool supportsLivePitch() const;
+    bool usesGlobalPitchBendOnly() const;
+    bool supportsMpeMasterPitch() const;
+    bool reservesMpeDamperMembers() const;
+    bool reservesMpeSostenutoMembers() const;
+    bool defersMpeNoteOffForPedals() const;
+    bool supportsMpeMasterExpression(bool brightness) const;
     bool supportsPressure() const;
     bool supportsBrightness() const;
+    bool midiMetadataValid() const; // Persistent gate until exclusive refresh/state restore.
+    std::optional<MpeOutputConfig> mpeOutputConfiguration() const;
+    bool configureMpeOutput(MpeOutputConfig);
+    MidiCCCapabilities midiCCCapabilities() const;
+    bool midiSysExTransportSupported() const;
+    MidiProgramCapabilities midiProgramCapabilities() const;
+    std::optional<MidiParameterMap> midiParameterMap() const;
+    void refreshMidiParameterMap(); // Non-audio owner; adopt restored preset as baseline.
+    std::uint32_t midiNoteChannelMask() const;
     std::uint32_t latencyFrames() const;
     std::optional<std::uint32_t> tailFrames() const;
     const std::vector<PluginOutputBus> &outputBusInfo() const; // Immutable preparation metadata.
+    std::span<const PluginAudioConfiguration> audioConfigurations() const;
+    std::optional<std::uint32_t> audioConfiguration() const;
+    const std::vector<PluginInputBus> &inputBusInfo() const; // Immutable after construction.
+    std::vector<PluginOutputBus> portInfoWithNames(bool input) const; // GUI metadata; never waits for the worker.
     bool copyOutputBus(std::size_t bus,float *stereo,int frames) const; // Last successful result, no rendering.
 
  private:
-    struct Impl;std::unique_ptr<Impl> impl_;
+    template<class Request> bool submitBlock(const Request &,const worker::RenderRequest *replaySuccessor=nullptr);
+    std::unique_ptr<Impl> impl_;
 };
 void probePluginWorkerExpressionBurst(const std::filesystem::path &executable,const std::filesystem::path &plugin);
 void probePluginWorkerMainStall(const std::filesystem::path &executable,const std::filesystem::path &plugin);

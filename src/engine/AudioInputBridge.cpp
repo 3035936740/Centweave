@@ -30,8 +30,21 @@ bool AudioInputBridge::requestPostroll() noexcept {
     if(!postroll_.frames)return false;
     postrollRequested_.store(true,std::memory_order_release);return true;
 }
-void AudioInputBridge::process(const float *input,float *output,std::uint32_t frames) noexcept {
-    const auto ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+void AudioInputBridge::process(const float *input,float *output,std::uint32_t frames,bool streamDisrupted,
+                               std::uint64_t callbackNs,PreviewClockBlock previewClock) noexcept {
+    // Only the audio owner may close a Punch gate or stop accepting input.
+    if(streamDisrupted && (recorder_ || calibration_)){
+        if(recorder_ && recordingPhase_.load(std::memory_order_relaxed)!=RecordingPhase::Failed){
+            recorder_->endCapture();
+            recordingPhase_.store(RecordingPhase::Failed,std::memory_order_release);
+        }
+        peak_.store(0,std::memory_order_relaxed);
+        std::fill_n(output,std::size_t(frames)*2,0.f);
+        return;
+    }
+    // A disrupted input cannot feed the Mixer, even if output callbacks continue.
+    if(streamDisrupted)input=nullptr;
+    const auto ns=callbackNs?callbackNs:std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     float peak=0;
     if(input)for(std::size_t i=0;i<std::size_t(frames)*channels_;++i)if(std::isfinite(input[i]))peak=std::max(peak,std::abs(input[i]));
     if(!input)missing_.fetch_add(frames,std::memory_order_relaxed);
@@ -43,9 +56,11 @@ void AudioInputBridge::process(const float *input,float *output,std::uint32_t fr
                (postrollRequested_.load(std::memory_order_acquire) || recordingCursor_>=postroll_.trigger)){
                 postrollActive_=true;
                 windowLast_.store(std::min(window_.last,recordingCursor_+postroll_.frames),std::memory_order_release);
+                recorder_->closePunch(recordingCursor_);
                 engine_.beginPostroll(); // Note Off, never reset PDC/FX/plugin state.
             }
         };
+        if(recorder_)recorder_->applyPunchRequest(recordingCursor_);
         beginPostroll();
         std::uint32_t offset=0;
         while(offset<frames){
@@ -59,8 +74,10 @@ void AudioInputBridge::process(const float *input,float *output,std::uint32_t fr
                 if(last>first && recorder_->accepting())recorder_->push(source?source+std::size_t(first-recordingCursor_)*channels_:nullptr,unsigned(last-first));
                 recordingCursor_=end;recordingPosition_.store(end,std::memory_order_relaxed);
                 if(end>=windowLast_.load(std::memory_order_relaxed))recorder_->endCapture();
+                if(!recorder_->accepting())recorder_->closePunch(std::min(recordingCursor_,recorder_->frames()));
             }
-            engine_.processInputAt(source,channels_,output+std::size_t(offset)*2,count,ns+std::uint64_t(double(offset)*1e9/rate_));
+            engine_.processInputAt(source,channels_,output+std::size_t(offset)*2,count,
+                                   ns+std::uint64_t(double(offset)*1e9/rate_),previewClock.advanced(offset));
             offset+=count;
             beginPostroll(); // Also acknowledge an exact end-of-block automatic cut.
         }

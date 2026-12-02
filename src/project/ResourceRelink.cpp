@@ -1,3 +1,4 @@
+#include "instruments/sampler/SampleAsset.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/ResourceRelink.h"
 #include "core/Paths.h"
@@ -23,10 +24,12 @@ bool sameFilename(const std::filesystem::path &a,const std::filesystem::path &b)
     return lower(pathToUtf8(a.filename()))==lower(pathToUtf8(b.filename()));
 #endif
 }
+const SpectralMaskEdit *maskFor(const Document &d,const std::string &id){for(const auto &mask:d.spectralMasks)if(mask.id==id)return &mask;return nullptr;}
 const Channel *channelFor(const Document &d,const std::string &id){for(const auto &channel:d.channels)if(channel.id==id)return &channel;return nullptr;}
 const PluginSlot *effectFor(const Document &d,const std::string &id){for(const auto &bus:d.mixer)for(const auto &effect:bus.effects)if(effect.id==id)return &effect;return nullptr;}
-bool sameOwner(const Channel &a,const Channel &b){return a.id==b.id && a.kind==b.kind && a.asset==b.asset && a.bank==b.bank && a.preset==b.preset && a.sampler==b.sampler && a.pluginState==b.pluginState && a.pluginOutputRoutes==b.pluginOutputRoutes && a.pluginOutputIds==b.pluginOutputIds;}
+bool sameOwner(const Channel &a,const Channel &b){return a.id==b.id && a.kind==b.kind && a.asset==b.asset && a.bank==b.bank && a.preset==b.preset && a.sampler==b.sampler && a.pluginState==b.pluginState && a.pluginOutputRoutes==b.pluginOutputRoutes && a.pluginOutputIds==b.pluginOutputIds && a.vst3OutputIdentities==b.vst3OutputIdentities;}
 bool sameOwner(const PluginSlot &a,const PluginSlot &b){return a.id==b.id && a.asset==b.asset && a.state==b.state && a.index==b.index;}
+const CompTake *compTakeFor(const Document &d,const std::string &id){for(const auto &comp:d.audioComps)for(const auto &take:comp.takes)if(take.id==id)return &take;return nullptr;}
 bool pluginKind(const std::string &kind){return kind=="vst3" || kind=="clap";}
 }
 std::vector<ProjectResource> projectResourceReferences(const Document &d,const std::filesystem::path &base){
@@ -34,7 +37,9 @@ std::vector<ProjectResource> projectResourceReferences(const Document &d,const s
     auto append=[&](ResourceTarget target,const std::string &id,const std::string &name,const std::string &kind,const std::string &reference){
         const auto path=pathFromUtf8(reference);result.push_back({target,id,name,kind,reference,(path.is_absolute()?path:base/path).lexically_normal()});
     };
-    for(const auto &channel:d.channels)if(channel.kind!="raster" && !(channel.kind=="sampler" && channel.asset.empty()))append(ResourceTarget::Instrument,channel.id,channel.name,channel.kind,channel.asset);
+    for(const auto &channel:d.channels)if(channel.kind!="raster" && channel.kind!="additive" && !(channel.kind=="sampler" && channel.asset.empty()))append(ResourceTarget::Instrument,channel.id,channel.name,channel.kind,channel.asset);
+    for(const auto &comp:d.audioComps)for(const auto &take:comp.takes)append(ResourceTarget::CompTake,take.id,comp.name+" / "+take.name,"sampler",take.asset);
+    for(const auto &mask:d.spectralMasks)append(ResourceTarget::SpectralMask,mask.id,"Spectral mask","sampler",mask.asset);
     for(std::size_t i=0;i<d.mixer.size();++i)for(const auto &effect:d.mixer[i].effects){
         auto extension=lower(pathToUtf8(pathFromUtf8(effect.asset).extension()));
         append(ResourceTarget::Effect,effect.id,i?"Insert "+std::to_string(i):"Master",extension.empty()?"unknown":extension.substr(1),effect.asset);
@@ -72,13 +77,17 @@ ResourceRelinkPlan planResourceRelink(const Document &d,const ProjectResource &r
     if(replacement.empty() || !replacement.is_absolute())throw std::invalid_argument("Choose an absolute replacement path");
     ResourceRelinkPlan plan;plan.resource=r;plan.replacement=replacement.lexically_normal();
     if(r.target==ResourceTarget::Instrument){const auto *owner=channelFor(d,r.ownerId);if(!owner || owner->asset!=r.reference || owner->kind!=r.kind)throw std::runtime_error("Resource owner changed; refresh the list");plan.expected=*owner;}
+    else if(r.target==ResourceTarget::CompTake){const auto *owner=compTakeFor(d,r.ownerId);if(!owner || owner->asset!=r.reference)throw std::runtime_error("Resource owner changed; refresh the list");plan.expected=*owner;}
+    else if(r.target==ResourceTarget::SpectralMask){const auto *owner=maskFor(d,r.ownerId);if(!owner || owner->asset!=r.reference)throw std::runtime_error("Resource owner changed; refresh the list");plan.expected=*owner;}
     else {const auto *owner=effectFor(d,r.ownerId);if(!owner || owner->asset!=r.reference)throw std::runtime_error("Resource owner changed; refresh the list");plan.expected=*owner;}
     return plan;
 }
 void validateResourceRelink(const ResourceRelinkPlan &plan,const std::filesystem::path &workerExecutable,const std::atomic<bool> *cancel){
     checkCancel(cancel);const auto &r=plan.resource;
     if(!std::filesystem::is_regular_file(plan.replacement) && !(r.kind=="vst3" && std::filesystem::is_directory(plan.replacement)))throw std::runtime_error("Replacement resource is unavailable");
-    if(r.target==ResourceTarget::Instrument && r.kind=="sampler"){
+    if(r.target==ResourceTarget::SpectralMask){const auto &owner=std::get<SpectralMaskEdit>(plan.expected);const auto sample=SampleAsset::load(plan.replacement);if(unsigned(sample.sampleRate)!=owner.sourceRate || sample.frames()!=owner.sourceFrames || spectralSourceFingerprint(sample.sampleRate,sample.stereo)!=owner.fingerprint)throw std::runtime_error("Replacement spectral source content differs");}
+    else if(r.target==ResourceTarget::CompTake){const auto &owner=std::get<CompTake>(plan.expected);const auto info=SampleAsset::inspect(plan.replacement);if(info.sampleRate!=owner.rate || owner.firstFrame>info.frames || owner.frames>info.frames-owner.firstFrame)throw std::runtime_error("Replacement comp source range differs");}
+    else if(r.target==ResourceTarget::Instrument && r.kind=="sampler"){
         const auto &owner=std::get<Channel>(plan.expected);SamplerInstrument sample(plan.replacement,48000,owner.sampler);
     }else if(r.target==ResourceTarget::Instrument && r.kind=="sf2"){
         const auto &owner=std::get<Channel>(plan.expected);Sf2Instrument soundfont(plan.replacement,48000,owner.bank,owner.preset);
@@ -91,7 +100,15 @@ void validateResourceRelink(const ResourceRelinkPlan &plan,const std::filesystem
         auto plugin=makeRemotePlugin(workerExecutable,plan.replacement,48000,index,state);
         if(instrument){const auto &owner=std::get<Channel>(plan.expected);const auto ports=plugin->outputBusInfo();
             if(!owner.pluginOutputIds.empty() && owner.pluginOutputIds.size()!=owner.pluginOutputRoutes.size())throw std::runtime_error("Replacement output layout differs");
-            if(owner.pluginOutputIds.empty()){if(!owner.pluginOutputRoutes.empty() && ports.size()!=owner.pluginOutputRoutes.size())throw std::runtime_error("Replacement output layout differs");}
+            if(!owner.vst3OutputIdentities.empty()){
+                for(std::size_t i=0;i<owner.vst3OutputIdentities.size();++i){
+                    const auto &saved=owner.vst3OutputIdentities[i];
+                    if(owner.pluginOutputRoutes[i]>=0 &&
+                       std::count_if(ports.begin(),ports.end(),[&](const auto &port){
+                           return port.name==saved.name && port.channels==saved.channels && port.main==saved.main;
+                       })!=1)throw std::runtime_error("Replacement lacks a unique saved VST3 output");
+                }
+            }else if(owner.pluginOutputIds.empty()){if(!owner.pluginOutputRoutes.empty() && ports.size()!=owner.pluginOutputRoutes.size())throw std::runtime_error("Replacement output layout differs");}
             else for(std::size_t i=0;i<owner.pluginOutputIds.size();++i)if(owner.pluginOutputRoutes[i]>=0 && std::none_of(ports.begin(),ports.end(),[&](const auto &port){return port.stableId && port.id==owner.pluginOutputIds[i];}))throw std::runtime_error("Replacement lacks a saved output port");
         }
     }else throw std::runtime_error("Unsupported resource type");
@@ -103,10 +120,14 @@ void applyResourceRelinks(Document &d,const std::vector<ResourceRelinkPlan> &pla
     for(const auto &plan:plans){
         if(!owners.insert(plan.resource.ownerId).second || !plan.replacement.is_absolute())throw std::invalid_argument("Duplicate owner or invalid replacement path");
         if(plan.resource.target==ResourceTarget::Instrument){const auto *owner=channelFor(d,plan.resource.ownerId);if(!owner || !sameOwner(*owner,std::get<Channel>(plan.expected)))throw std::runtime_error("Resource owner changed; validate again");}
+        else if(plan.resource.target==ResourceTarget::CompTake){const auto *owner=compTakeFor(d,plan.resource.ownerId);if(!owner || *owner!=std::get<CompTake>(plan.expected))throw std::runtime_error("Resource owner changed; validate again");}
+        else if(plan.resource.target==ResourceTarget::SpectralMask){const auto *owner=maskFor(d,plan.resource.ownerId);if(!owner || *owner!=std::get<SpectralMaskEdit>(plan.expected))throw std::runtime_error("Resource owner changed; validate again");}
         else {const auto *owner=effectFor(d,plan.resource.ownerId);if(!owner || !sameOwner(*owner,std::get<PluginSlot>(plan.expected)))throw std::runtime_error("Resource owner changed; validate again");}
     }
     auto next=d;
     for(const auto &plan:plans)if(plan.resource.target==ResourceTarget::Instrument){for(auto &owner:next.channels)if(owner.id==plan.resource.ownerId)owner.asset=pathToUtf8(plan.replacement);}
+        else if(plan.resource.target==ResourceTarget::CompTake){for(auto &comp:next.audioComps)for(auto &take:comp.takes)if(take.id==plan.resource.ownerId)take.asset=pathToUtf8(plan.replacement);}
+        else if(plan.resource.target==ResourceTarget::SpectralMask){for(auto &mask:next.spectralMasks)if(mask.id==plan.resource.ownerId)mask.asset=pathToUtf8(plan.replacement);}
         else for(auto &bus:next.mixer)for(auto &owner:bus.effects)if(owner.id==plan.resource.ownerId)owner.asset=pathToUtf8(plan.replacement);
     validate(next);d=std::move(next);
 }

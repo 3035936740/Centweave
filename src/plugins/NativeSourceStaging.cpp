@@ -41,7 +41,13 @@ void NativeSourceStaging::pump(){
             }catch(const std::exception &e){source->error=e.what();source->phase.store(PreparedPluginSource::Phase::Failed,std::memory_order_release);}
         }
         if(source->active && source->phase.load()==PreparedPluginSource::Phase::Ready){
-            try{source->active->mainThreadTick();if(source->active->takeRestartRequest())throw std::runtime_error("Prepared native source requested a graph restart");}
+            try{
+                source->active->mainThreadTick();
+                // Once claimed, the audio engine will observe this instance's
+                // notice after its handoff. Staging must leave it queued.
+                if(!source->claimed && source->active->takeRestartRequest())
+                    throw std::runtime_error("Prepared native source requested a graph restart");
+            }
             catch(const std::exception &e){source->error=e.what();source->phase.store(PreparedPluginSource::Phase::Failed,std::memory_order_release);}
         }
         ++it;
