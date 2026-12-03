@@ -222,7 +222,7 @@ add_custom_target(centweave_runtime
  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CW_RUNTIME_LIBRARIES} "${CENTWEAVE_RUNTIME_DIR}"
  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/resources" "${CENTWEAVE_RUNTIME_DIR}/resources"
  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/LICENSES" "${CENTWEAVE_RUNTIME_DIR}/LICENSES"
- COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${CMAKE_SOURCE_DIR}/README.md" "${CMAKE_SOURCE_DIR}/centweave-icon.svg" "${CENTWEAVE_RUNTIME_DIR}"
+ COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${CMAKE_SOURCE_DIR}/README.md" "${CMAKE_SOURCE_DIR}/README.zh-CN.md" "${CMAKE_SOURCE_DIR}/centweave-icon.svg" "${CENTWEAVE_RUNTIME_DIR}"
  VERBATIM)
 add_dependencies(centweave_runtime libfluidsynth sndfile)
 add_dependencies(Centweave centweave_runtime)
@@ -264,7 +264,7 @@ if(UNIX)
  install(FILES "$<TARGET_SONAME_FILE:libfluidsynth>" "$<TARGET_SONAME_FILE:sndfile>" DESTINATION . COMPONENT CentweaveRuntime)
 endif()
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources" "${CMAKE_SOURCE_DIR}/LICENSES" DESTINATION . COMPONENT CentweaveRuntime)
-install(FILES LICENSE README.md DEVELOPMENT_CHECKLIST.md schedule.md centweave-icon.svg THIRD_PARTY_NOTICES.md DESTINATION . COMPONENT CentweaveRuntime)
+install(FILES LICENSE README.md README.zh-CN.md DEVELOPMENT_CHECKLIST.md schedule.md centweave-icon.svg THIRD_PARTY_NOTICES.md DESTINATION . COMPONENT CentweaveRuntime)
 install(FILES docs/WORLD_TUNING.md docs/MUSICBOX_INTERCHANGE.md DESTINATION docs OPTIONAL COMPONENT CentweaveRuntime)
 install(PROGRAMS tools/musicbox_bridge.py DESTINATION tools COMPONENT CentweaveRuntime)
 # A source checkout need not contain local qualification documents.
