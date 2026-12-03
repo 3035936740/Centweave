@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <unordered_map>
 namespace cw {
 using gui::Icon;
@@ -327,6 +328,48 @@ void AppShell::channelSettings(Form &f, bool busy) {
         auto settings=readAdditiveSettings(channel.pluginState);bool edited=false;
         f.heading(L("Additive synthesizer"));f.pushDisabled(busy);
         f.dim(L("Each partial has its own ratio, cents, level and envelope. Above-Nyquist partials are silent."));
+        if(f.button(L("Import additive preset"))) {
+            requestFile(FileDialogKind::AdditivePresetOpen, [this,id=channel.id](const auto &path) {
+                std::ifstream file(path,std::ios::binary);
+                std::string state(65537,'\0');
+                file.read(state.data(),std::streamsize(state.size()));
+                const auto bytes=file.gcount();
+                if(!file.eof() || file.bad() || bytes<=0 || bytes>65536)
+                    throw std::runtime_error(L("Cannot read a valid additive preset file."));
+                state.resize(std::size_t(bytes));
+                auto normalized=writeAdditiveSettings(readAdditiveSettings(state));
+                auto found=std::find_if(document_.channels.begin(),document_.channels.end(),
+                    [&](const auto &c){return c.id==id && c.kind=="additive";});
+                if(found==document_.channels.end())throw std::runtime_error(L("Additive channel no longer exists."));
+                if(normalized!=writeAdditiveSettings(readAdditiveSettings(found->pluginState))){
+                    const auto before=document_;
+                    found->pluginState=std::move(normalized);
+                    additivePartialIndex_=0;
+                    changed(before);
+                }
+                status_=L("Additive preset imported.");
+            });
+            f.popDisabled();
+            return;
+        }
+        f.sameLine();
+        if(f.button(L("Export additive preset"))) {
+            requestFile(FileDialogKind::AdditivePresetSave,[this,state=writeAdditiveSettings(settings)](const auto &path) {
+                auto temporary=path;
+                temporary+=".centweave-"+newId()+".tmp";
+                struct Cleanup {
+                    const std::filesystem::path &path;
+                    ~Cleanup(){std::error_code ec;std::filesystem::remove(path,ec);}
+                } cleanup{temporary};
+                std::ofstream file(temporary,std::ios::binary);
+                file.write(state.data(), std::streamsize(state.size()));
+                file.put('\n');
+                file.close();
+                if(!file)throw std::runtime_error(L("Cannot write the additive preset file."));
+                std::filesystem::rename(temporary,path);
+                status_=L("Additive preset exported.");
+            });
+        }
         if(f.button(L("Pure sine"))){settings={};edited=true;}f.sameLine();
         if(f.button(L("Harmonic series"))){settings={};settings.partials.clear();for(int n=1;n<=8;++n){AdditivePartial p;p.ratio=n;p.amplitude=1./n;settings.partials.push_back(p);}edited=true;}
         edited=f.number(L("Synth gain"),settings.gain,0,1,.01,"%.3f")||edited;

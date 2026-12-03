@@ -803,11 +803,19 @@ void AppShell::updatePlaybackAfterEdit(const Document &before,bool retry) {
     if(playing_)for(std::size_t i=0;i<document_.mixer.size();++i)if((document_.mixer[i].reverbEnabled && !engine_.hasPreparedReverb(i)) || (document_.mixer[i].limiterEnabled && !engine_.hasPreparedLimiter(i))){spatialReady=false;break;}
     if(playing_ && spatialReady && preparedDocument_){
         if(preparedDocument_->mixer.size()!=document_.mixer.size())spatialReady=false;
-        else for(std::size_t bus=0;bus<document_.mixer.size();++bus)
-            if(preparedDocument_->mixer[bus].limiterLookaheadMs!=document_.mixer[bus].limiterLookaheadMs && !engine_.canUpdateLimiterLookahead(bus,document_.mixer[bus].limiterLookaheadMs))spatialReady=false;
+        else for(std::size_t bus=0;bus<document_.mixer.size() && spatialReady;++bus){
+            const auto &prepared=preparedDocument_->mixer[bus];
+            const auto &current=document_.mixer[bus];
+            if((prepared.limiterLookaheadMs!=current.limiterLookaheadMs && !engine_.canUpdateLimiterLookahead(bus,current.limiterLookaheadMs)) ||
+               prepared.effects.size()!=current.effects.size()) {spatialReady=false;break;}
+            for(std::size_t slot=0;slot<current.effects.size();++slot){
+                const auto &effect=current.effects[slot];
+                if((effect.enabled || prepared.effects[slot].inputRoutes!=effect.inputRoutes) && !engine_.effect(bus,slot)){
+                    spatialReady=false;break;
+                }
+            }
+        }
     }
-    if(playing_ && spatialReady)for(std::size_t bus=0;bus<document_.mixer.size();++bus)for(std::size_t slot=0;slot<document_.mixer[bus].effects.size();++slot)
-        if(document_.mixer[bus].effects[slot].enabled && !engine_.effect(bus,slot))spatialReady=false;
 
     if(playing_ && spatialReady && preparedDocument_ && compatiblePlaybackUpdate(*preparedDocument_,document_,true) && ((!pluginTake_ && !recorder_ && !midiTake_) || compatiblePlaybackDocuments(*preparedDocument_,document_))){
         try{

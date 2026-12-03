@@ -832,8 +832,9 @@ static bool nativeControlChanges(const Document &before,const Document &after,co
 }
 static bool sameEffectRoutingGraph(const PluginSlot &a,const PluginSlot &b){
     if(a==b)return true;
+    // A prepared effect still consumes its auxiliary inputs while bypassed.
     return a.id==b.id && a.asset==b.asset && a.state==b.state && a.index==b.index &&
-        ((a.enabled && b.enabled) || a.inputRoutes==b.inputRoutes);
+        (a.enabled==b.enabled || a.inputRoutes==b.inputRoutes);
 }
 // Native instruments can rebuild receiver histories at a loop boundary.
 // EQ and effect targets use metadata prepared with the running graph.
@@ -1633,6 +1634,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         if(a.inputRoutes==b.inputRoutes)continue;
         PlaybackPlanUpdate::AuxiliarySources patch{bus,slot,{},b.inputRoutes};
         const auto &ports=context.effectInputs[bus][slot];
+        if(ports.empty() && !b.enabled)return {}; // A cold bypass has no prepared routes.
         if(ports.empty())throw std::runtime_error("Effect input layout unavailable for live routing");
         auto resolve=[&](const std::vector<PluginInputRoute> &saved){
             std::vector<int> sources(ports.size(),0);std::vector<bool> used(ports.size(),false);

@@ -7,7 +7,7 @@
 namespace cw {
 enum class FileDialogKind {
     AudioFile, PluginFile, RasterToneBank, RasterSfx, ScaleFile, KeyboardMappingFile, ScaleExport, KeyboardMappingExport,
-    ProjectOpen, ProjectSave, ExportFile, SpectralWav, SysExSave, Folder
+    AdditivePresetOpen, AdditivePresetSave, ProjectOpen, ProjectSave, ExportFile, SpectralWav, SysExSave, Folder
 };
 struct FileDialogSpec {
     bool save = false, folder = false;

@@ -12,11 +12,15 @@
 #include <cerrno>
 #include <csignal>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
 #endif
 extern char **environ;
 #endif
@@ -100,8 +104,20 @@ void *SharedLibrary::loadedSymbol(const std::filesystem::path &path, const char 
 #else
 std::filesystem::path currentExecutable() {
     std::error_code error;
+#ifdef __APPLE__
+    std::string buffer(1024, '\0');
+    auto size=std::uint32_t(buffer.size());
+    if(_NSGetExecutablePath(buffer.data(),&size)!=0){
+        buffer.resize(size);
+        if(_NSGetExecutablePath(buffer.data(),&size)!=0)return {};
+    }
+    const auto path=pathFromUtf8(buffer.c_str());
+    auto canonical=std::filesystem::canonical(path,error);
+    return error?path:canonical;
+#else
     auto path = std::filesystem::read_symlink("/proc/self/exe", error);
     return error ? std::filesystem::path{} : path;
+#endif
 }
 std::filesystem::path findExecutable(const std::string &name) {
     if(name.find('/') != std::string::npos)return access(name.c_str(), X_OK) == 0 ? std::filesystem::path(name) : std::filesystem::path{};
@@ -152,6 +168,10 @@ std::uint64_t currentProcessId() {return std::uint64_t(getpid());}
 std::uint64_t currentThreadId() {
 #ifdef __linux__
     return std::uint64_t(syscall(SYS_gettid));
+#elif defined(__APPLE__)
+    std::uint64_t id=0;
+    pthread_threadid_np(nullptr,&id);
+    return id;
 #else
     return std::uint64_t(reinterpret_cast<std::uintptr_t>(pthread_self()));
 #endif

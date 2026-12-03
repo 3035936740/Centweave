@@ -41,7 +41,7 @@ inline const std::vector<TuningPreset> &tuningPresets() {
         add("Arabic Jins","Jins Ajam (24-EDO)",{200,400,500,700,1200},fragment);
         add("Arabic Jins","Jins Kurd (24-EDO)",{100,300,500,1200},fragment);
         add("Arabic Jins","Jins Nikriz (24-EDO)",{200,300,600,700,1200},fragment);
-        const std::string maqam="24-EDO static ascending scale approximation; performance intonation and melodic development are not encoded.";
+        const std::string maqam="24-EDO notation-based pitch grid.";
         add("Arabic Maqam","Maqam Rast (24-EDO)",{200,350,500,700,900,1050,1200},maqam);
         add("Arabic Maqam","Maqam Bayati (24-EDO)",{150,300,500,700,800,1000,1200},maqam);
         add("Arabic Maqam","Maqam Hijaz (24-EDO)",{100,400,500,700,800,1000,1200},maqam);
@@ -71,5 +71,24 @@ inline const std::vector<TuningPreset> &tuningPresets() {
         return result;
     }();
     return presets;
+}
+
+struct MaqamForms {
+    std::string baseName, baseLabel, alternateLabel;
+    TuningScale alternate;
+};
+
+inline const std::array<MaqamForms, 4> &maqamForms() {
+    static const std::array forms{
+        MaqamForms{"Maqam Rast (24-EDO)", "Upper Rast on degree 5", "Nahawand on degree 5",
+                   {"scala", "Maqam Rast (Nahawand on 5)", {"200.0", "350.0", "500.0", "700.0", "900.0", "1000.0", "1200.0"}}},
+        MaqamForms{"Maqam Bayati (24-EDO)", "Nahawand on degree 4", "Rast on degree 4",
+                   {"scala", "Maqam Bayati (Rast on 4)", {"150.0", "300.0", "500.0", "700.0", "850.0", "1000.0", "1200.0"}}},
+        MaqamForms{"Maqam Hijaz (24-EDO)", "Nahawand on degree 4", "Rast on degree 4",
+                   {"scala", "Maqam Hijaz (Rast on 4)", {"100.0", "400.0", "500.0", "700.0", "850.0", "1000.0", "1200.0"}}},
+        MaqamForms{"Maqam Nahawand (natural-minor form)", "Kurd on degree 5", "Hijaz on degree 5",
+                   {"scala", "Maqam Nahawand (Hijaz on 5)", {"200.0", "300.0", "500.0", "700.0", "800.0", "1100.0", "1200.0"}}},
+    };
+    return forms;
 }
 } // namespace cw

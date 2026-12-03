@@ -70,6 +70,13 @@ namespace cw {
 void sendMidiIdentityRequest(const MidiDevice &output);
 #endif
 struct UiTests {
+    static SNDFILE *openWaveOutput(const std::filesystem::path &path,SF_INFO &info) {
+#ifdef _WIN32
+        return sf_wchar_open(path.c_str(),SFM_WRITE,&info);
+#else
+        return sf_open(path.c_str(),SFM_WRITE,&info);
+#endif
+    }
     struct DelayedRestartTrace final : std::streambuf {
         std::streambuf *previous=std::cerr.rdbuf(this);
         bool delayed=false;

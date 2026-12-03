@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "instruments/sampler/SampleAsset.h"
+#include "instruments/sampler/SampleFileReader.h"
 #include "instruments/sampler/StreamedSample.h"
 #include <cmath>
 #include <sndfile.h>
@@ -7,6 +8,55 @@
 #include <array>
 #include <algorithm>
 namespace cw {
+namespace {
+SampleFileInfo sampleInfo(const SF_INFO &info){
+    if(info.channels<1 || info.channels>2 || info.samplerate<8000 || info.samplerate>384000 || info.frames<2 || info.frames>(sf_count_t(1)<<48))
+        throw std::runtime_error("Audio requires mono/stereo at 8-384 kHz and at least two frames");
+    return {std::uint64_t(info.frames),info.samplerate,info.channels,info.seekable!=0};
+}
+}
+SampleFileReader::SampleFileReader(const std::filesystem::path &path){
+    SF_INFO info{};
+#ifdef _WIN32
+    file_.reset(sf_wchar_open(path.c_str(),SFM_READ,&info));
+#else
+    file_.reset(sf_open(path.c_str(),SFM_READ,&info));
+#endif
+    if(!file_)throw std::runtime_error("Cannot open sample source audio");
+    info_=sampleInfo(info);
+}
+void SampleFileReader::read(std::span<float> stereo){
+    const auto count=stereo.size()/2;
+    if(stereo.size()%2 || count>info_.frames-position_)throw std::invalid_argument("Invalid sample source read range");
+    if(!count)return;
+    if(sf_readf_float(file_.get(),stereo.data(),sf_count_t(count))!=sf_count_t(count))
+        throw std::runtime_error("Incomplete sample source decode");
+    if(info_.channels==1){
+        for(auto i=count;i>0;--i){
+            const auto value=stereo[i-1];
+            stereo[2*(i-1)]=stereo[2*(i-1)+1]=value;
+        }
+    }
+    for(auto value:stereo)if(!std::isfinite(value))throw std::invalid_argument("Non-finite sample data");
+    position_+=count;
+}
+void SampleFileReader::seek(std::uint64_t frame,const std::atomic<bool> *cancel){
+    if(frame>info_.frames)throw std::invalid_argument("Invalid sample source seek range");
+    if(frame==position_)return;
+    if(info_.seekable){
+        if(sf_seek(file_.get(),sf_count_t(frame),SEEK_SET)!=sf_count_t(frame))
+            throw std::runtime_error("Cannot seek sample source audio");
+        position_=frame;
+        return;
+    }
+    if(frame<position_)throw std::runtime_error("Cannot seek back in sample source audio");
+    std::array<float,16384> discard;
+    while(position_<frame){
+        if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("Sample source seek cancelled");
+        const auto count=std::size_t(std::min<std::uint64_t>(discard.size()/2,frame-position_));
+        read(std::span(discard).first(count*2));
+    }
+}
 std::vector<float> SampleAsset::waveform(const std::filesystem::path &path,std::size_t bins,const std::atomic<bool> *cancel,std::uint64_t firstFrame,std::uint64_t frameCount){
     if(bins<1 || bins>4096)throw std::invalid_argument("Invalid waveform bin count");
     const auto metadata=inspect(path);if(firstFrame>=metadata.frames || (frameCount && frameCount>metadata.frames-firstFrame))throw std::invalid_argument("Invalid waveform source range");const auto frames=frameCount?frameCount:metadata.frames-firstFrame;SF_INFO info{};
@@ -38,8 +88,7 @@ SampleFileInfo SampleAsset::inspect(const std::filesystem::path &path){
     auto *file=sf_open(path.c_str(),SFM_READ,&info);
 #endif
     if(!file)throw std::runtime_error("Cannot inspect audio file");sf_close(file);
-    if(info.channels<1 || info.channels>2 || info.samplerate<8000 || info.samplerate>384000 || info.frames<2 || info.frames>(sf_count_t(1)<<48))throw std::runtime_error("Audio requires mono/stereo at 8-384 kHz and at least two frames");
-    return {std::uint64_t(info.frames),info.samplerate,info.channels,info.seekable!=0};
+    return sampleInfo(info);
 }
 SampleAsset SampleAsset::loadForPlayback(const std::filesystem::path &path,bool offline,SampleLoadMode mode){
     const auto info=inspect(path);

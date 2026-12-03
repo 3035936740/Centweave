@@ -8,7 +8,7 @@
             const auto source=std::filesystem::absolute(output/"comp-source.wav");
             std::vector<float> raw(48000);for(unsigned i=0;i<24000;++i){raw[i*2]=i<12000?.25f:-.5f;raw[i*2+1]=i<12000?-.125f:.375f;}
             SF_INFO info{};info.samplerate=48000;info.channels=2;info.format=SF_FORMAT_WAV|SF_FORMAT_FLOAT;
-            auto *file=sf_wchar_open(source.c_str(),SFM_WRITE,&info);require(file,"Cannot create comp GUI source");const auto written=sf_writef_float(file,raw.data(),24000);sf_close(file);require(written==24000,"Incomplete comp GUI source");
+            auto *file=openWaveOutput(source,info);require(file,"Cannot create comp GUI source");const auto written=sf_writef_float(file,raw.data(),24000);sf_close(file);require(written==24000,"Incomplete comp GUI source");
             d.channels[0].asset=pathToUtf8(source);d.channels[0].recordedTakes=splitRecordedAudioLoop(d,compileAudioRecordingLoop(d,48000),48000,24000,0);selectRecordedAudioTake(d,0,0);
             const auto original=d;app.channelIndex_=0;app.channelSettingsOpen_=true;frame();frame();
             click(textPoint(localized("Create comp from takes",language)));require(app.compOpen_ && d.audioComps.size()==1 && !app.channelSettingsOpen_,"Actual create-comp button failed");

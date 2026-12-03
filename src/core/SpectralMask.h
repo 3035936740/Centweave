@@ -5,6 +5,8 @@
 #include <span>
 #include <vector>
 namespace cw {
+inline constexpr std::uint64_t maxSpectralSourceFrames = std::uint64_t{1} << 48;
+
 struct SpectralMaskGrid {
     unsigned width=256,height=128;
     double durationSeconds=1,minimumHz=20,maximumHz=20000;

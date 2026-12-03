@@ -25,8 +25,17 @@ static json beatJson(Beat b) {
 static Beat readBeat(const json &j) {
     return Beat(std::stoll(j.at("n").get<std::string>()), std::stoll(j.at("d").get<std::string>()));
 }
-static constexpr int newestProjectVersion=49;
+static json scaleJson(const TuningScale &scale) {
+    return {{"mode", scale.mode}, {"name", scale.name}, {"intervals", scale.intervals},
+            {"rootCents", scale.rootCents}};
+}
+static TuningScale readScale(const json &scale) {
+    return {scale.at("mode"), scale.at("name"), scale.at("intervals").get<std::vector<std::string>>(),
+            scale.at("rootCents")};
+}
+static constexpr int newestProjectVersion=50;
 static int requiredProjectVersion(const Document &d){
+    for(const auto &p:d.patterns)if(p.pitchGrid)return 50;
     for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.mpeMember)return 49;
     for(const auto &c:d.channels)if(!c.vst3OutputIdentities.empty())return 48;
     for(const auto &p:d.patterns)if(!p.masterExpression.empty())return 47;
@@ -97,10 +106,7 @@ std::string documentJson(const Document &d) {
     j["loopRange"] = d.loopRange;
     j["loopStart"] = beatJson(d.loopStart);
     j["loopEnd"] = beatJson(d.loopEnd);
-    j["tuning"] = {{"mode", d.tuning.mode},
-                   {"name", d.tuning.name},
-                   {"intervals", d.tuning.intervals},
-                   {"rootCents", d.tuning.rootCents}};
+    j["tuning"] = scaleJson(d.tuning);
     if (d.tuning.keyboardMapping) {
         const auto &m = *d.tuning.keyboardMapping;
         json degrees = json::array();
@@ -204,6 +210,8 @@ std::string documentJson(const Document &d) {
     }
     for (auto &p : d.patterns) {
         json jp = {{"id", p.id}, {"name", p.name}, {"notes", json::array()}};
+        if (p.pitchGrid)
+            jp["pitchGrid"] = {{"scale", scaleJson(p.pitchGrid->scale)}, {"edo", p.pitchGrid->edo}};
         if(!p.midiCaptureId.empty())jp["midiCaptureId"]=p.midiCaptureId;
         if(!p.pluginInputStates.empty()){
             jp["pluginInputStates"]=json::array();
@@ -305,7 +313,7 @@ static Document parseDocument(const std::string &text) {
         if(version<39 || !j["spectralMasks"].is_array() || j["spectralMasks"].size()>8)throw std::runtime_error("Spectral masks require project format 39 and at most 8 entries");
         auto number=[](const json &v,const char *key,std::uint64_t maximum){if(!v.at(key).is_number_unsigned())throw std::runtime_error("Invalid spectral mask integer");const auto n=v.at(key).get<std::uint64_t>();if(n>maximum)throw std::runtime_error("Spectral mask integer exceeds limit");return n;};
         for(const auto &v:j["spectralMasks"]){SpectralMaskEdit mask;auto &g=mask.grid;
-            mask.id=v.at("id");mask.asset=v.at("asset");mask.fingerprint=v.at("fingerprint");mask.sourceRate=unsigned(number(v,"sourceRate",384000));mask.sourceFrames=number(v,"sourceFrames",33554432);mask.fftSize=unsigned(number(v,"fftSize",65536));mask.startSeconds=v.at("startSeconds");
+            mask.id=v.at("id");mask.asset=v.at("asset");mask.fingerprint=v.at("fingerprint");mask.sourceRate=unsigned(number(v,"sourceRate",384000));mask.sourceFrames=number(v,"sourceFrames",maxSpectralSourceFrames);mask.fftSize=unsigned(number(v,"fftSize",65536));mask.startSeconds=v.at("startSeconds");
             g.width=unsigned(number(v,"width",1024));g.height=unsigned(number(v,"height",512));g.durationSeconds=v.at("durationSeconds");g.minimumHz=v.at("minimumHz");g.maximumHz=v.at("maximumHz");
             const auto cells=std::uint64_t(g.width)*g.height;if(g.width<2 || g.height<2 || cells>131072 || !v.at("gainRuns").is_array() || v.at("gainRuns").size()>cells)throw std::runtime_error("Invalid spectral mask grid or runs");g.gain.clear();g.gain.reserve(std::size_t(cells));
             for(const auto &run:v["gainRuns"]){if(!run.is_array() || run.size()!=2 || !run[0].is_number_unsigned() || !run[1].is_number_integer())throw std::runtime_error("Invalid spectral mask run");const auto count=run[0].get<std::uint64_t>();std::int64_t value=0;if(run[1].is_number_unsigned()){const auto raw=run[1].get<std::uint64_t>();if(raw>2400)throw std::runtime_error("Invalid spectral mask run gain");value=std::int64_t(raw);}else value=run[1].get<std::int64_t>();if(!count || count>cells-g.gain.size() || value< -12000 || value>2400)throw std::runtime_error("Spectral mask run exceeds bounds");g.gain.insert(g.gain.end(),std::size_t(count),std::int16_t(value));}
@@ -316,11 +324,8 @@ static Document parseDocument(const std::string &text) {
     d.referenceHz = j.at("referenceHz");
     d.masterGain = j.at("masterGain");
     d.edo = j.at("edo");
-    if (version >= 4) {
-        auto &t = j.at("tuning");
-        d.tuning = {t.at("mode"), t.at("name"), t.at("intervals").get<std::vector<std::string>>(),
-                    t.at("rootCents")};
-    }
+    if (version >= 4)
+        d.tuning = readScale(j.at("tuning"));
     if (version >= 12 && j["tuning"].contains("keyboardMapping")) {
         const auto &v = j["tuning"]["keyboardMapping"];
         for (auto field :
@@ -437,6 +442,18 @@ static Document parseDocument(const std::string &text) {
         Pattern p;
         p.id = x.at("id");
         p.name = x.at("name");
+        if (x.contains("pitchGrid")) {
+            if (version < 50)
+                throw std::runtime_error("Pattern pitch grids require project format 50");
+            const auto &grid = x.at("pitchGrid");
+            const auto &edo = grid.at("edo");
+            const auto &scale = grid.at("scale");
+            const auto &intervals = scale.at("intervals");
+            if (!edo.is_number_integer() || edo < 1 || edo > 4096 ||
+                !intervals.is_array() || intervals.size() > 4096 || scale.contains("keyboardMapping"))
+                throw std::runtime_error("Invalid pattern pitch grid");
+            p.pitchGrid = PatternPitchGrid{readScale(scale), edo.get<int>()};
+        }
         if(x.contains("pluginInputStates")){
             const auto &states=x.at("pluginInputStates");
             if(!states.is_array() || states.size()>32)throw std::runtime_error("Invalid plugin input initial state array");

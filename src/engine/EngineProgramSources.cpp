@@ -827,9 +827,10 @@ public:
                 if(receiver.channel==channel_)receivers.push_back(receiver.key);
             if(receivers.size()>4 || (!worker_.empty() && receivers.size()==1))return false;
             if(receivers.size()==1)receivers.clear(); // The aggregate is sufficient for a single receiver.
-            constexpr auto maxStereoFrames=32768ull*9;
+            constexpr std::uint64_t maxFrames=32768;
+            constexpr auto maxStereoFrames=maxFrames*9;
             const auto planes=1+ports_.size()*(1+receivers.size());
-            const auto frames=unsigned(std::min({end-first,std::uint64_t(rate_*.5),32768ull,maxStereoFrames/planes}));
+            const auto frames=unsigned(std::min<std::uint64_t>({end-first,std::uint64_t(rate_*.5),maxFrames,maxStereoFrames/planes}));
             if(frames<256)return false;
             auto audio=std::make_unique<PluginProgramPositionJob::OpeningAudio>(first,frames,unsigned(ports_.size()),std::move(receivers));
             const PluginProgramPositionJob::OpeningCapture capture{*audio,inputPorts_,ports_};

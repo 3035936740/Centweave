@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/SpectralMask.h"
+#include "analysis/SpectralSource.h"
 #include <algorithm>
 #include <cmath>
 #include <bit>
@@ -7,12 +8,62 @@
 #include <sstream>
 #include <stdexcept>
 namespace cw {
+SpectralSourceHash::SpectralSourceHash(int sampleRate){
+    if(sampleRate<8000 || sampleRate>384000)throw std::invalid_argument("Invalid spectral source identity");
+    appendWord(std::uint32_t(sampleRate));
+}
+void SpectralSourceHash::appendWord(std::uint32_t word){
+    for(unsigned byte=0;byte<4;++byte){
+        hash_^=(word>>(byte*8))&255;
+        hash_*=1099511628211ull;
+    }
+}
+void SpectralSourceHash::append(std::span<const float> stereo){
+    if(stereo.size()%2)throw std::invalid_argument("Invalid spectral source identity");
+    for(auto sample:stereo)appendWord(std::bit_cast<std::uint32_t>(sample));
+}
+std::string SpectralSourceHash::finish() const{
+    std::ostringstream out;
+    out<<std::hex<<std::setfill('0')<<std::setw(16)<<hash_;
+    return out.str();
+}
 std::string spectralSourceFingerprint(int rate,std::span<const float> stereo){
-    if(rate<8000 || rate>384000 || stereo.size()%2)throw std::invalid_argument("Invalid spectral source identity");
-    std::uint64_t hash=14695981039346656037ull;auto byte=[&](unsigned value){hash^=value&255;hash*=1099511628211ull;};
-    for(unsigned n=0;n<4;++n)byte(unsigned(rate)>>(n*8));
-    for(auto sample:stereo){const auto bits=std::bit_cast<std::uint32_t>(sample);for(unsigned n=0;n<4;++n)byte(bits>>(n*8));}
-    std::ostringstream out;out<<std::hex<<std::setfill('0')<<std::setw(16)<<hash;return out.str();
+    SpectralSourceHash hash(rate);
+    hash.append(stereo);
+    return hash.finish();
+}
+SpectralFileSource::SpectralFileSource(const std::filesystem::path &path,bool hash,const std::atomic<bool> *cancel)
+    :reader_(path),cancel_(cancel){
+    if(hash)hash_.emplace(sampleRate());
+}
+void SpectralFileSource::decode(std::span<float> stereo){
+    if(cancel_ && cancel_->load(std::memory_order_relaxed))throw std::runtime_error("Spectral audio processing cancelled");
+    reader_.read(stereo);
+    if(hash_)hash_->append(stereo);
+}
+void SpectralFileSource::advance(std::uint64_t first){
+    if(first==reader_.position())return;
+    if(!hash_){
+        reader_.seek(first,cancel_);
+        return;
+    }
+    if(first<reader_.position())throw std::logic_error("Spectral source read must advance sequentially");
+    constexpr std::size_t blockFrames=8192;
+    std::vector<float> buffer(2*std::size_t(std::min<std::uint64_t>(blockFrames,first-reader_.position())));
+    while(reader_.position()<first){
+        const auto count=std::size_t(std::min<std::uint64_t>(buffer.size()/2,first-reader_.position()));
+        decode(std::span(buffer).first(count*2));
+    }
+}
+void SpectralFileSource::read(std::uint64_t first,std::span<float> stereo){
+    if(stereo.size()%2 || first>frames() || stereo.size()/2>frames()-first)
+        throw std::invalid_argument("Invalid spectral source read range");
+    advance(first);
+    if(!stereo.empty())decode(stereo);
+}
+std::string SpectralFileSource::fingerprint(){
+    advance(frames());
+    return hash_.value().finish();
 }
 void validateSpectralMask(const SpectralMaskGrid &m){
     if(m.width<2 || m.height<2 || m.width>1024 || m.height>512 || std::uint64_t(m.width)*m.height>131072 || m.gain.size()!=std::size_t(m.width)*m.height || !std::isfinite(m.durationSeconds) || m.durationSeconds<=0 || m.durationSeconds>600 || !std::isfinite(m.minimumHz) || !std::isfinite(m.maximumHz) || m.minimumHz<=0 || m.maximumHz<=m.minimumHz || m.maximumHz>384000 || !std::isfinite(m.maximumHz/m.minimumHz) || m.maximumHz/m.minimumHz<1.000001)throw std::invalid_argument("Invalid spectral mask geometry");
@@ -20,7 +71,7 @@ void validateSpectralMask(const SpectralMaskGrid &m){
 }
 void validateSpectralMaskEdit(const SpectralMaskEdit &m){
     validateSpectralMask(m.grid);
-    if(m.id.empty() || m.asset.empty() || m.asset.size()>32768 || m.fingerprint.size()!=16 || m.fingerprint.find_first_not_of("0123456789abcdef")!=std::string::npos || m.sourceRate<8000 || m.sourceRate>384000 || m.sourceFrames<2 || m.sourceFrames>33554432 || m.fftSize<256 || m.fftSize>65536 || (m.fftSize&(m.fftSize-1)) || !std::isfinite(m.startSeconds) || m.startSeconds<0 || m.startSeconds>=double(m.sourceFrames)/m.sourceRate || m.grid.durationSeconds*m.sourceRate<2-1e-9 || m.grid.durationSeconds>double(m.sourceFrames)/m.sourceRate-m.startSeconds+1./m.sourceRate)throw std::invalid_argument("Invalid spectral mask source");
+    if(m.id.empty() || m.asset.empty() || m.asset.size()>32768 || m.fingerprint.size()!=16 || m.fingerprint.find_first_not_of("0123456789abcdef")!=std::string::npos || m.sourceRate<8000 || m.sourceRate>384000 || m.sourceFrames<2 || m.sourceFrames>maxSpectralSourceFrames || m.fftSize<256 || m.fftSize>65536 || (m.fftSize&(m.fftSize-1)) || !std::isfinite(m.startSeconds) || m.startSeconds<0 || m.startSeconds>=double(m.sourceFrames)/m.sourceRate || m.grid.durationSeconds*m.sourceRate<2-1e-9 || m.grid.durationSeconds>double(m.sourceFrames)/m.sourceRate-m.startSeconds+1./m.sourceRate)throw std::invalid_argument("Invalid spectral mask source");
 }
 static void valueRange(int value){if(value< -12000 || value>2400)throw std::invalid_argument("Spectral mask gain must be -120 to +24 dB");}
 void paintSpectralMask(SpectralMaskGrid &m,double x0,double y0,double x1,double y1,double rx,double ry,int value){

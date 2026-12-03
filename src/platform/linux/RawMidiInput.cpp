@@ -2,9 +2,9 @@
 // Linux MIDI input through kernel raw MIDI devices (/dev/snd/midiC*D*). This
 // needs neither libasound nor its headers; hardware keyboards appear here.
 #include "platform/MidiInputPort.h"
+#include "platform/MidiByteStream.h"
 #include "core/MidiRecordingClock.h"
 #include <algorithm>
-#include <array>
 #include <cstdio>
 #include <atomic>
 #include <cerrno>
@@ -42,34 +42,7 @@ struct MidiInputPort::Impl {
     std::uint64_t epochNs = 0;
     std::atomic<bool> running{true};
     std::thread reader;
-    // Running-status parser state.
-    unsigned status = 0, expected = 0, count = 0;
-    std::array<unsigned, 2> data{};
-    bool sysex = false;
-    void byte(unsigned char b) {
-        if(b >= 0xf8)return; // realtime bytes may interleave anywhere
-        if(sysex || b==0xf0 || b==0xf7){
-            const auto stamp=nowNs();
-            messages.deliverSysEx(sysExMessages,{&b,1},std::uint32_t((stamp-epochNs)/1000000),stamp);
-            status=count=0; // System common cancels running status, even after F7.
-            sysex=b!=0xf7 && (b<0x80 || b==0xf0);
-            if(b<0x80 || b==0xf0 || b==0xf7)return;
-        }
-        if(b & 0x80) {
-            sysex = false;
-            if(b >= 0xf0) {status = 0;return;} // system common: not used
-            status = b;count = 0;
-            const unsigned type = b & 0xf0;
-            expected = type == 0xc0 || type == 0xd0 ? 1 : 2;
-            return;
-        }
-        if(sysex || !status)return;
-        data[count++] = b;
-        if(count < expected)return;
-        count = 0;
-        const auto stamp=nowNs();const auto millis=std::uint32_t((stamp-epochNs)/1000000);
-        messages.deliver({std::uint32_t(status) | std::uint32_t(data[0]) << 8 | std::uint32_t(expected > 1 ? data[1] : 0) << 16,millis,stamp});
-    }
+    MidiByteStream stream;
     void run() {
         unsigned char buffer[256];
         while(running.load(std::memory_order_acquire)) {
@@ -91,7 +64,10 @@ struct MidiInputPort::Impl {
                 break;
             }
             if(!n)break;
-            for(ssize_t i = 0; i < n; ++i)byte(buffer[i]);
+            for(ssize_t i = 0; i < n; ++i)stream.receive(buffer[i],messages,sysExMessages,[this]{
+                const auto stamp=nowNs();
+                return MidiByteStamp{std::uint32_t((stamp-epochNs)/1000000),stamp};
+            });
         }
         if(running.load(std::memory_order_acquire))messages.fail(sysExMessages);
     }

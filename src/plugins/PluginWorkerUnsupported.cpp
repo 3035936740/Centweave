@@ -48,6 +48,7 @@ bool PluginWorkerAudioClient::takePluginEditOverflow() {return false;}
 bool PluginWorkerAudioClient::takeStateDirty() {return false;}
 bool PluginWorkerAudioClient::takeRestartRequest() {return false;}
 bool PluginWorkerAudioClient::restartPending() const noexcept {return false;}
+bool PluginWorkerAudioClient::confirmReplayControls(std::uint32_t) {return false;}
 bool PluginWorkerAudioClient::deferredRestartPending() const noexcept {return false;}
 void PluginWorkerAudioClient::allowDeferredClapRestart(){unavailable();}
 unsigned PluginWorkerAudioClient::renderedFrames() const noexcept {return 0;}
@@ -56,6 +57,7 @@ bool PluginWorkerAudioClient::refreshStoppedMetadata(bool) {return false;}
 bool PluginWorkerAudioClient::parameterGestureActive(std::uint32_t) const {return false;}
 bool PluginWorkerAudioClient::supportsParameterAutomation(std::uint32_t) const {return false;}
 bool PluginWorkerAudioClient::supportsLivePitch() const {return false;}
+bool PluginWorkerAudioClient::usesGlobalPitchBendOnly() const {return false;}
 bool PluginWorkerAudioClient::supportsMpeMasterPitch() const {return false;}
 bool PluginWorkerAudioClient::reservesMpeDamperMembers() const {return false;}
 bool PluginWorkerAudioClient::reservesMpeSostenutoMembers() const {return false;}

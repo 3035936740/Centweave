@@ -373,12 +373,21 @@ namespace {
 // The loader handle identifies the binary even when instances use different
 // paths to it. Only instance lifecycle owners acquire or release a module.
 class Vst3Module {
+#ifdef __APPLE__
+    using ModuleBinary=MacPluginModule;
+#else
+    using ModuleBinary=SharedLibrary;
+#endif
     struct Entry {
-        explicit Entry(SharedLibrary binary) : binary(std::move(binary)) {}
+        explicit Entry(ModuleBinary binary) : binary(std::move(binary)) {}
         void initialize() {
 #ifdef _WIN32
             if (auto init = reinterpret_cast<bool (*)()>(binary.symbol("InitDll")); init && !init())
                 throw std::runtime_error("VST3 InitDll failed");
+#elif defined(__APPLE__)
+            const auto init=reinterpret_cast<bool (*)(CFBundleRef)>(binary.symbol("bundleEntry"));
+            if(!binary.bundle() || !init || !binary.symbol("bundleExit") || !init(binary.bundle()))
+                throw std::runtime_error("VST3 bundleEntry failed");
 #else
             if (auto init = reinterpret_cast<bool (*)(void *)>(binary.symbol("ModuleEntry"));
                 !init || !init(binary.handle()))
@@ -394,12 +403,14 @@ class Vst3Module {
             if (!entered) return;
 #ifdef _WIN32
             if (auto exit = reinterpret_cast<bool (*)()>(binary.symbol("ExitDll"))) exit();
+#elif defined(__APPLE__)
+            if(auto exit=reinterpret_cast<bool (*)()>(binary.symbol("bundleExit")))exit();
 #else
             if (auto exit = reinterpret_cast<bool (*)()>(binary.symbol("ModuleExit"))) exit();
 #endif
         }
 
-        SharedLibrary binary;
+        ModuleBinary binary;
         IPluginFactory *factory = nullptr;
         std::size_t leases = 0;
         bool entered = false;
@@ -418,8 +429,12 @@ public:
     explicit Vst3Module(const std::filesystem::path &path) {
         auto &state = registry();
         std::lock_guard lock(state.mutex);
-        SharedLibrary binary(path);
+        ModuleBinary binary(path);
+#ifdef __APPLE__
+        if (!binary.bundle()) throw std::runtime_error("Cannot load macOS VST3 bundle");
+#else
         if (!binary.loaded()) throw std::runtime_error("Cannot load x64 VST3 module");
+#endif
         auto [position, inserted] = state.modules.try_emplace(binary.handle(), std::move(binary));
         if (inserted) {
             try {
@@ -973,7 +988,11 @@ class Vst3Instrument final : public IInstrument {
                    Startup startup=Startup::Immediate)
         : module_([&]{
             Vst3PreparationStep step(&Vst3RestartPreparationTiming::moduleMs);
+#ifdef __APPLE__
+            return Vst3Module(path);
+#else
             return Vst3Module(vst3ModuleBinary(path));
+#endif
         }()), rate_(sr) {
         try {
             Vst3PreparationStep objects(&Vst3RestartPreparationTiming::objectsMs);

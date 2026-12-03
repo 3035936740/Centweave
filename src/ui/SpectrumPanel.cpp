@@ -11,7 +11,8 @@ void AppShell::startSpectrumAnalysis(const std::string &maskId){
     spectralMaskId_=maskId;spectralMaskWork_.reset();spectralMaskGesture_.reset();spectralMaskDragging_=spectralMaskSelecting_=false;spectralMaskHasSelection_=false;spectralMaskPixelsDirty_=true;
     const auto path=spectrumPath_;const auto settings=spectrumSettings_;spectrumError_.clear();spectrumResult_.reset();spectrumSelection_.clear();spectrumFrame_=-1;spectrumSelectionFrame_=-2;spectrumResultPath_=path;
     spectralRegions_.clear();spectralRegionUndo_.clear();spectralRegionRedo_.clear();spectralRegionIndex_=-1;spectralRegionDragging_=false;spectralRenderedPath_.clear();
-    spectrumFuture_=std::async(std::launch::async,[path,settings]{return analyzeSpectrum(SampleAsset::load(path),settings);});
+    spectralCancel_.store(false);
+    spectrumFuture_=std::async(std::launch::async,[path,settings,cancel=&spectralCancel_]{return analyzeSpectrum(path,settings,cancel);});
 }
 void AppShell::selectSpectrumFrame(int frame){
     if(!spectrumResult_)return;frame=std::clamp(frame,-1,int(spectrumResult_->times.size())-1);spectrumFrame_=frame;
@@ -46,10 +47,9 @@ void AppShell::startSpectralRender(const std::filesystem::path &output){
     if(prepareSpectralMask())settings.mask=*spectralMaskWork_;
     spectralMaskRenderChanged_=false;
     spectralCancel_.store(false);spectrumError_.clear();spectralRenderedPath_.clear();
-    spectralRenderFuture_=std::async(std::launch::async,[input,output,settings,this]{
-        auto result=resynthesizeSpectrum(SampleAsset::load(input),settings,&spectralCancel_);
-        if(spectralCancel_.load())throw std::runtime_error("Spectral resynthesis cancelled");
-        saveSpectralWav(result,output);return output;
+    spectralRenderFuture_=std::async(std::launch::async,[input,output,settings=std::move(settings),cancel=&spectralCancel_]{
+        resynthesizeSpectrumToWav(input,output,settings,cancel);
+        return output;
     });
 }
 void AppShell::importSpectralAudio(){
@@ -94,6 +94,7 @@ void AppShell::spectrumPanel(){
     f->popDisabled();
     f->popDisabled();
     if(busy)f->text(L(spectralRenderFuture_.valid()?"Resynthesizing in background...":"Analyzing in background..."),t.accent);
+    if(spectrumFuture_.valid()){f->sameLine();if(f->button(L("Cancel")))spectralCancel_.store(true);}
     if(!spectrumError_.empty())f->text(spectrumError_,t.red);
     if(spectrumResult_){
         const auto &r=*spectrumResult_;

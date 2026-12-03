@@ -84,13 +84,16 @@ TuningScale parseScala(const std::string &text) {
     return scale;
 }
 std::string serializeScala(const Document &d) {
-    auto scale=d.tuning;
+    return serializeScala(d.tuning, d.edo);
+}
+std::string serializeScala(const TuningScale &source, int edo) {
+    auto scale=source;
     if(scale.mode=="edo") {
-        if(d.edo<1 || d.edo>4096) throw std::invalid_argument("Invalid EDO divisions");
-        scale.mode="scala";scale.name=std::to_string(d.edo)+"-EDO";scale.intervals.clear();
-        for(int i=1;i<=d.edo;++i) {
+        if(edo<1 || edo>4096) throw std::invalid_argument("Invalid EDO divisions");
+        scale.mode="scala";scale.name=std::to_string(edo)+"-EDO";scale.intervals.clear();
+        for(int i=1;i<=edo;++i) {
             std::ostringstream token;token.imbue(std::locale::classic());
-            token<<std::fixed<<std::setprecision(17)<<1200.*i/d.edo;
+            token<<std::fixed<<std::setprecision(17)<<1200.*i/edo;
             scale.intervals.push_back(token.str());
         }
     }
@@ -243,12 +246,14 @@ static std::vector<double> normalizedDegrees(const TuningScale &scale, double &p
     std::sort(values.begin(), values.end());
     return values;
 }
-double tuningSnap(double hz, const Document &d) {
-    if (d.tuning.mode == "edo")
-        return edoSnap(hz, d.edo, d.referenceHz * std::exp2(d.tuning.rootCents / 1200));
-    if (d.tuning.keyboardMapping) {
+double tuningSnap(double hz, const Document &d, const PatternPitchGrid *overrideGrid) {
+    const auto &scale = overrideGrid ? overrideGrid->scale : d.tuning;
+    const int edo = overrideGrid ? overrideGrid->edo : d.edo;
+    if (scale.mode == "edo")
+        return edoSnap(hz, edo, d.referenceHz * std::exp2(scale.rootCents / 1200));
+    if (scale.keyboardMapping) {
         double best = hz, distance = std::numeric_limits<double>::infinity();
-        for (auto [key, candidate] : mappedKeyFrequencies(d.tuning)) {
+        for (auto [key, candidate] : mappedKeyFrequencies(scale)) {
             auto delta = std::abs(hzToCents(hz, candidate));
             if (delta < distance) {
                 distance = delta;
@@ -260,8 +265,8 @@ double tuningSnap(double hz, const Document &d) {
         return best;
     }
     double period = 0;
-    auto degrees = normalizedDegrees(d.tuning, period);
-    auto cents = hzToCents(hz, d.referenceHz) - d.tuning.rootCents;
+    auto degrees = normalizedDegrees(scale, period);
+    auto cents = hzToCents(hz, d.referenceHz) - scale.rootCents;
     double best = 0, distance = std::numeric_limits<double>::infinity();
     for (auto c : degrees) {
         auto candidate = c + std::round((cents - c) / period) * period;
@@ -270,30 +275,33 @@ double tuningSnap(double hz, const Document &d) {
             best = candidate;
         }
     }
-    return d.referenceHz * std::exp2((d.tuning.rootCents + best) / 1200);
+    return d.referenceHz * std::exp2((scale.rootCents + best) / 1200);
 }
-std::vector<double> tuningGrid(const Document &d, double low, double high) {
+std::vector<double> tuningGrid(const Document &d, double low, double high,
+                               const PatternPitchGrid *overrideGrid) {
+    const auto &scale = overrideGrid ? overrideGrid->scale : d.tuning;
+    const int edo = overrideGrid ? overrideGrid->edo : d.edo;
     std::vector<double> grid;
     auto lo = hzToCents(low, d.referenceHz), hi = hzToCents(high, d.referenceHz);
-    if (d.tuning.mode == "edo") {
-        const double root = d.tuning.rootCents;
-        for (int k = int(std::floor((lo - root) * d.edo / 1200));
-             k <= int(std::ceil((hi - root) * d.edo / 1200)); ++k)
-            grid.push_back(d.referenceHz * std::exp2(root / 1200 + double(k) / d.edo));
-    } else if (d.tuning.keyboardMapping) {
-        for (auto [key, hz] : mappedKeyFrequencies(d.tuning))
+    if (scale.mode == "edo") {
+        const double root = scale.rootCents;
+        for (int k = int(std::floor((lo - root) * edo / 1200));
+             k <= int(std::ceil((hi - root) * edo / 1200)); ++k)
+            grid.push_back(d.referenceHz * std::exp2(root / 1200 + double(k) / edo));
+    } else if (scale.keyboardMapping) {
+        for (auto [key, hz] : mappedKeyFrequencies(scale))
             if (hz >= low && hz <= high)
                 grid.push_back(hz);
         std::sort(grid.begin(), grid.end());
         grid.erase(std::unique(grid.begin(), grid.end()), grid.end());
     } else {
         double period = 0;
-        auto degrees = normalizedDegrees(d.tuning, period);
-        auto first = int(std::floor((lo - d.tuning.rootCents) / period)) - 1;
-        auto last = int(std::ceil((hi - d.tuning.rootCents) / period)) + 1;
+        auto degrees = normalizedDegrees(scale, period);
+        auto first = int(std::floor((lo - scale.rootCents) / period)) - 1;
+        auto last = int(std::ceil((hi - scale.rootCents) / period)) + 1;
         for (int repeat = first; repeat <= last && grid.size() < 20000; ++repeat)
             for (auto c : degrees) {
-                auto pitch = d.tuning.rootCents + repeat * period + c;
+                auto pitch = scale.rootCents + repeat * period + c;
                 if (pitch >= lo && pitch <= hi)
                     grid.push_back(d.referenceHz * std::exp2(pitch / 1200));
             }

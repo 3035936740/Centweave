@@ -3,7 +3,7 @@
         if(test=="midi-note-update"){
             app.stop();app.document_=Document{};auto &d=app.document_;d.bpm=120;d.masterGain=1;
             const auto path=std::filesystem::absolute(output/"controller-edit.wav");SF_INFO info{};info.samplerate=48000;info.channels=1;info.format=SF_FORMAT_WAV|SF_FORMAT_FLOAT;
-            auto *file=sf_wchar_open(path.c_str(),SFM_WRITE,&info);require(file,"Cannot write GUI sample");std::vector<float> wave(48000);for(unsigned i=0;i<wave.size();++i)wave[i]=float(.2*std::sin(6.283185307179586*440*i/48000));require(sf_writef_float(file,wave.data(),wave.size())==wave.size(),"Incomplete GUI sample");sf_close(file);
+            auto *file=openWaveOutput(path,info);require(file,"Cannot write GUI sample");std::vector<float> wave(48000);for(unsigned i=0;i<wave.size();++i)wave[i]=float(.2*std::sin(6.283185307179586*440*i/48000));require(sf_writef_float(file,wave.data(),wave.size())==wave.size(),"Incomplete GUI sample");sf_close(file);
             d.channels[0].kind="sampler";d.channels[0].asset=pathToUtf8(path);d.channels[0].sampler.loop=true;d.channels[0].sampler.attack=d.channels[0].sampler.decay=d.channels[0].sampler.release=0;
             auto &p=d.patterns[0];p.notes={{newId(),Beat(0),Beat(1,4),{PitchBinding::AbsoluteHz,431},.8,d.channels[0].id}};
             p.midiControls={{newId(),Beat(0),d.channels[0].id,0,7,90,false},{newId(),Beat(0),d.channels[0].id,0,64,127,false},{newId(),Beat(3),d.channels[0].id,0,64,0,false}};d.clips[0].length=Beat(8);const auto original=d;

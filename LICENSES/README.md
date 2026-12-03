@@ -48,6 +48,8 @@ Centweave 自有应用代码：**Copyright (c) 2026 BingAlpha**，使用根目�
 
 ## 开发工具与分发范围
 
+Windows 安装程序使用 NSIS 的 zlib 压缩安装引导，原始声明见 [NSIS 3.13](development/NSIS-3.13-COPYING.txt)。NSIS 编译器作为独立的打包工具使用。
+
 可选 MIDI 文件独立验证使用 mido 1.3.3（[MIT](development/mido-1.3.3-MIT.txt)）及 packaging 24.1（[许可入口](development/packaging-24.1-LICENSE)、[Apache-2.0](development/packaging-24.1-LICENSE.APACHE)、[BSD](development/packaging-24.1-LICENSE.BSD)）。这些 Python 模块不随 DAW 分发；缺失时相应解析专项明确跳过。
 
 资源提取工具使用的项目内 py7zr 及其依赖声明另存于 [development](development)。这些 Python 工具不编入 DAW，也不需要安装在最终用户的机器上。Windows SDK、MSVC、CMake、Ninja 和 Python 是外部开发/系统组件；FFmpeg 由用户另外安装，不随 `bin` 分发。

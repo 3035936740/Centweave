@@ -23,6 +23,9 @@ struct SpectralResynthesisSettings {
 // Independent stereo complex STFT, band gain, inverse STFT and normalized overlap-add.
 SampleAsset resynthesizeSpectrum(const SampleAsset &,const SpectralResynthesisSettings &,
                                  const std::atomic<bool> *cancel=nullptr);
+// Decodes the selected frames and writes the reconstructed WAV in bounded blocks.
+void resynthesizeSpectrumToWav(const std::filesystem::path &input,const std::filesystem::path &output,
+                               const SpectralResynthesisSettings &,const std::atomic<bool> *cancel=nullptr);
 // Publishes a new float WAV only after successful close; existing files are never replaced.
 void saveSpectralWav(const SampleAsset &,const std::filesystem::path &);
 }

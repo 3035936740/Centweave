@@ -1,6 +1,7 @@
 #include "instruments/sampler/SampleAsset.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/ResourceRelink.h"
+#include "analysis/SpectralSource.h"
 #include "core/Paths.h"
 #include "instruments/sampler/SamplerInstrument.h"
 #include "instruments/sf2/Sf2Instrument.h"
@@ -85,7 +86,12 @@ ResourceRelinkPlan planResourceRelink(const Document &d,const ProjectResource &r
 void validateResourceRelink(const ResourceRelinkPlan &plan,const std::filesystem::path &workerExecutable,const std::atomic<bool> *cancel){
     checkCancel(cancel);const auto &r=plan.resource;
     if(!std::filesystem::is_regular_file(plan.replacement) && !(r.kind=="vst3" && std::filesystem::is_directory(plan.replacement)))throw std::runtime_error("Replacement resource is unavailable");
-    if(r.target==ResourceTarget::SpectralMask){const auto &owner=std::get<SpectralMaskEdit>(plan.expected);const auto sample=SampleAsset::load(plan.replacement);if(unsigned(sample.sampleRate)!=owner.sourceRate || sample.frames()!=owner.sourceFrames || spectralSourceFingerprint(sample.sampleRate,sample.stereo)!=owner.fingerprint)throw std::runtime_error("Replacement spectral source content differs");}
+    if(r.target==ResourceTarget::SpectralMask){
+        const auto &owner=std::get<SpectralMaskEdit>(plan.expected);
+        SpectralFileSource source(plan.replacement,true,cancel);
+        if(unsigned(source.sampleRate())!=owner.sourceRate || source.frames()!=owner.sourceFrames || source.fingerprint()!=owner.fingerprint)
+            throw std::runtime_error("Replacement spectral source content differs");
+    }
     else if(r.target==ResourceTarget::CompTake){const auto &owner=std::get<CompTake>(plan.expected);const auto info=SampleAsset::inspect(plan.replacement);if(info.sampleRate!=owner.rate || owner.firstFrame>info.frames || owner.frames>info.frames-owner.firstFrame)throw std::runtime_error("Replacement comp source range differs");}
     else if(r.target==ResourceTarget::Instrument && r.kind=="sampler"){
         const auto &owner=std::get<Channel>(plan.expected);SamplerInstrument sample(plan.replacement,48000,owner.sampler);

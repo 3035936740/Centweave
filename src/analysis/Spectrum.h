@@ -33,5 +33,7 @@ std::vector<SpectralTrack> trackSpectralPeaks(const SpectrumResult &,const Spect
 std::vector<SpectralTrack> trackFundamentals(const SpectrumResult &,const SpectralTrackingSettings &,const HarmonicSettings & = {});
 std::vector<Note> spectralTrackNotes(const std::vector<SpectralTrack> &,const std::string &,const TempoMap &,double originBeat);
 SpectrumResult analyzeSpectrum(const SampleAsset &,const SpectrumSettings &);
+SpectrumResult analyzeSpectrum(const std::filesystem::path &,const SpectrumSettings &,
+                               const std::atomic<bool> *cancel=nullptr);
 std::vector<Note> spectralPeakNotes(const std::vector<SpectralPeak> &,const std::string &channel,Beat duration=Beat(1));
 }

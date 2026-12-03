@@ -3,6 +3,9 @@
 #include "plugins/NativeEditor.h"
 #include "plugins/PluginHost.h"
 #include "platform/Process.h"
+#ifdef __APPLE__
+#include "platform/macos/PluginBundle.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -231,7 +234,11 @@ class ClapInstrument final : public IInstrument {
             gui_->set_size(plugin_,oldWidth,oldHeight);
         }
     }
+#ifdef __APPLE__
+    MacPluginModule module_;
+#else
     SharedLibrary module_;
+#endif
     const clap_plugin_entry_t *entry_ = nullptr;
     const clap_plugin_t *plugin_ = nullptr;
     clap_host_t host_{};
@@ -763,10 +770,16 @@ class ClapInstrument final : public IInstrument {
   public:
     ClapInstrument(const std::filesystem::path &path, double sr, int index,ClapNotePortScan *scan=nullptr) : rate_(sr) {
         try {
+#ifdef __APPLE__
+            module_ = MacPluginModule(path);
+            if(!module_.loaded())throw std::runtime_error("Cannot load macOS CLAP module");
+            entry_ = static_cast<const clap_plugin_entry_t *>(module_.dataSymbol("clap_entry"));
+#else
             module_ = SharedLibrary(path);
             if (!module_.loaded())
                 throw std::runtime_error("Cannot load x64 CLAP module");
             entry_ = static_cast<const clap_plugin_entry_t *>(module_.symbol("clap_entry"));
+#endif
             if (!entry_ || !clap_version_is_compatible(entry_->clap_version) ||
                 !entry_->init(pathToUtf8(path).c_str()))
                 throw std::runtime_error("CLAP entry initialization failed");

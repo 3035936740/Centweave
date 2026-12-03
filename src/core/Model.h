@@ -129,6 +129,26 @@ struct MidiControlEvent {
     std::uint64_t order=0;Beat orderAt;
     bool operator==(const MidiControlEvent &) const = default;
 };
+struct KeyboardMapping {
+    int size = 0, firstKey = 0, lastKey = 127, middleKey = 60, referenceKey = 69;
+    double referenceHz = 440;
+    int formalOctave = 12;
+    std::vector<std::optional<int>> degrees;
+    bool operator==(const KeyboardMapping &) const = default;
+};
+struct TuningScale {
+    std::string mode = "edo", name = "12-EDO";
+    // Imported interval tokens remain authoritative, preserving exact rational spelling.
+    std::vector<std::string> intervals;
+    double rootCents = -900; // C4 relative to the project A4 reference.
+    std::optional<KeyboardMapping> keyboardMapping;
+    bool operator==(const TuningScale &) const = default;
+};
+struct PatternPitchGrid {
+    TuningScale scale;
+    int edo = 12;
+    bool operator==(const PatternPitchGrid &) const = default;
+};
 struct Pattern {
     std::string id = "pattern-1", name = "Pattern 1";
     std::vector<Note> notes;
@@ -186,6 +206,7 @@ struct Pattern {
         bool operator==(const MasterExpressionEvent &) const=default;
     };
     std::vector<MasterExpressionEvent> masterExpression;
+    std::optional<PatternPitchGrid> pitchGrid;
     bool operator==(const Pattern &) const = default;
 };
 struct Clip {
@@ -238,21 +259,6 @@ struct MixerStrip {
     bool operator==(const MixerStrip &) const = default;
 };
 void copyBuiltinEffects(const MixerStrip &source,MixerStrip &destination);
-struct KeyboardMapping {
-    int size = 0, firstKey = 0, lastKey = 127, middleKey = 60, referenceKey = 69;
-    double referenceHz = 440;
-    int formalOctave = 12;
-    std::vector<std::optional<int>> degrees;
-    bool operator==(const KeyboardMapping &) const = default;
-};
-struct TuningScale {
-    std::string mode = "edo", name = "12-EDO";
-    // Imported interval tokens remain authoritative, preserving exact rational spelling.
-    std::vector<std::string> intervals;
-    double rootCents = -900; // C4 relative to the project A4 reference.
-    std::optional<KeyboardMapping> keyboardMapping;
-    bool operator==(const TuningScale &) const = default;
-};
 TuningScale parseScala(const std::string &text);
 KeyboardMapping parseKeyboardMapping(const std::string &text);
 void validateKeyboardMapping(const KeyboardMapping &);
@@ -260,6 +266,7 @@ std::optional<double> mappedKeyHz(const TuningScale &, int key);
 std::vector<std::pair<int, double>> mappedKeyFrequencies(const TuningScale &);
 struct Document;
 std::string serializeScala(const Document &document);
+std::string serializeScala(const TuningScale &, int edo);
 void importKeyboardMapping(Document &, const std::string &);
 TuningScale justScale();
 std::vector<double> scaleCents(const TuningScale &scale);
@@ -355,8 +362,9 @@ struct MeterPosition {
 };
 MeterPosition meterAt(const Document &, double beat);
 TuningScale modeScale(const std::string &, int root);
-double tuningSnap(double hz, const Document &document);
-std::vector<double> tuningGrid(const Document &, double lowHz, double highHz);
+double tuningSnap(double hz, const Document &, const PatternPitchGrid * = nullptr);
+std::vector<double> tuningGrid(const Document &, double lowHz, double highHz,
+                               const PatternPitchGrid * = nullptr);
 double edoSnap(double hz, int divisions, double rootHz);
 double hzToCents(double hz, double referenceHz);
 class History {

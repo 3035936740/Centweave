@@ -20,6 +20,8 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::KeyboardMappingFile: return {false, false, {".kbm"}, {}};
     case FileDialogKind::ScaleExport: return {true, false, {".scl"}, ".scl"};
     case FileDialogKind::KeyboardMappingExport: return {true, false, {".kbm"}, ".kbm"};
+    case FileDialogKind::AdditivePresetOpen: return {false, false, {".cwa"}, {}};
+    case FileDialogKind::AdditivePresetSave: return {true, false, {".cwa"}, ".cwa"};
     case FileDialogKind::ProjectOpen: return {false, false, {".cwv"}, {}};
     case FileDialogKind::ProjectSave: return {true, false, {".cwv"}, ".cwv"};
     case FileDialogKind::ExportFile: return {true, false, {".wav", ".ogg", ".mp3", ".mid"}, ".wav"};
@@ -34,6 +36,12 @@ std::string lower(std::string s) {
     for(auto &c : s)c = char(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
+bool pluginBundleExtension(std::string_view extension) {
+#ifdef __APPLE__
+    if(extension==".clap")return true;
+#endif
+    return extension==".vst3";
+}
 const char *dialogTitle(FileDialogKind kind) {
     switch(kind) {
     case FileDialogKind::AudioFile: return "Choose audio file";
@@ -44,6 +52,8 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::KeyboardMappingFile: return "Import Scala .kbm";
     case FileDialogKind::ScaleExport: return "Export Scala .scl";
     case FileDialogKind::KeyboardMappingExport: return "Export Scala .kbm";
+    case FileDialogKind::AdditivePresetOpen: return "Import additive preset";
+    case FileDialogKind::AdditivePresetSave: return "Export additive preset";
     case FileDialogKind::ProjectOpen: return "Open .cwv";
     case FileDialogKind::ProjectSave: return "Save as...";
     case FileDialogKind::ExportFile: return "Export";
@@ -101,7 +111,7 @@ void AppShell::refreshFileDialog() {
         std::error_code typeError;
         const bool directory = it->is_directory(typeError);
         const auto ext = lower(pathToUtf8(it->path().extension()));
-        const bool bundle = ext == ".vst3";
+        const bool bundle = pluginBundleExtension(ext);
         if(directory && !(bundle && fileRequest_->kind == FileDialogKind::PluginFile)) {
             fileEntries_.push_back(*it);
             continue;
@@ -113,7 +123,8 @@ void AppShell::refreshFileDialog() {
     if(error)fileError_ = error.message();
     std::sort(fileEntries_.begin(), fileEntries_.end(), [](const auto &a, const auto &b) {
         std::error_code e;
-        const bool da = a.is_directory(e) && a.path().extension() != ".vst3", db = b.is_directory(e) && b.path().extension() != ".vst3";
+        const bool da = a.is_directory(e) && !pluginBundleExtension(pathToUtf8(a.path().extension()));
+        const bool db = b.is_directory(e) && !pluginBundleExtension(pathToUtf8(b.path().extension()));
         if(da != db)return da;
         return lower(pathToUtf8(a.path().filename())) < lower(pathToUtf8(b.path().filename()));
     });
@@ -183,7 +194,7 @@ void AppShell::fileDialogPanel() {
             gui::Gui::Scope scope(g(), std::uint64_t(i));
             const auto name = pathToUtf8(entry.path().filename());
             std::error_code error;
-            const bool directory = entry.is_directory(error) && !(fileRequest_->kind == FileDialogKind::PluginFile && entry.path().extension() == ".vst3");
+            const bool directory = entry.is_directory(error) && !(fileRequest_->kind == FileDialogKind::PluginFile && pluginBundleExtension(pathToUtf8(entry.path().extension())));
             const auto press = g().behavior(g().id("entry"), row);
             if(int(i) == fileSelection_) {g().dl().fill(row, t.selection);g().dl().fill({row.x, row.y, 2, row.h}, t.accent);}
             else if(press.hovered)g().dl().fill(row, t.hover);
@@ -229,7 +240,7 @@ void AppShell::fileDialogPanel() {
                 auto target = pathFromUtf8(fileName_);
                 if(target.is_relative())target = fileDirectory_ / target;
                 std::error_code error;
-                if(std::filesystem::is_directory(target, error) && !(fileRequest_->kind == FileDialogKind::PluginFile && target.extension() == ".vst3"))navigate(target);
+                if(std::filesystem::is_directory(target, error) && !(fileRequest_->kind == FileDialogKind::PluginFile && pluginBundleExtension(pathToUtf8(target.extension()))))navigate(target);
                 else if(spec.save) {
                     const auto ext = lower(pathToUtf8(target.extension()));
                     if(!spec.defaultExtension.empty() && std::find(spec.extensions.begin(), spec.extensions.end(), ext) == spec.extensions.end())

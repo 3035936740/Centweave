@@ -576,12 +576,14 @@ class AppShell {
     void finishRollNoteDrag();
     void finishRollVelocityDrag();
     void finishRollErase();
-    void exportTuningFile(const std::filesystem::path &);
-    void importTuningFile(const std::filesystem::path &);
+    PatternPitchGrid &patternPitchGrid(const std::string &patternId);
+    void exportTuningFile(const std::filesystem::path &, const std::string &patternId = {});
+    void importTuningFile(const std::filesystem::path &, const std::string &patternId = {});
     void auditionKey(int);
     std::string scaleEditorText_;
-    std::string scaleEditorError_;
+    std::string scaleEditorError_, scaleEditorPatternId_, scaleRootPatternId_;
     bool tuningOpen_ = false, scaleEditorOpen_ = false, scaleRootOpen_ = false;
+    bool tuningPatternScope_ = false;
     int scaleRootClass_=0,scaleRootOctave_=4;
     double scaleRootOffset_=0;
     float tuningScroll_ = 0;

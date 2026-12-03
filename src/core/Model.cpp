@@ -167,21 +167,23 @@ void copyBuiltinEffects(const MixerStrip &source,MixerStrip &destination){
     destination.limiterReleaseMs=source.limiterReleaseMs;
     destination.limiterDriveDb=source.limiterDriveDb;
 }
+static void validateTuningScale(const TuningScale &scale) {
+    if (!std::isfinite(scale.rootCents) || std::abs(scale.rootCents) > 120000)
+        throw std::runtime_error("Invalid tuning root");
+    if (scale.mode != "edo")
+        scaleCents(scale);
+    if (scale.keyboardMapping) {
+        if (scale.mode == "edo")
+            throw std::runtime_error("Keyboard mapping requires a ratio scale");
+        if (mappedKeyFrequencies(scale).empty())
+            throw std::runtime_error("Keyboard mapping has no playable keys");
+    }
+}
 void validate(const Document &d) {
     if (d.loopStart.value() < 0 || d.loopEnd.value() <= d.loopStart.value() ||
         d.loopEnd.value() > 1000000)
         throw std::invalid_argument("Invalid loop range");
-    if (!std::isfinite(d.tuning.rootCents) || std::abs(d.tuning.rootCents) > 120000)
-        throw std::runtime_error("Invalid tuning root");
-    if (d.tuning.mode != "edo")
-        scaleCents(d.tuning);
-    if (d.tuning.keyboardMapping) {
-        if (d.tuning.mode == "edo")
-            throw std::runtime_error("Keyboard mapping requires a ratio scale");
-        validateKeyboardMapping(*d.tuning.keyboardMapping);
-        if (mappedKeyFrequencies(d.tuning).empty())
-            throw std::runtime_error("Keyboard mapping has no playable keys");
-    }
+    validateTuningScale(d.tuning);
     if (!std::isfinite(d.bpm) || d.bpm < 10 || d.bpm > 1000 || !std::isfinite(d.referenceHz) ||
         d.referenceHz < 1 || d.referenceHz > 100000 || !std::isfinite(d.masterGain) ||
         d.masterGain < 0 || d.masterGain > 2 || d.edo < 1 || d.edo > 4096)
@@ -286,6 +288,12 @@ void validate(const Document &d) {
     for (auto &p : d.patterns) {
         id(p.id);
         patterns.insert(p.id);
+        if (p.pitchGrid) {
+            const auto &grid = *p.pitchGrid;
+            if (grid.edo < 1 || grid.edo > 4096 || grid.scale.intervals.size() > 4096 || grid.scale.keyboardMapping)
+                throw std::invalid_argument("Invalid pattern pitch grid");
+            validateTuningScale(grid.scale);
+        }
         if(p.pluginInputStates.size()>32)throw std::invalid_argument("Plugin input state count exceeds limit");
         std::unordered_set<std::string> initialChannels;
         for(const auto &s:p.pluginInputStates){

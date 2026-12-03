@@ -1,5 +1,12 @@
 # Third-party notices
 
+## Optional Windows installer
+
+The Windows setup executable uses an NSIS installer stub with zlib compression.
+NSIS 3.13 was used for the reference package. Its original notice is in
+`LICENSES/development/NSIS-3.13-COPYING.txt`. The NSIS compiler is a
+separate build tool and is not installed with Centweave.
+
 ## Optional independent MIDI validation
 
 Development tests can use mido 1.3.3 (MIT), with packaging 24.1

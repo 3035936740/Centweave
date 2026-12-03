@@ -135,6 +135,8 @@ std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind) {
     case FileDialogKind::KeyboardMappingFile: return chooseKeyboardMappingFile();
     case FileDialogKind::ScaleExport: return chooseScaleExportFile(false);
     case FileDialogKind::KeyboardMappingExport: return chooseScaleExportFile(true);
+    case FileDialogKind::AdditivePresetOpen: return fileDialog(false,L"Centweave additive preset (.cwa)\0*.cwa\0\0",L"cwa");
+    case FileDialogKind::AdditivePresetSave: return fileDialog(true,L"Centweave additive preset (.cwa)\0*.cwa\0\0",L"cwa");
     case FileDialogKind::ProjectOpen: return chooseShellItem(kind);
     case FileDialogKind::ProjectSave: return chooseShellItem(kind);
     case FileDialogKind::ExportFile: return chooseExportFile();

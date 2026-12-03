@@ -10,20 +10,53 @@
 #include <cstdio>
 namespace cw {
 using gui::Rect;
+static bool sameScaleForm(const TuningScale &scale, const TuningScale &form) {
+    return scale.mode == form.mode && scale.name == form.name && scale.intervals == form.intervals;
+}
+
 void AppShell::tuningPanel() {
     auto f = dialog("tuning", L("Tuning scale"), tuningOpen_, 520);
+    bool editingPattern = false;
     if(f) {
+        auto &pattern = document_.patterns[patternIndex_];
+        const auto projectScope = L("Project pitch grid");
+        const auto patternScope = L("Pattern pitch grid");
+        if(f->beginCombo(L("Pitch grid scope"), tuningPatternScope_ ? patternScope : projectScope)) {
+            if(f->option(projectScope, !tuningPatternScope_))tuningPatternScope_ = false;
+            if(f->option(patternScope, tuningPatternScope_))tuningPatternScope_ = true;
+            f->endCombo();
+        }
+        if(tuningPatternScope_) {
+            f->text(pattern.name);
+            if(pattern.pitchGrid) {
+                if(f->button(L("Use project grid for this pattern")))pattern.pitchGrid.reset();
+            } else {
+                f->dim(L("This pattern uses the project pitch grid."));
+                if(f->button(L("Create pattern pitch grid"))) {
+                    auto scale = document_.tuning.mode == "edo" ? TuningScale{} : document_.tuning;
+                    scale.rootCents = document_.tuning.rootCents;
+                    scale.keyboardMapping.reset();
+                    pattern.pitchGrid = PatternPitchGrid{std::move(scale), document_.edo};
+                }
+            }
+        }
+        editingPattern = tuningPatternScope_ && pattern.pitchGrid.has_value();
+    }
+    if(f && (!tuningPatternScope_ || editingPattern)) {
         const auto &t = g().theme();
-        auto &tuning = document_.tuning;
+        auto &pattern = document_.patterns[patternIndex_];
+        const std::string patternId = editingPattern ? pattern.id : std::string{};
+        auto &tuning = editingPattern ? pattern.pitchGrid->scale : document_.tuning;
+        auto &edo = editingPattern ? pattern.pitchGrid->edo : document_.edo;
+        auto useScale = [&](TuningScale scale) {
+            scale.rootCents = tuning.rootCents;
+            tuning = std::move(scale);
+        };
         f->heading(L("Tuning system"));
-        const std::string current = tuning.mode == "edo" ? std::to_string(document_.edo) + " EDO" : L(tuning.name.c_str());
+        const std::string current = tuning.mode == "edo" ? std::to_string(edo) + " EDO" : L(tuning.name.c_str());
         if(f->beginCombo(L("Scale"), current)) {
             if(f->option(L("Equal temperament"), tuning.mode == "edo")) {tuning.mode = "edo";tuning.keyboardMapping.reset();}
-            if(f->option(L("Just intonation (5-limit)"), tuning.mode == "just")) {
-                const auto root = tuning.rootCents;
-                tuning = justScale();
-                tuning.rootCents = root;
-            }
+            if(f->option(L("Just intonation (5-limit)"), tuning.mode == "just"))useScale(justScale());
             for(const char *family : {"Historical temperaments", "Arabic Jins", "Arabic Maqam", "Indian Thaat", "Turkish Makam"}) {
                 g().menuSeparator();
                 g().menuLabel(L(family));
@@ -31,10 +64,8 @@ void AppShell::tuningPanel() {
                     if(preset.family != family)continue;
                     gui::Gui::Scope scope(g(), preset.name);
                     const Rect row = g().menuRow(22);
-                    if(g().selectable(L(preset.name.c_str()), row, tuning.name == preset.name)) {
-                        const auto root = tuning.rootCents;
-                        tuning = preset.scale;
-                        tuning.rootCents = root;
+                    if(g().selectable(L(preset.name.c_str()), row, sameScaleForm(tuning, preset.scale))) {
+                        useScale(preset.scale);
                         g().closePopup();
                     }
                     if(g().hoverable(row))g().tooltip(L(preset.description.c_str()));
@@ -42,7 +73,24 @@ void AppShell::tuningPanel() {
             }
             f->endCombo();
         }
-        if(tuning.mode == "edo")f->integer(L("Divisions per octave"), document_.edo, 1, 4096);
+        if(tuning.mode == "edo")f->integer(L("Divisions per octave"), edo, 1, 4096);
+        bool maqamForm = false;
+        for(const auto &forms : maqamForms()) {
+            if(tuning.name != forms.baseName && tuning.name != forms.alternate.name)continue;
+            const auto base = std::ranges::find(tuningPresets(), forms.baseName, &TuningPreset::name);
+            const bool alternate = sameScaleForm(tuning, forms.alternate);
+            if(!alternate && (base == tuningPresets().end() || !sameScaleForm(tuning, base->scale)))continue;
+            maqamForm = true;
+            const auto first = L(forms.baseLabel.c_str());
+            const auto second = L(forms.alternateLabel.c_str());
+            if(f->beginCombo(L("Maqam form"), alternate ? second : first)) {
+                if(f->option(first, !alternate) && alternate && base != tuningPresets().end())useScale(base->scale);
+                if(f->option(second, alternate) && !alternate)useScale(forms.alternate);
+                f->endCombo();
+            }
+            f->dim(L("24-EDO notation-based pitch grid."));
+            break;
+        }
         {
             static const std::vector<std::string> roots = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"};
             constexpr std::array modes{"Major", "Minor", "Dorian", "Phrygian", "Lydian", "Mixolydian", "Locrian"};
@@ -62,49 +110,53 @@ void AppShell::tuningPanel() {
                     tuning.keyboardMapping.reset();
                 }
                 for(const char *name : modes)
-                    if(f->option(L(name), namedMode && tuning.name == name)) {
-                        const auto root = tuning.rootCents;
-                        tuning = modeScale(name, rootClass);
-                        tuning.rootCents = root;
-                    }
+                    if(f->option(L(name), namedMode && tuning.name == name))useScale(modeScale(name, rootClass));
                 f->endCombo();
             }
-            if(f->beginCombo(L("Pitch snap"), document_.pitchSnap ? L("Pitch snap") : L("No pitch snap"))) {
+            const auto snapLabel = L(editingPattern ? "Pitch snap (project-wide)" : "Pitch snap");
+            if(f->beginCombo(snapLabel, document_.pitchSnap ? L("Pitch snap") : L("No pitch snap"))) {
                 if(f->option(L("No pitch snap"), !document_.pitchSnap))document_.pitchSnap = false;
                 if(f->option(L("Snap pitch to the tuning grid (Alt bypasses)"), document_.pitchSnap))document_.pitchSnap = true;
                 f->endCombo();
             }
         }
-        f->dim(L("Preset changes affect the grid only; existing notes keep their pitch."));
+        f->dim(L(editingPattern ? "This grid guides note editing in the selected pattern."
+                               : "Preset changes affect the grid only; existing notes keep their pitch."));
         // ----- Scala exchange
         f->heading("Scala");
-        if(f->button(L("Import Scala .scl")))
-            requestFile(FileDialogKind::ScaleFile, [this](const std::filesystem::path &path) {
-                try {importTuningFile(path);} catch(const std::exception &e) {status_ = L(e.what());}
+        if(f->button(L("Import Scala .scl"))) {
+            requestFile(FileDialogKind::ScaleFile, [this, patternId](const std::filesystem::path &path) {
+                try {importTuningFile(path, patternId);} catch(const std::exception &e) {status_ = L(e.what());}
             });
+            endDialog("tuning", f);
+            return;
+        }
         f->sameLine();
         if(f->button(L("Edit custom scale"))) {
             try {
-                scaleEditorText_ = serializeScala(document_);
+                scaleEditorText_ = serializeScala(tuning, edo);
                 scaleEditorError_.clear();
+                scaleEditorPatternId_ = patternId;
                 scaleEditorOpen_ = true;
             } catch(const std::exception &e) {status_ = L(e.what());}
         }
         if(f->button(L("Copy Scala scale"))) {
-            try {g().setClipboard(serializeScala(document_));status_ = L("Scala scale copied.");} catch(const std::exception &e) {status_ = L(e.what());}
+            try {g().setClipboard(serializeScala(tuning, edo));status_ = L("Scala scale copied.");} catch(const std::exception &e) {status_ = L(e.what());}
         }
         f->sameLine();
         if(f->button(L("Export Scala .scl")))
-            requestFile(FileDialogKind::ScaleExport, [this](const std::filesystem::path &path) {
-                try {exportTuningFile(path);status_ = L("Scala scale exported.");} catch(const std::exception &e) {status_ = L(e.what());}
+            requestFile(FileDialogKind::ScaleExport, [this, patternId](const std::filesystem::path &path) {
+                try {exportTuningFile(path, patternId);status_ = L("Scala scale exported.");} catch(const std::exception &e) {status_ = L(e.what());}
             });
         f->dim(L("SCL contains intervals only; root Hz, KBM and notes remain in the project."));
-        f->pushDisabled(tuning.mode == "edo");
-        if(f->button(L("Import Scala .kbm")))
-            requestFile(FileDialogKind::KeyboardMappingFile, [this](const std::filesystem::path &path) {
-                try {importTuningFile(path);} catch(const std::exception &e) {status_ = L(e.what());}
-            });
-        f->popDisabled();
+        if(!editingPattern) {
+            f->pushDisabled(tuning.mode == "edo");
+            if(f->button(L("Import Scala .kbm")))
+                requestFile(FileDialogKind::KeyboardMappingFile, [this](const std::filesystem::path &path) {
+                    try {importTuningFile(path);} catch(const std::exception &e) {status_ = L(e.what());}
+                });
+            f->popDisabled();
+        }
         if(tuning.keyboardMapping) {
             const auto &m = *tuning.keyboardMapping;
             char text[160];
@@ -137,10 +189,11 @@ void AppShell::tuningPanel() {
                 scaleRootClass_ = key % 12;
                 scaleRootOctave_ = key / 12 - 1;
                 scaleRootOffset_ = std::clamp((midi - key) * 100, -100., 100.);
-                scaleRootOpen_ = !scaleRootOpen_;
+                scaleRootOpen_ = !scaleRootOpen_ || scaleRootPatternId_ != patternId;
+                scaleRootPatternId_ = patternId;
             }
             f->popDisabled();
-            if(scaleRootOpen_ && !tuning.keyboardMapping) {
+            if(scaleRootOpen_ && scaleRootPatternId_ == patternId && !tuning.keyboardMapping) {
                 const char *names[] = {"C", flatNames_ ? "Db" : "C#", "D", flatNames_ ? "Eb" : "D#", "E", "F", flatNames_ ? "Gb" : "F#", "G", flatNames_ ? "Ab" : "G#", "A", flatNames_ ? "Bb" : "A#", "B"};
                 const std::vector<std::string> classes = {"C", "C# / Db", "D", "D# / Eb", "E", "F", "F# / Gb", "G", "G# / Ab", "A", "A# / Bb", "B"};
                 f->indent(16);
@@ -161,11 +214,13 @@ void AppShell::tuningPanel() {
                 if(f->button(L("Cancel")))scaleRootOpen_ = false;
                 f->indent(-16);
             }
-            for(const auto &preset : tuningPresets())
-                if(preset.scale.name == tuning.name && preset.scale.intervals == tuning.intervals) {
-                    f->dim(L(preset.description.c_str()));
-                    break;
-                }
+            if(!maqamForm) {
+                for(const auto &preset : tuningPresets())
+                    if(sameScaleForm(tuning, preset.scale)) {
+                        f->dim(L(preset.description.c_str()));
+                        break;
+                    }
+            }
             if(tuning.keyboardMapping)f->dim(L("Hz depends on KBM mapping; this table shows relative intervals."));
             // Degree table.
             const auto degrees = scaleCents(tuning);
@@ -202,7 +257,8 @@ void AppShell::tuningPanel() {
     auto editor = dialog("scale-editor", L("Edit custom scale"), scaleEditorOpen_, 560);
     if(editor) {
         editor->dim(L("Edit Scala text: name, interval count, then ratios or decimal cents. Last interval is the repeat period."));
-        editor->dim(L("Applying preserves notes and root, and removes the old keyboard mapping."));
+        editor->dim(L(scaleEditorPatternId_.empty() ? "Applying preserves notes and root, and removes the old keyboard mapping."
+                                                  : "Applying changes the pattern grid and preserves notes and root."));
         if(editor->textArea(scaleEditorText_, 280)) {
             try {parseScala(scaleEditorText_);scaleEditorError_.clear();} catch(const std::exception &e) {scaleEditorError_ = L(e.what());}
         }
@@ -211,8 +267,9 @@ void AppShell::tuningPanel() {
         if(editor->button(L("Apply scale"), gui::ButtonStyle::Accent)) {
             try {
                 auto scale = parseScala(scaleEditorText_);
-                scale.rootCents = document_.tuning.rootCents;
-                document_.tuning = std::move(scale);
+                auto &target = scaleEditorPatternId_.empty() ? document_.tuning : patternPitchGrid(scaleEditorPatternId_).scale;
+                scale.rootCents = target.rootCents;
+                target = std::move(scale);
                 scaleEditorOpen_ = false;
             } catch(const std::exception &e) {scaleEditorError_ = L(e.what());}
         }

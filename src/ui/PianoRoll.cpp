@@ -237,7 +237,11 @@ void AppShell::roll() {
 
 void AppShell::rollEditor(Rect area) {
     const auto &t = g().theme();
-    auto &notes = document_.patterns[patternIndex_].notes;
+    auto &pattern = document_.patterns[patternIndex_];
+    auto &notes = pattern.notes;
+    const auto *pitchGrid = pattern.pitchGrid ? &*pattern.pitchGrid : nullptr;
+    const auto &scale = pitchGrid ? pitchGrid->scale : document_.tuning;
+    const auto edo = pitchGrid ? pitchGrid->edo : document_.edo;
     const auto channelId = document_.channels[channelIndex_].id;
     const float keyboard = 70, ruler = 22, laneH = std::clamp(area.h * .2f, 48.f, 90.f);
     const Rect rulerRect{area.x + keyboard, area.y, area.w - keyboard, ruler};
@@ -281,7 +285,7 @@ void AppShell::rollEditor(Rect area) {
         b = std::max(0.0, b);
         return document_.timeSnap && !g().alt() ? std::round(b * snapDivision_ / 4) * 4 / snapDivision_ : b;
     };
-    auto snapHz = [&](double hz) {return document_.pitchSnap && !g().alt() ? tuningSnap(hz, document_) : hz;};
+    auto snapHz = [&](double hz) {return document_.pitchSnap && !g().alt() ? tuningSnap(hz, document_, pitchGrid) : hz;};
     const auto mouse = g().mouse();
 
     // ----- background rows and keyboard
@@ -317,9 +321,10 @@ void AppShell::rollEditor(Rect area) {
     dl.vline(keys.right() - 1, keys.y, keys.bottom(), t.border);
     dl.popClip();
     dl.pushClip(grid);
-    if(document_.pitchSnap && !(document_.tuning.mode == "edo" && document_.edo == 12 &&
-                               std::remainder(document_.tuning.rootCents, 100.) == 0.))
-        for(const auto hz : tuningGrid(document_, document_.referenceHz * std::exp2((lowMidi_ - 69) / 12), document_.referenceHz * std::exp2((highMidi_ - 69) / 12)))
+    if(document_.pitchSnap && !(scale.mode == "edo" && edo == 12 &&
+                               std::remainder(scale.rootCents, 100.) == 0.))
+        for(const auto hz : tuningGrid(document_, document_.referenceHz * std::exp2((lowMidi_ - 69) / 12),
+                                       document_.referenceHz * std::exp2((highMidi_ - 69) / 12), pitchGrid))
             dl.hline(grid.x, grid.right(), std::floor(yOf(hz)), t.gridTuning);
     // ----- time grid
     const double endBeat = firstBeat_ + width / beatWidth_;

@@ -1,10 +1,12 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "instruments/sampler/SamplerTempo.h"
 #include "instruments/sampler/SamplerInstrument.h"
+#include "instruments/sampler/SampleFileReader.h"
 #include "engine/TempoWarp.h"
 #include "instruments/sampler/TempoOnsetPool.h"
 #include <samplerate.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <exception>
@@ -19,16 +21,57 @@ constexpr unsigned maxOnsetHelpers=2;
 std::counting_semaphore<maxOnsetHelpers> onsetHelperSlots{maxOnsetHelpers};
 }
 SampleAsset prepareTempoSample(const std::filesystem::path &path,double rate,const SamplerSettings &settings){
-    validateSampler(settings);const auto info=SampleAsset::inspect(path);
-    if(!std::isfinite(rate) || rate<8000 || rate>384000 || rate!=std::floor(rate) || info.frames>33554432)throw std::invalid_argument("Tempo sample exceeds prepared PCM capacity or output rate");
-    auto source=SampleAsset::load(path);const auto first=settings.startSeconds*source.sampleRate,end=settings.endSeconds?settings.endSeconds*source.sampleRate:double(source.frames());
-    if(!std::isfinite(first) || !std::isfinite(end) || first<0 || end>source.frames()+1e-6 || end-first<2)throw std::invalid_argument("Invalid tempo sample region");
-    const auto begin=std::size_t(first),last=std::min(source.frames(),std::size_t(end)),frames=last-begin;const auto ratio=rate/source.sampleRate;
-    const auto capacity=std::ceil(frames*ratio);if(capacity<2 || capacity>33554432)throw std::invalid_argument("Tempo sample output exceeds prepared PCM capacity");
-    SampleAsset prepared;prepared.sampleRate=int(rate);
-    if(rate==source.sampleRate)prepared.stereo.assign(source.stereo.begin()+begin*2,source.stereo.begin()+last*2);
-    else{prepared.stereo.resize(std::size_t(capacity)*2);SRC_DATA data{};data.data_in=source.stereo.data()+begin*2;data.input_frames=long(frames);data.data_out=prepared.stereo.data();data.output_frames=long(capacity);data.src_ratio=ratio;data.end_of_input=1;
-        const auto result=src_simple(&data,SRC_SINC_MEDIUM_QUALITY,2);if(result || data.output_frames_gen<2)throw std::runtime_error(std::string("Tempo source sample-rate conversion failed: ")+src_strerror(result));prepared.stereo.resize(std::size_t(data.output_frames_gen)*2);}
+    validateSampler(settings);
+    if(!std::isfinite(rate) || rate<8000 || rate>384000 || rate!=std::floor(rate))
+        throw std::invalid_argument("Invalid tempo sample output rate");
+    SampleFileReader source(path);
+    const auto &info=source.info();
+    const auto first=settings.startSeconds*info.sampleRate;
+    const auto end=settings.endSeconds?settings.endSeconds*info.sampleRate:double(info.frames);
+    if(!std::isfinite(first) || !std::isfinite(end) || first<0 || end>info.frames+1e-6 || end-first<2)
+        throw std::invalid_argument("Invalid tempo sample region");
+    const auto begin=std::uint64_t(first),last=std::min(info.frames,std::uint64_t(end)),frames=last-begin;
+    const auto ratio=rate/info.sampleRate;
+    const auto outputFrames=std::ceil(double(frames)*ratio);
+    if(outputFrames<2 || outputFrames>33554432)throw std::invalid_argument("Tempo sample output exceeds prepared PCM capacity");
+    const auto capacity=std::size_t(outputFrames);
+    constexpr std::size_t blockFrames=8192;
+    source.seek(begin);
+    SampleAsset prepared;
+    prepared.sampleRate=int(rate);
+    prepared.stereo.resize(2*capacity);
+    if(rate==info.sampleRate){
+        for(std::size_t offset=0;offset<capacity;){
+            const auto count=std::min(blockFrames,capacity-offset);
+            source.read(std::span(prepared.stereo).subspan(2*offset,2*count));
+            offset+=count;
+        }
+    }else{
+        int error=0;
+        std::unique_ptr<SRC_STATE,decltype(&src_delete)> converter(src_new(SRC_SINC_MEDIUM_QUALITY,2,&error),&src_delete);
+        if(!converter)throw std::runtime_error(std::string("Cannot prepare tempo sample-rate converter: ")+src_strerror(error));
+        std::array<float,2*blockFrames> input;
+        std::uint64_t remaining=frames;
+        std::size_t produced=0;
+        while(remaining){
+            const auto count=std::size_t(std::min<std::uint64_t>(blockFrames,remaining));
+            source.read(std::span(input).first(2*count));
+            remaining-=count;
+            SRC_DATA data{};
+            data.data_in=input.data();
+            data.input_frames=long(count);
+            data.data_out=prepared.stereo.data()+2*produced;
+            data.output_frames=long(capacity-produced);
+            data.src_ratio=ratio;
+            data.end_of_input=remaining==0;
+            error=src_process(converter.get(),&data);
+            if(error)throw std::runtime_error(std::string("Tempo source sample-rate conversion failed: ")+src_strerror(error));
+            if(data.input_frames_used!=data.input_frames)throw std::runtime_error("Tempo sample-rate conversion did not consume the selected audio");
+            produced+=std::size_t(data.output_frames_gen);
+        }
+        if(produced<2)throw std::runtime_error("Tempo sample-rate conversion produced fewer than two frames");
+        prepared.stereo.resize(2*produced);
+    }
     if(settings.reverse)for(std::size_t i=0,n=prepared.frames();i<n/2;++i){std::swap(prepared.stereo[i*2],prepared.stereo[(n-1-i)*2]);std::swap(prepared.stereo[i*2+1],prepared.stereo[(n-1-i)*2+1]);}
     return prepared;
 }

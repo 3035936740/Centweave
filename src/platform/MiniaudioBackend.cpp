@@ -46,6 +46,7 @@ struct MiniaudioBackend::Impl {
     std::atomic<bool> stopRequested{false},stopAcknowledged{true};
     CallbackTiming timing;bool timingEnabled=false;std::uint64_t previousStart=0;
     AudioDeviceEvents deviceEvents;
+#ifdef _WIN32
     CapturePacketContinuity captureContinuity;
     static void capturePacket(void *context,ma_uint32 frames,ma_uint32 flags,ma_uint64 position,ma_uint64 qpc) noexcept {
         auto &self=*static_cast<Impl *>(context);
@@ -73,6 +74,7 @@ struct MiniaudioBackend::Impl {
         (void)qpc;
 #endif
     }
+#endif
 #ifdef CW_WASAPI_PADDING_PROBE
     WasapiCapturePacketTrace captureTrace;
     std::array<IAudioClock *,2> probeClocks{};
@@ -158,7 +160,26 @@ struct MiniaudioBackend::Impl {
 #endif
     }
 };
-static std::string endpointKey(const ma_device_id &id) {
+static void initDeviceContext(ma_context &context) {
+#ifdef _WIN32
+    constexpr ma_backend backends[] = {ma_backend_wasapi};
+#elif defined(__APPLE__)
+    constexpr ma_backend backends[] = {ma_backend_coreaudio};
+#else
+    constexpr ma_backend backends[] = {ma_backend_pulseaudio, ma_backend_alsa, ma_backend_jack};
+#endif
+    if(ma_context_init(backends,sizeof(backends)/sizeof(backends[0]),nullptr,&context)!=MA_SUCCESS)
+        throw std::runtime_error("Audio device unavailable; WAV export remains available");
+}
+static std::string endpointKey(ma_backend backend,const ma_device_id &id) {
+    switch(backend){
+    case ma_backend_coreaudio:return id.coreaudio;
+    case ma_backend_pulseaudio:return std::string("pulse:")+id.pulse;
+    case ma_backend_alsa:return std::string("alsa:")+id.alsa;
+    case ma_backend_jack:return "jack:"+std::to_string(id.jack);
+    case ma_backend_wasapi:break;
+    default:return {};
+    }
     std::string key;
     for (auto value : id.wasapi) {
         if (!value)
@@ -171,9 +192,7 @@ static std::string endpointKey(const ma_device_id &id) {
 }
 static std::vector<AudioOutputDevice> enumerate(bool capture) {
     ma_context context{};
-    ma_backend backends[] = {ma_backend_wasapi};
-    if (ma_context_init(backends, 1, nullptr, &context) != MA_SUCCESS)
-        throw std::runtime_error("WASAPI context failed");
+    initDeviceContext(context);
     struct Cleanup {
         ma_context *context;
         ~Cleanup() {
@@ -188,7 +207,7 @@ static std::vector<AudioOutputDevice> enumerate(bool capture) {
         throw std::runtime_error("Audio device enumeration failed");
     std::vector<AudioOutputDevice> result;
     for (ma_uint32 i = 0; i < count; ++i)
-        result.push_back({endpointKey(infos[i].id), infos[i].name, infos[i].isDefault != 0});
+        result.push_back({endpointKey(context.backend,infos[i].id), infos[i].name, infos[i].isDefault != 0});
     return result;
 }
 std::vector<AudioOutputDevice> MiniaudioBackend::outputs() {
@@ -204,9 +223,7 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
         throw std::runtime_error("Invalid audio device settings");
     impl_->engine = &e;
     impl_->requestedBuffer=settings.bufferFrames;
-    ma_backend backends[] = {ma_backend_wasapi};
-    if (ma_context_init(backends, 1, nullptr, &impl_->context) != MA_SUCCESS)
-        throw std::runtime_error("WASAPI context failed");
+    initDeviceContext(impl_->context);
     impl_->contextInitialized = true;
     if(input && (input->channels<1 || input->channels>2))throw std::runtime_error("Invalid audio input format");
     auto config = ma_device_config_init(input?ma_device_type_duplex:ma_device_type_playback);
@@ -217,7 +234,7 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
             ma_device_info *infos=nullptr;ma_uint32 count=0;
             if(ma_context_get_devices(&impl_->context,nullptr,nullptr,&infos,&count)!=MA_SUCCESS)throw std::runtime_error("Audio device enumeration failed");
             bool found=false;
-            for(ma_uint32 i=0;i<count;++i)if(endpointKey(infos[i].id)==input->inputId){selectedInput=infos[i].id;found=true;break;}
+            for(ma_uint32 i=0;i<count;++i)if(endpointKey(impl_->context.backend,infos[i].id)==input->inputId){selectedInput=infos[i].id;found=true;break;}
             if(!found)throw std::runtime_error("Selected input unavailable");
             config.capture.pDeviceID=&selectedInput;
         }
@@ -230,7 +247,7 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
             throw std::runtime_error("Audio device enumeration failed");
         bool found = false;
         for (ma_uint32 i = 0; i < count; ++i)
-            if (endpointKey(infos[i].id) == settings.outputId) {
+            if (endpointKey(impl_->context.backend,infos[i].id) == settings.outputId) {
                 selected = infos[i].id;
                 found = true;
                 break;
@@ -251,8 +268,10 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
     config.playback.channels = 2;
     config.sampleRate = settings.sampleRate;
     config.periodSizeInFrames = settings.bufferFrames;
+#ifdef _WIN32
     // Let miniaudio register its own WASAPI worker as Pro Audio at start.
     config.wasapi.usage = ma_wasapi_usage_pro_audio;
+#endif
     config.dataCallback = Impl::callback;
     config.notificationCallback = Impl::notification;
     config.pUserData = impl_.get();
@@ -271,7 +290,9 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
             nativeInputSampleRate(),nativeSampleRate()};
         if(impl_->latencyKey->input.empty() || impl_->latencyKey->output.empty())
             impl_->latencyKey.reset();
+#ifdef _WIN32
         impl_->device.wasapi.cwOnCapturePacket=Impl::capturePacket;
+#endif
     }
 }
 void MiniaudioBackend::enableTiming(bool value){if(ma_device_is_started(&impl_->device))throw std::runtime_error("Stop audio before configuring timing");impl_->timingEnabled=value;impl_->previousStart=0;}
@@ -362,8 +383,8 @@ void MiniaudioBackend::attachRecorder(AudioRecorder *recorder,const RecordingWin
     if(!impl_->input)throw std::runtime_error("Audio input is not enabled");
     impl_->input->attachRecorder(recorder,window,postroll);
 }
-std::string MiniaudioBackend::inputEndpoint() const {return impl_->input?endpointKey(impl_->device.capture.id):"";}
-std::string MiniaudioBackend::outputEndpoint() const {return endpointKey(impl_->device.playback.id);}
+std::string MiniaudioBackend::inputEndpoint() const {return impl_->input?endpointKey(impl_->context.backend,impl_->device.capture.id):"";}
+std::string MiniaudioBackend::outputEndpoint() const {return endpointKey(impl_->context.backend,impl_->device.playback.id);}
 unsigned MiniaudioBackend::nativeInputSampleRate() const {return impl_->input?impl_->device.capture.internalSampleRate:0;}
 std::optional<LatencyDeviceKey> MiniaudioBackend::recordingLatencyKey() const {
     if(impl_->deviceEvents.streamDisrupted())return {};
@@ -383,7 +404,9 @@ std::string MiniaudioBackend::name() const {
 void MiniaudioBackend::start() {
     const bool starting=!ma_device_is_started(&impl_->device);
     if(starting){
+#ifdef _WIN32
         impl_->captureContinuity.reset();
+#endif
         impl_->previewClock.reset();
 #ifdef CW_WASAPI_PADDING_PROBE
         impl_->callbackMmcss.store(0,std::memory_order_relaxed);
@@ -469,9 +492,7 @@ MiniaudioCapture::MiniaudioCapture(AudioRecorder &recorder, const std::string &i
     if (rate != recorder.sampleRate() || channels != recorder.channels() || buffer < 32 ||
         buffer > 8192)
         throw std::runtime_error("Capture settings do not match recording format");
-    ma_backend backends[] = {ma_backend_wasapi};
-    if (ma_context_init(backends, 1, nullptr, &impl_->context) != MA_SUCCESS)
-        throw std::runtime_error("WASAPI context failed");
+    initDeviceContext(impl_->context);
     impl_->contextReady = true;
     auto config = ma_device_config_init(ma_device_type_capture);
     ma_device_id selected{};
@@ -482,7 +503,7 @@ MiniaudioCapture::MiniaudioCapture(AudioRecorder &recorder, const std::string &i
             throw std::runtime_error("Audio device enumeration failed");
         bool found = false;
         for (ma_uint32 i = 0; i < count; ++i)
-            if (endpointKey(infos[i].id) == id) {
+            if (endpointKey(impl_->context.backend,infos[i].id) == id) {
                 selected = infos[i].id;
                 found = true;
                 break;

@@ -3,7 +3,8 @@
 param(
     [ValidateSet('Release', 'Debug')][string]$Configuration = 'Release',
     [ValidateRange(1, 64)][int]$Jobs = 8,
-    [switch]$Test
+    [switch]$Test,
+    [ValidateSet('Portable', 'Installer')][string]$Package
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath($PSScriptRoot)
@@ -33,7 +34,9 @@ try {
     try { $taskBuildLock = [IO.File]::Open((Join-Path $taskBuildRoot '.centweave-build.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch { throw 'Another one-click build is running. Wait for it to finish.' }
     . (Join-Path $taskRoot 'tools\dev-shell.ps1')
-    foreach ($taskRequired in @('cmake.exe', 'ninja.exe', 'cl.exe')) {
+    $taskTools = @('cmake.exe', 'ninja.exe', 'cl.exe')
+    if ($Package) { $taskTools += 'cpack.exe' }
+    foreach ($taskRequired in $taskTools) {
         if (!(Get-Command $taskRequired -ErrorAction SilentlyContinue)) { throw "Required build tool not found: $taskRequired" }
     }
     $taskPython = Get-Command python.exe -ErrorAction SilentlyContinue
@@ -66,6 +69,11 @@ try {
     Invoke-BuildCommand 'publish' 'cmake.exe' @('--install', (Join-Path $taskBuildRoot 'windows-ninja'), '--config', $Configuration, '--prefix', $taskBin, '--component', 'CentweaveRuntime')
     foreach ($taskRuntimeFile in @('Centweave.exe', 'centweave_window_guard.dll', 'libfluidsynth-3.dll', 'sndfile.dll', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES\manifest.json', 'resources\resource_manifest.json')) {
         if (!(Test-Path -LiteralPath (Join-Path $taskBin $taskRuntimeFile))) { throw "Published runtime file missing: $taskRuntimeFile" }
+    }
+    if ($Package) {
+        $taskPackageGenerator = if ($Package -eq 'Installer') { 'NSIS' } else { 'ZIP' }
+        $taskPackageConfig = Join-Path $taskBuildRoot 'windows-ninja\CPackConfig.cmake'
+        Invoke-BuildCommand 'package' 'cpack.exe' @('--config', $taskPackageConfig, '-C', $Configuration, '-G', $taskPackageGenerator)
     }
     Write-Host "`nBuild succeeded. Run: $taskBin\Centweave.exe" -ForegroundColor Green
     Write-Host "Configuration: $Configuration | Logs: $taskLogs"

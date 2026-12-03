@@ -15,7 +15,7 @@ using gui::Rect;
 using gui::Vec2;
 void AppShell::setEffectInputRoutes(std::size_t bus,std::size_t slot,std::vector<PluginInputRoute> routes){
     auto proposed=document_;proposed.mixer.at(bus).effects.at(slot).inputRoutes=routes;validate(proposed);
-    if(playing_ && preparedDocument_ && compatiblePlaybackDocuments(*preparedDocument_,proposed)){
+    if(playing_ && preparedDocument_ && engine_.effect(bus,slot) && compatiblePlaybackDocuments(*preparedDocument_,proposed)){
         const auto before=document_;document_.mixer[bus].effects[slot].inputRoutes=std::move(routes);changed(before);return;
     }
     stop();capturePluginStates();const auto before=document_;

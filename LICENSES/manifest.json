@@ -221,6 +221,13 @@
   ],
   "optionalDevelopmentTools": [
     {
+      "name": "NSIS 3.13",
+      "scope": "optional Windows installer generator; only the zlib-compressed installer runtime is distributed",
+      "notices": [
+        "development/NSIS-3.13-COPYING.txt"
+      ]
+    },
+    {
       "name": "backports_zstd-1.7.0.dist-info",
       "scope": "optional development resource extraction; not shipped code",
       "notices": [
@@ -311,6 +318,12 @@
     }
   ],
   "notices": [
+    {
+      "file": "development/NSIS-3.13-COPYING.txt",
+      "sha256": "388357c1215ff403c5ebde3a5ecd273e68f8b79a579996775245d1ee65442aba",
+      "source": "downloads/nsis-tools/nsis-3.13/COPYING",
+      "sourceSha256": "388357c1215ff403c5ebde3a5ecd273e68f8b79a579996775245d1ee65442aba"
+    },
     {
       "file": "SDL-zlib.txt",
       "sha256": "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",

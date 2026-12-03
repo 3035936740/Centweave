@@ -402,6 +402,9 @@ SDL_SystemCursor systemCursor(cw::gui::Cursor cursor) {
 int runApp(int argc, char **argv) {
     try {
         auto base = std::filesystem::absolute(cw::pathFromUtf8(argv[0])).parent_path();
+#ifdef __APPLE__
+        if(const auto executable=cw::currentExecutable();!executable.empty())base=executable.parent_path();
+#endif
 #ifdef _WIN32
         if(argc>1 && std::strcmp(argv[1],"--mpe-input-measure")==0){
             if(argc<6 || argc>7)
