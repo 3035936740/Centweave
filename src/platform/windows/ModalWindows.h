@@ -12,14 +12,28 @@ namespace cw {
 // GUI thread only. This token is compared, never dereferenced by another process.
 class ModalPluginWindows {
 public:
-    enum class Mode {EstablishOwner,ObserveProcess};
+    enum class Mode {EstablishOwner,InAppDialog,ObserveProcess};
 private:
     struct Entry {HWND window;DWORD process,thread;};
     HWND owner_=nullptr;HANDLE previous_=nullptr;bool active_=false,failed_=false;
-    std::vector<Entry> windows_;
+    std::vector<Entry> windows_,hiddenWindows_;
     struct Service {Entry target;HANDLE token=nullptr;};
     std::vector<Service> services_;
-    bool observeOnly_=false,threadGuard_=false;
+    bool observeOnly_=false,threadGuard_=false,hideEditors_=false;
+    static constexpr UINT visibilityFlags=SWP_NOACTIVATE|SWP_NOZORDER|
+        SWP_NOOWNERZORDER|SWP_NOMOVE|SWP_NOSIZE|SWP_NOSENDCHANGING;
+
+    void hideVisibleEditor(Entry entry) {
+        const auto window=entry.window;
+        if(!IsWindowVisible(window) || IsIconic(window) || GetPropW(window,pluginModalHiddenProperty))return;
+        hiddenWindows_.push_back(entry);
+        const auto token=reinterpret_cast<HANDLE>(this);
+        if(SetPropW(window,pluginModalHiddenProperty,token)){
+            if(SetWindowPos(window,nullptr,0,0,0,0,visibilityFlags|SWP_HIDEWINDOW))return;
+            RemovePropW(window,pluginModalHiddenProperty);
+        }
+        hiddenWindows_.pop_back();
+    }
     static bool requestService(HWND window,HWND owner,bool begin) noexcept {
         DWORD_PTR result=0;
         return SendMessageTimeoutW(window,pluginModalServiceMessage,begin?1:0,
@@ -46,7 +60,9 @@ private:
             wchar_t name[64]{};GetClassNameW(window,name,64);
             if(!lstrcmpW(name,L"CentweavePluginEditor"))plugin=true;
             window=GetWindow(window,GW_OWNER);
-            if(window==owner_)return plugin;
+            // An in-app dialog is painted inside the owner. Owned popups,
+            // including transient CLAP GUIs, would otherwise stay above it.
+            if(window==owner_)return plugin || hideEditors_;
         }
         return false;
     }
@@ -68,6 +84,9 @@ private:
         if(process==GetCurrentProcessId() && thread!=GetCurrentThreadId() && !self.watchThread(thread)){
             self.failed_=true;return FALSE;
         }
+        if(self.hideEditors_){
+            try{self.hideVisibleEditor({window,process,thread});}catch(...){self.failed_=true;return FALSE;}
+        }
         if(!IsWindowEnabled(window))return TRUE;
         try{self.windows_.push_back({window,process,thread});}catch(...){self.failed_=true;return FALSE;}
         if(!SetPropW(window,pluginModalBlockProperty,reinterpret_cast<HANDLE>(&self))){self.windows_.pop_back();self.failed_=true;return FALSE;}
@@ -78,6 +97,8 @@ private:
     }
     void restore() noexcept {
         if(active_ && IsWindow(owner_)){
+            if(GetPropW(owner_,pluginModalConcealProperty)==reinterpret_cast<HANDLE>(this))
+                RemovePropW(owner_,pluginModalConcealProperty);
             if(previous_)SetPropW(owner_,pluginModalDepthProperty,previous_);
             else RemovePropW(owner_,pluginModalDepthProperty);
         }
@@ -93,6 +114,13 @@ private:
             RemovePropW(i->window,pluginModalBlockProperty);EnableWindow(i->window,TRUE);
         }
         windows_.clear();
+        for(auto i=hiddenWindows_.rbegin();i!=hiddenWindows_.rend();++i){
+            DWORD process=0;const auto thread=GetWindowThreadProcessId(i->window,&process);
+            if(thread!=i->thread || process!=i->process || GetPropW(i->window,pluginModalHiddenProperty)!=reinterpret_cast<HANDLE>(this))continue;
+            RemovePropW(i->window,pluginModalHiddenProperty);
+            SetWindowPos(i->window,nullptr,0,0,0,0,visibilityFlags|SWP_SHOWWINDOW);
+        }
+        hiddenWindows_.clear();
         for(auto i=services_.rbegin();i!=services_.rend();++i){
             DWORD process=0;const auto thread=GetWindowThreadProcessId(i->target.window,&process);
             if(thread!=i->target.thread || process!=i->target.process)continue;
@@ -105,13 +133,19 @@ public:
     explicit ModalPluginWindows(Mode mode=Mode::EstablishOwner){
         observeOnly_=mode==Mode::ObserveProcess;
         owner_=observeOnly_?pluginEditorWindowOwner():applicationWindowOwner();if(!owner_)return;
+        hideEditors_=mode==Mode::InAppDialog || (observeOnly_ && GetPropW(owner_,pluginModalConcealProperty));
         windows_.reserve(16);services_.reserve(8);
+        if(hideEditors_)hiddenWindows_.reserve(16);
         if(!observeOnly_){
             previous_=GetPropW(owner_,pluginModalDepthProperty);
             const auto depth=reinterpret_cast<std::uintptr_t>(previous_);
             if(depth>=1024 || !SetPropW(owner_,pluginModalDepthProperty,reinterpret_cast<HANDLE>(depth+1)))
                 throw std::runtime_error("Cannot establish plugin modal ownership");
             active_=true;
+            if(hideEditors_ && !GetPropW(owner_,pluginModalConcealProperty) &&
+               !SetPropW(owner_,pluginModalConcealProperty,reinterpret_cast<HANDLE>(this))){
+                restore();throw std::runtime_error("Cannot establish plugin modal visibility");
+            }
         }
         if(!cwBeginPluginThreadGuard()){restore();throw std::runtime_error("Cannot watch new plugin GUI threads for dialog");}
         threadGuard_=true;

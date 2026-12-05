@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -19,6 +20,8 @@ class PluginWorkerAudioClient {
         explicit Standby(const std::filesystem::path &executable,bool waitUntilReady=false);
         ~Standby();
         bool available() const noexcept { return bool(impl_); }
+        // Prepare a fresh child off the GUI thread, then transfer it to the control owner.
+        void loadForInsert(const std::filesystem::path &plugin,double rate,const std::atomic<bool> &cancel);
         // Submit a small VST3 state to this child. The control owner still
         // constructs its client from the completed reply.
         bool beginVst3Load(const std::filesystem::path &plugin,double rate,int index,const std::string &state);
@@ -55,6 +58,7 @@ class PluginWorkerAudioClient {
     std::vector<PluginParameter> parameters();
     double setParameter(std::uint32_t id,double normalized);
     std::vector<PluginParameter> parameterSnapshot() const; // GUI; cached atomics only, no IPC.
+    std::vector<PluginParameter> displayParameters(bool processing,const KeepHiddenPluginParameter &keepHidden);
     std::vector<MidiParameterValue> pendingParameterValues() const; // Unacknowledged host edits at a stopped handoff.
     bool requestParameter(std::uint32_t,double,std::uint64_t serial); // GUI; publishes optimistic value until acknowledged.
     std::string saveProjectState(bool restarting=false,bool activateLatency=false);
@@ -65,6 +69,10 @@ class PluginWorkerAudioClient {
     void stopRemoteProcessing();
     void setOfflineRender(bool); // Owner thread, rendering externally suspended.
     bool configureProjectMidiSource(unsigned,bool allDialects=false);
+    PluginEditorOpenResult requestEditorOpen() noexcept; // GUI owner, independent of audio.
+    PluginEditorOpenResult pollEditorOpen() noexcept;
+    void cancelEditorOpen() noexcept;
+    std::string_view editorOpenError() const noexcept;
     bool showEditor(); // Owner thread, rendering externally suspended.
     void hideEditor();
     void deferEditorParameter(std::uint32_t);
@@ -83,6 +91,8 @@ class PluginWorkerAudioClient {
     bool supportsParameterAutomation(std::uint32_t id) const; // Immutable preparation metadata.
     bool supportsLivePitch() const;
     bool usesGlobalPitchBendOnly() const;
+    bool usesSharedMidiPitchBend() const;
+    bool rasterToneNeedsPitchUpgrade() const;
     bool supportsMpeMasterPitch() const;
     bool reservesMpeDamperMembers() const;
     bool reservesMpeSostenutoMembers() const;
@@ -109,6 +119,8 @@ class PluginWorkerAudioClient {
     bool copyOutputBus(std::size_t bus,float *stereo,int frames) const; // Last successful result, no rendering.
 
  private:
+    explicit PluginWorkerAudioClient(std::unique_ptr<Impl> impl) noexcept;
+    void finishStartup(const std::wstring &extension,const std::string &initialState,bool inlineState);
     template<class Request> bool submitBlock(const Request &,const worker::RenderRequest *replaySuccessor=nullptr);
     std::unique_ptr<Impl> impl_;
 };

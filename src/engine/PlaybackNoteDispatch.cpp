@@ -5,10 +5,12 @@
 namespace cw {
 void dispatchExpression(IInstrument &instrument,const PlaybackEvent &event){
     if(event.expression==1 && instrument.supportsPressure())instrument.setPlaybackExpression(event.id,1,event.expressionValue,event.expressionFrame==INT64_MIN?std::int64_t(event.frame):event.expressionFrame);
+    if(event.expression==3)instrument.setNoteVolume(event.id,event.expressionValue);
     if(event.expression==2 && instrument.supportsBrightness())instrument.setPlaybackExpression(event.id,2,event.expressionValue,event.expressionFrame==INT64_MIN?std::int64_t(event.frame):event.expressionFrame);
 }
 void restoreExpressions(IInstrument &instrument,const PlaybackEvent &event){
     if(event.pressure>=0 && instrument.supportsPressure())instrument.setPlaybackExpression(event.id,1,event.pressure,event.pressureFrame==INT64_MIN?std::int64_t(event.frame):event.pressureFrame);
+    if(event.volume>=0)instrument.setNoteVolume(event.id,event.volume);
     if(event.brightness>=0 && instrument.supportsBrightness())instrument.setPlaybackExpression(event.id,2,event.brightness,event.brightnessFrame==INT64_MIN?std::int64_t(event.frame):event.brightnessFrame);
 }
 bool restorePlaybackNote(IInstrument &instrument,const PlaybackEvent &event,std::uint64_t at,double rate,std::uint64_t iteration){

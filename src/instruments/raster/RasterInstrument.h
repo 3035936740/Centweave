@@ -19,13 +19,15 @@ public:
             b.waveform=a.waveform;b.pitch=a.pitch;b.volume=a.volume;b.waveformType=a.waveformType;b.amplitude=a.amplitude;b.effect=a.effect;b.pitchSpeed=a.pitchSpeed;b.pitchDepth=a.pitchDepth;b.pitchOneShot=a.pitchOneShot;b.volumeSpeed=a.volumeSpeed;b.volumeDepth=a.volumeDepth;b.volumeOneShot=a.volumeOneShot;b.volumeCurveType=a.volumeCurveType;
         }
         if(settings_.sequence){const auto &q=*settings_.sequence;preset_.kind=lovely::PresetKind::importedSfx;preset_.name=q.name;preset_.rootNote=q.rootNote;preset_.lengthTicks=q.lengthTicks;preset_.secondsPerTick=q.secondsPerTick;for(const auto &e:q.events)preset_.events.push_back({e.tick,e.lane,e.note,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope});}
-        preset_.tone = std::clamp(tone, 0, 18);preset_.volume=settings_.volume;preset_.effect=settings_.effect;preset_.expression=settings_.expression;preset_.pan=settings_.pan;preset_.envelope=settings_.envelope;
+        preset_.customVolumeGain = float(settings_.customVolume) / RasterSettings::defaultVolume;
+        preset_.tone = std::clamp(tone, 0, 18);preset_.volume=settings_.volume;preset_.effect=settings_.effect;preset_.expression=settings_.expression;preset_.pan=float(settings_.pan);preset_.envelope=settings_.envelope;
     }
     void setTransport(double bpm,double,int,int,bool,bool,double,double) override {if(settings_.followTempo){bpm_=bpm;engine_.setTiming(bpm_,settings_.bars);}}
     void setTempoIncrement(double value) override {if(settings_.followTempo)engine_.setTiming(bpm_,settings_.bars,value);}
     bool noteOn(std::uint64_t id, double hz, double v) override { return engine_.noteOn(id, hz, float(v), preset_); }
     void noteOff(std::uint64_t id) override { engine_.noteOff(id); }
     void setPitch(std::uint64_t id, double hz) override { engine_.setPitch(id, hz); }
+    void setNoteVolume(std::uint64_t id, double value) override { engine_.setNoteVolume(id, float(value)); }
     bool supportsLivePitch() const override {return true;}
     bool isNoteHeld(std::uint64_t id) const override {return engine_.isNoteHeld(id);}
     void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override { engine_.releaseAllNotes(throughId); }

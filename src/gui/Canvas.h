@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -58,8 +59,14 @@ class Font;
 struct Glyph;
 struct PreparedText;
 struct PreparedGeometry;
+struct Texture {
+    Texture(int width, int height, std::vector<std::uint32_t> pixels);
+    int width, height;
+    std::vector<std::uint32_t> pixels;
+    std::uint64_t fingerprint;
+};
 struct DrawCmd {
-    enum Type : std::uint8_t {Fill, Gradient, RoundFill, RoundGradient, RoundStroke, Line, Polyline, Circle, Ring, Arc, Triangle, Text, Mask, Image};
+    enum Type : std::uint8_t {Fill, Gradient, RoundFill, RoundGradient, RoundStroke, Line, Polyline, Circle, Ring, Arc, Triangle, Text, Mask, Image, TextureImage};
     Type type = Fill;
     std::uint8_t align = 0;
     std::uint16_t fontSize = 12;
@@ -70,6 +77,12 @@ struct DrawCmd {
 };
 DrawCmd scaleDrawCommand(DrawCmd,float);
 bool canFuseRoundCommands(const DrawCmd &,const DrawCmd &);
+struct BackdropBlur {
+    Rect area;
+    float radius = 0;
+    explicit operator bool() const {return radius > 0 && !area.empty();}
+};
+
 // Commands for one compositing layer.
 class DrawList {
   public:
@@ -101,6 +114,10 @@ class DrawList {
     void mask(Rect r, const std::uint8_t *coverage, int width, int height, Rgba c);
     // Opaque 32-bit pixels (0xAARRGGBB) scaled with nearest sampling.
     void image(Rect r, const std::uint32_t *pixels, int width, int height);
+    void blurBehind(Rect r, float radius) {backdrop_ = {r.intersect(clip()), radius};}
+    const BackdropBlur &backdrop() const {return backdrop_;}
+    void texture(Rect r, const std::shared_ptr<const Texture> &, float opacity = 1);
+    const Texture &textureAt(std::size_t index) const {return *textures_[index];}
 
     const std::vector<DrawCmd> &commands() const {return cmds_;}
     const std::string &textData() const {return text_;}
@@ -123,7 +140,9 @@ class DrawList {
     std::vector<Vec2> points_;
     std::vector<std::uint8_t> bytes_;
     std::vector<std::uint32_t> pixels_;
+    std::vector<std::shared_ptr<const Texture>> textures_;
     Rect bounds_{};
+    BackdropBlur backdrop_;
 };
 
 struct Surface {
@@ -140,6 +159,7 @@ class Renderer {
         : s_(surface), optimized_(optimized), firstRow_(firstRow), lastRow_(lastRow), readOnlyGlyphs_(readOnlyGlyphs), rowStep_(std::max(1,rowStep)) {}
     void clear(Rgba c);
     void render(const DrawList &list, float scale = 1,const PreparedText *layout=nullptr,const PreparedGeometry *geometry=nullptr);
+    void blurBackdrop(const BackdropBlur &, float scale);
     // Direct primitives; coordinates in pixels, clip in surface space.
     void fillRect(Rect r, Rgba c, const Rect &clip);
     void fillGradient(Rect r, Rgba top, Rgba bottom, const Rect &clip);
@@ -151,7 +171,7 @@ class Renderer {
     void triangle(Vec2 a, Vec2 b, Vec2 c, Rgba color, const Rect &clip);
     void text(Font &font, float x, float y, std::string_view utf8, Rgba c, int size, float maxWidth, const Rect &clip);
     void mask(Rect r, const std::uint8_t *coverage, int w, int h, Rgba c, const Rect &clip);
-    void image(Rect r, const std::uint32_t *pixels, int w, int h, const Rect &clip);
+    void image(Rect r, const std::uint32_t *pixels, int w, int h, const Rect &clip, float opacity = 1);
 
   private:
     struct Box {int x0, y0, x1, y1;};
@@ -165,6 +185,7 @@ class Renderer {
     int firstRow_,lastRow_;
     bool readOnlyGlyphs_;
     int rowStep_;
+    std::vector<Rgba> blurPixels_, blurScratch_;
     int firstOwnedRow(int y) const {const int offset=(y-firstRow_)%rowStep_;return offset?y+rowStep_-offset:y;}
 };
 // Decodes one UTF-8 code point and advances `i`; invalid bytes yield U+FFFD.

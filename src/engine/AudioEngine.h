@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include "engine/MixerAudioTap.h"
 #include "plugins/IsolatedDiagnostics.h"
 #include "plugins/PluginHost.h"
 #include "core/Model.h"
@@ -60,7 +61,7 @@ struct PlaybackEvent {
     std::size_t channel = 0;
     bool pitch = false;
     double elapsedSeconds = 0;
-    unsigned expression=0; // 1 pressure, 2 brightness.
+    unsigned expression=0; // 1 pressure, 2 brightness, 3 volume.
     double expressionValue=0,pressure=-1,brightness=-1; // Negative held values mean absent.
     bool hasPitchHistory=false;
     std::int64_t pitchOriginFrame=0;
@@ -77,6 +78,7 @@ struct PlaybackEvent {
     std::optional<double> inputMasterCents; // Complete-Hz onset's separate manager component.
     bool mpeMember=false;
     bool tempoPitchFromIdentity=false;
+    double volume=-1; // Chase value; -1 leaves the voice at unity gain.
     NotePlaybackHistory historyAt(std::uint64_t at,double rate) const noexcept {
         if(!hasPitchHistory){const auto age=elapsedSeconds+double(at-frame)/rate;return {age,hz*age,sampleOffsetSeconds};}
         return {(double(at)-double(pitchOriginFrame))/rate,frequencySeconds+hz*(double(at)-double(pitchAnchorFrame))/rate,sampleOffsetSeconds};
@@ -86,6 +88,7 @@ struct PlaybackEvent {
 struct CompiledAutomation {
     struct Point {
         double frame, value, beat=0;
+        AutomationShape shape = AutomationShape::Inherit;
         bool operator==(const Point &) const = default;
     };
     bool step = false;
@@ -143,10 +146,13 @@ struct RenderPlan {
     std::shared_ptr<const CompiledPluginSysEx> pluginSysEx;
     std::array<std::array<CompiledAutomation, 2>, 32> automation;
     CompiledAutomation masterAutomation;
+    std::array<std::array<CompiledAutomation,2>,33> mixerAutomation;
     struct PluginCurve {std::size_t channel;std::uint32_t parameter;CompiledAutomation curve;std::size_t bus=SIZE_MAX,slot=SIZE_MAX;std::uint32_t latencyOffset=0;bool isEffect() const {return bus!=SIZE_MAX;}bool operator==(const PluginCurve &)const=default;};
     std::vector<PluginCurve> pluginAutomation;
     struct EqCurve {EqAutomationTarget target;CompiledAutomation curve;std::uint32_t latencyOffset=0;};
     std::vector<EqCurve> eqAutomation;
+    struct BuiltinEffectCurve {BuiltinEffectTarget target;CompiledAutomation curve;std::uint32_t latencyOffset=0;};
+    std::vector<BuiltinEffectCurve> builtinEffectAutomation;
     std::vector<std::uint64_t> pluginAutomationFrames; // Sorted unique point boundaries.
     std::uint64_t length = 0;
     double gain = .7, bpm = 120;
@@ -183,6 +189,7 @@ struct PlaybackBindings {
     std::vector<Plugin> plugins;
     std::vector<Plugin> availableEffects;
     std::vector<Eq> eq;
+    std::array<std::uint32_t,33> builtinEffectLatency{};
 };
 struct Sf2LoopDirectEdits {
     static constexpr std::size_t capacity=128;
@@ -315,7 +322,7 @@ struct PlaybackPlanUpdate {
         std::uint64_t end=0;
         std::size_t onIndex=SIZE_MAX,offIndex=SIZE_MAX;
         std::vector<MidiGatePoint> gates;
-        std::array<std::vector<PlaybackEvent>,3> values; // Pitch, pressure, brightness.
+        std::array<std::vector<PlaybackEvent>,4> values; // Pitch, pressure, brightness, volume.
         double valueAt(unsigned lane,std::uint64_t frame,double fallback) const noexcept;
         NotePlaybackHistory historyAt(std::uint64_t frame,double rate) const noexcept;
     };
@@ -486,6 +493,11 @@ bool onlyTempoMapChanged(const Document &,const Document &);
 bool compatiblePlaybackDocuments(const Document &,const Document &);
 bool compatiblePlaybackUpdate(const Document &,const Document &,bool native=false); // Also permits prepared zero-latency builtins.
 std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChange(const Document &,const Document &,const PlaybackCompileContext &,bool loopBoundary=false,const PlaybackCancellation & = {});
+// A newly inserted instrument or effect whose isolated worker has already loaded.
+struct InitialGraphPlugin {
+    std::string id;
+    std::unique_ptr<IInstrument> source;
+};
 class AudioEngine {
     std::vector<std::unique_ptr<IInstrument>> instruments_;
     std::unique_ptr<LivePluginProgramInput> livePrograms_;
@@ -523,6 +535,7 @@ class AudioEngine {
     std::array<std::unique_ptr<RestartStandby>,2> surgeRestartStandbys_; // Loaded only when preparing a larger isolated graph.
     std::chrono::steady_clock::time_point restartStandbyDeadline_{};
     bool reserveSecondRestartWorker_=false;
+    std::size_t restartStandbyPrimeTarget_=0; // One-time reserve refill after a preloaded insert.
     struct DirectVst3RestartReserve {
         std::filesystem::path path;
         int index=0;
@@ -668,7 +681,7 @@ class AudioEngine {
     std::array<std::array<EffectAutomationReads,8>,33> effectAutomationReads_;
     EffectAutomationParameter *effectAutomationParameter(std::size_t bus,std::size_t slot,std::uint32_t parameter) noexcept;
     void restoreEffectAutomationParameter(PlaybackPlanUpdate::EffectRestore &) noexcept;
-    std::array<std::array<std::atomic<bool>,9>,33> eqAutomationReads_{};
+    std::array<std::array<std::atomic<bool>,maxEqBands * 3>,33> eqAutomationReads_{};
     std::array<std::uint32_t,33> eqInputLatency_{};
     using PlanUpdate=PlaybackPlanUpdate;
     std::shared_ptr<const PlaybackBindings> playbackBindings_;
@@ -810,6 +823,7 @@ class AudioEngine {
     std::atomic<float> masterGain_{.7f};
     std::size_t busCount_ = 0;
     double sampleRate_ = 48000;
+    MixerAudioTap mixerTap_;
     std::array<BusEffects, 33> busEffects_;
     struct PreviewEvent {
         std::uint64_t id = 0;
@@ -822,7 +836,7 @@ class AudioEngine {
         std::uint64_t parameterEpoch=0; // Input epoch for 7; playback generation for 14/15.
         double memberValue=-1; // Separate raw member expression for actual MPE receivers.
         std::uint64_t midiIngressSequence=0; // Audio-owned queue order, independent of driver time.
-        std::uint64_t midiTargetNs=0; // Lead-adjusted driver time before note gate ordering.
+        std::uint64_t midiTargetNs=0; // Lead-adjusted driver time before MIDI ordering.
         bool mpeMember=false;
     };
     std::unique_ptr<std::array<PreviewEvent,256>> previewQueue_=std::make_unique<std::array<PreviewEvent,256>>();
@@ -853,9 +867,10 @@ class AudioEngine {
         MidiPerformance performance;
         std::array<double,128> keyHz{};
         std::array<std::uint64_t,16*128> lastGateNs{}; // Audio owner, one entry per wire channel and key.
+        std::array<std::uint64_t,16> lastChannelControlNs{}, lastChannelGateNs{};
         std::size_t channel=0;
         std::uint64_t leadNs=0,ingressSequence=0;
-        std::atomic<bool> cancel{false},failed{false},blocked{false};
+        std::atomic<bool> cancel{false},failed{false},blocked{false},receiveExpression{true};
         std::atomic<std::uint64_t> received{0},dispatched{0},late{0},maxLatenessNs{0},rejectedNotes{0};
         void clearTiming() noexcept {received=0;dispatched=0;late=0;maxLatenessNs=0;rejectedNotes=0;} // Producer detached, audio stopped.
     };
@@ -892,6 +907,10 @@ class AudioEngine {
     std::atomic<bool> midiLoopPublicationAllowed_{true};
     std::atomic<std::uint64_t> displayedPosition_{0};
     std::atomic<float> peak_{0};
+    std::uint32_t renderingTracks_=0; // Audio owner, accumulated across callback segments.
+    std::atomic<unsigned> processingTracks_{0};
+    std::array<float,32> callbackChannelPeaks_{};
+    std::array<std::atomic<float>,32> channelPeaks_{};
     // Bit 0 is the active mode. Explicit controls advance the other bits so
     // a prepared range can only arm playback if no newer control supersedes it.
     std::atomic<std::uint64_t> loopMode_{0};
@@ -901,6 +920,7 @@ class AudioEngine {
     void claimObservedSourceQuiescence(std::uint32_t retiringRestartMask=0) noexcept;
     bool beginRequestedSourceQuiescence() noexcept;
     void allowRestartPreflight(bool nativeStopAvailable) noexcept;
+    void publishChannelPeaks(std::uint32_t frames) noexcept;
     void processAt(float *,std::uint32_t,std::uint64_t,PreviewClockBlock={},bool deferTimedUpdate=false) noexcept;
     MidiRecordingClock midiClock_;
     // Fixed history allocated once before processing; do not inflate stack-resident engines.
@@ -947,7 +967,10 @@ class AudioEngine {
                  const std::filesystem::path &workerExecutable={},std::uint32_t bridgeFrames=512,
                  bool protectDirectVst3Playback=false,
                  std::uint32_t directVst3ProtectionFrames=directVst3PlaybackProtectionFrames,
-                 bool deferDirectVst3RestartOpening=false);
+                 bool deferDirectVst3RestartOpening=false,
+                 std::unique_ptr<IInstrument> preloadedSf2 = {}, InitialGraphPlugin initialPlugin = {},
+                 std::span<InitialGraphPlugin> projectSources = {});
+    void prepareInputOrigins(); // Control owner, with the device stopped.
     void process(float *, std::uint32_t frames) noexcept;
     // Single audio owner. Input remains valid only for this call; dry capture is upstream.
     void processInputAt(const float *input,unsigned channels,float *output,std::uint32_t frames,
@@ -971,14 +994,24 @@ class AudioEngine {
     bool finished() const {
         return finished_.load(std::memory_order_relaxed);
     }
+    unsigned processingTracks() const noexcept {return processingTracks_.load(std::memory_order_relaxed);}
+    float channelPeak(std::size_t index) const noexcept {
+        return index<channelPeaks_.size()?channelPeaks_[index].load(std::memory_order_relaxed):0.f;
+    }
     float peak() const {
         return peak_.load(std::memory_order_relaxed);
     }
     void reset();
+    static bool sameStoppedPlaybackGraph(const Document &,const Document &);
+    bool playbackTimingMatches(double rate,std::uint32_t bridgeFrames) const noexcept {
+        return sampleRate_==rate && sourceBridgeFrames_==bridgeFrames;
+    }
+    bool refreshStoppedPlayback(const Document &before,const Document &after); // After reset, before seek.
     std::vector<ProgramRestartEdits> captureProgramRestartEdits() const; // Device stopped, before reset.
     void restoreProgramRestartEdits(std::span<const ProgramRestartEdits>); // Device stopped, after seek.
     void releasePrepared(); // Owner thread, audio device stopped; retain document state externally.
-    void seek(std::uint64_t frame,unsigned openingFrames=256); // Device must be stopped.
+    enum class SeekState { Reset, AlreadyReset };
+    void seek(std::uint64_t frame,unsigned openingFrames=256,SeekState state=SeekState::Reset); // Device must be stopped.
     void updateMix(const Document &);
     void captureStates(Document &,bool preserveRestartRoutes=false,const PluginRestartRequests *requests=nullptr,
                        bool requireStableGraph=false,std::uint32_t *changedLayouts=nullptr);
@@ -1102,6 +1135,9 @@ class AudioEngine {
     bool pluginInputPrimed(std::size_t channel)const noexcept{return liveProgramsPrimed_ && liveProgramsChannel_==channel && livePrograms_ && livePrograms_->accepting();}
     std::span<const std::uint8_t> acceptedPluginInputHistory()const noexcept{return liveHistoryAccepted_;}
     bool enqueueMidiInput(const MidiStampedMessage &) noexcept; // Independent driver producer.
+    void setMidiExpressionInput(bool receive) noexcept {
+        realtimeMidi_->receiveExpression.store(receive,std::memory_order_relaxed);
+    }
     bool invalidatePluginInputHistory(std::size_t channel,const char *reason); // Control owner; callback performs scoped cancellation.
     void cancelMidiInput() noexcept {realtimeMidi_->cancel.store(true,std::memory_order_release);}
     bool takeMidiInputFailure() noexcept {return realtimeMidi_->failed.exchange(false,std::memory_order_acq_rel);}
@@ -1128,6 +1164,8 @@ class AudioEngine {
         auditionOnly_.store(value, std::memory_order_relaxed);
     }
 
+    void selectMixerTap(unsigned bus, MixerTapPoint point = MixerTapPoint::Eq) noexcept {mixerTap_.select(bus, point);}
+    bool mixerTapSamples(MixerAudioTap::Stereo &out) const noexcept {return mixerTap_.read(out);}
     bool hasPreparedReverb(std::size_t i) const noexcept {return i<busCount_ && busEffects_[i].hasPreparedReverb();}
     bool hasPreparedLimiter(std::size_t i) const noexcept {return i<busCount_ && busEffects_[i].hasPreparedLimiter();}
     bool canUpdateLimiterLookahead(std::size_t bus,double ms) const noexcept {return bus<busCount_ && busEffects_[bus].canUpdateLimiterLookahead(ms);}

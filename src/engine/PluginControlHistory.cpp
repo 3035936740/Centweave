@@ -9,6 +9,8 @@ static PluginSourceControlHistory compileControlHistory(const Document &d,std::s
         unsigned cycle,std::string_view channelId,const PluginControlBoundary &boundary,
         const std::filesystem::path &root,double rate,const std::filesystem::path &worker,
         std::uint32_t bridgeFrames,const PlaybackCancellation &cancel,bool plugin){
+    if(auto projected=projectClipPlayback(d))
+        return compileControlHistory(*projected,clipId,cycle,channelId,boundary,root,rate,worker,bridgeFrames,cancel,plugin);
     cancel.check();validate(d);cancel.check();
     if(!std::isfinite(rate) || rate<=0 || rate>768000)throw std::runtime_error("Invalid plugin history sample rate");
     const auto clip=std::find_if(d.clips.begin(),d.clips.end(),[&](const auto &c){return c.id==clipId;});
@@ -38,7 +40,7 @@ static PluginSourceControlHistory compileControlHistory(const Document &d,std::s
         bool anchored()const{return order() && (cc?cc->orderAt==cc->at:sysex->orderAt==sysex->at);}
     };
     std::vector<Ref> refs;
-    auto inScope=[&](const auto &e){return (clip->channelId.empty()?e.channelId:clip->channelId)==channelId;};
+    auto inScope=[&](const auto &e){return clip->includesChannel(e.channelId) && (clip->channelId.empty()?e.channelId:clip->channelId)==channelId;};
     auto inRange=[&](double beat){return beat<end && (beat<at || (beat==at && (boundary.inclusive || !boundary.eventId.empty())));};
     for(const auto &e:pattern->midiControls){cancel.check();if(!e.consumed && inScope(e) && inRange(e.at.value()))refs.push_back({&e});}
     for(const auto &e:pattern->midiSysEx){cancel.check();if(inScope(e) && inRange(e.at.value()))refs.push_back({nullptr,&e});}

@@ -8,11 +8,16 @@ std::string assetKind(const std::filesystem::path &path) {
     auto ext = pathToUtf8(path.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
-    if (ext == ".wav")
+    if (ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".aif" || ext == ".aiff")
         return "sampler";
     if (ext == ".sf2")
         return "sf2";
     return {};
+}
+bool isMidiFile(const std::filesystem::path &path) {
+    auto extension = pathToUtf8(path.extension());
+    std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) {return char(std::tolower(c));});
+    return extension == ".mid" || extension == ".midi";
 }
 std::vector<AssetEntry> listAssets(const std::filesystem::path &root) {
     std::vector<AssetEntry> entries;
@@ -21,7 +26,7 @@ std::vector<AssetEntry> listAssets(const std::filesystem::path &root) {
         bool dir = item.is_directory(error);
         if (error)
             continue;
-        if (dir || (!assetKind(item.path()).empty() && item.is_regular_file(error)))
+        if (dir || ((isMidiFile(item.path()) || !assetKind(item.path()).empty()) && item.is_regular_file(error)))
             entries.push_back({item.path(), dir});
     }
     std::sort(entries.begin(), entries.end(), [](auto &a, auto &b) {
@@ -36,7 +41,7 @@ std::size_t setAsset(Document &next, const std::filesystem::path &file,
                      std::optional<std::size_t> replace) {
     auto kind = assetKind(file);
     if (kind.empty() || !std::filesystem::is_regular_file(file))
-        throw std::invalid_argument("Select an existing WAV or SF2 file");
+        throw std::invalid_argument("Select an existing audio or SF2 file");
     std::size_t index = replace ? *replace : next.channels.size();
     if (replace && index >= next.channels.size())
         throw std::invalid_argument("Instrument channel no longer exists");
@@ -53,6 +58,7 @@ std::size_t setAsset(Document &next, const std::filesystem::path &file,
     auto &channel = next.channels[index];
     channel.asset = pathToUtf8(std::filesystem::absolute(file));
     channel.kind = kind;
+    if(kind!="sf2")channel.sf2Tone={};
     channel.recordedTakes.reset();
     channel.pluginState.clear();channel.pluginOutputRoutes.clear();channel.pluginOutputIds.clear();channel.vst3OutputIdentities.clear();
     channel.name = pathToUtf8(file.stem());
@@ -73,7 +79,7 @@ std::size_t assignAsset(Document &document, const std::filesystem::path &file,
 }
 std::size_t appendAssets(Document &document, std::span<const std::filesystem::path> files) {
     if (files.empty())
-        throw std::invalid_argument("Select an existing WAV or SF2 file");
+        throw std::invalid_argument("Select an existing audio or SF2 file");
     auto next = document;
     for (const auto &file : files)
         setAsset(next, file, std::nullopt);

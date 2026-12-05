@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "instruments/sf2/Sf2AssetIdentity.h"
+#include <algorithm>
+#include <array>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -39,6 +41,19 @@ Sf2AssetIdentity identifySf2Asset(const std::filesystem::path &path){
     candidates.push_back(content);return content;
 }
 bool matchesSf2Asset(const std::filesystem::path &path,const Sf2AssetIdentity &identity){
-    return identity && read(path)==identity->bytes;
+    if(!identity || std::filesystem::file_size(path)!=identity->bytes.size())return false;
+    std::ifstream stream(path,std::ios::binary);
+    if(!stream)throw std::runtime_error("Cannot read SoundFont contents");
+    // The snapshot already owns the bank. Compare it in chunks while FluidSynth
+    // is loaded, so a large SoundFont never needs a second whole-file buffer here.
+    std::array<char,64*1024> block;
+    for(std::size_t offset=0;offset<identity->bytes.size();){
+        const auto count=std::min(block.size(),identity->bytes.size()-offset);
+        if(!stream.read(block.data(),static_cast<std::streamsize>(count)))
+            throw std::runtime_error("SoundFont changed or failed while reading contents");
+        if(!std::equal(block.data(),block.data()+count,identity->bytes.data()+offset))return false;
+        offset+=count;
+    }
+    return stream.peek()==std::char_traits<char>::eof() && !stream.bad();
 }
 }

@@ -8,17 +8,19 @@
 #include <cstdint>
 #include <type_traits>
 namespace cw::worker {
-inline constexpr std::uint32_t protocolVersion=66; // Share global-bend-only note support.
+inline constexpr std::uint32_t protocolVersion=72; // Legacy RasterTone tuning status.
 inline constexpr std::uint32_t activatedLatencySnapshot=2;
 inline constexpr std::int64_t unsetTransportSample=INT64_MIN;
 constexpr std::int64_t transportSampleAt(std::int64_t start,unsigned offset) noexcept {
     return start==unsetTransportSample ? unsetTransportSample : start+offset;
 }
 inline constexpr std::uint32_t mpeDamperMembersFlag=64, mpeDeferredPedalsFlag=128;
-inline constexpr std::uint32_t mpeSostenutoMembersFlag=256, globalPitchBendOnlyFlag=512, allExpressionFlags=1023;
+inline constexpr std::uint32_t mpeSostenutoMembersFlag=256, globalPitchBendOnlyFlag=512,
+                               sharedMidiPitchBendFlag=1024, rasterToneLegacyPitchFlag=2048, allExpressionFlags=4095;
 inline constexpr std::uint32_t restoreInlineState=24,enableDeferredClapRestart=25,confirmReplayControls=26,deferEditorParameter=29;
 inline constexpr std::uint32_t refreshStoppedKeepingPorts=28;
 enum class RestartNotification : std::uint32_t {None, Suspend, KeepPlaying};
+enum class EditorOpenState : std::uint32_t {Idle,Requested,Opening,Opened,Failed,Cancelled,CloseRequested};
 inline constexpr std::size_t maxOutputBuses=32;
 // Types: 1 On, 2 Off, 3 Pitch, 4 Panic, 5 automation, 6 pressure, 7 brightness,
 // 8 GUI parameter (id/value in id/hz, serial>0),
@@ -30,8 +32,13 @@ inline constexpr std::size_t maxOutputBuses=32;
 // 14 additive MPE zone master pitch (cents in hz, id/velocity/serial zero).
 // 15/16 manager pressure/brightness (normalized value in hz, id/velocity/serial zero).
 struct NoteEvent {std::uint64_t id=0;std::uint32_t type=0,offset=0;double hz=440,velocity=.8;std::uint64_t serial=0;};
-struct Parameter {std::uint32_t id=0;double value=0;std::array<char,256> name{};std::uint32_t automation=0;}; // Bits 0-3: automatable, program selector, hidden, read-only.
-struct ParameterPresentation {std::uint64_t epoch=0;std::uint32_t id=0,hidden=0;std::array<char,256> name{};};
+struct Parameter {std::uint32_t id=0;double value=0,defaultValue=-1;std::array<char,256> name{};std::uint32_t automation=0;}; // Bits 0-3: automatable, program selector, hidden, read-only.
+struct ParameterPresentation {
+    std::uint64_t epoch=0;
+    std::uint32_t id=0,hidden=0;
+    double sampledValue=-1; // -1 carries a name/visibility change.
+    std::array<char,256> name{};
+};
 struct OutputBus {std::uint32_t id=0,channels=0,main=0,stableId=0;std::array<char,512> name{};};
 struct AudioConfiguration {
     std::uint32_t id=0,inputs=0,outputs=0;
@@ -95,12 +102,17 @@ struct Wire {
     // Worker GUI producer -> parent GUI consumer. Never reset with audio replies.
     // Heads use atomic_ref acquire/release; slots are immutable until consumed.
     std::uint64_t presentationEpoch=0;
-    alignas(4) std::uint32_t presentationWrite=0,presentationRead=0;
+    alignas(4) std::uint32_t presentationWrite=0,presentationRead=0,displayRefreshRequested=0;
     std::array<ParameterPresentation,128> presentation{};
     // Independent GUI-only SPSC snapshots. The audio transport never touches these slots.
     std::uint64_t portNameEpoch=0;
     alignas(4) std::uint32_t portNameWrite=0,portNameRead=0;
     std::array<PortNames,2> portNames{};
+    // Parent GUI and worker GUI only. A release-store of Requested publishes
+    // the HWND before the worker claims the request. Audio never reads this.
+    alignas(4) EditorOpenState editorOpenState=EditorOpenState::Idle;
+    std::uint64_t asyncEditorOwner=0;
+    std::array<char,256> editorOpenError{};
     std::uint32_t stateBytes=0,stateOffset=0,chunkBytes=0,initialState=0,restartSnapshot=0;
     std::uint32_t announcedRestartLatency=UINT32_MAX;
     std::array<char,65536> stateChunk{};
@@ -117,7 +129,7 @@ struct Wire {
     std::array<AudioConfiguration,pluginAudioConfigurationCapacity> audioConfigurations{};
 };
 static_assert(std::is_standard_layout_v<Wire> && std::is_trivially_copyable_v<Wire>);
-static_assert(sizeof(NoteEvent)==40 && sizeof(Parameter)==280);
+static_assert(sizeof(NoteEvent)==40 && sizeof(Parameter)==288);
 static_assert(sizeof(RenderRequest)<sizeof(Wire)/4);
 template<class Block>
 inline MidiSysExView sysExView(const Block &w,const NoteEvent &event) noexcept {

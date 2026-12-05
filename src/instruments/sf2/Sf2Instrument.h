@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "instruments/IInstrument.h"
+#include "core/Sf2ToneSettings.h"
 #include "instruments/sf2/Sf2AssetIdentity.h"
 #include <array>
 #include <algorithm>
@@ -35,6 +36,7 @@ class Sf2Instrument final : public IInstrument {
         int onsetVelocity=0,onsetBank=0,onsetPreset=0;
         float onsetCoarse=0,onsetFine=0;
         int onsetVoiceCount=0;
+        double noteVolume=1.;
     };
     struct Controller {MidiControlAddress address{};std::uint64_t generation=0;bool active=false;int bank=0,program=0;std::int64_t pressureReset=INT64_MIN,brightnessReset=INT64_MIN;int masterPressure=-1,masterBrightness=-1;};
     struct PendingRestore {Slot restored;const Slot *from=nullptr;Sf2Instrument *source=nullptr;std::size_t sourceChannel=0,channel=0,replacedChannel=SIZE_MAX;bool fadeRequested=false,historicalTail=false;};
@@ -46,6 +48,8 @@ class Sf2Instrument final : public IInstrument {
     std::uint64_t controllerGeneration_=0;
     std::atomic<bool> controllerError_{false};
     double sampleRate_;
+    Sf2ToneSettings tone_;
+    void applyTone(int channel, int baseline = -1) noexcept;
     int soundFontId_=0,defaultBank_=0,defaultProgram_=0;
     std::vector<std::pair<int,int>> presets_;
     std::vector<std::uint8_t> defaultMidiState_;
@@ -96,7 +100,7 @@ class Sf2Instrument final : public IInstrument {
     bool controlChangeImpl(MidiControlAddress,unsigned,unsigned,bool);
 
   public:
-    Sf2Instrument(const std::filesystem::path &, double sampleRate, int bank = 0, int preset = 0);
+    Sf2Instrument(const std::filesystem::path &, double sampleRate, int bank = 0, int preset = 0, const Sf2ToneSettings &tone = {});
     ~Sf2Instrument() override;
     Sf2Instrument(const Sf2Instrument &) = delete;
     Sf2Instrument &operator=(const Sf2Instrument &) = delete;
@@ -205,6 +209,8 @@ class Sf2Instrument final : public IInstrument {
     bool supportsBrightness() const override {return true;}
     bool setPressure(std::uint64_t,double) override;
     bool setBrightness(std::uint64_t,double) override;
+    void setNoteVolume(std::uint64_t,double) override;
+    void applyNoteVolume(std::size_t) noexcept;
     bool isNoteHeld(std::uint64_t) const override;
     void noteOff(std::uint64_t id) override;
     void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override;

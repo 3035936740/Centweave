@@ -39,10 +39,8 @@ Rect Form::inlineItem(float w, float h) {
     inlineX_ = area_.x + w + 6;
     return last_;
 }
-Rect Form::control(float h) {
-    const Rect r = row(h);
-    g_.label({r.x, r.y, labelWidth_ - 8, r.h}, shown(std::string_view{}), 0);
-    return {r.x + labelWidth_, r.y, r.w - labelWidth_, r.h};
+Rect Form::controlRow(float h) {
+    return row(h).cutLeft(labelWidth_);
 }
 void Form::pushDisabled(bool disabled) {
     disabledStack_.push_back(disabled);
@@ -87,7 +85,8 @@ Rect Form::labeledRow(std::string_view label,float controlHeight,gui::Rgba color
     const Rect r=row(std::max(controlHeight,textHeight));
     if(wrap)g_.textWrapped({r.x,r.y,width,r.h},label,color);
     else g_.label({r.x,r.y,width,r.h},label,color);
-    return {r.x+labelWidth_,r.cy()-controlHeight*.5f,r.w-labelWidth_,controlHeight};
+    const Rect field=r.cutLeft(labelWidth_);
+    return {field.x,r.cy()-controlHeight*.5f,field.w,controlHeight};
 }
 void Form::separator() {g_.separator(row(6));}
 void Form::progress(float fraction, std::string_view s) {g_.progress(row(18), fraction, s);}
@@ -99,46 +98,46 @@ bool Form::smallButton(std::string_view label) {
     const float w = g_.font().measure(shown(label), g_.fontSize()) + 14;
     return g_.button(label, inlineItem(w, 20), gui::ButtonStyle::Normal, enabled());
 }
-bool Form::checkbox(std::string_view label, bool &value) {
+bool Form::checkbox(std::string_view label, bool &value, std::optional<bool> defaultValue) {
     const float w = g_.font().measure(shown(label), g_.fontSize()) + 26;
-    return g_.checkbox(label, inlineItem(w, 22), value, enabled());
+    return g_.checkbox(label, inlineItem(w, 22), value, enabled(), {}, {defaultValue});
 }
-bool Form::number(std::string_view label, double &value, double lo, double hi, double step, const char *format, std::string_view suffix) {
+bool Form::number(std::string_view label, double &value, double lo, double hi, double step, const char *format, std::string_view suffix, std::optional<double> defaultValue) {
     const Rect r=labeledRow(label,22,enabled()?g_.theme().text:g_.theme().textDisabled);
-    return g_.number(label,{r.x,r.y,std::min(180.f,r.w),r.h},value,lo,hi,step,format,enabled(),suffix);
+    return g_.number(label,stretchNumericFields_ ? r : r.takeLeft(180),value,lo,hi,step,format,enabled(),suffix,{defaultValue});
 }
-bool Form::integer(std::string_view label, int &value, int lo, int hi) {
+bool Form::integer(std::string_view label, int &value, int lo, int hi, std::optional<int> defaultValue) {
     const Rect r=labeledRow(label,22,enabled()?g_.theme().text:g_.theme().textDisabled);
-    return g_.integer(label,{r.x,r.y,std::min(120.f,r.w),r.h},value,lo,hi,enabled());
+    return g_.integer(label,stretchNumericFields_ ? r : r.takeLeft(120),value,lo,hi,enabled(),{},{defaultValue});
 }
-bool Form::slider(std::string_view label, double &value, double lo, double hi, const char *format) {
+bool Form::slider(std::string_view label, double &value, double lo, double hi, const char *format, std::optional<double> defaultValue) {
     const Rect r=labeledRow(label,20,enabled()?g_.theme().text:g_.theme().textDisabled);
-    return g_.slider(label,r,value,lo,hi,format,enabled());
+    return g_.slider(label,r,value,lo,hi,format,enabled(),false,{defaultValue});
 }
-bool Form::slider(std::string_view label, float &value, float lo, float hi, const char *format) {
+bool Form::slider(std::string_view label, float &value, float lo, float hi, const char *format, std::optional<double> defaultValue) {
     double v = value;
-    const bool changed = slider(label, v, lo, hi, format);
+    const bool changed = slider(label, v, lo, hi, format, defaultValue);
     value = float(v);
     return changed;
 }
-bool Form::combo(std::string_view label, int &index, const std::vector<std::string> &items) {
+bool Form::combo(std::string_view label, int &index, const std::vector<std::string> &items, std::optional<int> defaultIndex) {
     const Rect r=labeledRow(label,22,enabled()?g_.theme().text:g_.theme().textDisabled);
-    return g_.combo(label,r,index,std::span<const std::string>(items),enabled());
+    return g_.combo(label,r,index,std::span<const std::string>(items),enabled(),{},defaultIndex);
 }
-bool Form::beginCombo(std::string_view label, std::string_view preview) {
+bool Form::beginCombo(std::string_view label, std::string_view preview, float popupWidth) {
     const Rect r=labeledRow(label,22,enabled()?g_.theme().text:g_.theme().textDisabled);
-    return g_.beginCombo(label,r,preview,0,enabled());
+    return g_.beginCombo(label,r,preview,popupWidth,enabled());
 }
 bool Form::option(std::string_view label, bool selected) {
     if(g_.selectable(label, g_.menuRow(22), selected)) {g_.closePopup();return true;}
     return false;
 }
 void Form::endCombo() {g_.endCombo();}
-bool Form::textField(std::string_view label, std::string &text, std::string_view placeholder, bool commitOnEnter) {
+bool Form::textField(std::string_view label, std::string &text, std::string_view placeholder, bool commitOnEnter, std::optional<std::string_view> defaultText) {
     const auto visible = shown(label);
-    if(visible.empty())return g_.textField(label, row(24), text, placeholder, enabled(), commitOnEnter);
+    if(visible.empty())return g_.textField(label, row(24), text, placeholder, enabled(), commitOnEnter, defaultText);
     const Rect r=labeledRow(label,24,enabled()?g_.theme().text:g_.theme().textDisabled);
-    return g_.textField(label,r,text,placeholder,enabled(),commitOnEnter);
+    return g_.textField(label,r,text,placeholder,enabled(),commitOnEnter,defaultText);
 }
 bool Form::textArea(std::string &text, float height) {return g_.textArea("##area", row(height), text, enabled());}
 bool Form::selectable(std::string_view label, bool selected, gui::Icon icon) {return g_.selectable(label, row(22), selected, enabled(), icon);}

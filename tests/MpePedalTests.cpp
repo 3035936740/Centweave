@@ -373,6 +373,59 @@ static int preparedExpressionCases(const std::filesystem::path &host,const std::
  }
  return 0;
 }
+static int sharedMidiPitchCases(const std::filesystem::path &host,const std::filesystem::path &path){
+ const auto halfStep=std::exp2(50./1200);
+ const auto a=440*halfStep,e=440*std::exp2(7./12)*halfStep;
+ for(bool isolated:{false,true}){
+  auto source=isolated?makeRemotePlugin(host,path,48000,0,{}):makePlugin(path,48000,0,{});
+  check(source->supportsLivePitch() && source->usesSharedMidiPitchBend() && !source->supportsMpeMasterPitch(),
+        "Expected shared MIDI tuning on the plain MIDI fixture");
+  source->setOfflineRender(true);
+  const auto render=[&]{
+   std::vector<float> pcm(8192*2);
+   for(unsigned at=0;at<8192;at+=256)source->render(pcm.data()+2*at,256);
+   check(!source->takeProcessingError() && !source->takeRestartRequest(),"Shared MIDI rendering failed");
+   return pcm;
+  };
+  check(source->noteOnMidiChannel(1,440,1,1),"Centered MIDI note rejected");
+  check(std::abs(toneLevel(render(),440)-.1)<1e-6,"Centered MIDI note sounded at the wrong pitch");
+  source->noteOff(1);
+  check(source->noteOn(2,440,1),"Single MIDI note rejected");
+  source->setPitch(2,a);
+  check(std::abs(toneLevel(render(),a)-.1)<1e-6,"Single-note glide lost the half-semitone pitch");
+  source->noteOff(2);
+  check(source->noteOnMidiChannel(3,440,1,1),"Centered note on the other channel rejected");
+  check(std::abs(toneLevel(render(),440)-.1)<1e-6,"The other channel inherited a stale omni bend");
+  source->noteOff(3);
+  check(source->noteOn(4,a,1) && source->noteOnMidiChannel(5,e,1,1),"Two notes with the same bend were rejected");
+  check(!source->noteOn(6,440,1) && source->logicalVoices()==2,"A conflicting bend was admitted into the chord");
+  source->setPitch(4,440);
+  const auto chord=twoToneLevels(render(),a,e);
+  check(std::abs(chord[0]-.1)<1e-6 && std::abs(chord[1]-.1)<1e-6,"The chord lost its half-semitone pitch");
+  check(source->sendMidiCC({1,121,0}),"Reset All Controllers rejected");
+  const auto reset=twoToneLevels(render(),a,e);
+  check(std::abs(reset[0]-.1)<1e-6 && std::abs(reset[1]-.1)<1e-6,"Controller reset detuned held notes");
+  for(unsigned pedal:{64u,66u}){
+   check(source->sendMidiCC({0,pedal,127}),"Pedal down rejected");
+   source->noteOff(5);
+   source->setPitch(4,440);
+   check(!source->noteOn(6,440,1) && source->logicalVoices()==1,"A conflicting bend was admitted over a pedal tail");
+   const auto held=twoToneLevels(render(),a,e);
+   check(std::abs(held[0]-.1)<1e-6 && std::abs(held[1]-.1)<1e-6,"Pitch changed during the overlapping pedal tail");
+   check(source->sendMidiCC({0,pedal,0}),"Pedal release rejected");
+   source->setPitch(4,440);
+   check(std::abs(toneLevel(render(),440)-.1)<1e-6,"After pedal release the single voice could not bend again");
+   source->setPitch(4,a);
+   if(pedal==64)check(source->noteOnMidiChannel(5,e,1,1),"Same bend after pedal release rejected");
+  }
+  source->silence();
+  check(source->noteOn(7,440,1),"Centered note after panic rejected");
+  check(std::abs(toneLevel(render(),440)-.1)<1e-6,"Panic left a stale bend");
+  source->stopProcessing();
+  std::cout<<"PASS shared MIDI half-semitone pitch, chord, conflicting notes, channel reset, damper, sostenuto, and panic isolated="<<isolated<<'\n';
+ }
+ return 0;
+}
 static int manualMidiMpeCases(const std::filesystem::path &host,const std::filesystem::path &path){
  constexpr unsigned rate=48000,range=24;
  const auto quantized=[](double hz){
@@ -384,7 +437,7 @@ static int manualMidiMpeCases(const std::filesystem::path &host,const std::files
    return isolated?makeRemotePlugin(host,path,rate,0,state):makePlugin(path,rate,0,state);
   };
   auto source=create({});
-  check(!source->supportsMpeMasterPitch() && !source->supportsLivePitch() && source->midiNoteChannelMask()==0xffff,
+  check(!source->supportsMpeMasterPitch() && source->usesSharedMidiPitchBend() && source->midiNoteChannelMask()==0xffff,
         "Raw MIDI opt-in changed the automatic dialect");
   const MpeOutputConfig config{upper,2,range,true};
   check(source->configureMpeOutput(config) && source->supportsMpeMasterPitch(),"Explicit MIDI-MPE override rejected");
@@ -419,7 +472,7 @@ static int manualMidiMpeCases(const std::filesystem::path &host,const std::files
   const auto released=twoToneLevels(render(),quantized(430),quantized(448));
   check(released[0]<1e-6 && std::abs(released[1]-first[1])<1e-6,"MPE damper released the wrong voice");
   source->silence();render();source->stopProcessing();
-  check(source->configureMpeOutput({}) && !source->supportsMpeMasterPitch() && !source->supportsLivePitch(),
+  check(source->configureMpeOutput({}) && !source->supportsMpeMasterPitch() && source->usesSharedMidiPitchBend(),
         "Disabling the override did not restore ordinary MIDI");
 
   Document project;
@@ -491,7 +544,7 @@ static int dsynthMidiMpeCases(const std::filesystem::path &host,const std::files
    return isolated?makeRemotePlugin(host,path,rate,0,state):makePlugin(path,rate,0,state);
   };
   auto source=create({});
-  check(!source->supportsLivePitch() && source->midiNoteChannelMask()==0xffff,"dsynth did not select ordinary MIDI by default");
+  check(source->usesSharedMidiPitchBend() && source->midiNoteChannelMask()==0xffff,"dsynth did not select ordinary MIDI by default");
   configureDsynth(*source,expression);
   const MpeOutputConfig config{upper,expression?3u:2u,range,true};
   source=create(capturePluginState(*source));
@@ -972,6 +1025,15 @@ static int steinbergNoteExpression(const std::filesystem::path &host,const std::
               nearAmplitude(released[0],both[0]) && released[1]<both[1]*.06 && synth->isNoteHeld(1),
               "Steinberg Synth reset or release left stale expression on the other note");
         synth->noteOff(1);
+        const auto quarter=standardHz(72)*std::exp2(1./24);
+        const auto flat=standardHz(73);
+        check(synth->noteOn(3,quarter,.8) && synth->noteOn(4,flat,.8),
+              "Steinberg Synth rejected the quarter-tone and its adjacent semitone");
+        const auto onset=twoToneLevels(renderRealExpression(*synth,16384),quarter,flat);
+        check(onset[0]>.001 && onset[1]>.001,
+              "Steinberg Synth collapsed the quarter-tone and its adjacent semitone");
+        synth->noteOff(3);
+        synth->noteOff(4);
         synth->stopProcessing();
     }
     return 0;
@@ -1589,7 +1651,8 @@ static int realNativePitch(const std::filesystem::path &host,const std::filesyst
     constexpr double lower=430,upper=450,bent=467;
     for(bool isolated:{false,true})for(const auto firstBlock:{1u,128u}){
         auto source=isolated?makeRemotePlugin(host,path,48000,0,{}):makePlugin(path,48000,0,{});
-        check(source->supportsLivePitch() && !source->supportsMpeMasterPitch(),"Real pitch probe requires native note expression");
+        check(source->supportsLivePitch() && !source->supportsMpeMasterPitch() && !source->usesSharedMidiPitchBend(),
+              "Real pitch probe requires native note expression");
         source->setOfflineRender(true);
         auto render=[&](unsigned frames=12288,unsigned opening=128){
             const auto pcm=renderRealExpression(*source,frames,opening);
@@ -1627,6 +1690,99 @@ static int realNativePitch(const std::filesystem::path &host,const std::filesyst
         check(reversed[2]<shifted[2]*.1 && reversed[0]>shifted[0]*.7,
               "A damper pressed after Note Off captured the released note");
         source->noteOff(1);
+    }
+    return 0;
+}
+static int realPitchBoundary(const std::filesystem::path &host,const std::filesystem::path &path){
+    const auto natural=standardHz(72),flat=standardHz(73);
+    const auto quarter=natural*std::exp2(50./1200);
+    const auto above=natural*std::exp2(55./1200);
+    for(const bool isolated:{false,true}){
+        auto source=isolated?makeRemotePlugin(host,path,48000,0,{}):makePlugin(path,48000,0,{});
+        source->setOfflineRender(true);
+        const bool shared=source->usesSharedMidiPitchBend();
+        const bool nativeExpression=source->supportsLivePitch() && !shared;
+        if(path.stem()=="note-expression-synth")
+            configureSteinbergExpression(*source);
+        std::uint64_t id=0;
+        auto render=[&](std::initializer_list<double> notes){
+            source->silence();
+            for(const auto hz:notes)check(source->noteOn(++id,hz,.8),"Plugin rejected a C5 test note");
+            return renderRealExpression(*source,24000);
+        };
+        const auto a=render({quarter}),b=render({above}),c=render({flat});
+        const auto chord=[&]{
+            if(!shared)return render({above,flat});
+            source->silence();
+            check(source->noteOn(++id,above,.8),"Shared MIDI rejected the first note");
+            check(!source->noteOn(++id,flat,.8),"Shared MIDI admitted a conflicting note");
+            return renderRealExpression(*source,24000);
+        }();
+        const auto peak=[](std::span<const float> audio){
+            return std::abs(*std::ranges::max_element(audio,{},[](float value){return std::abs(value);}));
+        };
+        const auto amplitudes=[&](std::span<const float> pcm,std::array<double,3> pitches){
+            std::array<double,3> best{};
+            for(const double octave:{.5,1.,2.}){
+                auto hz=pitches;
+                for(auto &pitch:hz)pitch*=octave;
+                const auto values=threeToneLevels(pcm,hz,0,8192,true);
+                if(*std::ranges::max_element(values)>*std::ranges::max_element(best))best=values;
+            }
+            return best;
+        };
+        const auto at50=amplitudes(a,{natural,quarter,flat});
+        const auto at55=amplitudes(b,{natural,above,flat});
+        const auto at100=amplitudes(c,{natural,above,flat});
+        const auto together=amplitudes(chord,{natural,above,flat});
+        const bool audible=std::min({peak(a),peak(b),peak(c)})>1e-5f;
+        const bool distinct=at50[1]>std::max({.0001,at50[0]*2,at50[2]*2}) &&
+            at55[1]>std::max({.0001,at55[0]*2,at55[2]*2}) &&
+            at100[2]>std::max({.0001,at100[0]*2,at100[1]*2});
+        const bool independent=together[1]>at55[1]*.2 && together[2]>at100[2]*.2;
+        const bool conflictProtected=shared && together[1]>at55[1]*.2 && together[2]<together[1]*.25;
+        std::cout<<"REAL_PITCH_BOUNDARY "<<pathToUtf8(path.filename())<<" isolated="<<isolated
+                 <<" nativeExpression="<<nativeExpression<<" audible="<<audible
+                 <<" distinct="<<distinct<<" independent="<<(distinct && independent)
+                 <<" shared="<<shared<<" conflictProtected="<<conflictProtected;
+        for(const auto &row:{at50,at55,at100,together})
+            std::cout<<" levels="<<row[0]<<','<<row[1]<<','<<row[2];
+        std::cout<<'\n';
+        if(!isolated && path.extension()==".vst3"){
+            const auto assignments=vst3PitchBendAssignments(*source);
+            std::cout<<"VST3_PITCH_WHEEL "<<pathToUtf8(path.filename())<<" mapped=";
+            for(unsigned i=0;i<assignments.size();++i)
+                if(assignments[i])std::cout<<i<<':'<<*assignments[i]<<',';
+            const auto first=std::ranges::find_if(assignments,[](const auto &id){return id.has_value();});
+            if(first!=assignments.end()){
+                const auto other=std::find_if(first+1,assignments.end(),[&](const auto &id){return id && id!=*first;});
+                const auto channel=unsigned(first-assignments.begin());
+                const auto reference=standardHz(76);
+                auto bend=[&](double value){
+                    return source->setAutomationParameter(**first,value) || source->applyProjectParameter(**first,value).has_value();
+                };
+                source->silence();
+                renderRealExpression(*source,4096);
+                const bool setup=bend(.5) && source->noteOnMidiChannel(++id,natural,.8,channel) &&
+                    (other==assignments.end() || source->noteOnMidiChannel(++id,reference,.8,unsigned(other-assignments.begin())));
+                if(setup){
+                    const std::array<double,3> tones{natural,flat,reference};
+                    const auto neutral=amplitudes(renderRealExpression(*source,16384),tones);
+                    const bool applied=bend(.75);
+                    const auto bent=amplitudes(renderRealExpression(*source,16384),tones);
+                    const bool moved=applied && neutral[0]>.0001 && bent[1]>std::max({.0001,neutral[1]*2,bent[0]*2});
+                    const bool retained=other!=assignments.end() && neutral[2]>.0001 &&
+                        std::abs(bent[2]-neutral[2])<=neutral[2]*.25;
+                    std::cout<<" applied="<<applied<<" upOneSemitone="<<moved<<" secondVoiceUnchanged="<<(moved && retained)
+                             <<" neutral="<<neutral[0]<<','<<neutral[1]<<','<<neutral[2]
+                             <<" bent="<<bent[0]<<','<<bent[1]<<','<<bent[2];
+                }else std::cout<<" setup=0";
+            }
+            std::cout<<'\n';
+        }
+        source->stopProcessing();
+        if(nativeExpression)check(audible && distinct && independent,"Native pitch expression did not preserve the half-semitone boundary");
+        if(shared)check(audible && distinct && conflictProtected,"Shared MIDI did not preserve the pitched note and reject its conflict");
     }
     return 0;
 }
@@ -2055,7 +2211,7 @@ static int realDexedHostedMpe(const std::filesystem::path &host,const std::files
         auto seed=makePlugin(path,48000,0,raw);
         auto wrong=config;
         wrong.bendSemitones=range==96?95:range+1;
-        check(!seed->configureMpeOutput(wrong) && !seed->supportsLivePitch(),
+        check(!seed->configureMpeOutput(wrong) && seed->usesSharedMidiPitchBend() && !seed->supportsMpeMasterPitch(),
               "Dexed accepted a mismatched bend range or enabled MPE implicitly");
         check(seed->configureMpeOutput(config),"Dexed MPE settings rejected the verified native state");
         const auto saved=capturePluginState(*seed);
@@ -2255,7 +2411,7 @@ static int realDexedHostedMpe(const std::filesystem::path &host,const std::files
 
 static std::pair<std::vector<std::uint8_t>,unsigned> dexedMpeState(const std::filesystem::path &path) {
     auto source=makePlugin(path,48000,0,{});
-    check(!source->supportsLivePitch() && !source->supportsMpeMasterPitch() &&
+    check(source->usesSharedMidiPitchBend() && !source->supportsMpeMasterPitch() &&
           !source->supportsPressure() && !source->supportsBrightness(),
           "Dexed fixture no longer uses the generic MIDI route");
     auto state=source->saveState();
@@ -2805,7 +2961,8 @@ static int realSixSinesModulation(const std::filesystem::path &host,const std::f
             return isolated && !device?makeRemotePlugin(host,path,48000,0,state):makePlugin(path,48000,0,state);
         };
         auto source=create({});
-        check(source->supportsLivePitch() && !source->supportsMpeMasterPitch(),"Six Sines should start on its native dialect");
+        check(source->supportsLivePitch() && !source->supportsMpeMasterPitch() && !source->usesSharedMidiPitchBend(),
+              "Six Sines should start on its native dialect");
         // Activate the synth's own MPE mode in the version-pinned test state.
         const auto saved=source->saveState();
         std::string native(saved.begin(),saved.end());
@@ -3107,7 +3264,7 @@ static int exaktMemberPitch(const std::filesystem::path &host,const std::filesys
         auto plugin=makeClap(path,rate,0,raw);
         check(plugin && raw.descriptorId=="com.Sonicbits.Exakt" && raw.descriptorVersion=="v1.4.0" &&
               raw.inputs.size()==1 && raw.inputs[0].supportedDialects==2 && raw.selectedInput &&
-              raw.selectedInput->dialect==2 && !plugin->supportsLivePitch(),
+              raw.selectedInput->dialect==2 && plugin->usesSharedMidiPitchBend(),
               "Expected the unmodified Exakt v1.4.0 ordinary MIDI declaration");
     }
     bool passed=true;
@@ -3420,6 +3577,8 @@ int main(int argc,char **argv){try{
                                    argc==5?std::filesystem::absolute(pathFromUtf8(argv[4])):std::filesystem::path{});
  if(argc==4 && std::string_view(argv[3])=="--real-native-pitch")
      return realNativePitch(std::filesystem::absolute(pathFromUtf8(argv[1])),std::filesystem::absolute(pathFromUtf8(argv[2])));
+ if(argc==4 && std::string_view(argv[3])=="--real-pitch-boundary")
+     return realPitchBoundary(std::filesystem::absolute(pathFromUtf8(argv[1])),std::filesystem::absolute(pathFromUtf8(argv[2])));
  if(argc==5 && (std::string_view(argv[3])=="--project-combined" || std::string_view(argv[3])=="--project-combined-native")){
   const auto host=std::filesystem::absolute(pathFromUtf8(argv[1])),path=std::filesystem::absolute(pathFromUtf8(argv[2])),output=std::filesystem::absolute(pathFromUtf8(argv[4]));
   const bool native=std::string_view(argv[3])=="--project-combined-native";
@@ -3441,6 +3600,7 @@ int main(int argc,char **argv){try{
  if(argc==4 && std::string_view(argv[3])=="--input")return inputMasterCases(std::filesystem::absolute(pathFromUtf8(argv[1])),std::filesystem::absolute(pathFromUtf8(argv[2])));
  if(argc==5 && std::string_view(argv[3])=="--zones")return zoneCases(std::filesystem::absolute(pathFromUtf8(argv[1])),std::filesystem::absolute(pathFromUtf8(argv[2])),std::filesystem::absolute(pathFromUtf8(argv[4])));
  if(argc==4 && std::string_view(argv[3])=="--plain-midi-mpe")return manualMidiMpeCases(std::filesystem::absolute(pathFromUtf8(argv[1])),std::filesystem::absolute(pathFromUtf8(argv[2])));
+ if(argc==4 && std::string_view(argv[3])=="--shared-midi-pitch")return sharedMidiPitchCases(std::filesystem::absolute(pathFromUtf8(argv[1])),std::filesystem::absolute(pathFromUtf8(argv[2])));
  if(argc==4 && (std::string_view(argv[3])=="--dsynth-midi-mpe" || std::string_view(argv[3])=="--dsynth-midi-mpe-expression"))
   return dsynthMidiMpeCases(std::filesystem::absolute(pathFromUtf8(argv[1])),std::filesystem::absolute(pathFromUtf8(argv[2])),
                             std::string_view(argv[3])=="--dsynth-midi-mpe-expression");

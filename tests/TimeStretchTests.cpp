@@ -3,6 +3,7 @@
 #include "analysis/Spectrum.h"
 #include "project/PartStretch.h"
 #include "project/ProjectIO.h"
+#include "engine/AudioEngine.h"
 #include <sndfile.h>
 #include <algorithm>
 #include <array>
@@ -53,10 +54,78 @@ double frequency(const std::vector<float> &data,int channel,int channels){
  const auto peak=std::max_element(spectrum.peaks.begin(),spectrum.peaks.end(),[](const auto &a,const auto &b){return a.db<b.db;});
  std::cout<<"crossingHz="<<crossingHz<<" spectralHz="<<peak->hz<<' ';return peak->hz;
 }
+void checkClipSlices(const std::filesystem::path &root){
+ using namespace cw;
+ Document original;
+ auto &source=original.channels.front();source.kind="sampler";source.asset="sample.wav";
+ auto &pattern=original.patterns.front();
+ pattern.notes.push_back({newId(),Beat{},Beat(7),Pitch{},1,source.id});
+ pattern.notes.front().sampleOffsetSeconds=.125;
+ pattern.midiControls.push_back({newId(),Beat(2),source.id,0,64,127});
+ auto &clip=original.clips.front();
+ clip.start=Beat(2);clip.length=Beat(9);clip.sourceOffset=Beat(1);clip.repeat=true;
+ clip.channelId=source.id;clip.channelScoped=true;clip.audioSource=true;
+ const auto plan=compilePlayback(original,48000);
+ auto [left,right]=sliceClip(clip,Beat(9,2));
+ check(left.id==clip.id && left.length==Beat(5,2) && right.length==Beat(13,2),"Incorrect split position or lengths");
+ check(right.repeatPhase==Beat(5,2) && right.sourceOffset==Beat(1) && right.audioSource && right.channelScoped,
+       "Slice lost loop phase, source offset or channel binding");
+ auto cut=original;cut.clips={left,right};
+ const auto joined=projectClipPlayback(cut);
+ check(joined && *joined==original,"Adjacent in-place slices did not project back to the original document");
+ const auto cutPlan=compilePlayback(cut,48000);
+ if(plan.events!=cutPlan.events){
+    const auto [before,after]=std::mismatch(plan.events.begin(),plan.events.end(),cutPlan.events.begin(),cutPlan.events.end());
+    std::cerr<<"Original / cut event count "<<plan.events.size()<<" / "<<cutPlan.events.size()<<'\n';
+    const auto dump=[](const PlaybackEvent &e){
+        std::cerr<<"frame="<<e.frame<<" id="<<e.id<<" on="<<e.on<<" hz="<<e.hz<<" velocity="<<e.velocity
+                 <<" pitch="<<e.pitch<<" elapsed="<<e.elapsedSeconds<<" expression="<<e.expression
+                 <<" pitchOrigin="<<e.pitchOriginFrame<<" integral="<<e.frequencySeconds<<" midi="<<e.midi.context<<':'<<e.midi.channel
+                 <<" held="<<e.midiReleased<<':'<<e.midiSostenuto<<" offset="<<e.sampleOffsetSeconds
+                 <<" birth="<<e.playback.scope<<':'<<e.playback.iteration<<':'<<e.playback.originFrame
+                 <<':'<<e.playback.sourceBeat<<':'<<e.playback.valid<<'\n';
+    };
+    if(before!=plan.events.end())dump(*before);
+    if(after!=cutPlan.events.end())dump(*after);
+ }
+ check(plan.events==cutPlan.events,"An in-place cut changed held audio notes");
+ check(plan.midiEvents==cutPlan.midiEvents,"An in-place cut changed MIDI events");
+ const auto project=root/(newId()+"-slices.cwv");
+ saveProject(cut,project);
+ const auto reopened=loadProject(project);
+ check(reopened==cut && compilePlayback(reopened,48000).events==plan.events,"Cut project did not round-trip");
+
+ cut.clips[1].start=Beat(12);
+ const auto moved=projectClipPlayback(cut);
+ check(moved && moved->clips.size()==3,"Moved repeat lost its partial opening or subsequent loops");
+ const auto &opening=moved->clips[1];
+ const auto &tail=moved->clips[2];
+ check(!opening.repeat && opening.start==Beat(12) && opening.length==Beat(3,2) && opening.sourceOffset==Beat(7,2),
+       "Moved repeat has the wrong partial opening");
+ check(tail.repeat && tail.start==Beat(27,2) && tail.length==Beat(5) && tail.sourceOffset==Beat(1),
+       "Moved repeat changed later cycles");
+ const auto preview=clipNotes(cut.clips[1],pattern);
+ check(preview.size()==3 && preview[0].elapsed==3.5 && preview[1].start==1.5 && preview[1].elapsed==1,
+       "Moved repeat thumbnail lost its source phase");
+ (void)compilePlayback(cut,48000);
+
+ auto raw=clip;raw.repeat=false;raw.muted=true;
+ const auto parts=sliceClip(raw,Beat(9,2));
+ check(parts.second.sourceOffset==Beat(7,2) && parts.first.muted && parts.second.muted,
+       "Nonrepeating cut lost source time or mute");
+ bool rejected=false;
+ try{(void)sliceClip(clip,clip.start);}catch(const std::invalid_argument &){rejected=true;}
+ check(rejected,"Cut on the clip edge created an empty part");
+ std::cout<<"PASS clip slices: source phase, seamless notes and MIDI, moved repeat, and project round-trip\n";
+}
 }
 int main(int argc,char **argv){
  try{
+  if(argc==3 && std::string_view(argv[1])=="--clip-slices"){
+   const auto root=std::filesystem::path(argv[2]);std::filesystem::create_directories(root);checkClipSlices(root);return 0;
+  }
   check(argc==2,"output directory required");const auto root=std::filesystem::path(argv[1]);std::filesystem::create_directories(root);
+  checkClipSlices(root);
   constexpr unsigned frames=96000;std::vector<float> input(frames*2);
   for(unsigned i=0;i<frames;++i){input[2*i]=float(.2*std::sin(2*std::numbers::pi*440*i/48000));input[2*i+1]=float(.13*std::sin(2*std::numbers::pi*660*i/48000+.31));}
   const auto source=root/"source.wav";write(source,input,2);

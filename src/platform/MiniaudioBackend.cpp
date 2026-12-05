@@ -20,6 +20,7 @@
 #include <chrono>
 #include <thread>
 #include <algorithm>
+#include <string_view>
 #include <miniaudio.h>
 #ifdef CW_WASAPI_PADDING_PROBE
 #include <audioclient.h>
@@ -45,6 +46,7 @@ struct MiniaudioBackend::Impl {
     std::optional<LatencyDeviceKey> latencyKey;
     std::atomic<bool> stopRequested{false},stopAcknowledged{true};
     CallbackTiming timing;bool timingEnabled=false;std::uint64_t previousStart=0;
+    std::atomic<unsigned> callbackLoadHundredths{0};
     AudioDeviceEvents deviceEvents;
 #ifdef _WIN32
     CapturePacketContinuity captureContinuity;
@@ -151,6 +153,11 @@ struct MiniaudioBackend::Impl {
             if(self.input)self.input->process(static_cast<const float *>(input),static_cast<float *>(output),
                 frames,self.deviceEvents.streamDisrupted(),measured,preview);
             else self.engine->processInputAt(nullptr,0,static_cast<float *>(output),frames,measured,preview);
+            if(frames){
+                const auto work=now()-measured;
+                const double load=double(work)*device->sampleRate/(100000.*frames);
+                self.callbackLoadHundredths.store(unsigned((std::min)(load,99900.)),std::memory_order_relaxed);
+            }
         }
         if(self.observer)self.observer->leave(static_cast<float *>(output),frames);
         if(self.timingEnabled){self.timing.record(frames,device->sampleRate,now()-start,self.previousStart && start>=self.previousStart?start-self.previousStart:0);self.previousStart=start;}
@@ -385,6 +392,21 @@ void MiniaudioBackend::attachRecorder(AudioRecorder *recorder,const RecordingWin
 }
 std::string MiniaudioBackend::inputEndpoint() const {return impl_->input?endpointKey(impl_->context.backend,impl_->device.capture.id):"";}
 std::string MiniaudioBackend::outputEndpoint() const {return endpointKey(impl_->context.backend,impl_->device.playback.id);}
+bool MiniaudioBackend::systemDefaultOutputChanged() const {
+#ifdef _WIN32
+    if(impl_->context.backend!=ma_backend_wasapi)return false;
+    auto *enumerator=static_cast<ma_IMMDeviceEnumerator *>(impl_->device.wasapi.pDeviceEnumerator);
+    if(!enumerator)return false;
+    auto *context=&impl_->context;
+    auto *current=ma_context_get_default_device_id_from_IMMDeviceEnumerator__wasapi(context,enumerator,ma_device_type_playback);
+    if(!current)return false;
+    const bool changed=std::wstring_view(current)!=impl_->device.playback.id.wasapi;
+    ma_CoTaskMemFree(context,current);
+    return changed;
+#else
+    return false;
+#endif
+}
 unsigned MiniaudioBackend::nativeInputSampleRate() const {return impl_->input?impl_->device.capture.internalSampleRate:0;}
 std::optional<LatencyDeviceKey> MiniaudioBackend::recordingLatencyKey() const {
     if(impl_->deviceEvents.streamDisrupted())return {};
@@ -404,6 +426,7 @@ std::string MiniaudioBackend::name() const {
 void MiniaudioBackend::start() {
     const bool starting=!ma_device_is_started(&impl_->device);
     if(starting){
+        impl_->callbackLoadHundredths.store(0,std::memory_order_relaxed);
 #ifdef _WIN32
         impl_->captureContinuity.reset();
 #endif
@@ -424,6 +447,9 @@ void MiniaudioBackend::start() {
     }
 }
 bool MiniaudioBackend::running() const {return ma_device_is_started(&impl_->device)!=0;}
+double MiniaudioBackend::callbackLoadPercent() const noexcept {
+    return impl_->callbackLoadHundredths.load(std::memory_order_relaxed)/100.;
+}
 bool MiniaudioBackend::stop() {
     if(!ma_device_is_started(&impl_->device))return impl_->stopAcknowledged.load(std::memory_order_acquire);
     impl_->stopRequested.store(true,std::memory_order_release);

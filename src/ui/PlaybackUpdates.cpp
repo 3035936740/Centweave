@@ -168,7 +168,9 @@ void AppShell::pollPlaybackCompilation(){
         return;
     }
     auto fail=[&](const char *message){
-        playbackReady_.reset();playbackCompileTicket_=0;seekBeat_=playbackBeat();stop();preparedDocument_.reset();status_=message;
+        playbackReady_.reset();playbackCompileTicket_=0;seekBeat_=playbackBeat();stop();
+        if(preparedDocument_ && !AudioEngine::sameStoppedPlaybackGraph(*preparedDocument_,document_))preparedDocument_.reset();
+        status_=message;
     };
     const auto deferMidiEvents=[&]{
         playbackReady_.reset();
@@ -277,6 +279,7 @@ void AppShell::pollPlaybackCompilation(){
     if(result==PlaybackQueueResult::Queued){
         queuedPluginRoutesOnly_=routesOnly;
         sourceHandoffQueued_=sourceHandoff;
+        queuedScoreBefore_.reset();queuedScoreAfter_.reset();
         if(playbackReady_->loopBoundary){
             pendingMidiLoopPublication_=PendingMidiLoopPublication{playbackReady_->after,std::move(sourcePublication),
                 playbackReady_->generation,playbackLoopRevision_,playbackLoopEnd_};
@@ -284,7 +287,13 @@ void AppShell::pollPlaybackCompilation(){
         else if(replaySource || futureMidi)pendingSourceReplay_=PendingSourceReplay{before,playbackReady_->after,
             playbackReady_->generation,std::move(sourcePublication),futureMidi,loopSourceEdit,false,tempoEdit};
         else if(packet)timedPlayback_=TimedPlayback{packet,before,playbackReady_->after,playbackReady_->generation};
-        else preparedDocument_=playbackReady_->after;
+        else{
+            if(before && !sourceHandoff && AudioEngine::sameStoppedPlaybackGraph(*before,*playbackReady_->after)){
+                queuedScoreBefore_=before;
+                queuedScoreAfter_=playbackReady_->after;
+            }
+            preparedDocument_=playbackReady_->after;
+        }
         playbackReady_.reset();
         playbackCompileTicket_=0;
         status_=tempoAtLoop?"Tempo update queued for the next loop.":"Playback update queued.";

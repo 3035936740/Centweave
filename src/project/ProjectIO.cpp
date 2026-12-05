@@ -1,11 +1,15 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/PluginAutomationTarget.h"
 #include "core/EffectAutomationTarget.h"
+#include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
 #include "project/ProjectIO.h"
+#include "core/PatternEdit.h"
+#include <unordered_map>
 #include "project/MidiSysExCodec.h"
 #include "core/Paths.h"
 #include "core/RasterSettings.h"
+#include <bit>
 #include <fstream>
 #include <miniz.h>
 #include <nlohmann/json.hpp>
@@ -26,15 +30,149 @@ static Beat readBeat(const json &j) {
     return Beat(std::stoll(j.at("n").get<std::string>()), std::stoll(j.at("d").get<std::string>()));
 }
 static json scaleJson(const TuningScale &scale) {
-    return {{"mode", scale.mode}, {"name", scale.name}, {"intervals", scale.intervals},
-            {"rootCents", scale.rootCents}};
+    json result = {{"mode", scale.mode}, {"name", scale.name}, {"intervals", scale.intervals},
+                   {"rootCents", scale.rootCents}};
+    if (scale.keyboardMapping) {
+        const auto &m = *scale.keyboardMapping;
+        json degrees = json::array();
+        for (auto degree : m.degrees)
+            degrees.push_back(degree ? json(*degree) : json(nullptr));
+        result["keyboardMapping"] = {{"size", m.size}, {"firstKey", m.firstKey},
+                                     {"lastKey", m.lastKey}, {"middleKey", m.middleKey},
+                                     {"referenceKey", m.referenceKey}, {"referenceHz", m.referenceHz},
+                                     {"formalOctave", m.formalOctave}, {"degrees", degrees}};
+    }
+    return result;
 }
-static TuningScale readScale(const json &scale) {
-    return {scale.at("mode"), scale.at("name"), scale.at("intervals").get<std::vector<std::string>>(),
-            scale.at("rootCents")};
+static TuningScale readScale(const json &scale, bool allowKeyboardMapping) {
+    TuningScale result{scale.at("mode"), scale.at("name"), scale.at("intervals").get<std::vector<std::string>>(),
+                       scale.at("rootCents")};
+    if (allowKeyboardMapping && scale.contains("keyboardMapping")) {
+        const auto &v = scale.at("keyboardMapping");
+        for (auto field : {"size", "firstKey", "lastKey", "middleKey", "referenceKey", "formalOctave"})
+            if (!v.at(field).is_number_integer() || v.at(field).get<double>() < -1000000 ||
+                v.at(field).get<double>() > 1000000)
+                throw std::runtime_error("Invalid keyboard mapping integer");
+        KeyboardMapping m;
+        m.size = v.at("size");
+        m.firstKey = v.at("firstKey");
+        m.lastKey = v.at("lastKey");
+        m.middleKey = v.at("middleKey");
+        m.referenceKey = v.at("referenceKey");
+        m.referenceHz = v.at("referenceHz");
+        m.formalOctave = v.at("formalOctave");
+        if (!v.at("degrees").is_array() || v.at("degrees").size() > 4096)
+            throw std::runtime_error("Invalid keyboard mapping entries");
+        for (const auto &degree : v.at("degrees")) {
+            if (!degree.is_null() &&
+                (!degree.is_number_integer() || degree.get<double>() < -1000000 ||
+                 degree.get<double>() > 1000000))
+                throw std::runtime_error("Invalid keyboard mapping integer");
+            m.degrees.push_back(degree.is_null() ? std::nullopt : std::optional<int>(degree.get<int>()));
+        }
+        result.keyboardMapping = std::move(m);
+    }
+    return result;
 }
-static constexpr int newestProjectVersion=50;
+static PatternPitchGrid readPitchGrid(const json &grid, bool allowKeyboardMapping) {
+    const auto &edo = grid.at("edo");
+    const auto &scale = grid.at("scale");
+    const auto &intervals = scale.at("intervals");
+    if (!edo.is_number_integer() || edo < 1 || edo > 4096 ||
+        !intervals.is_array() || intervals.size() > 4096 ||
+        (!allowKeyboardMapping && scale.contains("keyboardMapping")))
+        throw std::runtime_error(allowKeyboardMapping ? "Invalid scale marker pitch grid" : "Invalid pattern pitch grid");
+    return {readScale(scale, allowKeyboardMapping), edo.get<int>()};
+}
+static constexpr int noteStyleProjectVersion=51;
+static constexpr int markerProjectVersion=52;
+static constexpr int sf2ToneProjectVersion=53;
+static constexpr int noteVolumeProjectVersion=54;
+static constexpr int automationShapeProjectVersion=55;
+static constexpr int emptyTracksProjectVersion=56;
+static constexpr int sharedPatternsProjectVersion=57;
+static constexpr int clipSlicesProjectVersion=58;
+static constexpr int samplerPlaybackRateProjectVersion=59;
+static constexpr int linkedAutomationProjectVersion=60;
+static constexpr int builtinEffectAutomationProjectVersion=61;
+static constexpr int placedAutomationProjectVersion=62;
+static constexpr int arrangementTrackProjectVersion=63;
+static constexpr int automationToolsProjectVersion=64;
+static constexpr int automationPlaylistProjectVersion=65;
+static constexpr int detachedAutomationProjectVersion=66;
+static constexpr int rackGroupsProjectVersion=67;
+static constexpr int markerSnapProjectVersion=68;
+static constexpr int audioClipSettingsProjectVersion=69;
+static constexpr int audioClipChannelProjectVersion=70;
+static constexpr int rasterExtendedVolumeProjectVersion=71;
+static constexpr int mixerBoostProjectVersion=72;
+static constexpr int extendedEqProjectVersion=73;
+static constexpr int expandedRasterProjectVersion=74;
+static constexpr int newestProjectVersion=expandedRasterProjectVersion;
+static bool usesMixerBoost(const Document &d){
+    return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
+}
 static int requiredProjectVersion(const Document &d){
+    if (std::ranges::any_of(d.channels, [](const Channel &channel) {
+        return channel.kind == "raster" && usesExpandedRasterParameters(readRasterSettings(channel.pluginState));
+    })) return expandedRasterProjectVersion;
+    if (std::ranges::any_of(d.mixer, [](const MixerStrip &strip) {return strip.eqBandCount > defaultEqBands;}))
+        return extendedEqProjectVersion;
+    if(usesMixerBoost(d))return mixerBoostProjectVersion;
+    if(std::ranges::any_of(d.channels,[](const Channel &channel){
+        return channel.kind=="raster" && readRasterSettings(channel.pluginState).volume>RasterSettings::nativeMaxVolume;
+    }))return rasterExtendedVolumeProjectVersion;
+    if(std::ranges::any_of(d.patterns,[](const Pattern &pattern){
+        return pattern.audioClip && !pattern.audioClip->channelId.empty();
+    }))return audioClipChannelProjectVersion;
+    if(std::ranges::any_of(d.patterns, [](const Pattern &pattern){return pattern.audioClip.has_value();}) ||
+       std::ranges::any_of(d.channels, [](const Channel &channel){return channel.sampler.processing!=SampleProcessing{};}))
+        return audioClipSettingsProjectVersion;
+    if(d.explicitPitchSnapTuning || std::ranges::any_of(d.markers, &Marker::scaleSnap) ||
+       std::ranges::any_of(d.patterns, [](const Pattern &p) {return p.pitchGrid && p.pitchGrid->allowMarkerSnap;}))
+        return markerSnapProjectVersion;
+    if(!d.rackGroups.empty() || d.tempo.size() > 128)return rackGroupsProjectVersion;
+    if(d.tempoOutsideArrangement || std::ranges::any_of(d.automation, &AutomationLane::outsideArrangement))
+        return detachedAutomationProjectVersion;
+    if(!d.automationClipOrder.empty() || !d.tempoAutomationEnabled)return automationPlaylistProjectVersion;
+    if(d.tempoAutomationColor || std::ranges::any_of(d.automation,[](const AutomationLane &lane) {
+        const auto target = builtinEffectTarget(lane.parameter);
+        return lane.clipColor.has_value() ||
+            (target && target->parameter >= BuiltinEffectParameter::CompressorEnabled);
+    }))return automationToolsProjectVersion;
+    if(!d.arrangementTracks.empty() || d.arrangementSoloRow || std::ranges::any_of(d.patterns,[](const Pattern &pattern) {
+        return pattern.clipColor.has_value();
+    }))return arrangementTrackProjectVersion;
+    if(d.tempoAutomationRow || std::ranges::any_of(d.automation,[](const AutomationLane &lane) {
+        return lane.arrangementRow.has_value();
+    }))return placedAutomationProjectVersion;
+    if(std::ranges::any_of(d.automation,[](const auto &lane){return builtinEffectTarget(lane.parameter).has_value();}))
+        return builtinEffectAutomationProjectVersion;
+    if(!d.tempoAutomationName.empty() || std::ranges::any_of(d.automation,[](const AutomationLane &lane){
+        return !lane.anchorPatternId.empty() || !lane.anchorClipId.empty() || !lane.name.empty();
+    }))
+        return linkedAutomationProjectVersion;
+    if(std::ranges::any_of(d.channels,[](const Channel &channel){return channel.sampler.playbackRate!=1.;}))
+        return samplerPlaybackRateProjectVersion;
+    if (std::ranges::any_of(d.clips,[](const auto &clip){return !clip.sliceGroup.empty() || clip.repeatPhase.numerator;}))
+        return clipSlicesProjectVersion;
+    if (std::ranges::any_of(d.patterns, &Pattern::arrangementOnly) || std::ranges::any_of(d.clips, &Clip::channelScoped))
+        return sharedPatternsProjectVersion;
+    if (d.channels.empty()) return emptyTracksProjectVersion;
+    if (std::ranges::any_of(d.tempo, [](const auto &point) { return point.shape != AutomationShape::Inherit; }))
+        return automationShapeProjectVersion;
+    for (const auto &lane : d.automation)
+        if (std::ranges::any_of(lane.points, [](const auto &point) { return point.shape != AutomationShape::Inherit; }))
+            return automationShapeProjectVersion;
+    for (const auto &lane : d.automation)
+        if (mixerFaderTarget(lane.parameter)) return noteVolumeProjectVersion;
+    for(const auto &pattern:d.patterns)for(const auto &note:pattern.notes)if(!note.volumeCurve.empty())return noteVolumeProjectVersion;
+    for(const auto &channel : d.channels)if(channel.sf2Tone!=Sf2ToneSettings{})return sf2ToneProjectVersion;
+    for(const auto &channel : d.channels)if(channel.arrangementColor)return markerProjectVersion;
+    for (const auto &m : d.markers)
+        if (!m.arrangementGlobal() || m.type == "scale" || !std::has_single_bit(unsigned(m.denominator)))
+            return markerProjectVersion;
+    for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.noteColor || n.muted)return noteStyleProjectVersion;
     for(const auto &p:d.patterns)if(p.pitchGrid)return 50;
     for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.mpeMember)return 49;
     for(const auto &c:d.channels)if(!c.vst3OutputIdentities.empty())return 48;
@@ -89,42 +227,60 @@ std::string documentJson(const Document &d) {
         }
     }
     j["tempo"] = json::array();
-    for (auto &point : d.tempo)
-        j["tempo"].push_back({{"id", point.id}, {"at", beatJson(point.at)}, {"bpm", point.bpm}, {"linearToNext",point.linearToNext}});
+    for (auto &point : d.tempo) {
+        json entry{{"id", point.id}, {"at", beatJson(point.at)}, {"bpm", point.bpm}, {"linearToNext", point.linearToNext}};
+        if (point.shape != AutomationShape::Inherit) entry["shape"] = unsigned(point.shape);
+        j["tempo"].push_back(std::move(entry));
+    }
     j["automation"] = json::array();
+    if(!d.automationClipOrder.empty())j["automationClipOrder"]=d.automationClipOrder;
+    if(!d.tempoAutomationName.empty())j["tempoAutomationName"]=d.tempoAutomationName;
+    if(d.tempoAutomationColor)j["tempoAutomationColor"]=*d.tempoAutomationColor;
+    if(d.tempoOutsideArrangement)j["tempoOutsideArrangement"]=true;
+    if(!d.tempoAutomationEnabled)j["tempoAutomationEnabled"]=false;
+    if(d.tempoAutomationRow)j["tempoAutomationRow"]=*d.tempoAutomationRow;
+    if(!d.arrangementTracks.empty()) {
+        auto &tracks=j["arrangementTracks"]=json::array();
+        for(const auto &[row,track] : d.arrangementTracks) {
+            json item={{"row",row}};
+            if(!track.name.empty())item["name"]=track.name;
+            if(track.color)item["rgb"]=*track.color;
+            if(track.automaticColor)item["automaticColor"]=true;
+            if(track.icon!=ArrangementTrackIcon::Automatic)item["icon"]=unsigned(track.icon);
+            if(track.muted)item["muted"]=true;
+            if(track.hideReferenceNotes)item["hideReferenceNotes"]=true;
+            tracks.push_back(std::move(item));
+        }
+    }
+    if(d.arrangementSoloRow)j["arrangementSoloRow"]=*d.arrangementSoloRow;
     for (auto &lane : d.automation) {
         json points = json::array();
-        for (auto &p : lane.points)
-            points.push_back({{"id", p.id}, {"at", beatJson(p.at)}, {"value", p.value}});
+        for (auto &p : lane.points) {
+            json entry{{"id", p.id}, {"at", beatJson(p.at)}, {"value", p.value}};
+            if (p.shape != AutomationShape::Inherit) entry["shape"] = unsigned(p.shape);
+            points.push_back(std::move(entry));
+        }
         j["automation"].push_back({{"id", lane.id},
                                    {"channelId", lane.channelId},
                                    {"parameter", lane.parameter},
                                    {"enabled", lane.enabled},
                                    {"step", lane.step},
                                    {"points", points}});
+        if(!lane.anchorPatternId.empty())j["automation"].back()["anchorPatternId"]=lane.anchorPatternId;
+        if(!lane.anchorClipId.empty())j["automation"].back()["anchorClipId"]=lane.anchorClipId;
+        if(lane.outsideArrangement)j["automation"].back()["outsideArrangement"]=true;
+        if(lane.arrangementRow)j["automation"].back()["arrangementRow"]=*lane.arrangementRow;
+        if(!lane.name.empty())j["automation"].back()["name"]=lane.name;
+        if(lane.clipColor)j["automation"].back()["clipColor"]=*lane.clipColor;
     }
     j["loopRange"] = d.loopRange;
     j["loopStart"] = beatJson(d.loopStart);
     j["loopEnd"] = beatJson(d.loopEnd);
     j["tuning"] = scaleJson(d.tuning);
-    if (d.tuning.keyboardMapping) {
-        const auto &m = *d.tuning.keyboardMapping;
-        json degrees = json::array();
-        for (auto degree : m.degrees)
-            degrees.push_back(degree ? json(*degree) : json(nullptr));
-        j["tuning"]["keyboardMapping"] = {{"size", m.size},
-                                          {"firstKey", m.firstKey},
-                                          {"lastKey", m.lastKey},
-                                          {"middleKey", m.middleKey},
-                                          {"referenceKey", m.referenceKey},
-                                          {"referenceHz", m.referenceHz},
-                                          {"formalOctave", m.formalOctave},
-                                          {"degrees", degrees}};
-    }
     j["mixer"] = json::array();
     for (auto &m : d.mixer) {
         json eq = json::array();
-        for (auto &b : m.eq)
+        for (auto &b : std::span(m.eq).first(m.eqBandCount))
             eq.push_back({{"hz", b.hz}, {"gainDb", b.gainDb}, {"q", b.q}});
         json effects = json::array();
         for (auto &fx : m.effects){
@@ -168,6 +324,8 @@ std::string documentJson(const Document &d) {
                               {"releaseMs", m.releaseMs},
                               {"sidechain", m.sidechain}});
     }
+    if(d.explicitPitchSnapTuning)j["explicitPitchSnapTuning"]=true;
+    if(!d.rackGroups.empty())j["rackGroups"]=d.rackGroups;
     for (auto &c : d.channels) {
         j["channels"].push_back({{"id", c.id},
                                  {"name", c.name},
@@ -195,6 +353,14 @@ std::string documentJson(const Document &d) {
                                    {"loop", c.sampler.loop},
                                    {"reverse", c.sampler.reverse},
                                    {"resamplingQuality", c.sampler.resamplingQuality},{"tempoSync",c.sampler.tempoSync},{"sourceBpm",c.sampler.sourceBpm},{"tempoVoices",c.sampler.tempoVoices}}}});
+        if(!c.rackGroup.empty())j["channels"].back()["rackGroup"]=c.rackGroup;
+        if(c.arrangementColor)j["channels"].back()["arrangementColor"] = c.arrangementColor;
+        if(c.sampler.playbackRate!=1.)j["channels"].back()["sampler"]["playbackRate"]=c.sampler.playbackRate;
+        const auto &processing=c.sampler.processing;
+        if(processing!=SampleProcessing{})j["channels"].back()["sampler"]["processing"]={
+            {"removeDc",processing.removeDc},{"normalize",processing.normalize},
+            {"invertPolarity",processing.invertPolarity},{"swapStereo",processing.swapStereo}};
+        if(c.sf2Tone!=Sf2ToneSettings{})j["channels"].back()["sf2Tone"]=c.sf2Tone.values;
         if(!c.vst3OutputIdentities.empty()){
             auto &ports=j["channels"].back()["vst3OutputIdentities"]=json::array();
             for(const auto &port:c.vst3OutputIdentities)
@@ -210,8 +376,16 @@ std::string documentJson(const Document &d) {
     }
     for (auto &p : d.patterns) {
         json jp = {{"id", p.id}, {"name", p.name}, {"notes", json::array()}};
-        if (p.pitchGrid)
+        if (p.arrangementOnly) jp["arrangementOnly"] = true;
+        if(p.clipColor)jp["clipColor"]=*p.clipColor;
+        if(p.audioClip){
+            jp["audioClip"]={{"group",p.audioClip->group},{"icon",p.audioClip->icon},{"cutSelf",p.audioClip->cutSelf}};
+            if(!p.audioClip->channelId.empty())jp["audioClip"]["channelId"]=p.audioClip->channelId;
+        }
+        if (p.pitchGrid) {
             jp["pitchGrid"] = {{"scale", scaleJson(p.pitchGrid->scale)}, {"edo", p.pitchGrid->edo}};
+            if(p.pitchGrid->allowMarkerSnap)jp["pitchGrid"]["allowMarkerSnap"]=true;
+        }
         if(!p.midiCaptureId.empty())jp["midiCaptureId"]=p.midiCaptureId;
         if(!p.pluginInputStates.empty()){
             jp["pluginInputStates"]=json::array();
@@ -259,6 +433,8 @@ std::string documentJson(const Document &d) {
                                    {"glideCents", n.glideCents},
                                    {"glideBeats", n.glideBeats},
                                    {"channelId", n.channelId}});
+            if(n.noteColor)jp["notes"].back()["noteColor"]=n.noteColor;
+            if(n.muted)jp["notes"].back()["muted"]=true;
             if(n.midiChannel)jp["notes"].back()["midiChannel"]=n.midiChannel;
             if(n.mpeMember)jp["notes"].back()["mpeMember"]=true;
             if(n.sampleOffsetSeconds)jp["notes"].back()["sampleOffsetSeconds"]=n.sampleOffsetSeconds;
@@ -272,7 +448,7 @@ std::string documentJson(const Document &d) {
             }
             jp["notes"].back()["pitchCurve"]=json::array();
             for(const auto &point:n.pitchCurve)jp["notes"].back()["pitchCurve"].push_back({{"at",beatJson(point.at)},{"cents",point.cents},{"stepToNext",point.stepToNext}});
-            for(auto pair:{std::pair{"pressureCurve",&n.pressureCurve},std::pair{"brightnessCurve",&n.brightnessCurve}}){auto &array=jp["notes"].back()[pair.first];array=json::array();for(const auto &point:*pair.second)array.push_back({{"at",beatJson(point.at)},{"value",point.value},{"stepToNext",point.stepToNext}});}
+            for(auto pair:{std::pair{"pressureCurve",&n.pressureCurve},std::pair{"brightnessCurve",&n.brightnessCurve},std::pair{"volumeCurve",&n.volumeCurve}}){if(pair.second==&n.volumeCurve && pair.second->empty())continue;auto &array=jp["notes"].back()[pair.first];array=json::array();for(const auto &point:*pair.second)array.push_back({{"at",beatJson(point.at)},{"value",point.value},{"stepToNext",point.stepToNext}});}
         }
         j["patterns"].push_back(jp);
     }
@@ -286,15 +462,30 @@ std::string documentJson(const Document &d) {
                               {"channelId", c.channelId},
                               {"sourceOffset", beatJson(c.sourceOffset)},
                               {"loopLength", beatJson(c.loopLength)},
-                              {"repeat", c.repeat}});
-    for (auto &m : d.markers)
-        j["markers"].push_back({{"id", m.id},
-                                {"type", m.type},
-                                {"label", m.label},
-                                {"at", beatJson(m.at)},
-                                {"numerator", m.numerator},
-                                {"denominator", m.denominator},
-                                {"grouping", m.grouping}});
+                              {"repeat", c.repeat}, {"audioSource", c.audioSource}});
+    for (std::size_t i = 0; i < d.clips.size(); ++i) {
+        const auto &clip=d.clips[i];
+        auto &saved=j["clips"][i];
+        if(clip.channelScoped)saved["channelScoped"]=true;
+        if(!clip.sliceGroup.empty())saved["sliceGroup"]=clip.sliceGroup;
+        if(clip.repeatPhase.numerator)saved["repeatPhase"]=beatJson(clip.repeatPhase);
+    }
+    for (const auto &m : d.markers) {
+        json saved = {{"id", m.id}, {"type", m.type}, {"label", m.label}, {"at", beatJson(m.at)},
+                      {"numerator", m.numerator}, {"denominator", m.denominator}, {"grouping", m.grouping}};
+        if (!m.patternId.empty()) saved["patternId"] = m.patternId;
+        if (!m.channelId.empty()) saved["channelId"] = m.channelId;
+        if (m.type == "scale") {
+            saved["scaleId"] = m.scaleId;
+            saved["scaleRoot"] = m.scaleRoot;
+            saved["scaleRootOffsetCents"] = m.scaleRootOffsetCents;
+            saved["scaleFold"] = m.scaleFold;
+            if(m.scaleSnap)saved["scaleSnap"]=true;
+            saved["scaleGrid"] = {{"scale", scaleJson(m.scaleGrid->scale)}, {"edo", m.scaleGrid->edo}};
+            if (!m.scaleSpelling.empty()) saved["scaleSpelling"] = m.scaleSpelling;
+        }
+        j["markers"].push_back(std::move(saved));
+    }
     return j.dump(2);
 }
 static Document parseDocument(const std::string &text) {
@@ -325,60 +516,137 @@ static Document parseDocument(const std::string &text) {
     d.masterGain = j.at("masterGain");
     d.edo = j.at("edo");
     if (version >= 4)
-        d.tuning = readScale(j.at("tuning"));
-    if (version >= 12 && j["tuning"].contains("keyboardMapping")) {
-        const auto &v = j["tuning"]["keyboardMapping"];
-        for (auto field :
-             {"size", "firstKey", "lastKey", "middleKey", "referenceKey", "formalOctave"})
-            if (!v.at(field).is_number_integer() || v.at(field).get<double>() < -1000000 ||
-                v.at(field).get<double>() > 1000000)
-                throw std::runtime_error("Invalid keyboard mapping integer");
-        KeyboardMapping m;
-        m.size = v.at("size");
-        m.firstKey = v.at("firstKey");
-        m.lastKey = v.at("lastKey");
-        m.middleKey = v.at("middleKey");
-        m.referenceKey = v.at("referenceKey");
-        m.referenceHz = v.at("referenceHz");
-        m.formalOctave = v.at("formalOctave");
-        if (!v.at("degrees").is_array() || v.at("degrees").size() > 4096)
-            throw std::runtime_error("Invalid keyboard mapping entries");
-        for (const auto &degree : v.at("degrees")) {
-            if (!degree.is_null() &&
-                (!degree.is_number_integer() || degree.get<double>() < -1000000 ||
-                 degree.get<double>() > 1000000))
-                throw std::runtime_error("Invalid keyboard mapping integer");
-            m.degrees.push_back(degree.is_null() ? std::nullopt
-                                                 : std::optional<int>(degree.get<int>()));
-        }
-        d.tuning.keyboardMapping = std::move(m);
-    }
+        d.tuning = readScale(j.at("tuning"), version >= 12);
     d.loopRange = j.value("loopRange", false);
     if (j.contains("loopStart")) {
         d.loopStart = readBeat(j.at("loopStart"));
         d.loopEnd = readBeat(j.at("loopEnd"));
     }
+    auto readShape = [version](const json &point) {
+        if (!point.contains("shape")) return AutomationShape::Inherit;
+        const auto &shape = point.at("shape");
+        if (version < automationShapeProjectVersion || !shape.is_number_integer() ||
+            shape < 0 || shape > unsigned(AutomationShape::Wave))
+            throw std::runtime_error("Invalid automation shape");
+        return static_cast<AutomationShape>(shape.get<unsigned>());
+    };
     if (j.contains("tempo"))
         for (auto &v : j["tempo"]) {
             const bool linear=v.value("linearToNext",false);
             if(version<17 && linear)throw std::runtime_error("Linear tempo requires project format 17");
-            d.tempo.push_back({v.at("id"), readBeat(v.at("at")), v.at("bpm"),linear});
+            d.tempo.push_back({v.at("id"), readBeat(v.at("at")), v.at("bpm"),linear,readShape(v)});
         }
+    if(j.contains("automationClipOrder")) {
+        const auto &order = j.at("automationClipOrder");
+        if(version < automationPlaylistProjectVersion || !order.is_array() || order.size() > 578 + 33 * builtinEffectCount)
+            throw std::runtime_error("Invalid automation list order");
+        d.automationClipOrder = order.get<std::vector<std::string>>();
+    }
+    const auto readDetached = [version](const json &entry, const char *key) {
+        if(!entry.contains(key))return false;
+        if(version < detachedAutomationProjectVersion)throw std::runtime_error("Detached automation requires project format 66");
+        return entry.at(key).get<bool>();
+    };
+    d.tempoOutsideArrangement = readDetached(j, "tempoOutsideArrangement");
+    if(j.contains("tempoAutomationEnabled")) {
+        if(version < automationPlaylistProjectVersion)throw std::runtime_error("Tempo automation bypass requires project format 65");
+        d.tempoAutomationEnabled=j.at("tempoAutomationEnabled").get<bool>();
+    }
+    d.tempoAutomationName=j.value("tempoAutomationName",std::string{});
+    const auto readColor = [version](const json &rgb) {
+        if(version < arrangementTrackProjectVersion || !rgb.is_number_integer() || rgb < 0 || rgb > 0xffffffu)
+            throw std::runtime_error("Invalid arrangement color");
+        return rgb.get<std::uint32_t>();
+    };
+    const auto readAutomationColor = [&](const json &rgb) {
+        if(version < automationToolsProjectVersion)throw std::runtime_error("Automation colors require project format 64");
+        return readColor(rgb);
+    };
+    if(j.contains("tempoAutomationColor"))d.tempoAutomationColor=readAutomationColor(j.at("tempoAutomationColor"));
+    const auto readArrangementRow = [version](const json &row) {
+        if(version < arrangementTrackProjectVersion || !row.is_number_integer() || row < 0 || row > Clip::maxRow)
+            throw std::runtime_error("Invalid arrangement track row");
+        return row.get<int>();
+    };
+    if(j.contains("arrangementTracks")) {
+        const auto &tracks=j.at("arrangementTracks");
+        if(version < arrangementTrackProjectVersion || !tracks.is_array() || tracks.size() > Clip::maxRow + 1)
+            throw std::runtime_error("Invalid arrangement tracks");
+        for(const auto &entry : tracks) {
+            const auto row=readArrangementRow(entry.at("row"));
+            ArrangementTrack track;
+            track.name=entry.value("name",std::string{});
+            track.automaticColor=entry.value("automaticColor",false);
+            if(entry.contains("rgb"))track.color=readColor(entry.at("rgb"));
+            if(entry.contains("icon")) {
+                const auto &icon=entry.at("icon");
+                if(!icon.is_number_integer() || icon < 0 || icon > unsigned(ArrangementTrackIcon::Mic))
+                    throw std::runtime_error("Invalid arrangement track icon");
+                track.icon=ArrangementTrackIcon(icon.get<unsigned>());
+            }
+            track.muted=entry.value("muted",false);
+            track.hideReferenceNotes=entry.value("hideReferenceNotes",false);
+            const auto pos=arrangementTrackPosition(d,row);
+            if(pos!=d.arrangementTracks.end() && pos->row==row)
+                throw std::runtime_error("Duplicate arrangement track row");
+            d.arrangementTracks.insert(pos,{row,std::move(track)});
+        }
+    }
+    if(j.contains("arrangementSoloRow"))d.arrangementSoloRow=readArrangementRow(j.at("arrangementSoloRow"));
+    if(j.contains("tempoAutomationRow")) {
+        const auto &row=j.at("tempoAutomationRow");
+        if(version<placedAutomationProjectVersion || !row.is_number_integer() || row<0 || row>Clip::maxRow)
+            throw std::runtime_error("Invalid tempo automation row");
+        d.tempoAutomationRow=row.get<int>();
+    }
+    if(version<linkedAutomationProjectVersion && !d.tempoAutomationName.empty())
+        throw std::runtime_error("Named automation requires project format 60");
     if (j.contains("automation"))
         for (auto &v : j["automation"]) {
             AutomationLane lane{v.at("id"), v.at("channelId"), v.at("parameter"), v.at("enabled"),
                                 v.at("step")};
+            lane.anchorPatternId=v.value("anchorPatternId",std::string{});
+            lane.anchorClipId=v.value("anchorClipId",std::string{});
+            lane.outsideArrangement=readDetached(v, "outsideArrangement");
+            lane.name=v.value("name",std::string{});
+            if(v.contains("clipColor"))lane.clipColor=readAutomationColor(v.at("clipColor"));
+            if(v.contains("arrangementRow")) {
+                const auto &row=v.at("arrangementRow");
+                if(version<placedAutomationProjectVersion || !row.is_number_integer() || row<0 || row>Clip::maxRow)
+                    throw std::runtime_error("Invalid automation row");
+                lane.arrangementRow=row.get<int>();
+            }
+            if(version<linkedAutomationProjectVersion && (!lane.anchorPatternId.empty() || !lane.anchorClipId.empty() || !lane.name.empty()))
+                throw std::runtime_error("Linked automation requires project format 60");
+            if(const auto target = builtinEffectTarget(lane.parameter)) {
+                if(version < builtinEffectAutomationProjectVersion)
+                    throw std::runtime_error("Built-in effect automation requires project format 61");
+                if(version < automationToolsProjectVersion && target->parameter >= BuiltinEffectParameter::CompressorEnabled)
+                    throw std::runtime_error("Compressor and delay automation requires project format 64");
+            }
             if(version<16 && eqAutomationTarget(lane.parameter))throw std::runtime_error("EQ automation requires project format 16");
             if(version<14 && pluginAutomationId(lane.parameter))throw std::runtime_error("Plugin automation requires project format 14");
             if (version < 13 && lane.channelId.empty())
                 throw std::runtime_error("Master automation requires project format 13");
             for (auto &point : v.at("points"))
                 lane.points.push_back(
-                    {point.at("id"), readBeat(point.at("at")), point.at("value")});
+                    {point.at("id"), readBeat(point.at("at")), point.at("value"), readShape(point)});
             d.automation.push_back(std::move(lane));
         }
     d.timeSnap = j.at("timeSnap");
     d.pitchSnap = j.at("pitchSnap");
+    const auto readSnapFlag = [version](const json &item, const char *key) {
+        if(!item.contains(key))return false;
+        if(version < markerSnapProjectVersion)throw std::runtime_error("Marker pitch snap requires project format 68.");
+        return item.at(key).get<bool>();
+    };
+    d.explicitPitchSnapTuning = readSnapFlag(j, "explicitPitchSnapTuning");
+    if(j.contains("rackGroups")) {
+        const auto &groups = j.at("rackGroups");
+        if(version < rackGroupsProjectVersion || !groups.is_array() || groups.size() > 256)
+            throw std::runtime_error("Invalid channel filter groups.");
+        d.rackGroups = groups.get<std::vector<std::string>>();
+    }
     d.channels.clear();
     d.patterns.clear();
     d.clips.clear();
@@ -386,12 +654,38 @@ static Document parseDocument(const std::string &text) {
         d.channels.push_back({x.at("id"), x.at("name"), x.at("kind"), x.at("asset"), x.at("bank"),
                               x.at("preset"), x.at("mixer"), x.at("gain"), x.at("pan"),
                               x.at("muted")});
+        if(version < rackGroupsProjectVersion && x.contains("rackGroup"))
+            throw std::runtime_error("Channel groups require project format 67.");
+        d.channels.back().rackGroup = x.value("rackGroup", std::string{});
         d.channels.back().pluginState = x.value("pluginState", std::string{});
+        if(x.contains("sf2Tone")) {
+            const auto &tone=x.at("sf2Tone");
+            auto &values=d.channels.back().sf2Tone.values;
+            if(version<sf2ToneProjectVersion || !tone.is_array() || tone.size()!=values.size() ||
+               !std::ranges::all_of(tone,[](const auto &value){return value.is_number();}))
+                throw std::runtime_error("Invalid SoundFont tone parameters");
+            tone.get_to(values);
+        }
+        if(x.contains("arrangementColor")) {
+            const auto &color=x.at("arrangementColor");
+            if(version<markerProjectVersion || !color.is_number_integer() || color<0 || color>Channel::arrangementColorCount)
+                throw std::runtime_error("Invalid track color");
+            d.channels.back().arrangementColor=color.get<unsigned>();
+        }
         if(version<40 && d.channels.back().kind=="additive")throw std::runtime_error("Additive instrument requires project format 40");
-        if(version<32 && d.channels.back().kind=="raster" && readRasterSettings(d.channels.back().pluginState).intervalDivisions!=12)throw std::runtime_error("RasterTone interval tuning requires project format 32");
-        if(version<31 && d.channels.back().kind=="raster"){const auto s=readRasterSettings(d.channels.back().pluginState);if(s.sequence || s.namedPreset>=0)throw std::runtime_error("RasterTone presets and sequences require project format 31");}
-        if(version<30 && d.channels.back().kind=="raster" && readRasterSettings(d.channels.back().pluginState).customTones)throw std::runtime_error("RasterTone custom tables require project format 30");
-        if(version<29 && d.channels.back().kind=="raster" && !d.channels.back().pluginState.empty())throw std::runtime_error("RasterTone parameters require project format 29");
+        if(d.channels.back().kind=="raster"){
+            const auto &state=d.channels.back().pluginState;
+            const auto settings=readRasterSettings(state);
+            if (version < expandedRasterProjectVersion && usesExpandedRasterParameters(settings))
+                throw std::runtime_error("Expanded RasterTone parameters require project format 74");
+            if(version<rasterExtendedVolumeProjectVersion && settings.volume>RasterSettings::nativeMaxVolume)
+                throw std::runtime_error("Extended RasterTone volume requires project format 71");
+            if(version<32 && settings.intervalDivisions!=12)throw std::runtime_error("RasterTone interval tuning requires project format 32");
+            if(version<31 && (settings.sequence || settings.namedPreset>=0))
+                throw std::runtime_error("RasterTone presets and sequences require project format 31");
+            if(version<30 && settings.customTones)throw std::runtime_error("RasterTone custom tables require project format 30");
+            if(version<29 && !state.empty())throw std::runtime_error("RasterTone parameters require project format 29");
+        }
         if(x.contains("recordedTakes")){
             if(version<34)throw std::runtime_error("Recorded audio takes require project format 34");
             const auto &saved=x.at("recordedTakes");
@@ -432,6 +726,16 @@ static Document parseDocument(const std::string &text) {
                          v.at("reverse")};
             c.sampler.resamplingQuality=v.value("resamplingQuality",0);
             c.sampler.tempoSync=v.value("tempoSync",false);c.sampler.sourceBpm=v.value("sourceBpm",120.);
+            c.sampler.playbackRate=v.value("playbackRate",1.);
+            if(v.contains("processing")){
+                const auto &processing=v.at("processing");
+                if(version<audioClipSettingsProjectVersion || !processing.is_object())
+                    throw std::runtime_error("Invalid sample processing settings");
+                c.sampler.processing={processing.value("removeDc",false),processing.value("normalize",false),
+                    processing.value("invertPolarity",false),processing.value("swapStereo",false)};
+            }
+            if(version<samplerPlaybackRateProjectVersion && c.sampler.playbackRate!=1.)
+                throw std::runtime_error("Sample playback speed requires project format 59");
             if(v.contains("tempoVoices")){const auto &count=v.at("tempoVoices");if(!count.is_number_integer() || (count.is_number_unsigned()?count.get<std::uint64_t>()>32:(count.get<std::int64_t>()<1 || count.get<std::int64_t>()>32)))throw std::runtime_error("Invalid tempo voice count");c.sampler.tempoVoices=count.get<unsigned>();}
             if(version<41 && (c.sampler.tempoSync || c.sampler.sourceBpm!=120 || c.sampler.tempoVoices!=8))throw std::runtime_error("Tempo sample playback requires project format 41");
             if(version<24 && c.sampler.resamplingQuality!=0)throw std::runtime_error("Sinc resampling requires project format 24");
@@ -442,17 +746,27 @@ static Document parseDocument(const std::string &text) {
         Pattern p;
         p.id = x.at("id");
         p.name = x.at("name");
+        if(x.contains("clipColor"))p.clipColor=readColor(x.at("clipColor"));
+        if (x.contains("arrangementOnly")) {
+            if (version < sharedPatternsProjectVersion || !x.at("arrangementOnly").is_boolean())
+                throw std::runtime_error("Invalid arrangement-only pattern");
+            p.arrangementOnly = x.at("arrangementOnly").get<bool>();
+        }
+        if(x.contains("audioClip")) {
+            const auto &audio=x.at("audioClip");
+            if(version<audioClipSettingsProjectVersion || !audio.is_object() ||
+               !audio.at("icon").is_number_integer() || audio.at("icon")<0 || audio.at("icon")>AudioClipSettings::maxIcon)
+                throw std::runtime_error("Invalid audio clip settings");
+            if(audio.contains("channelId") && version<audioClipChannelProjectVersion)
+                throw std::runtime_error("Audio clip channel requires project format 70");
+            p.audioClip=AudioClipSettings{audio.value("group",std::string{}),audio.at("icon").get<int>(),
+                audio.value("cutSelf",false),audio.value("channelId",std::string{})};
+        }
         if (x.contains("pitchGrid")) {
             if (version < 50)
                 throw std::runtime_error("Pattern pitch grids require project format 50");
-            const auto &grid = x.at("pitchGrid");
-            const auto &edo = grid.at("edo");
-            const auto &scale = grid.at("scale");
-            const auto &intervals = scale.at("intervals");
-            if (!edo.is_number_integer() || edo < 1 || edo > 4096 ||
-                !intervals.is_array() || intervals.size() > 4096 || scale.contains("keyboardMapping"))
-                throw std::runtime_error("Invalid pattern pitch grid");
-            p.pitchGrid = PatternPitchGrid{readScale(scale), edo.get<int>()};
+            p.pitchGrid = readPitchGrid(x.at("pitchGrid"), false);
+            p.pitchGrid->allowMarkerSnap = readSnapFlag(x.at("pitchGrid"), "allowMarkerSnap");
         }
         if(x.contains("pluginInputStates")){
             const auto &states=x.at("pluginInputStates");
@@ -531,6 +845,19 @@ static Document parseDocument(const std::string &text) {
             p.notes.push_back({y.at("id"), readBeat(y.at("start")), readBeat(y.at("duration")),
                                pitch, y.at("velocity"), y.at("channelId"),
                                y.value("glideCents", 0.), y.value("glideBeats", 1.)});
+            if((y.contains("noteColor") || y.contains("muted")) && version < noteStyleProjectVersion)
+                throw std::runtime_error("Note colors and mute require project format 51");
+            if(y.contains("noteColor")) {
+                const auto &color=y.at("noteColor");
+                if(!color.is_number_integer() || color.get<std::uint64_t>() > Note::colorCount)
+                    throw std::runtime_error("Invalid note color");
+                p.notes.back().noteColor=color.get<unsigned>();
+            }
+            if(y.contains("muted")) {
+                const auto &muted=y.at("muted");
+                if(!muted.is_boolean())throw std::runtime_error("Invalid note mute state");
+                p.notes.back().muted=muted.get<bool>();
+            }
             p.notes.back().midiChannel=y.value("midiChannel",0u);
             if(y.contains("mpeMember")){
                 const auto &member=y.at("mpeMember");
@@ -560,7 +887,8 @@ static Document parseDocument(const std::string &text) {
             }
 
             if(version<28 && p.notes.back().midiChannel)throw std::runtime_error("MIDI source channels require project format 28");
-            for(auto pair:{std::pair{"pressureCurve",&p.notes.back().pressureCurve},std::pair{"brightnessCurve",&p.notes.back().brightnessCurve}})if(y.contains(pair.first)){
+            for(auto pair:{std::pair{"pressureCurve",&p.notes.back().pressureCurve},std::pair{"brightnessCurve",&p.notes.back().brightnessCurve},std::pair{"volumeCurve",&p.notes.back().volumeCurve}})if(y.contains(pair.first)){
+                if(pair.second==&p.notes.back().volumeCurve && version<noteVolumeProjectVersion)throw std::runtime_error("Note volume curves require project format 54");
                 const auto &array=y.at(pair.first);if(!array.is_array() || array.size()>4096)throw std::runtime_error("Invalid expression curve array");
                 if(version<22 && !array.empty())throw std::runtime_error("Normalized expression curves require project format 22");
                 for(const auto &point:array)pair.second->push_back({readBeat(point.at("at")),point.at("value"),point.value("stepToNext",false)});
@@ -585,11 +913,48 @@ static Document parseDocument(const std::string &text) {
         if (v.contains("loopLength"))
             c.loopLength = readBeat(v.at("loopLength"));
         c.repeat = v.value("repeat", false);
+        c.audioSource = v.value("audioSource", false);
+        if(v.contains("sliceGroup") || v.contains("repeatPhase")){
+            if(version<clipSlicesProjectVersion)throw std::runtime_error("Invalid clip slice version");
+            c.sliceGroup=v.value("sliceGroup",std::string{});
+            if(v.contains("repeatPhase"))c.repeatPhase=readBeat(v.at("repeatPhase"));
+        }
+        if (v.contains("channelScoped")) {
+            if (version < sharedPatternsProjectVersion || !v.at("channelScoped").is_boolean())
+                throw std::runtime_error("Invalid channel-scoped clip");
+            c.channelScoped = v.at("channelScoped").get<bool>();
+        }
     }
-    for (auto &x : j.at("markers"))
-        d.markers.push_back({x.at("id"), x.at("type"), x.at("label"), readBeat(x.at("at")),
-                             x.at("numerator"), x.at("denominator"),
-                             x.at("grouping").get<std::vector<int>>()});
+    for (const auto &x : j.at("markers")) {
+        auto metric = [&](const char *field, int minimum, int maximum) {
+            const auto &value = x.at(field);
+            if (!value.is_number_integer() || value.get<double>() < minimum || value.get<double>() > maximum)
+                throw std::runtime_error("Invalid marker integer");
+            return value.get<int>();
+        };
+        Marker m{x.at("id"), x.at("type"), x.at("label"), readBeat(x.at("at")),
+                 metric("numerator", 1, Marker::maxMeterNumerator),
+                 metric("denominator", 1, Marker::maxMeterDenominator),
+                 x.at("grouping").get<std::vector<int>>()};
+        m.scaleSnap = readSnapFlag(x, "scaleSnap");
+        if (version < markerProjectVersion) {
+            if (m.type == "scale" || !std::has_single_bit(unsigned(m.denominator)) ||
+                x.contains("patternId") || x.contains("channelId") || x.contains("scaleId") ||
+                x.contains("scaleRoot") || x.contains("scaleRootOffsetCents") ||
+                x.contains("scaleFold") || x.contains("scaleGrid") || x.contains("scaleSpelling"))
+                throw std::runtime_error("Scoped, scale and fractional meter markers require project format 52");
+        } else {
+            m.patternId = x.value("patternId", std::string{});
+            m.channelId = x.value("channelId", std::string{});
+            m.scaleId = x.value("scaleId", std::string{});
+            if (x.contains("scaleRoot")) m.scaleRoot = metric("scaleRoot", 0, 11);
+            m.scaleRootOffsetCents = x.value("scaleRootOffsetCents", 0.);
+            m.scaleFold = x.value("scaleFold", false);
+            if (x.contains("scaleGrid")) m.scaleGrid = readPitchGrid(x.at("scaleGrid"), true);
+            m.scaleSpelling = x.value("scaleSpelling", std::string{});
+        }
+        d.markers.push_back(std::move(m));
+    }
     if (version >= 3) {
         d.mixer.clear();
         for (auto &m : j.at("mixer"))
@@ -650,10 +1015,13 @@ static Document parseDocument(const std::string &text) {
             m.releaseMs = v.value("releaseMs", 150.);
             m.sidechain = v.value("sidechain", -1);
             if (v.contains("eq")) {
-                if (v["eq"].size() != 3)
+                const auto &bands = v["eq"];
+                const auto maximum = version >= extendedEqProjectVersion ? maxEqBands : defaultEqBands;
+                if (!bands.is_array() || bands.size() < defaultEqBands || bands.size() > maximum)
                     throw std::runtime_error("Invalid EQ band count");
-                for (int b = 0; b < 3; ++b)
-                    m.eq[b] = {v["eq"][b].at("hz"), v["eq"][b].at("gainDb"), v["eq"][b].at("q")};
+                m.eqBandCount = unsigned(bands.size());
+                for (unsigned b = 0; b < m.eqBandCount; ++b)
+                    m.eq[b] = {bands[b].at("hz"), bands[b].at("gainDb"), bands[b].at("q")};
             }
         }
     if(version<15)for(const auto &lane:d.automation)
@@ -670,6 +1038,8 @@ static Document parseDocument(const std::string &text) {
             validateAudioComp(c);d.audioComps.push_back(std::move(c));
         }
     }
+    if(version<mixerBoostProjectVersion && usesMixerBoost(d))
+        throw std::runtime_error("Mixer boost above +6.02 dB requires a newer project format");
     validate(d);
     return d;
 }
@@ -704,6 +1074,20 @@ static bool collectedPath(const std::filesystem::path &path) {
 }
 Document loadProject(const std::filesystem::path &path) {
     auto d = readProjectArchive(path);
+    // Older projects stored the sampler link in the placement or trigger note.
+    std::unordered_map<std::string_view,std::string_view> placedAudio;
+    for(const auto &clip:d.clips)
+        if(clip.audioSource && !clip.channelId.empty())placedAudio.try_emplace(clip.patternId,clip.channelId);
+    std::unordered_map<std::string_view,const Channel *> samplers;
+    for(const auto &channel:d.channels)
+        if(channel.kind=="sampler" && !channel.asset.empty())samplers.emplace(channel.id,&channel);
+    for(auto &pattern:d.patterns) {
+        if(!pattern.arrangementOnly || (pattern.audioClip && !pattern.audioClip->channelId.empty()))continue;
+        const auto placed=placedAudio.find(pattern.id);
+        const auto source=samplers.find(placed==placedAudio.end()?audioClipChannelId(pattern):placed->second);
+        if(source!=samplers.end() && (pattern.audioClip || placed!=placedAudio.end() || isLegacyAudioPart(pattern,*source->second)))
+            bindAudioClipChannel(pattern,source->second->id);
+    }
     for (auto &channel : d.channels) {
         auto asset = pathFromUtf8(channel.asset);
         if ((channel.kind == "sampler" || channel.kind == "sf2") && collectedPath(asset)) {

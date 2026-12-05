@@ -12,7 +12,7 @@ class MasterPitchTimeline {
     std::map<std::pair<std::string_view,unsigned>,std::vector<const Pattern::MasterPitchEvent *>> groups_;
 public:
     MasterPitchTimeline(const Pattern &pattern,const Clip &clip){
-        for(const auto &e:pattern.masterPitch)groups_[{clip.channelId.empty()?std::string_view(e.channelId):std::string_view(clip.channelId),e.midiChannel}].push_back(&e);
+        for(const auto &e:pattern.masterPitch)if(clip.includesChannel(e.channelId))groups_[{clip.channelId.empty()?std::string_view(e.channelId):std::string_view(clip.channelId),e.midiChannel}].push_back(&e);
     }
     std::span<const Pattern::MasterPitchEvent *const> at(std::string_view channel,unsigned midiChannel) const {
         const auto found=groups_.find({channel,midiChannel});return found==groups_.end()?std::span<const Pattern::MasterPitchEvent *const>{}:found->second;
@@ -23,7 +23,7 @@ class MasterExpressionTimeline {
     std::map<std::pair<std::string_view,unsigned>,Streams> groups_;
 public:
     MasterExpressionTimeline(const Pattern &pattern,const Clip &clip){
-        for(const auto &e:pattern.masterExpression)groups_[{clip.channelId.empty()?std::string_view(e.channelId):std::string_view(clip.channelId),e.midiChannel}][e.brightness].push_back(&e);
+        for(const auto &e:pattern.masterExpression)if(clip.includesChannel(e.channelId))groups_[{clip.channelId.empty()?std::string_view(e.channelId):std::string_view(clip.channelId),e.midiChannel}][e.brightness].push_back(&e);
     }
     std::span<const Pattern::MasterExpressionEvent *const> at(std::string_view channel,unsigned midiChannel,bool brightness)const{
         const auto found=groups_.find({channel,midiChannel});return found==groups_.end()?std::span<const Pattern::MasterExpressionEvent *const>{}:found->second[brightness];
@@ -48,7 +48,7 @@ class MidiProgramTimeline {
     }
 public:
     MidiProgramTimeline(const Document &d,const Pattern &pattern,const Clip &clip):captureId_(pattern.midiCaptureId){
-        for(const auto &e:pattern.midiControls){if(e.consumed || (e.kind==MidiControlKind::Controller && e.controller!=0 && e.controller!=32))continue;const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
+        for(const auto &e:pattern.midiControls){if(!clip.includesChannel(e.channelId) || e.consumed || (e.kind==MidiControlKind::Controller && e.controller!=0 && e.controller!=32))continue;const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==id;});if(c==d.channels.end() || (c->kind!="sf2" && c->kind!="clap" && c->kind!="vst3"))continue;
             auto [it,created]=groups_.try_emplace({c->id,e.midiChannel});auto &group=it->second;
             if(created){group.plugin=c->kind!="sf2";group.initial={group.plugin?0:unsigned(c->bank),group.plugin?0:unsigned(c->preset)};group.points.push_back({-1,group.initial});}

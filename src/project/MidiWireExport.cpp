@@ -43,6 +43,7 @@ double pitch(double hz){if(!std::isfinite(hz) || hz<=0)throw std::runtime_error(
 }
 std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,MidiExportReport &report,
     const std::atomic<bool> *cancel,std::set<std::string> *requiredPreRoll){
+    if(auto projected=projectClipPlayback(d))return compileMidiWireTracks(*projected,p,report,cancel,requiredPreRoll);
     if(!p.pluginSysEx || !p.pluginSysEx->wireExport || !p.pluginSysEx->document || *p.pluginSysEx->document!=d)
         throw std::runtime_error("MIDI source export plan mismatch");
     auto check=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");};check();

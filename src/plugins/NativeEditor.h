@@ -8,15 +8,39 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include "platform/windows/WindowOwner.h"
 #include "platform/windows/ModalWindows.h"
 #include <memory>
 #include <array>
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <climits>
+#include <string>
+#include <string_view>
 namespace cw {
 class NativeEditor {
     HWND window_=nullptr;
+    std::filesystem::path iconModule_;
+    std::wstring windowTitle_=L"Centweave - Plugin";
+    HICON pluginIconLarge_=nullptr, pluginIconSmall_=nullptr;
+    bool checkedModuleIcon_=false;
+
+    void applyIcon() {
+        if (!checkedModuleIcon_) {
+            checkedModuleIcon_ = true;
+            if (!iconModule_.empty())
+                ExtractIconExW(iconModule_.c_str(), 0, &pluginIconLarge_, &pluginIconSmall_, 1);
+        }
+        const auto appIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
+        const auto fallback = appIcon ? appIcon : LoadIcon(nullptr, IDI_APPLICATION);
+        SendMessageW(window_, WM_SETICON, ICON_BIG,
+                     reinterpret_cast<LPARAM>(pluginIconLarge_ ? pluginIconLarge_ : fallback));
+        SendMessageW(window_, WM_SETICON, ICON_SMALL,
+                     reinterpret_cast<LPARAM>(pluginIconSmall_ ? pluginIconSmall_ :
+                                              pluginIconLarge_ ? pluginIconLarge_ : fallback));
+    }
     struct Placement {POINT topLeft{};UINT dpi=0;};
     Placement normalPlacement_{};
     SIZE lastClient_{};
@@ -234,7 +258,11 @@ class NativeEditor {
             self->window_=nullptr;
             SetWindowLongPtrW(window,GWLP_USERDATA,0);
         }
-        if(message==WM_CLOSE){if(self && self->closed)self->closed(self->context);ShowWindow(window,SW_HIDE);return 0;}
+        if(message==WM_CLOSE){
+            RemovePropW(window,pluginModalHiddenProperty);
+            if(self && self->closed)self->closed(self->context);
+            ShowWindow(window,SW_HIDE);return 0;
+        }
         if(self && message==WM_ACTIVATE)self->notifyFocus(LOWORD(w)!=WA_INACTIVE);
         if(self && message==WM_ENABLE && !w)self->notifyFocus(false);
         if(self && message==WM_WINDOWPOSCHANGED && self->window_==window)
@@ -324,7 +352,34 @@ public:
         const auto ownerDpi=owner?GetDpiForWindow(owner):96u;
         return float(ownerDpi?ownerDpi:96u)/96.f;
     }
-    ~NativeEditor(){context=nullptr;closed=nullptr;constrain=nullptr;resized=nullptr;scaleChanged=nullptr;focusChanged=nullptr;keyEvent=nullptr;wheelEvent=nullptr;if(window_)DestroyWindow(window_);}
+    void setIconModule(const std::filesystem::path &path) { iconModule_ = path; }
+    bool setPluginTitle(std::string_view title) {
+        if(title.find_first_not_of(" \t\r\n")==std::string_view::npos || title.size()>INT_MAX)return false;
+        const int length=static_cast<int>(title.size());
+        const int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,title.data(),length,nullptr,0);
+        if(count<=0)return false;
+        std::wstring wide(count,L'\0');
+        if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,title.data(),length,wide.data(),count)!=count)
+            return false;
+        windowTitle_.swap(wide);
+        return true;
+    }
+    void setPluginTitle(std::wstring_view title) {
+        if(title.find_first_not_of(L" \t\r\n")!=std::wstring_view::npos)
+            windowTitle_.assign(title);
+    }
+    void clearCallbacks() noexcept {
+        context=nullptr;closed=nullptr;constrain=nullptr;resized=nullptr;scaleChanged=nullptr;focusChanged=nullptr;keyEvent=nullptr;wheelEvent=nullptr;
+    }
+    void destroy() {
+        clearCallbacks();
+        if(window_)DestroyWindow(window_);
+    }
+    ~NativeEditor(){
+        destroy();
+        if(pluginIconLarge_)DestroyIcon(pluginIconLarge_);
+        if(pluginIconSmall_ && pluginIconSmall_ != pluginIconLarge_)DestroyIcon(pluginIconSmall_);
+    }
     HWND create(int width,int height,bool visible=true){
         if(width<=0 || height<=0 || width>16384 || height>16384)return nullptr;
         if(!window_){WNDCLASSW cls{};cls.lpfnWndProc=proc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"CentweavePluginEditor";cls.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassW(&cls);
@@ -343,7 +398,8 @@ public:
                 y=int(reachablePosition(parent.top+(parent.bottom-parent.top-outerHeight)/2,info.rcWork.top,info.rcWork.bottom,outerHeight));
             }
         }
-        window_=CreateWindowExW(0,cls.lpszClassName,L"Centweave - Plugin",WS_OVERLAPPEDWINDOW,x,y,outerWidth,outerHeight,owner,nullptr,cls.hInstance,this);
+        window_=CreateWindowExW(0,cls.lpszClassName,windowTitle_.c_str(),WS_OVERLAPPEDWINDOW,x,y,outerWidth,outerHeight,owner,nullptr,cls.hInstance,this);
+        if(window_)applyIcon();
         }
         if(window_ && !hooked_){
             if(!messageHook_)messageHook_=SetWindowsHookExW(WH_GETMESSAGE,messageProc,nullptr,GetCurrentThreadId());
@@ -389,7 +445,22 @@ public:
         width=rect.right-rect.left;height=rect.bottom-rect.top;
         return true;
     }
-    void hide(){notifyFocus(false);if(window_)ShowWindow(window_,SW_HIDE);}
+    bool hasVisibleEmbeddedChild() const noexcept {
+        if(!window_ || !IsWindowVisible(window_))return false;
+        for(auto child=GetWindow(window_,GW_CHILD);child;child=GetWindow(child,GW_HWNDNEXT)){
+            RECT client{};
+            if(IsWindowVisible(child) && GetClientRect(child,&client) && client.right>client.left && client.bottom>client.top)
+                return true;
+        }
+        return false;
+    }
+    void hide(){
+        notifyFocus(false);
+        if(window_){
+            RemovePropW(window_,pluginModalHiddenProperty);
+            ShowWindow(window_,SW_HIDE);
+        }
+    }
     bool show(){
         if(!window_ || pluginEditorModalBlocked() || !refreshOwner())return false;
         keepTitleBarReachable();ShowWindow(window_,IsIconic(window_)?SW_RESTORE:SW_SHOW);keepTitleBarReachable();return true;
@@ -410,6 +481,8 @@ public:
     void (*focusChanged)(void *,bool)=nullptr;
     bool (*keyEvent)(void *,unsigned,unsigned,bool)=nullptr;
     bool (*wheelEvent)(void *,float)=nullptr;
+    void clearCallbacks() noexcept {}
+    void destroy(){}
     void syncFocus(){}
     void releaseFocus(){}
     float scale() const {return 1;}

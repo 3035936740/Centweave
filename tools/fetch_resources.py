@@ -1,9 +1,10 @@
-"""Fetch the audited piano and font. The photo is deliberately excluded."""
+"""Fetch the audited factory sounds and font."""
 from pathlib import Path
 import sys,json,shutil,hashlib,struct,subprocess
 from bootstrap import ROOT,download
 manifest=json.loads((ROOT/'resources/resource_manifest.json').read_text())
-piano,font=manifest['resources']
+piano=next(item for item in manifest['resources'] if 'archiveUrl' in item)
+font=next(item for item in manifest['resources'] if 'generator' in item)
 archive=ROOT/'downloads/UprightPianoKW-small-SF2-20190703.7z'
 if not (ROOT/'resources'/piano['file']).exists():
  download(piano['archiveUrl'],archive,piano['archiveSha256'])
@@ -26,5 +27,7 @@ if not (ROOT/'resources'/font['file']).exists():
  subprocess.run([sys.executable,str(ROOT/'tools/build_font.py')],cwd=ROOT,check=True)
 for resource in manifest['resources']:
  path=ROOT/'resources'/resource['file']
+ if not path.exists() and resource.get('downloadUrl') and not resource.get('modified'):
+  download(resource['downloadUrl'],path,resource['sha256'])
  if hashlib.sha256(path.read_bytes()).hexdigest()!=resource['sha256']:raise RuntimeError('Resource hash mismatch: '+resource['name'])
  print(resource['name'],'verified')

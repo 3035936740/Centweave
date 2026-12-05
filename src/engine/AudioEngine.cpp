@@ -1,4 +1,5 @@
 #include "core/MidiSysExProject.h"
+#include "core/ChannelSolo.h"
 #include "core/ClipSourceWindow.h"
 #include "engine/Sf2PreparedRestore.h"
 #include "engine/Sf2RestorePreparation.h"
@@ -201,14 +202,17 @@ std::unique_ptr<AudioEngine::RestartStandby> AudioEngine::takeRestartStandby(){
 void AudioEngine::collectRestartStandby(){
     using namespace std::chrono_literals;
     if(!restartStandby_)restartStandby_=std::move(spareRestartStandby_);
-    if(!spareRestartStandby_ && restartStandbyBuild_.valid() &&
+    const auto surgeSlot=std::ranges::find_if(surgeRestartStandbys_,[](const auto &slot){return !slot;});
+    const bool canPrimeSurge=restartStandbyPrimeTarget_>2 && surgeSlot!=surgeRestartStandbys_.end();
+    if((!spareRestartStandby_ || canPrimeSurge) && restartStandbyBuild_.valid() &&
        restartStandbyBuild_.wait_for(0s)==std::future_status::ready){
         auto built=restartStandbyBuild_.get();
-        if(!restartStandby_)restartStandby_=std::move(built);
-        else{
-            if(!built)reserveSecondRestartWorker_=false;
-            spareRestartStandby_=std::move(built);
-        }
+        if(!built){
+            restartStandbyPrimeTarget_=0;
+            if(restartStandby_ && !spareRestartStandby_)reserveSecondRestartWorker_=false;
+        }else if(!restartStandby_)restartStandby_=std::move(built);
+        else if(!spareRestartStandby_)spareRestartStandby_=std::move(built);
+        else *surgeSlot=std::move(built);
     }
     // Consume the empty workers reserved while the device was stopped
     // before starting a new process during a multi-track recovery.
@@ -220,8 +224,12 @@ void AudioEngine::collectRestartStandby(){
 void AudioEngine::replenishRestartStandby(bool includeSpare){
     collectRestartStandby();
     if(!restartStandby_)restartStandby_=std::move(spareRestartStandby_);
+    const auto available=std::size_t(bool(restartStandby_))+std::size_t(bool(spareRestartStandby_))+
+        std::ranges::count_if(surgeRestartStandbys_,[](const auto &slot){return bool(slot);});
+    if(available>=restartStandbyPrimeTarget_)restartStandbyPrimeTarget_=0;
     if(offline_ || sourceWorkerExecutable_.empty() || restartStandbyBuild_.valid() ||
-       (restartStandby_ && (!includeSpare || !reserveSecondRestartWorker_ || spareRestartStandby_)))return;
+       (!restartStandbyPrimeTarget_ && restartStandby_ &&
+        (!includeSpare || !reserveSecondRestartWorker_ || spareRestartStandby_)))return;
     try{
         // Only create the empty worker and its buffers here. The control
         // owner still loads the plugin. A busy refill never holds up a restart.
@@ -229,7 +237,9 @@ void AudioEngine::replenishRestartStandby(bool includeSpare){
             return RestartStandby::open(executable,true);
         });
         restartStandbyDeadline_=std::chrono::steady_clock::now()+std::chrono::milliseconds(40);
-    }catch(const std::exception &){ /* A cold restart remains available. */ }
+    }catch(const std::exception &){
+        restartStandbyPrimeTarget_=0; // A cold restart remains available.
+    }
 }
 
 AudioEngine::AudioEngine()=default;
@@ -245,18 +255,22 @@ static void rebuildPluginAutomationFrames(RenderPlan &plan){
         plan.pluginAutomationFrames.push_back(std::uint64_t(std::ceil(point.frame))+lane.latencyOffset);
     for(const auto &lane:plan.eqAutomation)for(const auto &point:lane.curve.points)
         plan.pluginAutomationFrames.push_back(std::uint64_t(std::ceil(point.frame))+lane.latencyOffset);
+    for(const auto &lane:plan.builtinEffectAutomation)for(const auto &point:lane.curve.points)
+        plan.pluginAutomationFrames.push_back(std::uint64_t(std::ceil(point.frame))+lane.latencyOffset);
     std::sort(plan.pluginAutomationFrames.begin(),plan.pluginAutomationFrames.end());
     plan.pluginAutomationFrames.erase(std::unique(plan.pluginAutomationFrames.begin(),plan.pluginAutomationFrames.end()),plan.pluginAutomationFrames.end());
 }
 static void addSourceLatencyToAutomation(RenderPlan &plan,std::uint32_t growth)noexcept{
     for(auto &curve:plan.pluginAutomation)if(curve.isEffect())curve.latencyOffset+=growth;
     for(auto &curve:plan.eqAutomation)curve.latencyOffset+=growth;
+    for(auto &curve:plan.builtinEffectAutomation)curve.latencyOffset+=growth;
 }
 static std::shared_ptr<const PlaybackBindings> sourceLatencyBindings(const PlaybackBindings &current,std::uint32_t growth){
     auto bindings=std::make_shared<PlaybackBindings>(current);
     for(auto &entry:bindings->plugins)if(entry.bus!=SIZE_MAX)entry.latency+=growth;
     for(auto &entry:bindings->availableEffects)entry.latency+=growth;
     for(auto &entry:bindings->eq)entry.latency+=growth;
+    for(auto &latency:bindings->builtinEffectLatency)latency+=growth;
     return bindings;
 }
 double CompiledAutomation::valueAt(double frame, double fallback) const noexcept {
@@ -269,15 +283,13 @@ double CompiledAutomation::valueAt(double frame, double fallback) const noexcept
     if (next == points.end())
         return points.back().value;
     auto &previous = *(next - 1);
-    if (step)
-        return previous.value;
-    if(musicalSampleRate>0){
-        const auto beat=musicalTempo.beatAt((frame-musicalFrameOffset)/musicalSampleRate);
-        const auto fraction=std::clamp((beat-previous.beat)/(next->beat-previous.beat),0.,1.);
-        return previous.value+(next->value-previous.value)*fraction;
-    }
-    return previous.value + (next->value - previous.value) * (frame - previous.frame) /
-                                (next->frame - previous.frame);
+    const auto shape = previous.shape == AutomationShape::Inherit
+        ? (step ? AutomationShape::Hold : AutomationShape::Linear) : previous.shape;
+    if (shape == AutomationShape::Hold) return previous.value;
+    const double fraction = musicalSampleRate > 0 && next->beat > previous.beat
+        ? (musicalTempo.beatAt((frame-musicalFrameOffset)/musicalSampleRate) - previous.beat) / (next->beat - previous.beat)
+        : (frame - previous.frame) / (next->frame - previous.frame);
+    return std::lerp(previous.value, next->value, automationShapeFraction(shape, fraction));
 }
 static RenderPlan compilePlaybackImpl(const Document &d,double sr,const PlaybackCancellation &cancel,const std::set<std::string> &independent,std::shared_ptr<const CompiledPluginSysEx> sysEx={}) {
     cancel.check();validate(d);cancel.check();
@@ -291,13 +303,13 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
     p.bpm = d.bpm;
     p.tempo = TempoMap(d);
     for (auto &marker : d.markers)
-        if (marker.type == "meter")
+        if (marker.type == "meter" && marker.arrangementGlobal())
             p.meters.push_back(marker);
-    std::sort(p.meters.begin(), p.meters.end(),
-              [](auto &a, auto &b) { return a.at.value() < b.at.value(); });
+    std::stable_sort(p.meters.begin(), p.meters.end(),
+                     [](const auto &a, const auto &b) { return a.at.value() < b.at.value(); });
     bool solo = std::any_of(d.channels.begin(), d.channels.end(), [](auto &c) { return c.solo; });
     for (auto &c : d.channels)
-        p.channels.emplace_back(c.muted || (solo && !c.solo) ? 0 : c.gain, c.pan);
+        p.channels.emplace_back(channelMutedByMix(c.muted, c.solo, solo) ? 0 : c.gain, c.pan);
     auto frame = [&](double beat) {
         return static_cast<std::uint64_t>(std::llround(p.tempo.secondsAt(beat) * sr));
     };
@@ -309,13 +321,20 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
         const auto tolerance=8*std::numeric_limits<double>::epsilon()*std::max(1.,std::abs(sample));
         return std::abs(sample-integer)<=tolerance?integer:sample;
     };
-    for (auto &point : d.tempo)
-        p.tempoFrames.push_back(frame(point.at.value()));
+    const auto tempoPoints = playbackTempoPoints(d);
+    if (!tempoPoints.empty()) {
+        std::vector<double> changeBeats;
+        p.tempo.appendChangeBeats(changeBeats);
+        for (const double beat : changeBeats)
+            if (beat != 0 || tempoPoints.front().at.value() == 0) p.tempoFrames.push_back(frame(beat));
+    }
     p.tempoFrames.erase(std::unique(p.tempoFrames.begin(),p.tempoFrames.end()),p.tempoFrames.end());
-    const bool curvedTempo=std::ranges::any_of(d.tempo,[](const auto &point){return point.linearToNext;});
+    const bool curvedTempo=std::ranges::any_of(tempoPoints,[](const auto &point){return tempoPointShape(point)!=AutomationShape::Hold;});
+    const auto *referenceCurve = referenceAutomation(d);
     for (auto &lane : d.automation) {
         cancel.check();
-        if (!lane.enabled)
+        if (&lane == referenceCurve) continue;
+        if (!lane.enabled || lane.outsideArrangement)
             continue;
         auto channel = std::find_if(d.channels.begin(), d.channels.end(),
                                     [&](auto &c) { return c.id == lane.channelId; }) -
@@ -323,6 +342,12 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
         CompiledAutomation *target=nullptr;
         if(const auto eq=eqAutomationTarget(lane.parameter)){
             p.eqAutomation.push_back({*eq,{}});target=&p.eqAutomation.back().curve;
+        } else if (const auto builtin = builtinEffectTarget(lane.parameter)) {
+            if(lane.points.empty())continue;
+            p.builtinEffectAutomation.push_back({*builtin,{}});
+            target=&p.builtinEffectAutomation.back().curve;
+        } else if (const auto fader = mixerFaderTarget(lane.parameter)) {
+            target = &p.mixerAutomation[fader->bus][fader->pan ? 1 : 0];
         }else if(auto param=pluginAutomationId(lane.parameter)){
             if(const auto effect=effectLocation(d,lane.channelId)){
                 if(lane.points.empty())continue;
@@ -333,12 +358,13 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
         } else target=lane.channelId.empty() ? &p.masterAutomation : &p.automation[channel][lane.parameter == "pan" ? 1 : 0];
         auto &curve=*target;
         curve.step = lane.step;
-        if(!lane.step && curvedTempo){curve.musicalSampleRate=sr;curve.musicalTempo=p.tempo;}
+        const bool shaped = std::ranges::any_of(lane.points, [](const auto &point) { return point.shape != AutomationShape::Inherit; });
+        if (shaped || (!lane.step && curvedTempo)) { curve.musicalSampleRate=sr;curve.musicalTempo=p.tempo; }
         for (std::size_t i = 0; i < lane.points.size(); ++i) {
             auto &point = lane.points[i];
-            if (i && !lane.step) {
+            if (i && !lane.step && !shaped) {
                 auto &previous = lane.points[i - 1];
-                for (auto &change : d.tempo)
+                for (const auto &change : tempoPoints)
                     if (change.at.value() > previous.at.value() &&
                         change.at.value() < point.at.value()) {
                         double fraction = (change.at.value() - previous.at.value()) /
@@ -348,7 +374,7 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                              previous.value + fraction * (point.value - previous.value),change.at.value()});
                     }
             }
-            curve.points.push_back({automationFrame(point.at.value()),point.value,point.at.value()});
+            curve.points.push_back({automationFrame(point.at.value()),point.value,point.at.value(),point.shape});
             p.length = std::max(p.length, frame(point.at.value()));
         }
     }
@@ -371,9 +397,9 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                 std::set<std::pair<std::string,unsigned>> controlled;
                 const auto sourceWindow=clipSourceWindow(clip);
                 for(const auto &event:pattern.midiControls)
-                    if(!event.consumed && beatDifferenceLess(beatDifference(event.at,clip.sourceOffset),sourceWindow))
+                    if(clip.includesChannel(event.channelId) && !event.consumed && beatDifferenceLess(beatDifference(event.at,clip.sourceOffset),sourceWindow))
                         controlled.emplace(clip.channelId.empty()?event.channelId:clip.channelId,event.midiChannel);
-                for(const auto &event:pattern.masterExpression)controlled.emplace(clip.channelId.empty()?event.channelId:clip.channelId,event.midiChannel);
+                for(const auto &event:pattern.masterExpression)if(clip.includesChannel(event.channelId))controlled.emplace(clip.channelId.empty()?event.channelId:clip.channelId,event.midiChannel);
                 const MidiProgramTimeline programTimeline(d,pattern,clip);
                 const MasterPitchTimeline masterTimeline(pattern,clip);
                 for (auto &occurrence : midiClipNotes(clip, pattern,cancel)) {
@@ -392,7 +418,7 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                                      }) -
                         d.channels.begin();
                     const auto originBeat=clip.start.value()+occurrence.start-occurrence.elapsed;
-                    const auto history=compilePitchHistory(n,p.tempo,d.referenceHz,sr,originBeat,start,end,occurrence.elapsed,pitchHistoryWork,cancel,masterTimeline.at(d.channels[channel].id,n.midiChannel));
+                    const auto history=compilePitchHistory(n,p.tempo,d.referenceHz,sr,originBeat,start,end,occurrence.elapsed,pitchHistoryWork,cancel,masterTimeline.at(d.channels[channel].id,n.midiChannel),referenceCurve);
                     PlaybackEvent onset{start,id,0,n.velocity,true,std::size_t(channel),false,
                         p.tempo.secondsAt(clip.start.value()+occurrence.start)-p.tempo.secondsAt(originBeat)};
                     onset.sampleOffsetSeconds=d.channels[channel].kind=="sampler"?n.sampleOffsetSeconds:0;
@@ -442,6 +468,10 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                     appendNoteExpressions(p.events,n.pressureCurve,1,0,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel);
                     appendNoteExpressions(p.events,n.brightnessCurve,2,64./127,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel);
                     const auto &track=d.channels[channel];
+                    const double noteGain=track.kind=="sampler" && !clip.audioSource && !pattern.audioClip?
+                        Note::velocityPlaybackGain:1.;
+                    if(track.kind=="sf2" || track.kind=="sampler" || track.kind=="additive" || track.kind=="raster")
+                        appendNoteExpressions(p.events,n.volumeCurve,3,1.,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel,0,false,noteGain);
                     const bool tempoSampler=track.kind=="sampler" && track.sampler.tempoSync;
                     const auto fine=tempoSampler?std::exp2(track.sampler.fineCents/1200):1.;
                     auto previousPitch=onset.hz;
@@ -499,7 +529,7 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
     for (std::size_t i = 0; i < p.loopEvent; ++i) {
         if(!(i%256))cancel.check();
         auto &e = p.events[i];
-        if(e.expression){if(auto it=held.find(e.id);it!=held.end()){if(e.expression==1){it->second.pressure=e.expressionValue;it->second.pressureFrame=e.expressionFrame;}else{it->second.brightness=e.expressionValue;it->second.brightnessFrame=e.expressionFrame;}}}
+        if(e.expression){if(auto it=held.find(e.id);it!=held.end()){if(e.expression==1){it->second.pressure=e.expressionValue;it->second.pressureFrame=e.expressionFrame;}else if(e.expression==2){it->second.brightness=e.expressionValue;it->second.brightnessFrame=e.expressionFrame;}else if(e.expression==3)it->second.volume=e.expressionValue;}}
         else if (e.pitch) {
             if (auto it = held.find(e.id); it != held.end())
                 updateHeldPitch(it->second,e);
@@ -516,9 +546,12 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
     cancel.check();return p;
 }
 RenderPlan compilePlayback(const Document &d,double sr,const PlaybackCancellation &cancel){
-    cancel.check();return hasScheduledSysEx(d)?compilePluginSysExPlayback(d,sr,{},cancel):compilePlaybackImpl(d,sr,cancel,{});
+    cancel.check();
+    if(auto projected=projectClipPlayback(d))return compilePlayback(*projected,sr,cancel);
+    return hasScheduledSysEx(d)?compilePluginSysExPlayback(d,sr,{},cancel):compilePlaybackImpl(d,sr,cancel,{});
 }
 RenderPlan compileMidiWirePlayback(const Document &d,double sr,const PlaybackCancellation &cancel){
+    if(auto projected=projectClipPlayback(d))return compileMidiWirePlayback(*projected,sr,cancel);
     for(const auto &p:d.patterns)if(!p.pluginInputStates.empty())throw std::runtime_error("MIDI wire playback cannot preserve native plugin initial history");
     cancel.check();auto data=std::make_shared<CompiledPluginSysEx>();data->wireExport=true;data->wireSampleRate=sr;
     data->timeline=compileSysExTimeline(d,sr,[&]{cancel.check();});
@@ -531,7 +564,7 @@ RenderPlan compileMidiWirePlayback(const Document &d,double sr,const PlaybackCan
     }
     auto p=compilePlaybackImpl(d,sr,cancel,channels,std::move(data));
     const bool solo=std::any_of(d.channels.begin(),d.channels.end(),[](const auto &c){return c.solo;});
-    auto muted=[&](const auto &e){return d.channels[e.channel].muted || (solo && !d.channels[e.channel].solo);};
+    auto muted=[&](const auto &e){const auto &channel=d.channels[e.channel];return channelMutedByMix(channel.muted,channel.solo,solo);};
     std::erase_if(p.events,muted);std::erase_if(p.midiEvents,muted);
     if(p.events.size()+p.midiEvents.size()>3000000)throw std::runtime_error("MIDI export schedule capacity exceeded");
     for(std::size_t i=0;i<p.midiEvents.size();++i){cancel.check();p.pluginDispatch.push_back({p.midiEvents[i].frame,i,true});}
@@ -541,6 +574,7 @@ RenderPlan compileMidiWirePlayback(const Document &d,double sr,const PlaybackCan
     orderPluginSysExDispatch(p,cancel);return p;
 }
 RenderPlan compilePluginSysExPlayback(const Document &d,double sr,const std::set<std::string> &independent,const PlaybackCancellation &cancel){
+    if(auto projected=projectClipPlayback(d))return compilePluginSysExPlayback(*projected,sr,independent,cancel);
     cancel.check();auto data=std::make_shared<CompiledPluginSysEx>();
     data->timeline=compileSysExTimeline(d,sr,[&]{cancel.check();});
     auto channels=independent;
@@ -557,6 +591,7 @@ RenderPlan compilePluginSysExPlayback(const Document &d,double sr,const std::set
     validateMappedSysExOrder(d,plan,cancel);return plan;
 }
 RenderPlan compilePluginReplay(const Document &d,double sr,const std::set<std::string> &independent,const PlaybackCancellation &cancel){
+    if(auto projected=projectClipPlayback(d))return compilePluginReplay(*projected,sr,independent,cancel);
     for(const auto &id:independent){cancel.check();const auto c=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==id;});
         if(c==d.channels.end() || (c->kind!="clap" && c->kind!="vst3"))throw std::runtime_error("Invalid independent plugin replay channel");}
     return hasScheduledSysEx(d)?compilePluginSysExPlayback(d,sr,independent,cancel):compilePlaybackImpl(d,sr,cancel,independent);
@@ -840,7 +875,13 @@ static bool sameEffectRoutingGraph(const PluginSlot &a,const PluginSlot &b){
 // EQ and effect targets use metadata prepared with the running graph.
 static std::optional<std::uint32_t> loopAutomationChangeMask(const Document &before,const Document &after,std::uint64_t *eqMask=nullptr,std::array<std::uint8_t,33> *effectSlots=nullptr){
     std::uint32_t mask=0;
+    const bool builtinPrepared=builtinEffectPreparation(before)==builtinEffectPreparation(after);
     auto changed=[&](const AutomationLane &lane,const AutomationLane *counterpart){
+        if(const auto builtin=builtinEffectTarget(lane.parameter)){
+            if(!builtinPrepared)return false;
+            if(eqMask)*eqMask|=std::uint64_t(1)<<builtin->bus;
+            return true;
+        }
         if(const auto eq=eqAutomationTarget(lane.parameter)){
             if(eq->bus>=before.mixer.size() || eq->bus>=after.mixer.size() ||
                 !before.mixer[eq->bus].eqEnabled || !after.mixer[eq->bus].eqEnabled)return false;
@@ -871,6 +912,15 @@ struct ControlClipDeadline {
     std::uint32_t sf2RepeatMask=0;
     std::vector<std::uint64_t> oldRepeatScopes;
 };
+static bool samePlaybackMeters(const Document &a, const Document &b) {
+    const auto arrangementMeter = [](const Marker &m) { return m.type == "meter" && m.arrangementGlobal(); };
+    return std::ranges::equal(a.markers | std::views::filter(arrangementMeter),
+                              b.markers | std::views::filter(arrangementMeter),
+                              [](const Marker &left, const Marker &right) {
+                                  return left.at == right.at && left.numerator == right.numerator &&
+                                         left.denominator == right.denominator && left.grouping == right.grouping;
+                              });
+}
 static bool compatibleGraph(const Document &before,const Document &after,bool sources,bool native=false,bool loopBoundary=false,
                             ControlClipDeadline *changedControlClip=nullptr,double playbackBeat=-1,
                             std::vector<const Clip *> *removedControlClips=nullptr,std::uint32_t preparedPrograms=0,std::uint32_t restartingSource=0){
@@ -894,11 +944,11 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
         for(const auto &state:pattern.pluginInputStates){origins.insert(state.channelId);opaqueSources.insert(state.channelId);}
         for(const auto &event:pattern.midiSysEx)opaqueSources.insert(event.channelId);
         if(!pattern.pluginInputStates.empty())for(const auto &clip:document->clips)
-            if(clip.patternId==pattern.id && !clip.channelId.empty())opaqueSources.insert(clip.channelId);
+            if(clip.patternId==pattern.id && !clip.channelScoped && !clip.channelId.empty())opaqueSources.insert(clip.channelId);
         controlledSources.insert(origins.begin(),origins.end());
         // Clip overrides redirect the pattern's controls as well as its notes.
         if(!origins.empty())for(const auto &clip:document->clips)
-            if(clip.patternId==pattern.id && !clip.channelId.empty())controlledSources.insert(clip.channelId);
+            if(clip.patternId==pattern.id && !clip.channelScoped && !clip.channelId.empty())controlledSources.insert(clip.channelId);
     }
     auto limitControlClipEdit=[&](double beat,bool exclusiveEnd=false){
         if(loopBoundary || opaque)return false;
@@ -916,6 +966,7 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
         auto nativeLoopClip=[&](const Clip &clip,const Pattern &part,bool requirePrepared=false){
             if(!loopBoundary || (!requirePrepared && document!=&after) || !part.midiSysEx.empty())return false;
             auto nativeTarget=[&](const auto &event){
+                if(!clip.includesChannel(event.channelId))return true;
                 const auto &id=clip.channelId.empty()?event.channelId:clip.channelId;
                 const auto channel=std::find_if(after.channels.begin(),after.channels.end(),[&](const auto &c){return c.id==id;});
                 if(channel==after.channels.end())return false;
@@ -961,7 +1012,7 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
             const auto *next=bothAudible?(document==&after?&clip:&*c):nullptr;
             const bool moveOut=prior && isPlaying(*prior) && next->start.value()>playbackBeat;
             const bool moveIn=next && isPlaying(*next) && prior->start.value()>playbackBeat;
-            const bool samePart=bothAudible && c->patternId==clip.patternId && c->channelId==clip.channelId;
+            const bool samePart=bothAudible && c->patternId==clip.patternId && c->channelId==clip.channelId && c->channelScoped==clip.channelScoped;
             const bool movesPlayingPart=samePart && c->repeat==clip.repeat && c->loopLength==clip.loopLength &&
                 (c->start!=clip.start || c->sourceOffset!=clip.sourceOffset) &&
                 (moveOut || moveIn || (isPlaying(clip) && isPlaying(*c)));
@@ -979,6 +1030,7 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
                 }
                 std::uint32_t sf2RepeatMask=0;
                 auto sf2Target=[&](const auto &event){
+                    if(!clip.includesChannel(event.channelId))return true;
                     const auto &id=clip.channelId.empty()?event.channelId:clip.channelId;
                     const auto ch=std::find_if(after.channels.begin(),after.channels.end(),[&](const auto &value){return value.id==id;});
                     const auto index=std::size_t(ch-after.channels.begin());
@@ -1008,6 +1060,7 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
                 found->masterExpression==pattern.masterExpression && found->masterPitch==pattern.masterPitch &&
                 pattern.pluginInputStates.empty() && found->pluginInputStates.empty()){
                 auto nativeGateTarget=[&](const auto &event){
+                    if(!audible.includesChannel(event.channelId))return true;
                     const auto &id=audible.channelId.empty()?event.channelId:audible.channelId;
                     const auto channel=std::find_if(before.channels.begin(),before.channels.end(),[&](const auto &v){return v.id==id;});
                     return channel!=before.channels.end() &&
@@ -1025,7 +1078,7 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
                     continue;
                 }
             }
-            const bool samePlacement=!missing && c->patternId==clip.patternId && c->channelId==clip.channelId && c->muted==clip.muted &&
+            const bool samePlacement=!missing && c->patternId==clip.patternId && c->channelId==clip.channelId && c->channelScoped==clip.channelScoped && c->muted==clip.muted &&
                 c->start==clip.start && c->sourceOffset==clip.sourceOffset && c->repeat==clip.repeat && c->loopLength==clip.loopLength;
             if(!samePlacement){
                 const auto start=missing?clip.start.value():std::min(c->start.value(),clip.start.value());
@@ -1036,7 +1089,7 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
     }
     // Atomic mix controls can change while a worker holds the last published note snapshot.
     if(before.channels.size()!=after.channels.size() || before.mixer.size()!=after.mixer.size() ||
-       before.bpm!=after.bpm || before.tempo!=after.tempo || before.markers!=after.markers ||
+       before.bpm!=after.bpm || before.tempo!=after.tempo || before.tempoAutomationEnabled!=after.tempoAutomationEnabled || before.tempoOutsideArrangement!=after.tempoOutsideArrangement || !samePlaybackMeters(before,after) ||
        (before.automation!=after.automation && (!loopBoundary || !loopAutomationChangeMask(before,after))) || before.loopRange!=after.loopRange || before.loopStart!=after.loopStart || before.loopEnd!=after.loopEnd)return false;
     for(std::size_t i=0;i<before.channels.size();++i){const auto &a=before.channels[i],&b=after.channels[i];
         if(a.id!=b.id)return false;
@@ -1063,12 +1116,12 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
 bool compatiblePlaybackDocuments(const Document &a,const Document &b){return compatibleGraph(a,b,false);}
 static auto timelineScore(const Document &d){
     return std::tie(d.referenceHz,d.masterGain,d.edo,d.tuning,d.timeSnap,d.pitchSnap,
-        d.channels,d.patterns,d.clips,d.markers,d.automation,d.audioComps,d.mixer,d.spectralMasks);
+        d.channels,d.patterns,d.clips,d.automation,d.audioComps,d.mixer,d.spectralMasks);
 }
 bool onlyTempoMapChanged(const Document &a,const Document &b){
-    return (a.bpm!=b.bpm || a.tempo!=b.tempo) &&
+    return (a.bpm!=b.bpm || a.tempo!=b.tempo || a.tempoAutomationEnabled!=b.tempoAutomationEnabled || a.tempoOutsideArrangement!=b.tempoOutsideArrangement) &&
            std::tie(a.loopRange,a.loopStart,a.loopEnd)==std::tie(b.loopRange,b.loopStart,b.loopEnd) &&
-           timelineScore(a)==timelineScore(b);
+           timelineScore(a)==timelineScore(b) && samePlaybackMeters(a,b);
 }
 static bool compatibleLiveLoopRange(const Document &a,const Document &b,bool native){
     const auto supported=[native](const Channel &channel){
@@ -1076,7 +1129,7 @@ static bool compatibleLiveLoopRange(const Document &a,const Document &b,bool nat
     };
     if(std::tie(a.loopRange,a.loopStart,a.loopEnd)==std::tie(b.loopRange,b.loopStart,b.loopEnd) ||
        !std::all_of(a.channels.begin(),a.channels.end(),supported))return false;
-    return a.bpm==b.bpm && a.tempo==b.tempo && timelineScore(a)==timelineScore(b);
+    return a.bpm==b.bpm && a.tempo==b.tempo && a.tempoAutomationEnabled==b.tempoAutomationEnabled && a.tempoOutsideArrangement==b.tempoOutsideArrangement && timelineScore(a)==timelineScore(b) && samePlaybackMeters(a,b);
 }
 bool compatiblePlaybackUpdate(const Document &a,const Document &b,bool native){
     return compatibleGraph(a,b,true,native) || compatibleLiveLoopRange(a,b,native) || onlyTempoMapChanged(a,b);
@@ -1133,6 +1186,8 @@ static bool bindTimelineAutomation(RenderPlan &plan,const PlaybackBindings &bind
         if(binding==bindings.eq.end())return false;
         curve.latencyOffset=binding->latency;
     }
+    for(auto &curve:plan.builtinEffectAutomation)
+        curve.latencyOffset=bindings.builtinEffectLatency[curve.target.bus];
     rebuildPluginAutomationFrames(plan);
     return true;
 }
@@ -1245,10 +1300,14 @@ static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &d
         auto lead=context.sourceLatencyBudget;
         for(const auto &binding:context.bindings->plugins)lead=std::max(lead,binding.latency);
         for(const auto &binding:context.bindings->eq)lead=std::max(lead,binding.latency);
+        for(const auto &curve:plan.builtinEffectAutomation)
+            lead=std::max(lead,curve.latencyOffset);
         update->safeUntil=deadline>lead?deadline-lead:0;
         for(const auto &curve:plan.pluginAutomation)if(curve.isEffect())
             update->automationTailFrames=std::max(update->automationTailFrames,curve.latencyOffset);
         for(const auto &curve:plan.eqAutomation)
+            update->automationTailFrames=std::max(update->automationTailFrames,curve.latencyOffset);
+        for(const auto &curve:plan.builtinEffectAutomation)
             update->automationTailFrames=std::max(update->automationTailFrames,curve.latencyOffset);
         if(linearRewarp){
             // Both schedules agree through the end of the crossfade. The
@@ -1332,6 +1391,10 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         const PlaybackCompileContext &context,bool loopBoundary,const PlaybackCancellation &cancel,
         const RenderPlan *preparedRestartScore){
     cancel.check();
+    const auto projectedBefore=projectClipPlayback(before),projectedAfter=projectClipPlayback(after);
+    if(projectedBefore || projectedAfter)
+        return compilePlaybackChangeImpl(projectedBefore?*projectedBefore:before,projectedAfter?*projectedAfter:after,
+                                         context,loopBoundary,cancel,preparedRestartScore);
     if(!loopBoundary && onlyTempoMapChanged(before,after))return compileLiveTimeline(after,context,cancel,&before);
     if(!loopBoundary && (compatibleLiveLoopRange(before,after,context.allowNative) ||
        (context.prepareLoopActivation && context.programMask && before==after)))return compileLiveTimeline(after,context,cancel);
@@ -1359,7 +1422,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             loopBoundary=true;
         }
     }
-    if(loopBoundary && (before.bpm!=after.bpm || before.tempo!=after.tempo || before.loopRange!=after.loopRange || before.loopStart!=after.loopStart || before.loopEnd!=after.loopEnd))return {};
+    if(loopBoundary && (before.bpm!=after.bpm || before.tempo!=after.tempo || before.tempoAutomationEnabled!=after.tempoAutomationEnabled || before.tempoOutsideArrangement!=after.tempoOutsideArrangement || before.loopRange!=after.loopRange || before.loopStart!=after.loopStart || before.loopEnd!=after.loopEnd))return {};
     ControlClipDeadline changedControlClip;
     const TempoMap transportTempo(before);
     const auto playbackBeat=transportTempo.beatAt(double(context.frame)/context.rate);
@@ -1521,7 +1584,13 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         automationFramesCurrent&=curve.latencyOffset==saved->latency;
         curve.latencyOffset=saved->latency;
     }
+    for(auto &curve:next.builtinEffectAutomation) {
+        const auto latency=binding.builtinEffectLatency[curve.target.bus];
+        automationFramesCurrent&=curve.latencyOffset==latency;
+        curve.latencyOffset=latency;
+    }
     auto newBindings=std::make_shared<PlaybackBindings>();newBindings->eq=binding.eq;
+    newBindings->builtinEffectLatency=binding.builtinEffectLatency;
     newBindings->availableEffects=binding.availableEffects;
     bool changedEffectBindings=false;
     bool bindingChanged=next.pluginAutomation.size()!=binding.plugins.size();
@@ -2235,7 +2304,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             auto x=delta.before.on,y=delta.after.on;
             x.hz=y.hz;x.hasPitchHistory=y.hasPitchHistory;x.pitchOriginFrame=y.pitchOriginFrame;x.pitchAnchorFrame=y.pitchAnchorFrame;x.frequencySeconds=y.frequencySeconds;
             auto playable=[&](const auto &voice){if(!std::isfinite(voice.on.hz) || voice.on.hz<=0 || voice.on.hz>=context.rate*.5)return false;for(const auto &point:voice.values[0])if(!std::isfinite(point.hz) || point.hz<=0 || point.hz>=context.rate*.5)return false;return true;};
-            delta.midiPitchOnly=x==y && delta.before.end==delta.after.end && delta.before.values[1]==delta.after.values[1] && delta.before.values[2]==delta.after.values[2] && playable(delta.before) && playable(delta.after);
+            delta.midiPitchOnly=x==y && delta.before.end==delta.after.end && delta.before.values[1]==delta.after.values[1] && delta.before.values[2]==delta.after.values[2] && delta.before.values[3]==delta.after.values[3] && playable(delta.before) && playable(delta.after);
             update->hasMidiPitchRetarget|=delta.midiPitchOnly;
         }
         bool forward=false;
@@ -2249,7 +2318,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             const bool expressions=(!a || !b || (x.values[1]==y.values[1] && x.values[2]==y.values[2]));
             const bool reconstruct=(context.midi->reconstructMask&(std::uint32_t(1)<<channel)) || sf2Replay;
             forward=a && b && sameChannel && y.on.frame>x.on.frame;
-            if(gate && sameChannel && (expressions || sf2Replay) && (!b || forward || (velocity && (sameBasis || reconstruct)))){
+            if(gate && sameChannel && x.values[3].empty() && y.values[3].empty() && (expressions || sf2Replay) && (!b || forward || (velocity && (sameBasis || reconstruct)))){
                 delta.midiGateEdit=true;update->hasMidiGateEdits=true;
                 if(forward && !reconstruct)update->safeUntil=std::min(update->safeUntil,y.on.frame);
             }
@@ -2903,25 +2972,112 @@ bool AudioEngine::queuePlaybackUpdate(const Document &before,const Document &aft
     if(!update || queueCompiledPlayback(update,context.generation)!=PlaybackQueueResult::Queued)return false;
     updateMix(after);return true;
 }
+static std::shared_ptr<const PreparedMidiPlayback> stoppedMidiPlayback(
+    const RenderPlan &plan,const std::vector<std::unique_ptr<IInstrument>> &instruments){
+    auto midi=std::make_shared<PreparedMidiPlayback>();
+    midi->events=plan.midiEvents;
+    midi->initial=plan.midiInitial;
+    midi->loop=plan.loopMidi;
+    for(std::size_t i=0;i<instruments.size();++i){
+        const auto bit=std::uint32_t(1)<<i;
+        if(instruments[i]->supportsMidiPitchRetarget())midi->pitchRetargetMask|=bit;
+        if(instruments[i]->supportsMidiControlRetarget())midi->controlRetargetMask|=bit;
+        const auto caps=instruments[i]->midiVoiceEditCapabilities();
+        if(caps&1)midi->gateEditMask|=bit;
+        if(caps&2)midi->velocityEditMask|=bit;
+        if(caps&4)midi->reconstructMask|=bit;
+    }
+    return midi;
+}
+bool AudioEngine::sameStoppedPlaybackGraph(const Document &a,const Document &b){
+    // Keep the source, routing, automation targets and sampler time maps installed.
+    return std::tie(a.channels,a.mixer,a.masterGain,a.bpm,a.tempo,a.tempoAutomationEnabled,a.tempoOutsideArrangement,a.automation)==
+           std::tie(b.channels,b.mixer,b.masterGain,b.bpm,b.tempo,b.tempoAutomationEnabled,b.tempoOutsideArrangement,b.automation);
+}
+static bool reuseStoppedMidiCheckpoints(const RenderPlan &previous,RenderPlan &next,std::span<const Channel> channels){
+    if(next.loopStart!=previous.loopStart || next.midiEvents!=previous.midiEvents ||
+       !std::ranges::all_of(next.midiEvents,[&](const auto &event){return isBuiltinInstrument(channels[event.channel]);}))return false;
+    const auto authored=[](const auto &initial){
+        return std::tie(initial.channel,initial.midiChannel,initial.prefix,initial.prefixKillBeat,initial.lazyControlScope);
+    };
+    if(!std::ranges::equal(next.midiInitial,previous.midiInitial,std::ranges::equal_to{},authored,authored))return false;
+    next.midiInitial=previous.midiInitial;
+    next.loopMidi=previous.loopMidi;
+    next.loopHeld=chaseMidiPlayback(next,next.loopStart,false).notes;
+    return true;
+}
+bool AudioEngine::refreshStoppedPlayback(const Document &before,const Document &after){
+    if(!playbackBindings_ || position_ || renderedFrames_ || playbackUpdatePending() ||
+       programSourceMask() || plan_.pluginSysEx || hasScheduledSysEx(after) ||
+       !sameStoppedPlaybackGraph(before,after))return false;
+    auto next=compilePlayback(after,sampleRate_);
+    if(!next.pluginProgramReceivers.empty())return false;
+    for(auto &curve:next.pluginAutomation)
+        if(curve.isEffect())curve.latencyOffset=effectInputLatency_[curve.bus][curve.slot];
+    for(auto &curve:next.eqAutomation)curve.latencyOffset=eqInputLatency_[curve.target.bus];
+    for(auto &curve:next.builtinEffectAutomation)curve.latencyOffset=eqInputLatency_[curve.target.bus];
+    rebuildPluginAutomationFrames(next);
+    std::optional<ClickTrack> click;
+    if(!samePlaybackMeters(before,after))click.emplace().prepare(after,sampleRate_);
+    std::shared_ptr<const PreparedMidiPlayback> midi;
+    try{
+        if(!next.midiEvents.empty() && !reuseStoppedMidiCheckpoints(plan_,next,preparedChannels_))
+            prepareMidiPlayback(next,instruments_);
+        midi=stoppedMidiPlayback(next,instruments_);
+    }catch(...){
+        // A controller validation failure may have left scratch scopes open.
+        reset();
+        throw;
+    }
+    if(click)clickTrack_=std::move(*click);
+    plan_=std::move(next);
+    ++playbackPlanRevision_;
+    setPlaybackMidi(std::move(midi));
+    invalidateTempoPreparation();
+    endFrame_=plan_.length+builtinTailFrames_.load(std::memory_order_relaxed)+latency_;
+    resetPrefetchCursor(0);
+    publishRenderCursor(0,false);
+    return true;
+}
 void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
                           double sampleRate,bool offline,const std::filesystem::path &workerExecutable,
                           std::uint32_t bridgeFrames,bool protectDirectVst3Playback,
-                          std::uint32_t directVst3ProtectionFrames,bool deferDirectVst3RestartOpening) {
+                          std::uint32_t directVst3ProtectionFrames,bool deferDirectVst3RestartOpening,
+                          std::unique_ptr<IInstrument> preloadedSf2, InitialGraphPlugin initialPlugin,
+                          std::span<InitialGraphPlugin> projectSources) {
+    if (preloadedSf2 && (d.channels.size() != 1 || d.channels.front().kind != "sf2"))
+        throw std::invalid_argument("Preloaded SoundFont requires one SF2 channel");
     directVst3ShadowGraphEligible_=directVst3ShadowPristine_=false;
     reclaimProgramOriginReplacement(true);
     reclaimEffectReplacement(true);
     ++renderEpoch_;publishRenderCursor(0,false);
     midiClock_.clear();captureClock_->clear();clearPlanUpdates();auxiliaryInputError_.store(false,std::memory_order_relaxed);
-    auto createPlugin=[&](const std::filesystem::path &path,int index,const std::string &state){return workerExecutable.empty()?makePlugin(path,sampleRate,index,state):makeRemotePlugin(workerExecutable,path,sampleRate,index,state,bridgeFrames);};
+    auto takePreloaded = [&](const std::string &id) -> std::unique_ptr<IInstrument> {
+        if (initialPlugin.source && initialPlugin.id == id) return std::move(initialPlugin.source);
+        const auto found=std::ranges::find(projectSources,id,&InitialGraphPlugin::id);
+        return found==projectSources.end()?nullptr:std::move(found->source);
+    };
+    auto createPlugin = [&](const std::string &id, const std::filesystem::path &path, int index, const std::string &state) {
+        if(auto prepared=takePreloaded(id))return prepared;
+        return workerExecutable.empty() ? makePlugin(path, sampleRate, index, state)
+                                        : makeRemotePlugin(workerExecutable, path, sampleRate, index, state, bridgeFrames);
+    };
     followingRestarts_={};
     directVst3RestartReserve_.reset();
-    restartStandbyBuild_={};
-    surgeRestartStandbys_={};
-    restartStandby_.reset();
-    spareRestartStandby_.reset();
-    reserveSecondRestartWorker_=false;
+    const bool primeAfterInsert=(initialPlugin.source || !projectSources.empty()) && !offline && !workerExecutable.empty();
+    restartStandbyPrimeTarget_=0;
+    if(!primeAfterInsert || workerExecutable!=sourceWorkerExecutable_){
+        restartStandbyBuild_={};
+        surgeRestartStandbys_={};
+        restartStandby_.reset();
+        spareRestartStandby_.reset();
+        reserveSecondRestartWorker_=false;
+    }else if(restartStandby_ && !restartStandby_->worker.available()){
+        restartStandby_.reset();
+    }
     std::unique_ptr<RestartStandby> standby,spare;
     decltype(surgeRestartStandbys_) surge;
+    std::size_t primeTarget=0;
     if(!offline && !workerExecutable.empty()){
         const auto pluginInstruments=std::count_if(d.channels.begin(),d.channels.end(),
             [](const auto &channel){return channel.kind=="vst3" || channel.kind=="clap";});
@@ -2930,10 +3086,14 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
         });
         // Warm the empty processes while the graph is prepared. A worker
         // created after the first handoff may still be starting at the second.
-        if(pluginInstruments || hasInsert)standby=RestartStandby::open(workerExecutable);
-        if(standby && pluginInstruments>=2)spare=RestartStandby::open(workerExecutable);
-        if(spare)for(std::size_t i=0;i<surge.size() && std::size_t(pluginInstruments)>i+2;++i)
-            surge[i]=RestartStandby::open(workerExecutable);
+        if(primeAfterInsert){
+            primeTarget=std::min(std::max(std::size_t(pluginInstruments),std::size_t(hasInsert)),2+surge.size());
+        }else{
+            if(pluginInstruments || hasInsert)standby=RestartStandby::open(workerExecutable);
+            if(standby && pluginInstruments>=2)spare=RestartStandby::open(workerExecutable);
+            if(spare)for(std::size_t i=0;i<surge.size() && std::size_t(pluginInstruments)>i+2;++i)
+                surge[i]=RestartStandby::open(workerExecutable);
+        }
     }
     auto plan = compilePlayback(d, sampleRate);sourceWorkerExecutable_=workerExecutable;sourceBridgeFrames_=bridgeFrames;
     std::vector<std::unique_ptr<IInstrument>> instruments;
@@ -2944,7 +3104,9 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
         auto path = overrideFile ? asset : cw::pathFromUtf8(channel.asset);
         if (!overrideFile && path.is_relative())
             path = asset / path;
-        if(channel.kind=="clap" || channel.kind=="vst3")instruments.push_back(createPlugin(path,channel.preset,channel.pluginState));
+        if(channel.kind=="clap" || channel.kind=="vst3")instruments.push_back(createPlugin(channel.id,path,channel.preset,channel.pluginState));
+        else if (preloadedSf2) instruments.push_back(std::move(preloadedSf2));
+        else if(auto prepared=takePreloaded(channel.id))instruments.push_back(std::move(prepared));
         else instruments.push_back(makeBuiltinInstrument(channel,std::filesystem::is_directory(asset)?asset:asset.parent_path(),sampleRate,offline,overrideFile?std::filesystem::absolute(asset):std::filesystem::path{},&d));
     }
 
@@ -2974,7 +3136,7 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
             auto path = cw::pathFromUtf8(fx.asset);
             if (path.is_relative())
                 path = asset / path;
-            effects[bus].push_back(fx.enabled ? createPlugin(path, fx.index, fx.state)
+            effects[bus].push_back(fx.enabled ? createPlugin(fx.id, path, fx.index, fx.state)
                                               : nullptr);
         }
     for(const auto &curve:plan.pluginAutomation){
@@ -3014,9 +3176,11 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     liveProgramOrigins_.fill(std::nullopt);
     audioInstruments_.fill(nullptr);for(std::size_t i=0;i<instruments_.size();++i)audioInstruments_[i]=instruments_[i].get();
     sourceRoot_=std::filesystem::absolute(overrideFile?(asset.parent_path().empty()?std::filesystem::current_path():asset.parent_path()):asset);
-    sourceOverride_=overrideFile?std::filesystem::absolute(asset):std::filesystem::path{};offline_=offline;overrideKind_=d.channels.front().kind;overrideAsset_=d.channels.front().asset;
+    sourceOverride_=overrideFile?std::filesystem::absolute(asset):std::filesystem::path{};offline_=offline;overrideKind_=d.channels.empty()?std::string{}:d.channels.front().kind;overrideAsset_=d.channels.empty()?std::string{}:d.channels.front().asset;
     streamingSources_=streaming;resetPrefetchCursor(0);
-    for(std::size_t bus=0;bus<busEffects_.size();++bus)busEffects_[bus].prepare(sampleRate,bus<d.mixer.size()?d.mixer[bus]:MixerStrip{});
+    const auto builtinPreparation=builtinEffectPreparation(d);
+    for(std::size_t bus=0;bus<busEffects_.size();++bus)
+        busEffects_[bus].prepare(sampleRate,bus<d.mixer.size()?d.mixer[bus]:MixerStrip{},builtinPreparation[bus]);
     std::vector<std::uint32_t> sourceLatencies;sourceLatencies.reserve(instruments_.size());
     bool hasOrdinaryVst3=false;
     for(std::size_t i=0;i<instruments_.size();++i){
@@ -3130,6 +3294,7 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     std::copy(latencyLayout.eqInputs.begin(),latencyLayout.eqInputs.end(),eqInputLatency_.begin());
     for(auto &bus:eqAutomationReads_)for(auto &read:bus)read.store(true,std::memory_order_relaxed);
     for(auto &curve:plan_.eqAutomation)curve.latencyOffset=eqInputLatency_[curve.target.bus];
+    for(auto &curve:plan_.builtinEffectAutomation)curve.latencyOffset=eqInputLatency_[curve.target.bus];
     rebuildPluginAutomationFrames(plan_);
     auto bindings=std::make_shared<PlaybackBindings>();
     for(auto &bus:effectAutomationReads_)for(auto &slot:bus)slot={};
@@ -3158,19 +3323,12 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     // EQ read switches are indexed by physical band and parameter. Prepare
     // every target so a loop can add or remove lanes without rebinding DSP.
     for(std::size_t bus=0;bus<d.mixer.size();++bus)
-        for(std::size_t band=0;band<3;++band)
+        for(std::size_t band=0;band<maxEqBands;++band)
             for(std::size_t parameter=0;parameter<3;++parameter)
                 bindings->eq.push_back({{bus,band,static_cast<EqParameter>(parameter)},eqInputLatency_[bus]});
+    bindings->builtinEffectLatency=eqInputLatency_;
     playbackBindings_=std::move(bindings);
-    {
-        auto midi=std::make_shared<PreparedMidiPlayback>();midi->events=plan_.midiEvents;midi->initial=plan_.midiInitial;midi->loop=plan_.loopMidi;
-        for(std::size_t i=0;i<instruments_.size();++i){
-            const auto bit=std::uint32_t(1)<<i;if(instruments_[i]->supportsMidiPitchRetarget())midi->pitchRetargetMask|=bit;
-            if(instruments_[i]->supportsMidiControlRetarget())midi->controlRetargetMask|=bit;
-            const auto caps=instruments_[i]->midiVoiceEditCapabilities();if(caps&1)midi->gateEditMask|=bit;if(caps&2)midi->velocityEditMask|=bit;if(caps&4)midi->reconstructMask|=bit;
-        }
-        setPlaybackMidi(std::move(midi));
-    }
+    setPlaybackMidi(stoppedMidiPlayback(plan_,instruments_));
     latency_ = std::uint32_t(total);
     inputDelay_.prepare(sourceLatency,latencyStorage.inputCapacity);
     automationLatency_ = sourceLatency;
@@ -3181,10 +3339,16 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     reset();
     programSources_=std::move(programs);if(programSources_)programSources_->syncLoopTransport();
     pendingPluginRestarts_={};
-    restartStandby_=std::move(standby);
-    spareRestartStandby_=std::move(spare);
-    reserveSecondRestartWorker_=bool(spareRestartStandby_);
-    surgeRestartStandbys_=std::move(surge);
+    if(primeAfterInsert){
+        restartStandbyPrimeTarget_=primeTarget;
+        reserveSecondRestartWorker_=primeTarget>=2;
+        if(primeTarget)replenishRestartStandby(true);
+    }else{
+        restartStandby_=std::move(standby);
+        spareRestartStandby_=std::move(spare);
+        reserveSecondRestartWorker_=bool(spareRestartStandby_);
+        surgeRestartStandbys_=std::move(surge);
+    }
     directVst3ShadowGraphEligible_=directVst3 && !useProtection && !overrideFile;
     directVst3ShadowPristine_=directVst3ShadowGraphEligible_;
     if(!deferDirectVst3RestartOpening)prepareDirectVst3RestartOpening(0);
@@ -3223,7 +3387,7 @@ bool AudioEngine::setNativeTouchReadGuard(std::size_t channel,bool enabled){
     return true;
 }
 bool AudioEngine::setEqAutomationRead(EqAutomationTarget target,bool enabled) noexcept {
-    if(target.bus>=busCount_ || target.band>=3 || std::size_t(target.parameter)>2)return false;
+    if(target.bus>=busCount_ || target.band>=maxEqBands || std::size_t(target.parameter)>2)return false;
     eqAutomationReads_[target.bus][target.band*3+std::size_t(target.parameter)].store(enabled,std::memory_order_relaxed);return true;
 }
 bool AudioEngine::setEqLiveParameter(EqAutomationTarget target,double value) noexcept {
@@ -4382,6 +4546,7 @@ bool AudioEngine::queueSourceRestart(const Document &before,Document &after,std:
             RenderPlan boundaries;
             boundaries.pluginAutomation=plan_.pluginAutomation;
             boundaries.eqAutomation=plan_.eqAutomation;
+            boundaries.builtinEffectAutomation=plan_.builtinEffectAutomation;
             addSourceLatencyToAutomation(boundaries,growth);
             rebuildPluginAutomationFrames(boundaries);
             update->automationFrames.swap(boundaries.pluginAutomationFrames);
@@ -4784,10 +4949,14 @@ bool AudioEngine::queueEffectReplacement(std::size_t bus,std::size_t slot,Plugin
         for(auto &entry:bindings->plugins)entry.latency+=inputGrowth(entry);
         for(auto &entry:bindings->availableEffects)entry.latency+=inputGrowth(entry);
         for(auto &entry:bindings->eq)entry.latency+=entry.target.bus==0?growth:parallelGrowth;
+        for(std::size_t i=0;i<busCount_;++i)
+            bindings->builtinEffectLatency[i]+=i==0?growth:parallelGrowth;
         RenderPlan boundaries;
         boundaries.pluginAutomation=plan_.pluginAutomation;
         boundaries.eqAutomation=plan_.eqAutomation;
         for(auto &curve:boundaries.eqAutomation)curve.latencyOffset+=curve.target.bus==0?growth:parallelGrowth;
+        boundaries.builtinEffectAutomation=plan_.builtinEffectAutomation;
+        for(auto &curve:boundaries.builtinEffectAutomation)curve.latencyOffset+=curve.target.bus==0?growth:parallelGrowth;
         for(auto &curve:boundaries.pluginAutomation)curve.latencyOffset+=inputGrowth(curve);
         rebuildPluginAutomationFrames(boundaries);
         update->automationFrames.swap(boundaries.pluginAutomationFrames);
@@ -4909,6 +5078,7 @@ void AudioEngine::adoptEffectReplacement() noexcept {
             else if(curve.bus==0)curve.latencyOffset+=parallelGrowth;
         if(update->totalGrowth){
             for(auto &curve:plan_.eqAutomation)curve.latencyOffset+=curve.target.bus==0?update->totalGrowth:parallelGrowth;
+            for(auto &curve:plan_.builtinEffectAutomation)curve.latencyOffset+=curve.target.bus==0?update->totalGrowth:parallelGrowth;
             latency_.fetch_add(update->totalGrowth,std::memory_order_release);
         }
         plan_.pluginAutomationFrames.swap(update->automationFrames);
@@ -5056,7 +5226,7 @@ void AudioEngine::mainThreadTick() {
             if (fx)
                 fx->mainThreadTick();
     // Refill the second slot only when no restart is waiting on the owner.
-    if(reserveSecondRestartWorker_ && restartStandby_ && !spareRestartStandby_ &&
+    if((restartStandbyPrimeTarget_ || (reserveSecondRestartWorker_ && restartStandby_ && !spareRestartStandby_)) &&
        !playbackUpdatePending() && !effectReplacementPending() && !programOriginRestartPending() &&
        sourceRestartRequest_.load(std::memory_order_acquire)<0 && !pluginRestartNeedsService()){
         replenishRestartStandby(true);
@@ -5367,17 +5537,23 @@ void AudioEngine::prepareDirectVst3RestartOpening(std::uint64_t startFrame) {
         }catch(const std::exception &){ /* Playback keeps its normal restart path. */ }
     }
 }
-void AudioEngine::seek(std::uint64_t frame,unsigned openingFrames) {
+void AudioEngine::prepareInputOrigins() {
+    // Capture before chase queues any events on the receiver.
+    for(std::size_t i=0;i<instruments_.size();++i)
+        if((preparedChannels_[i].kind=="clap" || preparedChannels_[i].kind=="vst3") && !liveProgramOrigins_[i])
+            liveProgramOrigins_[i]=capturePluginState(*instruments_[i]);
+}
+void AudioEngine::seek(std::uint64_t frame,unsigned openingFrames,SeekState state) {
     decltype(directVst3Shadows_) unrenderedOpening;
     const auto openingLoopToken=loopModeToken();
-    if(frame==0 && directVst3ShadowPristine_)
+    if(state==SeekState::Reset && frame==0 && directVst3ShadowPristine_)
         for(std::size_t track=0;track<directVst3Shadows_.size();++track){
             auto &shadow=directVst3Shadows_[track];
             if(shadow && shadow->valid && !shadow->through &&
                (shadow->loopToken&1u)==(openingLoopToken&1u))
                 unrenderedOpening[track]=std::move(shadow);
         }
-    reset();
+    if (state == SeekState::Reset) reset();
     for(std::size_t track=0;track<unrenderedOpening.size();++track){
         auto &shadow=unrenderedOpening[track];
         if(!shadow)continue;
@@ -5389,9 +5565,7 @@ void AudioEngine::seek(std::uint64_t frame,unsigned openingFrames) {
     // Capture the input-session origin before chase queues arrangement notes.
     // Saving a remote receiver with pending note-ons otherwise runs its first
     // DSP block during input preparation, outside the playback failure/restart path.
-    for(std::size_t i=0;i<instruments_.size();++i)
-        if((preparedChannels_[i].kind=="clap" || preparedChannels_[i].kind=="vst3") && !liveProgramOrigins_[i])
-            liveProgramOrigins_[i]=capturePluginState(*instruments_[i]);
+    prepareInputOrigins();
     position_ = std::min(frame,loopEnabled()?std::max(plan_.length,plan_.loopEnd):plan_.length);capturePosition_=position_;
     if(directVst3ShadowGraphEligible_ && directVst3ShadowEnabled_ &&
        std::ranges::none_of(directVst3Shadows_,[](const auto &shadow){return bool(shadow);}))
@@ -5428,7 +5602,7 @@ void AudioEngine::seek(std::uint64_t frame,unsigned openingFrames) {
     std::unordered_map<std::uint64_t, PlaybackEvent> held;
     while (event_ < plan_.events.size() && plan_.events[event_].frame <= position_) {
         auto e = plan_.events[event_++];
-        if(e.expression){if(auto it=held.find(e.id);it!=held.end()){if(e.expression==1){it->second.pressure=e.expressionValue;it->second.pressureFrame=e.expressionFrame;}else{it->second.brightness=e.expressionValue;it->second.brightnessFrame=e.expressionFrame;}}}
+        if(e.expression){if(auto it=held.find(e.id);it!=held.end()){if(e.expression==1){it->second.pressure=e.expressionValue;it->second.pressureFrame=e.expressionFrame;}else if(e.expression==2){it->second.brightness=e.expressionValue;it->second.brightnessFrame=e.expressionFrame;}else if(e.expression==3)it->second.volume=e.expressionValue;}}
         else if (e.pitch) {
             if (held.contains(e.id))
                 updateHeldPitch(held[e.id],e);
@@ -5476,6 +5650,8 @@ std::uint64_t AudioEngine::directVst3ShadowFrames(std::size_t channel) const noe
     return channel<directVst3ShadowFrames_.size()?directVst3ShadowFrames_[channel].load(std::memory_order_relaxed):0;
 }
 void AudioEngine::reset() {
+    processingTracks_.store(0,std::memory_order_relaxed);
+    for(auto &peak:channelPeaks_)peak.store(0,std::memory_order_relaxed);
     directVst3Shadows_={};
     for(auto &frames:directVst3ShadowFrames_)frames.store(0,std::memory_order_relaxed);
     midiClock_.clear();
@@ -5571,9 +5747,11 @@ void AudioEngine::releasePrepared() {
     restartStandby_.reset();
     spareRestartStandby_.reset();
     reserveSecondRestartWorker_=false;
+    restartStandbyPrimeTarget_=0;
     reset();
     pendingPluginRestarts_={};
     instruments_.clear();audioInstruments_.fill(nullptr);for(auto &routes:audioRoutes_)routes.clear();
+    liveProgramOrigins_.fill(std::nullopt);
     for(auto &ports:additionalOutputPorts_)ports.clear();
     for(auto &ports:audioAdditionalOutputPorts_)ports.clear();
     programSources_.reset();
@@ -5591,14 +5769,40 @@ void AudioEngine::releasePrepared() {
     automationError_.store(false);planRejected_.store(false);
     publishRenderCursor(0,false);
 }
+static double builtinTailSeconds(const Document &document) {
+    std::array<MixerStrip,33> limits{};
+    for(std::size_t bus = 0; bus < document.mixer.size(); ++bus) {
+        const auto &strip = document.mixer[bus];
+        auto &limit = limits[bus];
+        copyBuiltinEffects(strip, limit);
+        limit.delayEnabled = strip.delayEnabled;
+        limit.delayMs = strip.delayMs;
+        limit.delayFeedback = strip.delayFeedback;
+        limit.delayMix = strip.delayMix;
+    }
+    for(const auto &lane : document.automation) {
+        if(!lane.enabled || lane.outsideArrangement || lane.points.empty())continue;
+        const auto target = builtinEffectTarget(lane.parameter);
+        if(!target || (!isReverbParameter(target->parameter) && target->parameter < BuiltinEffectParameter::DelayEnabled))continue;
+        const auto &control = builtinEffectControl(target->parameter);
+        auto &strip = limits[target->bus];
+        const auto peak = std::ranges::max_element(lane.points, {}, &AutomationPoint::value)->value;
+        control.set(strip, std::max(control.value(strip), peak));
+    }
+    double seconds = 0;
+    for(std::size_t bus = 0; bus < document.mixer.size(); ++bus) {
+        const auto &strip = limits[bus];
+        if(strip.reverbEnabled && strip.reverbMix > 0)
+            seconds += strip.reverbPreDelayMs*.001 + strip.reverbRoomMs*.008 + strip.reverbRt60*2;
+        if(strip.delayEnabled && strip.delayMix > 0)
+            seconds += strip.delayMs * .001 * (strip.delayFeedback > 0 ? 1 + std::log(1e-6) / std::log(strip.delayFeedback) : 1);
+    }
+    return seconds;
+}
 void AudioEngine::updateMix(const Document &d) {
     if (d.channels.size() != instruments_.size() || d.mixer.size() != busCount_)
         return;
-    double knownTail=0;
-    for(const auto &bus:d.mixer){
-        if(bus.reverbEnabled && bus.reverbMix>0)knownTail+=bus.reverbPreDelayMs*.001+bus.reverbRoomMs*.008+bus.reverbRt60*2;
-        if(bus.delayEnabled && bus.delayMix>0)knownTail+=bus.delayMs*.001*(bus.delayFeedback>0?1+std::log(1e-6)/std::log(bus.delayFeedback):1);
-    }
+    const double knownTail = builtinTailSeconds(d);
     builtinTailFrames_.store(std::uint64_t(std::ceil(sampleRate_*std::clamp(knownTail,3.,120.))),std::memory_order_relaxed);
     masterGain_.store(float(d.masterGain), std::memory_order_relaxed);
     auto update = [](AtomicStrip &target, double gain, double pan, bool muted, bool solo) {
@@ -5665,7 +5869,9 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             gain = 0;
         return stereoGain(gain,pan);
     };
-    const bool hasParameterCurves=!plan_.pluginAutomation.empty() || !plan_.eqAutomation.empty();
+    const bool hasParameterCurves=!plan_.pluginAutomation.empty() || !plan_.eqAutomation.empty() ||
+        !plan_.builtinEffectAutomation.empty() ||
+        (automationTransition_ && !automationTransition_->plan.builtinEffectAutomation.empty());
     const int quantum=hasParameterCurves?32:256;
     for (int offset = 0; offset < frames;) {
         int count = std::min(!hasParameterCurves?256:quantum-int((position_+offset)%quantum), frames-offset);
@@ -5710,7 +5916,10 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
         auto controlFrame=(frame/32)*32;
         if(boundary!=plan_.pluginAutomationFrames.begin())controlFrame=std::max(controlFrame,*std::prev(boundary));
         if(boundary!=plan_.pluginAutomationFrames.end())count=int(std::min(std::uint64_t(count),*boundary-frame));
-        for(std::size_t bus=0;bus<busCount_;++bus)busEffects_[bus].clearEqAutomation();
+        for(std::size_t bus=0;bus<busCount_;++bus) {
+            busEffects_[bus].clearEqAutomation();
+            busEffects_[bus].clearBuiltinAutomation();
+        }
         const bool looping=loopEnabled();
         const auto *outgoingTempo=automationTransition_ && automationTransition_->futureTempoEdit?
             &automationTransition_->plan:nullptr;
@@ -5764,6 +5973,11 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 if(fromOutgoingPlan(curve.latencyOffset)!=outgoing)continue;
                 const auto eqFrame=delayedAutomationFrame(curve.curve,curve.latencyOffset);
                 if(!busEffects_[target.bus].setEqAutomation(target.band,target.parameter,curve.curve.valueAt(eqFrame,0)))automationError_.store(true);
+            }
+            for(const auto &curve:plan.builtinEffectAutomation) {
+                if(fromOutgoingPlan(curve.latencyOffset)!=outgoing)continue;
+                const auto input=delayedAutomationFrame(curve.curve,curve.latencyOffset);
+                busEffects_[curve.target.bus].setBuiltinAutomation(curve.target.parameter,curve.curve.valueAt(input,0));
             }
         };
         std::array<std::uint8_t,33> effectAutomationDry{};
@@ -5890,6 +6104,7 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             const bool ordinary=&instrument==audioInstruments_[channel];
             const bool quiesced=ordinary && audioSourceQuiesced(channel);
             const bool restarting=quiesced || (ordinary && instrument.processingSuspendedForRestart());
+            if(!restarting)renderingTracks_|=std::uint32_t(1)<<channel;
             const bool carryAudition=changing && old->tempoAuditionCarry && ordinary && !restarting;
             std::array<float,512> carriedAudition;
             const auto addCarriedAudition=[&]{
@@ -5987,11 +6202,17 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 liveProgramDelays_[port].process(liveBus.data(),count);
             };
             if(changing && (instrument.takeProcessingError() || (old->native && old->native->phase.load(std::memory_order_acquire)!=PreparedPluginSource::Phase::Ready)))sourceProcessingError_.store(true,std::memory_order_release);
+            auto &channelPeak=callbackChannelPeaks_[channel];
+            const auto addToBus=[&](float *destination,int sample,float left,float right){
+                destination[2*sample]+=left;
+                destination[2*sample+1]+=right;
+                channelPeak=std::max(channelPeak,std::max(std::abs(left),std::abs(right)));
+            };
             const auto &strip=channelMix_[channel];
             const auto stripGain=strip.gain.load(std::memory_order_relaxed);
             const auto stripPan=strip.pan.load(std::memory_order_relaxed);
-            const bool stripMuted=strip.muted.load(std::memory_order_relaxed) ||
-                (channelSolo && !strip.solo.load(std::memory_order_relaxed));
+            const bool stripMuted=channelMutedByMix(strip.muted.load(std::memory_order_relaxed),
+                strip.solo.load(std::memory_order_relaxed), channelSolo);
             const auto fixedGains=stereoGain(stripMuted?0.f:stripGain,stripPan);
             const auto channelRoute=strip.route.load(std::memory_order_relaxed);
             const auto &curves=plan_.automation[channel];
@@ -6012,6 +6233,9 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             const auto destinationFor=[channelRoute](int route){return route==followChannelMixer?channelRoute:route;};
             const auto audible=[&](int target){return target>=0 && std::size_t(target)<busCount_ && !(target==0 && busSolo);};
             auto mixSource=[&](IInstrument &source,const auto &routes,auto &delays,const float *aggregate,bool previous,bool failed){
+                // Sampler note gain is applied per voice so waveform clips
+                // sharing the same source keep their own playback level.
+                const float instrumentGain=dynamic_cast<const SamplerInstrument *>(&source)?1.f:float(Note::velocityPlaybackGain);
                 const bool outgoingRestart=previous && old->previousQuiesced;
                 const bool fadeOut=outgoingRestart || (!previous && !changing && suspended);
                 const bool remember=!previous && !fadeOut && !suspended &&
@@ -6143,17 +6367,17 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                     if(!fading && !routeAudible)continue;
                     if(!automated && !changing && !fading && !fadeIn){
                         auto &destination=buses[route];
-                        const auto [left,right]=fixedGains;
-                        for(int i=0;i<count;++i){
-                            destination[2*i]+=previousSource[2*i]*left;
-                            destination[2*i+1]+=previousSource[2*i+1]*right;
-                        }
+                        const float left=fixedGains.first*instrumentGain,right=fixedGains.second*instrumentGain;
+                        for(int i=0;i<count;++i)
+                            addToBus(destination.data(),i,previousSource[2*i]*left,previousSource[2*i+1]*right);
                         continue;
                     }
                     const int oldRoute=destinationFor(routeFade.previous);
                     const bool oldRouteAudible=fading && audible(oldRoute);
                     for(int i=0;i<count;++i){
                         auto [left,right]=gainAt(i);
+                        left*=instrumentGain;
+                        right*=instrumentGain;
                         const float liveLeft=separateAudition?liveBus[2*i]*left:0.f;
                         const float liveRight=separateAudition?liveBus[2*i+1]*right:0.f;
                         if(changing && (sourceTransition_->primedSourceRestart || usingShadow || !(previous && old->previousQuiesced))){
@@ -6177,11 +6401,11 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                         if(separateAudition){l+=liveLeft;r+=liveRight;}
                         if(fading && routeFade.remaining){
                             const float blend=routeFade.waitRemaining?0.f:float(65-routeFade.remaining)/64.f;
-                            if(oldRouteAudible){buses[oldRoute][2*i]+=l*(1-blend);buses[oldRoute][2*i+1]+=r*(1-blend);}
-                            if(routeAudible){buses[route][2*i]+=l*blend;buses[route][2*i+1]+=r*blend;}
+                            if(oldRouteAudible)addToBus(buses[oldRoute].data(),i,l*(1-blend),r*(1-blend));
+                            if(routeAudible)addToBus(buses[route].data(),i,l*blend,r*blend);
                             if(routeFade.waitRemaining)--routeFade.waitRemaining;
                             else --routeFade.remaining;
-                        }else if(routeAudible){buses[route][2*i]+=l;buses[route][2*i+1]+=r;}
+                        }else if(routeAudible)addToBus(buses[route].data(),i,l,r);
                     }
                 }
                 if(usingShadow)directVst3ShadowFrames_[channel].fetch_add(unsigned(count)-drained,std::memory_order_relaxed);
@@ -6208,8 +6432,8 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 auto &destination=buses[route];
                 for(int i=0;i<count;++i){
                     const auto [left,right]=gainAt(i);
-                    destination[2*i]+=liveBus[2*i]*left;
-                    destination[2*i+1]+=liveBus[2*i+1]*right;
+                    const float instrumentGain=float(Note::velocityPlaybackGain);
+                    addToBus(destination.data(),i,liveBus[2*i]*left*instrumentGain,liveBus[2*i+1]*right*instrumentGain);
                 }
             }
             if(changing && sourceHadAudio_ && old->previousQuiesced)
@@ -6323,10 +6547,15 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             std::copy_n(scratch.begin(),count*2,buses[bus].begin());
             acknowledgeDry();
         };
+        const auto tap = mixerTap_.source();
+        const auto captureMixerTap = [&](MixerTapPoint point, std::size_t bus) {
+            if (tap.bus == bus && tap.point == point) mixerTap_.write(tap, buses[bus].data(), count);
+        };
         for (std::size_t bus = 1; bus < busCount_; ++bus) {
             for(std::size_t slot=0;slot<effects_[bus].size();++slot)renderEffect(bus,slot);
             busDelays_[bus].process(buses[bus].data(), count);
             busEffects_[bus].eq(buses[bus].data(), count);
+            captureMixerTap(MixerTapPoint::Eq, bus);
         }
         busDelays_[0].process(buses[0].data(), count);
         // Capture every requested detector before any insert compressor
@@ -6349,12 +6578,34 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             busEffects_[bus].processCompression(
                 buses[bus].data(), count,
                 source>=0 ? detector[source].data() : nullptr);
+            captureMixerTap(MixerTapPoint::Compressor, bus);
             busEffects_[bus].delay(buses[bus].data(), count);
+            captureMixerTap(MixerTapPoint::Delay, bus);
             busEffects_[bus].reverb(buses[bus].data(), count);
+            captureMixerTap(MixerTapPoint::Reverb, bus);
         }
+        auto busControl = [&](std::size_t bus, bool solo, std::uint32_t latency, int sample) {
+            const auto &mix = busMix_[bus];
+            if (mix.muted.load(std::memory_order_relaxed) || (solo && !mix.solo.load(std::memory_order_relaxed)))
+                return std::pair{0.f, 0.f};
+            float gain = mix.gain.load(std::memory_order_relaxed), pan = mix.pan.load(std::memory_order_relaxed);
+            const auto rendered = renderedFrames_ + unsigned(sample);
+            const auto &curves = outgoingTempo && rendered - automationTransitionStart_ < latency ?
+                outgoingTempo->mixerAutomation[bus] : plan_.mixerAutomation[bus];
+            if (timeline && (!curves[0].points.empty() || !curves[1].points.empty())) {
+                const double score = delayedScoreClock && latency ? double(automationClock_.delayed(rendered, latency).frame)
+                    : std::max(0., double(frame + sample) - latency);
+                if (!curves[0].points.empty()) gain = float(std::pow(10., curves[0].valueAt(score, 0) / 20));
+                if (!curves[1].points.empty()) pan = float(curves[1].valueAt(score, pan));
+            }
+            return stereoGain(gain, pan);
+        };
         for (std::size_t bus = 1; bus < busCount_; ++bus) {
-            auto [left, right] = control(busMix_[bus], busSolo);
+            const auto &curves = plan_.mixerAutomation[bus];
+            const bool automated = timeline && (outgoingTempo || !curves[0].points.empty() || !curves[1].points.empty());
+            const auto fixed = control(busMix_[bus], busSolo);
             for (int i = 0; i < count; ++i) {
+                auto [left, right] = automated ? busControl(bus, busSolo, eqInputLatency_[bus], i) : fixed;
                 buses[bus][2*i]*=left;buses[bus][2*i+1]*=right;
             }
             busEffects_[bus].limit(buses[bus].data(),count);
@@ -6366,13 +6617,18 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
         }
         for(std::size_t slot=0;slot<effects_[0].size();++slot)renderEffect(0,slot);
         busEffects_[0].eq(buses[0].data(), count);
+        captureMixerTap(MixerTapPoint::Eq, 0);
         const auto source=detectorSource[0];
         busEffects_[0].processCompression(
             buses[0].data(), count,
             source>=0 ? detector[source].data() : nullptr);
+        captureMixerTap(MixerTapPoint::Compressor, 0);
         busEffects_[0].delay(buses[0].data(), count);
+        captureMixerTap(MixerTapPoint::Delay, 0);
         busEffects_[0].reverb(buses[0].data(), count);
-        auto [left, right] = control(busMix_[0], false);
+        captureMixerTap(MixerTapPoint::Reverb, 0);
+        const auto fixedMaster = control(busMix_[0], false);
+        const bool automatedMasterPan = timeline && (outgoingTempo || !plan_.mixerAutomation[0][1].points.empty());
         auto master = masterGain_.load(std::memory_order_relaxed);
         const auto upstream=latency_-masterLimiterLatency_;
         const bool clickEnabled=timeline && !postroll_ && metronome_.load(std::memory_order_relaxed);
@@ -6387,6 +6643,7 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                     outgoingTempo->masterAutomation:plan_.masterAutomation;
                 gain=float(std::pow(10.,curve.valueAt(delayedFrame,0)/20));
             }
+            auto [left, right] = automatedMasterPan ? busControl(0, false, upstream, i) : fixedMaster;
             auto l = buses[0][2 * i] * left * gain, r = buses[0][2 * i + 1] * right * gain;
             if(clickEnabled && rendered>=upstream){
                 const auto clock=upstream?automationClock_.delayed(rendered,upstream).frame:frame+i;
@@ -6786,8 +7043,12 @@ bool AudioEngine::enqueueMidiInput(const MidiStampedMessage &message) noexcept {
     // The driver uses an empty message to cancel audio after input loss.
     // Ordinary system bytes do not participate in the audition clock.
     const bool driverFailure=!message.packed && !message.timestampNs;
-    if(!driverFailure && !decodeMidi(message.packed))return true;
     auto &m=*realtimeMidi_;
+    if(!driverFailure){
+        const auto decoded=decodeMidi(message.packed);
+        if(!decoded || (decoded->isExpressionController() &&
+                        !m.receiveExpression.load(std::memory_order_relaxed)))return true;
+    }
     if(m.blocked.load(std::memory_order_acquire) || !message.timestampNs || message.timestampNs>UINT64_MAX-m.leadNs){m.failed=true;m.blocked=true;m.cancel=true;return false;}
     auto next=message;next.timestampNs+=m.leadNs;
     if(!m.queue.pushStamped(next)){m.failed=true;m.blocked=true;m.cancel=true;return false;}
@@ -6801,6 +7062,8 @@ void AudioEngine::cancelRealtimeMidi(bool preservePrograms) noexcept {
     }
     for(unsigned i=0;i<255 && realtimeMidi_->queue.popStamped();++i){}
     realtimeMidi_->lastGateNs.fill(0);
+    realtimeMidi_->lastChannelControlNs.fill(0);
+    realtimeMidi_->lastChannelGateNs.fill(0);
     auto events=pendingPreviewEvents();
     const auto end=std::remove_if(events.begin(),events.end(),[](const PreviewEvent &event){return event.expression==6;});
     pendingPreviewCount_=static_cast<unsigned>(end-events.begin());
@@ -6842,7 +7105,10 @@ void AudioEngine::dispatchRealtimeMidi(std::uint32_t packed,std::uint64_t inputO
     }
     m.performance.dispatch(message,[this](MidiAction a){
         const auto hz=realtimeMidi_->keyHz[a.key]*std::exp2(a.pitchCents/1200);
-        if(a.on && (!std::isfinite(hz) || hz<=0 || hz>=sampleRate_*.5))return;
+        if(a.on && (!std::isfinite(hz) || hz<=0 || hz>=sampleRate_*.5)){
+            realtimeMidi_->rejectedNotes.fetch_add(1,std::memory_order_relaxed);
+            return;
+        }
         PreviewEvent event{a.id|(1ULL<<61),hz,a.velocity,realtimeMidi_->channel,a.on,0,a.sourceChannel};
         event.mpeMember=realtimeMidi_->performance.isMpeMember(a.sourceChannel);
         dispatchPreview(event);
@@ -6907,14 +7173,18 @@ void AudioEngine::drainPreview(bool collect,bool flushStopped) noexcept {
             event.midiIngressSequence=++realtimeMidi_->ingressSequence;
             event.midiTargetNs=message->timestampNs;
             const auto type=message->packed&0xf0u;
-            if(type==0x80u || type==0x90u){
-                const auto channel=message->packed&0x0fu;
+            const auto channel=message->packed&0x0fu;
+            auto &lastControl=realtimeMidi_->lastChannelControlNs[channel];
+            auto &lastGate=realtimeMidi_->lastChannelGateNs[channel];
+            if(type==0x80u || type==0x90u || type==0xa0u){
                 const auto key=(message->packed>>8)&0x7fu;
                 auto &previous=realtimeMidi_->lastGateNs[channel*128+key];
-                // A release must follow its onset even if its driver stamp
-                // falls in an earlier sample or callback. Other keys retain
-                // their own timing, including the same key on an MPE member.
-                previous=event.timestampNs=std::max(previous,event.timestampNs);
+                event.timestampNs=previous=std::max({event.timestampNs,previous,lastControl});
+                lastGate=std::max(lastGate,event.timestampNs);
+            }else{
+                // Keep bends, resets and other channel state changes in wire
+                // order across frames, including their order relative to keys.
+                event.timestampNs=lastControl=std::max({event.timestampNs,lastControl,lastGate});
             }
             insertPreview(event);
         }
@@ -7290,11 +7560,23 @@ void AudioEngine::setInputMonitor(bool enabled,int route,double gainDb) noexcept
     monitorGain_.store(float(std::pow(10.,std::clamp(gainDb,-60.,12.)/20.)),std::memory_order_relaxed);
     monitorEnabled_.store(enabled,std::memory_order_relaxed);
 }
+void AudioEngine::publishChannelPeaks(std::uint32_t frames) noexcept {
+    const float decay=float(std::exp(-double(frames)/(.08*sampleRate_)));
+    for(std::size_t i=0;i<channelPeaks_.size();++i){
+        const float tail=channelPeaks_[i].load(std::memory_order_relaxed)*decay;
+        const float value=std::max(callbackChannelPeaks_[i],tail);
+        channelPeaks_[i].store(value>=.0001f?value:0.f,std::memory_order_relaxed);
+    }
+}
 void AudioEngine::processInputAt(const float *input,unsigned channels,float *output,std::uint32_t frames,
                                    std::uint64_t ns,PreviewClockBlock previewClock) noexcept {
     callbackInput_=(channels==1 || channels==2)?input:nullptr;
     callbackInputChannels_=channels==2?2:1;callbackInputCursor_=0;
+    renderingTracks_=0;
+    callbackChannelPeaks_.fill(0);
     processAt(output,frames,ns,previewClock);
+    publishChannelPeaks(frames);
+    processingTracks_.store(std::popcount(renderingTracks_),std::memory_order_relaxed);
     callbackInput_=nullptr;callbackInputChannels_=0;callbackInputCursor_=0;
 }
 double PlaybackPlanUpdate::Voice::valueAt(unsigned lane,std::uint64_t frame,double fallback) const noexcept {
@@ -7576,6 +7858,7 @@ bool AudioEngine::reconcilePlayback(PlanUpdate &update, std::uint32_t restarting
         if(!a.values[2].empty() || !b.values[2].empty()){
             if(instrument.supportsBrightness())instrument.setPlaybackExpression(d.id,2,b.valueAt(2,position_,64./127),expressionStampAt(b,2,position_));
         }
+        if(started && (!a.values[3].empty() || !b.values[3].empty()))instrument.setNoteVolume(d.id,b.valueAt(3,position_,1.));
         if(started && !preserve && (gate.released || gate.sostenuto) &&
            !instrument.restoreMidiNoteState(d.id,gate.released,gate.sostenuto))return false;
     }
@@ -7849,7 +8132,11 @@ void AudioEngine::finishSourceTransition(std::uint64_t frame) noexcept {
 void AudioEngine::process(float *output, std::uint32_t frames) noexcept {
     const auto ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     callbackInputCursor_=0;
+    renderingTracks_=0;
+    callbackChannelPeaks_.fill(0);
     processAt(output,frames,ns);
+    publishChannelPeaks(frames);
+    processingTracks_.store(std::popcount(renderingTracks_),std::memory_order_relaxed);
     callbackInputCursor_=0;
 }
 void AudioEngine::adoptProgramOriginReplacement()noexcept{
@@ -8951,7 +9238,7 @@ bool exportWav(const Document &d, const std::filesystem::path &sf2,
             plugin->takeTailChange(); // Consume CLAP notification; polling also covers VST3.
             if(auto tail=plugin->tailFrames())declared=std::min(cap,declared+std::uint64_t(*tail));
         };
-        for(const auto &bus:d.mixer)if(bus.reverbEnabled && bus.reverbMix>0)declared=std::min(cap,declared+std::uint64_t(std::ceil(sr*(bus.reverbRt60*2+bus.reverbPreDelayMs*.001+bus.reverbRoomMs*.008))));
+        declared=std::min(cap,std::uint64_t(std::ceil(sr*builtinTailSeconds(d))));
         for(std::size_t i=0;i<d.channels.size();++i)add(e.renderInstrument(i));
         for(std::size_t bus=0;bus<d.mixer.size();++bus)
             for(std::size_t slot=0;slot<d.mixer[bus].effects.size();++slot)add(e.effect(bus,slot));

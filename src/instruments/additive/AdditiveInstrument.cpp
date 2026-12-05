@@ -60,7 +60,7 @@ void AdditiveInstrument::render(float *out,int frames){
                 }
                 o.sine=sine;o.cosine=cosine;
             }
-            for(int n=0;n<count;++n){const auto value=float(scratch[n]*settings_.gain*v.velocity);out[(first+n)*2]+=value;out[(first+n)*2+1]+=value;}
+            for(int n=0;n<count;++n){const auto value=float(scratch[n]*settings_.gain*v.velocity*v.noteVolume);out[(first+n)*2]+=value;out[(first+n)*2+1]+=value;}
             v.age+=count;if(v.released && double(v.age-v.releasedAt)>=releaseFrames_)v.id=0;
         }
     }

@@ -80,8 +80,9 @@ bool Sf2Instrument::previewNoteQuantum(std::uint64_t id,std::span<float,128> out
     return cw_fluid_preview_channel_quantum(synth_,channel,output.data(),64)==FLUID_OK;
 }
 Sf2Instrument::Sf2Instrument(const std::filesystem::path &path, double sampleRate, int bank,
-                             int preset)
-    : sampleRate_(sampleRate),defaultBank_(bank),defaultProgram_(preset) {
+                             int preset,const Sf2ToneSettings &tone)
+    : sampleRate_(sampleRate),tone_(tone),defaultBank_(bank),defaultProgram_(preset) {
+    validateSf2Tone(tone_);
     if(bank<0 || bank>16383 || preset<0 || preset>127)throw std::invalid_argument("Invalid SF2 bank/program");
     if (!std::filesystem::is_regular_file(path))
         throw std::runtime_error("SoundFont missing: " + path.string() +
@@ -97,8 +98,8 @@ Sf2Instrument::Sf2Instrument(const std::filesystem::path &path, double sampleRat
     fluid_settings_setint(settings_, "synth.cpu-cores", 1);
     fluid_settings_setint(settings_, "synth.threadsafe-api", 0);
     fluid_settings_setint(settings_, "synth.dynamic-sample-loading", 0);
-    fluid_settings_setint(settings_, "synth.reverb.active", 0);
-    fluid_settings_setint(settings_, "synth.chorus.active", 0);
+    fluid_settings_setint(settings_, "synth.reverb.active", tone_.values[Sf2ToneSettings::reverb]>0);
+    fluid_settings_setint(settings_, "synth.chorus.active", tone_.values[Sf2ToneSettings::chorus]>0);
     fluid_settings_setint(settings_, "synth.min-note-length", 0);
     fluid_settings_setnum(settings_, "synth.gain", .5);
     synth_ = new_fluid_synth(settings_);
@@ -134,6 +135,18 @@ Sf2Instrument::Sf2Instrument(const std::filesystem::path &path, double sampleRat
     restoreShadowStride_=cw_fluid_prepared_shadow_size();restoreShadowScratch_.resize(128*restoreShadowStride_);
     restoreGateEdits_.resize(128);restoreTailEdits_.resize(128);restoreTailBytes_.resize(128*retargetScratch_.size());
     } catch(...) {delete_fluid_synth(synth_);delete_fluid_settings(settings_);synth_=nullptr;settings_=nullptr;throw;}
+}
+void Sf2Instrument::applyTone(int channel,int baseline) noexcept {
+    constexpr std::array generators{GEN_VOLENVATTACK,GEN_VOLENVDECAY,GEN_VOLENVSUSTAIN,GEN_VOLENVRELEASE,
+        GEN_VIBLFODELAY,GEN_VIBLFOTOPITCH,GEN_VIBLFOFREQ,GEN_FILTERFC,GEN_FILTERQ,GEN_REVERBSEND,GEN_CHORUSSEND};
+    constexpr std::array multiplier{1.,1.,-10.,1.,1.,1.,1.,1.,10.,10.,10.};
+    static_assert(generators.size()==sf2ToneControls.size() && generators.size()==multiplier.size());
+    for(std::size_t i=0;i<generators.size();++i) {
+        if(tone_.values[i]==0)continue;
+        const auto gen=generators[i];
+        const float target=fluid_synth_get_gen(synth_,baseline<0?channel:baseline,gen)+float(tone_.values[i]*multiplier[i]);
+        if(fluid_synth_get_gen(synth_,channel,gen)!=target)fluid_synth_set_gen(synth_,channel,gen,target);
+    }
 }
 Sf2Instrument::~Sf2Instrument() {
     if (synth_)
@@ -316,6 +329,8 @@ bool Sf2Instrument::controlChangeImpl(MidiControlAddress address,unsigned cc,uns
         // The shadow channel contains only their offsets, never the note's Hz.
         if((cc==74 || cc==121) && controllers_[state].masterPressure>=0){slot.pressure=combineExpression(slot.pressure,controllers_[state].masterPressure,false);if(fluid_synth_channel_pressure(synth_,int(i),slot.pressure)!=FLUID_OK){controllerError_=true;return false;}}
         if((cc==74 || cc==121) && controllers_[state].masterBrightness>=0){slot.brightness=combineExpression(cc==121?(slot.brightnessFrame>=controllers_[state].brightnessReset?slot.authoredBrightness:-1):slot.brightness,controllers_[state].masterBrightness,true);if(fluid_synth_cc(synth_,int(i),74,slot.brightness)!=FLUID_OK){controllerError_=true;return false;}}
+        applyTone(int(i),128+int(state));
+        if(slot.noteVolume!=1.)applyNoteVolume(i);
         applyPitch(i);
     }
     return true;
@@ -419,6 +434,7 @@ bool Sf2Instrument::startNote(std::uint64_t id,double hz,double velocity,MidiCon
     // Holds are managed by releaseIfUnheld; copied pedal bytes must not make
     // FluidSynth re-interpret Note Off using its mutually exclusive statuses.
     fluid_synth_cc(synth_,int(channel),64,0);fluid_synth_cc(synth_,int(channel),66,0);
+    applyTone(int(channel));
     slots_[channel]={id,++clock_,key,false,state,controllers_[state].generation,hz};
     slots_[channel].midi=address;
     slots_[channel].pressure=combineExpression(-1,source.masterPressure,false);slots_[channel].brightness=combineExpression(-1,source.masterBrightness,true);
@@ -514,6 +530,16 @@ bool Sf2Instrument::setBrightness(std::uint64_t id,double value) {
     for(std::size_t c=0;c<slots_.size();++c)if(slots_[c].id==id && !slots_[c].noteOffSent)
         {slots_[c].authoredBrightness=int(std::lround(value*127));slots_[c].brightness=combineExpression(slots_[c].authoredBrightness,controllers_[slots_[c].state].masterBrightness,true);slots_[c].brightnessFrame=INT64_MAX;return fluid_synth_cc(synth_,int(c),74,slots_[c].brightness)==FLUID_OK;}
     return false;
+}
+void Sf2Instrument::applyNoteVolume(std::size_t index) noexcept {
+    const auto &slot=slots_[index];
+    const float shadow=fluid_synth_get_gen(synth_,128+int(slot.state),GEN_ATTENUATION);
+    const float offset=float(-200.*std::log10(std::max(0.000001,slot.noteVolume)));
+    if(fluid_synth_get_gen(synth_,int(index),GEN_ATTENUATION)!=shadow+offset)
+        fluid_synth_set_gen(synth_,int(index),GEN_ATTENUATION,shadow+offset);
+}
+void Sf2Instrument::setNoteVolume(std::uint64_t id,double value){
+    for(std::size_t i=0;i<slots_.size();++i)if(slots_[i].id==id){slots_[i].noteVolume=value;applyNoteVolume(i);}
 }
 void Sf2Instrument::releaseAllNotes(std::uint64_t throughId) {
     for (const auto &slot : slots_) if (slot.id && slot.id<=throughId && !slot.releasing) noteOff(slot.id);

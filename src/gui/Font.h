@@ -23,6 +23,8 @@ class Font {
     Font &operator=(const Font &) = delete;
     void load(const std::filesystem::path &path);
     bool loaded() const;
+    std::uint64_t revision() const;
+    void setPreferredFace(const std::filesystem::path &path, int face = 0);
     // Subpixel bucket 0..3 selects a quarter-pixel horizontal phase.
     const Glyph &glyph(std::uint32_t codepoint, int size, int subpixel = 0);
     // Main-thread preparation brackets immutable raster reads. The caller must

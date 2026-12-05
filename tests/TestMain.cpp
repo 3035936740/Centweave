@@ -2669,9 +2669,10 @@ int main(int argc, char **argv) {
         auto seed=makeClap(path,48000,0);
         auto control=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(GetModuleHandleW(path.c_str()),"cw_test_render"));check(control!=nullptr,"MIDI fixture missing");
         struct Reset {unsigned (*control)(unsigned);~Reset(){control(0);}} reset{control};control(512);
-        auto plugin=makeClap(path,48000,0);check(std::string(plugin->pitchSupport()).find("12-EDO only")!=std::string::npos,"MIDI capability missing");
+        auto plugin=makeClap(path,48000,0);
+        check(plugin->usesSharedMidiPitchBend() && plugin->supportsLivePitch(),"Shared MIDI pitch capability missing");
         check(plugin->noteOn(1,440,.8),"MIDI-only note refused");
-        check(!plugin->noteOn(2,440.1,.8) && !plugin->noteOn(3,440,.8),"MIDI microtone/duplicate key accepted");
+        check(!plugin->noteOn(2,440.1,.8) && !plugin->noteOn(3,440,.8),"A conflicting bend or duplicate key was accepted");
         std::vector<float> audio(96000);for(int offset=0;offset<48000;offset+=256)plugin->render(audio.data()+2*offset,std::min(256,48000-offset));
         check(std::abs(1200*std::log2(frequency(audio)/440))<.1,"MIDI-only frequency incorrect");
         plugin->noteOff(1);check(plugin->logicalVoices()==0,"MIDI note-off lost");

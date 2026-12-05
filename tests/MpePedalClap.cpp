@@ -20,6 +20,7 @@ struct Receiver {
  struct Voice{int key=-1,ch=0;bool held=false,latched=false;double hz=0,phase=0,pressure=0,brightness=0;int noteId=-1;};
  std::array<Voice,128> voices{};std::array<int,16> bend{},range{},msb{},lsb{};std::array<double,16> pressure{},brightness{};std::array<bool,16> brightnessReceived{};
  std::array<int,16> fine{},nrpnMsb{},nrpnLsb{};std::array<bool,16> nrpn{};int nrpnCoarse=0,nrpnFine=0;
+ int sharedBend=0;
  bool damper=false,sostenuto=false;double rate=48000,volume=1;clap_plugin_t plugin{};
  std::array<double,16> nativeVolume=[] {std::array<double,16> values;values.fill(1);return values;}();
  unsigned manager=0,members=0;std::array<unsigned,2> zones{};bool valid=true;
@@ -30,6 +31,7 @@ struct Receiver {
  volatile LONG *restartSignal=nullptr;
  unsigned noteInput=0; // The stable MIDI-MPE port can move from index 0 to 1.
 #endif
+ bool sharedMidi()const{return CW_PEDAL_MIDI_ONLY && !members;}
  void release(){for(auto &v:voices)if(v.key>=0 && !v.held && !damper && !v.latched)v={};}
  void message(unsigned status,unsigned a,unsigned b){const auto ch=status&15;switch(status&240){
  case 0xb0:
@@ -43,10 +45,15 @@ struct Receiver {
   }
   if(a==74){brightnessReceived[ch]=true;brightness[ch]=b/127.;for(auto &v:voices)if(v.key>=0 && v.held && v.ch==ch)v.brightness=brightness[ch];}
   if(nativeNotes && a==7)nativeVolume[ch]=b/127.;
+  if(sharedMidi() && a==121){sharedBend=0;damper=sostenuto=false;for(auto &v:voices)v.latched=false;release();}
   if(ch==manager){if(!nativeNotes && a==7)volume=b/127.;if(a==64){damper=b>=64;release();}if(a==66){const bool down=b>=64;if(down && !sostenuto)for(auto &v:voices)if(v.key>=0 && v.held)v.latched=true;if(!down)for(auto &v:voices)v.latched=false;sostenuto=down;release();}if(a==120)voices={};}break;
  case 0xd0:pressure[ch]=a/127.;for(auto &v:voices)if(v.key>=0 && v.held && v.ch==ch)v.pressure=pressure[ch];break;
- case 0xe0:bend[ch]=int(a|(b<<7))-8192;for(auto &v:voices)if(v.key>=0 && v.held && v.ch==ch)v.hz=440*std::exp2((v.key-69+bend[ch]*range[ch]/8192.)/12);break;
- case 0x90:if(b){if(nativeNotes || !members || (manager==0?(ch<1 || ch>members):(ch>=15 || ch<15-members))){valid=false;return;}for(auto &v:voices)if(v.key<0){v={int(a),int(ch),true,false,440*std::exp2((int(a)-69+bend[ch]*range[ch]/8192.)/12),0,pressure[ch],brightness[ch]};break;}break;}[[fallthrough]];
+ case 0xe0:
+  if(sharedMidi()){sharedBend=int(a|(b<<7))-8192;break;}
+  bend[ch]=int(a|(b<<7))-8192;for(auto &v:voices)if(v.key>=0 && v.held && v.ch==ch)v.hz=440*std::exp2((v.key-69+bend[ch]*range[ch]/8192.)/12);break;
+ case 0x90:if(b){if(nativeNotes || (!sharedMidi() && (!members || (manager==0?(ch<1 || ch>members):(ch>=15 || ch<15-members))))){valid=false;return;}
+  const double offset=sharedMidi()?0:bend[ch]*range[ch]/8192.;
+  for(auto &v:voices)if(v.key<0){v={int(a),int(ch),true,false,440*std::exp2((int(a)-69+offset)/12),0,pressure[ch],brightness[ch]};break;}break;}[[fallthrough]];
  case 0x80:for(auto &v:voices)if(v.key==int(a) && v.ch==int(ch) && v.held)v.held=false;release();break;
  }}
  bool nativeMessage(const clap_event_header_t *header){
@@ -106,7 +113,8 @@ struct Receiver {
    const auto pressure=std::max(v.pressure,s.pressure[s.manager]);
    const auto brightness=std::clamp(v.brightness+(s.brightnessReceived[s.manager]?s.brightness[s.manager]-64./127:0),0.,1.);
    const auto volume=s.nativeNotes?s.nativeVolume[v.ch]:s.volume;
-   sample+=std::sin(v.phase)*.1*(1+pressure+brightness)*volume*(1+.1*s.nrpnCoarse/127+.01*s.nrpnFine/127);v.phase+=2*std::numbers::pi*v.hz*std::exp2(s.bend[s.manager]*s.range[s.manager]/8192./12)/s.rate;}for(unsigned ch=0;ch<2;++ch)q->audio_outputs[0].data32[ch][i]=float(sample);}return CLAP_PROCESS_CONTINUE;};
+   const double bend=s.sharedMidi()?s.sharedBend*2/8192.:s.bend[s.manager]*s.range[s.manager]/8192.;
+   sample+=std::sin(v.phase)*.1*(1+pressure+brightness)*volume*(1+.1*s.nrpnCoarse/127+.01*s.nrpnFine/127);v.phase+=2*std::numbers::pi*v.hz*std::exp2(bend/12)/s.rate;}for(unsigned ch=0;ch<2;++ch)q->audio_outputs[0].data32[ch][i]=float(sample);}return CLAP_PROCESS_CONTINUE;};
   plugin.get_extension=[](const clap_plugin_t *,const char *id)->const void *{
    static const clap_plugin_note_ports_t notes{
     [](const clap_plugin_t *p,bool input)->uint32_t{

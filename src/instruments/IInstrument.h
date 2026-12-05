@@ -8,8 +8,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 #include <optional>
 #include <span>
@@ -27,8 +29,10 @@ struct PluginAudioConfiguration {
     std::string name;
     std::uint32_t inputs=0,outputs=0;
 };
-struct PluginParameter { std::uint32_t id=0; std::string name; double value=0; bool programSelector=false,hidden=false,readOnly=false; };
+struct PluginParameter { std::uint32_t id=0; std::string name; double value=0; bool programSelector=false,hidden=false,readOnly=false; std::optional<double> defaultValue{}; };
+using KeepHiddenPluginParameter = std::function<bool(std::uint32_t)>;
 enum class NoteReadiness {Ready,Pending,Failed};
+enum class PluginEditorOpenResult {Unsupported,Pending,Opened,Failed};
 // Audio-owned per-note validation; Inactive never starts/revives a voice.
 enum class PitchRetargetReadiness {Inactive,Ready,Pending,Unsupported};
 // Age and integral of scheduled target Hz over time since the original note.
@@ -77,6 +81,13 @@ class IInstrument {
     }
     // GUI owner: snapshots and queued edits may be used while processing continues.
     virtual std::vector<PluginParameter> parameterSnapshot() {return parameters();}
+    virtual std::vector<PluginParameter> displayParameters(bool processing,const KeepHiddenPluginParameter &keepHidden) {
+        auto values=processing?parameterSnapshot():parameters();
+        std::erase_if(values,[&](const auto &parameter){
+            return parameter.hidden && (!keepHidden || !keepHidden(parameter.id));
+        });
+        return values;
+    }
     // GUI owner: names/visibility/text changed, without DSP or automation changes.
     virtual bool takeParameterPresentationChange() {return false;}
     virtual bool takeAudioPortNameChange() {return false;}
@@ -98,7 +109,12 @@ class IInstrument {
     // Some remote editors return SDK feedback through their audio replies.
     // Once requested, keep servicing them so a final hidden-window edit can drain.
     virtual bool requiresIdleEventProcessing() const noexcept {return false;}
+    // Optional GUI-owner request independent of the render/control owner.
+    virtual PluginEditorOpenResult requestEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}
+    virtual PluginEditorOpenResult pollEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}
+    virtual void cancelEditorOpen() noexcept {}
     virtual bool showEditor() {return false;}
+    virtual std::string_view editorOpenError() const noexcept {return {};}
     virtual void hideEditor() {}
     virtual void mainThreadTick() {}
     virtual void deferEditorParameter(std::uint32_t) {}
@@ -250,6 +266,7 @@ class IInstrument {
     virtual bool restoreMidiNoteState(std::uint64_t,bool,bool) {return false;}
     virtual void setPitch(std::uint64_t, double) {}
     virtual bool supportsLivePitch() const {return false;}
+    virtual bool usesSharedMidiPitchBend() const {return false;}
     // Audio owner: additive MPE zone transpose, including released pedal tails.
     // Separate from per-note target Hz; fixed manager sensitivity is +/-200 cents.
     virtual bool supportsMpeMasterPitch() const {return false;}
@@ -281,6 +298,7 @@ class IInstrument {
     virtual bool supportsPressure() const {return false;}
     virtual bool supportsBrightness() const {return false;}
     virtual bool setPressure(std::uint64_t,double) {return false;} // Audio thread, normalized 0..1.
+    virtual void setNoteVolume(std::uint64_t,double) {}
     virtual bool setBrightness(std::uint64_t,double) {return false;} // Audio thread, normalized 0..1.
     virtual void noteOff(std::uint64_t id) = 0;
     virtual void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) = 0; // Audio owner: Note Off only; preserve release, plugin state and delay buffers.

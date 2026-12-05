@@ -3,11 +3,20 @@
 #include "instruments/sf2/Sf2Instrument.h"
 #include "instruments/sampler/SampleAsset.h"
 #include "project/Export.h"
+#include "project/ProjectIO.h"
+#include "analysis/Spectrum.h"
 #include "core/Paths.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <complex>
+#include <iomanip>
+#include <memory>
 #include <numbers>
+#include <span>
 #include <iostream>
 #include <fstream>
+#include <thread>
 using namespace cw;
 void check(bool ok,const char *message){if(!ok)throw std::runtime_error(message);}
 std::vector<float> audio(IInstrument &instrument,int frames=48000){std::vector<float> out(std::size_t(frames)*2);instrument.render(out.data(),frames);return out;}
@@ -19,7 +28,131 @@ double frequency(const std::vector<float> &samples){double first=0,last=0;int co
 void pitch(const std::vector<float> &samples,double hz){const auto error=std::abs(1200*std::log2(frequency(samples)/hz));std::cout<<"pitch "<<hz<<" error "<<error<<" cents\n";check(error<.1,"Controller processing corrupted microtonal frequency");}
 void cc(Sf2Instrument &instrument,MidiControlAddress address,unsigned controller,unsigned value){check(instrument.controlChange(address,controller,value),"Controller rejected");}
 std::vector<float> render(AudioEngine &engine,int frames){std::vector<float> out(std::size_t(frames)*2);for(int at=0;at<frames;){const int size=std::min(frames-at,at%3==0?73:256);engine.process(out.data()+2*at,size);at+=size;}check(!engine.takePluginProcessingError(),"Controller playback reported processing error");return out;}
+namespace {
+constexpr unsigned pitchProbeRate=48000;
+constexpr unsigned pitchWindow=32768;
+
+std::vector<float> renderPitchProbe(AudioEngine &engine,unsigned frames,bool isolated){
+    std::vector<float> pcm(std::size_t(frames)*2);
+    for(unsigned at=0;at<frames;){
+        const auto count=std::min(256u,frames-at);
+        engine.mainThreadTick();
+        engine.process(pcm.data()+2*at,count);
+        if(engine.takePluginProcessingError())
+            throw std::runtime_error("Plugin pitch render failed: "+engine.processingErrorReason());
+        at+=count;
+        // Give the isolated realtime worker its normal time to render each block.
+        if(isolated)std::this_thread::sleep_for(std::chrono::duration<double>(double(count)/pitchProbeRate));
+    }
+    return pcm;
+}
+
+double measuredPitch(std::span<const float> pcm,unsigned start){
+    SampleAsset window;
+    window.sampleRate=pitchProbeRate;
+    const auto samples=pcm.subspan(std::size_t(start)*2,pitchWindow*2);
+    window.stereo.assign(samples.begin(),samples.end());
+    SpectrumSettings settings;
+    settings.fftSize=settings.hop=pitchWindow;
+    settings.durationSeconds=double(pitchWindow)/pitchProbeRate;
+    settings.maxWindows=1;
+    settings.minimumHz=40;
+    settings.maximumHz=18000;
+    settings.thresholdDb=-70;
+    const auto spectrum=analyzeSpectrum(window,settings);
+    const auto strongest=std::ranges::max_element(spectrum.peaks,{},&SpectralPeak::db);
+    check(strongest!=spectrum.peaks.end(),"Plugin pitch render has no audible spectral peak");
+    // Pulse and wavetable patches can have a stronger upper partial.
+    for(auto i=spectrum.peaks.begin();i!=strongest;++i){
+        if(i->db<strongest->db-24)continue;
+        const auto ratio=strongest->hz/i->hz;
+        const auto partial=std::round(ratio);
+        if(partial>=2 && partial<=16 && std::abs(1200*std::log2(ratio/partial))<2)return i->hz;
+    }
+    return strongest->hz;
+}
+
+bool reportPitchProbe(std::string_view stage,const std::array<double,2> &played,const std::array<double,2> &target){
+    const auto firstError=1200*std::log2(played[0]/target[0]);
+    const auto secondError=1200*std::log2(played[1]/target[1]);
+    const auto interval=1200*std::log2(played[1]/played[0]);
+    std::cout<<stage<<std::fixed<<std::setprecision(4)
+             <<" C5+50="<<played[0]<<" Hz ("<<firstError<<" cents)"
+             <<" Db5="<<played[1]<<" Hz ("<<secondError<<" cents)"
+             <<" interval="<<interval<<" cents\n";
+    constexpr double tolerance=2;
+    return std::abs(firstError)<tolerance && std::abs(secondError)<tolerance && std::abs(interval-50)<tolerance;
+}
+
+void checkPluginPitches(const std::filesystem::path &plugin,const std::filesystem::path &output,
+                        const std::filesystem::path &worker){
+    auto extension=pathToUtf8(plugin.extension());
+    for(auto &ch:extension)if(ch>='A' && ch<='Z')ch+=char('a'-'A');
+    check(extension==".vst3" || extension==".clap","A VST3 or CLAP instrument is required");
+    const bool isolated=!worker.empty();
+    std::cout<<pathToUtf8(plugin)<<" isolated="<<isolated<<std::endl;
+    std::filesystem::create_directories(output);
+    const std::array target{standardHz(72.5),standardHz(73)};
+    Document document;
+    document.bpm=120;
+    auto &source=document.channels.front();
+    source.kind=extension.substr(1);
+    source.asset=pathToUtf8(plugin);
+    document.clips.front().length=Beat(8);
+    auto &notes=document.patterns.front().notes;
+    for(std::size_t i=0;i<target.size();++i){
+        const auto pitch=Pitch{PitchBinding::AbsoluteHz,target[i]};
+        notes.push_back({newId(),Beat(4*int(i)),Beat(3),pitch,.8,source.id});
+    }
+    const auto project=output/(newId()+"-plugin-pitch.cwv");
+    saveProject(document,project);
+    auto reopened=loadProject(project);
+    check(reopened==document,"Saved project changed the microtonal notes");
+    const auto plan=compilePlayback(reopened,pitchProbeRate);
+    std::size_t playedCount=0;
+    for(const auto &event:plan.events)if(event.on){
+        check(playedCount<target.size() && std::abs(event.hz-target[playedCount])<1e-9,
+              "Playback scheduling changed the microtonal pitch before processing");
+        ++playedCount;
+    }
+    check(playedCount==target.size(),"Playback did not schedule both microtonal notes");
+
+    auto engine=std::make_unique<AudioEngine>();
+    constexpr unsigned settling=pitchProbeRate/8;
+    engine->prepare(reopened,output,pitchProbeRate,false,worker);
+    engine->setLoop(false);
+    engine->seek(0);
+    auto latency=engine->latencyFrames();
+    const auto pcm=renderPitchProbe(*engine,2*pitchProbeRate+settling+pitchWindow+latency,isolated);
+    const std::array playback{measuredPitch(pcm,settling+latency),measuredPitch(pcm,2*pitchProbeRate+settling+latency)};
+    const bool playbackOk=reportPitchProbe("project playback",playback,target);
+
+    engine->releasePrepared();
+    reopened.patterns.front().notes.clear();
+    engine->prepare(reopened,output,pitchProbeRate,false,worker);
+    engine->setLoop(false);
+    engine->setAuditionOnly(true);
+    latency=engine->latencyFrames();
+    std::array<double,2> audition{};
+    for(std::size_t i=0;i<target.size();++i){
+        const auto id=(std::uint64_t(1)<<63)+i+1;
+        check(engine->previewNote(id,0,target[i],.8,true),"Could not queue the keyboard audition");
+        const auto preview=renderPitchProbe(*engine,settling+pitchWindow+latency,isolated);
+        audition[i]=measuredPitch(preview,settling+latency);
+        check(engine->previewNote(id,0,target[i],0,false),"Could not release the keyboard audition");
+        (void)renderPitchProbe(*engine,pitchProbeRate/2,isolated);
+    }
+    const bool auditionOk=reportPitchProbe("keyboard audition",audition,target);
+    check(playbackOk && auditionOk,"Plugin PCM did not preserve both target frequencies and their 50-cent interval");
+}
+}
 int main(int argc,char **argv){try{
+    if(argc>=2 && std::string_view(argv[1])=="--plugin-pitch"){
+        check(argc==4 || argc==5,"Expected --plugin-pitch PLUGIN OUTPUT_DIRECTORY [WORKER_EXE]");
+        const auto absolute=[](const char *path){return std::filesystem::absolute(pathFromUtf8(path));};
+        checkPluginPitches(absolute(argv[2]),absolute(argv[3]),argc==5?absolute(argv[4]):std::filesystem::path{});
+        return 0;
+    }
     check(argc==3,"Fixture and output directory required");const auto sine=std::filesystem::path(argv[1]),output=std::filesystem::path(argv[2]);std::filesystem::create_directories(output);
     const MidiControlAddress a{101,0},b{101,1},other{102,0};
     {Sf2Instrument s(sine,48000);check(s.noteOnWithMidi(1,431,.8,a) && s.noteOnWithMidi(2,445,.8,b),"Note allocation failed");cc(s,a,7,0);auto out=audio(s);check(tone(out,445)>.005 && tone(out,431)<tone(out,445)*.03,"CC crossed original MIDI channels");cc(s,b,11,0);const auto silent=rms(audio(s),12000,24000);std::cout<<"Expression-zero RMS "<<silent<<" normal "<<rms(out,12000,24000)<<'\n';check(silent<rms(out,12000,24000)*std::pow(10.,-85./20),"Expression attenuation less than 85 dB");cc(s,b,121,0);pitch(audio(s),445);}

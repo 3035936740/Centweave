@@ -6,7 +6,7 @@
 namespace cw {
 class AdditiveInstrument final:public IInstrument {
     struct Oscillator {double sine=0,cosine=1,stepSine=0,stepCosine=1,releaseGain=0;bool audible=false;};
-    struct Voice {std::uint64_t id=0,age=0,releasedAt=0,order=0;double velocity=0,hz=0;bool released=false;std::array<Oscillator,32> oscillators;};
+    struct Voice {std::uint64_t id=0,age=0,releasedAt=0,order=0;double velocity=0,hz=0,noteVolume=1;bool released=false;std::array<Oscillator,32> oscillators;};
     AdditiveSettings settings_;double rate_,releaseFrames_=0;std::array<double,32> ratios_{};
     std::array<Voice,128> voices_{};std::uint64_t order_=0;
     double envelope(const AdditivePartial &,std::uint64_t) const noexcept;
@@ -20,6 +20,7 @@ public:
     void releaseAllNotes(std::uint64_t through=UINT64_MAX) override;
     void silence() override;
     void setPitch(std::uint64_t,double) override;
+    void setNoteVolume(std::uint64_t id,double value) override {for(auto &voice:voices_)if(voice.id==id)voice.noteVolume=value;}
     bool supportsLivePitch() const override{return true;}
     bool isNoteHeld(std::uint64_t) const override;
     void render(float *,int) override;

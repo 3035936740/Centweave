@@ -1,0 +1,474 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/CustomMarkerScale.h"
+#include "core/MarkerScales.h"
+#include "ui/AppShell.h"
+#include "ui/RollMarkerTimeline.h"
+#include "ui/TuningControls.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+
+namespace cw {
+namespace {
+constexpr std::string_view currentTuning = "current";
+constexpr std::string_view customScale = "custom";
+constexpr std::string_view tuningPreset = "tuning";
+constexpr std::string_view scalaScale = "scala";
+
+double markerRootCents(const Marker &marker) {
+    return marker.scaleId != customScale && marker.scaleGrid ? marker.scaleGrid->scale.rootCents :
+        (marker.scaleRoot - 9) * 100. + marker.scaleRootOffsetCents;
+}
+
+const char *addMarkerTitle(std::string_view type) {
+    if(type == "meter")return "Add time signature";
+    if(type == "scale")return "Add scale";
+    return "Add text marker";
+}
+
+void copyCurrentTuning(Marker &marker, const Document &document) {
+    marker.scaleId = currentTuning;
+    const auto pattern = std::ranges::find(document.patterns, marker.patternId, &Pattern::id);
+    marker.scaleGrid = pattern != document.patterns.end() && pattern->pitchGrid ? *pattern->pitchGrid :
+        PatternPitchGrid{document.tuning, document.edo};
+    marker.scaleGrid->allowMarkerSnap = false;
+    const double cents = marker.scaleGrid->scale.rootCents;
+    const int semitones = int(std::lround((cents + 900) / 100));
+    marker.scaleRoot = (semitones % 12 + 12) % 12;
+    marker.scaleRootOffsetCents = cents - (semitones * 100 - 900);
+}
+
+constexpr std::array meterNumerators{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+constexpr std::array meterDenominators{2, 4, 8, 16};
+constexpr float markerLabelWidth = 138.f;
+
+bool isCustomMeterValue(int value, std::span<const int> options) {
+    return std::ranges::find(options, value) == options.end();
+}
+
+void meterPreset(Form &form, const char *label, const char *customLabel, int &value, bool &custom,
+                 std::span<const int> options) {
+    custom |= isCustomMeterValue(value, options);
+    std::vector<std::string> labels;
+    labels.reserve(options.size() + 1);
+    for (const auto option : options) labels.push_back(std::to_string(option));
+    labels.emplace_back(customLabel);
+    const int defaultIndex = int(std::ranges::find(options, 4) - options.begin());
+    int index = custom ? int(options.size()) : int(std::ranges::find(options, value) - options.begin());
+    if (!form.combo(label, index, labels, defaultIndex)) return;
+    custom = std::size_t(index) == options.size();
+    if (!custom) value = options[std::size_t(index)];
+    form.gui().requestRedraw();
+}
+
+CustomMarkerScale customPreset(const Marker &marker, const std::string &name) {
+    return {name, marker.scaleSpelling, marker.scaleRoot, marker.scaleRootOffsetCents};
+}
+} // namespace
+
+void AppShell::markerMeterFields(Form &form, int &numerator, int &denominator, bool &customNumerator,
+                                 bool &customDenominator) {
+    const bool showNumerator = customNumerator || isCustomMeterValue(numerator, meterNumerators);
+    const bool showDenominator = customDenominator || isCustomMeterValue(denominator, meterDenominators);
+    meterPreset(form, L("Numerator"), L("Custom"), numerator, customNumerator, meterNumerators);
+    meterPreset(form, L("Denominator"), L("Custom"), denominator, customDenominator, meterDenominators);
+    if (customNumerator && showNumerator) form.integer(L("Custom numerator"), numerator, 1, Marker::maxMeterNumerator, 4);
+    if (customDenominator && showDenominator) form.integer(L("Custom denominator"), denominator, 1, Marker::maxMeterDenominator, 4);
+}
+
+void AppShell::cancelMarkerDrag() {
+    if(!markerDrag_)return;
+    if(g().isActive(markerDrag_->widget))g().clearActive();
+    markerDrag_.reset();
+    g().requestRedraw();
+}
+
+std::pair<std::string, bool> AppShell::rulerMarkers(gui::Rect ruler, std::span<const Marker> markers, bool roll,
+                                                   double firstBeat, float beatWidth, const std::function<double(double)> &snap) {
+    const bool enabled = !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid() &&
+        !pendingProjectPopup_ && !g().modalOpen() && !g().popupOpen() && !rangeDragging_ && rollRangeButton_ < 0;
+    const auto widget = g().id("drag-timeline-marker");
+    const bool owned = markerDrag_ && markerDrag_->widget == widget;
+    std::optional<Beat> target;
+    if(owned) {
+        const auto marker = std::ranges::find(markers, markerDrag_->markerId, &Marker::id);
+        if(!enabled || !g().isActive(widget) || marker == markers.end() || marker->at != markerDrag_->original ||
+           g().key(gui::Key::Escape, gui::ModNone, false)) {
+            cancelMarkerDrag();
+        } else {
+            g().setActive(widget);
+            g().setCursor(gui::Cursor::ResizeH);
+            const auto delta = g().mouse().x - markerDrag_->pressX;
+            if(std::abs(delta) >= 4.f)markerDrag_->moved = true;
+            if(markerDrag_->moved) {
+                const auto at = std::clamp(markerDrag_->original.value() + double(delta) / beatWidth, 0., 1000000.);
+                const auto snapped = std::clamp(snap(at), 0., 1000000.);
+                target = std::abs(snapped - markerDrag_->original.value()) < 1e-8 ? markerDrag_->original : Beat::fromDouble(snapped);
+            }
+        }
+    }
+    const auto x = [&](double at) {return ruler.x + float(at - firstBeat) * beatWidth;};
+    auto hit = drawTimelineMarkers(g(), ruler, markers, x, roll,
+                                   target ? std::string_view(markerDrag_->markerId) : std::string_view{}, target, L("Arrangement"));
+    if(owned) {
+        if(markerDrag_ && !g().down(0)) {
+            auto marker = std::ranges::find(document_.markers, markerDrag_->markerId, &Marker::id);
+            if(g().released(0) && target && marker != document_.markers.end() && marker->at != *target) {
+                const auto before = document_;
+                marker->at = *target;
+                changed(before);
+            }
+            cancelMarkerDrag();
+        }
+        return {std::move(hit), true};
+    }
+    if(enabled && !markerDrag_ && !hit.empty() && !g().anyActive() && g().hoverable(ruler)) {
+        if(!g().ctrl() && !g().shift())g().setCursor(gui::Cursor::ResizeH);
+        if(g().pressed(0) && !g().ctrl() && !g().shift()) {
+            const auto marker = std::ranges::find(markers, hit, &Marker::id);
+            if(g().down(0)) {
+                markerDrag_ = MarkerDrag{widget, hit, marker->at, g().mouse().x, roll};
+                g().setActive(widget);
+                g().unfocus();
+            }
+            return {std::move(hit), true};
+        }
+    }
+    return {std::move(hit), false};
+}
+
+void AppShell::rulerMarkerMenu(gui::Rect ruler, Beat at, bool patternScope, std::string_view hitMarkerId, bool open) {
+    if(open) {
+        rulerMarkerMenuTarget_ = RulerMarkerTarget{at,
+            patternScope ? document_.patterns[patternIndex_].id : std::string{},
+            document_.channels.empty() ? std::string{} : document_.channels[channelIndex_].id, std::string(hitMarkerId)};
+        g().openPopup("ruler-markers");
+    }
+    if(!rulerMarkerMenuTarget_ || !g().beginPopup("ruler-markers", ruler, 230, 0, gui::Side::Cursor))return;
+
+    const auto &target = *rulerMarkerMenuTarget_;
+    const bool enabled = !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid();
+    const auto hit = std::ranges::find(document_.markers, target.hitId, &Marker::id);
+    if(hit != document_.markers.end() && hit->patternId == target.patternId &&
+       (target.patternId.empty() || hit->channelId.empty() || hit->channelId == target.channelId)) {
+        const auto channel = hit->channelId.empty() ? target.channelId : hit->channelId;
+        const bool editable = hit->type == "section" || hit->type == "meter" || hit->type == "scale";
+        if(g().menuItem(L("Edit marker"), {}, false, enabled && editable, gui::Icon::Pencil)) {
+            markerDraft_ = MarkerDraft{*hit, channel, {}, true};
+            if(hit->scaleId == customScale && hit->scaleGrid)
+                markerDraft_->customName = hit->scaleGrid->scale.name;
+        }
+        if(g().menuItem(L("Delete marker"), {}, false, enabled, gui::Icon::Trash))
+            markerDraft_ = MarkerDraft{*hit, channel, {}, true, true};
+        g().menuSeparator();
+    }
+    for(const auto *type : {"section", "meter", "scale"}) {
+        if(!g().menuItem(L(addMarkerTitle(type)), {}, false, enabled))continue;
+        Marker marker;
+        marker.type = type;
+        marker.at = target.at;
+        marker.patternId = target.patternId;
+        if(patternScope)marker.channelId = target.channelId;
+        if(marker.type == "meter") {
+            const auto meter = meterAt(document_, marker.at.value());
+            marker.numerator = meter.numerator;
+            marker.denominator = meter.denominator;
+        }
+        if(marker.type == "scale")copyCurrentTuning(marker, document_);
+        markerDraft_ = MarkerDraft{std::move(marker), target.channelId, {}};
+    }
+    g().endPopup();
+}
+
+void AppShell::markerEditorPanel() {
+    if(!markerDraft_)return;
+    if(pendingProjectPopup_ || recordingOwnsTimeline() || recordingOpen_ || exportFuture_.valid()) {
+        markerDraft_.reset();
+        return;
+    }
+    auto &draft = *markerDraft_;
+    auto &marker = draft.value;
+    const auto original = std::ranges::find(document_.markers, marker.id, &Marker::id);
+    if(draft.editing && original == document_.markers.end()) {
+        markerDraft_.reset();
+        return;
+    }
+    if(draft.remove) {
+        const auto before = document_;
+        document_.markers.erase(original);
+        markerDraft_.reset();
+        changed(before);
+        g().requestRedraw();
+        return;
+    }
+
+    const bool section = marker.type == "section";
+    const bool meter = marker.type == "meter";
+    const bool scaleMarker = marker.type == "scale";
+    const bool scopeChoice = marker.patternId.empty() && !draft.scopeChannel.empty();
+    const bool useCustomNumerator = draft.customNumerator || isCustomMeterValue(marker.numerator, meterNumerators);
+    const bool useCustomDenominator = draft.customDenominator || isCustomMeterValue(marker.denominator, meterDenominators);
+    const float scopeHeight = scopeChoice ? 27.f : 0.f;
+    const float errorHeight = draft.error.empty() ? 0.f : 34.f;
+    const float height = errorHeight + (scaleMarker ? draft.scaleFormHeight + 88.f : scopeHeight + (section ? 124.f :
+        148.f + (useCustomNumerator ? 27.f : 0.f) + (useCustomDenominator ? 27.f : 0.f)));
+    bool open = true, apply = false;
+    if(g().beginModal("timeline-marker", L(draft.editing ? "Edit marker" : addMarkerTitle(marker.type)),
+                     scaleMarker ? 560.f : 450.f, height, &open)) {
+        if(g().key(gui::Key::Escape))open = false;
+        const auto content = g().windowContent().shrink(12);
+        auto body = content.cutBottom(42.f + errorHeight);
+        if(scaleMarker) {
+            const auto origin = g().beginScroll("scale-form", body, draft.scaleFormHeight, draft.scaleFormScroll);
+            if(draft.scaleFormHeight > body.h + .5f)body.w -= 12.f;
+            body.y = origin.y;
+        }
+        Form form(g(), body, markerLabelWidth);
+        form.pushDisabled(!open);
+        bool enter = false;
+        if(section) {
+            constexpr auto field = "marker-text";
+            gui::Row row(form.row(24), 6);
+            g().label(row.next(markerLabelWidth - 6), L("Marker text"));
+            if(open && draft.focusText) {
+                g().focus(g().id(field));
+                draft.focusText = false;
+            }
+            const bool enterPressed = g().keyDownAny(gui::Key::Enter) && !g().ctrl() && !g().alt();
+            const bool finished = g().textField(field, row.rest(), marker.label, {}, open, true);
+            enter = enterPressed && finished;
+        } else if (meter) {
+            markerMeterFields(form, marker.numerator, marker.denominator, draft.customNumerator, draft.customDenominator);
+        } else {
+            if(!marker.scaleGrid && marker.scaleId != customScale)copyCurrentTuning(marker, document_);
+            const bool chinese = language_ == Language::Chinese;
+            const float popupWidth = std::min(g().width() - 4, chinese ? 480.f : 400.f);
+            const auto currentLabel = bilingualLabel("Current Centweave tuning", L("Current Centweave tuning"));
+            const auto customLabel = bilingualLabel("Custom scale", L("Custom scale"));
+            const auto modeLabel = [&](const MarkerScale &mode) {return bilingualLabel(mode.name, markerScaleName(mode, chinese));};
+            const auto *mode = findMarkerScale(marker.scaleId);
+            const auto preview = mode ? modeLabel(*mode) : marker.scaleId == currentTuning ? currentLabel :
+                marker.scaleId == customScale ? customLabel :
+                tuningScaleLabel(marker.scaleGrid->scale, marker.scaleGrid->edo, language_);
+            const auto resetScaleView = [&] {
+                draft.error.clear();
+                draft.scaleDegreeScroll = 0;
+                g().requestRedraw();
+            };
+            form.stretchNumericFields();
+            form.heading(L("Tuning system"));
+            if(form.beginCombo(L("Scale"), preview, popupWidth)) {
+                if(form.option(currentLabel, marker.scaleId == currentTuning)) {
+                    copyCurrentTuning(marker, document_);
+                    resetScaleView();
+                }
+                if(form.option(customLabel, marker.scaleId == customScale)) {
+                    marker.scaleId = customScale;
+                    marker.scaleGrid.reset();
+                    resetScaleView();
+                }
+                if(const auto *choice=markerScaleFamilyOptions(form,language_,mode,draft.expandedScaleFamily)){
+                    marker.scaleId=choice->id;
+                    marker.scaleGrid=markerScaleGrid(*choice,marker.scaleRoot,marker.scaleRootOffsetCents);
+                    resetScaleView();
+                }
+                g().menuSeparator();
+                PatternPitchGrid preset = marker.scaleGrid.value_or(PatternPitchGrid{TuningScale{}, document_.edo});
+                preset.scale.rootCents = markerRootCents(marker);
+                if(tuningPresetOptions(form, preset.scale, language_, marker.scaleId == tuningPreset)) {
+                    marker.scaleId = tuningPreset;
+                    marker.scaleGrid = std::move(preset);
+                    resetScaleView();
+                }
+                form.endCombo();
+            } else {
+                draft.expandedScaleFamily = mode ? std::optional{mode->family} : std::nullopt;
+            }
+            const bool custom = marker.scaleId == customScale;
+            if(custom) {
+                form.textField(L("Scale name"), draft.customName, L("Custom scale"));
+                form.textField(L("Scale notes"), marker.scaleSpelling, "A D C D#+50cent bG-25cent");
+                form.dim(L("Write the notes in the scale, with optional cent offsets."));
+            } else {
+                auto &grid = *marker.scaleGrid;
+                if(grid.scale.mode == "edo" && form.integer(L("Divisions per octave"), grid.edo, 1, 4096, 12)) {
+                    marker.scaleId = tuningPreset;
+                    resetScaleView();
+                }
+                const auto maqam = tuningMaqamChoice(grid.scale);
+                if(maqam && tuningMaqamField(form, grid.scale, *maqam, language_, popupWidth)) {
+                    marker.scaleId = tuningPreset;
+                    resetScaleView();
+                }
+            }
+            const int oldRoot = marker.scaleRoot;
+            const double oldOffset = marker.scaleRootOffsetCents;
+            form.pushDisabled(!custom && bool(marker.scaleGrid->scale.keyboardMapping));
+            const bool rootChanged = form.combo(L("Root note"), marker.scaleRoot, pitchClassChoices());
+            const bool offsetChanged = form.number(L("Root offset (cents)"), marker.scaleRootOffsetCents,
+                -100, 100, .1, "%+.4f", "cent", 0);
+            form.popDisabled();
+            if(!custom && (rootChanged || offsetChanged)) {
+                if(const auto *selected = findMarkerScale(marker.scaleId))
+                    marker.scaleGrid = markerScaleGrid(*selected, marker.scaleRoot, marker.scaleRootOffsetCents);
+                else marker.scaleGrid->scale.rootCents += 100 * (marker.scaleRoot - oldRoot) + marker.scaleRootOffsetCents - oldOffset;
+            }
+            if(custom) {
+                gui::Row files(form.row(24).cutLeft(markerLabelWidth), 6);
+                const float width = (files.area.w - 6) * .5f;
+                if(g().button(L("Load custom scale..."), files.next(width), gui::ButtonStyle::Normal, open))
+                    requestFile(FileDialogKind::CustomScaleOpen, [this](const auto &path) {
+                        if(!markerDraft_ || markerDraft_->value.scaleId != customScale)return;
+                        auto &draft = *markerDraft_;
+                        try {
+                            auto preset = loadCustomMarkerScale(path);
+                            draft.value.scaleRoot = preset.rootClass;
+                            draft.value.scaleRootOffsetCents = preset.rootOffsetCents;
+                            draft.value.scaleSpelling = std::move(preset.notes);
+                            draft.customName = std::move(preset.name);
+                            draft.error.clear();
+                        } catch(const std::exception &e) {draft.error = L(e.what());}
+                        g().requestRedraw();
+                    });
+                if(g().button(L("Save custom scale..."), files.rest(), gui::ButtonStyle::Normal, open)) {
+                    try {
+                        auto preset = customPreset(marker, draft.customName);
+                        customMarkerScaleGrid(preset);
+                        requestFile(FileDialogKind::CustomScaleSave, [this, preset=std::move(preset)](const auto &path) {
+                            try {
+                                saveCustomMarkerScale(path, preset);
+                                if(markerDraft_)markerDraft_->error.clear();
+                                status_ = L("Custom scale saved.");
+                            } catch(const std::exception &e) {
+                                if(markerDraft_)markerDraft_->error = L(e.what());
+                            }
+                            g().requestRedraw();
+                        });
+                    } catch(const std::exception &e) {draft.error = L(e.what());}
+                }
+            }
+            form.heading("Scala");
+            if(form.button(L("Import Scala .scl"))) {
+                requestFile(FileDialogKind::ScaleFile, [this](const auto &path) {
+                    if(!markerDraft_ || markerDraft_->value.type != "scale")return;
+                    auto &draft = *markerDraft_;
+                    try {
+                        auto scale = parseScala(readScalaFile(path));
+                        scale.rootCents = markerRootCents(draft.value);
+                        draft.value.scaleId = scalaScale;
+                        draft.value.scaleGrid = PatternPitchGrid{std::move(scale), document_.edo};
+                        draft.error.clear();
+                        draft.scaleDegreeScroll = 0;
+                    } catch(const std::exception &e) {draft.error = L(e.what());}
+                    g().requestRedraw();
+                });
+            }
+            const auto scalaText = [&] {
+                const auto grid = custom ? customMarkerScaleGrid(customPreset(marker, draft.customName)) : *marker.scaleGrid;
+                return serializeScala(grid.scale, grid.edo);
+            };
+            form.sameLine();
+            if(form.button(L("Copy Scala scale"))) {
+                try {
+                    g().setClipboard(scalaText());
+                    draft.error.clear();
+                    status_ = L("Scala scale copied.");
+                } catch(const std::exception &e) {draft.error = L(e.what());}
+                g().requestRedraw();
+            }
+            form.sameLine();
+            if(form.button(L("Export Scala .scl"))) {
+                try {
+                    requestFile(FileDialogKind::ScaleExport, [this, text=scalaText()](const auto &path) {
+                        try {
+                            writeScalaFile(path, text);
+                            if(markerDraft_)markerDraft_->error.clear();
+                            status_ = L("Scala scale exported.");
+                        } catch(const std::exception &e) {
+                            if(markerDraft_)markerDraft_->error = L(e.what());
+                        }
+                        g().requestRedraw();
+                    });
+                } catch(const std::exception &e) {draft.error = L(e.what());g().requestRedraw();}
+            }
+            if(!custom) {
+                const auto &grid = *marker.scaleGrid;
+                form.spacing(4);
+                tuningDegreeTable(form, grid.scale, grid.edo, document_.referenceHz, draft.scaleDegreeScroll, 124, language_);
+            }
+            form.dim(L("This marker guides the piano roll grid from here."));
+            form.checkbox(L("Use for pitch snap"), marker.scaleSnap, false);
+            form.checkbox(L("Fold to scale"), marker.scaleFold, false);
+        }
+        if(scopeChoice) {
+            bool trackOnly = !marker.channelId.empty();
+            if(form.checkbox(L("Current instrument track only"), trackOnly, false))
+                marker.channelId = trackOnly ? draft.scopeChannel : std::string{};
+        }
+        form.popDisabled();
+        if(scaleMarker) {
+            g().endScroll();
+            const float used = form.used();
+            if(std::abs(draft.scaleFormHeight - used) > .5f) {
+                draft.scaleFormHeight = used;
+                g().requestRedraw(0);
+            }
+        }
+
+        const auto footer = content.takeBottom(37);
+        g().dl().hline(footer.x, footer.right(), footer.y, g().theme().separator);
+        if (!draft.error.empty())
+            g().textWrapped(content.takeBottom(70).takeTop(28), draft.error, g().theme().red, g().theme().smallFont);
+        gui::Row buttons(footer.takeBottom(24), 8);
+        if(g().button(L("Cancel"), buttons.fromRight(86), gui::ButtonStyle::Normal, open))open = false;
+        apply = open && (g().button(L("Apply"), buttons.fromRight(96), gui::ButtonStyle::Accent) || enter);
+    }
+    g().endModal();
+    if(apply) {
+        try {
+            auto next = document_;
+            auto replacement = marker;
+            if(replacement.type == "scale") {
+                if(replacement.scaleId == customScale)
+                    replacement.scaleGrid = customMarkerScaleGrid(customPreset(replacement, draft.customName));
+                else replacement.scaleSpelling.clear();
+                const auto *mode = findMarkerScale(replacement.scaleId);
+                replacement.label = mode ? markerScaleName(*mode, language_ == Language::Chinese) :
+                    replacement.scaleGrid->scale.mode == "edo" ? std::to_string(replacement.scaleGrid->edo) + " EDO" :
+                    L(replacement.scaleGrid->scale.name.c_str());
+                if(!replacement.scaleGrid->scale.keyboardMapping) {
+                    replacement.label += " · " + pitchClassChoices()[std::size_t(replacement.scaleRoot)];
+                    if(replacement.scaleRootOffsetCents != 0) {
+                        char offset[48];
+                        std::snprintf(offset, sizeof(offset), " %+.6g¢", replacement.scaleRootOffsetCents);
+                        replacement.label += offset;
+                    }
+                }
+            }
+            if(draft.editing) {
+                if(replacement.numerator != original->numerator || replacement.denominator != original->denominator)
+                    replacement.grouping.clear();
+                next.markers[std::size_t(original - document_.markers.begin())] = std::move(replacement);
+            } else {
+                replacement.id = newId();
+                next.markers.push_back(std::move(replacement));
+            }
+            validate(next);
+            if(next.markers != document_.markers) {
+                auto before = std::move(document_);
+                document_ = std::move(next);
+                changed(before);
+            }
+            open = false;
+        } catch(const std::exception &e) {
+            draft.error = L(e.what());
+            g().requestRedraw();
+        }
+    }
+    if(!open) {
+        markerDraft_.reset();
+        g().requestRedraw();
+    }
+}
+} // namespace cw

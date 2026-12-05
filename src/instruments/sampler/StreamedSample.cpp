@@ -1,6 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "instruments/sampler/StreamedSample.h"
-#include <sndfile.h>
+#include "instruments/sampler/SampleFileReader.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -22,9 +22,8 @@ struct StreamedSample::Impl {
         std::atomic<bool> pinned{false};
         std::array<float,pageFrames*2> data{};
     };
-    struct Close {void operator()(SNDFILE *f) const {if(f)sf_close(f);}};
-    std::unique_ptr<SNDFILE,Close> file;
-    SF_INFO info{};
+    SampleFileReader reader;
+    const SampleFileInfo &info;
     bool offline=false;
     std::unique_ptr<Page[]> pages;
     std::array<std::atomic<int>,hintCount> hints;
@@ -33,17 +32,9 @@ struct StreamedSample::Impl {
     std::atomic<std::uint32_t> head{0},tail{0};
     std::atomic<bool> stop{false},error{false};
     std::atomic<std::uint64_t> misses{0},clock{1};
-    std::array<float,pageFrames*2> monoInput{};
-    sf_count_t nextFrame=-1;
     std::thread worker;
-    Impl(const std::filesystem::path &path,bool mode):offline(mode){
-#ifdef _WIN32
-        file.reset(sf_wchar_open(path.c_str(),SFM_READ,&info));
-#else
-        file.reset(sf_open(path.c_str(),SFM_READ,&info));
-#endif
-        if(!file)throw std::runtime_error("Cannot open streaming sample");
-        if(info.channels<1 || info.channels>2 || info.samplerate<8000 || info.samplerate>384000 || info.frames<2 || info.frames>(sf_count_t(1)<<48) || !info.seekable)
+    Impl(const std::filesystem::path &path,bool mode):reader(path),info(reader.info()),offline(mode){
+        if (!info.seekable)
             throw std::runtime_error("Streaming requires seekable mono/stereo audio at 8-384 kHz");
         pages=std::make_unique<Page[]>(pageCount);for(auto &hint:hints)hint.store(-1);
         if(!offline)worker=std::thread([this]{run();});
@@ -76,15 +67,17 @@ struct StreamedSample::Impl {
         if(chosen<0)return false;auto &page=pages[chosen];auto state=page.state.load(std::memory_order_acquire);
         if((state!=Empty && state!=Ready) || !page.state.compare_exchange_strong(state,Writing,std::memory_order_acq_rel))return false;
         if(state==Ready && page.pinned.load(std::memory_order_acquire)){page.state.store(Ready,std::memory_order_release);return false;}
-        const auto first=sf_count_t(number*pageFrames),count=std::min(sf_count_t(pageFrames),info.frames-first);
-        bool okay=count>0;
-        if(okay && nextFrame!=first)okay=sf_seek(file.get(),first,SEEK_SET)==first;
-        if(okay)okay=sf_readf_float(file.get(),monoInput.data(),count)==count;
-        nextFrame=okay?first+count:-1;
-        for(sf_count_t i=0;okay && i<count;++i){const auto left=monoInput[std::size_t(i)*info.channels],right=monoInput[std::size_t(i)*info.channels+(info.channels==2?1:0)];
-            if(!std::isfinite(left) || !std::isfinite(right)){okay=false;break;}page.data[std::size_t(i)*2]=left;page.data[std::size_t(i)*2+1]=right;
+        try {
+            const auto first = number * pageFrames;
+            const auto count = std::size_t(std::min<std::uint64_t>(pageFrames, info.frames - first));
+            reader.seek(first);
+            reader.read(std::span(page.data).first(count * 2));
+        } catch (...) {
+            error.store(true,std::memory_order_release);
+            page.tag.store(empty,std::memory_order_relaxed);
+            page.state.store(Empty,std::memory_order_release);
+            return false;
         }
-        if(!okay){error.store(true,std::memory_order_release);page.tag.store(empty,std::memory_order_relaxed);page.state.store(Empty,std::memory_order_release);return false;}
         page.stamp.store(clock.fetch_add(1,std::memory_order_relaxed),std::memory_order_relaxed);page.tag.store(number,std::memory_order_relaxed);page.state.store(Ready,std::memory_order_release);hints[hash(number)].store(chosen,std::memory_order_relaxed);return true;
     }
     void run() noexcept {
@@ -111,7 +104,7 @@ struct StreamedSample::Impl {
 StreamedSample::StreamedSample(const std::filesystem::path &p,bool offline):impl_(std::make_unique<Impl>(p,offline)){}
 StreamedSample::~StreamedSample()=default;
 std::uint64_t StreamedSample::frames() const {return std::uint64_t(impl_->info.frames);}
-int StreamedSample::sampleRate() const {return impl_->info.samplerate;}
+int StreamedSample::sampleRate() const {return impl_->info.sampleRate;}
 bool StreamedSample::readFrame(std::uint64_t frame,float &left,float &right,int &hint) noexcept {
     if(impl_->read(frame,left,right,hint))return true;left=right=0;impl_->misses.fetch_add(1,std::memory_order_relaxed);return false;
 }

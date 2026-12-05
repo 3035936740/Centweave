@@ -23,7 +23,7 @@ class SamplerInstrument final : public IInstrument {
         EnvelopeShape shape;
         std::uint64_t id = 0, age = 0;
         PlaybackVoiceIdentity playback;MidiControlAddress midi{};
-        double position = 0, step = 1, velocity = 1, envelope = 0, releaseStart = 0;
+        double position = 0, step = 1, velocity = 1, noteVolume = 1, envelope = 0, releaseStart = 0;
         std::uint64_t envelopeFrame = 0;
         std::size_t tempoEnd=0;
         TempoOnsetPool *auditionPool=nullptr; // Owned by the current or a retained waveform.
@@ -228,6 +228,7 @@ class SamplerInstrument final : public IInstrument {
     bool supportsMidiController(unsigned) const override;
     bool supportsPressure() const override {return true;}
     bool supportsBrightness() const override {return true;}
+    void setNoteVolume(std::uint64_t id,double value) override;
     bool setPressure(std::uint64_t id,double value) override {return setMemberExpression(id,value,false);}
     bool setBrightness(std::uint64_t id,double value) override {return setMemberExpression(id,value,true);}
     bool supportsPlaybackMasterExpression(MidiControlAddress address,bool) const override {return address.channel<16;}

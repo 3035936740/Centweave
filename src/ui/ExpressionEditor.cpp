@@ -21,12 +21,12 @@ void AppShell::expressionEditorPanel(){
         const bool blocked=bool(recorder_) || bool(midiTake_) || bool(pluginTake_) || exportFuture_.valid();
         f->pushDisabled(blocked);
         f->pushDisabled(bool(expressionBefore_));
-        if(f->combo(L("Expression"),expressionType_,{L("Pitch curve"),L("Pressure curve"),L("Brightness curve")})){expressionPoint_=-1;expressionBeat_=0;expressionValue_=expressionType_==2?64./127:0;}
+        if(f->combo(L("Expression"),expressionType_,{L("Pitch curve"),L("Pressure curve"),L("Brightness curve"),L("Note volume curve")})){expressionPoint_=-1;expressionBeat_=0;expressionValue_=expressionType_==3?1.:expressionType_==2?64./127:0;}
         f->popDisabled();
         const auto type=static_cast<NoteCurveType>(expressionType_);
         auto prepareCurveEdit=[&]{
             const auto source=std::find_if(document_.channels.begin(),document_.channels.end(),[&](const auto &channel){return channel.id==note->channelId;});
-            if(source==document_.channels.end() || source->kind!="sf2")stop();
+            if(type==NoteCurveType::Volume || source==document_.channels.end() || source->kind!="sf2")stop();
         };
         if(type==NoteCurveType::Pitch)f->number(L("Pitch display range / cents"),expressionPitchRange_,1,25600,100,"%.1f");
         f->dim(L("Click to draw, drag points, right click to delete."));
@@ -46,7 +46,7 @@ void AppShell::expressionEditorPanel(){
                 dl.text(g().font(),canvas.x+4,y-7,label,t.lcdLabel,t.smallFont);
             }
             for(int i=0;i<=8;++i)dl.vline(std::floor(plot.x+plot.w*float(i)/8),plot.y,plot.bottom(),t.lcdGhost);
-            auto curveAt=[&](double at){return noteCurveValueAt(curve,at,type==NoteCurveType::Brightness?64./127:0.,[](const auto &p){return curvePointValue(p);});};
+            auto curveAt=[&](double at){return noteCurveValueAt(curve,at,type==NoteCurveType::Volume?1.:type==NoteCurveType::Brightness?64./127:0.,[](const auto &p){return curvePointValue(p);});};
             dl.pushClip(plot.grow(6));
             Vec2 previous=screen(0,curveAt(0));
             bool previousStep=false;

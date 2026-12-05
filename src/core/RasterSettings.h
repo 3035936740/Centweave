@@ -6,6 +6,9 @@
 #include <vector>
 namespace cw {
 struct RasterCustomTone {
+    static constexpr int nativeMaxAmplitude = 7, maxAmplitude = 14;
+    static constexpr int nativeMaxTableSpeed = 99, maxTableSpeed = 198;
+    static constexpr int nativeMaxTableDepth = 48, maxTableDepth = 96;
     std::array<float,64> waveform{};
     std::array<float,32> pitch{},volume{};
     int waveformType=1,amplitude=4,effect=0,pitchSpeed=16,pitchDepth=12,volumeSpeed=16,volumeDepth=12,volumeCurveType=0;
@@ -26,8 +29,16 @@ struct RasterSequence {
     bool operator==(const RasterSequence &) const=default;
 };
 struct RasterSettings {
+    static constexpr int nativeMaxVolume = 7, previousMaxVolume = 63, maxVolume = 127, defaultVolume = 32;
+    static constexpr int nativeMaxExpression = 15, maxExpression = 31;
+    static constexpr int nativeMaxPan = 15, maxPan = 31;
+    static constexpr double previousMaxRate = 192000, maxRate = 384000;
+    static constexpr double previousMaxGain = 20, maxGain = 40;
+    static constexpr double previousMaxBars = 256, maxBars = 512;
     double internalRate=22050,gain=.25,bars=4;
-    int bits=16,extension=-1,volume=4,effect=0,expression=12,pan=0,envelope=0;
+    int bits=16,extension=-1,volume=4,effect=0,expression=12,envelope=0;
+    int customVolume = defaultVolume;
+    double pan = 0; // Native coordinate, including fractional steps. Zero is the legacy center.
     bool smoothing=false,followTempo=false;
     std::optional<RasterToneBank> customTones;
     int namedPreset=-1;
@@ -39,4 +50,5 @@ struct RasterSettings {
 RasterSettings readRasterSettings(const std::string &);
 std::string writeRasterSettings(const RasterSettings &);
 void validateRasterSettings(const RasterSettings &);
+bool usesExpandedRasterParameters(const RasterSettings &) noexcept;
 }

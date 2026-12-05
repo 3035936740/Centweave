@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/Model.h"
+#include "core/ChannelSolo.h"
 #include <algorithm>
 #include <limits>
 namespace cw {
@@ -13,7 +14,7 @@ inline Document projectInitialHistoryToMidi(const Document &source,bool *nativeO
     const bool solo=std::any_of(out.channels.begin(),out.channels.end(),[](const auto &c){return c.solo;});
     auto audible=[&](const std::string &id){
         const auto c=std::find_if(out.channels.begin(),out.channels.end(),[&](const auto &v){return v.id==id;});
-        return c!=out.channels.end() && !c->muted && (!solo || c->solo);
+        return c!=out.channels.end() && !channelMutedByMix(c->muted, c->solo, solo);
     };
     auto shift=[](Beat &at){if(at.numerator>INT64_MAX-at.denominator)throw std::runtime_error("MIDI initial history time exceeds range");at=Beat(at.numerator+at.denominator,at.denominator);};
     for(auto &p:out.patterns){
@@ -22,12 +23,12 @@ inline Document projectInitialHistoryToMidi(const Document &source,bool *nativeO
         // audibility, not the original channel stored in the captured state.
         std::erase_if(p.pluginInputStates,[&](const auto &state){
             return std::none_of(out.clips.begin(),out.clips.end(),[&](const auto &clip){
-                return !clip.muted && clip.patternId==p.id && audible(clip.channelId.empty()?state.channelId:clip.channelId);
+                return !clip.muted && clip.patternId==p.id && clip.includesChannel(state.channelId) && audible(clip.channelId.empty()?state.channelId:clip.channelId);
             });
         });
         if(p.pluginInputStates.empty())continue;
         if(nativeOriginsOmitted)*nativeOriginsOmitted=true;
-        for(const auto &clip:out.clips)if(!clip.muted && clip.patternId==p.id && !clip.channelId.empty() && audible(clip.channelId) && p.pluginInputStates.size()>1)
+        for(const auto &clip:out.clips)if(!clip.muted && clip.patternId==p.id && !clip.channelScoped && !clip.channelId.empty() && audible(clip.channelId) && p.pluginInputStates.size()>1)
             throw std::runtime_error("MIDI export cannot merge independent initial plugin origins through a Clip override");
         std::vector<MidiControlEvent> prefix;
         std::uint64_t order=0;

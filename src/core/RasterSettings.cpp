@@ -1,10 +1,15 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/RasterSettings.h"
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 namespace cw {
+namespace {
+constexpr int extendedVolumeStateVersion=5;
+constexpr int expandedParametersStateVersion=6;
+}
 RasterToneBank defaultRasterToneBank(){
     RasterToneBank bank;
     for(auto &tone:bank){for(int i=0;i<64;++i)tone.waveform[i]=i<16?i/16.f:i<48?(32-i)/16.f:(i-64)/16.f;tone.volume.fill(1);}
@@ -15,9 +20,32 @@ static int integer(const nlohmann::json &j){
 }
 static nlohmann::json toneJson(const RasterCustomTone &t){return {{"waveform",t.waveform},{"pitch",t.pitch},{"volume",t.volume},{"waveformType",t.waveformType},{"amplitude",t.amplitude},{"effect",t.effect},{"pitchSpeed",t.pitchSpeed},{"pitchDepth",t.pitchDepth},{"pitchOneShot",t.pitchOneShot},{"volumeSpeed",t.volumeSpeed},{"volumeDepth",t.volumeDepth},{"volumeOneShot",t.volumeOneShot},{"volumeCurveType",t.volumeCurveType}};}
 
+bool usesExpandedRasterParameters(const RasterSettings &s) noexcept {
+    using Settings = RasterSettings;
+    using Tone = RasterCustomTone;
+    if (s.internalRate > Settings::previousMaxRate || s.gain > Settings::previousMaxGain ||
+        s.bars > Settings::previousMaxBars || s.volume > Settings::previousMaxVolume ||
+        s.expression > Settings::nativeMaxExpression || s.customVolume != Settings::defaultVolume ||
+        s.pan != std::trunc(s.pan)) return true;
+    return s.customTones && std::ranges::any_of(*s.customTones, [](const Tone &tone) {
+        return tone.amplitude > Tone::nativeMaxAmplitude ||
+               tone.pitchSpeed > Tone::nativeMaxTableSpeed || tone.volumeSpeed > Tone::nativeMaxTableSpeed ||
+               tone.pitchDepth > Tone::nativeMaxTableDepth || tone.volumeDepth > Tone::nativeMaxTableDepth;
+    });
+}
+
 void validateRasterSettings(const RasterSettings &s){
-    if(!std::isfinite(s.internalRate) || s.internalRate<8000 || s.internalRate>192000 || !std::isfinite(s.gain) || s.gain<0 || s.gain>20 || !std::isfinite(s.bars) || s.bars<1./256 || s.bars>256 ||
-       (s.bits!=8 && s.bits!=16 && s.bits!=32 && s.bits!=64) || s.extension< -1 || s.extension>2 || s.volume<0 || s.volume>7 || s.effect<0 || s.effect>15 || s.expression<0 || s.expression>15 || s.pan<0 || s.pan>15 || s.envelope<0 || s.envelope>15)
+    using Settings = RasterSettings;
+    using Tone = RasterCustomTone;
+    if (!std::isfinite(s.internalRate) || s.internalRate < 8000 || s.internalRate > Settings::maxRate ||
+        !std::isfinite(s.gain) || s.gain < 0 || s.gain > Settings::maxGain ||
+        !std::isfinite(s.bars) || s.bars < 1./256 || s.bars > Settings::maxBars ||
+        (s.bits != 8 && s.bits != 16 && s.bits != 32 && s.bits != 64) ||
+        s.extension < -1 || s.extension > 2 || s.volume < 0 || s.volume > Settings::maxVolume ||
+        s.customVolume < 0 || s.customVolume > Settings::maxVolume || s.effect < 0 || s.effect > 15 ||
+        s.expression < 0 || s.expression > Settings::maxExpression ||
+        !std::isfinite(s.pan) || (s.pan != 0 && (s.pan < 1 || s.pan > Settings::nativeMaxPan)) ||
+        s.envelope < 0 || s.envelope > 15)
         throw std::invalid_argument("Invalid RasterTone parameters");
     if(s.intervalDivisions<0 || s.intervalDivisions>93)throw std::invalid_argument("Invalid RasterTone interval tuning");
     if(s.namedPreset!= -1 && !((s.namedPreset>=0 && s.namedPreset<=74) || (s.namedPreset>=120 && s.namedPreset<=123)))throw std::invalid_argument("Invalid RasterTone named preset");
@@ -28,7 +56,12 @@ void validateRasterSettings(const RasterSettings &s){
     if(s.customTones)for(const auto &t:*s.customTones){
         auto bounded=[](const auto &values,float low,float high){for(float v:values)if(!std::isfinite(v) || v<low || v>high)throw std::invalid_argument("Invalid RasterTone table");};
         bounded(t.waveform,-1,1);bounded(t.pitch,-1,1);bounded(t.volume,0,1);
-        if(t.waveformType<0 || t.waveformType>1 || t.amplitude<1 || t.amplitude>7 || t.effect<0 || t.effect>15 || t.pitchSpeed<1 || t.pitchSpeed>99 || t.pitchDepth<1 || t.pitchDepth>48 || t.volumeSpeed<1 || t.volumeSpeed>99 || t.volumeDepth<1 || t.volumeDepth>48 || t.volumeCurveType<0 || t.volumeCurveType>1)throw std::invalid_argument("Invalid RasterTone table parameters");
+        if (t.waveformType < 0 || t.waveformType > 1 || t.amplitude < 1 || t.amplitude > Tone::maxAmplitude ||
+            t.effect < 0 || t.effect > 15 || t.pitchSpeed < 1 || t.pitchSpeed > Tone::maxTableSpeed ||
+            t.pitchDepth < 1 || t.pitchDepth > Tone::maxTableDepth || t.volumeSpeed < 1 ||
+            t.volumeSpeed > Tone::maxTableSpeed || t.volumeDepth < 1 || t.volumeDepth > Tone::maxTableDepth ||
+            t.volumeCurveType < 0 || t.volumeCurveType > 1)
+            throw std::invalid_argument("Invalid RasterTone table parameters");
     }
 }
 RasterSettings readRasterSettings(const std::string &text){
@@ -36,13 +69,21 @@ RasterSettings readRasterSettings(const std::string &text){
     if(text.size()>1024*1024)throw std::invalid_argument("RasterTone state exceeds size limit");
     try{
         const auto j=nlohmann::json::parse(text);
-        if(!j.is_object() || j.at("type")!="Centweave.RasterTone" || (integer(j.at("version"))<1 || integer(j.at("version"))>4))throw std::invalid_argument("Unsupported RasterTone state");
+        if(!j.is_object() || j.at("type")!="Centweave.RasterTone")throw std::invalid_argument("Unsupported RasterTone state");
+        const int version=integer(j.at("version"));
+        if(version<1 || version>expandedParametersStateVersion)throw std::invalid_argument("Unsupported RasterTone state");
         const auto expected=nlohmann::json::parse(writeRasterSettings(s));
-        for(auto it=j.begin();it!=j.end();++it){const auto &key=it.key();if(expected.contains(key) || (j.at("version")>=2 && key=="customTones") || (j.at("version")>=3 && (key=="namedPreset" || key=="sequence")) || (j.at("version")==4 && key=="intervalDivisions"))continue;throw std::invalid_argument("Unknown RasterTone parameter");}
+        for(auto it=j.begin();it!=j.end();++it){const auto &key=it.key();if(expected.contains(key) || (version>=2 && key=="customTones") || (version>=3 && (key=="namedPreset" || key=="sequence")) || (version>=4 && key=="intervalDivisions") || (version>=expandedParametersStateVersion && key=="customVolume"))continue;throw std::invalid_argument("Unknown RasterTone parameter");}
         s.internalRate=j.at("internalRate").get<double>();s.gain=j.at("gain").get<double>();s.bars=j.at("bars").get<double>();
         auto readInt=[&](const char *key){return integer(j.at(key));};
-        s.bits=readInt("bits");s.extension=readInt("extension");s.volume=readInt("volume");s.effect=readInt("effect");s.expression=readInt("expression");s.pan=readInt("pan");s.envelope=readInt("envelope");
-        s.smoothing=j.at("smoothing").get<bool>();s.followTempo=j.at("followTempo").get<bool>();if(j.at("version")==2 || j.contains("customTones")){
+        s.bits=readInt("bits");s.extension=readInt("extension");s.volume=readInt("volume");s.effect=readInt("effect");s.expression=readInt("expression");s.envelope=readInt("envelope");
+        if (version >= expandedParametersStateVersion) {
+            s.pan = j.at("pan").get<double>();
+            s.customVolume = readInt("customVolume");
+        } else s.pan = readInt("pan");
+        if(version<extendedVolumeStateVersion && s.volume>RasterSettings::nativeMaxVolume)
+            throw std::invalid_argument("Invalid RasterTone parameters");
+        s.smoothing=j.at("smoothing").get<bool>();s.followTempo=j.at("followTempo").get<bool>();if(version==2 || j.contains("customTones")){
             const auto &bank=j.at("customTones");if(!bank.is_array() || bank.size()!=4)throw std::invalid_argument("RasterTone requires four custom tone slots");
             s.customTones=defaultRasterToneBank();
             for(unsigned slot=0;slot<4;++slot){const auto &value=bank[slot];auto &t=(*s.customTones)[slot];
@@ -52,21 +93,31 @@ RasterSettings readRasterSettings(const std::string &text){
                 t.waveformType=integer(value.at("waveformType"));t.amplitude=integer(value.at("amplitude"));t.effect=integer(value.at("effect"));t.pitchSpeed=integer(value.at("pitchSpeed"));t.pitchDepth=integer(value.at("pitchDepth"));t.volumeSpeed=integer(value.at("volumeSpeed"));t.volumeDepth=integer(value.at("volumeDepth"));t.volumeCurveType=integer(value.at("volumeCurveType"));t.pitchOneShot=value.at("pitchOneShot").get<bool>();t.volumeOneShot=value.at("volumeOneShot").get<bool>();
             }
         }
-        if(j.at("version")>=3){s.namedPreset=integer(j.at("namedPreset"));const auto &q=j.at("sequence");if(!q.is_null()){
+        if(version>=3){s.namedPreset=integer(j.at("namedPreset"));const auto &q=j.at("sequence");if(!q.is_null()){
             if(!q.is_object() || q.size()!=6 || !q.at("events").is_array() || q.at("events").empty() || q.at("events").size()>4096)throw std::invalid_argument("Invalid RasterTone sequence state");
             RasterSequence seq;seq.name=q.at("name").get<std::string>();seq.sourceId=integer(q.at("sourceId"));seq.rootNote=integer(q.at("rootNote"));seq.lengthTicks=integer(q.at("lengthTicks"));seq.secondsPerTick=q.at("secondsPerTick").get<double>();
             for(const auto &row:q.at("events")){if(!row.is_array() || row.size()!=9)throw std::invalid_argument("Invalid RasterTone sequence row");seq.events.push_back({integer(row[0]),integer(row[1]),integer(row[2]),integer(row[3]),integer(row[4]),integer(row[5]),integer(row[6]),integer(row[7]),integer(row[8])});}s.sequence=std::move(seq);
         }}
-        if(j.at("version")==4)s.intervalDivisions=integer(j.at("intervalDivisions"));
-        validateRasterSettings(s);return s;
+        if(version>=4)s.intervalDivisions=integer(j.at("intervalDivisions"));
+        validateRasterSettings(s);
+        if (version < expandedParametersStateVersion && usesExpandedRasterParameters(s))
+            throw std::invalid_argument("Invalid RasterTone parameters");
+        return s;
     }catch(const nlohmann::json::exception &){throw std::invalid_argument("Invalid RasterTone state");}
 }
 std::string writeRasterSettings(const RasterSettings &s){
     validateRasterSettings(s);
-    auto j=nlohmann::json{{"type","Centweave.RasterTone"},{"version",s.intervalDivisions!=12?4:(s.sequence || s.namedPreset>=0)?3:s.customTones?2:1},{"internalRate",s.internalRate},{"gain",s.gain},{"bars",s.bars},{"bits",s.bits},{"extension",s.extension},{"volume",s.volume},{"effect",s.effect},{"expression",s.expression},{"pan",s.pan},{"envelope",s.envelope},{"smoothing",s.smoothing},{"followTempo",s.followTempo}};
+    int version=1;
+    if(s.customTones)version=2;
+    if(s.sequence || s.namedPreset>=0)version=3;
+    if(s.intervalDivisions!=12)version=4;
+    if(s.volume>RasterSettings::nativeMaxVolume)version=extendedVolumeStateVersion;
+    if (usesExpandedRasterParameters(s)) version = expandedParametersStateVersion;
+    auto j=nlohmann::json{{"type","Centweave.RasterTone"},{"version",version},{"internalRate",s.internalRate},{"gain",s.gain},{"bars",s.bars},{"bits",s.bits},{"extension",s.extension},{"volume",s.volume},{"effect",s.effect},{"expression",s.expression},{"pan",version >= expandedParametersStateVersion ? nlohmann::json(s.pan) : nlohmann::json(int(s.pan))},{"envelope",s.envelope},{"smoothing",s.smoothing},{"followTempo",s.followTempo}};
     if(s.customTones){j["customTones"]=nlohmann::json::array();for(const auto &tone:*s.customTones)j["customTones"].push_back(toneJson(tone));}
-    if(s.sequence || s.namedPreset>=0 || s.intervalDivisions!=12){j["namedPreset"]=s.namedPreset;j["sequence"]=nullptr;if(s.sequence){const auto &q=*s.sequence;nlohmann::json events=nlohmann::json::array();for(const auto &e:q.events)events.push_back({e.tick,e.lane,e.note,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope});j["sequence"]={{"name",q.name},{"sourceId",q.sourceId},{"rootNote",q.rootNote},{"lengthTicks",q.lengthTicks},{"secondsPerTick",q.secondsPerTick},{"events",std::move(events)}};}}
-    if(s.intervalDivisions!=12)j["intervalDivisions"]=s.intervalDivisions;
+    if(version>=3){j["namedPreset"]=s.namedPreset;j["sequence"]=nullptr;if(s.sequence){const auto &q=*s.sequence;nlohmann::json events=nlohmann::json::array();for(const auto &e:q.events)events.push_back({e.tick,e.lane,e.note,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope});j["sequence"]={{"name",q.name},{"sourceId",q.sourceId},{"rootNote",q.rootNote},{"lengthTicks",q.lengthTicks},{"secondsPerTick",q.secondsPerTick},{"events",std::move(events)}};}}
+    if(version>=4)j["intervalDivisions"]=s.intervalDivisions;
+    if (version >= expandedParametersStateVersion) j["customVolume"] = s.customVolume;
     return j.dump();
 }
 }

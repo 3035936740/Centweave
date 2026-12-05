@@ -3,12 +3,23 @@
 #include "gui/Canvas.h"
 #include <array>
 namespace cw::gui {
+enum class SkinSurface {Desktop, Panel, TitleBar, Toolbar, Arrangement, PianoRoll, Button, GlassDecoration, Count};
+struct SkinTexture {
+    std::shared_ptr<const Texture> image;
+    float opacity = .3f;
+    bool cover = false;
+};
 // Palette in the spirit of classic hardware-styled DAWs: slate panels, recessed
 // LCD fields, orange selection and green status lights.
 struct Theme {
     bool dark = true;
     int fontSize = 12, smallFont = 11, titleFont = 12;
     float fontGamma = .82f;
+    struct WindowGlass {
+        float blur = 0;
+        float tintOpacity = .60f;
+        float riseSpeed = 0;
+    } windowGlass;
     Rgba desktop, desktopLine;                 // workspace behind floating windows
     Rgba toolbarTop, toolbarBottom, toolbarLine;
     Rgba panel, panelAlt, panelDark, panelLight, panelInset;
@@ -16,6 +27,7 @@ struct Theme {
     Rgba border, borderLight, shadow;
     Rgba text, textDim, textBright, textDisabled, textOnAccent;
     Rgba accent, accentDim, green, greenDim, red, redDim, yellow, blue;
+    Rgba dangerButton, dangerDisabled, textOnDanger, textOnDangerDisabled;
     Rgba buttonTop, buttonBottom, buttonHoverTop, buttonHoverBottom, buttonDownTop, buttonDownBottom, buttonBorder;
     Rgba field, fieldBorder, fieldFocus, fieldText, placeholder;
     Rgba lcd, lcdText, lcdGhost, lcdLabel;
@@ -30,7 +42,8 @@ struct Theme {
     Rgba note, noteTop, noteBorder, noteText, noteSelected, noteSelectedTop, noteSelectedBorder, noteGhost;
     Rgba playhead, rulerTop, rulerBottom, rulerText, loopRange, marker;
     Rgba meterLow, meterMid, meterHigh, meterBack;
-    std::array<Rgba, 10> clipColors{};
+    std::array<Rgba, 32> clipColors{};
+    std::array<SkinTexture, std::size_t(SkinSurface::Count)> skin{};
 };
 inline Theme darkTheme() {
     Theme t;
@@ -42,6 +55,8 @@ inline Theme darkTheme() {
     t.border = rgba(24, 29, 33);t.borderLight = rgba(92, 105, 113);t.shadow = rgba(0, 0, 0, 90);
     t.text = rgba(201, 211, 216);t.textDim = rgba(140, 153, 160);t.textBright = rgba(240, 244, 246);t.textDisabled = rgba(104, 115, 121);t.textOnAccent = rgba(34, 26, 16);
     t.accent = rgba(247, 160, 60);t.accentDim = rgba(155, 104, 48);t.green = rgba(142, 226, 88);t.greenDim = rgba(46, 66, 44);t.red = rgba(240, 84, 76);t.redDim = rgba(92, 44, 44);
+    t.dangerButton = t.redDim;t.dangerDisabled = rgba(74, 58, 60);
+    t.textOnDanger = rgba(255, 245, 243);t.textOnDangerDisabled = rgba(218, 200, 201);
     t.yellow = rgba(240, 214, 92);t.blue = rgba(104, 178, 240);
     t.buttonTop = rgba(83, 95, 103);t.buttonBottom = rgba(66, 77, 84);t.buttonHoverTop = rgba(98, 111, 120);t.buttonHoverBottom = rgba(78, 90, 98);
     t.buttonDownTop = rgba(44, 52, 57);t.buttonDownBottom = rgba(54, 63, 69);t.buttonBorder = rgba(27, 32, 36);
@@ -60,7 +75,12 @@ inline Theme darkTheme() {
     t.playhead = rgba(247, 160, 60);t.rulerTop = rgba(60, 70, 77);t.rulerBottom = rgba(46, 55, 61);t.rulerText = rgba(196, 206, 211);t.loopRange = rgba(247, 160, 60, 46);t.marker = rgba(132, 196, 240);
     t.meterLow = rgba(118, 214, 86);t.meterMid = rgba(236, 210, 76);t.meterHigh = rgba(240, 84, 64);t.meterBack = rgba(22, 27, 30);
     t.clipColors = {rgba(110, 170, 204), rgba(134, 196, 112), rgba(214, 160, 92), rgba(196, 118, 164), rgba(140, 132, 210),
-                    rgba(92, 186, 168), rgba(212, 120, 104), rgba(186, 186, 96), rgba(116, 140, 196), rgba(170, 134, 104)};
+                    rgba(92, 186, 168), rgba(212, 120, 104), rgba(186, 186, 96), rgba(116, 140, 196), rgba(170, 134, 104),
+                    rgba(83, 174, 218), rgba(160, 185, 95), rgba(225, 135, 81), rgba(174, 109, 194), rgba(99, 161, 143),
+                    rgba(220, 111, 133), rgba(122, 177, 228), rgba(190, 150, 78), rgba(142, 192, 166), rgba(186, 136, 215),
+                    rgba(214, 155, 160), rgba(96, 154, 183), rgba(200, 174, 121), rgba(104, 158, 109), rgba(231, 164, 133),
+                    rgba(153, 147, 182), rgba(118, 192, 192), rgba(181, 118, 127), rgba(181, 194, 139), rgba(134, 155, 216),
+                    rgba(195, 159, 191), rgba(192, 153, 115)};
     return t;
 }
 inline Theme lightTheme() {
@@ -72,6 +92,8 @@ inline Theme lightTheme() {
     t.titleTop = rgba(200, 208, 213);t.titleBottom = rgba(184, 193, 199);t.titleActiveTop = rgba(214, 222, 227);t.titleActiveBottom = rgba(196, 205, 211);t.titleText = rgba(36, 44, 50);
     t.border = rgba(132, 143, 150);t.borderLight = rgba(246, 248, 249);t.shadow = rgba(30, 40, 46, 60);
     t.text = rgba(38, 46, 52);t.textDim = rgba(92, 104, 112);t.textBright = rgba(14, 20, 24);t.textDisabled = rgba(140, 150, 156);
+    t.dangerButton = rgba(250, 193, 192);t.dangerDisabled = rgba(248, 232, 231);
+    t.textOnDanger = rgba(69, 22, 25);t.textOnDangerDisabled = rgba(91, 62, 66);
     t.buttonTop = rgba(244, 246, 247);t.buttonBottom = rgba(219, 225, 229);t.buttonHoverTop = rgba(252, 253, 253);t.buttonHoverBottom = rgba(232, 237, 240);
     t.buttonDownTop = rgba(196, 204, 209);t.buttonDownBottom = rgba(210, 217, 221);t.buttonBorder = rgba(140, 150, 157);
     t.field = rgba(250, 251, 252);t.fieldBorder = rgba(146, 156, 163);t.fieldText = rgba(26, 34, 40);t.placeholder = rgba(150, 160, 166);
@@ -87,5 +109,43 @@ inline Theme lightTheme() {
     t.rulerTop = rgba(214, 221, 225);t.rulerBottom = rgba(196, 204, 209);t.rulerText = rgba(40, 48, 54);t.marker = rgba(40, 120, 190);
     t.meterBack = rgba(60, 68, 74);
     return t;
+}
+inline Theme porcelainTheme() {
+    Theme t = lightTheme();
+    t.desktop = rgba(184, 215, 237); t.desktopLine = rgba(176, 207, 231);
+    t.toolbarTop = rgba(225, 244, 255); t.toolbarBottom = rgba(179, 217, 243); t.toolbarLine = rgba(112, 159, 192);
+    t.panel = rgba(221, 240, 252); t.panelAlt = rgba(208, 232, 249); t.panelDark = rgba(193, 222, 245);
+    t.panelLight = rgba(243, 250, 255); t.panelInset = rgba(183, 215, 239);
+    t.titleTop = rgba(222, 240, 253); t.titleBottom = rgba(188, 218, 239);
+    t.titleActiveTop = rgba(239, 249, 255); t.titleActiveBottom = rgba(166, 210, 243);
+    t.border = rgba(120, 161, 192); t.borderLight = rgba(248, 252, 255);
+    t.text = rgba(31, 65, 93); t.textDim = rgba(64, 100, 128); t.titleText = t.text;
+    t.accent = rgba(39, 112, 176); t.accentDim = rgba(132, 188, 228); t.textOnAccent = rgba(247, 252, 255);
+    t.buttonTop = rgba(247, 252, 255); t.buttonBottom = rgba(197, 225, 245); t.buttonBorder = t.border;
+    t.buttonHoverTop = rgba(255, 255, 255); t.buttonHoverBottom = rgba(181, 218, 246);
+    t.buttonDownTop = rgba(170, 209, 239); t.buttonDownBottom = rgba(209, 234, 251);
+    t.field = rgba(245, 251, 255); t.fieldBorder = t.border; t.fieldFocus = t.accent;
+    t.menu = rgba(238, 248, 255); t.menuHover = t.accent; t.menuText = t.text;
+    t.separator = rgba(181, 213, 235); t.selection = withAlpha(t.accent, .22f); t.selectionBorder = t.accent;
+    t.gridBg = rgba(206, 229, 248); t.gridRowWhite = rgba(226, 241, 253); t.gridRowBlack = rgba(208, 229, 247);
+    t.gridBar = rgba(119, 164, 199); t.gridBeat = rgba(175, 206, 229); t.gridStep = rgba(190, 215, 239);
+    t.gridOctave = rgba(138, 178, 208);
+    t.rulerTop = rgba(225, 243, 255); t.rulerBottom = rgba(191, 222, 244); t.rulerText = t.text;
+    t.knobBody = rgba(218, 239, 251); t.knobRim = t.border; t.knobValue = t.accent;
+    t.scrollTrack = rgba(191, 220, 241); t.scrollThumb = rgba(121, 173, 210); t.scrollThumbHover = t.accentDim;
+    t.playhead = rgba(27, 109, 184); t.loopRange = withAlpha(t.playhead, .20f);
+    return t;
+}
+inline void drawSkinTexture(DrawList &draw, Rect r, const SkinTexture &texture) {
+    if (r.empty() || !texture.image) return;
+    if (!texture.cover) {draw.texture(r, texture.image, texture.opacity);return;}
+    const auto &image = *texture.image;
+    const float scale = std::max(r.w / image.width, r.h / image.height);
+    draw.pushClip(r);
+    draw.texture(r.centered(image.width * scale, image.height * scale), texture.image, texture.opacity);
+    draw.popClip();
+}
+inline void drawSkin(DrawList &draw, Rect r, const Theme &theme, SkinSurface surface) {
+    drawSkinTexture(draw, r, theme.skin[std::size_t(surface)]);
 }
 } // namespace cw::gui

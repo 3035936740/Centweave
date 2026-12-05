@@ -11,6 +11,8 @@
 namespace cw {
 inline constexpr wchar_t pluginModalDepthProperty[]=L"Centweave.PluginModalDepth";
 inline constexpr wchar_t pluginModalBlockProperty[]=L"Centweave.PluginModalBlock";
+inline constexpr wchar_t pluginModalConcealProperty[]=L"Centweave.PluginModalConceal";
+inline constexpr wchar_t pluginModalHiddenProperty[]=L"Centweave.PluginModalHidden";
 inline constexpr wchar_t pluginModalServiceProperty[]=L"Centweave.PluginModalService";
 inline constexpr UINT pluginModalServiceMessage=WM_APP+0x326;
 // GUI-owner thread only; never infer an owner from a foreground window.

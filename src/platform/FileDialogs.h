@@ -6,8 +6,8 @@
 #include <vector>
 namespace cw {
 enum class FileDialogKind {
-    AudioFile, PluginFile, RasterToneBank, RasterSfx, ScaleFile, KeyboardMappingFile, ScaleExport, KeyboardMappingExport,
-    AdditivePresetOpen, AdditivePresetSave, ProjectOpen, ProjectSave, ExportFile, SpectralWav, SysExSave, Folder
+    AudioFile, PluginFile, LanguagePack, ThemePack, RasterToneBank, RasterSfx, ScaleFile, KeyboardMappingFile, ScaleExport, KeyboardMappingExport,
+    AdditivePresetOpen, AdditivePresetSave, CustomScaleOpen, CustomScaleSave, ProjectOpen, ProjectSave, ExportFile, SpectralWav, SysExSave, Folder
 };
 struct FileDialogSpec {
     bool save = false, folder = false;
@@ -17,6 +17,13 @@ struct FileDialogSpec {
 FileDialogSpec fileDialogSpec(FileDialogKind kind);
 // Platform dialog. nullopt means none is available and the caller shows the
 // built-in browser; an empty path means the user cancelled.
-std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind);
+std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind,
+    const std::filesystem::path &initialDirectory = {});
 void openFolder(const std::filesystem::path &);
+enum class FileContextMenuResult { Dismissed, Invoked, RecycleRequested };
+bool fileContextMenuAvailable() noexcept;
+FileContextMenuResult showFileContextMenu(const std::filesystem::path &);
+void revealInFileManager(const std::filesystem::path &);
+// Called only after the application has confirmed the selected item with the user.
+void moveToRecycleBin(const std::filesystem::path &);
 } // namespace cw

@@ -11,6 +11,31 @@ inline void renewPatternIds(Pattern &p){
     for(auto &e:p.midiControls)e.id=newId();
     for(auto &e:p.midiSysEx)e.id=newId();
 }
+inline void keepPatternChannel(Pattern &pattern, const std::string &channel) {
+    const auto otherChannel = [&](const auto &entry) { return entry.channelId != channel; };
+    std::erase_if(pattern.notes, otherChannel);
+    std::erase_if(pattern.midiControls, otherChannel);
+    std::erase_if(pattern.midiSysEx, otherChannel);
+    std::erase_if(pattern.masterPitch, otherChannel);
+    std::erase_if(pattern.masterExpression, otherChannel);
+    std::erase_if(pattern.pluginInputStates, otherChannel);
+}
+inline void clonePatternMarkers(Document &document, const std::string &source, const std::string &destination) {
+    const auto count = document.markers.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (document.markers[i].patternId != source) continue;
+        auto marker = document.markers[i];
+        marker.id = newId();
+        marker.patternId = destination;
+        document.markers.push_back(std::move(marker));
+    }
+}
+inline void retargetPatternMarkers(Document &document, const std::string &pattern,
+                                  const std::string &sourceChannel, const std::string &targetChannel) {
+    for (auto &marker : document.markers)
+        if (marker.patternId == pattern && marker.channelId == sourceChannel)
+            marker.channelId = targetChannel;
+}
 inline void retargetPattern(Pattern &p,const std::string &channel){
     if(p.pluginInputStates.size()>1)throw std::runtime_error("Cannot merge independent plugin input origins into one track");
     for(auto &n:p.notes)n.channelId=channel;

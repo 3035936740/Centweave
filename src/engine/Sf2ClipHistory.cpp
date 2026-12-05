@@ -14,6 +14,7 @@ namespace cw {
 std::uint64_t Sf2ClipHistory::toReplay(std::int64_t frame) const {if(frame< -frameBias || frame>INT64_MAX-frameBias)throw std::out_of_range("SF2 history frame outside replay origin");return std::uint64_t(frame+frameBias);}
 std::int64_t Sf2ClipHistory::toProject(std::uint64_t frame) const {if(frame>std::uint64_t(INT64_MAX))throw std::out_of_range("SF2 history frame overflow");return std::int64_t(frame)-frameBias;}
 Sf2ClipHistory compileSf2ClipHistory(const Document &d,const std::string &clipId,unsigned cycle,std::size_t channel,double rate,const PlaybackCancellation &cancel){
+    if(auto projected=projectClipPlayback(d))return compileSf2ClipHistory(*projected,clipId,cycle,channel,rate,cancel);
     auto current=compilePlayback(d,rate,cancel); // Validate the actual, unchanged project first.
     const auto found=std::find_if(d.clips.begin(),d.clips.end(),[&](const auto &c){return c.id==clipId;});
     if(found==d.clips.end() || found->muted || channel>=d.channels.size() || d.channels[channel].kind!="sf2")throw std::invalid_argument("Invalid SF2 Clip history source");
@@ -26,13 +27,14 @@ Sf2ClipHistory compileSf2ClipHistory(const Document &d,const std::string &clipId
     result.audibleStart=rawFrame(base);result.audibleEnd=rawFrame(base+window);if(result.audibleEnd<=result.audibleStart)throw std::invalid_argument("SF2 Clip history window is empty");
     auto &p=result.plan;p.channels=current.channels;p.tempo=current.tempo;p.bpm=current.bpm;p.length=result.toReplay(result.audibleEnd);
     const auto scope=midiClipContext(clip.id,cycle);const auto &channelId=d.channels[channel].id;
-    auto routed=[&](const auto &event){return (clip.channelId.empty()?event.channelId:clip.channelId)==channelId;};
+    auto routed=[&](const auto &event){return clip.includesChannel(event.channelId) && (clip.channelId.empty()?event.channelId:clip.channelId)==channelId;};
     std::set<unsigned> controlled;for(const auto &e:pattern.midiControls)if(!e.consumed && routed(e))controlled.insert(e.midiChannel);
     for(const auto &e:pattern.masterExpression)if(routed(e))controlled.insert(e.midiChannel);
     std::unordered_map<std::uint64_t,const Note *> ids;std::unordered_set<std::uint64_t> prefixIds;std::uint64_t work=0;const MidiProgramTimeline programs(d,pattern,clip);const MasterPitchTimeline masters(pattern,clip);
     std::vector<double> noteBeats,midiBeats;
     auto addNote=[&](PlaybackEvent e,double beat){p.events.push_back(e);noteBeats.push_back(beat);};
     auto addMidi=[&](RenderPlan::MidiEvent e,double beat){p.midiEvents.push_back(e);midiBeats.push_back(beat);};
+    const auto *referenceCurve = referenceAutomation(d);
     for(const auto &n:pattern.notes)if(routed(n) && n.velocity>0){
         cancel.check();const auto id=midiRuntimeId(clip,{&n,0,0,0,cycle});if(!ids.emplace(id,&n).second)throw std::runtime_error("SF2 history note identity collision");
         if(n.start.value()>=offset)continue;
@@ -40,11 +42,12 @@ Sf2ClipHistory compileSf2ClipHistory(const Document &d,const std::string &clipId
         // A sub-sample key can still be held by a pedal. Preserve its On/Off
         // pair even when both round to one sample; the boundary order decides.
         prefixIds.insert(id);const auto end=std::max(start+1,std::min(naturalEnd,result.audibleStart+1));
-        const auto history=compilePitchHistory(n,p.tempo,d.referenceHz,rate,noteOrigin,start,end,0,work,cancel,masters.at(channelId,n.midiChannel));
+        const auto history=compilePitchHistory(n,p.tempo,d.referenceHz,rate,noteOrigin,start,end,0,work,cancel,masters.at(channelId,n.midiChannel),referenceCurve);
         PlaybackEvent on{result.toReplay(start),id,0,n.velocity,true,channel};on.midi={controlled.contains(n.midiChannel)?scope:UINT64_MAX,n.midiChannel};on.midiProgram=programs.at(channelId,n);on.playback={scope,0,start,n.start.value(),true};history.assign(on,rate,result.frameBias);addNote(on,n.start.value());
         if(naturalEnd<=result.audibleStart){auto off=on;off.frame=result.toReplay(naturalEnd);off.on=false;history.assign(off,rate,result.frameBias);addNote(off,std::min(n.start.value()+n.duration.value(),offset+window));}
         appendNoteExpressions(p.events,n.pressureCurve,1,0,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true);
         appendNoteExpressions(p.events,n.brightnessCurve,2,64./127,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true);
+        appendNoteExpressions(p.events,n.volumeCurve,3,1.,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true);
         noteBeats.resize(p.events.size(),0); // Expression actions have end-of-sample priority.
         for(const auto &point:history.points)if(point.frame>start && point.frame<=result.audibleStart && point.frame<naturalEnd){auto event=on;event.frame=result.toReplay(point.frame);event.on=false;event.pitch=true;history.assign(event,rate,result.frameBias);addNote(event,0);}
     }

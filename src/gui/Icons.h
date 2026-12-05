@@ -9,7 +9,7 @@ enum class Icon : std::uint8_t {
     Plus, Minus, Close, ChevronDown, ChevronRight, ChevronLeft, ChevronUp, Folder, FolderOpen, File, AudioFile,
     SoundFont, Synth, Spectrum, Microphone, Midi, Keyboard, Tempo, Tuning, Automation, Search, Info, Warning,
     Check, Headphones, Speaker, Trash, Duplicate, Quantize, Transpose, Velocity, TimeStretch, Expression, Cpu,
-    Monitor, Wave, Frequency, Maximize, Restore, Menu, Home, Up, Note, Marker, Eq, Effects, Recovery, Link
+    Monitor, Wave, Frequency, Maximize, Restore, Menu, Home, Up, Note, Marker, Eq, Effects, Recovery, Link, Slice, Star, StarFilled
 };
 void drawIcon(DrawList &dl, Icon icon, Rect box, Rgba color);
 } // namespace cw::gui

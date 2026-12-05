@@ -2,6 +2,133 @@
   "formatVersion": 1,
   "resources": [
     {
+      "name": "PlainOldSynth",
+      "platform": "Linux x86-64",
+      "version": "0.9.1",
+      "format": "CLAP",
+      "role": "instrument",
+      "file": "preset-plugins/linux-x64/PlainOldSynth.clap",
+      "license": "MIT",
+      "source": "https://github.com/erickampman/PlainOldSynth",
+      "sourceArchive": "https://github.com/erickampman/unlikelyware/releases/download/v0.9.1/PlainOldSynth-0.9.1-linux-x86_64.tar.gz",
+      "sourceArchiveSha256": "f21f7a4a5ef5a3084a14bdfc4dc8f9ba8127ee251b734c1a6b410ba44f0dabc5",
+      "licenseEvidence": [
+        "../LICENSES/preset-plugins/PlainOldSynth-0.9.1-MIT.txt",
+        "../LICENSES/preset-plugins/PlainOldSynth-0.9.1-Third-Party-Notices.md"
+      ],
+      "modified": false,
+      "sha256": "ea418a599f82b610b8a6f6b652ea9b78f412374268320df463086eb73e258fc2",
+      "size": 2244240
+    },
+    {
+      "name": "Oiko Wow (Linux)",
+      "platform": "Linux x86-64",
+      "version": "0.5.1",
+      "format": "CLAP",
+      "role": "effect",
+      "file": "preset-plugins/linux-x64/Oiko Wow.clap",
+      "license": "MIT OR Apache-2.0",
+      "source": "https://github.com/oikoaudio/oikoaudio/tree/main/plugins/wow",
+      "sourceArchive": "https://oikoaudio.com/downloads/wow/latest/wow-linux-x86_64.tar.gz",
+      "sourceArchiveSha256": "388f1548ef9778db7aa8ed5169df951e8a9092c17c33d518cafdc65df489d796",
+      "licenseEvidence": [
+        "../LICENSES/preset-plugins/Oiko-Wow-0.5.1-linux-x64.zip"
+      ],
+      "modified": false,
+      "sha256": "80df272e52d78b1944e346ef911905ab4c3e0ec09981a23b2fcf88ed75473b64",
+      "size": 10214296
+    },
+    {
+      "name": "Oiko Weft (Linux)",
+      "platform": "Linux x86-64",
+      "version": "0.5.1",
+      "format": "VST3",
+      "role": "effect",
+      "file": "preset-plugins/linux-x64/Oiko Weft.vst3/Contents/x86_64-linux/Oiko Weft.so",
+      "license": "MIT OR Apache-2.0",
+      "source": "https://github.com/oikoaudio/oikoaudio/tree/main/plugins/weft",
+      "sourceArchive": "https://oikoaudio.com/downloads/weft/latest/weft-linux-x86_64.tar.gz",
+      "sourceArchiveSha256": "677430a294ba555219c88822a0cb4ac8f069f2e5c95be54f1cb5832a566d0bf3",
+      "licenseEvidence": [
+        "../LICENSES/preset-plugins/Oiko-Weft-0.5.1-linux-x64.zip"
+      ],
+      "modified": false,
+      "sha256": "684cde0bd3aebcddbaeed3858b3f67a3169f37f22482be6c2175562e4382d754",
+      "size": 16709784
+    },
+    {
+      "name": "Chiptune Synth",
+      "version": "0.3.0",
+      "platform": "Windows x86-64",
+      "format": "CLAP",
+      "role": "instrument",
+      "file": "preset-plugins/windows-x64/ChiptuneSynth.clap",
+      "source": "https://github.com/AgustinMoyanoD/chiptune_synth/tree/5b8d6ec250395da718988274e7a66f7a7083af57",
+      "licenseSource": "https://github.com/AgustinMoyanoD/chiptune_synth/blob/a3c44f3e695767b32f54e457db8ac725a337c858/LICENSE",
+      "license": "MIT",
+      "licenseEvidence": [
+        "../LICENSES/preset-plugins/Chiptune-Synth-MIT.txt",
+        "../LICENSES/preset-plugins/Chiptune-Synth-CLAP-MIT.txt",
+        "../LICENSES/preset-plugins/GCC-13.1-GPL-3.txt",
+        "../LICENSES/preset-plugins/GCC-13.1-Runtime-Exception.txt",
+        "../LICENSES/preset-plugins/MinGW-w64-runtime-notices.txt"
+      ],
+      "build": "Unmodified upstream CLAP target; CMake Release, GCC 13.1.0, MinGW-w64 11.0.0 MSVCRT. Embedded presets and the compact bitmap font come from the plugin source.",
+      "sha256": "19a318138a362de9a8f425d1c6d072d05cbdd49b8cff69b9bb2357f591c3d6df",
+      "size": 251392
+    },
+    {
+      "name": "Oiko Wow",
+      "version": "0.5.1",
+      "platform": "Windows x86-64",
+      "format": "CLAP",
+      "role": "effect",
+      "file": "preset-plugins/windows-x64/Oiko Wow.clap",
+      "source": "https://github.com/oikoaudio/oikoaudio/tree/main/plugins/wow",
+      "sourceArchive": "https://oikoaudio.com/downloads/wow/latest/wow-windows-x86_64.zip",
+      "sourceArchiveSha256": "246259c3763664efcea71009148c3ee3a7b557020fe20e619d2debc8ed33be0c",
+      "license": "MIT OR Apache-2.0",
+      "licenseEvidence": [
+        "../LICENSES/preset-plugins/Oiko-Wow-0.5.1.zip"
+      ],
+      "modified": false,
+      "sha256": "bd814cf18da5eb9201daa1fe3fdfe3e654759f08e56451fc007c3ede8182a381",
+      "size": 7007744
+    },
+    {
+      "name": "Oiko Weft",
+      "version": "0.5.1",
+      "platform": "Windows x86-64",
+      "format": "VST3",
+      "role": "effect",
+      "file": "preset-plugins/windows-x64/Oiko Weft.vst3/Contents/x86_64-win/Oiko Weft.vst3",
+      "source": "https://github.com/oikoaudio/oikoaudio/tree/main/plugins/weft",
+      "sourceArchive": "https://oikoaudio.com/downloads/weft/latest/weft-windows-x86_64.zip",
+      "sourceArchiveSha256": "501cb0ae50ecbada0fd03109fb374ef1038c89e9aeea89e50785e6a647296d0b",
+      "license": "MIT OR Apache-2.0",
+      "licenseEvidence": [
+        "../LICENSES/preset-plugins/Oiko-Weft-0.5.1.zip"
+      ],
+      "modified": false,
+      "sha256": "87264bc38afc644ceedc6fb947186a21f5780e2e7f6441f279bfecce8cd24846",
+      "size": 8292864
+    },
+    {
+      "name": "Release Cut VCSL",
+      "version": "VCSL M1 V2.1",
+      "file": "soundfonts/Release_Cut_VCSL.sf2",
+      "source": "https://versilian-studios.com/vcsl/",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "soundfonts/Release-Cut-VCSL-CC0.md",
+        "soundfonts/CC0-1.0.txt"
+      ],
+      "sha256": "6342247aade78ded2c498441a8b182168a07fc64d2ea55b7e69dea8ca12dcec3",
+      "size": 10056492,
+      "modified": false,
+      "validation": "Supplied SF2 verified as RIFF sfbk. INFO credits Yingchun Soul and Versilian Studios LLC. and declares CC0. Dance Piano preset is bank 0, program 0."
+    },
+    {
       "name": "FreePats Upright Piano KW small",
       "version": "20190703",
       "source": "https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html",
@@ -34,6 +161,89 @@
       "sourceSha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
       "modification": "Pinned Noto Sans SC variable font instantiated at wght=400 with fontTools 4.53.1; renamed family and PostScript names to Centweave Sans SC; no outline edits; preserved original head timestamps for reproducible output",
       "generator": "tools/build_font.py"
+    },
+    {
+      "name": "Centweave Sans JP Regular",
+      "file": "fonts/CentweaveSansJP-Regular.ttf",
+      "format": "TTF",
+      "role": "Japanese UI font",
+      "license": "OFL-1.1",
+      "source": "https://github.com/google/fonts/tree/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosansjp",
+      "sourceSha256": "c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f",
+      "licenseEvidence": [
+        "fonts/NotoSansJP-OFL.txt"
+      ],
+      "modified": true,
+      "commit": "2894aab31764f10f29c421bdfd2340d3b382d384",
+      "downloadUrl": "https://raw.githubusercontent.com/google/fonts/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf",
+      "modification": "Static 400-weight instance, renamed font family and PostScript names",
+      "generator": "tools/build_font.py --japanese",
+      "sha256": "7b49fc60918df5f5cbaf0269a3a1936feb930b0cc2c4a7dfaee5d97fd4808721",
+      "size": 5766916
+    },
+    {
+      "name": "FM Electric Piano",
+      "version": "MuseScore General 0.2",
+      "file": "soundfonts/FM-Electric-Piano.sf2",
+      "source": "soundfonts/MuseScore_General.sf2",
+      "sourceSha256": "ee51d2c4b1525e70f19a45909c4fd7a2e26d91d115fa89dbf5a6bc413d8b9bf3",
+      "license": "MIT",
+      "licenseEvidence": [
+        "soundfonts/MuseScore_General_License.md",
+        "soundfonts/MuseScore_General_Sample_Sources.csv"
+      ],
+      "sha256": "a73a6fe2714ebd56d2033c1f5ec38318a2856997635fb2534a2d6e49f22ce46e",
+      "size": 373036,
+      "modified": true,
+      "modification": "Extracted preset 0:5 and its two instruments and seven samples into a standalone SoundFont as 0:0. Preserved zone generators, modulators, sample PCM and loop offsets."
+    },
+    {
+      "name": "MuseScore General 0.2",
+      "file": "soundfonts/MuseScore_General.sf2",
+      "source": "https://musescore.org/en/handbook/3/soundfonts-and-sfz-files",
+      "downloadUrl": "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf2",
+      "license": "MIT",
+      "licenseEvidence": [
+        "soundfonts/MuseScore_General_License.md",
+        "soundfonts/MuseScore_General_Sample_Sources.csv"
+      ],
+      "sha256": "ee51d2c4b1525e70f19a45909c4fd7a2e26d91d115fa89dbf5a6bc413d8b9bf3",
+      "size": 215614036,
+      "modified": false,
+      "presets": {
+        "melodic": 272,
+        "percussion": 37
+      }
+    },
+    {
+      "name": "Frutiger Aero official theme",
+      "file": "theme-packs/frutiger-aero.cwt",
+      "format": "CWT",
+      "role": "official add-on",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "../LICENSES/Factory-Theme-Art-CC0.txt"
+      ],
+      "designReference": "https://github.com/3035936740/memos-plus",
+      "modified": true,
+      "generator": "tools/build_factory_themes.py",
+      "sha256": "4e87261f35bf11918d6ed409572aa4d5c86d4cc2e96f3e2f66f95f1b17371a4b",
+      "size": 321854
+    },
+    {
+      "name": "Skeuomorphism official theme",
+      "file": "theme-packs/skeuomorphism.cwt",
+      "format": "CWT",
+      "role": "official add-on",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "../LICENSES/Factory-Theme-Art-CC0.txt"
+      ],
+      "designReference": "https://github.com/3035936740/memos-plus/tree/main/example/stylepacks/skeuomorphism",
+      "modified": true,
+      "generator": "tools/build_factory_themes.py",
+      "sha256": "1f15dab686065a0c4669047399773b7066647ec557430f1e9012fa9b83d447a5",
+      "size": 573425
     }
   ]
 }

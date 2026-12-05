@@ -18,6 +18,9 @@ void AppShell::exportTuningFile(const std::filesystem::path &path, const std::st
     const auto *grid = patternId.empty() ? nullptr : &patternPitchGrid(patternId);
     const auto text = mapping ? serializeKeyboardMapping(*document_.tuning.keyboardMapping)
                               : grid ? serializeScala(grid->scale, grid->edo) : serializeScala(document_);
+    writeScalaFile(path, text);
+}
+void AppShell::writeScalaFile(const std::filesystem::path &path, const std::string &text) {
     if(std::filesystem::exists(path)) throw std::runtime_error("Output exists; choose a new filename");
     auto temporary=path;temporary+=std::string(".")+newId()+".tmp";
     struct Cleanup { std::filesystem::path p;~Cleanup(){std::error_code ec;std::filesystem::remove(p,ec);} } cleanup{temporary};
@@ -25,13 +28,16 @@ void AppShell::exportTuningFile(const std::filesystem::path &path, const std::st
     if(!file) throw std::runtime_error("Cannot write Scala file");
     std::filesystem::rename(temporary,path);
 }
-void AppShell::importTuningFile(const std::filesystem::path &path, const std::string &patternId) {
+std::string AppShell::readScalaFile(const std::filesystem::path &path) {
     if (std::filesystem::file_size(path) > 1024 * 1024)
         throw std::runtime_error("Scala file exceeds 1 MiB");
     std::ifstream file(path, std::ios::binary);
     if (!file)
         throw std::runtime_error("Cannot read Scala scale");
-    std::string text((std::istreambuf_iterator<char>(file)), {});
+    return std::string((std::istreambuf_iterator<char>(file)), {});
+}
+void AppShell::importTuningFile(const std::filesystem::path &path, const std::string &patternId) {
+    const auto text = readScalaFile(path);
     auto before = document_;
     if (path.extension() == L".kbm" || path.extension() == L".KBM") {
         if (!patternId.empty())

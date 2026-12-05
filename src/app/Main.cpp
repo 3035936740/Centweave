@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -35,6 +36,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#include <shellapi.h>
 #include "platform/windows/WindowOwner.h"
 #include "platform/windows/ModalWindows.h"
 #include "platform/windows/WinMidiShortInput.h"
@@ -347,8 +349,10 @@ Key translateKey(SDL_Keycode key) {
 unsigned translateMods(SDL_Keymod mods) {
     unsigned result = 0;
     if(mods & SDL_KMOD_SHIFT)result |= cw::gui::ModShift;
+    if(mods & SDL_KMOD_RSHIFT)result |= cw::gui::ModRightShift;
     if(mods & SDL_KMOD_CTRL)result |= cw::gui::ModCtrl;
     if(mods & SDL_KMOD_ALT)result |= cw::gui::ModAlt;
+    if(mods & SDL_KMOD_RALT)result |= cw::gui::ModRightAlt;
     if(mods & SDL_KMOD_GUI)result |= cw::gui::ModSuper;
     return result;
 }
@@ -392,6 +396,7 @@ SDL_SystemCursor systemCursor(cw::gui::Cursor cursor) {
     case Cursor::ResizeH: return SDL_SYSTEM_CURSOR_EW_RESIZE;
     case Cursor::ResizeV: return SDL_SYSTEM_CURSOR_NS_RESIZE;
     case Cursor::ResizeDiagonal: return SDL_SYSTEM_CURSOR_NWSE_RESIZE;
+    case Cursor::ResizeDiagonalReverse: return SDL_SYSTEM_CURSOR_NESW_RESIZE;
     case Cursor::Move: return SDL_SYSTEM_CURSOR_MOVE;
     case Cursor::Crosshair: return SDL_SYSTEM_CURSOR_CROSSHAIR;
     case Cursor::NotAllowed: return SDL_SYSTEM_CURSOR_NOT_ALLOWED;
@@ -884,7 +889,7 @@ int runApp(int argc, char **argv) {
                         : cw::runUiScreenshots(base, cw::pathFromUtf8(argv[outputIndex]), language, light);
         }
         std::filesystem::path user;
-        std::optional<cw::Language> requestedLanguage;
+        std::optional<std::string> requestedLanguage;
         std::optional<bool> requestedLightTheme;
         bool softwareOnly=true;
         for(int i=1;i<argc;++i){
@@ -894,7 +899,7 @@ int runApp(int argc, char **argv) {
                     throw std::runtime_error("--user-data-dir requires a directory");
                 user=std::filesystem::absolute(cw::pathFromUtf8(argv[++i]));
             }else if(option=="--language" && i+1<argc){
-                requestedLanguage=std::string_view(argv[++i])=="en"?cw::Language::English:cw::Language::Chinese;
+                requestedLanguage=argv[++i];
             }else if(option=="--theme" && i+1<argc){
                 requestedLightTheme=std::string_view(argv[++i])!="dark";
             }else if(option=="--texture-present")softwareOnly=false;
@@ -938,8 +943,20 @@ int runApp(int argc, char **argv) {
 #ifdef _WIN32
             std::unique_ptr<cw::ModalPluginWindows> modalPluginWindows;
 #endif
-            if(requestedLanguage || requestedLightTheme)
-                app.configureUi(requestedLanguage.value_or(app.language()),requestedLightTheme.value_or(app.lightTheme()),true);
+            const auto updateSystemLocale = [&] {
+                std::string tag;
+                if (auto *locales = SDL_GetPreferredLocales(nullptr)) {
+                    if (locales[0] && locales[0]->language) {
+                        tag = locales[0]->language;
+                        if (locales[0]->country) tag += std::string("-") + locales[0]->country;
+                    }
+                    SDL_free(locales);
+                }
+                app.setSystemLocale(tag);
+            };
+            updateSystemLocale();
+            if (requestedLightTheme) app.setUiTheme(*requestedLightTheme ? "light" : "dark");
+            if (requestedLanguage) app.setUiLanguage(*requestedLanguage);
             std::array<SDL_Cursor *, 9> cursors{};
             cw::gui::Cursor shownCursor = cw::gui::Cursor::Arrow;
             cw::gui::Surface surface;
@@ -996,6 +1013,9 @@ int runApp(int argc, char **argv) {
                     got = SDL_WaitEventTimeout(&event, waitMs);
                 }
                 input.presses = input.releases = {};
+                input.leftPressMods.reset();
+                input.leftPressPosition.reset();
+                unsigned eventMods=input.mods;
                 input.wheel = {};
                 input.text.clear();
                 input.textOwner=textOwner;
@@ -1026,6 +1046,7 @@ int runApp(int argc, char **argv) {
                     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                         if(event.window.windowID==mainWindowId)app.requestClose();
                         break;
+                    case SDL_EVENT_LOCALE_CHANGED: updateSystemLocale(); redraw = true; break;
                     case SDL_EVENT_MOUSE_MOTION:
                         if(event.motion.windowID==mainWindowId)input.mouse={event.motion.x,event.motion.y};
                         break;
@@ -1036,6 +1057,7 @@ int runApp(int argc, char **argv) {
                         input.mouse = {event.button.x, event.button.y};
                         if (button < 0) break;
                         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                            if(button==0){input.leftPressMods=eventMods;input.leftPressPosition=input.mouse;}
                             ++input.presses[std::size_t(button)];
                             input.clickCount[std::size_t(button)] = event.button.clicks;
                             input.buttons[std::size_t(button)] = true;
@@ -1051,10 +1073,15 @@ int runApp(int argc, char **argv) {
                             input.wheel.y+=event.wheel.y;
                         }
                         break;
-                    case SDL_EVENT_KEY_DOWN: {
+                    case SDL_EVENT_KEY_DOWN:
+                    case SDL_EVENT_KEY_UP: {
                         if(event.key.windowID!=mainWindowId)break;
+                        eventMods=translateMods(event.key.mod);
                         const auto key = translateKey(event.key.key);
-                        if (key != Key::None) input.keys.push_back({key, translateMods(event.key.mod), event.key.repeat});
+                        if(key == Key::None)break;
+                        const bool down = event.type == SDL_EVENT_KEY_DOWN;
+                        input.heldKeys[std::size_t(key)] = down;
+                        if(down)input.keys.push_back({key, translateMods(event.key.mod), event.key.repeat});
                         break;
                     }
                     case SDL_EVENT_TEXT_EDITING:
@@ -1077,7 +1104,7 @@ int runApp(int argc, char **argv) {
                             fileDrops.receive(event.drop,dropModifiers.take(event.drop.timestamp));
                         break;
                     case SDL_EVENT_WINDOW_FOCUS_LOST:
-                        if(event.window.windowID==mainWindowId){input.focusLost=true;input.buttons={};}
+                            if(event.window.windowID==mainWindowId){input.focusLost=true;input.buttons={};input.heldKeys={};eventMods=0;}
                         break;
                     default: break;
                     }
@@ -1097,6 +1124,7 @@ int runApp(int argc, char **argv) {
                 int pixelWidth = 0, pixelHeight = 0;
                 SDL_GetWindowSizeInPixels(window, &pixelWidth, &pixelHeight);
                 if(!cw::WindowFileDrops::hasUsableGeometry(width,height,pixelWidth,pixelHeight)){
+                    app.cancelKeyboardAudition();
                     if(input.focusLost){
                         // There is no GUI frame to cancel the previous input
                         // session. Close it before processing deferred focus.
@@ -1121,6 +1149,7 @@ int runApp(int argc, char **argv) {
                 logicalInput.focusLost=std::exchange(focusLostWithoutFrame,false) || logicalInput.focusLost;
                 logicalInput.drops = fileDrops.take(width,height,pixelWidth,pixelHeight);
                 logicalInput.mouse = viewport.fromWindow(input.mouse);
+                if(input.leftPressPosition)logicalInput.leftPressPosition=viewport.fromWindow(*input.leftPressPosition);
                 for (auto &drop : logicalInput.drops)
                     drop.point = viewport.fromWindow(drop.point);
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -1129,7 +1158,8 @@ int runApp(int argc, char **argv) {
                 gui.endFrame();
 #ifdef _WIN32
                 if(gui.modalOpen()){
-                    if(!modalPluginWindows)modalPluginWindows=std::make_unique<cw::ModalPluginWindows>();
+                    if(!modalPluginWindows)modalPluginWindows=std::make_unique<cw::ModalPluginWindows>(
+                        cw::ModalPluginWindows::Mode::InAppDialog);
                 }else modalPluginWindows.reset();
 #endif
                 if (app.closeApproved()) done = true;
@@ -1186,16 +1216,31 @@ int runApp(int argc, char **argv) {
 }
 
 #ifdef _WIN32
-int wmain(int argc, wchar_t **wide) {
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    int argc = 0;
+    const auto wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wide) return 1;
+    struct CommandLineStorage { LPWSTR *args; ~CommandLineStorage() { LocalFree(args); } } storage{wide};
+    bool console = false;
     std::vector<std::string> arguments;
     arguments.reserve(argc);
-    for (int i = 0; i < argc; ++i)
+    for (int i = 0; i < argc; ++i) {
+        if (i && std::wstring_view(wide[i]) == L"--console") {
+            console = true;
+            continue;
+        }
         arguments.push_back(cw::pathToUtf8(std::filesystem::path(wide[i])));
+    }
+    if (console && AllocConsole()) {
+        std::freopen("CONIN$", "r", stdin);
+        std::freopen("CONOUT$", "w", stdout);
+        std::freopen("CONOUT$", "w", stderr);
+    }
     std::vector<char *> argv;
-    argv.reserve(argc);
-    for (auto &argument : arguments)
-        argv.push_back(argument.data());
-    return runApp(argc, argv.data());
+    argv.reserve(arguments.size() + 1);
+    for (auto &argument : arguments) argv.push_back(argument.data());
+    argv.push_back(nullptr);
+    return runApp(int(arguments.size()), argv.data());
 }
 #else
 int main(int argc, char **argv) {

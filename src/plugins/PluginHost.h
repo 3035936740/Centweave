@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "instruments/IInstrument.h"
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <memory>
@@ -9,6 +10,7 @@
 namespace cw {
 inline constexpr std::size_t pluginParameterCapacity=8192;
 inline constexpr char globalPitchBendOnlyStatus[]="CLAP MIDI notes only: this build uses global pitch bend";
+inline constexpr char rasterToneLegacyPitchStatus[]="RasterTone VST3 0.1.22 uses MIDI key pitch. For independent tuning, update to 0.1.23 or use Centweave's built-in RasterTone.";
 inline std::optional<int> standardMidiKeyForPitch(double semitones) noexcept {
     const auto key=std::round(semitones);
     if(!(key>=0 && key<=127) || std::abs(semitones-key)>1e-7)return std::nullopt;
@@ -30,6 +32,9 @@ struct ClapNotePortScan {
 // Capture declarations from the stopped layout scan during default-state construction.
 std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &,double sampleRate,int index,ClapNotePortScan &);
 std::unique_ptr<IInstrument> makeVst3(const std::filesystem::path &, double sampleRate,int index);
+// Query the native VST3 controller on its metadata thread. A declaration
+// alone does not establish that the processor applies pitch bend per channel.
+std::array<std::optional<std::uint32_t>,16> vst3PitchBendAssignments(const IInstrument &);
 struct Vst3RestartPreparationTiming {
     double moduleMs=0,objectsMs=0,stateMs=0,activationMs=0,metadataMs=0,restoreMs=0;
     double parameterFlushMs=0,flushBuffersMs=0,flushRoundTripMs=0,flushProcessMs=0;
@@ -83,7 +88,8 @@ bool pluginStateHasParameterSnapshot(std::string_view) noexcept;
 std::optional<MpeOutputConfig> pluginMpeOutputState(const std::string &); // Host snapshot, never native bytes.
 std::string pluginStateWithoutMpeOutput(const std::string &);
 std::string pluginStateWithAudioConfiguration(const std::string &,std::uint32_t);
-void scanPluginIsolated(const std::filesystem::path &,const std::filesystem::path &cache);
+void scanPluginIsolated(const std::filesystem::path &,const std::filesystem::path &cache,
+                        const std::atomic<bool> *cancel=nullptr);
 std::string encodePluginState(const std::vector<std::uint8_t> &);
 std::vector<std::uint8_t> decodePluginState(const std::string &);
 }

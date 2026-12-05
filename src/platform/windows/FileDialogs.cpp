@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "platform/FileDialogs.h"
+#include "platform/LocalFileOperation.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -7,12 +8,16 @@
 #include "platform/windows/ModalWindows.h"
 
 #include <commdlg.h>
+#include <commctrl.h>
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlguid.h>
+#include <array>
 #include <memory>
 #include <stdexcept>
 #include <algorithm>
+#include <type_traits>
 namespace cw {
 void openFolder(const std::filesystem::path &folder) {
     if (!std::filesystem::is_directory(folder))
@@ -23,57 +28,215 @@ void openFolder(const std::filesystem::path &folder) {
         throw std::runtime_error("Cannot open recording folder");
 }
 
-static std::filesystem::path chooseAudioFile() {
+static std::filesystem::path fileDialog(bool save, const wchar_t *filter,
+                                       const std::filesystem::path &initialDirectory,
+                                       const wchar_t *defaultExtension = nullptr, DWORD *selectedFilter = nullptr) {
     wchar_t filename[32768]{};
     OPENFILENAMEW d{};
     d.lStructSize = sizeof(d);
     d.hwndOwner = applicationWindowOwner();
     d.lpstrFile = filename;
     d.nMaxFile = 32768;
-    d.lpstrFilter = L"WAV / SF2\0*.wav;*.sf2\0WAV\0*.wav\0SoundFont\0*.sf2\0\0";
-    d.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
-    return GetOpenFileNameW(&d) ? std::filesystem::path(filename) : std::filesystem::path{};
+    d.lpstrFilter = filter;
+    d.lpstrDefExt = defaultExtension;
+    d.lpstrInitialDir = initialDirectory.empty() ? nullptr : initialDirectory.c_str();
+    d.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    if (!(save ? GetSaveFileNameW(&d) : GetOpenFileNameW(&d))) return {};
+    if (selectedFilter) *selectedFilter = d.nFilterIndex;
+    return std::filesystem::path(filename);
 }
-static std::filesystem::path scaleFileDialog(const wchar_t *filter) {
-    wchar_t filename[32768]{};
-    OPENFILENAMEW d{};
-    d.lStructSize=sizeof(d); d.hwndOwner=applicationWindowOwner(); d.lpstrFile=filename; d.nMaxFile=32768;
-    d.lpstrFilter=filter;
-    d.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
-    return GetOpenFileNameW(&d) ? std::filesystem::path(filename) : std::filesystem::path{};
-}
-static std::filesystem::path chooseScaleFile() { return scaleFileDialog(L"Scala scale (.scl)\0*.scl\0\0"); }
-static std::filesystem::path chooseKeyboardMappingFile() { return scaleFileDialog(L"Scala keyboard mapping (.kbm)\0*.kbm\0\0"); }
-static std::filesystem::path fileDialog(bool save, const wchar_t *filter, const wchar_t *ext) {
-    wchar_t name[32768]{}; OPENFILENAMEW d{};d.lStructSize=sizeof(d);d.hwndOwner=applicationWindowOwner();d.lpstrFile=name;d.nMaxFile=32768;
-    d.lpstrFilter=filter;d.lpstrDefExt=ext;
-    d.Flags=OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER|(save?OFN_OVERWRITEPROMPT:OFN_FILEMUSTEXIST);
-    return (save?GetSaveFileNameW(&d):GetOpenFileNameW(&d))?std::filesystem::path(name):std::filesystem::path{};
-}
-static std::filesystem::path chooseScaleExportFile(bool keyboardMapping) {
-    auto path=fileDialog(true,keyboardMapping?L"Scala mapping (.kbm)\0*.kbm\0\0":L"Scala scale (.scl)\0*.scl\0\0",keyboardMapping?L"kbm":L"scl");
+static std::filesystem::path chooseScaleExportFile(bool keyboardMapping, const std::filesystem::path &directory) {
+    auto path=fileDialog(true,keyboardMapping?L"Scala mapping (.kbm)\0*.kbm\0\0":L"Scala scale (.scl)\0*.scl\0\0",
+                         directory,keyboardMapping?L"kbm":L"scl");
     auto ext=keyboardMapping?L".kbm":L".scl";
     auto upper=keyboardMapping?L".KBM":L".SCL";
     if(!path.empty() && path.extension()!=ext && path.extension()!=upper) path+=ext;
     return path;
 }
-static std::filesystem::path choosePluginFile(){return fileDialog(false,L"Audio plugins\0*.clap;*.vst3\0CLAP\0*.clap\0VST3\0*.vst3\0\0",nullptr);}
-static std::filesystem::path chooseSpectralWavFile() { auto path=fileDialog(true,L"WAV audio\0*.wav\0\0",L"wav");if(!path.empty() && path.extension()!=L".wav" && path.extension()!=L".WAV")path+=L".wav";return path; }
-static std::filesystem::path chooseExportFile() {
-    wchar_t name[32768]{}; OPENFILENAMEW d{};d.lStructSize=sizeof(d);d.hwndOwner=applicationWindowOwner();d.lpstrFile=name;d.nMaxFile=32768;
-    d.lpstrFilter=L"WAV audio\0*.wav\0OGG Vorbis\0*.ogg\0MP3 audio\0*.mp3\0MIDI notes\0*.mid\0\0";
-    d.Flags=OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER|OFN_OVERWRITEPROMPT;
-    if(!GetSaveFileNameW(&d))return {};
-    std::filesystem::path path(name);
+static std::filesystem::path chooseSpectralWavFile(const std::filesystem::path &directory) {
+    auto path=fileDialog(true,L"WAV audio\0*.wav\0\0",directory,L"wav");
+    if(!path.empty() && path.extension()!=L".wav" && path.extension()!=L".WAV")path+=L".wav";
+    return path;
+}
+static std::filesystem::path chooseExportFile(const std::filesystem::path &directory) {
+    DWORD selectedFilter = 0;
+    auto path = fileDialog(true,L"WAV audio\0*.wav\0OGG Vorbis\0*.ogg\0MP3 audio\0*.mp3\0MIDI notes\0*.mid\0\0",
+                           directory,nullptr,&selectedFilter);
     const wchar_t *extensions[]={L".wav",L".ogg",L".mp3",L".mid"};
-    if(path.extension().empty())path+=extensions[std::clamp(int(d.nFilterIndex)-1,0,3)];
+    if(!path.empty() && path.extension().empty())path+=extensions[std::clamp(int(selectedFilter)-1,0,3)];
     return path;
 }
 struct ReleaseShellItem {
     void operator()(IUnknown *value) const noexcept { value->Release(); }
 };
 
-static std::filesystem::path chooseShellItem(FileDialogKind kind) {
+namespace {
+class ShellApartment {
+public:
+    ShellApartment() {
+        if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
+            throw std::runtime_error("Cannot initialize Windows file operations");
+    }
+    ~ShellApartment() { CoUninitialize(); }
+    ShellApartment(const ShellApartment &) = delete;
+    ShellApartment &operator=(const ShellApartment &) = delete;
+};
+
+auto shellItemId(const std::filesystem::path &path) {
+    PIDLIST_ABSOLUTE raw = nullptr;
+    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &raw, 0, nullptr)) || !raw)
+        throw std::runtime_error("Cannot identify the file in Windows Explorer");
+    return std::unique_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>, decltype(&CoTaskMemFree)>(raw, CoTaskMemFree);
+}
+
+struct ShellMenuMessages {
+    std::unique_ptr<IContextMenu3, ReleaseShellItem> extended;
+    std::unique_ptr<IContextMenu2, ReleaseShellItem> basic;
+};
+
+LRESULT CALLBACK forwardShellMenuMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                        UINT_PTR, DWORD_PTR data) {
+    const auto &menu = *reinterpret_cast<const ShellMenuMessages *>(data);
+    const bool ownerDraw = (message == WM_DRAWITEM || message == WM_MEASUREITEM) && wParam == 0;
+    if (message == WM_INITMENUPOPUP || message == WM_MENUCHAR || ownerDraw) {
+        if (menu.extended) {
+            LRESULT result = 0;
+            if (menu.extended->HandleMenuMsg2(message, wParam, lParam, &result) == S_OK)
+                return message == WM_MENUCHAR ? result : (ownerDraw ? TRUE : 0);
+        } else if (menu.basic && message != WM_MENUCHAR && menu.basic->HandleMenuMsg(message, wParam, lParam) == S_OK)
+            return ownerDraw ? TRUE : 0;
+    }
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+
+UINT trackShellMenu(HWND owner, HMENU menu, IContextMenu &handler, POINT position) {
+    ShellMenuMessages messages;
+    IContextMenu3 *extended = nullptr;
+    if (SUCCEEDED(handler.QueryInterface(IID_PPV_ARGS(&extended)))) messages.extended.reset(extended);
+    if (!messages.extended) {
+        IContextMenu2 *basic = nullptr;
+        if (SUCCEEDED(handler.QueryInterface(IID_PPV_ARGS(&basic)))) messages.basic.reset(basic);
+    }
+    const auto key = reinterpret_cast<UINT_PTR>(&messages);
+    if (!SetWindowSubclass(owner, forwardShellMenuMessage, key, key))
+        throw std::runtime_error("Cannot display the Windows file menu");
+    struct MenuSubclass {
+        HWND owner;
+        UINT_PTR key;
+        ~MenuSubclass() { RemoveWindowSubclass(owner, forwardShellMenuMessage, key); }
+    } subclass{owner, key};
+    return UINT(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, position.x, position.y, owner, nullptr));
+}
+
+std::wstring shellVerb(IContextMenu &context, UINT command) {
+    std::array<wchar_t, 128> wide{};
+    if (context.GetCommandString(command, GCS_VERBW, nullptr, reinterpret_cast<char *>(wide.data()), UINT(wide.size())) == S_OK && wide.front()) {
+        wide.back() = L'\0';
+        return wide.data();
+    }
+    std::array<char, 128> ansi{};
+    if (context.GetCommandString(command, GCS_VERBA, nullptr, ansi.data(), UINT(ansi.size())) != S_OK || !ansi.front()) return {};
+    ansi.back() = '\0';
+    return {ansi.begin(), std::find(ansi.begin(), ansi.end(), '\0')};
+}
+
+bool shellVerbEquals(const std::wstring &verb, const wchar_t *expected) {
+    return CompareStringOrdinal(verb.c_str(), -1, expected, -1, TRUE) == CSTR_EQUAL;
+}
+} // namespace
+
+bool fileContextMenuAvailable() noexcept { return applicationWindowOwner() != nullptr; }
+
+FileContextMenuResult showFileContextMenu(const std::filesystem::path &path) {
+    const auto owner = applicationWindowOwner();
+    if (!owner) throw std::runtime_error("Windows file menu requires an application window");
+    const ShellApartment apartment;
+    const auto pidl = shellItemId(localFileOperationPath(path));
+    IShellFolder *rawParent = nullptr;
+    PCUITEMID_CHILD child = nullptr;
+    if (FAILED(SHBindToParent(pidl.get(), IID_PPV_ARGS(&rawParent), &child)) || !child)
+        throw std::runtime_error("Cannot access the Windows file menu");
+    const std::unique_ptr<IShellFolder, ReleaseShellItem> parent(rawParent);
+    IContextMenu *rawContext = nullptr;
+    if (FAILED(parent->GetUIObjectOf(owner, 1, &child, IID_IContextMenu, nullptr, reinterpret_cast<void **>(&rawContext))))
+        throw std::runtime_error("Cannot access the Windows file menu");
+    const std::unique_ptr<IContextMenu, ReleaseShellItem> context(rawContext);
+    const auto menu = CreatePopupMenu();
+    if (!menu) throw std::runtime_error("Cannot display the Windows file menu");
+    struct NativeMenu { HMENU menu; ~NativeMenu() { DestroyMenu(menu); } } ownedMenu{menu};
+    constexpr UINT firstCommand = 1, lastCommand = 0x7fff;
+    const auto populated = context->QueryContextMenu(menu, 0, firstCommand, lastCommand, CMF_NORMAL);
+    if (FAILED(populated)) throw std::runtime_error("Cannot populate the Windows file menu");
+    POINT position{};
+    if (!GetCursorPos(&position)) throw std::runtime_error("Cannot locate the pointer for the Windows file menu");
+    const ModalPluginWindows modal;
+    const auto picked = trackShellMenu(owner, menu, *context, position);
+    if (!picked) return FileContextMenuResult::Dismissed;
+    if (picked < firstCommand || picked - firstCommand >= HRESULT_CODE(populated))
+        throw std::runtime_error("Windows returned an unknown file command");
+    const auto command = picked - firstCommand;
+    const auto verb = shellVerb(*context, command);
+    if (shellVerbEquals(verb, L"delete") || shellVerbEquals(verb, L"permanentdelete") || shellVerbEquals(verb, L"deletepermanently"))
+        return FileContextMenuResult::RecycleRequested;
+    // Do not invoke an unidentified command: some extensions omit canonical verbs.
+    if (verb.empty()) throw std::runtime_error("Windows did not identify this file command");
+    CMINVOKECOMMANDINFOEX invoke{};
+    invoke.cbSize = sizeof(invoke);
+    invoke.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+    invoke.hwnd = owner;
+    invoke.lpVerb = MAKEINTRESOURCEA(command);
+    invoke.lpVerbW = MAKEINTRESOURCEW(command);
+    invoke.nShow = SW_SHOWNORMAL;
+    invoke.ptInvoke = position;
+    const auto result = context->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO *>(&invoke));
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return FileContextMenuResult::Dismissed;
+    if (FAILED(result)) throw std::runtime_error("Windows could not run this file command");
+    return FileContextMenuResult::Invoked;
+}
+
+void revealInFileManager(const std::filesystem::path &path) {
+    const auto absolute = localFileOperationPath(path);
+    const ShellApartment apartment;
+    if (std::filesystem::is_directory(absolute)) {
+        const auto result = ShellExecuteW(applicationWindowOwner(), L"open", absolute.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32) throw std::runtime_error("Cannot open the folder in Windows Explorer");
+    } else {
+        const auto pidl = shellItemId(absolute);
+        if (FAILED(SHOpenFolderAndSelectItems(pidl.get(), 0, nullptr, 0)))
+            throw std::runtime_error("Cannot select the file in Windows Explorer");
+    }
+}
+
+void moveToRecycleBin(const std::filesystem::path &path) {
+    const auto absolute = recyclableLocalPath(path);
+    const auto attributes = GetFileAttributesW(absolute.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        GetDriveTypeW(absolute.root_path().c_str()) != DRIVE_FIXED)
+        throw std::runtime_error("This item cannot be moved to the Recycle Bin");
+    const ShellApartment apartment;
+    IShellItem *rawItem = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(absolute.c_str(), nullptr, IID_PPV_ARGS(&rawItem))))
+        throw std::runtime_error("Cannot identify the file in Windows Explorer");
+    const std::unique_ptr<IShellItem, ReleaseShellItem> item(rawItem);
+    IShellItem *rawParent = nullptr;
+    if (FAILED(item->GetParent(&rawParent))) throw std::runtime_error("Cannot access the file's parent folder");
+    const std::unique_ptr<IShellItem, ReleaseShellItem> parent(rawParent);
+    ITransferSource *rawSource = nullptr;
+    if (FAILED(parent->BindToHandler(nullptr, BHID_Transfer, IID_PPV_ARGS(&rawSource))))
+        throw std::runtime_error("This item cannot be moved to the Recycle Bin");
+    const std::unique_ptr<ITransferSource, ReleaseShellItem> source(rawSource);
+    IShellItem *rawRecycleBin = nullptr;
+    if (FAILED(SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&rawRecycleBin))))
+        throw std::runtime_error("Cannot access the Windows Recycle Bin");
+    const std::unique_ptr<IShellItem, ReleaseShellItem> recycleBin(rawRecycleBin);
+    IShellItem *rawRecycled = nullptr;
+    // Use the explicit recycle operation. A delete operation may fall back to permanent removal.
+    const auto result = source->RecycleItem(item.get(), recycleBin.get(), TSF_NORMAL, &rawRecycled);
+    const std::unique_ptr<IShellItem, ReleaseShellItem> recycled(rawRecycled);
+    if (result != S_OK || !recycled) throw std::runtime_error("This item could not be moved to the Recycle Bin");
+}
+
+static std::filesystem::path chooseShellItem(FileDialogKind kind, const std::filesystem::path &directory) {
     const bool folder = kind == FileDialogKind::Folder;
     const bool save = kind == FileDialogKind::ProjectSave;
     const auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -111,6 +274,13 @@ static std::filesystem::path chooseShellItem(FileDialogKind kind) {
     const auto purpose = folder ? FOS_PICKFOLDERS : save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST;
     if (FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | purpose)))
         throw std::runtime_error("Cannot configure Windows file dialog options");
+    if (!directory.empty()) {
+        IShellItem *rawInitialFolder = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(directory.c_str(), nullptr, IID_PPV_ARGS(&rawInitialFolder)))) {
+            const std::unique_ptr<IShellItem, ReleaseShellItem> initialFolder(rawInitialFolder);
+            dialog->SetFolder(initialFolder.get());
+        }
+    }
     if (FAILED(dialog->Show(applicationWindowOwner())))
         return {};
 
@@ -124,25 +294,32 @@ static std::filesystem::path chooseShellItem(FileDialogKind kind) {
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(rawName, CoTaskMemFree);
     return std::filesystem::path(name.get());
 }
-std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind) {
+std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind, const std::filesystem::path &initialDirectory) {
     ModalPluginWindows modal;
+    const auto directory = existingDialogDirectory(initialDirectory);
     switch(kind) {
-    case FileDialogKind::AudioFile: return chooseAudioFile();
-    case FileDialogKind::PluginFile: return choosePluginFile();
-    case FileDialogKind::RasterSfx: return scaleFileDialog(L"RasterTone SFX\0*.json;*.jsonl\0\0");
-    case FileDialogKind::RasterToneBank: return scaleFileDialog(L"RasterTone tone bank\0*.vstpreset;*.xml;*.bin;*.json\0\0");
-    case FileDialogKind::ScaleFile: return chooseScaleFile();
-    case FileDialogKind::KeyboardMappingFile: return chooseKeyboardMappingFile();
-    case FileDialogKind::ScaleExport: return chooseScaleExportFile(false);
-    case FileDialogKind::KeyboardMappingExport: return chooseScaleExportFile(true);
-    case FileDialogKind::AdditivePresetOpen: return fileDialog(false,L"Centweave additive preset (.cwa)\0*.cwa\0\0",L"cwa");
-    case FileDialogKind::AdditivePresetSave: return fileDialog(true,L"Centweave additive preset (.cwa)\0*.cwa\0\0",L"cwa");
-    case FileDialogKind::ProjectOpen: return chooseShellItem(kind);
-    case FileDialogKind::ProjectSave: return chooseShellItem(kind);
-    case FileDialogKind::ExportFile: return chooseExportFile();
-    case FileDialogKind::SpectralWav: return chooseSpectralWavFile();
-    case FileDialogKind::SysExSave: return fileDialog(true,L"MIDI SysEx (.syx)\0*.syx\0\0",L"syx");
-    case FileDialogKind::Folder: return chooseShellItem(kind);
+    case FileDialogKind::AudioFile:
+        return fileDialog(false,L"Audio and SoundFont\0*.wav;*.flac;*.ogg;*.mp3;*.aif;*.aiff;*.sf2\0"
+            L"Audio files\0*.wav;*.flac;*.ogg;*.mp3;*.aif;*.aiff\0SoundFont\0*.sf2\0\0",directory);
+    case FileDialogKind::PluginFile: return fileDialog(false,L"Audio plugins\0*.clap;*.vst3\0CLAP\0*.clap\0VST3\0*.vst3\0\0",directory);
+    case FileDialogKind::RasterSfx: return fileDialog(false,L"RasterTone SFX\0*.json;*.jsonl\0\0",directory);
+    case FileDialogKind::RasterToneBank: return fileDialog(false,L"RasterTone tone bank\0*.vstpreset;*.xml;*.bin;*.json\0\0",directory);
+    case FileDialogKind::LanguagePack: return fileDialog(false,L"Centweave language pack\0*.json\0\0",directory,L"json");
+    case FileDialogKind::ThemePack: return fileDialog(false,L"Centweave theme pack\0*.cwt;*.zip\0\0",directory,L"cwt");
+    case FileDialogKind::ScaleFile: return fileDialog(false,L"Scala scale (.scl)\0*.scl\0\0",directory);
+    case FileDialogKind::KeyboardMappingFile: return fileDialog(false,L"Scala keyboard mapping (.kbm)\0*.kbm\0\0",directory);
+    case FileDialogKind::ScaleExport: return chooseScaleExportFile(false,directory);
+    case FileDialogKind::KeyboardMappingExport: return chooseScaleExportFile(true,directory);
+    case FileDialogKind::AdditivePresetOpen: return fileDialog(false,L"Centweave additive preset (.cwa)\0*.cwa\0\0",directory,L"cwa");
+    case FileDialogKind::AdditivePresetSave: return fileDialog(true,L"Centweave additive preset (.cwa)\0*.cwa\0\0",directory,L"cwa");
+    case FileDialogKind::CustomScaleOpen: return fileDialog(false,L"Centweave scale (.cws)\0*.cws\0\0",directory,L"cws");
+    case FileDialogKind::CustomScaleSave: return fileDialog(true,L"Centweave scale (.cws)\0*.cws\0\0",directory,L"cws");
+    case FileDialogKind::ProjectOpen:
+    case FileDialogKind::ProjectSave:
+    case FileDialogKind::Folder: return chooseShellItem(kind,directory);
+    case FileDialogKind::ExportFile: return chooseExportFile(directory);
+    case FileDialogKind::SpectralWav: return chooseSpectralWavFile(directory);
+    case FileDialogKind::SysExSave: return fileDialog(true,L"MIDI SysEx (.syx)\0*.syx\0\0",directory,L"syx");
     }
     return std::filesystem::path{};
 }

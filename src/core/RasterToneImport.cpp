@@ -53,7 +53,10 @@ RasterToneBank decodeBank(std::string_view encoded){
     RasterToneBank bank;for(auto &tone:bank){auto table=[&](auto &values){for(auto &v:values){v=std::bit_cast<float>(std::uint32_t(word(data,p,4)));p+=4;}};
         table(tone.waveform);table(tone.pitch);table(tone.volume);tone.waveformType=integer();tone.amplitude=integer();tone.effect=integer();tone.pitchSpeed=integer();tone.pitchDepth=integer();tone.pitchOneShot=boolean();tone.volumeSpeed=integer();tone.volumeDepth=integer();tone.volumeOneShot=boolean();tone.volumeCurveType=version==2?integer():0;
     }
-    RasterSettings settings;settings.customTones=bank;validateRasterSettings(settings);return bank;
+    RasterSettings settings;settings.customTones=bank;
+    validateRasterSettings(settings);
+    if (usesExpandedRasterParameters(settings)) invalid();
+    return bank;
 }
 }
 RasterToneBank parseRasterToneBank(std::string_view data){

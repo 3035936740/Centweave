@@ -94,7 +94,7 @@ public:
                             copy.clear();
                         if(copy.size()>4096)throw std::runtime_error("Recorded expression curve limit exceeded");return copy;
                     };
-                    note.pitchCurve=slice(source.pitchCurve,0);note.pressureCurve=slice(source.pressureCurve,0);note.brightnessCurve=slice(source.brightnessCurve,64./127);
+                    note.pitchCurve=slice(source.pitchCurve,0);note.pressureCurve=slice(source.pressureCurve,0);note.brightnessCurve=slice(source.brightnessCurve,64./127);note.volumeCurve=slice(source.volumeCurve,1.);
                     result.push_back(std::move(note));
                 }
                 if(next>=stop)break;

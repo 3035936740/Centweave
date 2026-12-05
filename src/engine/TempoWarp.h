@@ -19,7 +19,8 @@ class TempoWarpMap {
     std::optional<Origin> originAt(std::int64_t frame,double offsetSeconds) const noexcept;
     friend class TempoStretchVoice;
 public:
-    TempoWarpMap(const Document &,double outputRate,double sourceBpm,double originBeat=0,double sourceOffsetSeconds=0);
+    TempoWarpMap(const Document &,double outputRate,double sourceBpm,double originBeat=0,double sourceOffsetSeconds=0,
+                 double playbackRate=1.);
     double sourceFrameAt(std::int64_t projectFrame) const noexcept;
     double outputRate() const noexcept{return rate_;}
     bool unitRate() const noexcept{return unitRate_;}

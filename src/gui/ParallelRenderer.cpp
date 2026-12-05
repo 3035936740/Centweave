@@ -20,6 +20,8 @@ struct ParallelRenderer::Impl {
     bool stopping=false;std::uint64_t epoch=0;unsigned pending=0;
     Surface *surface=nullptr;std::span<const DrawList *const> layers;float scale=1;
     Rgba clearColor=0xff000000u;
+    std::size_t firstLayer = 0, lastLayer = 0;
+    bool clearRows = true;
     std::vector<PreparedText> textLayouts;
     std::vector<PreparedGeometry> geometryLayouts;
     std::size_t retainedTextBytes()const{
@@ -41,12 +43,11 @@ struct ParallelRenderer::Impl {
             std::uint64_t seen=0;
             for(;;){std::unique_lock lock(mutex);ready.wait(lock,[&]{return stopping || epoch!=seen;});if(stopping)return;seen=epoch;lock.unlock();
                 try{
-                    // Every raster kernel reads/writes only this worker's rows.
-                    // Clear those rows first; no full-surface barrier is needed.
-                    for(std::size_t row=i;row<std::size_t(surface->height);row+=count)
-                        std::fill_n(surface->pixels.data()+row*std::size_t(surface->width),surface->width,clearColor);
+                    if (clearRows) for (std::size_t row = i; row < std::size_t(surface->height); row += count)
+                        std::fill_n(surface->pixels.data() + row * std::size_t(surface->width), surface->width, clearColor);
                     Renderer renderer(*surface,true,int(i),surface->height,true,int(count));
-                    for(std::size_t layer=0;layer<layers.size();++layer)renderer.render(*layers[layer],scale,&textLayouts[layer],&geometryLayouts[layer]);
+                    for (std::size_t layer = firstLayer; layer < lastLayer; ++layer)
+                        renderer.render(*layers[layer], scale, &textLayouts[layer], &geometryLayouts[layer]);
                 }
                 catch(...){errors[i]=std::current_exception();}
                 lock.lock();if(!--pending)done.notify_one();
@@ -125,8 +126,37 @@ unsigned ParallelRenderer::render(Surface &surface,std::span<const DrawList *con
         }
     }
     if(p.retainedTextBytes()>retainedLimit)return serialFallback();
-    std::unique_lock lock(p.mutex);p.surface=&surface;p.layers=layers;p.scale=scale;p.clearColor=0xff000000u|background;std::fill(p.errors.begin(),p.errors.end(),nullptr);p.pending=unsigned(p.threads.size());++p.epoch;p.ready.notify_all();p.done.wait(lock,[&]{return !p.pending;});
-    for(const auto &error:p.errors)if(error)std::rethrow_exception(error);
+    std::unique_lock lock(p.mutex);
+    p.surface = &surface;
+    p.layers = layers;
+    p.scale = scale;
+    p.clearColor = 0xff000000u | background;
+    const auto drawLayers = [&](std::size_t first, std::size_t last, bool clear) {
+        if (first == last && !clear) return;
+        p.firstLayer = first;
+        p.lastLayer = last;
+        p.clearRows = clear;
+        std::fill(p.errors.begin(), p.errors.end(), nullptr);
+        p.pending = unsigned(p.threads.size());
+        ++p.epoch;
+        p.ready.notify_all();
+        p.done.wait(lock, [&]{return !p.pending;});
+        for (const auto &error : p.errors) if (error) std::rethrow_exception(error);
+    };
+
+    // Backdrop samples cross worker row boundaries, so finish lower layers
+    // before the owner blurs the composited pixels under each glass layer.
+    std::size_t first = 0;
+    bool clear = true;
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        const auto &effect = layers[layer]->backdrop();
+        if (!effect) continue;
+        drawLayers(first, layer, clear);
+        renderer.blurBackdrop(effect, scale);
+        first = layer;
+        clear = false;
+    }
+    drawLayers(first, layers.size(), clear);
     return unsigned(p.threads.size());
 }
 }

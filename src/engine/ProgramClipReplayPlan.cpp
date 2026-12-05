@@ -17,6 +17,7 @@ Beat privateBeat(double value){
 }
 }
 ProgramClipReplayPlan compileProgramClipReplayPlan(const Document &document,const RenderPlan &original,double rate,const PlaybackCancellation &cancel){
+    if(auto projected=projectClipPlayback(document))return compileProgramClipReplayPlan(*projected,original,rate,cancel);
     cancel.check();if(!std::isfinite(rate) || rate<8000 || rate>384000)throw std::runtime_error("Invalid program replay sample rate");
     auto channels=pluginProgramChannels(document,cancel);
     for(const auto &r:original.pluginProgramReceivers)if(r.channel<document.channels.size())channels.insert(document.channels[r.channel].id);
@@ -24,12 +25,13 @@ ProgramClipReplayPlan compileProgramClipReplayPlan(const Document &document,cons
         if(clip.muted)return false;
         const auto p=std::find_if(document.patterns.begin(),document.patterns.end(),[&](const auto &p){return p.id==clip.patternId;});
         if(p==document.patterns.end())throw std::runtime_error("Program replay pattern missing");
-        return std::any_of(p->pluginInputStates.begin(),p->pluginInputStates.end(),[&](const auto &s){return channels.contains(clip.channelId.empty()?s.channelId:clip.channelId);}) ||
-            std::any_of(p->notes.begin(),p->notes.end(),[&](const auto &n){return channels.contains(clip.channelId.empty()?n.channelId:clip.channelId);}) ||
-            std::any_of(p->midiControls.begin(),p->midiControls.end(),[&](const auto &e){return !e.consumed && channels.contains(clip.channelId.empty()?e.channelId:clip.channelId);}) ||
-            std::any_of(p->masterExpression.begin(),p->masterExpression.end(),[&](const auto &e){return channels.contains(clip.channelId.empty()?e.channelId:clip.channelId);}) ||
-            std::any_of(p->masterPitch.begin(),p->masterPitch.end(),[&](const auto &e){return channels.contains(clip.channelId.empty()?e.channelId:clip.channelId);}) ||
-            std::any_of(p->midiSysEx.begin(),p->midiSysEx.end(),[&](const auto &e){return channels.contains(clip.channelId.empty()?e.channelId:clip.channelId);});
+        const auto targetsChannel = [&](const auto &event) {
+            return clip.includesChannel(event.channelId) && channels.contains(clip.channelId.empty()?event.channelId:clip.channelId);
+        };
+        return std::ranges::any_of(p->pluginInputStates, targetsChannel) || std::ranges::any_of(p->notes, targetsChannel) ||
+            std::ranges::any_of(p->midiControls, [&](const auto &event) { return !event.consumed && targetsChannel(event); }) ||
+            std::ranges::any_of(p->masterExpression, targetsChannel) || std::ranges::any_of(p->masterPitch, targetsChannel) ||
+            std::ranges::any_of(p->midiSysEx, targetsChannel);
     };
     bool trimmed=false;double beforeZero=0;
     for(const auto &clip:document.clips){cancel.check();if(clip.sourceOffset.value()>0 && targets(clip)){trimmed=true;beforeZero=std::max(beforeZero,clip.sourceOffset.value()-clip.start.value());}}
@@ -41,7 +43,7 @@ ProgramClipReplayPlan compileProgramClipReplayPlan(const Document &document,cons
     const double shift=double(prefix)/rate*bpm/60;
     auto copy=document;copy.bpm=bpm;
     for(auto &p:copy.tempo)p.at=privateBeat(p.at.value()+shift);
-    for(auto &m:copy.markers)m.at=privateBeat(m.at.value()+shift);
+    for(auto &m:copy.markers)if(m.patternId.empty())m.at=privateBeat(m.at.value()+shift);
     for(auto &a:copy.automation)for(auto &p:a.points)p.at=privateBeat(p.at.value()+shift);
     for(auto &a:copy.audioComps)a.at=privateBeat(a.at.value()+shift);
     copy.loopStart=privateBeat(copy.loopStart.value()+shift);copy.loopEnd=privateBeat(copy.loopEnd.value()+shift);

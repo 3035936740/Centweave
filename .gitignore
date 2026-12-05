@@ -1,6 +1,7 @@
 /bin/
 /build/
 /downloads/
+/resources/soundfonts/MuseScore_General.sf2
 /third_party/sources/
 /.toolchain/
 /logs/
@@ -9,6 +10,7 @@
 /docs/*
 !/docs/MUSICBOX_INTERCHANGE.md
 !/docs/WORLD_TUNING.md
+!/docs/CUSTOMIZATION_PACKS.md
 *.user
 *.pdb
 *.wav

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginHost.h"
+#include "plugins/PluginModuleSignature.h"
 #include "core/Model.h"
 #include "core/Paths.h"
 #include "platform/Process.h"
@@ -13,6 +14,47 @@
 namespace cw {
 namespace {
 constexpr std::string_view snapshotPrefix="cwv-plugin-state:";
+constexpr unsigned pluginScanSchema = 1;
+constexpr std::uintmax_t maxScanJsonBytes = 512 * 1024;
+
+nlohmann::json readScanJson(const std::filesystem::path &file) {
+    std::error_code error;
+    const auto bytes = std::filesystem::file_size(file, error);
+    if (error || !bytes || bytes > maxScanJsonBytes) return {};
+    std::ifstream input(file, std::ios::binary);
+    std::string text(static_cast<std::size_t>(bytes), '\0');
+    if (!input.read(text.data(), text.size()) || input.peek() != std::char_traits<char>::eof()) return {};
+    return nlohmann::json::parse(text, nullptr, false);
+}
+
+std::optional<PluginModuleSignature> scanFileSignature(const std::filesystem::path &path) {
+    std::error_code error;
+    std::filesystem::path binary;
+    try {
+        binary = std::filesystem::canonical(vst3ModuleBinary(path), error);
+    } catch (const std::exception &) {
+        return {};
+    }
+    return error ? std::nullopt : pluginModuleSignature(binary);
+}
+
+nlohmann::json scanFileIdentity(const PluginModuleSignature &file) {
+    return {{"binary", pathToUtf8(file.binary)}, {"size", file.size},
+            {"mtime", file.time.time_since_epoch().count()}};
+}
+
+void checkScanCancellation(const std::atomic<bool> *cancel) {
+    if (cancel && cancel->load(std::memory_order_acquire))
+        throw std::runtime_error("Plugin scan cancelled");
+}
+
+struct CleanupScanPath {
+    std::filesystem::path path;
+    ~CleanupScanPath() {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+};
 
 int snapshotVersion(const nlohmann::json &saved){
     const auto &version=saved.at("version");
@@ -68,19 +110,66 @@ public:
     }
 };
 }
-void scanPluginIsolated(const std::filesystem::path &path, const std::filesystem::path &cache) {
-    std::filesystem::create_directories(cache);
-    auto report = cache / (newId() + ".json");
-    const auto scan = runProcess(currentExecutable(), {"--scan-plugin", pathToUtf8(path), pathToUtf8(report)}, 15000);
+void scanPluginIsolated(const std::filesystem::path &path, const std::filesystem::path &cache,
+                        const std::atomic<bool> *cancel) {
+    checkScanCancellation(cancel);
+    const auto requested = std::filesystem::absolute(path);
+    const auto pathname = pathToUtf8(requested);
+    const auto executable = currentExecutable();
+    const auto binaryIdentity = scanFileSignature(requested);
+    const auto hostIdentity = scanFileSignature(executable);
+    nlohmann::json receipt;
+    std::filesystem::path receiptPath;
+    if (binaryIdentity && hostIdentity) {
+        std::uint64_t key = 14695981039346656037ull;
+        for (const unsigned char byte : pathname) key = (key ^ byte) * 1099511628211ull;
+        receiptPath = cache / ("scan-" + std::to_string(key) + ".receipt.json");
+        receipt = {{"schema", pluginScanSchema}, {"ok", true}, {"request", pathname},
+                   {"plugin", scanFileIdentity(*binaryIdentity)}, {"host", scanFileIdentity(*hostIdentity)}};
+        if (readScanJson(receiptPath) == receipt &&
+            scanFileSignature(requested) == binaryIdentity && scanFileSignature(executable) == hostIdentity) {
+            checkScanCancellation(cancel);
+            return;
+        }
+    }
+
+    auto directoryPath = std::filesystem::temp_directory_path() / ("CentweavePluginScan-" + newId());
+    if (!std::filesystem::create_directory(directoryPath))
+        throw std::runtime_error("Cannot create isolated plugin scanner report directory");
+    const CleanupScanPath directory{std::move(directoryPath)};
+    const CleanupScanPath report{directory.path / "scan.json"};
+    checkScanCancellation(cancel);
+    const auto scan = runProcess(executable, {"--scan-plugin", pathname, pathToUtf8(report.path)}, 15000, cancel);
+    checkScanCancellation(cancel);
+    if (scan.cancelled) throw std::runtime_error("Plugin scan cancelled");
     if (!scan.started)
         throw std::runtime_error("Cannot start isolated plugin scanner");
-    if (scan.timedOut || scan.exitCode || !std::filesystem::exists(report))
-        throw std::runtime_error(
-            "Plugin scanner failed, timed out or crashed; main application was protected");
-    std::ifstream input(report);
-    auto result = nlohmann::json::parse(input);
-    if (!result.value("ok", false))
-        throw std::runtime_error(result.value("error", std::string("Plugin scan failed")));
+    if (scan.timedOut)
+        throw std::runtime_error("Plugin scanner timed out after 15 seconds");
+    const auto result = readScanJson(report.path);
+    if (scan.exitCode == 1 && result.is_object() && result.contains("ok") && result["ok"] == false &&
+        result.contains("error") && result["error"].is_string()) {
+        throw std::runtime_error(result["error"].get<std::string>());
+    }
+    if (scan.exitCode != 0)
+        throw std::runtime_error("Plugin scanner exited unexpectedly (code " + std::to_string(scan.exitCode) + ")");
+    if (!result.is_object() || !result.contains("ok") || result["ok"] != true ||
+        !result.contains("pitchSupport") || !result["pitchSupport"].is_string() ||
+        !result.contains("parameters") || !result["parameters"].is_number_unsigned())
+        throw std::runtime_error("Plugin scanner returned an invalid report");
+
+    if (binaryIdentity && scanFileSignature(requested) != binaryIdentity)
+        throw std::runtime_error("Plugin binary changed during scan");
+    if (receiptPath.empty() || scanFileSignature(executable) != hostIdentity) return;
+    std::error_code error;
+    std::filesystem::create_directories(cache, error);
+    if (error) return; // A receipt is optional once the isolated scan succeeds.
+    const CleanupScanPath temporary{cache / ("scan-" + newId() + ".tmp")};
+    std::ofstream output(temporary.path, std::ios::binary | std::ios::trunc);
+    output << receipt.dump();
+    output.close();
+    checkScanCancellation(cancel);
+    if (output) std::filesystem::rename(temporary.path, receiptPath, error);
 }
 std::string encodePluginState(const std::vector<std::uint8_t> &data) {
     static const char hex[] = "0123456789abcdef";

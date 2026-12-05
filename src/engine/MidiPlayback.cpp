@@ -71,11 +71,11 @@ std::vector<MidiClipNote> midiClipNotes(const Clip &clip,const Pattern &pattern,
     std::set<Group> controlled;
     const auto sourceWindow=clipSourceWindow(clip);
     for(const auto &c:pattern.midiControls)
-        if(!c.consumed && beatDifferenceLess(beatDifference(c.at,clip.sourceOffset),sourceWindow))controlled.insert(group(c));
+        if(clip.includesChannel(c.channelId) && !c.consumed && beatDifferenceLess(beatDifference(c.at,clip.sourceOffset),sourceWindow))controlled.insert(group(c));
     struct SourceEvent {double at;unsigned kind;const Note *note=nullptr;const MidiControlEvent *cc=nullptr;std::uint64_t releaseOrder=0;};
     std::vector<SourceEvent> events;
     std::set<const Note *> boundaryEnds;
-    for(const auto &n:pattern.notes)if(n.velocity>0 && controlled.contains(group(n)) && n.start.value()<source){
+    for(const auto &n:pattern.notes)if(clip.includesChannel(n.channelId) && !n.muted && n.velocity>0 && controlled.contains(group(n)) && n.start.value()<source){
         events.push_back({n.start.value(),2,&n});
         const auto *physical=physicalPrefix && !pattern.midiCaptureId.empty() &&
             n.midiCaptureId==pattern.midiCaptureId && anchoredPhysicalMidiRelease(n)?&*n.midiKeyRelease:nullptr;
@@ -92,7 +92,7 @@ std::vector<MidiClipNote> midiClipNotes(const Clip &clip,const Pattern &pattern,
             if(end<=source)events.push_back({end,1,&n});
         }
     }
-    for(const auto &c:pattern.midiControls)if(!c.consumed && c.kind==MidiControlKind::Controller){
+    for(const auto &c:pattern.midiControls)if(clip.includesChannel(c.channelId) && !c.consumed && c.kind==MidiControlKind::Controller){
         const auto at=c.at.value();
         // Include pedal transitions that can hold or release an old key at
         // the boundary. Fresh onsets still enter through the normal schedule.
@@ -177,7 +177,7 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
         using Group=std::pair<std::size_t,unsigned>;
         std::map<Group,std::vector<const MidiControlEvent *>> groups;
         const auto sourceWindow=clipSourceWindow(clip);
-        for(const auto &event:pattern->midiControls)if(!event.consumed &&
+        for(const auto &event:pattern->midiControls)if(clip.includesChannel(event.channelId) && !event.consumed &&
             beatDifferenceLess(beatDifference(event.at,clip.sourceOffset),sourceWindow)){
             cancel.check();
             const auto &track=clip.channelId.empty()?event.channelId:clip.channelId;
@@ -185,23 +185,27 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
             groups[{std::size_t(channel),event.midiChannel}].push_back(&event);
         }
         for(const auto &note:pattern->notes){
+            if(!clip.includesChannel(note.channelId))continue;
             cancel.check();const auto &id=clip.channelId.empty()?note.channelId:clip.channelId;
-            if(note.velocity<=0 || !programChannels.contains(id))continue;
+            if(note.muted || note.velocity<=0 || !programChannels.contains(id))continue;
             const auto channel=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             groups.try_emplace(Group{std::size_t(channel-document.channels.begin()),note.midiChannel});
         }
         for(const auto &e:pattern->masterExpression){
+            if(!clip.includesChannel(e.channelId))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c==document.channels.end() || (c->kind!="clap" && c->kind!="vst3" && c->kind!="sf2" && c->kind!="sampler"))throw std::runtime_error("Independent manager-expression playback is not yet available for this instrument");
             groups.try_emplace(std::pair{std::size_t(c-document.channels.begin()),e.midiChannel});
         }
         for(const auto &e:pattern->masterPitch){
+            if(!clip.includesChannel(e.channelId))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c!=document.channels.end() && programChannels.contains(id))groups.try_emplace(std::pair{std::size_t(c-document.channels.begin()),e.midiChannel});
         }
         for(const auto &state:pattern->pluginInputStates){
+            if(!clip.includesChannel(state.channelId))continue;
             const auto &id=clip.channelId.empty()?state.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c==document.channels.end())throw std::runtime_error("Initial plugin input target missing");
@@ -355,7 +359,7 @@ MidiChase chaseMidiPlayback(const RenderPlan &plan,std::uint64_t frame,bool incl
             else if(e.kind==1){controls[id]={};for(const auto &message:plan.midiInitial[e.value].prefix)if(message.kind==MidiControlKind::Controller)control(id,message.controller,message.value,message.controller==121?e.pressureReset:e.brightnessReset);}
             else if(e.kind==0 && e.messageKind==MidiControlKind::Controller)control(id,e.controller,e.value,std::int64_t(e.frame));
         }else{const auto &e=plan.events[ni++];auto found=held.find(e.id);
-            if(e.expression){if(found!=held.end()){if(e.expression==1){found->second.pressure=e.expressionValue;found->second.pressureFrame=e.expressionFrame;}else{found->second.brightness=e.expressionValue;found->second.brightnessFrame=e.expressionFrame;}}}
+            if(e.expression){if(found!=held.end()){if(e.expression==1){found->second.pressure=e.expressionValue;found->second.pressureFrame=e.expressionFrame;}else if(e.expression==2){found->second.brightness=e.expressionValue;found->second.brightnessFrame=e.expressionFrame;}else if(e.expression==3)found->second.volume=e.expressionValue;}}
             else if(e.pitch){if(found!=held.end()){auto &n=found->second;n.hz=e.hz;n.hasPitchHistory=e.hasPitchHistory;n.pitchOriginFrame=e.pitchOriginFrame;n.pitchAnchorFrame=e.pitchAnchorFrame;n.frequencySeconds=e.frequencySeconds;}}
             else if(e.on){held[e.id]=e;if(e.midiReleased)removeReleased(key(e.channel,e.midi));}
             else if(found!=held.end()){

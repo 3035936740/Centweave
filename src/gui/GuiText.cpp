@@ -28,7 +28,12 @@ std::size_t lineEnd(const std::string &s, std::size_t i) {
     return at == std::string::npos ? s.size() : at;
 }
 } // namespace
-bool Gui::editText(Id eid, Rect r, std::string &text, bool multiline, bool enabled, std::string_view placeholder, bool commitOnEnter) {
+bool Gui::lcdTextField(std::string_view key, Rect r, std::string &text, Rgba color, std::string_view caption) {
+    const LcdStyle style{color, caption};
+    return editText(id(key), r, text, false, true, {}, true, &style);
+}
+bool Gui::editText(Id eid, Rect r, std::string &text, bool multiline, bool enabled,
+                   std::string_view placeholder, bool commitOnEnter, const LcdStyle *lcdStyle) {
     const auto &t = theme_;
     const int size = t.fontSize;
     const float lh = float(font_.lineHeight(size));
@@ -40,9 +45,20 @@ bool Gui::editText(Id eid, Rect r, std::string &text, bool multiline, bool enabl
     // Focus lost since the last frame (another control was pressed).
     if(editOwner_ == eid && focused_ != eid) {editOwner_ = 0;if(commitOnEnter)commit = true;}
     if(!enabled && focused_ == eid) {focused_ = 0;editOwner_ = 0;}
-    const auto p = behavior(eid, r, enabled && inputAllowed);
+    const bool openingLcd = lcdStyle && focused_ == eid && editOwner_ != eid && edit_.selectAllOnFocus;
+    const auto p = behavior(eid, r, enabled && inputAllowed && !openingLcd);
     if(p.hovered || isActive(eid))setCursor(Cursor::Text);
     auto indexAt = [&](Vec2 m) {
+        if (lcdStyle) {
+            const auto layout = lcdLayout(r, text, !lcdStyle->caption.empty());
+            float pen = layout.x;
+            for (std::size_t i = 0; i < text.size(); ++i) {
+                const auto width = layout.advance(text[i]);
+                if (m.x < pen + width * .5f) return i;
+                pen += width;
+            }
+            return text.size();
+        }
         std::size_t start = 0, end = text.size();
         float x0 = r.x + padX - edit_.scroll;
         if(multiline) {
@@ -117,6 +133,11 @@ bool Gui::editText(Id eid, Rect r, std::string &text, bool multiline, bool enabl
                 clean += c;
             }
             if(clean.empty())return;
+            if (lcdStyle) {
+                const auto [a, b] = selection();
+                if (text.size() - (b - a) + clean.size() > 16 ||
+                    std::any_of(clean.begin(), clean.end(), [](char c) {return (c < '0' || c > '9') && c != '.';})) return;
+            }
             eraseSelection();
             text.insert(caret, clean);
             caret += clean.size();anchor = caret;
@@ -190,6 +211,16 @@ bool Gui::editText(Id eid, Rect r, std::string &text, bool multiline, bool enabl
     }
     // ---- drawing
     const bool focus = focused_ == eid;
+    if (lcdStyle) {
+        const double blink = std::fmod(time_ - edit_.blinkStart, 1.06);
+        drawLcd(r, text, *lcdStyle, edit_.anchor, edit_.caret, focus, blink < .53);
+        if (focus) {
+            textEntryRect_ = r;
+            textEntryCursor_ = lcdLayout(r, text, !lcdStyle->caption.empty()).xAt(text, edit_.caret) - r.x;
+            requestRedraw(.53 - std::fmod(blink, .53));
+        }
+        return commit;
+    }
     const bool composing=focus && !input_.focusLost && input_.textOwner==eid &&
         !input_.composition.empty();
     const auto insertion=composing?std::min(edit_.caret,edit_.anchor):edit_.caret;

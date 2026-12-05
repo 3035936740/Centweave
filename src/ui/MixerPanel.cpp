@@ -1,10 +1,13 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/EffectAutomationTarget.h"
 #include "core/Paths.h"
 #include "platform/FileDialogs.h"
 #include "plugins/OutputRouting.h"
 #include "plugins/PluginHost.h"
 #include "ui/AppShell.h"
+#include <kiss_fftr.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -13,6 +16,53 @@
 namespace cw {
 using gui::Rect;
 using gui::Vec2;
+namespace {
+void drawMixerSpectrum(gui::Gui &g, Rect graph, const AudioEngine &engine, double rate) {
+    constexpr unsigned frames = MixerAudioTap::frames;
+    static const std::unique_ptr<std::remove_pointer_t<kiss_fftr_cfg>, decltype(&std::free)>
+        plan(kiss_fftr_alloc(frames, 0, nullptr, nullptr), &std::free);
+    if (!plan) return;
+    MixerAudioTap::Stereo samples;
+    if (!engine.mixerTapSamples(samples)) return;
+    static const auto window = [] {
+        std::array<double, frames> values;
+        for (unsigned i = 0; i < frames; ++i)
+            values[i] = .5 - .5 * std::cos(2 * std::numbers::pi * i / (frames - 1));
+        return values;
+    }();
+    std::array<kiss_fft_scalar, frames> input;
+    std::array<kiss_fft_cpx, frames / 2 + 1> output;
+    std::array<double, frames / 2 + 1> power{};
+    for (unsigned channel = 0; channel < 2; ++channel) {
+        for (unsigned i = 0; i < frames; ++i) {
+            const float sample = samples[i * 2 + channel];
+            input[i] = std::isfinite(sample) ? sample * window[i] : 0.;
+        }
+        kiss_fftr(plan.get(), input.data(), output.data());
+        for (unsigned i = 1; i < power.size(); ++i)
+            power[i] = std::max(power[i], output[i].r * output[i].r + output[i].i * output[i].i);
+    }
+
+    auto &draw = g.dl();
+    const auto color = g.theme().clipColors[0];
+    std::array<Vec2, 190> points;
+    double previousBin = 20. * frames / rate;
+    for (unsigned i = 0; i < points.size(); ++i) {
+        const double fraction = double(i) / (points.size() - 1);
+        const double bin = std::min(20. * std::pow(1000., fraction) * frames / rate, double(frames / 2));
+        double value = std::lerp(power[unsigned(bin)], power[std::min(unsigned(bin) + 1, frames / 2)], bin - std::floor(bin));
+        for (unsigned k = unsigned(std::ceil(previousBin)); k < unsigned(bin); ++k)
+            value = std::max(value, power[k]);
+        previousBin = bin;
+        const double db = 10 * std::log10(std::max(value * 16 / double(frames * frames), 1e-10));
+        const float x = graph.x + graph.w * float(fraction);
+        const float y = graph.bottom() - graph.h * float(std::clamp((db + 80) / 80, 0., 1.));
+        points[i] = {x, y};
+        if (i) draw.vline(x, y, graph.bottom(), gui::withAlpha(color, .22f), graph.w / float(points.size() - 1));
+    }
+    draw.polyline(points.data(), points.size(), gui::withAlpha(color, .85f));
+}
+} // namespace
 void AppShell::setEffectInputRoutes(std::size_t bus,std::size_t slot,std::vector<PluginInputRoute> routes){
     auto proposed=document_;proposed.mixer.at(bus).effects.at(slot).inputRoutes=routes;validate(proposed);
     if(playing_ && preparedDocument_ && engine_.effect(bus,slot) && compatiblePlaybackDocuments(*preparedDocument_,proposed)){
@@ -23,6 +73,139 @@ void AppShell::setEffectInputRoutes(std::size_t bus,std::size_t slot,std::vector
     engine_.releasePrepared();preparedDocument_.reset();changed(before);
     status_="Playback stopped; plugin input routing updated.";
 }
+
+bool AppShell::canDeleteMixerInsert(std::size_t bus) const {
+    return bus > 0 && bus < document_.mixer.size() &&
+           !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid() && !latencyProbe_ &&
+           !fileRequest_ && pendingProjectAction_ == ProjectAction::None &&
+           !mixBefore_ && !dragging_ && !clipDragging_ && !rangeDragging_ && !velocityDragging_ &&
+           !automationDragging_ && !expressionBefore_ &&
+           !quiescingPluginRestart_ && !deferredPluginRestarts_ && !liveSourceRestartPending_ &&
+           !engine_.effectReplacementPending() && !engine_.effectControlEditPending() &&
+           !engine_.programOriginRestartPending();
+}
+
+void AppShell::deleteMixerInsert(std::size_t bus) {
+    if (!canDeleteMixerInsert(bus)) return;
+    try {
+        if (playing_ || paused_) seekBeat_ = playbackBeat();
+        stop();
+        auto before = document_;
+        engine_.captureStates(before, false, nullptr, true);
+        if(auditionStateEditable())auditionEngine_.captureStates(before, false, nullptr, true);
+
+        auto next = before;
+        const auto &removedEffects = before.mixer[bus].effects;
+        next.mixer.erase(next.mixer.begin() + std::ptrdiff_t(bus));
+        const int removed = int(bus);
+        auto remapRoute = [removed](int route, int fallback) {
+            if (route == removed) return fallback;
+            return route > removed ? route - 1 : route;
+        };
+        for (auto &channel : next.channels) {
+            channel.mixer = remapRoute(channel.mixer, 0);
+            for (auto &route : channel.pluginOutputRoutes) route = remapRoute(route, 0);
+        }
+        for (auto &strip : next.mixer) {
+            strip.sidechain = remapRoute(strip.sidechain, -1);
+            for (auto &effect : strip.effects) {
+                std::erase_if(effect.inputRoutes, [&](const auto &route) {return route.source == removed;});
+                for (auto &route : effect.inputRoutes) route.source = remapRoute(route.source, -1);
+            }
+        }
+        std::erase_if(next.automation, [&](const auto &lane) {
+            const auto eq = eqAutomationTarget(lane.parameter);
+            const auto builtin = builtinEffectTarget(lane.parameter);
+            const auto fader = mixerFaderTarget(lane.parameter);
+            return (eq && eq->bus == bus) || (fader && fader->bus == bus) || (builtin && builtin->bus == bus) ||
+                   std::any_of(removedEffects.begin(), removedEffects.end(), [&](const auto &effect) {
+                       return effect.id == lane.channelId;
+                   });
+        });
+        for (auto &lane : next.automation) {
+            if (auto fader = mixerFaderTarget(lane.parameter); fader && fader->bus > bus) {
+                --fader->bus;
+                lane.parameter = mixerFaderKey(*fader);
+            }
+            if (auto eq = eqAutomationTarget(lane.parameter); eq && eq->bus > bus) {
+                --eq->bus;
+                lane.parameter = eqAutomationKey(*eq);
+            }
+            if(auto builtin = builtinEffectTarget(lane.parameter); builtin && builtin->bus > bus) {
+                --builtin->bus;
+                lane.parameter = builtinEffectKey(*builtin);
+            }
+        }
+        validate(next);
+
+        document_ = std::move(next);
+        updateMixerTopologyUi(before, bus);
+        if (engine_.takePluginStateDirty()) pluginStateUnsaved_ = true;
+        if (auditionEngine_.takePluginStateDirty() && auditionStateEditable()) pluginStateUnsaved_ = true;
+        engine_.releasePrepared();
+        auditionEngine_.releasePrepared();
+        auditionGraph_.reset();
+        preparedDocument_.reset();
+        changed(std::move(before));
+    } catch (const std::exception &error) {
+        status_ = error.what();
+    }
+}
+
+void AppShell::updateMixerTopologyUi(const Document &before, std::optional<std::size_t> deletedBus) {
+    for (auto &request : pluginImports_) {
+        if (request.destination != PluginDestination::Effect || !request.bus || request.bus == SIZE_MAX) continue;
+        if (!deletedBus || request.bus == *deletedBus) request.bus = SIZE_MAX;
+        else if (request.bus > *deletedBus) --request.bus;
+    }
+    if (!deletedBus || mixerSelection_ == int(*deletedBus)) {
+        mixerSelection_ = 0;
+        effectsScroll_ = 0;
+    } else if (mixerSelection_ > int(*deletedBus)) {
+        --mixerSelection_;
+    }
+
+    // History restores positional EQ keys. Match the same curve by its stable lane ID.
+    auto remapEq = [&](EqAutomationTarget target, std::string_view laneId) {
+        if (target.bus == 0 || target.bus == SIZE_MAX) return target;
+        if (deletedBus) {
+            if (target.bus == *deletedBus) target.bus = SIZE_MAX;
+            else if (target.bus > *deletedBus) --target.bus;
+            return target;
+        }
+        const auto lane = std::find_if(document_.automation.begin(), document_.automation.end(),
+                                       [&](const auto &a) {return a.id == laneId;});
+        if (lane != document_.automation.end())
+            if (const auto eq = eqAutomationTarget(lane->parameter)) return *eq;
+        target.bus = SIZE_MAX;
+        return target;
+    };
+    std::string_view eqLaneId;
+    if (!deletedBus && automationEq_.bus != 0 && automationEq_.bus != SIZE_MAX) {
+        const auto key = eqAutomationKey(automationEq_);
+        const auto lane = std::find_if(before.automation.begin(), before.automation.end(),
+                                       [&](const auto &a) {return a.channelId.empty() && a.parameter == key;});
+        if (lane != before.automation.end()) eqLaneId = lane->id;
+    }
+    automationEq_ = remapEq(automationEq_, eqLaneId);
+    if ((automationParameter_ == 5 && automationEq_.bus == SIZE_MAX) ||
+        (automationParameter_ == 4 && !effectLocation(document_, automationEffectId_)))
+        automationPoint_.clear();
+    if (automationClipboard_) {
+        if (const auto builtin = builtinEffectTarget(automationClipboard_->parameter)) {
+            const auto lane = std::ranges::find(document_.automation, automationClipboard_->id, &AutomationLane::id);
+            if(lane == document_.automation.end())automationClipboard_.reset();
+            else automationClipboard_->parameter = lane->parameter;
+        }
+        else if (const auto eq = eqAutomationTarget(automationClipboard_->parameter)) {
+            const auto target = remapEq(*eq, automationClipboard_->id);
+            if (target.bus == SIZE_MAX) automationClipboard_.reset();
+            else if (target != *eq) automationClipboard_->parameter = eqAutomationKey(target);
+        }
+    }
+    effectFeedbackCutoff_ = {};
+}
+
 void AppShell::mixerPanel() {
     if (!mixerWin_.open)
         return;
@@ -45,9 +228,38 @@ void AppShell::mixerPanel() {
         content=content.cutTop(30);
         if(mixerDetails_){mixerSelection_=std::clamp(mixerSelection_,0,int(document_.mixer.size())-1);mixerInsertPanel(content);g().endWindow();return;}
     }
-    const float detailW = compact?0:std::clamp(content.w * .36f, 260.f, 360.f);
-    const Rect strips{content.x, content.y, content.w - detailW, content.h};
-    const Rect detail{strips.right(), content.y, detailW, content.h};
+    float detailW = 0;
+    constexpr float dividerWidth = 8;
+    if (!compact) {
+        const float automatic = std::clamp(content.w * .36f, 260.f, 360.f);
+        const float maximum = content.w - 200 - dividerWidth;
+        detailW = std::clamp(mixerDetailWidth_.value_or(automatic), 244.f, maximum);
+        const auto handleAt = [&](float width) {
+            return Rect{content.right() - width - dividerWidth, content.y, dividerWidth, content.h};
+        };
+        const auto handle = handleAt(detailW);
+        const auto grip = g().behavior(g().id("mixer-divider"), handle);
+        if (grip.pressed) mixerSplitGrab_ = handle.right() - g().mouse().x;
+        if (grip.held) {
+            detailW = std::clamp(content.right() - g().mouse().x - mixerSplitGrab_, 244.f, maximum);
+            mixerDetailWidth_ = detailW;
+        }
+        if (grip.doubleClicked || g().controlResetMenu("mixer-divider", handle)) {
+            mixerDetailWidth_.reset();
+            detailW = automatic;
+        }
+        if (grip.hovered || grip.held) {
+            g().setCursor(gui::Cursor::ResizeH);
+            g().hint(L("Drag to resize mixer sections"));
+        }
+        const auto splitter = handleAt(detailW);
+        dl.fill(splitter, t.panelInset);
+        const auto color = grip.held || grip.hovered ? t.accent : t.border;
+        dl.vline(splitter.cx(), splitter.y, splitter.bottom(), color);
+        dl.vline(splitter.cx() + 2, splitter.cy() - 13, splitter.cy() + 13, grip.held ? t.accent : t.textDim);
+    }
+    const Rect strips{content.x, content.y, content.w - detailW - (compact ? 0 : dividerWidth), content.h};
+    const Rect detail{content.right() - detailW, content.y, detailW, content.h};
     dl.fill(strips, t.panelDark);
     mixerSelection_ = std::clamp(mixerSelection_, 0, int(document_.mixer.size()) - 1);
     // ----- strips
@@ -57,6 +269,7 @@ void AppShell::mixerPanel() {
     const float stripHeight=std::max(228.f,strips.h);
     const bool horizontal=contentW>strips.w-(stripHeight>strips.h?10.f:0.f);
     const auto origin = g().beginScroll("strips", strips, stripHeight, verticalScroll, contentW, &mixerScroll_);
+    std::optional<std::size_t> deleteInsert;
     for (std::size_t i = 0; i < document_.mixer.size(); ++i) {
         auto &strip = document_.mixer[i];
         gui::Gui::Scope scope(g(), std::uint64_t(i));
@@ -76,6 +289,39 @@ void AppShell::mixerPanel() {
         dl.fill(nameRect, selected ? t.accentDim : t.panelDark);
         g().label(nameRect, title, selected ? t.textBright : t.text, t.smallFont, gui::Align::Center);
         if (press.pressed) mixerSelection_ = int(i);
+        const Rect panControl{r.cx() - 14, r.y + 34, 28, 28};
+        const float bottomBlock = 60;
+        const Rect faderArea{r.x + 6, r.y + 68, r.w - 12, std::max(40.f, r.h - 68 - bottomBlock)};
+        const Rect faderControl{faderArea.x, faderArea.y, faderArea.w - 14, faderArea.h};
+        const Rect dbControl{r.x + 4, r.bottom() - 56, r.w - 8, 20};
+        const Rect toggles{r.x + 4, r.bottom() - 32, r.w - 8, 26};
+        const Rect muteControl{toggles.x + 4, toggles.y + 4, 18, 18};
+        const Rect soloControl{toggles.right() - 26, toggles.y + 2, 22, 22};
+        const bool overAutomationControl = g().hoverable(panControl) || g().hoverable(faderControl) || g().hoverable(dbControl) ||
+            g().hoverable(muteControl) || (i && g().hoverable(soloControl));
+        const bool canAutomate = !recordingOwnsTimeline() && !exportFuture_.valid();
+        bool automateGain = false, automatePan = false;
+        if (g().pressed(1) && !g().anyActive() && !overAutomationControl && g().hoverable(r)) {
+            g().unfocus();
+            g().openPopup("insert-menu");
+        }
+        if (g().beginPopup("insert-menu", {g().mouse().x, g().mouse().y, 1, 1}, 250, 0, gui::Side::Cursor)) {
+            g().menuLabel(title);
+            if (g().menuItem(L("Reset to default"))) {
+                if (!mixBefore_) mixBefore_ = document_;
+                if (i == 0) document_.masterGain = Document::defaultMasterGain;
+                strip.gain = 1.;
+                strip.pan = 0.;
+                strip.muted = strip.solo = false;
+                mixEdited_ = true;
+            }
+            automateGain = g().menuItem(L("Automate volume"), {}, false, canAutomate, gui::Icon::Automation);
+            automatePan = g().menuItem(L("Automate pan"), {}, false, canAutomate, gui::Icon::Automation);
+            if (i != 0) g().menuLabel(L("Routes to this insert move to Master."));
+            if (i != 0 && g().menuItem(L("Delete Insert"), {}, false, canDeleteMixerInsert(i), gui::Icon::Trash))
+                deleteInsert = i;
+            g().endPopup();
+        }
         // Inputs count line.
         int inputs = 0;
         for (const auto &channel : document_.channels) inputs += channel.mixer == int(i);
@@ -87,29 +333,30 @@ void AppShell::mixerPanel() {
         double gain = i == 0 ? document_.masterGain : strip.gain, pan = strip.pan;
         bool mute = strip.muted, solo = strip.solo, edited = false;
         // Pan knob.
-        if (g().knob("pan", {r.cx() - 14, r.y + 34, 28, 28}, pan, -1, 1, 0, L("Pan"), gui::KnobStyle::Bipolar)) edited = true;
+        if (g().knob("pan", panControl, pan, -1, 1, 0, L("Pan"), gui::KnobStyle::Bipolar, "%.2f", true, canAutomate ? &automatePan : nullptr)) edited = true;
         // Fader and meter.
-        const float bottomBlock = 60;
-        const Rect faderArea{r.x + 6, r.y + 68, r.w - 12, std::max(40.f, r.h - 68 - bottomBlock)};
         const float peak = std::max((playing_ || enginePreviewing_) ? engine_.busPeak(i) : 0.f, auditioning_ ? auditionEngine_.busPeak(i) : 0.f);
         g().meter({faderArea.right() - 10, faderArea.y + 9, 9, faderArea.h - 18}, peak, peak, true);
         double faderDb = gain > 0 ? std::max(-60., 20 * std::log10(gain)) : -60.;
         char hint[48];
         std::snprintf(hint, sizeof(hint), "%.1f dB", faderDb);
-        if (g().fader("fader", {faderArea.x, faderArea.y, faderArea.w - 14, faderArea.h}, faderDb, -60, i == 0 ? 0. : 6.0206, 0, hint)) {
-            gain = faderDb <= -60 ? 0 : std::pow(10., faderDb / 20);
+        const double defaultDb = i ? 0. : 20 * std::log10(Document::defaultMasterGain);
+        const double maxDb = MixerStrip::maxGainDb;
+        const auto gainAtDb = [](double db) {return std::min(MixerStrip::maxGain,std::pow(10.,db/20.));};
+        if (g().fader("fader", faderControl, faderDb, -60, maxDb, defaultDb, hint, canAutomate ? &automateGain : nullptr)) {
+            gain = faderDb <= -60 ? 0 : gainAtDb(faderDb);
             edited = true;
         }
         // dB readout and mute/solo.
         double db = gain > 0 ? 20 * std::log10(gain) : -96.;
-        if (g().number("db", {r.x + 4, r.bottom() - 56, r.w - 8, 20}, db, -96, i == 0 ? 0. : 20 * std::log10(2.), .1, "%.1f")) {
-            gain = db <= -96 ? 0 : std::pow(10., db / 20);
+        if (g().number("db", dbControl, db, -96, maxDb, .1, "%.1f", true, {}, {defaultDb, canAutomate ? &automateGain : nullptr})) {
+            gain = db <= -96 ? 0 : gainAtDb(db);
             edited = true;
         }
-        const Rect toggles{r.x + 4, r.bottom() - 32, r.w - 8, 26};
         bool audible = !mute;
-        if (g().led("mute", {toggles.x + 4, toggles.y + 4, 18, 18}, audible, L("Mute"))) {mute = !audible;edited = true;}
-        if (i && g().iconButton("solo", gui::Icon::Headphones, {toggles.right() - 26, toggles.y + 2, 22, 22}, solo, L("Solo"), true, t.yellow)) {solo = !solo;edited = true;}
+        if (g().led("mute", muteControl, audible, L("Mute"), 0, {true})) {mute = !audible;edited = true;}
+        if (i && g().iconButton("solo", gui::Icon::Headphones, soloControl, solo, L("Solo"), true, t.yellow)) {solo = !solo;edited = true;}
+        if (i && g().controlResetMenu("solo", soloControl)) {solo = false;edited = true;}
         if (edited) {
             if (!mixBefore_) mixBefore_ = document_;
             if (i == 0) document_.masterGain = gain;
@@ -119,6 +366,7 @@ void AppShell::mixerPanel() {
             strip.solo = solo;
             mixEdited_ = true;
         }
+        if (automateGain || automatePan) selectMixAutomation(i, automatePan, true);
         // Drop a channel button here to route it to this insert.
         std::string payload;
         if (g().dropTarget(r, "channel", &payload)) {
@@ -141,8 +389,12 @@ void AppShell::mixerPanel() {
         }
     }
     g().endScroll();
-    if(!compact)mixerInsertPanel(detail);
+    if(!compact && !deleteInsert)mixerInsertPanel(detail);
     g().endWindow();
+    if (deleteInsert) {
+        deleteMixerInsert(*deleteInsert);
+        g().requestRedraw(0);
+    }
 }
 
 void AppShell::mixerInsertPanel(Rect area) {
@@ -166,31 +418,35 @@ void AppShell::mixerInsertPanel(Rect area) {
             if (channel.mixer == int(bus)) inputs += (inputs.empty() ? "" : ", ") + channel.name;
         f.valueRow(L("Inputs"), inputs.empty() ? std::string("-") : inputs);
         f.valueRow(L("Output"), L(bus ? "Output: Master" : "Output: Audio device"));
-        int route = document_.channels[channelIndex_].mixer;
-        if (f.integer((std::string(L("Route selected channel")) + "##route").c_str(), route, 0, int(document_.mixer.size()) - 1)) {
-            if (!mixBefore_) mixBefore_ = document_;
-            document_.channels[channelIndex_].mixer = route;
-            mixEdited_ = true;
+        if (!document_.channels.empty()) {
+            auto &channel = document_.channels[channelIndex_];
+            int route = channel.mixer;
+            if (f.integer((std::string(L("Route selected channel")) + "##route").c_str(),
+                          route, 0, int(document_.mixer.size()) - 1, Channel::defaultMixer)) {
+                if (!mixBefore_) mixBefore_ = document_;
+                channel.mixer = route;
+                mixEdited_ = true;
+            }
+            f.dim(channel.name + "  |  " + L("Drag a channel button onto a strip to route it."));
         }
-        f.dim(document_.channels[channelIndex_].name + "  |  " + L("Drag a channel button onto a strip to route it."));
     }
     // ----- plugin effect slots
     f.heading(L("Effects"));
-    if (f.button(L("Add plugin effect")))
-        requestFile(FileDialogKind::PluginFile, [this, bus](const std::filesystem::path &path) {
-            try {
-                scanPluginIsolated(path, user_ / "plugin-scan-cache");
-                stop();
-                auto &effects = document_.mixer[bus].effects;
-                if (effects.size() >= 8) throw std::runtime_error("Eight effect slots maximum");
-                const auto before = document_;
-                effects.push_back({newId(), pathToUtf8(path), {}, 0, true});
-                changed(before);
-            } catch (const std::exception &e) {status_ = e.what();}
-        });
+    if(f.button(L("Add plugin effect")))g().openPopup("mixer-add-effect");
+    if(g().beginPopup("mixer-add-effect",{g().mouse().x,g().mouse().y,1,1},218,0,gui::Side::Cursor)) {
+        const bool canAdd=document_.mixer[bus].effects.size()<8 && !recordingOwnsTimeline() && !exportFuture_.valid();
+        factoryPluginMenu(canAdd,bus);
+        if(g().menuItem(L("Browse for plugin..."),{},false,canAdd,gui::Icon::Folder))
+            requestFile(FileDialogKind::PluginFile, [this, bus](const std::filesystem::path &path) {
+                try {
+                    queuePluginImport({path, PluginDestination::Effect, {}, bus});
+                } catch(const std::exception &e) {status_=e.what();}
+            });
+        g().endPopup();
+    }
     f.sameLine();
-    if (f.button(L("Reverb / lookahead limiter..."))) builtinEffectsOpen_ = true;
-    std::optional<std::tuple<std::string, std::uint32_t, double>> selectAutomation;
+    if (f.button(L("Built-in effects..."))) showPanel("builtin-effects",builtinEffectsOpen_);
+    std::optional<std::tuple<std::string, std::uint32_t, double, std::string>> selectAutomation;
     std::optional<std::size_t> removeEffect;
     std::optional<std::pair<std::size_t,std::vector<PluginInputRoute>>> inputChange;
     for (std::size_t slot = 0; slot < document_.mixer[bus].effects.size(); ++slot) {
@@ -200,10 +456,7 @@ void AppShell::mixerInsertPanel(Rect area) {
         const Rect row = f.row(24);
         g().checkbox("##enabled", {row.x, row.y + 1, 22, 22}, effect.enabled);
         if (g().button(pathToUtf8(pathFromUtf8(effect.asset).stem()) + "##open", {row.x + 26, row.y, row.w - 82, 24}, gui::ButtonStyle::Normal, true, L("Open plugin"))) {
-            try {
-                ensurePluginPreview();
-                if (auto *plugin = engine_.effect(bus, slot); plugin && !openPluginEditor(plugin)) status_ = "Plugin editor unavailable";
-            } catch (const std::exception &e) {status_ = e.what();}
+            pendingPluginEditorId_ = stableId;
         }
         const bool expanded = effectsExpanded_.contains(stableId);
         if (g().iconButton("expand", expanded ? gui::Icon::ChevronDown : gui::Icon::ChevronRight, {row.right() - 52, row.y, 24, 24}, expanded, L("Effect parameters"))) {
@@ -262,14 +515,21 @@ void AppShell::mixerInsertPanel(Rect area) {
                 f.popDisabled();
             }
             const bool processing = playing_ || enginePreviewing_;
-            for (auto &parameter : (processing ? plugin->parameterSnapshot() : plugin->parameters())) {
-                gui::Gui::Scope parameterScope(g(), std::uint64_t(parameter.id) + 0x51ed27u);
+            if(!processing)g().requestRedraw(.25);
+            const auto interactingWithParameter=[&]{
                 const auto valueId=g().id("value"),automationId=g().id("automate");
-                const bool interacting=g().isActive(valueId) || g().wasActive(valueId) ||
-                                       g().isActive(automationId) || g().wasActive(automationId);
-                if(parameter.hidden && !interacting)continue;
+                return g().isActive(valueId) || g().wasActive(valueId) ||
+                       g().isActive(automationId) || g().wasActive(automationId);
+            };
+            KeepHiddenPluginParameter keepHidden;
+            if(g().anyActive() || g().hadActive())keepHidden=[&](std::uint32_t parameter){
+                gui::Gui::Scope scope(g(), std::uint64_t(parameter) + 0x51ed27u);
+                return interactingWithParameter();
+            };
+            for (const auto &parameter : plugin->displayParameters(processing,keepHidden)) {
+                gui::Gui::Scope parameterScope(g(), std::uint64_t(parameter.id) + 0x51ed27u);
                 const Rect pr = f.row(20);
-                if(!pr.overlaps(g().clip()) && !interacting)continue;
+                if(!pr.overlaps(g().clip()) && !interactingWithParameter())continue;
                 const bool takeTarget = pluginTakeBus_==bus && pluginTakeSlot_==slot;
                 const bool ownedByEditor = takeTarget && (pluginLoopFinalizing_ || (pluginTake_ && pluginTakeOutput_));
                 const bool live = !parameter.readOnly && !ownedByEditor && (!processing || plugin->supportsLiveParameter(parameter.id));
@@ -277,7 +537,10 @@ void AppShell::mixerInsertPanel(Rect area) {
                 g().label({pr.x, pr.y, labelW - 4, pr.h}, parameter.name, live ? t.text : t.textDisabled, t.smallFont);
                 double value = parameter.value;
                 const Rect slider{pr.x + labelW, pr.y, pr.w - labelW - 24, pr.h};
-                const bool edited = g().slider("value", slider, value, 0, 1, "%.3f", live);
+                bool automate = false;
+                const bool canAutomate = !pluginTake_ && !pluginLoopPreview_ && plugin->supportsParameterAutomation(parameter.id);
+                const bool edited = g().slider("value", slider, value, 0, 1, "%.3f", live, false,
+                    {pluginTake_ ? std::nullopt : parameter.defaultValue, canAutomate ? &automate : nullptr});
                 if (g().activated("value")) captureEffectAutomation(bus, slot, PluginEditKind::Begin, parameter.id);
                 if (edited) {
                     captureEffectAutomation(bus, slot, PluginEditKind::Value, parameter.id, value);
@@ -291,13 +554,15 @@ void AppShell::mixerInsertPanel(Rect area) {
                         } else {
                             if (!processing) plugin->setParameter(parameter.id, value);
                             if (!liveMixerEdit && !capturing) engine_.rememberEffectManualParameter(bus,slot,parameter.id,value);
+                            rememberEffectTweak(bus,slot,parameter.id,value);
                         }
                     } catch (const std::exception &e) {status_ = e.what();if (pluginTake_) pluginTake_->invalidate();}
                     pluginStateUnsaved_ = true;
                 }
                 if (g().deactivated("value")) captureEffectAutomation(bus, slot, PluginEditKind::End, parameter.id);
-                if (g().iconButton("automate", gui::Icon::Automation, {pr.right() - 20, pr.y, 20, 20}, false, L("Parameter automation"), plugin->supportsParameterAutomation(parameter.id)))
-                    selectAutomation = std::tuple{stableId, parameter.id, parameter.value};
+                if (g().iconButton("automate", gui::Icon::Automation, {pr.right() - 20, pr.y, 20, 20}, false, L("Parameter automation"), canAutomate) ||
+                    automate)
+                    selectAutomation = std::tuple{stableId, parameter.id, parameter.value, parameter.name};
             }
             f.indent(-12);
         } catch (const std::exception &e) {status_ = e.what();}
@@ -313,13 +578,20 @@ void AppShell::mixerInsertPanel(Rect area) {
         changed(before);
     }
     if (selectAutomation && !removeEffect) {
-        try {selectEffectAutomation(std::get<0>(*selectAutomation), std::get<1>(*selectAutomation), std::get<2>(*selectAutomation));} catch (const std::exception &e) {status_ = e.what();}
+        const auto &[id,parameter,value,name]=*selectAutomation;
+        try {selectEffectAutomation(id,parameter,value,name);} catch (const std::exception &e) {status_ = e.what();}
     }
-    // ----- built-in strip effects (edited as a draft; one undo snapshot per gesture)
+    const float used = f.used() + 20;
+    if (std::abs(stored - used) > .5f) {stored = used;g().requestRedraw(0);}
+    g().endScroll();
+}
+
+void AppShell::builtinEqPanel(Form &f, std::size_t bus, bool editable) {
+    const auto &t = g().theme();
+    auto &dl = g().dl();
     auto fx = document_.mixer[bus];
     bool fxEdited = false;
     std::optional<bool> finishEqTake;
-    f.heading("EQ");
     const bool recordingEq = pluginTake_ && eqTakeBus_ == bus;
     if (recordingEq) {
         if (f.button(L("Keep automation take"), gui::ButtonStyle::Accent)) finishEqTake = true;
@@ -331,14 +603,21 @@ void AppShell::mixerInsertPanel(Rect area) {
         if (f.button(L("Record EQ controls"))) {try {startEqAutomationTake(bus);} catch (const std::exception &e) {status_ = e.what();}}
         f.popDisabled();
     }
-    f.pushDisabled(recordingEq);
-    fxEdited |= f.checkbox(L("EQ enabled"), fx.eqEnabled);
+    f.pushDisabled(recordingEq || !editable);
+    fxEdited |= f.checkbox(L("EQ enabled"), fx.eqEnabled, MixerStrip{}.eqEnabled);
+    f.sameLine();
+    f.pushDisabled(fx.eqBandCount >= maxEqBands);
+    if (f.button(L("Add EQ band"))) {
+        ++fx.eqBandCount;
+        fxEdited = true;
+    }
+    f.popDisabled();
     f.popDisabled();
     auto eqDisplay = fx.eq;
     if (recordingEq)
-        for (std::size_t band = 0; band < 3; ++band) eqDisplay[band] = {eqTakeValues_[band * 3], eqTakeValues_[band * 3 + 1], eqTakeValues_[band * 3 + 2]};
-    if (fx.eqEnabled) {
-        const Rect graph = f.row(96);
+        for (std::size_t band = 0; band < fx.eqBandCount; ++band) eqDisplay[band] = {eqTakeValues_[band * 3], eqTakeValues_[band * 3 + 1], eqTakeValues_[band * 3 + 2]};
+    {
+        const Rect graph = f.row(142);
         dl.fill(graph, t.lcd);
         dl.stroke(graph, t.border);
         auto px = [&](double hz) {return graph.x + float(std::log(hz / 20) / std::log(1000.)) * graph.w;};
@@ -346,28 +625,32 @@ void AppShell::mixerInsertPanel(Rect area) {
         for (double hz : {100., 1000., 10000.}) dl.vline(std::floor(px(hz)), graph.y, graph.bottom(), t.lcdGhost);
         dl.hline(graph.x, graph.right(), std::floor(py(0)), t.lcdGhost);
         const double rate = device_ ? device_->sampleRate() : 48000;
+        g().pushClip(graph);
+        drawMixerSpectrum(g(), graph, engine_, rate);
+        g().label(graph.shrink(6, 1).takeTop(15), L("Mixer spectrum"), t.textDim, t.smallFont);
         std::vector<Vec2> curve;
         for (int i = 0; i < 128; ++i) {
             const double hz = 20 * std::pow(1000., i / 127.);
             double magnitude = 1;
             const std::complex<double> z = std::polar(1., -2 * std::numbers::pi * hz / rate);
-            for (auto &band : eqDisplay) {
+            for (const auto &band : std::span(eqDisplay).first(fx.eqEnabled ? fx.eqBandCount : 0u)) {
                 const double a = std::pow(10., band.gainDb / 40), w = 2 * std::numbers::pi * std::min(band.hz, rate * .45) / rate, alpha = std::sin(w) / (2 * band.q), c = std::cos(w);
                 magnitude *= std::abs(((1 + alpha * a) - 2 * c * z + (1 - alpha * a) * z * z) / ((1 + alpha / a) - 2 * c * z + (1 - alpha / a) * z * z));
             }
             curve.push_back({px(hz), std::clamp(py(20 * std::log10(std::max(magnitude, 1e-9))), graph.y, graph.bottom())});
         }
-        dl.polyline(curve.data(), curve.size(), t.lcdText, 2);
+        dl.polyline(curve.data(), curve.size(), fx.eqEnabled ? t.lcdText : t.textDim, 2);
         const auto mouse = g().mouse();
         int nearestBand = -1;
         float nearest = 16;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < int(fx.eqBandCount); ++i) {
             const Vec2 point{px(eqDisplay[std::size_t(i)].hz), py(eqDisplay[std::size_t(i)].gainDb)};
-            dl.circle(point, 4.5f, i == eqDragBand_ ? t.accent : t.clipColors[std::size_t(i)]);
+            if (fx.eqEnabled) dl.circle(point, 4.5f, i == eqDragBand_ ? t.accent : t.clipColors[std::size_t(i)]);
             const float distance = std::hypot(mouse.x - point.x, mouse.y - point.y);
             if (distance < nearest) {nearest = distance;nearestBand = i;}
         }
-        const auto press = g().behavior(g().id("eq-graph"), graph);
+        g().popClip();
+        const auto press = g().behavior(g().id("eq-graph"), graph, fx.eqEnabled && (editable || recordingEq));
         if (press.hovered) g().hint(L("Drag a band point: left/right frequency, up/down gain"));
         auto target = [&](EqParameter parameter) {return EqAutomationTarget{std::size_t(eqDragBus_), std::size_t(eqDragBand_), parameter};};
         if (press.pressed) {
@@ -388,7 +671,7 @@ void AppShell::mixerInsertPanel(Rect area) {
         }
     }
     std::optional<EqAutomationTarget> selectEq;
-    for (int band = 0; band < 3; ++band) {
+    for (int band = 0; band < int(fx.eqBandCount); ++band) {
         gui::Gui::Scope scope(g(), std::uint64_t(band) + 7000);
         const Rect row = f.row(46);
         g().label({row.x, row.y, 40, 14}, "EQ " + std::to_string(band + 1), t.clipColors[std::size_t(band)], t.smallFont);
@@ -402,7 +685,12 @@ void AppShell::mixerInsertPanel(Rect area) {
             double value = recordingEq ? eqTakeValues_[id] : manual;
             const Rect box{row.x + float(c) * (w + 2), row.y + 16, w - 22, 22};
             const EqAutomationTarget eqTarget{bus, std::size_t(band), control.parameter};
-            const bool edited = g().number(control.key, box, value, control.lo, control.hi, control.step, control.format);
+            bool automate = false;
+            const auto defaults = MixerStrip{}.eq[std::size_t(band)];
+            const double defaultValue = control.parameter == EqParameter::Frequency ? defaults.hz :
+                control.parameter == EqParameter::GainDb ? defaults.gainDb : defaults.q;
+            const bool edited = g().number(control.key, box, value, control.lo, control.hi, control.step, control.format,
+                editable || recordingEq, {}, {recordingEq ? std::nullopt : std::optional<double>{defaultValue}, editable && !recordingEq ? &automate : nullptr});
             if (g().activated(control.key)) captureEqAutomation(eqTarget, PluginEditKind::Begin);
             if (edited) {
                 if (recordingEq) captureEqAutomation(eqTarget, PluginEditKind::Value, value);
@@ -410,43 +698,16 @@ void AppShell::mixerInsertPanel(Rect area) {
             }
             if (g().deactivated(control.key)) captureEqAutomation(eqTarget, PluginEditKind::End);
             const std::string automateKey = std::string("automate-") + control.key;
-            if (g().iconButton(automateKey, gui::Icon::Automation, {box.right() + 1, box.y + 1, 20, 20}, false, L("Automate"))) selectEq = eqTarget;
+            if (g().iconButton(automateKey, gui::Icon::Automation, {box.right() + 1, box.y + 1, 20, 20}, false, L("Automate"), editable) || automate) selectEq = eqTarget;
         }
     }
-    f.heading(L("Compressor"));
-    fxEdited |= f.checkbox(L("Compressor"), fx.compressorEnabled);
-    fxEdited |= f.slider(L("Threshold"), fx.thresholdDb, -60, 0, "%.1f dB");
-    fxEdited |= f.slider(L("Ratio"), fx.ratio, 1, 20, "%.1f:1");
-    {
-        std::vector<std::string> sources{L("Self (no external input)")};
-        for (int i = 1; i < int(document_.mixer.size()); ++i) sources.push_back(std::string(L("Insert")) + " " + std::to_string(i));
-        int index = std::max(0, fx.sidechain);
-        if (f.combo(L("Sidechain insert"), index, sources)) {fx.sidechain = index == 0 ? -1 : index;fxEdited = true;}
-    }
-    fxEdited |= f.number(L("Attack"), fx.attackMs, .1, 2000, .1, "%.1f", "ms");
-    fxEdited |= f.number(L("Release"), fx.releaseMs, 1, 10000, 1, "%.0f", "ms");
-    {
-        const double reduction = engine_.gainReduction(bus);
-        char text[32];
-        std::snprintf(text, sizeof(text), "GR %.1f dB", reduction);
-        f.progress(float(std::clamp(std::abs(reduction) / 24., 0., 1.)), text);
-    }
-    f.heading(L("Stereo delay"));
-    fxEdited |= f.checkbox(L("Stereo delay"), fx.delayEnabled);
-    fxEdited |= f.number(L("Delay time"), fx.delayMs, 1, 2000, 1, "%.0f", "ms");
-    if (f.smallButton("1/8")) {fx.delayMs = std::clamp(30000 / document_.bpm, 1., 2000.);fxEdited = true;}
-    f.sameLine();
-    if (f.smallButton("1/4")) {fx.delayMs = std::clamp(60000 / document_.bpm, 1., 2000.);fxEdited = true;}
-    fxEdited |= f.slider(L("Feedback"), fx.delayFeedback, 0, .95, "%.2f");
-    fxEdited |= f.slider(L("Wet mix"), fx.delayMix, 0, 1, "%.2f");
-    if (fxEdited) {
-        if (!mixBefore_) mixBefore_ = document_;
-        document_.mixer[bus] = std::move(fx);
+    if(fxEdited) {
+        if(!mixBefore_)mixBefore_ = document_;
+        document_.mixer[bus].eq = fx.eq;
+        document_.mixer[bus].eqBandCount = fx.eqBandCount;
+        document_.mixer[bus].eqEnabled = fx.eqEnabled;
         mixEdited_ = true;
     }
-    const float used = f.used() + 20;
-    if (std::abs(stored - used) > .5f) {stored = used;g().requestRedraw(0);}
-    g().endScroll();
     if (finishEqTake) finishPluginAutomationTake(*finishEqTake);
     if (selectEq) {try {selectEqAutomation(*selectEq);} catch (const std::exception &e) {status_ = e.what();}}
 }

@@ -116,7 +116,7 @@ void AppShell::spectralMaskPanel(){
         if(f->button(L("Redo"))){restoreHistory(true);spectralMaskWork_.reset();g().requestRedraw(0);endDialog("spectral-mask",f,700);return;}f->sameLine();
         if(f->button(L("Clear whole mask"))){std::fill(mask.gain.begin(),mask.gain.end(),0);commitSpectralMask();}
         f->separator();
-        if(f->button(L("Preview mask"),gui::ButtonStyle::Accent)){const auto directory=user_/"media"/"spectral-previews";std::filesystem::create_directories(directory);spectralMaskPreviewPending_=true;try{startSpectralRender(directory/(newId()+".wav"));}catch(...){spectralMaskPreviewPending_=false;throw;}}f->sameLine();
+        if(f->button(L("Preview mask"),gui::ButtonStyle::Accent)){const auto directory=storageDirectory(StorageLocation::Media)/"spectral-previews";std::filesystem::create_directories(directory);spectralMaskPreviewPending_=true;try{startSpectralRender(directory/(newId()+".wav"));}catch(...){spectralMaskPreviewPending_=false;throw;}}f->sameLine();
         if(f->button(L("Export mask WAV...")))requestFile(FileDialogKind::SpectralWav,[this](const std::filesystem::path &path){spectralMaskPreviewPending_=false;try{startSpectralRender(path);}catch(const std::exception &e){spectrumError_=e.what();}});
         f->sameLine();if(f->button(L("Save project...")))saveProjectAs();f->popDisabled();
         if(busy){f->text(L("Resynthesizing in background..."),theme.accent);if(f->button(L("Cancel mask render")))spectralCancel_=true;}

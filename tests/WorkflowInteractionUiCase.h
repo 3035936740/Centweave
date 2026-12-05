@@ -8,10 +8,13 @@ if(test=="workflow-interactions"){
         std::vector<float> source(48000);for(unsigned i=0;i<source.size();++i)source[i]=float(.2*std::sin(2*3.141592653589793*431*i/48000));
         const auto written=sf_writef_float(f,source.data(),48000);const auto closed=sf_close(f);require(written==48000 && !closed,"Interaction sample write failed");}
     std::ofstream(folder/"broken.wav")<<"broken";
-    auto hitText=[&](std::string_view text,gui::Rect region){
+    auto hitText=[&](std::string_view text,gui::Rect region,
+                     const std::source_location where=std::source_location::current()){
         std::optional<gui::Rect> found;
         for(const auto *list:gui.drawOrder())for(const auto &c:list->commands())if(c.type==gui::DrawCmd::Text && std::string_view(list->textData()).substr(c.offset,c.count)==text){const auto visible=c.rect.intersect(c.clip).intersect(region);if(!visible.empty())found=visible;}
-        if(!found)throw std::runtime_error("Missing interaction text: "+std::string(text));return *found;
+        if(!found)throw std::runtime_error("Missing interaction text: "+std::string(text)+
+            " at line "+std::to_string(where.line())+" ("+std::to_string(int(width))+"x"+std::to_string(int(height))+")");
+        return *found;
     };
     auto point=[](gui::Rect r){return gui::Vec2{r.cx(),r.cy()};};
     auto hintPoint=[&](std::string_view hint,gui::Rect region){
@@ -51,7 +54,7 @@ if(test=="workflow-interactions"){
         click(point(hitText("tone.wav",all)));require(app.selectedAsset_==tone,"Browser selection failed");
         click(point(hitText("subfolder",all)),2);require(app.browserDirectory_==folder/"subfolder" && app.selectedAsset_.empty(),"Folder navigation kept a stale selected asset");
         click(hintPoint(localized("Up",language),{0,app.workspace_.y,app.browserWidth_,60}));frame();
-        click(point(hitText("tone.wav",all)));click(point(hitText(localized("Search WAV / SF2",language),all)),2);
+        click(point(hitText("tone.wav",all)));click(point(hitText(localized("Search files and folders",language),all)),2);
         gui::Input query;query.text="no-match";frame(query);require(gui.keyboardCaptured() && app.selectedAsset_.empty(),"Browser filtering kept a hidden selected asset");
         key(gui::Key::Space);key(gui::Key::Z,gui::ModCtrl);require(!app.playing_ && app.document_==beforeFiltering,"Browser text editing leaked transport/undo shortcuts");key(gui::Key::Escape);frame();frame();
         key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Undo did not recover after Browser text focus");key(gui::Key::Y,gui::ModCtrl);require(app.document_==beforeFiltering,"Redo did not recover after Browser text focus");key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Browser focus fixture restore failed");
@@ -78,9 +81,23 @@ if(test=="workflow-interactions"){
             }
             const auto before=app.document_;gesture(point(hitText("tone.wav",all)),destination);
             const auto affected=target==4?before.channels.size():target==0 || target==3 || target==5?1u:0u;
+            const auto expectedScore=[&]{
+                const auto &after=app.document_;
+                if(target!=4)return after.patterns==before.patterns && after.clips==before.clips;
+                if(after.patterns.size()!=before.patterns.size()+1 || after.clips.size()!=before.clips.size()+1 ||
+                   !std::equal(before.patterns.begin(),before.patterns.end(),after.patterns.begin()) ||
+                   !std::equal(before.clips.begin(),before.clips.end(),after.clips.begin()))return false;
+                const auto &clip=after.clips.back();
+                return clip.audioSource && clip.channelId==after.channels.back().id && clip.start==Beat{} &&
+                    clip.patternId==after.patterns.back().id && after.patterns.back().arrangementOnly;
+            };
             require(app.document_.channels[affected].kind=="sampler" && app.document_.channels[affected].asset==pathToUtf8(tone),"Actual file drop missed its channel/roll target");
-            require(app.document_.patterns==before.patterns && app.document_.channels.size()==before.channels.size()+(target==4),"File replacement changed notes or the wrong track count");
+            require(expectedScore() && app.document_.channels.size()==before.channels.size()+(target==4),"Asset drop changed the wrong track or arrangement content");
             historyRoundTrip(before,app.document_);
+            if(target==4){
+                show("rack");
+                destination=point(hitText(localized("Add instrument  |  drop WAV / SF2 here",language),app.rackWin_.rect));
+            }
             // The SF2 and sampler forms have different heights, so auto-sizing
             // can move the floating window after an undo/redo.
             if (target==5) destination=point(app.channelSettingsDropRect_);
@@ -89,7 +106,7 @@ if(test=="workflow-interactions"){
             frame(nativeDrop);frame();
             require(app.document_.channels.size()==before.channels.size()+(target==4) &&
                     app.document_.channels.at(affected).asset==pathToUtf8(tone) &&
-                    app.document_.patterns==before.patterns,
+                    expectedScore(),
                     ("OS drop dispatch diverged from Browser drag at target "+std::to_string(target)).c_str());
             lastDrop=app.document_;
             historyRoundTrip(before,lastDrop);
@@ -132,7 +149,7 @@ if(test=="workflow-interactions"){
         // A file removed after enumeration must fail atomically, preserving redo.
         const auto backup=folder/"tone-backup.bin";std::filesystem::copy_file(tone,backup,std::filesystem::copy_options::overwrite_existing);std::filesystem::remove(tone);
         gesture(point(hitText("tone.wav",all)),{app.rollDropRect_.x+130,app.rollDropRect_.y+65});
-        require(app.document_==original && app.status_=="Select an existing WAV or SF2 file","Missing dropped file changed project or omitted feedback");
+        require(app.document_==original && app.status_==app.L("Select an existing audio or SF2 file"),"Missing dropped file changed project or omitted feedback");
         std::filesystem::copy_file(backup,tone,std::filesystem::copy_options::overwrite_existing);
         key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==lastDrop,"Failed drop erased the last valid redo");key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Failed drop changed the undo boundary");
         const auto pitch=describePitch(431,app.document_.referenceHz,app.flatNames_).name;
@@ -144,7 +161,10 @@ if(test=="workflow-interactions"){
         keyAt(gui::Key::V,{app.rollDropRect_.x+70+4*app.beatWidth_,from.y},gui::ModCtrl);require(app.document_.patterns[0].notes.size()==2 && app.document_.patterns[0].notes.back().pitch==original.patterns[0].notes[0].pitch,"Roll paste quantized or lost the note");historyRoundTrip(original,app.document_);
         from=point(hitText(pitch,app.rollDropRect_));click(from);keyAt(gui::Key::Delete,from);require(app.document_.patterns[0].notes.empty(),"Roll delete missed selected note");historyRoundTrip(original,app.document_);
         from=point(hitText(pitch,app.rollDropRect_));click(from);
-        keyAt(gui::Key::Delete,{80,app.workspace_.y+100});require(app.document_==original,"Browser pointer routed Delete to the roll");
+        for(const auto deleteKey:{gui::Key::Delete,gui::Key::Backspace}){
+            keyAt(deleteKey,{80,app.workspace_.y+100});
+            require(app.document_==original,"Browser pointer routed a delete key to the roll");
+        }
         app.mixerWin_.open=true;app.mixerWin_.rect=app.rollWin_.rect;gui.bringToFront("mixer");frame();frame();
         keyAt(gui::Key::Delete,{app.mixerWin_.rect.x+140,app.mixerWin_.rect.y+140});require(app.document_==original,"Foreground Mixer routed Delete to the covered roll");
         app.mixerWin_.open=false;gui.bringToFront("roll");frame();frame();
@@ -164,6 +184,13 @@ if(test=="workflow-interactions"){
                 gui::Input press;press.mouse=point(hitText(describePitch(hz,app.document_.referenceHz,app.flatNames_).name,app.rollDropRect_));
                 frame(press);press.buttons[0]=true;press.presses[0]=1;frame(press);
                 require(app.keyboardId_ && app.keyboardHz_==hz,"Roll audition rounded a stored pitch");
+                press.presses[0]=0;
+                const auto readyBy=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+                while(!app.keyboardSf2PendingChannel_.empty() && std::chrono::steady_clock::now()<readyBy){
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    frame(press);
+                }
+                require(app.keyboardId_ && app.auditioning_,"SoundFont did not start the queued roll audition");
                 std::vector<float> samples(24000*2);
                 app.auditionEngine_.process(samples.data(),24000);
                 int best=0;double bestScore=-2;
@@ -188,11 +215,37 @@ if(test=="workflow-interactions"){
             app.lowMidi_=63;app.highMidi_=75;frame();frame();
         }
         // Playlist: selecting/seeking is non-destructive; moving/resizing/deleting each undo once.
-        show("playlist");app.playlistFirstBeat_=0;app.playlistBeatWidth_=40;frame();frame();
+        show("playlist");app.trackOffset_=0;app.playlistFirstBeat_=0;app.playlistBeatWidth_=40;frame();frame();
         from=point(hitText("Interaction phrase",app.playlistDropRect_));click(from);require(app.clipSelection_==original.clips[0].id && app.document_==original,"Clip selection changed music");
         gesture(from,{from.x+app.playlistBeatWidth_,from.y});require(app.document_.clips[0].start==Beat(2),"Clip drag failed");historyRoundTrip(original,app.document_);
         from={app.playlistDropRect_.x+5*app.playlistBeatWidth_-3,from.y};gesture(from,{from.x+app.playlistBeatWidth_,from.y});require(app.document_.clips[0].length==Beat(5),"Clip edge resize failed");historyRoundTrip(original,app.document_);
         from=point(hitText("Interaction phrase",app.playlistDropRect_));gesture(from,from,0,1);require(app.document_.clips.empty(),"Clip right delete failed");historyRoundTrip(original,app.document_);
+        click({app.playlistDropRect_.x+6*app.playlistBeatWidth_, app.playlistDropRect_.y+app.playlistRowHeight_+12});
+        require(app.document_.patterns==original.patterns && app.document_.clips.size()==2 &&
+                app.document_.clips.back().patternId==original.patterns.front().id && app.document_.clips.back().channelScoped &&
+                app.document_.clips.back().channelId==original.channels[1].id,"Playlist placement created a Pattern or ignored its target track");
+        auto shared=app.document_;
+        shared.clips.front().channelScoped=true;
+        auto noteB=shared.patterns.front().notes.front();noteB.id=newId();noteB.channelId=shared.channels[1].id;
+        shared.patterns.front().notes.push_back(noteB);
+        shared.patterns.front().midiControls={{newId(),Beat{},shared.channels[0].id,0,7,70,false},
+                                             {newId(),Beat{},shared.channels[1].id,0,7,80,false}};
+        const auto plan=compilePlayback(shared,48000);
+        for(std::size_t channel=0;channel<2;++channel) {
+            require(std::ranges::count_if(plan.events,[&](const auto &event){return event.on && event.channel==channel;})==1,
+                    "A shared Pattern played the other track's note");
+            require(std::ranges::count_if(plan.midiEvents,[&](const auto &event){return event.kind==0 && event.channel==channel && event.controller==7;})==1 &&
+                    std::ranges::any_of(plan.midiEvents,[&](const auto &event){return event.kind==0 && event.channel==channel && event.controller==7 && event.value==70+10*channel;}),
+                    "A shared Pattern replayed the other track's MIDI controller");
+        }
+        historyRoundTrip(original,app.document_);
+        app.importAudioClip(tone,8,0);
+        require(app.document_.patterns.size()==2 && app.document_.patterns.front()==original.patterns.front() &&
+                app.document_.patterns.back().arrangementOnly && app.document_.clips.back().audioSource,
+                "Audio import did not keep its source out of the reusable Pattern list");
+        const auto sources=output/("workflow-pattern-sources-"+std::to_string(cases)+".cwv");
+        saveProject(app.document_,sources);require(loadProject(sources)==app.document_,"Audio source metadata did not roundtrip");
+        historyRoundTrip(original,app.document_);
         shot(("workflow-playlist-"+std::to_string(cases)).c_str());
         if(!cases){
             app.history_=History{};app.document_.bpm=120;app.document_.tempo.clear();
@@ -313,6 +366,24 @@ if(test=="workflow-interactions"){
         show("rack");click(point(app.trackDropRects_.at(1)));require(app.channelIndex_==1 && app.document_==original,"Track selection changed music");
         const auto gain=hintPoint(localized("Channel gain",language),{app.rackWin_.rect.x,app.trackDropRects_[1].y-4,app.rackWin_.rect.w,64});gesture(gain,{gain.x,gain.y-24});require(app.document_.channels[1].gain!=original.channels[1].gain && app.document_.patterns==original.patterns,"Rack gain drag changed notes or did nothing");historyRoundTrip(original,app.document_);
         gesture(point(app.trackDropRects_.at(1)),point(app.trackDropRects_.at(1)),0,1);click(point(hitText(localized("Delete instrument track",language),all)));require(app.document_.channels.size()==1 && app.document_.patterns==original.patterns,"Track menu deletion changed unrelated notes");historyRoundTrip(original,app.document_);
+        auto openPatternOptions=[&]{click(hintPoint(localized("Pattern options",language),app.rackWin_.rect.takeTop(65)));};
+        openPatternOptions();click(point(hitText(localized("New pattern...",language),all)));
+        click(point(hitText(localized("Create",language),all)));
+        require(app.document_.patterns.size()==2 && !app.document_.patterns.back().arrangementOnly,"New pattern did not create a reusable Pattern");
+        const auto created=app.document_;
+        historyRoundTrip(original,created);key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        app.patternIndex_=1;frame();
+        openPatternOptions();click(point(hitText(localized("Rename pattern...",language),all)));
+        key(gui::Key::A,gui::ModCtrl);gui::Input rename;rename.text="Second phrase";frame(rename);
+        click(point(hitText(localized("Rename",language),all)));
+        require(app.document_.patterns.back().name=="Second phrase" && app.document_.patterns.back().id==created.patterns.back().id,
+                "Rename lost Pattern identity or ignored the new name");
+        const auto renamed=app.document_;
+        historyRoundTrip(created,renamed);key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        openPatternOptions();click(point(hitText(localized("Delete selected pattern...",language),all)));
+        click(point(hitText(localized("Delete pattern",language),all)));
+        require(app.document_==original,"Deleting the selected Pattern changed unrelated music");
+        historyRoundTrip(renamed,original);key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
         shot(("workflow-rack-"+std::to_string(cases)).c_str());
         // Mixer strip selection, pan gesture and dB typing share global undo.
         show("mixer");app.mixerDetails_=false;app.mixerScroll_=0;app.dialogScroll_["mixer-strips"]=0;frame();frame();
@@ -325,9 +396,11 @@ if(test=="workflow-interactions"){
         std::array<float,1024> audio{};app.auditionEngine_.process(audio.data(),512);require(std::any_of(audio.begin(),audio.end(),[](float x){return std::abs(x)>1e-5f;}),"Browser preview produced silence");
         for(unsigned i=0;i<1500 && !app.auditionEngine_.finished();++i)app.auditionEngine_.process(audio.data(),512);frame();frame();require(!app.auditioning_ && app.status_=="Preview finished. Project notes unchanged.","Preview completion retained active feedback");
         click(point(hitText(localized("Preview",language),all)));click(hintPoint(localized("Stop",language),{0,24,width,104}));require(!app.auditioning_ && app.status_=="Stopped. Space plays from the selected position.","Stop retained active Browser preview feedback");
-        click(point(hitText(localized("Preview",language),all)));click(point(hitText("broken.wav",all)));click(point(hitText(localized("Preview",language),all)));require(!app.auditioning_ && app.document_==original && !app.status_.empty() && !app.status_.starts_with("Previewing"),"Bad preview retained active state or changed music");
-        hitText(localized("Cannot inspect audio file",language),all);
+        click(point(hitText(localized("Preview",language),all)));click(point(hitText("broken.wav",all)));click(point(hitText(localized("Preview",language),all)));
+        require(!app.auditioning_ && app.document_==original && app.status_=="Cannot open sample source audio",
+                ("Bad preview retained active state or reported the wrong error: "+app.status_).c_str());
+        hitText(localized("Cannot open sample source audio",language),all);
         app.saveTo(output/("workflow-"+std::to_string(cases)+".cwv"));require(loadProject(output/("workflow-"+std::to_string(cases)+".cwv"))==original,"Workflow project roundtrip changed data");shot(("workflow-final-"+std::to_string(cases)).c_str());++cases;
     }
-    std::cout<<"PASS workflow interactions: "<<cases<<" sizes, Browser navigation/filter/error/preview, 5 asset-drop targets, missing file atomicity, roll/clip edits, Cubes track controls/deletion, Mixer gestures/numeric focus and exact undo/redo/save\n";return 0;
+    std::cout<<"PASS workflow interactions: "<<cases<<" sizes, Browser navigation/filter/error/preview, 6 asset-drop targets, missing file atomicity, roll/clip edits, Cubes track controls/deletion, Pattern creation/rename/deletion, Mixer gestures/numeric focus and exact undo/redo/save\n";return 0;
 }

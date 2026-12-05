@@ -7,6 +7,27 @@ namespace {
 constexpr Id noLayer = ~Id(0);
 constexpr float titleHeight = 22, popupPadding = 3, popupMaxHeight = 440;
 constexpr int zModal = 1000000, zPopup = 2000000, zOverlay = 3000000;
+struct BubbleMotion {float x, size, speed, phase;};
+
+void drawRisingBubbles(DrawList &d, Rect area, const SkinTexture &texture, std::span<const BubbleMotion> bubbles,
+                       double time, float riseSpeed, float sizeUnit, float phaseOffset = 0) {
+    if (!texture.image || area.empty()) return;
+    const double animationTime = riseSpeed > 0 ? std::floor(time * 24) / 24 : 0.;
+    d.pushClip(area);
+    for (const auto &bubble : bubbles) {
+        const float size = sizeUnit * bubble.size;
+        const double distance = area.h + size;
+        const double phase = bubble.phase + phaseOffset;
+        const float progress = float(std::fmod(animationTime * riseSpeed * bubble.speed / distance + phase, 1.0));
+        const float drift = size * .14f * float(std::sin(animationTime * .64 + phase * 11));
+        const float x = area.x + bubble.x * area.w + drift - size * .5f;
+        const float y = area.bottom() - progress * (area.h + size);
+        const float fade = std::min({1.f, progress * 10, (1 - progress) * 10});
+        d.texture({x, y, size, size}, texture.image, texture.opacity * fade);
+    }
+    d.popClip();
+}
+
 Id mixId(Id seed, const void *data, std::size_t n) {
     std::uint64_t h = seed ^ 0x9e3779b97f4a7c15ull;
     const auto *p = static_cast<const unsigned char *>(data);
@@ -25,7 +46,7 @@ struct Gui::Layer {
     bool visibleLastFrame = false;
     Rect content;
     Vec2 grab{};
-    Rect startRect{};
+    Rect startRect{}, modalRect{};
     bool clipPushed = false;
 };
 struct Gui::PopupState {
@@ -58,6 +79,20 @@ Gui::Layer &Gui::layer(Id id, int kind) {
 }
 Gui::Layer &Gui::current() const {return *stack_.back();}
 DrawList &Gui::dl() {return current().list;}
+
+void Gui::drawDesktopBubbles(Rect area) {
+    const auto &glass = theme_.windowGlass;
+    const auto &texture = theme_.skin[std::size_t(SkinSurface::GlassDecoration)];
+    if (glass.riseSpeed <= 0 || !texture.image || texture.opacity <= 0 || area.empty()) return;
+    constexpr BubbleMotion bubbles[]{
+        {.07f, .65f, .87f, .25f}, {.17f, 1.f, .78f, .69f}, {.27f, .43f, 1.2f, .17f},
+        {.39f, .92f, .81f, .85f}, {.52f, .64f, 1.f, .44f}, {.64f, 1.2f, .74f, .36f},
+        {.80f, .72f, 1.1f, .57f}, {.92f, 1.05f, .94f, .20f}, {.97f, .46f, 1.3f, .78f},
+    };
+    const float size = std::clamp(std::min(area.w, area.h) * .16f, 36.f, 150.f);
+    drawRisingBubbles(dl(), area, texture, bubbles, time_, glass.riseSpeed, size);
+    requestRedraw(1. / 24);
+}
 
 void Gui::cancelPointerCapture() noexcept {
     active_=0;
@@ -100,6 +135,14 @@ void Gui::beginFrame(const Input &input, float width, float height, double secon
         if(l->kind == Layer::Overlay)continue;
         if(l->hit.contains(input_.mouse)) {hoveredLayer_ = l->z >= modalZ ? l->id : noLayer;break;}
     }
+    enterButton_ = 0;
+    for(auto button = enterButtons_.rbegin(); button != enterButtons_.rend(); ++button) {
+        if(button->layer == hoveredLayer_ && button->hit.contains(input_.mouse)) {
+            if(key(Key::Enter, ModNone, false))enterButton_ = button->control;
+            break;
+        }
+    }
+    enterButtons_.clear();
     // A press outside the open popup chain closes the popups above the press.
     closedByPress_ = 0;
     if(!openPopups_.empty() && (pressed(0) || pressed(1) || pressed(2))) {
@@ -128,7 +171,7 @@ void Gui::endFrame() {
     if(focused_ && !focusSeen_)focused_ = 0;
     focusSeen_ = false;
     if(released(0) && dragActive_) {dragActive_ = false;dragType_.clear();}
-    if(dragActive_) {
+    if(dragActive_ && !dragLabel_.empty()) {
         auto &overlay = layer(0xd4a6, Layer::Overlay);
         overlay.frame = frame_;overlay.z = zOverlay + 1;overlay.rect = {};
         const float w = font_.measure(dragLabel_, theme_.smallFont) + 16;
@@ -137,8 +180,8 @@ void Gui::endFrame() {
         overlay.list.roundFill(r, 3, theme_.menu);
         overlay.list.roundStroke(r, 3, theme_.accent);
         overlay.list.textIn(font_, r.shrink(8, 0), dragLabel_, theme_.menuText, theme_.smallFont);
-        requestRedraw(0);
     }
+    if(dragActive_)requestRedraw(0);
     // Popups whose owner stopped drawing them are closed.
     openPopups_.erase(std::remove_if(openPopups_.begin(), openPopups_.end(), [&](Id id) {
         auto found = popups_.find(id);
@@ -206,8 +249,14 @@ bool Gui::key(Key k, unsigned mods, bool allowRepeat) {
     return false;
 }
 bool Gui::keyDownAny(Key k) const {
-    for(const auto &e : input_.keys)if(e.key == k)return true;
+    for(const auto &e : input_.keys)if(e.key == k && !(k == Key::Enter && enterButton_ && !(e.mods & (ModCtrl | ModAlt | ModShift))))return true;
     return false;
+}
+bool Gui::buttonEnter(Id control, Rect rect, bool enabled) {
+    if(!enabled)return false;
+    const auto hit = rect.intersect(clip());
+    if(!hit.empty())enterButtons_.push_back({control, current().id, hit});
+    return enterButton_ == control && hoverable(hit);
 }
 bool Gui::layerHovered() const {return current().id == hoveredLayer_ && hoveredLayer_ != noLayer;}
 bool Gui::hoverable(const Rect &r) const {
@@ -254,8 +303,8 @@ void Gui::startDrag(std::string_view type, std::string payload, std::string labe
     dragType_.assign(type);dragPayload_ = std::move(payload);dragLabel_ = std::move(label);dragActive_ = true;
 }
 bool Gui::dragging(std::string_view type) const {return dragActive_ && (type.empty() || type == dragType_);}
-bool Gui::dropTarget(const Rect &r, std::string_view type, std::string *payload) {
-    if(!dragActive_ || type != dragType_ || !layerHovered() || !r.intersect(clip()).contains(input_.mouse))return false;
+bool Gui::dropTarget(const Rect &r, std::string_view type, std::string *payload, bool captured) {
+    if(!dragActive_ || type != dragType_ || (!captured && !hoverable(r)))return false;
     dl().roundStroke(r.shrink(1), 2, theme_.accent, 2);
     if(!released(0))return false;
     if(payload)*payload = dragPayload_;
@@ -272,12 +321,41 @@ void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool
         for(auto &other : layers_)if(other->kind == Layer::Window && other->visibleLastFrame && other->z > best) {best = other->z;bestId = other->id;}
         return bestId == l.id || l.kind == Layer::Modal;
     }();
-    d.fill({rect.x + 4, rect.y + 4, rect.w, rect.h}, t.shadow);
-    d.fill(rect, t.panel);
-    d.stroke(rect, t.border);
+    const auto pane = rect.shrink(1);
+    const auto &glass = t.windowGlass;
+    if (glass.blur > 0) {
+        d.blurBehind(pane, glass.blur);
+        d.fill({rect.right(), rect.y + 4, 4, rect.h - 4}, t.shadow);
+        d.fill({rect.x + 4, rect.bottom(), rect.w, 4}, t.shadow);
+        d.gradient(pane, withAlpha(t.panel, glass.tintOpacity), withAlpha(t.panel, glass.tintOpacity + .11f));
+        drawSkin(d, pane, t, SkinSurface::Panel);
+
+        const auto &decoration = t.skin[std::size_t(SkinSurface::GlassDecoration)];
+        if (decoration.image && decoration.opacity > 0) {
+            const float size = std::clamp(std::min(pane.w, pane.h) * .32f, 22.f, 128.f);
+            constexpr BubbleMotion bubbles[]{
+                {.92f, 1.f, .76f, .23f}, {.79f, .53f, 1.08f, .70f},
+            };
+            const float phase = float(l.id % 47) / 47.f;
+            const Rect content = flags & WindowNoTitle ? pane : pane.cutTop(titleHeight);
+            drawRisingBubbles(d, content, decoration, bubbles, time_, glass.riseSpeed, size, phase);
+        }
+
+        d.stroke(rect, t.border);
+        d.stroke(pane, withAlpha(t.borderLight, front ? .70f : .38f));
+    } else {
+        d.fill({rect.x + 4, rect.y + 4, rect.w, rect.h}, t.shadow);
+        d.fill(rect, t.panel);
+        drawSkin(d, pane, t, SkinSurface::Panel);
+        d.stroke(rect, t.border);
+    }
     if(flags & WindowNoTitle) {l.content = rect.shrink(1);return;}
     const Rect bar{rect.x + 1, rect.y + 1, rect.w - 2, titleHeight};
-    d.gradient(bar, front ? t.titleActiveTop : t.titleTop, front ? t.titleActiveBottom : t.titleBottom);
+    const auto titleTop = front ? t.titleActiveTop : t.titleTop;
+    const auto titleBottom = front ? t.titleActiveBottom : t.titleBottom;
+    d.gradient(bar, glass.blur > 0 ? withAlpha(titleTop, .78f) : titleTop,
+               glass.blur > 0 ? withAlpha(titleBottom, .83f) : titleBottom);
+    drawSkin(d, bar, t, SkinSurface::TitleBar);
     d.hline(bar.x, bar.right(), bar.bottom() - 1, t.border);
     d.hline(bar.x, bar.right(), bar.y, withAlpha(t.borderLight, front ? .45f : .25f));
     float textX = bar.x + 8;
@@ -311,26 +389,54 @@ bool Gui::beginWindow(std::string_view key, std::string_view title, Rect &rect, 
     rect.h = std::min(rect.h, std::max(80.f, height_));
     rect.x = std::clamp(rect.x, -rect.w + 80, std::max(0.f, width_ - 80));
     rect.y = std::clamp(rect.y, 0.f, std::max(0.f, height_ - titleHeight));
-    const Id moveId = mixId(wid, "move", 4), sizeId = mixId(wid, "size", 4);
-    const Rect bar{rect.x, rect.y, rect.w, titleHeight + 1};
-    if(!(flags & WindowNoMove) && !(flags & WindowNoTitle)) {
-        const Rect grab{bar.x, bar.y, bar.w - (open ? 24.f : 0.f), bar.h};
+    const Id moveId = mixId(wid, "move", 4);
+    if (!(flags & WindowNoResize)) {
+        constexpr float edge = 5, corner = 13;
+        struct Handle { Rect area; int horizontal, vertical; };
+        const Handle handles[]{
+            {{rect.x, rect.y, corner, edge}, -1, -1},
+            {{rect.right() - corner, rect.y, corner, edge}, 1, -1},
+            {{rect.x, rect.bottom() - corner, corner, corner}, -1, 1},
+            {{rect.right() - corner, rect.bottom() - corner, corner, corner}, 1, 1},
+            {{rect.x + corner, rect.y, rect.w - 2 * corner, edge}, 0, -1},
+            {{rect.x + corner, rect.bottom() - edge, rect.w - 2 * corner, edge}, 0, 1},
+            {{rect.x, rect.y + edge, edge, rect.h - corner - edge}, -1, 0},
+            {{rect.right() - edge, rect.y + 23, edge, std::max(0.f, rect.h - corner - 23)}, 1, 0}
+        };
+        for (std::size_t i = 0; i < std::size(handles); ++i) {
+            const auto &handle = handles[i];
+            const auto resizeId = id(std::uint64_t(0x74e51e + i));
+            const auto p = behavior(resizeId, handle.area);
+            if (p.pressed) { l.grab = input_.mouse; l.startRect = rect; }
+            if (p.hovered || p.held) {
+                const auto cursor = handle.horizontal && handle.vertical
+                    ? (handle.horizontal == handle.vertical ? Cursor::ResizeDiagonal : Cursor::ResizeDiagonalReverse)
+                    : handle.horizontal ? Cursor::ResizeH : Cursor::ResizeV;
+                setCursor(cursor);
+            }
+            if (!p.held) continue;
+            const auto start = l.startRect;
+            if (handle.horizontal) {
+                const float delta = float(handle.horizontal) * (input_.mouse.x - l.grab.x);
+                rect.w = std::round(std::clamp(start.w + delta, resizeMinimum.x, std::max(resizeMinimum.x, width_)));
+                if (handle.horizontal < 0) rect.x = start.right() - rect.w;
+            }
+            if (handle.vertical) {
+                const float delta = float(handle.vertical) * (input_.mouse.y - l.grab.y);
+                const float maxHeight = handle.vertical < 0 ? start.bottom() : height_ - start.y;
+                rect.h = std::round(std::clamp(start.h + delta, resizeMinimum.y, std::max(resizeMinimum.y, maxHeight)));
+                if (handle.vertical < 0) rect.y = start.bottom() - rect.h;
+            }
+        }
+    }
+    if (!(flags & WindowNoMove) && !(flags & WindowNoTitle)) {
+        const Rect grab{rect.x, rect.y, rect.w - (open ? 24.f : 0.f), titleHeight + 1};
         const auto p = behavior(moveId, grab);
         if(p.pressed) {l.grab = input_.mouse;l.startRect = rect;}
         if(active_ == moveId) {
             rect.x = std::round(l.startRect.x + input_.mouse.x - l.grab.x);
             rect.y = std::round(std::clamp(l.startRect.y + input_.mouse.y - l.grab.y, 0.f, std::max(0.f, height_ - titleHeight)));
             setCursor(Cursor::Move);
-        }
-    }
-    const Rect grip{rect.right() - 14, rect.bottom() - 14, 14, 14};
-    if(!(flags & WindowNoResize)) {
-        const auto p = behavior(sizeId, grip);
-        if(p.pressed) {l.grab = input_.mouse;l.startRect = rect;}
-        if(p.hovered || active_ == sizeId)setCursor(Cursor::ResizeDiagonal);
-        if(active_ == sizeId) {
-            rect.w = std::round(std::max(resizeMinimum.x, l.startRect.w + input_.mouse.x - l.grab.x));
-            rect.h = std::round(std::max(resizeMinimum.y, l.startRect.h + input_.mouse.y - l.grab.y));
         }
     }
     l.rect = rect;
@@ -355,11 +461,11 @@ void Gui::endWindow() {
 }
 Rect Gui::windowContent() const {return current().content;}
 void Gui::bringToFront(std::string_view key) {
-    auto &l = layer(id(key), Layer::Window);
+    auto &l = layer(mixId(idStack_.front(), key.data(), key.size()), Layer::Window);
     l.z = ++zCounter_;
 }
 bool Gui::isWindowFront(std::string_view key) const {
-    const Id wid = id(key);
+    const Id wid = mixId(idStack_.front(), key.data(), key.size());
     int best = -1;Id bestId = 0;
     for(auto &l : layers_)if(l->kind == Layer::Window && (l->frame == frame_ || l->visibleLastFrame) && l->z > best) {best = l->z;bestId = l->id;}
     return bestId == wid;
@@ -494,16 +600,42 @@ bool Gui::beginModal(std::string_view key, std::string_view title, float w, floa
     stack_.push_back(&l);
     idStack_.push_back(mid);
     if(open && !*open)return false;
-    if(focused_ && textFocusModal_!=mid && !l.visibleLastFrame && l.frame!=frame_)
-        unfocus();
-    // A window that reappears (dialog opened, panel toggled on) comes to the front.
-    if(l.frame + 1 < frame_)l.z = ++zCounter_;
-    l.frame = frame_;l.z = zModal + int(modalStack_.size());
+    const bool opening = !l.visibleLastFrame && l.frame != frame_;
+    if(focused_ && textFocusModal_ != mid && opening)unfocus();
+    l.frame = frame_;
+    l.z = zModal + int(modalStack_.size());
     modalStack_.push_back(mid);
-    w = std::min(w, width_ - 16);h = std::min(h, height_ - 16);
-    Rect rect{std::round((width_ - w) * .5f), std::round((height_ - h) * .5f), w, h};
+    w = std::min(w, std::max(1.f, width_ - 16));
+    h = std::min(h, std::max(1.f, height_ - 16));
+    auto &rect = l.modalRect;
+    if(opening)rect = {std::round((width_ - w) * .5f), std::round((height_ - h) * .5f), w, h};
+    rect.w = w;
+    rect.h = h;
+    const Rect handle{rect.x, rect.y, std::max(0.f, rect.w - (open ? 24.f : 0.f)), titleHeight};
+    const auto drag = behavior(id("modal-title"), handle);
+    if(drag.pressed) {
+        l.grab = input_.mouse;
+        l.startRect = rect;
+    }
+    if(drag.held || drag.released) {
+        rect.x = std::round(l.startRect.x + input_.mouse.x - l.grab.x);
+        rect.y = std::round(l.startRect.y + input_.mouse.y - l.grab.y);
+        setCursor(Cursor::Move);
+    }
+    rect.x = std::clamp(rect.x, 0.f, std::max(0.f, width_ - rect.w));
+    rect.y = std::clamp(rect.y, 0.f, std::max(0.f, height_ - titleHeight));
     l.rect = screen();
-    l.list.fill(screen(), withAlpha(0, theme_.dark ? .45f : .3f));
+    const auto shade = withAlpha(0, theme_.dark ? .45f : .3f);
+    if (theme_.windowGlass.blur > 0) {
+        // Dim the workspace around a modal, leaving the glass sample at its normal brightness.
+        const Rect view = screen();
+        l.list.fill(view.takeTop(rect.y), shade);
+        l.list.fill(view.cutTop(rect.bottom()), shade);
+        l.list.fill({view.x, rect.y, rect.x, rect.h}, shade);
+        l.list.fill({rect.right(), rect.y, view.right() - rect.right(), rect.h}, shade);
+    } else {
+        l.list.fill(screen(), shade);
+    }
     if(open && modalStack_.size() == 1 && openPopups_.empty() && focused_ == 0 && this->key(Key::Escape))*open = false;
     drawWindowFrame(l, title, WindowNoResize, open, rect, Icon::None);
     l.list.pushClip(l.content);

@@ -17,9 +17,17 @@
 #include <cstdlib>
 #endif
 namespace cw {
+namespace {
+SampleAsset prepareSamplerAsset(const std::filesystem::path &path,double rate,
+                                const SamplerSettings &settings,bool offline,SampleLoadMode mode){
+    auto sample=settings.tempoSync?prepareTempoSample(path,rate,settings):SampleAsset::loadForPlayback(path,offline,mode);
+    sample.applyProcessing(path,settings.processing);
+    return sample;
+}
+}
 SamplerInstrument::SamplerInstrument(const std::filesystem::path &path, double rate,
                                      const SamplerSettings &settings,bool offline,SampleLoadMode mode,const Document *timeline)
-    : sampleStorage_(std::make_shared<const SampleAsset>(settings.tempoSync?prepareTempoSample(path,rate,settings):SampleAsset::loadForPlayback(path,offline,mode))),
+    : sampleStorage_(std::make_shared<const SampleAsset>(prepareSamplerAsset(path,rate,settings,offline,mode))),
       sample_(*sampleStorage_), settings_(settings), sampleRate_(rate), fineTuneFactor_(std::exp2(settings.fineCents/1200)),
       newVoiceEnvelope_{settings.attack*rate,settings.decay*rate,settings.sustain,settings.release*rate} {
     validateSampler(settings_);
@@ -60,7 +68,7 @@ SamplerInstrument::SamplerInstrument(const std::filesystem::path &path, double r
         }
         // A prepared processor can cross between staging and playback owners.
         tempoTimeline_=TempoMap(*timeline);
-        const TempoWarpMap mapping(*timeline,rate,settings_.sourceBpm);
+        const TempoWarpMap mapping(*timeline,rate,settings_.sourceBpm,0,0,settings_.playbackRate);
         tempoIdentityMapping_=mapping.unitRate();
         warped_[0]=std::make_unique<TempoStretchVoice>(sampleStorage_,mapping,256,settings_.loop);
         for(unsigned i=1;i<settings_.tempoVoices;++i)warped_[i]=warped_[0]->unpreparedSibling();
@@ -163,19 +171,21 @@ void SamplerInstrument::prefetchPosition(double position,double step,bool wait) 
     }
 }
 double SamplerInstrument::historyPosition(const NotePlaybackHistory &history) const noexcept {
-    return (settings_.reverse?double(end_-1):double(first_))+history.sampleOffsetSeconds*sample_.sampleRate*(settings_.reverse?-1:1)+history.frequencySeconds*double(sample_.sampleRate)/settings_.rootHz*fineTuneFactor_*(settings_.reverse?-1:1);
+    const int direction=settings_.reverse?-1:1;
+    return (settings_.reverse?double(end_-1):double(first_))+history.sampleOffsetSeconds*sample_.sampleRate*direction+
+        history.frequencySeconds*double(sample_.sampleRate)/settings_.rootHz*fineTuneFactor_*settings_.playbackRate*direction;
 }
 void SamplerInstrument::prefetchNote(double hz,double seconds,bool wait){prefetchNoteWithHistory(hz,{seconds,hz*seconds},wait);}
 void SamplerInstrument::prefetchNoteWithHistory(double hz,const NotePlaybackHistory &history,bool wait){
     if(!sample_.stream || !std::isfinite(hz) || hz<=0 || !std::isfinite(history.seconds) || history.seconds<0 || !std::isfinite(history.frequencySeconds) || history.frequencySeconds<0 || !std::isfinite(history.sampleOffsetSeconds) || history.sampleOffsetSeconds<0 || history.sampleOffsetSeconds>86400)return;
-    const auto step=double(sample_.sampleRate)/sampleRate_*hz*fineTuneFactor_/settings_.rootHz*(settings_.reverse?-1:1);
+    const auto step=double(sample_.sampleRate)/sampleRate_*hz*fineTuneFactor_/settings_.rootHz*settings_.playbackRate*(settings_.reverse?-1:1);
     prefetchPosition(historyPosition(history),step,wait);
 }
 NoteReadiness SamplerInstrument::noteReadiness(double hz,double seconds) noexcept {return noteReadinessWithHistory(hz,{seconds,hz*seconds});}
 NoteReadiness SamplerInstrument::noteReadinessWithHistory(double hz,const NotePlaybackHistory &history) noexcept {
     if(!sample_.stream)return NoteReadiness::Ready;
     if(sample_.stream->failed() || !std::isfinite(history.seconds) || history.seconds<0 || !std::isfinite(history.frequencySeconds) || history.frequencySeconds<0 || !std::isfinite(history.sampleOffsetSeconds) || history.sampleOffsetSeconds<0 || history.sampleOffsetSeconds>86400)return NoteReadiness::Failed;
-    const auto step=double(sample_.sampleRate)/sampleRate_*hz*fineTuneFactor_/settings_.rootHz*(settings_.reverse?-1:1);
+    const auto step=double(sample_.sampleRate)/sampleRate_*hz*fineTuneFactor_/settings_.rootHz*settings_.playbackRate*(settings_.reverse?-1:1);
     return positionReadiness(historyPosition(history),step);
 }
 NoteReadiness SamplerInstrument::positionReadiness(double position,double step) const noexcept {
@@ -287,7 +297,7 @@ std::optional<double> SamplerInstrument::pitchStep(double hz) const noexcept {
     hz*=fineTuneFactor_;
     if(!std::isfinite(hz) || hz<=0 || hz>=sampleRate_/2)return {};
     if(settings_.tempoSync){const auto factor=hz/settings_.rootHz;if(factor<.25 || factor>4)return {};return factor;}
-    const auto step=double(sample_.sampleRate)/sampleRate_*hz/settings_.rootHz*(settings_.reverse?-1:1);
+    const auto step=double(sample_.sampleRate)/sampleRate_*hz/settings_.rootHz*settings_.playbackRate*(settings_.reverse?-1:1);
     if(!std::isfinite(step) || step==0 || (settings_.resamplingQuality && !SincVoice::supportsStep(step)))return {};
     return step;
 }
@@ -311,7 +321,10 @@ void SamplerInstrument::restoreEnvelope(Voice &v,double seconds) noexcept {
     else if(age-attack<decay){const auto at=age-attack;v.stage=Stage::Decay;v.envelopeFrame=std::uint64_t(at);v.envelope=at==0?1:1-(1-shape.sustain)*at/shape.decayFrames;}
     else{v.stage=Stage::Sustain;v.envelopeFrame=std::uint64_t(age-attack-decay);v.envelope=shape.sustain;}
 }
-double SamplerInstrument::voiceGain(Voice &v){if(v.editTailRemaining){const auto gain=v.editTailGain*double(v.editTailRemaining-1)/64;--v.editTailRemaining;if(!v.editTailRemaining)v.id=0;return v.lastGain=gain;}const auto target=envelope(v)*v.velocity;if(!v.editGainRemaining)return v.lastGain=target;const auto t=double(65-v.editGainRemaining)/64;--v.editGainRemaining;return v.lastGain=v.editGainFrom*(1-t)+target*t;}
+void SamplerInstrument::setNoteVolume(std::uint64_t id,double value){
+    if(auto *voice=editVoice(id))voice->noteVolume=value;
+}
+double SamplerInstrument::voiceGain(Voice &v){if(v.editTailRemaining){const auto gain=v.editTailGain*double(v.editTailRemaining-1)/64;--v.editTailRemaining;if(!v.editTailRemaining)v.id=0;return v.lastGain=gain;}const auto target=envelope(v)*v.velocity*v.noteVolume;if(!v.editGainRemaining)return v.lastGain=target;const auto t=double(65-v.editGainRemaining)/64;--v.editGainRemaining;return v.lastGain=v.editGainFrom*(1-t)+target*t;}
 const SamplerInstrument::Voice *SamplerInstrument::editVoice(std::uint64_t id) const noexcept {
     const Voice *result=nullptr;for(const auto &v:voices_)if(id && v.id==id && !v.editTail){if(!result || (result->stage==Stage::Release && v.stage!=Stage::Release) || ((result->stage==Stage::Release)==(v.stage==Stage::Release) && result->age<v.age))result=&v;}return result;
 }
@@ -460,7 +473,7 @@ void SamplerInstrument::mixTempoBlock(Voice &voice,TempoStretchVoice &source,flo
     if(voice.stage==Stage::Sustain && !voice.editTailRemaining && !voice.editGainRemaining){
         // No events can change envelope or CC inside this render segment.
         voice.envelope=voice.shape.sustain;
-        voice.lastGain=voice.envelope*voice.velocity;
+        voice.lastGain=voice.envelope*voice.velocity*voice.noteVolume;
         for(int i=0;i<count;++i)
             mixVoice(voice,output+2*i,input[2*i],input[2*i+1],voice.lastGain);
     }else for(int i=0;i<count && voice.id;++i){
@@ -517,7 +530,8 @@ void SamplerInstrument::renderInterleavedTempo(float *output,int frames) {
 #endif
 bool SamplerInstrument::sameTempoWorkspace(const SamplerInstrument &previous) const noexcept {
     return sample_.frames()==previous.sample_.frames() && tempoPcmSignature_==previous.tempoPcmSignature_ &&
-        settings_.sourceBpm==previous.settings_.sourceBpm && settings_.loop==previous.settings_.loop;
+        settings_.sourceBpm==previous.settings_.sourceBpm && settings_.playbackRate==previous.settings_.playbackRate &&
+        settings_.loop==previous.settings_.loop;
 }
 bool SamplerInstrument::sameTempoAuditionWorkspace(const SamplerInstrument &previous) const noexcept {
     return tempoTimeline_==previous.tempoTimeline_ && sameTempoWorkspace(previous);

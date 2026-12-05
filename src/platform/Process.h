@@ -33,6 +33,10 @@ class SharedLibrary {
     void *handle() const {return handle_;}
     void *symbol(const char *name) const;
     void reset();
+#ifdef _WIN32
+    // Retains the image until process exit for callbacks that outlive a plugin object.
+    bool pin() const noexcept;
+#endif
     // Looks up a symbol in a module that is already loaded by this process.
     static void *loadedSymbol(const std::filesystem::path &path, const char *name);
 

@@ -66,7 +66,7 @@ class PluginAutomationTake {
         }return result;
     }
     std::string parameterKey(std::uint32_t id) const {return eqBus_?eqAutomationKey({*eqBus_,id/3,static_cast<EqParameter>(id%3)}):"plugin:"+std::to_string(id);}
-    bool validValue(std::uint32_t id,double value) const {return eqBus_?id<9 && validEqAutomationValue(static_cast<EqParameter>(id%3),value):id!=UINT32_MAX && std::isfinite(value) && value>=0 && value<=1;}
+    bool validValue(std::uint32_t id,double value) const {return eqBus_?id<maxEqBands * 3 && validEqAutomationValue(static_cast<EqParameter>(id%3),value):id!=UINT32_MAX && std::isfinite(value) && value>=0 && value<=1;}
     AutomationWriteMode mode_;
     double start_,latest_,sampleRate_;
     TempoMap tempo_;

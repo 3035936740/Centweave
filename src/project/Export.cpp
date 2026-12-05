@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/Export.h"
+#include "core/ChannelSolo.h"
 #include "engine/AudioEngine.h"
 #include "core/MidiSysExProject.h"
 #include "core/ClipSourceWindow.h"
@@ -9,6 +10,7 @@
 #include "project/MidiReleaseMessages.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <fstream>
 #include <unordered_map>
 #include <map>
@@ -136,13 +138,13 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
                 [&](const auto &candidate){return candidate.id==clip.patternId;});
             const auto window=clipSourceWindow(clip);
             for(const auto &event:pattern->midiControls){
-                if(event.consumed || event.kind!=MidiControlKind::Controller ||
+                if(!clip.includesChannel(event.channelId) || event.consumed || event.kind!=MidiControlKind::Controller ||
                    (event.controller!=122 && event.controller<124) ||
                    !beatDifferenceLess(beatDifference(event.at,clip.sourceOffset),window))continue;
                 const auto &id=clip.channelId.empty()?event.channelId:clip.channelId;
                 const auto channel=std::find_if(d.channels.begin(),d.channels.end(),
                     [&](const auto &candidate){return candidate.id==id;});
-                if(!channel->muted && (!solo || channel->solo))return true;
+                if(!channelMutedByMix(channel->muted, channel->solo, solo))return true;
             }
         }
         return false;
@@ -168,14 +170,18 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     std::vector<Event> meta;
     auto addTempo = [&](double beat, double bpm) {
         Bytes data{0xff, 0x51, 3};
-        number(data, std::uint32_t(std::llround(60000000 / bpm)), 3);
+        const auto microseconds = std::llround(60000000 / bpm);
+        if(microseconds < 1 || microseconds > 0xffffff)
+            throw std::runtime_error("Tempo is outside the Standard MIDI File range");
+        number(data, std::uint32_t(microseconds), 3);
         meta.push_back({checkedTick(beat), std::move(data)});
     };
     addTempo(0, d.bpm);
-    for(std::size_t i=0;i<d.tempo.size();++i){
-        const auto &point=d.tempo[i];addTempo(point.at.value(),point.bpm);
-        if(point.linearToNext && i+1<d.tempo.size()){
-            const double end=d.tempo[i+1].at.value();
+    const auto tempoPoints = playbackTempoPoints(d);
+    for(std::size_t i=0;i<tempoPoints.size();++i){
+        const auto &point=tempoPoints[i];addTempo(point.at.value(),point.bpm);
+        if(tempoPointShape(point)!=AutomationShape::Hold && i+1<tempoPoints.size()){
+            const double end=tempoPoints[i+1].at.value();
             const auto startTick=std::uint64_t(std::llround(point.at.value()*960)),endTick=std::uint64_t(std::llround(end*960));
             if(endTick-startTick>1000000 || meta.size()+endTick-startTick>1000000)throw std::runtime_error("MIDI tempo ramp exceeds event capacity");
             // SMF has step tempo only. Per-tick integral averages preserve elapsed time at tick boundaries.
@@ -187,15 +193,22 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         }
     }
     meta.push_back({0, {0xff, 0x58, 4, 4, 2, 24, 8}});
-    for (auto &m : d.markers)
-        if (m.type == "meter") {
-            int exponent = 0;
-            for (int v = m.denominator; v > 1; v /= 2)
-                ++exponent;
-            meta.push_back(
-                {checkedTick(m.at.value()),
-                 {0xff, 0x58, 4, (unsigned char)m.numerator, (unsigned char)exponent, 24, 8}});
+    for (const auto &m : d.markers) {
+        if (m.type != "meter" || !m.arrangementGlobal()) continue;
+        const auto denominator = unsigned(m.denominator);
+        const auto at = checkedTick(m.at.value());
+        if (std::has_single_bit(denominator)) {
+            const auto exponent = static_cast<unsigned char>(std::countr_zero(denominator));
+            meta.push_back({at, {0xff, 0x58, 4, static_cast<unsigned char>(m.numerator), exponent, 24, 8}});
+        } else {
+            // SMF's time signature exponent cannot encode a non-power-of-two denominator.
+            const auto text = "Time signature: " + std::to_string(m.numerator) + "/" + std::to_string(m.denominator);
+            Bytes data{0xff, 0x06};
+            varlen(data, std::uint32_t(text.size()));
+            data.insert(data.end(), text.begin(), text.end());
+            meta.push_back({at, std::move(data)});
         }
+    }
     std::stable_sort(meta.begin(), meta.end(), [](auto &a, auto &b) { return a.tick < b.tick; });
     Bytes timing;
     std::uint32_t prior = 0;
@@ -223,7 +236,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     // audio. Keep dispatch indices intact, but do not allocate ports, negotiate
     // pitch ranges or emit controller contexts for inaudible instrument tracks.
     const bool channelSolo=std::any_of(d.channels.begin(),d.channels.end(),[](const auto &c){return c.solo;});
-    auto audible=[&](std::size_t channel){const auto &c=d.channels.at(channel);return !c.muted && (!channelSolo || c.solo);};
+    auto audible=[&](std::size_t channel){const auto &c=d.channels.at(channel);return !channelMutedByMix(c.muted, c.solo, channelSolo);};
     // Look ahead over each runtime note's complete rendered pitch trajectory.
     // A fixed base key/range avoids retuning another voice or changing range mid-note.
     struct Profile {double low=0,high=0;int key=0,range=1;};
@@ -399,6 +412,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
             continue;
         }
         const auto &e=plan.events[ref.index];
+        if(e.expression==3)continue; // MIDI preserves onset velocity.
         if(e.expression){
             if(auto found=voices.find(e.id);found!=voices.end()){
                 auto &v=found->second;
@@ -511,7 +525,7 @@ static Document projectMidiPreRoll(const Document &original,const std::set<std::
     if(lead>0){
         result.bpm=TempoMap(original).bpmAt(0);
         for(auto &point:result.tempo)point.at=shifted(point.at);
-        for(auto &marker:result.markers)marker.at=shifted(marker.at);
+        for(auto &marker:result.markers)if(marker.patternId.empty())marker.at=shifted(marker.at);
         for(auto &lane:result.automation)for(auto &point:lane.points)point.at=shifted(point.at);
         if(result.loopRange){
             result.loopStart=shifted(result.loopStart);
@@ -522,6 +536,7 @@ static Document projectMidiPreRoll(const Document &original,const std::set<std::
 }
 void exportMidi(const Document &original,const std::filesystem::path &path,MidiExportReport *report,
                 const std::atomic<bool> *cancel,bool audiblePreRoll){
+    if(auto projected=projectClipPlayback(original)){exportMidi(*projected,path,report,cancel,audiblePreRoll);return;}
     if(!audiblePreRoll){exportMidiOnce(original,path,report,cancel);return;}
     std::set<std::string> expanded;
     exportMidiOnce(original,path,report,cancel,&expanded);

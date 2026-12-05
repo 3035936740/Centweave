@@ -18,6 +18,7 @@ inline unsigned midiInputLeadFrames(unsigned nativeFrames,double nativeRate,doub
 }
 struct MidiMessage {
     unsigned status = 0, key = 0, value = 0;
+    bool isExpressionController() const noexcept {return (status&240)==176 && key==11;}
 };
 inline bool isMidiPitchSensitivityData(unsigned controller,unsigned msb,unsigned lsb) noexcept {
     return msb==0 && lsb==0 && (controller==6 || controller==38 || controller==96 || controller==97);
@@ -234,6 +235,9 @@ class MidiPerformance {
     unsigned voices() const {return count_;}
     static constexpr unsigned voiceCapacity() noexcept {return 128;}
     std::uint64_t rejectedNoteOns() const noexcept {return rejectedNoteOns_;}
+    double currentPitchBendCents(unsigned channel) const {
+        return channel<16?pitchValue(Key{.channel=channel}):0.;
+    }
     unsigned lowerZoneMembers() const {return zones_.lower;}
     unsigned upperZoneMembers() const {return zones_.upper;}
     unsigned controllerTargets(unsigned channel) const {unsigned mask=0;if(channel<16)for(unsigned c=0;c<16;++c)if(affected(channel,c))mask|=1u<<c;return mask;}

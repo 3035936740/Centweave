@@ -287,12 +287,14 @@ struct TempoSourceData {
     }
 };
 }
-TempoWarpMap::TempoWarpMap(const Document &doc,double rate,double sourceBpm,double origin,double offset)
-    :tempo_(doc),rate_(rate),sourceBpm_(sourceBpm),origin_{origin,0,offset*rate}{
+TempoWarpMap::TempoWarpMap(const Document &doc,double rate,double sourceBpm,double origin,double offset,double playbackRate)
+    :tempo_(doc),rate_(rate),sourceBpm_(sourceBpm/playbackRate),origin_{origin,0,offset*rate}{
     validate(doc);
     if(!std::isfinite(rate) || rate<8000 || rate>384000 || !std::isfinite(sourceBpm) || sourceBpm<20 || sourceBpm>999 || !std::isfinite(origin) || std::abs(origin)>1000000 || !std::isfinite(offset) || std::abs(offset)>86400)throw std::invalid_argument("Invalid tempo warp mapping");
+    if(!std::isfinite(playbackRate) || playbackRate<SamplerSettings::minPlaybackRate ||
+       playbackRate>SamplerSettings::maxPlaybackRate)throw std::invalid_argument("Invalid sample playback speed");
     const auto initialBpm=tempo_.bpmAt(0);
-    if(std::ranges::all_of(doc.tempo,[initialBpm](const auto &point){return point.bpm==initialBpm;})){
+    if(std::ranges::all_of(playbackTempoPoints(doc),[initialBpm](const auto &point){return point.bpm==initialBpm;})){
         constantBpm_=initialBpm;
         constantRatio_=constantBpm_/sourceBpm_;
         unitRate_=constantBpm_==sourceBpm_;

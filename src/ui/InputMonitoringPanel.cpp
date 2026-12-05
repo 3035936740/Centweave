@@ -36,6 +36,32 @@ void AppShell::closeInputSession(){
     if(!device_ && !headlessAudio_)device_=std::make_unique<MiniaudioBackend>(engine_,audioSettings_);
     seekBeat_=cursor;status_="Audio input closed.";
 }
+void AppShell::audioInputControls(Form &form, std::string &error) {
+    gui::Gui::Scope scope(g(), "audio-input-controls");
+    form.pushDisabled(inputSession_ || recorder_ || recordingFuture_.valid() || latencyProbe_ || latencyFuture_.valid());
+    std::string name = inputId_.empty() ? L("System default") : L("Unavailable input");
+    for (const auto &entry : inputDevices_)
+        if (entry.id == inputId_) name = entry.name;
+    if (form.beginCombo(L("Input device"), name)) {
+        if (form.option(L("System default"), inputId_.empty())) inputId_.clear();
+        for (const auto &entry : inputDevices_) {
+            gui::Gui::Scope device(g(), entry.id);
+            if (form.option(entry.name, inputId_ == entry.id)) inputId_ = entry.id;
+        }
+        form.endCombo();
+    }
+    if (form.button(L("Refresh devices"))) {
+        try {
+            if (!headlessAudio_) inputDevices_ = MiniaudioBackend::inputs();
+            error.clear();
+        } catch (const std::exception &failure) {
+            error = L(failure.what());
+        }
+    }
+    int channels = recordingChannels_ == 1 ? 0 : 1;
+    if (form.combo(L("Input channels"), channels, {L("Mono"), L("Stereo")})) recordingChannels_ = channels + 1;
+    form.popDisabled();
+}
 void AppShell::inputMonitorControls(Form &f){
     bool changed=f.checkbox(L("Monitor input"),monitorEnabled_);
     changed|=f.number(L("Monitor gain (dB)"),monitorDb_,-60,12,.5,"%.1f","dB");
@@ -50,18 +76,7 @@ void AppShell::inputMonitoringPanel(){
     if(f){
         const auto &t=g().theme();
         f->dim(L("Input runs only after Start. Use headphones when monitoring. WAV capture stays dry."));
-        f->pushDisabled(inputSession_ || bool(recorder_) || recordingFuture_.valid());
-        std::string name=L("System default");
-        if(!inputId_.empty()){name=L("Unavailable input");for(const auto &entry:inputDevices_)if(entry.id==inputId_)name=entry.name;}
-        if(f->beginCombo(L("Input device"),name)){
-            if(f->option(L("System default"),inputId_.empty()))inputId_.clear();
-            for(const auto &entry:inputDevices_){gui::Gui::Scope scope(g(),entry.id);if(f->option(entry.name,inputId_==entry.id))inputId_=entry.id;}
-            f->endCombo();
-        }
-        if(f->button(L("Refresh devices")))try{if(!headlessAudio_)inputDevices_=MiniaudioBackend::inputs();inputError_.clear();}catch(const std::exception &e){inputError_=e.what();}
-        int channels=recordingChannels_==1?0:1;
-        if(f->combo(L("Input channels"),channels,{L("Mono"),L("Stereo")}))recordingChannels_=channels+1;
-        f->popDisabled();
+        audioInputControls(*f, inputError_);
         inputMonitorControls(*f);
         f->pushDisabled(bool(recorder_) || bool(midiTake_) || bool(pluginTake_) || bool(latencyProbe_) || latencyFuture_.valid() || recordingFuture_.valid() || exportFuture_.valid());
         if(f->button(L(inputRunning_?"Restart audio input":inputSession_?"Resume audio input":"Start audio input"),gui::ButtonStyle::Accent))try{capturePluginStates();startInputSession(nullptr,playing_);}catch(const std::exception &e){inputError_=e.what();}

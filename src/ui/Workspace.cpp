@@ -7,14 +7,47 @@
 #include "project/ProjectIO.h"
 #include "project/PartStretch.h"
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
 namespace cw {
 using gui::Icon;
 using gui::Key;
 using gui::Rect;
 using gui::darken;
 namespace {
+std::optional<std::uint64_t> residentMemoryBytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters{};
+    if(K32GetProcessMemoryInfo(GetCurrentProcess(),&counters,sizeof(counters)))
+        return counters.WorkingSetSize;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count=MACH_TASK_BASIC_INFO_COUNT;
+    if(task_info(mach_task_self(),MACH_TASK_BASIC_INFO,reinterpret_cast<task_info_t>(&info),&count)==KERN_SUCCESS)
+        return info.resident_size;
+#elif defined(__linux__)
+    std::uint64_t total=0,resident=0;
+    const auto pageSize=sysconf(_SC_PAGESIZE);
+    std::ifstream sizes("/proc/self/statm");
+    if(pageSize>0 && (sizes>>total>>resident))return resident*std::uint64_t(pageSize);
+#endif
+    return {};
+}
+
 std::string printf1(const char *format, double value) {
     char buffer[96];
     std::snprintf(buffer, sizeof(buffer), format, value);
@@ -54,13 +87,22 @@ void AppShell::layoutWindows(bool force) {
 }
 void AppShell::showPlaylist() {
     playlistVisible_ = true;
-    playlistWin_.open = true;
-    if(g_)g().bringToFront("playlist");
+    showPanel("playlist",playlistWin_.open);
 }
 void AppShell::showPianoRoll() {
     playlistVisible_ = false;
-    rollWin_.open = true;
-    if(g_)g().bringToFront("roll");
+    showPanel("roll",rollWin_.open);
+}
+void AppShell::showPanel(std::string_view key,bool &open) {
+    open=true;
+    if(g_) {
+        g().bringToFront(key);
+        g().requestRedraw();
+    }
+}
+void AppShell::togglePanel(std::string_view key,bool &open) {
+    if(open && g().isWindowFront(key))open=false;
+    else showPanel(key,open);
 }
 Rect &AppShell::dialogRect(const std::string &key, float width, float height) {
     auto [it, inserted] = dialogRects_.try_emplace(key);
@@ -93,6 +135,93 @@ void AppShell::endDialog(const char *key, std::optional<Form> &form, float heigh
         }
     }
     g().endWindow();
+}
+
+void AppShell::openBasicSettings(SettingsSection section) {
+    if(!basicSettingsOpen_) {
+        editHistoryLimitDraft_=editHistoryLimit_;
+        basicAudioPrepared_=false;
+        resetStorageSettingsDraft();
+    }
+    if(section==SettingsSection::Midi && (!basicSettingsOpen_ || settingsSection_!=section))
+        prepareMidiSettings();
+    if(section==SettingsSection::Audio && !basicAudioPrepared_) {
+        prepareAudioSettings();
+        basicAudioPrepared_=true;
+    }
+    settingsSection_=section;
+    showPanel("basic-settings",basicSettingsOpen_);
+}
+
+void AppShell::basicSettingsPanel() {
+    if(!basicSettingsOpen_)return;
+    struct Page {
+        SettingsSection section;
+        const char *key,*label;
+        void (AppShell::*draw)(Form &);
+    };
+    static constexpr std::array pages{
+        Page{SettingsSection::General,"settings-general","General",&AppShell::drawGeneralSettings},
+        Page{SettingsSection::Midi,"settings-midi","MIDI",&AppShell::drawMidiSettings},
+        Page{SettingsSection::Audio,"settings-audio","Audio",&AppShell::drawAudioSettings},
+        Page{SettingsSection::Theme,"settings-theme","Theme",&AppShell::drawThemeSettings},
+        Page{SettingsSection::Locations,"settings-locations","File locations",&AppShell::drawStorageSettings},
+        Page{SettingsSection::About,"settings-about","About",&AppShell::drawAboutSettings}
+    };
+    auto &rect=dialogRect("basic-settings",640,550);
+    if(g().beginWindow("basic-settings",L("Basic settings"),rect,&basicSettingsOpen_)) {
+        const auto content=g().windowContent();
+        gui::Row tabs(content.shrink(12,0).cutTop(8).takeTop(26));
+        const auto tabWidth=std::max(1.f,(tabs.area.w-tabs.gap*float(pages.size()-1))/float(pages.size()));
+        for(const auto &page:pages) {
+            const gui::Gui::Scope scope(g(),page.key);
+            if(g().button(L(page.label),tabs.next(tabWidth),
+                          settingsSection_==page.section ? gui::ButtonStyle::Accent : gui::ButtonStyle::Normal))
+                openBasicSettings(page.section);
+        }
+        g().separator(content.cutTop(36).takeTop(6));
+        const auto &page=pages[std::size_t(settingsSection_)];
+        const gui::Gui::Scope scope(g(),page.key);
+        const auto view=content.cutTop(42);
+        auto &height=dialogContent_[page.key];
+        const bool nestedLicense = page.section == SettingsSection::About;
+        const auto origin=g().beginScroll("body",view,height,dialogScroll_[page.key],0,nullptr,!nestedLicense);
+        const auto scrollbar=height>view.h+.5f ? 10.f : 0.f;
+        Form form(g(),{origin.x+12,origin.y+10,view.w-24-scrollbar,100000});
+        (this->*page.draw)(form);
+        const auto used=form.used()+18;
+        if(std::abs(height-used)>.5f) {
+            height=used;
+            g().requestRedraw();
+        }
+        g().endScroll(nestedLicense);
+    }
+    g().endWindow();
+}
+
+void AppShell::drawGeneralSettings(Form &form) {
+    int spelling=flatNames_ ? 1 : 0;
+    if(form.combo(L("Note name spelling"),spelling,{L("Sharps (C#)"),L("Flats (Db)")},0))
+        setFlatNames(spelling==1);
+    bool showNoteLabels=showNoteLabels_;
+    if(form.checkbox(L("Note labels"),showNoteLabels,true))setShowNoteLabels(showNoteLabels);
+    drawLanguageSettings(form);
+    form.heading(L("Arrangement"));
+    if(form.checkbox(L("Place new patterns in the arrangement"),autoPlaceNewPatterns_,true))
+        savePreferences();
+    bool crossTrackNotes = rollCrossTrackNotes_;
+    if(form.checkbox(L("Show notes from other arrangement tracks"),crossTrackNotes,true))
+        setRollCrossTrackNotes(crossTrackNotes);
+    form.separator();
+    form.integer(L("Edit history limit"),editHistoryLimitDraft_,0,maxEditHistoryLimit_,200);
+    form.wrapped(L("Set to 0 to hide and clear the edit log. Undo and Redo stay available."),g().theme().textDim);
+    form.spacing(4);
+    form.pushDisabled(editHistoryLimitDraft_==editHistoryLimit_);
+    if(form.button(L("Apply"),gui::ButtonStyle::Accent)) {
+        try {setEditHistoryLimit(editHistoryLimitDraft_);}
+        catch(const std::exception &e) {status_=L(e.what());}
+    }
+    form.popDisabled();
 }
 
 // ---------------------------------------------------------------- project flows
@@ -172,6 +301,7 @@ void AppShell::pollExport() {
         if(document_!=*job.snapshot){status_=std::string(L("Project changed; stretched audio retained:"))+" "+pathToUtf8(job.output);return;}
         try{
             auto result=applyStretchedPart(document_,job.clipId,job.beats,job.output);
+            result.patterns.back().arrangementOnly = true;
             stop();keyboardOff();const auto before=document_;document_=std::move(result);
             clipSelection_=document_.clips.back().id;selectChannel(document_.channels.size()-1);partStretchRatio_=1;
             changed(before);status_="Stretched audio part added; original part muted.";
@@ -187,7 +317,7 @@ void AppShell::pollExport() {
             if(exportMidiReport_.nativePresetsOmitted){status_+=" ";status_+=L("MIDI excludes native plugin presets and parameters; configure the receiving instrument.");}
             if(exportMidiReport_.expandedPreRollClips){status_+=" ";status_+=L("MIDI includes audible source pre-roll.");}
         }else if(exportMidiReport_.preRoll){
-            exportSettingsOpen_=true;
+            showPanel("export",exportSettingsOpen_);
         }
     }
     collectingResources_ = false;
@@ -197,7 +327,7 @@ void AppShell::startPartStretch(const std::string &id,double beats){
     try{
         if(!canStretchPart(document_,id))throw std::invalid_argument("Select an unmuted sampler part and leave a free instrument track");
         stop();keyboardOff();capturePluginStates();
-        auto directory=user_/"media"/"stretched";std::filesystem::create_directories(directory);
+        auto directory=storageDirectory(StorageLocation::Media)/"stretched";std::filesystem::create_directories(directory);
         const auto path=directory/pathFromUtf8("stretch-"+newId()+".wav");
         auto snapshot=std::make_shared<const Document>(document_);
         partStretchJob_=PartStretchJob{snapshot,id,beats,path};exportCancel_=false;partStretchProgress_=0;exportMasteringReport_={};collectingResources_=false;
@@ -259,6 +389,73 @@ void AppShell::exportPanel() {
     }
     endDialog("export", f);
 }
+std::string AppShell::timeGridLabel() const {
+    if(timeGridMode_==TimeGridMode::Beat)return L("Beat grid");
+    if(timeGridMode_==TimeGridMode::Bar)return L("Bar grid");
+    return std::to_string(snapNumerator_)+"/"+std::to_string(snapDivision_);
+}
+float AppShell::timeGridWidth() const {
+    return std::max(64.f,g_->font().measure(timeGridLabel(),g_->theme().smallFont)+32.f);
+}
+void AppShell::timeGridControl(Rect box) {
+    constexpr int divisions[]={2,3,4,8,12,16,24,32,48,64};
+    const bool custom=snapNumerator_!=1 || std::ranges::find(divisions,snapDivision_)==std::end(divisions);
+    if(g().beginCombo("grid",box,timeGridLabel(),128,true,L("Time grid"))){
+        if(g().menuItem(L("Beat grid"),{},timeGridMode_==TimeGridMode::Beat)){
+            timeGridMode_=TimeGridMode::Beat;
+            g().requestRedraw();
+        }
+        if(g().menuItem(L("Bar grid"),{},timeGridMode_==TimeGridMode::Bar)){
+            timeGridMode_=TimeGridMode::Bar;
+            g().requestRedraw();
+        }
+        g().menuSeparator();
+        for(const auto division:divisions)
+            if(g().menuItem("1/"+std::to_string(division),{},timeGridMode_==TimeGridMode::Fraction && !custom && snapDivision_==division)){
+                timeGridMode_=TimeGridMode::Fraction;
+                snapNumerator_=1;
+                snapDivision_=division;
+                g().requestRedraw();
+            }
+        g().menuSeparator();
+        if(g().menuItem(L("Custom..."),{},custom && timeGridMode_==TimeGridMode::Fraction)){
+            gridNumeratorDraft_=custom?snapNumerator_:4;
+            gridDenominatorDraft_=custom?snapDivision_:4;
+            customTimeGridOpen_=true;
+        }
+        g().endCombo();
+    }
+    if(g().controlResetMenu("grid",box)){
+        timeGridMode_=TimeGridMode::Fraction;
+        snapNumerator_=1;
+        snapDivision_=16;
+        g().requestRedraw();
+    }
+}
+void AppShell::customTimeGridPanel() {
+    if(!customTimeGridOpen_)return;
+    bool open=true;
+    if(g().beginModal("custom-time-grid",L("Custom time grid"),320,150,&open)){
+        const auto content=g().windowContent().shrink(14,10);
+        Form form(g(),content,100);
+        form.integer(L("Numerator"),gridNumeratorDraft_,1,1024,4);
+        form.integer(L("Denominator"),gridDenominatorDraft_,1,1024,4);
+        gui::Row buttons(content.takeBottom(26),8);
+        if(g().button(L("Cancel"),buttons.fromRight(84)) || g().keyDownAny(gui::Key::Escape))open=false;
+        if(open && g().button(L("OK"),buttons.fromRight(84),gui::ButtonStyle::Accent)){
+            timeGridMode_=TimeGridMode::Fraction;
+            snapNumerator_=gridNumeratorDraft_;
+            snapDivision_=gridDenominatorDraft_;
+            document_.timeSnap=true;
+            open=false;
+        }
+    }
+    g().endModal();
+    if(!open){
+        customTimeGridOpen_=false;
+        g().requestRedraw();
+    }
+}
 void AppShell::projectGuardPanel() {
     if(pendingProjectPopup_ && pendingProjectAction_ == ProjectAction::None)pendingProjectPopup_ = false;
     if(!pendingProjectPopup_)return;
@@ -277,32 +474,31 @@ void AppShell::projectGuardPanel() {
     g().endModal();
     if(!open)resolveProjectAction(SaveChoice::Cancel);
 }
-void AppShell::aboutPanel() {
-    auto f = dialog("about", L("About Centweave"), about_, 640, 560);
-    if(f) {
-        const Rect logo = f->row(40);
-        g().label({logo.x, logo.y, logo.w, 26}, "CENTWEAVE  \xc2\xb7  \xe9\x9f\xb3\xe7\xbb\x87", g().theme().accent, 20);
-        g().label({logo.x, logo.y + 24, logo.w, 16}, L("Centweave - Beyond the Twelve Notes."), g().theme().textDim);
-        f->text("Copyright (c) 2026 BingAlpha");
-        f->wrapped(L("Centweave original application code is licensed under MIT. Third-party components retain their own licenses."));
-        f->wrapped(L("Thanks to BioHazard for MusicBoxDesigner, providing design references and reusable technical resources."));
-        f->text("Copyright (c) 2023 BioHazard (MIT)");
-        f->wrapped("Upright Piano KW: FreePats / CC0. SDL: zlib; stb_truetype / JSON / miniz: MIT; miniaudio: MIT-0; FluidSynth / libsndfile: LGPL. See THIRD_PARTY_NOTICES.md and LICENSES for full texts.");
-        if(!licenseTexts_.empty()) {
-            std::vector<std::string> names;
-            for(const auto &license : licenseTexts_)names.push_back(license.first);
-            f->combo(L("License"), licenseIndex_, names);
-            licenseIndex_ = std::clamp(licenseIndex_, 0, int(licenseTexts_.size()) - 1);
-            const Rect box = f->row(260);
-            g().inset(box);
-            const auto &text = licenseTexts_[std::size_t(licenseIndex_)].second;
-            const float h = g().wrappedHeight(box.w - 26, text, g().theme().smallFont);
-            const auto origin = g().beginScroll("license", box.shrink(1), h + 12, licenseScroll_);
-            g().textWrapped({origin.x + 8, origin.y + 6, box.w - 26, 0}, text, g().theme().fieldText, g().theme().smallFont);
-            g().endScroll();
-        }
+void AppShell::drawAboutSettings(Form &form) {
+    const auto logo=form.row(26);
+    g().label(logo,L("Centweave"),g().theme().accent,20);
+    form.valueRow(L("Version"),CW_APP_VERSION);
+    form.dim(L("Beyond the Twelve Notes."));
+    form.text(L("Copyright (c) 2026 BingAlpha"));
+    form.wrapped(L("Centweave original application code is licensed under MIT. Third-party components retain their own licenses."));
+    form.wrapped(L("Thanks to BioHazard for MusicBoxDesigner, providing design references and reusable technical resources."));
+    form.text(L("Copyright (c) 2023 BioHazard (MIT)"));
+    form.wrapped(L("MuseScore General 0.2 (MIT): S. Christian Collins, Frank Wen, Michael Cowgill, Ethan Winer and Michael Schorsch. Full sample credits in LICENSES."));
+    form.wrapped(L("Upright Piano KW: FreePats / CC0. SDL: zlib; stb_truetype / JSON / miniz: MIT; miniaudio: MIT-0; FluidSynth / libsndfile: LGPL. See THIRD_PARTY_NOTICES.md and LICENSES for full texts."));
+    if(!licenseTexts_.empty()) {
+        std::vector<std::string> names;
+        for(const auto &license : licenseTexts_)names.push_back(license.first);
+        if(form.combo(L("License"),licenseIndex_,names))licenseScroll_=0;
+        licenseIndex_=std::clamp(licenseIndex_,0,int(licenseTexts_.size())-1);
+        const auto box=form.row(260);
+        g().inset(box);
+        const auto &text=licenseTexts_[std::size_t(licenseIndex_)].second;
+        const auto h=g().wrappedHeight(box.w-26,text,g().theme().smallFont);
+        const auto origin=g().beginScroll("license",box.shrink(1),h+12,licenseScroll_);
+        g().textWrapped({origin.x+8,origin.y+6,box.w-26,0},text,g().theme().fieldText,g().theme().smallFont);
+        g().endScroll();
+        if (g().hoverable(box) && g().wheel().y != 0) g().consumeWheel();
     }
-    endDialog("about", f, 560);
 }
 
 // ---------------------------------------------------------------- menu bar
@@ -323,7 +519,6 @@ void AppShell::menuBar(Rect r) {
     if(top("file", L("FILE"))) {
         if(g().menuItem(L("New empty"), "Ctrl+N", false, true, Icon::New))requestProjectAction(ProjectAction::New);
         if(g().menuItem(L("Open .cwv"), "Ctrl+O", false, true, Icon::Open))openProject();
-        if(g().menuItem(L("Load demo")))requestProjectAction(ProjectAction::Demo);
         g().menuSeparator();
         if(g().menuItem(L("Save .cwv"), "Ctrl+S", false, true, Icon::Save)) {
             if(savedDocument_ && !projectPath_.empty() && std::filesystem::exists(pathFromUtf8(projectPath_))) {
@@ -332,12 +527,12 @@ void AppShell::menuBar(Rect r) {
         }
         if(g().menuItem(L("Save as..."), "Ctrl+Shift+S"))saveProjectAs();
         g().menuSeparator();
-        if(g().menuItem(L("Export"), "Ctrl+R", false, !exportFuture_.valid(), Icon::Export))exportSettingsOpen_ = true;
+        if(g().menuItem(L("Export"), "Ctrl+R", false, !exportFuture_.valid(), Icon::Export))showPanel("export",exportSettingsOpen_);
         if(exportFuture_.valid() && g().menuItem(L(collectingResources_ ? "Cancel collection" : "Cancel export")))exportCancel_ = true;
         g().menuSeparator();
-        if(g().menuItem(L("Project resources...")))  {resourceOpen_ = true;refreshResources();}
+        if(g().menuItem(L("Project resources...")))  {showPanel("resources",resourceOpen_);refreshResources();}
         if(g().menuItem(L("Collect resources..."), {}, false, !exportFuture_.valid()))collectResources();
-        if(g().menuItem(L("Recover recordings..."), {}, false, true, Icon::Recovery)) {recordingRecoveryOpen_ = true;refreshRecordingRecovery();}
+        if(g().menuItem(L("Recover recordings..."), {}, false, true, Icon::Recovery)) {showPanel("recording-recovery",recordingRecoveryOpen_);refreshRecordingRecovery();}
         g().menuSeparator();
         if(g().menuItem(L("Exit")))requestClose();
         g().endPopup();
@@ -347,16 +542,18 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Redo"), "Ctrl+Shift+Z", false, !busy, Icon::Redo))restoreHistory(true);
         g().menuSeparator();
         if(g().menuItem(L("Quantize selected"), "Ctrl+Q", false, true, Icon::Quantize))openQuantize();
-        if(g().menuItem(L("Transpose selected"), {}, false, true, Icon::Transpose)) {transposeSemitones_ = 0;transposeCents_ = 0;transposeOpen_ = true;}
-        if(g().menuItem(L("Adjust selected velocity"), {}, false, true, Icon::Velocity)) {velocityAdjustMode_ = 0;velocityAdjustPercent_ = 75;velocityAdjustOpen_ = true;}
-        if(g().menuItem(L("Transform selected time"), {}, false, true, Icon::TimeStretch))noteTimeOpen_ = true;
+        if(g().menuItem(L("Transpose selected"), {}, false, true, Icon::Transpose)) {transposeSemitones_ = 0;transposeCents_ = 0;showPanel("transpose",transposeOpen_);}
+        if(g().menuItem(L("Adjust selected velocity"), {}, false, true, Icon::Velocity)) {velocityAdjustMode_ = 0;velocityAdjustPercent_ = 75;showPanel("velocity",velocityAdjustOpen_);}
+        if(g().menuItem(L("Transform selected time"), {}, false, true, Icon::TimeStretch))showPanel("note-time",noteTimeOpen_);
         if(g().menuItem(L("Repeat selected"), "Ctrl+D", false, true, Icon::Duplicate))duplicateSelectedNotes();
-        if(g().menuItem(L("Note expression curves"), {}, false, selectedNote() != nullptr, Icon::Expression))expressionEditorOpen_ = true;
-        if(g().menuItem(L("MIDI event editor"), {}, midiEventsOpen_, !busy, Icon::Midi))midiEventsOpen_=!midiEventsOpen_;
+        if(g().menuItem(L("Note expression curves"), {}, false, selectedNote() != nullptr, Icon::Expression))showPanel("expression",expressionEditorOpen_);
+        if(g().menuItem(L("MIDI event editor"), {}, midiEventsOpen_, !busy, Icon::Midi))togglePanel("midi-events",midiEventsOpen_);
         g().endPopup();
     }
     if(top("add", L("ADD"))) {
         const bool full = document_.channels.size() >= 32 || busy;
+        factorySoundFontMenu(!full);
+        factoryPluginMenu(!full);
         if(g().menuItem(L("Add SF2"), {}, false, !full, Icon::SoundFont))addChannel("sf2");
         if(g().menuItem(L("Add sampler"), {}, false, !full, Icon::AudioFile))addChannel("sampler");
         if(g().menuItem("RasterTone", {}, false, !full, Icon::Synth))addChannel("raster");
@@ -369,6 +566,7 @@ void AppShell::menuBar(Rect r) {
                 } catch(const std::exception &e) {status_ = e.what();}
             });
         g().menuSeparator();
+        lastTweakedEffectMenu(true);
         if(g().menuItem(L("Import audio clip"), {}, false, !full, Icon::Wave))
             requestFile(FileDialogKind::AudioFile, [this](const std::filesystem::path &file) {
                 try {importAudioClip(file, seekBeat_, 0);showPlaylist();} catch(const std::exception &e) {status_ = e.what();}
@@ -382,13 +580,10 @@ void AppShell::menuBar(Rect r) {
         g().endPopup();
     }
     if(top("patterns", L("PATTERNS"))) {
-        g().menuLabel(document_.channels[channelIndex_].name);
+        g().menuLabel(document_.channels.empty() ? L("No instrument track") : document_.channels[channelIndex_].name);
         for(std::size_t i = 0; i < document_.patterns.size(); ++i) {
-            const bool used = std::any_of(document_.clips.begin(), document_.clips.end(), [&](const auto &c) {
-                return c.patternId == document_.patterns[i].id && (c.channelId.empty() || c.channelId == document_.channels[channelIndex_].id);
-            });
-            if(!used)continue;
-            gui::Gui::Scope scope(g(), std::uint64_t(i));
+            if(document_.patterns[i].arrangementOnly)continue;
+            gui::Gui::Scope scope(g(), document_.patterns[i].id);
             if(g().menuItem(document_.patterns[i].name, {}, i == patternIndex_, true, Icon::PianoRoll)) {
                 patternIndex_ = i;selected_.clear();noteSelection_.clear();showPianoRoll();
             }
@@ -396,36 +591,26 @@ void AppShell::menuBar(Rect r) {
         g().endPopup();
     }
     if(top("view", L("VIEW"))) {
-        if(g().menuItem(L("Playlist"), "F5", playlistWin_.open, true))playlistWin_.open ? (void)(playlistWin_.open = false) : showPlaylist();
-        if(g().menuItem(L("Channel rack"), "F6", rackWin_.open, true))rackWin_.open = !rackWin_.open;
-        if(g().menuItem(L("Piano roll"), "F7", rollWin_.open, true))rollWin_.open ? (void)(rollWin_.open = false) : showPianoRoll();
+        if(g().menuItem(L("Playlist"), "F5", playlistWin_.open, true))playlistWin_.open && g().isWindowFront("playlist") ? (void)(playlistWin_.open = false) : showPlaylist();
+        if(g().menuItem(L("Channel rack"), "F6", rackWin_.open, true))togglePanel("rack",rackWin_.open);
+        if(g().menuItem(L("Piano roll"), "F7", rollWin_.open, true))rollWin_.open && g().isWindowFront("roll") ? (void)(rollWin_.open = false) : showPianoRoll();
         if(g().menuItem(L("Browser"), "F8", browserVisible_, true))browserVisible_ = !browserVisible_;
-        if(g().menuItem(L("Mixer"), "F9", mixerWin_.open, true))mixerWin_.open = !mixerWin_.open;
+        if(g().menuItem(L("Mixer"), "F9", mixerWin_.open, true))togglePanel("mixer",mixerWin_.open);
         if(g().menuItem(L("Reset window layout")))layoutWindows(true);
         g().menuSeparator();
         if(g().menuItem(L("Automation"), {}, automationVisible_))automationVisible_ = !automationVisible_;
-        if(g().menuItem(L("Tempo map"), {}, tempoOpen_)) {tempoEditBeat_=seekBeat_;tempoEdit_ = TempoMap(document_).bpmAt(tempoEditBeat_);tempoOpen_ = !tempoOpen_;}
+        if(g().menuItem(L("Tempo map"), {}, tempoOpen_)) {tempoEditBeat_=playbackBeat();tempoEdit_=TempoMap(document_).bpmAt(tempoEditBeat_);togglePanel("tempo",tempoOpen_);}
         g().menuSeparator();
         if(g().menuItem(L("Frequency view"), {}, frequency_))frequency_ = !frequency_;
-        if(g().menuItem(L("Note labels"), {}, showNoteLabels_))showNoteLabels_ = !showNoteLabels_;
-        if(g().menuItem(L("Use flats"), {}, flatNames_))flatNames_ = !flatNames_;
+        if(g().menuItem(L("Note labels"), {}, showNoteLabels_))setShowNoteLabels(!showNoteLabels_);
+        if(g().menuItem(L("Use flats"), {}, flatNames_))setFlatNames(!flatNames_);
         if(g().menuItem(L("Harmonics"), {}, harmonics_))harmonics_ = !harmonics_;
         g().endPopup();
     }
     if(top("options", L("OPTIONS"))) {
+        if(g().menuItem(L("Basic settings"), {}, false, true, Icon::Gear))openBasicSettings();
         if(g().menuItem(L("Audio settings"), {}, false, true, Icon::Speaker))openAudioSettings();
         if(g().menuItem(L("MIDI input"), {}, false, true, Icon::Midi))openMidiPanel();
-        g().menuSeparator();
-        if(g().beginMenu(L("Language"))) {
-            if(g().menuItem("\xe4\xb8\xad\xe6\x96\x87", {}, language_ == Language::Chinese)) {language_ = Language::Chinese;savePreferences();}
-            if(g().menuItem("English", {}, language_ == Language::English)) {language_ = Language::English;savePreferences();}
-            g().endMenu();
-        }
-        if(g().beginMenu(L("Theme"))) {
-            if(g().menuItem(L("Dark workspace"), {}, !light_)) {light_ = false;applyTheme();savePreferences();}
-            if(g().menuItem(L("Light workspace"), {}, light_)) {light_ = true;applyTheme();savePreferences();}
-            g().endMenu();
-        }
         g().menuSeparator();
         if(g().menuItem(L("Metronome"), {}, metronome_, true, Icon::Metronome)) {metronome_ = !metronome_;engine_.setMetronome(metronome_);}
         if(g().menuItem(L("Loop"), {}, loop_ || loopRangeActivation_, !pluginTake_ && !recorder_, Icon::Loop)) toggleLoop();
@@ -434,28 +619,30 @@ void AppShell::menuBar(Rect r) {
         g().endPopup();
     }
     if(top("tools", L("TOOLS"))) {
-        if(g().menuItem(L("Record audio"), {}, false, true, Icon::Microphone))openRecording();
-        if(g().menuItem(L("Take Comping"), {}, false, true, Icon::Wave))compOpen_=true;
-        if(g().menuItem(L("Input monitoring..."), {}, false, true, Icon::Headphones))inputPanelOpen_ = true;
-        if(g().menuItem(L("Latency calibration"), {}, false, !recorder_, Icon::Tempo))latencyPanelOpen_ = true;
+        lastTweakedEffectMenu(false);
         g().menuSeparator();
-        if(g().menuItem(L("Tuning scale"), {}, false, true, Icon::Tuning))tuningOpen_ = true;
+        if(g().menuItem(L("Record audio"), {}, false, true, Icon::Microphone))openRecording();
+        if(g().menuItem(L("Take Comping"), {}, false, true, Icon::Wave))showPanel("audio-comp",compOpen_);
+        if(g().menuItem(L("Input monitoring..."), {}, false, true, Icon::Headphones))showPanel("input-monitor",inputPanelOpen_);
+        if(g().menuItem(L("Latency calibration"), {}, false, !recorder_, Icon::Tempo))showPanel("latency",latencyPanelOpen_);
+        g().menuSeparator();
+        if(g().menuItem(L("Tuning scale"), {}, false, true, Icon::Tuning))showPanel("tuning",tuningOpen_);
         if(g().menuItem(L("Spectrum analysis"), {}, false, true, Icon::Spectrum)) {
-            spectrumOpen_ = true;
-            if(document_.channels[channelIndex_].kind == "sampler")spectrumPath_ = sf2Path();
+            showPanel("spectrum",spectrumOpen_);
+            if(!document_.channels.empty() && document_.channels[channelIndex_].kind == "sampler")spectrumPath_ = sf2Path();
         }
-        if(g().menuItem(L("Reverb / lookahead limiter..."), {}, false, true, Icon::Effects))builtinEffectsOpen_ = true;
+        if(g().menuItem(L("Built-in effects..."), {}, false, true, Icon::Effects))showPanel("builtin-effects",builtinEffectsOpen_);
         g().endPopup();
     }
     if(top("help", L("HELP"))) {
-        if(g().menuItem(L("About"), {}, false, true, Icon::Info))about_ = true;
+        if(g().menuItem(L("About"), {}, false, true, Icon::Info))openBasicSettings(SettingsSection::About);
         g().menuSeparator();
         g().menuLabel(L("Space play/stop | F5-F9 windows | Ctrl+S save"));
         g().endPopup();
     }
     // Project name at the right, FL style.
-    auto name = pathToUtf8(pathFromUtf8(projectPath_).filename());
-    if(name.empty())name = "Untitled.cwv";
+    auto name = savedDocument_ ? pathToUtf8(pathFromUtf8(projectPath_).filename()) : std::string{};
+    if(name.empty())name = "Untitled";
     if(hasUnsavedChanges())name += "  *";
     const float nameLeft=std::max(x+12,r.right()-330);
     if(nameLeft<r.right()-10)g().label({nameLeft,r.y,r.right()-10-nameLeft,r.h}, name, hasUnsavedChanges() ? t.accent : t.textDim, t.smallFont, gui::Align::Right);
@@ -467,40 +654,110 @@ std::string AppShell::toolbarMessage() const {
     if(playbackCompileTicket_ || engine_.playbackUpdatePending())return L("Preparing playback update...");
     return L(status_.c_str());
 }
+void AppShell::drawAudioPerformance(Rect panel) {
+    const auto now=std::chrono::steady_clock::now();
+    if(now>=audioPerformanceAt_){
+        audioPerformanceAt_=now+std::chrono::milliseconds(200);
+        const bool main=device_ && device_->running();
+        const bool audition=auditionDevice_ && auditionDevice_->running();
+        audioLoadPercent_=float(std::max(main?device_->callbackLoadPercent():0.,
+                                         audition?auditionDevice_->callbackLoadPercent():0.));
+        audioProcessingTracks_=(main?engine_.processingTracks():0)+(audition?auditionEngine_.processingTracks():0);
+        audioLoadHistory_[audioLoadHistoryNext_]=audioLoadPercent_;
+        audioLoadHistoryNext_=(audioLoadHistoryNext_+1)%audioLoadHistory_.size();
+        audioLoadHistorySize_=std::min(audioLoadHistorySize_+1,audioLoadHistory_.size());
+    }
+    if(now>=memorySampleAt_){
+        processResidentBytes_=residentMemoryBytes();
+        memorySampleAt_=now+std::chrono::seconds(1);
+    }
+    g().requestRedraw(.2);
+
+    const auto &theme=g().theme();
+    auto &draw=g().dl();
+    g().inset(panel);
+    const Rect content=panel.shrink(5,3);
+    const Rect cpu=content.takeLeft(73).cutRight(5);
+    const Rect details=content.cutLeft(79);
+    const Rect cpuLabel=cpu.takeTop(15);
+    const Rect history=cpu.cutTop(18);
+    const auto loadColor=audioLoadPercent_>=100?theme.red:audioLoadPercent_>=75?theme.yellow:theme.lcdText;
+    g().label(cpuLabel,"CPU",theme.textDim,10);
+    g().label(cpuLabel,printf1("%.0f%%",audioLoadPercent_),loadColor,10,gui::Align::Right);
+    draw.fill(history,theme.lcd);
+    draw.hline(history.x,history.right(),history.cy(),theme.toolbarLine);
+    const float step=(history.w-2)/float(audioLoadHistory_.size()-1);
+    gui::Vec2 last{};
+    for(std::size_t i=0;i<audioLoadHistorySize_;++i){
+        const auto offset=audioLoadHistorySize_-i;
+        const auto index=(audioLoadHistoryNext_+audioLoadHistory_.size()-offset)%audioLoadHistory_.size();
+        const float value=audioLoadHistory_[index];
+        const gui::Vec2 at{history.right()-1-float(offset-1)*step,
+                           history.bottom()-1-std::clamp(value/100.f,0.f,1.f)*(history.h-2)};
+        if(i)draw.line(last,at,value>=100?theme.red:theme.blue);
+        last=at;
+    }
+    draw.vline(details.x-5,content.y,content.bottom(),theme.border);
+    const Rect memory=details.takeTop(17), tracks=details.cutTop(18);
+    g().label(memory,"RAM",theme.textDim,10);
+    std::string usage="—";
+    if(processResidentBytes_){
+        const double mib=double(*processResidentBytes_)/1048576.;
+        usage=mib>=1024.?printf1("%.1f GiB",mib/1024.):printf1("%.0f MiB",mib);
+    }
+    g().label(memory,usage,theme.textBright,10,gui::Align::Right);
+    g().label(tracks,L("Tracks"),theme.textDim,10);
+    g().label(tracks,std::to_string(audioProcessingTracks_),theme.textBright,10,gui::Align::Right);
+    if(g().hoverable(cpu))g().hint(L("Audio callback time as a percentage of its buffer deadline."));
+    else if(g().hoverable(memory))g().hint(L("Resident memory of the Centweave process."));
+    else if(g().hoverable(tracks))g().hint(L("Instrument tracks rendered in the latest audio callback."));
+}
+
 void AppShell::toolbar(Rect r) {
     const auto &t = g().theme();
     g().dl().gradient(r, t.toolbarTop, t.toolbarBottom);
+    gui::drawSkin(g().dl(), r, t, gui::SkinSurface::Toolbar);
     g().dl().hline(r.x, r.right(), r.bottom() - 1, t.toolbarLine);
     float x = r.x + 6;
-    const bool compact=r.w<1280;
+    const bool compact=r.w<compactToolbarWidth_;
     const float y = r.y + 6, h = 42;
     const float auxiliaryY=compact?r.y+56:y;
+    const float smallControlY = y + (h - 26) * .5f;
+    const auto divider = [&](float px) {
+        g().dl().vline(px, y + 5, y + h - 5, t.toolbarLine);
+    };
     // Hint panel: shows what the hovered control does, or the latest status.
-    const Rect hintBox{x, compact?auxiliaryY:y, compact?std::clamp(r.w-378,80.f,460.f):236.f, h};
+    const Rect hintBox{x,compact?auxiliaryY:y,
+        compact?std::clamp(r.w-550.f,60.f,460.f):std::clamp(r.w-1276.f,76.f,236.f),h};
     g().inset(hintBox);
     {
         const auto message = toolbarMessage();
         const auto lines = g().font().wrap(message, t.smallFont, hintBox.w - 12);
-        float ly = hintBox.y + 4;
+        const float lineHeight = float(g().font().lineHeight(t.smallFont));
+        float ly = hintBox.y + std::max(4.f, (hintBox.h - lineHeight * float(std::min<std::size_t>(2, lines.size()))) * .5f);
         for(std::size_t i = 0; i < lines.size() && i < 2; ++i) {
             std::string line(lines[i]);
             if(i == 1 && lines.size() > 2)line = g().font().ellipsize(line + " ...", t.smallFont, hintBox.w - 12);
             g().text(hintBox.x + 6, ly, line, i == 0 && !g().hintText().empty() ? t.textBright : t.hintText, t.smallFont);
-            ly += float(g().font().lineHeight(t.smallFont));
+            ly += lineHeight;
         }
     }
     if(!compact)x += hintBox.w + 10;
     // Transport.
     const float tb = h;
-    if(g().iconButton("play", playing_ ? Icon::Stop : Icon::Play, {x, y, tb, tb}, playing_, L(playing_ ? "Stop and return" : "Play"), true, t.green)) {
-        try {if(midiTake_)finishMidiRecording(true);else toggleTransport();} catch(const std::exception &e) {status_ = e.what();}
+    const bool recording=recorder_ || midiTake_;
+    const bool transportPlaying=playing_ || (rollPreview_ && auditioning_);
+    if(g().iconButton("play",recording?Icon::Stop:transportPlaying?Icon::Pause:Icon::Play,{x,y,tb,tb},
+                      transportPlaying,L(recording?"Stop":transportPlaying?"Pause":"Play"),!recordingOpen_ || recording,t.green)){
+        try {toggleToolbarPlayback();} catch(const std::exception &e) {status_ = e.what();}
+        g().requestRedraw();
     }
     x += tb + 2;
     if(g().iconButton("stop", Icon::Stop, {x, y, tb, tb}, false, L("Stop"))) {
         stopAtPlaybackAnchor();
+        g().requestRedraw();
     }
     x += tb + 2;
-    const bool recording = recorder_ || midiTake_;
     if(g().iconButton("record", Icon::Record, {x, y, tb, tb}, recording, L("Record audio"), true, t.red)) {
         if(recorder_)finishRecording();
         else openRecording();
@@ -508,19 +765,71 @@ void AppShell::toolbar(Rect r) {
     x += tb + 8;
     {
         const bool loop = loop_ || loopRangeActivation_;
-        if(g().iconButton("loop", Icon::Loop, {x, y + 4, 26, 26}, loop, L("Loop"), !pluginTake_ && !recorder_)) toggleLoop();
+        const Rect loopControl{x, smallControlY, 26, 26};
+        const bool loopEditable = !pluginTake_ && !recorder_;
+        if (g().iconButton("loop", Icon::Loop, loopControl, loop, L("Loop"), loopEditable)) toggleLoop();
+        if (g().controlResetMenu("loop", loopControl, loopEditable) && loop) toggleLoop();
         x += 28;
-        if(g().iconButton("metronome", Icon::Metronome, {x, y + 4, 26, 26}, metronome_, L("Metronome"))) {metronome_ = !metronome_;engine_.setMetronome(metronome_);}
-        x += 34;
+        const Rect click{x, smallControlY, 26, 26};
+        if (g().iconButton("metronome", Icon::Metronome, click, metronome_, L("Metronome"))) {
+            metronome_ = !metronome_;engine_.setMetronome(metronome_);
+        }
+        if (g().controlResetMenu("metronome", click)) {metronome_ = false;engine_.setMetronome(false);}
+        x += 36;
+        divider(x - 5);
     }
-    // Tempo LCD: drag vertically to change, double-click resets to 120.
+    // Tempo LCD: drag vertically or double-click for precise input.
     {
-        const Rect tempo{x, y, 92, h};
-        g().lcd(tempo, printf1("%.3f", document_.bpm), t.accent, "BPM");
+        const Rect tempo{x, y, 114, h};
+        constexpr auto editKey="tempo-text";
+        const auto editId=g().id(editKey);
+        const bool editable=!recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid();
+        if(tempoTextEdit_ && (!editable || g().focusLost() || g().modalOpen())) {
+            tempoTextEdit_.reset();
+            if(g().focused()==editId)g().unfocus();
+        }
+        const bool preciseTempo = !tempoTextEdit_ && editable && g().hoverable(tempo) && (g().doubleClicked(0) || g().doubleClicked(1));
+        if(preciseTempo) {
+            g().closeAllPopups();
+            tempoTextEdit_=printf1("%.3f",document_.bpm);
+            g().focusSelectAll(editId);
+        }
         double bpm = document_.bpm;
-        if(!recordingOwnsTimeline() && g().dragNumber("tempo", tempo, bpm, 10, 1000, g().shift() ? .01 : .1, 120))
-            document_.bpm = std::round(bpm * 1000) / 1000;
-        if(g().hoverable(tempo))g().hint(L("Tempo (BPM): drag up/down, Shift for fine, double-click resets"));
+        if(tempoTextEdit_) {
+            const bool enter=g().keyDownAny(Key::Enter);
+            const bool commit=g().lcdTextField(editKey, tempo, *tempoTextEdit_, t.accent, "BPM");
+            if(commit && enter) {
+                const auto &input=*tempoTextEdit_;
+                double value=0;
+                const auto result=std::from_chars(input.data(),input.data()+input.size(),value);
+                if(result.ec==std::errc{} && result.ptr==input.data()+input.size() && std::isfinite(value) && value>=Document::minBpm && value<=Document::maxBpm)
+                    bpm=value;
+                else {
+                    status_=L("Enter a tempo from 1 to 65535 BPM.");
+                    g().focusSelectAll(editId);
+                }
+            }
+            if(g().focused()!=editId) {tempoTextEdit_.reset();g().requestRedraw();}
+        } else {
+            double displayedBpm = document_.bpm;
+            if (rollPreview_) {
+                const TempoMap map(document_);
+                const double seconds = double(auditionEngine_.position()) / (auditionDevice_ ? auditionDevice_->sampleRate() : 48000);
+                displayedBpm = map.bpmAt(map.beatAt(seconds));
+            } else if (playing_ || paused_ || !document_.tempo.empty()) {
+                const TempoMap map(playing_ || paused_ ? renderedTimeline() : document_);
+                displayedBpm = map.bpmAt(playbackBeat());
+            }
+            g().lcd(tempo, printf1("%.3f", displayedBpm), t.accent, "BPM");
+            if(editable)g().dragNumber("tempo", tempo, bpm, Document::minBpm, Document::maxBpm, g().shift() ? .01 : .1, 120);
+            if(g().hoverable(tempo))g().hint(L("Tempo (BPM): drag to adjust, double-click to type"));
+        }
+        if (!tempoTextEdit_ && !preciseTempo && editable) {
+            bool automate = false;
+            if (g().controlResetMenu("tempo-lcd", tempo, true, &automate)) bpm = Document::defaultBpm;
+            if (automate) selectTempoAutomation();
+        }
+        if(bpm!=document_.bpm)document_.bpm=std::round(bpm*1000)/1000;
         x += tempo.w + 6;
     }
     // Song position: bar : beat : tick plus clock time.
@@ -535,67 +844,116 @@ void AppShell::toolbar(Rect r) {
         char text[48];
         std::snprintf(text, sizeof(text), "%d:%02d:%02d", meter.bar, beatIndex + 1, std::clamp(tick, 0, 95));
         const Rect position{x, y, 118, h};
-        g().lcd(position, text, 0, "B:S:T");
-        char clock[32];
-        std::snprintf(clock, sizeof(clock), "%02d:%02d.%03d", int(seconds) / 60, int(seconds) % 60, int(seconds * 1000) % 1000);
-        if(g().hoverable(position))g().hint(std::string(L("Song position")) + "  " + clock);
+        if (g().behavior(g().id("song-position-display"), position).clicked) {
+            transportClockMode_ = !transportClockMode_;
+            g().requestRedraw();
+        }
+        char timecode[32];
+        const auto centiseconds = std::llround(std::max(0., seconds) * 100.);
+        std::snprintf(timecode, sizeof(timecode), "%02lld:%02lld:%02lld",
+                      centiseconds / 6000, centiseconds / 100 % 60, centiseconds % 100);
+        g().lcd(position, transportClockMode_ ? timecode : text, 0, transportClockMode_ ? "M:S:CS" : "B:S:T");
+        if (g().controlResetMenu("song-position", position, !recordingOwnsTimeline())) {
+            try {setPlaybackCursor(0);} catch (const std::exception &e) {status_ = e.what();}
+        }
+        if (g().hoverable(position))
+            g().hint(L("Click to switch between bars and elapsed time"));
         x += position.w + 6;
         // Time signature and A4 reference.
         const auto current = meterAt(document_, seekBeat_);
         char meterTitle[24];
         std::snprintf(meterTitle, sizeof(meterTitle), "%d/%d", current.numerator, current.denominator);
-        const Rect meterBox{x, y, 52, 20};
-        if(g().button(std::string(meterTitle) + "##meter", meterBox, gui::ButtonStyle::Normal, true, L("Time signature"))) {
-            meterNumerator_ = current.numerator;meterDenominator_ = current.denominator;
+        constexpr float parameterCaption = 14;
+        const auto parameterValue = [&](float width, std::string_view caption) {
+            const Rect column{x, y, width, h};
+            g().label(column.takeTop(parameterCaption), caption, t.textDim, 10, gui::Align::Center);
+            x += width + 6;
+            return column.cutTop(parameterCaption);
+        };
+        const auto meterCaption = L("Time signature");
+        const Rect meterBox = parameterValue(std::max(58.f, std::ceil(g().font().measure(meterCaption, 10)) + 4.f), meterCaption);
+        const bool meterEditable = !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid();
+        if(g().button(std::string(meterTitle) + "##meter", meterBox, gui::ButtonStyle::Normal, meterEditable, L("Time signature"))) {
+            meterNumeratorText_ = std::to_string(current.numerator);
+            meterDenominatorText_ = std::to_string(current.denominator);
             g().openPopup("meter-popup");
         }
-        if(g().beginPopup("meter-popup", meterBox, 230, 118)) {
-            const Rect c = g().popupContent().shrink(6);
-            g().label({c.x, c.y, c.w, 18}, L("Time signature"), t.accent);
-            g().label({c.x, c.y + 24, 100, 22}, L("Numerator"));
-            g().integer("numerator", {c.x + 110, c.y + 24, 100, 22}, meterNumerator_, 1, 32);
-            g().label({c.x, c.y + 50, 100, 22}, L("Denominator"));
-            static const std::string denominators[] = {"1", "2", "4", "8", "16", "32", "64"};
-            int index = 0;
-            for(int value = meterDenominator_; value > 1; value /= 2)++index;
-            if(g().combo("denominator", {c.x + 110, c.y + 50, 100, 22}, index, std::span<const std::string>(denominators)))meterDenominator_ = 1 << index;
-            if(g().button(L("Apply at cursor"), {c.x, c.y + 80, c.w, 24}, gui::ButtonStyle::Accent)) {
-                auto marker = std::find_if(document_.markers.begin(), document_.markers.end(), [&](auto &m) {
-                    return m.type == "meter" && std::abs(m.at.value() - seekBeat_) < 1e-9;
+        if(g().beginPopup("meter-popup", meterBox, 290)) {
+            Form form(g(), g().popupContent().shrink(6), 128);
+            form.pushDisabled(!meterEditable);
+            form.textField(L("Numerator"), meterNumeratorText_, {}, false, "4");
+            form.textField(L("Denominator"), meterDenominatorText_, {}, false, "4");
+            const auto meterValue = [](const std::string &input, int max) {
+                int value = 0;
+                const auto result = std::from_chars(input.data(), input.data() + input.size(), value);
+                return result.ec == std::errc{} && result.ptr == input.data() + input.size() && value >= 1 && value <= max ? value : 0;
+            };
+            const int numerator = meterValue(meterNumeratorText_, Marker::maxMeterNumerator);
+            const int denominator = meterValue(meterDenominatorText_, Marker::maxMeterDenominator);
+            const bool apply = g().button(L("Apply at cursor"), form.controlRow(),
+                                          gui::ButtonStyle::Accent, meterEditable && numerator && denominator);
+            form.popDisabled();
+            g().menuRow(form.used() + 12);
+            if(apply) {
+                const auto at = Beat::fromDouble(seekBeat_);
+                auto marker = std::find_if(document_.markers.rbegin(), document_.markers.rend(), [&](const Marker &m) {
+                    return m.type == "meter" && m.arrangementGlobal() && m.at == at;
                 });
-                if(marker == document_.markers.end()) {
-                    document_.markers.push_back({newId(), "meter", "", Beat::fromDouble(seekBeat_)});
-                    marker = document_.markers.end() - 1;
+                if(marker == document_.markers.rend()) {
+                    document_.markers.push_back({newId(), "meter", "", at});
+                    marker = document_.markers.rbegin();
                 }
-                marker->numerator = meterNumerator_;marker->denominator = meterDenominator_;marker->grouping.clear();
+                if(marker->numerator != numerator || marker->denominator != denominator) {
+                    marker->numerator = numerator;marker->denominator = denominator;marker->grouping.clear();
+                }
                 g().closePopup();
             }
             g().endPopup();
         }
-        g().label({x, y + 22, 52, h - 22}, clock, t.textDim, 9, gui::Align::Center);
-        x += 58;
-        g().label({x, y, 70, 14}, L("A4 Hz"), t.textDim, 10);
-        g().number("a4", {x, y + 15, 70, h - 15}, document_.referenceHz, 20, 2000, .1, "%.2f");
-        x += 76;
+        const Rect referenceBox = parameterValue(70, L("A4 Hz"));
+        bool automateReference = false;
+        double reference = document_.referenceHz;
+        if (playing_ || paused_) {
+            const auto &timeline = renderedTimeline();
+            if (const auto *curve = referenceAutomation(timeline))
+                reference = automationValueAtBeat(*curve, beat, timeline.referenceHz);
+        }
+        if (g().number("a4", referenceBox, reference, Document::minAutomatedReferenceHz,
+                       Document::maxAutomatedReferenceHz, .1, "%.2f", meterEditable, {},
+                       {Document::defaultReferenceHz, meterEditable ? &automateReference : nullptr}))
+            document_.referenceHz = reference;
+        if (automateReference) {
+            try {
+                ensureAutomation({}, std::string(Document::referenceAutomationKey),
+                                 std::clamp(document_.referenceHz, Document::minAutomatedReferenceHz, Document::maxAutomatedReferenceHz));
+                openAutomationEditor(8);
+            } catch (const std::exception &e) { status_ = L(e.what()); }
+        }
+        x += 7;
+        divider(x - 7);
     }
     // Master volume knob.
     {
         double gain = document_.masterGain;
         const Rect knob{x, y, h, h};
-        if(g().knob("master-volume", knob, gain, 0, 1, .7, L("Master gain"))) {
+        bool automate = false;
+        const bool canAutomate = !recordingOwnsTimeline() && !exportFuture_.valid();
+        if(g().knob("master-volume", knob, gain, 0, MixerStrip::maxGain, Document::defaultMasterGain, L("Master gain"),
+                    gui::KnobStyle::Unipolar, "%.2f", true, canAutomate ? &automate : nullptr)) {
             if(!mixBefore_)mixBefore_ = document_;
             document_.masterGain = gain;mixEdited_ = true;
         }
+        if (automate) selectMixAutomation(0, false, true);
         x += h + 6;
     }
     // Undo / redo / save.
     {
         const bool busy = recorder_ || midiTake_;
-        if(g().iconButton("undo", Icon::Undo, {x, y + 4, 26, 26}, false, L("Undo"), !busy))restoreHistory(false);
+        if(g().iconButton("undo", Icon::Undo, {x, smallControlY, 26, 26}, false, L("Undo"), !busy))restoreHistory(false);
         x += 28;
-        if(g().iconButton("redo", Icon::Redo, {x, y + 4, 26, 26}, false, L("Redo"), !busy))restoreHistory(true);
+        if(g().iconButton("redo", Icon::Redo, {x, smallControlY, 26, 26}, false, L("Redo"), !busy))restoreHistory(true);
         x += 28;
-        if(g().iconButton("save", Icon::Save, {x, y + 4, 26, 26}, hasUnsavedChanges(), L("Save .cwv"), true, t.accent)) {
+        if(g().iconButton("save", Icon::Save, {x, smallControlY, 26, 26}, hasUnsavedChanges(), L("Save .cwv"), true, t.accent)) {
             if(savedDocument_ && !projectPath_.empty() && std::filesystem::exists(pathFromUtf8(projectPath_))) {
                 try {saveTo(pathFromUtf8(projectPath_));status_ = "Project saved.";} catch(const std::exception &e) {status_ = e.what();}
             } else saveProjectAs();
@@ -626,17 +984,22 @@ void AppShell::toolbar(Rect r) {
     };
     for(const auto &toggle : toggles) {
         right -= 32;
-        if(g().iconButton(toggle.key, toggle.icon, {right, auxiliaryY + 2, 30, 30}, toggle.on, L(toggle.hint))) {
+        if(g().iconButton(toggle.key, toggle.icon, {right, auxiliaryY + (h - 30) * .5f, 30, 30}, toggle.on, L(toggle.hint))) {
             switch(toggle.action) {
             case 0: if(playlistWin_.open && g().isWindowFront("playlist"))playlistWin_.open = false;else showPlaylist();break;
-            case 1: rackWin_.open = !rackWin_.open;if(rackWin_.open)g().bringToFront("rack");break;
+            case 1: togglePanel("rack",rackWin_.open);break;
             case 2: if(rollWin_.open && g().isWindowFront("roll"))rollWin_.open = false;else showPianoRoll();break;
             case 3: browserVisible_ = !browserVisible_;break;
-            default: mixerWin_.open = !mixerWin_.open;if(mixerWin_.open)g().bringToFront("mixer");break;
+            default: togglePanel("mixer",mixerWin_.open);break;
             }
         }
     }
-    if(midiInput_)g().icon({right - 26, auxiliaryY + 9, 18, 18}, Icon::Midi, t.green);
+    if(midiInput_){
+        g().icon({right - 26, auxiliaryY + (h - 18) * .5f, 18, 18}, Icon::Midi, t.green);
+        right-=26;
+    }
+    right-=performancePanelWidth_+9;
+    drawAudioPerformance({right,auxiliaryY+1,performancePanelWidth_,40});
 }
 
 // ---------------------------------------------------------------- status bar
@@ -675,10 +1038,10 @@ void AppShell::shortcuts() {
         }
     }
     if(g().key(Key::F5, gui::ModNone, false)) {if(playlistWin_.open && g().isWindowFront("playlist"))playlistWin_.open = false;else showPlaylist();}
-    if(g().key(Key::F6, gui::ModNone, false)) {rackWin_.open = !rackWin_.open;if(rackWin_.open)g().bringToFront("rack");}
+    if(g().key(Key::F6, gui::ModNone, false)) {togglePanel("rack",rackWin_.open);}
     if(g().key(Key::F7, gui::ModNone, false)) {if(rollWin_.open && g().isWindowFront("roll"))rollWin_.open = false;else showPianoRoll();}
     if(g().key(Key::F8, gui::ModNone, false))browserVisible_ = !browserVisible_;
-    if(!recordingOpen_ && g().key(Key::F9, gui::ModNone, false)) {mixerWin_.open = !mixerWin_.open;if(mixerWin_.open)g().bringToFront("mixer");}
+    if(!recordingOpen_ && g().key(Key::F9, gui::ModNone, false)) {togglePanel("mixer",mixerWin_.open);}
     if(midiTake_ || recordingOpen_)return;
     if(g().key(Key::S, gui::ModCtrl, false)) {
         if(savedDocument_ && !projectPath_.empty() && std::filesystem::exists(pathFromUtf8(projectPath_))) {
@@ -688,6 +1051,6 @@ void AppShell::shortcuts() {
     if(g().key(Key::S, gui::ModCtrl | gui::ModShift, false))saveProjectAs();
     if(g().key(Key::O, gui::ModCtrl, false))openProject();
     if(g().key(Key::N, gui::ModCtrl, false))requestProjectAction(ProjectAction::New);
-    if(g().key(Key::R, gui::ModCtrl, false) && !exportFuture_.valid())exportSettingsOpen_ = true;
+    if(g().key(Key::R, gui::ModCtrl, false) && !exportFuture_.valid())showPanel("export",exportSettingsOpen_);
 }
 } // namespace cw

@@ -308,18 +308,18 @@ std::vector<double> tuningGrid(const Document &d, double low, double high,
     }
     return grid;
 }
-MeterPosition meterAt(const Document &d, double beat) {
+static MeterPosition meterAtImpl(std::span<const Marker> markers, double beat, bool arrangementOnly) {
     MeterPosition p;
     std::vector<const Marker *> changes;
-    for (auto &m : d.markers)
-        if (m.type == "meter" && m.at.value() <= beat)
+    for (const auto &m : markers)
+        if (m.type == "meter" && (!arrangementOnly || m.arrangementGlobal()) && m.at.value() <= beat)
             changes.push_back(&m);
     std::stable_sort(changes.begin(), changes.end(),
                      [](auto a, auto b) { return a->at.value() < b->at.value(); });
     double origin = 0;
     for (auto m : changes) {
         double length = p.numerator * 4. / p.denominator;
-        p.bar += int(std::ceil((m->at.value() - origin) / length - 1e-9));
+        if(m->at.value() >= origin)p.bar += int(std::ceil((m->at.value() - origin) / length - 1e-9));
         origin = m->at.value();
         p.numerator = m->numerator;
         p.denominator = m->denominator;
@@ -329,6 +329,12 @@ MeterPosition meterAt(const Document &d, double beat) {
     p.bar += offset;
     p.barStart = origin + offset * length;
     return p;
+}
+MeterPosition meterAt(const Document &d, double beat) {
+    return meterAtImpl(d.markers, beat, true);
+}
+MeterPosition meterAt(std::span<const Marker> markers, double beat) {
+    return meterAtImpl(markers, beat, false);
 }
 TuningScale modeScale(const std::string &name, int root) {
     std::vector<int> steps;

@@ -2,6 +2,7 @@
 #include "plugins/RemoteInstrument.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/PluginHost.h"
+#include "plugins/ClapMidiPitch.h"
 #include "plugins/PluginEventClock.h"
 #include "plugins/MidiParameterState.h"
 #include "plugins/OutputRouting.h"
@@ -35,6 +36,7 @@ class RemoteInstrument final:public IInstrument {
     std::array<MidiControlAddress,512> noteOwners_{};
     std::array<unsigned,512> mpeMembers_{};
     std::array<int,512> standardMidiKeys_{};
+    ClapMidiPitch midiPitch_;
     MpeDamperMembers mpeDamper_;
     MpeDeferredPedals deferredPedals_;
     MpeMidiSelector mpeSelector_;
@@ -92,8 +94,10 @@ class RemoteInstrument final:public IInstrument {
     unsigned offlineFrames_=0,offlineRestartPrefix_=0;
     std::optional<unsigned> offlineRestartRemaining_;
     bool budgetsRawMpe() const {return supportsMpeMasterPitch() && !defersMpeNoteOffForPedals();}
-    bool hasRawMpeRoom(std::size_t count) const {return !budgetsRawMpe() || count<=mpeOrdinaryEventCapacity-pendingMpeEvents_;}
-    void addRawMpeEvents(std::size_t count) {if(budgetsRawMpe())pendingMpeEvents_+=count;}
+    bool budgetsClapMidiEvents() const {return budgetsRawMpe() || usesSharedMidiPitchBend();}
+    bool hasRawMpeRoom(std::size_t count) const {return !budgetsClapMidiEvents() || count<=mpeOrdinaryEventCapacity-pendingMpeEvents_;}
+    void addRawMpeEvents(std::size_t count) {if(budgetsClapMidiEvents())pendingMpeEvents_+=count;}
+    unsigned pitchChannel(unsigned channel) const {return projectMidiSource_ && privateAllDialects_ ? 0 : channel;}
     unsigned activeMpeMembers() const {
         unsigned active=0;
         for(std::size_t i=0;i<notes_.size();++i)if(notes_[i])active|=1u<<mpeMembers_[i];
@@ -101,7 +105,9 @@ class RemoteInstrument final:public IInstrument {
     }
     bool append(worker::NoteEvent event){
         if(failed_)return false;
-        const auto cost=event.type==1?mpeNoteOnEventCount(false):event.type==4?0u:1u;
+        const auto cost=usesSharedMidiPitchBend() ?
+            (event.type==1 || event.type==10 ? 2u : event.type==4 ? 16u : 1u) :
+            (event.type==1?mpeNoteOnEventCount(false):event.type==4?0u:1u);
         if(!hasRawMpeRoom(cost))return false;
         if(request_->eventCount==request_->events.size()){fail(Failure::Events);return false;}
         request_->events[request_->eventCount++]=event;
@@ -228,11 +234,19 @@ public:
         if(!config.valid() || logicalVoices() || request_->eventCount)return false;
         const bool changed=client_.mpeOutputConfiguration()!=config;
         control();if(!client_.configureMpeOutput(config))return false;
-        if(changed){mpeDamper_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=0;}
+        if(changed){midiPitch_.reset();mpeDamper_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=0;}
         return true;
     }
     std::atomic<bool> editorEventProcessing_{false};
     bool requiresIdleEventProcessing() const noexcept override{return editorEventProcessing_.load(std::memory_order_acquire);}
+    PluginEditorOpenResult requestEditorOpen() noexcept override{return client_.requestEditorOpen();}
+    PluginEditorOpenResult pollEditorOpen() noexcept override{
+        const auto result=client_.pollEditorOpen();
+        if(result==PluginEditorOpenResult::Opened)editorEventProcessing_.store(true,std::memory_order_release);
+        return result;
+    }
+    void cancelEditorOpen() noexcept override{client_.cancelEditorOpen();}
+    std::string_view editorOpenError() const noexcept override{return client_.editorOpenError();}
     bool showEditor() override{control();const bool opened=client_.showEditor();if(opened)editorEventProcessing_.store(true,std::memory_order_release);return opened;}
     void hideEditor() override{control();client_.hideEditor();}
     void deferEditorParameter(std::uint32_t id) override{control();client_.deferEditorParameter(id);}
@@ -309,6 +323,9 @@ public:
         return true;
     }
     std::vector<PluginParameter> parameterSnapshot() override{return client_.parameterSnapshot();}
+    std::vector<PluginParameter> displayParameters(bool processing,const KeepHiddenPluginParameter &keepHidden) override{
+        return client_.displayParameters(processing,keepHidden);
+    }
     bool supportsLiveParameter(std::uint32_t id) const override{return client_.supportsParameterAutomation(id);}
     bool setLiveParameter(std::uint32_t id,double value) override{
         if(std::this_thread::get_id()!=owner_ || liveFailed_.load(std::memory_order_acquire) || obsoleteMappedParameter(id) || !client_.supportsParameterAutomation(id) || !std::isfinite(value) || value<0 || value>1 || controlSerial_==UINT64_MAX)return false;
@@ -343,8 +360,11 @@ public:
         if(failed_ || !out || bus>=outputBusCount() || frames<1 || unsigned(frames)>offlineFrames_)return false;std::copy_n(offlineBuses_[bus].begin(),frames*2,out);return true;
     }
     bool usesGlobalPitchBendOnly() const override{return !failed_ && client_.usesGlobalPitchBendOnly();}
+    bool usesSharedMidiPitchBend() const override{return !failed_ && client_.usesSharedMidiPitchBend();}
     const char *pitchSupport() const override{
-        return usesGlobalPitchBendOnly()?globalPitchBendOnlyStatus:"Remote plugin pitch events; actual capability depends on plugin";
+        if(client_.rasterToneNeedsPitchUpgrade())return rasterToneLegacyPitchStatus;
+        return usesGlobalPitchBendOnly()?globalPitchBendOnlyStatus:usesSharedMidiPitchBend()?sharedMidiPitchStatus:
+            "Remote plugin pitch events; actual capability depends on plugin";
     }
     std::optional<int> availableStandardMidiKey(double hz,double velocity,unsigned channel) const noexcept {
         if(velocity<=0)return std::nullopt;
@@ -369,12 +389,19 @@ public:
             standardMidiKeys_[free-notes_.begin()]=*key;
         }
         const auto channel=privateAllDialects_?projectMidiSource_.value_or(0):0;
+        const bool sharedPitch=usesSharedMidiPitchBend();
+        const auto sharedNote=sharedPitch?midiPitch_.note(pitchChannel(channel),69+12*std::log2(hz/440),velocity):std::nullopt;
+        if(sharedPitch && !sharedNote)return false;
         if(usesGlobalPitchBendOnly()){
             const auto key=availableStandardMidiKey(hz,velocity,channel);
             if(!key)return false;
             standardMidiKeys_[free-notes_.begin()]=*key;
         }
         if(!appendNoteEvent({id,1,0,hz,velocity},0))return false;
+        if(sharedNote){
+            standardMidiKeys_[free-notes_.begin()]=sharedNote->key;
+            midiPitch_.noteOn(pitchChannel(channel),*sharedNote);
+        }
         noteOwners_[free-notes_.begin()]={UINT64_MAX,channel};
         *free=id;
         return true;
@@ -386,12 +413,20 @@ public:
            !std::isfinite(velocity) || velocity<0 || velocity>1)return false;
         if(std::find(notes_.begin(),notes_.end(),id)!=notes_.end())return false;
         const auto free=std::find(notes_.begin(),notes_.end(),0);if(free==notes_.end())return false;
+        const bool sharedPitch=usesSharedMidiPitchBend();
+        const auto sharedNote=sharedPitch?midiPitch_.note(pitchChannel(channel),69+12*std::log2(hz/440),velocity):std::nullopt;
+        if(sharedPitch && !sharedNote)return false;
         if(usesGlobalPitchBendOnly()){
             const auto key=availableStandardMidiKey(hz,velocity,channel);
             if(!key)return false;
             standardMidiKeys_[free-notes_.begin()]=*key;
         }
-        if(!appendNoteEvent({id,10,0,hz,velocity,channel},channel))return false;noteOwners_[free-notes_.begin()]={UINT64_MAX,channel};*free=id;return true;
+        if(!appendNoteEvent({id,10,0,hz,velocity,channel},channel))return false;
+        if(sharedNote){
+            standardMidiKeys_[free-notes_.begin()]=sharedNote->key;
+            midiPitch_.noteOn(pitchChannel(channel),*sharedNote);
+        }
+        noteOwners_[free-notes_.begin()]={UINT64_MAX,channel};*free=id;return true;
     }
     void noteOff(std::uint64_t id) override{
         if(!id)return;
@@ -403,6 +438,7 @@ public:
         auto &id=notes_[index];
         if(!hasRawMpeRoom(1)){fail(Failure::Events);return;}
         if(!appendNoteEvent({id,2,0,0,0},noteOwners_[index].channel))return;
+        if(usesSharedMidiPitchBend())midiPitch_.noteOff(pitchChannel(noteOwners_[index].channel),standardMidiKeys_[index]);
         if(defersMpeNoteOffForPedals() && !deferredPedals_.release(1u<<mpeMembers_[index]))return;
         mpeDamper_.release(mpeMembers_[index]);
         id=0;
@@ -415,9 +451,16 @@ public:
         if(found==notes_.end())return;
         // The worker accepts only frequencies below Nyquist. An MPE bend
         // beyond that limit leaves the held note at its last playable pitch.
-        if(std::isfinite(hz) && hz>=rate_/2 && supportsMpeMasterPitch())return;
+        if(std::isfinite(hz) && hz>=rate_/2 && (supportsMpeMasterPitch() || usesSharedMidiPitchBend()))return;
         if(!std::isfinite(hz) || hz<=0 || hz>=rate_/2){fail();return;}
         const auto index=std::size_t(found-notes_.begin());
+        if(usesSharedMidiPitchBend()){
+            const auto channel=pitchChannel(noteOwners_[index].channel);
+            const auto bend=midiPitch_.retune(channel,standardMidiKeys_[index],69+12*std::log2(hz/440));
+            if(bend && midiPitch_.needsBend(channel,*bend) && appendNoteEvent({id,3,0,hz,0},noteOwners_[index].channel))
+                midiPitch_.setBend(channel,*bend);
+            return;
+        }
         if(budgetsRawMpe()){
             const auto zone=mpeOutputConfiguration();
             if(!zone || std::abs(69+12*std::log2(hz/440)-standardMidiKeys_[index])>zone->bendSemitones ||
@@ -578,6 +621,22 @@ public:
         const auto ccPlan=budget?std::optional(planMpeMidiCc(messages,*zone,projectMidiSource_,mpeSelector_,mpeDamper_,
                                                              trackDamper,trackSostenuto,activeMpeMembers())):std::nullopt;
         if(ccPlan && !hasRawMpeRoom(ccPlan->eventCount))return false;
+        std::size_t sharedCost=0;
+        if(usesSharedMidiPitchBend()){
+            sharedCost=remaining;
+            unsigned ended=0;
+            for(const auto &message:messages){
+                if(!addressed(message))continue;
+                if(message.controller==121)++sharedCost;
+                if(message.controller!=120 && message.controller<123)continue;
+                const auto channel=pitchChannel(message.channel);
+                if(message.controller>=124 && !(ended&(1u<<channel)))
+                    for(std::size_t i=0;i<notes_.size();++i)
+                        sharedCost+=notes_[i] && pitchChannel(noteOwners_[i].channel)==channel;
+                ended|=1u<<channel;
+            }
+            if(!hasRawMpeRoom(sharedCost))return false;
+        }
         std::array<unsigned,maxMidiCCBatch> pedalResets{};
         if(trackDamper){
             auto damper=mpeDamper_;
@@ -616,6 +675,7 @@ public:
             for(const auto &message:messages)
                 if(addressed(message) && (scoped || message.channel==manager))mpeSelector_.observe(message.controller,message.value);
         }
+        addRawMpeEvents(sharedCost);
         if(zone && defersMpeNoteOffForPedals()){
             unsigned active=0;
             for(std::size_t i=0;i<notes_.size();++i)if(notes_[i])active|=1u<<mpeMembers_[i];
@@ -631,6 +691,12 @@ public:
         }
         for(const auto &message:messages){
             if(!addressed(message))continue;
+            if(usesSharedMidiPitchBend()){
+                const auto channel=pitchChannel(message.channel);
+                midiPitch_.control(channel,message.controller,message.value);
+                if(message.controller==121)
+                    if(const auto bend=midiPitch_.bendAfterControllerReset())midiPitch_.setBend(channel,*bend);
+            }
             if(trackDamper){
                 unsigned active=0;
                 if(trackSostenuto && message.controller==66 && message.value>=64)
@@ -660,7 +726,7 @@ public:
         for(std::size_t i=0;i<notes_.size();++i)if(notes_[i] && notes_[i]<=throughId)releaseNote(i);
     }
     void silence() override{
-        notes_.fill(0);mpeDamper_={};deferredPedals_={};deferredPedalMasterCents_=0;clearPendingEvents();
+        notes_.fill(0);midiPitch_.reset();mpeDamper_={};deferredPedals_={};deferredPedalMasterCents_=0;clearPendingEvents();
         append({0,4,0,0,0});
     }
     std::size_t logicalVoices() const override{return std::count_if(notes_.begin(),notes_.end(),[](auto id){return id!=0;});}
@@ -773,7 +839,7 @@ public:
         if(!snapshot.starts_with(prefix))throw std::runtime_error("Remote snapshot format invalid");
         const auto json=nlohmann::json::parse(snapshot.substr(prefix.size()));return decodePluginState(json.at("native").get<std::string>());
     }
-    void loadState(const std::vector<std::uint8_t> &state) override{control(true);notes_.fill(0);mpeDamper_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=offlineRestartPrefix_=0;offlineRestartRemaining_.reset();client_.loadProjectState(encodePluginState(state));adoptMidiMap();}
+    void loadState(const std::vector<std::uint8_t> &state) override{control(true);notes_.fill(0);midiPitch_.reset();mpeDamper_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=offlineRestartPrefix_=0;offlineRestartRemaining_.reset();client_.loadProjectState(encodePluginState(state));adoptMidiMap();}
     std::string captureSuspendedProjectState(){
         // Keep unsent events for the first resumed audio block. A dummy
         // render here would advance the plugin delay without the bridge.

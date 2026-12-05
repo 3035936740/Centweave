@@ -9,6 +9,7 @@ struct AssetEntry {
     bool directory = false;
 };
 std::vector<AssetEntry> listAssets(const std::filesystem::path &);
+bool isMidiFile(const std::filesystem::path &);
 std::string assetKind(const std::filesystem::path &);
 std::size_t assignAsset(Document &, const std::filesystem::path &,
                         std::optional<std::size_t> replace = {});

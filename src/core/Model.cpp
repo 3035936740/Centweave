@@ -1,27 +1,72 @@
 #include "core/AdditiveSettings.h"
 #include "core/RasterSettings.h"
+#include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
+#include "core/PatternEdit.h"
+#include "core/ClipSourceWindow.h"
 #include "core/MidiSysExData.h"
 #include "core/PluginAutomationTarget.h"
 #include <algorithm>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <tuple>
 #include <unordered_set>
 namespace cw {
+double automationShapeFraction(AutomationShape shape, double t) noexcept {
+    t = std::clamp(t, 0., 1.);
+    switch (shape) {
+    case AutomationShape::Hold: return 0;
+    case AutomationShape::Smooth: return t * t * (3 - 2 * t);
+    case AutomationShape::EaseIn: return t * t;
+    case AutomationShape::EaseOut: return t * (2 - t);
+    case AutomationShape::EaseInStrong: return t * t * t;
+    case AutomationShape::EaseOutStrong: return 1 - (1 - t) * (1 - t) * (1 - t);
+    case AutomationShape::EaseInOut: return t < .5 ? 4 * t * t * t : 1 - 4 * (1 - t) * (1 - t) * (1 - t);
+    case AutomationShape::EaseOutIn: return t < .5 ? 2 * t * (1 - t) : .5 + 2 * (t - .5) * (t - .5);
+    case AutomationShape::HalfSine: return .5 - .5 * std::cos(3.141592653589793 * t);
+    case AutomationShape::Stairs: return std::floor(t * 4) / 4;
+    case AutomationShape::SmoothStairs: {
+        const double scaled = t * 4;
+        const double step = std::floor(scaled), f = scaled - step;
+        const double ramp = std::clamp((f - .5) * 2, 0., 1.);
+        return (step + ramp * ramp * (3 - 2 * ramp)) / 4;
+    }
+    case AutomationShape::Pulse: return t >= .25 && t < .75 ? 1 : 0;
+    case AutomationShape::Wave: return std::clamp(t + .16 * std::sin(12.566370614359172 * t), 0., 1.);
+    default: return t;
+    }
+}
+bool continuousAutomationShape(AutomationShape shape) noexcept {
+    return shape != AutomationShape::Hold && shape != AutomationShape::Stairs && shape != AutomationShape::Pulse;
+}
 double automationValueAtBeat(const AutomationLane &lane, double beat, double fallback) noexcept {
-    if (!lane.enabled || lane.points.empty() || !std::isfinite(beat)) return fallback;
+    if (!lane.enabled || lane.outsideArrangement || lane.points.empty() || !std::isfinite(beat)) return fallback;
     if (beat <= lane.points.front().at.value()) return lane.points.front().value;
     auto next=std::upper_bound(lane.points.begin(),lane.points.end(),beat,
         [](double b,const AutomationPoint &p){return b<p.at.value();});
     if(next==lane.points.end()) return lane.points.back().value;
     const auto &previous=*(next-1);
-    if(lane.step) return previous.value;
-    return previous.value+(next->value-previous.value)*(beat-previous.at.value())/(next->at.value()-previous.at.value());
+    const auto shape = previous.shape == AutomationShape::Inherit
+        ? (lane.step ? AutomationShape::Hold : AutomationShape::Linear) : previous.shape;
+    const double fraction = (beat - previous.at.value()) / (next->at.value() - previous.at.value());
+    return std::lerp(previous.value, next->value, automationShapeFraction(shape, fraction));
+}
+
+const AutomationLane *referenceAutomation(const Document &document) noexcept {
+    const auto found = std::ranges::find(document.automation, Document::referenceAutomationKey, &AutomationLane::parameter);
+    return found == document.automation.end() ? nullptr : &*found;
+}
+
+const char *pitchClassName(int pitchClass,bool flats) noexcept {
+    static constexpr const char *sharp[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    static constexpr const char *flat[] = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"};
+    return (flats ? flat : sharp)[(pitchClass % 12 + 12) % 12];
 }
 
 PitchLabel describePitch(double hz, double reference, bool flats) {
@@ -29,17 +74,16 @@ PitchLabel describePitch(double hz, double reference, bool flats) {
         throw std::invalid_argument("Invalid pitch label frequency");
     auto midi = 69 + 12 * std::log2(hz / reference);
     auto note = int(std::floor(midi + .5 - 1e-10));
-    int pc = (note % 12 + 12) % 12, octave = int(std::floor(double(note) / 12)) - 1;
-    static const char *sharp[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-    static const char *flat[] = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"};
+    const auto *pitchClass = pitchClassName(note,flats);
+    const int octave = int(std::floor(double(note) / 12)) - 1;
     double cents = (midi - note) * 100;
     if (std::abs(cents) < .005)
         cents = 0;
     char name[80], frequency[80];
     if (cents == 0)
-        std::snprintf(name, sizeof(name), "%s%d", (flats ? flat : sharp)[pc], octave);
+        std::snprintf(name, sizeof(name), "%s%d", pitchClass, octave);
     else
-        std::snprintf(name, sizeof(name), "%s%d %+.2f cent", (flats ? flat : sharp)[pc], octave,
+        std::snprintf(name, sizeof(name), "%s%d %+.2f cent", pitchClass, octave,
                       cents);
     std::snprintf(frequency, sizeof(frequency), "%.2f Hz", hz);
     return {frequency, name, cents};
@@ -107,6 +151,9 @@ Document demoDocument() {
     return d;
 }
 void validateSampler(const SamplerSettings &s) {
+    if(!std::isfinite(s.playbackRate) || s.playbackRate<SamplerSettings::minPlaybackRate ||
+       s.playbackRate>SamplerSettings::maxPlaybackRate)
+        throw std::invalid_argument("Invalid sample playback speed");
     if (!std::isfinite(s.rootHz) || s.rootHz <= 0 || !std::isfinite(s.fineCents) ||
         std::abs(s.fineCents) > 9600 || !std::isfinite(s.startSeconds) || s.startSeconds < 0 ||
         !std::isfinite(s.endSeconds) || s.endSeconds < 0 ||
@@ -184,12 +231,20 @@ void validate(const Document &d) {
         d.loopEnd.value() > 1000000)
         throw std::invalid_argument("Invalid loop range");
     validateTuningScale(d.tuning);
-    if (!std::isfinite(d.bpm) || d.bpm < 10 || d.bpm > 1000 || !std::isfinite(d.referenceHz) ||
+    if (!std::isfinite(d.bpm) || d.bpm < Document::minBpm || d.bpm > Document::maxBpm || !std::isfinite(d.referenceHz) ||
         d.referenceHz < 1 || d.referenceHz > 100000 || !std::isfinite(d.masterGain) ||
-        d.masterGain < 0 || d.masterGain > 2 || d.edo < 1 || d.edo > 4096)
+        d.masterGain < 0 || d.masterGain > MixerStrip::maxGain || d.edo < 1 || d.edo > 4096)
         throw std::invalid_argument("Invalid project settings");
-    if (d.channels.empty() || d.channels.size() > 128 || d.patterns.empty())
+    if (d.channels.size() > 128 || d.patterns.empty())
         throw std::invalid_argument("Unsupported channel or pattern count");
+    if(d.rackGroups.size() > 256)throw std::invalid_argument("Too many channel filter groups.");
+    std::unordered_set<std::string_view> rackGroups;
+    for(const auto &group : d.rackGroups)
+        if(group.empty() || group.size() > 1024 || !rackGroups.insert(group).second)
+            throw std::invalid_argument("Invalid channel filter group.");
+    for(const auto &channel : d.channels)
+        if(!channel.rackGroup.empty() && !rackGroups.contains(channel.rackGroup))
+            throw std::invalid_argument("Unknown channel filter group.");
     std::unordered_set<std::string> ids, channels, patterns, effectIds;
     auto id = [&](const std::string &s) {
         if (s.empty() || !ids.insert(s).second)
@@ -203,7 +258,7 @@ void validate(const Document &d) {
     if (d.mixer.empty() || d.mixer.size() > 33)
         throw std::invalid_argument("Invalid mixer strip count");
     for (auto &strip : d.mixer)
-        if (!std::isfinite(strip.gain) || strip.gain < 0 || strip.gain > 2 ||
+        if (!std::isfinite(strip.gain) || strip.gain < 0 || strip.gain > MixerStrip::maxGain ||
             !std::isfinite(strip.pan) || std::abs(strip.pan) > 1)
             throw std::invalid_argument("Invalid mixer controls");
     for (auto &m : d.mixer) {
@@ -229,6 +284,8 @@ void validate(const Document &d) {
                     throw std::runtime_error("Invalid plugin auxiliary input route");
             }
         }
+        if (m.eqBandCount < defaultEqBands || m.eqBandCount > maxEqBands)
+            throw std::runtime_error("Invalid EQ band count");
         for (auto &b : m.eq)
             if (!std::isfinite(b.hz) || b.hz < 20 || b.hz > 20000 || !std::isfinite(b.gainDb) ||
                 std::abs(b.gainDb) > 24 || !std::isfinite(b.q) || b.q < .1 || b.q > 10)
@@ -243,6 +300,9 @@ void validate(const Document &d) {
     for (auto &c : d.channels) {
         id(c.id);
         channels.insert(c.id);
+        if(c.arrangementColor > Channel::arrangementColorCount)throw std::runtime_error("Invalid track color");
+        validateSf2Tone(c.sf2Tone);
+        if(c.kind!="sf2" && c.sf2Tone!=Sf2ToneSettings{})throw std::runtime_error("SoundFont controls require an SF2 track");
         validateSampler(c.sampler);
         if(c.sampler.tempoSync && c.kind!="sampler")throw std::invalid_argument("Tempo synchronization requires a sampler channel");
         if(c.recordedTakes){
@@ -286,6 +346,11 @@ void validate(const Document &d) {
     }
     std::size_t sysExBytes=0,pluginInputBytes=0,pluginInputControls=0;
     for (auto &p : d.patterns) {
+        if(p.clipColor && *p.clipColor > 0xffffffu)throw std::invalid_argument("Invalid pattern color");
+        if(p.audioClip && (!p.arrangementOnly || p.audioClip->group.size()>256 ||
+                          p.audioClip->icon<0 || p.audioClip->icon>AudioClipSettings::maxIcon ||
+                          (!p.audioClip->channelId.empty() && !channels.contains(p.audioClip->channelId))))
+            throw std::invalid_argument("Invalid audio clip settings");
         id(p.id);
         patterns.insert(p.id);
         if (p.pitchGrid) {
@@ -353,6 +418,7 @@ void validate(const Document &d) {
         for (auto &n : p.notes) {
             id(n.id);
             n.pitch.hz(d.referenceHz);
+            if(n.noteColor > Note::colorCount)throw std::invalid_argument("Invalid note color");
             if(!std::isfinite(n.sampleOffsetSeconds) || n.sampleOffsetSeconds<0 || n.sampleOffsetSeconds>86400)throw std::invalid_argument("Invalid note sample offset");
             if((!n.midiOrder && n.midiOrderAt!=Beat{}) || (!n.midiOrder && !n.midiOffOrder && !n.midiKeyRelease && !n.midiCaptureId.empty()) ||
                ((n.midiOrder || n.midiOffOrder || n.midiKeyRelease) && (n.midiCaptureId.empty() || n.midiCaptureId.size()>128)) ||
@@ -375,7 +441,7 @@ void validate(const Document &d) {
             if (n.start.value() < 0 || n.duration.value() <= 0 || n.midiChannel>15 || !channels.contains(n.channelId) ||
                 !std::isfinite(n.velocity) || n.velocity < 0 || n.velocity > 1)
                 throw std::invalid_argument("Invalid note");
-            for(const auto *curve:{&n.pressureCurve,&n.brightnessCurve}){
+            for(const auto *curve:{&n.pressureCurve,&n.brightnessCurve,&n.volumeCurve}){
                 if(curve->size()>4096)throw std::invalid_argument("Note expression curve limit exceeded");double prior=-1;
                 for(const auto &point:*curve){const auto at=point.at.value();if(!std::isfinite(at) || at<0 || at>1000000 || at<=prior || !std::isfinite(point.value) || point.value<0 || point.value>1)throw std::invalid_argument("Invalid note expression curve");prior=at;}
             }
@@ -404,35 +470,70 @@ void validate(const Document &d) {
         if (!patterns.contains(c.patternId) || c.start.value() < 0 || c.length.value() <= 0 ||
             c.sourceOffset.value() < 0 || c.sourceOffset.value() > 1000000 ||
             c.loopLength.value() <= 0 || c.loopLength.value() > 1000000 ||
+            c.repeatPhase.numerator < 0 || (c.repeatPhase.numerator &&
+                (!c.repeat || !beatDifferenceLess(beatDifference(c.repeatPhase,Beat{}),beatDifference(c.loopLength,Beat{})) ||
+                 combineBeat(c.sourceOffset,c.repeatPhase,1).value()>1000000)) ||
             clipCycleCount(c)>4096 || c.row < 0 ||
-            c.row > 127 || (!c.channelId.empty() && !channels.contains(c.channelId)))
+            c.row > Clip::maxRow || (c.channelScoped && c.channelId.empty()) || (!c.channelId.empty() && !channels.contains(c.channelId)))
             throw std::invalid_argument("Invalid clip");
     }
-    if (d.tempo.size() > 128)
+    if(d.tempoAutomationColor && *d.tempoAutomationColor > 0xffffffu)throw std::invalid_argument("Invalid automation color");
+    if(d.tempoAutomationName.size()>256)throw std::invalid_argument("Automation name is too long.");
+    if (d.tempo.size() > Document::maxTempoPoints)
         throw std::invalid_argument("Too many tempo points");
     double previousTempoBeat = -1;
     for (auto &point : d.tempo) {
         id(point.id);
         if (point.at.value() < 0 || point.at.value() > 1000000 ||
-            point.at.value() <= previousTempoBeat || !std::isfinite(point.bpm) || point.bpm < 10 ||
-            point.bpm > 1000)
+            point.at.value() <= previousTempoBeat || !std::isfinite(point.bpm) || point.bpm < Document::minBpm ||
+            point.bpm > Document::maxBpm || point.shape > AutomationShape::Wave)
             throw std::invalid_argument("Invalid tempo point");
         previousTempoBeat = point.at.value();
     }
-    if (d.automation.size() > 577)
+    int previousTrack=-1;
+    for(const auto &[row,track] : d.arrangementTracks) {
+        if(row <= previousTrack || row > Clip::maxRow || (track.color && *track.color > 0xffffffu) || track.name.size() > 256 ||
+           track.icon > ArrangementTrackIcon::Mic || (track.color && track.automaticColor))
+            throw std::invalid_argument("Invalid arrangement track");
+        previousTrack=row;
+    }
+    if(d.arrangementSoloRow && (*d.arrangementSoloRow < 0 || *d.arrangementSoloRow > Clip::maxRow))
+        throw std::invalid_argument("Invalid solo arrangement track");
+    if(d.tempoAutomationRow && (*d.tempoAutomationRow < 0 || *d.tempoAutomationRow > Clip::maxRow))
+        throw std::invalid_argument("Invalid tempo automation row");
+    if (d.automation.size() > 577 + d.mixer.size() * builtinEffectCount)
         throw std::invalid_argument("Too many automation lanes");
+    if(d.automationClipOrder.size() > 578 + 33 * builtinEffectCount)
+        throw std::invalid_argument("Too many automation list entries");
+    std::unordered_set<std::string_view> order;
+    for(const auto &entry : d.automationClipOrder)
+        if(!order.insert(entry).second)throw std::invalid_argument("Duplicate automation list entry");
     std::unordered_set<std::string> targets;
     for (auto &lane : d.automation) {
+        if(lane.arrangementRow && (*lane.arrangementRow < 0 || *lane.arrangementRow > Clip::maxRow))
+            throw std::invalid_argument("Invalid automation row");
+        if(lane.clipColor && *lane.clipColor > 0xffffffu)throw std::invalid_argument("Invalid automation color");
+        if(lane.name.size()>256)throw std::invalid_argument("Automation name is too long.");
+        if(lane.anchorPatternId.size()>256 || lane.anchorClipId.size()>256 ||
+           (!lane.anchorClipId.empty() && lane.anchorPatternId.empty()))
+            throw std::invalid_argument("Invalid linked automation");
         id(lane.id);
         const bool plugin=pluginAutomationId(lane.parameter).has_value();
         const auto eq=eqAutomationTarget(lane.parameter);
-        if ((!lane.channelId.empty() && !channels.contains(lane.channelId) && !(plugin && effectIds.contains(lane.channelId))) ||
-            (lane.channelId.empty() && lane.parameter != "gainDb" && !eq) ||
-            (lane.parameter != "gainDb" && lane.parameter != "pan" && !plugin && !eq) ||
+        const auto builtin=builtinEffectTarget(lane.parameter);
+        const auto fader = mixerFaderTarget(lane.parameter);
+        const bool reference = lane.parameter == Document::referenceAutomationKey;
+        if ((reference && !lane.channelId.empty()) || (!lane.channelId.empty() && !channels.contains(lane.channelId) && !(plugin && effectIds.contains(lane.channelId))) ||
+            (lane.channelId.empty() && lane.parameter != "gainDb" && !eq && !fader && !reference && !builtin) ||
+            (lane.parameter != "gainDb" && lane.parameter != "pan" && !plugin && !eq && !fader && !reference && !builtin) ||
             !targets.insert(lane.channelId + ":" + lane.parameter).second ||
             lane.points.size() > 10000)
             throw std::invalid_argument("Invalid automation target");
-        if(eq && (!lane.channelId.empty() || eq->bus>=d.mixer.size()))throw std::invalid_argument("Invalid EQ automation bus");
+        if(eq && (!lane.channelId.empty() || eq->bus>=d.mixer.size() || eq->band>=d.mixer[eq->bus].eqBandCount))
+            throw std::invalid_argument("Invalid EQ automation target");
+        if(builtin && (!lane.channelId.empty() || builtin->bus>=d.mixer.size() || !lane.anchorPatternId.empty()))
+            throw std::invalid_argument("Invalid built-in effect automation bus");
+        if(fader && (!lane.channelId.empty() || fader->bus >= d.mixer.size())) throw std::invalid_argument("Invalid mixer automation bus");
         if(plugin) {
             const auto channel=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==lane.channelId;});
             if(!effectIds.contains(lane.channelId) && (channel==d.channels.end() || (channel->kind!="vst3" && channel->kind!="clap")))throw std::invalid_argument("Plugin automation requires plugin instrument");
@@ -442,17 +543,35 @@ void validate(const Document &d) {
             id(point.id);
             double at = point.at.value();
             if (!std::isfinite(at) || at < 0 || at > 1000000 || at <= previous ||
-                !std::isfinite(point.value) ||
-                (eq ? !validEqAutomationValue(eq->parameter,point.value) : plugin ? point.value<0 || point.value>1 : lane.parameter == "gainDb" ? point.value < -60 || point.value > 12 : std::abs(point.value) > 1))
+                !std::isfinite(point.value) || point.shape > AutomationShape::Wave ||
+                (reference ? point.value < Document::minAutomatedReferenceHz || point.value > Document::maxAutomatedReferenceHz :
+                 builtin ? !validBuiltinEffectValue(builtin->parameter,point.value) :
+                 eq ? !validEqAutomationValue(eq->parameter,point.value) : plugin ? point.value<0 || point.value>1 : (lane.parameter == "gainDb" || (fader && !fader->pan)) ? point.value < -60 || point.value > 12 : std::abs(point.value) > 1))
                 throw std::invalid_argument("Invalid automation point");
             previous = at;
         }
     }
     for (auto &m : d.markers) {
         id(m.id);
-        if (m.at.value() < 0 || m.numerator < 1 || m.denominator < 1 ||
-            (m.denominator & (m.denominator - 1)))
+        if (m.at.value() < 0 || m.at.value() > 1000000 ||
+            m.numerator < 1 || m.numerator > Marker::maxMeterNumerator ||
+            m.denominator < 1 || m.denominator > Marker::maxMeterDenominator ||
+            (!m.channelId.empty() && !channels.contains(m.channelId)) ||
+            (!m.patternId.empty() && (m.channelId.empty() || !patterns.contains(m.patternId))))
             throw std::invalid_argument("Invalid marker");
+        if (m.type == "scale") {
+            if (m.scaleId.empty() || m.scaleId.size() > 256 || !m.scaleGrid ||
+                m.scaleRoot < 0 || m.scaleRoot > 11 ||
+                !std::isfinite(m.scaleRootOffsetCents) || std::abs(m.scaleRootOffsetCents) > 100 ||
+                m.scaleSpelling.size() > 4096 || (!m.scaleSpelling.empty() && m.scaleId != "custom") ||
+                m.scaleGrid->edo < 1 || m.scaleGrid->edo > 4096 ||
+                m.scaleGrid->scale.intervals.size() > 4096)
+                throw std::invalid_argument("Invalid scale marker");
+            validateTuningScale(m.scaleGrid->scale);
+        } else if (!m.scaleId.empty() || m.scaleRoot != 0 || m.scaleRootOffsetCents != 0 ||
+                   m.scaleFold || m.scaleSnap || m.scaleGrid || !m.scaleSpelling.empty()) {
+            throw std::invalid_argument("Scale settings require a scale marker");
+        }
     }
     // Output references may be absent in a draft, but may never alias another
     // entity or another recipe's reserved output. Keep deleted-track recipes
@@ -467,17 +586,28 @@ void validate(const Document &d) {
         std::unordered_set<std::string> originals;for(const auto &ref:comp.muteChannels)if(ref.empty() || ref.size()>128 || !originals.insert(ref).second)throw std::invalid_argument("Invalid comp original track reference");
     }
 }
-TempoMap::TempoMap(const Document &d) {
+TempoMap::TempoMap(const Document &d, bool includeMuted) {
     segments_[0].bpm=d.bpm;
-    for(const auto &point:d.tempo){
-        if(point.at.value()==0)segments_[0].bpm=point.bpm;
-        else segments_.push_back({point.at.value(),0,point.bpm});
-    }
-    for(std::size_t i=0;i<d.tempo.size();++i){
-        const auto &point=d.tempo[i];
-        if(point.linearToNext && i+1<d.tempo.size()){
-            auto found=std::lower_bound(segments_.begin(),segments_.end(),point.at.value(),[](const auto &s,double b){return s.beat<b;});
-            found->slope=(d.tempo[i+1].bpm-point.bpm)/(d.tempo[i+1].at.value()-point.at.value());
+    if(!includeMuted && (!d.tempoAutomationEnabled || d.tempoOutsideArrangement))return;
+    for (std::size_t i = 0; i < d.tempo.size(); ++i) {
+        const auto &point = d.tempo[i];
+        const double start = point.at.value();
+        if (start == 0) segments_.front().bpm = point.bpm;
+        else segments_.push_back({start, 0, point.bpm});
+        if (i + 1 == d.tempo.size()) break;
+        const auto shape = tempoPointShape(point);
+        if (shape == AutomationShape::Hold) continue;
+        const auto &next = d.tempo[i + 1];
+        const double end = next.at.value();
+        const int divisions = shape == AutomationShape::Linear ? 1 : 48;
+        for (int k = 1; k <= divisions; ++k) {
+            const double fraction = double(k) / divisions;
+            const double at = std::lerp(start, end, fraction);
+            const double bpm = std::lerp(point.bpm, next.bpm, automationShapeFraction(shape, fraction));
+            auto &previous = segments_.back();
+            if (at <= previous.beat) continue;
+            if (continuousAutomationShape(shape)) previous.slope = (bpm - previous.bpm) / (at - previous.beat);
+            if (at < end) segments_.push_back({at, 0, bpm});
         }
     }
     for(std::size_t i=1;i<segments_.size();++i){
@@ -494,6 +624,9 @@ double TempoMap::beatAt(double seconds) const noexcept {
     auto next=std::upper_bound(segments_.begin(),segments_.end(),seconds,[](double x,const auto &s){return x<s.seconds;});
     const auto &s=next==segments_.begin()?segments_.front():*(next-1);const double delta=seconds-s.seconds;
     return s.beat+(s.slope==0 || delta<0?delta*s.bpm/60:s.bpm*std::expm1(s.slope*delta/60)/s.slope);
+}
+void TempoMap::appendChangeBeats(std::vector<double> &beats) const {
+    for (const auto &segment : segments_) beats.push_back(segment.beat);
 }
 double TempoMap::bpmAt(double beat) const noexcept {
     auto next=std::upper_bound(segments_.begin(),segments_.end(),beat,[](double x,const auto &s){return x<s.beat;});
@@ -517,7 +650,7 @@ std::optional<double> TempoMap::firstDifferentBeat(const TempoMap &other) const 
 }
 unsigned clipCycleCount(const Clip &clip) {
     if(!clip.repeat)return 1;
-    const auto &length=clip.length;
+    const auto length=clip.repeatPhase.numerator?combineBeat(clip.length,clip.repeatPhase,1):clip.length;
     const auto &period=clip.loopLength;
     if(length.numerator<=0 || period.numerator<=0 || length.denominator<=0 || period.denominator<=0)
         throw std::invalid_argument("Invalid clip repetition time");
@@ -531,7 +664,178 @@ unsigned clipCycleCount(const Clip &clip) {
     return estimate+(product(length.numerator,std::uint32_t(period.denominator))>
         product(std::uint64_t(period.numerator)*estimate,std::uint32_t(length.denominator)));
 }
+namespace {
+Beat repeatPhaseAfter(const Clip &clip,const Beat &duration){
+    const auto at=combineBeat(clip.repeatPhase,duration,1);
+    const auto &period=clip.loopLength;
+    if(period.numerator<=0)throw std::invalid_argument("Invalid clip repetition time");
+    auto cycle=unsigned(std::clamp(std::floor(at.value()/period.value()),0.,4096.));
+    auto remainder=beatDifference(at,period,cycle);
+    if(remainder.whole<0 && cycle)remainder=beatDifference(at,period,--cycle);
+    if(!beatDifferenceLess(remainder,beatDifference(period,Beat{})))remainder=beatDifference(at,period,++cycle);
+    const auto divisor=std::gcd(remainder.numerator,remainder.denominator);
+    const auto denominator=remainder.denominator/divisor;
+    const auto fraction=remainder.numerator/divisor;
+    if(remainder.whole<0 || denominator>1000000000LL || remainder.whole>(1000000000000LL-fraction)/denominator)
+        throw std::invalid_argument("Repeat phase exceeds musical precision");
+    return Beat(remainder.whole*denominator+fraction,denominator);
+}
+// The scheduling code consumes the partial opening cycle as a trimmed part.
+std::pair<Clip,std::optional<Clip>> splitRepeatOpening(const Clip &clip){
+    auto opening=clip;
+    opening.repeatPhase={};
+    opening.sliceGroup.clear();
+    if(!clip.repeatPhase.numerator)return {std::move(opening),{}};
+    const auto cycleRemaining=combineBeat(clip.loopLength,clip.repeatPhase,-1);
+    opening.repeat=false;
+    opening.sourceOffset=combineBeat(clip.sourceOffset,clip.repeatPhase,1);
+    if(!beatDifferenceLess(beatDifference(cycleRemaining,Beat{}),beatDifference(clip.length,Beat{})))
+        return {std::move(opening),{}};
+    opening.length=cycleRemaining;
+    auto tail=clip;
+    tail.repeatPhase={};
+    tail.sliceGroup.clear();
+    tail.start=combineBeat(clip.start,cycleRemaining,1);
+    tail.length=combineBeat(clip.length,cycleRemaining,-1);
+    return {std::move(opening),std::move(tail)};
+}
+bool joinSlice(Clip &left,const Clip &right){
+    if(std::tie(left.patternId,left.row,left.muted,left.channelId,left.repeat,left.audioSource,left.channelScoped,left.loopLength)!=
+       std::tie(right.patternId,right.row,right.muted,right.channelId,right.repeat,right.audioSource,right.channelScoped,right.loopLength))return false;
+    try{
+        if(combineBeat(left.start,left.length,1)!=right.start)return false;
+        if(left.repeat){
+            if(left.sourceOffset!=right.sourceOffset || repeatPhaseAfter(left,left.length)!=right.repeatPhase)return false;
+        }else if(combineBeat(left.sourceOffset,left.length,1)!=right.sourceOffset)return false;
+        auto merged=left;
+        merged.length=combineBeat(left.length,right.length,1);
+        if(clipCycleCount(merged)>4096)return false;
+        left.length=merged.length;
+        return true;
+    }catch(const std::invalid_argument &){return false;}
+}
+std::unordered_set<std::string> arrangementIds(const Document &d){
+    std::unordered_set<std::string> ids;
+    const auto add=[&](const auto &values){for(const auto &value:values)ids.insert(value.id);};
+    add(d.channels);add(d.patterns);add(d.clips);add(d.tempo);add(d.markers);add(d.automation);add(d.audioComps);add(d.spectralMasks);
+    for(const auto &c:d.channels)if(c.recordedTakes){ids.insert(c.recordedTakes->id);add(c.recordedTakes->regions);}
+    for(const auto &p:d.patterns){add(p.notes);add(p.midiSysEx);add(p.midiControls);add(p.masterPitch);add(p.masterExpression);}
+    for(const auto &m:d.mixer)add(m.effects);
+    for(const auto &a:d.automation)add(a.points);
+    for(const auto &a:d.audioComps){add(a.takes);add(a.sections);}
+    return ids;
+}
+}
+std::pair<Clip,Clip> sliceClip(const Clip &clip,Beat at){
+    const auto offset=combineBeat(at,clip.start,-1);
+    const auto remaining=combineBeat(clip.length,offset,-1);
+    if(offset.numerator<=0 || remaining.numerator<=0)throw std::invalid_argument("Cut must be inside the clip");
+    auto left=clip,right=clip;
+    left.length=offset;
+    right.id=newId();right.start=at;right.length=remaining;
+    left.sliceGroup=right.sliceGroup=clip.sliceGroup.empty()?clip.id:clip.sliceGroup;
+    if(clip.repeat)right.repeatPhase=repeatPhaseAfter(clip,offset);
+    else right.sourceOffset=combineBeat(clip.sourceOffset,offset,1);
+    return {std::move(left),std::move(right)};
+}
+std::optional<Document> projectClipPlayback(const Document &document){
+    const bool slices=std::ranges::any_of(document.clips,[](const auto &clip) {return !clip.sliceGroup.empty() || clip.repeatPhase.numerator;});
+    const bool trackMask=document.arrangementSoloRow || std::ranges::any_of(document.arrangementTracks,[](const auto &row) {return row.style.muted;});
+    std::unordered_set<std::string_view> selfCut;
+    for(const auto &pattern:document.patterns)
+        if(pattern.audioClip && pattern.audioClip->cutSelf && !pattern.notes.empty()){
+            const auto channel=std::ranges::find(document.channels,audioClipChannelId(pattern),&Channel::id);
+            if(channel!=document.channels.end() && channel->kind=="sampler")selfCut.insert(pattern.id);
+        }
+    if(!slices && !trackMask && selfCut.empty())return {};
+    validate(document);
+    auto projected=document;
+    if(trackMask) {
+        for(auto &clip : projected.clips)
+            if(!arrangementRowAudible(document,clip.row))clip.muted=true;
+        projected.arrangementSoloRow.reset();
+        for(auto &[row,track] : projected.arrangementTracks)track.muted=false;
+    }
+    const auto cutOverlappingAudio = [&](std::vector<Clip> &clips) {
+        std::map<std::string_view,std::vector<Clip *>> sources;
+        for(auto &clip:clips)
+            if(!clip.muted && selfCut.contains(clip.patternId))sources[clip.patternId].push_back(&clip);
+        bool changed=false;
+        for(auto &source:sources) {
+            auto &parts=source.second;
+            std::ranges::stable_sort(parts,[](const Clip *a,const Clip *b){
+                return beatDifference(a->start,b->start).whole<0;
+            });
+            for(std::size_t i=1;i<parts.size();++i) {
+                auto &earlier=*parts[i-1];
+                const auto &later=*parts[i];
+                const auto gap=beatDifference(later.start,earlier.start);
+                if(!beatDifferenceLess(gap,beatDifference(earlier.length,Beat{})))continue;
+                if(earlier.start==later.start)earlier.muted=true;
+                else {
+                    try {earlier.length=combineBeat(later.start,earlier.start,-1);}
+                    catch(const std::invalid_argument &) {
+                        const auto length=Beat::fromDouble(std::floor((later.start.value()-earlier.start.value())*1000000.)/1000000.);
+                        if(length.numerator && !beatDifferenceLess(gap,beatDifference(length,Beat{})))
+                            earlier.length=length;
+                        else earlier.muted=true;
+                    }
+                }
+                changed=true;
+            }
+        }
+        return changed;
+    };
+    if(!slices) {
+        const bool cut=cutOverlappingAudio(projected.clips);
+        if(cut || trackMask)return projected;
+        return {};
+    }
+    auto clips=std::move(projected.clips);
+    std::map<std::string_view,std::vector<std::size_t>> chains;
+    for(std::size_t i=0;i<clips.size();++i)if(!clips[i].sliceGroup.empty())chains[clips[i].sliceGroup].push_back(i);
+    std::vector<bool> joined(clips.size());
+    for(auto &[group,indices]:chains){
+        std::sort(indices.begin(),indices.end(),[&](auto a,auto b){
+            return beatDifference(clips[a].start,clips[b].start).whole<0;
+        });
+        // Duplicated overlapping slices have independent voices.
+        if(std::adjacent_find(indices.begin(),indices.end(),[&](auto a,auto b){return clips[a].start==clips[b].start;})!=indices.end())continue;
+        auto previous=indices.front();
+        for(std::size_t i=1;i<indices.size();++i){
+            const auto current=indices[i];
+            if(joinSlice(clips[previous],clips[current]))joined[current]=true;
+            else previous=current;
+        }
+    }
+    std::optional<std::unordered_set<std::string>> ids;
+    projected.clips.clear();
+    projected.clips.reserve(clips.size());
+    for(std::size_t i=0;i<clips.size();++i){
+        if(joined[i])continue;
+        auto [opening,tail]=splitRepeatOpening(clips[i]);
+        projected.clips.push_back(std::move(opening));
+        if(tail){
+            if(!ids)ids=arrangementIds(document);
+            tail->id+=":loop-tail";
+            while(!ids->insert(tail->id).second)tail->id+='~';
+            projected.clips.push_back(std::move(*tail));
+        }
+    }
+    cutOverlappingAudio(projected.clips);
+    return projected;
+}
 std::vector<ClipNote> clipNotes(const Clip &clip, const Pattern &pattern) {
+    if(clip.repeatPhase.numerator){
+        auto [opening,tail]=splitRepeatOpening(clip);
+        auto notes=clipNotes(opening,pattern);
+        if(tail)for(auto note:clipNotes(*tail,pattern)){
+            if(notes.size()>=100000)throw std::invalid_argument("Clip exceeds note instance limit");
+            note.start+=opening.length.value();note.end+=opening.length.value();++note.repeatIndex;
+            notes.push_back(note);
+        }
+        return notes;
+    }
     std::vector<ClipNote> result;
     double length = clip.length.value(), period = clip.repeat ? clip.loopLength.value() : length;
     const auto cycles=clipCycleCount(clip);
@@ -540,10 +844,11 @@ std::vector<ClipNote> clipNotes(const Clip &clip, const Pattern &pattern) {
     for (unsigned cycle = 0; cycle < cycles; ++cycle) {
         double base = cycle * period, window = std::min(period, length - base);
         for (auto &note : pattern.notes) {
+            if (!clip.includesChannel(note.channelId)) continue;
             double relative = note.start.value() - clip.sourceOffset.value();
             double start = std::max(0., relative),
                    end = std::min(window, relative + note.duration.value());
-            if (end <= start || note.velocity == 0)
+            if (end <= start || note.muted || note.velocity == 0)
                 continue;
             if (result.size() >= 100000)
                 throw std::invalid_argument("Clip exceeds note instance limit");
@@ -552,34 +857,129 @@ std::vector<ClipNote> clipNotes(const Clip &clip, const Pattern &pattern) {
     }
     return result;
 }
+namespace {
+using HistoryAction=History::Action;
+
+HistoryAction noteEditAction(const Note &before, const Note &after) {
+    if(before.id!=after.id || before.channelId!=after.channelId)return HistoryAction::EditNotes;
+    if(before.start!=after.start)
+        return before.pitch!=after.pitch ? HistoryAction::MoveAndChangePitch : HistoryAction::MoveNotes;
+    if(before.pitch!=after.pitch)return HistoryAction::ChangePitch;
+    if(before.duration!=after.duration)return HistoryAction::ResizeNotes;
+    if(before.velocity!=after.velocity)return HistoryAction::ChangeVelocity;
+    if(before.muted!=after.muted)return HistoryAction::ChangeNoteMute;
+    if(before.noteColor!=after.noteColor)return HistoryAction::ChangeNoteColor;
+    if(before.pitchCurve!=after.pitchCurve || before.volumeCurve!=after.volumeCurve ||
+       before.pressureCurve!=after.pressureCurve || before.brightnessCurve!=after.brightnessCurve ||
+       before.glideCents!=after.glideCents || before.glideBeats!=after.glideBeats)
+        return HistoryAction::ChangeExpression;
+    return HistoryAction::EditNotes;
+}
+
+HistoryAction describeEdit(const Document &before, const Document &after) {
+    if(before.channels.size()!=after.channels.size())
+        return before.channels.size()<after.channels.size()?HistoryAction::AddTracks:HistoryAction::DeleteTracks;
+    if(before.patterns.size()!=after.patterns.size())
+        return before.patterns.size()<after.patterns.size()?HistoryAction::AddPatterns:HistoryAction::DeletePatterns;
+    std::optional<HistoryAction> notes;
+    const auto addNoteAction=[&](HistoryAction action){
+        notes=notes && *notes!=action ? HistoryAction::EditNotes : action;
+    };
+    for(std::size_t i=0;i<before.patterns.size();++i){
+        const auto &old=before.patterns[i], &next=after.patterns[i];
+        if(old.id!=next.id)continue;
+        if(old.notes.size()!=next.notes.size()){
+            addNoteAction(old.notes.size()<next.notes.size()?HistoryAction::AddNotes:HistoryAction::DeleteNotes);
+            continue;
+        }
+        for(std::size_t n=0;n<old.notes.size();++n)
+            if(old.notes[n]!=next.notes[n])addNoteAction(noteEditAction(old.notes[n],next.notes[n]));
+    }
+    if(notes)return *notes;
+    if(before.clips.size()!=after.clips.size())
+        return before.clips.size()<after.clips.size()?HistoryAction::AddClips:HistoryAction::DeleteClips;
+    if(before.clips!=after.clips)return HistoryAction::EditClips;
+    if(before.markers!=after.markers)return HistoryAction::EditMarkers;
+    if(before.automation!=after.automation)return HistoryAction::EditAutomation;
+    if(before.tempo!=after.tempo || before.bpm!=after.bpm || before.tempoAutomationEnabled!=after.tempoAutomationEnabled || before.tempoOutsideArrangement!=after.tempoOutsideArrangement)return HistoryAction::EditTempo;
+    if(before.mixer!=after.mixer || before.masterGain!=after.masterGain)return HistoryAction::EditMixer;
+    if(before.channels!=after.channels || before.arrangementTracks!=after.arrangementTracks || before.arrangementSoloRow!=after.arrangementSoloRow)return HistoryAction::EditTracks;
+    if(before.patterns!=after.patterns)return HistoryAction::EditPatterns;
+    if(before.tuning!=after.tuning || before.edo!=after.edo || before.referenceHz!=after.referenceHz)
+        return HistoryAction::EditTuning;
+    return HistoryAction::EditProject;
+}
+}
+
+void History::setActionLimit(std::size_t limit) {
+    actionLimit_=limit;
+    if(actions_.size()>limit){
+        const auto excess=actions_.size()-limit;
+        actions_.erase(actions_.begin(),actions_.begin()+excess);
+        firstAction_+=excess;
+    }
+}
 void History::commit(const Document &before, const Document &after) {
-    if (before == after)
-        return;
-    undo_.push_back(before);
-    if (undo_.size() > 128)
-        undo_.erase(undo_.begin());
-    redo_.clear();lastUndo_=false;
+    if(before!=after)commitEntry(Document(before),after);
 }
 void History::commit(Document &&before,const Document &after){
-    if(before==after)return;
+    if(before!=after)commitEntry(std::move(before),after);
+}
+void History::commitEntry(Document &&before,const Document &after){
+    const auto action=actionLimit_?describeEdit(before,after):Action::EditProject;
+    const auto keep=position_>firstAction_?position_-firstAction_:0;
+    if(keep==actions_.capacity() && keep<actionLimit_)
+        actions_.reserve(std::min(actionLimit_,std::max(std::size_t(8),keep*2)));
     undo_.push_back(std::move(before));
     if(undo_.size()>128)undo_.erase(undo_.begin());
     redo_.clear();lastUndo_=false;
+    if(actionLimit_){
+        if(position_<firstAction_)firstAction_=position_;
+        actions_.resize(keep);
+        if(actions_.size()==actionLimit_){
+            actions_.erase(actions_.begin());
+            ++firstAction_;
+        }
+        actions_.push_back(action);
+    }else{
+        firstAction_=position_+1;
+    }
+    ++position_;
 }
-bool History::undo(Document &d) {
-    if (undo_.empty())
-        return false;
-    redo_.push_back(d);
-    d = std::move(undo_.back());
-    undo_.pop_back();lastUndo_=true;
+std::optional<std::ptrdiff_t> History::stepsToAction(std::size_t index) const noexcept {
+    if(index>=actions_.size())return {};
+    const auto target=firstAction_+index+1;
+    if(target>=position_){
+        const auto steps=target-position_;
+        if(steps<=redo_.size())return std::ptrdiff_t(steps);
+    }else{
+        const auto steps=position_-target;
+        if(steps<=undo_.size())return -std::ptrdiff_t(steps);
+    }
+    return {};
+}
+bool History::undo(Document &d, std::size_t steps) {
+    if(!steps || steps>undo_.size())return false;
+    if(steps>1)redo_.reserve(redo_.size()+steps);
+    for(std::size_t i=0;i<steps;++i){
+        redo_.push_back(std::move(d));
+        d=std::move(undo_.back());
+        undo_.pop_back();
+    }
+    lastUndo_=true;
+    position_-=steps;
     return true;
 }
-bool History::redo(Document &d) {
-    if (redo_.empty())
-        return false;
-    undo_.push_back(d);
-    d = std::move(redo_.back());
-    redo_.pop_back();lastUndo_=false;
+bool History::redo(Document &d, std::size_t steps) {
+    if(!steps || steps>redo_.size())return false;
+    if(steps>1)undo_.reserve(undo_.size()+steps);
+    for(std::size_t i=0;i<steps;++i){
+        undo_.push_back(std::move(d));
+        d=std::move(redo_.back());
+        redo_.pop_back();
+    }
+    lastUndo_=false;
+    position_+=steps;
     return true;
 }
 bool History::preserveSourceBoundary(const Document &current,const Channel &before,const Channel &after,const std::string &state) {

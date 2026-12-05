@@ -788,6 +788,8 @@ add_executable(centweave_mpe_pedal_tests tests/MpePedalTests.cpp tools/RealtimeA
 target_include_directories(centweave_mpe_pedal_tests PRIVATE "${CW_MINIAUDIO_INCLUDE}")
 target_link_libraries(centweave_mpe_pedal_tests PRIVATE centweave_core advapi32 uuid)
 add_dependencies(centweave_mpe_pedal_tests Centweave centweave_pedal_clap centweave_native_pedal_clap centweave_plain_pedal_clap)
+add_test(NAME clap_shared_midi_pitch COMMAND centweave_mpe_pedal_tests "$<TARGET_FILE:Centweave>" "$<TARGET_FILE:centweave_plain_pedal_clap>" --shared-midi-pitch)
+set_tests_properties(clap_shared_midi_pitch PROPERTIES LABELS centweave TIMEOUT 60)
 add_test(NAME mpe_pedal_release COMMAND centweave_mpe_pedal_tests "$<TARGET_FILE:Centweave>" "$<TARGET_FILE:centweave_pedal_clap>")
 add_test(NAME mpe_pedal_release_isolated COMMAND centweave_mpe_pedal_tests "$<TARGET_FILE:Centweave>" "$<TARGET_FILE:centweave_pedal_clap>" isolated)
 set_tests_properties(mpe_pedal_release mpe_pedal_release_isolated PROPERTIES LABELS centweave TIMEOUT 60)

@@ -7,11 +7,11 @@
 #include <cstdio>
 namespace cw {
 void AppShell::newCompFromTakes(){
-    if(document_.audioComps.size()>=64)throw std::runtime_error("Audio comp limit exceeded");auto comp=audioCompFromTakes(document_,channelIndex_);const auto before=document_;compSelected_=comp.id;compSplitSeconds_=double(comp.frames)/comp.rate/2;document_.audioComps.push_back(std::move(comp));changed(before);channelSettingsOpen_=false;compOpen_=true;compError_.clear();
+    if(document_.audioComps.size()>=64)throw std::runtime_error("Audio comp limit exceeded");auto comp=audioCompFromTakes(document_,channelIndex_);const auto before=document_;compSelected_=comp.id;compSplitSeconds_=double(comp.frames)/comp.rate/2;document_.audioComps.push_back(std::move(comp));changed(before);channelSettingsOpen_=false;showPanel("audio-comp",compOpen_);compError_.clear();
 }
 void AppShell::newCompFromFile(const std::filesystem::path &path){
     const auto info=SampleAsset::inspect(path);AudioComp c;c.id=newId();c.name=pathToUtf8(path.stem())+" [comp]";c.channelId=newId();c.patternId=newId();c.noteId=newId();c.at=recordingBeat(playbackBeat());c.rate=audioSettings_.sampleRate;c.takes={{newId(),pathToUtf8(path.filename()),pathToUtf8(std::filesystem::absolute(path)),unsigned(info.sampleRate),0,info.frames,0}};c.frames=compTakeFrames(c.takes[0],c.rate);c.sections={{newId(),c.takes[0].id,0,c.frames,0,1}};validateAudioComp(c);
-    if(document_.audioComps.size()>=64)throw std::runtime_error("Audio comp limit exceeded");const auto before=document_;compSelected_=c.id;compSplitSeconds_=double(c.frames)/c.rate/2;document_.audioComps.push_back(std::move(c));changed(before);compOpen_=true;compError_.clear();
+    if(document_.audioComps.size()>=64)throw std::runtime_error("Audio comp limit exceeded");const auto before=document_;compSelected_=c.id;compSplitSeconds_=double(c.frames)/c.rate/2;document_.audioComps.push_back(std::move(c));changed(before);showPanel("audio-comp",compOpen_);compError_.clear();
 }
 void AppShell::loadCompWaveform(const CompTake &take){
     if(compWaveFuture_.valid())throw std::runtime_error("Wait for waveform loading to finish");compWaveCancel_=std::make_shared<std::atomic<bool>>(false);auto cancel=compWaveCancel_;const auto base=base_;
@@ -20,13 +20,15 @@ void AppShell::loadCompWaveform(const CompTake &take){
 void AppShell::startCompRender(){
     if(recorder_ || midiTake_ || pluginTake_ || recordingFuture_.valid() || exportFuture_.valid() || compFuture_.valid())throw std::runtime_error("Finish the active operation before rendering a comp");
     const auto found=std::find_if(document_.audioComps.begin(),document_.audioComps.end(),[&](const auto &c){return c.id==compSelected_;});if(found==document_.audioComps.end())throw std::runtime_error("Select an audio comp");
-    const auto folder=user_/"recordings";std::filesystem::create_directories(folder);const auto output=folder/("Comp-"+newId()+".wav");const auto recipe=*found;const auto base=base_;compCancel_=std::make_shared<std::atomic<bool>>(false);compProgress_=std::make_shared<std::atomic<float>>(0);auto cancel=compCancel_;auto progress=compProgress_;compError_.clear();
+    const auto folder=storageDirectory(StorageLocation::Recordings);std::filesystem::create_directories(folder);const auto output=folder/("Comp-"+newId()+".wav");const auto recipe=*found;const auto base=base_;compCancel_=std::make_shared<std::atomic<bool>>(false);compProgress_=std::make_shared<std::atomic<float>>(0);auto cancel=compCancel_;auto progress=compProgress_;compError_.clear();
     compFuture_=std::async(std::launch::async,[recipe,base,output,cancel,progress]{renderAudioComp(recipe,base,output,cancel.get(),progress.get());return CompJob{recipe,output};});
 }
 void AppShell::applyReadyComp(){
     if(!compReady_)return;
     if(recorder_ || midiTake_ || pluginTake_ || recordingFuture_.valid() || exportFuture_.valid())throw std::runtime_error("Finish the active operation before applying a comp");
-    const auto result=*compReady_;stop();auto next=applyAudioComp(document_,result.recipe,result.output);const auto before=document_;document_=std::move(next);changed(before);channelIndex_=std::find_if(document_.channels.begin(),document_.channels.end(),[&](const auto &c){return c.id==result.recipe.channelId;})-document_.channels.begin();playlistVisible_=true;compReady_.reset();status_="Comp rendered and applied; original recordings retained.";
+    const auto result=*compReady_;stop();auto next=applyAudioComp(document_,result.recipe,result.output);
+    if(next.patterns.size()>document_.patterns.size())next.patterns.back().arrangementOnly=true;
+    const auto before=document_;document_=std::move(next);changed(before);channelIndex_=std::find_if(document_.channels.begin(),document_.channels.end(),[&](const auto &c){return c.id==result.recipe.channelId;})-document_.channels.begin();playlistVisible_=true;compReady_.reset();status_="Comp rendered and applied; original recordings retained.";
 }
 void AppShell::compPanel(){
     if(compWaveFuture_.valid() && compWaveFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){try{compWave_=compWaveFuture_.get();}catch(const std::exception &e){compError_=L(e.what());}}

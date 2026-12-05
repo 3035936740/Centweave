@@ -21,9 +21,16 @@ void AppShell::midiEventPanel() {
     auto f=dialog("midi-events",L("MIDI event editor"),midiEventsOpen_,680);
     if(f){
         const bool busy=midiTake_ || recorder_ || pluginTake_ || exportFuture_.valid();
-        std::vector<std::string> patterns;for(const auto &p:document_.patterns)patterns.push_back(p.name);
-        int selectedPattern=int(patternIndex_);
-        if(f->combo(L("Pattern"),selectedPattern,patterns)){patternIndex_=std::size_t(selectedPattern);midiEventSelected_.clear();midiEventPage_=0;}
+        std::vector<std::string> patterns;
+        std::vector<std::size_t> indices;
+        int selectedPattern = 0;
+        for (std::size_t i = 0; i < document_.patterns.size(); ++i) {
+            if (document_.patterns[i].arrangementOnly && i != patternIndex_) continue;
+            if (i == patternIndex_) selectedPattern = int(indices.size());
+            patterns.push_back(document_.patterns[i].name);
+            indices.push_back(i);
+        }
+        if(f->combo(L("Pattern"),selectedPattern,patterns)){patternIndex_=indices[std::size_t(selectedPattern)];midiEventSelected_.clear();midiEventPage_=0;}
         if(midiEventDraft_ && midiEventDraftPattern_!=document_.patterns[patternIndex_].id)midiEventDraft_.reset();
         f->dim(L("Timing is relative to this pattern; clip trims and instrument overrides still apply."));
         if(busy)f->warning(L("Stop recording or export before editing MIDI events."));

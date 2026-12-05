@@ -146,9 +146,24 @@ MusicBoxDesigner: Copyright (c) 2023 BioHazard, MIT, pinned commit 56531b9e8319b
 | VST3 pluginterfaces | 4f547e8e102b47de4a8b8aaf343c73b700786372 | MIT, LICENSES/VST3-Pluginterfaces-MIT.txt | host interfaces and FUnknown implementation |
 | miniz | 3.0.2 | MIT, LICENSES/miniz-MIT.txt | project ZIP container |
 | Centweave Sans SC Regular (Noto Sans SC derivative) | wght=400 from pinned source | OFL-1.1, LICENSES/NotoSansSC-OFL.txt | UI font; weight instantiation and family rename, recorded in manifest |
-| Upright Piano KW small | SF2 archive 20190703 | CC0-1.0; package license retained in resources/soundfonts | default piano |
+| Upright Piano KW small | SF2 archive 20190703 | CC0-1.0; package license retained in resources/soundfonts | factory piano |
+| FM Electric Piano | Standalone preset from MuseScore General 0.2 | MIT; sample credit to S. Christian Collins and original notices in resources/soundfonts | default piano |
+| Release Cut VCSL | VCSL M1 V2.1, Dance Piano | CC0-1.0; credits Yingchun Soul and Versilian Studios LLC. See `LICENSES/Release-Cut-VCSL-CC0.md`. | preset SoundFont |
 
 Full dependency URLs/hashes: dependencies.lock.json. Resource source/hashes: resources/resource_manifest.json.
+
+### Factory plug-ins for Windows and Linux x86-64
+
+Windows includes Chiptune Synth. Linux includes PlainOldSynth. Oiko Wow and Weft are supplied as native binaries for each target.
+
+| Plug-in | Role | Origin and notices |
+|---|---|---|
+| Chiptune Synth 0.3.0 (CLAP) | Polyphonic chiptune instrument | AgustinMoyanoD, MIT. Compiled from the tagged source. Its five embedded factory patches and bitmap font are part of that source. The CLAP SDK, MinGW-w64 runtime and GCC Runtime Library Exception notices are in `LICENSES/preset-plugins`. |
+| PlainOldSynth 0.9.1 (CLAP) | Subtractive synthesizer | Eric Kampman, MIT. The original license and upstream notices for the DejaVu Sans and Almendra fonts and bundled libraries are in `LICENSES/preset-plugins/PlainOldSynth-0.9.1-*`. |
+| Oiko Wow 0.5.1 (CLAP) | Pitch modulation | Oiko Audio, MIT or Apache-2.0. The upstream dependency report, dependency notices and embedded font licenses are in `LICENSES/preset-plugins/Oiko-Wow-0.5.1.zip` (Windows) and `LICENSES/preset-plugins/Oiko-Wow-0.5.1-linux-x64.zip` (Linux). |
+| Oiko Weft 0.5.1 (VST3) | Spectral filter | Oiko Audio, MIT or Apache-2.0. The upstream dependency report, dependency notices and embedded font licenses are in `LICENSES/preset-plugins/Oiko-Weft-0.5.1.zip` (Windows) and `LICENSES/preset-plugins/Oiko-Weft-0.5.1-linux-x64.zip` (Linux). |
+
+The plug-ins are distributed as separate files loaded through the standard CLAP or VST3 interfaces. The plug-in and asset notices apply to their respective components. Centweave is distributed under its own MIT license.
 
 LGPL DLLs remain replaceable. Release packaging must provide corresponding library source (including the FluidSynth modification), build options and all notices, or another compliant source access arrangement. A private development folder is not a completed release-compliance package. The application's MIT license does not waive LGPL or any SDK/plugin licensing.
 
@@ -158,6 +173,10 @@ The current UI uses CPU rasterization and default SDL window-surface presentatio
 
 Calibration SF2: generated sine data under CC0-1.0, no external samples. Generator code belongs to Centweave under MIT. KISS FFT is used for background analysis. CLAP/VST3 interfaces are pinned in dependencies.lock.json and their full original notices are included. The CLAP test module is Centweave-owned test code, not a bundled third-party instrument.
 
+
+## Preset Sound Library — MuseScore General 0.2
+
+The unmodified MuseScore General SF2 is distributed under MIT. FluidR3 by Frank Wen (2000–2002, 2008), mono conversion by Michael Cowgill (2014–2017), MuseScore General adaptation by S. Christian Collins (2018–2019), Temple Blocks by Ethan Winer (2002), and Drumline Cymbals by Michael Schorsch (2016). The original license and detailed sample credits are in `LICENSES/MuseScore-General-MIT.md` and `LICENSES/MuseScore-General-Sample-Sources.csv`. The pinned binary URL, SHA-256, and size are recorded in `resources/resource_manifest.json`. The separate FreePats Upright Piano KW is CC0. No Edirol samples are included.
 
 ## miniaudio WASAPI capture modification
 
@@ -215,3 +234,11 @@ The generated Signalsmith patch corrects mapped phase advance using the nearest
 source bin instantaneous frequency while preserving prediction magnitude. The
 reset/floor differential reference shares this correction and is not unmodified
 upstream. This correction increases processing cost when transposing.
+
+## Centweave Sans JP Regular
+
+The optional Japanese language pack uses Centweave Sans JP Regular, a static 400-weight instance of Noto Sans JP. The modified font uses a new family name and remains under the SIL Open Font License 1.1. The upstream copyright and license are included in [NotoSansJP-OFL.txt](LICENSES/NotoSansJP-OFL.txt).
+
+## Factory theme artwork
+
+Skeuomorphism uses CC0 textures prepared by Memos Plus from Poly Haven, and original Centweave artwork. Frutiger Aero uses original Centweave artwork. Both external packs include the CC0 terms and credits. See [Factory-Theme-Art-CC0.txt](LICENSES/Factory-Theme-Art-CC0.txt) for sources and authors.

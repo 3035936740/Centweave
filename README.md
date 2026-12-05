@@ -21,19 +21,31 @@ Write **C♯5 + 32 cents** in the Piano Roll, or enter **431 Hz** in the Frequen
 
 ## Get started
 
-1. Open Centweave. A new project loads the **Upright Piano KW** piano. Select its channel in the Channel Rack and open the Piano Roll.
+1. Open Centweave. A new project loads the **FM Electric Piano** SoundFont. Select its channel in the Channel Rack and open the Piano Roll.
 2. Choose a pitch grid in **Tuning**. Start with 24 or 31 EDO, or import a Scala scale. Time snap and pitch snap have separate controls.
 3. Draw some notes, then switch to **Frequency Roll** to see their frequencies. Click the ruler to set the playback start and press **Space** to play.
 4. Arrange patterns and audio clips in the Playlist. Save a `.cwv` project from the toolbar, or choose **File → Export** to render it.
+
+When you open a project, Centweave prepares its SoundFonts, instruments, enabled mixer plugins and samples before playback. Play and Stop reuse the prepared graph. Long audio files stream through a bounded cache.
 
 | Action | Shortcut or control |
 | --- | --- |
 | Play or pause | Space |
 | Set playback start | Click the timeline ruler in the roll or Playlist |
-| Zoom the roll vertically or horizontally | Alt + wheel or Ctrl + wheel, respectively |
+| Loop a time range | Shift + left-drag the Playlist or roll ruler, then press Space |
+| Clear a loop range | Double-click the loop cursor, or Shift + left-click the ruler |
+| Loop the selected notes' time span | Ctrl + Enter, then Space |
+| Zoom horizontally in the Piano Roll or Playlist | Ctrl + mouse wheel |
+| Zoom the Piano Roll pitch range or Playlist track height | Alt + mouse wheel |
+| Scroll the timeline in either editor | Shift + mouse wheel |
+| Set a custom snap interval in either editor | Time grid → Custom |
 | Pan the roll | Drag with the middle mouse button |
+| Toggle the Piano Roll | F7 |
+| Delete one note | Left-click it, then press Delete, or right-click the note |
 | Save or Save As | Ctrl + S or Ctrl + Shift + S |
 | Replace a track's instrument | Drop a sample or SF2 onto its channel in the Channel Rack |
+| Rename a channel or remove a Mixer Insert | Right-click the channel or Insert |
+| Edit a track | Right-click its Playlist header to rename, color, mute, solo, move, or delete it |
 | Select the audio device and buffer size | Open Audio Settings from the toolbar |
 
 ## Features
@@ -49,6 +61,47 @@ Write **C♯5 + 32 cents** in the Piano Roll, or enter **431 Hz** in the Frequen
 | **Workspace** | Switch between Chinese and English, use light or dark themes, drag in samples, and float panels. |
 
 Microtonal MIDI uses separate channels and pitch bend. The receiving host needs to route MIDI ports separately and honor the pitch-bend range. For OGG and MP3 export, make FFmpeg available on your system.
+
+With Magical 8bit Plug 2 and RasterTone VST3 0.1.23, Centweave uses separate MIDI channels for independently tuned notes. Keep Magical’s **Bend Range** above zero. For a CLAP instrument that accepts ordinary MIDI only, set the plugin’s up and down bend ranges to two semitones. Notes sharing that bend can sound together. For independent bends in a chord, use the instrument’s native per-note tuning or MIDI-MPE mode.
+
+### Preset sound library
+
+Choose **Add → Preset Sound Library** for the MIT MuseScore General bank (272 melodic presets and 37 percussion presets) or the CC0 FreePats Upright Piano KW. Select presets by name in the SoundFont channel settings. Expand **SoundFont tone controls** for envelope, vibrato, filter, reverb and chorus offsets. Settings are saved per track. The General bank adds about 206 MiB to the runtime, and the build fetches it from the pinned source if needed. See [third-party notices](THIRD_PARTY_NOTICES.md) for credits.
+
+### Browser and patterns
+
+Use the star beside a file or folder to keep it in **Favorites** across sessions. **History** shows edits to the open project, including note moves, pitch changes, and additions and deletions. Click an entry within the undo range to return to the state after that edit. Undone edits are dimmed. Under **Options → Basic settings**, choose how many entries to show (200 by default) and whether black keys use sharps or flats.
+
+In **Basic settings → File locations**, set a data root or choose individual folders for projects, recordings, exports, generated media, recovery, presets, samples, plugins and the scan cache. On Windows the default data root is `%APPDATA%\BingAlpha\Centweave`. Leave a field blank to use its default. The changes apply to new files, and earlier recording and recovery folders remain discoverable.
+
+Right-click a file or folder in **Browser** or **Favorites** to see its actions. Audio and SoundFont files can replace or add an instrument channel. **Place audio at cursor** adds a waveform clip at the current transport position. **Place SoundFont pattern at cursor** adds a SoundFont channel and places the current pattern on that track. Its clip stays empty until you add notes for the new instrument. The menu can also open the containing folder, reveal the item in your file manager, copy its path, or assign a tag. Tags persist and can be used in the browser search. On Windows, the menu offers Explorer actions and a confirmation before moving an unused asset or folder to the Recycle Bin.
+
+New tracks use the current pattern. The pattern menu in the Channel Rack lets you create, rename, or delete a pattern and remove empty, unused patterns from an older project.
+
+Set **Playback speed** in sampler channel settings to a value such as 0.5×, 1.5×, or 1.14514×. The arrangement's audio clips on that channel adjust their length. In **Part properties**, create a fade-in, fade-out, or crossfade between two selected overlapping audio clips on separate tracks. These commands create editable track-volume automation.
+
+Rename or delete the selected automation clip from the automation panel. Curves created from an instrument channel default to **Follow clip** for the corresponding Pattern placement. Choose **Arrangement position** to keep the curve fixed in the arrangement.
+
+### Arrangement editing
+
+Use **P** to draw a clip, **B** to paint, **D** to delete, **E** to select, **C** to slice and **T** to mute. With Slice, drag vertically across tracks to cut their clips at one beat, or diagonally to cut each track at a different beat. Release to apply the cuts together. **Ctrl + Z** undoes the whole gesture. Hold **Alt** to bypass time snap. In the Piano Roll, the same Slice gesture cuts notes at the pitches the line crosses.
+
+### Piano Roll editing
+
+- **P / B / C / D / E / T** select Draw, Paint, Slice, Delete, Select, and Mute. **Z** fits the selection into view, **Y** plays selected notes once, and **PgUp / PgDown** zoom the timeline.
+- **Ctrl + drag** selects a rectangle, **Ctrl + Shift + drag** adds to it, and **Shift + I** inverts the selection. **Alt + M / Alt + Shift + M** mute and unmute selected notes.
+- **Shift + ↑ / ↓** follows the active pitch grid, and **Ctrl + ↑ / ↓** moves an octave. **Right Alt + right drag** quantizes note starts to the time grid. **Shift + left drag** on an empty cell draws a note with the dragged length.
+- Choose one of 16 note colors before drawing or apply it to selected notes. Colors are saved with the notes and leave MIDI routing and playback intact. **Ctrl + T** toggles monophonic computer-keyboard audition and gives its keys priority over single-letter shortcuts.
+- In Draw or Paint, press on an empty cell and drag to place the note. Release to commit. Hold **Shift** to set its length or use **Alt + drag** with Paint to repeat notes. On an existing note, hold **Left Shift** before dragging to clone the selection, or press **Shift** during a move to keep its pitch.
+- In the note grid, **Left Shift + right-drag** pans, **Left Alt + right-click** auditions a note, and **Ctrl + right-click** fits the selection into view. Hold the middle button and right-click to open the tool menu. Double right-click a ghost note to edit its track.
+- **Right Shift + left-click** splits a note. **Right Shift + right-click** splits and removes the shorter piece. **Ctrl + Left Alt + wheel** adjusts the velocity of the note under the pointer.
+
+### Timeline markers and custom scales
+
+- Right-click the Playlist or Piano Roll ruler to add a text, meter, or scale marker. Drag a marker badge left or right to move it, or right-click it to edit or remove it. Hold Alt while moving a marker to bypass time snap. The meter editor accepts custom numerators and denominators such as `7/12`.
+- Playlist markers apply across tracks by default and can target one instrument track. Inherited badges in the roll are prefixed with **Arrangement**. Local roll markers appear along the bottom of their clips in the Playlist. A local meter or scale overrides inherited markers of the same type from that point onward.
+- Scale markers offer jazz modes and the current Centweave tuning. Set a root such as **D#** and enter a fractional offset such as **+50.25 cents**. Turn on **Fold to scale** to hide out-of-scale notes from the editor and snap new notes to the scale.
+- Choose **Custom scale**, give it a name, and enter notes such as `A D C D#+50cent bG-25cent`. The note names define the pitches in the octave, and the root offset shifts the whole set. Use **Save custom scale** and **Load custom scale** to reuse the spelling, name, tonic, and offset in `.cws` files across projects.
 
 ## Build and package
 

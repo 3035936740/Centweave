@@ -8,12 +8,20 @@
 // knobs, mixer route, channel button, pattern preview) plus the channel
 // settings dialog.
 #include "core/Paths.h"
+#include "core/ChannelSolo.h"
+#include "ui/ArrangementTrackColor.h"
+#include "core/ArrangementRows.h"
+#include "core/PatternEdit.h"
 #include "ui/AppShell.h"
+#include "ui/RollMarkerTimeline.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <cctype>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 namespace cw {
 using gui::Icon;
 using gui::Rect;
@@ -22,6 +30,48 @@ using gui::lighten;
 using gui::mix;
 using gui::withAlpha;
 namespace {
+constexpr auto factoryBank = "resources/soundfonts/MuseScore_General.sf2";
+constexpr int rasterEditTonePreset = 120;
+constexpr int rasterFirstCustomTone = 15;
+void changeSampleSpeed(Document &document, std::size_t index, double speed) {
+    auto &channel=document.channels.at(index);
+    const double ratio=channel.sampler.playbackRate/speed;
+    const TempoMap tempo(document);
+    const auto scale=[&](Beat duration,double origin) {
+        const double seconds=tempo.secondsAt(origin);
+        const double beats=channel.sampler.tempoSync?duration.value()*ratio:
+            tempo.beatAt(seconds+(tempo.secondsAt(origin+duration.value())-seconds)*ratio)-origin;
+        return recordingBeat(std::max(0.,beats));
+    };
+    std::unordered_set<std::string_view> resizedPatterns;
+    for(auto &clip:document.clips){
+        if(clip.channelId!=channel.id || (!clip.audioSource &&
+           !(channel.recordedTakes && channel.recordedTakes->patternId==clip.patternId)))continue;
+        auto pattern=std::ranges::find(document.patterns,clip.patternId,&Pattern::id);
+        if(pattern==document.patterns.end() || pattern->notes.size()!=1)continue;
+        const double at=clip.start.value();
+        // Trims and repeats stay at the corresponding source position.
+        clip.length=scale(clip.length,at);
+        clip.sourceOffset=scale(clip.sourceOffset,at);
+        if(clip.repeat){
+            clip.repeatPhase=scale(clip.repeatPhase,at);
+            clip.loopLength=scale(clip.loopLength,at);
+        }
+        if(!resizedPatterns.insert(clip.patternId).second)continue;
+        auto &note=pattern->notes.front();
+        const double origin=std::max(0.,at-clip.sourceOffset.value());
+        const auto end=scale(recordingBeat(note.start.value()+note.duration.value()),origin);
+        note.start=scale(note.start,origin);
+        note.duration=recordingBeat(std::max(0.,end.value()-note.start.value()));
+    }
+    channel.sampler.playbackRate=speed;
+    validate(document);
+}
+unsigned riffNumber(const char *bytes, unsigned count) {
+    unsigned value=0;
+    for(unsigned i=0;i<count;++i)value|=unsigned(static_cast<unsigned char>(bytes[i]))<<(8*i);
+    return value;
+}
 Icon kindIcon(const std::string &kind) {
     if(kind == "sf2")return Icon::SoundFont;
     if(kind == "raster" || kind == "additive")return Icon::Synth;
@@ -37,17 +87,118 @@ const char *kindLabel(const std::string &kind) {
     return "Sampler";
 }
 } // namespace
-void AppShell::selectChannel(std::size_t index) {
+void AppShell::factorySoundFontMenu(bool enabled) {
+    if(!g().beginMenu(L("Preset Sound Library"),enabled,280))return;
+    if(g().menuItem("FM Electric Piano · MIT",{},false,true,Icon::SoundFont))
+        addFactorySoundFont(Channel::defaultPianoAsset,Channel::defaultPianoName);
+    if(g().menuItem("MuseScore General · MIT",{},false,true,Icon::SoundFont))
+        addFactorySoundFont(factoryBank,"MuseScore General");
+    if(g().menuItem("Release Cut VCSL · CC0",{},false,true,Icon::SoundFont))
+        addFactorySoundFont("resources/soundfonts/Release_Cut_VCSL.sf2","Release Cut VCSL",std::pow(10.,3./20));
+    if(g().menuItem("Upright Piano KW · CC0",{},false,true,Icon::SoundFont)) {
+        const Channel upright;
+        addFactorySoundFont(upright.asset,upright.name);
+    }
+    g().endMenu();
+}
+
+void AppShell::addFactorySoundFont(const std::string &asset, const std::string &name, double gain) {
+    std::error_code error;
+    if(!std::filesystem::is_regular_file(base_/pathFromUtf8(asset),error)) {
+        status_=L("Bundled SoundFont missing. Rebuild or repair the installation.");
+        return;
+    }
+    if(document_.channels.size()>=32 || recordingOwnsTimeline() || exportFuture_.valid())return;
+    stop();
+    const auto before=document_;
+    Channel channel;
+    channel.id=newId();
+    channel.asset=asset;
+    channel.name=name;
+    channel.gain=gain;
+    channel.mixer=std::min(int(document_.channels.size()+1),int(document_.mixer.size()-1));
+    document_.channels.push_back(std::move(channel));
+    changed(before);
+    selectChannel(document_.channels.size()-1);
+    showPanel("channel-settings",channelSettingsOpen_);
+}
+
+void AppShell::sf2PresetControls(Form &form,Channel &channel) {
+    const auto path=sf2Path();
+    std::error_code error;
+    const auto modified=std::filesystem::last_write_time(path,error);
+    if(path!=sf2CatalogPath_ || modified!=sf2CatalogTime_) {
+        sf2Catalog_.clear();
+        sf2CatalogPath_=path;
+        sf2CatalogTime_=modified;
+        std::ifstream stream(path,std::ios::binary|std::ios::ate);
+        const auto size=std::streamoff(stream.tellg());
+        stream.seekg(0);
+        char riff[12];
+        if(stream.read(riff,12) && std::string_view(riff,4)=="RIFF" && std::string_view(riff+8,4)=="sfbk" &&
+           std::streamoff(riffNumber(riff+4,4))+8==size) {
+            for(std::streamoff at=12;at+12<=size;) {
+                char chunk[12];
+                if(!stream.seekg(at).read(chunk,12))break;
+                const auto length=riffNumber(chunk+4,4);
+                if(length>size-at-8)break;
+                at+=8+std::streamoff(length)+(length%2);
+                if(length<12 || std::string_view(chunk,4)!="LIST" || std::string_view(chunk+8,4)!="pdta")continue;
+                char table[8];
+                if(!stream.read(table,8) || std::string_view(table,4)!="phdr")break;
+                const auto bytes=riffNumber(table+4,4);
+                if(bytes>length-12 || bytes%38 || bytes<76 || bytes/38>16385)break;
+                for(unsigned n=1;n<bytes/38;++n) {
+                    char entry[38];
+                    if(!stream.read(entry,38)){sf2Catalog_.clear();break;}
+                    const auto program=riffNumber(entry+20,2),bank=riffNumber(entry+22,2);
+                    if(program>127 || bank>16383)continue;
+                    std::string name(entry,std::find(entry,entry+20,'\0'));
+                    for(auto &c:name)if(static_cast<unsigned char>(c)<32 || static_cast<unsigned char>(c)>126)c='?';
+                    sf2Catalog_.push_back({int(bank),int(program),std::move(name)});
+                }
+                break;
+            }
+            std::ranges::sort(sf2Catalog_,{},[](const auto &preset){return std::pair{preset.bank,preset.program};});
+        }
+    }
+    if(sf2Catalog_.empty()) {
+        form.integer(L("Bank"),channel.bank,0,16383,0);
+        form.integer(L("Preset"),channel.preset,0,127,0);
+        return;
+    }
+    const auto label=[](const Sf2PresetEntry &preset) {
+        return std::to_string(preset.bank)+":"+std::to_string(preset.program)+"  "+preset.name;
+    };
+    const auto selected=std::ranges::find_if(sf2Catalog_,[&](const auto &p){return p.bank==channel.bank && p.program==channel.preset;});
+    if(form.beginCombo(L("Preset"),selected==sf2Catalog_.end()?L("Select SoundFont preset"):label(*selected),335)) {
+        for(const auto &preset:sf2Catalog_) {
+            if(!form.option(label(preset),preset.bank==channel.bank && preset.program==channel.preset))continue;
+            channel.bank=preset.bank;
+            channel.preset=preset.program;
+        }
+        form.endCombo();
+    }
+}
+
+std::size_t AppShell::activeUserPatternIndex() {
+    const auto &active = document_.patterns[patternIndex_];
+    if (!active.arrangementOnly) {
+        rackPatternId_ = active.id;
+        return patternIndex_;
+    }
+    auto pattern = std::ranges::find(document_.patterns, rackPatternId_, &Pattern::id);
+    if (pattern == document_.patterns.end() || pattern->arrangementOnly)
+        pattern = std::ranges::find(document_.patterns, false, &Pattern::arrangementOnly);
+    return pattern == document_.patterns.end() ? patternIndex_ : std::size_t(pattern - document_.patterns.begin());
+}
+
+void AppShell::selectChannel(std::size_t index, bool useReusablePattern) {
     if(index >= document_.channels.size())return;
     if(index != channelIndex_ && midiTake_)finishMidiRecording(true);
     if(index != channelIndex_){releaseMidiNotes();keyboardOff();}
     channelIndex_ = index;
-    const auto &id = document_.channels[index].id;
-    const auto part = std::find_if(document_.clips.begin(), document_.clips.end(), [&](const auto &c) {return c.channelId == id;});
-    if(part != document_.clips.end()) {
-        const auto pattern = std::find_if(document_.patterns.begin(), document_.patterns.end(), [&](const auto &p) {return p.id == part->patternId;});
-        if(pattern != document_.patterns.end())patternIndex_ = std::size_t(pattern - document_.patterns.begin());
-    }
+    if(useReusablePattern)patternIndex_ = activeUserPatternIndex();
     selected_.clear();
     noteSelection_.clear();
     sfPath_ = pathToUtf8(sf2Path());
@@ -65,14 +216,148 @@ void AppShell::addChannel(const std::string &kind) {
     const auto number = std::to_string(document_.channels.size() + 1);
     if(kind == "sf2") {
         channel.name = "SF2 " + number;
-        channel.asset = document_.channels.empty() ? Channel{}.asset : document_.channels[channelIndex_].kind == "sf2" ? document_.channels[channelIndex_].asset : Channel{}.asset;
-    } else if(kind == "raster")channel.name = "RasterTone " + number;
-    else if(kind == "additive")channel.name = "Additive " + number;
+        channel.asset = !document_.channels.empty() && document_.channels[channelIndex_].kind == "sf2"
+            ? document_.channels[channelIndex_].asset : Channel::defaultPianoAsset;
+    } else if(kind == "raster") {
+        channel.name = "RasterTone " + number;
+        RasterSettings settings;
+        applyRasterNamedPreset(settings,channel.preset,rasterEditTonePreset);
+        settings.volume = RasterSettings::defaultVolume;
+        channel.pluginState=writeRasterSettings(settings);
+    } else if(kind == "additive")channel.name = "Additive " + number;
     else channel.name = "Sampler " + number;
     document_.channels.push_back(channel);
     changed(before);
     selectChannel(document_.channels.size() - 1);
     if(kind == "sampler")status_ = "Sampler added. Drop a WAV on its channel button or choose a sample in its settings.";
+}
+
+void AppShell::placeRackPattern(std::size_t index) {
+    const auto &pattern = document_.patterns[activeUserPatternIndex()];
+    const auto &channel = document_.channels[index];
+    double end = 0;
+    for (const auto &note : pattern.notes)
+        if (note.channelId == channel.id)
+            end = std::max(end, note.start.value() + note.duration.value());
+    if (end <= 0) return;
+    const auto meter = meterAt(document_, 0);
+    const auto length = Beat::fromDouble(std::max(end, meter.numerator * 4. / meter.denominator));
+    const auto existing = std::ranges::find_if(document_.clips, [&](const auto &clip) {
+        return clip.patternId == pattern.id && (clip.channelId == channel.id || clip.channelId.empty()) &&
+            clip.start == Beat{} && clip.sourceOffset == Beat{} && !clip.repeat;
+    });
+    if (existing != document_.clips.end()) {
+        if (existing->length.value() < length.value()) {
+            auto before = document_;
+            existing->length = length;
+            changed(before);
+        }
+        clipSelection_ = existing->id;
+    } else {
+        auto next = document_;
+        auto clip = makeArrangementPatternClip(pattern, firstFreeArrangementRow(next), 0);
+        // A loaded pattern may already have separately routed clips at bar 1.
+        // Keep those scoped when adding the remaining rack channel there.
+        if(std::ranges::any_of(next.clips, [&](const Clip &part) {
+            return part.patternId == pattern.id && !part.channelId.empty() && part.start == Beat{};
+        })) {
+            clip.channelId = channel.id;
+            clip.channelScoped = true;
+            clip.length = length;
+        }
+        next.clips.push_back(clip);
+        try {
+            validate(next);
+            auto before = std::exchange(document_, std::move(next));
+            clipSelection_ = clip.id;
+            changed(std::move(before));
+        } catch (const std::exception &error) { status_ = L(error.what()); return; }
+    }
+    selectChannel(index);
+    playlistVisible_ = playlistWin_.open = true;
+}
+
+void AppShell::rackGroupsBar(Rect area, bool editable) {
+    if(rackFilter_ && !rackFilter_->empty() && std::ranges::find(document_.rackGroups,*rackFilter_) == document_.rackGroups.end())
+        rackFilter_.reset();
+    gui::Row bar(area, 4);
+    const auto options = bar.fromRight(22);
+    std::vector<std::string> names{L("All channels"), L("Ungrouped channels")};
+    names.insert(names.end(), document_.rackGroups.begin(), document_.rackGroups.end());
+    int choice = 0;
+    if(rackFilter_)choice = rackFilter_->empty() ? 1 :
+        2 + int(std::ranges::find(document_.rackGroups,*rackFilter_) - document_.rackGroups.begin());
+    const auto selector = bar.rest();
+    if(g().combo("rack-filter-group", selector, choice, names, true, L("Filter group"))) {
+        if(choice == 0)rackFilter_.reset();
+        else rackFilter_ = choice == 1 ? std::string{} : names[std::size_t(choice)];
+        rackScroll_ = 0;
+    }
+    if(g().iconButton("rack-group-options", Icon::Menu, options, g().isPopupOpen("rack-groups"), L("Filter groups")))
+        g().togglePopup("rack-groups");
+    if(g().pressed(1) && g().hoverable(selector))g().openPopup("rack-groups");
+    if(g().beginPopup("rack-groups", options, 218)) {
+        const bool named = rackFilter_ && !rackFilter_->empty();
+        if(g().menuItem(L("Add filter group..."), {}, false, editable && document_.rackGroups.size() < 256, Icon::Plus))
+            rackGroupDraft_ = RackGroupDraft{{}, {}};
+        if(g().menuItem(L("Rename filter group..."), {}, false, editable && named, Icon::Pencil))
+            rackGroupDraft_ = RackGroupDraft{*rackFilter_, *rackFilter_};
+        if(g().menuItem(L("Delete filter group"), {}, false, editable && named, Icon::Trash)) {
+            auto before = document_;
+            const auto name = *rackFilter_;
+            std::erase(document_.rackGroups, name);
+            for(auto &channel : document_.channels)if(channel.rackGroup == name)channel.rackGroup.clear();
+            rackFilter_.reset();
+            rackScroll_ = 0;
+            changed(before);
+        }
+        g().endPopup();
+    }
+}
+
+void AppShell::rackGroupPanel() {
+    if(!rackGroupDraft_)return;
+    auto &draft = *rackGroupDraft_;
+    const bool creating = draft.oldName.empty();
+    auto group = std::ranges::find(document_.rackGroups,draft.oldName);
+    if(pendingProjectPopup_ || recordingOwnsTimeline() || recordingOpen_ || exportFuture_.valid() ||
+        (creating ? document_.rackGroups.size() >= 256 : group == document_.rackGroups.end())) {
+        rackGroupDraft_.reset();
+        return;
+    }
+    bool open = true, apply = false;
+    if(g().beginModal("rack-group-name", L(creating ? "Add filter group..." : "Rename filter group..."), 390, 115, &open)) {
+        const auto content = g().windowContent().shrink(12);
+        gui::Row field(content.takeTop(24));
+        g().label(field.next(66), L("Name"));
+        if(draft.focus) {g().focus(g().id("group-name"));draft.focus = false;}
+        const bool enter = g().keyDownAny(gui::Key::Enter);
+        const bool submitted = g().textField("group-name", field.rest(), draft.name, {}, open, true);
+        if(g().keyDownAny(gui::Key::Escape))open = false;
+        const auto match = std::ranges::find(document_.rackGroups,draft.name);
+        const bool valid = draft.name.find_first_not_of(" \t\r\n") != std::string::npos &&
+            draft.name.size() <= 1024 && (match == document_.rackGroups.end() || match == group);
+        gui::Row footer(content.takeBottom(24));
+        if(g().button(L("Cancel"), footer.fromRight(86)))open = false;
+        const bool clicked = g().button(L("Apply"), footer.fromRight(106), gui::ButtonStyle::Accent, valid);
+        apply = open && valid && (clicked || (enter && submitted));
+    }
+    g().endModal();
+    if(apply) {
+        auto before = document_;
+        if(creating)document_.rackGroups.push_back(draft.name);
+        else {
+            *group = draft.name;
+            for(auto &channel : document_.channels)if(channel.rackGroup == draft.oldName)channel.rackGroup = draft.name;
+        }
+        rackFilter_ = draft.name;
+        rackScroll_ = 0;
+        changed(before);
+    }
+    if(!open || apply) {
+        rackGroupDraft_.reset();
+        g().requestRedraw();
+    }
 }
 
 void AppShell::channelRack() {
@@ -88,91 +373,188 @@ void AppShell::channelRack() {
     const auto &t = g().theme();
     const Rect content = g().windowContent();
     const bool busy = recorder_ || midiTake_ || bool(pluginTake_) || exportFuture_.valid();
+    const auto rackPatternIndex = activeUserPatternIndex();
     auto mixEdit = [&] {
         if(!mixBefore_)mixBefore_ = document_;
         mixEdited_ = true;
     };
-    // ----- header: pattern selector and add menu
+    // ----- header: channel filter and view controls
     const Rect header = content.takeTop(30);
     g().dl().gradient(header, t.panelLight, t.panel);
     g().dl().hline(header.x, header.right(), header.bottom() - 1, t.border);
     gui::Row bar(header.shrink(6, 4), 4);
-    {
-        const Rect patternBox = bar.next(std::min(170.f, header.w * .45f));
-        if(g().beginCombo("pattern", patternBox, document_.patterns[patternIndex_].name, 220, true, L("Pattern"))) {
-            for(std::size_t i = 0; i < document_.patterns.size(); ++i) {
-                gui::Gui::Scope scope(g(), std::uint64_t(i));
-                if(g().selectable(document_.patterns[i].name, g().menuRow(22), i == patternIndex_, true, Icon::PianoRoll)) {
-                    patternIndex_ = i;selected_.clear();noteSelection_.clear();
-                    g().closePopup();
-                }
+    const auto view = bar.fromRight(24);
+    if(g().iconButton("rack-automation-view", rackAutomationView_ ? Icon::ChannelRack : Icon::Automation,
+                      view, rackAutomationView_, L(rackAutomationView_ ? "Show instruments" : "Show automation clips"))) {
+        rackAutomationView_ = !rackAutomationView_;
+        g().requestRedraw();
+    }
+    if(rackAutomationView_) {
+        trackDropRects_.assign(document_.channels.size(), {});
+        g().label(bar.rest(), L("Automation clips"), t.textBright);
+        const auto body = content.cutTop(30);
+        rackMidiDropRect_ = body;
+        g().dl().fill(body, t.panelDark);
+        auto clips = orderedAutomationClips();
+        const bool editable = !busy && !recordingOwnsTimeline() && !recordingOpen_;
+        std::optional<std::pair<std::size_t,std::size_t>> reorder;
+        if(clips.empty())g().label(body.shrink(10, 4).takeTop(25), L("No automation yet"), t.textDim);
+        constexpr float rowHeight = 30;
+        const float listHeight = 8 + rowHeight * float(clips.size());
+        const auto origin = g().beginScroll("rack-automation-list", body, listHeight, rackAutomationScroll_);
+        const float width = body.w - 8 - (listHeight > body.h + .5f ? 10 : 0);
+        for(std::size_t i = 0; i < clips.size(); ++i) {
+            const auto *lane = clips[i];
+            const Rect row{origin.x + 4, origin.y + 4 + float(i) * rowHeight, width, rowHeight - 2};
+            if(row.bottom() <= body.y || row.y >= body.bottom())continue;
+            const std::string_view id = lane ? std::string_view(lane->id) : std::string_view{};
+            gui::Gui::Scope scope(g(), id);
+            const bool selected = automationVisible_ && (lane ? automationLaneId_ == lane->id :
+                automationLaneId_.empty() && automationParameter_ == 6);
+            const auto name = lane ? automationLabel(*lane) :
+                document_.tempoAutomationName.empty() ? std::string(L("Tempo automation")) : document_.tempoAutomationName;
+            const bool enabled = lane ? lane->enabled : document_.tempoAutomationEnabled;
+            const auto icon = enabled ? Icon::Automation : Icon::Mute;
+            const auto press = g().behavior(g().id("automation-row"), row);
+            if(selected || press.hovered)g().dl().roundFill(row, 3, selected ? t.accentDim : t.hover);
+            if(selected)g().dl().fill({row.x, row.y + 3, 2, row.h - 6}, t.accent);
+            g().icon({row.x + 7, row.cy() - 7, 14, 14}, icon,
+                     enabled ? automationClipColor(lane) : t.textDim);
+            g().label(row.cutLeft(27).cutRight(6), name, selected ? t.textBright : t.text);
+            if(press.hovered)g().tooltip(name);
+            if(press.clicked && !g().dragging())openAutomationClip(lane);
+            if(press.rightClicked)g().openPopup("automation-asset-menu");
+            automationClipMenu(row, lane, name, editable);
+            if(!editable || clips.size() < 2)continue;
+            if(press.held && !g().dragging() && std::abs(g().mouse().y - g().pressPosition().y) > 5.f)
+                g().startDrag("rack-automation-order", std::string(id), name);
+            std::string dragged;
+            if(g().dropTarget(row.intersect(body), "rack-automation-order", &dragged)) {
+                const auto from = std::ranges::find_if(clips, [&](const AutomationLane *clip) {
+                    return clip ? clip->id == dragged : dragged.empty();
+                });
+                if(from != clips.end() && std::size_t(from - clips.begin()) != i)
+                    reorder = {std::size_t(from - clips.begin()), i};
             }
-            g().endCombo();
         }
+        g().endScroll();
+        if(reorder) {
+            const auto [from,to] = *reorder;
+            if(from < to)std::rotate(clips.begin() + from, clips.begin() + from + 1, clips.begin() + to + 1);
+            else std::rotate(clips.begin() + to, clips.begin() + from, clips.begin() + from + 1);
+            auto before = document_;
+            auto &order = document_.automationClipOrder;
+            order.clear();
+            order.reserve(clips.size());
+            for(const auto *lane : clips)order.push_back(lane ? lane->id : std::string{});
+            changed(std::move(before));
+            g().requestRedraw();
+        }
+        std::string midiFile;
+        if(editable && g().dropTarget(body, "midi-file", &midiFile))beginMidiImport(pathFromUtf8(midiFile), std::nullopt);
+        g().endWindow();
+        return;
     }
-    const Rect addButton = bar.next(22);
-    if(g().iconButton("add", Icon::Plus, addButton, false, L("Add instrument"), document_.channels.size() < 32 && !busy))g().togglePopup("add-channel");
-    if(g().beginPopup("add-channel", addButton, 200)) {
-        if(g().menuItem(L("Add SF2"), {}, false, true, Icon::SoundFont))addChannel("sf2");
-        if(g().menuItem(L("Add sampler"), {}, false, true, Icon::AudioFile))addChannel("sampler");
-        if(g().menuItem("RasterTone", {}, false, true, Icon::Synth))addChannel("raster");
-        if(g().menuItem(L("Add additive synthesizer"), {}, false, true, Icon::Synth))addChannel("additive");
-        g().menuSeparator();
-        if(g().menuItem(L("Add plugin"), {}, false, true, Icon::Plugin))addPlugin();
-        g().endPopup();
-    }
+    const Rect trackCount = bar.fromRight(header.w < 290.f ? 46 : 60);
+    const Rect previewMode = bar.fromRight(24);
+    rackGroupsBar(bar.next(std::min(196.f,bar.remaining())), !busy && !recordingOpen_);
     {
         char count[48];
-        std::snprintf(count, sizeof(count), "%zu / 32", document_.channels.size());
-        g().label(bar.fromRight(60), count, t.textDim, t.smallFont, gui::Align::Right);
+        std::snprintf(count, sizeof(count), L("Track %zu"), document_.channels.size());
+        g().label(trackCount, count, t.textDim, t.smallFont, gui::Align::Right);
+        if (g().iconButton("rack-preview-mode", Icon::ChannelRack, previewMode, rackStepView_,
+                           L(rackStepView_ ? "Show note previews" : "Show step grid")))
+            rackStepView_ = !rackStepView_;
     }
 
-    // Add-menu actions can grow channels after draw() allocated the drop map.
-    // Resize before writing this frame's rows, including the newly added source.
     trackDropRects_.resize(document_.channels.size());
     // ----- rows
+    const auto showChannel = [&](const Channel &channel) {return !rackFilter_ || channel.rackGroup == *rackFilter_;};
+    const auto displayed = std::ranges::count_if(document_.channels, showChannel);
     const bool compact=content.w<360;
     const float rowH = compact?62.f:34.f;
     const Rect body = content.cutTop(30);
+    rackMidiDropRect_ = body;
     g().dl().fill(body, t.panelDark);
-    const float contentH = float(document_.channels.size()) * (rowH + 2) + rowH + 12;
+    const float contentH = float(displayed) * (rowH + 2) + rowH + 12;
     const auto origin = g().beginScroll("rows", body, contentH, rackScroll_);
     const float barW = contentH > body.h ? 10.f : 0.f;
-    const auto &pattern = document_.patterns[patternIndex_];
+    const auto &pattern = document_.patterns[rackPatternIndex];
     if(rackPreviewIndex_.sync(pattern.notes,document_.referenceHz))rackPreviewGeometry_.clear();
     double patternBeats = 4;
     for(const auto &clip : document_.clips)
-        if(clip.patternId == pattern.id)patternBeats = std::max(patternBeats, clip.repeat ? clip.loopLength.value() : clip.length.value());
+        if(clip.patternId == pattern.id)
+            patternBeats=std::max(patternBeats,clip.sourceOffset.value()+(clip.repeat?clip.loopLength.value():clip.length.value()));
     patternBeats = std::max(patternBeats,rackPreviewIndex_.maxEnd());
     patternBeats = std::ceil(patternBeats / 4) * 4;
-    std::optional<std::size_t> deleteTrack, openRoll;
+    const auto &runningScore=renderedTimeline();
+    std::optional<double> patternPosition;
+    if(playing_){
+        const double beat=playbackBeat();
+        const Clip *occurrence=nullptr;
+        for(const auto &clip:runningScore.clips){
+            if(clip.patternId!=pattern.id || clip.muted || !arrangementRowAudible(runningScore,clip.row))continue;
+            if(beat<clip.start.value() || beat>=clip.start.value()+clip.length.value())continue;
+            if(clip.id==clipSelection_){occurrence=&clip;break;}
+            if(!occurrence || clip.start.value()>occurrence->start.value())occurrence=&clip;
+        }
+        if(occurrence){
+            const auto window=rollArrangementWindow(occurrence,beat);
+            patternPosition=window.local+beat-window.origin;
+        }
+    }else if(auditioning_ && rollPreview_ && rollPreview_->patternId==pattern.id && auditionGraph_){
+        patternPosition=TempoMap(*auditionGraph_->score).beatAt(double(auditionEngine_.position())/
+            (auditionDevice_?auditionDevice_->sampleRate():48000));
+    }
+    const auto signalFor=[](const AudioEngine &engine,const Document &score,std::string_view channelId){
+        const auto channel=std::ranges::find(score.channels,channelId,&Channel::id);
+        return channel==score.channels.end()?0.f:engine.channelPeak(std::size_t(channel-score.channels.begin()));
+    };
+    std::optional<std::size_t> deleteTrack, openRoll, placePattern;
+    std::optional<std::pair<std::size_t,std::size_t>> reorder;
     bool replacedAsset=false;
+    const bool anySolo = hasChannelSolo(document_);
+    std::size_t visibleIndex = 0;
     for(std::size_t i = 0; i < document_.channels.size(); ++i) {
         auto &channel = document_.channels[i];
+        if(!showChannel(channel))continue;
         gui::Gui::Scope scope(g(), channel.id);
-        const Rect row{origin.x + 4, origin.y + 4 + float(i) * (rowH + 2), body.w - 8 - barW, rowH};
+        const Rect row{origin.x + 4, origin.y + 4 + float(visibleIndex++) * (rowH + 2), body.w - 8 - barW, rowH};
         if(row.bottom() < body.y || row.y > body.bottom())continue;
+        rackMidiRows_[i] = row.intersect(body);
+        std::string midiFile;
+        if(!busy && g().dropTarget(rackMidiRows_[i], "midi-file", &midiFile))
+            beginMidiImport(pathFromUtf8(midiFile), i);
         const bool selected = i == channelIndex_;
         g().dl().roundGradient(row, 2, selected ? lighten(t.panel, .05f) : t.panel, selected ? t.panel : t.panelAlt);
         g().dl().roundStroke(row, 2, selected ? t.accentDim : t.border);
         gui::Row cells(compact?row.shrink(5,3).takeTop(24):row.shrink(5,3),5);
-        // Mute light (on = audible). Right click solos.
+        // Mute light (on = audible) with a context menu for solo and reset.
         {
             const Rect light = cells.next(16);
-            bool on = !channel.muted;
-            if(g().led("mute", light.centered(16, 16), on, L("Mute: click toggles, right click solos"), channel.solo ? t.yellow : t.green)) {
-                mixEdit();channel.muted = !on;
+            bool on = !channelMutedByMix(channel.muted, channel.solo, anySolo);
+            if(g().led("mute", light.centered(16, 16), on, L("Mute: right-click for options"), channel.solo ? t.yellow : t.green)) {
+                mixEdit();channel.muted = !channel.muted;
             }
-            if(g().hoverable(light) && g().pressed(1)) {mixEdit();channel.solo = !channel.solo;}
+            if (g().hoverable(light) && g().pressed(1)) g().openPopup("mute-options");
+            if (g().beginPopup("mute-options", light, 170)) {
+                if (g().menuItem(L("Solo"), {}, channel.solo)) {mixEdit();toggleChannelSolo(document_,channel);}
+                if (g().menuItem(L("Reset to default"))) {mixEdit();channel.muted = channel.solo = false;}
+                g().endPopup();
+            }
         }
         auto controls=[&](gui::Row &cells){
+            bool automatePan = false, automateGain = false;
             double pan = channel.pan;
-            if(g().knob("pan", cells.next(26).centered(26, 26), pan, -1, 1, 0, L("Channel pan"), gui::KnobStyle::Bipolar)) {mixEdit();channel.pan = pan;}
+            const Rect panControl = cells.next(26).centered(26, 26);
+            if(g().knob("pan", panControl, pan, -1, 1, 0, L("Channel pan"), gui::KnobStyle::Bipolar, "%.2f", true, busy ? nullptr : &automatePan)) {mixEdit();channel.pan = pan;}
             double gain = channel.gain;
-            if(g().knob("gain", cells.next(26).centered(26, 26), gain, 0, 2, 1, L("Channel gain"))) {mixEdit();channel.gain = gain;}
+            const Rect gainControl = cells.next(26).centered(26, 26);
+            if(g().knob("gain", gainControl, gain, 0, 2, 1, L("Channel gain"), gui::KnobStyle::Unipolar, "%.2f", true, busy ? nullptr : &automateGain)) {mixEdit();channel.gain = gain;}
+            if (automatePan || automateGain) selectMixAutomation(i, automatePan, false);
             const Rect route = cells.next(32).centered(32, 20);
             int mixer = channel.mixer;
-            if(g().integer("route", route, mixer, 0, std::max(0, int(document_.mixer.size()) - 1))) {mixEdit();channel.mixer = mixer;}
+            if(g().integer("route", route, mixer, 0, std::max(0, int(document_.mixer.size()) - 1), true, {}, {Channel::defaultMixer})) {mixEdit();channel.mixer = mixer;}
             if(g().hoverable(route))g().hint(L("Mixer insert (0 = master)"));
         };
         if(!compact)controls(cells);
@@ -189,7 +571,7 @@ void AppShell::channelRack() {
             g().label({button.x + 27, button.y, button.w - 31, button.h}, channel.name, selected ? t.textBright : t.text);
             if(press.hovered)g().hint(std::string(L(kindLabel(channel.kind))) + "  |  " + L("Click selects, double-click opens settings, drag to playlist"));
             if(press.pressed)selectChannel(i);
-            if(press.doubleClicked)channelSettingsOpen_ = true;
+            if(press.doubleClicked)showPanel("channel-settings",channelSettingsOpen_);
             if(press.held && !g().dragging()) {
                 const auto at = g().pressPosition();
                 if(std::abs(g().mouse().x - at.x) + std::abs(g().mouse().y - at.y) > 6)g().startDrag("channel", channel.id, channel.name);
@@ -198,31 +580,76 @@ void AppShell::channelRack() {
             if(g().beginPopup("channel-menu", {g().mouse().x, g().mouse().y, 1, 1}, 210, 0, gui::Side::Cursor)) {
                 g().menuLabel(channel.name);
                 if(g().menuItem(L("Piano roll"), "F7", false, true, Icon::PianoRoll))openRoll = i;
-                if(g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))channelSettingsOpen_ = true;
+                if(g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))showPanel("channel-settings",channelSettingsOpen_);
+                if(g().menuItem(L("Rename instrument track..."), {}, false, !busy, Icon::Pencil))
+                    channelRenameDraft_ = ChannelRenameDraft{channel.id, channel.name};
                 if((channel.kind == "sampler" || channel.kind == "sf2") && g().menuItem(L("Replace sample..."), {}, false, !busy, Icon::Open))
                     requestFile(FileDialogKind::AudioFile, [this, id = channel.id](const std::filesystem::path &file) {
                         for(std::size_t c = 0; c < document_.channels.size(); ++c)
                             if(document_.channels[c].id == id)useAsset(file, c);
                     });
+                if(g().beginMenu(L("Move to filter group"), !busy, 210)) {
+                    const auto assign = [&](const std::string &group) {
+                        if(channel.rackGroup == group)return;
+                        auto before = document_;
+                        channel.rackGroup = group;
+                        changed(before);
+                    };
+                    if(g().menuItem(L("Ungrouped channels"), {}, channel.rackGroup.empty()))assign({});
+                    for(const auto &group : document_.rackGroups)
+                        if(g().menuItem(group, {}, channel.rackGroup == group))assign(group);
+                    g().endMenu();
+                }
                 g().menuSeparator();
-                if(g().menuItem(L("Delete instrument track"), {}, false, document_.channels.size() > 1 && !busy, Icon::Trash))deleteTrack = i;
+                if(g().menuItem(L("Delete instrument track"), {}, false, !busy, Icon::Trash))deleteTrack = i;
                 g().endPopup();
             }
+        }
+        std::string dragged;
+        if(!busy && g().dropTarget(row.intersect(body),"channel",&dragged)) {
+            const auto from = std::ranges::find(document_.channels,dragged,&Channel::id);
+            if(from != document_.channels.end())reorder = {std::size_t(from - document_.channels.begin()),i};
         }
         // useAsset replaces the document, invalidating channel/pattern references.
         if(assetDropTarget(button,i)){replacedAsset=true;break;}
         trackDropRects_[i] = button.intersect(body);
         if(compact){cells=gui::Row({row.x+5,row.y+32,row.w-10,24},5);controls(cells);}
-        // Pattern preview: step blocks with this channel's notes drawn over them.
-        const Rect preview = cells.rest().shrink(0, 2);
+        // Both views share the same miniature note geometry.
+        auto previewArea=cells.rest().shrink(0,2);
+        if(previewArea.w>38){
+            const Rect signal{previewArea.x,previewArea.y,4,previewArea.h};
+            g().dl().roundFill(signal,1,t.panelInset);
+            float peak=playing_ || (enginePreviewing_ && !paused_)?signalFor(engine_,runningScore,channel.id):0.f;
+            if(auditioning_ && auditionGraph_)
+                peak=std::max(peak,signalFor(auditionEngine_,*auditionGraph_->score,channel.id));
+            if(peak>.001f && !channelMutedByMix(channel.muted,channel.solo,anySolo)){
+                const auto level=std::clamp((20.f*std::log10(peak)+60.f)/60.f,0.f,1.f);
+                const auto height=std::max(2.f,level*signal.h);
+                g().dl().roundFill({signal.x,signal.bottom()-height,signal.w,height},1,t.green);
+            }
+            previewArea.x+=8;
+            previewArea.w-=8;
+        }
+        const Rect preview=previewArea;
         if(preview.w > 30) {
             const auto press = g().behavior(g().id("preview"), preview);
+            const bool openEditor = press.doubleClicked || press.rightClicked;
             const int steps = std::clamp(int(patternBeats * 4), 4, 64);
-            const float stepW = preview.w / float(steps);
-            for(int s = 0; s < steps; ++s) {
-                const Rect cell{std::floor(preview.x + s * stepW) + 1, preview.y, std::max(1.f, std::floor(stepW) - 1), preview.h};
-                const bool odd = (s / 4) % 2;
-                g().dl().roundFill(cell, 1.5f, odd ? mix(t.panelInset, t.accentDim, .18f) : t.panelInset);
+            if (rackStepView_) {
+                const float stepW = preview.w / float(steps);
+                for (int s = 0; s < steps; ++s) {
+                    const Rect cell{std::floor(preview.x + s * stepW) + 1, preview.y, std::max(1.f, std::floor(stepW) - 1), preview.h};
+                    g().dl().roundFill(cell, 1.5f, (s / 4) % 2 ? mix(t.panelInset, t.accentDim, .18f) : t.panelInset);
+                }
+            } else {
+                g().dl().roundFill(preview, 2, t.panelInset);
+                const int bars = std::clamp(int(std::min(patternBeats / 4, 16.)), 1, 16);
+                const float barWidth = preview.w / bars;
+                for (int bar = 1; bar < bars; ++bar) {
+                    const float x = preview.x + barWidth * bar;
+                    if (bar % 2) g().dl().fill({x, preview.y, barWidth, preview.h}, t.panelAlt);
+                    g().dl().vline(x, preview.y, preview.bottom(), t.gridBeat);
+                }
             }
             const auto *indexed=rackPreviewIndex_.channel(channel.id);
             float low=indexed?indexed->low:1e9f,high=indexed?indexed->high:-1e9f;
@@ -235,37 +662,239 @@ void AppShell::channelRack() {
                 cover.x>=0 && cover.y>=0 && cover.right()<=g().width() && cover.bottom()<=g().height() &&
                 cover.w>=160 && cover.h>=80 && (!g().hasInput() || g().wheelOnlyInput());
             if(indexed && low <= high) {
-                const Rgba color = t.clipColors[i % t.clipColors.size()];
+                const Rgba color = t.clipColors[channel.arrangementColor ? channel.arrangementColor - 1 : i % t.clipColors.size()];
                 const auto &rectangles=rackPreviewGeometry_.queryForDisplay(channel.id,*indexed,preview,patternBeats,g().dl().clip(),covered?std::optional<Rect>(cover):std::nullopt,gui::alpha(color)==255);
                 for(const auto &r:rectangles)g().dl().fill(r,color);
             }
-            if(press.hovered) {g().dl().roundStroke(preview, 1.5f, withAlpha(t.accent, .6f));g().hint(L("Click to edit this channel in the piano roll"));}
-            if(press.clicked)openRoll = i;
+            if(patternPosition && *patternPosition>=0 && *patternPosition<=patternBeats){
+                const float x=std::min(preview.right()-1,preview.x+float(*patternPosition/patternBeats)*preview.w);
+                g().dl().pushClip(preview);
+                g().dl().fill({x-2,preview.y,5,preview.h},withAlpha(t.playhead,.19f));
+                g().dl().vline(x,preview.y,preview.bottom(),t.playhead);
+                g().dl().popClip();
+            }
+            const bool hasNotes = indexed && low <= high;
+            if (press.hovered) {
+                g().dl().roundStroke(preview, 1.5f, withAlpha(t.accent, .6f));
+                g().hint(L(hasNotes && !rackStepView_
+                    ? "Click to place at bar 1. Right-click to open the piano roll."
+                    : "Click to edit this channel in the piano roll"));
+            }
+            if (openEditor || (press.clicked && (rackStepView_ || !hasNotes))) openRoll = i;
+            else if (press.clicked && !busy) placePattern = i;
         }
     }
     if(replacedAsset){g().endScroll();g().endWindow();return;}
     // Empty slot: click to add, drop audio to create a new channel.
+    Rect instrumentSlot;
     {
-        const Rect slot{origin.x + 4, origin.y + 4 + float(document_.channels.size()) * (rowH + 2), body.w - 8 - barW, rowH};
+        const Rect slot{origin.x + 4, origin.y + 4 + float(displayed) * (rowH + 2), body.w - 8 - barW, rowH};
         const auto press = g().behavior(g().id("new-slot"), slot, document_.channels.size() < 32 && !busy);
         g().dl().roundStroke(slot, 2, press.hovered ? t.accent : t.borderLight);
         g().icon({slot.x + 10, slot.cy() - 7, 14, 14}, Icon::Plus, press.hovered ? t.accent : t.textDim);
-        g().label({slot.x + 30, slot.y, slot.w - 36, slot.h}, L("Add instrument  |  drop WAV / SF2 here"), t.textDim);
-        if(press.clicked)g().openPopup("add-channel");
+        g().label({slot.x + 30, slot.y, slot.w - 36, slot.h}, L("Add instrument  |  drop audio, SF2 or MIDI"), t.textDim);
+        instrumentSlot = slot.intersect(body);
+        if(press.clicked)g().togglePopup("add-channel");
         if(assetDropTarget(slot,std::nullopt)){g().endScroll();g().endWindow();return;}
     }
+    std::string midiFile;
+    if(!busy && g().dropTarget(body, "midi-file", &midiFile))beginMidiImport(pathFromUtf8(midiFile), std::nullopt);
     g().endScroll();
+    if(g().beginPopup("add-channel", instrumentSlot, 200)) {
+        factorySoundFontMenu(!busy && document_.channels.size()<32);
+        factoryPluginMenu(!busy && document_.channels.size()<32);
+        if(g().menuItem(L("Add SF2"), {}, false, true, Icon::SoundFont))addChannel("sf2");
+        if(g().menuItem(L("Add sampler"), {}, false, true, Icon::AudioFile))addChannel("sampler");
+        if(g().menuItem("RasterTone", {}, false, true, Icon::Synth))addChannel("raster");
+        if(g().menuItem(L("Add additive synthesizer"), {}, false, true, Icon::Synth))addChannel("additive");
+        g().menuSeparator();
+        if(g().menuItem(L("Add plugin"), {}, false, true, Icon::Plugin))addPlugin();
+        g().endPopup();
+    }
     g().endWindow();
-    if(deleteTrack)deleteInstrumentTrack(*deleteTrack);
+    if(reorder)moveInstrumentTrack(reorder->first,reorder->second);
+    else if(deleteTrack)deleteInstrumentTrack(*deleteTrack);
+    else if(placePattern && !openRoll) placeRackPattern(*placePattern);
     if(openRoll) {selectChannel(*openRoll);showPianoRoll();}
 }
 
+void AppShell::beginRackPatternCreate(std::string_view insertBefore) {
+    std::size_t number = 1;
+    std::string name;
+    do { name = "Pattern " + std::to_string(number++); }
+    while(std::ranges::find(document_.patterns, name, &Pattern::name) != document_.patterns.end());
+    rackPatternNameDraft_ = PatternNameDraft{{}, std::move(name), true, std::string(insertBefore)};
+}
+
+void AppShell::commitPatternList(Document next, std::string newPatternId) {
+    if(newPatternId.empty() && !next.patterns.empty()) {
+        const auto &last = next.patterns.back();
+        if(!last.arrangementOnly && std::ranges::find(document_.patterns, last.id, &Pattern::id) == document_.patterns.end())
+            newPatternId = last.id;
+    }
+    const auto pattern = std::ranges::find(next.patterns, newPatternId, &Pattern::id);
+    std::optional<Clip> placement;
+    if(pattern != next.patterns.end() && autoPlaceNewPatterns_) {
+        placement = makeArrangementPatternClip(*pattern, firstFreeArrangementRow(next), 0);
+        next.clips.push_back(*placement);
+    }
+    const bool select = pattern != next.patterns.end();
+    auto before = std::exchange(document_, std::move(next));
+    reconcilePatternSelection(before);
+    if(select) {
+        rackPatternId_ = std::move(newPatternId);
+        patternIndex_ = activeUserPatternIndex();
+        selected_.clear();
+        noteSelection_.clear();
+        midiEventSelected_.clear();
+        clipSelection_.clear();
+        playlistClipSelection_.clear();
+        if(placement) {
+            clipSelection_ = placement->id;
+            playlistClipSelection_.insert(clipSelection_);
+            revealPlaylistPosition(placement->row, 0, placement->length.value());
+        }
+    }
+    changed(std::move(before));
+}
+
+void AppShell::rackPatternDeletePanel() {
+    if(rackPatternDeleteId_.empty())return;
+    const auto pattern = std::ranges::find(document_.patterns, rackPatternDeleteId_, &Pattern::id);
+    if((!rackWin_.open && !playlistWin_.open) || pendingProjectPopup_ || recordingOwnsTimeline() || exportFuture_.valid() ||
+       pattern == document_.patterns.end() || pattern->arrangementOnly) {
+        rackPatternDeleteId_.clear();
+        return;
+    }
+    bool open = true, remove = false;
+    if(g().beginModal("rack-delete-pattern", L("Delete pattern?"), 410, 148, &open)) {
+        const auto content = g().windowContent().shrink(12);
+        g().label(content.takeTop(24), pattern->name);
+        g().textWrapped(content.cutTop(26).takeTop(40), L("This also removes the pattern's playlist clips and markers. Ctrl+Z restores them."));
+        gui::Row buttons(content.takeBottom(25));
+        if(g().button(L("Cancel"), buttons.fromRight(84), gui::ButtonStyle::Normal, open))open = false;
+        remove = open && g().button(L("Delete pattern"), buttons.fromRight(124), gui::ButtonStyle::Danger);
+    }
+    g().endModal();
+    if(remove) {
+        auto next = document_;
+        if(removePattern(next, rackPatternDeleteId_)) {
+            commitPatternList(std::move(next));
+            status_ = L("Pattern deleted. Ctrl+Z restores it.");
+        }
+    }
+    if(remove || !open) {
+        rackPatternDeleteId_.clear();
+        g().requestRedraw();
+    }
+}
+
+void AppShell::rackPatternNamePanel() {
+    if(!rackPatternNameDraft_)return;
+    auto &draft = *rackPatternNameDraft_;
+    const bool creating = draft.id.empty();
+    const auto target = std::ranges::find(document_.patterns, draft.id, &Pattern::id);
+    if(pendingProjectPopup_ || recordingOwnsTimeline() || exportFuture_.valid() ||
+       (!creating && (target == document_.patterns.end() || target->arrangementOnly))) {
+        rackPatternNameDraft_.reset();
+        return;
+    }
+    bool open = true, committed = false;
+    if(g().beginModal("rack-name-pattern", L(creating ? "New pattern" : "Rename pattern"), 380, 112, &open)) {
+        const auto content = g().windowContent().shrink(12);
+        gui::Row field(content.takeTop(24));
+        g().label(field.next(56), L("Name"));
+        if(draft.focusName) {
+            g().focus(g().id("name"));
+            draft.focusName = false;
+        }
+        const bool enter = g().keyDownAny(gui::Key::Enter) && !g().ctrl() && !g().alt();
+        if(g().keyDownAny(gui::Key::Escape))open = false;
+        const bool finished = g().textField("name", field.rest(), draft.name, {}, open, true);
+        const bool hasName = draft.name.find_first_not_of(" \t\r\n") != std::string::npos;
+        gui::Row buttons(content.takeBottom(24));
+        if(g().button(L("Cancel"), buttons.fromRight(84), gui::ButtonStyle::Normal, open))open = false;
+        const bool clicked = g().button(L(creating ? "Create" : "Rename"), buttons.fromRight(100), gui::ButtonStyle::Accent, open && hasName);
+        committed = open && hasName && (clicked || (enter && finished));
+    }
+    g().endModal();
+    if(committed && (creating || draft.name != target->name)) {
+        if(creating) {
+            auto next = document_;
+            Pattern pattern;
+            pattern.id = newId();
+            pattern.name = std::move(draft.name);
+            const auto id = pattern.id;
+            const auto position = std::ranges::find(next.patterns, draft.insertBefore, &Pattern::id);
+            next.patterns.insert(position, std::move(pattern));
+            commitPatternList(std::move(next), id);
+        } else {
+            auto before = document_;
+            target->name = std::move(draft.name);
+            changed(std::move(before));
+        }
+    }
+    if(committed || !open) {
+        rackPatternNameDraft_.reset();
+        g().requestRedraw();
+    }
+}
+
+void AppShell::channelRenamePanel() {
+    if(!channelRenameDraft_)return;
+    auto &draft = *channelRenameDraft_;
+    const auto channel = std::ranges::find(document_.channels, draft.id, &Channel::id);
+    if(channel == document_.channels.end() || pendingProjectPopup_ ||
+       recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid()) {
+        channelRenameDraft_.reset();
+        return;
+    }
+
+    bool open = true, rename = false;
+    if(g().beginModal("channel-rename", L("Rename instrument track"), 380, 112, &open)) {
+        if(g().key(gui::Key::Escape))open = false;
+        const Rect content = g().windowContent().shrink(12);
+        gui::Row nameRow(content.takeTop(24), 6);
+        g().label(nameRow.next(56), L("Name"));
+        if(open && draft.focusName) {
+            g().focus(g().id("name"));
+            draft.focusName = false;
+        }
+        // The text field also finishes on blur or Tab. Only Enter submits the rename.
+        const bool enter = g().keyDownAny(gui::Key::Enter) && !g().ctrl() && !g().alt();
+        const bool finished = g().textField("name", nameRow.rest(), draft.name, {}, open, true);
+        gui::Row buttons(content.takeBottom(24), 6);
+        if(g().button(L("Cancel"), buttons.fromRight(84), gui::ButtonStyle::Normal, open))open = false;
+        rename = open && (g().button(L("Rename"), buttons.fromRight(100), gui::ButtonStyle::Accent) || (enter && finished));
+    }
+    g().endModal();
+
+    if(rename && channel->name != draft.name) {
+        const auto before = document_;
+        channel->name = std::move(draft.name);
+        changed(before);
+    }
+    if(rename || !open) {
+        channelRenameDraft_.reset();
+        g().requestRedraw();
+    }
+}
+
 void AppShell::channelSettingsPanel() {
+    if (document_.channels.empty()) return;
     if(channelIndex_ >= document_.channels.size())return;
     const std::string title = std::string(L("Channel settings")) + " - " + document_.channels[channelIndex_].name;
     const bool busy = recorder_ || midiTake_ || bool(pluginTake_) || recordingOpen_ ||
         recordingFuture_.valid() || exportFuture_.valid();
-    auto f = dialog("channel-settings", title.c_str(), channelSettingsOpen_, 470);
+    constexpr auto key = "channel-settings";
+    const auto &kind = document_.channels[channelIndex_].kind;
+    const float width = std::min(g().width(), kind == "additive" ? 680.f : 470.f);
+    auto &rect = dialogRect(key, width, 160);
+    if (rect.w != width) {
+        rect.x = std::clamp(rect.x, 0.f, std::max(0.f, g().width() - width));
+        rect.w = width;
+    }
+    auto f = dialog(key, title.c_str(), channelSettingsOpen_, width);
     if (f) {
         channelSettings(*f, busy);
         if (!busy && channelSettingsOpen_ && channelIndex_ < document_.channels.size() &&
@@ -288,31 +917,35 @@ void AppShell::channelSettings(Form &f, bool busy) {
         g().label({top.x + 28, top.y, slot.x - top.x - 34, 30}, L(kindLabel(channel.kind)), t.textDim);
         g().dl().roundFill(slot, 3, t.panelInset);
         g().dl().roundStroke(slot, 3, t.border);
-        g().label(slot, L("Drop WAV / SF2 here"), busy ? t.textDim : t.accent,
+        g().label(slot, L("Drop audio or SF2 here"), busy ? t.textDim : t.accent,
                   t.smallFont, gui::Align::Center);
         channelSettingsDropRect_ = slot.intersect(g().clip());
         channelSettingsDropId_ = channel.id;
     }
-    f.textField(L("Name"), channel.name);
+    const auto sourceName = channel.asset.empty() ? std::string(L(kindLabel(channel.kind))) :
+        pathToUtf8(pathFromUtf8(channel.asset).stem());
+    f.textField(L("Name"), channel.name, {}, false, sourceName);
     // Mix strip.
     f.heading(L("Mix"));
     {
         const Rect strip = f.row(54);
         gui::Row cells(strip, 14);
         double gain = channel.gain, pan = channel.pan;
+        bool automateGain = false, automatePan = false;
         const Rect volume = cells.next(48);
-        if(g().knob("gain", volume.takeTop(38).centered(38, 38), gain, 0, 2, 1, L("Channel gain"))) {mixEdit();channel.gain = gain;}
+        if(g().knob("gain", volume.takeTop(38).centered(38, 38), gain, 0, 2, 1, L("Channel gain"), gui::KnobStyle::Unipolar, "%.2f", true, busy ? nullptr : &automateGain)) {mixEdit();channel.gain = gain;}
         g().label(volume.takeBottom(14), L("Volume"), t.textDim, t.smallFont, gui::Align::Center);
         const Rect panBox = cells.next(48);
-        if(g().knob("pan", panBox.takeTop(38).centered(38, 38), pan, -1, 1, 0, L("Channel pan"), gui::KnobStyle::Bipolar)) {mixEdit();channel.pan = pan;}
+        if(g().knob("pan", panBox.takeTop(38).centered(38, 38), pan, -1, 1, 0, L("Channel pan"), gui::KnobStyle::Bipolar, "%.2f", true, busy ? nullptr : &automatePan)) {mixEdit();channel.pan = pan;}
         g().label(panBox.takeBottom(14), L("Pan"), t.textDim, t.smallFont, gui::Align::Center);
+        if (automateGain || automatePan) selectMixAutomation(channelIndex_, automatePan, false);
         const Rect toggles = cells.next(170);
         bool muted = channel.muted, solo = channel.solo;
-        if(g().checkbox(L("Mute"), {toggles.x, toggles.y + 4, 80, 22}, muted)) {mixEdit();channel.muted = muted;}
-        if(g().checkbox(L("Solo"), {toggles.x + 84, toggles.y + 4, 80, 22}, solo)) {mixEdit();channel.solo = solo;}
+        if(g().checkbox(L("Mute"), {toggles.x, toggles.y + 4, 80, 22}, muted, true, {}, {false})) {mixEdit();channel.muted = muted;}
+        if(g().checkbox(L("Solo"), {toggles.x + 84, toggles.y + 4, 80, 22}, solo, true, {}, {false})) {mixEdit();toggleChannelSolo(document_,channel);}
         g().label({toggles.x, toggles.y + 30, 70, 22}, L("Insert"), t.textDim);
         int mixer = channel.mixer;
-        if(g().integer("route", {toggles.x + 74, toggles.y + 30, 70, 22}, mixer, 0, std::max(0, int(document_.mixer.size()) - 1))) {mixEdit();channel.mixer = mixer;}
+        if(g().integer("route", {toggles.x + 74, toggles.y + 30, 70, 22}, mixer, 0, std::max(0, int(document_.mixer.size()) - 1), true, {}, {Channel::defaultMixer})) {mixEdit();channel.mixer = mixer;}
     }
     if(channel.kind == "clap" || channel.kind == "vst3") {
         f.heading(L("Plugin"));
@@ -327,7 +960,6 @@ void AppShell::channelSettings(Form &f, bool busy) {
     } else if(channel.kind == "additive") {
         auto settings=readAdditiveSettings(channel.pluginState);bool edited=false;
         f.heading(L("Additive synthesizer"));f.pushDisabled(busy);
-        f.dim(L("Each partial has its own ratio, cents, level and envelope. Above-Nyquist partials are silent."));
         if(f.button(L("Import additive preset"))) {
             requestFile(FileDialogKind::AdditivePresetOpen, [this,id=channel.id](const auto &path) {
                 std::ifstream file(path,std::ios::binary);
@@ -370,25 +1002,89 @@ void AppShell::channelSettings(Form &f, bool busy) {
                 status_=L("Additive preset exported.");
             });
         }
-        if(f.button(L("Pure sine"))){settings={};edited=true;}f.sameLine();
+        f.sameLine();
+        if(f.button(L("Pure sine"))){settings={};additivePartialIndex_=0;edited=true;}f.sameLine();
         if(f.button(L("Harmonic series"))){settings={};settings.partials.clear();for(int n=1;n<=8;++n){AdditivePartial p;p.ratio=n;p.amplitude=1./n;settings.partials.push_back(p);}edited=true;}
-        edited=f.number(L("Synth gain"),settings.gain,0,1,.01,"%.3f")||edited;
+        edited |= f.slider(L("Synth gain"), settings.gain, 0, 1, "%.3f", AdditiveSettings{}.gain);
+        f.heading(L("Partial levels"));
         additivePartialIndex_=std::clamp(additivePartialIndex_,0,int(settings.partials.size()-1));
-        std::vector<std::string> names;for(std::size_t i=0;i<settings.partials.size();++i)names.push_back(std::to_string(i+1)+"  x"+std::to_string(settings.partials[i].ratio));
-        f.combo(L("Partial"),additivePartialIndex_,names);
+        const Rect area = f.row(145);
+        const Rect plot = area.shrink(8).cutLeft(35).cutBottom(18);
+        const int count = int(settings.partials.size());
+        const float width = plot.w / count;
+        const auto hit = g().behavior(g().id("partial-levels"), plot, !busy);
+        if (hit.pressed)
+            additivePartialIndex_ = std::clamp(int((g().mouse().x - plot.x) / width), 0, count - 1);
+        auto &level = settings.partials[additivePartialIndex_].amplitude;
+        const double delta = g().pressPosition().y - g().mouse().y;
+        const double shown = !busy && (hit.held || hit.released) && std::abs(delta) >= 2
+            ? std::clamp(level + delta / plot.h, 0., 1.) : level;
+        if (hit.released && shown != level) {level = shown;edited = true;}
+        if (hit.hovered || hit.held) {
+            g().setCursor(gui::Cursor::ResizeV);
+            g().hint(L("Click to select a partial. Drag it vertically to change its level."));
+        }
+        auto &draw = g().dl();
+        draw.roundFill(area, 4, t.panelInset);
+        draw.roundStroke(area, 4, t.border);
+        for (int step = 0; step <= 4; ++step) {
+            const float y = plot.bottom() - plot.h * step / 4;
+            draw.hline(plot.x, plot.right(), y, t.separator);
+            if (step % 2 == 0)
+                g().label({area.x, y - 7, plot.x - area.x - 5, 14}, std::to_string(step * 25) + "%",
+                          t.textDim, t.smallFont, gui::Align::Right);
+        }
+        for (int i = 0; i < count; ++i) {
+            const Rect column{plot.x + i * width, plot.y, width, plot.h};
+            const bool selected = i == additivePartialIndex_;
+            const auto color = selected ? t.accent : t.green;
+            if (selected) draw.fill(column, withAlpha(color, .12f));
+            const float height = std::max(2.f, float(selected ? shown : settings.partials[i].amplitude) * plot.h);
+            const float barWidth = std::min(36.f, width * .72f);
+            const Rect bar{column.cx() - barWidth / 2, column.bottom() - height, barWidth, height};
+            draw.fill(bar, withAlpha(color, .65f));
+            draw.hline(bar.x, bar.right(), bar.y, color, 2);
+            if (width >= 18 || i % 4 == 0)
+                g().label({column.x, plot.bottom(), width, 18}, std::to_string(i + 1), color,
+                          t.smallFont, gui::Align::Center);
+        }
         f.pushDisabled(settings.partials.size()>=32);
         if(f.button(L("Add partial"))){AdditivePartial p;p.ratio=settings.partials.size()+1;p.amplitude=1./p.ratio;settings.partials.push_back(p);additivePartialIndex_=int(settings.partials.size()-1);edited=true;}f.popDisabled();f.sameLine();
         f.pushDisabled(settings.partials.size()<=1);
         if(f.button(L("Remove partial"))){settings.partials.erase(settings.partials.begin()+additivePartialIndex_);additivePartialIndex_=std::min(additivePartialIndex_,int(settings.partials.size()-1));edited=true;}f.popDisabled();
         auto &p=settings.partials[additivePartialIndex_];
-        edited=f.number(L("Frequency ratio"),p.ratio,.001,1024,.01,"%.6f")||edited;
-        edited=f.number(L("Partial cents"),p.cents,-9600,9600,1,"%.3f")||edited;
-        edited=f.number(L("Partial amplitude"),p.amplitude,0,1,.01,"%.4f")||edited;
-        edited=f.number(L("Phase / turns"),p.phase,0,1,.01,"%.4f")||edited;
-        edited=f.number(L("Attack seconds"),p.attack,0,60,.001,"%.4f")||edited;
-        edited=f.number(L("Decay seconds"),p.decay,0,60,.001,"%.4f")||edited;
-        edited=f.number(L("Sustain level"),p.sustain,0,1,.01,"%.4f")||edited;
-        edited=f.number(L("Release seconds"),p.release,0,60,.001,"%.4f")||edited;
+        f.heading(std::string(L("Partial")) + " " + std::to_string(additivePartialIndex_ + 1));
+        gui::Gui::Scope partialScope(g(), std::uint64_t(additivePartialIndex_));
+        edited=f.number(L("Frequency ratio"),p.ratio,.001,1024,.01,"%.6f",{},AdditivePartial{}.ratio)||edited;
+        edited=f.number(L("Partial cents"),p.cents,-9600,9600,1,"%.3f",{},AdditivePartial{}.cents)||edited;
+        edited=f.number(L("Partial amplitude"),p.amplitude,0,1,.01,"%.4f",{},AdditivePartial{}.amplitude)||edited;
+        edited=f.number(L("Phase / turns"),p.phase,0,1,.01,"%.4f",{},AdditivePartial{}.phase)||edited;
+        f.heading(L("Partial envelope"));
+        const Rect envelope = f.row(86);
+        draw.roundFill(envelope, 4, t.panelInset);
+        draw.roundStroke(envelope, 4, t.border);
+        const Rect curve = envelope.shrink(9).cutBottom(16);
+        const float weights[]{.25f + float(std::log1p(p.attack * 20.)),
+                              .25f + float(std::log1p(p.decay * 20.)),
+                              1.f, .25f + float(std::log1p(p.release * 20.))};
+        const float total = weights[0] + weights[1] + weights[2] + weights[3];
+        const float sustainY = curve.bottom() - float(p.sustain) * curve.h;
+        gui::Vec2 points[]{{curve.x, curve.bottom()}, {0, curve.y}, {0, sustainY},
+                           {0, sustainY}, {curve.right(), curve.bottom()}};
+        const char *stages[]{"A", "D", "S", "R"};
+        for (int i = 0; i < 4; ++i) {
+            const float x = points[i].x;
+            const float width = curve.w * weights[i] / total;
+            points[i + 1].x = x + width;
+            if (i) draw.vline(x, curve.y, curve.bottom(), t.separator);
+            g().label({x, curve.bottom(), width, 16}, stages[i], t.textDim, t.smallFont, gui::Align::Center);
+        }
+        draw.hline(curve.x, curve.right(), curve.bottom(), t.separator);
+        draw.polyline(points, 5, t.green, 2);
+        edited=f.number(L("Attack seconds"),p.attack,0,60,.001,"%.4f",{},AdditivePartial{}.attack)||edited;
+        edited=f.number(L("Decay seconds"),p.decay,0,60,.001,"%.4f",{},AdditivePartial{}.decay)||edited;
+        edited=f.number(L("Sustain level"),p.sustain,0,1,.01,"%.4f",{},AdditivePartial{}.sustain)||edited;
+        edited=f.number(L("Release seconds"),p.release,0,60,.001,"%.4f",{},AdditivePartial{}.release)||edited;
         if(edited)channel.pluginState=writeAdditiveSettings(settings);
         f.popDisabled();
     } else if(channel.kind == "raster") {
@@ -407,9 +1103,29 @@ void AppShell::channelSettings(Form &f, bool busy) {
         f.popDisabled();
         f.dim(L("Imports four custom slots only; keeps current notes and tuning."));
         auto settings=readRasterSettings(channel.pluginState);bool edited=false;
-        std::vector<std::string> names{L("Custom / imported SFX")};int named=0;for(const auto &p:rasterNamedPresets()){names.push_back(std::to_string(p.id)+"  "+std::string(p.name));if(settings.namedPreset==p.id)named=int(names.size())-1;}
+        std::vector<std::string> names{"EDIT TONE"};
+        std::vector<int> presetIds{rasterEditTonePreset};
+        int named = !settings.sequence && channel.preset >= rasterFirstCustomTone ? 0 : -1;
+        for(const auto &preset:rasterNamedPresets()){
+            if(preset.id>=rasterEditTonePreset)continue;
+            names.push_back(std::to_string(preset.id)+"  "+std::string(preset.name));
+            presetIds.push_back(preset.id);
+            if(settings.namedPreset==preset.id)named=int(presetIds.size())-1;
+        }
         f.pushDisabled(busy);
-        if(f.combo(L("Native preset"),named,names)){if(named)applyRasterNamedPreset(settings,channel.preset,rasterNamedPresets()[named-1].id);else settings.namedPreset=-1;edited=true;}
+        if (named < 0) named = int(presetIds.size());
+        names.emplace_back(L("Custom / imported SFX"));
+        presetIds.push_back(-1);
+        if(f.combo(L("Native preset"),named,names,0)){
+            const int presetId=presetIds[std::size_t(named)];
+            if(presetId<0)settings.namedPreset=-1;
+            else if(presetId!=rasterEditTonePreset || settings.sequence || channel.preset<rasterFirstCustomTone) {
+                const int volume = settings.volume;
+                applyRasterNamedPreset(settings,channel.preset,presetId);
+                settings.volume = volume;
+            }
+            edited=true;
+        }
         if(rasterSfxChannel_==channel.id && !rasterSfxChoices_.empty()){
             std::vector<std::string> names{L("Select SFX preset...")};int selected=0;for(const auto &[name,state]:rasterSfxChoices_){names.push_back(name);if(settings.sequence && name==settings.sequence->name)selected=int(names.size())-1;}
             if(f.combo(L("SFX preset"),selected,names) && selected){const auto source=readRasterSettings(rasterSfxChoices_[selected-1].second);settings.sequence=source.sequence;settings.customTones=source.customTones;settings.namedPreset=-1;channel.preset=0;edited=true;}
@@ -417,23 +1133,43 @@ void AppShell::channelSettings(Form &f, bool busy) {
         f.popDisabled();
         if(settings.sequence){f.valueRow(L("One-shot SFX"),settings.sequence->name);f.valueRow(L("SFX events"),std::to_string(settings.sequence->events.size()));f.dim(L("Note Off releases the key; SFX finishes naturally. Stop clears it."));if(f.button(L("Use oscillator mode"))){settings.sequence.reset();edited=true;}}
 
+        f.heading(L("Tone and modulation"));
         if(settings.sequence){
             if(channel.preset<15 && f.button(L("Edit SFX custom tables"))){channel.preset=15;edited=true;}
             if(channel.preset>=15){int slot=channel.preset-15;if(f.combo(L("Custom table slot"),slot,{"A","B","C","D"})){channel.preset=slot+15;edited=true;}}
             f.dim(L("SFX tone, effect and pan come from each sequence event."));
         }else{
-            if(f.integer(L("Tone"),channel.preset,0,18)){settings.namedPreset=-1;if(channel.preset>=15 && !settings.customTones)settings.customTones=defaultRasterToneBank();edited=true;}
-            f.dim(L("Tones 15-18 select custom slots A-D."));
+            const int shownTone=std::min(channel.preset,rasterFirstCustomTone);
+            int tone=shownTone;
+            if(f.integer(L("Tone"),tone,0,rasterFirstCustomTone,rasterFirstCustomTone) && tone!=shownTone){
+                channel.preset=tone;
+                settings.namedPreset=-1;
+                if(tone==rasterFirstCustomTone && !settings.customTones)settings.customTones=defaultRasterToneBank();
+                edited=true;
+            }
         }
-        if(channel.preset>=15){
+        const bool customTone = channel.preset >= rasterFirstCustomTone;
+        if (!settings.sequence) {
+            int &volume = customTone ? settings.customVolume : settings.volume;
+            edited |= f.integer(L("Tone volume"), volume, 0, RasterSettings::maxVolume, RasterSettings::defaultVolume);
+        }
+        if(customTone){
             auto &tone=(*settings.customTones)[channel.preset-15];
             f.heading(L("Custom tone tables"));
-            edited|=f.integer(L("Custom amplitude"),tone.amplitude,1,7);
+            edited|=f.integer(L("Custom amplitude"),tone.amplitude,1,RasterCustomTone::maxAmplitude);
             edited|=f.integer(L("Custom effect"),tone.effect,0,15);
             edited|=f.combo(L("Wave resolution"),tone.waveformType,{L("32 samples / 4-bit"),L("64 samples / float")});
+            const std::string_view tabs[]{L("Waveform table"), L("Pitch table"), L("Volume table")};
+            rasterTableIndex_ = g().segmented("raster-tables", f.row(26), tabs, rasterTableIndex_);
             auto table=[&](const char *name,auto &values,float low,float high){
-                gui::Gui::Scope scope(g(),name);f.text(L(name));const auto plot=f.row(98).shrink(2,4);auto &dl=g().dl();
-                dl.fill(plot,t.panelInset);dl.stroke(plot,t.borderLight);
+                gui::Gui::Scope scope(g(), name);
+                const auto plot = f.row(106).shrink(2, 4);
+                auto &dl = g().dl();
+                dl.roundFill(plot, 4, t.panelInset);
+                dl.roundStroke(plot, 4, t.border);
+                for (int i = 1; i < 8; ++i)
+                    dl.vline(plot.x + plot.w * i / 8, plot.y, plot.bottom(), t.separator);
+                dl.hline(plot.x, plot.right(), plot.cy(), t.borderLight);
                 const auto press=g().behavior(g().id("table"),plot,!busy);
                 const auto mouse=g().mouse();
                 if(press.held){
@@ -446,55 +1182,116 @@ void AppShell::channelSettings(Form &f, bool busy) {
                 for(unsigned i=0;i<values.size();++i){const float y=plot.bottom()-(values[i]-low)/(high-low)*plot.h;dl.line({plot.x+i*width,y},{plot.x+(i+1)*width,y},t.accent,2);if(i)dl.line({plot.x+i*width,plot.bottom()-(values[i-1]-low)/(high-low)*plot.h},{plot.x+i*width,y},t.accent,1);}
                 if(press.hovered)g().hint(L("Drag across the table to draw values."));
             };
-            table("Waveform table",tone.waveform,-1,1);
-            table("Pitch table",tone.pitch,-1,1);
-            edited|=f.integer(L("Pitch table speed"),tone.pitchSpeed,1,99);
-            edited|=f.integer(L("Pitch table depth"),tone.pitchDepth,1,48);
-            edited|=f.checkbox(L("Pitch table one-shot"),tone.pitchOneShot);
-            table("Volume table",tone.volume,0,1);
-            edited|=f.integer(L("Volume table speed"),tone.volumeSpeed,1,99);
-            edited|=f.integer(L("Volume table depth"),tone.volumeDepth,1,48);
-            edited|=f.checkbox(L("Volume table one-shot"),tone.volumeOneShot);
-            edited|=f.combo(L("Volume table curve"),tone.volumeCurveType,{L("Logarithmic"),L("Linear")});
+            if (rasterTableIndex_ == 0) {
+                table("Waveform table",tone.waveform,-1,1);
+            } else if (rasterTableIndex_ == 1) {
+                table("Pitch table",tone.pitch,-1,1);
+                edited|=f.integer(L("Pitch table speed"),tone.pitchSpeed,1,RasterCustomTone::maxTableSpeed);
+                edited|=f.integer(L("Pitch table depth"),tone.pitchDepth,1,RasterCustomTone::maxTableDepth);
+                edited|=f.checkbox(L("Pitch table one-shot"),tone.pitchOneShot);
+            } else {
+                table("Volume table",tone.volume,0,1);
+                edited|=f.integer(L("Volume table speed"),tone.volumeSpeed,1,RasterCustomTone::maxTableSpeed);
+                edited|=f.integer(L("Volume table depth"),tone.volumeDepth,1,RasterCustomTone::maxTableDepth);
+                edited|=f.checkbox(L("Volume table one-shot"),tone.volumeOneShot);
+                edited|=f.combo(L("Volume table curve"),tone.volumeCurveType,{L("Logarithmic"),L("Linear")});
+            }
             if(f.button(L("Reset selected custom tone"))){tone=defaultRasterToneBank()[channel.preset-15];edited=true;}
         }
         std::vector<std::string> intervals{L("Native five-limit just intonation")};for(int n=1;n<=93;++n)intervals.push_back(std::to_string(n)+"-EDO");
         edited|=f.combo(L("Native interval tuning"),settings.intervalDivisions,intervals);
         f.dim(L("Changes effect and SFX intervals; preserves the note's target Hz."));
-        edited|=f.number(L("Raster output"),settings.gain,0,20,.01,"%.3f");
+        edited|=f.number(L("Raster output"),settings.gain,0,RasterSettings::maxGain,.01,"%.3f");
         if(!settings.sequence){
-            if(channel.preset<15){edited|=f.integer(L("Tone volume"),settings.volume,0,7);edited|=f.integer(L("Tone effect"),settings.effect,0,15);}
-            edited|=f.integer(L("Tone expression"),settings.expression,0,15);
-            edited|=f.integer(L("Tone pan"),settings.pan,0,15);
+            if (!customTone) edited|=f.integer(L("Tone effect"),settings.effect,0,15);
+            edited|=f.integer(L("Tone expression"),settings.expression,0,RasterSettings::maxExpression);
+            constexpr double nativeSpan = RasterSettings::nativeMaxPan - 1;
+            constexpr double expandedSpan = RasterSettings::maxPan - 1;
+            int pan = settings.pan == 0 ? 0 : int(std::lround(1 + (settings.pan - 1) * expandedSpan / nativeSpan));
+            if (f.integer(L("Tone pan"), pan, 0, RasterSettings::maxPan, 0)) {
+                settings.pan = pan == 0 ? 0 : 1 + (pan - 1) * nativeSpan / expandedSpan;
+                edited = true;
+            }
         }
-        edited|=f.number(L("Internal sample rate"),settings.internalRate,8000,192000,1,"%.0f","Hz");
+        f.heading(L("Rendering and timing"));
+        edited|=f.number(L("Internal sample rate"),settings.internalRate,8000,RasterSettings::maxRate,1,"%.0f","Hz");
         int bits=settings.bits==8?0:settings.bits==16?1:settings.bits==32?2:3;
         if(f.combo(L("PCM bits"),bits,{"8","16","32","64"})){static constexpr int values[]{8,16,32,64};settings.bits=values[bits];edited=true;}
         if(settings.bits==8)f.dim(L("8-bit PCM can mute very quiet tones; increase Raster output if needed."));
         if(!settings.sequence){int extension=settings.extension+1;
         if(f.combo(L("Note extension"),extension,{L("Legacy gated notes"),L("Native cell"),L("Extension line"),L("Fade-out extension")})){settings.extension=extension-1;edited=true;}}
-        edited|=f.number(L("Native BARS"),settings.bars,1./256,256,.01,"%.4f");
+        edited|=f.number(L("Native BARS"),settings.bars,1./256,RasterSettings::maxBars,.01,"%.4f");
         edited|=f.checkbox(L("Connection smoothing"),settings.smoothing);
         edited|=f.checkbox(L("Follow project tempo"),settings.followTempo);
         f.dim(L("Project tuning supplies each note's Hz."));
-        if(f.button(L("Reset RasterTone parameters"))){settings={};if(channel.preset>=15)settings.customTones=defaultRasterToneBank();edited=true;}
+        if(f.button(L("Reset RasterTone parameters"))){
+            settings={};
+            applyRasterNamedPreset(settings,channel.preset,rasterEditTonePreset);
+            settings.volume = RasterSettings::defaultVolume;
+            edited=true;
+        }
         if(edited)channel.pluginState=writeRasterSettings(settings);
     } else {
         f.heading(L(channel.kind == "sf2" ? "SoundFont" : "Sample"));
         f.textField(L("Audio asset"), sfPath_);
-        if(f.button(L("Apply asset"))) {
-            channel.asset = sfPath_;channel.recordedTakes.reset();
-            status_ = "Asset updated; Play validates file and settings.";
-        }
-        f.sameLine();
         f.pushDisabled(busy);
-        if(f.button(L("Choose file...")))
-            requestFile(FileDialogKind::AudioFile, [this, index = channelIndex_](const std::filesystem::path &file) {useAsset(file, index);});
+        const bool applyAsset = f.button(L("Apply asset"));
+        f.sameLine();
+        const bool chooseAsset = f.button(L("Choose file..."));
         f.popDisabled();
+        if (applyAsset) {
+            useAsset(pathFromUtf8(sfPath_), channelIndex_);
+            return;
+        }
+        if (chooseAsset) {
+            requestFile(FileDialogKind::AudioFile, [this, id = channel.id](const std::filesystem::path &file) {
+                const auto track = std::ranges::find(document_.channels, id, &Channel::id);
+                if (track != document_.channels.end())
+                    useAsset(file, std::size_t(track - document_.channels.begin()));
+            });
+            return;
+        }
+        if(channel.kind=="sampler")channelAudioClipRollButton(f,channel,busy);
         f.dim(L("Drop WAV / SF2 on a channel button to replace its sound; notes are preserved."));
         if(channel.kind == "sf2") {
-            f.integer(L("Bank"), channel.bank, 0, 16383);
-            f.integer(L("Preset"), channel.preset, 0, 127);
+            f.pushDisabled(busy);
+            sf2PresetControls(f,channel);
+            if(channel.asset==factoryBank)f.dim("MuseScore General 0.2 · MIT");
+            f.checkbox(L("SoundFont tone controls"),sf2ToneExpanded_, false);
+            if(sf2ToneExpanded_) {
+                constexpr const char *shortLabels[]{"Attack","Decay","Sustain","Release","LFO Delay","LFO Depth","LFO Rate",
+                    "Cutoff","Resonance","Reverb","Chorus"};
+                constexpr const char *units[]{"tc","tc","dB","tc","tc","¢","¢","¢","dB","%","%"};
+                static_assert(std::size(shortLabels)==sf2ToneControls.size() && std::size(units)==sf2ToneControls.size());
+                auto card=[&](Rect panel,const char *title,std::size_t first,std::size_t count){
+                    g().dl().roundFill(panel,6,t.panelAlt);
+                    g().dl().roundStroke(panel,6,t.border);
+                    g().label(panel.shrink(12,0).takeTop(23),L(title),t.textBright,t.smallFont);
+                    const auto body=panel.cutTop(23).shrink(5,0);
+                    const float width=body.w/float(count);
+                    for(std::size_t column=0;column<count;++column) {
+                        const std::size_t i=first+column;
+                        gui::Gui::Scope scope(g(),std::uint64_t(i));
+                        const Rect cell{body.x+width*float(column),body.y,width,body.h};
+                        const auto &control=sf2ToneControls[i];
+                        auto &value=channel.sf2Tone.values[i];
+                        g().knob("tone-knob",cell.takeTop(38).centered(34,34),value,control.min,control.max,0,
+                            L(control.label),control.min<0?gui::KnobStyle::Bipolar:gui::KnobStyle::Unipolar,"%.2f",f.enabled());
+                        g().label(cell.cutTop(38).takeTop(17),L(shortLabels[i]),t.text,t.smallFont,gui::Align::Center);
+                        g().number("tone-value",cell.cutTop(56).takeTop(20).centered(std::min(80.f,width-4),19),
+                            value,control.min,control.max,control.step,control.step<1?"%.1f":"%.0f",f.enabled(),units[i],{0});
+                    }
+                };
+                card(f.row(108),"Envelope",0,4);
+                card(f.row(108),"Vibrato",4,3);
+                const auto pair=f.row(108);
+                const float half=(pair.w-8)/2;
+                card(pair.takeLeft(half),"Filter",7,2);
+                card(pair.takeRight(half),"Effects",9,2);
+                f.dim(L("Double-click a value to type, or a knob to reset."));
+                if(f.button(L("Reset SoundFont tone controls")))channel.sf2Tone={};
+            }
+            f.popDisabled();
         }
     }
     if(channel.kind == "sampler") {
@@ -533,33 +1330,58 @@ void AppShell::channelSettings(Form &f, bool busy) {
         } else if(f.button(L("Load waveform preview"))) {
             try {startWaveform();} catch(const std::exception &error) {status_ = error.what();}
         }
-        if(!waveform_.empty() && waveformAsset_ == channel.asset) {
+        const auto *peaks = waveformAsset_ == channel.asset && !waveform_.empty() ? &waveform_ :
+            (channel.asset.empty() ? nullptr : playlistWaveform(channel.asset));
+        if (peaks && !peaks->empty()) {
             const Rect box = f.row(64);
             g().dl().fill(box, t.lcd);
             g().dl().stroke(box, t.border);
-            const float step = box.w / float(waveform_.size());
-            for(std::size_t i = 0; i < waveform_.size(); ++i) {
-                const float h = std::clamp(waveform_[i], 0.f, 1.f) * (box.h - 6) * .5f;
+            const float step = box.w / float(peaks->size());
+            for (std::size_t i = 0; i < peaks->size(); ++i) {
+                const float h = std::clamp((*peaks)[i], 0.f, 1.f) * (box.h - 6) * .5f;
                 g().dl().fill({box.x + float(i) * step, box.cy() - h, std::max(1.f, step - .5f), std::max(1.f, h * 2)}, t.lcdText);
             }
         }
-        f.checkbox(L("Follow project Tempo"),settings.tempoSync);
+        double speed=settings.playbackRate;
+        f.pushDisabled(busy);
+        const bool speedChanged=f.number(L("Playback speed"),speed,SamplerSettings::minPlaybackRate,
+                                         SamplerSettings::maxPlaybackRate,.01,"%.5f","×",1.);
+        f.popDisabled();
+        if(speedChanged && speed!=settings.playbackRate){
+            try {
+                auto before=document_, next=document_;
+                changeSampleSpeed(next,channelIndex_,speed);
+                document_=std::move(next);
+                changed(before);
+                return;
+            }catch(const std::exception &error){status_=L(error.what());}
+        }
+        f.checkbox(L("Follow project Tempo"),settings.tempoSync, SamplerSettings{}.tempoSync);
         if(settings.tempoSync){
-            f.number(L("Source BPM"),settings.sourceBpm,20,999,.1,"%.3f");
-            int voices=int(settings.tempoVoices);if(f.integer(L("Tempo voices"),voices,1,32))settings.tempoVoices=unsigned(voices);
+            f.number(L("Source BPM"),settings.sourceBpm,20,999,.1,"%.3f",{},SamplerSettings{}.sourceBpm);
+            int voices=int(settings.tempoVoices);if(f.integer(L("Tempo voices"),voices,1,32,int(SamplerSettings{}.tempoVoices)))settings.tempoVoices=unsigned(voices);
             f.dim(L("Pitch is preserved. Prepared PCM: up to 33554432 frames; tempo/pitch factors 0.25 to 4."));
         }else{
             f.dim(L("Long audio uses a 16 MiB disk cache; short samples stay in memory."));
-            f.combo(L("Resampling quality"), settings.resamplingQuality, {L("Linear (legacy)"), L("Band-limited sinc")});
+            f.combo(L("Resampling quality"), settings.resamplingQuality, {L("Linear (legacy)"), L("Band-limited sinc")}, SamplerSettings{}.resamplingQuality);
             if(settings.resamplingQuality)f.dim(L("Sinc: source step 1/256 to 256. Higher CPU and memory use."));
         }
-        f.number(L("Root Hz"), settings.rootHz, .001, 192000, 1, "%.3f", "Hz");
-        f.number(L("Start seconds"), settings.startSeconds, 0, 1e6, .01, "%.3f", "s");
-        f.number(L("End seconds (0=full)"), settings.endSeconds, 0, 1e6, .01, "%.3f", "s");
-        f.number(L("Fine cents"), settings.fineCents, -9600, 9600, 1, "%.2f");
-        f.checkbox(L("Loop sample"), settings.loop);
+        f.number(L("Root Hz"), settings.rootHz, .001, 192000, 1, "%.3f", "Hz", SamplerSettings{}.rootHz);
+        f.number(L("Start seconds"), settings.startSeconds, 0, 1e6, .01, "%.3f", "s", SamplerSettings{}.startSeconds);
+        f.number(L("End seconds (0=full)"), settings.endSeconds, 0, 1e6, .01, "%.3f", "s", SamplerSettings{}.endSeconds);
+        f.number(L("Fine cents"), settings.fineCents, -9600, 9600, 1, "%.2f", {}, SamplerSettings{}.fineCents);
+        f.checkbox(L("Loop sample"), settings.loop, SamplerSettings{}.loop);
         f.sameLine();
-        f.checkbox(L("Reverse"), settings.reverse);
+        f.checkbox(L("Reverse"), settings.reverse, SamplerSettings{}.reverse);
+        f.heading(L("Sample processing"));
+        f.pushDisabled(busy);
+        f.checkbox(L("Remove DC offset"),settings.processing.removeDc,false);
+        f.sameLine();
+        f.checkbox(L("Normalize sample"),settings.processing.normalize,false);
+        f.checkbox(L("Invert polarity"),settings.processing.invertPolarity,false);
+        f.sameLine();
+        f.checkbox(L("Swap left and right"),settings.processing.swapStereo,false);
+        f.popDisabled();
     }
     if(channel.kind == "sampler" || channel.kind == "raster") {
         auto &settings = channel.sampler;
@@ -582,7 +1404,7 @@ void AppShell::channelSettings(Form &f, bool busy) {
         }
     }
     f.separator();
-    f.pushDisabled(document_.channels.size() < 2 || busy);
+    f.pushDisabled(busy);
     if(f.button(L("Delete instrument track"), gui::ButtonStyle::Danger)) {
         f.popDisabled();
         channelSettingsOpen_ = false;

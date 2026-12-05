@@ -1,34 +1,448 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
 #include "core/AutomationEdit.h"
+#include "core/ArrangementRows.h"
+#include "core/Paths.h"
+#include <functional>
+#include <unordered_map>
 #include "core/EffectAutomationTarget.h"
+#include "core/PluginAutomationTarget.h"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 namespace cw {
-void AppShell::selectEffectAutomation(const std::string &id,std::uint32_t parameter,double value){
-    stop();
-    if(!effectLocation(document_,id))throw std::runtime_error("Effect automation target missing");
-    auto before=document_,next=document_;const auto target="plugin:"+std::to_string(parameter);
-    const auto lane=std::find_if(next.automation.begin(),next.automation.end(),[&](const auto &a){return a.channelId==id && a.parameter==target;});
-    if(lane==next.automation.end())next.automation.push_back({newId(),id,target,true,false,{{newId(),Beat{},value},{newId(),Beat(8),value}}});
-    validate(next);document_=std::move(next);
-    automationEffectId_=id;automationPluginId_=parameter;automationParameter_=4;automationVisible_=true;automationPoint_.clear();
+namespace {
+constexpr const char *shapeLabels[]{
+    "Lane default", "Hold", "Linear", "Smooth", "Ease in", "Ease out", "Strong ease in",
+    "Strong ease out", "S curve", "Reverse S curve", "Half sine", "Stairs", "Smooth stairs", "Pulse", "Wave"
+};
+static_assert(std::size(shapeLabels) == unsigned(AutomationShape::Wave) + 1);
+
+void drawAutomationSegment(gui::DrawList &draw, gui::Rect plot, gui::Vec2 start, gui::Vec2 end,
+                           AutomationShape shape, gui::Rgba color) {
+    if (end.x < plot.x || start.x > plot.right()) return;
+    const bool continuous = continuousAutomationShape(shape);
+    const int divisions = shape == AutomationShape::Hold || shape == AutomationShape::Linear ? 1 : 48;
+    auto previous = start;
+    for (int i = 1; i <= divisions; ++i) {
+        const double fraction = double(i) / divisions;
+        const auto level = i == divisions ? 1. : automationShapeFraction(shape, fraction);
+        const gui::Vec2 next{std::lerp(start.x, end.x, float(fraction)), std::lerp(start.y, end.y, float(level))};
+        if (!continuous) {
+            const gui::Vec2 corner{next.x, previous.y};
+            draw.line(previous, corner, color, 2);
+            draw.line(corner, next, color, 2);
+        } else draw.line(previous, next, color, 2);
+        previous = next;
+    }
+}
+}
+
+std::optional<AppShell::AutomationPointAction> AppShell::automationPointMenu(
+    gui::Rect plot, AutomationShape shape, bool tempo, bool editable) {
+    if (!g().beginPopup("automation-point-menu", plot, 190, 0, gui::Side::Cursor)) return {};
+    std::optional<AutomationPointAction> result;
+    if (g().menuItem(L("Delete"), {}, false, editable, gui::Icon::Trash))
+        result = AutomationPointAction{true, shape};
+    g().menuLabel(L("Shape to next point"));
+    for (unsigned i = tempo ? 1 : 0; i < std::size(shapeLabels); ++i) {
+        if (g().menuItem(L(shapeLabels[i]), {}, i == unsigned(shape), editable))
+            result = AutomationPointAction{false, static_cast<AutomationShape>(i)};
+    }
+    g().endPopup();
+    return result;
+}
+
+std::vector<const AutomationLane *> AppShell::orderedAutomationClips() const {
+    std::vector<const AutomationLane *> clips;
+    if(!document_.tempo.empty())clips.push_back(nullptr);
+    for(const auto &lane : document_.automation)
+        if(!lane.points.empty())clips.push_back(&lane);
+    if(document_.automationClipOrder.empty())return clips;
+
+    std::unordered_map<std::string_view, std::size_t> order;
+    for(std::size_t i = 0; i < document_.automationClipOrder.size(); ++i)
+        order.emplace(document_.automationClipOrder[i], i);
+    std::ranges::stable_sort(clips, {}, [&](const AutomationLane *lane) {
+        const auto found = order.find(lane ? std::string_view(lane->id) : std::string_view{});
+        return found == order.end() ? order.size() : found->second;
+    });
+    return clips;
+}
+
+std::string AppShell::automationLabel(const AutomationLane &lane) const {
+    if(!lane.name.empty())return lane.name;
+    const auto busName = [&](std::size_t bus) {
+        return bus ? std::string(L("Insert")) + " " + std::to_string(bus) : std::string(L("Master"));
+    };
+    if(lane.parameter == Document::referenceAutomationKey)return L("A4 reference automation");
+    if(const auto builtin = builtinEffectTarget(lane.parameter)) {
+        const auto effect = builtinEffectName(builtin->parameter);
+        const auto &control = builtinEffectControl(builtin->parameter);
+        return busName(builtin->bus) + " / " + L(effect) + " / " + L(control.toggle ? "Enabled" : control.label);
+    }
+    if(const auto fader = mixerFaderTarget(lane.parameter))
+        return busName(fader->bus) + " / " + L(fader->pan ? "Pan" : "Volume dB");
+    if(const auto eq = eqAutomationTarget(lane.parameter)) {
+        const char *unit = eq->parameter == EqParameter::Frequency ? "Hz" : eq->parameter == EqParameter::GainDb ? "dB" : "Q";
+        return busName(eq->bus) + " / EQ " + std::to_string(eq->band + 1) + " / " + unit;
+    }
+    if(const auto effect = effectLocation(document_, lane.channelId))
+        return busName(effect->bus) + " / " + L("Effect automation") + " " + std::to_string(effect->slot + 1) + " / " + lane.parameter;
+    const auto channel = std::ranges::find(document_.channels, lane.channelId, &Channel::id);
+    const auto owner = channel == document_.channels.end() ? std::string(L("Master")) : channel->name;
+    const auto parameter = pluginAutomationId(lane.parameter) ? lane.parameter : L(lane.parameter == "pan" ? "Pan" : "Volume dB");
+    return owner + " / " + parameter;
+}
+
+gui::Rgba AppShell::automationClipColor(const AutomationLane *lane) const {
+    const auto color = lane ? lane->clipColor : document_.tempoAutomationColor;
+    if(color)return 0xff000000u | *color;
+    const auto &palette = g_->theme().clipColors;
+    const std::size_t index = lane ? 1 + std::size_t(lane - document_.automation.data()) : 0;
+    return palette[index % palette.size()];
+}
+
+void AppShell::automationClipMenu(gui::Rect row, const AutomationLane *lane, std::string_view name, bool editable) {
+    if(!g().beginPopup("automation-asset-menu", row, 246, 0, gui::Side::Cursor))return;
+    const std::string id = lane ? lane->id : std::string{};
+    const auto &t = g().theme();
+    g().menuLabel(name);
+    const bool placed = lane ? !lane->outsideArrangement : !document_.tempoOutsideArrangement;
+    if(g().menuItem(L("Select in arrangement"), {}, false, placed, gui::Icon::Automation)) {
+        const auto rows = arrangementAutomationRows(document_);
+        const auto target = lane ? rows.lanes[lane - document_.automation.data()] : rows.tempo;
+        clipSelection_.clear();
+        playlistClipSelection_.clear();
+        openAutomationClip(lane);
+        if(target)revealPlaylistPosition(*target,
+            lane ? lane->points.front().at.value() : document_.tempo.front().at.value(),
+            lane ? lane->points.back().at.value() : document_.tempo.back().at.value());
+    }
+    if(g().menuItem(L("Edit automation"), {}, false, true, gui::Icon::Pencil))openAutomationClip(lane);
+    g().menuSeparator();
+    if(g().menuItem(L("Rename automation clip"), {}, false, editable, gui::Icon::Pencil))
+        automationClipDraft_ = AutomationClipDraft{id, std::string(name)};
+    const auto color = automationClipColor(lane);
+    const ArrangementColorTarget target{-1, {}, id};
+    arrangementColorMenu(target, color, lane ? lane->clipColor : document_.tempoAutomationColor, editable);
+    if(g().menuItem(L("Random automation color"), {}, false, editable)) {
+        auto choice = std::hash<std::string>{}(newId()) % t.clipColors.size();
+        if(t.clipColors[choice] == color)choice = (choice + 1) % t.clipColors.size();
+        setArrangementColor(target, t.clipColors[choice] & 0xffffffu);
+    }
+    if(g().menuItem(L("Read automation"), {}, lane ? lane->enabled : document_.tempoAutomationEnabled, editable)) {
+        auto before = document_;
+        if(lane)document_.automation[lane - document_.automation.data()].enabled = !lane->enabled;
+        else document_.tempoAutomationEnabled = !document_.tempoAutomationEnabled;
+        changed(std::move(before));
+    }
+    g().menuSeparator();
+    if(lane && g().menuItem(L("Copy curve"), {}, false, true, gui::Icon::Duplicate)) {
+        automationClipboard_ = *lane;
+        status_ = L("Curve copied.");
+    }
+    if(g().menuItem(L("Delete automation clip"), {}, false, editable, gui::Icon::Trash))
+        automationClipDraft_ = AutomationClipDraft{id, std::string(name), true};
+    g().endPopup();
+}
+
+void AppShell::deleteAutomationClip(std::string_view id) {
+    auto before = document_;
+    if(id.empty()) {
+        document_.tempo.clear();
+        document_.tempoAutomationEnabled = true;
+        document_.tempoOutsideArrangement = false;
+        document_.tempoAutomationName.clear();
+        document_.tempoAutomationColor.reset();
+        document_.tempoAutomationRow.reset();
+        tempoPoint_.clear();
+        tempoAll_ = false;
+    } else {
+        std::erase_if(document_.automation, [id](const AutomationLane &lane) {return lane.id == id;});
+    }
+    std::erase(document_.automationClipOrder, id);
+    if(playlistAutomationSelection_ && *playlistAutomationSelection_ == id)playlistAutomationSelection_.reset();
+    if(automationLaneId_ == id) {
+        automationLaneId_.clear();
+        automationClipDrag_.reset();
+        automationAll_ = false;
+        automationPoint_.clear();
+    }
+    changed(std::move(before));
+    g().requestRedraw();
+}
+
+void AppShell::beginAutomationValueEdit(std::string lane, std::string point, double value, double low, double high, const char *unit) {
+    char buffer[32];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    automationValueDraft_ = AutomationValueDraft{std::move(lane), std::move(point),
+        std::string(buffer, result.ptr), unit, low, high};
+}
+
+void AppShell::automationValueEditPanel() {
+    if(!automationValueDraft_)return;
+    auto &draft = *automationValueDraft_;
+    double *target = nullptr;
+    if(draft.lane.empty()) {
+        const auto point = std::ranges::find(document_.tempo, draft.point, &TempoPoint::id);
+        if(point != document_.tempo.end())target = &point->bpm;
+    } else {
+        const auto lane = std::ranges::find(document_.automation, draft.lane, &AutomationLane::id);
+        if(lane != document_.automation.end()) {
+            const auto point = std::ranges::find(lane->points, draft.point, &AutomationPoint::id);
+            if(point != lane->points.end())target = &point->value;
+        }
+    }
+    if(!target || pendingProjectPopup_ || recordingOwnsTimeline() || exportFuture_.valid()) {
+        automationValueDraft_.reset();
+        return;
+    }
+    bool open = true, applied = false;
+    double value = 0;
+    if(g().beginModal("automation-point-value", L("Edit automation point value"), 370, 138, &open)) {
+        const auto area = g().windowContent().shrink(12);
+        gui::Row field(area.takeTop(24));
+        g().label(field.next(100), draft.unit);
+        if(draft.focus) {g().focus(g().id("value"));draft.focus = false;}
+        const bool enter = g().keyDownAny(gui::Key::Enter);
+        g().textField("value", field.rest(), draft.text, {}, open, true);
+        if(g().keyDownAny(gui::Key::Escape))open = false;
+        const auto end = draft.text.data() + draft.text.size();
+        const auto first = draft.text.starts_with('+') ? draft.text.data() + 1 : draft.text.data();
+        const auto result = std::from_chars(first, end, value);
+        const bool valid = result.ec == std::errc{} && result.ptr == end && std::isfinite(value) &&
+            value >= draft.low && value <= draft.high;
+        char range[64];
+        std::snprintf(range, sizeof(range), "%.8g - %.8g", draft.low, draft.high);
+        g().label(area.cutTop(28).takeTop(20), range, valid ? g().theme().textDim : g().theme().red);
+        gui::Row buttons(area.takeBottom(24));
+        if(g().button(L("Cancel"), buttons.fromRight(84)))open = false;
+        const bool confirmed = g().button(L("Apply"), buttons.fromRight(100), gui::ButtonStyle::Accent, valid);
+        applied = open && valid && (confirmed || (enter && !draft.focus));
+    }
+    g().endModal();
+    if(applied && *target != value) {
+        auto before = document_;
+        *target = value;
+        changed(std::move(before));
+    }
+    if(applied || !open) {
+        automationValueDraft_.reset();
+        g().requestRedraw();
+    }
+}
+
+void AppShell::automationClipEditPanel() {
+    if(!automationClipDraft_)return;
+    auto &draft = *automationClipDraft_;
+    const auto lane = std::ranges::find(document_.automation, draft.id, &AutomationLane::id);
+    if(pendingProjectPopup_ || recordingOwnsTimeline() || recordingOpen_ || exportFuture_.valid() ||
+       (draft.id.empty() ? document_.tempo.empty() : lane == document_.automation.end() || lane->points.empty())) {
+        automationClipDraft_.reset();
+        return;
+    }
+    const char *title = L(draft.remove ? "Delete automation clip" : "Rename automation clip");
+    bool open = true, applied = false;
+    if(g().beginModal("edit-automation-clip", title, 410, 120, &open)) {
+        const auto content = g().windowContent().shrink(12);
+        bool enter = false;
+        if(draft.remove)g().label(content.takeTop(28), draft.name);
+        else {
+            gui::Row field(content.takeTop(25));
+            g().label(field.next(64), L("Name"));
+            if(draft.focus) {
+                g().focus(g().id("name"));
+                draft.focus = false;
+            }
+            enter = g().keyDownAny(gui::Key::Enter);
+            enter = g().textField("name", field.rest(), draft.name, {}, open, true) && enter;
+        }
+        if(g().keyDownAny(gui::Key::Escape))open = false;
+        gui::Row buttons(content.takeBottom(25));
+        if(g().button(L("Cancel"), buttons.fromRight(84), gui::ButtonStyle::Normal, open))open = false;
+        const bool valid = open && (draft.remove || draft.name.size() <= 256);
+        const bool clicked = g().button(L(draft.remove ? "Delete" : "Rename"), buttons.fromRight(100),
+                                        draft.remove ? gui::ButtonStyle::Danger : gui::ButtonStyle::Accent, valid);
+        applied = valid && (clicked || enter);
+    }
+    g().endModal();
+    if(applied) {
+        if(draft.remove)deleteAutomationClip(draft.id);
+        else {
+            auto before = document_;
+            (draft.id.empty() ? document_.tempoAutomationName : lane->name) = std::move(draft.name);
+            changed(std::move(before));
+        }
+    }
+    if(applied || !open) {
+        automationClipDraft_.reset();
+        g().requestRedraw();
+    }
+}
+
+void AppShell::openAutomationClip(const AutomationLane *lane) {
+    openAutomationEditor(lane ? 0 : 6);
+    if(lane)automationLaneId_ = lane->id;
+}
+
+void AppShell::openAutomationEditor(int target) {
+    automationParameter_ = target;
+    automationClipDrag_.reset();
+    automationVisible_ = true;
+    automationPoint_.clear();
+    automationLaneId_.clear();
+    automationAll_ = false;
+    automationKeyboardFocus_ = true;
+    playlistVisible_ = playlistWin_.open = true;
+    g().bringToFront("playlist");
+}
+
+std::pair<Beat, Beat> AppShell::automationRange() const {
+    if (document_.loopRange && document_.loopStart.value() < document_.loopEnd.value())
+        return {document_.loopStart, document_.loopEnd};
+    double end = 8;
+    for (const auto &clip : document_.clips)
+        end = std::max(end, clip.start.value() + clip.length.value());
+    return {Beat{}, Beat::fromDouble(std::min(end, 1000000.))};
+}
+
+void AppShell::linkAutomationToPattern(AutomationLane &lane) {
+    const auto track=std::ranges::find(document_.channels,lane.channelId,&Channel::id);
+    if(track==document_.channels.end() || patternIndex_>=document_.patterns.size())return;
+    lane.anchorPatternId=document_.patterns[patternIndex_].id;
+    const auto matches=[&](const Clip &clip){
+        return clip.channelId==lane.channelId || (clip.channelId.empty() && clip.patternId==lane.anchorPatternId);
+    };
+    const auto selected=std::ranges::find(document_.clips,clipSelection_,&Clip::id);
+    if(selected!=document_.clips.end() && matches(*selected)){
+        lane.anchorPatternId=selected->patternId;
+        lane.anchorClipId=selected->id;
+        return;
+    }
+    const Clip *anchor=nullptr;
+    const double cursor=playbackBeat();
+    for(const auto &clip:document_.clips){
+        if(clip.patternId!=lane.anchorPatternId || !matches(clip))continue;
+        if(!anchor || clip.start.value()<anchor->start.value())anchor=&clip;
+        if(cursor>=clip.start.value() && cursor<clip.start.value()+clip.length.value()){
+            anchor=&clip;
+            break;
+        }
+    }
+    lane.anchorClipId=anchor?anchor->id:std::string{};
+}
+
+void AppShell::ensureAutomation(std::string owner, std::string key, double value, std::string name) {
+    auto lane = std::find_if(document_.automation.begin(), document_.automation.end(),
+        [&](const auto &entry) { return entry.channelId == owner && entry.parameter == key; });
+    if (lane != document_.automation.end() && !lane->points.empty()) return;
+    auto before = document_;
+    if(lane==document_.automation.end()){
+        const auto builtin = builtinEffectTarget(key);
+        const bool step = builtin && builtinEffectControl(builtin->parameter).toggle;
+        document_.automation.push_back({newId(),std::move(owner),std::move(key),true,step,{}});
+        lane=std::prev(document_.automation.end());
+        lane->name=std::move(name);
+        linkAutomationToPattern(*lane);
+    }
+    auto [start,end]=automationRange();
+    if(!lane->anchorPatternId.empty()){
+        const auto clip=std::ranges::find(document_.clips,lane->anchorClipId,&Clip::id);
+        if(clip!=document_.clips.end()){
+            start=clip->start;
+            end=Beat::fromDouble(std::min(1000000.,start.value()+clip->length.value()));
+        }else{
+            start={};
+            end=Beat(4);
+        }
+    }
+    lane->points={{newId(),start,value},{newId(),end,value}};
+    try { validate(document_); }
+    catch (...) { document_.automation = std::move(before.automation); throw; }
     changed(before);
 }
+
+void AppShell::selectMixAutomation(std::size_t index, bool pan, bool mixerBus) {
+    try {
+        const double linear = mixerBus ? (index == 0 ? document_.masterGain : document_.mixer.at(index).gain) : document_.channels.at(index).gain;
+        const double value = pan ? (mixerBus ? document_.mixer.at(index).pan : document_.channels.at(index).pan)
+            : std::clamp(20 * std::log10(std::max(.001, linear)), -60., mixerBus?MixerStrip::maxGainDb:12.);
+        const auto key = mixerBus ? mixerFaderKey({index,pan}) : pan ? "pan" : "gainDb";
+        const auto owner = mixerBus ? std::string{} : document_.channels.at(index).id;
+        ensureAutomation(owner, key, value);
+        if (!mixerBus) {
+            channelIndex_ = index;
+            openAutomationEditor(pan ? 1 : 0);
+        } else if (!index && !pan) {
+            openAutomationEditor(2);
+        } else {
+            const auto lane = std::find_if(document_.automation.begin(), document_.automation.end(),
+                [&](const auto &entry) { return entry.channelId.empty() && entry.parameter == key; });
+            mixerAutomationLane_ = lane->id;
+            openAutomationEditor(7);
+        }
+    } catch (const std::exception &error) {
+        status_ = L(error.what());
+    }
+}
+
+void AppShell::selectTempoAutomation() {
+    if (recordingOwnsTimeline() || exportFuture_.valid()) return;
+    const auto [start, end] = automationRange();
+    const auto before = document_;
+    const TempoMap map(document_);
+    auto add = [&](const Beat &beat) {
+        auto &points = document_.tempo;
+        if (points.size() >= Document::maxTempoPoints) return;
+        auto next = std::ranges::lower_bound(points, beat.value(), {}, [](const TempoPoint &p) { return p.at.value(); });
+        if (next != points.end() && next->at == beat) return;
+        const bool linear = next == points.end() || (next != points.begin() && (next - 1)->linearToNext);
+        points.insert(next, {newId(), beat, map.bpmAt(beat.value()), linear});
+    };
+    add(start);
+    add(end);
+    changed(before);
+    openAutomationEditor(6);
+}
+
+void AppShell::selectEffectAutomation(const std::string &id,std::uint32_t parameter,double value,
+                                      std::string_view parameterName) {
+    if(recordingOwnsTimeline() || exportFuture_.valid())return;
+    const auto effect=effectLocation(document_,id);
+    if(!effect)throw std::runtime_error("Effect automation target missing");
+    const auto &slot=document_.mixer[effect->bus].effects[effect->slot];
+    std::string name;
+    if(!parameterName.empty())
+        name=pathToUtf8(pathFromUtf8(slot.asset).stem())+" / "+std::string(parameterName);
+    stop();
+    ensureAutomation(id, "plugin:" + std::to_string(parameter), value, std::move(name));
+    automationEffectId_ = id;
+    automationPluginId_ = parameter;
+    openAutomationEditor(4);
+}
 void AppShell::selectEqAutomation(EqAutomationTarget target){
-    stop();if(target.bus>=document_.mixer.size() || target.band>=3)throw std::runtime_error("EQ automation target missing");
+    stop();if(target.bus>=document_.mixer.size() || target.band>=document_.mixer[target.bus].eqBandCount)throw std::runtime_error("EQ automation target missing");
     const auto &band=document_.mixer[target.bus].eq[target.band];
     const double value=target.parameter==EqParameter::Frequency?band.hz:target.parameter==EqParameter::GainDb?band.gainDb:band.q;
-    auto before=document_,next=document_;const auto key=eqAutomationKey(target);
-    if(std::none_of(next.automation.begin(),next.automation.end(),[&](const auto &lane){return lane.channelId.empty() && lane.parameter==key;}))next.automation.push_back({newId(),"",key,true,false,{{newId(),Beat{},value},{newId(),Beat(8),value}}});
-    validate(next);document_=std::move(next);automationEq_=target;automationParameter_=5;automationVisible_=true;automationPoint_.clear();changed(before);
+    ensureAutomation({}, eqAutomationKey(target), value);
+    automationEq_ = target;
+    openAutomationEditor(5);
 }
 void AppShell::finishAutomationDrag() {
     if (!automationDragging_)
         return;
     automationDragging_ = false;
+    automationDragWidget_ = 0;
     changed(automationBefore_);
+}
+bool AppShell::automationDeleteKey(bool focused, bool hasPoints, bool hasSelection, bool &all, std::string &point) {
+    if (!focused || g().keyboardCaptured() || g().popupOpen() || g().modalOpen() ||
+        g().anyActive() || automationDragging_ || recordingOwnsTimeline() || exportFuture_.valid()) return false;
+    if (g().key(gui::Key::A, gui::ModCtrl, false)) all = hasPoints;
+    if (g().key(gui::Key::Escape, gui::ModNone, false)) { all = false; point.clear(); }
+    return g().key(gui::Key::Delete, gui::ModNone, false) && (all || hasSelection);
 }
 void AppShell::automationPanel(gui::Rect area) {
     using gui::Rect;
@@ -39,68 +453,139 @@ void AppShell::automationPanel(gui::Rect area) {
         finishAutomationDrag();
     dl.fill(area, t.panelDark);
     dl.hline(area.x, area.right(), area.y, t.border, 2);
-    const auto channelId = automationParameter_ == 4 ? automationEffectId_ : (automationParameter_ == 2 || automationParameter_==5) ? std::string{} : document_.channels[channelIndex_].id;
-    const std::string parameter = automationParameter_==5 ? eqAutomationKey(automationEq_) : automationParameter_>=3 ? "plugin:"+std::to_string(automationPluginId_) : automationParameter_ == 1 ? "pan" : "gainDb";
-    static const char *labelKeys[]{"Volume dB", "Pan", "Master volume dB", "Parameter automation", "Effect automation", "EQ automation"};
-    gui::Row bar({area.x + 6, area.y + 5, area.w - 12, 22}, 4);
-    {
-        const std::string owner = automationParameter_ == 2 ? L("Master") : automationParameter_==5 ? L("EQ automation") : automationParameter_==4 ? L("Effect automation") : document_.channels[channelIndex_].name;
-        g().icon({bar.x, bar.area.y + 4, 14, 14}, gui::Icon::Automation, t.accent);
-        bar.next(16);
-        g().label(bar.next(112), owner, t.textBright, t.smallFont);
-        std::vector<std::string> items;
-        for (auto *key : labelKeys) items.push_back(L(key));
-        if (g().combo("automation-param", bar.next(150), automationParameter_, std::span<const std::string>(items))) {
-            automationPoint_.clear();
-            return;
-        }
-    }
-    const Rect info{area.x + 6, area.y + 30, area.w - 12, 22};
-    auto message = [&](const char *text) {g().label(info, L(text), t.textDim, t.smallFont);};
-    if(automationParameter_==4 && !effectLocation(document_,automationEffectId_)){message("Choose a parameter in the mixer effect panel.");return;}
-    if(automationParameter_==3 && document_.channels[channelIndex_].kind!="clap" && document_.channels[channelIndex_].kind!="vst3"){message("Choose a parameter in the plugin panel.");return;}
-    if(automationParameter_==5 && automationEq_.bus>=document_.mixer.size()){message("Choose an EQ parameter in the mixer.");return;}
-    {
-        char target[96]{};
-        if(automationParameter_==5)std::snprintf(target,sizeof(target),"%s %u / EQ %u / %s",L("Insert"),unsigned(automationEq_.bus),unsigned(automationEq_.band+1),automationEq_.parameter==EqParameter::Frequency?"Hz":automationEq_.parameter==EqParameter::GainDb?"dB":"Q");
-        else if(automationParameter_>=3)std::snprintf(target,sizeof(target),"ID %u",automationPluginId_);
-        if(target[0])g().label(bar.next(140),target,t.textDim,t.smallFont);
-    }
-    auto lane = std::find_if(document_.automation.begin(), document_.automation.end(), [&](auto &v) { return v.channelId == channelId && v.parameter == parameter; });
-    const bool hasLane = lane != document_.automation.end();
-    if(g().button(L("Copy curve"), bar.next(80), gui::ButtonStyle::Normal, hasLane)) {automationClipboard_=*lane;status_=L("Curve copied.");}
-    const bool compatible=automationClipboard_ && automationClipboard_->parameter==parameter;
-    const bool paste=g().button(L(hasLane ? "Replace curve" : "Paste curve"), bar.next(96), gui::ButtonStyle::Normal, compatible,
-                                L("Copies the full curve with independent points. Only matching parameters can be pasted; replacement can be undone."));
-    const bool pasteAtCursor=g().button(L(hasLane ? "Replace at cursor" : "Paste at cursor"), bar.next(116), gui::ButtonStyle::Normal, compatible && !automationClipboard_->points.empty(),
-                                        L("Aligns the first copied point to the playhead and replaces the full target curve. Earlier positions hold the first value."));
-    if(paste || pasteAtCursor) {
-        auto before=document_;
-        try {pasteAutomation(document_,*automationClipboard_,channelId,parameter,pasteAtCursor ? std::optional<Beat>{Beat::fromDouble(playbackBeat())} : std::nullopt);automationPoint_.clear();changed(before);}
-        catch(const std::exception &e) {status_=L(e.what());}
+    if (g().layerHovered() && (g().pressed(0) || g().pressed(1)))
+        automationKeyboardFocus_ = g().hoverable(area);
+    const Rect close{area.right() - 27, area.y + 5, 22, 22};
+    if (g().iconButton("close-automation", gui::Icon::Close, close, false, L("Close automation panel"))) {
+        automationVisible_ = false;
+        automationKeyboardFocus_ = false;
+        automationClipDrag_.reset();
+        finishAutomationDrag();
         return;
     }
-    if (!hasLane) {
-        if(automationParameter_>=3){message(automationParameter_==5?"Choose an EQ parameter in the mixer.":automationParameter_==4?"Choose a parameter in the mixer effect panel.":"Choose a parameter in the plugin panel.");return;}
-        if (g().button(L("Create curve"), {info.x, info.y, 110, 22}, gui::ButtonStyle::Accent)) {
-            auto before = document_;
-            stop();
-            const double value = parameter == "pan" ? document_.channels[channelIndex_].pan
-                : std::clamp(20 * std::log10(std::max(.001, automationParameter_ == 2 ? document_.masterGain : document_.channels[channelIndex_].gain)), -60., 12.);
-            document_.automation.push_back({newId(), channelId, parameter, true, false, {{newId(), Beat{}, value}, {newId(), Beat(8), value}}});
-            changed(before);
+    std::vector<std::string> labels;
+    std::vector<const AutomationLane *> choices;
+    const auto eqUnit = [](EqParameter parameter) {
+        return parameter == EqParameter::Frequency ? "Hz" : parameter == EqParameter::GainDb ? "dB" : "Q";
+    };
+    auto wanted = [&](const AutomationLane &lane) {
+        if (!automationLaneId_.empty()) return lane.id == automationLaneId_;
+        switch (automationParameter_) {
+        case 2: return lane.channelId.empty() && lane.parameter == "gainDb";
+        case 3: case 4:
+            return (automationParameter_ == 4 || !document_.channels.empty()) &&
+                lane.channelId == (automationParameter_ == 4 ? automationEffectId_ : document_.channels[channelIndex_].id) &&
+                pluginAutomationId(lane.parameter) == automationPluginId_;
+        case 5: return lane.channelId.empty() && lane.parameter == eqAutomationKey(automationEq_);
+        case 6: return false;
+        case 7: return lane.id == mixerAutomationLane_;
+        case 8: return lane.parameter == Document::referenceAutomationKey;
+        default: return !document_.channels.empty() && lane.channelId == document_.channels[channelIndex_].id && lane.parameter == (automationParameter_ == 1 ? "pan" : "gainDb");
         }
-        g().label({info.x + 120, info.y, info.w - 120, 22}, L("Draw automation points; drag to edit; right-click removes."), t.textDim, t.smallFont);
+    };
+    int choice = -1;
+    if (!document_.tempo.empty()) {
+        choices.push_back(nullptr);
+        labels.emplace_back(document_.tempoAutomationName.empty()?L("Tempo automation"):document_.tempoAutomationName);
+        if (automationParameter_ == 6 && automationLaneId_.empty()) choice = 0;
+    }
+    for (const auto &entry : document_.automation) {
+        if (entry.points.empty()) continue;
+        if (wanted(entry)) choice = int(choices.size());
+        choices.push_back(&entry);
+        labels.push_back(automationLabel(entry));
+    }
+    gui::Row bar({area.x + 7, area.y + 5, area.w - 39, 22}, 5);
+    g().icon(bar.next(18).centered(14, 14), gui::Icon::Automation, t.accent);
+    if (choices.empty()) {
+        automationPoint_.clear();
+        automationAll_ = false;
+        g().label(bar.rest(), L("No automation yet"), t.textBright, t.smallFont);
+        g().label({area.x + 12, area.y + 35, area.w - 24, 22}, L("Right-click a parameter to create automation."), t.textDim, t.smallFont);
+        return;
+    }
+    if (choice < 0) {
+        choice = 0;
+        automationLaneId_ = choices.front() ? choices.front()->id : std::string{};
+        automationParameter_ = choices.front() ? 0 : 6;
+        automationAll_ = false;
+        automationPoint_.clear();
+    }
+    const bool canEdit=!recordingOwnsTimeline() && !exportFuture_.valid() && !automationDragging_;
+    const auto removeBox=bar.fromRight(24);
+    const auto renameBox=bar.fromRight(24);
+    if (g().combo("automation-param", bar.next(std::min(270.f, bar.remaining())), choice,
+                  std::span<const std::string>(labels), !automationDragging_)) {
+        automationPoint_.clear();
+        automationAll_ = false;
+        automationKeyboardFocus_ = true;
+        automationLaneId_ = choices[choice] ? choices[choice]->id : std::string{};
+        automationParameter_ = choices[choice] ? 0 : 6;
+    }
+    if(g().iconButton("rename-automation",gui::Icon::Pencil,renameBox,false,L("Rename automation clip"),canEdit))
+        automationClipDraft_ = AutomationClipDraft{choices[choice] ? choices[choice]->id : std::string{}, labels[choice]};
+    if(g().iconButton("delete-automation",gui::Icon::Trash,removeBox,false,L("Delete automation clip"),canEdit,t.red))
+        automationClipDraft_ = AutomationClipDraft{choices[choice] ? choices[choice]->id : std::string{}, labels[choice], true};
+    if (!choices[choice]) { tempoAutomationCanvas(area); return; }
+    auto lane = document_.automation.begin() + (choices[choice] - document_.automation.data());
+    const std::string &channelId = lane->channelId;
+    const std::string &parameter = lane->parameter;
+    const auto fader = mixerFaderTarget(parameter);
+    const auto eq = eqAutomationTarget(parameter);
+    const auto builtin = builtinEffectTarget(parameter);
+    const bool plugin = pluginAutomationId(parameter).has_value();
+    const bool reference = parameter == Document::referenceAutomationKey;
+    const bool panCurve = fader ? fader->pan : parameter == "pan";
+    const bool mixerGain=(fader && !fader->pan) || (channelId.empty() && parameter=="gainDb");
+    const auto channel = std::ranges::find(document_.channels, channelId, &Channel::id);
+    const auto setPosition=[&](bool relative){
+        auto before=document_;
+        if(relative)linkAutomationToPattern(*lane);
+        else {
+            lane->anchorPatternId.clear();
+            lane->anchorClipId.clear();
+        }
+        changed(before);
+        g().requestRedraw();
+    };
+    const bool relative=!lane->anchorPatternId.empty();
+    const auto positionMode=[&](Rect box){
+        bool change=false, next=relative;
+        if(g().beginCombo("automation-position",box,L(relative?"Follow clip":"Arrangement position"),185,
+                          !recordingOwnsTimeline() && !exportFuture_.valid(),L("Automation position"))){
+            if(g().menuItem(L("Follow clip"),{},relative)){change=!relative;next=true;}
+            if(g().menuItem(L("Arrangement position"),{},!relative)){change=relative;next=false;}
+            g().endCombo();
+        }
+        if(change)setPosition(next);
+        return change;
+    };
+    if(channel!=document_.channels.end() && bar.remaining()>=145 && positionMode(bar.next(145)))return;
+    const Rect info{area.x + 6, area.y + 30, area.w - 12, 22};
+    if (bar.remaining() >= 80 && g().button(L("Copy curve"), bar.next(80))) {automationClipboard_=*lane;status_=L("Curve copied.");}
+    const bool compatible=automationClipboard_ && automationClipboard_->parameter==parameter;
+    const bool paste=bar.remaining() >= 96 && g().button(L("Replace curve"), bar.next(96), gui::ButtonStyle::Normal, compatible);
+    const bool pasteAtCursor=bar.remaining() >= 116 && g().button(L("Replace at cursor"), bar.next(116), gui::ButtonStyle::Normal,
+                                                   compatible && !automationClipboard_->points.empty());
+    if(paste || pasteAtCursor) {
+        auto before=document_;
+        try {
+            pasteAutomation(document_, *automationClipboard_, channelId, parameter,
+                            pasteAtCursor ? std::optional<Beat>{Beat::fromDouble(playbackBeat())} : std::nullopt);
+            automationPoint_.clear();
+            automationAll_ = false;
+            changed(before);
+        } catch(const std::exception &e) {status_=L(e.what());}
         return;
     }
     gui::Row tools(info, 4);
-    g().checkbox(L("Read automation"), tools.next(130), lane->enabled);
-    g().checkbox(L("Step curve"), tools.next(100), lane->step);
-    if (g().button(L("Delete curve"), tools.next(90), gui::ButtonStyle::Danger)) {
+    bool enabled = lane->enabled, step = lane->step;
+    const bool readChanged = g().checkbox(L("Read automation"), tools.next(130), enabled);
+    const bool stepChanged = g().checkbox(L("Step curve"), tools.next(100), step);
+    if (readChanged || stepChanged) {
         auto before = document_;
-        stop();
-        document_.automation.erase(lane);
-        automationPoint_.clear();
+        lane->enabled = enabled;
+        lane->step = step;
         changed(before);
         return;
     }
@@ -111,6 +596,10 @@ void AppShell::automationPanel(gui::Rect area) {
     }
     if(g().beginPopup("automation-transform", transformButton, 420, 236)) {
         Form f(g(), g().popupContent().shrink(10), 170);
+        if(channel!=document_.channels.end() && positionMode(f.row(24).cutLeft(170))){
+            g().endPopup();
+            return;
+        }
         f.dim(L("Moves the first point and scales all later distances. Values, point IDs and other curves stay unchanged."));
         f.number(L("Curve start beat"),automationTransformStart_,0,1000000,.25,"%.6f");
         f.integer(L("Time scale numerator"),automationTransformNumerator_,1,1024);
@@ -132,14 +621,53 @@ void AppShell::automationPanel(gui::Rect area) {
         g().endPopup();
         if(applied)return;
     }
-    const auto eqBand=automationParameter_==5?document_.mixer[automationEq_.bus].eq[automationEq_.band]:EqBand{};
-    const double staticValue=automationParameter_==5 ? (automationEq_.parameter==EqParameter::Frequency?eqBand.hz:automationEq_.parameter==EqParameter::GainDb?eqBand.gainDb:eqBand.q) : automationParameter_>=3 ? .5 : parameter=="pan" ? document_.channels[channelIndex_].pan :
-        20*std::log10(std::max(1e-30,automationParameter_==2 ? document_.masterGain : document_.channels[channelIndex_].gain));
-    automationPreview_=automationValueAtBeat(*lane,playbackBeat(),staticValue);
-    const char *unit = automationParameter_==5 ? (automationEq_.parameter==EqParameter::Frequency?"Hz":automationEq_.parameter==EqParameter::GainDb?"dB":"Q") : automationParameter_>=3 ? L("Normalized value") : parameter=="pan" ? L("Pan") : "dB";
-    double minimum = automationParameter_>=3 ? 0 : parameter == "pan" ? -1 : -60, maximum = automationParameter_>=3 ? 1 : parameter == "pan" ? 1 : 12;
-    if(automationParameter_==5){minimum=automationEq_.parameter==EqParameter::Frequency?20:automationEq_.parameter==EqParameter::GainDb?-24:.1;maximum=automationEq_.parameter==EqParameter::Frequency?20000:automationEq_.parameter==EqParameter::GainDb?24:10;}
-    auto selected = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return p.id == automationPoint_; });
+    double staticValue = .5, minimum = 0, maximum = 1;
+    const char *unit = L("Normalized value");
+    if (reference) {
+        staticValue = document_.referenceHz;
+        minimum = Document::minAutomatedReferenceHz;
+        maximum = Document::maxAutomatedReferenceHz;
+        unit = "Hz";
+    } else if (eq) {
+        const auto &band = document_.mixer[eq->bus].eq[eq->band];
+        unit = eqUnit(eq->parameter);
+        switch (eq->parameter) {
+        case EqParameter::Frequency: staticValue = band.hz; minimum = 20; maximum = 20000; break;
+        case EqParameter::GainDb: staticValue = band.gainDb; minimum = -24; maximum = 24; break;
+        case EqParameter::Q: staticValue = band.q; minimum = .1; maximum = 10; break;
+        }
+    } else if (builtin) {
+        const auto &control = builtinEffectControl(builtin->parameter);
+        staticValue = control.value(document_.mixer[builtin->bus]);
+        minimum = control.minimum;
+        maximum = control.maximum;
+        unit = control.unit;
+    } else if (panCurve) {
+        unit = L("Pan");
+        staticValue = fader ? document_.mixer[fader->bus].pan : channel->pan;
+        minimum = -1;
+    } else if (!plugin) {
+        const double gain = fader && fader->bus ? document_.mixer[fader->bus].gain :
+            channelId.empty() ? document_.masterGain : channel->gain;
+        staticValue = 20 * std::log10(std::max(1e-30, gain));
+        unit = "dB";
+        minimum = -60;
+        maximum = mixerGain?MixerStrip::maxGainDb:12.;
+    }
+    const double editMinimum = minimum, editMaximum = maximum;
+    automationPreview_ = automationValueAtBeat(*lane, playbackBeat(), staticValue);
+    auto selected = std::ranges::find(lane->points, automationPoint_, &AutomationPoint::id);
+    if (automationDeleteKey(automationKeyboardFocus_ && g().isWindowFront("playlist"), !lane->points.empty(),
+                            selected != lane->points.end(), automationAll_, automationPoint_)) {
+        auto before = document_;
+        if (automationAll_) lane->points.clear();
+        else lane->points.erase(selected);
+        automationAll_ = false;
+        automationPoint_.clear();
+        changed(before);
+        return;
+    }
+    selected = std::ranges::find(lane->points, automationPoint_, &AutomationPoint::id);
     if (selected != lane->points.end() && tools.remaining() > 200) {
         double at = selected->at.value(), value = selected->value;
         const double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
@@ -147,7 +675,7 @@ void AppShell::automationPanel(gui::Rect area) {
         g().label(tools.next(34), L("Beat"), t.textDim, t.smallFont);
         if (g().number("point-beat", tools.next(84), at, low, std::max(low, high), .25, "%.3f"))
             selected->at = Beat::fromDouble(std::clamp(at, low, high));
-        if (g().number("point-value", tools.next(84), value, minimum, maximum, (maximum - minimum) / 200, "%.2f", true, unit))
+        if (g().number("point-value", tools.next(84), value, minimum, maximum, reference ? .1 : (maximum - minimum) / 200, "%.2f", true, unit))
             selected->value = value;
     }
     {
@@ -159,62 +687,128 @@ void AppShell::automationPanel(gui::Rect area) {
             g().tooltip(std::string(L(lane->enabled && !lane->points.empty() ? "Curve replaces the static control during playback/export; disable reading to use the static value." : "Curve is retained; playback/export uses the static value.")) + "\n" +
                         L("Cursor preview is before plugin latency compensation, mute and downstream processing; it is not an audio meter."));
     }
+    if (reference) {
+        const auto *plotLane = automationDragging_ ? referenceAutomation(automationBefore_) : &*lane;
+        if (plotLane && !plotLane->points.empty()) {
+            const auto [low, high] = std::ranges::minmax_element(plotLane->points, {}, &AutomationPoint::value);
+            minimum = std::max(minimum, std::floor((low->value - 25) / 5.) * 5);
+            maximum = std::min(maximum, std::ceil((high->value + 25) / 5.) * 5);
+        }
+    }
+    if(mixerGain)for(const auto &point:lane->points)maximum=std::max(maximum,point.value);
     // ----- curve canvas aligned with the playlist grid
     const float header = 126;
-    const Rect canvas{area.x, area.y + 58, area.w, std::max(30.f, area.h - 62)};
+    const Rect canvas{area.x, area.y + 81, area.w, std::max(12.f, area.h - 85)};
     const Rect plot{canvas.x + header, canvas.y + 4, canvas.w - header, canvas.h - 8};
+    if (plot.w <= 0 || plot.h <= 0) return;
     dl.fill(plot, t.lcd);
     auto x = [&](double beat) { return plot.x + float(beat - playlistFirstBeat_) * playlistBeatWidth_; };
     auto y = [&](double value) { return plot.y + float((maximum - value) / (maximum - minimum)) * plot.h; };
-    g().label({canvas.x + 6, plot.y, header - 50, 16}, L(labelKeys[automationParameter_]), t.textDim, t.smallFont);
+    if (automationClipDrag_ && automationClipDrag_->laneId != lane->id) automationClipDrag_.reset();
+    if (lane->points.size() >= 2) {
+        const Rect strip{plot.x, area.y + 58, plot.w, 20};
+        const auto first = lane->points.front().at.value();
+        const auto duration = lane->points.back().at.value() - first;
+        double start = first;
+        if (automationClipDrag_) {
+            start = automationClipDrag_->start + (g().mouse().x - automationClipDrag_->pointerX) / playlistBeatWidth_;
+            if (document_.timeSnap && !g().alt()) start = std::round(start * 4) / 4;
+            start = std::clamp(start, 0., 1000000. - duration);
+        }
+        const Rect clip = Rect{x(start), strip.y, std::max(4.f, x(start + duration) - x(start)), strip.h}.intersect(strip);
+        dl.fill(strip, t.panelInset);
+        dl.roundFill(clip, 3, t.accentDim);
+        dl.roundStroke(clip, 3, t.accent);
+        g().label(clip.shrink(5, 0), labels[choice], t.textBright, t.smallFont);
+        const bool editable = !recordingOwnsTimeline() && !exportFuture_.valid() && !automationDragging_;
+        const auto grip = g().behavior(g().id("automation-clip"), clip, editable);
+        if (grip.hovered || automationClipDrag_) {
+            g().setCursor(gui::Cursor::Move);
+            g().hint(L("Drag to move the automation clip."));
+        }
+        if (grip.pressed) automationClipDrag_ = AutomationClipDrag{lane->id, g().mouse().x, first};
+        if (automationClipDrag_ && !g().down(0) && !grip.pressed) {
+            const auto laneId = std::move(automationClipDrag_->laneId);
+            const bool moved = std::abs(g().mouse().x - automationClipDrag_->pointerX) > 2;
+            automationClipDrag_.reset();
+            if (editable && moved && start != first) {
+                auto before = document_;
+                try { transformAutomation(document_, laneId, Beat::fromDouble(start), Beat(1)); changed(before); }
+                catch (const std::exception &error) { status_ = L(error.what()); }
+                return;
+            }
+        }
+    }
+    g().label({canvas.x + 6, plot.y, header - 50, 16}, labels[choice], t.textDim, t.smallFont);
     for (int i = 0; i <= 4; ++i) {
         const float yy = plot.y + plot.h * float(i) / 4;
         char label[32];
-        std::snprintf(label, sizeof(label), automationParameter_>=3 ? "%.2f" : "%.0f", maximum - (maximum - minimum) * i / 4);
+        std::snprintf(label, sizeof(label), (plugin || panCurve || (eq && eq->parameter == EqParameter::Q)) ? "%.2f" : "%.0f", maximum - (maximum - minimum) * i / 4);
         dl.textIn(g().font(), {canvas.x + header - 46, yy - 7, 40, 14}, label, t.textDim, t.smallFont, gui::Align::Right);
         dl.hline(plot.x, plot.right(), std::floor(yy), t.lcdGhost);
     }
     dl.pushClip(plot.grow(4));
     int hit = -1;
     const auto mouse = g().mouse();
-    std::vector<Vec2> line;
-    if (!lane->points.empty()) line.push_back({plot.x, y(lane->points.front().value)});
-    for (std::size_t i = 0; i < lane->points.size(); ++i) {
-        const auto &p = lane->points[i];
-        const Vec2 here{x(p.at.value()), y(p.value)};
-        if (i && lane->step) line.push_back({here.x, line.back().y});
-        line.push_back(here);
-        if (std::abs(mouse.x - here.x) < 9 && std::abs(mouse.y - here.y) < 9) hit = int(i);
-    }
-    if (!lane->points.empty()) line.push_back({plot.right(), y(lane->points.back().value)});
-    if (line.size() > 1) dl.polyline(line.data(), line.size(), t.lcdText, 2);
-    for (const auto &p : lane->points) {
-        const bool on = p.id == automationPoint_;
-        dl.circle({x(p.at.value()), y(p.value)}, on ? 5.f : 4.f, on ? t.accent : t.lcdText);
+    if (!lane->points.empty()) {
+        const auto &firstPoint = lane->points.front();
+        auto previous = Vec2{x(firstPoint.at.value()), y(firstPoint.value)};
+        if (previous.x > plot.x) dl.hline(plot.x, previous.x, previous.y, t.lcdText, 2);
+        for (std::size_t i = 0; i < lane->points.size(); ++i) {
+            const auto &p = lane->points[i];
+            const Vec2 here{x(p.at.value()), y(p.value)};
+            if (i) {
+                auto shape = lane->points[i - 1].shape;
+                if (shape == AutomationShape::Inherit) shape = lane->step ? AutomationShape::Hold : AutomationShape::Linear;
+                drawAutomationSegment(dl, plot, previous, here, shape, t.lcdText);
+            }
+            const bool on = automationAll_ || p.id == automationPoint_;
+            dl.circle(here, on ? 5.f : 4.f, on ? t.accent : t.lcdText);
+            if (std::abs(mouse.x - here.x) < 9 && std::abs(mouse.y - here.y) < 9) hit = int(i);
+            previous = here;
+        }
+        if (previous.x < plot.right()) dl.hline(previous.x, plot.right(), previous.y, t.lcdText, 2);
     }
     dl.vline(x(playbackBeat()), plot.y, plot.bottom(), t.playhead);
     dl.popClip();
-    const auto press = g().behavior(g().id("automation-canvas"), plot);
+    const bool editable = !recordingOwnsTimeline() && !exportFuture_.valid();
+    const auto widget = g().id("automation-canvas");
+    const auto press = g().behavior(widget, plot, editable);
     auto beatAt = [&] {
         const double beat = std::max(0., double(playlistFirstBeat_ + (mouse.x - plot.x) / playlistBeatWidth_));
-        return document_.timeSnap && !g().alt() ? std::round(beat * 4) / 4 : beat;
+        return std::min(1000000., document_.timeSnap && !g().alt() ? std::round(beat * 4) / 4 : beat);
     };
-    auto valueAt = [&] {return std::clamp(maximum - (mouse.y - plot.y) / plot.h * (maximum - minimum), minimum, maximum);};
+    auto valueAt = [&] {return std::clamp(maximum - (mouse.y - plot.y) / plot.h * (maximum - minimum), minimum, editMaximum);};
     if (press.hovered) {
         g().setCursor(hit >= 0 ? gui::Cursor::Move : gui::Cursor::Crosshair);
-        g().hint(L("Draw automation points; drag to edit; right-click removes."));
+        g().hint(L("Click to add points, drag to edit, right-click for curve styles."));
     }
-    if (press.rightClicked && hit >= 0) {
+    if (press.rightClicked && hit >= 0 && !automationDragging_) {
+        selected = lane->points.begin() + hit;
+        automationPoint_ = selected->id;
+        automationAll_ = false;
+        g().openPopup("automation-point-menu");
+    }
+    if (const auto action = automationPointMenu(plot, selected != lane->points.end() ? selected->shape : AutomationShape::Inherit,
+                                                false, editable && selected != lane->points.end())) {
         auto before = document_;
-        stop();
-        lane->points.erase(lane->points.begin() + hit);
+        if (action->remove) { lane->points.erase(selected); automationPoint_.clear(); }
+        else selected->shape = action->shape;
         changed(before);
-        automationPoint_.clear();
+        return;
+    }
+    if (press.doubleClicked && hit >= 0) {
+        const auto &point = lane->points[std::size_t(hit)];
+        automationPoint_ = point.id;
+        automationAll_ = false;
+        beginAutomationValueEdit(lane->id, point.id, point.value, editMinimum, editMaximum, unit);
         return;
     }
     if (press.pressed) {
         automationBefore_ = document_;
-        stop();
+        automationPointPress_ = mouse;
+        automationPoint_.clear();
+        automationAll_ = false;
         if (hit < 0 && lane->points.size() < 10000) {
             const double beat = beatAt();
             auto existing = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return std::abs(p.at.value() - beat) < 1e-6; });
@@ -228,13 +822,227 @@ void AppShell::automationPanel(gui::Rect area) {
         } else if (hit >= 0)
             automationPoint_ = lane->points[std::size_t(hit)].id;
         automationDragging_ = !automationPoint_.empty();
+        automationDragWidget_ = automationDragging_ ? widget : 0;
         selected = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return p.id == automationPoint_; });
     }
-    if (automationDragging_ && selected != lane->points.end() && g().down(0)) {
+    if (automationDragWidget_ == widget && press.held && selected != lane->points.end() &&
+        (std::abs(mouse.x - automationPointPress_.x) > 2 || std::abs(mouse.y - automationPointPress_.y) > 2)) {
         const double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
         const double high = selected + 1 == lane->points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
-        selected->at = Beat::fromDouble(std::clamp(beatAt(), low, high));
+        if (high >= low) selected->at = Beat::fromDouble(std::clamp(beatAt(), low, high));
         selected->value = valueAt();
+    }
+}
+void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
+    using gui::Rect;
+    const auto &theme = g().theme();
+    auto &draw = g().dl();
+    auto &points = document_.tempo;
+    const bool editable = !recordingOwnsTimeline() && !exportFuture_.valid();
+    const Rect plot = floating ? Rect{area.x + 56, area.y + 48, area.w - 67, area.h - 146}
+        : Rect{area.x + 126, area.y + 61, area.w - 126, area.h - 66};
+    if (plot.w <= 0 || plot.h <= 0) return;
+    const bool keyFocus = floating ? g().isWindowFront("tempo") : automationKeyboardFocus_ && g().isWindowFront("playlist");
+    auto selected = std::ranges::find(points, tempoPoint_, &TempoPoint::id);
+    auto removeSelected = [&] {
+        const auto before = document_;
+        if (tempoAll_) points.clear();
+        else points.erase(selected);
+        tempoAll_ = false;
+        tempoPoint_.clear();
+        changed(before);
+    };
+    if (automationDeleteKey(keyFocus, !points.empty(), selected != points.end(), tempoAll_, tempoPoint_)) {
+        removeSelected();
+        return;
+    }
+    selected = std::ranges::find(points, tempoPoint_, &TempoPoint::id);
+    const double playhead = playbackBeat();
+    if (floating) {
+        const Rect summary{area.x, area.y, area.w, 34};
+        draw.roundFill(summary, 4, theme.panelInset);
+        char text[56];
+        const auto &timeline = playing_ || paused_ ? renderedTimeline() : document_;
+        std::snprintf(text, sizeof(text), "%.2f BPM", TempoMap(timeline).bpmAt(playhead));
+        g().icon({summary.x + 9, summary.y + 9, 16, 16}, gui::Icon::Tempo, theme.accent);
+        g().label({summary.x + 32, summary.y, 122, summary.h}, text, theme.textBright, theme.titleFont);
+        std::snprintf(text, sizeof(text), "%s %.3f", L("Beat"), playhead);
+        g().label({summary.x + 161, summary.y, 148, summary.h}, text, theme.textDim, theme.smallFont);
+        const auto count = std::to_string(points.size()) + " / " + std::to_string(Document::maxTempoPoints);
+        g().label({summary.right() - 88, summary.y, 76, summary.h}, count, theme.textDim, theme.smallFont, gui::Align::Right);
+        gui::Row entry({area.x + 7, area.bottom() - 72, area.w - 14, 25}, 5);
+        g().label(entry.next(34), L("Beat"), theme.textDim, theme.smallFont);
+        g().number("tempo-new-beat", entry.next(87), tempoEditBeat_, 0, 1000000, .25, "%.3f", editable);
+        g().label(entry.next(30), "BPM", theme.textDim, theme.smallFont);
+        g().number("tempo-new-bpm", entry.next(83), tempoEdit_, Document::minBpm, Document::maxBpm, .1, "%.2f", editable);
+        if (g().button(L("Apply tempo point"), entry.next(142), gui::ButtonStyle::Accent, editable)) {
+            const auto beat = Beat::fromDouble(tempoEditBeat_);
+            auto point = std::ranges::lower_bound(points, beat.value(), {}, [](const TempoPoint &p) { return p.at.value(); });
+            const bool exists = point != points.end() && point->at == beat;
+            if (exists || points.size() < Document::maxTempoPoints) {
+                const auto before = document_;
+                if (exists) point->bpm = tempoEdit_;
+                else point = points.insert(point, {newId(), beat, tempoEdit_});
+                tempoPoint_ = point->id;
+                tempoAll_ = false;
+                changed(before);
+                return;
+            }
+        }
+        const Rect options{area.x, area.bottom() - 36, area.w, 36};
+        draw.roundFill(options, 4, theme.panelInset);
+        gui::Row row(options.shrink(7, 6), 5);
+        if (!tempoAll_ && selected != points.end()) {
+            const auto low = selected == points.begin() ? 0. : (selected - 1)->at.value() + .00001;
+            const auto high = selected + 1 == points.end() ? 1000000. : (selected + 1)->at.value() - .00001;
+            double beat = selected->at.value();
+            g().label(row.next(34), L("Beat"), theme.textDim, theme.smallFont);
+            if (g().number("tempo-selected-beat", row.next(87), beat, low, std::max(low, high), .25, "%.3f", editable && high >= low))
+                selected->at = Beat::fromDouble(beat);
+            g().label(row.next(30), "BPM", theme.textDim, theme.smallFont);
+            g().number("tempo-selected-bpm", row.next(83), selected->bpm, Document::minBpm, Document::maxBpm, .1, "%.2f", editable);
+            int shapeIndex = int(tempoPointShape(*selected)) - 1;
+            std::array<std::string_view, std::size(shapeLabels) - 1> shapes;
+            for (std::size_t i = 0; i < shapes.size(); ++i) shapes[i] = L(shapeLabels[i + 1]);
+            if (g().combo("tempo-selected-shape", row.next(std::min(158.f, row.remaining() - 72)), shapeIndex, shapes,
+                          editable && selected + 1 != points.end())) {
+                const auto before = document_;
+                selected->shape = static_cast<AutomationShape>(shapeIndex + 1);
+                changed(before);
+            }
+        } else {
+            g().label(row.next(std::max(0.f, row.remaining() - 72)),
+                      L(tempoAll_ ? "All automation points selected" : "Select a point to edit its beat, BPM and shape."),
+                      theme.textDim, theme.smallFont);
+        }
+        if (g().button(L("Delete"), row.next(66), gui::ButtonStyle::Danger, editable && (tempoAll_ || selected != points.end()))) {
+            removeSelected();
+            return;
+        }
+    } else {
+        gui::Row controls({area.x + 6, area.y + 32, area.w - 12, 22}, 6);
+        if (g().button(L("Tempo map"), controls.next(104), gui::ButtonStyle::Normal, !automationDragging_)) {
+            tempoEditBeat_ = playhead;
+            tempoEdit_ = TempoMap(document_).bpmAt(playhead);
+            showPanel("tempo", tempoOpen_);
+        }
+        if (selected != points.end() && !tempoAll_)
+            g().label(controls.next(108), L(shapeLabels[unsigned(tempoPointShape(*selected))]), theme.accent, theme.smallFont);
+        g().label(controls.rest(), L(tempoAll_ ? "All automation points selected" : "Ctrl+A selects all points. Delete removes selection."),
+                  theme.textDim, theme.smallFont);
+    }
+
+    const auto &scalePoints = automationDragging_ ? automationBefore_.tempo : points;
+    double low = document_.bpm, high = low;
+    for (const auto &p : scalePoints) { low = std::min(low, p.bpm); high = std::max(high, p.bpm); }
+    low = std::max(Document::minBpm, std::floor((low - 24) / 10) * 10);
+    high = std::min(Document::maxBpm, std::ceil((high + 24) / 10) * 10);
+    const double start = floating ? 0. : playlistFirstBeat_;
+    double end = automationRange().second.value();
+    if (!scalePoints.empty()) end = std::max(end, scalePoints.back().at.value());
+    end = std::max(8., std::ceil(end / 4) * 4);
+    const double width = floating ? plot.w / end : playlistBeatWidth_;
+    const auto x = [&](double beat) { return plot.x + float((beat - start) * width); };
+    const auto y = [&](double value) { return plot.bottom() - float((value - low) / (high - low)) * plot.h; };
+    draw.roundFill(plot, floating ? 4.f : 0.f, theme.lcd);
+    const int horizontalLines = floating ? 5 : 4;
+    for (int i = 0; i <= horizontalLines; ++i) {
+        const double value = low + (high - low) * i / horizontalLines;
+        char text[24];
+        std::snprintf(text, sizeof(text), "%.0f BPM", value);
+        draw.hline(plot.x, plot.right(), y(value), theme.lcdGhost);
+        g().label({area.x, y(value) - 7, plot.x - area.x - 6, 14}, text, theme.textDim, theme.smallFont, gui::Align::Right);
+    }
+    const double tickStep = std::max(1., std::ceil((floating ? 50. : 32.) / width));
+    for (double beat = std::ceil(start / tickStep) * tickStep; x(beat) < plot.right(); beat += tickStep) {
+        const float px = x(beat);
+        draw.vline(px, plot.y, plot.bottom(), theme.lcdGhost);
+        if (floating && px < plot.right() - 30) {
+            const auto text = std::to_string(static_cast<long long>(beat));
+            g().label({px + 2, plot.bottom() + 3, 55, 15}, text, theme.textDim, theme.smallFont);
+        }
+    }
+
+    const auto mouse = g().mouse();
+    auto hit = points.end();
+    float hitDistance = 81.f;
+    draw.pushClip(plot.grow(4));
+    gui::Vec2 previous{x(0), y(document_.bpm)};
+    auto shape = AutomationShape::Hold;
+    for (auto it = points.begin(); it != points.end(); ++it) {
+        const gui::Vec2 point{x(it->at.value()), y(it->bpm)};
+        drawAutomationSegment(draw, plot, previous, point, shape, theme.lcdText);
+        const bool highlighted = tempoAll_ || it == selected;
+        if (highlighted) draw.circle(point, 7.f, theme.lcd);
+        draw.circle(point, highlighted ? 5.f : 4.f, highlighted ? theme.accent : theme.lcdText);
+        const float dx = mouse.x - point.x, dy = mouse.y - point.y, distance = dx * dx + dy * dy;
+        if (distance < hitDistance) { hit = it; hitDistance = distance; }
+        previous = point;
+        shape = tempoPointShape(*it);
+    }
+    if (previous.x < plot.right()) draw.hline(std::max(plot.x, previous.x), plot.right(), previous.y, theme.lcdText, 2);
+    draw.vline(x(playhead), plot.y, plot.bottom(), theme.playhead);
+    draw.popClip();
+    const auto widget = g().id("tempo-automation-canvas");
+    const auto press = g().behavior(widget, plot.grow(4), editable);
+    if (press.hovered) {
+        g().setCursor(hit == points.end() ? gui::Cursor::Crosshair : gui::Cursor::Move);
+        g().hint(L("Click to add points, drag to edit, right-click for curve styles."));
+    }
+    const auto beatAt = [&] {
+        double beat = start + (mouse.x - plot.x) / width;
+        if (document_.timeSnap && !g().alt()) beat = std::round(beat * 4) / 4;
+        return std::clamp(beat, 0., 1000000.);
+    };
+    const auto valueAt = [&] {
+        const double fraction = std::clamp(double(plot.bottom() - mouse.y) / plot.h, 0., 1.);
+        return std::round((low + fraction * (high - low)) * 1000) / 1000;
+    };
+    if (press.rightClicked && hit != points.end() && !automationDragging_) {
+        selected = hit;
+        tempoPoint_ = hit->id;
+        tempoAll_ = false;
+        g().openPopup("automation-point-menu");
+    }
+    if (const auto action = automationPointMenu(plot, selected != points.end() ? tempoPointShape(*selected) : AutomationShape::Hold,
+                                                true, editable && selected != points.end())) {
+        if (action->remove) removeSelected();
+        else {
+            const auto before = document_;
+            selected->shape = action->shape;
+            changed(before);
+        }
+        return;
+    }
+    if (press.doubleClicked && hit != points.end()) {
+        tempoPoint_ = hit->id;
+        tempoAll_ = false;
+        beginAutomationValueEdit({}, hit->id, hit->bpm, Document::minBpm, Document::maxBpm, "BPM");
+        return;
+    }
+    if (press.pressed) {
+        automationBefore_ = document_;
+        automationPointPress_ = mouse;
+        tempoAll_ = false;
+        if (hit == points.end()) {
+            const auto beat = Beat::fromDouble(beatAt());
+            hit = std::ranges::lower_bound(points, beat.value(), {}, [](const TempoPoint &p) { return p.at.value(); });
+            if (hit == points.end() || hit->at != beat) {
+                if (points.size() >= Document::maxTempoPoints) return;
+                hit = points.insert(hit, {newId(), beat, valueAt(), true});
+            }
+        }
+        selected = hit;
+        tempoPoint_ = hit->id;
+        automationDragging_ = true;
+        automationDragWidget_ = widget;
+    }
+    if (editable && automationDragWidget_ == widget && press.held && selected != points.end() &&
+        (std::abs(mouse.x - automationPointPress_.x) > 2 || std::abs(mouse.y - automationPointPress_.y) > 2)) {
+        const double left = selected == points.begin() ? 0 : (selected - 1)->at.value() + .00001;
+        const double right = selected + 1 == points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
+        if (right >= left) selected->at = Beat::fromDouble(std::clamp(beatAt(), left, right));
+        selected->bpm = valueAt();
     }
 }
 } // namespace cw

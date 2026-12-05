@@ -19,7 +19,7 @@ bool AppShell::forwardPluginInputParameter(std::size_t channel,std::uint32_t id,
     // UI producer only. The device callback remains the private session's sole processing owner.
     AudioEngine *target=&engine_;auto inputChannel=channel;
     if(midiAudioEngine_ && channel<document_.channels.size() && midiAudioTrack_==document_.channels[channel].id){target=midiAudioEngine_;inputChannel=midiAudioChannel_;}
-    else if(channel<document_.channels.size() && !playing_ && (!enginePreviewing_ || paused_) && auditioning_ && auditionChannel_==document_.channels[channel].id){target=&auditionEngine_;inputChannel=0;}
+    else if(channel<document_.channels.size() && !playing_ && (!enginePreviewing_ || paused_) && auditioning_ && auditionChannel_==document_.channels[channel].id){target=&auditionEngine_;inputChannel=auditionChannelIndex_;}
     const auto epoch=target->pluginInputParameterEpoch(inputChannel);
     if(epoch && (channel>=document_.channels.size() || !target->pluginInputSourceMatches(inputChannel,document_.channels[channel])))return false;
     if(epoch && !target->previewPluginInputParameter(inputChannel,id,value,epoch,timestampNs))return false;
@@ -157,8 +157,8 @@ void AppShell::startEqAutomationTake(std::size_t bus){
     }
 
     std::vector<std::pair<std::uint32_t,double>> parameters;
-    for(std::uint32_t band=0;band<3;++band){const auto &b=document_.mixer[bus].eq[band];eqTakeValues_[band*3]=b.hz;eqTakeValues_[band*3+1]=b.gainDb;eqTakeValues_[band*3+2]=b.q;}
-    for(std::uint32_t id=0;id<9;++id)parameters.emplace_back(id,eqTakeValues_[id]);
+    for(std::uint32_t band=0;band<document_.mixer[bus].eqBandCount;++band){const auto &b=document_.mixer[bus].eq[band];eqTakeValues_[band*3]=b.hz;eqTakeValues_[band*3+1]=b.gainDb;eqTakeValues_[band*3+2]=b.q;}
+    for(std::uint32_t id=0;id<document_.mixer[bus].eqBandCount * 3;++id)parameters.emplace_back(id,eqTakeValues_[id]);
     pluginTakeStartFrame_=loop_?engine_.capturePosition():engine_.position();
     pluginTakeLatency_=engine_.eqInputLatencyFrames(bus);
     const auto compensated=pluginTakeStartFrame_-std::min<std::uint64_t>(pluginTakeStartFrame_,pluginTakeLatency_);
@@ -173,7 +173,7 @@ void AppShell::startEqAutomationTake(std::size_t bus){
     pluginTake_=std::move(take);status_="Recording EQ controls";
 }
 void AppShell::captureEqAutomation(EqAutomationTarget target,PluginEditKind kind,double value){
-    if(!pluginTake_ || target.bus!=eqTakeBus_ || target.band>=3 || std::size_t(target.parameter)>2)return;
+    if(!pluginTake_ || target.bus!=eqTakeBus_ || target.band>=document_.mixer[target.bus].eqBandCount || std::size_t(target.parameter)>2)return;
     const auto id=std::uint32_t(target.band*3+std::size_t(target.parameter));PluginEditEvent event;event.kind=kind;event.parameter=id;event.value=value;
     if(!pluginTake_->capture(event,pluginAutomationBeat())){for(auto parameter:pluginTakeParameters_)setTakeParameterRead(parameter,true);engine_.updateMix(document_);status_="Automation take invalid; discard or stop recording";return;}
     if(kind==PluginEditKind::Value){eqTakeValues_[id]=value;engine_.setEqLiveParameter(target,value);}
@@ -201,6 +201,31 @@ void AppShell::captureEffectAutomation(std::size_t bus,std::size_t slot,PluginEd
     }
     setTakeParameterRead(id,pluginTake_->readsParameter(id));
 }
+IInstrument *AppShell::matchingEffectPlugin(std::size_t bus,std::size_t slot) {
+    if(!preparedDocument_ || bus>=preparedDocument_->mixer.size() || bus>=document_.mixer.size())return nullptr;
+    const auto &old=preparedDocument_->mixer[bus].effects;
+    const auto &current=document_.mixer[bus].effects;
+    if(slot>=old.size() || slot>=current.size())return nullptr;
+    const auto &expected=current[slot];
+    if(!expected.enabled || old[slot].id!=expected.id || old[slot].asset!=expected.asset ||
+       old[slot].index!=expected.index)return nullptr;
+    return engine_.effect(bus,slot);
+}
+void AppShell::rememberEffectTweak(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value,
+                                   std::uint64_t timestamp) {
+    if(!(value>=0. && value<=1.))return;
+    if(!timestamp)timestamp=pluginEditNow();
+    if(lastEffectTweak_ && timestamp<lastEffectTweak_->timestamp)return;
+    const auto *plugin=matchingEffectPlugin(bus,slot);
+    if(!plugin || !plugin->supportsParameterAutomation(parameter))return;
+    const auto &id=document_.mixer[bus].effects[slot].id;
+    if(lastEffectTweak_ && lastEffectTweak_->id==id && lastEffectTweak_->parameter==parameter) {
+        lastEffectTweak_->value=value;
+        lastEffectTweak_->timestamp=timestamp;
+        return;
+    }
+    lastEffectTweak_=EffectTweak{id,parameter,value,timestamp};
+}
 void AppShell::pluginAutomationTick(){
     auto drain=[&](IInstrument *plugin,bool recording,std::size_t channel=SIZE_MAX,std::size_t bus=SIZE_MAX,std::size_t slot=SIZE_MAX){
         if(!plugin)return;
@@ -211,7 +236,7 @@ void AppShell::pluginAutomationTick(){
                 const char *reason="Plugin edit history overflow. Reprepare MIDI input; existing recording is retained.";
                 auto invalidate=[&](AudioEngine &target,std::size_t index){if(target.pluginInputSourceMatches(index,source))target.invalidatePluginInputHistory(index,reason);};
                 invalidate(engine_,channel);
-                if(auditionChannel_==source.id)invalidate(auditionEngine_,0);
+                if(auditionChannel_==source.id)invalidate(auditionEngine_,auditionChannelIndex_);
                 if(midiAudioEngine_ && midiAudioTrack_==source.id)invalidate(*midiAudioEngine_,midiAudioChannel_);
                 midiError_=reason;status_=reason;
             }else status_="Plugin edit event queue overflow";
@@ -233,8 +258,10 @@ void AppShell::pluginAutomationTick(){
                 const bool closing=pluginLoopFinalizing_ && bus==pluginTakeBus_ && slot==pluginTakeSlot_;
                 // Isolated feedback may arrive after the plan has settled.
                 // Use the producer timestamp to exclude edits from its take.
-                if(!closing && event.timestampNs>effectFeedbackCutoff_[bus][slot])
+                if(!closing && event.timestampNs>effectFeedbackCutoff_[bus][slot]) {
                     engine_.rememberEffectManualParameter(bus,slot,event.parameter,event.value);
+                    rememberEffectTweak(bus,slot,event.parameter,event.value,event.timestampNs);
+                }
             }
             // Capture Begin before forwarding Value so the independent timeline
             // receiver observes the same Touch/Write ownership as the recorder.
@@ -304,7 +331,7 @@ void AppShell::finishPluginAutomationTake(bool keep){
         document_=std::move(next);history_.commit(before,document_);editCommitted_=true;
         refreshSaveState();
         if(pluginLoopPreview_){pluginLoopFinalizing_=true;pluginLoopPreview_->request(std::make_shared<const Document>(document_));}else preparedDocument_.reset();
-        recoveryWriter_.submit(document_,user_/"recovery.cwv");
+        recoveryWriter_.submit(document_,storageDirectory(StorageLocation::Recovery) / "recovery.cwv");
         status_="Automation take recorded; Undo removes the take";
     }catch(const std::exception &e){if(pluginLoopPreview_){pluginLoopFinalizing_=true;pluginLoopPreview_->restore(pluginLoopBaseline_);}status_=e.what();}
 }

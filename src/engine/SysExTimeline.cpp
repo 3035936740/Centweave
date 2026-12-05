@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/SysExTimeline.h"
+#include "core/ChannelSolo.h"
 #include "core/ClipSourceWindow.h"
 #include "core/MidiSysExData.h"
 #include "core/MidiSysExProject.h"
@@ -8,6 +9,8 @@
 #include <limits>
 namespace cw {
 bool hasScheduledSysEx(const Document &d){
+    if(std::ranges::none_of(d.patterns,[](const auto &pattern){return !pattern.midiSysEx.empty();}))return false;
+    if(auto projected=projectClipPlayback(d))return hasScheduledSysEx(*projected);
     const bool solo=std::any_of(d.channels.begin(),d.channels.end(),[](const auto &c){return c.solo;});
     for(const auto &clip:d.clips){
         if(clip.muted)continue;
@@ -15,10 +18,11 @@ bool hasScheduledSysEx(const Document &d){
         if(pattern==d.patterns.end() || pattern->midiSysEx.empty())continue;
         const auto window=clipSourceWindow(clip);
         for(const auto &event:pattern->midiSysEx){
+            if(!clip.includesChannel(event.channelId))continue;
             if(!beatDifferenceLess(beatDifference(event.at,clip.sourceOffset),window))continue;
             const auto &id=clip.channelId.empty()?event.channelId:clip.channelId;
             const auto channel=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==id;});
-            if(channel!=d.channels.end() && !channel->muted && (!solo || channel->solo))return true;
+            if(channel!=d.channels.end() && !channelMutedByMix(channel->muted, channel->solo, solo))return true;
         }
     }
     return false;
@@ -33,6 +37,7 @@ std::span<const std::size_t> SysExTimeline::history(std::size_t index,double pos
     return {c.source.data(),std::size_t(end-c.source.begin())};
 }
 SysExTimeline compileSysExTimeline(const Document &d,double rate,const std::function<void()> &cancel,SysExTimelineLimits limits){
+    if(auto projected=projectClipPlayback(d))return compileSysExTimeline(*projected,rate,cancel,limits);
     auto check=[&]{if(cancel)cancel();};check();validate(d);
     if(!std::isfinite(rate) || rate<8000 || rate>384000)throw std::invalid_argument("Invalid sample rate");
     if(limits.contexts>65536 || limits.historyEntries>1000000)throw std::invalid_argument("Invalid SysEx timeline limits");
@@ -50,9 +55,10 @@ SysExTimeline compileSysExTimeline(const Document &d,double rate,const std::func
         if(cycles>4096)throw std::runtime_error("Too many SysEx Clip repetitions");
         std::map<std::string,std::vector<const Pattern::SysExEvent *>> groups;
         for(const auto &e:p.midiSysEx){
-            check();const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
+            check();if(!clip.includesChannel(e.channelId))continue;
+            const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &v){return v.id==id;});
-            if(c->muted || (solo && !c->solo))continue;
+            if(channelMutedByMix(c->muted, c->solo, solo))continue;
             // Ignore events outside even the longest source window before allocating.
             if(beatDifferenceLess(beatDifference(e.at,clip.sourceOffset),longestWindow))groups[id].push_back(&e);
         }

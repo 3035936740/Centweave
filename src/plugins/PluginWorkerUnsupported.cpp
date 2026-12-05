@@ -13,6 +13,7 @@ struct PluginWorkerAudioClient::Impl {
     std::vector<PluginOutputBus> buses;
 };
 PluginWorkerAudioClient::Standby::Standby(const std::filesystem::path &,bool){unavailable();}
+void PluginWorkerAudioClient::Standby::loadForInsert(const std::filesystem::path &,double,const std::atomic<bool> &){unavailable();}
 bool PluginWorkerAudioClient::Standby::beginVst3Load(const std::filesystem::path &,double,int,const std::string &){return false;}
 PluginWorkerAudioClient::Result PluginWorkerAudioClient::Standby::pollVst3Load() noexcept{return Result::Failed;}
 PluginWorkerAudioClient::Standby::~Standby()=default;
@@ -30,6 +31,7 @@ std::uint32_t PluginWorkerAudioClient::workerProcessId() const {return 0;}
 std::vector<PluginParameter> PluginWorkerAudioClient::parameters() {unavailable();}
 double PluginWorkerAudioClient::setParameter(std::uint32_t, double) {unavailable();}
 std::vector<PluginParameter> PluginWorkerAudioClient::parameterSnapshot() const {return {};}
+std::vector<PluginParameter> PluginWorkerAudioClient::displayParameters(bool,const KeepHiddenPluginParameter &) {return {};}
 bool PluginWorkerAudioClient::requestParameter(std::uint32_t, double, std::uint64_t) {return false;}
 std::vector<MidiParameterValue> PluginWorkerAudioClient::pendingParameterValues() const {unavailable();}
 std::string PluginWorkerAudioClient::saveProjectState(bool,bool) {unavailable();}
@@ -40,6 +42,10 @@ void PluginWorkerAudioClient::loadProjectState(const std::string &) {unavailable
 void PluginWorkerAudioClient::stopRemoteProcessing() {}
 void PluginWorkerAudioClient::setOfflineRender(bool) {unavailable();}
 bool PluginWorkerAudioClient::configureProjectMidiSource(unsigned,bool) {unavailable();}
+PluginEditorOpenResult PluginWorkerAudioClient::requestEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}
+PluginEditorOpenResult PluginWorkerAudioClient::pollEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}
+std::string_view PluginWorkerAudioClient::editorOpenError() const noexcept {return {};}
+void PluginWorkerAudioClient::cancelEditorOpen() noexcept {}
 bool PluginWorkerAudioClient::showEditor() {return false;}
 void PluginWorkerAudioClient::hideEditor() {}
 void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t){unavailable();}
@@ -58,6 +64,8 @@ bool PluginWorkerAudioClient::parameterGestureActive(std::uint32_t) const {retur
 bool PluginWorkerAudioClient::supportsParameterAutomation(std::uint32_t) const {return false;}
 bool PluginWorkerAudioClient::supportsLivePitch() const {return false;}
 bool PluginWorkerAudioClient::usesGlobalPitchBendOnly() const {return false;}
+bool PluginWorkerAudioClient::usesSharedMidiPitchBend() const {return false;}
+bool PluginWorkerAudioClient::rasterToneNeedsPitchUpgrade() const {return false;}
 bool PluginWorkerAudioClient::supportsMpeMasterPitch() const {return false;}
 bool PluginWorkerAudioClient::reservesMpeDamperMembers() const {return false;}
 bool PluginWorkerAudioClient::reservesMpeSostenutoMembers() const {return false;}

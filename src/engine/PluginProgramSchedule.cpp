@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/PluginProgramSchedule.h"
+#include "core/ChannelSolo.h"
 #include "core/ClipSourceWindow.h"
 #include "engine/MidiPlayback.h"
 #include "engine/PluginProgramDispatch.h"
@@ -21,27 +22,30 @@ std::set<std::string> pluginProgramChannels(const Document &document,const Playb
         const auto pattern=std::find_if(document.patterns.begin(),document.patterns.end(),[&](const auto &p){return p.id==clip.patternId;});
         if(pattern==document.patterns.end())throw std::runtime_error("Program schedule pattern missing");
         for(const auto &state:pattern->pluginInputStates){
-            cancel.check();const auto &id=clip.channelId.empty()?state.channelId:clip.channelId;
+            cancel.check();if(!clip.includesChannel(state.channelId))continue;
+            const auto &id=clip.channelId.empty()?state.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c!=document.channels.end() && patternPluginInput(*pattern,clip,*c))result.insert(id);
         }
         for(const auto &e:pattern->masterExpression){
+            if(!clip.includesChannel(e.channelId))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c!=document.channels.end() && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);
         }
         for(const auto &e:pattern->masterPitch){
+            if(!clip.includesChannel(e.channelId))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c!=document.channels.end() && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);
         }
         if(clip.sourceOffset.value()>0){
             auto include=[&](const std::string &id){const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});if(c!=document.channels.end() && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);};
-            for(const auto &note:pattern->notes){cancel.check();if(note.velocity>0)include(clip.channelId.empty()?note.channelId:clip.channelId);}
-            for(const auto &event:pattern->midiControls){cancel.check();if(!event.consumed)include(clip.channelId.empty()?event.channelId:clip.channelId);}
+            for(const auto &note:pattern->notes){cancel.check();if(clip.includesChannel(note.channelId) && note.velocity>0)include(clip.channelId.empty()?note.channelId:clip.channelId);}
+            for(const auto &event:pattern->midiControls){cancel.check();if(clip.includesChannel(event.channelId) && !event.consumed)include(clip.channelId.empty()?event.channelId:clip.channelId);}
         }
         for(const auto &event:pattern->midiControls){
-            cancel.check();if(event.consumed)continue;
+            cancel.check();if(!clip.includesChannel(event.channelId) || event.consumed)continue;
             const auto &id=clip.channelId.empty()?event.channelId:clip.channelId;
             const auto channel=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             // CLAP raw MIDI controls need private DSP history even without a
@@ -53,10 +57,10 @@ std::set<std::string> pluginProgramChannels(const Document &document,const Playb
                 (event.kind==MidiControlKind::Controller && (channel->kind=="clap" || (channel->kind=="vst3" && pluginControllerNeedsHistory(event.controller))))))result.insert(id);
         }
         const auto sourceWindow=clipSourceWindow(clip);
-        for(const auto &e:pattern->midiSysEx){cancel.check();if(!beatDifferenceLess(beatDifference(e.at,clip.sourceOffset),sourceWindow))continue;
+        for(const auto &e:pattern->midiSysEx){cancel.check();if(!clip.includesChannel(e.channelId) || !beatDifferenceLess(beatDifference(e.at,clip.sourceOffset),sourceWindow))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
-            if(c!=document.channels.end() && !c->muted && (!solo || c->solo) && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);
+            if(c!=document.channels.end() && !channelMutedByMix(c->muted, c->solo, solo) && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);
         }
     }
     return result;
@@ -199,28 +203,32 @@ void compilePluginProgramSchedule(const Document &document,RenderPlan &plan,cons
         std::map<std::pair<std::size_t,unsigned>,std::vector<const MidiControlEvent *>> groups;
         for(const auto &e:pattern->midiControls){
             cancel.check();
-            if(e.consumed)continue;const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
+            if(!clip.includesChannel(e.channelId) || e.consumed)continue;const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c!=document.channels.end() && (c->kind=="clap" || c->kind=="vst3"))groups[{std::size_t(c-document.channels.begin()),e.midiChannel}].push_back(&e);
         }
         for(const auto &note:pattern->notes){
-            cancel.check();const auto &id=clip.channelId.empty()?note.channelId:clip.channelId;
+            cancel.check();if(!clip.includesChannel(note.channelId))continue;
+            const auto &id=clip.channelId.empty()?note.channelId:clip.channelId;
             if(note.velocity<=0 || !programChannels.contains(id))continue;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             groups.try_emplace({std::size_t(c-document.channels.begin()),note.midiChannel});
         }
         for(const auto &e:pattern->masterExpression){
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
+            if(!clip.includesChannel(e.channelId))continue;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c!=document.channels.end() && programChannels.contains(id))groups.try_emplace(std::pair{std::size_t(c-document.channels.begin()),e.midiChannel});
         }
         for(const auto &e:pattern->masterPitch){
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
+            if(!clip.includesChannel(e.channelId))continue;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c!=document.channels.end() && programChannels.contains(id))groups.try_emplace(std::pair{std::size_t(c-document.channels.begin()),e.midiChannel});
         }
         for(const auto &state:pattern->pluginInputStates){
             const auto &id=clip.channelId.empty()?state.channelId:clip.channelId;
+            if(!clip.includesChannel(state.channelId))continue;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
             if(c==document.channels.end())throw std::runtime_error("Initial plugin input target missing");
             const auto index=std::size_t(c-document.channels.begin());
@@ -234,15 +242,16 @@ void compilePluginProgramSchedule(const Document &document,RenderPlan &plan,cons
         for(const auto &[group,events]:groups){
             if(!programChannels.contains(document.channels[group.first].id))continue;
             const auto &channel=document.channels[group.first];
-            const auto [history,created]=histories.try_emplace({pattern->id,channel.id,group.second,!clip.channelId.empty()},plan.pluginProgramHistories.size());
+            const bool redirect = !clip.channelScoped && !clip.channelId.empty();
+            const auto [history,created]=histories.try_emplace({pattern->id,channel.id,group.second,redirect},plan.pluginProgramHistories.size());
             if(created){
                 RenderPlan::PluginProgramHistory h;h.channel=group.first;h.midiChannel=group.second;h.patternId=pattern->id;h.captureId=pattern->midiCaptureId;
                 for(const auto *event:events){cancel.check();h.events.push_back(*event);}
                 if(const auto *state=patternPluginInput(*pattern,clip,channel)){
-                    const auto [input,fresh]=inputs.try_emplace({pattern->id,channel.id,!clip.channelId.empty()});
+                    const auto [input,fresh]=inputs.try_emplace({pattern->id,channel.id,redirect});
                     if(fresh){
                         auto value=std::make_shared<RenderPlan::PluginProgramInput>();value->state=*state;value->state.channelId=channel.id;
-                        for(const auto &event:pattern->midiControls){cancel.check();if(!event.consumed && (clip.channelId.empty()?event.channelId:clip.channelId)==channel.id)value->events.push_back(event);}
+                        for(const auto &event:pattern->midiControls){cancel.check();if(clip.includesChannel(event.channelId) && !event.consumed && (clip.channelId.empty()?event.channelId:clip.channelId)==channel.id)value->events.push_back(event);}
                         input->second=std::move(value);
                     }
                     h.input=input->second;

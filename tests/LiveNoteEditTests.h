@@ -67,13 +67,21 @@ inline void liveNoteEditTests(const std::filesystem::path &out,const std::filesy
         auto restored=moved;check(a->queuePlaybackUpdate(muted,restored),"Clip restore rejected");render(*a,256);check(a->instrument(0)->logicalVoices()==1 && a->instrument(1)->logicalVoices()==1,"Clip restore did not seek both voices");
         auto outOfBand=restored;outOfBand.patterns[0].notes[0].pitch.value=28160;check(a->queuePlaybackUpdate(restored,outOfBand),"Out-of-band model rejected");render(*a,256);check(a->instrument(1)->logicalVoices()==0 && a->instrument(0)->logicalVoices()==1,"Out-of-band pitch silently clamped or affected partner");
     });
-    test("Initial-pitch-only CLAP locally retriggers; isolated live-pitch metadata matches",[&]{
+    test("Shared MIDI CLAP live edits preserve the voice and retain playable pitch",[&]{
         const auto fixture=std::filesystem::path(CW_EXPRESSION_STATE_TEST_PATH);
         for(bool isolated:{false,true}){
             auto d=base();d.channels[0].kind="clap";d.channels[0].asset=pathToUtf8(fixture);d.patterns[0].notes.resize(1);
-            const auto worker=isolated?std::filesystem::path(CW_APP_PATH):std::filesystem::path{};auto a=std::make_unique<AudioEngine>(),b=std::make_unique<AudioEngine>();a->prepare(d,out,48000,true,worker);b->prepare(d,out,48000,true,worker);check(!a->instrument(0)->supportsLivePitch(),"Plain MIDI falsely advertised live tuning");compare(*a,*b,12000);
-            auto after=d;after.patterns[0].notes[0].pitch.value=880;const auto id=idAt(d,440);b->instrument(0)->noteOff(id);check(b->instrument(0)->noteOn(id,880,.5),"Fallback reference trigger failed");
-            check(a->queuePlaybackUpdate(d,after),"Initial pitch fallback rejected");compare(*a,*b,512);check(a->position()==12512 && a->instrument(0)->logicalVoices()==1 && !a->takePluginProcessingError(),"Fallback stopped playback or lost voice");
+            const auto worker=isolated?std::filesystem::path(CW_APP_PATH):std::filesystem::path{};
+            auto a=std::make_unique<AudioEngine>(),b=std::make_unique<AudioEngine>();
+            a->prepare(d,out,48000,true,worker);b->prepare(d,out,48000,true,worker);
+            check(a->instrument(0)->usesSharedMidiPitchBend() && a->instrument(0)->supportsLivePitch(),"Shared MIDI live pitch missing");
+            compare(*a,*b,12000);
+            auto after=d;after.patterns[0].notes[0].pitch.value=440*std::exp2(50./1200);
+            b->instrument(0)->setPitch(idAt(d,440),after.patterns[0].notes[0].pitch.value);
+            check(a->queuePlaybackUpdate(d,after),"Playable live MIDI bend rejected");compare(*a,*b,512);
+            auto outside=after;outside.patterns[0].notes[0].pitch.value=880;
+            check(a->queuePlaybackUpdate(after,outside),"Out-of-range pitch edit did not reach playback");compare(*a,*b,512);
+            check(a->position()==13024 && a->instrument(0)->logicalVoices()==1 && !a->takePluginProcessingError(),"Shared MIDI edit stopped playback or lost the voice");
         }
     });
     test("128 expressed CLAP voices can all move at once without exhausting event storage",[&]{

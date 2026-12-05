@@ -1455,7 +1455,9 @@ std::unique_ptr<OrdinaryVst3RestartOpening> prepareOrdinaryVst3RestartOpeningAud
                                 if(event.expression==1){
                                     state.pressure=event.expressionValue;
                                     state.pressureFrame=event.expressionFrame;
-                                }else if(event.expression){
+                                }else if(event.expression==3){
+                                    state.volume=event.expressionValue;
+                                }else if(event.expression==2){
                                     state.brightness=event.expressionValue;
                                     state.brightnessFrame=event.expressionFrame;
                                 }else{

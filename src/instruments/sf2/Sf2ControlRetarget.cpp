@@ -22,6 +22,7 @@ void Sf2Instrument::retargetSlot(std::size_t i,std::span<const std::uint8_t> sta
     slot.brightness=combineExpression(slot.brightnessFrame>=brightnessReset?slot.authoredBrightness:-1,int(state[9])-1,true);
     const double cents=1200*std::log2(slot.hz/standardHz(slot.key)),coarse=std::clamp(std::round(cents/100),-120.,120.);
     if(cw_fluid_retarget_midi_state(synth_,int(i),state.data()+12,state.size()-12,float(coarse),float(cents-coarse*100),slot.pressure,slot.brightness)!=FLUID_OK)controllerError_=true;
+    else {applyTone(int(i));if(slot.noteVolume!=1.)applyNoteVolume(i);}
 }
 void Sf2Instrument::retargetSlotFromController(std::size_t i) noexcept {
     const auto &c=controllers_[slots_[i].state];retargetScratch_[5]=std::uint8_t(c.masterPressure+1);retargetScratch_[9]=std::uint8_t(c.masterBrightness+1);retargetScratch_[4]=(retargetScratch_[5] || retargetScratch_[9])?2:1;if(cw_fluid_read_midi_state(synth_,128+int(slots_[i].state),retargetScratch_.data()+12,retargetScratch_.size()-12)!=FLUID_OK){controllerError_=true;return;}retargetSlot(i,retargetScratch_,c.pressureReset,c.brightnessReset);

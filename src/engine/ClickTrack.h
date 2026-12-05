@@ -74,7 +74,7 @@ class ClickTrack {
         auto initial = meterAt(d, 0);
         meters_.push_back({0, initial.numerator, initial.denominator});
         for (const auto &m : d.markers)
-            if (m.type == "meter" && m.at.value() > 0)
+            if (m.type == "meter" && m.arrangementGlobal() && m.at.value() > 0)
                 meters_.push_back({m.at.value(), m.numerator, m.denominator});
         std::stable_sort(meters_.begin(), meters_.end(),
                          [](const auto &a, const auto &b) { return a.start < b.start; });
@@ -122,9 +122,9 @@ class CountIn {
             reset();
             return;
         }
-        if (!std::isfinite(rate) || rate <= 0 || !std::isfinite(bpm) || bpm < 10 || bpm > 1000 ||
-            bars < 0 || bars > 2 || numerator < 1 || numerator > 32 || denominator < 1 ||
-            denominator > 64)
+        if (!std::isfinite(rate) || rate <= 0 || !std::isfinite(bpm) || bpm < Document::minBpm || bpm > Document::maxBpm ||
+            bars < 0 || bars > 2 || numerator < 1 || numerator > Marker::maxMeterNumerator ||
+            denominator < 1 || denominator > Marker::maxMeterDenominator)
             throw std::invalid_argument("Invalid count-in settings");
         step_ = rate * 60 / bpm * 4 / denominator;
         numerator_ = numerator;

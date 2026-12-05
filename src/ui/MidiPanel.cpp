@@ -9,6 +9,8 @@
 #include "platform/windows/WinMidiShortInput.h"
 #endif
 #include <cstdio>
+#include <cstdlib>
+#include <chrono>
 #include <fstream>
 #include <iomanip>
 #include <cmath>
@@ -17,6 +19,17 @@
 #include <utility>
 namespace cw {
 namespace {
+std::ofstream &midiAuditionTrace(){
+    static auto trace=[]{
+        const auto *path=std::getenv("CENTWEAVE_MIDI_AUDITION_TRACE");
+        return path && *path?std::ofstream(pathFromUtf8(path),std::ios::app):std::ofstream{};
+    }();
+    return trace;
+}
+std::int64_t traceTimeMs(){
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 int refreshedMidiSelection(const std::vector<MidiDevice> &previous,int index,
                            const std::vector<MidiDevice> &current,bool firstEnumeration) {
     if(firstEnumeration)return current.empty()?-1:0;
@@ -209,11 +222,35 @@ void AppShell::drainMidiInput(MidiDrain mode){
     };
     auto system=[&]{if(!midiPendingSysEx_){midiPendingSysEx_=midiInput_->popSysEx();
         if(midiPendingSysEx_)appendMidiSysExToInbox(*midiPendingSysEx_);}};
+    const auto shortMessage=[&]{
+        if(midiPendingShort_)return;
+        midiPendingShort_=midiInput_->popStamped();
+        if(!midiPendingShort_)return;
+        const auto key=decodeMidi(midiPendingShort_->packed);
+        if(!key)return;
+        if(auto &trace=midiAuditionTrace();trace.is_open())
+            trace<<"midi,"<<traceTimeMs()<<','<<midiPendingShort_->timestampNs<<','<<midiPendingShort_->inputOrder
+                 <<','<<key->status<<','<<key->key<<','<<key->value<<','<<midiPendingShort_->audioRouted<<'\n';
+        const auto channel=std::uint16_t(1u<<(key->status&15));
+        switch(key->status&240){
+        case 144:
+            if(key->value){midiPressedChannels_[key->key]|=channel;break;}
+            [[fallthrough]];
+        case 128:
+            midiPressedChannels_[key->key]&=~channel;
+            break;
+        case 176:
+            if(key->key==120 || key->key==123 || key->key>=124)
+                for(auto &pressed:midiPressedChannels_)pressed&=~channel;
+            break;
+        }
+    };
     for(unsigned i=0;i<512;++i){
-        if(!midiPendingShort_)midiPendingShort_=midiInput_->popStamped();system();
+        shortMessage();
+        system();
         // Admission is shared by both producers. After observing either head,
         // recheck the missing head: an older message may have just been published.
-        if(!midiPendingShort_ && midiPendingSysEx_)midiPendingShort_=midiInput_->popStamped();
+        if(midiPendingSysEx_)shortMessage();
         if(!midiPendingSysEx_ && midiPendingShort_)system();
         if(!midiPendingShort_ && !midiPendingSysEx_)break;
         if(midiPendingSysEx_ && (!midiPendingShort_ || midiPendingSysEx_->inputOrder<midiPendingShort_->inputOrder)){
@@ -270,6 +307,10 @@ void AppShell::drainMidiInput(MidiDrain mode){
     }
     collectMidiSysExErrors();
 }
+bool AppShell::hasPluginInputHistory(const Channel &source) {
+    return !pluginInputDeviceHistory(midiControlInput_,midiInputOwner(source.id)).empty() ||
+        bool(midiInputHistory_.get(source,base_,midiControlInput_.generation()));
+}
 void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel) {
     if(midiHistoryQuarantined_)return;
     auto *instrument=engine.instrument(channel);if(!instrument)return;
@@ -311,7 +352,7 @@ bool AppShell::retainMidiInputHistory(MidiDrain mode){
     AudioEngine *engine=nullptr;std::size_t channel=0;MiniaudioBackend *device=nullptr;
     if(midiAudioEngine_ && midiAudioTrack_==source.id){engine=midiAudioEngine_;channel=midiAudioChannel_;device=engine==&engine_?device_.get():auditionDevice_.get();}
     else if((playing_ || enginePreviewing_) && engine_.pluginInputSourceMatches(channelIndex_,source)){engine=&engine_;channel=channelIndex_;device=device_.get();}
-    else if(auditioning_ && auditionChannel_==source.id){engine=&auditionEngine_;device=auditionDevice_.get();}
+    else if(auditioning_ && auditionChannel_==source.id){engine=&auditionEngine_;channel=auditionChannelIndex_;device=auditionDevice_.get();}
     if(!engine || !engine->pluginInputSourceMatches(channel,source) || !engine->pluginInputParameterEpoch(channel))return true;
     midiRouteChanging_=true;struct EndCapture {bool &flag;~EndCapture(){flag=false;}}endCapture{midiRouteChanging_};
     const bool wasRunning=device && device->running();
@@ -359,17 +400,20 @@ void AppShell::detachMidiAudio(bool drain,MidiDrain mode) {
     ++midiAudioEpoch_;midiRouteChanging_=false;
 }
 void AppShell::refreshMidiAudio(){
-    if(!midiInput_ || midiRouteChanging_ || pluginFailure_ || latencyProbe_ || recordingOpen_ || (midiTake_ && engine_.countInRemaining()))return;
+    if (document_.channels.empty()) return;
+    if(!midiInput_ || midiRouteChanging_ || pluginFailure_ || latencyProbe_ || recordingOpen_ || rollPreview_ ||
+       (midiTake_ && engine_.countInRemaining()))return;
     if(!midiAudioEngine_ && midiPerformance_.voices())return; // Finish a legacy fallback key before switching its ownership.
     const bool main=playing_ || (enginePreviewing_ && !paused_);
     if(!main && auditioning_ && auditionChannel_.empty())return; // Browser preview remains audible until a key arrives.
     std::array<double,128> keys{};
     for(unsigned key=0;key<128;++key)keys[key]=document_.tuning.keyboardMapping?mappedKeyHz(document_.tuning,int(key)).value_or(0):standardHz(key)*document_.referenceHz/440;
-    auto &engine=main?engine_:auditionEngine_;const auto channel=main?channelIndex_:0;
+    auto &engine=main?engine_:auditionEngine_;auto channel=main?channelIndex_:auditionChannelIndex_;
     const auto &track=document_.channels[channelIndex_].id;
     if(midiAudioEngine_==&engine && midiAudioTrack_==track && midiAudioChannel_==channel && midiAudioKeys_==keys && midiAudioGeneration_==engine.playbackGeneration())return;
     releaseMidiNotes();
     prepareKeyboardAudition();
+    channel=keyboardChannel_;
     auto *device=main?device_.get():auditionDevice_.get();
     if(device && !device->stop())throw std::runtime_error("Audio stop failed; check device connection.");
     try{
@@ -397,10 +441,13 @@ void AppShell::releaseMidiNotes(bool resetControllers) {
     if(resetControllers && midiTake_ && midiTake_->recordsIndependentExpression())
         for(unsigned source=0;source<16;++source)for(bool brightness:{false,true})
             if(midiPerformance_.masterExpression(source,brightness))knownMaster[brightness]|=1u<<source;
-    if(resetControllers)midiPerformance_.panic(sink);else midiPerformance_.releaseNotes(sink);
+    if(resetControllers){
+        midiPerformance_.panic(sink);
+        midiPressedChannels_.fill(0);
+    }else midiPerformance_.releaseNotes(sink);
     if(resetControllers){
         auto next=midiControlInput_.panicHistory(midiInputOwner("*"));auto staged=midiInputHistory_.copyHistories();
-        const auto main=playing_ || (enginePreviewing_ && !paused_);auto &engine=main?engine_:auditionEngine_;const auto channel=main?channelIndex_:0;
+        const auto main=playing_ || (enginePreviewing_ && !paused_);auto &engine=main?engine_:auditionEngine_;const auto channel=main?channelIndex_:auditionChannelIndex_;
         auto *device=main?device_.get():auditionDevice_.get();const bool running=device && device->running();
         if(running && !device->stop())throw std::runtime_error("Audio stop failed; check device connection.");
         try{
@@ -451,7 +498,8 @@ void AppShell::releaseMidiNotes(bool resetControllers) {
 void AppShell::handleMidi(std::uint32_t packed,std::uint64_t timestampNs,bool audioRouted,std::uint64_t inputOrder,
                           bool capture,std::optional<std::int64_t> resolvedFrame) {
     auto message = decodeMidi(packed);
-    if (!message || latencyProbe_ || recordingOpen_ || (midiTake_ && engine_.countInRemaining()))
+    if (!message || (!midiExpressionInput_ && message->isExpressionController()) || document_.channels.empty() || latencyProbe_ || recordingOpen_ || (rollPreview_ && !auditioning_) ||
+        (midiTake_ && engine_.countInRemaining()))
         return;
     const auto &channel = document_.channels[channelIndex_];
     const bool main = playing_ || (enginePreviewing_ && !paused_);
@@ -506,6 +554,8 @@ void AppShell::handleMidi(std::uint32_t packed,std::uint64_t timestampNs,bool au
             }
             midiLastHz_ = *hz*std::exp2(action.pitchCents/1200);
             midiLastKey_ = action.key;
+            midiLastChannel_ = action.sourceChannel;
+            midiLastVelocity_ = message->value;
             if (!device_ && !headlessAudio_)
                 throw std::runtime_error("No audio device. WAV export is available.");
             keyboardOff();
@@ -576,6 +626,8 @@ void AppShell::handleMidi(std::uint32_t packed,std::uint64_t timestampNs,bool au
     }
 }
 void AppShell::midiTick() {
+    if(std::exchange(startupMidiPending_,false) && !midiInput_)connectStartupMidi();
+    if (document_.channels.empty()) {drainMidiInput(MidiDrain::Poll);return;}
     try {
     if (midiTake_ && (document_.channels[channelIndex_].id != midiTake_->channel() ||
                       ((midiLoop_?engine_.capturePosition():engine_.position()) >= midiRecordFrame_ &&
@@ -587,6 +639,18 @@ void AppShell::midiTick() {
     if(midiTake_ && midiLoop_ && midiRecordingBeat()>=midiLoop_->limit(midiTake_->origin()))finishMidiRecording(true);
     if (!midiInput_){updateMidiLoopPlayback();return;}
         drainMidiInput(MidiDrain::Poll);
+        if(auto &trace=midiAuditionTrace();trace.is_open()){
+            const auto &source=document_.channels[channelIndex_];
+            const auto &audibleEngine=midiMain_?engine_:auditionEngine_;
+            const auto channelPeak=audibleEngine.channelPeak(midiChannel_);
+            const auto masterPeak=audibleEngine.peak();
+            const auto held=std::ranges::count_if(midiPressedChannels_,[](auto keys){return keys!=0;});
+            if(held || channelPeak>.0001f || masterPeak>.0001f)
+                trace<<"level,"<<traceTimeMs()<<','<<held<<','<<midiLastKey_<<','<<midiLastVelocity_
+                     <<','<<channelPeak<<','<<audibleEngine.busPeak(std::size_t(source.mixer))<<','<<masterPeak
+                     <<','<<source.gain<<','<<document_.masterGain<<','<<midiMain_<<'\n';
+            trace.flush();
+        }
         const auto inputSound=midiAudioEngine_?midiAudioEngine_->liveProgramInputStatus():std::nullopt;
         if(inputSound && inputSound->failed)
             midiError_=inputSound->reason.empty()?"Input sound failed. Keep the take and repair MIDI events.":inputSound->reason;
@@ -599,6 +663,8 @@ void AppShell::midiTick() {
         if (midiOutputFailed_)
             throw std::runtime_error("MIDI audition queue overflow");
     } catch (const std::exception &e) {
+        if(auto &trace=midiAuditionTrace();trace.is_open())
+            trace<<"error,"<<traceTimeMs()<<','<<e.what()<<std::endl;
         // Preserve accepted driver copies before destroying a faulted port. A
         // timestamp/history error may still reject later bytes, but must not
         // discard the take that was already captured.
@@ -613,6 +679,7 @@ void AppShell::midiTick() {
             collectMidiSysExErrors();
         }catch(const std::exception &error){midiSysExError_=error.what();}
         midiInput_.reset();
+        midiPressedChannels_.fill(0);
         midiPendingPort_=nullptr;midiPendingShort_.reset();midiPendingSysEx_.reset();
         midiClockWaitUntil_={};
         midiConnectedName_.clear();
@@ -629,15 +696,56 @@ void AppShell::midiTick() {
             midiHistoryQuarantined_=true;midiPerformance_.resetInput([](MidiAction){});preparedDocument_.reset();
             if(repairTake && !midiTake_){
                 midiEventError_=failedInput->reason.empty()?e.what():failedInput->reason;
-                pluginFailure_=true;nativeMidiFailure_=true;midiEventsOpen_=true;midiError_.clear();
+                pluginFailure_=true;nativeMidiFailure_=true;showPanel("midi-events",midiEventsOpen_);midiError_.clear();
                 status_="MIDI take kept. Repair the events and retry playback.";
             }
         }
     }
 }
 void AppShell::openMidiPanel() {
-    midiPanelOpen_=true;
-    refreshMidiDevices();
+    openBasicSettings(SettingsSection::Midi);
+}
+void AppShell::prepareMidiSettings() {
+    try {
+        refreshMidiDevices();
+    } catch (const std::exception &e) {
+        midiError_ = e.what();
+    }
+}
+void AppShell::connectStartupMidi(){
+    try{
+        refreshMidiDevices();
+        const auto *traceName=std::getenv("CENTWEAVE_MIDI_AUDITION_DEVICE");
+        if(traceName && *traceName && midiAuditionTrace().is_open()){
+            const auto port=std::ranges::find(midiDevices_,std::string_view(traceName),&MidiDevice::name);
+            if(port==midiDevices_.end())throw std::runtime_error("Requested MIDI trace input was not found");
+            midiDeviceIndex_=int(port-midiDevices_.begin());
+        }else if(!midiPreferredInput_.empty()){
+            const auto port=std::ranges::find_if(midiDevices_,[&](const MidiDevice &candidate){
+                return midiRecordingProfileKey(candidate.name,candidate.deviceInterface)==midiPreferredInput_;
+            });
+            if(port==midiDevices_.end())return;
+            midiDeviceIndex_=int(port-midiDevices_.begin());
+        }
+        if(midiDeviceIndex_>=0)connectMidiDevice(midiDevices_[std::size_t(midiDeviceIndex_)]);
+    }catch(const std::exception &error){
+        midiError_=error.what();
+        if(auto &trace=midiAuditionTrace();trace.is_open())
+            trace<<"error,"<<traceTimeMs()<<','<<error.what()<<std::endl;
+    }
+}
+void AppShell::connectMidiDevice(const MidiDevice &device){
+    const auto preferred=midiRecordingProfileKey(device.name,device.deviceInterface);
+#ifdef _WIN32
+    auto input=std::make_unique<MidiInputPort>(device);
+#else
+    auto input=std::make_unique<MidiInputPort>(device.id);
+#endif
+    replaceMidiInput(std::move(input),device.name,device.deviceInterface);
+    if(preferred.find_first_of("\r\n")==std::string::npos && midiPreferredInput_!=preferred){
+        midiPreferredInput_=preferred;
+        savePreferences();
+    }
 }
 void AppShell::refreshMidiDevices() {
 #ifdef _WIN32
@@ -691,7 +799,8 @@ void AppShell::replaceMidiInput(std::unique_ptr<MidiInputPort> input,std::string
     const auto attach=[&]{
         if(midiInput_){refreshMidiAudio();return;}
         // A disconnected virtual keyboard still needs the inherited controls.
-        const bool main=playing_ || (enginePreviewing_ && !paused_);auto &target=main?engine_:auditionEngine_;const auto channel=main?channelIndex_:0;
+        if (document_.channels.empty()) return;
+        const bool main=playing_ || (enginePreviewing_ && !paused_);auto &target=main?engine_:auditionEngine_;const auto channel=main?channelIndex_:auditionChannelIndex_;
         if(!target.pluginInputSourceMatches(channel,document_.channels[channelIndex_]))return;
         auto *device=main?device_.get():auditionDevice_.get();const bool running=device && device->running();
         if(running && !device->stop())throw std::runtime_error("Audio stop failed; check device connection.");
@@ -709,6 +818,11 @@ void AppShell::replaceMidiInput(std::unique_ptr<MidiInputPort> input,std::string
         std::rethrow_exception(failure);
     }
     midiLastHz_=0;
+    midiPressedChannels_.fill(0);
+    if(auto &trace=midiAuditionTrace();trace.is_open()){
+        trace<<"port,"<<traceTimeMs()<<','<<midiConnectedName_<<','<<(midiExpressionInput_?"expression-on":"expression-off")<<'\n';
+        trace.flush();
+    }
     if(previousInput){
         // Close only after commit so a failed attach can restore a working port.
         // This is the raw inbox, outside any take or new device control history.
@@ -720,203 +834,230 @@ void AppShell::replaceMidiInput(std::unique_ptr<MidiInputPort> input,std::string
     }
 }
 void AppShell::midiPanel() {
-    bool measuring=false;
 #ifdef _WIN32
     if(midiLoopbackFuture_.valid() && midiLoopbackFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){
         try{midiLoopbackTiming_=midiLoopbackFuture_.get();}
         catch(const std::exception &e){midiError_=e.what();}
     }
-    measuring=midiLoopbackFuture_.valid();
 #endif
     auto f = dialog("midi", L("MIDI input"), midiPanelOpen_, 480);
-    if (f) {
-        const auto &t = g().theme();
-        if (midiDevices_.empty())
-            f->warning(L("No MIDI input devices found"));
-        const auto names=midiPortLabels(midiDevices_);
-        f->pushDisabled(measuring);
-        if(!names.empty())f->combo(L("Input device"),midiDeviceIndex_,names);
-        if(f->button(L("Refresh devices")))refreshMidiDevices();
-        f->popDisabled();
-        f->pushDisabled(measuring || midiDeviceIndex_ < 0 || midiDeviceIndex_ >= int(midiDevices_.size()));
-        if (f->button(L("Connect MIDI"), gui::ButtonStyle::Accent)) {
-            try {
-                const auto &device=midiDevices_[std::size_t(midiDeviceIndex_)];
-#ifdef _WIN32
-                auto input = std::make_unique<MidiInputPort>(device);
-#else
-                auto input = std::make_unique<MidiInputPort>(device.id);
-#endif
-                replaceMidiInput(std::move(input),device.name,device.deviceInterface);
-            } catch (const std::exception &e) {
-                midiError_ = e.what();
-            }
-        }
-        f->popDisabled();
-        f->sameLine();
-        if (f->button(L("Disconnect MIDI"))) {
-            try{replaceMidiInput(nullptr);}catch(const std::exception &e){midiError_=e.what();status_=midiError_;}
-        }
-        f->sameLine();
-        if (f->button(L("MIDI Panic"))) {
-            try{releaseMidiNotes(true);}catch(const std::exception &e){midiError_=e.what();status_=midiError_;}
-        }
-        f->separator();
-        if (!midiConnectedName_.empty())
-            f->valueRow(L("Connected"), midiConnectedName_);
-        if(midiHistoryQuarantined_)f->dim(L("Input disconnected for repair. Reconnect to start a new input session."));
-#ifdef _WIN32
-        if(!names.empty()){
-            auto inputs=names;
-            inputs.insert(inputs.begin(),L("Select a return input"));
-            auto selected=midiLoopbackInputIndex_+1;
-            f->pushDisabled(measuring);
-            if(f->combo(L("MIDI loopback input"),selected,inputs)){
-                midiLoopbackInputIndex_=selected-1;
-                midiLoopbackTiming_.reset();
-            }
-            f->popDisabled();
-        }
-        if(!midiLoopbackOutputs_.empty()){
-            const auto outputs=midiPortLabels(midiLoopbackOutputs_);
-            f->pushDisabled(measuring);
-            if(f->combo(L("MIDI loopback output"),midiLoopbackOutputIndex_,outputs))midiLoopbackTiming_.reset();
-            f->popDisabled();
-            f->wrapped(L("Connect DIN MIDI OUT to DIN MIDI IN and select both loopback ports. If your keyboard only has MIDI OUT, use another MIDI interface for the return."));
-            if(midiLoopbackInputIndex_>=0 && midiLoopbackInputIndex_<int(midiDevices_.size()) &&
-               midiLoopbackInputConflicts(midiDevices_[std::size_t(midiLoopbackInputIndex_)]))
-                f->warning(L("Select a separate loopback input from the connected playing port."));
-            f->pushDisabled(!canMeasureMidiLoopback());
-            if(f->button(L("Measure MIDI round trip"))){
-                midiLoopbackTiming_.reset();midiError_.clear();
-                const auto &input=midiDevices_[std::size_t(midiLoopbackInputIndex_)];
-                const auto &output=midiLoopbackOutputs_[std::size_t(midiLoopbackOutputIndex_)];
-                try{midiLoopbackFuture_=std::async(std::launch::async,measureMidiLoopback,input,output);}
-                catch(const std::exception &e){midiError_=e.what();}
-            }
-            f->popDisabled();
-            if (midiLoopbackFuture_.valid()) {
-                f->dim(L("Measuring MIDI round trip..."));
-                g().requestRedraw(.05);
-            }
-            if(midiLoopbackTiming_){
-                char text[64];
-                std::snprintf(text,sizeof(text),"%.2f ms",midiLoopbackTiming_->medianMs);
-                f->valueRow(L("MIDI round-trip median"),text);
-                std::snprintf(text,sizeof(text),"%.2f ms",midiLoopbackTiming_->spreadMs);
-                f->valueRow(L("MIDI round-trip spread"),text);
-                f->wrapped(L("This measurement includes MIDI output and cable delay. Enter the input delay separately."));
-            }
-        }
-#endif
-        const auto [profileDevice,profileInterface]=midiOffsetProfile();
-        const bool ambiguous=!profileDevice.empty() && midiRecordingProfileKey(profileDevice,profileInterface).empty();
-        if(!profileDevice.empty()){
-            auto label=profileDevice;
-#ifdef _WIN32
-            if(midiLoopbackInputIndex_>=0 && midiLoopbackInputIndex_<int(names.size()))
-                label=names[std::size_t(midiLoopbackInputIndex_)];
-#endif
-            f->valueRow(L("MIDI offset profile"),label);
-        }
-        if(ambiguous)f->warning(L("These MIDI input ports have the same identity. Recording offset is disabled for them."));
-        auto advance=midiRecordingAdvance(profileDevice,profileInterface);
-        f->pushDisabled(measuring || bool(midiTake_) || profileDevice.empty() || ambiguous);
-        if(f->integer(L("MIDI recording advance (ms)"),advance,-midiRecordingAdvanceLimitMs_,midiRecordingAdvanceLimitMs_)){
-            try{saveMidiRecordingAdvance(std::string(profileDevice),advance,profileInterface);}catch(const std::exception &e){midiError_=e.what();}
-        }
-        f->popDisabled();
-        f->wrapped(L("Enter the measured MIDI delay. Positive values place recorded events earlier; negative values place them later. Audition timing stays the same."));
-        f->valueRow(L("Target track"), document_.channels[channelIndex_].name);
-        f->valueRow(L("Held MIDI keys"), std::to_string(midiPerformance_.voices()));
-        f->valueRow(L("Input note capacity"),std::to_string(MidiPerformance::voiceCapacity()));
-        f->valueRow(L("Rejected input notes"),std::to_string(midiPerformance_.rejectedNoteOns()));
-        if(midiPerformance_.rejectedNoteOns())
-            f->wrapped(L("Input note capacity exceeded. Rejected notes were not played or recorded; release the pedal or use Panic. Reconnect to clear this counter."),t.red);
-        f->valueRow(L("Received SysEx messages"),std::to_string(midiSysExInbox_.messages().size())+" / 64");
-        f->pushDisabled(midiSysExInbox_.messages().empty());
-        if(f->button(L("Save received SysEx"))){
-            auto snapshot=std::make_shared<MidiSysExInbox>(midiSysExInbox_);
-            requestFile(FileDialogKind::SysExSave,[this,snapshot](const auto &path){
-                try{snapshot->save(path);status_="Received SysEx saved; raw bytes only, without timing";}
-                catch(const std::exception &e){midiSysExError_=e.what();}
-            });
-        }
-        f->popDisabled();
-        f->sameLine();
-        f->pushDisabled(midiSysExInbox_.messages().empty() && midiSysExError_.empty() && !midiSysExInputErrors_);
-        if(f->button(L("Clear received SysEx"))){
-            midiSysExInbox_.clear();midiSysExError_.clear();midiSysExInputErrors_=0;
-        }
-        f->popDisabled();
-        if(!midiSysExError_.empty())f->text(L(midiSysExError_.c_str()),t.red);
-        constexpr std::pair<unsigned,const char *> inputDiagnostics[]={
-            {SysExMalformed,"Incomplete or malformed SysEx rejected."},
-            {SysExTooLarge,"SysEx message exceeded 16384 bytes and was rejected."},
-            {SysExOverflow,"SysEx input queue filled. Incoming messages were lost."},
-            {SysExDriverError,"MIDI driver interrupted SysEx reception."},
-            {SysExConcurrentProducer,"Concurrent MIDI callbacks interrupted SysEx reception."},
-            {SysExInvalidTimestamp,"Invalid SysEx timestamp. Complete packets may still be saved as raw SysEx."}
-        };
-        for(const auto &[flag,message]:inputDiagnostics)
-            if(midiSysExInputErrors_&flag)f->wrapped(L(message),t.red);
-        f->dim(L("Session inbox is separate from the MIDI take; save .syx before closing."));
-        f->valueRow(L("MPE lower zone members"), std::to_string(midiPerformance_.lowerZoneMembers()));
-        f->valueRow(L("MPE upper zone members"), std::to_string(midiPerformance_.upperZoneMembers()));
-        if (midiInput_) {
-            if (midiLastHz_ > 0) {
-                char text[64];
-                std::snprintf(text, sizeof(text), "%u / %.6f Hz", midiLastKey_, midiLastHz_);
-                f->valueRow(L("Last MIDI note"), text);
-            } else {
-                f->valueRow(L("Last MIDI note"), L("Waiting for a note"));
-            }
-        }
-        if(midiAudioEngine_){
-            const auto timing=midiAudioEngine_->midiInputTiming();
-            f->separator();
-            f->valueRow(L("MIDI received"),std::to_string(timing.received));
-            f->valueRow(L("MIDI dispatched"),std::to_string(timing.dispatched));
-            f->valueRow(L("Rejected audition notes"),std::to_string(timing.rejectedNotes));
-            if(timing.rejectedNotes)f->wrapped(L("Instrument rejected audition notes. Check its pitch range, voice capacity or preparation deadline. Recording keeps the input notes."),t.red);
-            f->valueRow(L("Late MIDI events"),std::to_string(timing.late));
-            char text[64];std::snprintf(text,sizeof(text),"%.3f ms",double(timing.maxLatenessNs)/1e6);
-            f->valueRow(L("Max MIDI lateness"),text);
-            f->dim(L("Current input route only. Late events play immediately. Recording uses the driver timestamp and the saved recording offset."));
-            if(auto tempo=midiAudioEngine_->tempoAuditionStatus(midiAudioChannel_)){
-                std::snprintf(text,sizeof(text),"%.3f ms",double(tempo->delayFrames)*1000/tempo->sampleRate);
-                f->valueRow(L("Tempo audition delay"),text);
-                if(tempo->waiting)f->dim(L("Preparing Tempo audition; recording keeps the original input time."));
-                if(tempo->failed)f->wrapped(L("Tempo audition preparation or playback failed. Stop or reconnect input to retry; the recorded take is retained."),t.red);
-            }
-            if(auto programs=midiAudioEngine_->liveProgramInputStatus()){
-                f->valueRow(L("Preparing input sounds"),std::to_string(programs->preparing));
-                std::snprintf(text,sizeof(text),"%.3f ms",double(programs->delayFrames)*1000/(device_?device_->sampleRate():48000));
-                f->valueRow(L("Program audition delay"),text);
-                if(programs->failed)f->wrapped(L(programs->reason.empty()?"Live Program input failed; reconnect input to recover":programs->reason.c_str()),t.red);
-                else if(!programs->reason.empty())f->dim(L(programs->reason.c_str()));
-            }
-        }
-        f->pushDisabled(bool(midiTake_));
-        f->checkbox(L("Include SysEx in MIDI take"),midiRecordSysEx_);
-        f->popDisabled();
-        if(midiRecordSysEx_)f->dim(L("SysEx needs a compatible plugin; MIDI export preserves source channels on isolated ports."));
-        f->combo(L("Count-in"), midiCountInBars_, {L("No count-in"), L("One bar"), L("Two bars")});
-        f->pushDisabled(!midiInput_ && !headlessAudio_);
-        if (f->button(L("Record MIDI take"), gui::ButtonStyle::Danger)) {
-            try {
-                startMidiRecording();
-                midiPanelOpen_ = false;
-            } catch (const std::exception &e) {
-                midiError_ = e.what();
-            }
-        }
-        f->popDisabled();
-        f->dim(L("Timestamped MIDI recording, loop overdub, pitch and expression."));
-        f->dim(L("KBM mapping or chromatic project tuning; up to 32 held MIDI notes"));
-        if (!midiError_.empty())
-            f->text(L(midiError_.c_str()), t.red);
-    }
+    if (f) drawMidiSettings(*f);
     endDialog("midi", f);
+}
+
+void AppShell::drawMidiSettings(Form &form) {
+#ifdef _WIN32
+    const bool measuring = midiLoopbackFuture_.valid();
+#else
+    constexpr bool measuring = false;
+#endif
+    const auto &t = g().theme();
+    form.heading(L("MIDI input devices"));
+    if (midiDevices_.empty())
+        form.warning(L("No MIDI input devices found"));
+    const auto names=midiPortLabels(midiDevices_);
+    form.pushDisabled(measuring);
+    if(!names.empty())form.combo(L("Input device"),midiDeviceIndex_,names);
+    if(form.button(L("Refresh devices")))prepareMidiSettings();
+    form.popDisabled();
+    form.pushDisabled(measuring || midiTake_ || midiDeviceIndex_ < 0 || midiDeviceIndex_ >= int(midiDevices_.size()));
+    if (form.button(L("Connect MIDI"), gui::ButtonStyle::Accent)) {
+        try {
+            connectMidiDevice(midiDevices_[std::size_t(midiDeviceIndex_)]);
+        } catch (const std::exception &e) {
+            midiError_ = e.what();
+        }
+    }
+    form.popDisabled();
+    form.sameLine();
+    form.pushDisabled(measuring || bool(midiTake_));
+    if (form.button(L("Disconnect MIDI"))) {
+        try{replaceMidiInput(nullptr);}catch(const std::exception &e){midiError_=e.what();status_=midiError_;}
+    }
+    form.popDisabled();
+    form.sameLine();
+    if (form.button(L("MIDI Panic"))) {
+        try{releaseMidiNotes(true);}catch(const std::exception &e){midiError_=e.what();status_=midiError_;}
+    }
+    if (!midiConnectedName_.empty())
+        form.valueRow(L("Connected"), midiConnectedName_);
+    bool receiveExpression=midiExpressionInput_;
+    form.pushDisabled(bool(midiTake_));
+    if(form.checkbox(L("Receive expression pedal (CC11)"),receiveExpression)){
+        try{
+            if(!receiveExpression && midiInput_)releaseMidiNotes(true);
+            midiExpressionInput_=receiveExpression;
+            engine_.setMidiExpressionInput(receiveExpression);
+            auditionEngine_.setMidiExpressionInput(receiveExpression);
+            savePreferences();
+        }catch(const std::exception &e){midiError_=e.what();status_=midiError_;}
+    }
+    form.popDisabled();
+    if(midiHistoryQuarantined_)form.dim(L("Input disconnected for repair. Reconnect to start a new input session."));
+#ifdef _WIN32
+    form.separator();
+    form.heading(L("MIDI loopback measurement"));
+    if(!names.empty()){
+        auto inputs=names;
+        inputs.insert(inputs.begin(),L("Select a return input"));
+        auto selected=midiLoopbackInputIndex_+1;
+        form.pushDisabled(measuring);
+        if(form.combo(L("MIDI loopback input"),selected,inputs)){
+            midiLoopbackInputIndex_=selected-1;
+            midiLoopbackTiming_.reset();
+        }
+        form.popDisabled();
+    }
+    if(!midiLoopbackOutputs_.empty()){
+        const auto outputs=midiPortLabels(midiLoopbackOutputs_);
+        form.pushDisabled(measuring);
+        if(form.combo(L("MIDI loopback output"),midiLoopbackOutputIndex_,outputs))midiLoopbackTiming_.reset();
+        form.popDisabled();
+        form.wrapped(L("Connect DIN MIDI OUT to DIN MIDI IN and select both loopback ports. If your keyboard only has MIDI OUT, use another MIDI interface for the return."));
+        if(midiLoopbackInputIndex_>=0 && midiLoopbackInputIndex_<int(midiDevices_.size()) &&
+           midiLoopbackInputConflicts(midiDevices_[std::size_t(midiLoopbackInputIndex_)]))
+            form.warning(L("Select a separate loopback input from the connected playing port."));
+        form.pushDisabled(!canMeasureMidiLoopback());
+        if(form.button(L("Measure MIDI round trip"))){
+            midiLoopbackTiming_.reset();midiError_.clear();
+            const auto &input=midiDevices_[std::size_t(midiLoopbackInputIndex_)];
+            const auto &output=midiLoopbackOutputs_[std::size_t(midiLoopbackOutputIndex_)];
+            try{midiLoopbackFuture_=std::async(std::launch::async,measureMidiLoopback,input,output);}
+            catch(const std::exception &e){midiError_=e.what();}
+        }
+        form.popDisabled();
+        if (midiLoopbackFuture_.valid()) {
+            form.dim(L("Measuring MIDI round trip..."));
+            g().requestRedraw(.05);
+        }
+        if(midiLoopbackTiming_){
+            char text[64];
+            std::snprintf(text,sizeof(text),"%.2f ms",midiLoopbackTiming_->medianMs);
+            form.valueRow(L("MIDI round-trip median"),text);
+            std::snprintf(text,sizeof(text),"%.2f ms",midiLoopbackTiming_->spreadMs);
+            form.valueRow(L("MIDI round-trip spread"),text);
+            form.wrapped(L("This measurement includes MIDI output and cable delay. Enter the input delay separately."));
+        }
+    } else form.warning(L("No MIDI output devices available for loopback"));
+#endif
+    form.separator();
+    form.heading(L("MIDI recording"));
+    const auto [profileDevice,profileInterface]=midiOffsetProfile();
+    const bool ambiguous=!profileDevice.empty() && midiRecordingProfileKey(profileDevice,profileInterface).empty();
+    if(!profileDevice.empty()){
+        auto label=profileDevice;
+#ifdef _WIN32
+        if(midiLoopbackInputIndex_>=0 && midiLoopbackInputIndex_<int(names.size()))
+            label=names[std::size_t(midiLoopbackInputIndex_)];
+#endif
+        form.valueRow(L("MIDI offset profile"),label);
+    }
+    if(ambiguous)form.warning(L("These MIDI input ports have the same identity. Recording offset is disabled for them."));
+    auto advance=midiRecordingAdvance(profileDevice,profileInterface);
+    form.pushDisabled(measuring || bool(midiTake_) || profileDevice.empty() || ambiguous);
+    if(form.integer(L("MIDI recording advance (ms)"),advance,-midiRecordingAdvanceLimitMs_,midiRecordingAdvanceLimitMs_)){
+        try{saveMidiRecordingAdvance(std::string(profileDevice),advance,profileInterface);}catch(const std::exception &e){midiError_=e.what();}
+    }
+    form.popDisabled();
+    form.wrapped(L("Enter the measured MIDI delay. Positive values place recorded events earlier; negative values place them later. Audition timing stays the same."));
+    form.valueRow(L("Target track"), document_.channels.empty() ? L("No instrument track") : document_.channels[channelIndex_].name);
+    form.pushDisabled(bool(midiTake_));
+    form.checkbox(L("Include SysEx in MIDI take"),midiRecordSysEx_);
+    if(midiRecordSysEx_)form.dim(L("SysEx needs a compatible plugin; MIDI export preserves source channels on isolated ports."));
+    form.combo(L("Count-in"), midiCountInBars_, {L("No count-in"), L("One bar"), L("Two bars")});
+    form.pushDisabled((!midiInput_ && !headlessAudio_) || recorder_ || pluginTake_ || exportFuture_.valid());
+    if (form.button(L("Record MIDI take"), gui::ButtonStyle::Danger)) {
+        try {
+            startMidiRecording();
+            midiPanelOpen_ = false;
+            basicSettingsOpen_ = false;
+        } catch (const std::exception &e) {
+            midiError_ = e.what();
+        }
+    }
+    form.popDisabled();
+    form.popDisabled();
+    form.dim(L("Timestamped MIDI recording, loop overdub, pitch and expression."));
+    if (!midiError_.empty()) form.text(L(midiError_.c_str()), t.red);
+    form.separator();
+    form.heading(L("MIDI input diagnostics"));
+    const auto physicallyHeld=std::ranges::count_if(midiPressedChannels_,[](auto channels){return channels!=0;});
+    form.valueRow(L("Held MIDI keys"),std::to_string(physicallyHeld));
+    form.valueRow(L("Input note capacity"),std::to_string(MidiPerformance::voiceCapacity()));
+    form.valueRow(L("Rejected input notes"),std::to_string(midiPerformance_.rejectedNoteOns()));
+    if(midiPerformance_.rejectedNoteOns())
+        form.wrapped(L("Input note capacity exceeded. Rejected notes were not played or recorded; release the pedal or use Panic. Reconnect to clear this counter."),t.red);
+    form.valueRow(L("MPE lower zone members"), std::to_string(midiPerformance_.lowerZoneMembers()));
+    form.valueRow(L("MPE upper zone members"), std::to_string(midiPerformance_.upperZoneMembers()));
+    if (midiInput_) {
+        if (midiLastHz_ > 0) {
+            char text[64];
+            std::snprintf(text, sizeof(text), "%u / %.6f Hz", midiLastKey_, midiLastHz_);
+            form.valueRow(L("Last MIDI note"), text);
+            std::snprintf(text,sizeof(text),"%u / %u",midiLastChannel_+1,midiLastVelocity_);
+            form.valueRow(L("MIDI channel / velocity"),text);
+            std::snprintf(text,sizeof(text),"%+.1f cent",midiPerformance_.currentPitchBendCents(midiLastChannel_));
+            form.valueRow(L("Current MIDI pitch bend"),text);
+        } else {
+            form.valueRow(L("Last MIDI note"), L("Waiting for a note"));
+        }
+    }
+    form.dim(L("KBM mapping or chromatic project tuning; up to 32 held MIDI notes"));
+    form.separator();
+    form.heading(L("SysEx inbox"));
+    form.valueRow(L("Received SysEx messages"),std::to_string(midiSysExInbox_.messages().size())+" / 64");
+    form.pushDisabled(midiSysExInbox_.messages().empty());
+    if(form.button(L("Save received SysEx"))){
+        auto snapshot=std::make_shared<MidiSysExInbox>(midiSysExInbox_);
+        requestFile(FileDialogKind::SysExSave,[this,snapshot](const auto &path){
+            try{snapshot->save(path);status_="Received SysEx saved; raw bytes only, without timing";}
+            catch(const std::exception &e){midiSysExError_=e.what();}
+        });
+    }
+    form.popDisabled();
+    form.sameLine();
+    form.pushDisabled(midiSysExInbox_.messages().empty() && midiSysExError_.empty() && !midiSysExInputErrors_);
+    if(form.button(L("Clear received SysEx"))){
+        midiSysExInbox_.clear();midiSysExError_.clear();midiSysExInputErrors_=0;
+    }
+    form.popDisabled();
+    if(!midiSysExError_.empty())form.text(L(midiSysExError_.c_str()),t.red);
+    constexpr std::pair<unsigned,const char *> inputDiagnostics[]={
+        {SysExMalformed,"Incomplete or malformed SysEx rejected."},
+        {SysExTooLarge,"SysEx message exceeded 16384 bytes and was rejected."},
+        {SysExOverflow,"SysEx input queue filled. Incoming messages were lost."},
+        {SysExDriverError,"MIDI driver interrupted SysEx reception."},
+        {SysExConcurrentProducer,"Concurrent MIDI callbacks interrupted SysEx reception."},
+        {SysExInvalidTimestamp,"Invalid SysEx timestamp. Complete packets may still be saved as raw SysEx."}
+    };
+    for(const auto &[flag,message]:inputDiagnostics)
+        if(midiSysExInputErrors_&flag)form.wrapped(L(message),t.red);
+    form.dim(L("Session inbox is separate from the MIDI take; save .syx before closing."));
+    if(midiAudioEngine_){
+        const auto timing=midiAudioEngine_->midiInputTiming();
+        form.separator();
+        form.heading(L("MIDI audition timing"));
+        form.valueRow(L("MIDI received"),std::to_string(timing.received));
+        form.valueRow(L("MIDI dispatched"),std::to_string(timing.dispatched));
+        form.valueRow(L("Rejected audition notes"),std::to_string(timing.rejectedNotes));
+        if(timing.rejectedNotes)form.wrapped(L("Instrument rejected audition notes. Check its pitch range, voice capacity or preparation deadline. Recording keeps the input notes."),t.red);
+        form.valueRow(L("Late MIDI events"),std::to_string(timing.late));
+        char text[64];std::snprintf(text,sizeof(text),"%.3f ms",double(timing.maxLatenessNs)/1e6);
+        form.valueRow(L("Max MIDI lateness"),text);
+        form.dim(L("Current input route only. Late events play immediately. Recording uses the driver timestamp and the saved recording offset."));
+        if(auto tempo=midiAudioEngine_->tempoAuditionStatus(midiAudioChannel_)){
+            std::snprintf(text,sizeof(text),"%.3f ms",double(tempo->delayFrames)*1000/tempo->sampleRate);
+            form.valueRow(L("Tempo audition delay"),text);
+            if(tempo->waiting)form.dim(L("Preparing Tempo audition; recording keeps the original input time."));
+            if(tempo->failed)form.wrapped(L("Tempo audition preparation or playback failed. Stop or reconnect input to retry; the recorded take is retained."),t.red);
+        }
+        if(auto programs=midiAudioEngine_->liveProgramInputStatus()){
+            form.valueRow(L("Preparing input sounds"),std::to_string(programs->preparing));
+            std::snprintf(text,sizeof(text),"%.3f ms",double(programs->delayFrames)*1000/(device_?device_->sampleRate():48000));
+            form.valueRow(L("Program audition delay"),text);
+            if(programs->failed)form.wrapped(L(programs->reason.empty()?"Live Program input failed; reconnect input to recover":programs->reason.c_str()),t.red);
+            else if(!programs->reason.empty())form.dim(L(programs->reason.c_str()));
+        }
+    }
 }
 } // namespace cw

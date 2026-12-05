@@ -9,10 +9,12 @@ struct QuantizeSettings {
     int division = 16;
     double strength = 1, swing = 0;
     bool starts = true, lengths = false;
+    int numerator = 1;
 };
 inline std::size_t quantizeNotes(Pattern &pattern, const std::unordered_set<std::string> &selected,
                                  const std::string &channel, const QuantizeSettings &settings) {
-    if (settings.division < 1 || settings.division > 1024 || !std::isfinite(settings.strength) ||
+    if (settings.numerator < 1 || settings.numerator > 1024 ||
+        settings.division < 1 || settings.division > 1024 || !std::isfinite(settings.strength) ||
         settings.strength < 0 || settings.strength > 1 || !std::isfinite(settings.swing) ||
         settings.swing < 0 || settings.swing > .49)
         throw std::invalid_argument("Invalid quantize settings");
@@ -21,7 +23,8 @@ inline std::size_t quantizeNotes(Pattern &pattern, const std::unordered_set<std:
         return 0;
     auto candidate = pattern;
     std::size_t changed = 0;
-    const double step = 4. / settings.division;
+    const auto stepNumerator=4*settings.numerator;
+    const double step = double(stepNumerator) / settings.division;
     for (auto &note : candidate.notes) {
         if (note.channelId != channel || !selected.contains(note.id))
             continue;
@@ -43,7 +46,7 @@ inline std::size_t quantizeNotes(Pattern &pattern, const std::unordered_set<std:
                     index = k;
                 }
             }
-            const auto targetBeat = settings.swing == 0 ? Beat{index * 4, settings.division}
+            const auto targetBeat = settings.swing == 0 ? Beat{index * stepNumerator, settings.division}
                                                         : Beat::fromDouble(nearest);
             if (!(note.start == targetBeat))
                 note.start =
@@ -55,7 +58,7 @@ inline std::size_t quantizeNotes(Pattern &pattern, const std::unordered_set<std:
         if (settings.lengths) {
             const auto index =
                 std::max<std::int64_t>(1, std::llround(note.duration.value() / step));
-            const Beat targetBeat{index * 4, settings.division};
+            const Beat targetBeat{index * stepNumerator, settings.division};
             if (!(note.duration == targetBeat))
                 note.duration =
                     settings.strength == 1

@@ -7,7 +7,37 @@
 #include <algorithm>
 #include <numbers>
 namespace cw {
+using P = BuiltinEffectParameter;
 struct BusEffects::Spatial {
+    // The detector advances within a fixed output delay. The same envelope
+    // as the static limiter follows the variable lookahead without retiming PCM.
+    struct VariableLimiter {
+        signalsmith::basics::LimiterFloat::ChannelEnvelope envelope;
+        std::vector<std::array<float, 2>> history;
+        std::size_t write = 0;
+        std::array<float, 512> pcm{};
+        VariableLimiter(std::size_t delay) : history(delay + 1) {
+            envelope.configure(int(delay + 1));
+            envelope.reset();
+            envelope.smoother2.set(1);
+        }
+        void process(const float *const *input, int count, std::size_t lookahead,
+                     float drive, float ceiling, double releaseSamples) {
+            envelope.peakHold.set(int(lookahead));
+            envelope.smoother1.set(int(lookahead) + 1);
+            constexpr double ln2 = .6931471805599453;
+            envelope.releaseSlew = float(ln2 / (releaseSamples + ln2));
+            for(int i = 0; i < count; ++i) {
+                history[write] = {input[0][i], input[1][i]};
+                const auto &future = history[(write + 1 + lookahead) % history.size()];
+                const auto &output = history[(write + 1) % history.size()];
+                const float peak = drive * std::max(std::abs(future[0]), std::abs(future[1]));
+                const float gain = drive * envelope(ceiling / std::max(ceiling, peak));
+                for(unsigned ch = 0; ch < 2; ++ch)pcm[2 * i + ch] = output[ch] * gain;
+                if(++write == history.size())write = 0;
+            }
+        }
+    };
     std::unique_ptr<signalsmith::basics::ReverbFloat> reverb;
     struct LimiterChain {
         signalsmith::basics::LimiterFloat dsp{100};
@@ -30,6 +60,7 @@ struct BusEffects::Spatial {
         }
     };
     std::unique_ptr<LimiterChain> limiter;
+    std::unique_ptr<VariableLimiter> variableLimiter;
     std::atomic<LimiterChain *> pendingLimiter{nullptr};
     std::array<std::atomic<LimiterChain *>,4> retiredLimiters{};
     LimiterChain *warmingLimiter=nullptr;unsigned limiterFade=0;
@@ -51,7 +82,7 @@ struct BusEffects::Spatial {
         bool room=false;for(auto &slot:retiredLimiters)room|=slot.load(std::memory_order_acquire)==nullptr;
         if(!room)return;
         if(auto *candidate=pendingLimiter.exchange(nullptr,std::memory_order_acq_rel)){
-            warmingLimiter=candidate;limiterFade=64;appliedRevision=UINT64_MAX;
+            warmingLimiter=candidate;limiterFade=64;limiterNeedsSettings=true;
         }
     }
     void finishLimiterUpdate(){
@@ -63,9 +94,13 @@ struct BusEffects::Spatial {
     };
 
     LatencyDelay preDelay,limiterMeterDelay,limiterBypassDelay;
-    std::atomic<std::uint32_t> preDelayTarget{0};
     static_assert(std::atomic<double>::is_always_lock_free);
-    std::array<std::atomic<double>,11> desired{};
+    static constexpr auto spatialControlCount = std::size_t(P::CompressorEnabled);
+    using SpatialValues = std::array<double, spatialControlCount>;
+    std::array<std::atomic<double>, spatialControlCount> desired{};
+    SpatialValues manual{}, effective{};
+    double drive = 1, ceiling = 1;
+    double value(P parameter) const noexcept {return effective[std::size_t(parameter)];}
     std::atomic<std::uint64_t> revision{0};
     std::uint64_t appliedRevision=UINT64_MAX; // Audio owner only.
     const double configuredLookaheadMs;
@@ -75,37 +110,92 @@ struct BusEffects::Spatial {
     double wet=0,wetTarget=0,wetStep=0;unsigned wetFade=0;
     double limiterWet=1,limiterWetTarget=1,limiterWetStep=0;unsigned limiterWetFade=0;
     std::array<float,512> bypass{};
-    explicit Spatial(double rate,const MixerStrip &m,bool keepLimiter=false,double budgetMs=0):configuredLookaheadMs(budgetMs>0?budgetMs:m.limiterLookaheadMs){
-        wet=wetTarget=m.reverbEnabled?m.reverbMix:0;
-        limiterWet=limiterWetTarget=m.limiterEnabled?1:0;
-        if(m.reverbEnabled){reverb=std::make_unique<signalsmith::basics::ReverbFloat>(200);preDelay.prepare(std::uint32_t(std::ceil(m.reverbPreDelayMs*.001*rate)),std::uint32_t(std::min(480000.,std::ceil(.5*rate))));}
-        if(m.limiterEnabled || keepLimiter){configuredLatency=std::uint32_t(std::ceil(configuredLookaheadMs*.001*rate));limiter=std::make_unique<LimiterChain>(rate,m,configuredLatency);limiter->warmRemaining=0;activeLookahead.store(m.limiterLookaheadMs);}
-        publish(m);applyDesired(rate);
-        preDelayTarget.store(std::uint32_t(std::ceil(m.reverbPreDelayMs*.001*rate)));
-        if(reverb){if(!reverb->configure(rate,256,2))throw std::runtime_error("Cannot configure reverb");reverb->reset();}
-        if(limiter){limiterMeterDelay.prepare(configuredLatency);limiterBypassDelay.prepare(configuredLatency);}
-    }
-    void publish(const MixerStrip &m){
-        // Single control producer; SC payload words make bounded seqlock reads
-        // data-race-free and prevent accepting a mixed parameter generation.
-        const std::array<double,11> values{m.reverbRoomMs,m.reverbRt60,m.reverbEarly,m.reverbDetune,m.reverbLowCutHz,m.reverbHighCutHz,m.reverbDamping,m.limiterDriveDb,m.limiterCeilingDb,configuredLookaheadMs,m.limiterReleaseMs};
-        revision.fetch_add(1);for(std::size_t i=0;i<values.size();++i)desired[i].store(values[i]);revision.fetch_add(1);
-    }
-    void applyDesired(double rate){
-        for(unsigned attempt=0;attempt<2;++attempt){const auto before=revision.load();if(before==appliedRevision)return;if(before&1)continue;
-            std::array<double,11> v{};for(std::size_t i=0;i<v.size();++i)v[i]=desired[i].load();if(revision.load()!=before)continue;
-            if(reverb){reverb->dry=0;reverb->wet=1;reverb->roomMs=v[0];reverb->rt20=v[1]/3;reverb->early=v[2];reverb->detune=v[3];reverb->lowCutHz=v[4];reverb->highCutHz=std::min(v[5],rate*.45);reverb->highDampRate=v[6];}
-            auto configureLimiter=[&](LimiterChain *chain){if(!chain)return;auto &dsp=chain->dsp;dsp.inputGain=std::pow(10.,v[7]/20);dsp.outputLimit=std::pow(10.,v[8]/20);dsp.attackMs=chain->lookahead;dsp.holdMs=0;dsp.releaseMs=v[10];dsp.linkChannels=1;dsp.smoothingStages=1;};
-            configureLimiter(limiter.get());configureLimiter(warmingLimiter);
-            appliedRevision=before;return;
+    explicit Spatial(double rate, const MixerStrip &m, std::uint32_t automation,
+                     bool keepLimiter = false, double budgetMs = 0)
+        : configuredLookaheadMs(automation & builtinEffectBit(P::Lookahead) ? builtinEffectControl(P::Lookahead).maximum :
+                               budgetMs > 0 ? budgetMs : m.limiterLookaheadMs) {
+        wet = wetTarget = m.reverbEnabled ? m.reverbMix : 0;
+        limiterWet = limiterWetTarget = m.limiterEnabled ? 1 : 0;
+        if(m.reverbEnabled || (automation & builtinEffectBit(P::ReverbEnabled))) {
+            reverb = std::make_unique<signalsmith::basics::ReverbFloat>(200);
+            preDelay.prepare(std::uint32_t(std::ceil(m.reverbPreDelayMs * .001 * rate)),
+                             std::uint32_t(std::min(480000., std::ceil(.5 * rate))));
         }
-        // Busy producer: retain the last complete audio-owned DSP settings.
+        if(m.limiterEnabled || keepLimiter || (automation & (builtinEffectBit(P::LimiterEnabled) | builtinEffectBit(P::Lookahead)))) {
+            configuredLatency = std::uint32_t(std::ceil(configuredLookaheadMs * .001 * rate));
+            if(automation & builtinEffectBit(P::Lookahead))variableLimiter = std::make_unique<VariableLimiter>(configuredLatency);
+            else {
+                limiter = std::make_unique<LimiterChain>(rate, m, configuredLatency);
+                limiter->warmRemaining = 0;
+            }
+            activeLookahead.store(m.limiterLookaheadMs);
+        }
+        publish(m);
+        applyDesired(rate, 0, {});
+        if(reverb) {
+            if(!reverb->configure(rate, 256, 2))throw std::runtime_error("Cannot configure reverb");
+            reverb->reset();
+        }
+        if(configuredLatency) {
+            limiterMeterDelay.prepare(configuredLatency);
+            limiterBypassDelay.prepare(configuredLatency);
+        }
     }
+    void publish(const MixerStrip &m) {
+        // The control thread publishes complete manual snapshots. Automation
+        // overrides are written only by the audio owner.
+        revision.fetch_add(1);
+        for(std::size_t i = 0; i < desired.size(); ++i)desired[i].store(builtinEffectControls[i].value(m));
+        revision.fetch_add(1);
+    }
+    void applyDesired(double rate, std::uint32_t mask, const BuiltinEffectValues &values) {
+        for(unsigned attempt = 0; attempt < 2; ++attempt) {
+            const auto before = revision.load();
+            if(before == appliedRevision)break;
+            if(before & 1)continue;
+            SpatialValues next{};
+            for(std::size_t i = 0; i < next.size(); ++i)next[i] = desired[i].load();
+            if(revision.load() != before)continue;
+            manual = next;
+            appliedRevision = before;
+            break;
+        }
+        auto next = manual;
+        for(std::size_t i = 0; i < next.size(); ++i)
+            if(mask & (std::uint32_t{1} << i))next[i] = values[i];
+        if(next == effective && !limiterNeedsSettings)return;
+        effective = next;
+        if(reverb) {
+            reverb->dry = 0;
+            reverb->wet = 1;
+            reverb->roomMs = value(P::Room);
+            reverb->rt20 = value(P::Decay) / 3;
+            reverb->early = value(P::Reflections);
+            reverb->detune = value(P::Modulation);
+            reverb->lowCutHz = value(P::LowCut);
+            reverb->highCutHz = std::min(value(P::HighCut), rate * .45);
+            reverb->highDampRate = value(P::Damping);
+        }
+        drive = std::pow(10., value(P::Drive) / 20);
+        ceiling = std::pow(10., value(P::Ceiling) / 20);
+        const auto configure = [&](LimiterChain *chain) {
+            if(!chain)return;
+            chain->dsp.inputGain = drive;
+            chain->dsp.outputLimit = ceiling;
+            chain->dsp.releaseMs = value(P::Release);
+        };
+        configure(limiter.get());
+        configure(warmingLimiter);
+        limiterNeedsSettings = false;
+    }
+    bool limiterNeedsSettings = false;
 
 };
 BusEffects::BusEffects()=default;
 BusEffects::~BusEffects()=default;
-void BusEffects::prepare(double sr,const MixerStrip &initial) {
+void BusEffects::prepare(double sr,const MixerStrip &initial,std::uint32_t automation) {
+    preparedAutomation_ = automation;
+    clearBuiltinAutomation();
     sampleRate_ = sr;
     delayBuffer_.assign(std::size_t(std::ceil(sr * 2) + 1) * 2, 0);
     delayWrite_ = 0;
@@ -118,11 +208,12 @@ void BusEffects::prepare(double sr,const MixerStrip &initial) {
         b.smoothingLeft = 0;
     }
     copyBuiltinEffects(initial,lastSettings_);
-    spatial_=(initial.reverbEnabled || initial.limiterEnabled)?std::make_unique<Spatial>(sr,initial):nullptr;
+    spatial_=(initial.reverbEnabled || initial.limiterEnabled || preparedAutomation_)?
+        std::make_unique<Spatial>(sr,initial,preparedAutomation_):nullptr;
     update(initial);limiterReduction_=0;
 }
 void BusEffects::reset(){
-    std::fill(delayBuffer_.begin(),delayBuffer_.end(),0);delayWrite_=0;envelope_=0;reduction_=0;limiterReduction_=0;clearEqAutomation();
+    std::fill(delayBuffer_.begin(),delayBuffer_.end(),0);delayWrite_=0;envelope_=0;reduction_=0;limiterReduction_=0;clearEqAutomation();clearBuiltinAutomation();
     for(auto &band:bands_){band.z1={};band.z2={};band.oldFrequency=-1;band.smoothingLeft=0;}
     // Upstream reverb reset omits delay4; fresh construction also resets fade/LFO history.
     const bool keepLimiter=hasPreparedLimiter();
@@ -134,7 +225,8 @@ void BusEffects::reset(){
     const auto budgetMs=keepLimiter?spatial_->configuredLookaheadMs:0;
     if(keepLimiter && !canUpdateLimiterLookahead(resetSettings.limiterLookaheadMs))resetSettings.limiterLookaheadMs=spatial_->activeLookahead.load(std::memory_order_acquire);
     else if(!keepLimiter)resetSettings.limiterEnabled=false;
-    spatial_=(resetSettings.reverbEnabled || keepLimiter)?std::make_unique<Spatial>(sampleRate_,resetSettings,keepLimiter,budgetMs):nullptr;
+    spatial_=(resetSettings.reverbEnabled || keepLimiter || preparedAutomation_)?
+        std::make_unique<Spatial>(sampleRate_,resetSettings,preparedAutomation_,keepLimiter,budgetMs):nullptr;
 }
 std::uint32_t BusEffects::latencyFrames() const {return spatial_?spatial_->configuredLatency:0;}
 bool BusEffects::hasPreparedReverb() const noexcept {return spatial_ && bool(spatial_->reverb);}
@@ -147,17 +239,13 @@ void BusEffects::update(const MixerStrip &m) {
     // Preparation is the only throwing stage. Do not change the target cache,
     // bypass flags or ordinary parameter payload before it has succeeded.
     std::unique_ptr<Spatial::LimiterChain> candidate;
-    if(spatial_ && lookaheadChanged)candidate=spatial_->prepareLookahead(sampleRate_,m);
-    MixerStrip nextSpatial;copyBuiltinEffects(m,nextSpatial);
-    auto previousSpatial=lastSettings_;previousSpatial.reverbPreDelayMs=nextSpatial.reverbPreDelayMs;previousSpatial.reverbMix=nextSpatial.reverbMix;
-    const bool onlyAtomicSpatial=previousSpatial==nextSpatial;
+    if(spatial_ && !spatial_->variableLimiter && lookaheadChanged)candidate=spatial_->prepareLookahead(sampleRate_,m);
+    MixerStrip nextSpatial;
+    copyBuiltinEffects(m,nextSpatial);
+    const bool changedSpatial=nextSpatial!=lastSettings_;
     copyBuiltinEffects(m,lastSettings_);
-    reverbEnabled_=m.reverbEnabled;reverbMix_=m.reverbMix;limiterEnabled_=m.limiterEnabled;
     if(spatial_){
-        // A pre-delay-only edit must not rewrite the upstream DSP's ordinary
-        // parameter fields from the GUI while the audio owner is processing.
-        spatial_->preDelayTarget.store(std::uint32_t(std::ceil(m.reverbPreDelayMs*.001*sampleRate_)),std::memory_order_release);
-        if(!onlyAtomicSpatial)spatial_->publish(m);
+        if(changedSpatial)spatial_->publish(m);
         if(candidate)spatial_->publishLookahead(std::move(candidate));
         else spatial_->reclaimLimiters();
     }
@@ -172,36 +260,61 @@ void BusEffects::update(const MixerStrip &m) {
     attack_ = m.attackMs;
     release_ = m.releaseMs;
     sidechain_ = m.sidechain;
-    for (int i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < maxEqBands; ++i) {
         bands_[i].frequency = m.eq[i].hz;
         bands_[i].gain = m.eq[i].gainDb;
         bands_[i].q = m.eq[i].q;
     }
+    eqBandCount_.store(m.eqBandCount, std::memory_order_release);
+}
+void BusEffects::setBuiltinAutomation(BuiltinEffectParameter parameter,double value) noexcept {
+    builtinAutomation_[std::size_t(parameter)] = value;
+    builtinAutomationMask_ |= builtinEffectBit(parameter);
 }
 void BusEffects::reverb(float *data,int frames){
     if(!spatial_ || !spatial_->reverb)return;
-    auto &s=*spatial_;s.applyDesired(sampleRate_);const double target=reverbEnabled_.load(std::memory_order_relaxed)?reverbMix_.load(std::memory_order_relaxed):0.;
+    auto &s=*spatial_;
+    s.applyDesired(sampleRate_, builtinAutomationMask_, builtinAutomation_);
+    const double target=s.value(P::ReverbEnabled)>=.5 ? s.value(P::WetMix)*.01 : 0.;
+    const auto preDelay=std::uint32_t(std::ceil(s.value(P::PreDelay)*.001*sampleRate_));
     if(target!=s.wetTarget){s.wetTarget=target;s.wetStep=(target-s.wet)/64;s.wetFade=64;}
-    for(int at=0;at<frames;at+=256){const auto count=std::min(256,frames-at);std::copy_n(data+at*2,count*2,s.dry.data());(void)s.preDelay.setDelay(s.preDelayTarget.load(std::memory_order_acquire));s.preDelay.process(s.dry.data(),count);
+    for(int at=0;at<frames;at+=256){const auto count=std::min(256,frames-at);std::copy_n(data+at*2,count*2,s.dry.data());(void)s.preDelay.setDelay(preDelay);s.preDelay.process(s.dry.data(),count);
         for(int i=0;i<count;++i)for(int ch=0;ch<2;++ch)s.input[ch][i]=s.dry[2*i+ch];
         const float *input[]{s.input[0].data(),s.input[1].data()};float *output[]{s.output[0].data(),s.output[1].data()};s.reverb->process(input,output,count);
         for(int i=0;i<count;++i){if(s.wetFade){s.wet+=s.wetStep;if(!--s.wetFade)s.wet=s.wetTarget;}for(int ch=0;ch<2;++ch)data[2*(at+i)+ch]=float(data[2*(at+i)+ch]*(1-s.wet)+s.output[ch][i]*s.wet);}
     }
 }
 void BusEffects::limit(float *data,int frames){
-    if(!spatial_ || !spatial_->limiter){limiterReduction_=0;return;}
-    auto &s=*spatial_;s.beginLimiterUpdate();s.applyDesired(sampleRate_);const auto ceiling=float(double(s.limiter->dsp.outputLimit));const auto drive=double(s.limiter->dsp.inputGain);double reduction=0;
-    const double wetTarget=limiterEnabled_.load(std::memory_order_relaxed)?1.:0.;
+    if(!hasPreparedLimiter()){limiterReduction_=0;return;}
+    auto &s=*spatial_;
+    s.beginLimiterUpdate();
+    s.applyDesired(sampleRate_, builtinAutomationMask_, builtinAutomation_);
+    const auto ceiling=float(s.ceiling);
+    const auto drive=s.drive;
+    double reduction=0;
+    const double wetTarget=s.value(P::LimiterEnabled)>=.5 ? 1. : 0.;
     if(wetTarget!=s.limiterWetTarget){s.limiterWetTarget=wetTarget;s.limiterWetStep=(wetTarget-s.limiterWet)/64;s.limiterWetFade=64;}
     for(int at=0;at<frames;at+=256){const auto count=std::min(256,frames-at);
         std::copy_n(data+at*2,count*2,s.bypass.data());s.limiterBypassDelay.process(s.bypass.data(),count);
         for(int i=0;i<count;++i)for(int ch=0;ch<2;++ch){s.input[ch][i]=data[2*(at+i)+ch];s.dry[2*i+ch]=float(s.input[ch][i]*drive);}
         s.limiterMeterDelay.process(s.dry.data(),count);
-        const float *input[]{s.input[0].data(),s.input[1].data()};s.limiter->process(input,count);if(s.warmingLimiter)s.warmingLimiter->process(input,count);
+        const float *input[]{s.input[0].data(),s.input[1].data()};
+        const float *limitedPcm;
+        if(s.variableLimiter) {
+            const auto lookahead=s.value(P::Lookahead);
+            const auto attack=std::min(s.configuredLatency,std::uint32_t(std::ceil(lookahead*.001*sampleRate_)));
+            s.activeLookahead.store(lookahead,std::memory_order_relaxed);
+            s.variableLimiter->process(input,count,attack,float(drive),ceiling,s.value(P::Release)*.001*sampleRate_);
+            limitedPcm=s.variableLimiter->pcm.data();
+        } else {
+            s.limiter->process(input,count);
+            if(s.warmingLimiter)s.warmingLimiter->process(input,count);
+            limitedPcm=s.limiter->pcm.data();
+        }
         for(int i=0;i<count;++i){
             double replacement=0;
             if(s.warmingLimiter){if(s.warmingLimiter->warmRemaining)--s.warmingLimiter->warmRemaining;else {if(s.limiterFade)--s.limiterFade;replacement=double(64-s.limiterFade)/64;}}
-            for(unsigned side=0;side<2;++side){const auto old=s.limiter->pcm[2*i+side];s.output[side][i]=s.warmingLimiter?float(old+(s.warmingLimiter->pcm[2*i+side]-old)*replacement):old;}
+            for(unsigned side=0;side<2;++side){const auto old=limitedPcm[2*i+side];s.output[side][i]=s.warmingLimiter?float(old+(s.warmingLimiter->pcm[2*i+side]-old)*replacement):old;}
             if(s.limiterWetFade){s.limiterWet+=s.limiterWetStep;if(!--s.limiterWetFade)s.limiterWet=s.limiterWetTarget;}
             const auto peak=std::max(std::abs(s.output[0][i]),std::abs(s.output[1][i]));
             const auto safety=peak>ceiling?double(ceiling)/peak:1.;
@@ -230,12 +343,11 @@ void BusEffects::delay(float *data, int frames) {
     if (delayBuffer_.empty())
         return;
     auto size = delayBuffer_.size() / 2;
-    auto offset = std::clamp<std::size_t>(
-        std::size_t(std::llround(delayMs_.load(std::memory_order_relaxed) * sampleRate_ / 1000)), 1,
-        size - 1);
-    bool enabled = delayEnabled_.load(std::memory_order_relaxed);
-    double feedback = enabled ? delayFeedback_.load(std::memory_order_relaxed) : 0,
-           mix = enabled ? delayMix_.load(std::memory_order_relaxed) : 0;
+    const auto ms = builtinValue(P::DelayTime, delayMs_.load(std::memory_order_relaxed));
+    const auto offset = std::clamp<std::size_t>(std::size_t(std::llround(ms * sampleRate_ / 1000)), 1, size - 1);
+    const bool enabled = builtinValue(P::DelayEnabled, delayEnabled_.load(std::memory_order_relaxed)) >= .5;
+    const double feedback = enabled ? builtinValue(P::DelayFeedback, delayFeedback_.load(std::memory_order_relaxed) * 100) * .01 : 0;
+    const double mix = enabled ? builtinValue(P::DelayMix, delayMix_.load(std::memory_order_relaxed) * 100) * .01 : 0;
     for (int i = 0; i < frames; ++i) {
         auto read = (delayWrite_ + size - offset) % size;
         for (int ch = 0; ch < 2; ++ch) {
@@ -256,7 +368,13 @@ void BusEffects::eq(float *data, int frames) {
         }
         return;
     }
-    for (auto &b : bands_) {
+    const auto count = eqBandCount_.load(std::memory_order_acquire);
+    for (unsigned i = count; i < maxEqBands; ++i) {
+        bands_[i].oldFrequency = -1;
+        bands_[i].z1 = {};
+        bands_[i].z2 = {};
+    }
+    for (auto &b : std::span(bands_).first(count)) {
         double f = b.automationMask&1?b.automation[0]:b.frequency.load(std::memory_order_relaxed),
                g = b.automationMask&2?b.automation[1]:b.gain.load(std::memory_order_relaxed), q = b.automationMask&4?b.automation[2]:b.q.load(std::memory_order_relaxed);
         if (f != b.oldFrequency || g != b.oldGain || q != b.oldQ) {
@@ -295,15 +413,17 @@ void BusEffects::eq(float *data, int frames) {
     }
 }
 void BusEffects::processCompression(float *data, int frames, const float *detector) {
-    if (!comp_.load(std::memory_order_relaxed)) {
+    if (builtinValue(P::CompressorEnabled, comp_.load(std::memory_order_relaxed)) < .5) {
         envelope_ = 0;
         reduction_ = 0;
         return;
     }
-    double threshold = threshold_.load(std::memory_order_relaxed),
-           ratio = ratio_.load(std::memory_order_relaxed);
-    double attack = std::exp(-1 / (sampleRate_ * attack_.load(std::memory_order_relaxed) * .001));
-    double release = std::exp(-1 / (sampleRate_ * release_.load(std::memory_order_relaxed) * .001));
+    const double threshold = builtinValue(P::Threshold, threshold_.load(std::memory_order_relaxed));
+    const double ratio = builtinValue(P::Ratio, ratio_.load(std::memory_order_relaxed));
+    const double attackMs = builtinValue(P::CompressorAttack, attack_.load(std::memory_order_relaxed));
+    const double releaseMs = builtinValue(P::CompressorRelease, release_.load(std::memory_order_relaxed));
+    const double attack = std::exp(-1 / (sampleRate_ * attackMs * .001));
+    const double release = std::exp(-1 / (sampleRate_ * releaseMs * .001));
     double reduction = 0;
     for (int i = 0; i < frames; ++i) {
         double peak =

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "engine/MidiPlayback.h"
+#include "core/ChannelSolo.h"
 #include "engine/PluginProgramDispatch.h"
 #include "engine/CompiledPluginSysEx.h"
 #include <set>
@@ -76,7 +77,7 @@ inline std::unordered_map<std::uint64_t,MidiReleaseMessage> midiReleaseMessages(
             if(!direct && !anchoredPhysicalMidiRelease(note))continue;
             const auto &channelId=clip.channelId.empty()?note.channelId:clip.channelId;
             const auto channel=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==channelId;});
-            if(channel==document.channels.end() || channel->muted || (solo && !channel->solo))continue;
+            if(channel==document.channels.end() || channelMutedByMix(channel->muted, channel->solo, solo))continue;
             const auto delta=release.at.value()-note.start.value()-occurrence.elapsed;
             if(!direct && occurrence.elapsed>0 && delta<0)continue; // Reconstructed as a released/latched chase at the trim.
             const auto local=occurrence.start+delta;

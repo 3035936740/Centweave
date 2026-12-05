@@ -52,7 +52,7 @@ struct Preset
     int volume = 4;
     int effect = 0;
     int expression = 12;
-    int pan = 0;
+    float pan = 0.f;
     int envelope = 0;
     double secondsPerTick = 0.125;
     int rootNote = 60;
@@ -60,6 +60,7 @@ struct Preset
     std::vector<StepEvent> events;
     std::array<std::array<float, 64>, 4> waveMemory {};
     CustomToneBank customTones {};
+    float customVolumeGain = 1.f;
 };
 
 } // namespace lovely

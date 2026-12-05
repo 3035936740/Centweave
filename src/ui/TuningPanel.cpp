@@ -2,18 +2,16 @@
 // Tuning dialog: equal divisions, presets, Scala scale/mapping exchange, scale
 // root and the degree table; plus the custom Scala text editor.
 #include "core/ScalaExport.h"
-#include "core/TuningPresets.h"
+#include "core/CustomMarkerScale.h"
+#include "core/MarkerScales.h"
 #include "ui/AppShell.h"
+#include "ui/TuningControls.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 namespace cw {
 using gui::Rect;
-static bool sameScaleForm(const TuningScale &scale, const TuningScale &form) {
-    return scale.mode == form.mode && scale.name == form.name && scale.intervals == form.intervals;
-}
-
 void AppShell::tuningPanel() {
     auto f = dialog("tuning", L("Tuning scale"), tuningOpen_, 520);
     bool editingPattern = false;
@@ -48,70 +46,78 @@ void AppShell::tuningPanel() {
         const std::string patternId = editingPattern ? pattern.id : std::string{};
         auto &tuning = editingPattern ? pattern.pitchGrid->scale : document_.tuning;
         auto &edo = editingPattern ? pattern.pitchGrid->edo : document_.edo;
-        auto useScale = [&](TuningScale scale) {
-            scale.rootCents = tuning.rootCents;
-            tuning = std::move(scale);
+        const auto markerModeLabel = [&](const MarkerScale &mode) {
+            return bilingualLabel(mode.name,markerScaleName(mode,language_==Language::Chinese));
         };
+        const auto openScaleEditor = [&] {
+            try {
+                scaleEditorText_ = serializeScala(tuning, edo);
+                scaleEditorError_.clear();
+                scaleEditorPatternId_ = patternId;
+                scaleEditorOpen_ = true;
+            } catch(const std::exception &e) {status_ = L(e.what());}
+        };
+        const float scalePopupWidth = language_ == Language::Chinese ? 460.f : 0.f;
         f->heading(L("Tuning system"));
-        const std::string current = tuning.mode == "edo" ? std::to_string(edo) + " EDO" : L(tuning.name.c_str());
-        if(f->beginCombo(L("Scale"), current)) {
-            if(f->option(L("Equal temperament"), tuning.mode == "edo")) {tuning.mode = "edo";tuning.keyboardMapping.reset();}
-            if(f->option(L("Just intonation (5-limit)"), tuning.mode == "just"))useScale(justScale());
-            for(const char *family : {"Historical temperaments", "Arabic Jins", "Arabic Maqam", "Indian Thaat", "Turkish Makam"}) {
-                g().menuSeparator();
-                g().menuLabel(L(family));
-                for(const auto &preset : tuningPresets()) {
-                    if(preset.family != family)continue;
-                    gui::Gui::Scope scope(g(), preset.name);
-                    const Rect row = g().menuRow(22);
-                    if(g().selectable(L(preset.name.c_str()), row, sameScaleForm(tuning, preset.scale))) {
-                        useScale(preset.scale);
-                        g().closePopup();
-                    }
-                    if(g().hoverable(row))g().tooltip(L(preset.description.c_str()));
-                }
+        const bool defaultTuning = usesDefaultPitchSnapTuning(document_, editingPattern ? &*pattern.pitchGrid : nullptr);
+        const std::string defaultLabel = L("Default (12-EDO)");
+        const auto current = defaultTuning ? defaultLabel : tuningScaleLabel(tuning, edo, language_);
+        if(f->beginCombo(L("Scale"), current, scalePopupWidth)) {
+            if(f->option(defaultLabel, defaultTuning)) {
+                tuning = TuningScale{};
+                edo = 12;
+                if(editingPattern)pattern.pitchGrid->allowMarkerSnap = true;
+                else document_.explicitPitchSnapTuning = false;
+            }
+            if(tuningPresetOptions(*f, tuning, language_, !defaultTuning)) {
+                if(editingPattern)pattern.pitchGrid->allowMarkerSnap = false;
+                else document_.explicitPitchSnapTuning = true;
             }
             f->endCombo();
         }
         if(tuning.mode == "edo")f->integer(L("Divisions per octave"), edo, 1, 4096);
-        bool maqamForm = false;
-        for(const auto &forms : maqamForms()) {
-            if(tuning.name != forms.baseName && tuning.name != forms.alternate.name)continue;
-            const auto base = std::ranges::find(tuningPresets(), forms.baseName, &TuningPreset::name);
-            const bool alternate = sameScaleForm(tuning, forms.alternate);
-            if(!alternate && (base == tuningPresets().end() || !sameScaleForm(tuning, base->scale)))continue;
-            maqamForm = true;
-            const auto first = L(forms.baseLabel.c_str());
-            const auto second = L(forms.alternateLabel.c_str());
-            if(f->beginCombo(L("Maqam form"), alternate ? second : first)) {
-                if(f->option(first, !alternate) && alternate && base != tuningPresets().end())useScale(base->scale);
-                if(f->option(second, alternate) && !alternate)useScale(forms.alternate);
-                f->endCombo();
-            }
-            f->dim(L("24-EDO notation-based pitch grid."));
-            break;
-        }
+        const auto maqam = tuningMaqamChoice(tuning);
+        if(maqam)tuningMaqamField(*f, tuning, *maqam, language_, scalePopupWidth);
         {
-            static const std::vector<std::string> roots = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"};
-            constexpr std::array modes{"Major", "Minor", "Dorian", "Phrygian", "Lydian", "Mixolydian", "Locrian"};
             const int semitone = int(std::floor(tuning.rootCents / 100. + .5));
             const int previousClass = ((semitone + 9) % 12 + 12) % 12;
             int rootClass = previousClass;
             double offset = tuning.rootCents - semitone * 100.;
             f->pushDisabled(bool(tuning.keyboardMapping));
-            if(f->combo(L("Root note"), rootClass, roots))tuning.rootCents += (rootClass - previousClass) * 100.;
+            if(f->combo(L("Root note"), rootClass, pitchClassChoices()))tuning.rootCents += (rootClass - previousClass) * 100.;
             if(f->number(L("Root offset cents"), offset, -50., 49.9999, .1, "%+.4f", "cent"))
                 tuning.rootCents = (semitone + rootClass - previousClass) * 100. + offset;
             f->popDisabled();
-            const bool namedMode = std::ranges::find(modes, tuning.name) != modes.end() && tuning.mode == "scala";
-            if(f->beginCombo(L("Scale / mode"), namedMode ? L(tuning.name.c_str()) : L("All tuning degrees"))) {
-                if(f->option(L("All tuning degrees"), !namedMode) && namedMode) {
+            const auto &modes=markerScales();
+            const auto namedMode=tuning.mode=="scala" ? std::ranges::find_if(modes,[&](const MarkerScale &mode) {
+                const bool sameName=tuning.name==mode.name || (tuning.name=="Major" && mode.id=="ionian") ||
+                    (tuning.name=="Minor" && mode.id=="aeolian");
+                return sameName && tuning.intervals==markerScaleGrid(mode,rootClass).scale.intervals;
+            }) : modes.end();
+            const auto *selectedMode = namedMode == modes.end() ? nullptr : &*namedMode;
+            const auto allDegrees = bilingualLabel("All tuning degrees", L("All tuning degrees"));
+            if(f->beginCombo(L("Scale / mode"), selectedMode ? markerModeLabel(*selectedMode) : allDegrees,
+                             language_==Language::Chinese?460.f:400.f)) {
+                if(f->option(allDegrees, !selectedMode) && selectedMode) {
                     tuning.mode = "edo";
                     tuning.keyboardMapping.reset();
                 }
-                for(const char *name : modes)
-                    if(f->option(L(name), namedMode && tuning.name == name))useScale(modeScale(name, rootClass));
+                if(f->option(bilingualLabel("Custom scale", L("Custom scale")),false))openScaleEditor();
+                if(f->option(bilingualLabel("Load custom scale...", L("Load custom scale...")),false))
+                    requestFile(FileDialogKind::CustomScaleOpen,[this,patternId](const auto &path) {
+                        try {
+                            auto grid=customMarkerScaleGrid(loadCustomMarkerScale(path));
+                            auto before=document_;
+                            auto &target=patternId.empty()?document_.tuning:patternPitchGrid(patternId).scale;
+                            target=std::move(grid.scale);
+                            changed(before);
+                        } catch(const std::exception &e) {status_=L(e.what());}
+                    });
+                if(const auto *mode=markerScaleFamilyOptions(*f,language_,selectedMode,tuningExpandedScaleFamily_))
+                    useTuningScale(tuning,markerScaleGrid(*mode,rootClass).scale);
                 f->endCombo();
+            } else {
+                tuningExpandedScaleFamily_ = selectedMode ? std::optional{selectedMode->family} : std::nullopt;
             }
             const auto snapLabel = L(editingPattern ? "Pitch snap (project-wide)" : "Pitch snap");
             if(f->beginCombo(snapLabel, document_.pitchSnap ? L("Pitch snap") : L("No pitch snap"))) {
@@ -132,14 +138,7 @@ void AppShell::tuningPanel() {
             return;
         }
         f->sameLine();
-        if(f->button(L("Edit custom scale"))) {
-            try {
-                scaleEditorText_ = serializeScala(tuning, edo);
-                scaleEditorError_.clear();
-                scaleEditorPatternId_ = patternId;
-                scaleEditorOpen_ = true;
-            } catch(const std::exception &e) {status_ = L(e.what());}
-        }
+        if(f->button(L("Edit custom scale")))openScaleEditor();
         if(f->button(L("Copy Scala scale"))) {
             try {g().setClipboard(serializeScala(tuning, edo));status_ = L("Scala scale copied.");} catch(const std::exception &e) {status_ = L(e.what());}
         }
@@ -194,27 +193,25 @@ void AppShell::tuningPanel() {
             }
             f->popDisabled();
             if(scaleRootOpen_ && scaleRootPatternId_ == patternId && !tuning.keyboardMapping) {
-                const char *names[] = {"C", flatNames_ ? "Db" : "C#", "D", flatNames_ ? "Eb" : "D#", "E", "F", flatNames_ ? "Gb" : "F#", "G", flatNames_ ? "Ab" : "G#", "A", flatNames_ ? "Bb" : "A#", "B"};
-                const std::vector<std::string> classes = {"C", "C# / Db", "D", "D# / Eb", "E", "F", "F# / Gb", "G", "G# / Ab", "A", "A# / Bb", "B"};
                 f->indent(16);
-                f->combo(L("Root note"), scaleRootClass_, classes);
+                f->combo(L("Root note"), scaleRootClass_, pitchClassChoices());
                 f->integer(L("Octave"), scaleRootOctave_, 0, 10);
                 f->number(L("Root offset cents"), scaleRootOffset_, -100, 100, .1, "%.4f");
                 const double cents = (12 * (scaleRootOctave_ + 1) + scaleRootClass_ - 69) * 100. + scaleRootOffset_;
                 const double frequency = document_.referenceHz * std::exp2(cents / 1200);
                 const bool valid = std::isfinite(frequency) && frequency > 0 && frequency < 1000000;
                 char text[96];
-                std::snprintf(text, sizeof(text), "%s%d %+.4f cent  |  %.6f Hz", names[scaleRootClass_], scaleRootOctave_, scaleRootOffset_, frequency);
+                std::snprintf(text, sizeof(text), "%s%d %+.4f cent  |  %.6f Hz", pitchClassName(scaleRootClass_,flatNames_), scaleRootOctave_, scaleRootOffset_, frequency);
                 f->text(valid ? text : L("Enter a finite offset between -100 and +100 cents."), valid ? t.lcdText : t.red);
                 f->dim(L("Changes the grid root; existing notes keep their pitch."));
                 f->pushDisabled(!valid);
-                if(f->button(L("Apply root"), gui::ButtonStyle::Accent)) {tuning.rootCents = cents;root = frequency;scaleRootOpen_ = false;}
+                if(f->button(L("Apply root"), gui::ButtonStyle::Accent)) {tuning.rootCents = cents;scaleRootOpen_ = false;}
                 f->popDisabled();
                 f->sameLine();
                 if(f->button(L("Cancel")))scaleRootOpen_ = false;
                 f->indent(-16);
             }
-            if(!maqamForm) {
+            if(!maqam) {
                 for(const auto &preset : tuningPresets())
                     if(sameScaleForm(tuning, preset.scale)) {
                         f->dim(L(preset.description.c_str()));
@@ -222,34 +219,7 @@ void AppShell::tuningPanel() {
                     }
             }
             if(tuning.keyboardMapping)f->dim(L("Hz depends on KBM mapping; this table shows relative intervals."));
-            // Degree table.
-            const auto degrees = scaleCents(tuning);
-            const float rowH = 20;
-            const Rect box = f->row(std::min(200.f, rowH * float(degrees.size() + 1) + 4));
-            g().inset(box);
-            const float columns[] = {0, .14f, .48f, .72f};
-            const char *headers[] = {L("Degree"), L("Ratio / cents"), L("Cents"), "Hz"};
-            const Rect head{box.x + 1, box.y + 1, box.w - 2, rowH};
-            g().dl().fill(head, t.panelDark);
-            for(int c = 0; c < 4; ++c)g().label({head.x + 6 + columns[c] * head.w, head.y, head.w * .3f, rowH}, headers[c], t.textDim, t.smallFont);
-            const Rect list{box.x + 1, box.y + rowH + 1, box.w - 2, box.h - rowH - 2};
-            const auto origin = g().beginScroll("degrees", list, float(degrees.size()) * rowH, tuningScroll_);
-            for(std::size_t i = 0; i < degrees.size(); ++i) {
-                const float y = origin.y + float(i) * rowH;
-                if(y + rowH < list.y || y > list.bottom())continue;
-                if(i % 2)g().dl().fill({list.x, y, list.w, rowH}, t.hover);
-                char cell[64];
-                const float w = list.w - 10;
-                std::snprintf(cell, sizeof(cell), "%zu", i);
-                g().label({list.x + 6, y, w * .14f, rowH}, cell, t.text, t.smallFont);
-                g().label({list.x + 6 + columns[1] * w, y, w * .33f, rowH}, i == 0 ? std::string("1/1") : tuning.intervals[i - 1], t.text, t.smallFont);
-                std::snprintf(cell, sizeof(cell), "%.4f", degrees[i]);
-                g().label({list.x + 6 + columns[2] * w, y, w * .24f, rowH}, cell, t.text, t.smallFont);
-                if(tuning.keyboardMapping)std::snprintf(cell, sizeof(cell), "-");
-                else std::snprintf(cell, sizeof(cell), "%.4f", root * std::exp2(degrees[i] / 1200));
-                g().label({list.x + 6 + columns[3] * w, y, w * .28f, rowH}, cell, t.lcdText, t.smallFont);
-            }
-            g().endScroll();
+            tuningDegreeTable(*f, tuning, edo, document_.referenceHz, tuningScroll_, 200, language_);
         }
     }
     endDialog("tuning", f);

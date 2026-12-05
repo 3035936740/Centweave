@@ -22,7 +22,8 @@ void AppShell::duplicateSelectedNotes() {
 }
 void AppShell::openQuantize() {
     quantizeDivision_ = snapDivision_;
-    quantizePopupOpen_ = true;
+    quantizeNumerator_ = snapNumerator_;
+    showPanel("quantize",quantizePopupOpen_);
 }
 namespace {
 // Up to five before/after rows so the user sees what Apply will change.
@@ -78,9 +79,10 @@ void AppShell::quantizePanel() {
     auto f = dialog("quantize", L("Quantize selected"), quantizePopupOpen_, 460);
     if (f) {
         f->dim(L("Current track selection only; pitch, velocity and glide are preserved"));
+        f->integer(L("Numerator"), quantizeNumerator_, 1, 1024, 1);
         f->integer(L("Grid denominator"), quantizeDivision_, 1, 1024);
         char grid[48];
-        std::snprintf(grid, sizeof(grid), "1/%d", quantizeDivision_);
+        std::snprintf(grid, sizeof(grid), "%d/%d", quantizeNumerator_, quantizeDivision_);
         f->valueRow(L("Time grid"), grid);
         f->checkbox(L("Quantize starts"), quantizeStarts_);
         f->sameLine();
@@ -89,7 +91,7 @@ void AppShell::quantizePanel() {
         f->slider(L("Swing / percent"), quantizeSwing_, 0, 49, "%.0f");
         auto preview = document_.patterns[patternIndex_];
         try {
-            const QuantizeSettings settings{quantizeDivision_, quantizeStrength_ / 100., quantizeSwing_ / 100., quantizeStarts_, quantizeLengths_};
+            const QuantizeSettings settings{quantizeDivision_, quantizeStrength_ / 100., quantizeSwing_ / 100., quantizeStarts_, quantizeLengths_, quantizeNumerator_};
             const auto changes = quantizeNotes(preview, effectiveNoteSelection(), document_.channels[channelIndex_].id, settings);
             f->valueRow(L("Notes changed"), std::to_string(changes));
             previewRows(*f, document_.patterns[patternIndex_], preview, [&](const Note &a, const Note &b) {

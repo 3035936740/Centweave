@@ -17,14 +17,14 @@ public:
     std::size_t logicalVoices() const override{return 0;}
 };}
 bool isBuiltinInstrument(const Channel &c) noexcept{return c.kind=="sampler" || c.kind=="sf2" || c.kind=="raster" || c.kind=="additive";}
-bool sameInstrumentSource(const Channel &a,const Channel &b) noexcept{return a.kind==b.kind && a.asset==b.asset && a.bank==b.bank && a.preset==b.preset && a.sampler==b.sampler && a.pluginState==b.pluginState;}
+bool sameInstrumentSource(const Channel &a,const Channel &b) noexcept{return a.kind==b.kind && a.asset==b.asset && a.bank==b.bank && a.preset==b.preset && a.sampler==b.sampler && a.pluginState==b.pluginState && a.sf2Tone==b.sf2Tone;}
 std::unique_ptr<IInstrument> makeBuiltinInstrument(const Channel &c,const std::filesystem::path &root,double rate,bool offline,const std::filesystem::path &overrideFile,const Document *timeline){
     if(!isBuiltinInstrument(c))throw std::invalid_argument("Source requires a native plugin owner");
     if(c.kind=="additive")return std::make_unique<AdditiveInstrument>(rate,readAdditiveSettings(c.pluginState));
     if(c.kind=="raster")return std::make_unique<RasterInstrument>(rate,c.preset,c.sampler,c.pluginState);
     if(c.kind=="sampler" && c.asset.empty() && overrideFile.empty())return std::make_unique<SilentInstrument>();
     auto path=overrideFile.empty()?pathFromUtf8(c.asset):overrideFile;if(path.is_relative())path=root/path;
-    if(c.kind=="sf2")return std::make_unique<Sf2Instrument>(path,rate,c.bank,c.preset);
+    if(c.kind=="sf2")return std::make_unique<Sf2Instrument>(path,rate,c.bank,c.preset,c.sf2Tone);
     return std::make_unique<SamplerInstrument>(path,rate,c.sampler,offline,SampleLoadMode::Automatic,timeline);
 }
 }

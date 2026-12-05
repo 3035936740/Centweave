@@ -60,6 +60,7 @@ class MiniaudioBackend {
     ~MiniaudioBackend();
     void start();
     bool running() const;
+    double callbackLoadPercent() const noexcept;
     bool stop(); // False if the handshake or device stop failed.
     double sampleRate() const;
     unsigned period() const;
@@ -72,6 +73,7 @@ class MiniaudioBackend {
     void attachCalibration(LatencyCalibration *); // Device stopped.
     std::string inputEndpoint() const;
     std::string outputEndpoint() const;
+    bool systemDefaultOutputChanged() const;
     unsigned nativeInputSampleRate() const;
     std::optional<LatencyDeviceKey> recordingLatencyKey() const;
     void enableTiming(bool); // Device stopped; previous samples remain available.

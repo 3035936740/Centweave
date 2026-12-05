@@ -25,16 +25,19 @@ void AppShell::importLoopRecordedTake(const std::filesystem::path &wav,const Rec
     channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;channel.sampler.sustain=1;
     channel.mixer=std::min(int(next.channels.size()+1),int(next.mixer.size()-1));channel.recordedTakes=std::move(takes);
     next.channels.push_back(std::move(channel));const auto index=next.channels.size()-1;
-    selectRecordedAudioTake(next,index,next.channels.back().recordedTakes->selected);validate(next);
+    selectRecordedAudioTake(next,index,next.channels.back().recordedTakes->selected);
+    next.patterns.back().arrangementOnly = true;
+    validate(next);
     stop();const auto before=document_;document_=std::move(next);channelIndex_=index;
     const auto &pattern=document_.channels[index].recordedTakes->patternId;
     patternIndex_=std::find_if(document_.patterns.begin(),document_.patterns.end(),[&](const auto &p){return p.id==pattern;})-document_.patterns.begin();
-    changed(before);channelSettingsOpen_=true;playlistVisible_=true;
+    changed(before);showPanel("channel-settings",channelSettingsOpen_);playlistVisible_=true;
 }
 void AppShell::importPunchRecordedTake(const std::filesystem::path &wav,const RecordingPunchOrigin &origin,unsigned rate,std::int64_t advance,std::span<const std::uint64_t> boundaries,const std::filesystem::path &snapshotPath){
     const auto info=SampleAsset::inspect(wav);if(info.sampleRate!=rate)throw std::runtime_error("Punch recording sample rate does not match its checkpoint");
     const auto snapshot=loadProject(snapshotPath);
     auto next=addRecordedPunchTrack(document_,snapshot,origin,rate,info.frames,advance,boundaries,pathToUtf8(wav),pathToUtf8(wav.stem()));
+    for(std::size_t i = document_.patterns.size(); i < next.patterns.size(); ++i) next.patterns[i].arrangementOnly = true;
     stop();const auto before=document_;document_=std::move(next);channelIndex_=document_.channels.size()-1;patternIndex_=document_.patterns.size()-1;
     changed(before);playlistVisible_=true;channelSettingsOpen_=false;
 }
@@ -154,34 +157,7 @@ void AppShell::recordingPanel() {
     // Resolve the retained take first; input setup is not actionable until it is handled.
     if(!recordingPartial_ && !active){
         f->heading(L("Input"));
-        f->pushDisabled(inputSession_);
-        std::string selected = inputId_.empty() ? L("System default") : L("Unavailable input");
-        for (const auto &entry : inputDevices_)
-            if (entry.id == inputId_)
-                selected = entry.name;
-        if (f->beginCombo(L("Input device"), selected)) {
-            if (f->option(L("System default"), inputId_.empty()))
-                inputId_.clear();
-            for (const auto &entry : inputDevices_) {
-                gui::Gui::Scope scope(g(), entry.id);
-                if (f->option(entry.name, inputId_ == entry.id))
-                    inputId_ = entry.id;
-            }
-            f->endCombo();
-        }
-        if (f->button(L("Refresh devices"))) {
-            try {
-                if (!headlessAudio_)
-                    inputDevices_ = MiniaudioBackend::inputs();
-                recordingError_.clear();
-            } catch (const std::exception &e) {
-                recordingError_ = L(e.what());
-            }
-        }
-        int channels = recordingChannels_ == 1 ? 0 : 1;
-        if (f->combo(L("Input channels"), channels, {L("Mono"), L("Stereo")}))
-            recordingChannels_ = channels + 1;
-        f->popDisabled();
+        audioInputControls(*f, recordingError_);
         f->heading(L("Take"));
         f->pushDisabled(recordingPunchEnabled_ || recordingLoopEnabled_ || recordingManualPunchEnabled_);
         f->checkbox(L("Play accompaniment while recording"), recordingAccompaniment_);
@@ -210,17 +186,17 @@ void AppShell::recordingPanel() {
         f->text(rate, t.textDim);
         f->heading(L("Monitoring"));
         inputMonitorControls(*f);
-        if(f->button(L("Input monitoring..."))){inputPanelOpen_=true;recordingOpen_=false;}
+        if(f->button(L("Input monitoring..."))){showPanel("input-monitor",inputPanelOpen_);recordingOpen_=false;}
     }
     if(active)inputMonitorControls(*f);
     f->separator();
     f->pushDisabled(active);
-    if(f->button(L("Find unfinished recordings"))){recordingRecoveryOpen_=true;refreshRecordingRecovery();recordingOpen_=false;}
+    if(f->button(L("Find unfinished recordings"))){showPanel("recording-recovery",recordingRecoveryOpen_);refreshRecordingRecovery();recordingOpen_=false;}
     f->popDisabled();
     f->sameLine();
     if (f->button(L("Open recording folder"))) {
         try {
-            auto folder=user_/"recordings";
+            auto folder=storageDirectory(StorageLocation::Recordings);
             std::filesystem::create_directories(folder);
             if (!headlessAudio_) openFolder(folder);
         } catch(const std::exception &e) { recordingError_=L(e.what()); }
@@ -325,8 +301,8 @@ void AppShell::recordingPanel() {
                     throw std::runtime_error("Turn loop off before recording accompaniment");
                 if (midiTake_ || pluginTake_ || pluginLoopPreview_)
                     throw std::runtime_error("Finish MIDI recording first");
-                std::filesystem::create_directories(user_ / "recordings");
-                recordingPath_ = user_ / "recordings" / ("Take-" + newId() + ".wav");
+                std::filesystem::create_directories(storageDirectory(StorageLocation::Recordings));
+                recordingPath_ = storageDirectory(StorageLocation::Recordings) / ("Take-" + newId() + ".wav");
                 recordingRate_ = audioSettings_.sampleRate;
                 recordingLoop_.reset();
                 if(recordingLoopEnabled_){recordingLoop_=compileAudioRecordingLoop(document_,recordingRate_);recordingAccompaniment_=true;}
@@ -406,6 +382,6 @@ void AppShell::openRecording() {
     } catch (const std::exception &e) {
         recordingError_ = L(e.what());
     }
-    recordingOpen_ = true;
+    showPanel("recording",recordingOpen_);
 }
 } // namespace cw

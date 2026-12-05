@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 // Built-in file browser used when the platform has no native dialog.
 #include "core/Paths.h"
+#include "platform/LocalFileOperation.h"
 #include "ui/AppShell.h"
 #include <algorithm>
 #include <cctype>
@@ -16,12 +17,16 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::PluginFile: return {false, false, {".clap", ".vst3"}, {}};
     case FileDialogKind::RasterSfx: return {false,false,{".json",".jsonl"},{}};
     case FileDialogKind::RasterToneBank: return {false,false,{".vstpreset",".xml",".bin",".json"},{}};
+    case FileDialogKind::LanguagePack: return {false,false,{".json"},{}};
+    case FileDialogKind::ThemePack: return {false,false,{".cwt",".zip"},{}};
     case FileDialogKind::ScaleFile: return {false, false, {".scl"}, {}};
     case FileDialogKind::KeyboardMappingFile: return {false, false, {".kbm"}, {}};
     case FileDialogKind::ScaleExport: return {true, false, {".scl"}, ".scl"};
     case FileDialogKind::KeyboardMappingExport: return {true, false, {".kbm"}, ".kbm"};
     case FileDialogKind::AdditivePresetOpen: return {false, false, {".cwa"}, {}};
     case FileDialogKind::AdditivePresetSave: return {true, false, {".cwa"}, ".cwa"};
+    case FileDialogKind::CustomScaleOpen: return {false, false, {".cws"}, {}};
+    case FileDialogKind::CustomScaleSave: return {true, false, {".cws"}, ".cws"};
     case FileDialogKind::ProjectOpen: return {false, false, {".cwv"}, {}};
     case FileDialogKind::ProjectSave: return {true, false, {".cwv"}, ".cwv"};
     case FileDialogKind::ExportFile: return {true, false, {".wav", ".ogg", ".mp3", ".mid"}, ".wav"};
@@ -48,12 +53,16 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::PluginFile: return "Choose plugin";
     case FileDialogKind::RasterSfx: return "Import RasterTone SFX";
     case FileDialogKind::RasterToneBank: return "Import RasterTone tone bank";
+    case FileDialogKind::LanguagePack: return "Import language pack...";
+    case FileDialogKind::ThemePack: return "Import theme pack...";
     case FileDialogKind::ScaleFile: return "Import Scala .scl";
     case FileDialogKind::KeyboardMappingFile: return "Import Scala .kbm";
     case FileDialogKind::ScaleExport: return "Export Scala .scl";
     case FileDialogKind::KeyboardMappingExport: return "Export Scala .kbm";
     case FileDialogKind::AdditivePresetOpen: return "Import additive preset";
     case FileDialogKind::AdditivePresetSave: return "Export additive preset";
+    case FileDialogKind::CustomScaleOpen: return "Load custom scale...";
+    case FileDialogKind::CustomScaleSave: return "Save custom scale...";
     case FileDialogKind::ProjectOpen: return "Open .cwv";
     case FileDialogKind::ProjectSave: return "Save as...";
     case FileDialogKind::ExportFile: return "Export";
@@ -69,16 +78,19 @@ Icon entryIcon(const std::filesystem::directory_entry &entry) {
     if(entry.is_directory())return Icon::Folder;
     if(ext == ".sf2")return Icon::SoundFont;
     if(ext == ".cwv")return Icon::Note;
-    if(ext == ".scl" || ext == ".kbm")return Icon::Tuning;
+    if(ext == ".scl" || ext == ".kbm" || ext == ".cws")return Icon::Tuning;
     if(ext == ".mid")return Icon::Midi;
     return ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".aif" || ext == ".aiff" ? Icon::AudioFile : Icon::File;
 }
 } // namespace
-void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::filesystem::path &)> done) {
+void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::filesystem::path &)> done,
+                           std::filesystem::path initialDirectory) {
     fileOverwrite_.reset();
     fileRequest_.reset();
     try {
-        if(auto native = fileChooser_(kind)) {
+        if(initialDirectory.empty()) initialDirectory = defaultDialogDirectory(kind);
+        initialDirectory = existingDialogDirectory(initialDirectory);
+        if(auto native = fileChooser_ ? fileChooser_(kind) : nativeFileDialog(kind, initialDirectory)) {
             if(!native->empty())done(*native);
             return;
         }
@@ -87,6 +99,7 @@ void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::fi
         return;
     }
     fileRequest_ = FileRequest{kind, std::move(done)};
+    if(!initialDirectory.empty()) fileDirectory_ = std::move(initialDirectory);
     std::error_code error;
     if(fileDirectory_.empty() || !std::filesystem::is_directory(fileDirectory_, error)) {
         const char *home = std::getenv("HOME");

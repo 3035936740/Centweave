@@ -16,6 +16,7 @@ double AppShell::midiRecordingBeat() const {
                                       (device_ ? device_->sampleRate() : 48000));
 }
 void AppShell::startMidiRecording() {
+    if (document_.channels.empty()) {status_ = L("No instrument track");return;}
     if (midiTake_)
         return;
     if (!midiInput_ && !headlessAudio_)
@@ -39,7 +40,7 @@ void AppShell::startMidiRecording() {
         AudioEngine *previous=nullptr;std::size_t previousChannel=0;MiniaudioBackend *previousDevice=nullptr;
         if(midiAudioEngine_ && midiAudioTrack_==source.id){previous=midiAudioEngine_;previousChannel=midiAudioChannel_;previousDevice=previous==&engine_?device_.get():auditionDevice_.get();}
         else if((playing_ || enginePreviewing_) && preparedDocument_ && channelIndex_<preparedDocument_->channels.size() && preparedDocument_->channels[channelIndex_].id==source.id){previous=&engine_;previousChannel=channelIndex_;previousDevice=device_.get();}
-        else if(auditioning_ && auditionChannel_==source.id){previous=&auditionEngine_;previousDevice=auditionDevice_.get();}
+        else if(auditioning_ && auditionChannel_==source.id){previous=&auditionEngine_;previousChannel=auditionChannelIndex_;previousDevice=auditionDevice_.get();}
         if(previous && previous->pluginInputSourceMatches(previousChannel,source) && previous->pluginInputParameterEpoch(previousChannel)){
             if(previousDevice && !previousDevice->stop())throw std::runtime_error("Audio stop failed; check device connection.");
             if(midiInput_)midiInput_->setAudioSink(nullptr,nullptr);
@@ -183,6 +184,7 @@ void AppShell::finishMidiRecording(bool keep) {
     Pattern pattern;
     pattern.id = looping?midiLoopPattern_:newId();
     pattern.name = std::string(L("MIDI take")) + " " + std::to_string(next.patterns.size() + 1);
+    pattern.arrangementOnly = true;
     pattern.notes = notes;
     pattern.midiControls=std::move(controls);
     pattern.masterPitch=midiTake_->masterPitch();
@@ -287,7 +289,7 @@ void AppShell::updateMidiLoopPlayback(){
     auto expressions=midiTake_->masterExpressionSnapshot(finish);
     if(notes.empty() && controls.empty() && expressions.empty() && pitches.empty())return;
     const bool rawControls=std::any_of(controls.begin(),controls.end(),[](const auto &event){return !event.consumed;});
-    Pattern pattern;pattern.id=midiLoopPattern_;pattern.name="MIDI loop overdub";
+    Pattern pattern;pattern.id=midiLoopPattern_;pattern.name="MIDI loop overdub";pattern.arrangementOnly=true;
     Clip clip;clip.id=midiLoopClip_;clip.patternId=pattern.id;clip.channelId=midiTake_->channel();
     clip.start=Beat::fromDouble(midiLoop_->start);clip.length=Beat::fromDouble(midiLoop_->length);clip.row=int(channelIndex_);
     const bool unfolded=!pitches.empty() || !expressions.empty() || rawControls || midiTakeInputState_;

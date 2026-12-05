@@ -118,6 +118,8 @@ void appendUtf8(std::string &out, std::uint32_t cp) {
 
 // ---------------------------------------------------------------- DrawList
 void DrawList::clear() {
+    textures_.clear();
+    backdrop_ = {};
     cmds_.clear();clips_.clear();text_.clear();points_.clear();bytes_.clear();pixels_.clear();
 }
 void DrawList::pushClip(Rect r) {
@@ -252,6 +254,21 @@ void DrawList::image(Rect r, const std::uint32_t *px, int w, int h) {
     pixels_.insert(pixels_.end(), px, px + std::size_t(w) * h);
     cmds_.push_back(cmd);
 }
+Texture::Texture(int width, int height, std::vector<std::uint32_t> pixels)
+    : width(width), height(height), pixels(std::move(pixels)), fingerprint(1469598103934665603ull) {
+    hashValue(fingerprint, width);
+    hashValue(fingerprint, height);
+    hashBytes(fingerprint, this->pixels.data(), this->pixels.size() * sizeof(std::uint32_t));
+}
+void DrawList::texture(Rect r, const std::shared_ptr<const Texture> &value, float opacity) {
+    if (!value || opacity <= 0) return;
+    auto cmd = base(DrawCmd::TextureImage, r);
+    if (cmd.clip.empty() || !cmd.clip.overlaps(cmd.rect)) return;
+    cmd.offset = std::uint32_t(textures_.size());
+    cmd.p2 = opacity;
+    textures_.push_back(value);
+    cmds_.push_back(cmd);
+}
 std::uint64_t DrawList::hash() const {
     std::uint64_t h = 1469598103934665603ull;
     const auto bits=[](float value){return std::bit_cast<std::uint32_t>(value);};
@@ -268,9 +285,16 @@ std::uint64_t DrawList::hash() const {
         hashBytes(h,words.data(),words.size()*sizeof(words[0]));
     }
     hashBytes(h, text_.data(), text_.size());
+    if (!text_.empty() && font) hashValue(h, font->revision());
     for(const auto &p : points_) {hashValue(h, p.x);hashValue(h, p.y);}
     hashBytes(h, bytes_.data(), bytes_.size());
     hashBytes(h, pixels_.data(), pixels_.size() * sizeof(std::uint32_t));
+    for (const auto &texture : textures_) hashValue(h, texture->fingerprint);
+    if (backdrop_) {
+        const auto &r = backdrop_.area;
+        const std::array<float, 5> values{r.x, r.y, r.w, r.h, backdrop_.radius};
+        hashBytes(h, values.data(), sizeof(values));
+    }
     return h;
 }
 
@@ -657,7 +681,7 @@ void Renderer::mask(Rect r, const std::uint8_t *cov, int w, int h, Rgba c, const
         }
     }
 }
-void Renderer::image(Rect r, const std::uint32_t *px, int w, int h, const Rect &clip) {
+void Renderer::image(Rect r, const std::uint32_t *px, int w, int h, const Rect &clip, float opacity) {
     const auto b = bounds(r, clip);
     for(int y = b.y0; y < b.y1; y+=rowStep_) {
         const int sy = std::clamp(int((y + .5f - r.y) * h / r.h), 0, h - 1);
@@ -665,10 +689,90 @@ void Renderer::image(Rect r, const std::uint32_t *px, int w, int h, const Rect &
         for(int x = b.x0; x < b.x1; ++x) {
             const int sx = std::clamp(int((x + .5f - r.x) * w / r.w), 0, w - 1);
             const auto v = px[std::size_t(sy) * w + sx];
-            plot(row[x], v & 0xffffffu, weight(v, 1));
+            plot(row[x], v & 0xffffffu, weight(v, opacity));
         }
     }
 }
+namespace {
+struct BlurSum {
+    int r = 0, g = 0, b = 0;
+    void add(Rgba c) {r += red(c);g += green(c);b += blue(c);}
+    void subtract(Rgba c) {r -= red(c);g -= green(c);b -= blue(c);}
+    Rgba average(int count) const {return rgba(r / count, g / count, b / count);}
+};
+
+void blurPass(const std::vector<Rgba> &input, std::vector<Rgba> &output, int lines, int length,
+              std::size_t lineStep, std::size_t pixelStep, int radius) {
+    for (int line = 0; line < lines; ++line) {
+        const auto offset = std::size_t(line) * lineStep;
+        const auto sample = [&](int p) {
+            return input[offset + std::size_t(std::clamp(p, 0, length - 1)) * pixelStep];
+        };
+        BlurSum sum;
+        for (int p = -radius; p <= radius; ++p) sum.add(sample(p));
+        for (int p = 0; p < length; ++p) {
+            output[offset + std::size_t(p) * pixelStep] = sum.average(radius * 2 + 1);
+            sum.subtract(sample(p - radius));
+            sum.add(sample(p + radius + 1));
+        }
+    }
+}
+}
+
+void Renderer::blurBackdrop(const BackdropBlur &effect, float scale) {
+    if (!effect || !std::isfinite(scale) || scale <= 0 || s_.width <= 0 || s_.height <= 0) return;
+    const Rect surface{0, 0, float(s_.width), float(s_.height)};
+    const auto &r = effect.area;
+    const Rect area{r.x * scale, r.y * scale, r.w * scale, r.h * scale};
+    const auto clipped = area.intersect(surface);
+    if (clipped.empty()) return;
+    const auto b = bounds(clipped, surface);
+    const int step = int(std::round(std::clamp(3.f * scale, 3.f, 8.f)));
+    const int radius = int(std::round(std::clamp(effect.radius * scale / step, 1.f, 20.f)));
+    const int padding = step * (radius * 2 + 1);
+    const int originX = std::max(0, b.x0 - padding);
+    const int originY = std::max(0, b.y0 - padding);
+    const int width = (b.x1 + std::min(s_.width - b.x1, padding) - originX) / step + 2;
+    const int height = (b.y1 + std::min(s_.height - b.y1, padding) - originY) / step + 2;
+    blurPixels_.resize(std::size_t(width) * height);
+    blurScratch_.resize(blurPixels_.size());
+    // Read all source pixels before writing any glass pixels. Downsampling
+    // and the separable blur keep the sampling work local to the panel.
+    for (int y = 0; y < height; ++y) {
+        const int py = originY + y * step;
+        const auto *upper = s_.pixels.data() + std::size_t(std::clamp(py - 1, 0, s_.height - 1)) * s_.width;
+        const auto *lower = s_.pixels.data() + std::size_t(std::clamp(py + 1, 0, s_.height - 1)) * s_.width;
+        for (int x = 0; x < width; ++x) {
+            const int px = originX + x * step;
+            const int left = std::clamp(px - 1, 0, s_.width - 1);
+            const int right = std::clamp(px + 1, 0, s_.width - 1);
+            blurPixels_[std::size_t(y) * width + x] =
+                blend(blend(upper[left], upper[right], 128), blend(lower[left], lower[right], 128), 128);
+        }
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        blurPass(blurPixels_, blurScratch_, height, width, std::size_t(width), 1, radius);
+        blurPass(blurScratch_, blurPixels_, width, height, 1, std::size_t(width), radius);
+    }
+
+    std::array<unsigned, 8> weights{};
+    for (int i = 0; i < step; ++i) weights[i] = unsigned(i * 256 / step);
+    for (int y = b.y0; y < b.y1; ++y) {
+        const int relativeY = y - originY;
+        const auto *upper = blurPixels_.data() + std::size_t(relativeY / step) * width;
+        const auto *lower = upper + width;
+        const auto fy = weights[relativeY % step];
+        auto *row = s_.pixels.data() + std::size_t(y) * s_.width;
+        int sx = (b.x0 - originX) / step;
+        int phase = (b.x0 - originX) % step;
+        for (int x = b.x0; x < b.x1; ++x) {
+            const auto fx = weights[phase];
+            row[x] = blend(blend(upper[sx], upper[sx + 1], fx), blend(lower[sx], lower[sx + 1], fx), fy);
+            if (++phase == step) {phase = 0;++sx;}
+        }
+    }
+}
+
 bool canFuseRoundCommands(const DrawCmd &fill,const DrawCmd &edge){
     return (fill.type==DrawCmd::RoundGradient || fill.type==DrawCmd::RoundFill) && edge.type==DrawCmd::RoundStroke &&
         edge.rect==fill.rect && edge.clip==fill.clip && edge.p0==fill.p0;
@@ -691,6 +795,7 @@ DrawCmd scaleDrawCommand(DrawCmd cmd,float scale){
 }
 void Renderer::render(const DrawList &list, float scale,const PreparedText *layout,const PreparedGeometry *geometry) {
     if(!std::isfinite(scale) || scale <= 0) return;
+    if (rowStep_ == 1 && list.backdrop()) blurBackdrop(list.backdrop(), scale);
     const bool prepared=geometry && geometry->scale==scale && geometry->commands.size()==list.commands().size() && geometry->points.size()==list.points().size();
     auto point = [scale,prepared](Vec2 p) {return prepared?p:Vec2{p.x*scale,p.y*scale};};
     auto rect = [scale](Rect r) {return Rect{r.x*scale,r.y*scale,r.w*scale,r.h*scale};};
@@ -730,6 +835,11 @@ void Renderer::render(const DrawList &list, float scale,const PreparedText *layo
             break;
         case DrawCmd::Mask: mask(cmd.rect, list.bytes().data() + cmd.offset, int(cmd.p0), int(cmd.p1), cmd.c0, cmd.clip);break;
         case DrawCmd::Image: image(cmd.rect, list.pixels().data() + cmd.offset, int(cmd.p0), int(cmd.p1), cmd.clip);break;
+        case DrawCmd::TextureImage: {
+            const auto &texture = list.textureAt(cmd.offset);
+            image(cmd.rect, texture.pixels.data(), texture.width, texture.height, cmd.clip, cmd.p2);
+            break;
+        }
         }
     }
 }

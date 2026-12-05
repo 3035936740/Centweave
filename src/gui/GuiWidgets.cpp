@@ -80,11 +80,14 @@ bool Gui::button(std::string_view labelText, Rect r, ButtonStyle style, bool ena
     case ButtonStyle::Tool:
         if(p.hovered || down)dl().roundFill(r, 2, down ? t.panelInset : t.hover);
         break;
-    case ButtonStyle::Danger:
-        dl().roundGradient(r, 2, p.hovered ? lighten(t.redDim, .15f) : t.redDim, darken(t.redDim, .2f));
+    case ButtonStyle::Danger: {
+        const auto base=enabled ? t.dangerButton : t.dangerDisabled;
+        const auto top=down ? darken(base, .18f) : p.hovered ? lighten(base, .16f) : base;
+        dl().roundGradient(r, 2, top, darken(base, down ? .10f : .15f));
         dl().roundStroke(r, 2, t.buttonBorder);
-        text = enabled ? t.textBright : t.textDisabled;
+        text = enabled ? t.textOnDanger : t.textOnDangerDisabled;
         break;
+    }
     default:
         dl().roundGradient(r, 2, down ? t.buttonDownTop : p.hovered ? t.buttonHoverTop : t.buttonTop,
                            down ? t.buttonDownBottom : p.hovered ? t.buttonHoverBottom : t.buttonBottom);
@@ -92,9 +95,10 @@ bool Gui::button(std::string_view labelText, Rect r, ButtonStyle style, bool ena
         if(!down)dl().hline(r.x + 2, r.right() - 2, r.y + 1, withAlpha(0xffffffu, t.dark ? .08f : .5f));
         break;
     }
+    if (style == ButtonStyle::Normal && enabled) drawSkin(dl(), r.shrink(2), t, SkinSurface::Button);
     dl().textIn(font_, r.shrink(4, 0), visible(labelText), text, t.fontSize, Align::Center);
     if(p.hovered)hint(hintText);
-    return p.clicked && enabled;
+    return buttonEnter(id(labelText), r, enabled) || (p.clicked && enabled);
 }
 bool Gui::iconButton(std::string_view key, Icon ic, Rect r, bool on, std::string_view hintText, bool enabled, Rgba onColor) {
     const auto p = behavior(id(key), r, enabled);
@@ -106,7 +110,7 @@ bool Gui::iconButton(std::string_view key, Icon ic, Rect r, bool on, std::string
     const float pad = std::max(3.f, std::min(r.w, r.h) * .2f);
     drawIcon(dl(), ic, r.shrink(pad), color);
     if(p.hovered)hint(hintText);
-    return p.clicked && enabled;
+    return buttonEnter(id(key), r, enabled) || (p.clicked && enabled);
 }
 bool Gui::toggle(std::string_view labelText, Rect r, bool &value, bool enabled, std::string_view hintText) {
     const auto p = behavior(id(labelText), r, enabled);
@@ -121,7 +125,7 @@ bool Gui::toggle(std::string_view labelText, Rect r, bool &value, bool enabled, 
     if(p.clicked && enabled) {value = !value;return true;}
     return false;
 }
-bool Gui::checkbox(std::string_view labelText, Rect r, bool &value, bool enabled, std::string_view hintText) {
+bool Gui::checkbox(std::string_view labelText, Rect r, bool &value, bool enabled, std::string_view hintText, ControlMenu menu) {
     const auto p = behavior(id(labelText), r, enabled);
     const auto &t = theme_;
     const Rect box{r.x + 1, std::floor(r.cy() - 6), 12, 12};
@@ -135,9 +139,13 @@ bool Gui::checkbox(std::string_view labelText, Rect r, bool &value, bool enabled
     if(!shown.empty())dl().textIn(font_, {box.right() + 6, r.y, r.right() - box.right() - 6, r.h}, shown, enabled ? t.text : t.textDisabled, t.fontSize);
     if(p.hovered)hint(hintText);
     if(p.clicked && enabled) {value = !value;return true;}
+    if (menu.defaultValue && controlResetMenu(id(labelText), r, enabled, nullptr)) {
+        value = *menu.defaultValue != 0;
+        return true;
+    }
     return false;
 }
-bool Gui::led(std::string_view key, Rect r, bool &on, std::string_view hintText, Rgba color) {
+bool Gui::led(std::string_view key, Rect r, bool &on, std::string_view hintText, Rgba color, ControlMenu menu) {
     const auto p = behavior(id(key), r);
     const Rgba lit = pick(color, theme_.green);
     const float radius = std::min(r.w, r.h) * .32f;
@@ -147,6 +155,10 @@ bool Gui::led(std::string_view key, Rect r, bool &on, std::string_view hintText,
     if(on) {dl().circle({c.x - radius * .3f, c.y - radius * .35f}, radius * .35f, withAlpha(0xffffffu, .45f));dl().circle(c, radius + 3, withAlpha(lit, .12f));}
     if(p.hovered) {hint(hintText);dl().ring(c, radius + 2.5f, withAlpha(theme_.textBright, .25f), 1);}
     if(p.clicked) {on = !on;return true;}
+    if (menu.defaultValue && controlResetMenu(id(key), r, true, nullptr)) {
+        on = *menu.defaultValue != 0;
+        return true;
+    }
     return false;
 }
 bool Gui::radio(std::string_view labelText, Rect r, bool selected, bool enabled) {
@@ -189,6 +201,18 @@ int Gui::segmented(std::string_view key, Rect r, std::span<const std::string_vie
     return result;
 }
 
+bool Gui::controlResetMenu(Id control, Rect r, bool canReset, bool *automation) {
+    if ((!canReset && !automation) || r.empty()) return false;
+    Scope scope(*this, control);
+    constexpr auto key = "parameter-context";
+    if (pressed(1) && !anyActive() && hoverable(r)) openPopup(key);
+    if (!beginPopup(key, r, 210, 0, Side::Below)) return false;
+    const bool reset = menuItem(resetControlLabel_, {}, false, canReset);
+    if (automation && menuItem(automateControlLabel_, {}, false, true, Icon::Automation)) *automation = true;
+    endPopup();
+    return reset;
+}
+
 // ---------------------------------------------------------------- continuous controls
 bool Gui::dragValue(Id cid, Rect r, double &value, double lo, double hi, double unitsPerPixel, double defaultValue, bool enabled) {
     const auto p = behavior(cid, r, enabled);
@@ -206,9 +230,10 @@ bool Gui::dragValue(Id cid, Rect r, double &value, double lo, double hi, double 
     }
     return value != before;
 }
-bool Gui::knob(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hintText, KnobStyle style, const char *fmt, bool enabled) {
+bool Gui::knob(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hintText, KnobStyle style, const char *fmt, bool enabled, bool *createAutomation) {
     const Id kid = id(key);
-    const bool changed = dragValue(kid, r, value, lo, hi, (hi - lo) / 180, defaultValue, enabled);
+    bool changed = dragValue(kid, r, value, lo, hi, (hi - lo) / 180, defaultValue, enabled);
+    if (controlResetMenu(kid, r, enabled, createAutomation)) {value = std::clamp(defaultValue, lo, hi);changed = true;}
     const auto &t = theme_;
     const float side = std::min(r.w, r.h);
     const Vec2 c{r.cx(), r.cy()};
@@ -238,7 +263,7 @@ bool Gui::knob(std::string_view key, Rect r, double &value, double lo, double hi
     }
     return changed;
 }
-bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double hi, const char *fmt, bool enabled, bool logarithmic) {
+bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double hi, const char *fmt, bool enabled, bool logarithmic, ControlMenu menu, double dragStep) {
     const Id sid = id(key);
     auto editing = typedNumbers_.find(sid);
     if(editing != typedNumbers_.end()) {
@@ -257,8 +282,21 @@ bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double 
     auto toNorm = [&](double v) {return useLog ? std::log(v / lo) / std::log(hi / lo) : (v - lo) / (hi - lo);};
     auto fromNorm = [&](double n) {n = std::clamp(n, 0., 1.);return useLog ? lo * std::pow(hi / lo, n) : lo + (hi - lo) * n;};
     if(p.doubleClicked && enabled) {typedNumbers_[sid] = format(fmt, value);focus(sid);edit_.selectAllOnFocus = true;return false;}
-    if(isActive(sid) && p.held && enabled)value = fromNorm(double((input_.mouse.x - r.x - 2) / std::max(1.f, r.w - 4)));
+    const float trackWidth=std::max(1.f,r.w-4);
+    if(dragStep>0){
+        if(p.pressed){dragStartValue_=value;dragStartMouse_=pressPosition();}
+        if(enabled && (p.held || (p.released && released(0)))){
+            const double delta=(hi-lo)*double(input_.mouse.x-dragStartMouse_.x)/trackWidth;
+            // Quantize the change so an entered fraction survives a drag.
+            value=std::clamp(dragStartValue_+std::trunc(delta/dragStep)*dragStep,lo,hi);
+        }
+    }else if(isActive(sid) && p.held && enabled){
+        value=fromNorm(double((input_.mouse.x-r.x-2)/trackWidth));
+    }
     if(p.hovered && enabled && wheel().y != 0 && !ctrl()) {value = fromNorm(toNorm(value) + wheel().y * (shift() ? .002 : .02));consumeWheel();}
+    if ((menu.defaultValue || menu.createAutomation) &&
+        controlResetMenu(sid, r, enabled && menu.defaultValue.has_value(), menu.createAutomation))
+        value = std::clamp(*menu.defaultValue, lo, hi);
     const auto &t = theme_;
     dl().fill(r, t.field);
     const float n = float(std::clamp(toNorm(value), 0., 1.));
@@ -269,22 +307,23 @@ bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double 
     dl().textIn(font_, r.shrink(4, 0), format(fmt, value), enabled ? t.textBright : t.textDisabled, t.smallFont, Align::Center);
     return value != before;
 }
-bool Gui::slider(std::string_view key, Rect r, float &value, float lo, float hi, const char *fmt, bool enabled) {
+bool Gui::slider(std::string_view key, Rect r, float &value, float lo, float hi, const char *fmt, bool enabled, ControlMenu menu) {
     double v = value;
-    const bool changed = slider(key, r, v, lo, hi, fmt, enabled);
+    const bool changed = slider(key, r, v, lo, hi, fmt, enabled, false, menu);
     value = float(v);
     return changed;
 }
-bool Gui::sliderInt(std::string_view key, Rect r, int &value, int lo, int hi, bool enabled) {
+bool Gui::sliderInt(std::string_view key, Rect r, int &value, int lo, int hi, bool enabled, ControlMenu menu) {
     double v = value;
-    const bool changed = slider(key, r, v, lo, hi, "%.0f", enabled);
+    const bool changed = slider(key, r, v, lo, hi, "%.0f", enabled, false, menu);
     value = int(std::lround(v));
     return changed;
 }
-bool Gui::fader(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hintText) {
+bool Gui::fader(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hintText, bool *createAutomation) {
     const Id fid = id(key);
     const float capH = 18;
-    const bool changed = dragValue(fid, r, value, lo, hi, (hi - lo) / std::max(20.f, r.h - capH), defaultValue, true);
+    bool changed = dragValue(fid, r, value, lo, hi, (hi - lo) / std::max(20.f, r.h - capH), defaultValue, true);
+    if (controlResetMenu(fid, r, true, createAutomation)) {value = std::clamp(defaultValue, lo, hi);changed = true;}
     const auto &t = theme_;
     const float travel = r.h - capH;
     const float n = hi > lo ? float((value - lo) / (hi - lo)) : 0;
@@ -309,7 +348,7 @@ bool Gui::fader(std::string_view key, Rect r, double &value, double lo, double h
     }
     return changed;
 }
-bool Gui::number(std::string_view key, Rect r, double &value, double lo, double hi, double step, const char *fmt, bool enabled, std::string_view suffix) {
+bool Gui::number(std::string_view key, Rect r, double &value, double lo, double hi, double step, const char *fmt, bool enabled, std::string_view suffix, ControlMenu menu) {
     const Id nid = id(key);
     auto editing = typedNumbers_.find(nid);
     if(editing != typedNumbers_.end()) {
@@ -339,6 +378,9 @@ bool Gui::number(std::string_view key, Rect r, double &value, double lo, double 
     }
     if(p.hovered && enabled && wheel().y != 0 && !ctrl()) {value = std::clamp(value + (wheel().y > 0 ? step : -step) * (shift() ? .1 : 1), lo, hi);consumeWheel();}
     const auto &t = theme_;
+    if ((menu.defaultValue || menu.createAutomation) &&
+        controlResetMenu(nid, r, enabled && menu.defaultValue.has_value(), menu.createAutomation))
+        value = std::clamp(*menu.defaultValue, lo, hi);
     dl().fill(r, t.lcd);
     dl().stroke(r, p.hovered ? t.borderLight : t.fieldBorder);
     std::string shown = format(fmt, value);
@@ -347,24 +389,49 @@ bool Gui::number(std::string_view key, Rect r, double &value, double lo, double 
     if(p.hovered)hint("Drag up/down, scroll, or double-click to type");
     return value != before;
 }
-bool Gui::integer(std::string_view key, Rect r, int &value, int lo, int hi, bool enabled, std::string_view suffix) {
+bool Gui::integer(std::string_view key, Rect r, int &value, int lo, int hi, bool enabled, std::string_view suffix, ControlMenu menu) {
     double v = value;
-    const bool changed = number(key, r, v, lo, hi, 1, "%.0f", enabled, suffix);
+    const bool changed = number(key, r, v, lo, hi, 1, "%.0f", enabled, suffix, menu);
     value = int(std::lround(v));
     return changed;
 }
-void Gui::lcd(Rect r, std::string_view digits, Rgba color, std::string_view caption) {
-    const auto &t = theme_;
-    dl().fill(r, t.lcd);
-    dl().stroke(r, t.fieldBorder);
-    dl().hline(r.x + 1, r.right() - 1, r.y + 1, withAlpha(0, .4f));
-    const Rgba lit = pick(color, t.lcdText);
+float Gui::LcdLayout::advance(char c) const noexcept {
+    return (c == ':' || c == '.') ? digitWidth * .45f : digitWidth * 1.35f;
+}
+float Gui::LcdLayout::xAt(std::string_view text, std::size_t index) const noexcept {
+    float result = x;
+    for (char c : text.substr(0, index)) result += advance(c);
+    return result;
+}
+Gui::LcdLayout Gui::lcdLayout(Rect r, std::string_view digits, bool caption) {
     float digitCount = 0, separatorCount = 0;
     for(char c : digits)(c == ':' || c == '.' ? separatorCount : digitCount) += 1;
-    float h = std::max(8.f, r.h - (caption.empty() ? 8.f : 13.f));
+    float h = std::max(8.f, r.h - (caption ? 13.f : 8.f));
     const float fitWidth = (r.w - 12) / std::max(1.f, digitCount * 1.35f + separatorCount * .45f);
     h = std::min(h, fitWidth / .52f);
-    const float cw = h * .52f, th = std::max(1.5f, h * .12f), gap = cw * .35f;
+    const float cw = h * .52f;
+    LcdLayout layout{0, std::round(r.y + (r.h - (caption ? 9.f : 0.f) - h) * .5f), h, cw};
+    layout.x = std::round(r.right() - 6 - layout.xAt(digits, digits.size()));
+    return layout;
+}
+void Gui::lcd(Rect r, std::string_view digits, Rgba color, std::string_view caption) {
+    drawLcd(r, digits, {color, caption});
+}
+void Gui::drawLcd(Rect r, std::string_view digits, LcdStyle style, std::size_t anchor,
+                  std::size_t caret, bool editing, bool blink) {
+    const auto &t = theme_;
+    dl().fill(r, t.lcd);
+    dl().stroke(r, editing ? t.accent : t.fieldBorder);
+    dl().hline(r.x + 1, r.right() - 1, r.y + 1, withAlpha(0, .4f));
+    const auto layout = lcdLayout(r, digits, !style.caption.empty());
+    const auto [left, y, h, cw] = layout;
+    const float th = std::max(1.5f, h * .12f);
+    const Rgba lit = pick(style.color, t.lcdText);
+    if (editing && anchor != caret) {
+        const float lo = layout.xAt(digits, std::min(anchor, caret));
+        const float hi = layout.xAt(digits, std::max(anchor, caret));
+        dl().roundFill({lo - 2, y - 2, hi - lo + 1, h + 4}, 2, withAlpha(lit, .24f));
+    }
     // Segment bits: a b c d e f g
     auto segments = [](char c) -> unsigned {
         switch(c) {
@@ -373,10 +440,7 @@ void Gui::lcd(Rect r, std::string_view digits, Rgba color, std::string_view capt
         case '-': return 0x40;case 'E': return 0x79;case 'r': return 0x50;case 'o': return 0x5c;default: return 0;
         }
     };
-    float width = 0;
-    for(char c : digits)width += (c == ':' || c == '.') ? cw * .45f : cw + gap;
-    float x = std::round(r.right() - 6 - width);
-    const float y = std::round(r.y + (r.h - (caption.empty() ? 0.f : 9.f) - h) * .5f);
+    float x = left;
     for(char c : digits) {
         if(c == ':' || c == '.') {
             const float dot = th * 1.1f;
@@ -400,12 +464,24 @@ void Gui::lcd(Rect r, std::string_view digits, Rgba color, std::string_view capt
             seg(5, {x, y + th * .6f, th, half - th * .9f});
             seg(6, {x + th * .6f, y + half - th * .5f, cw - th * 1.2f, th});
         }
-        x += cw + gap;
+        x += layout.advance(c);
     }
-    if(!caption.empty())dl().textIn(font_, {r.x + 5, r.bottom() - 13, r.w - 10, 11}, caption, t.lcdLabel, 9, Align::Left);
+    if (editing && blink) {
+        const float cx = std::round(layout.xAt(digits, caret)) - 1;
+        dl().fill({cx, y - 1, 1, h + 2}, lit);
+    }
+    if (!style.caption.empty())
+        dl().textIn(font_, {r.x + 5, r.bottom() - 13, r.w - 10, 11}, style.caption, t.lcdLabel, 9, Align::Left);
 }
-bool Gui::textField(std::string_view key, Rect r, std::string &text, std::string_view placeholder, bool enabled, bool commitOnEnter) {
-    return editText(id(key), r, text, false, enabled, placeholder, commitOnEnter);
+bool Gui::textField(std::string_view key, Rect r, std::string &text, std::string_view placeholder, bool enabled,
+                    bool commitOnEnter, std::optional<std::string_view> defaultText) {
+    const bool changed = editText(id(key), r, text, false, enabled, placeholder, commitOnEnter);
+    if (defaultText && controlResetMenu(key, r, enabled)) {
+        if (focused() == id(key)) unfocus();
+        text.assign(*defaultText);
+        return true;
+    }
+    return changed;
 }
 bool Gui::textArea(std::string_view key, Rect r, std::string &text, bool enabled) {
     return editText(id(key), r, text, true, enabled, {}, false);
@@ -437,10 +513,18 @@ static bool comboList(Gui &g, std::string_view key, Rect r, int &index, std::siz
     }
     return changed;
 }
-bool Gui::combo(std::string_view key, Rect r, int &index, std::span<const std::string> items, bool enabled, std::string_view hintText) {
+bool Gui::combo(std::string_view key, Rect r, int &index, std::span<const std::string> items, bool enabled, std::string_view hintText, std::optional<int> defaultIndex) {
+    if (defaultIndex && *defaultIndex >= 0 && std::size_t(*defaultIndex) < items.size() && controlResetMenu(key, r, enabled)) {
+        index = *defaultIndex;
+        return true;
+    }
     return comboList(*this, key, r, index, items.size(), [&](std::size_t i) {return std::string_view(items[i]);}, enabled, hintText);
 }
-bool Gui::combo(std::string_view key, Rect r, int &index, std::span<const std::string_view> items, bool enabled, std::string_view hintText) {
+bool Gui::combo(std::string_view key, Rect r, int &index, std::span<const std::string_view> items, bool enabled, std::string_view hintText, std::optional<int> defaultIndex) {
+    if (defaultIndex && *defaultIndex >= 0 && std::size_t(*defaultIndex) < items.size() && controlResetMenu(key, r, enabled)) {
+        index = *defaultIndex;
+        return true;
+    }
     return comboList(*this, key, r, index, items.size(), [&](std::size_t i) {return items[i];}, enabled, hintText);
 }
 
@@ -503,11 +587,11 @@ void Gui::scrollbar(std::string_view key, Rect r, float &offset, float content, 
     }
     dl().roundFill(thumbRect, 2, p.hovered || isActive(sid) ? t.scrollThumbHover : t.scrollThumb);
 }
-Vec2 Gui::beginScroll(std::string_view key, Rect view, float contentHeight, float &scroll, float contentWidth, float *scrollX) {
+Vec2 Gui::beginScroll(std::string_view key, Rect view, float contentHeight, float &scroll, float contentWidth, float *scrollX, bool handleWheel) {
     const Id sid = id(key);
     const bool needV = contentHeight > view.h + .5f;
     const bool needH = scrollX && contentWidth > view.w - (needV ? 10 : 0) + .5f;
-    if(hoverable(view) && !ctrl() && !alt()) {
+    if(handleWheel && hoverable(view) && !ctrl() && !alt()) {
         const auto w = wheel();
         if(needV && w.y != 0 && !shift()) {scroll -= w.y * 48;consumeWheel();}
         else if(needH && (w.x != 0 || (shift() && w.y != 0))) {*scrollX -= (w.x != 0 ? -w.x : w.y) * 48;consumeWheel();}
@@ -521,13 +605,18 @@ Vec2 Gui::beginScroll(std::string_view key, Rect view, float contentHeight, floa
     scrolls_.push_back({sid, view, &scroll, contentHeight, scrollX, contentWidth});
     return {std::round(inner.x - (scrollX ? *scrollX : 0)), std::round(inner.y - scroll)};
 }
-void Gui::endScroll() {
+void Gui::endScroll(bool handleRemainingWheel) {
     if(scrolls_.empty())return;
     const auto s = scrolls_.back();
     scrolls_.pop_back();
     popClip();
     const bool needV = s.content > s.view.h + .5f;
     const bool needH = s.scrollX && s.contentWidth > s.view.w - (needV ? 10 : 0) + .5f;
+    if (handleRemainingWheel && needV && hoverable(s.view) && !ctrl() && !alt() && !shift() && wheel().y != 0) {
+        const float next = std::clamp(*s.scroll - wheel().y * 48, 0.f, s.content - s.view.h);
+        consumeWheel();
+        if (next != *s.scroll) { *s.scroll = next;requestRedraw(0); }
+    }
     Scope scope(*this, s.id);
     if(needV)scrollbar("v", {s.view.right() - 10, s.view.y, 10, s.view.h - (needH ? 10 : 0)}, *s.scroll, s.content, s.view.h - (needH ? 10 : 0), true);
     if(needH)scrollbar("h", {s.view.x, s.view.bottom() - 10, s.view.w - (needV ? 10 : 0), 10}, *s.scrollX, s.contentWidth, s.view.w - (needV ? 10 : 0), false);

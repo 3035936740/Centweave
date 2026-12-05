@@ -1,12 +1,18 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/SpectralMask.h"
+#include "core/EqAutomationTarget.h"
+#include "core/Sf2ToneSettings.h"
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 namespace cw {
@@ -43,6 +49,8 @@ struct NoteKeyRelease {
     bool operator==(const NoteKeyRelease &) const=default;
 };
 struct Note {
+    static constexpr unsigned colorCount = 16;
+    static constexpr double velocityPlaybackGain = 4.;
     std::string id;
     Beat start, duration{1};
     Pitch pitch;
@@ -57,14 +65,14 @@ struct Note {
     std::uint64_t midiOffOrder=0;Beat midiOffOrderAt; // Direct input release order, active only at its original note endpoint.
     std::optional<NoteKeyRelease> midiKeyRelease; // Physical input edge, independent of the pedal-extended visible duration.
     bool mpeMember=false; // The source channel belonged to an MPE zone at Note On.
+    unsigned noteColor = 0; // 0 uses the editor theme, 1–16 select a palette swatch.
+    bool muted = false;
+    std::vector<NoteExpressionPoint> volumeCurve;
     bool operator==(const Note &) const = default;
 };
-struct Marker {
-    std::string id, type = "section", label;
-    Beat at;
-    int numerator = 4, denominator = 4;
-    std::vector<int> grouping;
-    bool operator==(const Marker &) const = default;
+struct SampleProcessing {
+    bool removeDc=false, normalize=false, invertPolarity=false, swapStereo=false;
+    bool operator==(const SampleProcessing &) const = default;
 };
 struct SamplerSettings {
     double rootHz = 440, startSeconds = 0, endSeconds = 0, fineCents = 0;
@@ -74,6 +82,9 @@ struct SamplerSettings {
     bool tempoSync=false;
     double sourceBpm=120;
     unsigned tempoVoices=8; // Preallocated spectral processors, used only in tempo mode.
+    static constexpr double minPlaybackRate=.0625, maxPlaybackRate=16.;
+    double playbackRate=1.;
+    SampleProcessing processing;
     bool operator==(const SamplerSettings &) const = default;
 };
 void validateSampler(const SamplerSettings &);
@@ -100,9 +111,12 @@ struct Vst3OutputIdentity {
     auto operator<=>(const Vst3OutputIdentity &) const=default;
 };
 struct Channel {
+    static constexpr auto defaultPianoName = "FM Electric Piano";
+    static constexpr auto defaultPianoAsset = "resources/soundfonts/FM-Electric-Piano.sf2";
     std::string id = "piano", name = "Upright Piano KW", kind = "sf2",
                 asset = "resources/soundfonts/UprightPianoKW-small.sf2";
-    int bank = 0, preset = 0, mixer = 1;
+    static constexpr int defaultMixer = 1;
+    int bank = 0, preset = 0, mixer = defaultMixer;
     double gain = 1.0, pan = 0.0;
     bool muted = false;
     SamplerSettings sampler;
@@ -112,6 +126,10 @@ struct Channel {
     std::vector<std::uint32_t> pluginOutputIds; // CLAP stable IDs paired with saved routes.
     std::optional<RecordedAudioTakes> recordedTakes;
     std::vector<Vst3OutputIdentity> vst3OutputIdentities; // Optional names, widths and roles paired with saved routes.
+    static constexpr unsigned arrangementColorCount = 10;
+    unsigned arrangementColor = 0; // Zero uses the theme's automatic track color.
+    Sf2ToneSettings sf2Tone;
+    std::string rackGroup;
     bool operator==(const Channel &) const = default;
 };
 enum class MidiControlKind : std::uint8_t {Controller,ProgramChange};
@@ -147,7 +165,34 @@ struct TuningScale {
 struct PatternPitchGrid {
     TuningScale scale;
     int edo = 12;
+    bool allowMarkerSnap = false;
     bool operator==(const PatternPitchGrid &) const = default;
+};
+struct Marker {
+    static constexpr int maxMeterNumerator = 32, maxMeterDenominator = 64;
+    std::string id, type = "section", label;
+    Beat at;
+    int numerator = 4, denominator = 4;
+    std::vector<int> grouping;
+    // A pattern-local marker also identifies its instrument track.
+    std::string patternId, channelId;
+    std::string scaleId;
+    int scaleRoot = 0;
+    double scaleRootOffsetCents = 0;
+    bool scaleFold = false;
+    std::optional<PatternPitchGrid> scaleGrid;
+    std::string scaleSpelling;
+    bool scaleSnap = false;
+    bool arrangementGlobal() const noexcept { return patternId.empty() && channelId.empty(); }
+    bool operator==(const Marker &) const = default;
+};
+struct AudioClipSettings {
+    static constexpr int maxIcon = 4;
+    std::string group;
+    int icon = 0;
+    bool cutSelf = false;
+    std::string channelId;
+    bool operator==(const AudioClipSettings &) const = default;
 };
 struct Pattern {
     std::string id = "pattern-1", name = "Pattern 1";
@@ -207,10 +252,15 @@ struct Pattern {
     };
     std::vector<MasterExpressionEvent> masterExpression;
     std::optional<PatternPitchGrid> pitchGrid;
+    // A clip can own independent source material without adding a reusable pattern.
+    bool arrangementOnly = false;
+    std::optional<std::uint32_t> clipColor; // RGB, empty inherits the arrangement track.
+    std::optional<AudioClipSettings> audioClip;
     bool operator==(const Pattern &) const = default;
 };
 struct Clip {
     std::string id = "clip-1", patternId = "pattern-1";
+    static constexpr int maxRow = 127;
     Beat start, length{8};
     int row = 0;
     bool muted = false;
@@ -218,6 +268,14 @@ struct Clip {
     std::string channelId;
     Beat sourceOffset, loopLength{4};
     bool repeat = false;
+    bool audioSource = false;
+    // A scoped clip selects one track in a shared pattern. Older clips may remap the whole source.
+    bool channelScoped = false;
+    // A split piece can begin partway through an otherwise unchanged repeat.
+    Beat repeatPhase;
+    // Adjacent, source-contiguous pieces of the same cut chain keep one playback gate.
+    std::string sliceGroup;
+    bool includesChannel(std::string_view source) const noexcept { return !channelScoped || channelId == source; }
     bool operator==(const Clip &) const = default;
 };
 struct ClipNote {
@@ -227,6 +285,7 @@ struct ClipNote {
 };
 unsigned clipCycleCount(const Clip &);
 std::vector<ClipNote> clipNotes(const Clip &, const Pattern &);
+std::pair<Clip,Clip> sliceClip(const Clip &,Beat at);
 struct EqBand {
     double hz = 1000, gainDb = 0, q = .707;
     bool operator==(const EqBand &) const = default;
@@ -243,12 +302,15 @@ struct PluginSlot {
     bool operator==(const PluginSlot &) const = default;
 };
 struct MixerStrip {
+    static constexpr double maxGainDb=11.2;
+    static constexpr double maxGain=3.630780547701013; // 10^(maxGainDb/20)
     double gain = 1, pan = 0;
     bool muted = false, solo = false;
     bool eqEnabled = false, compressorEnabled = false;
     bool delayEnabled = false;
     double delayMs = 375, delayFeedback = .3, delayMix = .2;
-    std::array<EqBand, 3> eq{{{100, 0, .707}, {1000, 0, .707}, {8000, 0, .707}}};
+    unsigned eqBandCount = defaultEqBands;
+    std::array<EqBand, maxEqBands> eq{{{100}, {1000}, {8000}, {200}, {500}, {2000}, {4000}}};
     double thresholdDb = -18, ratio = 4, attackMs = 10, releaseMs = 150;
     int sidechain = -1;
     bool reverbEnabled=false,limiterEnabled=false;
@@ -270,16 +332,30 @@ std::string serializeScala(const TuningScale &, int edo);
 void importKeyboardMapping(Document &, const std::string &);
 TuningScale justScale();
 std::vector<double> scaleCents(const TuningScale &scale);
+enum class AutomationShape : unsigned {
+    Inherit, Hold, Linear, Smooth, EaseIn, EaseOut, EaseInStrong, EaseOutStrong,
+    EaseInOut, EaseOutIn, HalfSine, Stairs, SmoothStairs, Pulse, Wave
+};
+double automationShapeFraction(AutomationShape shape, double fraction) noexcept;
+bool continuousAutomationShape(AutomationShape shape) noexcept;
 struct AutomationPoint {
     std::string id;
     Beat at;
     double value = 0; // gainDb: [-60,12], pan: [-1,1].
+    AutomationShape shape = AutomationShape::Inherit;
     bool operator==(const AutomationPoint &) const = default;
 };
 struct AutomationLane {
     std::string id, channelId, parameter = "gainDb"; // Empty targets Master gain; plugin parameters can target stable Channel or PluginSlot ID.
     bool enabled = true, step = false;
     std::vector<AutomationPoint> points;
+    // Empty anchors mean the points are fixed to the arrangement. A pattern
+    // can be linked before its first clip is placed.
+    std::string anchorPatternId, anchorClipId;
+    std::string name;
+    std::optional<int> arrangementRow;
+    std::optional<std::uint32_t> clipColor;
+    bool outsideArrangement = false;
     bool operator==(const AutomationLane &) const = default;
 };
 // UI cursor preview in musical beats; not a measurement of post-plugin audio.
@@ -289,8 +365,13 @@ struct TempoPoint {
     Beat at;
     double bpm = 120;
     bool linearToNext = false;
+    AutomationShape shape = AutomationShape::Inherit;
     bool operator==(const TempoPoint &) const = default;
 };
+inline AutomationShape tempoPointShape(const TempoPoint &point) noexcept {
+    return point.shape == AutomationShape::Inherit
+        ? (point.linearToNext ? AutomationShape::Linear : AutomationShape::Hold) : point.shape;
+}
 struct CompTake {
     std::string id,name,asset;
     unsigned rate=48000;std::uint64_t firstFrame=0,frames=0;
@@ -313,24 +394,86 @@ struct AudioComp {
 };
 std::uint64_t compTakeFrames(const CompTake &,unsigned outputRate);
 void validateAudioComp(const AudioComp &);
+enum class ArrangementTrackIcon : unsigned { Automatic, Notes, Audio, Automation, Keys, SoundFont, Mic };
+struct ArrangementTrack {
+    std::string name;
+    std::optional<std::uint32_t> color;
+    ArrangementTrackIcon icon = ArrangementTrackIcon::Automatic;
+    bool automaticColor = false, muted = false, hideReferenceNotes = false;
+    bool operator==(const ArrangementTrack &) const = default;
+};
+struct ArrangementTrackEntry {
+    int row;
+    ArrangementTrack style;
+    bool operator==(const ArrangementTrackEntry &) const = default;
+};
 struct Document {
-    double bpm = 120, referenceHz = 440, masterGain = .7;
+    static constexpr std::size_t maxTempoPoints = 4096;
+    static constexpr double minBpm = 1, maxBpm = 65535;
+    static constexpr double defaultBpm = 120, defaultReferenceHz = 440, defaultMasterGain = 1.;
+    static constexpr double minAutomatedReferenceHz = 20, maxAutomatedReferenceHz = 2000;
+    static constexpr std::string_view referenceAutomationKey = "referenceHz";
+    double bpm = defaultBpm, referenceHz = defaultReferenceHz, masterGain = defaultMasterGain;
     int edo = 12;
     TuningScale tuning;
     bool timeSnap = true, pitchSnap = false;
+    bool explicitPitchSnapTuning = false;
     bool loopRange = false;
     Beat loopStart, loopEnd{8};
-    std::vector<Channel> channels{Channel{}};
+    std::vector<Channel> channels{{"piano",Channel::defaultPianoName,"sf2",Channel::defaultPianoAsset}};
     std::vector<Pattern> patterns{Pattern{}};
     std::vector<Clip> clips{Clip{}};
     std::vector<Marker> markers;
     std::vector<AutomationLane> automation;
+    std::vector<std::string> automationClipOrder; // Empty ID denotes tempo.
     std::vector<TempoPoint> tempo;
+    bool tempoAutomationEnabled = true;
+    bool tempoOutsideArrangement = false;
+    std::string tempoAutomationName;
+    std::optional<std::uint32_t> tempoAutomationColor;
+    std::optional<int> tempoAutomationRow;
+    std::vector<ArrangementTrackEntry> arrangementTracks; // Sorted by row.
+    std::optional<int> arrangementSoloRow;
     std::vector<AudioComp> audioComps;
     std::vector<MixerStrip> mixer = std::vector<MixerStrip>(9);
     std::vector<SpectralMaskEdit> spectralMasks;
+    std::vector<std::string> rackGroups;
     bool operator==(const Document &) const = default;
 };
+// Convert clip edits to the scheduling representation only when a cut exists.
+std::optional<Document> projectClipPlayback(const Document &);
+inline auto arrangementTrackPosition(auto &document, int row) {
+    return std::ranges::lower_bound(document.arrangementTracks,row,{},&ArrangementTrackEntry::row);
+}
+inline const ArrangementTrack &arrangementTrack(const Document &document,int row) {
+    static const ArrangementTrack defaults;
+    const auto track=arrangementTrackPosition(document,row);
+    return track!=document.arrangementTracks.end() && track->row==row ? track->style : defaults;
+}
+inline void storeArrangementTrack(Document &document,int row,ArrangementTrack style) {
+    const auto track=arrangementTrackPosition(document,row);
+    if(track!=document.arrangementTracks.end() && track->row==row)track->style=std::move(style);
+    else document.arrangementTracks.insert(track,{row,std::move(style)});
+}
+inline void eraseArrangementTrack(Document &document,int row) {
+    const auto track=arrangementTrackPosition(document,row);
+    if(track!=document.arrangementTracks.end() && track->row==row)document.arrangementTracks.erase(track);
+}
+inline bool arrangementRowAudible(const Document &document, int row) {
+    if(document.arrangementSoloRow)return *document.arrangementSoloRow == row;
+    return !arrangementTrack(document,row).muted;
+}
+inline bool usesDefaultPitchSnapTuning(const Document &document, const PatternPitchGrid *grid = nullptr) {
+    const auto &tuning = grid ? grid->scale : document.tuning;
+    const int edo = grid ? grid->edo : document.edo;
+    const bool permitsDefault = grid ? grid->allowMarkerSnap : !document.explicitPitchSnapTuning;
+    return permitsDefault && edo == 12 && tuning.mode == "edo" &&
+        tuning.rootCents == -900. && !tuning.keyboardMapping;
+}
+inline std::span<const TempoPoint> playbackTempoPoints(const Document &document) noexcept {
+    return document.tempoAutomationEnabled && !document.tempoOutsideArrangement ? std::span<const TempoPoint>(document.tempo) : std::span<const TempoPoint>{};
+}
+const AutomationLane *referenceAutomation(const Document &) noexcept;
 class TempoMap {
     struct Segment {
         double beat, seconds, bpm, slope = 0;
@@ -340,10 +483,11 @@ class TempoMap {
 
   public:
     TempoMap() = default;
-    explicit TempoMap(const Document &);
+    explicit TempoMap(const Document &, bool includeMuted = false);
     double secondsAt(double beat) const noexcept;
     double beatAt(double seconds) const noexcept;
     double bpmAt(double beat) const noexcept;
+    void appendChangeBeats(std::vector<double> &beats) const;
     std::optional<double> firstDifferentBeat(const TempoMap &other) const noexcept;
     bool operator==(const TempoMap &) const = default;
 };
@@ -354,6 +498,7 @@ struct PitchLabel {
     std::string frequency, name;
     double cents = 0;
 };
+const char *pitchClassName(int pitchClass,bool flats) noexcept;
 PitchLabel describePitch(double hz, double referenceHz = 440, bool flats = true);
 double standardHz(double midi);
 struct MeterPosition {
@@ -361,6 +506,8 @@ struct MeterPosition {
     double barStart = 0;
 };
 MeterPosition meterAt(const Document &, double beat);
+// Callers supply markers already projected into one playback or editor timeline.
+MeterPosition meterAt(std::span<const Marker>, double beat);
 TuningScale modeScale(const std::string &, int root);
 double tuningSnap(double hz, const Document &, const PatternPitchGrid * = nullptr);
 std::vector<double> tuningGrid(const Document &, double lowHz, double highHz,
@@ -368,14 +515,33 @@ std::vector<double> tuningGrid(const Document &, double lowHz, double highHz,
 double edoSnap(double hz, int divisions, double rootHz);
 double hzToCents(double hz, double referenceHz);
 class History {
+  public:
+    enum class Action {
+        EditProject, AddNotes, DeleteNotes, MoveNotes, ChangePitch, MoveAndChangePitch,
+        ResizeNotes, ChangeVelocity, ChangeExpression, ChangeNoteColor, ChangeNoteMute, EditNotes,
+        AddTracks, DeleteTracks, EditTracks, AddPatterns, DeletePatterns, EditPatterns,
+        AddClips, DeleteClips, EditClips, EditMarkers, EditAutomation, EditTempo, EditMixer, EditTuning
+    };
+
+  private:
     std::vector<Document> undo_, redo_;
+    // The visible log is lightweight. Its limit does not change the undo snapshot budget.
+    std::vector<Action> actions_;
+    std::size_t actionLimit_=200, firstAction_=0, position_=0;
     bool lastUndo_=false;
+    void commitEntry(Document &&before, const Document &after);
 
   public:
     void commit(const Document &before, const Document &after);
     void commit(Document &&before, const Document &after);
-    bool undo(Document &);
-    bool redo(Document &);
+    bool undo(Document &, std::size_t steps=1);
+    bool redo(Document &, std::size_t steps=1);
+    bool canUndo() const noexcept {return !undo_.empty();}
+    bool canRedo() const noexcept {return !redo_.empty();}
+    void setActionLimit(std::size_t limit);
+    std::span<const Action> actions() const noexcept {return actions_;}
+    bool actionApplied(std::size_t index) const noexcept {return firstAction_+index<position_;}
+    std::optional<std::ptrdiff_t> stepsToAction(std::size_t index) const noexcept;
     bool preserveSourceBoundary(const Document &current,const Channel &before,const Channel &after,const std::string &state);
 };
 } // namespace cw

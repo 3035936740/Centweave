@@ -208,6 +208,7 @@ class MidiTakeRecorder {
             trim(copy.pitchCurve,0);
             trim(copy.pressureCurve,0);
             trim(copy.brightnessCurve,64./127);
+            trim(copy.volumeCurve,1.);
         }
         // Held notes have a placeholder duration. Closed notes can also cross
         // the cutoff when input was drained before the completed-pass snapshot.

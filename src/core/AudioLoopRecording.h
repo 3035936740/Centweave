@@ -83,10 +83,12 @@ inline void selectRecordedAudioTake(Document &document,std::size_t channelIndex,
     auto pattern=std::find_if(d.patterns.begin(),d.patterns.end(),[&](const auto &p){return p.id==group.patternId;});
     if(pattern==d.patterns.end()){Pattern p;p.id=group.patternId;p.name=channel.name;d.patterns.push_back(std::move(p));pattern=std::prev(d.patterns.end());}
     auto note=std::find_if(pattern->notes.begin(),pattern->notes.end(),[&](const auto &n){return n.id==group.noteId;});
-    Note replacement{group.noteId,region.offset,region.length,{PitchBinding::AbsoluteHz,440},1,channel.id};
+    const auto rate=channel.sampler.playbackRate;
+    const auto scale=[rate](Beat beat){return rate==1.?beat:recordingBeat(beat.value()/rate);};
+    Note replacement{group.noteId,scale(region.offset),scale(region.length),{PitchBinding::AbsoluteHz,440},1,channel.id};
     if(note==pattern->notes.end())pattern->notes.push_back(std::move(replacement));else *note=std::move(replacement);
     if(std::none_of(d.clips.begin(),d.clips.end(),[&](const auto &c){return c.patternId==group.patternId && c.channelId==channel.id;})){
-        Clip clip;clip.id=newId();clip.patternId=group.patternId;clip.start=group.at;clip.length=group.length;clip.row=int(channelIndex);clip.channelId=channel.id;d.clips.push_back(std::move(clip));
+        Clip clip;clip.id=newId();clip.patternId=group.patternId;clip.start=group.at;clip.length=scale(group.length);clip.row=int(channelIndex);clip.channelId=channel.id;d.clips.push_back(std::move(clip));
     }
     validate(d);document=std::move(d);
 }

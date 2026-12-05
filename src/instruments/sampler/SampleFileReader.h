@@ -5,8 +5,10 @@
 #include <span>
 
 namespace cw {
+struct DecodedSampleFile;
 // Blocking decoder for audio preparation. Mono input expands to interleaved stereo.
 class SampleFileReader {
+    std::shared_ptr<const DecodedSampleFile> decoded_;
     std::unique_ptr<SNDFILE,decltype(&sf_close)> file_{nullptr,&sf_close};
     SampleFileInfo info_;
     std::uint64_t position_=0;

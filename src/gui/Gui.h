@@ -25,8 +25,8 @@ enum class Key : std::uint8_t {
     Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
     F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, Plus, Minus, Count
 };
-enum Mod : unsigned {ModNone = 0, ModShift = 1, ModCtrl = 2, ModAlt = 4, ModSuper = 8};
-enum class Cursor : std::uint8_t {Arrow, Hand, Text, ResizeH, ResizeV, ResizeDiagonal, Move, Crosshair, NotAllowed};
+enum Mod : unsigned {ModNone = 0, ModShift = 1, ModCtrl = 2, ModAlt = 4, ModSuper = 8, ModRightAlt = 16, ModRightShift = 32};
+enum class Cursor : std::uint8_t {Arrow, Hand, Text, ResizeH, ResizeV, ResizeDiagonal, ResizeDiagonalReverse, Move, Crosshair, NotAllowed};
 struct KeyEvent {
     Key key = Key::None;
     unsigned mods = 0;
@@ -46,11 +46,14 @@ struct Input {
     std::array<int, 3> clickCount{}; // platform click count of the last press (2 = double click)
     Vec2 wheel{};
     unsigned mods = 0;
+    std::optional<unsigned> leftPressMods;
+    std::optional<Vec2> leftPressPosition;
     std::string text;
     std::string composition;
     int compositionStart=-1, compositionLength=0;
     Id textOwner = 0;
     std::vector<KeyEvent> keys;
+    std::array<bool, std::size_t(Key::Count)> heldKeys{};
     std::vector<FileDrop> drops;
     bool focusLost = false;
     bool compositionHandled = false; // An IME owned the keyboard during this event batch.
@@ -61,6 +64,10 @@ enum WindowFlags : unsigned {
 enum class Side : std::uint8_t {Below, Above, Right, Left, Cursor};
 enum class ButtonStyle : std::uint8_t {Normal, Accent, Flat, Danger, Tool, Tab};
 enum class KnobStyle : std::uint8_t {Unipolar, Bipolar};
+struct ControlMenu {
+    std::optional<double> defaultValue{};
+    bool *createAutomation = nullptr;
+};
 
 // Row/column helpers for explicit layouts.
 struct Column {
@@ -101,6 +108,7 @@ class Gui {
     Font &font() {return font_;}
     const Theme &theme() const {return theme_;}
     void setTheme(const Theme &theme);
+    void drawDesktopBubbles(Rect area);
     int fontSize() const {return theme_.fontSize;}
     // Layers in compositing order.
     std::vector<const DrawList *> drawOrder() const;
@@ -125,6 +133,8 @@ class Gui {
     Vec2 mouseDelta() const {return {input_.mouse.x - previousMouse_.x, input_.mouse.y - previousMouse_.y};}
     bool down(int button = 0) const {return input_.buttons[std::size_t(button)];}
     bool pressed(int button = 0) const {return input_.presses[std::size_t(button)] > 0;}
+    unsigned leftPressMods() const {return input_.leftPressMods.value_or(input_.mods);}
+    Vec2 leftPressPosition() const {return input_.leftPressPosition.value_or(input_.mouse);}
     bool released(int button = 0) const {return input_.releases[std::size_t(button)] > 0;}
     bool focusLost() const noexcept {return input_.focusLost;}
     bool doubleClicked(int button = 0) const {return pressed(button) && input_.clickCount[std::size_t(button)] >= 2;}
@@ -135,6 +145,8 @@ class Gui {
     bool ctrl() const {return input_.mods & ModCtrl;}
     bool shift() const {return input_.mods & ModShift;}
     bool alt() const {return input_.mods & ModAlt;}
+    bool rightAlt() const {return input_.mods & ModRightAlt;}
+    bool keyHeld(Key key) const {return input_.heldKeys[std::size_t(key)];}
     // A key press whose Ctrl/Shift/Alt state matches exactly; consumed when taken.
     bool key(Key key, unsigned mods = ModNone, bool allowRepeat = true);
     bool keyDownAny(Key key) const;
@@ -166,6 +178,7 @@ class Gui {
     Id active() const {return active_;}
     bool isActive(Id id) const {return active_ == id;}
     bool anyActive() const {return active_ != 0;}
+    bool hadActive() const {return previousActive_ != 0;}
     bool wasActive(Id id) const {return previousActive_ == id;}
     void setActive(Id id);
     void clearActive();
@@ -180,6 +193,7 @@ class Gui {
     // A focus request made after drawing (e.g. a double-clicked number) must
     // survive endFrame so its text editor can initialize on the next frame.
     void focus(Id id) {focused_ = id;focusSeen_ = true;}
+    void focusSelectAll(Id id) {focus(id);edit_.selectAllOnFocus = true;}
     void unfocus() {focused_ = 0;}
     bool textEntryActive() const {return focused_ != 0;}
     Id textEntryOwner() const {return focused_;}
@@ -209,6 +223,7 @@ class Gui {
     void openPopup(std::string_view key);
     void togglePopup(std::string_view key);
     bool isPopupOpen(std::string_view key) const;
+    bool popupOpen() const {return !openPopups_.empty();}
     // height 0 sizes the popup to its menu items.
     bool beginPopup(std::string_view key, Rect anchor, float width, float height = 0, Side side = Side::Below);
     void endPopup();
@@ -232,7 +247,8 @@ class Gui {
     bool dragging(std::string_view type = {}) const;
     const std::string &dragPayload() const {return dragPayload_;}
     // Highlights r while a matching drag hovers; true on release over r.
-    bool dropTarget(const Rect &r, std::string_view type, std::string *payload = nullptr);
+    // A target that already owns the drag may finish it beyond its hit rectangle.
+    bool dropTarget(const Rect &r, std::string_view type, std::string *payload = nullptr, bool captured = false);
 
     // ================================================================ widgets
     void panel(Rect r, Rgba fill, Rgba border = 0, float radius = 0);
@@ -246,30 +262,38 @@ class Gui {
     bool button(std::string_view label, Rect r, ButtonStyle style = ButtonStyle::Normal, bool enabled = true, std::string_view hint = {});
     bool iconButton(std::string_view key, Icon icon, Rect r, bool on = false, std::string_view hint = {}, bool enabled = true, Rgba onColor = 0);
     bool toggle(std::string_view label, Rect r, bool &value, bool enabled = true, std::string_view hint = {});
-    bool checkbox(std::string_view label, Rect r, bool &value, bool enabled = true, std::string_view hint = {});
-    bool led(std::string_view key, Rect r, bool &on, std::string_view hint = {}, Rgba color = 0);
+    bool checkbox(std::string_view label, Rect r, bool &value, bool enabled = true, std::string_view hint = {}, ControlMenu menu = {});
+    bool led(std::string_view key, Rect r, bool &on, std::string_view hint = {}, Rgba color = 0, ControlMenu menu = {});
     bool radio(std::string_view label, Rect r, bool selected, bool enabled = true);
     bool selectable(std::string_view label, Rect r, bool selected, bool enabled = true, Icon icon = Icon::None);
     int segmented(std::string_view key, Rect r, std::span<const std::string_view> labels, int current, bool enabled = true);
     bool knob(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue,
-              std::string_view hint = {}, KnobStyle style = KnobStyle::Unipolar, const char *format = "%.2f", bool enabled = true);
-    bool slider(std::string_view key, Rect r, double &value, double lo, double hi, const char *format = "%.2f", bool enabled = true, bool logarithmic = false);
-    bool slider(std::string_view key, Rect r, float &value, float lo, float hi, const char *format = "%.2f", bool enabled = true);
-    bool sliderInt(std::string_view key, Rect r, int &value, int lo, int hi, bool enabled = true);
+              std::string_view hint = {}, KnobStyle style = KnobStyle::Unipolar, const char *format = "%.2f", bool enabled = true, bool *createAutomation = nullptr);
+    bool slider(std::string_view key, Rect r, double &value, double lo, double hi, const char *format = "%.2f", bool enabled = true, bool logarithmic = false, ControlMenu menu = {}, double dragStep = 0.);
+    bool slider(std::string_view key, Rect r, float &value, float lo, float hi, const char *format = "%.2f", bool enabled = true, ControlMenu menu = {});
+    bool sliderInt(std::string_view key, Rect r, int &value, int lo, int hi, bool enabled = true, ControlMenu menu = {});
     // Invisible vertical-drag value control over r (double-click restores the default).
     bool dragNumber(std::string_view key, Rect r, double &value, double lo, double hi, double unitsPerPixel, double defaultValue) {
         return dragValue(id(key), r, value, lo, hi, unitsPerPixel, defaultValue, true);
     }
-    bool fader(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hint = {});
+    bool fader(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hint = {}, bool *createAutomation = nullptr);
     // Value box: drag vertically, wheel, or double-click to type.
-    bool number(std::string_view key, Rect r, double &value, double lo, double hi, double step, const char *format = "%.2f", bool enabled = true, std::string_view suffix = {});
-    bool integer(std::string_view key, Rect r, int &value, int lo, int hi, bool enabled = true, std::string_view suffix = {});
-    // Seven-segment style readout; editable when key is not empty.
+    bool number(std::string_view key, Rect r, double &value, double lo, double hi, double step, const char *format = "%.2f", bool enabled = true, std::string_view suffix = {}, ControlMenu menu = {});
+    bool integer(std::string_view key, Rect r, int &value, int lo, int hi, bool enabled = true, std::string_view suffix = {}, ControlMenu menu = {});
+    // Seven-segment readout and its inline numeric editor.
     void lcd(Rect r, std::string_view digits, Rgba color = 0, std::string_view caption = {});
-    bool textField(std::string_view key, Rect r, std::string &text, std::string_view placeholder = {}, bool enabled = true, bool commitOnEnter = false);
+    bool lcdTextField(std::string_view key, Rect r, std::string &text, Rgba color, std::string_view caption);
+    bool textField(std::string_view key, Rect r, std::string &text, std::string_view placeholder = {}, bool enabled = true, bool commitOnEnter = false, std::optional<std::string_view> defaultText = {});
     bool textArea(std::string_view key, Rect r, std::string &text, bool enabled = true);
-    bool combo(std::string_view key, Rect r, int &index, std::span<const std::string> items, bool enabled = true, std::string_view hint = {});
-    bool combo(std::string_view key, Rect r, int &index, std::span<const std::string_view> items, bool enabled = true, std::string_view hint = {});
+    bool combo(std::string_view key, Rect r, int &index, std::span<const std::string> items, bool enabled = true, std::string_view hint = {}, std::optional<int> defaultIndex = {});
+    bool combo(std::string_view key, Rect r, int &index, std::span<const std::string_view> items, bool enabled = true, std::string_view hint = {}, std::optional<int> defaultIndex = {});
+    void setControlMenuLabels(std::string_view reset, std::string_view automation) {
+        resetControlLabel_ = reset;
+        automateControlLabel_ = automation;
+    }
+    bool controlResetMenu(std::string_view key, Rect r, bool enabled = true, bool *automation = nullptr) {
+        return controlResetMenu(id(key), r, enabled, automation);
+    }
     // Custom drop-down: draws the closed box and opens a popup of `popupWidth`.
     bool beginCombo(std::string_view key, Rect r, std::string_view preview, float popupWidth = 0, bool enabled = true, std::string_view hint = {});
     void endCombo() {endPopup();}
@@ -277,8 +301,8 @@ class Gui {
     void meter(Rect r, float left, float right, bool vertical = true);
     void scrollbar(std::string_view key, Rect r, float &offset, float content, float view, bool vertical = true);
     // Scroll region: returns the content origin after scrolling; handles the wheel.
-    Vec2 beginScroll(std::string_view key, Rect view, float contentHeight, float &scroll, float contentWidth = 0, float *scrollX = nullptr);
-    void endScroll();
+    Vec2 beginScroll(std::string_view key, Rect view, float contentHeight, float &scroll, float contentWidth = 0, float *scrollX = nullptr, bool handleWheel = true);
+    void endScroll(bool handleRemainingWheel = false);
     // ----- menus (inside popups or menu bars)
     bool menuBarItem(std::string_view key, std::string_view label, Rect r);
     bool menuItem(std::string_view label, std::string_view shortcut = {}, bool checked = false, bool enabled = true, Icon icon = Icon::None);
@@ -297,7 +321,19 @@ class Gui {
     void layoutPopup(PopupState &p);
     bool clickAway(const Layer &layer) const;
     void drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool *open, Rect &rect, Icon icon);
-    bool editText(Id id, Rect r, std::string &text, bool multiline, bool enabled, std::string_view placeholder, bool commitOnEnter);
+    struct LcdStyle { Rgba color; std::string_view caption; };
+    struct LcdLayout {
+        float x, y, height, digitWidth;
+        float advance(char c) const noexcept;
+        float xAt(std::string_view text, std::size_t index) const noexcept;
+    };
+    static LcdLayout lcdLayout(Rect r, std::string_view digits, bool caption);
+    void drawLcd(Rect r, std::string_view digits, LcdStyle style, std::size_t anchor = 0,
+                 std::size_t caret = 0, bool editing = false, bool blink = false);
+    bool editText(Id id, Rect r, std::string &text, bool multiline, bool enabled,
+                  std::string_view placeholder, bool commitOnEnter, const LcdStyle *lcdStyle = nullptr);
+    bool controlResetMenu(Id control, Rect r, bool canReset, bool *automation);
+    std::string_view resetControlLabel_ = "Reset to default", automateControlLabel_ = "Create automation clip";
     bool textInputAllowed() const;
     bool dragValue(Id id, Rect r, double &value, double lo, double hi, double unitsPerPixel, double defaultValue, bool enabled);
     void drawTooltip();
@@ -325,6 +361,10 @@ class Gui {
     std::vector<std::unique_ptr<Layer>> layers_;
     std::vector<Layer *> stack_;
     Id hoveredLayer_ = 0;
+    struct EnterButton {Id control, layer; Rect hit;};
+    std::vector<EnterButton> enterButtons_;
+    Id enterButton_ = 0;
+    bool buttonEnter(Id control, Rect rect, bool enabled);
     int zCounter_ = 10;
     std::unordered_map<Id, std::unique_ptr<PopupState>> popups_;
     std::vector<Id> openPopups_;  // open order; last is topmost

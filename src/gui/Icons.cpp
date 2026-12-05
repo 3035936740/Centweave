@@ -66,6 +66,9 @@ void drawIcon(DrawList &dl, Icon icon, Rect box, Rgba color) {
         g.line(9, 7, 13.5f, 2.5f, 1.8f);g.round(4.5f, 7.5f, 5, 4, 1.5f);g.tri(4.5f, 10.5f, 9.5f, 10.5f, 3, 14);break;
     case Icon::Eraser:
         g.poly({{2.5f, 10.5f}, {8.5f, 4.5f}, {13.5f, 9.5f}, {9.5f, 13.5f}, {5.5f, 13.5f}, {2.5f, 10.5f}}, 1.4f);g.line(5.5f, 7.5f, 10.5f, 12.5f, 1.4f);break;
+    case Icon::Slice:
+        g.ring(4, 12, 2, 1.3f);g.ring(11.5f, 12, 2, 1.3f);
+        g.line(5.3f, 10.6f, 12.6f, 2.4f, 1.4f);g.line(10.2f, 10.6f, 3, 2.4f, 1.4f);break;
     case Icon::Select:
         g.tri(4, 2, 4, 13, 7.2f, 10);g.tri(4, 2, 11.5f, 9.5f, 7.2f, 10);g.line(7.5f, 10, 10, 14, 1.8f);break;
     case Icon::Zoom: g.ring(7, 7, 4.2f, 1.6f);g.line(10, 10, 14, 14, 2);break;
@@ -143,6 +146,17 @@ void drawIcon(DrawList &dl, Icon icon, Rect box, Rgba color) {
     case Icon::Effects: g.ring(8, 8, 5.5f, 1.3f);g.poly({{5, 10.5f}, {7, 5.5f}, {9, 10.5f}, {11, 5.5f}}, 1.3f);break;
     case Icon::Recovery: g.arc(8, 8, 5, pi * .4f, pi * 1.9f, 1.5f);g.tri(12.6f, 3.4f, 14.2f, 8, 9.8f, 6.8f);g.line(8, 5, 8, 8.5f, 1.3f);g.line(8, 8.5f, 10, 10, 1.3f);break;
     case Icon::Link: g.frame(1.5f, 6, 7.5f, 4.5f, 2.2f, 1.4f);g.frame(7, 5.5f, 7.5f, 4.5f, 2.2f, 1.4f);break;
+    case Icon::Star:
+    case Icon::StarFilled: {
+        constexpr std::array<Vec2,10> points{{{8,1},{10.1f,5.6f},{15.2f,6.2f},{11.4f,9.7f},{12.4f,14.8f},
+            {8,12.3f},{3.6f,14.8f},{4.6f,9.7f},{.8f,6.2f},{5.9f,5.6f}}};
+        for(std::size_t i=0;i<points.size();++i){
+            const auto a=points[i],b=points[(i+1)%points.size()];
+            if(icon==Icon::StarFilled)g.tri(8,8,a.x,a.y,b.x,b.y);
+            else g.line(a.x,a.y,b.x,b.y,1.25f);
+        }
+        break;
+    }
     }
 }
 } // namespace cw::gui

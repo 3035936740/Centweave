@@ -7,6 +7,19 @@ if fontTools.__version__ != '4.53.1': raise RuntimeError('Use fontTools==4.53.1 
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
 from pathlib import Path
+
+if sys.argv[1:] == ['--japanese']:
+    src = Path('build/noto-jp-language-pack/NotoSansJP-VF.ttf')
+    font = TTFont(src, recalcTimestamp=False)
+    instantiateVariableFont(font, {'wght': 400}, inplace=True, updateFontNames=True)
+    names = {1: 'Centweave Sans JP', 2: 'Regular', 4: 'Centweave Sans JP Regular',
+             6: 'CentweaveSansJP-Regular', 16: 'Centweave Sans JP', 17: 'Regular'}
+    for record in font['name'].names:
+        if record.nameID in names:
+            record.string = names[record.nameID].encode(record.getEncoding())
+    font.save('resources/fonts/CentweaveSansJP-Regular.ttf')
+    sys.exit(0)
+
 font=TTFont('downloads/fonts/NotoSansSC-variable.ttf',recalcTimestamp=False);print('axes',[(a.axisTag,a.defaultValue) for a in font['fvar'].axes],flush=True)
 font=instantiateVariableFont(font,{'wght':400},inplace=True)
 for record in font['name'].names:

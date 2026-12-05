@@ -19,6 +19,7 @@ void AppShell::selectSpectrumFrame(int frame){
     if(spectrumSelectionFrame_!=frame){const auto &peaks=frame<0?spectrumResult_->peaks:spectrumResult_->framePeaks[std::size_t(frame)];spectrumSelection_.assign(peaks.size(),true);spectrumSelectionFrame_=frame;}
 }
 void AppShell::importSpectralPeaks(){
+    if(document_.channels.empty())return;
     if(!spectrumResult_ || spectrumFuture_.valid())return;
     if(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid())throw std::runtime_error("Finish recording or export before importing spectral notes");
     selectSpectrumFrame(spectrumFrame_);const auto &source=spectrumFrame_<0?spectrumResult_->peaks:spectrumResult_->framePeaks[std::size_t(spectrumFrame_)];
@@ -28,11 +29,12 @@ void AppShell::importSpectralPeaks(){
 }
 void AppShell::commitSpectralNotes(std::vector<Note> notes,std::string name){
     if(notes.empty())return;if(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid())throw std::runtime_error("Finish recording or export before importing spectral notes");
-    stop();auto before=document_;auto next=document_;Pattern pattern;pattern.id=newId();pattern.name=std::move(name);pattern.notes=std::move(notes);
+    stop();auto before=document_;auto next=document_;Pattern pattern;pattern.id=newId();pattern.name=std::move(name);pattern.notes=std::move(notes);pattern.arrangementOnly=true;
     Clip clip;clip.id=newId();clip.patternId=pattern.id;clip.channelId=next.channels[channelIndex_].id;clip.start=Beat::fromDouble(std::max(0.,seekBeat_));double length=1./480;for(const auto &note:pattern.notes)length=std::max(length,note.start.value()+note.duration.value());clip.length=Beat::fromDouble(length);clip.row=int(channelIndex_);
     next.patterns.push_back(std::move(pattern));next.clips.push_back(clip);validate(next);document_=std::move(next);patternIndex_=document_.patterns.size()-1;clipSelection_=clip.id;selected_=document_.patterns.back().notes.front().id;noteSelection_.clear();for(const auto &note:document_.patterns.back().notes)noteSelection_.insert(note.id);changed(std::move(before));status_=L("Spectral notes imported without pitch quantization");
 }
 void AppShell::importSpectralTracks(){
+    if(document_.channels.empty())return;
     if(!spectrumResult_ || spectrumFuture_.valid())return;
     commitSpectralNotes(spectralTrackNotes(spectrumResult_->tracks,document_.channels[channelIndex_].id,TempoMap(document_),std::max(0.,seekBeat_)),L("Spectral tracks"));
 }
@@ -71,13 +73,14 @@ void AppShell::spectrumPanel(){
     spectralMaskPanel();
     auto f=dialog("spectrum",L("Spectrum analysis"),spectrumOpen_,700,720);
     if(!f){endDialog("spectrum",f,720);return;}
+    f->stretchNumericFields();
     const auto &t=g().theme();
     auto &dl=g().dl();
     const bool busy=spectrumFuture_.valid() || spectralRenderFuture_.valid();
     f->pushDisabled(busy);
     if(f->button(L("Choose audio for analysis")))requestFile(FileDialogKind::AudioFile,[this](const std::filesystem::path &path){spectrumPath_=path;});
     f->sameLine();
-    if(f->button(L("Use current sample")) && document_.channels[channelIndex_].kind=="sampler")spectrumPath_=sf2Path();
+    if(f->button(L("Use current sample"),gui::ButtonStyle::Normal) && !document_.channels.empty() && document_.channels[channelIndex_].kind=="sampler")spectrumPath_=sf2Path();
     f->wrapped(spectrumPath_.empty()?std::string(L("No audio selected")):pathToUtf8(spectrumPath_),t.textDim);
     f->number(L("Analysis start / seconds"),spectrumSettings_.startSeconds,0,1e6,.1,"%.3f","s");
     f->number(L("Analysis duration / seconds"),spectrumSettings_.durationSeconds,0,1e6,.1,"%.3f","s");
@@ -242,13 +245,13 @@ void AppShell::spectrumPanel(){
         f->pushDisabled(busy || recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || families.groups.empty());
         if(f->button(L("Import detected fundamentals")))try{
             std::vector<SpectralPeak> roots;for(const auto &group:families.groups){double level=-180;for(const auto &partial:group.partials)level=std::max(level,peaks.at(partial.peak).db);roots.push_back({group.hz,level});}
-            commitSpectralNotes(spectralPeakNotes(roots,document_.channels[channelIndex_].id),L("Detected fundamentals"));
+            if(!document_.channels.empty()) commitSpectralNotes(spectralPeakNotes(roots,document_.channels[channelIndex_].id),L("Detected fundamentals"));
         }catch(const std::exception &e){spectrumError_=e.what();}
         f->popDisabled();
         f->dim(L("Harmonic groups explain peaks, not separated audio sources. Shared harmonics, octaves and short/noisy frames can be ambiguous."));
         f->valueRow(L("Fundamental tracks"),std::to_string(r.fundamentalTracks.size()));
         f->pushDisabled(busy || recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || r.fundamentalTracks.empty());
-        if(f->button(L("Import fundamental tracks")))try{commitSpectralNotes(spectralTrackNotes(r.fundamentalTracks,document_.channels[channelIndex_].id,TempoMap(document_),std::max(0.,seekBeat_)),L("Fundamental tracks"));}catch(const std::exception &e){spectrumError_=e.what();}
+        if(f->button(L("Import fundamental tracks")) && !document_.channels.empty())try{commitSpectralNotes(spectralTrackNotes(r.fundamentalTracks,document_.channels[channelIndex_].id,TempoMap(document_),std::max(0.,seekBeat_)),L("Fundamental tracks"));}catch(const std::exception &e){spectrumError_=e.what();}
         f->popDisabled();
     }
     f->separator();f->heading(L("Harmonic analysis settings"));f->pushDisabled(busy);

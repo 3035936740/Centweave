@@ -1,4 +1,5 @@
 #include "SynthEngine.h"
+#include "core/RasterSettings.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -75,7 +76,7 @@ void SynthEngine::prepare(double newSampleRate)
 }
 
 void SynthEngine::configureRendering(double rate,int bits,int extension,bool smoothing) {
-    if(!std::isfinite(rate) || rate<8000 || rate>192000 || (bits!=8 && bits!=16 && bits!=32 && bits!=64) || extension< -1 || extension>2)throw std::invalid_argument("Invalid RasterTone rendering parameters");
+    if(!std::isfinite(rate) || rate<8000 || rate>cw::RasterSettings::maxRate || (bits!=8 && bits!=16 && bits!=32 && bits!=64) || extension< -1 || extension>2)throw std::invalid_argument("Invalid RasterTone rendering parameters");
     if(std::abs(rate-sampleRate)>=.5){sampleRate=rate;reset();}
     quantizationBits=bits;noteExtensionMode_=extension;instrumentExtensionMode=std::max(0,extension);connectionSmoothingEnabled=smoothing;
 }
@@ -85,7 +86,7 @@ void SynthEngine::configureIntervalTuning(int divisions){
 }
 void SynthEngine::setTiming(double bpm,double bars,double increment) noexcept {
     tempoBpm_=std::isfinite(bpm)?std::clamp(bpm,1.,1000.):120.;
-    tempoBars_=std::isfinite(bars)?std::clamp(bars,1./256,256.):4.;
+    tempoBars_=std::isfinite(bars)?std::clamp(bars,1./256,cw::RasterSettings::maxBars):4.;
     tempoIncrement_=std::isfinite(increment)?increment:0;
     tempoScale=tempoBpm_/120*tempoBars_/4;
 }
@@ -133,7 +134,7 @@ SynthEngine::Voice& SynthEngine::startVoice(int note, int inputNote, float veloc
     v.volume = limit(0, 7, volume);
     v.effect = limit(0, 15, effect);
     v.expression = limit(0, 15, expression);
-    v.pan = pan;
+    v.pan = float(pan);
     v.envelopeType = envelope;
     v.owner = owner;
     v.lane = lane;
@@ -198,7 +199,7 @@ void SynthEngine::updateSequences(const Preset& preset, int)
             const double hz=noteFrequency(float(note),intervalDivisions_,0,440)*float(seq.rootHz/seq.referenceHz);
             if(!std::isfinite(hz) || hz<=0 || hz>=sampleRate*.49 || hz>=outputSampleRate*.5){for(auto &v:voices)if(v.active && v.owner==seq.owner && v.lane==e.lane){v.releasing=true;v.releaseStart=v.env;}continue;}
             auto &v=startVoice(note,note,seq.velocity,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope,seq.owner,e.lane);
-            v.noteId=seq.noteId;v.targetCents=seq.targetCents;v.targetHz=float(hz);v.keyReleased=seq.keyReleased;
+            v.noteId=seq.noteId;v.noteVolume=seq.noteVolume;v.targetCents=seq.targetCents;v.targetHz=float(hz);v.keyReleased=seq.keyReleased;
         }
         // LC2's event grid follows its internal BARS/BPM clock rather than
         // wall-clock seconds. The plug-in's BARS control is deliberately
@@ -308,7 +309,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
     // Measured from LC2's bundled libdoxelcore: effect O is one oscillator
     // stepping down an octave every 15 ms at the 120-BPM reference tempo.
     constexpr float orchestraStepSeconds = 0.015f;
-    const int orchestraStep = (int) std::floor(fxTime / orchestraStepSeconds);
+    const int orchestraStep = int(std::min(5.f, std::floor(fxTime / orchestraStepSeconds)));
     switch (activeEffect)
     {
         case 1:
@@ -356,12 +357,15 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
         return {};
     }
 
-    int customStep = 0;
+    const auto tableStep = [](double raw, bool oneShot) {
+        if (oneShot) return int(std::min(31., raw));
+        return raw < std::numeric_limits<int>::max() ? int(raw) & 31 : int(std::fmod(raw, 32.));
+    };
     if (custom != nullptr)
     {
         // Native LC2 advances both EDIT TONE tables at speed * 8 cells/sec.
-        const auto rawStep = (int) std::floor(v.effectAge * (float) std::max(1, custom->pitchSpeed) * 8.0f);
-        customStep = custom->pitchOneShot ? std::min(31, rawStep) : rawStep & 31;
+        const double rawStep = std::floor(v.effectAge * std::max(1, custom->pitchSpeed) * 8.);
+        const int customStep = tableStep(rawStep, custom->pitchOneShot);
         semitone += custom->pitch[(size_t) customStep] * (float) custom->pitchDepth;
     }
 
@@ -580,14 +584,15 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
     const int effectiveVolume = custom != nullptr ? custom->amplitude : v.volume;
     // Native level sweep: 1..7 is linear; expression advances 2 dB/step
     // around C (12). Zero in either control is silence, not a default value.
-    const float vol = (float) effectiveVolume / 7.0f;
+    float vol = (float) effectiveVolume / 7.0f;
+    if (custom && preset.kind == PresetKind::instrument) vol *= preset.customVolumeGain;
     const float expr = v.expression <= 0 ? 0.0f
         : std::pow(10.0f, ((float)v.expression - 12.0f) * 2.0f / 20.0f);
-    sample *= v.env * effectGain * v.velocity * vol * expr * 0.25f;
+    sample *= v.env * effectGain * v.velocity * v.noteVolume * vol * expr * 0.25f;
     if (custom != nullptr)
     {
-        const auto rawVolumeStep = (int) std::floor(v.volumeTableAge * (double) std::max(1, custom->volumeSpeed) * 8.0);
-        const int volumeStep = custom->volumeOneShot ? std::min(31, rawVolumeStep) : rawVolumeStep & 31;
+        const double rawVolumeStep = std::floor(v.volumeTableAge * std::max(1, custom->volumeSpeed) * 8.);
+        const int volumeStep = tableStep(rawVolumeStep, custom->volumeOneShot);
         const float depth = (float) custom->volumeDepth;
         const float tableVolume = limit(0.0f, 1.0f, custom->volume[(size_t) volumeStep]);
         float modulationGain = 1.0f;
@@ -644,11 +649,30 @@ void SynthEngine::setPitch(std::uint64_t id, double hz) {
     }
     for (auto &v : voices) if (v.active && !v.owner && !v.releasing && !v.keyReleased && v.noteId == id){const double reference=noteFrequency(float(v.midiNote),intervalDivisions_,0,440);v.targetCents=float(1200*(std::log2(hz)-std::log2(reference)));v.targetHz=float(hz);}
 }
+void SynthEngine::setNoteVolume(std::uint64_t id, float value) {
+    for (auto &sequence : sequences)
+        if (sequence.active && sequence.noteId == id) sequence.noteVolume = value;
+    for (auto &voice : voices)
+        if (voice.active && voice.noteId == id) voice.noteVolume = value;
+}
 std::size_t SynthEngine::logicalVoices() const {
     return std::count_if(voices.begin(), voices.end(), [](auto &v) { return v.active && !v.owner && !v.releasing && !v.keyReleased; })+std::count_if(sequences.begin(),sequences.end(),[](const auto &s){return s.active && !s.keyReleased;});
 }
 void SynthEngine::render(float *out, int frames, const Preset &preset, float gain, float attack,
                          float release, float decay, float sustain) {
+    // Levels above the native range can overload PCM. Saturate those voices
+    // without changing the intentional wrap of the original levels.
+    using Settings = cw::RasterSettings;
+    using Tone = cw::RasterCustomTone;
+    const auto strongerCustomTone = [](const CustomToneSettings &tone) {return tone.amplitude > Tone::nativeMaxAmplitude;};
+    const bool extendedVolume = gain > Settings::previousMaxGain ||
+        (preset.kind == PresetKind::instrument && (preset.volume > Settings::nativeMaxVolume ||
+         preset.expression > Settings::nativeMaxExpression || preset.customVolumeGain > 1.f)) ||
+        std::ranges::any_of(preset.customTones, strongerCustomTone);
+    const auto quantize=[&](float sample) {
+        if(extendedVolume)sample=std::clamp(sample,-1.f,std::nextafter(1.f,0.f));
+        return doxelPcm(sample,quantizationBits);
+    };
     for (int sample = 0; sample < frames; ++sample) {
         tempoScale=std::clamp(tempoBpm_+tempoIncrement_*sample,1.,1000.)/120*tempoBars_/4;
         while (renderAccumulator >= 1.) {
@@ -658,8 +682,8 @@ void SynthEngine::render(float *out, int frames, const Preset &preset, float gai
                 auto pair = renderVoice(v, preset, attack, decay, sustain, release, intervalDivisions_, v.targetCents, 440);
                 l += pair.first; r += pair.second;
             }
-            heldLeft = doxelPcm(l * gain, quantizationBits);
-            heldRight = doxelPcm(r * gain, quantizationBits);
+            heldLeft = quantize(l * gain);
+            heldRight = quantize(r * gain);
             renderAccumulator -= 1.;
         }
         out[sample * 2] = heldLeft; out[sample * 2 + 1] = heldRight;

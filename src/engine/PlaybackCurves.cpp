@@ -22,15 +22,19 @@ void CompiledPitchHistory::assign(PlaybackEvent &event,double rate,std::int64_t 
     const auto point=at(static_cast<std::int64_t>(event.frame)-bias,rate);event.hz=point.hz;event.frequencySeconds=point.integral;
     event.hasPitchHistory=true;event.pitchOriginFrame=origin+bias;event.pitchAnchorFrame=event.frame;
 }
-CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,double reference,double rate,double originBeat,std::int64_t start,std::int64_t end,double elapsed,std::uint64_t &work,const PlaybackCancellation &cancel,std::span<const Pattern::MasterPitchEvent *const> master){
+CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,double reference,double rate,double originBeat,std::int64_t start,std::int64_t end,double elapsed,std::uint64_t &work,const PlaybackCancellation &cancel,std::span<const Pattern::MasterPitchEvent *const> master,const AutomationLane *referenceCurve){
     auto frame=[&](double beat){const double value=tempo.secondsAt(beat)*rate;
         if(!std::isfinite(value) || std::abs(value)>double(INT64_MAX/2))throw std::runtime_error("Playback pitch history timeline exceeds supported limits");
         return std::int64_t(std::llround(value));};
+    const bool tune = note.pitch.binding != PitchBinding::AbsoluteHz && referenceCurve &&
+        referenceCurve->enabled && !referenceCurve->outsideArrangement && !referenceCurve->points.empty();
+    const double baseHz = note.pitch.hz(reference);
     auto masterFrame=[&](const auto *e){return frame(originBeat+e->at.value()-note.start.value());};
     auto pitch=[&](std::int64_t at,double elapsed){
         const auto next=std::upper_bound(master.begin(),master.end(),at,[&](auto value,const auto *e){return value<masterFrame(e);});
         const auto cents=next==master.begin()?0:(*(next-1))->cents;
-        return note.pitch.hz(reference)*std::exp2((cents+note.glideCents*std::min(1.,elapsed/note.glideBeats)+notePitchCurveAt(note,elapsed))/1200);
+        const double tuning = tune ? automationValueAtBeat(*referenceCurve, tempo.beatAt((double(at) + .499999) / rate), reference) / reference : 1.;
+        return baseHz * tuning * std::exp2((cents+note.glideCents*std::min(1.,elapsed/note.glideBeats)+notePitchCurveAt(note,elapsed))/1200);
     };
     CompiledPitchHistory history;history.origin=frame(originBeat);
     auto add=[&](std::int64_t at,double elapsed){cancel.check();if(++work>1000000)throw std::runtime_error("Playback pitch history limit exceeded");history.points.push_back({at,pitch(at,std::max(0.,elapsed)),0});};
@@ -48,18 +52,49 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
         if(last>history.origin)add(last,last==changeEnd?changing:tempo.beatAt(double(last)/rate)-originBeat);
         for(const auto &point:note.pitchCurve){const auto at=frame(originBeat+point.at.value());if(at>=history.origin && at<end)add(at,point.at.value());}
     }
+    if (tune) {
+        const auto sampleAt = [&](std::int64_t at) {
+            if (at > history.origin && at < end) add(at, tempo.beatAt(double(at) / rate) - originBeat);
+        };
+        const auto &points = referenceCurve->points;
+        const auto upper = std::upper_bound(points.begin(), points.end(), originBeat,
+            [](double beat, const AutomationPoint &point) { return beat < point.at.value(); });
+        auto it = upper == points.begin() ? upper : std::prev(upper);
+        for (; it != points.end(); ++it) {
+            cancel.check();
+            const auto first = frame(it->at.value());
+            if (first >= end) break;
+            sampleAt(first);
+            const auto next = std::next(it);
+            if (next == points.end() || next->value == it->value) continue;
+            const auto shape = it->shape == AutomationShape::Inherit
+                ? (referenceCurve->step ? AutomationShape::Hold : AutomationShape::Linear) : it->shape;
+            if (shape == AutomationShape::Hold) continue;
+            if (shape == AutomationShape::Pulse || shape == AutomationShape::Stairs) {
+                for (int step = 1; step < 4; ++step)
+                    sampleAt(frame(std::lerp(it->at.value(), next->at.value(), step / 4.)));
+                continue;
+            }
+            const auto last = std::min(end - 1, frame(next->at.value()));
+            for (auto at = std::max(first, history.origin) + 64; at < last; at += 64) sampleAt(at);
+            if (last == end - 1) sampleAt(last);
+        }
+    }
     add(start,elapsed);
     std::uint64_t comparisons=0;std::stable_sort(history.points.begin(),history.points.end(),[&](const auto &a,const auto &b){if(!(++comparisons%4096))cancel.check();return a.frame<b.frame;});
     std::size_t kept=0;for(const auto &point:history.points){if(kept && history.points[kept-1].frame==point.frame)history.points[kept-1]=point;else history.points[kept++]=point;}history.points.resize(kept);
     for(std::size_t i=1;i<history.points.size();++i){auto &point=history.points[i];const auto &previous=history.points[i-1];point.integral=previous.integral+previous.hz*double(point.frame-previous.frame)/rate;}
     return history;
 }
-void appendNoteExpressions(std::vector<PlaybackEvent> &out,const std::vector<NoteExpressionPoint> &curve,unsigned type,double fallback,const PlaybackEvent &onset,std::uint64_t end,const TempoMap &tempo,double rate,double startBeat,double elapsed,const PlaybackCancellation &cancel,std::int64_t bias,bool allowNegative){
-    if(curve.empty())return;const auto start=onset.frame;
+void appendNoteExpressions(std::vector<PlaybackEvent> &out,const std::vector<NoteExpressionPoint> &curve,unsigned type,double fallback,const PlaybackEvent &onset,std::uint64_t end,const TempoMap &tempo,double rate,double startBeat,double elapsed,const PlaybackCancellation &cancel,std::int64_t bias,bool allowNegative,double gain){
+    if(curve.empty() && gain==1.)return;
+    const auto start=onset.frame;
     auto signedFrame=[&](double beat){const auto value=tempo.secondsAt(beat)*rate;if(!std::isfinite(value) || std::abs(value)>double(INT64_MAX/2))throw std::runtime_error("Playback expression timeline exceeds supported limits");return std::int64_t(std::llround(value));};
     auto frame=[&](double beat){const auto raw=signedFrame(beat);if(raw< -bias || raw>INT64_MAX-bias)throw std::runtime_error("Playback expression frame outside replay origin");return std::uint64_t(raw+bias);};
-    auto emit=[&](std::uint64_t at,double age){cancel.check();if(out.size()>=1000000)throw std::runtime_error("Playback event limit exceeded");PlaybackEvent event{at,onset.id,onset.hz,onset.velocity,false,onset.channel};event.pluginProgramReceiver=onset.pluginProgramReceiver;if(event.pluginProgramReceiver)event.midi=onset.midi;event.expression=type;event.expressionValue=noteExpressionCurveAt(curve,age,fallback);event.expressionFrame=age>=curve.back().at.value()?signedFrame(startBeat+curve.back().at.value()-elapsed)+bias:std::int64_t(at);out.push_back(event);};
-    emit(start,elapsed);const auto remaining=curve.back().at.value()-elapsed;
+    auto emit=[&](std::uint64_t at,double age){cancel.check();if(out.size()>=1000000)throw std::runtime_error("Playback event limit exceeded");PlaybackEvent event{at,onset.id,onset.hz,onset.velocity,false,onset.channel};event.pluginProgramReceiver=onset.pluginProgramReceiver;if(event.pluginProgramReceiver)event.midi=onset.midi;event.expression=type;event.expressionValue=gain*noteExpressionCurveAt(curve,age,fallback);event.expressionFrame=!curve.empty() && age>=curve.back().at.value()?signedFrame(startBeat+curve.back().at.value()-elapsed)+bias:std::int64_t(at);out.push_back(event);};
+    emit(start,elapsed);
+    if(curve.empty())return;
+    const auto remaining=curve.back().at.value()-elapsed;
     if(remaining>0 && needsInterpolation(curve,fallback,[](const auto &p){return p.value;})){const auto target=std::min(end-1,frame(startBeat+remaining));
         for(auto at=start+64;at<target;at+=64)emit(at,elapsed+tempo.beatAt(double(std::int64_t(at)-bias)/rate)-startBeat);
         if(target>start)emit(target,elapsed+tempo.beatAt(double(std::int64_t(target)-bias)/rate)-startBeat);

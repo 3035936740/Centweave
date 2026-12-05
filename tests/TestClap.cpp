@@ -808,6 +808,7 @@ struct TestPlugin {
     }
     TestPlugin(const clap_plugin_descriptor_t *d, const clap_host_t *h) : host(h),reversedAux(bool(renderPolicy&1048576)),tripleOutputs(bool(renderPolicy&2097152)),manyOutputs(bool(renderPolicy&4194304)) {
         ++liveInstances;
+        if(renderPolicy&512)bendRange.fill(2);
         plugin.desc = d;
         plugin.plugin_data = this;
         plugin.init = [](const clap_plugin_t *p) {

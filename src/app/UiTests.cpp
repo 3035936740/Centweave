@@ -468,7 +468,218 @@ struct UiTests {
                  <<" gapFrames="<<maximumGap<<" gapMs="<<1000.*maximumGap/rate<<" outputMuted=1\n";
         return 0;
     }
+#ifdef _WIN32
+    static int checkEditPlayback(const std::filesystem::path &base, const std::filesystem::path &output,
+                                 const std::filesystem::path &fixture, bool isolated) {
+        using Clock = std::chrono::steady_clock;
+        const auto elapsed = [](Clock::time_point start) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        };
+        std::filesystem::create_directories(output);
+        nlohmann::json report{{"source", pathToUtf8(fixture.filename())}, {"isolated", isolated}};
+        const auto write = [&] { std::ofstream(output / "edit-playback.json") << report.dump(2); };
+        try {
+            require(std::filesystem::exists(fixture), "Missing playback fixture");
+            const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            struct Apartment { bool owned; ~Apartment() { if (owned) CoUninitialize(); } } apartment{SUCCEEDED(com)};
+            const auto owner = CreateWindowExW(0, L"STATIC", L"Centweave playback fixture", WS_OVERLAPPEDWINDOW,
+                50, 50, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            require(owner != nullptr, "Cannot create editor owner");
+            struct Owner { HWND hwnd; ~Owner() { setApplicationWindowOwner(nullptr); DestroyWindow(hwnd); } } scope{owner};
+            setApplicationWindowOwner(owner);
+            gui::Font font;
+            font.load(base / "resources/fonts/CentweaveSansSC-Regular.ttf");
+            gui::Gui gui(font);
+            auto shell = std::make_unique<AppShell>(base, output / "user-data", false);
+            auto &app = *shell;
+            app.document_ = Document{};
+            app.channelIndex_ = app.patternIndex_ = 0;
+            app.isolatePlugins_ = isolated;
+            app.seekBeat_ = 0;
+            app.configureUi(Language::English, true, false);
+            const auto origin = Clock::now();
+            double maxPump = 0;
+            const auto frame = [&](gui::Input input = {}) {
+                const auto start = Clock::now();
+                MSG msg;
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg); DispatchMessageW(&msg);
+                }
+                gui.beginFrame(input, 1440, 900, elapsed(origin) / 1000.);
+                app.draw(gui);
+                gui.endFrame();
+                maxPump = std::max(maxPump, elapsed(start));
+            };
+            const auto until = [&](auto done, gui::Input input = {}) {
+                const auto start = Clock::now();
+                do {
+                    frame(input);
+                    if (done()) return;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                } while (elapsed(start) < 22000);
+                throw std::runtime_error("Timed out awaiting editor or audition: " + app.status_);
+            };
+            const auto extension = fixture.extension();
+            const bool external = extension == ".clap" || extension == ".vst3";
+            if (external) {
+                app.document_.channels.clear();
+                app.document_.clips.clear();
+                frame();
+                maxPump = 0;
+                const auto start = Clock::now();
+                app.addPluginFromPath(fixture);
+                report["queueMs"] = elapsed(start);
+                until([&] { return app.pluginImports_.empty() && app.pendingPluginEditorId_.empty() &&
+                                   app.openingPluginEditors_.empty(); });
+                report["insertAndEditorMs"] = elapsed(start);
+                report["maxInsertUiFrameMs"] = maxPump;
+                require(app.document_.channels.size() == 1, app.status_.c_str());
+                require(app.pluginEditorIssue_.empty(), app.pluginEditorIssue_.c_str());
+                auto *receiver = app.engine_.instrument(0);
+                require(receiver != nullptr, "Plugin insertion produced no playable receiver");
+                if (const auto diagnostic = receiver->editorOpenError(); !diagnostic.empty())
+                    report["editorDiagnostic"] = std::string(diagnostic);
+                struct Visible { HWND owner; unsigned count = 0; } visible{owner};
+                const auto countEditors = [&] {
+                    visible.count = 0;
+
+                    EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()), [](HWND window, LPARAM data) -> BOOL {
+                        auto &q = *reinterpret_cast<Visible *>(data);
+                        if (IsWindowVisible(window) && GetWindow(window, GW_OWNER) == q.owner) ++q.count;
+                        return TRUE;
+                    }, reinterpret_cast<LPARAM>(&visible));
+                    return visible.count;
+                };
+                report["visibleOwnedEditors"] = countEditors();
+                app.stop();
+                receiver->hideEditor();
+                app.pendingPluginEditorId_ = app.document_.channels.front().id;
+                const auto reopen = Clock::now();
+                until([&] { return app.pendingPluginEditorId_.empty() && app.openingPluginEditors_.empty(); });
+                report["reopenMs"] = elapsed(reopen);
+                require(app.pluginEditorIssue_.empty(), app.pluginEditorIssue_.c_str());
+                require(receiver == app.engine_.instrument(0), "Reopening the editor replaced the receiver");
+                if (const auto diagnostic = receiver->editorOpenError(); !diagnostic.empty())
+                    report["reopenDiagnostic"] = std::string(diagnostic);
+                app.document_.clips.emplace_back();
+            } else if (extension == ".sf2") {
+                auto &source = app.document_.channels.front();
+                source.asset = pathToUtf8(std::filesystem::absolute(fixture));
+                source.preset = 13;
+                frame();
+            } else {
+                app.document_.channels.clear();
+                app.document_.clips.clear();
+                app.importAudioClip(std::filesystem::absolute(fixture), 0, 0);
+                require(app.document_.channels.size() == 1 && app.document_.clips.size() == 1 &&
+                        app.document_.clips.front().audioSource, "Audio import did not create a waveform clip");
+                frame();
+            }
+            const auto id = app.document_.channels.front().id;
+            const auto patternId = app.document_.clips.front().patternId;
+            const auto part = std::ranges::find(app.document_.patterns, patternId, &Pattern::id);
+            require(part != app.document_.patterns.end(), "Missing arrangement source");
+            app.patternIndex_ = std::size_t(part - app.document_.patterns.begin());
+            app.document_.clips.front().channelId = id;
+            if (!external) {
+                app.showPanel("roll", app.rollWin_.open);
+                frame(); frame();
+                const auto area = app.rollDropRect_;
+                require(area.w > 160 && area.h > 120, "No editable piano roll surface");
+                for (const auto tool : {AppShell::RollTool::Draw, AppShell::RollTool::Paint}) for (const bool size : {false, true}) {
+                    app.rollTool_ = tool;
+                    app.lastNoteLength_ = 1.;
+                    const auto initialNotes = app.document_.patterns[app.patternIndex_].notes.size();
+                    gui::Input mouse;
+                    mouse.mouse = {area.x + 70 + 4 * app.beatWidth_, area.y + 100};
+                    if (size) mouse.mods = gui::ModShift;
+                    frame(mouse);
+                    mouse.leftPressMods = mouse.mods;
+                    mouse.leftPressPosition = mouse.mouse;
+                    mouse.buttons[0] = true; mouse.presses[0] = 1; frame(mouse);
+                    require(app.rollPlacement_.has_value() &&
+                            app.document_.patterns[app.patternIndex_].notes.size() == initialNotes,
+                            "Button-down published the note before its placement gesture finished");
+                    const auto start = app.rollPlacement_->note;
+                    mouse.presses[0] = 0;
+                    mouse.mouse.x += app.beatWidth_ * 1.75f; mouse.mouse.y += 38; frame(mouse);
+                    require(app.rollPlacement_.has_value(), "New note lost its drag");
+                    const auto preview = app.rollPlacement_->note;
+                    require(size ? (preview.start == start.start && preview.pitch == start.pitch && preview.duration != start.duration)
+                                 : (preview.start != start.start && preview.pitch != start.pitch && preview.duration == start.duration),
+                            "New note did not follow the pointer or Shift sizing anchor");
+                    mouse.buttons[0] = false; mouse.releases[0] = 1; frame(mouse);
+                    require(!app.rollPlacement_ && app.document_.patterns[app.patternIndex_].notes.back() == preview,
+                            "Button-up did not commit the previewed note");
+                    app.restoreHistory(false);
+                    require(app.document_.patterns[app.patternIndex_].notes.size() == initialNotes, "One undo did not remove the drawn note");
+                }
+                report["drawMoveAndShiftResize"] = true;
+            }
+            std::array<float, 512> pcm{};
+            IInstrument *first = nullptr;
+            double peak = 0.;
+            for (int i = 0; i < 5; ++i) {
+                auto before = app.document_;
+                Note note;
+                note.id = newId(); note.channelId = id; note.start = Beat(i, 8);
+                note.pitch = {PitchBinding::AbsoluteHz, standardHz(62 + i)};
+                const auto edit = Clock::now();
+                app.keyboardOn(note.pitch.value);
+                app.document_.patterns[app.patternIndex_].notes.push_back(note);
+                app.changed(std::move(before), true);
+                report["editMs"].push_back(elapsed(edit));
+                gui::Input held;
+                held.buttons[0] = true;
+                until([&] { return app.keyboardSf2PendingChannel_.empty(); }, held);
+                require(app.keyboardId_ != 0, app.status_.c_str());
+                app.keyboardOff();
+                const auto play = Clock::now();
+                app.play();
+                report["playMs"].push_back(elapsed(play));
+                require(app.playing_, app.status_.c_str());
+                auto *current = app.engine_.instrument(0);
+                require(current && (!first || first == current), "A note edit replaced the playback instrument");
+                first = current;
+                for (unsigned b = 0; b < 18; ++b) {
+                    app.engine_.process(pcm.data(), 256);
+                    for (const auto sample : pcm) {
+                        require(std::isfinite(sample), "Non-finite audio");
+                        peak = std::max(peak, std::abs(double(sample)));
+                    }
+                    if (external) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                require(app.engine_.position() >= 18 * 256 && !current->takeProcessingError() && !app.pluginFailure_,
+                        "Playback failed to advance or the receiver signalled an error");
+                app.stop();
+                if (!external) {
+                    const auto range = Clock::now();
+                    app.playRollRange({patternId, 0., 2.}, true);
+                    report["rangePlayMs"].push_back(elapsed(range));
+                    require(app.auditioning_ && app.rollPreview_, "Roll range playback failed");
+                    app.auditionEngine_.process(pcm.data(), 256);
+                    app.stop();
+                }
+            }
+            report["peak"] = peak;
+            if (!external) require(peak > .00001, "Edited notes produced silent audio");
+            app.deleteInstrumentTrack(0);
+            require(app.document_.channels.empty(), app.status_.c_str());
+            for (int i = 0; i < 20; ++i) { frame(); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+            report["passed"] = true;
+            write();
+            return 0;
+        } catch (const std::exception &error) {
+            report["error"] = error.what(); report["passed"] = false; write();
+            return 1;
+        }
+    }
+#endif
     static int run(const std::filesystem::path &base, const std::filesystem::path &output, Language language, bool light, std::string_view test,const std::filesystem::path &fixture={},bool texturePresent=false) {
+#ifdef _WIN32
+        if (test == "edit-playback" || test == "edit-playback-direct")
+            return checkEditPlayback(base, output, fixture, test == "edit-playback");
+#endif
         const bool steppeControllers=test.starts_with("steppe-cc-hot-layout");
         const bool deviceSteppe=test.starts_with("steppe-hot-layout-device") ||
                                test.starts_with("steppe-cc-hot-layout-device");
@@ -659,9 +870,10 @@ struct UiTests {
         if(vst3Restart)test="plugin-restart-latency";
         else if(nativeRestart)test.remove_suffix(7);
         const bool staleMpeOutput=test=="plugin-mpe-output-stale" || test=="plugin-mpe-output-stale-isolated";
-        require(staleMpeOutput || steppeHotLayout || clapAudioLayoutCase || ordrumboxProgramCase || test == "effect-loop-edge" || test == "effect-loop-edge-isolated" || test == "effect-loop-native" || test == "effect-loop-native-isolated" || test == "effect-loop-take" || test == "effect-loop-take-isolated" || test == "eq-loop-take" || test == "plugin-loop-native-parameter-short-isolated" || test == "plugin-loop-parameter-clock" || test == "plugin-loop-parameter-clock-isolated" || test == "plugin-loop-parameter-write" || test == "plugin-loop-parameter-write-isolated" || test == "plugin-clap-native-parameter" || test == "plugin-clap-native-parameter-isolated" || test == "plugin-loop-native-parameter" || test == "plugin-loop-native-parameter-isolated" || test == "plugin-native-parameter" || test == "plugin-native-parameter-isolated" || test == "plugin-timeline-parameter" || test == "plugin-timeline-parameter-isolated" || test == "plugin-loop-first" || test == "plugin-loop-first-isolated" || test == "plugin-loop-history" || test == "plugin-loop-history-isolated" || test == "plugin-input-edit-loss" || test == "plugin-input-edit-loss-isolated" || test == "plugin-mpe-output" || test == "plugin-mpe-output-isolated" || test == "workflow-interactions" || test == "plugin-midi-cc-realtime" || test == "transport-feedback" || test == "responsive-workspace" || test == "responsive-panels" || test == "responsive-toolbar" || test == "future-cc-update" || test == "future-cc-update-isolated" || test == "future-cc-device" || test == "future-cc-device-isolated" || test == "future-cc-device-add" || test == "future-cc-device-add-isolated" || test == "future-cc-device-first" || test == "future-cc-device-first-isolated" || test == "future-cc-device-first-late-isolated" || test == "future-cc-device-first-loop" || test == "future-cc-device-first-loop-isolated" || test == "future-cc-device-first-loop-history" || test == "future-cc-device-first-loop-history-isolated" || test == "future-cc-deadline" || test == "sysex-note-update" || test == "sysex-note-update-isolated" || test == "shortcut-focus" || test == "tempo-sampler" || (test == "tempo-sampler-device" || test == "tempo-sampler-device-half" || test == "tempo-sampler-device-half-trace" || test == "tempo-sampler-device-normal" || test == "tempo-sampler-device-double" || test == "tempo-sampler-device-double-unison" || test == "tempo-sampler-device-double-transposed" || test == "tempo-sampler-device-double-transposed-trace" || test == "tempo-sampler-device-burst") || test == "additive" || test == "spectral-mask" || test == "harmonics" || test == "plugin-input-parameter" || test == "plugin-input-parameter-isolated" || test == "plugin-midi-repair" || test == "plugin-midi-repair-isolated" || test == "plugin-midi-bank" || test == "plugin-midi-bank-isolated" || test == "plugin-midi-history" || test == "plugin-midi-history-isolated" || test == "midi-sysex-recording" || test == "midi-sysex" || test == "plugin-program-preset" || test == "plugin-program-preset-isolated" || test == "plugin-program-preset-dexed" || test == "plugin-program-preset-dexed-isolated" || test == "plugin-program-preset-dexed-bank-cc" || test == "plugin-program-preset-dexed-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap" || test == "plugin-program-preset-dexed-clap-isolated" || test == "plugin-program-preset-dexed-clap-bank" || test == "plugin-program-preset-dexed-clap-bank-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc" || test == "plugin-program-preset-dexed-clap-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc-learn" || test == "plugin-program-preset-dexed-clap-bank-cc-learn-isolated" || test == "plugin-program-preset-dynamic" || test == "plugin-program-preset-dynamic-isolated" || test == "plugin-program-preset-dynamic-ports" || test == "plugin-program-preset-dynamic-ports-isolated" || test == "plugin-program-preset-dynamic-latency" || test == "sf2-deadline-retry" || test == "sf2-ended-restore" || test == "sf2-limiter-bypass-live" || test == "sf2-limiter-lookahead-rebuild" || test == "sf2-reverb-predelay-live" || test == "sf2-pitch-live-ui" || test == "sf2-pressure-live-ui" || test == "sf2-brightness-live-ui" || test == "sf2-note-loop-undo" || test == "sf2-note-undo" || test == "sf2-automatic-restore" || test == "sf2-expression-reset" || test == "sf2-control-history" || test == "playback-registry" || test == "sampler-control-history" || test == "midi-gate-edit" || test == "midi-held-pitch" || test == "midi-note-update" || test == "audio-comp" || test == "audio-punch" || test == "audio-loop" || test == "midi-realtime" || test == "midi-events" || test == "midi-program" || test == "performance-window" || test == "performance-1080p" || test == "plugin-midi-cc-isolated" || test == "plugin-midi-cc" || test == "raster-tuning" || test == "raster-sfx" || test == "raster-import" || test == "raster-custom" || test == "raster-params" || test == "sampler-cc" || test == "midi-cc" || test == "midi-export" || test == "midi-mpe" || test == "time-stretch" || test == "plugin-sidechain" || test == "plugin-restart-latency" || test == "plugin-restart-layout" || test == "plugin-restart" || test == "plugin-failure" || test == "performance-unique" || test == "performance" || test == "smoke" || test == "layout" || test == "transport" || test == "roll" || test == "playlist" || test.starts_with("playlist-plugin-history") || test == "playlist-sf2-linear" || test == "mixer" || test == "dialogs", "Unknown GUI test case");
+        require(test=="browser-settings" || test=="arrangement-tools" || test=="form-columns" || staleMpeOutput || steppeHotLayout || clapAudioLayoutCase || ordrumboxProgramCase || test == "effect-loop-edge" || test == "effect-loop-edge-isolated" || test == "effect-loop-native" || test == "effect-loop-native-isolated" || test == "effect-loop-take" || test == "effect-loop-take-isolated" || test == "eq-loop-take" || test == "plugin-loop-native-parameter-short-isolated" || test == "plugin-loop-parameter-clock" || test == "plugin-loop-parameter-clock-isolated" || test == "plugin-loop-parameter-write" || test == "plugin-loop-parameter-write-isolated" || test == "plugin-clap-native-parameter" || test == "plugin-clap-native-parameter-isolated" || test == "plugin-loop-native-parameter" || test == "plugin-loop-native-parameter-isolated" || test == "plugin-native-parameter" || test == "plugin-native-parameter-isolated" || test == "plugin-timeline-parameter" || test == "plugin-timeline-parameter-isolated" || test == "plugin-loop-first" || test == "plugin-loop-first-isolated" || test == "plugin-loop-history" || test == "plugin-loop-history-isolated" || test == "plugin-input-edit-loss" || test == "plugin-input-edit-loss-isolated" || test == "plugin-mpe-output" || test == "plugin-mpe-output-isolated" || test == "workflow-interactions" || test == "plugin-midi-cc-realtime" || test == "transport-feedback" || test == "responsive-workspace" || test == "responsive-panels" || test == "responsive-toolbar" || test == "future-cc-update" || test == "future-cc-update-isolated" || test == "future-cc-device" || test == "future-cc-device-isolated" || test == "future-cc-device-add" || test == "future-cc-device-add-isolated" || test == "future-cc-device-first" || test == "future-cc-device-first-isolated" || test == "future-cc-device-first-late-isolated" || test == "future-cc-device-first-loop" || test == "future-cc-device-first-loop-isolated" || test == "future-cc-device-first-loop-history" || test == "future-cc-device-first-loop-history-isolated" || test == "future-cc-deadline" || test == "sysex-note-update" || test == "sysex-note-update-isolated" || test == "shortcut-focus" || test == "tempo-sampler" || (test == "tempo-sampler-device" || test == "tempo-sampler-device-half" || test == "tempo-sampler-device-half-trace" || test == "tempo-sampler-device-normal" || test == "tempo-sampler-device-double" || test == "tempo-sampler-device-double-unison" || test == "tempo-sampler-device-double-transposed" || test == "tempo-sampler-device-double-transposed-trace" || test == "tempo-sampler-device-burst") || test == "additive" || test == "spectral-mask" || test == "harmonics" || test == "plugin-input-parameter" || test == "plugin-input-parameter-isolated" || test == "plugin-midi-repair" || test == "plugin-midi-repair-isolated" || test == "plugin-midi-bank" || test == "plugin-midi-bank-isolated" || test == "plugin-midi-history" || test == "plugin-midi-history-isolated" || test == "midi-sysex-recording" || test == "midi-sysex" || test == "plugin-program-preset" || test == "plugin-program-preset-isolated" || test == "plugin-program-preset-dexed" || test == "plugin-program-preset-dexed-isolated" || test == "plugin-program-preset-dexed-bank-cc" || test == "plugin-program-preset-dexed-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap" || test == "plugin-program-preset-dexed-clap-isolated" || test == "plugin-program-preset-dexed-clap-bank" || test == "plugin-program-preset-dexed-clap-bank-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc" || test == "plugin-program-preset-dexed-clap-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc-learn" || test == "plugin-program-preset-dexed-clap-bank-cc-learn-isolated" || test == "plugin-program-preset-dynamic" || test == "plugin-program-preset-dynamic-isolated" || test == "plugin-program-preset-dynamic-ports" || test == "plugin-program-preset-dynamic-ports-isolated" || test == "plugin-program-preset-dynamic-latency" || test == "sf2-deadline-retry" || test == "sf2-ended-restore" || test == "sf2-limiter-bypass-live" || test == "sf2-limiter-lookahead-rebuild" || test == "sf2-reverb-predelay-live" || test == "sf2-pitch-live-ui" || test == "sf2-pressure-live-ui" || test == "sf2-brightness-live-ui" || test == "sf2-note-loop-undo" || test == "sf2-note-undo" || test == "sf2-automatic-restore" || test == "sf2-expression-reset" || test == "sf2-control-history" || test == "playback-registry" || test == "sampler-control-history" || test == "midi-gate-edit" || test == "midi-held-pitch" || test == "midi-note-update" || test == "audio-comp" || test == "audio-punch" || test == "audio-loop" || test == "midi-realtime" || test == "midi-events" || test == "midi-program" || test == "performance-window" || test == "performance-1080p" || test == "plugin-midi-cc-isolated" || test == "plugin-midi-cc" || test == "raster-tuning" || test == "raster-sfx" || test == "raster-import" || test == "raster-custom" || test == "raster-params" || test == "sampler-cc" || test == "midi-cc" || test == "midi-export" || test == "midi-mpe" || test == "time-stretch" || test == "plugin-sidechain" || test == "plugin-restart-latency" || test == "plugin-restart-layout" || test == "plugin-restart" || test == "plugin-failure" || test == "performance-unique" || test == "performance" || test == "smoke" || test == "layout" || test == "transport" || test == "roll" || test == "playlist" || test.starts_with("playlist-plugin-history") || test == "playlist-sf2-linear" || test == "mixer" || test == "dialogs", "Unknown GUI test case");
         std::filesystem::create_directories(output);
-        const auto user = output / "user-data";
+        const auto user = test=="browser-settings"
+            ? output/("browser-settings-user-"+newId()) : output/"user-data";
         std::filesystem::create_directories(user);
         gui::Font font;
         font.load(base / "resources/fonts/CentweaveSansSC-Regular.ttf");
@@ -727,6 +939,408 @@ struct UiTests {
             require(point.has_value(), "Expected UI text was not rendered");
             return *point;
         };
+        if(test=="arrangement-tools"){
+            using gui::Key;
+            Document score;
+            score.channels.resize(3);
+            score.clips.clear();
+            auto &pattern=score.patterns.front();
+            for(std::size_t row=0;row<score.channels.size();++row){
+                auto &channel=score.channels[row];
+                channel.id=newId();channel.name="Cut track "+std::to_string(row+1);
+                channel.kind="sampler";channel.asset.clear();
+                Clip clip;
+                clip.id=newId();clip.patternId=pattern.id;clip.channelId=channel.id;clip.channelScoped=true;
+                clip.row=int(row);clip.length=Beat(8);
+                score.clips.push_back(std::move(clip));
+                pattern.notes.push_back({newId(),Beat{},Beat(7),{PitchBinding::AbsoluteHz,standardHz(60+int(row))},1,channel.id});
+            }
+            pattern.notes.push_back({newId(),Beat{},Beat(7),{PitchBinding::AbsoluteHz,standardHz(72)},1,score.channels.front().id});
+            validate(score);
+            app.document_=score;
+            app.history_=History{};
+            app.browserVisible_=app.rackWin_.open=app.mixerWin_.open=false;
+            app.automationVisible_=false;
+            app.playlistFirstBeat_=0;app.trackOffset_=0;app.playlistBeatWidth_=64;app.snapDivision_=16;
+            app.showPlaylist();app.rollWin_.open=true;
+            frame();frame();gui.bringToFront("playlist");frame();
+            key(Key::C);
+            require(app.playlistTool_==AppShell::RollTool::Slice && app.rollTool_==AppShell::RollTool::Draw,
+                    "C did not select Slice only in the focused Playlist");
+            const auto grid=app.playlistDropRect_;
+            require(grid.h>3*app.playlistRowHeight_ && grid.w>5*app.playlistBeatWidth_,"Playlist fixture does not show all target clips");
+            const auto point=[&](float beat,float row){
+                return gui::Vec2{grid.x+beat*app.playlistBeatWidth_,grid.y+(row+.5f)*app.playlistRowHeight_};
+            };
+            const auto drag=[&](gui::Vec2 from,gui::Vec2 to,unsigned mods,const auto &armed){
+                gui::Input input;
+                input.mouse=from;input.mods=mods;frame(input);
+                input.buttons[0]=true;input.presses[0]=1;input.clickCount[0]=1;
+                input.leftPressPosition=from;input.leftPressMods=mods;frame(input);
+                input.presses[0]=0;input.clickCount[0]=0;input.leftPressPosition.reset();input.leftPressMods.reset();
+                input.mouse={std::lerp(from.x,to.x,.5f),std::lerp(from.y,to.y,.5f)};frame(input);
+                input.mouse=to;frame(input);
+                require(armed() && app.document_==score,"Slice preview changed the score before release or lost its drag");
+                input.buttons[0]=false;input.releases[0]=1;frame(input);
+                input.releases[0]=0;frame(input);
+                require(!armed(),"Slice gesture was left active after release");
+            };
+            const auto verifyArrangement=[&](const std::array<Beat,3> &beats){
+                require(app.document_.clips.size()==6 && app.document_.patterns==score.patterns,
+                        "Slice failed to split one clip on each of three tracks");
+                for(std::size_t row=0;row<beats.size();++row){
+                    const auto &left=app.document_.clips[2*row],&right=app.document_.clips[2*row+1];
+                    require(left.id==score.clips[row].id && right.id!=left.id && left.length==beats[row] &&
+                            right.start==beats[row] && right.sourceOffset==beats[row] &&
+                            right.channelId==score.clips[row].channelId && right.channelScoped,
+                            "Arrangement cut position, source offset or track binding is wrong");
+                }
+                key(Key::Z,gui::ModCtrl);
+                require(app.document_==score,"One undo did not restore the whole arrangement cut");
+            };
+            const auto arrangementArmed=[&]{return app.playlistSliceStart_.has_value();};
+            drag(point(2.125f,0),point(2.125f,2),0,arrangementArmed);
+            verifyArrangement({Beat(9,4),Beat(9,4),Beat(9,4)});
+            drag(point(2.125f,0),point(4.625f,2),gui::ModAlt,arrangementArmed);
+            verifyArrangement({Beat(17,8),Beat(27,8),Beat(37,8)});
+
+            key(Key::P);
+            require(app.playlistTool_==AppShell::RollTool::Draw,"Playlist P did not select Draw");
+            app.firstBeat_=0;app.lowMidi_=48;app.highMidi_=84;app.beatWidth_=80;
+            app.showPianoRoll();gui.bringToFront("roll");frame();frame();
+            key(Key::C);
+            require(app.rollTool_==AppShell::RollTool::Slice && app.playlistTool_==AppShell::RollTool::Draw,
+                    "C did not select Slice only in the focused Piano Roll");
+            const auto editor=app.rollDropRect_;
+            const float noteHeight=std::max(16.f,editor.h-44-std::clamp(editor.h*.2f,48.f,90.f));
+            require(noteHeight>64 && editor.w>70+7*app.beatWidth_,"Roll fixture does not show the full target notes");
+            const auto noteY=[&](float midi){
+                return editor.y+40+(app.highMidi_-midi)/(app.highMidi_-app.lowMidi_)*noteHeight;
+            };
+            const float noteX=editor.x+70+3.5f*app.beatWidth_;
+            drag({noteX,noteY(75)},{noteX,noteY(57)},0,[&]{return app.rollSlice_.has_value();});
+            const auto &sliced=app.document_.patterns.front().notes;
+            require(sliced.size()==pattern.notes.size()+2,"Piano Roll cut did not split both pitches");
+            for(const auto midi:{60,72}){
+                const auto pitch=standardHz(midi);
+                const auto matches=[&](Beat start){return std::ranges::count_if(sliced,[&](const auto &note){
+                    return note.channelId==score.channels.front().id && note.pitch.hz(score.referenceHz)==pitch &&
+                        note.start==start && note.duration==Beat(7,2);
+                });};
+                require(matches(Beat{})==1 && matches(Beat(7,2))==1,"Piano Roll slice moved or lost a note half");
+            }
+            key(Key::Z,gui::ModCtrl);
+            require(app.document_==score,"One undo did not restore the two-pitch Piano Roll cut");
+            std::cout<<"PASS focused tool shortcuts, vertical and diagonal three-track cuts, and two-pitch Piano Roll cut\n";
+            return 0;
+        }
+        if(test=="browser-settings"){
+            const auto folder=base/"resources"/"soundfonts";
+            const auto &favorites=app.browserFavorites_;
+            require(favorites.empty() && app.history_.actions().empty() && app.editHistoryLimit_==200 && !app.flatNames_,
+                    "Unexpected new-user browser or note naming defaults");
+            app.autoPreview_=false;
+            app.openBrowserDirectory(folder.parent_path());
+            frame();frame();
+            const auto star=[&](std::string_view label) {
+                auto row=textPoint(label); row.x=app.browserWidth_-18; click(row);
+            };
+            star("soundfonts");
+            require(favorites.size()==1 && favorites.front().directory,"Folder star did not add favorite");
+            click(textPoint(localized("Favorites",language)));
+            click(textPoint("soundfonts"),2);
+            require(app.browserTab_==AppShell::BrowserTab::Files && app.browserDirectory_.filename()==folder.filename(),
+                    "Favorite folder did not navigate back to the browser");
+            star("UprightPianoKW-small.sf2");
+            require(favorites.size()==2 && !favorites.back().directory,"File star did not add favorite");
+            click(textPoint("UprightPianoKW-small.sf2"));
+            require(app.history_.actions().empty(),"Browsing or starring assets added an edit");
+            const auto beforeNote=app.document_;
+            Note note;
+            note.id=newId();
+            note.channelId=app.document_.channels.front().id;
+            app.document_.patterns.front().notes.push_back(note);
+            app.changed(beforeNote);
+            require(app.history_.actions().back()==History::Action::AddNotes,"Note insertion did not record an edit");
+            const auto withNote=app.document_;
+            app.document_.patterns.front().notes.back().start=Beat(1);
+            app.changed(withNote);
+            app.setEditHistoryLimit(1);
+            require(app.history_.actions().size()==1 && app.history_.actions().front()==History::Action::MoveNotes,
+                    "The capped edit log did not keep the newest operation");
+            click(textPoint(localized("History",language)));
+            textPoint(localized("Move notes",language));
+            app.restoreHistory(false);
+            require(app.document_==withNote && !app.history_.actionApplied(0),"Undo did not mark the edit as undone");
+            click(textPoint(localized("Move notes",language)));
+            require(app.history_.actionApplied(0) &&
+                    app.document_.patterns.front().notes.back().start==Beat(1),
+                    "Clicking the edit did not restore its resulting state");
+            app.restoreHistory(false);
+            app.restoreHistory(false);
+            require(app.document_==beforeNote,"The display cap reduced the available undo steps");
+            click(textPoint(localized("Favorites",language)));
+            star("UprightPianoKW-small.sf2");
+            require(favorites.size()==1 && favorites.front().directory,"Favorite removal failed");
+            const auto openAssetMenu=[&](std::string_view name) {
+                gui::Input input;
+                input.mouse=textPoint(name);
+                frame(input);frame(input);
+                input.buttons[1]=true;input.presses[1]=1;input.clickCount[1]=1;
+                frame(input);
+                input.buttons[1]=false;input.presses[1]=0;input.releases[1]=1;
+                frame(input);
+                frame();
+                require(app.browserContext_.has_value(),"Asset row did not open its right-click menu");
+            };
+            openAssetMenu("soundfonts");
+            click(textPoint(localized("Browse folder",language)));
+            require(app.browserTab_==AppShell::BrowserTab::Files && app.browserDirectory_==folder,
+                    "Favorite folder context action did not browse the folder");
+            app.seekBeat_=3;
+            const auto beforeSoundFont=app.document_;
+            const auto patternId=beforeSoundFont.patterns[app.activeUserPatternIndex()].id;
+            openAssetMenu("UprightPianoKW-small.sf2");
+            click(textPoint(localized("Place SoundFont pattern at cursor",language)));
+            require(app.document_.channels.size()==beforeSoundFont.channels.size()+1 &&
+                    app.document_.channels.back().kind=="sf2" && app.document_.clips.back().start==Beat(3) &&
+                    app.document_.clips.back().patternId==patternId && app.document_.clips.back().channelScoped &&
+                    app.document_.clips.back().channelId==app.document_.channels.back().id &&
+                    app.document_.patterns.size()==beforeSoundFont.patterns.size() &&
+                    app.document_.patterns==beforeSoundFont.patterns,
+                    "SoundFont placement did not reuse the current pattern with all existing notes intact");
+            key(gui::Key::Z,gui::ModCtrl);
+            require(app.document_==beforeSoundFont,"SoundFont placement did not undo as one transaction");
+
+            const auto contextFolder=std::filesystem::absolute(output/"browser-context-fixture");
+            const auto wav=contextFolder/"right-click.wav";
+            std::filesystem::create_directories(contextFolder);
+            SF_INFO wavInfo{};
+            wavInfo.samplerate=48000;wavInfo.channels=1;wavInfo.format=SF_FORMAT_WAV|SF_FORMAT_FLOAT;
+#ifdef _WIN32
+            auto *wavFile=sf_wchar_open(wav.c_str(),SFM_WRITE,&wavInfo);
+#else
+            auto *wavFile=sf_open(wav.c_str(),SFM_WRITE,&wavInfo);
+#endif
+            require(wavFile,"Cannot create browser context audio fixture");
+            std::array<float,480> audio{};
+            const auto frames=sf_writef_float(wavFile,audio.data(),audio.size());
+            const auto wavClose=sf_close(wavFile);
+            require(frames==audio.size() && !wavClose,"Cannot write browser context audio fixture");
+            app.openBrowserDirectory(contextFolder);
+            frame();frame();
+            const auto beforeWave=app.document_;
+            openAssetMenu("right-click.wav");
+            click(textPoint(localized("Add instrument channel",language)));
+            require(app.document_.channels.size()==beforeWave.channels.size()+1 &&
+                    app.document_.clips==beforeWave.clips && app.document_.channels.back().kind=="sampler",
+                    "Audio context action did not add a sample instrument without a clip");
+            key(gui::Key::Z,gui::ModCtrl);
+            openAssetMenu("right-click.wav");
+            click(textPoint(localized("Place audio at cursor",language)));
+            require(app.document_.clips.size()==beforeWave.clips.size()+1 && app.document_.clips.back().audioSource,
+                    "Audio context action did not import a waveform clip");
+            key(gui::Key::Z,gui::ModCtrl);
+            require(app.document_==beforeWave,"Audio context edits did not undo cleanly");
+
+            openAssetMenu("right-click.wav");
+            gui::Input hover;
+            hover.mouse=textPoint(localized("Asset tags",language));
+            frame(hover);frame(hover);
+            click(textPoint(localized("Add tag...",language)));
+            gui::Input tagText;
+            tagText.text="Fixture tag";
+            frame(tagText);
+            click(textPoint(localized("Apply",language)));
+            require(app.browserTags_.size()==1 && app.browserTags_.front().name=="Fixture tag" &&
+                    app.browserTags_.front().assets.front()==wav,"Context tag assignment failed");
+#ifdef _WIN32
+            openAssetMenu("right-click.wav");
+            click(textPoint(localized("Move to Recycle Bin...",language)));
+            require(app.browserRecycle_.has_value() && std::filesystem::exists(wav),"Recycle ran before explicit confirmation");
+            click(textPoint(localized("Cancel",language)));
+            require(!app.browserRecycle_ && std::filesystem::exists(wav),"Cancelling recycle removed the fixture");
+#endif
+            app.openBasicSettings();
+            shot("settings-general");
+            textPoint(localized("Edit history limit",language));
+            for (const auto &[section,name] : std::array{
+                    std::pair{AppShell::SettingsSection::Theme,"settings-theme"},
+                    std::pair{AppShell::SettingsSection::Midi,"settings-midi"},
+                    std::pair{AppShell::SettingsSection::Audio,"settings-audio"},
+                    std::pair{AppShell::SettingsSection::Locations,"settings-locations"},
+                    std::pair{AppShell::SettingsSection::About,"settings-about"}}) {
+                app.openBasicSettings(section);
+                shot(name);
+            }
+            app.setFlatNames(true);
+            auto restored=std::make_unique<AppShell>(base,user,false);
+            require(restored->history_.actions().empty() && restored->editHistoryLimit_==1 &&
+                    restored->browserFavorites_.size()==1 && restored->flatNames_ &&
+                    restored->language_==language && restored->light_==light &&
+                    restored->browserTags_.size()==1 && restored->browserTags_.front().assets.front()==wav,
+                    "Relaunch lost favorites, tags or choices, or restored session history");
+            app.setEditHistoryLimit(0);
+            const auto beforeTempo=app.document_;
+            app.document_.bpm+=1;
+            app.changed(beforeTempo);
+            require(app.history_.actions().empty() && app.history_.canUndo(),"Disabling the edit log disabled Undo");
+            app.restoreHistory(false);
+
+            using Location=AppShell::StorageLocation;
+            const auto slot=[](Location location){return std::size_t(location);};
+            const auto fixture=std::filesystem::absolute(output/("storage-fixture-"+newId())).make_preferred();
+            const auto profile=fixture/"profile";
+            const auto dataRoot=fixture/"data";
+            const auto projects=fixture/"projects";
+            const auto recordings=fixture/"recordings";
+            const auto recovery=fixture/"recovery";
+            gui::Gui storageGui(font);
+            auto storage=std::make_unique<AppShell>(base,profile,false);
+            storage->configureUi(language,light);
+            AppShell::StoragePathSet paths{};
+            paths[slot(Location::Root)]=dataRoot;
+            paths[slot(Location::Projects)]=projects;
+            paths[slot(Location::Recordings)]=recordings;
+            paths[slot(Location::Recovery)]=recovery;
+            paths[slot(Location::PluginCache)]="scan-cache";
+            storage->applyStoragePaths(paths);
+            const auto effectivePaths=storage->storagePaths_;
+            require(storage->storageDirectory(Location::Root)==dataRoot &&
+                    storage->storageDirectory(Location::Media)==dataRoot/"media" &&
+                    storage->storageDirectory(Location::PluginCache)==dataRoot/"scan-cache" &&
+                    storage->storageDirectory(Location::Samples).empty() &&
+                    storage->storageDirectory(Location::Plugins).empty() &&
+                    pathFromUtf8(storage->projectPath_)==projects/"Untitled.cwv",
+                    "File locations failed to apply root inheritance, independent overrides or the unnamed project path");
+            const auto oldRecordings=storage->previousRecordingDirectories_;
+            const auto oldRecovery=storage->previousRecoveryDirectories_;
+            require(std::ranges::find(oldRecordings,profile/"recordings")!=oldRecordings.end() &&
+                    std::ranges::find(oldRecovery,profile)!=oldRecovery.end(),
+                    "File locations did not retain the previous recording and recovery directories");
+
+            const auto blocked=fixture/"ordinary-file";
+            std::ofstream(blocked)<<"fixture";
+            auto invalid=paths;
+            invalid[slot(Location::Projects)]=fixture/"other-projects";
+            invalid[slot(Location::Recordings)]=blocked;
+            bool rejected=false;
+            try{storage->applyStoragePaths(invalid);}catch(const std::exception &){rejected=true;}
+            require(rejected && storage->storagePaths_==effectivePaths &&
+                    storage->previousRecordingDirectories_==oldRecordings && storage->previousRecoveryDirectories_==oldRecovery &&
+                    pathFromUtf8(storage->projectPath_)==projects/"Untitled.cwv",
+                    "Invalid file locations partially changed the active configuration");
+            storage.reset();
+            storage=std::make_unique<AppShell>(base,profile,false);
+            storage->configureUi(language,light);
+            require(storage->storagePaths_==effectivePaths &&
+                    storage->previousRecordingDirectories_==oldRecordings && storage->previousRecoveryDirectories_==oldRecovery &&
+                    pathFromUtf8(storage->projectPath_)==projects/"Untitled.cwv",
+                    "Restart lost file locations or persisted part of the rejected change");
+
+            double storageClock=0;
+            const auto storageFrame=[&](gui::Input input={}) {
+                storageClock+=1./30;
+                storageGui.beginFrame(input,1440,900,storageClock);
+                storage->draw(storageGui);
+                storageGui.endFrame();
+            };
+            const auto storageClick=[&](std::string_view caption) {
+                storageFrame();storageFrame();
+                std::optional<gui::Vec2> point;
+                for(const auto *list:storageGui.drawOrder())
+                    for(const auto &command:list->commands())
+                        if(command.type==gui::DrawCmd::Text &&
+                           std::string_view(list->textData()).substr(command.offset,command.count)==caption)
+                            point=gui::Vec2{command.rect.cx(),command.rect.cy()};
+                require(point.has_value(),"Storage fixture button did not render");
+                gui::Input input;input.mouse=*point;
+                storageFrame(input);storageFrame(input);
+                input.buttons[0]=true;input.presses[0]=1;input.clickCount[0]=1;
+                storageFrame(input);
+                input.buttons[0]=false;input.presses[0]=0;input.clickCount[0]=0;input.releases[0]=1;
+                storageFrame(input);storageFrame();
+            };
+            storage->fileChooser_=[](FileDialogKind){return std::optional<std::filesystem::path>{};};
+            for(auto &channel:storage->document_.channels){channel.kind="sampler";channel.asset.clear();}
+            storageFrame();
+            storage->saveProjectAs();
+            require(storage->fileRequest_ && storage->fileDirectory_==projects && storage->fileName_=="Untitled.cwv",
+                    "Save As fallback did not use the configured project directory");
+            storage->fileName_="named.cwv";
+            storageClick(localized("Save",language));
+            const auto named=projects/"named.cwv";
+            require(storage->savedDocument_ && pathFromUtf8(storage->projectPath_)==named &&
+                    std::filesystem::is_regular_file(named),"Normal project save did not write to the configured directory");
+
+            storage->openRecording();
+            storageClick(localized("Start recording",language));
+            const auto take=storage->recordingPath_;
+            require(storage->recorder_ && storage->headlessInput_ && take.parent_path()==recordings,
+                    "Normal recording did not start in the configured directory");
+            std::array<float,512> inputAudio{},outputAudio{};
+            inputAudio.fill(.125f);
+            for(int i=0;i<4;++i)storage->headlessInput_->process(inputAudio.data(),outputAudio.data(),256);
+            storageClick(localized("Stop and add take",language));
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+            while(storage->recordingFuture_.valid() && std::chrono::steady_clock::now()<deadline){
+                storageFrame();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            require(!storage->recorder_ && !storage->recordingFuture_.valid() && storage->recordingError_.empty() &&
+                    std::filesystem::is_regular_file(take) && SampleAsset::load(take).frames()==1024,
+                    "Normal recording did not finish its WAV in the configured directory");
+
+            storage->applyStoragePaths({});
+            require(storage->storageDirectory(Location::Root)==profile &&
+                    storage->storageDirectory(Location::Projects)==profile &&
+                    storage->storageDirectory(Location::Recordings)==profile/"recordings" &&
+                    std::ranges::find(storage->previousRecordingDirectories_,recordings)!=storage->previousRecordingDirectories_.end() &&
+                    std::ranges::find(storage->previousRecoveryDirectories_,recovery)!=storage->previousRecoveryDirectories_.end() &&
+                    pathFromUtf8(storage->projectPath_)==named && std::filesystem::exists(named) && std::filesystem::exists(take),
+                    "Restoring default locations lost a named project or the previous recording and recovery directories");
+            std::cout<<"PASS browser actions, settings pages, saved preferences and file locations\n";
+            return 0;
+        }
+        if (test == "form-columns") {
+            // Read the actual painted controls in the same window as each caption.
+            const auto fieldOnRow = [&](std::string_view caption, gui::DrawCmd::Type type) {
+                for (const auto *list : gui.drawOrder()) {
+                    for (const auto &label : list->commands()) {
+                        if (label.type != gui::DrawCmd::Text ||
+                            std::string_view(list->textData()).substr(label.offset, label.count) != caption) continue;
+                        for (const auto &shape : list->commands()) {
+                            if (shape.type == type && shape.rect.w > 85 && shape.rect.h >= 20 && shape.rect.h <= 26 &&
+                                std::abs(shape.rect.cy() - label.rect.cy()) < 4) return shape.rect;
+                        }
+                    }
+                }
+                throw std::runtime_error("Missing form field for " + std::string(caption));
+            };
+            const auto aligned = [](gui::Rect a, gui::Rect b) {
+                return std::abs(a.x - b.x) < 1 && std::abs(a.right() - b.right()) < 1;
+            };
+            app.showPanel("spectrum", app.spectrumOpen_);
+            for (const int panelWidth : {690, 400}) {
+                app.dialogRects_["spectrum"] = {320, 85, float(panelWidth), 740};
+                frame(); frame();
+                const auto fft = fieldOnRow("FFT", gui::DrawCmd::Gradient);
+                const auto decimal = fieldOnRow(localized("Peak threshold / dB",language), gui::DrawCmd::Fill);
+                const auto integer = fieldOnRow(localized("Allowed missing frames",language), gui::DrawCmd::Fill);
+                require(aligned(fft, decimal) && aligned(fft, integer), "Spectrum fields have different edges");
+                shot(panelWidth < 500 ? "spectrum-narrow" : "spectrum");
+            }
+            app.spectrumOpen_ = false;
+            frame(); frame();
+            const auto meterCaption = textPoint(localized("Time signature",language));
+            click({meterCaption.x, meterCaption.y + 19});
+            shot("meter-popup");
+            const auto numerator = fieldOnRow(localized("Numerator",language), gui::DrawCmd::Fill);
+            const auto denominator = fieldOnRow(localized("Denominator",language), gui::DrawCmd::Fill);
+            const auto apply = fieldOnRow(localized("Apply at cursor",language), gui::DrawCmd::RoundGradient);
+            require(aligned(numerator, denominator) && aligned(numerator, apply), "Meter button and fields have different edges");
+            return 0;
+        }
         auto queueLoopRange=[&](std::string_view fromStart,std::string_view fromEnd,
                                 const char *toStart,const char *toEnd){
             frame();frame();
@@ -1083,7 +1697,7 @@ struct UiTests {
             app.document_=demoDocument();auto &channel=app.document_.channels[0];channel.kind="raster";channel.name="RasterTone";channel.asset.clear();RasterSettings settings;settings.intervalDivisions=0;channel.pluginState=writeRasterSettings(settings);const auto original=app.document_;app.channelSettingsOpen_=true;shot("raster-native-tuning");textPoint(localized("Native five-limit just intonation",language));const auto at=textPoint(localized("Native interval tuning",language));click({app.dialogRects_.at("channel-settings").x+300,at.y});click(textPoint("1-EDO"));const auto changed=app.document_;require(readRasterSettings(changed.channels[0].pluginState).intervalDivisions==1 && changed.patterns==original.patterns && changed.referenceHz==original.referenceHz,"Native tuning selection changed notes or failed to update");require(nlohmann::json::parse(documentJson(changed))["formatVersion"]==32,"Native tuning format gate missing");key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Native tuning undo failed");key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==changed,"Native tuning redo failed");app.saveTo(output/"native-tuning.cwv");require(loadProject(output/"native-tuning.cwv")==changed,"Native tuning project roundtrip failed");shot("raster-native-tuning-edited");
             auto openAndScroll=[&](const char *label,const char *visibleItem){const auto at=textPoint(localized(label,language));click({app.dialogRects_.at("channel-settings").x+300,at.y});const auto inside=textPoint(visibleItem);gui::Input input;input.mouse=inside;input.wheel.y=-100;frame(input);input.wheel={};frame(input);};
             openAndScroll("Native interval tuning","1-EDO");click(textPoint("93-EDO"));require(readRasterSettings(app.document_.channels[0].pluginState).intervalDivisions==93,"Last native tuning entry cannot be selected by scrolling");
-            openAndScroll("Native preset","0  PULSE WAVE");click(textPoint("123  EDIT TONE-D"));const auto last=readRasterSettings(app.document_.channels[0].pluginState);require(last.namedPreset==123 && last.intervalDivisions==93 && app.document_.channels[0].preset==18,"Last native preset cannot be selected by scrolling");app.saveTo(output/"last-native-preset.cwv");require(loadProject(output/"last-native-preset.cwv")==app.document_,"Last native choices did not save");shot("raster-last-preset");std::cout<<"PASS Native tuning UI: just/EDO control, unchanged notes/Hz, undo/redo and format32 save/reopen\n";return 0;
+            openAndScroll("Native preset","EDIT TONE");click(textPoint("74  FAST ARP.NOISE"));const auto last=readRasterSettings(app.document_.channels[0].pluginState);require(last.namedPreset==74 && last.intervalDivisions==93 && app.document_.channels[0].preset==3,"Last native preset cannot be selected by scrolling");app.saveTo(output/"last-native-preset.cwv");require(loadProject(output/"last-native-preset.cwv")==app.document_,"Last native choices did not save");shot("raster-last-preset");std::cout<<"PASS Native tuning UI: just/EDO control, unchanged notes/Hz, undo/redo and format32 save/reopen\n";return 0;
         }
         if(test=="raster-sfx"){
             app.document_=demoDocument();auto &channel=app.document_.channels[0];channel.kind="raster";channel.asset.clear();channel.name="RasterTone";channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;const auto original=app.document_;const auto file=output/"sfx.json";{std::ofstream out(file);out<<R"({"version":1,"presets":[{"id":1,"title":"First","speed":12,"events":[[0,0,60,5,4,0,12,0,0],[2,0,72,5,4,0,12,0,0]]},{"id":2,"title":"Second","speed":6,"events":[[0,0,60,0,4,0,12,0,0]]}]})";}
@@ -10993,6 +11607,73 @@ struct UiTests {
             std::cout << "transport: stop" << std::endl;
             app.stop();
             require(app.document_ == original, "Transport modified the document");
+
+            const gui::Vec2 playButton{width<1280?27.f:273.f,51.f};
+            const gui::Vec2 stopButton{playButton.x+44,playButton.y};
+            click(playButton);
+            require(app.playing_ && gui.hintText()==localized("Pause",language),"Playing toolbar did not expose Pause");
+            app.engine_.process(audio.data(),512);
+            click(playButton);
+            require(app.paused_ && gui.hintText()==localized("Play",language),"Paused toolbar did not expose Play");
+            click(stopButton);
+            require(!app.paused_ && app.seekBeat_==0,"Stop lost the original start when no mouse anchor had been placed");
+            app.showPlaylist();gui.bringToFront("playlist");frame();frame();
+            const auto grid=app.playlistDropRect_;
+            constexpr double anchor=1.5;
+            click({grid.x+float(anchor-app.playlistFirstBeat_)*app.playlistBeatWidth_,grid.y-12});
+            require(app.playbackAnchor_==anchor && app.seekBeat_==anchor,"Mouse ruler did not set an explicit playback anchor");
+            click(playButton);
+            const auto start=app.engine_.position();
+            require(app.playing_ && start==36000,"Toolbar Play started away from the mouse anchor");
+            app.engine_.process(audio.data(),512);
+            const auto pausedAt=app.engine_.position();
+            click(playButton);
+            require(!app.playing_ && app.paused_ && pausedAt>start && app.engine_.position()==pausedAt &&
+                    app.playbackBeat()>anchor && app.playbackAnchor_==anchor,"Toolbar Pause moved the cursor or anchor");
+            click(playButton);
+            require(app.playing_ && !app.paused_ && app.engine_.position()==pausedAt,"Toolbar Play restarted instead of resuming");
+            key(gui::Key::Space,gui::ModAlt);
+            require(app.playing_,"Alt+Space was routed to the plain Space transport shortcut");
+            key(gui::Key::Space);
+            require(!app.playing_ && !app.paused_ && app.seekBeat_==anchor,"Space after mouse resume lost the anchor");
+            click(playButton);app.engine_.process(audio.data(),512);click(playButton);
+            require(app.paused_,"Second mouse pause failed");
+            key(gui::Key::Space);
+            require(!app.playing_ && !app.paused_ && app.seekBeat_==anchor,"Space during mouse pause lost the anchor");
+
+            app.document_.loopRange=true;app.document_.loopStart=Beat(1);app.document_.loopEnd=Beat(2);app.loop_=true;
+            click(playButton);
+            for(unsigned block=0;block<25;++block)app.engine_.process(audio.data(),512);
+            const auto wrapped=app.engine_.position();
+            require(app.playing_ && app.engine_.loopEnabled() && wrapped<start,"Arrangement fixture did not cross the loop seam");
+            click(playButton);
+            require(app.paused_ && app.engine_.position()==wrapped,"Loop pause lost its wrapped cursor");
+            click(playButton);
+            require(app.playing_ && app.engine_.loopEnabled() && app.engine_.position()==wrapped,"Loop resume reset the cursor or loop");
+            click(stopButton);
+            require(!app.playing_ && !app.paused_ && app.seekBeat_==anchor,"Stop after loop resume lost the original anchor");
+
+            app.document_=original;app.loop_=false;
+            app.showPianoRoll();gui.bringToFront("roll");frame();frame();
+            app.rollTimeRange_=AppShell::RollTimeRange{app.document_.patterns[app.patternIndex_].id,1.,2.};
+            click(playButton);
+            const auto rollStart=app.auditionEngine_.position();
+            require(app.rollPreview_ && app.auditioning_ && rollStart==24000,"Toolbar did not start playback from the roll range");
+            app.auditionEngine_.process(audio.data(),512);
+            const auto rollPause=app.auditionEngine_.position();
+            click(playButton);
+            require(app.rollPreview_ && !app.auditioning_ && rollPause>rollStart && app.auditionEngine_.position()==rollPause,
+                    "Toolbar Pause discarded the roll preview cursor");
+            click(playButton);
+            require(app.rollPreview_ && app.auditioning_ && app.auditionEngine_.position()==rollPause,
+                    "Toolbar Play did not resume the roll preview cursor");
+            key(gui::Key::Space);
+            require(!app.rollPreview_ && !app.auditioning_ && app.seekBeat_==anchor,"Space did not stop roll preview at its original anchor");
+            click(playButton);
+            require(app.rollPreview_ && app.auditionEngine_.position()==rollStart,"Stopping the roll preview shifted its next start");
+            click(playButton);click(stopButton);
+            require(!app.rollPreview_ && !app.auditioning_ && app.seekBeat_==anchor,"Stop during roll pause lost the arrangement anchor");
+            require(app.document_==original,"Mouse transport modified the document");
             shot("transport");return 0;
         }
         if(test == "roll") {
@@ -11001,8 +11682,14 @@ struct UiTests {
             const auto area = app.rollDropRect_;
             const float span = app.highMidi_ - app.lowMidi_;
             gui::Input input;input.mouse = {area.x + 140, area.y + 90};input.mods = gui::ModAlt;input.wheel.y = 1;
+            const auto widthBeforeAlt=app.beatWidth_;
             frame(input);frame();
-            require(app.highMidi_ - app.lowMidi_ < span, "Alt+wheel did not zoom pitch");
+            require(app.beatWidth_==widthBeforeAlt && app.highMidi_-app.lowMidi_<span,"Alt+wheel did not zoom pitch");
+            const auto spanBeforeShift=app.highMidi_-app.lowMidi_;
+            const auto beatBeforeShift=app.firstBeat_;
+            input.mods=gui::ModShift;input.wheel.y=-1;frame(input);frame();
+            require(app.beatWidth_==widthBeforeAlt && app.highMidi_-app.lowMidi_==spanBeforeShift &&
+                    app.firstBeat_>beatBeforeShift,"Shift+wheel did not scroll the roll timeline");
             gui::Input pan;pan.mouse={area.x+140,area.y+90};frame(pan);
             pan.buttons[2]=true;pan.presses[2]=1;frame(pan);
             require(gui.cursor()==gui::Cursor::Hand,"Middle-button pan did not show the hand");
@@ -12286,7 +12973,8 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
        test=="plugin-channel-mode-batch-device" || test=="plugin-channel-mode-batch-device-isolated")
         return UiTests::checkDeviceChannelModes(base,fixture,output,test.ends_with("-isolated"),
                                                 test.starts_with("plugin-channel-mode-batch"));
-    if(test=="playlist-sf2-linear" || test=="midi-realtime" || test=="midi-sysex" || test=="midi-sysex-recording" || test=="midi-cc" || test=="midi-mpe" || test=="midi-program" || test=="midi-events" ||
+    if(test.starts_with("edit-playback") || test=="playlist-sf2-linear" || test=="midi-realtime" || test=="midi-sysex" || test=="midi-sysex-recording" || test=="midi-cc" || test=="midi-mpe" || test=="midi-program" || test=="midi-events" ||
+       test=="arrangement-tools" || test=="form-columns" || test=="browser-settings" ||
        test=="workflow-interactions" || test=="shortcut-focus" || test=="sf2-deadline-retry" || test.starts_with("future-cc-") || test.starts_with("sysex-note-update") || test=="tempo-sampler" || test.starts_with("tempo-sampler-device") || test=="smoke" ||
        test=="roll" || test=="playlist" || test.starts_with("playlist-plugin-history") || test=="spectral-mask" || test=="audio-loop" || test=="audio-punch" || test=="audio-comp" || test.starts_with("transport") ||
        test=="sf2-control-history" || test=="sampler-control-history" || test.starts_with("plugin-program-preset") ||

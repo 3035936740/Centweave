@@ -7,8 +7,24 @@ namespace cw {
 void AppShell::refreshRecordingRecovery(bool autoOpen){
     if(recordingRecoveryFuture_.valid())return;
     recordingRecoveryAutoOpen_=autoOpen;recordingRecoveryError_.clear();recordingRecoveryRows_.clear();recordingRecoveryRow_=-1;recoveredRecording_.reset();
-    const auto folder=user_/"recordings";recordingRecoveryCancel_=std::make_shared<std::atomic<bool>>(false);auto cancel=recordingRecoveryCancel_;
-    recordingRecoveryFuture_=std::async(std::launch::async,[folder,cancel]{RecordingRecoveryJob result;result.scan=scanRecordings(folder,cancel.get());return result;});
+    auto folders = previousRecordingDirectories_;
+    folders.insert(folders.begin(), storageDirectory(StorageLocation::Recordings));
+    recordingRecoveryCancel_ = std::make_shared<std::atomic<bool>>(false);
+    recordingRecoveryFuture_ = std::async(std::launch::async, [folders=std::move(folders), cancel=recordingRecoveryCancel_] {
+        RecordingRecoveryJob result;
+        for (const auto &folder : folders) {
+            if (cancel->load()) break;
+            std::error_code error;
+            if (!std::filesystem::is_directory(folder, error)) continue;
+            auto scan = scanRecordings(folder, cancel.get());
+            result.scan.truncated |= scan.truncated;
+            for (auto &take : scan.takes) {
+                if (std::ranges::none_of(result.scan.takes, [&](const auto &known) { return known.journal == take.journal; }))
+                    result.scan.takes.push_back(std::move(take));
+            }
+        }
+        return result;
+    });
 }
 void AppShell::startRecordingRecovery(){
     if(recordingRecoveryFuture_.valid() || recordingRecoveryRow_<0 || std::size_t(recordingRecoveryRow_)>=recordingRecoveryRows_.size())return;

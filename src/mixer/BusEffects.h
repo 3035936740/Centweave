@@ -1,6 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
-#include "core/Model.h"
+#include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
 #include <atomic>
 #include <memory>
@@ -9,8 +9,12 @@ class BusEffects {
     struct Spatial;
     std::unique_ptr<Spatial> spatial_;
     MixerStrip lastSettings_;
-    std::atomic<bool> reverbEnabled_{false},limiterEnabled_{false};
-    std::atomic<double> reverbMix_{.2};
+    std::uint32_t preparedAutomation_ = 0, builtinAutomationMask_ = 0;
+    BuiltinEffectValues builtinAutomation_{};
+    double builtinValue(BuiltinEffectParameter parameter, double fallback) const noexcept {
+        return (builtinAutomationMask_ & builtinEffectBit(parameter)) ?
+            builtinAutomation_[std::size_t(parameter)] : fallback;
+    }
     std::atomic<float> limiterReduction_{0};
     struct Band {
         std::atomic<double> frequency{1000}, gain{0}, q{.707};
@@ -21,7 +25,8 @@ class BusEffects {
         std::array<double,5> target{}, step{};
         int smoothingLeft = 0;
     };
-    std::array<Band, 3> bands_;
+    std::array<Band, maxEqBands> bands_;
+    std::atomic<unsigned> eqBandCount_{defaultEqBands};
     std::vector<float> delayBuffer_;
     std::size_t delayWrite_ = 0;
     std::atomic<bool> delayEnabled_{false};
@@ -35,7 +40,9 @@ class BusEffects {
   public:
     BusEffects();
     ~BusEffects();
-    void prepare(double sr,const MixerStrip &initial={});
+    void prepare(double sr,const MixerStrip &initial={},std::uint32_t preparedAutomation=0);
+    void setBuiltinAutomation(BuiltinEffectParameter parameter,double value) noexcept;
+    void clearBuiltinAutomation() noexcept {builtinAutomationMask_=0;}
     void reset(); // Device stopped; recreates optional DSP to clear every upstream buffer.
     void update(const MixerStrip &);
     bool setEqAutomation(std::size_t band,EqParameter parameter,double value) noexcept;

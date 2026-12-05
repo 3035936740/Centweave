@@ -4,6 +4,7 @@
 #include "engine/AudioEngine.h"
 #include "instruments/sampler/SampleAsset.h"
 #include "core/Paths.h"
+#include "core/PatternClone.h"
 #include <algorithm>
 namespace cw {
 namespace {
@@ -36,7 +37,10 @@ void renderStretchedPart(const Document &d,const std::string &id,double beats,co
     struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code error;std::filesystem::remove(path,error);}} cleanup{source};
     auto render=d;render.channels={channel};auto &dry=render.channels[0];dry.gain=1;dry.pan=0;dry.muted=false;dry.solo=false;dry.mixer=0;
     const auto pattern=std::find_if(d.patterns.begin(),d.patterns.end(),[&](const auto &value){return value.id==p.patternId;});
-    render.patterns={*pattern};std::erase_if(render.patterns[0].notes,[&](const auto &n){return n.channelId!=channel.id;});
+    render.patterns={*pattern};
+    if(p.channelScoped)keepPatternChannel(render.patterns[0], channel.id);
+    else std::erase_if(render.patterns[0].notes,[&](const auto &n){return n.channelId!=channel.id;});
+    std::erase_if(render.markers,[](const auto &m){return !m.arrangementGlobal();});
     render.clips={p};render.clips[0].row=0;render.automation.clear();render.masterGain=1;render.mixer=std::vector<MixerStrip>(d.mixer.size());render.loopRange=false;
     exportWav(render,root,source,48000,cancel,0,WavEncoding::Float32,false,-100,.5,nullptr,{},p.start.value(),p.start.value()+p.length.value());
     timeStretchFile(source,output,frames,cancel,progress);

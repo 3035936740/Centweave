@@ -23,6 +23,12 @@ inline void pasteAutomation(Document &document, const AutomationLane &source,
         [&](const auto &lane){return lane.channelId==channelId && lane.parameter==parameter;});
     auto copy=source;copy.channelId=channelId;copy.parameter=parameter;
     copy.id=target==candidate.automation.end() ? newId() : target->id;
+    copy.anchorPatternId=target==candidate.automation.end()?std::string{}:target->anchorPatternId;
+    copy.anchorClipId=target==candidate.automation.end()?std::string{}:target->anchorClipId;
+    copy.clipColor=target==candidate.automation.end()?std::nullopt:target->clipColor;
+    if(target!=candidate.automation.end())copy.name=target->name;
+    copy.outsideArrangement=target!=candidate.automation.end() && target->outsideArrangement;
+    copy.arrangementRow=target==candidate.automation.end()?std::nullopt:target->arrangementRow;
     for(auto &point:copy.points) {
         point.id=newId();
         if(startAt) point.at=combineAutomationBeat(combineAutomationBeat(point.at,source.points.front().at,-1),*startAt,1);

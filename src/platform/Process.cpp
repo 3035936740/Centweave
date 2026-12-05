@@ -97,6 +97,11 @@ void SharedLibrary::reset() {
     if(handle_)FreeLibrary(static_cast<HMODULE>(handle_));
     handle_ = nullptr;
 }
+bool SharedLibrary::pin() const noexcept {
+    HMODULE pinned = nullptr;
+    return handle_ && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                        reinterpret_cast<LPCWSTR>(handle_), &pinned);
+}
 void *SharedLibrary::loadedSymbol(const std::filesystem::path &path, const char *name) {
     const auto module = GetModuleHandleW(path.c_str());
     return module ? reinterpret_cast<void *>(GetProcAddress(module, name)) : nullptr;

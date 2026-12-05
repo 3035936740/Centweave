@@ -135,7 +135,8 @@ void prepareBuiltinSourceReplacement(PlaybackPlanUpdate &update,const Document &
         if(old.kind=="sampler" && next.kind=="sampler" && old.sampler.tempoSync && next.sampler.tempoSync &&
            (update.futureTempoEdit || old.asset!=next.asset || old.sampler.startSeconds!=next.sampler.startSeconds ||
             old.sampler.endSeconds!=next.sampler.endSeconds || old.sampler.reverse!=next.sampler.reverse ||
-            old.sampler.sourceBpm!=next.sampler.sourceBpm || old.sampler.loop!=next.sampler.loop)){
+            old.sampler.sourceBpm!=next.sampler.sourceBpm || old.sampler.playbackRate!=next.sampler.playbackRate ||
+            old.sampler.loop!=next.sampler.loop)){
             // The old arrangement can still start voices during its fade.
             // Give any vacated audition slot a workspace for the old sample and tempo map.
             const auto overrideFile=old.asset==context.overrideAsset && old.kind==context.overrideKind?

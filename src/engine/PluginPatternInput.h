@@ -8,8 +8,8 @@ namespace cw {
 // another plugin's private state into the current instrument.
 inline const Pattern::PluginInputState *patternPluginInput(const Pattern &pattern,const Clip &clip,const Channel &source){
     const Pattern::PluginInputState *state=nullptr;
-    if(!clip.channelId.empty()){
-        if(clip.channelId!=source.id)return nullptr;
+    if(!clip.channelId.empty() && clip.channelId!=source.id)return nullptr;
+    if(!clip.channelId.empty() && !clip.channelScoped){
         if(pattern.pluginInputStates.size()>1)throw std::runtime_error("Cannot merge independent plugin input origins through a Clip override");
         if(!pattern.pluginInputStates.empty())state=&pattern.pluginInputStates[0];
     }else{
