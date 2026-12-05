@@ -25,6 +25,7 @@ struct Theme {
     Rgba panel, panelAlt, panelDark, panelLight, panelInset;
     Rgba titleTop, titleBottom, titleActiveTop, titleActiveBottom, titleText;
     Rgba border, borderLight, shadow;
+    Rgba windowFrame = 0; // Opts into a themed frame for the main and floating windows.
     Rgba text, textDim, textBright, textDisabled, textOnAccent;
     Rgba accent, accentDim, green, greenDim, red, redDim, yellow, blue;
     Rgba dangerButton, dangerDisabled, textOnDanger, textOnDangerDisabled;
@@ -134,6 +135,90 @@ inline Theme porcelainTheme() {
     t.knobBody = rgba(218, 239, 251); t.knobRim = t.border; t.knobValue = t.accent;
     t.scrollTrack = rgba(191, 220, 241); t.scrollThumb = rgba(121, 173, 210); t.scrollThumbHover = t.accentDim;
     t.playhead = rgba(27, 109, 184); t.loopRange = withAlpha(t.playhead, .20f);
+    return t;
+}
+inline Theme wisteriaTheme() {
+    Theme t = lightTheme();
+    const auto gray = [](int value) { return rgba(value, value, value); };
+    const auto periwinkle = rgba(161, 161, 255);
+    t.windowFrame = periwinkle;
+    t.titleTop = t.titleBottom = t.titleActiveTop = t.titleActiveBottom = periwinkle;
+    t.titleText = gray(26);
+
+    t.desktop = gray(161);
+    t.desktopLine = gray(156);
+    t.toolbarTop = gray(251);
+    t.toolbarBottom = gray(241);
+    t.toolbarLine = gray(177);
+    t.panel = gray(251);
+    t.panelAlt = gray(237);
+    t.panelDark = gray(237);
+    t.panelLight = gray(255);
+    t.panelInset = gray(225);
+    t.border = gray(169);
+    t.borderLight = gray(255);
+    t.text = gray(34);
+    t.textBright = gray(19);
+    t.textDim = gray(92);
+    t.textDisabled = gray(136);
+    t.hintText = t.textDim;
+
+    t.accent = rgba(75, 75, 88);
+    t.accentDim = rgba(143, 143, 157);
+    t.textOnAccent = gray(255);
+    t.buttonTop = gray(255);
+    t.buttonBottom = gray(235);
+    t.buttonHoverTop = gray(251);
+    t.buttonHoverBottom = gray(225);
+    t.buttonDownTop = gray(213);
+    t.buttonDownBottom = gray(236);
+    t.buttonBorder = gray(164);
+    t.field = gray(255);
+    t.fieldBorder = gray(172);
+    t.fieldFocus = t.accent;
+    t.fieldText = t.textBright;
+    t.lcd = gray(241);
+    t.lcdText = gray(41);
+    t.lcdGhost = gray(216);
+    t.lcdLabel = t.textDim;
+    t.knobBody = gray(237);
+    t.knobRim = t.buttonBorder;
+    t.knobTrack = gray(196);
+    t.knobValue = t.accent;
+    t.knobPointer = t.text;
+    t.menu = gray(251);
+    t.menuHover = t.accent;
+    t.menuText = t.text;
+    t.menuShortcut = t.textDim;
+    t.separator = gray(206);
+    t.selection = withAlpha(t.accent, .17f);
+    t.selectionBorder = t.accent;
+    t.hover = withAlpha(gray(0), .08f);
+    t.tooltip = gray(251);
+    t.tooltipText = t.textBright;
+    t.scrollTrack = gray(229);
+    t.scrollThumb = gray(168);
+    t.scrollThumbHover = gray(145);
+
+    t.gridBg = t.desktop;
+    t.gridRowWhite = gray(225);
+    t.gridRowBlack = gray(209);
+    t.gridBar = gray(145);
+    t.gridBeat = gray(178);
+    t.gridStep = gray(196);
+    t.gridOctave = gray(159);
+    t.gridTuning = withAlpha(t.accent, .16f);
+    t.rulerTop = gray(248);
+    t.rulerBottom = gray(231);
+    t.rulerText = t.text;
+    t.keyWhite = gray(250);
+    t.keyBlack = gray(57);
+    t.keyWhiteDown = gray(201);
+    t.keyBlackDown = t.accent;
+    t.keyEdge = gray(169);
+    t.playhead = rgba(209, 122, 51);
+    t.marker = t.accent;
+    t.loopRange = withAlpha(t.playhead, .16f);
     return t;
 }
 inline void drawSkinTexture(DrawList &draw, Rect r, const SkinTexture &texture) {

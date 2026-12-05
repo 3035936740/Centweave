@@ -187,6 +187,10 @@ std::shared_ptr<const gui::Texture> parsePng(std::string_view png, std::size_t &
 }
 }
 
+std::shared_ptr<const gui::Texture> readPackTexture(std::string_view png, std::size_t &pixelsLeft) {
+    return parsePng(png, pixelsLeft, false);
+}
+
 std::string_view ThemePack::title(std::string_view locale) const {
     if (const auto exact = names.find(locale); exact != names.end()) return exact->second;
     if (const auto base = names.find(locale.substr(0, locale.find('-'))); base != names.end()) return base->second;
@@ -237,7 +241,7 @@ ThemePack readThemePack(const std::filesystem::path &path, bool loadTextures, st
         pack.id = manifest.at("id").get<std::string>();
         if (pack.id.size() < 3 || pack.id.size() > 48 || !idCharacter(pack.id.front()) ||
             pack.id.front() == '-' || !std::ranges::all_of(pack.id, idCharacter) ||
-            pack.id == "dark" || pack.id == "light" || pack.id == "porcelain") invalid();
+            pack.id == "dark" || pack.id == "light" || pack.id == "porcelain" || pack.id == "wisteria") invalid();
         const auto setName = [&](std::string_view tag, const json &entry) {
             auto locale = normalizedLocale(tag);
             const auto &name = entry.get_ref<const std::string &>();

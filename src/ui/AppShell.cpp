@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "extensions/WorkspaceExtensions.h"
 #include "ui/MixEditCommit.h"
 #include "core/AssetLibrary.h"
 #include "core/AudioLoopRecording.h"
@@ -54,9 +55,12 @@ bool onlyArrangementAppearanceChanged(const Document &before, const Document &af
     }
     if(before.channels.size() == after.channels.size()) {
         for(std::size_t i = 0; i < after.channels.size(); ++i) {
-            if(before.channels[i].rackGroup == after.channels[i].rackGroup)continue;
-            if(!recolored)recolored = before;
-            recolored->channels[i].rackGroup = after.channels[i].rackGroup;
+            const auto &previous = before.channels[i];
+            const auto &current = after.channels[i];
+            if (previous.rackGroup == current.rackGroup && previous.keyLabels == current.keyLabels) continue;
+            if (!recolored) recolored = before;
+            recolored->channels[i].rackGroup = current.rackGroup;
+            recolored->channels[i].keyLabels = current.keyLabels;
         }
     }
     if(before.automationClipOrder != after.automationClipOrder) {
@@ -152,7 +156,7 @@ bool AppShell::differsOnlyByPluginRoutes(const Document &prepared, const Documen
     }
     return normalized == prepared;
 }
-AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool enableDevice)
+AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool enableDevice, bool suspendExtensions)
     : base_(std::move(base)), user_(std::move(user)) {
     headlessAudio_ = !enableDevice;
     startupMidiPending_ = enableDevice;
@@ -226,6 +230,7 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
         }
     }
     if(enableDevice){refreshResources(true);refreshRecordingRecovery(true);beginProjectAudioLoad();}
+    initExtensions(suspendExtensions || !enableDevice);
 }
 void AppShell::configureUi(Language language, bool light, bool persist) {
     setUiLanguage(language == Language::Chinese ? "zh" : "en", false);
@@ -613,8 +618,9 @@ void AppShell::stopAtPlaybackAnchor() {
         return;
     }
     const bool monitor = inputSession_ && !recorder_;
+    const bool preview = rollPreview_.has_value();
     stop();
-    if (playbackAnchor_) {
+    if (!preview && playbackAnchor_) {
         seekBeat_ = *playbackAnchor_;
         restartResumePoint_.reset();
     }
@@ -622,12 +628,12 @@ void AppShell::stopAtPlaybackAnchor() {
 }
 void AppShell::toggleTransport() {
     if (recorder_) { finishRecording(); return; }
-    if(paused_ && toolbarPaused_){stopAtPlaybackAnchor();return;}
-    if(toggleRollPlayback())return;
-    if (playing_)
+    if (rollPreview_ || playing_ || (paused_ && toolbarPaused_)) {
         stopAtPlaybackAnchor();
-    else
-        play();
+        return;
+    }
+    if (patternTransport_) playCurrentPattern();
+    else if (!toggleRollPlayback()) play();
 }
 void AppShell::toggleToolbarPlayback(){
     if(recorder_){finishRecording();return;}
@@ -648,7 +654,8 @@ void AppShell::toggleToolbarPlayback(){
             if(auditionDevice_)auditionDevice_->start();
             else if(!headlessAudio_)throw std::runtime_error("No audio device. WAV export is available.");
             auditioning_=true;
-            status_=L(auditionEngine_.loopEnabled()?"Looping the roll time range. Space stops.":"Playing selected notes.");
+            status_=rollPreview_->wholePattern ? "Playing the current pattern." :
+                auditionEngine_.loopEnabled() ? "Looping the roll time range. Space stops." : "Playing selected notes.";
         }
         return;
     }
@@ -658,7 +665,18 @@ void AppShell::toggleToolbarPlayback(){
         toolbarPaused_=paused_;
         return;
     }
-    if(paused_ || !toggleRollPlayback())play();
+    if (patternTransport_) playCurrentPattern();
+    else play();
+}
+void AppShell::setPatternTransport(bool pattern) {
+    if (patternTransport_ == pattern) return;
+    const bool running = playing_ || (rollPreview_ && auditioning_);
+    if (playing_ || paused_) stopAtPlaybackAnchor();
+    else if (rollPreview_) stop();
+    patternTransport_ = pattern;
+    if (!running) return;
+    if (patternTransport_) playCurrentPattern();
+    else play();
 }
 const Document &AppShell::renderedTimeline() const noexcept {
     if(pendingSourceReplay_ && pendingSourceReplay_->tempoMapOnly &&
@@ -1001,10 +1019,12 @@ void AppShell::completeProjectAction() {
         channelIndex_ = patternIndex_ = 0;noteSelection_.clear();selected_.clear();seekBeat_ = 0;
         playbackAnchor_.reset();
         rollTimeRange_.reset();rollRangeButton_=-1;rollQuantizing_=false;
+        rollViewDrag_.reset();playlistViewDrag_.reset();rollKeyLabelDraft_.reset();
         if (action == ProjectAction::New) showPlaylist();
         sfPath_ = pathToUtf8(sf2Path());
         refreshResources(true);
         beginProjectAudioLoad();
+        extensionEvent(action == ProjectAction::Open ? "project.opened" : "project.new");
     }
     pendingProjectAction_ = ProjectAction::None;pendingProjectPath_.clear();pendingProjectPopup_ = false;
 }
@@ -1038,6 +1058,7 @@ void AppShell::saveTo(const std::filesystem::path &path) {
     projectPath_ = pathToUtf8(path);
     documentUnsaved_ = false;
     pluginStateUnsaved_ = false; // Only successful project save clears the notification.
+    extensionEvent("project.saved");
 }
 void AppShell::capturePluginStates() {
     if(quiescingPluginRestart_ || deferredPluginRestarts_ || engine_.effectReplacementPending() || engine_.effectControlEditPending() ||
@@ -1237,6 +1258,7 @@ void AppShell::changed(const Document &before) {
         return;
     // Commit the user edit before stopping: stop may append a separate automation take.
     history_.commit(before, document_);
+    extensionEvent("project.changed");
     editCommitted_ = true;
     updatePlaybackAfterEdit(before);
     queueAddedAudio(before);
@@ -1260,6 +1282,7 @@ void AppShell::changed(Document &&before, bool keepKeyboardAudition){
     const bool keepStoppedAudio=keepKeyboard || keepStoppedAudioAfterEdit(before);
     queueAddedAudio(before);
     history_.commit(std::move(before),document_);
+    extensionEvent("project.changed");
     editCommitted_=true;
     if(!keepStoppedAudio)stop();
     refreshSaveState();
@@ -1270,16 +1293,30 @@ void AppShell::restoreHistory(bool redo, std::size_t steps) {
     auto before = document_;
     if (!(redo ? history_.redo(document_,steps) : history_.undo(document_,steps)))
         return;
+    extensionEvent("project.changed");
     // Button/menu undo owns its transaction just like keyboard undo. Do not
     // let the generic end-of-frame edit detector commit the restoration and
     // erase the redo stack.
     editCommitted_=true;
-    if(before.spectralMasks!=document_.spectralMasks){spectralMaskWork_.reset();spectralMaskGesture_.reset();spectralMaskDragging_=spectralMaskSelecting_=false;spectralMaskPixelsDirty_=true;spectralRenderedStale_=true;spectralMaskRenderChanged_=true;}
+    reconcileDocumentEditors(before);
     midiInputHistory_.prune(before,document_);
     refreshSaveState();
-    reconcilePatternSelection(before);
-    channelIndex_ = document_.channels.empty() ? 0 : std::min(channelIndex_, document_.channels.size() - 1);
     updatePlaybackAfterEdit(before);
+    try {
+        recoveryWriter_.submit(document_, storageDirectory(StorageLocation::Recovery) / "recovery.cwv");
+        status_ = redo ? "Redo; recovery queued." : "Undo; recovery queued.";
+    } catch (const std::exception &error) {
+        status_ = error.what();
+    }
+}
+void AppShell::reconcileDocumentEditors(const Document &before) {
+    if(before.spectralMasks!=document_.spectralMasks){spectralMaskWork_.reset();spectralMaskGesture_.reset();spectralMaskDragging_=spectralMaskSelecting_=false;spectralMaskPixelsDirty_=true;spectralRenderedStale_=true;spectralMaskRenderChanged_=true;}
+    reconcilePatternSelection(before);
+    if (channelIndex_ < before.channels.size()) {
+        const auto channel = std::ranges::find(document_.channels, before.channels[channelIndex_].id, &Channel::id);
+        if (channel != document_.channels.end()) channelIndex_ = std::size_t(channel - document_.channels.begin());
+    }
+    channelIndex_ = document_.channels.empty() ? 0 : std::min(channelIndex_, document_.channels.size() - 1);
     if (before.mixer.size() != document_.mixer.size()) {
         updateMixerTopologyUi(before);
         if (g_) g().closeAllPopups();
@@ -1294,12 +1331,6 @@ void AppShell::restoreHistory(bool redo, std::size_t steps) {
     }
     if(!selectedExists)selected_.clear();
     sfPath_ = pathToUtf8(sf2Path());
-    try {
-        recoveryWriter_.submit(document_, storageDirectory(StorageLocation::Recovery) / "recovery.cwv");
-        status_ = redo ? "Redo; recovery queued." : "Undo; recovery queued.";
-    } catch (const std::exception &error) {
-        status_ = error.what();
-    }
 }
 Note *AppShell::selectedNote() {
     if(selected_.empty() || document_.channels.empty())return nullptr;
@@ -1783,6 +1814,23 @@ void AppShell::tick() {
 }
 void AppShell::draw(gui::Gui &gui) {
     g_ = &gui;
+    if (extensions_ && extensions_->installing()) {
+        try {
+            if (auto name = extensions_->finishInstall()) extensionMessage_ = std::string(L("Extension installed.")) + " " + *name;
+        } catch (const std::exception &e) { extensionMessage_ = std::string(L("Extension installation failed.")) + " " + extensionError(e.what()); }
+        gui.requestRedraw(.05);
+    }
+    if (extensions_ && extensions_->active()) {
+        gui.surfaceHook = [&](std::string_view key, gui::Rect area, bool replace) { return extensions_->drawSurface(gui, key, area, replace); };
+        gui.menuHook = [&](std::string_view key) { extensions_->drawMenu(gui, key); };
+        if (extensions_->hasLayouts()) gui.controlLayoutHook = [&](std::string_view surface, std::string_view key, gui::Rect &area) {
+            return extensions_->placeControl(surface, key, area);
+        };
+    }
+    struct ClearHooks {
+        gui::Gui &ui;
+        ~ClearHooks() { ui.surfaceHook = {}; ui.menuHook = {}; ui.controlLayoutHook = {}; ui.baseSurface = {}; }
+    } clearHooks{gui};
     applyUiLanguage();
     gui.setControlMenuLabels(L("Reset to default"), L("Create automation clip"));
     applyQueuedRecordingLoopRange();
@@ -1793,7 +1841,8 @@ void AppShell::draw(gui::Gui &gui) {
         if(selecting_ && !noteSelection_.empty())selected_=*noteSelection_.begin();
         selecting_=false;
         rollSelectionBase_.clear();rollRangeButton_=-1;rollQuantizing_=false;
-        rollPanning_=false;
+        rollViewDrag_.reset();
+        playlistViewDrag_.reset();
         rollRightAudition_=false;
         finishRollNoteDrag();
         finishRollVelocityDrag();
@@ -1845,10 +1894,16 @@ void AppShell::draw(gui::Gui &gui) {
 
     const auto &t = g().theme();
     const float width = g().width(), height = g().height();
-    menuBar({0, 0, width, 24});
+    const auto surface = [&](std::string_view name, gui::Rect area, auto native) {
+        gui.baseSurface = name;
+        if (!gui.surfaceHook || !gui.surfaceHook(name, area, true)) native(area);
+        if (gui.surfaceHook) gui.surfaceHook(name, area, false);
+        gui.baseSurface = {};
+    };
+    surface("app.menu", {0, 0, width, 24}, [&](gui::Rect r) { menuBar(r); });
     const float toolbarHeight=width<compactToolbarWidth_?104.f:54.f;
-    toolbar({0, 24, width, toolbarHeight});
-    statusBar({0, height - 22, width, 22});
+    surface("app.toolbar", {0, 24, width, toolbarHeight}, [&](gui::Rect r) { toolbar(r); });
+    surface("app.status", {0, height - 22, width, 22}, [&](gui::Rect r) { statusBar(r); });
     const float workspaceTop=24+toolbarHeight;
     gui::Rect main{0, workspaceTop, width, std::max(40.f, height - workspaceTop - 22)};
     if (browserVisible_) {
@@ -1859,11 +1914,12 @@ void AppShell::draw(gui::Gui &gui) {
         if(press.pressed)browserResizeStart_=browserWidth_;
         if(press.held)browserWidth_=std::clamp(std::round(browserResizeStart_+g().mouse().x-g().pressPosition().x),170.f,maxBrowserWidth);
         if(press.hovered || press.held)g().setCursor(gui::Cursor::ResizeH);
-        browser({main.x,main.y,browserWidth_,main.h});
+        surface("app.browser", {main.x,main.y,browserWidth_,main.h}, [&](gui::Rect r) { browser(r); });
         g().dl().fill({main.x+browserWidth_,main.y,4,main.h},press.hovered || press.held?t.border:t.toolbarLine);
         main = main.cutLeft(browserWidth_ + 4);
     }
     workspace_ = main;
+    surface("app.desktop", workspace_, [&](gui::Rect) {
     g().dl().fill(workspace_, t.desktop);
     gui::drawSkin(g().dl(), workspace_, t, gui::SkinSurface::Desktop);
     g().drawDesktopBubbles(workspace_);
@@ -1871,6 +1927,7 @@ void AppShell::draw(gui::Gui &gui) {
         g().dl().vline(std::floor(x), workspace_.y, workspace_.bottom(), t.desktopLine);
     for (float y = workspace_.y + 24; y < workspace_.bottom(); y += 24)
         g().dl().hline(workspace_.x, workspace_.right(), std::floor(y), t.desktopLine);
+    });
     layoutWindows(false);
     playlist();
     audioClipEditPanel();
@@ -1886,6 +1943,7 @@ void AppShell::draw(gui::Gui &gui) {
     builtinEffectsPanel();
     tuningPanel();
     tempoPanel();
+    if (extensions_ && extensions_->active()) extensions_->drawPanels(gui);
     basicSettingsPanel();
     audioSettingsPanel();
     midiPanel();
@@ -1907,6 +1965,7 @@ void AppShell::draw(gui::Gui &gui) {
     if (!document_.channels.empty()) midiRecordingPanel();
     markerEditorPanel();
     channelRenamePanel();
+    rollKeyLabelPanel();
     rackPatternNamePanel();
     rackPatternDeletePanel();
     rackGroupPanel();
@@ -1925,8 +1984,10 @@ void AppShell::draw(gui::Gui &gui) {
         keyboardOff();
         g().requestRedraw();
     }
-    if(g().modalOpen())rollPanning_ = false;
-    if(rollPanning_ && rollWin_.open)g().setCursor(gui::Cursor::Hand);
+    if (g().modalOpen() || !rollWin_.open) rollViewDrag_.reset();
+    if (g().modalOpen() || !playlistWin_.open) playlistViewDrag_.reset();
+    if (rollViewDrag_) g().setCursor(rollViewDrag_->cursor());
+    else if (playlistViewDrag_) g().setCursor(playlistViewDrag_->cursor());
 
     // Explicit transactions already refreshed the saved baseline. Reuse the
     // remaining frame comparison for generic edits instead of scanning twice.
@@ -1959,6 +2020,7 @@ void AppShell::draw(gui::Gui &gui) {
         }
         if (mixBefore_ && !g().anyActive()) {
             history_.commit(*mixBefore_, document_);
+            extensionEvent("project.changed");
             mixBefore_.reset();
             try {
                 recoveryWriter_.submit(document_, storageDirectory(StorageLocation::Recovery) / "recovery.cwv");
@@ -1973,6 +2035,16 @@ void AppShell::draw(gui::Gui &gui) {
         dropFiles(g().drops());
         g().requestRedraw(0);
     }
+    if (extensions_ && extensions_->active()) {
+        const bool running = playing_ || (rollPreview_ && auditioning_);
+        if (running != extensionTransportPlaying_ || patternTransport_ != extensionTransportPattern_) {
+            extensions_->event("transport.changed", {{"playing", running}, {"mode", patternTransport_ ? "pattern" : "song"}});
+            extensionTransportPlaying_ = running;
+            extensionTransportPattern_ = patternTransport_;
+        }
+        extensions_->dispatch(gui);
+    }
+    if (extensions_) extensions_->advanceLoading(gui);
     if (animating())
         g().requestRedraw(playing_ || rollPreview_ || recorder_ || midiTake_ ? 1. / 30 : .1);
 }

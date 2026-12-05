@@ -14,6 +14,7 @@
   <a href="#get-started">Get started</a> ·
   <a href="#features">Features</a> ·
   <a href="#build-and-package">Build and package</a> ·
+  <a href="#custom-packs">Custom packs</a> ·
   <a href="#documentation-and-license">Documentation and license</a>
 </p>
 
@@ -132,6 +133,18 @@ Use a C++20 compiler, CMake 3.26 or later, Ninja, and Python 3.10 or later. Linu
 ```
 
 Use `./build.sh --package` to create a portable archive. The Linux x64 build and package were completed under Ubuntu WSL. The macOS source build is available for verification on a Mac, where compilation, device access, and desktop operation still need to be checked.
+
+## Custom packs
+
+Open **Options → Basic settings** to add or manage packs. Pack choices apply across projects.
+
+| Pack | Make the file | Install it |
+| --- | --- | --- |
+| Theme | Put a UTF-8 `manifest.json` at the ZIP root. Specify an `id`, `name` and `formatVersion: 1`. Add optional colors, PNG textures and a cover in `assets/`. Use `.cwt` or `.zip`. | **Theme → Import theme pack…**. Click the theme card to switch back later. |
+| Language | Write a UTF-8 `.json` file with `formatVersion: 1`, a system language tag such as `fr-FR`, a display title, and `translations` keyed by the original English strings. Add optional font filenames and keep placeholders such as `%d` intact. | **General → Language → Import language pack…**. Untranslated strings use English. |
+| Workspace Extension | Put `extension.json` and a Lua entry in a ZIP, RAR or 7z archive. Use `type: "centweave.workspace-extension"` and `apiVersion: 1`. List required extension IDs in `dependencies`. | **Extensions → Add extension package…**. Centweave unpacks it into `extensions/<id>/`. It becomes usable after initialization. The same page can enable, disable, reload or remove it. |
+
+The [theme and language pack guide](docs/CUSTOMIZATION_PACKS.md) includes complete JSON examples. The [Workspace Extensions guide](docs/WORKSPACE_EXTENSIONS.md) includes a Lua panel, dependency events and crash recovery. On Windows, `Centweave.exe --console` opens the developer console. Extension crash reports are saved to the user data directory’s `logs/` folder.
 
 ## Documentation and license
 

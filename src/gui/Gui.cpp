@@ -48,6 +48,7 @@ struct Gui::Layer {
     Vec2 grab{};
     Rect startRect{}, modalRect{};
     bool clipPushed = false;
+    std::string surfaceKey;
 };
 struct Gui::PopupState {
     Id id = 0;
@@ -58,6 +59,7 @@ struct Gui::PopupState {
     std::size_t mark = 0;
     Id openChild = 0;
     Vec2 cursorAt{};
+    std::string menuKey;
 };
 Gui::Gui(Font &font) : font_(font) {
     setTheme(darkTheme());
@@ -78,6 +80,13 @@ Gui::Layer &Gui::layer(Id id, int kind) {
     return *layers_.back();
 }
 Gui::Layer &Gui::current() const {return *stack_.back();}
+bool Gui::placeControl(std::string_view key, Rect &rect) const {
+    if (!controlLayoutHook || drawingExtension) return true;
+    const auto &layer = current();
+    const std::string_view surface = layer.kind == Layer::Base ? baseSurface : std::string_view(layer.surfaceKey);
+    if (surface.empty() || surface == "basic-settings" || layer.kind == Layer::Modal) return true;
+    return controlLayoutHook(surface, key, rect);
+}
 DrawList &Gui::dl() {return current().list;}
 
 void Gui::drawDesktopBubbles(Rect area) {
@@ -347,7 +356,10 @@ void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool
         d.fill({rect.x + 4, rect.y + 4, rect.w, rect.h}, t.shadow);
         d.fill(rect, t.panel);
         drawSkin(d, pane, t, SkinSurface::Panel);
-        d.stroke(rect, t.border);
+        if (t.windowFrame) {
+            d.stroke(rect, front ? t.windowFrame : mix(t.windowFrame, t.border, .48f), 2);
+            d.stroke(pane.shrink(1), withAlpha(t.borderLight, .48f));
+        } else d.stroke(rect, t.border);
     }
     if(flags & WindowNoTitle) {l.content = rect.shrink(1);return;}
     const Rect bar{rect.x + 1, rect.y + 1, rect.w - 2, titleHeight};
@@ -451,10 +463,15 @@ bool Gui::beginWindow(std::string_view key, std::string_view title, Rect &rect, 
     if(open && !*open)return false;
     l.list.pushClip(l.content);
     l.clipPushed = true;
+    if (surfaceHook) {
+        l.surfaceKey = key;
+        if (surfaceHook(key, l.content, true)) return false;
+    }
     return true;
 }
 void Gui::endWindow() {
     auto &l = current();
+    if (l.clipPushed && surfaceHook) surfaceHook(l.surfaceKey, l.content, false);
     if(l.clipPushed) {l.list.popClip();l.clipPushed = false;}
     if(stack_.size() > 1)stack_.pop_back();
     popId();
@@ -536,6 +553,7 @@ bool Gui::beginPopup(std::string_view key, Rect anchor, float width, float heigh
     auto &state = popups_[pid];
     if(!state) {state = std::make_unique<PopupState>();state->id = pid;}
     auto &p = *state;
+    if (menuHook) p.menuKey = key;
     p.anchor = anchor;p.width = width;p.height = height;p.side = side;p.frame = frame_;
     layoutPopup(p);
     auto &l = layer(pid, Layer::Popup);
@@ -556,6 +574,7 @@ void Gui::endPopup() {
     if(popupStack_.empty())return;
     auto &p = *popups_[popupStack_.back()];
     auto &l = current();
+    if (menuHook && p.height <= 0) menuHook(p.menuKey);
     if(p.height <= 0) {
         p.measured = p.cursor-p.rect.y+popupPadding+p.scroll;
         p.rect.h = std::min(p.measured,std::min(popupMaxHeight,std::max(8.f,height_-4)));
@@ -640,10 +659,12 @@ bool Gui::beginModal(std::string_view key, std::string_view title, float w, floa
     drawWindowFrame(l, title, WindowNoResize, open, rect, Icon::None);
     l.list.pushClip(l.content);
     l.clipPushed = true;
+    if (surfaceHook) l.surfaceKey = key;
     return true;
 }
 void Gui::endModal() {
     auto &l = current();
+    if (l.clipPushed && surfaceHook) surfaceHook(l.surfaceKey, l.content, false);
     if(l.clipPushed) {l.list.popClip();l.clipPushed = false;if(!modalStack_.empty())modalStack_.pop_back();}
     if(stack_.size() > 1)stack_.pop_back();
     popId();

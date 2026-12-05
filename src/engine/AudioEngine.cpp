@@ -9143,10 +9143,12 @@ void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clo
 }
 bool exportWav(const Document &d, const std::filesystem::path &sf2,
                const std::filesystem::path &path, double sr, const std::atomic<bool> *cancel,
-               double tailSeconds, WavEncoding encoding, bool automaticTail, double silenceThresholdDb, double silenceWindowSeconds, MainThreadTasks *mainThreadTasks, const std::filesystem::path &workerExecutable,double fromBeat,double toBeat) {
+               double tailSeconds, WavEncoding encoding, bool automaticTail, double silenceThresholdDb, double silenceWindowSeconds, MainThreadTasks *mainThreadTasks, const std::filesystem::path &workerExecutable,double fromBeat,double toBeat,
+               unsigned outputChannels, std::atomic<float> *progress) {
     if(!std::isfinite(fromBeat) || fromBeat<0 || fromBeat>1e9 || !std::isfinite(toBeat) || (toBeat!=-1 && (toBeat<=fromBeat || toBeat>1e9)))throw std::invalid_argument("Invalid export beat range");
     if(toBeat!=-1 && (automaticTail || tailSeconds!=0))throw std::invalid_argument("Fixed export ranges do not include release tails");
-    if (!std::isfinite(sr) || sr < 8000 || sr > 384000 || std::floor(sr) != sr ||
+    if ((outputChannels != 1 && outputChannels != 2) ||
+        !std::isfinite(sr) || sr < 8000 || sr > 384000 || std::floor(sr) != sr ||
         !std::isfinite(tailSeconds) || tailSeconds < 0 || tailSeconds > 120 ||
         !std::isfinite(silenceThresholdDb) || silenceThresholdDb < -144 || silenceThresholdDb > -20 ||
         !std::isfinite(silenceWindowSeconds) || silenceWindowSeconds < .05 || silenceWindowSeconds > 120)
@@ -9189,7 +9191,7 @@ bool exportWav(const Document &d, const std::filesystem::path &sf2,
     });
     auto &e=*owned;
     SF_INFO info{};
-    info.channels = 2;
+    info.channels = int(outputChannels);
     info.samplerate = int(sr);
     info.format = SF_FORMAT_WAV | subtype;
     auto tmp = path;
@@ -9213,7 +9215,7 @@ bool exportWav(const Document &d, const std::filesystem::path &sf2,
     auto plan = compilePlayback(d, sr);
     const auto first=std::uint64_t(std::llround(plan.tempo.secondsAt(fromBeat)*sr));
     const auto last=toBeat==-1?plan.length:std::uint64_t(std::llround(plan.tempo.secondsAt(toBeat)*sr));
-    if(first>=last || last>plan.length)throw std::invalid_argument("Export beat range is outside arrangement");
+    if(first>=last || first>=plan.length)throw std::invalid_argument("Export beat range is outside arrangement");
     if(first)mainCall([&]{e.seek(first);});
     const auto bodyFrames=last-first;
     auto minimumEnd=bodyFrames+std::uint64_t(std::llround(sr*tailSeconds));
@@ -9274,16 +9276,24 @@ bool exportWav(const Document &d, const std::filesystem::path &sf2,
         auto frames = std::uint32_t(std::min<std::uint64_t>(256, remaining));
         e.process(block.data(), frames);
         checkPluginRequests();
+        if (outputChannels == 1)
+            for (std::uint32_t frame = 0; frame < frames; ++frame)
+                block[frame] = .5f * block[frame * 2] + .5f * block[frame * 2 + 1];
         if (sf_writef_float(file, block.data(), frames) != frames)
             throw std::runtime_error("WAV write failed; check available disk space");
         if(automaticTail){
             for(std::uint32_t frame=0;frame<frames;++frame){
-                const auto left=block[frame*2],right=block[frame*2+1];
+                const auto left=block[frame*outputChannels],right=block[frame*outputChannels+outputChannels-1];
                 if(!std::isfinite(left) || !std::isfinite(right))throw std::runtime_error("Nonfinite export audio");
                 if(written+frame>=bodyFrames && std::max(std::abs(left),std::abs(right))<silenceThreshold)++quiet;else quiet=0;
             }
         }
         written+=frames;remaining-=frames;
+        if (progress) {
+            const auto planned = automaticTail ? std::max(minimumEnd, bodyFrames + silenceFrames) : written + remaining;
+            const auto fraction = .85f * float(std::min(written, planned)) / float(planned);
+            progress->store(std::max(progress->load(std::memory_order_relaxed), fraction), std::memory_order_relaxed);
+        }
         if(automaticTail && remaining>0 && written>=minimumEnd && quiet>=silenceFrames){
             // Re-query before committing the endpoint, even inside a maintenance batch.
             checkPluginRequests(true);

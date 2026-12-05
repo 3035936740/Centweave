@@ -3,6 +3,39 @@
   "applicationCopyright": "Copyright (c) 2026 BingAlpha",
   "dependencies": [
     {
+      "name": "lua",
+      "version": "5.4.8",
+      "license": "MIT",
+      "notices": [
+        "Lua-MIT.txt"
+      ]
+    },
+    {
+      "name": "libarchive",
+      "version": "v3.8.11",
+      "license": "BSD-2-Clause",
+      "notices": [
+        "libarchive-COPYING.txt",
+        "libarchive-source-notices.txt"
+      ]
+    },
+    {
+      "name": "xz",
+      "version": "v5.8.5",
+      "license": "0BSD",
+      "notices": [
+        "liblzma-0BSD.txt"
+      ]
+    },
+    {
+      "name": "zlib",
+      "version": "v1.3.2",
+      "license": "Zlib",
+      "notices": [
+        "zlib-LICENSE.txt"
+      ]
+    },
+    {
       "name": "sdl",
       "version": "release-3.4.18",
       "license": "zlib",
@@ -458,6 +491,31 @@
     }
   ],
   "notices": [
+    {
+      "file": "Lua-MIT.txt",
+      "sha256": "05980eef8a3ee9b12778219e987a47120501b02481ff344643e2d8bd40ae878e",
+      "source": "third_party/sources/lua/src/lua.h",
+      "sourceSha256": "3b77329f9deed929a5cbe7a7d5fc81ebbb63fd869a49e0a9302fe9240caf1930",
+      "extracted": true
+    },
+    {
+      "file": "libarchive-COPYING.txt",
+      "sha256": "30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229",
+      "source": "third_party/sources/libarchive/COPYING",
+      "sourceSha256": "30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229"
+    },
+    {
+      "file": "liblzma-0BSD.txt",
+      "sha256": "0b01625d853911cd0e2e088dcfb743261034a091bb379246cb25a14cc4c74bf1",
+      "source": "third_party/sources/xz/COPYING.0BSD",
+      "sourceSha256": "0b01625d853911cd0e2e088dcfb743261034a091bb379246cb25a14cc4c74bf1"
+    },
+    {
+      "file": "zlib-LICENSE.txt",
+      "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+      "source": "third_party/sources/zlib/LICENSE",
+      "sourceSha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+    },
     {
       "file": "development/NSIS-3.13-COPYING.txt",
       "sha256": "388357c1215ff403c5ebde3a5ecd273e68f8b79a579996775245d1ee65442aba",

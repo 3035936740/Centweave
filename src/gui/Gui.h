@@ -237,6 +237,12 @@ class Gui {
     // ----- platform services
     std::function<std::string()> clipboardGet;
     std::function<void(const std::string &)> clipboardSet;
+    // Host contributions draw in the same layer, clipping and input scope as native UI.
+    std::function<bool(std::string_view, Rect, bool replace)> surfaceHook;
+    std::function<void(std::string_view)> menuHook;
+    std::function<bool(std::string_view, std::string_view, Rect &)> controlLayoutHook;
+    std::string_view baseSurface;
+    bool drawingExtension = false;
     std::string clipboard() const;
     void setClipboard(const std::string &text);
     void requestRedraw(double afterSeconds = 0);
@@ -318,6 +324,7 @@ class Gui {
     struct PopupState;
     Layer &layer(Id id, int kind);
     Layer &current() const;
+    bool placeControl(std::string_view key, Rect &rect) const;
     void layoutPopup(PopupState &p);
     bool clickAway(const Layer &layer) const;
     void drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool *open, Rect &rect, Icon icon);

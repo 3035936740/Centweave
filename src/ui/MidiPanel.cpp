@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "extensions/WorkspaceExtensions.h"
 #include "instruments/sf2/Sf2Instrument.h"
 #include "plugins/PluginInputContinuation.h"
 #include "plugins/PluginInputHistory.h"
@@ -498,6 +499,9 @@ void AppShell::releaseMidiNotes(bool resetControllers) {
 void AppShell::handleMidi(std::uint32_t packed,std::uint64_t timestampNs,bool audioRouted,std::uint64_t inputOrder,
                           bool capture,std::optional<std::int64_t> resolvedFrame) {
     auto message = decodeMidi(packed);
+    if (message && extensions_ && extensions_->listens("midi.input"))
+        extensions_->event("midi.input", {{"status", packed & 255}, {"data1", (packed >> 8) & 127},
+                            {"data2", (packed >> 16) & 127}, {"timestamp_ns", timestampNs}});
     if (!message || (!midiExpressionInput_ && message->isExpressionController()) || document_.channels.empty() || latencyProbe_ || recordingOpen_ || (rollPreview_ && !auditioning_) ||
         (midiTake_ && engine_.countInRemaining()))
         return;

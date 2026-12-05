@@ -3,12 +3,15 @@
 // window layout, shared dialog frame and project/export flows.
 #include "ui/AppShell.h"
 #include "core/Paths.h"
+#include "core/PatternEdit.h"
+#include "platform/Process.h"
 #include "project/Export.h"
 #include "project/ProjectIO.h"
 #include "project/PartStretch.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -166,6 +169,7 @@ void AppShell::basicSettingsPanel() {
         Page{SettingsSection::Audio,"settings-audio","Audio",&AppShell::drawAudioSettings},
         Page{SettingsSection::Theme,"settings-theme","Theme",&AppShell::drawThemeSettings},
         Page{SettingsSection::Locations,"settings-locations","File locations",&AppShell::drawStorageSettings},
+        Page{SettingsSection::Extensions,"settings-extensions","Extensions",&AppShell::drawExtensionSettings},
         Page{SettingsSection::About,"settings-about","About",&AppShell::drawAboutSettings}
     };
     auto &rect=dialogRect("basic-settings",640,550);
@@ -257,36 +261,112 @@ void AppShell::collectResources() {
         }
     });
 }
+namespace {
+constexpr std::array exportRates{44100, 48000, 88200, 96000, 176400, 192000};
+constexpr std::array exportBitrates{96, 128, 160, 192, 256, 320};
+constexpr std::array exportFileKinds{FileDialogKind::ExportWav, FileDialogKind::ExportFlac,
+    FileDialogKind::ExportOgg, FileDialogKind::ExportMp3, FileDialogKind::ExportM4a, FileDialogKind::ExportMidi};
+constexpr std::array<std::string_view, 6> exportFormatNames{"WAV", "FLAC", "OGG", "MP3", "M4A", "MIDI"};
+
+double exportArrangementEnd(const Document &document) {
+    double end = 0;
+    for (const auto &clip : document.clips)
+        end = std::max(end, clip.start.value() + clip.length.value());
+    for (const auto &lane : document.automation)
+        if (lane.enabled && !lane.outsideArrangement && !lane.points.empty() && lane.parameter != Document::referenceAutomationKey)
+            end = std::max(end, lane.points.back().at.value());
+    return end > 0 ? end : 8.;
+}
+}
+
+void AppShell::openExportSettings() {
+    if (!exportSettingsOpen_ && !exportRenderActive_) {
+        exportEncoderAvailable_.reset();
+        exportScopeIndex_ = int(patternTransport_ ? ExportScope::Pattern : ExportScope::Song);
+    }
+    showPanel("export", exportSettingsOpen_);
+}
+
 void AppShell::startExport(const std::filesystem::path &path) {
-    if(exportFuture_.valid())return;
+    if (exportFuture_.valid() || recordingOwnsTimeline() || recordingOpen_) return;
     try {
-        constexpr int rates[] = {44100, 48000, 88200, 96000, 176400, 192000};
-        capturePluginStates();
-        exportCancel_ = false;
+        completedExport_.clear();
+        const auto format = static_cast<ExportFormat>(exportFormatIndex_);
+        const auto spec = fileDialogSpec(exportFileKinds[exportFormatIndex_]);
+        auto extension = pathToUtf8(path.extension());
+        std::ranges::transform(extension, extension.begin(), [](unsigned char letter) { return char(std::tolower(letter)); });
+        auto output = path;
+        if (extension.empty()) output += pathFromUtf8(spec.defaultExtension);
+        else if (std::ranges::find(spec.extensions, extension) == spec.extensions.end())
+            throw std::invalid_argument("The filename extension must match the selected export format.");
+        if (std::filesystem::exists(output)) throw std::runtime_error("Output exists; choose a new filename");
+
+        const bool midi = format == ExportFormat::Midi;
+        if (!midi) capturePluginStates();
         auto snapshot = document_;
-        auto root = base_;
-        ExportOptions options{rates[std::clamp(exportRateIndex_, 0, 5)], exportTailSeconds_,
-                              static_cast<WavEncoding>(exportEncodingIndex_), exportAutomaticTail_, exportSilenceDb_, exportSilenceSeconds_, &pluginMainTasks_};
-        options.workerExecutable = pluginWorkerExecutable();
+        const auto scope = static_cast<ExportScope>(exportScopeIndex_);
+        const auto tail = static_cast<ExportTail>(exportTailIndex_);
+        const bool lossy = format == ExportFormat::Ogg || format == ExportFormat::Mp3 || format == ExportFormat::M4a;
+        ExportOptions options;
+        if (scope == ExportScope::Pattern) {
+            const auto &pattern = document_.patterns[activeUserPatternIndex()];
+            if (!patternHasEvents(pattern)) throw std::invalid_argument("The current pattern is empty.");
+            const auto length = Beat::fromDouble(patternPlaybackLength(snapshot, pattern));
+            const auto id = pattern.id;
+            std::erase_if(snapshot.patterns, [&](const Pattern &entry) { return entry.id != id; });
+            isolatePatternPlaybackSettings(snapshot, id);
+            for (auto &marker : snapshot.markers) {
+                marker.patternId.clear();
+                marker.channelId.clear();
+            }
+            snapshot.clips = {Clip{.id=newId(), .patternId=id, .length=length}};
+            snapshot.audioComps.clear();
+        } else if (scope == ExportScope::Range) {
+            if (midi || !snapshot.loopRange) throw std::invalid_argument("Select a loop range in the Playlist first.");
+            options.fromBeat = snapshot.loopStart.value();
+            options.toBeat = snapshot.loopEnd.value();
+        }
+        options.sampleRate = exportRates[lossy ? exportLossyRateIndex_ : exportRateIndex_];
+        options.audioChannels = exportAudioChannelIndex_ == 0 ? 2u : 1u;
+        options.tailSeconds = tail == ExportTail::Trim ? 0. : exportTailSeconds_;
+        options.automaticTail = tail == ExportTail::Automatic;
+        options.silenceThresholdDb = exportSilenceDb_;
+        options.silenceWindowSeconds = exportSilenceSeconds_;
+        options.wavEncoding = static_cast<WavEncoding>(exportEncodingIndex_);
+        options.flacEncoding = exportFlacDepthIndex_ == 0 ? WavEncoding::Pcm16 : WavEncoding::Pcm24;
+        options.flacCompression = exportFlacCompression_;
+        options.lossyBitrateKbps = exportBitrates[exportBitrateIndex_];
+        if (options.audioChannels == 1 && lossy)
+            options.lossyBitrateKbps = std::min(options.lossyBitrateKbps, 160);
+        options.masterEffects = exportMasterEffects_;
+        options.insertEffects = exportInsertEffects_;
+        options.mainThreadTasks = &pluginMainTasks_;
+        if (!midi) options.workerExecutable = pluginWorkerExecutable();
         options.mastering = exportMastering_;
-        if(exportEncodingIndex_ == 0)options.mastering.dither = ExportDither::None;
-        exportMasteringReport_ = {};
-        exportMidiReport_ = {};
         options.masteringReport = &exportMasteringReport_;
         options.midiReport = &exportMidiReport_;
         options.audibleMidiPreRoll = exportAudibleMidiPreRoll_;
-        exportFuture_ = std::async(std::launch::async, [this, snapshot = std::move(snapshot), root, path, options] {
+        options.progress = &exportProgress_;
+        exportMasteringReport_ = {};
+        exportMidiReport_ = {};
+        exportOutput_ = output;
+        exportMessage_.clear();
+        exportCancel_ = false;
+        exportProgress_ = 0;
+        const auto root = base_;
+        exportFuture_ = std::async(std::launch::async, [this, snapshot = std::move(snapshot), root, output, options] {
             try {
-                const bool limitReached = exportProject(snapshot, root, path, &exportCancel_, options);
+                const bool limitReached = exportProject(snapshot, root, output, &exportCancel_, options);
                 return std::string(limitReached ? "Export completed; tail reached 120s limit and may be truncated." : "Export completed.");
             } catch(const std::exception &e) {
                 return std::string(e.what());
             }
         });
-        status_ = "Exporting in background...";
-        exportSettingsOpen_ = false;
+        exportRenderActive_ = true;
+        exportMidiActive_ = midi;
+        status_ = midi ? "Writing MIDI..." : "Exporting in background...";
     } catch(const std::exception &e) {
-        status_ = e.what();
+        exportMessage_ = status_ = e.what();
     }
 }
 void AppShell::pollExport() {
@@ -308,7 +388,8 @@ void AppShell::pollExport() {
         }catch(const std::exception &e){status_=e.what();}
         return;
     }
-    if(!collectingResources_){
+    if (std::exchange(exportRenderActive_, false)) {
+        if (exportProgress_.load(std::memory_order_relaxed) >= 1.f) completedExport_ = exportOutput_;
         appendMasteringResult();
         if(exportMidiReport_.completed){
             char message[512];std::snprintf(message,sizeof(message),L("MIDI exported: %zu ports, %zu peak voices, maximum pitch error %.3f cents."),exportMidiReport_.ports,exportMidiReport_.peakVoices,exportMidiReport_.maximumPitchErrorCents);status_=message;
@@ -319,6 +400,7 @@ void AppShell::pollExport() {
         }else if(exportMidiReport_.preRoll){
             showPanel("export",exportSettingsOpen_);
         }
+        exportMessage_ = status_;
     }
     collectingResources_ = false;
 }
@@ -340,32 +422,107 @@ void AppShell::startPartStretch(const std::string &id,double beats){
     }catch(const std::exception &e){partStretchJob_.reset();status_=e.what();}
 }
 void AppShell::exportPanel() {
-    auto f = dialog("export", L("Export"), exportSettingsOpen_, 470);
-    if(f) {
-        f->heading(L("Export"));
-        f->combo(L("Sample rate"), exportRateIndex_, {"44100 Hz", "48000 Hz", "88200 Hz", "96000 Hz", "176400 Hz", "192000 Hz"});
-        f->combo(L("WAV encoding"), exportEncodingIndex_, {"32-bit float", "16-bit PCM", "24-bit PCM"});
-        f->checkbox(L("Automatic release tail"), exportAutomaticTail_);
-        if(exportAutomaticTail_)f->dim(L("Automatic tail window may increase for delays/plugins; up to 120 seconds."));
-        f->number(L(exportAutomaticTail_ ? "Minimum tail seconds" : "Tail seconds"), exportTailSeconds_, 0, 120, .1, "%.2f", "s");
-        if(exportAutomaticTail_) {
-            f->number(L("Silence threshold (dBFS)"), exportSilenceDb_, -144, -20, 1, "%.1f");
-            f->number(L("Minimum silence window (s)"), exportSilenceSeconds_, .05, 120, .05, "%.2f");
+    auto f = dialog("export", L("Export"), exportSettingsOpen_, 568);
+    if (f && exportRenderActive_) {
+        f->valueRow(L("Output file"), pathToUtf8(exportOutput_.filename()));
+        if (exportMidiActive_) f->text(L(exportCancel_ ? "Cancelling export..." : "Writing MIDI..."));
+        else {
+            const float progress = exportProgress_.load(std::memory_order_relaxed);
+            const auto text = std::string(L(exportCancel_ ? "Cancelling export..." :
+                progress >= .92f ? "Encoding audio..." : progress >= .87f ? "Applying mastering..." : "Rendering audio..."));
+            f->progress(progress, text);
         }
-        f->dim(L("PCM clips peaks above 0 dBFS. Encoding applies to WAV only."));
-        f->separator();
-        exportMasteringControls(*f);
-        f->dim(L("MIDI may use multiple device ports for independent microtones; the receiver must preserve port routing."));
-        f->checkbox(L("Include audible pre-roll in MIDI"),exportAudibleMidiPreRoll_);
-        if(exportAudibleMidiPreRoll_)f->dim(L("Includes trimmed notes and controls when needed. May add a lead-in before the arrangement."));
-        if(!exportFuture_.valid() && exportMidiReport_.completed){
+        f->pushDisabled(exportCancel_.load());
+        if (f->button(L("Cancel export"), gui::ButtonStyle::Danger)) exportCancel_ = true;
+        f->popDisabled();
+        f->sameLine();
+        if (f->button(L("Run in background"))) exportSettingsOpen_ = false;
+    } else if (f) {
+        f->heading(L("Output format"));
+        exportFormatIndex_ = g().segmented("export-format", f->row(27), exportFormatNames, exportFormatIndex_);
+        const auto format = static_cast<ExportFormat>(exportFormatIndex_);
+        const bool midi = format == ExportFormat::Midi;
+        const bool lossless = format == ExportFormat::Wav || format == ExportFormat::Flac;
+        const bool canRange = !midi && document_.loopRange;
+        if (!canRange && exportScopeIndex_ == int(ExportScope::Range)) exportScopeIndex_ = int(ExportScope::Song);
+        f->heading(L("Render source"));
+        std::vector<std::string> scopes{L("Entire arrangement"), L("Current pattern")};
+        if (canRange) scopes.emplace_back(L("Playlist loop range"));
+        f->combo(L("Export range"), exportScopeIndex_, scopes);
+        const auto scope = static_cast<ExportScope>(exportScopeIndex_);
+        const auto &pattern = document_.patterns[activeUserPatternIndex()];
+        const bool emptyPattern = scope == ExportScope::Pattern && !patternHasEvents(pattern);
+        const bool range = scope == ExportScope::Range;
+        const auto first = range ? document_.loopStart.value() : 0.;
+        const auto last = range ? document_.loopEnd.value() : scope == ExportScope::Pattern ?
+            patternPlaybackLength(document_, pattern) : exportArrangementEnd(document_);
+        const TempoMap tempo(document_);
+        const auto duration = scope == ExportScope::Pattern ? 60. * last / document_.bpm :
+            tempo.secondsAt(last) - tempo.secondsAt(first);
+        char summary[96];
+        std::snprintf(summary, sizeof(summary), L("%.2f beats / %.2f s"), last - first, duration);
+        f->valueRow(L("Source length"), summary);
+        if (scope == ExportScope::Pattern) f->valueRow(L("Current pattern"), pattern.name);
+
+        if (midi) {
+            f->heading(L("MIDI options"));
+            f->checkbox(L("Include audible pre-roll in MIDI"), exportAudibleMidiPreRoll_);
+            if (exportAudibleMidiPreRoll_)
+                f->dim(L("Includes trimmed notes and controls when needed. May add a lead-in before the arrangement."));
+            f->dim(L("MIDI may use multiple device ports for independent microtones; the receiver must preserve port routing."));
+        } else {
+            f->heading(L("Audio format"));
+            if (lossless)
+                f->combo(L("Sample rate"), exportRateIndex_, {"44100 Hz", "48000 Hz", "88200 Hz", "96000 Hz", "176400 Hz", "192000 Hz"});
+            else
+                f->combo(L("Sample rate"), exportLossyRateIndex_, {"44100 Hz", "48000 Hz"});
+            f->combo(L("Audio channels"), exportAudioChannelIndex_, {L("Stereo"), L("Mono")});
+            if (format == ExportFormat::Wav) {
+                f->combo(L("WAV encoding"), exportEncodingIndex_, {"32-bit float", "16-bit PCM", "24-bit PCM"});
+            } else if (format == ExportFormat::Flac) {
+                f->combo(L("FLAC bit depth"), exportFlacDepthIndex_, {"16-bit PCM", "24-bit PCM"});
+                f->integer(L("FLAC compression"), exportFlacCompression_, 0, 12, 5);
+            } else {
+                const std::vector<std::string> monoRates{"96 kbps", "128 kbps", "160 kbps"};
+                const std::vector<std::string> stereoRates{"96 kbps", "128 kbps", "160 kbps", "192 kbps", "256 kbps", "320 kbps"};
+                if (exportAudioChannelIndex_ != 0)
+                    exportBitrateIndex_ = std::min(exportBitrateIndex_, int(monoRates.size()) - 1);
+                f->combo(L("Bitrate"), exportBitrateIndex_, exportAudioChannelIndex_ ? monoRates : stereoRates);
+            }
+            if (!range) {
+                f->combo(L("Release tail"), exportTailIndex_, {L("Trim at end"), L("Fixed length"), L("Detect automatically")});
+                const auto tail = static_cast<ExportTail>(exportTailIndex_);
+                if (tail != ExportTail::Trim)
+                    f->number(L(tail == ExportTail::Automatic ? "Minimum tail seconds" : "Tail seconds"),
+                        exportTailSeconds_, 0, 120, .1, "%.2f", "s");
+                if (tail == ExportTail::Automatic) {
+                    f->number(L("Silence threshold (dBFS)"), exportSilenceDb_, -144, -20, 1, "%.1f");
+                    f->number(L("Minimum silence window (s)"), exportSilenceSeconds_, .05, 120, .05, "%.2f");
+                }
+            }
+            if (format == ExportFormat::Wav && (range || exportTailIndex_ != int(ExportTail::Automatic))) {
+                const auto tail = !range && exportTailIndex_ == int(ExportTail::Fixed) ? exportTailSeconds_ : 0.;
+                const int bytesPerSample = exportEncodingIndex_ == 1 ? 2 : exportEncodingIndex_ == 2 ? 3 : 4;
+                const auto bytes = (duration + tail) * exportRates[exportRateIndex_] * bytesPerSample *
+                    (exportAudioChannelIndex_ == 0 ? 2 : 1);
+                std::snprintf(summary, sizeof(summary), "%.2f MiB", bytes / (1024. * 1024.));
+                f->valueRow(L("Estimated file size"), summary);
+            }
+            f->heading(L("Mixer processing"));
+            f->checkbox(L("Include insert effects"), exportInsertEffects_);
+            f->sameLine();
+            f->checkbox(L("Include master effects"), exportMasterEffects_);
+            exportMasteringControls(*f, format == ExportFormat::Flac || (format == ExportFormat::Wav && exportEncodingIndex_ != 0));
+        }
+
+        if (midi && !exportFuture_.valid() && exportMidiReport_.completed) {
             f->heading(L("Last MIDI export"));
             f->valueRow(L("MIDI ports"),std::to_string(exportMidiReport_.ports));
             if(exportMidiReport_.sourceChannelsPreserved)f->dim(L("Source channels preserved. Route each MIDI port separately."));
             if(exportMidiReport_.nativePresetsOmitted)f->dim(L("MIDI excludes native plugin presets and parameters; configure the receiving instrument."));
             char error[64];std::snprintf(error,sizeof(error),"%.4f cents",exportMidiReport_.maximumPitchErrorCents);
             f->valueRow(L("Maximum encoded pitch error"),error);
-        }else if(!exportFuture_.valid() && exportMidiReport_.preRoll){
+        } else if (midi && !exportFuture_.valid() && exportMidiReport_.preRoll) {
             const auto &issue=*exportMidiReport_.preRoll;
             f->wrapped(L(issue.opaqueSysEx?"SysEx history requires pre-roll.":"Program order requires pre-roll."),g().theme().red);
             f->wrapped(issue.patternName+" / "+issue.trackName,g().theme().textDim);
@@ -379,13 +536,29 @@ void AppShell::exportPanel() {
                 exportSettingsOpen_=false;showPlaylist();
             }
         }
+
+        if (!completedExport_.empty()) {
+            f->valueRow(L("Exported file"), pathToUtf8(completedExport_.filename()));
+            if (f->smallButton(L("Show in file manager"))) {
+                try { revealInFileManager(completedExport_); }
+                catch (const std::exception &e) { exportMessage_ = status_ = e.what(); }
+            }
+        }
+        if (!exportMessage_.empty()) f->wrapped(L(exportMessage_.c_str()), g().theme().textDim);
+        if (emptyPattern) f->warning(L("The current pattern is empty."));
+        const bool needsEncoder = !midi && format != ExportFormat::Wav;
+        if (needsEncoder && !exportEncoderAvailable_) exportEncoderAvailable_ = !findExecutable("ffmpeg").empty();
+        const bool encoderMissing = needsEncoder && !exportEncoderAvailable_.value();
+        if (encoderMissing) f->warning(L("FLAC, OGG, MP3 and M4A export require FFmpeg on PATH"));
         f->spacing(4);
-        f->pushDisabled(exportFuture_.valid());
-        if(f->button(L("Choose output..."), gui::ButtonStyle::Accent))
-            requestFile(FileDialogKind::ExportFile, [this](const std::filesystem::path &path) {startExport(path);});
+        f->pushDisabled(exportFuture_.valid() || recordingOwnsTimeline() || recordingOpen_ || emptyPattern || encoderMissing);
+        if (f->button(L("Choose output..."), gui::ButtonStyle::Accent)) {
+            const auto kind = exportFileKinds[exportFormatIndex_];
+            requestFile(kind, [this](const std::filesystem::path &path) { startExport(path); });
+        }
         f->popDisabled();
         f->sameLine();
-        if(f->button(L("Cancel")))exportSettingsOpen_ = false;
+        if (f->button(L("Close"))) exportSettingsOpen_ = false;
     }
     endDialog("export", f);
 }
@@ -527,7 +700,7 @@ void AppShell::menuBar(Rect r) {
         }
         if(g().menuItem(L("Save as..."), "Ctrl+Shift+S"))saveProjectAs();
         g().menuSeparator();
-        if(g().menuItem(L("Export"), "Ctrl+R", false, !exportFuture_.valid(), Icon::Export))showPanel("export",exportSettingsOpen_);
+        if(g().menuItem(L("Export"), "Ctrl+R", false, !exportFuture_.valid() || exportRenderActive_, Icon::Export))openExportSettings();
         if(exportFuture_.valid() && g().menuItem(L(collectingResources_ ? "Cancel collection" : "Cancel export")))exportCancel_ = true;
         g().menuSeparator();
         if(g().menuItem(L("Project resources...")))  {showPanel("resources",resourceOpen_);refreshResources();}
@@ -609,6 +782,7 @@ void AppShell::menuBar(Rect r) {
     }
     if(top("options", L("OPTIONS"))) {
         if(g().menuItem(L("Basic settings"), {}, false, true, Icon::Gear))openBasicSettings();
+        if(g().menuItem(L("Workspace extensions")))openBasicSettings(SettingsSection::Extensions);
         if(g().menuItem(L("Audio settings"), {}, false, true, Icon::Speaker))openAudioSettings();
         if(g().menuItem(L("MIDI input"), {}, false, true, Icon::Midi))openMidiPanel();
         g().menuSeparator();
@@ -728,7 +902,7 @@ void AppShell::toolbar(Rect r) {
     };
     // Hint panel: shows what the hovered control does, or the latest status.
     const Rect hintBox{x,compact?auxiliaryY:y,
-        compact?std::clamp(r.w-550.f,60.f,460.f):std::clamp(r.w-1276.f,76.f,236.f),h};
+        compact?std::clamp(r.w-550.f,60.f,460.f):std::clamp(r.w-1324.f,76.f,236.f),h};
     g().inset(hintBox);
     {
         const auto message = toolbarMessage();
@@ -745,6 +919,30 @@ void AppShell::toolbar(Rect r) {
     if(!compact)x += hintBox.w + 10;
     // Transport.
     const float tb = h;
+    const bool modeEditable = !recordingOpen_ && !recordingOwnsTimeline() &&
+        !exportFuture_.valid() && !latencyProbe_;
+    const float modeWidth = std::max(42.f, std::ceil(g().font().measure("SONG", t.smallFont)) + 16.f);
+    const Rect modeSwitch{x, y + 4, modeWidth, 34};
+    const auto modeSurface = gui::mix(t.toolbarBottom, t.panelInset, .6f);
+    g().panel(modeSwitch, modeSurface, gui::withAlpha(t.toolbarLine, .65f), 6.f);
+    const auto modeHint = L(patternTransport_ ? "Play the song arrangement" : "Play only the current pattern");
+    if (g().button("##transport-mode", modeSwitch, gui::ButtonStyle::Flat, modeEditable, modeHint)) {
+        try { setPatternTransport(!patternTransport_); }
+        catch (const std::exception &e) { status_ = e.what(); }
+        g().requestRedraw();
+    }
+    const Rect modes = modeSwitch.shrink(2);
+    const auto modeRow = [&](Rect row, bool selected, const char *label) {
+        if (selected) {
+            const auto tint = gui::mix(modeSurface, t.accent, modeEditable ? .32f : .1f);
+            g().dl().roundFill(row, 4.f, tint);
+        }
+        const auto ink = !modeEditable ? t.textDisabled : selected ? t.textBright : gui::mix(t.text, t.textDim, .55f);
+        g().label(row, label, ink, t.smallFont, gui::Align::Center);
+    };
+    modeRow(modes.takeTop(15), patternTransport_, "PAT");
+    modeRow(modes.takeBottom(15), !patternTransport_, "SONG");
+    x = modeSwitch.right() + 6;
     const bool recording=recorder_ || midiTake_;
     const bool transportPlaying=playing_ || (rollPreview_ && auditioning_);
     if(g().iconButton("play",recording?Icon::Stop:transportPlaying?Icon::Pause:Icon::Play,{x,y,tb,tb},
@@ -813,7 +1011,8 @@ void AppShell::toolbar(Rect r) {
         } else {
             double displayedBpm = document_.bpm;
             if (rollPreview_) {
-                const TempoMap map(document_);
+                const auto &timeline = rollPreview_->wholePattern && auditionGraph_ ? *auditionGraph_->score : document_;
+                const TempoMap map(timeline);
                 const double seconds = double(auditionEngine_.position()) / (auditionDevice_ ? auditionDevice_->sampleRate() : 48000);
                 displayedBpm = map.bpmAt(map.beatAt(seconds));
             } else if (playing_ || paused_ || !document_.tempo.empty()) {
@@ -834,9 +1033,16 @@ void AppShell::toolbar(Rect r) {
     }
     // Song position: bar : beat : tick plus clock time.
     {
-        const double beat = playbackBeat();
-        const double seconds = TempoMap(playing_ || paused_?renderedTimeline():document_).secondsAt(beat);
-        const auto meter = meterAt(document_, beat);
+        const bool patternPlaying = rollPreview_ && rollPreview_->wholePattern && auditionGraph_;
+        const auto &timeline = patternPlaying ? *auditionGraph_->score :
+            playing_ || paused_ ? renderedTimeline() : document_;
+        const TempoMap clock(timeline);
+        const double patternSeconds = patternPlaying ? double(auditionEngine_.position()) /
+            (auditionDevice_ ? auditionDevice_->sampleRate() : 48000) : 0.;
+        const double beat = patternPlaying ? clock.beatAt(patternSeconds) :
+            patternTransport_ && !playing_ && !paused_ ? 0. : playbackBeat();
+        const double seconds = clock.secondsAt(beat);
+        const auto meter = meterAt(patternPlaying ? timeline : document_, beat);
         const double inBar = beat - meter.barStart;
         const double beatLength = 4. / meter.denominator;
         const int beatIndex = int(std::floor(inBar / beatLength + 1e-9));
@@ -1051,6 +1257,6 @@ void AppShell::shortcuts() {
     if(g().key(Key::S, gui::ModCtrl | gui::ModShift, false))saveProjectAs();
     if(g().key(Key::O, gui::ModCtrl, false))openProject();
     if(g().key(Key::N, gui::ModCtrl, false))requestProjectAction(ProjectAction::New);
-    if(g().key(Key::R, gui::ModCtrl, false) && !exportFuture_.valid())showPanel("export",exportSettingsOpen_);
+    if(g().key(Key::R, gui::ModCtrl, false) && (!exportFuture_.valid() || exportRenderActive_))openExportSettings();
 }
 } // namespace cw

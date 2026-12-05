@@ -6,6 +6,9 @@ Centweave 自有应用代码：**Copyright (c) 2026 BingAlpha**，使用根目�
 
 | 库 | 用途 | 许可证原文 |
 | --- | --- | --- |
+| Lua 5.4.8 | 工作站扩展脚本 | [Lua MIT](Lua-MIT.txt) |
+| libarchive 3.8.11 | 读取 ZIP、RAR、7z 扩展包 | [发行许可](libarchive-COPYING.txt)、[源文件声明](libarchive-source-notices.txt) |
+| liblzma 5.8.5、zlib 1.3.2 | 扩展包解压 | [liblzma 0BSD](liblzma-0BSD.txt)、[zlib](zlib-LICENSE.txt) |
 | SDL3 3.4.18 | 窗口、输入、DPI | [zlib](SDL-zlib.txt) |
 | stb_truetype 1.26（固定提交见锁文件） | 自有界面的字体栅格化 | [MIT / Unlicense 全文](stb_truetype-MIT-or-Unlicense.txt)，本项目选择 MIT |
 | miniaudio 0.11.25 | WASAPI 音频设备 | [MIT-0 / Public Domain 原文](miniaudio-MIT0-and-PublicDomain.txt)，本项目选择 MIT-0 |

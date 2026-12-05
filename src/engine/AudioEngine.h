@@ -1184,5 +1184,6 @@ bool exportWav(const Document &, const std::filesystem::path &sf2,
                const std::atomic<bool> *cancel = nullptr, double tailSeconds = 3,
                WavEncoding encoding = WavEncoding::Float32, bool automaticTail = false, double silenceThresholdDb = -100,
                double silenceWindowSeconds = .5, MainThreadTasks *mainThreadTasks = nullptr, const std::filesystem::path &workerExecutable = {},
-               double fromBeat = 0, double toBeat = -1);
+               double fromBeat = 0, double toBeat = -1, unsigned outputChannels = 2,
+               std::atomic<float> *progress = nullptr);
 } // namespace cw

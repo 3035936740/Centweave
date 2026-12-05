@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(DEPS "${CMAKE_SOURCE_DIR}/third_party/sources")
-foreach(dep sdl stb miniaudio fluidsynth sndfile json miniz gcem kissfft samplerate signalsmith-basics signalsmith-dsp signalsmith-stretch signalsmith-linear clap vst3/pluginterfaces ebur128)
+foreach(dep sdl stb miniaudio fluidsynth sndfile json miniz gcem kissfft samplerate signalsmith-basics signalsmith-dsp signalsmith-stretch signalsmith-linear clap vst3/pluginterfaces ebur128 lua libarchive xz zlib)
  if(NOT EXISTS "${DEPS}/${dep}")
   message(FATAL_ERROR "Missing ${dep}: run python tools/bootstrap.py")
  endif()
@@ -182,6 +182,7 @@ target_link_libraries(centweave_core PUBLIC libfluidsynth sndfile miniz centweav
 target_compile_features(centweave_core PUBLIC cxx_std_20)
 
 # Software-rendered widget toolkit (no Dear ImGui, no OpenGL).
+include(cmake/WorkspaceExtensions.cmake)
 add_library(centweave_gui STATIC src/gui/ParallelRenderer.cpp src/gui/Canvas.cpp src/gui/Font.cpp src/gui/Gui.cpp src/gui/GuiWidgets.cpp src/gui/GuiText.cpp src/gui/Icons.cpp src/gui/Png.cpp)
 target_include_directories(centweave_gui PUBLIC src PRIVATE "${DEPS}/stb")
 target_link_libraries(centweave_gui PUBLIC miniz Threads::Threads)
@@ -191,6 +192,9 @@ set(CW_UI_SOURCES src/ui/AudioCompPanel.cpp src/ui/AppShell.cpp src/ui/Workspace
 add_executable(Centweave src/app/Main.cpp src/app/UiTests.cpp src/app/PresentationProbe.cpp ${CW_UI_SOURCES} src/platform/MiniaudioBackend.cpp ${CW_PLATFORM_APP_SOURCES})
 target_compile_definitions(Centweave PRIVATE "CW_APP_VERSION=\"${PROJECT_VERSION}\"")
 target_sources(Centweave PRIVATE src/ui/StorageSettings.cpp src/ui/LanguageSettings.cpp src/ui/ThemePack.cpp src/ui/ThemeSettings.cpp)
+target_sources(Centweave PRIVATE src/extensions/ExtensionPackage.cpp src/extensions/LuaExtension.cpp src/extensions/WorkspaceExtensions.cpp src/extensions/ExtensionJournal.cpp src/ui/ExtensionSettings.cpp)
+target_link_libraries(Centweave PRIVATE centweave_lua archive_static)
+target_compile_definitions(Centweave PRIVATE LIBARCHIVE_STATIC)
 set(CENTWEAVE_EXECUTABLE_NAME "Centweave" CACHE STRING "Executable name for side-by-side builds")
 set_target_properties(Centweave PROPERTIES OUTPUT_NAME "${CENTWEAVE_EXECUTABLE_NAME}")
 if(WIN32)
@@ -255,6 +259,8 @@ add_custom_target(centweave_runtime
          -P "${CMAKE_SOURCE_DIR}/cmake/StageRuntimeResources.cmake"
  COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${CMAKE_SOURCE_DIR}/LICENSES" "${CENTWEAVE_RUNTIME_DIR}/LICENSES"
  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${CMAKE_SOURCE_DIR}/README.md" "${CMAKE_SOURCE_DIR}/README.zh-CN.md" "${CMAKE_SOURCE_DIR}/centweave-icon.svg" "${CENTWEAVE_RUNTIME_DIR}"
+ COMMAND ${CMAKE_COMMAND} -E make_directory "${CENTWEAVE_RUNTIME_DIR}/docs"
+ COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/docs/CUSTOMIZATION_PACKS.md" "${CMAKE_SOURCE_DIR}/docs/WORKSPACE_EXTENSIONS.md" "${CENTWEAVE_RUNTIME_DIR}/docs"
  VERBATIM)
 add_dependencies(centweave_runtime libfluidsynth sndfile)
 add_dependencies(Centweave centweave_runtime)
@@ -310,6 +316,7 @@ if(CW_FACTORY_PLUGIN_PLATFORM)
 endif()
 install(FILES LICENSE README.md README.zh-CN.md DEVELOPMENT_CHECKLIST.md schedule.md centweave-icon.svg THIRD_PARTY_NOTICES.md DESTINATION . COMPONENT CentweaveRuntime)
 install(FILES docs/WORLD_TUNING.md docs/MUSICBOX_INTERCHANGE.md DESTINATION docs OPTIONAL COMPONENT CentweaveRuntime)
+install(FILES docs/CUSTOMIZATION_PACKS.md docs/WORKSPACE_EXTENSIONS.md DESTINATION docs COMPONENT CentweaveRuntime)
 install(PROGRAMS tools/musicbox_bridge.py DESTINATION tools COMPONENT CentweaveRuntime)
 # A source checkout need not contain local qualification documents.
 install(FILES docs/PLUGIN_RESTART_RECOVERY.md docs/SOURCE_SWITCHING.md DESTINATION docs OPTIONAL COMPONENT CentweaveRuntime)

@@ -37,6 +37,12 @@ struct ExportOptions {
     AudioMasteringReport *masteringReport=nullptr; // Worker writes; owner reads only after joining its export future.
     MidiExportReport *midiReport=nullptr;
     bool audibleMidiPreRoll=false;
+    double fromBeat=0, toBeat=-1; // A fixed audio range trims at its end.
+    bool masterEffects=true, insertEffects=true;
+    unsigned audioChannels=2;
+    WavEncoding flacEncoding=WavEncoding::Pcm24;
+    int flacCompression=5, lossyBitrateKbps=0;
+    std::atomic<float> *progress=nullptr;
 };
 bool exportProject(const Document &, const std::filesystem::path &assets,
                    const std::filesystem::path &output, const std::atomic<bool> *cancel = nullptr,

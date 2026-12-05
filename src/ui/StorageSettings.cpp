@@ -97,6 +97,12 @@ std::filesystem::path AppShell::defaultDialogDirectory(FileDialogKind kind) cons
     case FileDialogKind::ProjectOpen:
     case FileDialogKind::ProjectSave:return storageDirectory(StorageLocation::Projects);
     case FileDialogKind::ExportFile:
+    case FileDialogKind::ExportWav:
+    case FileDialogKind::ExportFlac:
+    case FileDialogKind::ExportOgg:
+    case FileDialogKind::ExportMp3:
+    case FileDialogKind::ExportM4a:
+    case FileDialogKind::ExportMidi:
     case FileDialogKind::SysExSave:return storageDirectory(StorageLocation::Exports);
     case FileDialogKind::SpectralWav:return storageDirectory(StorageLocation::Media);
     case FileDialogKind::AudioFile:return storageDirectory(StorageLocation::Samples);
@@ -109,8 +115,11 @@ std::filesystem::path AppShell::defaultDialogDirectory(FileDialogKind kind) cons
     case FileDialogKind::KeyboardMappingExport:
     case FileDialogKind::AdditivePresetOpen:
     case FileDialogKind::AdditivePresetSave:
+    case FileDialogKind::InstrumentKeyLabelsOpen:
+    case FileDialogKind::InstrumentKeyLabelsSave:
     case FileDialogKind::CustomScaleOpen:
     case FileDialogKind::CustomScaleSave:return storageDirectory(StorageLocation::Presets);
+    case FileDialogKind::WorkspaceExtension:
     case FileDialogKind::Folder:return {};
     }
     return {};

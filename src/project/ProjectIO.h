@@ -3,6 +3,7 @@
 #include "core/Model.h"
 #include <atomic>
 #include <filesystem>
+#include <nlohmann/json_fwd.hpp>
 namespace cw {
 void saveProject(const Document &, const std::filesystem::path &);
 // Creates a new portable folder; never overwrites an existing destination.
@@ -11,4 +12,6 @@ std::filesystem::path collectProject(const Document &, const std::filesystem::pa
                                      const std::atomic<bool> *cancel = nullptr);
 Document loadProject(const std::filesystem::path &);
 std::string documentJson(const Document &);
+nlohmann::json projectData(const Document &, bool currentSchema);
+Document parseProjectData(nlohmann::json);
 } // namespace cw

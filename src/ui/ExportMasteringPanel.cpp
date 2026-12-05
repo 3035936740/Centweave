@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstdio>
 namespace cw {
-void AppShell::exportMasteringControls(Form &f){
+void AppShell::exportMasteringControls(Form &f, bool allowDither){
     f.heading(L("Loudness and dither"));
     static const char *labels[]={"Off","True-peak normalization","Integrated loudness (LUFS)"};
     int selected=static_cast<int>(exportMastering_.normalization);
@@ -16,10 +16,8 @@ void AppShell::exportMasteringControls(Form &f){
         f.dim(L("Applies one gain to the rendered mix. The true-peak ceiling may limit the loudness target; dynamics are preserved."));
     }
     bool dither=exportMastering_.dither==ExportDither::Tpdf;
-    f.pushDisabled(exportEncodingIndex_==0);
-    if(f.checkbox(L("TPDF dither (PCM WAV)"),dither))exportMastering_.dither=dither?ExportDither::Tpdf:ExportDither::None;
-    f.popDisabled();
-    f.dim(L("Dither is applied once after normalization for 16/24-bit PCM WAV. Audio processing precedes lossy encoding; MIDI is unchanged. Lossy encoding may change true peaks."));
+    if (allowDither && f.checkbox(L("TPDF dither"), dither))
+        exportMastering_.dither = dither ? ExportDither::Tpdf : ExportDither::None;
 }
 void AppShell::appendMasteringResult(){
     const auto &report=exportMasteringReport_;if(!report.completed)return;

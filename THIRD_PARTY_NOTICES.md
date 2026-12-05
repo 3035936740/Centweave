@@ -1,5 +1,12 @@
 # Third-party notices
 
+## Workspace extensions
+
+Centweave embeds Lua 5.4.8 (MIT) for workstation extensions. Package installation
+uses libarchive (BSD), liblzma from XZ Utils (0BSD) and zlib (Zlib). Their notices
+are in `LICENSES/Lua-MIT.txt`, `LICENSES/libarchive-COPYING.txt`, `LICENSES/libarchive-source-notices.txt`,
+`LICENSES/liblzma-0BSD.txt` and `LICENSES/zlib-LICENSE.txt`.
+
 ## Optional Windows installer
 
 The Windows setup executable uses an NSIS installer stub with zlib compression.

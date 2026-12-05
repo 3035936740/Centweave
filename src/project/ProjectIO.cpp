@@ -4,6 +4,7 @@
 #include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
 #include "project/ProjectIO.h"
+#include "project/InstrumentKeyLabelIO.h"
 #include "core/PatternEdit.h"
 #include <unordered_map>
 #include "project/MidiSysExCodec.h"
@@ -20,6 +21,82 @@
 #endif
 namespace cw {
 using nlohmann::json;
+namespace {
+constexpr auto keyLabelFileKind = "centweave.instrument-key-labels";
+constexpr int keyLabelFileVersion = 1;
+constexpr std::streamoff keyLabelFileLimit = 128 * 1024;
+
+json keyLabelsJson(const std::map<int, std::string> &labels) {
+    auto result = json::array();
+    for (const auto &[key, label] : labels) result.push_back({key, label});
+    return result;
+}
+
+std::map<int, std::string> parseKeyLabels(const json &saved) {
+    if (!saved.is_array() || saved.size() > std::size_t(Channel::lastRollKey - Channel::firstRollKey + 1))
+        throw std::runtime_error("Invalid instrument key labels.");
+    std::map<int, std::string> labels;
+    for (const auto &entry : saved) {
+        if (!entry.is_array() || entry.size() != 2 || !entry[0].is_number_integer() ||
+            entry[0] < Channel::firstRollKey || entry[0] > Channel::lastRollKey || !entry[1].is_string())
+            throw std::runtime_error("Invalid instrument key label.");
+        const auto &label = entry[1].get_ref<const std::string &>();
+        if (!Channel::validKeyLabel(label) || !labels.emplace(entry[0].get<int>(), label).second)
+            throw std::runtime_error("Invalid instrument key label.");
+    }
+    return labels;
+}
+
+void replaceSavedFile(const std::filesystem::path &temporary, const std::filesystem::path &path, const char *error) {
+#ifdef _WIN32
+    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        throw std::runtime_error(error);
+#else
+    std::error_code result;
+    std::filesystem::rename(temporary, path, result);
+    if (result) throw std::runtime_error(error);
+#endif
+}
+}
+
+std::map<int, std::string> loadInstrumentKeyLabels(const std::filesystem::path &path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto size = input.tellg();
+    if (size <= 0 || size > keyLabelFileLimit) throw std::runtime_error("Cannot read the key label file.");
+    std::string text(std::size_t(size), '\0');
+    input.seekg(0);
+    if (!input.read(text.data(), std::streamsize(size))) throw std::runtime_error("Cannot read the key label file.");
+    try {
+        const auto saved = json::parse(text);
+        const auto &version = saved.at("formatVersion");
+        if (saved.at("kind") != keyLabelFileKind || !version.is_number_integer() || version != keyLabelFileVersion)
+            throw std::runtime_error("Unsupported key label file.");
+        return parseKeyLabels(saved.at("labels"));
+    } catch (const json::exception &) {
+        throw std::runtime_error("Invalid key label file.");
+    }
+}
+
+void saveInstrumentKeyLabels(const std::map<int, std::string> &labels, const std::filesystem::path &path) {
+    const auto entries = keyLabelsJson(labels);
+    parseKeyLabels(entries);
+    const auto text = json{{"kind", keyLabelFileKind}, {"formatVersion", keyLabelFileVersion},
+                           {"labels", entries}}.dump(2) + "\n";
+    auto temporary = path;
+    temporary += "." + newId() + ".tmp";
+    constexpr auto error = "Cannot save the key label file.";
+    try {
+        std::ofstream output(temporary, std::ios::binary);
+        output.write(text.data(), std::streamsize(text.size()));
+        output.close();
+        if (!output) throw std::runtime_error(error);
+        replaceSavedFile(temporary, path, error);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw;
+    }
+}
 // Shared read/write policy. Large note projects exceed the old 16 MiB JSON
 // ceiling; enforce a finite archive and decompressed limit before allocation.
 static constexpr std::uint64_t projectSizeLimit=256ull*1024*1024;
@@ -108,11 +185,14 @@ static constexpr int rasterExtendedVolumeProjectVersion=71;
 static constexpr int mixerBoostProjectVersion=72;
 static constexpr int extendedEqProjectVersion=73;
 static constexpr int expandedRasterProjectVersion=74;
-static constexpr int newestProjectVersion=expandedRasterProjectVersion;
+static constexpr int instrumentKeyLabelsProjectVersion=75;
+static constexpr int newestProjectVersion=instrumentKeyLabelsProjectVersion;
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if (std::ranges::any_of(d.channels, [](const Channel &channel) {return !channel.keyLabels.empty();}))
+        return instrumentKeyLabelsProjectVersion;
     if (std::ranges::any_of(d.channels, [](const Channel &channel) {
         return channel.kind == "raster" && usesExpandedRasterParameters(readRasterSettings(channel.pluginState));
     })) return expandedRasterProjectVersion;
@@ -197,9 +277,9 @@ static int requiredProjectVersion(const Document &d){
     for(const auto &p:d.patterns){if(!p.midiControls.empty())return 28;for(const auto &n:p.notes)if(n.midiChannel)return 28;}
     return 27;
 }
-std::string documentJson(const Document &d) {
+nlohmann::json projectData(const Document &d, bool currentSchema) {
     validate(d);
-    json j = {{"formatVersion", requiredProjectVersion(d)},
+    json j = {{"formatVersion", currentSchema ? newestProjectVersion : requiredProjectVersion(d)},
               {"bpm", d.bpm},
               {"referenceHz", d.referenceHz},
               {"masterGain", d.masterGain},
@@ -354,6 +434,7 @@ std::string documentJson(const Document &d) {
                                    {"reverse", c.sampler.reverse},
                                    {"resamplingQuality", c.sampler.resamplingQuality},{"tempoSync",c.sampler.tempoSync},{"sourceBpm",c.sampler.sourceBpm},{"tempoVoices",c.sampler.tempoVoices}}}});
         if(!c.rackGroup.empty())j["channels"].back()["rackGroup"]=c.rackGroup;
+        if (!c.keyLabels.empty()) j["channels"].back()["keyLabels"] = keyLabelsJson(c.keyLabels);
         if(c.arrangementColor)j["channels"].back()["arrangementColor"] = c.arrangementColor;
         if(c.sampler.playbackRate!=1.)j["channels"].back()["sampler"]["playbackRate"]=c.sampler.playbackRate;
         const auto &processing=c.sampler.processing;
@@ -486,10 +567,12 @@ std::string documentJson(const Document &d) {
         }
         j["markers"].push_back(std::move(saved));
     }
-    return j.dump(2);
+    return j;
 }
-static Document parseDocument(const std::string &text) {
-    auto j = json::parse(text);
+std::string documentJson(const Document &d) {
+    return projectData(d, false).dump(2);
+}
+Document parseProjectData(json j) {
     const auto &format=j.at("formatVersion");
     if(!format.is_number_integer())throw std::runtime_error("Unsupported project version; original file preserved");
     int version=0;
@@ -657,6 +740,11 @@ static Document parseDocument(const std::string &text) {
         if(version < rackGroupsProjectVersion && x.contains("rackGroup"))
             throw std::runtime_error("Channel groups require project format 67.");
         d.channels.back().rackGroup = x.value("rackGroup", std::string{});
+        if (const auto saved = x.find("keyLabels"); saved != x.end()) {
+            if (version < instrumentKeyLabelsProjectVersion)
+                throw std::runtime_error("Invalid instrument key labels.");
+            d.channels.back().keyLabels = parseKeyLabels(*saved);
+        }
         d.channels.back().pluginState = x.value("pluginState", std::string{});
         if(x.contains("sf2Tone")) {
             const auto &tone=x.at("sf2Tone");
@@ -1067,7 +1155,7 @@ static Document readProjectArchive(const std::filesystem::path &path) {
     std::string text(static_cast<size_t>(stat.m_uncomp_size), '\0');
     if (!mz_zip_reader_extract_to_mem(&zip, index, text.data(), text.size(), 0))
         throw std::runtime_error("Project CRC/decompression failed");
-    return parseDocument(text);
+    return parseProjectData(json::parse(text));
 }
 static bool collectedPath(const std::filesystem::path &path) {
     return path.is_relative() && !path.empty() && *path.begin() == "project-assets";
@@ -1148,12 +1236,6 @@ void saveProject(const Document &d, const std::filesystem::path &path) {
         std::filesystem::copy_file(
             path, std::filesystem::path(path.native() + std::filesystem::path(".bak").native()),
             std::filesystem::copy_options::overwrite_existing);
-#ifdef _WIN32
-    if (!MoveFileExW(temporary.c_str(), path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        throw std::runtime_error("Atomic project replacement failed");
-#else
-    std::filesystem::rename(temporary, path);
-#endif
+    replaceSavedFile(temporary, path, "Atomic project replacement failed");
 }
 } // namespace cw

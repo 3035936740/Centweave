@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -130,6 +131,10 @@ struct Channel {
     unsigned arrangementColor = 0; // Zero uses the theme's automatic track color.
     Sf2ToneSettings sf2Tone;
     std::string rackGroup;
+    static constexpr int firstRollKey = 12, lastRollKey = 143;
+    static constexpr std::size_t maxKeyLabelBytes = 256;
+    std::map<int, std::string> keyLabels;
+    static bool validKeyLabel(std::string_view label) noexcept;
     bool operator==(const Channel &) const = default;
 };
 enum class MidiControlKind : std::uint8_t {Controller,ProgramChange};

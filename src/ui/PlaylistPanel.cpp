@@ -399,6 +399,7 @@ void AppShell::removeArrangementRow(int row) {
 
 void AppShell::playlist() {
     if (!playlistWin_.open) {
+        playlistViewDrag_.reset();
         finishPlaylistClipDrag();
         playlistSelecting_ = false;
         playlistSliceStart_.reset();
@@ -412,6 +413,7 @@ void AppShell::playlist() {
     playlistWin_.rect.h=std::max(160.f,playlistWin_.rect.h);
     const bool front = g().isWindowFront("playlist");
     if (!g().beginWindow("playlist", L("Playlist - Arrangement"), playlistWin_.rect, &playlistWin_.open, gui::WindowCanMaximize, Icon::Playlist,{260,160})) {
+        playlistViewDrag_.reset();
         g().endWindow();
         return;
     }
@@ -1319,6 +1321,37 @@ void AppShell::playlistEditor(Rect area, bool front) {
     const bool outsideHorizontally = mouse.x < grid.x || mouse.x >= grid.right();
     const bool pointerInTrackArea = mouse.y >= grid.y && mouse.y < grid.bottom();
     const bool canFollow = !grid.empty() && !g().focusLost() && !g().modalOpen() && !g().popupOpen();
+    if (!canFollow || g().down(0) || g().down(1) || g().pressed(0) || g().pressed(1) ||
+        (!g().down(2) && !g().released(2)))
+        playlistViewDrag_.reset();
+    const auto zoomTime = [&](float width, double anchor, double offset) {
+        playlistBeatWidth_ = std::clamp(width, playlistMinBeatWidth, playlistMaxBeatWidth);
+        playlistFirstBeat_ = float(std::max(0., anchor - offset / playlistBeatWidth_));
+    };
+    using ViewDrag = EditorViewDrag::Kind;
+    const bool continueViewDrag = playlistViewDrag_.has_value();
+    if (continueViewDrag) {
+        const auto &view = *playlistViewDrag_;
+        const float dx = g().mouseDelta().x;
+        if (view.kind == ViewDrag::HorizontalZoom && dx != 0)
+            zoomTime(playlistBeatWidth_ * std::exp2(dx / 144.f), view.anchor, view.fraction * grid.w);
+        else if (view.kind == ViewDrag::Pan)
+            playlistFirstBeat_ = std::max(0.f, playlistFirstBeat_ - dx / playlistBeatWidth_);
+    } else if (canFollow && g().pressed(2) && g().down(2) && !g().anyActive() && !g().dragging() &&
+               !g().down(0) && !g().down(1) && !clipDragging_ && playlistRangeButton_ < 0) {
+        if (g().hoverable(rulerRect)) {
+            const float offset = mouse.x - grid.x;
+            playlistViewDrag_ = EditorViewDrag{ViewDrag::HorizontalZoom, 2,
+                playlistFirstBeat_ + offset / playlistBeatWidth_, offset / grid.w};
+        } else if (g().hoverable(headers)) {
+            const float offset = mouse.y - grid.y;
+            playlistViewDrag_ = EditorViewDrag{ViewDrag::VerticalZoom, 2,
+                trackOffset_ + offset / playlistRowHeight_, offset / grid.h};
+        } else if (g().hoverable(grid)) {
+            playlistViewDrag_ = EditorViewDrag{ViewDrag::Pan, 2};
+        }
+    }
+    if (playlistViewDrag_) g().consumeWheel();
     const bool capturedHorizontalDrop = canFollow && arrangementDrop && playlistOwnsClipDrop_ &&
         outsideHorizontally && pointerInTrackArea;
     const bool overClipDrop = canFollow && arrangementDrop && pointerInTrackArea &&
@@ -1434,6 +1467,18 @@ void AppShell::playlistEditor(Rect area, bool front) {
         playlistRowHeight_=std::clamp(playlistRowHeight_*float(std::pow(1.15,g().wheel().y)),playlistMinRowHeight,playlistMaxRowHeight);
         trackOffset_=std::clamp(row-int(cursorY/playlistRowHeight_),0,std::max(0,contentRows-1));
         g().consumeWheel();
+        g().requestRedraw();
+    }
+    if (continueViewDrag && playlistViewDrag_->kind == ViewDrag::VerticalZoom && g().mouseDelta().y != 0) {
+        const auto &view = *playlistViewDrag_;
+        playlistRowHeight_ = std::clamp(playlistRowHeight_ * std::exp2(-g().mouseDelta().y / 144.f),
+                                        playlistMinRowHeight, playlistMaxRowHeight);
+        const int target = int(std::lround(view.anchor - view.fraction * grid.h / playlistRowHeight_));
+        const int lastTrack = std::min(Clip::maxRow, std::max(int(view.anchor), contentRows - 1));
+        trackOffset_ = std::clamp(target, 0, lastTrack);
+    }
+    if (playlistViewDrag_) {
+        if (!g().down(2)) playlistViewDrag_.reset();
         g().requestRedraw();
     }
     const float rowHeight=playlistRowHeight_;
@@ -2335,8 +2380,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
         const float wheel = g().wheel().y;
         if (g().ctrl()) {
             const double anchor = playlistFirstBeat_ + (mouse.x - grid.x) / playlistBeatWidth_;
-            playlistBeatWidth_ = std::clamp(playlistBeatWidth_ * float(std::pow(1.15, wheel)), playlistMinBeatWidth, playlistMaxBeatWidth);
-            playlistFirstBeat_ = float(std::max(0.0, anchor - (mouse.x - grid.x) / playlistBeatWidth_));
+            zoomTime(playlistBeatWidth_ * float(std::pow(1.15, wheel)), anchor, mouse.x - grid.x);
         } else if(g().shift() && !g().alt()) {
             playlistFirstBeat_=std::max(0.f,playlistFirstBeat_-wheel*160.f/playlistBeatWidth_);
         } else if(!g().alt()) {
@@ -2349,8 +2393,6 @@ void AppShell::playlistEditor(Rect area, bool front) {
         playlistFirstBeat_ = std::max(0.f, playlistFirstBeat_ + g().wheel().x * 80 / playlistBeatWidth_);
         g().consumeWheel();
     }
-    if (over && g().down(2))
-        playlistFirstBeat_ = std::max(0.f, playlistFirstBeat_ - g().mouseDelta().x / playlistBeatWidth_);
     // Horizontal scrollbar across the arrangement.
     {
         double end = 32;

@@ -25,15 +25,15 @@ void checkCancel(const std::atomic<bool> *cancel){if(cancel && cancel->load())th
 int subtype(WavEncoding encoding){switch(encoding){case WavEncoding::Float32:return SF_FORMAT_FLOAT;case WavEncoding::Pcm16:return SF_FORMAT_PCM_16;case WavEncoding::Pcm24:return SF_FORMAT_PCM_24;}throw std::invalid_argument("Invalid WAV encoding");}
 struct AudioFile {
     SNDFILE *file=nullptr;SF_INFO info{};
-    AudioFile(const std::filesystem::path &path,int mode,int rate=0,int format=0){
-        if(mode==SFM_WRITE){info.channels=2;info.samplerate=rate;info.format=SF_FORMAT_WAV|format;}
+    AudioFile(const std::filesystem::path &path,int mode,int rate=0,int format=0,int channels=2){
+        if(mode==SFM_WRITE){info.channels=channels;info.samplerate=rate;info.format=SF_FORMAT_WAV|format;}
 #ifdef _WIN32
         file=sf_wchar_open(path.c_str(),mode,&info);
 #else
         file=sf_open(path.c_str(),mode,&info);
 #endif
         require(file!=nullptr,"Cannot open mastering audio file");
-        if(info.channels!=2 || info.samplerate<8000 || info.samplerate>384000){sf_close(file);file=nullptr;throw std::runtime_error("Mastering requires stereo audio at a supported sample rate");}
+        if((info.channels!=1 && info.channels!=2) || info.samplerate<8000 || info.samplerate>384000){sf_close(file);file=nullptr;throw std::runtime_error("Mastering requires mono or stereo audio at a supported sample rate");}
     }
     AudioFile(const AudioFile &)=delete;
     ~AudioFile(){if(file)sf_close(file);}
@@ -41,7 +41,7 @@ struct AudioFile {
 };
 struct Meter {
     ebur128_state *state;
-    Meter(unsigned rate,int mode):state(ebur128_init(2,rate,mode)){require(state!=nullptr,"Cannot allocate loudness meter");}
+    Meter(unsigned channels,unsigned rate,int mode):state(ebur128_init(channels,rate,mode)){require(state!=nullptr,"Cannot allocate loudness meter");}
     ~Meter(){ebur128_destroy(&state);}
     void add(const float *samples,std::size_t frames){require(ebur128_add_frames_float(state,samples,frames)==EBUR128_SUCCESS,"Loudness analysis failed");}
 };
@@ -58,13 +58,13 @@ std::int32_t quantize(double sample,int bits,bool dither,std::mt19937_64 &rng,st
     return static_cast<std::int32_t>(std::clamp(value,-double(scale),double(scale-1)));
 }
 std::uint64_t writeProcessed(const std::filesystem::path &source,const std::filesystem::path &target,WavEncoding encoding,const AudioMasteringOptions &options,double gain,const std::atomic<bool> *cancel){
-    AudioFile input(source,SFM_READ),output(target,SFM_WRITE,input.info.samplerate,subtype(encoding));
+    AudioFile input(source,SFM_READ),output(target,SFM_WRITE,input.info.samplerate,subtype(encoding),input.info.channels);
     std::array<float,blockFrames*2> samples{};std::array<short,blockFrames*2> pcm16{};std::array<int,blockFrames*2> pcm24{};
     std::mt19937_64 rng(options.ditherSeed);std::uint64_t clipped=0;
     for(;;){
         checkCancel(cancel);const auto frames=sf_readf_float(input.file,samples.data(),blockFrames);
         require(frames>=0,"Mastering audio read failed");if(!frames){require(sf_error(input.file)==SF_ERR_NO_ERROR,"Mastering audio read failed");break;}
-        for(std::size_t i=0;i<std::size_t(frames)*2;++i){const double sample=double(samples[i])*gain;
+        for(std::size_t i=0;i<std::size_t(frames)*std::size_t(input.info.channels);++i){const double sample=double(samples[i])*gain;
             if(encoding==WavEncoding::Float32){require(std::isfinite(sample) && std::abs(sample)<=double(std::numeric_limits<float>::max()),"Nonfinite mastering audio");samples[i]=static_cast<float>(sample);}
             else if(encoding==WavEncoding::Pcm16)pcm16[i]=static_cast<short>(quantize(sample,16,options.dither==ExportDither::Tpdf,rng,clipped));
             else pcm24[i]=static_cast<int>(std::int64_t(quantize(sample,24,options.dither==ExportDither::Tpdf,rng,clipped))*256);
@@ -88,19 +88,20 @@ AudioMeasurement measureAudioFile(const std::filesystem::path &path,const std::a
     std::unique_lock<std::mutex> meterLock(meterMutex,std::defer_lock);
     while(!meterLock.try_lock()){checkCancel(cancel);std::this_thread::sleep_for(std::chrono::milliseconds(10));}
     checkCancel(cancel);
-    AudioFile input(path,SFM_READ);Meter loudness(input.info.samplerate,EBUR128_MODE_I|EBUR128_MODE_HISTOGRAM),peak(input.info.samplerate,EBUR128_MODE_TRUE_PEAK);
+    AudioFile input(path,SFM_READ);Meter loudness(input.info.channels,input.info.samplerate,EBUR128_MODE_I|EBUR128_MODE_HISTOGRAM),
+        peak(input.info.channels,input.info.samplerate,EBUR128_MODE_TRUE_PEAK);
     std::array<float,blockFrames*2> samples{};AudioMeasurement result;
     for(;;){
         checkCancel(cancel);const auto frames=sf_readf_float(input.file,samples.data(),blockFrames);
         require(frames>=0,"Loudness audio read failed");if(!frames){require(sf_error(input.file)==SF_ERR_NO_ERROR,"Loudness audio read failed");break;}
-        for(std::size_t i=0;i<std::size_t(frames)*2;++i)require(std::isfinite(samples[i]),"Nonfinite mastering audio");
+        for(std::size_t i=0;i<std::size_t(frames)*std::size_t(input.info.channels);++i)require(std::isfinite(samples[i]),"Nonfinite mastering audio");
         loudness.add(samples.data(),std::size_t(frames));peak.add(samples.data(),std::size_t(frames));result.frames+=std::uint64_t(frames);
     }
     // Flush only the true-peak FIR (49 taps). Silence must not change R128 gating.
     samples.fill(0);peak.add(samples.data(),128);
     double integrated=0;require(ebur128_loudness_global(loudness.state,&integrated)==EBUR128_SUCCESS,"Loudness analysis failed");
     if(std::isfinite(integrated))result.integratedLufs=integrated;
-    for(unsigned channel=0;channel<2;++channel){double value=0;require(ebur128_true_peak(peak.state,channel,&value)==EBUR128_SUCCESS && std::isfinite(value),"True-peak analysis failed");result.truePeak=std::max(result.truePeak,value);}
+    for(unsigned channel=0;channel<unsigned(input.info.channels);++channel){double value=0;require(ebur128_true_peak(peak.state,channel,&value)==EBUR128_SUCCESS && std::isfinite(value),"True-peak analysis failed");result.truePeak=std::max(result.truePeak,value);}
     return result;
 }
 AudioMasteringReport masterAudioFile(const std::filesystem::path &source,const std::filesystem::path &output,WavEncoding encoding,const AudioMasteringOptions &options,const std::atomic<bool> *cancel){

@@ -135,10 +135,11 @@
                 notes.push_back(Note{"focus-paint",Beat(2),Beat(1,2),
                     {PitchBinding::AbsoluteHz,440},.75,app.document_.channels[app.channelIndex_].id});
                 app.selected_=notes.back().id;
-                app.dragging_=app.painting_=app.rollPanning_=true;
+                app.dragging_=app.painting_=true;
+                app.rollViewDrag_=AppShell::EditorViewDrag{AppShell::EditorViewDrag::Kind::Pan, 2};
                 const auto edited=app.document_;
                 frame(lost);
-                require(!app.dragging_ && !app.painting_ && !app.rollPanning_ &&
+                require(!app.dragging_ && !app.painting_ && !app.rollViewDrag_ &&
                         app.document_==edited,"Losing focus did not finalize the hidden roll edit");
                 frame();
                 key(gui::Key::Z,gui::ModCtrl);

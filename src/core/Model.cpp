@@ -63,6 +63,11 @@ const AutomationLane *referenceAutomation(const Document &document) noexcept {
     return found == document.automation.end() ? nullptr : &*found;
 }
 
+bool Channel::validKeyLabel(std::string_view label) noexcept {
+    return !label.empty() && label.size() <= maxKeyLabelBytes &&
+        std::ranges::none_of(label, [](unsigned char c) {return c < 32 || c == 127;});
+}
+
 const char *pitchClassName(int pitchClass,bool flats) noexcept {
     static constexpr const char *sharp[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
     static constexpr const char *flat[] = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"};
@@ -301,6 +306,9 @@ void validate(const Document &d) {
         id(c.id);
         channels.insert(c.id);
         if(c.arrangementColor > Channel::arrangementColorCount)throw std::runtime_error("Invalid track color");
+        for (const auto &[key, label] : c.keyLabels)
+            if (key < Channel::firstRollKey || key > Channel::lastRollKey || !Channel::validKeyLabel(label))
+                throw std::invalid_argument("Invalid instrument key label.");
         validateSf2Tone(c.sf2Tone);
         if(c.kind!="sf2" && c.sf2Tone!=Sf2ToneSettings{})throw std::runtime_error("SoundFont controls require an SF2 track");
         validateSampler(c.sampler);

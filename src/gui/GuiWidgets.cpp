@@ -66,6 +66,7 @@ void Gui::icon(Rect r, Icon i, Rgba color) {drawIcon(dl(), i, r, pick(color, the
 
 // ---------------------------------------------------------------- buttons
 bool Gui::button(std::string_view labelText, Rect r, ButtonStyle style, bool enabled, std::string_view hintText) {
+    if (!placeControl(labelText, r)) return false;
     const auto p = behavior(id(labelText), r, enabled);
     const auto &t = theme_;
     const bool down = p.held && p.hovered;
@@ -101,6 +102,7 @@ bool Gui::button(std::string_view labelText, Rect r, ButtonStyle style, bool ena
     return buttonEnter(id(labelText), r, enabled) || (p.clicked && enabled);
 }
 bool Gui::iconButton(std::string_view key, Icon ic, Rect r, bool on, std::string_view hintText, bool enabled, Rgba onColor) {
+    if (!placeControl(key, r)) return false;
     const auto p = behavior(id(key), r, enabled);
     const auto &t = theme_;
     if(on)dl().roundFill(r, 2, t.panelInset);
@@ -113,6 +115,7 @@ bool Gui::iconButton(std::string_view key, Icon ic, Rect r, bool on, std::string
     return buttonEnter(id(key), r, enabled) || (p.clicked && enabled);
 }
 bool Gui::toggle(std::string_view labelText, Rect r, bool &value, bool enabled, std::string_view hintText) {
+    if (!placeControl(labelText, r)) return false;
     const auto p = behavior(id(labelText), r, enabled);
     const auto &t = theme_;
     dl().roundGradient(r, 2, value ? t.buttonDownTop : p.hovered ? t.buttonHoverTop : t.buttonTop, value ? t.buttonDownBottom : p.hovered ? t.buttonHoverBottom : t.buttonBottom);
@@ -126,6 +129,7 @@ bool Gui::toggle(std::string_view labelText, Rect r, bool &value, bool enabled, 
     return false;
 }
 bool Gui::checkbox(std::string_view labelText, Rect r, bool &value, bool enabled, std::string_view hintText, ControlMenu menu) {
+    if (!placeControl(labelText, r)) return false;
     const auto p = behavior(id(labelText), r, enabled);
     const auto &t = theme_;
     const Rect box{r.x + 1, std::floor(r.cy() - 6), 12, 12};
@@ -146,6 +150,7 @@ bool Gui::checkbox(std::string_view labelText, Rect r, bool &value, bool enabled
     return false;
 }
 bool Gui::led(std::string_view key, Rect r, bool &on, std::string_view hintText, Rgba color, ControlMenu menu) {
+    if (!placeControl(key, r)) return false;
     const auto p = behavior(id(key), r);
     const Rgba lit = pick(color, theme_.green);
     const float radius = std::min(r.w, r.h) * .32f;
@@ -162,6 +167,7 @@ bool Gui::led(std::string_view key, Rect r, bool &on, std::string_view hintText,
     return false;
 }
 bool Gui::radio(std::string_view labelText, Rect r, bool selected, bool enabled) {
+    if (!placeControl(labelText, r)) return false;
     const auto p = behavior(id(labelText), r, enabled);
     const Vec2 c{r.x + 7, r.cy()};
     dl().circle(c, 6, theme_.fieldBorder);
@@ -171,6 +177,7 @@ bool Gui::radio(std::string_view labelText, Rect r, bool selected, bool enabled)
     return p.clicked && enabled;
 }
 bool Gui::selectable(std::string_view labelText, Rect r, bool selected, bool enabled, Icon ic) {
+    if (!placeControl(labelText, r)) return false;
     const auto p = behavior(id(labelText), r, enabled);
     const auto &t = theme_;
     if(selected) {dl().fill(r, t.selection);dl().fill({r.x, r.y, 2, r.h}, t.accent);}
@@ -181,6 +188,7 @@ bool Gui::selectable(std::string_view labelText, Rect r, bool selected, bool ena
     return p.clicked && enabled;
 }
 int Gui::segmented(std::string_view key, Rect r, std::span<const std::string_view> labels, int current, bool enabled) {
+    if (!placeControl(key, r)) return current;
     if(labels.empty())return current;
     Scope scope(*this, key);
     const auto &t = theme_;
@@ -231,6 +239,7 @@ bool Gui::dragValue(Id cid, Rect r, double &value, double lo, double hi, double 
     return value != before;
 }
 bool Gui::knob(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hintText, KnobStyle style, const char *fmt, bool enabled, bool *createAutomation) {
+    if (!placeControl(key, r)) return false;
     const Id kid = id(key);
     bool changed = dragValue(kid, r, value, lo, hi, (hi - lo) / 180, defaultValue, enabled);
     if (controlResetMenu(kid, r, enabled, createAutomation)) {value = std::clamp(defaultValue, lo, hi);changed = true;}
@@ -264,6 +273,7 @@ bool Gui::knob(std::string_view key, Rect r, double &value, double lo, double hi
     return changed;
 }
 bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double hi, const char *fmt, bool enabled, bool logarithmic, ControlMenu menu, double dragStep) {
+    if (!placeControl(key, r)) return false;
     const Id sid = id(key);
     auto editing = typedNumbers_.find(sid);
     if(editing != typedNumbers_.end()) {
@@ -320,6 +330,7 @@ bool Gui::sliderInt(std::string_view key, Rect r, int &value, int lo, int hi, bo
     return changed;
 }
 bool Gui::fader(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hintText, bool *createAutomation) {
+    if (!placeControl(key, r)) return false;
     const Id fid = id(key);
     const float capH = 18;
     bool changed = dragValue(fid, r, value, lo, hi, (hi - lo) / std::max(20.f, r.h - capH), defaultValue, true);
@@ -349,6 +360,7 @@ bool Gui::fader(std::string_view key, Rect r, double &value, double lo, double h
     return changed;
 }
 bool Gui::number(std::string_view key, Rect r, double &value, double lo, double hi, double step, const char *fmt, bool enabled, std::string_view suffix, ControlMenu menu) {
+    if (!placeControl(key, r)) return false;
     const Id nid = id(key);
     auto editing = typedNumbers_.find(nid);
     if(editing != typedNumbers_.end()) {
@@ -475,6 +487,7 @@ void Gui::drawLcd(Rect r, std::string_view digits, LcdStyle style, std::size_t a
 }
 bool Gui::textField(std::string_view key, Rect r, std::string &text, std::string_view placeholder, bool enabled,
                     bool commitOnEnter, std::optional<std::string_view> defaultText) {
+    if (!placeControl(key, r)) return false;
     const bool changed = editText(id(key), r, text, false, enabled, placeholder, commitOnEnter);
     if (defaultText && controlResetMenu(key, r, enabled)) {
         if (focused() == id(key)) unfocus();
@@ -484,11 +497,13 @@ bool Gui::textField(std::string_view key, Rect r, std::string &text, std::string
     return changed;
 }
 bool Gui::textArea(std::string_view key, Rect r, std::string &text, bool enabled) {
+    if (!placeControl(key, r)) return false;
     return editText(id(key), r, text, true, enabled, {}, false);
 }
 
 // ---------------------------------------------------------------- drop-downs
 bool Gui::beginCombo(std::string_view key, Rect r, std::string_view preview, float popupWidth, bool enabled, std::string_view hintText) {
+    if (!placeControl(key, r)) return false;
     const Id cid = id(key);
     const auto p = behavior(cid, r, enabled);
     const auto &t = theme_;

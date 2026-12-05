@@ -549,41 +549,79 @@ void exportMidi(const Document &original,const std::filesystem::path &path,MidiE
 bool exportProject(const Document &d, const std::filesystem::path &root,
                    const std::filesystem::path &out, const std::atomic<bool> *cancel,
                    ExportOptions options) {
-    if(options.masteringReport)*options.masteringReport={};
+    if (options.masteringReport) *options.masteringReport = {};
+    const auto progress = [&](float value) {
+        if (options.progress) options.progress->store(value, std::memory_order_relaxed);
+    };
     auto extension = out.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
     if (extension == ".mid" || extension == ".midi") {
         exportMidi(d, out, options.midiReport, cancel, options.audibleMidiPreRoll);
+        progress(1);
         return false;
     }
-    AudioMasteringReport masteringReport;
-    auto render=[&](const std::filesystem::path &destination,WavEncoding encoding){
-        if(std::filesystem::exists(destination))throw std::runtime_error("Output exists; choose a new filename");
-        auto processing=options.mastering;
-        // Lossy formats use float input; PCM bit depth/dither are WAV-only settings.
-        if(extension!=".wav")processing.dither=ExportDither::None;
-        validateMastering(processing,encoding);
-        if(!processing.enabled())return exportWav(d,root,destination,options.sampleRate,cancel,options.tailSeconds,encoding,options.automaticTail,options.silenceThresholdDb,options.silenceWindowSeconds,options.mainThreadTasks,options.workerExecutable);
-        auto source=destination;source+=L".unmastered.wav";
-        if(std::filesystem::exists(source))throw std::runtime_error("Temporary mastering file exists; choose a new filename");
-        struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code error;std::filesystem::remove(path,error);}} cleanup{source};
-        const auto tail=exportWav(d,root,source,options.sampleRate,cancel,options.tailSeconds,WavEncoding::Float32,options.automaticTail,options.silenceThresholdDb,options.silenceWindowSeconds,options.mainThreadTasks,options.workerExecutable);
-        masteringReport=masterAudioFile(source,destination,encoding,processing,cancel);
-        return tail;
-    };
-    if (extension == ".wav") {
-        const auto tail=render(out,options.wavEncoding);
-        if(options.masteringReport)*options.masteringReport=masteringReport;
-        return tail;
+    const bool flac = extension == ".flac", wavFile = extension == ".wav";
+    const bool ogg = extension == ".ogg", mp3 = extension == ".mp3", aac = extension == ".m4a";
+    if (!wavFile && !flac && !ogg && !mp3 && !aac)
+        throw std::runtime_error("Choose WAV, FLAC, OGG, MP3, M4A or MIDI extension");
+    std::filesystem::path executable;
+    if (!wavFile) {
+        executable = findExecutable("ffmpeg");
+        if (executable.empty())
+            throw std::runtime_error("FLAC, OGG, MP3 and M4A export require FFmpeg on PATH");
     }
-    if (extension != ".ogg" && extension != ".mp3")
-        throw std::runtime_error("Choose WAV, OGG, MP3 or MIDI extension");
     if (std::filesystem::exists(out))
         throw std::runtime_error("Output exists; choose a new filename");
-    const auto executable = findExecutable("ffmpeg");
-    if (executable.empty())
-        throw std::runtime_error("OGG/MP3 export requires FFmpeg on PATH");
+    if (flac && ((options.flacEncoding != WavEncoding::Pcm16 && options.flacEncoding != WavEncoding::Pcm24) ||
+                 options.flacCompression < 0 || options.flacCompression > 12))
+        throw std::invalid_argument("Invalid FLAC encoding settings");
+    if (!wavFile && !flac && options.lossyBitrateKbps != 0 &&
+        (options.lossyBitrateKbps < 64 || options.lossyBitrateKbps > 320))
+        throw std::invalid_argument("Invalid audio bitrate");
+
+    std::optional<Document> bypassed;
+    if (!options.masterEffects || !options.insertEffects) {
+        bypassed = d;
+        for (std::size_t bus = 0; bus < bypassed->mixer.size(); ++bus) {
+            if (bus == 0 ? options.masterEffects : options.insertEffects) continue;
+            auto &strip = bypassed->mixer[bus];
+            strip.eqEnabled = strip.compressorEnabled = strip.delayEnabled =
+                strip.reverbEnabled = strip.limiterEnabled = false;
+            for (auto &effect : strip.effects) effect.enabled = false;
+        }
+    }
+    const auto &score = bypassed ? *bypassed : d;
+    const auto tailSeconds = options.toBeat == -1 ? options.tailSeconds : 0.;
+    const bool automaticTail = options.toBeat == -1 && options.automaticTail;
+    const auto renderWav = [&](const auto &path, WavEncoding encoding) {
+        return exportWav(score, root, path, options.sampleRate, cancel, tailSeconds, encoding, automaticTail,
+            options.silenceThresholdDb, options.silenceWindowSeconds, options.mainThreadTasks,
+            options.workerExecutable, options.fromBeat, options.toBeat, options.audioChannels, options.progress);
+    };
+    AudioMasteringReport masteringReport;
+    const auto render = [&](const std::filesystem::path &destination, WavEncoding encoding) {
+        auto processing = options.mastering;
+        if (encoding == WavEncoding::Float32) processing.dither = ExportDither::None;
+        validateMastering(processing, encoding);
+        if (!processing.enabled()) return renderWav(destination, encoding);
+        auto source = destination;
+        source += ".unmastered.wav";
+        if (std::filesystem::exists(source))
+            throw std::runtime_error("Temporary mastering file exists; choose a new filename");
+        struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code error;std::filesystem::remove(path,error);}} cleanup{source};
+        const bool tail = renderWav(source, WavEncoding::Float32);
+        progress(.87f);
+        masteringReport = masterAudioFile(source, destination, encoding, processing, cancel);
+        return tail;
+    };
+    if (wavFile) {
+        const bool tail = render(out, options.wavEncoding);
+        if (options.masteringReport) *options.masteringReport = masteringReport;
+        progress(1);
+        return tail;
+    }
+
     auto wav = out;
     wav += ".render.wav";
     auto encoded = out;
@@ -599,23 +637,31 @@ bool exportProject(const Document &d, const std::filesystem::path &root,
             std::filesystem::remove(b, ec);
         }
     } cleanup{wav, encoded};
-    const bool tailLimitReached=render(wav,WavEncoding::Float32);
+
+    const bool tail = render(wav, flac ? options.flacEncoding : WavEncoding::Float32);
+    progress(.92f);
     std::vector<std::string> arguments{"-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-i", pathToUtf8(wav)};
-    if (extension == ".ogg")
-        arguments.insert(arguments.end(), {"-c:a", "libvorbis", "-q:a", "5"});
-    else
-        arguments.insert(arguments.end(), {"-c:a", "libmp3lame", "-b:a", "192k", "-ar", std::to_string(std::min(options.sampleRate, 48000))});
+    if (flac) {
+        const bool pcm16 = options.flacEncoding == WavEncoding::Pcm16;
+        arguments.insert(arguments.end(), {"-c:a", "flac", "-compression_level", std::to_string(options.flacCompression),
+            "-sample_fmt", pcm16 ? "s16" : "s32", "-bits_per_raw_sample", pcm16 ? "16" : "24"});
+    } else {
+        arguments.insert(arguments.end(), {"-c:a", ogg ? "libvorbis" : mp3 ? "libmp3lame" : "aac"});
+        if (ogg && options.lossyBitrateKbps == 0) arguments.insert(arguments.end(), {"-q:a", "5"});
+        else arguments.insert(arguments.end(), {"-b:a", std::to_string(options.lossyBitrateKbps ? options.lossyBitrateKbps : 192) + "k"});
+        if (mp3 || aac) arguments.insert(arguments.end(), {"-ar", std::to_string(std::min(options.sampleRate, 48000))});
+    }
     arguments.push_back(pathToUtf8(encoded));
     const auto encoder = runProcess(executable, arguments, 0, cancel);
-    if (!encoder.started)
-        throw std::runtime_error("Cannot start FFmpeg encoder");
-    if (encoder.cancelled)
-        throw std::runtime_error("Export cancelled");
+    if (!encoder.started) throw std::runtime_error("Cannot start FFmpeg encoder");
+    if (encoder.cancelled || (cancel && cancel->load())) throw std::runtime_error("Export cancelled");
     if (encoder.exitCode || !std::filesystem::exists(encoded))
         throw std::runtime_error("FFmpeg export failed; check installed encoders");
+    if (std::filesystem::exists(out)) throw std::runtime_error("Output exists; choose a new filename");
     std::filesystem::rename(encoded, out);
-    masteringReport.preLossyEncoding=true;
-    if(options.masteringReport)*options.masteringReport=masteringReport;
-    return tailLimitReached;
+    masteringReport.preLossyEncoding = !flac;
+    if (options.masteringReport) *options.masteringReport = masteringReport;
+    progress(1);
+    return tail;
 }
 } // namespace cw

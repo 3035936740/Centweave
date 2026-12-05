@@ -12,7 +12,11 @@ auto findTheme(const std::vector<ThemePack> &packs, std::string_view id) {
 void themeMiniature(gui::DrawList &draw, gui::Rect preview, const gui::Theme &theme) {
     draw.roundFill(preview, 2, theme.desktop);
     const auto inside = preview.shrink(3);
-    draw.gradient(inside.takeTop(10), theme.toolbarTop, theme.toolbarBottom);
+    const auto bar = inside.takeTop(10);
+    if (theme.windowFrame) {
+        draw.stroke(preview.shrink(1), theme.windowFrame, 2);
+        draw.gradient(bar, theme.titleActiveTop, theme.titleActiveBottom);
+    } else draw.gradient(bar, theme.toolbarTop, theme.toolbarBottom);
     const auto lane = inside.cutTop(13);
     draw.fill(lane, theme.gridRowWhite);
     draw.fill(lane.cutTop(lane.h / 3).takeTop(lane.h / 3), theme.gridRowBlack);
@@ -56,6 +60,7 @@ void AppShell::setUiTheme(std::string_view requested, bool persist) {
     gui::Theme theme;
     if (id == "light") theme = gui::lightTheme();
     else if (id == "porcelain") theme = gui::porcelainTheme();
+    else if (id == "wisteria") theme = gui::wisteriaTheme();
     else if (const auto pack = findTheme(themePacks_, id); pack != themePacks_.cend())
         theme = readThemePack(pack->source, true).theme;
     else {id = "dark";theme = gui::darkTheme();}
@@ -132,6 +137,7 @@ void AppShell::drawThemeSettings(Form &form) {
     render("dark", L("Dark theme"), gui::darkTheme(), nullptr);
     render("light", L("Light theme"), gui::lightTheme(), nullptr);
     render("porcelain", L("Porcelain theme"), gui::porcelainTheme(), nullptr);
+    render("wisteria", L("Wisteria theme"), gui::wisteriaTheme(), nullptr);
     for (const auto &pack : themePacks_) render(pack.id, pack.title(activeLocale_), pack.theme, &pack);
     if (form.button(L("Import theme pack...")))
         requestFile(FileDialogKind::ThemePack, [this](const std::filesystem::path &path) {installThemePack(path);});

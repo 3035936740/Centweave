@@ -19,6 +19,7 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::RasterToneBank: return {false,false,{".vstpreset",".xml",".bin",".json"},{}};
     case FileDialogKind::LanguagePack: return {false,false,{".json"},{}};
     case FileDialogKind::ThemePack: return {false,false,{".cwt",".zip"},{}};
+    case FileDialogKind::WorkspaceExtension: return {false,false,{".zip",".rar",".7z"},{}};
     case FileDialogKind::ScaleFile: return {false, false, {".scl"}, {}};
     case FileDialogKind::KeyboardMappingFile: return {false, false, {".kbm"}, {}};
     case FileDialogKind::ScaleExport: return {true, false, {".scl"}, ".scl"};
@@ -27,9 +28,17 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::AdditivePresetSave: return {true, false, {".cwa"}, ".cwa"};
     case FileDialogKind::CustomScaleOpen: return {false, false, {".cws"}, {}};
     case FileDialogKind::CustomScaleSave: return {true, false, {".cws"}, ".cws"};
+    case FileDialogKind::InstrumentKeyLabelsOpen: return {false, false, {".cwkeys"}, {}};
+    case FileDialogKind::InstrumentKeyLabelsSave: return {true, false, {".cwkeys"}, ".cwkeys"};
     case FileDialogKind::ProjectOpen: return {false, false, {".cwv"}, {}};
     case FileDialogKind::ProjectSave: return {true, false, {".cwv"}, ".cwv"};
-    case FileDialogKind::ExportFile: return {true, false, {".wav", ".ogg", ".mp3", ".mid"}, ".wav"};
+    case FileDialogKind::ExportFile: return {true, false, {".wav", ".flac", ".ogg", ".mp3", ".m4a", ".mid", ".midi"}, ".wav"};
+    case FileDialogKind::ExportWav: return {true, false, {".wav"}, ".wav"};
+    case FileDialogKind::ExportFlac: return {true, false, {".flac"}, ".flac"};
+    case FileDialogKind::ExportOgg: return {true, false, {".ogg"}, ".ogg"};
+    case FileDialogKind::ExportMp3: return {true, false, {".mp3"}, ".mp3"};
+    case FileDialogKind::ExportM4a: return {true, false, {".m4a"}, ".m4a"};
+    case FileDialogKind::ExportMidi: return {true, false, {".mid", ".midi"}, ".mid"};
     case FileDialogKind::SpectralWav: return {true, false, {".wav"}, ".wav"};
     case FileDialogKind::SysExSave: return {true, false, {".syx"}, ".syx"};
     case FileDialogKind::Folder: return {false, true, {}, {}};
@@ -55,6 +64,7 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::RasterToneBank: return "Import RasterTone tone bank";
     case FileDialogKind::LanguagePack: return "Import language pack...";
     case FileDialogKind::ThemePack: return "Import theme pack...";
+    case FileDialogKind::WorkspaceExtension: return "Add extension package...";
     case FileDialogKind::ScaleFile: return "Import Scala .scl";
     case FileDialogKind::KeyboardMappingFile: return "Import Scala .kbm";
     case FileDialogKind::ScaleExport: return "Export Scala .scl";
@@ -63,9 +73,17 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::AdditivePresetSave: return "Export additive preset";
     case FileDialogKind::CustomScaleOpen: return "Load custom scale...";
     case FileDialogKind::CustomScaleSave: return "Save custom scale...";
+    case FileDialogKind::InstrumentKeyLabelsOpen: return "Load key labels...";
+    case FileDialogKind::InstrumentKeyLabelsSave: return "Save key labels...";
     case FileDialogKind::ProjectOpen: return "Open .cwv";
     case FileDialogKind::ProjectSave: return "Save as...";
-    case FileDialogKind::ExportFile: return "Export";
+    case FileDialogKind::ExportFile:
+    case FileDialogKind::ExportWav:
+    case FileDialogKind::ExportFlac:
+    case FileDialogKind::ExportOgg:
+    case FileDialogKind::ExportMp3:
+    case FileDialogKind::ExportM4a:
+    case FileDialogKind::ExportMidi: return "Export";
     case FileDialogKind::SpectralWav: return "Save WAV";
     case FileDialogKind::SysExSave: return "Save received SysEx";
     case FileDialogKind::Folder: return "Choose folder";
@@ -270,6 +288,9 @@ void AppShell::fileDialogPanel() {
         std::error_code error;
         if(spec.folder && !std::filesystem::is_directory(*chosen, error)) {
             fileError_ = L("Folder not found");
+        } else if (fileRequest_->kind >= FileDialogKind::ExportWav && fileRequest_->kind <= FileDialogKind::ExportMidi &&
+                   std::filesystem::exists(*chosen, error)) {
+            fileError_ = L("Output exists; choose a new filename");
         } else if(spec.save && std::filesystem::exists(*chosen, error)) {
             fileOverwrite_ = *chosen;
         } else if(error)fileError_ = error.message();

@@ -47,6 +47,7 @@
 #include <unordered_map>
 #include <unordered_set>
 namespace cw {
+namespace extensions { class WorkspaceExtensions; }
 struct ImportedMidi;
 struct SampleFileInfo;
 enum class MarkerScaleFamily;
@@ -135,7 +136,7 @@ class AppShell {
     void togglePanel(std::string_view key,bool &open);
     void menuBar(gui::Rect r);
     void toolbar(gui::Rect r);
-    static constexpr float compactToolbarWidth_=1360.f, performancePanelWidth_=168.f;
+    static constexpr float compactToolbarWidth_=1408.f, performancePanelWidth_=168.f;
     void drawAudioPerformance(gui::Rect);
     std::array<float,48> audioLoadHistory_{};
     std::size_t audioLoadHistoryNext_=0, audioLoadHistorySize_=0;
@@ -245,7 +246,14 @@ class AppShell {
     void setFlatNames(bool);
     void setShowNoteLabels(bool);
     const std::vector<std::string> &pitchClassChoices() const;
-    enum class SettingsSection {General, Midi, Audio, Theme, Locations, About};
+    enum class SettingsSection {General, Midi, Audio, Theme, Locations, Extensions, About};
+    std::unique_ptr<extensions::WorkspaceExtensions> extensions_;
+    std::string extensionMessage_, extensionRemoveId_;
+    bool extensionTransportPlaying_ = false, extensionTransportPattern_ = false;
+    void initExtensions(bool suspended);
+    void drawExtensionSettings(Form &);
+    void extensionEvent(std::string_view name);
+    std::string extensionError(std::string_view message) const;
     void openBasicSettings(SettingsSection section=SettingsSection::General);
     void basicSettingsPanel();
     void drawGeneralSettings(Form &);
@@ -555,15 +563,37 @@ class AppShell {
     std::string projectPath_, sfPath_;
     std::unordered_set<std::string> noteSelection_;
     std::vector<Note> noteClipboard_;
-    bool selecting_ = false, velocityDragging_ = false, rollPanning_ = false;
+    bool selecting_ = false, velocityDragging_ = false;
+    struct EditorViewDrag {
+        enum class Kind {Pan, VerticalZoom, HorizontalZoom};
+        Kind kind;
+        int button;
+        double anchor = 0;
+        double fraction = 0;
+        gui::Cursor cursor() const {
+            switch (kind) {
+            case Kind::VerticalZoom: return gui::Cursor::ResizeV;
+            case Kind::HorizontalZoom: return gui::Cursor::ResizeH;
+            default: return gui::Cursor::Hand;
+            }
+        }
+    };
+    std::optional<EditorViewDrag> rollViewDrag_, playlistViewDrag_;
+    struct RollKeyLabelDraft {
+        std::string channelId;
+        int key;
+        std::string label;
+        bool focus = true;
+    };
+    std::optional<RollKeyLabelDraft> rollKeyLabelDraft_;
+    void rollKeyLabelPanel();
     int rollControlLane_ = 0;
     struct RollCurveDrag { std::size_t index; std::string noteId; Beat at; };
     std::optional<RollCurveDrag> rollCurveDrag_;
-    int rollPanButton_=2;
     bool rollRightAudition_=false;
     float selectX_ = 0, selectY_ = 0;
     std::unordered_set<std::string> rollSelectionBase_;
-    struct RollTimeRange {std::string patternId;double start=0,end=0;};
+    struct RollTimeRange {std::string patternId;double start=0,end=0;bool wholePattern=false;};
     std::optional<RollTimeRange> rollTimeRange_, rollPreview_;
     double rollRangeAnchor_ = 0;
     gui::Vec2 rollRangePress_{};
@@ -631,6 +661,7 @@ class AppShell {
     void saveProjectAs();
     void openProject();
     void collectResources();
+    void openExportSettings();
     void startExport(const std::filesystem::path &path);
     void pollExport();
     MainThreadTasks pluginMainTasks_;
@@ -665,15 +696,26 @@ class AppShell {
     void startResourceValidation();
     void applyReadyResources();
     void resourcePanel();
+    enum class ExportFormat { Wav, Flac, Ogg, Mp3, M4a, Midi };
+    enum class ExportScope { Song, Pattern, Range };
+    enum class ExportTail { Trim, Fixed, Automatic };
+    int exportFormatIndex_=0, exportScopeIndex_=0, exportTailIndex_=1;
     int exportRateIndex_ = 1;
+    int exportLossyRateIndex_=1, exportAudioChannelIndex_=0, exportFlacDepthIndex_=1;
+    int exportBitrateIndex_=3, exportFlacCompression_=5;
+    bool exportMasterEffects_=true, exportInsertEffects_=true;
+    bool exportRenderActive_=false, exportMidiActive_=false;
+    std::optional<bool> exportEncoderAvailable_;
+    std::atomic<float> exportProgress_{0};
+    std::filesystem::path exportOutput_, completedExport_;
+    std::string exportMessage_;
     int exportEncodingIndex_ = 0;
     AudioMasteringOptions exportMastering_;
     AudioMasteringReport exportMasteringReport_;
     MidiExportReport exportMidiReport_;
-    void exportMasteringControls(Form &form);
+    void exportMasteringControls(Form &form, bool allowDither);
     void appendMasteringResult();
     double exportTailSeconds_ = 3;
-    bool exportAutomaticTail_ = false;
     bool exportAudibleMidiPreRoll_ = false;
     double exportSilenceDb_ = -100, exportSilenceSeconds_ = .5;
     bool exportSettingsOpen_ = false;
@@ -809,6 +851,9 @@ class AppShell {
     void pause();
     void toggleTransport();
     void toggleToolbarPlayback();
+    void setPatternTransport(bool pattern);
+    void playCurrentPattern();
+    bool patternTransport_ = false;
     void roll();
     void rollEditor(gui::Rect area);
     void finishRollNoteDrag();
@@ -913,6 +958,7 @@ class AppShell {
     void rackPatternDeletePanel();
     void rackPatternNamePanel();
     void reconcilePatternSelection(const Document &before);
+    void reconcileDocumentEditors(const Document &before);
     struct AutomationPointAction { bool remove; AutomationShape shape; };
     std::optional<AutomationPointAction> automationPointMenu(gui::Rect plot, AutomationShape shape, bool tempo, bool editable);
     std::vector<const AutomationLane *> orderedAutomationClips() const;
@@ -1179,7 +1225,7 @@ class AppShell {
     std::filesystem::path sf2Path() const;
 
   public:
-    AppShell(std::filesystem::path base, std::filesystem::path user, bool enableDevice);
+    AppShell(std::filesystem::path base, std::filesystem::path user, bool enableDevice, bool suspendExtensions = false);
     ~AppShell();
     void setEditHistoryLimit(int limit);
     void draw(gui::Gui &gui);
@@ -1193,6 +1239,7 @@ class AppShell {
     void setUiLanguage(std::string_view choice, bool persist = true);
     void setSystemLocale(std::string_view locale);
     void setUiTheme(std::string_view id, bool persist = true);
+    bool themedWindowFrame() const noexcept { return currentTheme_.windowFrame != 0; }
     Language language() const {
         return language_;
     }

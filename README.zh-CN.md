@@ -14,6 +14,7 @@
   <a href="#开始使用">开始使用</a> ·
   <a href="#主要功能">主要功能</a> ·
   <a href="#构建与打包">构建与打包</a> ·
+  <a href="#自定义包">自定义包</a> ·
   <a href="#文档与许可证">文档与许可证</a>
 </p>
 
@@ -132,6 +133,18 @@
 ```
 
 使用 `./build.sh --package` 生成便携归档。Linux x64 已在 Ubuntu WSL 编译和打包。macOS 提供源码构建入口，实际构建、设备与桌面运行仍待 Mac 验证。
+
+## 自定义包
+
+打开 **选项 → 基础设置** 导入或管理自定义包。安装和选择会跨工程保留。
+
+| 类型 | 怎么制作 | 在哪导入 |
+| --- | --- | --- |
+| 风格包 | 把 UTF-8 的 `manifest.json` 放在 ZIP 根目录，填写 `id`、`name` 和 `formatVersion: 1`。可设置配色，在 `assets/` 放 PNG 贴图和封面。后缀用 `.cwt` 或 `.zip`。 | **主题 → 导入主题包…**。已安装的主题可点卡片切换。 |
+| 语言包 | 创建 UTF-8 的 `.json`，填写 `formatVersion: 1`、语言标签 `locale`、显示名称 `title` 和翻译表 `translations`。以界面英文原文为键，可填写字体文件名，保留 `%d` 等占位符。 | **常规 → 语言 → 导入语言包…**。缺失或留空的译文使用英文。 |
+| 工作站扩展包 | 将 `extension.json` 和 Lua 入口压成 ZIP、RAR 或 7z。清单填写 `type: "centweave.workspace-extension"` 和 `apiVersion: 1`。需要联动的扩展 ID 填在 `dependencies`。 | **工作站扩展 → 添加扩展包…**。CWV 会解压到 `extensions/<id>/`，初始化完成后生效。也可在同一页停用、重新加载或移除。 |
+
+[风格包与语言包制作说明](docs/CUSTOMIZATION_PACKS.md) 提供完整 JSON 示例。[工作站扩展开发说明](docs/WORKSPACE_EXTENSIONS.md) 涵盖 Lua 面板、依赖联动和崩溃恢复。Windows 可用 `Centweave.exe --console` 打开开发者控制台，扩展崩溃日志会写到用户数据目录的 `logs/`。
 
 ## 文档与许可证
 

@@ -2,6 +2,7 @@
 #pragma once
 #include "core/Model.h"
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace cw {
@@ -26,6 +27,35 @@ inline void bindAudioClipChannel(Pattern &pattern,const std::string &channelId) 
 inline bool patternHasEvents(const Pattern &pattern) {
     return !pattern.notes.empty() || !pattern.midiControls.empty() || !pattern.midiSysEx.empty() ||
         !pattern.masterPitch.empty() || !pattern.masterExpression.empty() || !pattern.pluginInputStates.empty();
+}
+
+inline double patternPlaybackLength(const Document &document, const Pattern &pattern) {
+    const auto meter = meterAt(document, 0.);
+    const double bar = meter.numerator * 4. / meter.denominator;
+    double end = bar;
+    for (const auto &note : pattern.notes)
+        end = std::max(end, note.start.value() + note.duration.value());
+    const auto extendPastEvents = [&](const auto &events) {
+        for (const auto &event : events) end = std::max(end, event.at.value() + 1. / 480.);
+    };
+    extendPastEvents(pattern.midiControls);
+    extendPastEvents(pattern.midiSysEx);
+    extendPastEvents(pattern.masterPitch);
+    extendPastEvents(pattern.masterExpression);
+    return std::min(1000000., std::ceil(end / bar - 1e-9) * bar);
+}
+
+inline void isolatePatternPlaybackSettings(Document &document, std::string_view patternId) {
+    document.tempo.clear();
+    document.automation.clear();
+    document.automationClipOrder.clear();
+    document.tempoAutomationRow.reset();
+    document.arrangementTracks.clear();
+    document.arrangementSoloRow.reset();
+    std::erase_if(document.markers, [&](const Marker &marker) {
+        return marker.type != "meter" ||
+            (marker.patternId != patternId && !(marker.arrangementGlobal() && marker.at == Beat{}));
+    });
 }
 
 inline bool patternHasLiveAudioOutput(const Document &document, const std::string &id) {

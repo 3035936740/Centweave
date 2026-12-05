@@ -7,6 +7,7 @@
 #include "gui/Png.h"
 #include "gui/ParallelRenderer.h"
 #include "gui/Viewport.h"
+#include "app/MainWindowChrome.h"
 #include "app/WindowPresentation.h"
 #include "app/WindowFileDrops.h"
 #include "app/WindowTextInput.h"
@@ -892,6 +893,7 @@ int runApp(int argc, char **argv) {
         std::optional<std::string> requestedLanguage;
         std::optional<bool> requestedLightTheme;
         bool softwareOnly=true;
+        bool suspendExtensions=false;
         for(int i=1;i<argc;++i){
             const std::string_view option=argv[i];
             if(option=="--user-data-dir"){
@@ -902,7 +904,8 @@ int runApp(int argc, char **argv) {
                 requestedLanguage=argv[++i];
             }else if(option=="--theme" && i+1<argc){
                 requestedLightTheme=std::string_view(argv[++i])!="dark";
-            }else if(option=="--texture-present")softwareOnly=false;
+            }else if(option=="--no-extensions")suspendExtensions=true;
+            else if(option=="--texture-present")softwareOnly=false;
             else if(option=="--software-present")softwareOnly=true;
         }
         SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI,"composition");
@@ -938,7 +941,7 @@ int runApp(int argc, char **argv) {
             // Keep the controller and its two audio engines off the Windows
             // main-thread stack; native dialogs and audio probes need headroom.
             cw::PluginRestartWake pluginRestartWake;
-            auto appOwner = std::make_unique<cw::AppShell>(base, user, true);
+            auto appOwner = std::make_unique<cw::AppShell>(base, user, true, suspendExtensions);
             auto &app = *appOwner;
 #ifdef _WIN32
             std::unique_ptr<cw::ModalPluginWindows> modalPluginWindows;
@@ -957,6 +960,8 @@ int runApp(int argc, char **argv) {
             updateSystemLocale();
             if (requestedLightTheme) app.setUiTheme(*requestedLightTheme ? "light" : "dark");
             if (requestedLanguage) app.setUiLanguage(*requestedLanguage);
+            cw::MainWindowChrome chrome(window);
+            chrome.enable(app.themedWindowFrame());
             std::array<SDL_Cursor *, 9> cursors{};
             cw::gui::Cursor shownCursor = cw::gui::Cursor::Arrow;
             cw::gui::Surface surface;
@@ -975,7 +980,7 @@ int runApp(int argc, char **argv) {
 #endif
             });
             std::string title;
-            std::uint64_t lastHash = 0;
+            std::uint64_t lastHash = 0, lastFrameHash = 0;
             float lastScale = 0;
             using Clock = std::chrono::steady_clock;
             const auto start = Clock::now();
@@ -1056,6 +1061,11 @@ int runApp(int argc, char **argv) {
                         const int button = event.button.button == SDL_BUTTON_LEFT ? 0 : event.button.button == SDL_BUTTON_RIGHT ? 1 : event.button.button == SDL_BUTTON_MIDDLE ? 2 : -1;
                         input.mouse = {event.button.x, event.button.y};
                         if (button < 0) break;
+                        bool closeRequested = false;
+                        if (chrome.mouseButton(event.button, input.buttons[std::size_t(button)], closeRequested)) {
+                            if (closeRequested) app.requestClose();
+                            break;
+                        }
                         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                             if(button==0){input.leftPressMods=eventMods;input.leftPressPosition=input.mouse;}
                             ++input.presses[std::size_t(button)];
@@ -1104,7 +1114,10 @@ int runApp(int argc, char **argv) {
                             fileDrops.receive(event.drop,dropModifiers.take(event.drop.timestamp));
                         break;
                     case SDL_EVENT_WINDOW_FOCUS_LOST:
-                            if(event.window.windowID==mainWindowId){input.focusLost=true;input.buttons={};input.heldKeys={};eventMods=0;}
+                            if(event.window.windowID==mainWindowId){
+                                chrome.cancelCapture();
+                                input.focusLost=true;input.buttons={};input.heldKeys={};eventMods=0;
+                            }
                         break;
                     default: break;
                     }
@@ -1119,6 +1132,7 @@ int runApp(int argc, char **argv) {
                     continue;
                 }
                 input.mods = translateMods(SDL_GetModState());
+                chrome.enable(app.themedWindowFrame());
                 int width = 0, height = 0;
                 SDL_GetWindowSize(window, &width, &height);
                 int pixelWidth = 0, pixelHeight = 0;
@@ -1145,15 +1159,16 @@ int runApp(int argc, char **argv) {
                 }
                 const cw::gui::Viewport viewport(pixelWidth,pixelHeight,float(width),float(height),SDL_GetWindowDisplayScale(window));
                 // Keep platform input in window coordinates between event batches.
+                const auto frame = chrome.layout(viewport);
                 auto logicalInput = input;
                 logicalInput.focusLost=std::exchange(focusLostWithoutFrame,false) || logicalInput.focusLost;
                 logicalInput.drops = fileDrops.take(width,height,pixelWidth,pixelHeight);
-                logicalInput.mouse = viewport.fromWindow(input.mouse);
-                if(input.leftPressPosition)logicalInput.leftPressPosition=viewport.fromWindow(*input.leftPressPosition);
+                logicalInput.mouse = frame.local(viewport.fromWindow(input.mouse));
+                if(input.leftPressPosition)logicalInput.leftPressPosition=frame.local(viewport.fromWindow(*input.leftPressPosition));
                 for (auto &drop : logicalInput.drops)
-                    drop.point = viewport.fromWindow(drop.point);
+                    drop.point = frame.local(viewport.fromWindow(drop.point));
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                gui.beginFrame(logicalInput, viewport.width(), viewport.height(), seconds);
+                gui.beginFrame(logicalInput, frame.width / viewport.scale, frame.height / viewport.scale, seconds);
                 app.draw(gui);
                 gui.endFrame();
 #ifdef _WIN32
@@ -1169,14 +1184,22 @@ int runApp(int argc, char **argv) {
                     if (!cursor) cursor = SDL_CreateSystemCursor(systemCursor(gui.cursor()));
                     if (cursor && SDL_SetCursor(cursor)) shownCursor = gui.cursor();
                 }
-                // Only rasterize and present when the recorded frame changed.
+                // A hovered caption button can repaint without rerasterizing the workspace.
+                const auto nextTitle = app.windowTitle();
+                const auto frameHash = chrome.record(viewport, frame, gui.font(), gui.theme(), nextTitle,
+                                                    viewport.fromWindow(input.mouse));
                 const auto hash = gui.contentHash();
-                if (hash != lastHash || surface.width != pixelWidth || surface.height != pixelHeight || lastScale != viewport.scale) {
+                const bool resize = surface.width != frame.width || surface.height != frame.height;
+                const bool repaint = hash != lastHash || resize || lastScale != viewport.scale;
+                if (repaint) {
                     lastHash = hash;
                     lastScale = viewport.scale;
-                    if (surface.width != pixelWidth || surface.height != pixelHeight) surface.resize(pixelWidth, pixelHeight);
-                    rasterizer.render(surface,gui.drawOrder(),viewport.scale,gui.theme().desktop);
-                    presenter.present(surface);
+                    if (resize) surface.resize(frame.width, frame.height);
+                    rasterizer.render(surface, gui.drawOrder(), viewport.scale, gui.theme().desktop);
+                }
+                if (repaint || frameHash != lastFrameHash) {
+                    lastFrameHash = frameHash;
+                    presenter.present(chrome.enabled() ? chrome.compose(surface, viewport, frame) : surface);
                 }
                 const auto wantedTextOwner=SDL_GetKeyboardFocus()==window?gui.textEntryOwner():0;
                 if(textOwner!=wantedTextOwner || (input.focusLost && textOwner)){
@@ -1188,12 +1211,11 @@ int runApp(int argc, char **argv) {
                 }
                 if (textOwner) {
                     const auto logicalRect=gui.textEntryRect();
-                    const auto r = viewport.toWindow(logicalRect);
+                    const auto r = viewport.toWindow(frame.outer(logicalRect));
                     const SDL_Rect area{int(r.x), int(r.y), int(r.w), int(r.h)};
-                    const auto caret=viewport.toWindow(cw::gui::Rect{logicalRect.x+gui.textEntryCursor(),logicalRect.y,0,0});
+                    const auto caret=viewport.toWindow(frame.outer({logicalRect.x+gui.textEntryCursor(),logicalRect.y,0,0}));
                     SDL_SetTextInputArea(window, &area, int(caret.x)-area.x);
                 }
-                const auto nextTitle = app.windowTitle();
                 if (nextTitle != title) {title = nextTitle;SDL_SetWindowTitle(window, title.c_str());}
                 // Settle one more frame after input so hover and release states are drawn.
                 redraw = deferredFocus.has_value() || gui.hasInput() || gui.redrawDelay() <= 0;

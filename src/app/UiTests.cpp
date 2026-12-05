@@ -1644,7 +1644,8 @@ struct UiTests {
             app.document_=demoDocument();app.document_.patterns.resize(1);app.document_.clips.resize(1);app.document_.patterns[0].notes.clear();
             for(int i=0;i<96;++i){Note n{newId(),Beat{},Beat(2),{PitchBinding::AbsoluteHz,431.+i,{}},.6,app.document_.channels[0].id};if(i==0)n.pitchCurve={{Beat{},0},{Beat(1),2400}};app.document_.patterns[0].notes.push_back(std::move(n));}
             const auto original=app.document_;auto path=std::filesystem::absolute(output/(std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"-export.mid"));
-            app.fileChooser_=[&](FileDialogKind kind){return kind==FileDialogKind::ExportFile?std::optional<std::filesystem::path>(path):std::nullopt;};
+            app.fileChooser_=[&](FileDialogKind kind){return kind==FileDialogKind::ExportMidi?std::optional<std::filesystem::path>(path):std::nullopt;};
+            app.exportFormatIndex_=int(AppShell::ExportFormat::Midi);
             app.exportSettingsOpen_=true;frame();frame();click(textPoint(localized("Choose output...",language)));
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
             while(app.exportFuture_.valid() && std::chrono::steady_clock::now()<deadline){frame();std::this_thread::sleep_for(std::chrono::milliseconds(2));}

@@ -15,4 +15,5 @@ struct ThemePack {
     std::string_view title(std::string_view locale) const;
 };
 ThemePack readThemePack(const std::filesystem::path &, bool loadTextures, std::string *validatedBytes = nullptr);
+std::shared_ptr<const gui::Texture> readPackTexture(std::string_view png, std::size_t &pixelsLeft);
 }

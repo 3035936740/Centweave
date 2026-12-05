@@ -1,6 +1,6 @@
 """Fetch immutable dependency inputs. No global package installations."""
 from pathlib import Path
-import urllib.request,hashlib,json,zipfile,time
+import urllib.request,hashlib,json,zipfile,tarfile,time,shutil
 ROOT=Path(__file__).resolve().parents[1]
 def download(url,path,expected):
  path.parent.mkdir(parents=True,exist_ok=True)
@@ -21,6 +21,16 @@ def main():
    download(dep['url'],target/dep['file'],dep['sha256'])
    if dep['name']=='miniaudio':
     notice=ROOT/'LICENSES/miniaudio-MIT0-and-PublicDomain.txt';(target/'LICENSE').write_bytes(notice.read_bytes())
+  elif dep['kind']=='tar.gz':
+   archive=ROOT/'downloads'/f"{dep['name']}-{dep['tag']}.tar.gz";download(dep['url'],archive,dep['sha256'])
+   with tarfile.open(archive,'r:gz') as package:
+    for entry in package:
+     if not entry.isfile():continue
+     relative=Path(*Path(entry.name).parts[1:])
+     output=(target/relative).resolve()
+     if not output.is_relative_to(target.resolve()):raise RuntimeError('Archive path traversal')
+     output.parent.mkdir(parents=True,exist_ok=True)
+     with package.extractfile(entry) as src,output.open('wb') as dest:shutil.copyfileobj(src,dest)
   else:
    archive=ROOT/'downloads'/f"{dep['name'].replace('/', '-')}-{dep['tag']}.zip";download(dep['url'],archive,dep['sha256'])
    with zipfile.ZipFile(archive) as z:
