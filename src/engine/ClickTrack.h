@@ -26,8 +26,9 @@ class ClickPulse {
         hz_ = accent ? 1760 : 1120;
         level_ = accent ? .12f : .075f;
     }
+    bool active() const noexcept {return age_ < rate_ * .015;}
     float sample() noexcept {
-        if (age_ >= rate_ * .015)
+        if (!active())
             return 0;
         const double t = age_++ / rate_;
         return float(level_ * (1 - t / .015) * std::sin(2 * std::numbers::pi * hz_ * t));

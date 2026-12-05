@@ -107,6 +107,24 @@ void AppShell::togglePanel(std::string_view key,bool &open) {
     if(open && g().isWindowFront(key))open=false;
     else showPanel(key,open);
 }
+float AppShell::resizeSidePane(Rect area, std::string_view key, SidePaneWidth &state,
+                              float automatic, float minimum, float maximum) {
+    float width = std::clamp(state.preferred ? float(state.preferred) : automatic, minimum, maximum);
+    const Rect handle{area.x + width - 4, area.y, 8, area.h};
+    const auto grip = g().behavior(g().id(key), handle);
+    if (grip.pressed) state.widthAtPress = width;
+    if (grip.held || grip.released) {
+        const float original = width;
+        width = std::clamp(std::round(state.widthAtPress + g().mouse().x - g().pressPosition().x), minimum, maximum);
+        if (width != original) state.preferred = int(width);
+        if (grip.released && width != state.widthAtPress) savePreferences();
+    }
+    if (grip.hovered || grip.held) {
+        g().setCursor(gui::Cursor::ResizeH);
+        g().hint(L("Drag to resize the left pane"));
+    }
+    return width;
+}
 Rect &AppShell::dialogRect(const std::string &key, float width, float height) {
     auto [it, inserted] = dialogRects_.try_emplace(key);
     if(inserted || it->second.w <= 0) {
@@ -207,8 +225,9 @@ void AppShell::drawGeneralSettings(Form &form) {
     int spelling=flatNames_ ? 1 : 0;
     if(form.combo(L("Note name spelling"),spelling,{L("Sharps (C#)"),L("Flats (Db)")},0))
         setFlatNames(spelling==1);
-    bool showNoteLabels=showNoteLabels_;
-    if(form.checkbox(L("Note labels"),showNoteLabels,true))setShowNoteLabels(showNoteLabels);
+    bool blackLabels=showBlackNoteLabels_, whiteLabels=showWhiteNoteLabels_;
+    if(form.checkbox(L("Black key note labels"),blackLabels,true))setShowNoteLabels(true,blackLabels);
+    if(form.checkbox(L("White key note labels"),whiteLabels,true))setShowNoteLabels(false,whiteLabels);
     drawLanguageSettings(form);
     form.heading(L("Arrangement"));
     if(form.checkbox(L("Place new patterns in the arrangement"),autoPlaceNewPatterns_,true))
@@ -567,6 +586,11 @@ std::string AppShell::timeGridLabel() const {
     if(timeGridMode_==TimeGridMode::Bar)return L("Bar grid");
     return std::to_string(snapNumerator_)+"/"+std::to_string(snapDivision_);
 }
+void AppShell::resetTimeGrid() {
+    timeGridMode_=TimeGridMode::Fraction;
+    snapNumerator_=1;
+    snapDivision_=defaultSnapDivision;
+}
 float AppShell::timeGridWidth() const {
     return std::max(64.f,g_->font().measure(timeGridLabel(),g_->theme().smallFont)+32.f);
 }
@@ -599,9 +623,7 @@ void AppShell::timeGridControl(Rect box) {
         g().endCombo();
     }
     if(g().controlResetMenu("grid",box)){
-        timeGridMode_=TimeGridMode::Fraction;
-        snapNumerator_=1;
-        snapDivision_=16;
+        resetTimeGrid();
         g().requestRedraw();
     }
 }
@@ -775,7 +797,8 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Tempo map"), {}, tempoOpen_)) {tempoEditBeat_=playbackBeat();tempoEdit_=TempoMap(document_).bpmAt(tempoEditBeat_);togglePanel("tempo",tempoOpen_);}
         g().menuSeparator();
         if(g().menuItem(L("Frequency view"), {}, frequency_))frequency_ = !frequency_;
-        if(g().menuItem(L("Note labels"), {}, showNoteLabels_))setShowNoteLabels(!showNoteLabels_);
+        if(g().menuItem(L("Black key note labels"), {}, showBlackNoteLabels_))setShowNoteLabels(true,!showBlackNoteLabels_);
+        if(g().menuItem(L("White key note labels"), {}, showWhiteNoteLabels_))setShowNoteLabels(false,!showWhiteNoteLabels_);
         if(g().menuItem(L("Use flats"), {}, flatNames_))setFlatNames(!flatNames_);
         if(g().menuItem(L("Harmonics"), {}, harmonics_))harmonics_ = !harmonics_;
         g().endPopup();
@@ -795,6 +818,10 @@ void AppShell::menuBar(Rect r) {
     if(top("tools", L("TOOLS"))) {
         lastTweakedEffectMenu(false);
         g().menuSeparator();
+        if(g().menuItem(L("Tap tempo"), {}, false, true, Icon::Tempo))
+            showPanel("tap-tempo", tapTempoOpen_);
+        if(g().menuItem(L("Detect audio tempo..."), {}, false, !audioTempoJob_.valid(), Icon::Wave))
+            requestFile(FileDialogKind::AudioFile, [this](const std::filesystem::path &file) { startAudioTempo(file, nullptr, false); });
         if(g().menuItem(L("Record audio"), {}, false, true, Icon::Microphone))openRecording();
         if(g().menuItem(L("Take Comping"), {}, false, true, Icon::Wave))showPanel("audio-comp",compOpen_);
         if(g().menuItem(L("Input monitoring..."), {}, false, true, Icon::Headphones))showPanel("input-monitor",inputPanelOpen_);
@@ -1010,12 +1037,12 @@ void AppShell::toolbar(Rect r) {
             if(g().focused()!=editId) {tempoTextEdit_.reset();g().requestRedraw();}
         } else {
             double displayedBpm = document_.bpm;
-            if (rollPreview_) {
-                const auto &timeline = rollPreview_->wholePattern && auditionGraph_ ? *auditionGraph_->score : document_;
+            if (!liveBaseTempoDeadline_ && rollPreview_) {
+                const auto &timeline = auditionGraph_ ? *auditionGraph_->score : document_;
                 const TempoMap map(timeline);
                 const double seconds = double(auditionEngine_.position()) / (auditionDevice_ ? auditionDevice_->sampleRate() : 48000);
                 displayedBpm = map.bpmAt(map.beatAt(seconds));
-            } else if (playing_ || paused_ || !document_.tempo.empty()) {
+            } else if (!liveBaseTempoDeadline_ && (playing_ || paused_ || !document_.tempo.empty())) {
                 const TempoMap map(playing_ || paused_ ? renderedTimeline() : document_);
                 displayedBpm = map.bpmAt(playbackBeat());
             }
@@ -1124,10 +1151,31 @@ void AppShell::toolbar(Rect r) {
             if (const auto *curve = referenceAutomation(timeline))
                 reference = automationValueAtBeat(*curve, beat, timeline.referenceHz);
         }
-        if (g().number("a4", referenceBox, reference, Document::minAutomatedReferenceHz,
-                       Document::maxAutomatedReferenceHz, .1, "%.2f", meterEditable, {},
-                       {Document::defaultReferenceHz, meterEditable ? &automateReference : nullptr}))
+        const auto applyReference=[&] {
+            if(keepNotePositionsOnReferenceEdit_ && reference!=document_.referenceHz) {
+                const double ratio=reference/document_.referenceHz;
+                for(auto &pattern:document_.patterns)
+                    for(auto &note:pattern.notes)
+                        if(note.pitch.binding==PitchBinding::AbsoluteHz)note.pitch.value*=ratio;
+            }
             document_.referenceHz = reference;
+        };
+        if (g().number("a4", referenceBox, reference, Document::minAutomatedReferenceHz,
+                       Document::maxAutomatedReferenceHz, .1, "%.2f", meterEditable))applyReference();
+        if(meterEditable && g().pressed(1) && !g().anyActive() && g().hoverable(referenceBox))
+            g().openPopup("reference-context");
+        if(g().beginPopup("reference-context",referenceBox,270)) {
+            if(g().menuItem(L("Keep note positions when changing A4"), {}, keepNotePositionsOnReferenceEdit_, meterEditable)) {
+                keepNotePositionsOnReferenceEdit_=!keepNotePositionsOnReferenceEdit_;
+                savePreferences();
+            }
+            if(g().menuItem(L("Reset to default"), {}, false, meterEditable)) {
+                reference=Document::defaultReferenceHz;
+                applyReference();
+            }
+            automateReference=g().menuItem(L("Create automation clip"), {}, false, meterEditable);
+            g().endPopup();
+        }
         if (automateReference) {
             try {
                 ensureAutomation({}, std::string(Document::referenceAutomationKey),

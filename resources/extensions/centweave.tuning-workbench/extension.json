@@ -1,0 +1,8 @@
+{
+  "type": "centweave.workspace-extension",
+  "apiVersion": 1,
+  "id": "centweave.tuning-workbench",
+  "name": "Tuning Workbench",
+  "version": "1.0.2",
+  "entry": "main.lua"
+}

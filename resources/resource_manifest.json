@@ -2,6 +2,34 @@
   "formatVersion": 1,
   "resources": [
     {
+      "name": "Tuning Workbench extension.json",
+      "version": "1.0.2",
+      "format": "Lua workspace extension",
+      "role": "workspace-extension",
+      "file": "extensions/centweave.tuning-workbench/extension.json",
+      "license": "MIT",
+      "licenseEvidence": [
+        "../LICENSE"
+      ],
+      "modified": false,
+      "sha256": "e76e92c890610fd1056ae18d5841b9a6f063a19b6458d4fa2f33740ee4136c3c",
+      "size": 178
+    },
+    {
+      "name": "Tuning Workbench main.lua",
+      "version": "1.0.2",
+      "format": "Lua workspace extension",
+      "role": "workspace-extension",
+      "file": "extensions/centweave.tuning-workbench/main.lua",
+      "license": "MIT",
+      "licenseEvidence": [
+        "../LICENSE"
+      ],
+      "modified": false,
+      "sha256": "af00af3e35afafad8bd99688b9ab1ad3006d4898fe5ed88613dfe85244627cef",
+      "size": 9964
+    },
+    {
       "name": "PlainOldSynth",
       "platform": "Linux x86-64",
       "version": "0.9.1",
@@ -224,11 +252,11 @@
       "licenseEvidence": [
         "../LICENSES/Factory-Theme-Art-CC0.txt"
       ],
-      "designReference": "https://github.com/3035936740/memos-plus",
+      "designReference": "https://cari.institute/aesthetics/frutiger-aero",
       "modified": true,
       "generator": "tools/build_factory_themes.py",
-      "sha256": "4e87261f35bf11918d6ed409572aa4d5c86d4cc2e96f3e2f66f95f1b17371a4b",
-      "size": 321854
+      "sha256": "c70d41591523763763ddf710c17e6012e9b104b91b970446e7bf90233a7e710d",
+      "size": 429632
     },
     {
       "name": "Skeuomorphism official theme",

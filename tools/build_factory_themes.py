@@ -20,7 +20,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageOps
 ROOT = Path(__file__).resolve().parents[1]
 CC0 = "https://creativecommons.org/publicdomain/zero/1.0/"
 SKEUO_REFERENCE = "https://github.com/3035936740/memos-plus/tree/main/example/stylepacks/skeuomorphism"
-AERO_REFERENCE = "https://github.com/3035936740/memos-plus"
+AERO_REFERENCE = "https://cari.institute/aesthetics/frutiger-aero"
 SKEUO_CREDITS = (
     "Dark Wood | https://polyhaven.com/a/dark_wood | Dimitrios Savva (photography), "
     "Rico Cilliers (tiling), Dario Barresi (baking) | CC0-1.0\n"
@@ -30,8 +30,10 @@ SKEUO_CREDITS = (
     "Centweave covers and brass highlights | original procedural artwork | CC0-1.0\n"
 )
 AERO_CREDITS = (
-    "Centweave sky, clouds, hills, sun rays, water reflections, bubbles, glass highlights and cover | original procedural artwork | CC0-1.0\n"
-    "Visual reference: Frutiger Aero in Memos Plus. All image assets are drawn by this generator.\n"
+    "Centweave meadow, skyline, sky, bubbles, glass highlights and cover | original procedural artwork | CC0-1.0\n"
+    f"Style reference: {AERO_REFERENCE}\n"
+    "Context: https://uwaterloo.ca/computer-museum/exhibits/frutiger-aero-future-2000s\n"
+    "Bubble motion reference: https://linusheidfeld.com/project/frutiger-aero\n"
 )
 
 
@@ -70,16 +72,18 @@ def soap_bubble(size=160):
             if distance >= 1:
                 continue
             angle = math.atan2(v, u)
-            rim = math.exp(-((distance - .952) / .033)**2)
-            inner = math.exp(-((distance - .845) / .105)**2)
-            reflection = math.exp(-(((u + .28) / .25)**2 + ((v + .58 + u * .34) / .12)**2))
-            glint = math.exp(-(((u - .47) / .15)**2 + ((v - .50) / .083)**2))
-            hue = (.61 + angle / (2 * math.pi) + .13 * math.sin(2 * angle + 8 * distance)) % 1
-            shine = min(1, .19 + .68 * reflection + .42 * glint +
-                        .44 * rim * max(0, math.cos(angle + 2.36)))
-            rgb = colorsys.hsv_to_rgb(hue, .64 * (1 - shine), 1)
+            rim = math.exp(-((distance - .975) / .021)**2)
+            film = math.exp(-((distance - .906) / .041)**2)
+            upper_light = max(0, math.cos(angle + 2.22))**3
+            lower_light = max(0, math.cos(angle - 1.02))**5
+            reflection = math.exp(-(((u + .28) / .31)**2 + ((v + .62 + u * .46) / .09)**2))
+            glint = math.exp(-(((u - .50) / .14)**2 + ((v - .51 + u * .6) / .083)**2))
+            hue = (.61 + angle / (2 * math.pi) + .11 * math.sin(3 * angle + 10 * distance)) % 1
+            shine = min(1, .25 + .74 * reflection + .58 * glint + .75 * rim * upper_light)
+            rgb = colorsys.hsv_to_rgb(hue, .68 * (1 - shine), 1)
             edge = min(1, (1 - distance) * radius)
-            opacity = edge * min(.97, .014 + .60 * rim + .22 * inner + .72 * reflection + .40 * glint)
+            opacity = edge * min(.97, .008 + rim * (.25 + .64 * upper_light) +
+                                 film * (.14 + .50 * lower_light) + .80 * reflection + .43 * glint)
             pixels[x, y] = tuple(round(c * 255) for c in (*rgb, opacity))
     return image
 
@@ -118,79 +122,128 @@ def sky_light(size):
 def cloud_bands(size):
     width, height = size
     clouds = Image.new("RGBA", size)
-    for x, y, length, depth, strength in ((.20, .35, .42, .104, 143), (.48, .58, .60, .075, 91),
-                                         (.68, .30, .38, .067, 92), (.12, .67, .30, .114, 93)):
+    rng = random.Random(182)
+    for x, y, length, depth, strength in ((.17, .29, .36, .15, 248), (.39, .49, .38, .071, 199),
+                                         (.83, .31, .34, .15, 240), (.11, .54, .23, .055, 178),
+                                         (.63, .60, .29, .054, 177)):
         cloud = Image.new("L", size)
         paint = ImageDraw.Draw(cloud)
-        for offset, top, span, tall in ((-.27, .27, .43, .40), (-.11, -.05, .48, .83),
-                                       (.07, -.16, .45, .88), (.23, .19, .55, .47)):
+        for i in range(25):
+            offset = rng.uniform(-.44, .44)
+            top = rng.uniform(-.35, .30) + .76 * abs(offset)
+            span = rng.uniform(.08, .38)
+            tall = rng.uniform(.26, .72) * (1 - abs(offset))
             cx = (x + offset * length) * width
             cy = (y + top * depth) * height
             half_width = span * length * width / 2
             half_height = tall * depth * height / 2
             paint.ellipse((cx - half_width, cy - half_height, cx + half_width, cy + half_height),
-                          fill=strength)
-        clouds.alpha_composite(blurred_light(cloud, "#ECF5FF", height * .019))
+                          fill=strength if i % 4 else strength * 8 // 9)
+        shade = Image.new("L", size)
+        shade.paste(cloud, (0, round(depth * height * .16)))
+        clouds.alpha_composite(blurred_light(shade, "#B7DEF5", max(1, height * .008)))
+        clouds.alpha_composite(blurred_light(cloud, "#FFFEF6", max(1, height * depth * .09)))
     return clouds
 
 
-def lake_reflections(size):
+def city_skyline(size):
     width, height = size
-    water = gradient(size, ("#BFD8F200", "#9EC2E60B", "#7AA6D035", "#4E7FB28E", "#81A8D2D9"))
-    sheen = Image.new("L", size)
-    paint = ImageDraw.Draw(sheen)
-    for x, y, spread, depth, opacity in ((.78, .71, .15, .025, 40), (.66, .83, .23, .035, 49),
-                                          (.82, .94, .19, .045, 56), (.29, .96, .20, .033, 30)):
-        paint.ellipse(((x - spread) * width, (y - depth) * height,
-                       (x + spread) * width, (y + depth) * height), fill=opacity)
-    water.alpha_composite(blurred_light(sheen, "#D9E9FB", max(3, height / 34)))
+    skyline = Image.new("RGBA", size)
+    draw = ImageDraw.Draw(skyline)
+    rng = random.Random(9)
+    horizon = round(.755 * height)
+    for x, span, floors in (
+        (.52, .037, 5), (.55, .035, 7), (.585, .043, 5), (.625, .039, 9),
+        (.67, .05, 12), (.704, .039, 7), (.733, .043, 17), (.777, .035, 10),
+        (.815, .047, 14), (.86, .051, 8), (.905, .033, 10), (.932, .039, 6),
+    ):
+        left, facade = round(x * width), round(span * width)
+        roof = horizon - round(floors * height * .0115)
+        side = max(6, facade // 4)
+        draw.rectangle((left, roof, left + facade - side, horizon), fill="#78AEC7")
+        draw.polygon(((left + facade - side, roof), (left + facade, roof + 5),
+                      (left + facade, horizon), (left + facade - side, horizon)), fill="#A2CDDB")
+        draw.line((left, roof, left + facade - side, roof), fill="#E2F4F7", width=2)
+        if floors in (9, 14, 17):
+            draw.rectangle((left + 4, roof - 6, left + facade - side - 5, roof), fill="#C9E5EF")
+            draw.line((left + facade // 2, roof - 15, left + facade // 2, roof - 6), fill="#8EBFD1")
+        for y in range(roof + 6, horizon - 2, 7):
+            for window in range(left + 3, left + facade - side - 2, 6):
+                color = rng.choice(("#DBEFF3", "#AACFDF", "#5997B8", "#C4E4EE"))
+                draw.rectangle((window, y, window + 3, y + 3), fill=color)
+    return skyline.filter(ImageFilter.GaussianBlur(.55))
 
-    glints = Image.new("L", size)
-    paint = ImageDraw.Draw(glints)
-    randomizer = random.Random(2651)
-    for _ in range(36):
-        depth = randomizer.uniform(.73, .99)
-        x = randomizer.uniform(.06, .96)
-        radius = randomizer.uniform(.008, .028) * (depth - .39) * width
-        y = depth * height
-        opacity = round(randomizer.uniform(26, 64) * (1 - .73 * abs(x - .73)))
-        paint.ellipse((x * width - radius, y - height * .002, x * width + radius, y + height * .002),
-                      fill=opacity)
-    water.alpha_composite(blurred_light(glints, "#EDF7FF", max(1, height / 220)))
-    return water
+
+def meadow(size):
+    width, height = size
+    image = Image.new("RGBA", size)
+    rng = random.Random(247)
+    for base, slope, colors, strokes in (
+        (.765, .035, ("#D6EF79", "#9ACC47", "#6BAA3C"), 3400),
+        (.837, .069, ("#BEDC59", "#83BB35", "#4F942B"), 4900),
+        (.938, .044, ("#B5D447", "#6FB233", "#377B26"), 3200),
+    ):
+        ridge = [round(height * (base - slope * math.sin(x / width * 6.9 + base * 21) -
+                                 .013 * math.sin(x / width * 12.3 + base * 7))) for x in range(width)]
+        top = min(ridge)
+        mask = Image.new("L", size)
+        ImageDraw.Draw(mask).polygon(list(enumerate(ridge)) + [(width, height), (0, height)], fill=255)
+        turf = gradient((width, height - top), colors).convert("RGBA")
+        noise = Image.new("RGBA", turf.size)
+        blades = ImageDraw.Draw(noise)
+        for _ in range(strokes):
+            x = rng.randrange(width)
+            y = rng.randrange(ridge[x] - top, height - top)
+            depth = (y + top - ridge[x]) / (height - top)
+            tone = rng.choice(("#F8FA795C", "#C8EA7D78", "#E6F7AF73", "#2F781F66", "#27852B50"))
+            blades.line((x, y, x + rng.uniform(-1, 2) * depth, y - 1 - depth * rng.uniform(1, 9)), fill=tone)
+        turf.alpha_composite(noise)
+        turf.putalpha(mask.crop((0, top, width, height)))
+        image.alpha_composite(turf, (0, top))
+    return image
 
 
 def aero_sky():
-    size = (960, 540)
-    sky = gradient(size, ("#365D96", "#5989C5", "#9DBDEA", "#CCDDF4")).convert("RGBA")
+    size = (1280, 720)
+    sky = gradient(size, ("#1F70CB", "#4DA8ED", "#9BDDFA", "#EEF8DC")).convert("RGBA")
     sky.alpha_composite(sky_light(size))
     sky.alpha_composite(cloud_bands(size))
-    for bounds, colors in (
-        ((-340, 387, 740, 780), ("#8FB78B", "#A0C389", "#54865D", "#3C6651")),
-        ((230, 419, 1250, 775), ("#ADC894", "#9DBB81", "#689063", "#4F7456")),
-    ):
-        mask = Image.new("L", size)
-        ImageDraw.Draw(mask).ellipse(bounds, fill=255)
-        sky.paste(gradient(size, colors), mask=mask)
+    sky.alpha_composite(city_skyline(size))
+    sky.alpha_composite(meadow(size))
     return sky.convert("RGB")
 
 
-def aero_glass():
-    size = (640, 440)
-    scene = gradient(size, ("#EAF4FFD8", "#8DADD44F", "#87AFDB73", "#739CC6B5", "#6A93C2D8"))
-    scene.alpha_composite(sky_light(size))
-    scene.alpha_composite(cloud_bands(size))
-    scene.alpha_composite(lake_reflections(size))
+def aero_glass(sky):
+    size = (640, 360)
+    scene = sky.resize(size, Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(8)).convert("RGBA")
+    # Let the live backdrop show through the middle. Retain hints of the wallpaper
+    # near the edges even where editor windows cover the entire workspace.
+    shade = gradient(size, ("#000000", "#000000", "#202020", "#999999")).convert("L")
+    scene.putalpha(shade)
+    sheen = Image.new("L", size)
+    ImageDraw.Draw(sheen).ellipse((-80, -135, 490, 128), fill=117)
+    scene.alpha_composite(blurred_light(sheen, "#F6FFFF", 40))
     return scene
+
+
+def glass_highlight(size):
+    width, height = size
+    glint = gradient(size, ("#F8FFFFA8", "#E8FDFF31", "#EAFBFF00", "#D7F9FF00", "#D7F9FF23"))
+    reflection = Image.new("L", size)
+    ImageDraw.Draw(reflection).ellipse((-width * .16, -height * .8, width * .96, height * .45), fill=96)
+    glint.alpha_composite(blurred_light(reflection, "#FFFFFF", height * .15))
+    return glint
 
 
 def bubble_cover(sky, bubble):
     sky = sky.convert("RGBA")
+    scale = sky.width / 960
     for x, y, diameter in ((100, 125, 71), (204, 260, 126), (62, 319, 34), (861, 187, 109),
                            (916, 90, 31), (661, 243, 62), (765, 365, 146), (534, 111, 39),
                            (378, 336, 83), (471, 209, 36), (310, 84, 48)):
-        sprite = bubble.resize((diameter, diameter), Image.Resampling.LANCZOS)
-        sky.alpha_composite(sprite, (x - diameter // 2, y - diameter // 2))
+        size = round(diameter * scale)
+        sprite = bubble.resize((size, size), Image.Resampling.LANCZOS)
+        sky.alpha_composite(sprite, (round(x * scale) - size // 2, round(y * scale) - size // 2))
     return sky.convert("RGB")
 
 
@@ -250,22 +303,22 @@ SKEUO_COLORS = {
     "note": "#EABC73", "noteTop": "#F3D291", "noteBorder": "#88552C", "noteText": "#372010",
 }
 AERO_COLORS = {
-    "desktop": "#698FC5", "desktopLine": "#35568119",
-    "panel": "#C4D8F2", "panelAlt": "#BED3EE", "panelDark": "#A4BFE1D6",
-    "panelLight": "#E0ECFA", "panelInset": "#9EBADC", "border": "#6C89B1",
-    "borderLight": "#F3F8FF", "shadow": "#192F5770", "separator": "#94B0D4",
+    "desktop": "#479CD9", "desktopLine": "#FFFFFF09",
+    "panel": "#E6F7FC", "panelAlt": "#DDF2F8D2", "panelDark": "#BBE1F0A8",
+    "panelLight": "#F2FCFFEB", "panelInset": "#BDDFEBD8", "border": "#4D8BA8",
+    "borderLight": "#F6FFFF", "shadow": "#10415C47", "separator": "#43849F66",
     "text": "#1F3657", "textBright": "#142A4A", "textDim": "#435E81", "textDisabled": "#5F7596",
     "textOnAccent": "#F6FAFF", "hintText": "#304969",
-    "accent": "#335D99", "accentDim": "#95B9E5", "green": "#3C7749", "greenDim": "#94AE9D",
+    "accent": "#17678D", "accentDim": "#86C9E4", "green": "#3C7749", "greenDim": "#9FBF95",
     "blue": "#376CB5", "yellow": "#846121", "red": "#AF3E50", "redDim": "#E2A7B1",
     "dangerButton": "#E8AEB8", "dangerDisabled": "#E6D3DD",
     "textOnDanger": "#4C2030", "textOnDangerDisabled": "#674457",
-    "titleTop": "#D7E7F9", "titleBottom": "#92AFD4", "titleActiveTop": "#E3EEFC",
-    "titleActiveBottom": "#81A5D7", "titleText": "#193656",
-    "toolbarTop": "#D8E8FA", "toolbarBottom": "#9CBCE6", "toolbarLine": "#799AC5",
-    "buttonTop": "#F4F9FF", "buttonBottom": "#9FBCE3", "buttonHoverTop": "#FFFFFF",
-    "buttonHoverBottom": "#B2CCED", "buttonDownTop": "#94ADD0", "buttonDownBottom": "#C1D5F0",
-    "buttonBorder": "#7493BD", "field": "#E2ECF9", "fieldBorder": "#8FA8CC",
+    "titleTop": "#E4F7FE", "titleBottom": "#A6DEF2", "titleActiveTop": "#F0FDFF",
+    "titleActiveBottom": "#93D6F0", "titleText": "#123D55",
+    "toolbarTop": "#E9F8FDD6", "toolbarBottom": "#B6E3F3CB", "toolbarLine": "#549CB7",
+    "buttonTop": "#EFFCFFDA", "buttonBottom": "#A8DFF2C4", "buttonHoverTop": "#FFFFFF",
+    "buttonHoverBottom": "#B6EEFB", "buttonDownTop": "#80C7E1", "buttonDownBottom": "#BCEAF3",
+    "buttonBorder": "#5899B368", "field": "#EBF9FCEB", "fieldBorder": "#6FA6BD",
     "fieldFocus": "#3C69A9", "fieldText": "#213D5F", "placeholder": "#5A7296",
     "lcd": "#DCE9FA", "lcdText": "#284677", "lcdLabel": "#456386", "lcdGhost": "#BACBE4",
     "knobBody": "#C4D8F2", "knobRim": "#6A86AD", "knobTrack": "#819CC4",
@@ -273,11 +326,11 @@ AERO_COLORS = {
     "menu": "#E1EBFA", "menuHover": "#365F9A", "menuText": "#1D395A", "menuShortcut": "#4D668A",
     "selection": "#709DD054", "selectionBorder": "#5075AC", "hover": "#335A881F",
     "tooltip": "#ECF3FF", "tooltipText": "#253E60",
-    "gridBg": "#86A5D059", "gridRowWhite": "#E9F3FF32", "gridRowBlack": "#597FB82C",
-    "gridBar": "#6282AA", "gridBeat": "#91ACD2", "gridStep": "#9CB6DA", "gridOctave": "#758FBA",
+    "gridBg": "#B8E3F33C", "gridRowWhite": "#EFFDFF30", "gridRowBlack": "#3C89AC22",
+    "gridBar": "#296481A0", "gridBeat": "#4A85A376", "gridStep": "#5895AD53", "gridOctave": "#38799489",
     "gridTuning": "#476FA75E", "keyWhite": "#E7EFF9", "keyBlack": "#3E5879", "keyLabel": "#365377",
     "keyWhiteDown": "#739ACD", "keyBlackDown": "#5279AB", "keyEdge": "#97ACC9",
-    "rulerTop": "#D5E5FA", "rulerBottom": "#A0BCE1", "rulerText": "#294669",
+    "rulerTop": "#E7F8FEBE", "rulerBottom": "#B5DEEDBF", "rulerText": "#1B465C",
     "playhead": "#2D5292", "loopRange": "#527AB849", "marker": "#345C9A",
     "scrollTrack": "#A4BDDC", "scrollThumb": "#6F8FBA", "scrollThumbHover": "#5677A6",
     "note": "#8DC599", "noteTop": "#B1D9B7", "noteBorder": "#467755", "noteText": "#193C2B",
@@ -310,26 +363,25 @@ def skeuomorphism(source):
 
 
 def frutiger_aero():
-    bubble = soap_bubble()
+    bubble = soap_bubble(192)
     sky = aero_sky()
-    glass = aero_glass()
-    water = lake_reflections((512, 288))
-    jelly = gradient((96, 32), ("#FAFCFFDE", "#E7F0FBB0", "#C6D9F541", "#7896C46E", "#D7E6FC6B"))
-    preview = cover(bubble_cover(sky, bubble), "#E3EEFC", "#C4D8F284", "#C1D5F044", "#7E9EC76D",
-                    "#345D97", "#82B795", frosted=True, material=glass)
+    glass = aero_glass(sky)
+    strip = glass_highlight((384, 64))
+    button = glass_highlight((96, 36))
+    preview = cover(bubble_cover(sky, bubble), "#F0FDFFA6", "#CDEFFD71", "#D3F5FD3D", "#4788A57C",
+                    "#206187", "#9FE56D", frosted=True)
     return {
         "name": {"en": "Frutiger Aero", "zh": "FA \u98ce", "ja": "\u30d5\u30eb\u30c6\u30a3\u30ac\u30fc\u30fb\u30a8\u30a2\u30ed"},
         "colors": AERO_COLORS,
-        "windowGlass": {"blur": 16, "tintOpacity": .65, "riseSpeed": 23},
+        "windowGlass": {"blur": 11, "tintOpacity": .48, "riseSpeed": 22},
         "textures": {
-            "desktop": surface("sky", 1.0, "cover"), "panel": surface("glass", .78),
-            "arrangement": surface("water", .24), "pianoRoll": surface("water", .20),
-            "glassDecoration": surface("bubble", .75),
-            "titleBar": surface("jelly", .38), "toolbar": surface("jelly", .38),
-            "button": surface("jelly", .68),
+            "desktop": surface("sky", 1.0, "cover"), "panel": surface("glass", .66),
+            "glassDecoration": surface("bubble", .90),
+            "titleBar": surface("strip", .67), "toolbar": surface("strip", .44),
+            "button": surface("button", .72),
         },
         "homepage": AERO_REFERENCE,
-    }, {"sky": sky, "glass": glass, "water": water, "jelly": jelly,
+    }, {"sky": sky, "glass": glass, "strip": strip, "button": button,
         "bubble": bubble, "cover": preview}, AERO_CREDITS
 
 

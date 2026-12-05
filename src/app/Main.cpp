@@ -1137,7 +1137,11 @@ int runApp(int argc, char **argv) {
                 SDL_GetWindowSize(window, &width, &height);
                 int pixelWidth = 0, pixelHeight = 0;
                 SDL_GetWindowSizeInPixels(window, &pixelWidth, &pixelHeight);
-                if(!cw::WindowFileDrops::hasUsableGeometry(width,height,pixelWidth,pixelHeight)){
+                // A minimized window can still report a positive temporary client
+                // size. Feeding it to app.draw would rescale the floating panels
+                // and overwrite their last visible geometry.
+                const bool minimized = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0;
+                if(minimized || !cw::WindowFileDrops::hasUsableGeometry(width,height,pixelWidth,pixelHeight)){
                     app.cancelKeyboardAudition();
                     if(input.focusLost){
                         // There is no GUI frame to cancel the previous input

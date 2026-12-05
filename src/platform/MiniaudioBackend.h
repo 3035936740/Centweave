@@ -50,6 +50,7 @@ enum class WasapiEndpointProbeEvent { UnrelatedRemoval, Active, Disabled, Unplug
 class MiniaudioBackend {
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    void startPlayback(bool clickOnly);
 
   public:
     explicit MiniaudioBackend(AudioEngine &, const AudioDeviceSettings & = {},const std::optional<AudioInputSettings> & = {});
@@ -59,6 +60,8 @@ class MiniaudioBackend {
     std::string name() const;
     ~MiniaudioBackend();
     void start();
+    void previewMetronomeClick(bool accent);
+    void stopMetronomePreview();
     bool running() const;
     double callbackLoadPercent() const noexcept;
     bool stop(); // False if the handshake or device stop failed.

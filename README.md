@@ -146,6 +146,20 @@ Open **Options → Basic settings** to add or manage packs. Pack choices apply a
 
 The [theme and language pack guide](docs/CUSTOMIZATION_PACKS.md) includes complete JSON examples. The [Workspace Extensions guide](docs/WORKSPACE_EXTENSIONS.md) includes a Lua panel, dependency events and crash recovery. On Windows, `Centweave.exe --console` opens the developer console. Extension crash reports are saved to the user data directory’s `logs/` folder.
 
+### Tuning Workbench
+
+1. Select notes in the Piano Roll and open **Tools → Tuning Workbench**. The lowest selected note is the initial anchor. Click a note name to change it.
+2. Choose **12-EDO**, **5-limit just** or **Manual cents**. Manual entries set the target interval from the anchor. The table previews the current frequencies and the per-note changes in cents.
+3. Tick the notes to tune and click **Apply**. One `Ctrl+Z` restores the entire batch.
+
+The Workbench is a bundled Lua extension. Manage it from **Basic settings → Extensions**.
+
+### Tap tempo and audio tempo detection
+
+- Open **Tools → Tap tempo**, tap at least three beats, fine-tune the result, then choose **Apply project tempo**.
+- Choose **Tools → Detect audio tempo…**, or right-click an audio clip title in the arrangement or its entry in the audio picker. Choose a BPM range to resolve half- or double-tempo estimates. You can also enter BPM or beat count, or use the project tempo.
+- **Fit to tempo…** syncs the audio source to the project using the chosen source BPM and preserves pitch. It applies to clips linked to the same audio channel. **No tempo sync** disables synchronization for that source. Automatic detection analyzes up to 120 seconds from the start of the sample.
+
 ## Documentation and license
 
 - [World tunings and pattern grids](docs/WORLD_TUNING.md) · Historical temperaments, world tuning presets, and the pitch models they use

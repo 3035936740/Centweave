@@ -130,6 +130,10 @@ struct MiniaudioBackend::Impl {
     AudioCallbackObserver *observer=nullptr;
     unsigned requestedBuffer=256;
     DevicePreviewClock previewClock;
+    std::atomic<bool> clickOnly{false};
+    std::atomic<unsigned> requestedClick{0};
+    ClickPulse previewClick;
+    bool clickInProgress=false;
     std::uint64_t previewStallNs=50000000;
     static std::uint64_t now() noexcept {return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
     static void callback(ma_device *device,void *output,const void *input,ma_uint32 frames){
@@ -139,10 +143,11 @@ struct MiniaudioBackend::Impl {
             self.callbackMmcss.store(device->wasapi.hAvrtHandle?2u:1u,std::memory_order_relaxed);
 #endif
         const auto start=self.timingEnabled?now():0;
+        const bool clickOnly=self.clickOnly.load(std::memory_order_acquire);
         if(self.observer)self.observer->enter();
         if(self.stopRequested.load(std::memory_order_acquire)){
             if(!self.stopAcknowledged.load(std::memory_order_relaxed)){
-                self.engine->stopProcessing();
+                if(!clickOnly)self.engine->stopProcessing();
                 self.stopAcknowledged.store(true,std::memory_order_release);
             }
             std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
@@ -150,9 +155,24 @@ struct MiniaudioBackend::Impl {
             const auto measured=now();
             const auto preview=self.previewClock.next(measured,frames,device->sampleRate,self.previewStallNs);
             if(self.observer)self.observer->previewClock(preview,measured);
-            if(self.input)self.input->process(static_cast<const float *>(input),static_cast<float *>(output),
+            if(clickOnly)std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
+            else if(self.input)self.input->process(static_cast<const float *>(input),static_cast<float *>(output),
                 frames,self.deviceEvents.streamDisrupted(),measured,preview);
             else self.engine->processInputAt(nullptr,0,static_cast<float *>(output),frames,measured,preview);
+            if(const auto request=self.requestedClick.exchange(0,std::memory_order_relaxed)) {
+                self.previewClick.prepare(device->sampleRate);
+                self.previewClick.trigger(request==2);
+                self.clickInProgress=true;
+            }
+            if(self.clickInProgress) {
+                auto *out=static_cast<float *>(output);
+                for(ma_uint32 i=0;i<frames && self.previewClick.active();++i) {
+                    const auto click=self.previewClick.sample();
+                    out[2*i]=std::clamp(out[2*i]+click,-1.f,1.f);
+                    out[2*i+1]=std::clamp(out[2*i+1]+click,-1.f,1.f);
+                }
+                self.clickInProgress=self.previewClick.active();
+            }
             if(frames){
                 const auto work=now()-measured;
                 const double load=double(work)*device->sampleRate/(100000.*frames);
@@ -424,8 +444,25 @@ std::string MiniaudioBackend::name() const {
     return impl_->device.playback.name;
 }
 void MiniaudioBackend::start() {
+    startPlayback(false);
+}
+void MiniaudioBackend::previewMetronomeClick(bool accent) {
+    impl_->requestedClick.store(accent?2u:1u,std::memory_order_relaxed);
+    if(running())return;
+    try {startPlayback(true);}
+    catch(...) {
+        impl_->requestedClick.store(0,std::memory_order_relaxed);
+        throw;
+    }
+}
+void MiniaudioBackend::stopMetronomePreview() {
+    if(running() && impl_->clickOnly.load(std::memory_order_acquire))stop();
+}
+void MiniaudioBackend::startPlayback(bool clickOnly) {
+    impl_->clickOnly.store(clickOnly,std::memory_order_release);
     const bool starting=!ma_device_is_started(&impl_->device);
     if(starting){
+        impl_->clickInProgress=false;
         impl_->callbackLoadHundredths.store(0,std::memory_order_relaxed);
 #ifdef _WIN32
         impl_->captureContinuity.reset();

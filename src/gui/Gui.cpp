@@ -613,14 +613,17 @@ Rect Gui::menuRow(float h) {
 }
 
 // ---------------------------------------------------------------- modal dialogs
-bool Gui::beginModal(std::string_view key, std::string_view title, float w, float h, bool *open) {
+bool Gui::beginModal(std::string_view key, std::string_view title, float w, float h, bool *open, float backdropOpacity) {
     const Id mid = id(key);
     auto &l = layer(mid, Layer::Modal);
     stack_.push_back(&l);
     idStack_.push_back(mid);
     if(open && !*open)return false;
     const bool opening = !l.visibleLastFrame && l.frame != frame_;
-    if(focused_ && textFocusModal_ != mid && opening)unfocus();
+    if (opening) {
+        nextTooltip_.clear();
+        if (focused_ && textFocusModal_ != mid) unfocus();
+    }
     l.frame = frame_;
     l.z = zModal + int(modalStack_.size());
     modalStack_.push_back(mid);
@@ -644,7 +647,7 @@ bool Gui::beginModal(std::string_view key, std::string_view title, float w, floa
     rect.x = std::clamp(rect.x, 0.f, std::max(0.f, width_ - rect.w));
     rect.y = std::clamp(rect.y, 0.f, std::max(0.f, height_ - titleHeight));
     l.rect = screen();
-    const auto shade = withAlpha(0, theme_.dark ? .45f : .3f);
+    const auto shade = withAlpha(0, (theme_.dark ? .45f : .3f) * std::clamp(backdropOpacity, 0.f, 1.f));
     if (theme_.windowGlass.blur > 0) {
         // Dim the workspace around a modal, leaving the glass sample at its normal brightness.
         const Rect view = screen();

@@ -230,7 +230,8 @@ class Gui {
     void closePopup();
     void closeAllPopups();
     Rect popupContent() const;
-    bool beginModal(std::string_view key, std::string_view title, float width, float height, bool *open = nullptr);
+    bool beginModal(std::string_view key, std::string_view title, float width, float height, bool *open = nullptr,
+                    float backdropOpacity = 1.f);
     void endModal();
     bool modalOpen() const;
 

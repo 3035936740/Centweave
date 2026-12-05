@@ -14,6 +14,9 @@ using Json = nlohmann::json;
 struct Host {
     std::function<Json(std::string_view)> readProject;
     std::function<void(const Json &)> patchProject;
+    std::function<Json()> selectedNotes;
+    std::function<void(const Json &)> retune;
+    std::function<std::string(std::string_view)> localize;
     std::function<Json()> context;
     std::function<void(std::string_view, const Json &)> action;
     std::function<double(int)> meter;
@@ -24,12 +27,13 @@ struct ExtensionInfo {
     std::filesystem::path log;
     bool enabled;
     ExtensionStatus status;
+    bool bundled;
 };
 class ExtensionJournal;
 class LuaExtension;
 class WorkspaceExtensions {
 public:
-    WorkspaceExtensions(std::filesystem::path user, Host host, bool suspended);
+    WorkspaceExtensions(std::filesystem::path user, Host host, bool suspended, std::filesystem::path bundled = {});
     ~WorkspaceExtensions();
     const std::filesystem::path &directory() const { return directory_; }
     bool suspended() const { return suspended_; }
@@ -40,6 +44,8 @@ public:
     std::optional<std::string> finishInstall();
     void enable(const std::string &id, bool enabled);
     void remove(const std::string &id);
+    std::vector<std::pair<std::string, std::string>> removedOfficial() const;
+    void restoreOfficial(const std::string &id);
     bool active() const { return !order_.empty(); }
     bool listens(std::string_view event) const;
     void event(std::string_view name, Json data = nullptr);
@@ -62,14 +68,16 @@ private:
         std::filesystem::path path;
         std::string error;
         bool enabled = true;
+        bool bundled = false;
         std::optional<Fault> fault;
         std::unique_ptr<LuaExtension> vm;
     };
     struct Call { std::string owner, name; Json data; bool command; };
-    std::filesystem::path directory_, state_, logs_;
+    std::filesystem::path directory_, state_, logs_, bundled_;
     Host host_;
     bool suspended_;
     std::map<std::string, Slot, std::less<>> slots_;
+    std::map<std::string, std::string, std::less<>> removedOfficial_;
     std::vector<Slot *> order_;
     std::vector<Slot *> pending_;
     bool showLoading_ = true;
@@ -77,6 +85,7 @@ private:
     std::future<std::unique_ptr<StagedPackage>> installJob_;
     std::unique_ptr<ExtensionJournal> journal_;
     void resolve();
+    Slot readSlot(const std::filesystem::path &, const std::string &id, bool bundled) const;
     std::optional<Fault> readFault(const std::string &) const;
     Fault saveFault(std::string_view id, std::string_view phase, std::string_view callback, std::string_view error);
     void crash(Slot &, std::string_view phase, std::string_view callback, std::string_view error);

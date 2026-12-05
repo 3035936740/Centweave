@@ -306,9 +306,11 @@ void validate(const Document &d) {
         id(c.id);
         channels.insert(c.id);
         if(c.arrangementColor > Channel::arrangementColorCount)throw std::runtime_error("Invalid track color");
-        for (const auto &[key, label] : c.keyLabels)
-            if (key < Channel::firstRollKey || key > Channel::lastRollKey || !Channel::validKeyLabel(label))
+        for (const auto &[key, label] : c.keyLabels) {
+            const bool valid = label.name.empty() ? label.hidePitchName : Channel::validKeyLabel(label.name);
+            if (key < Channel::firstRollKey || key > Channel::lastRollKey || !valid)
                 throw std::invalid_argument("Invalid instrument key label.");
+        }
         validateSf2Tone(c.sf2Tone);
         if(c.kind!="sf2" && c.sf2Tone!=Sf2ToneSettings{})throw std::runtime_error("SoundFont controls require an SF2 track");
         validateSampler(c.sampler);

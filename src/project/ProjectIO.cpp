@@ -23,25 +23,35 @@ namespace cw {
 using nlohmann::json;
 namespace {
 constexpr auto keyLabelFileKind = "centweave.instrument-key-labels";
-constexpr int keyLabelFileVersion = 1;
+constexpr int keyLabelFileVersion = 2;
 constexpr std::streamoff keyLabelFileLimit = 128 * 1024;
 
-json keyLabelsJson(const std::map<int, std::string> &labels) {
+bool hidesPitchName(const std::map<int, InstrumentKeyLabel> &labels) {
+    return std::ranges::any_of(labels, [](const auto &entry) { return entry.second.hidePitchName; });
+}
+json keyLabelsJson(const std::map<int, InstrumentKeyLabel> &labels) {
     auto result = json::array();
-    for (const auto &[key, label] : labels) result.push_back({key, label});
+    for (const auto &[key, label] : labels) {
+        auto entry = json::array({key, label.name});
+        if (label.hidePitchName) entry.push_back(true);
+        result.push_back(std::move(entry));
+    }
     return result;
 }
 
-std::map<int, std::string> parseKeyLabels(const json &saved) {
+std::map<int, InstrumentKeyLabel> parseKeyLabels(const json &saved, bool allowHidden) {
     if (!saved.is_array() || saved.size() > std::size_t(Channel::lastRollKey - Channel::firstRollKey + 1))
         throw std::runtime_error("Invalid instrument key labels.");
-    std::map<int, std::string> labels;
+    std::map<int, InstrumentKeyLabel> labels;
     for (const auto &entry : saved) {
-        if (!entry.is_array() || entry.size() != 2 || !entry[0].is_number_integer() ||
+        if (!entry.is_array() || (entry.size() != 2 && !(allowHidden && entry.size() == 3 && entry[2].is_boolean())) ||
+            !entry[0].is_number_integer() ||
             entry[0] < Channel::firstRollKey || entry[0] > Channel::lastRollKey || !entry[1].is_string())
             throw std::runtime_error("Invalid instrument key label.");
         const auto &label = entry[1].get_ref<const std::string &>();
-        if (!Channel::validKeyLabel(label) || !labels.emplace(entry[0].get<int>(), label).second)
+        const bool hidden = entry.size() == 3 && entry[2].get<bool>();
+        const bool valid = label.empty() ? hidden : Channel::validKeyLabel(label);
+        if (!valid || !labels.emplace(entry[0].get<int>(), InstrumentKeyLabel{label, hidden}).second)
             throw std::runtime_error("Invalid instrument key label.");
     }
     return labels;
@@ -59,7 +69,7 @@ void replaceSavedFile(const std::filesystem::path &temporary, const std::filesys
 }
 }
 
-std::map<int, std::string> loadInstrumentKeyLabels(const std::filesystem::path &path) {
+std::map<int, InstrumentKeyLabel> loadInstrumentKeyLabels(const std::filesystem::path &path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
     if (size <= 0 || size > keyLabelFileLimit) throw std::runtime_error("Cannot read the key label file.");
@@ -69,18 +79,18 @@ std::map<int, std::string> loadInstrumentKeyLabels(const std::filesystem::path &
     try {
         const auto saved = json::parse(text);
         const auto &version = saved.at("formatVersion");
-        if (saved.at("kind") != keyLabelFileKind || !version.is_number_integer() || version != keyLabelFileVersion)
+        if (saved.at("kind") != keyLabelFileKind || !version.is_number_integer() || version < 1 || version > keyLabelFileVersion)
             throw std::runtime_error("Unsupported key label file.");
-        return parseKeyLabels(saved.at("labels"));
+        return parseKeyLabels(saved.at("labels"), version == keyLabelFileVersion);
     } catch (const json::exception &) {
         throw std::runtime_error("Invalid key label file.");
     }
 }
 
-void saveInstrumentKeyLabels(const std::map<int, std::string> &labels, const std::filesystem::path &path) {
+void saveInstrumentKeyLabels(const std::map<int, InstrumentKeyLabel> &labels, const std::filesystem::path &path) {
     const auto entries = keyLabelsJson(labels);
-    parseKeyLabels(entries);
-    const auto text = json{{"kind", keyLabelFileKind}, {"formatVersion", keyLabelFileVersion},
+    parseKeyLabels(entries, true);
+    const auto text = json{{"kind", keyLabelFileKind}, {"formatVersion", hidesPitchName(labels) ? keyLabelFileVersion : 1},
                            {"labels", entries}}.dump(2) + "\n";
     auto temporary = path;
     temporary += "." + newId() + ".tmp";
@@ -186,11 +196,14 @@ static constexpr int mixerBoostProjectVersion=72;
 static constexpr int extendedEqProjectVersion=73;
 static constexpr int expandedRasterProjectVersion=74;
 static constexpr int instrumentKeyLabelsProjectVersion=75;
-static constexpr int newestProjectVersion=instrumentKeyLabelsProjectVersion;
+static constexpr int hiddenKeyPitchNameProjectVersion=76;
+static constexpr int newestProjectVersion=hiddenKeyPitchNameProjectVersion;
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if (std::ranges::any_of(d.channels, [](const Channel &channel) {return hidesPitchName(channel.keyLabels);}))
+        return hiddenKeyPitchNameProjectVersion;
     if (std::ranges::any_of(d.channels, [](const Channel &channel) {return !channel.keyLabels.empty();}))
         return instrumentKeyLabelsProjectVersion;
     if (std::ranges::any_of(d.channels, [](const Channel &channel) {
@@ -743,7 +756,7 @@ Document parseProjectData(json j) {
         if (const auto saved = x.find("keyLabels"); saved != x.end()) {
             if (version < instrumentKeyLabelsProjectVersion)
                 throw std::runtime_error("Invalid instrument key labels.");
-            d.channels.back().keyLabels = parseKeyLabels(*saved);
+            d.channels.back().keyLabels = parseKeyLabels(*saved, version >= hiddenKeyPitchNameProjectVersion);
         }
         d.channels.back().pluginState = x.value("pluginState", std::string{});
         if(x.contains("sf2Tone")) {

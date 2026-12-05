@@ -1,5 +1,6 @@
 #include "core/AdditiveSettings.h"
 #include "core/AudioLoopRecording.h"
+#include "core/AssetLibrary.h"
 #include "core/RasterSettings.h"
 #include "core/RasterPresets.h"
 #include "core/RasterToneImport.h"
@@ -87,19 +88,25 @@ const char *kindLabel(const std::string &kind) {
     return "Sampler";
 }
 } // namespace
-void AppShell::factorySoundFontMenu(bool enabled) {
-    if(!g().beginMenu(L("Preset Sound Library"),enabled,280))return;
+std::filesystem::path AppShell::factorySoundFontMenu(bool enabled, bool replacing) {
+    std::filesystem::path selected;
+    if(!g().beginMenu(L(replacing?"Replace with preset sound library":"Preset Sound Library"),enabled,280))return selected;
+    const auto use=[&](const std::string &asset,const std::string &name,double gain=1.) {
+        if(replacing)selected=base_/pathFromUtf8(asset);
+        else addFactorySoundFont(asset,name,gain);
+    };
     if(g().menuItem("FM Electric Piano · MIT",{},false,true,Icon::SoundFont))
-        addFactorySoundFont(Channel::defaultPianoAsset,Channel::defaultPianoName);
+        use(Channel::defaultPianoAsset,Channel::defaultPianoName);
     if(g().menuItem("MuseScore General · MIT",{},false,true,Icon::SoundFont))
-        addFactorySoundFont(factoryBank,"MuseScore General");
+        use(factoryBank,"MuseScore General");
     if(g().menuItem("Release Cut VCSL · CC0",{},false,true,Icon::SoundFont))
-        addFactorySoundFont("resources/soundfonts/Release_Cut_VCSL.sf2","Release Cut VCSL",std::pow(10.,3./20));
+        use("resources/soundfonts/Release_Cut_VCSL.sf2","Release Cut VCSL",std::pow(10.,3./20));
     if(g().menuItem("Upright Piano KW · CC0",{},false,true,Icon::SoundFont)) {
         const Channel upright;
-        addFactorySoundFont(upright.asset,upright.name);
+        use(upright.asset,upright.name);
     }
     g().endMenu();
+    return selected;
 }
 
 void AppShell::addFactorySoundFont(const std::string &asset, const std::string &name, double gain) {
@@ -513,6 +520,8 @@ void AppShell::channelRack() {
     std::optional<std::size_t> deleteTrack, openRoll, placePattern;
     std::optional<std::pair<std::size_t,std::size_t>> reorder;
     bool replacedAsset=false;
+    std::string replacementChannel;
+    std::filesystem::path replacementFile;
     const bool anySolo = hasChannelSolo(document_);
     std::size_t visibleIndex = 0;
     for(std::size_t i = 0; i < document_.channels.size(); ++i) {
@@ -583,11 +592,11 @@ void AppShell::channelRack() {
                 if(g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))showPanel("channel-settings",channelSettingsOpen_);
                 if(g().menuItem(L("Rename instrument track..."), {}, false, !busy, Icon::Pencil))
                     channelRenameDraft_ = ChannelRenameDraft{channel.id, channel.name};
-                if((channel.kind == "sampler" || channel.kind == "sf2") && g().menuItem(L("Replace sample..."), {}, false, !busy, Icon::Open))
-                    requestFile(FileDialogKind::AudioFile, [this, id = channel.id](const std::filesystem::path &file) {
-                        for(std::size_t c = 0; c < document_.channels.size(); ++c)
-                            if(document_.channels[c].id == id)useAsset(file, c);
-                    });
+                if(g().menuItem(L("Replace instrument..."), {}, false, !busy, Icon::Open))
+                    replacementChannel=channel.id;
+                replacementFile=factorySoundFontMenu(!busy,true);
+                if(!replacementFile.empty())replacementChannel=channel.id;
+                factoryPluginMenu(!busy,{},channel.id);
                 if(g().beginMenu(L("Move to filter group"), !busy, 210)) {
                     const auto assign = [&](const std::string &group) {
                         if(channel.rackGroup == group)return;
@@ -603,6 +612,7 @@ void AppShell::channelRack() {
                 g().menuSeparator();
                 if(g().menuItem(L("Delete instrument track"), {}, false, !busy, Icon::Trash))deleteTrack = i;
                 g().endPopup();
+                if(!replacementChannel.empty())break;
             }
         }
         std::string dragged;
@@ -685,6 +695,19 @@ void AppShell::channelRack() {
         }
     }
     if(replacedAsset){g().endScroll();g().endWindow();return;}
+    if(!replacementChannel.empty()) {
+        g().endScroll();
+        g().endWindow();
+        const auto replace=[this,id=std::move(replacementChannel)](const std::filesystem::path &file) {
+            const auto channel=std::ranges::find(document_.channels,id,&Channel::id);
+            if(channel==document_.channels.end())return;
+            if(!assetKind(file).empty())useAsset(file,std::size_t(channel-document_.channels.begin()));
+            else queuePluginImport({file,PluginDestination::Replacement,id});
+        };
+        if(replacementFile.empty())requestFile(FileDialogKind::InstrumentFile,replace);
+        else replace(replacementFile);
+        return;
+    }
     // Empty slot: click to add, drop audio to create a new channel.
     Rect instrumentSlot;
     {
@@ -1356,6 +1379,9 @@ void AppShell::channelSettings(Form &f, bool busy) {
                 return;
             }catch(const std::exception &error){status_=L(error.what());}
         }
+        if(f.button(L("Detect tempo..."), gui::ButtonStyle::Normal, 132)) startAudioTempo(sf2Path(), &channel, false);
+        f.sameLine();
+        if(f.button(L("Fit to tempo..."), gui::ButtonStyle::Normal, 132)) startAudioTempo(sf2Path(), &channel, true);
         f.checkbox(L("Follow project Tempo"),settings.tempoSync, SamplerSettings{}.tempoSync);
         if(settings.tempoSync){
             f.number(L("Source BPM"),settings.sourceBpm,20,999,.1,"%.3f",{},SamplerSettings{}.sourceBpm);

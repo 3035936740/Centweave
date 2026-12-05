@@ -17,6 +17,7 @@
 #include "project/ProjectIO.h"
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -177,15 +178,28 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
     std::string folder;
     std::getline(prefs, folder);
     std::getline(prefs, folder);
+    const auto paneWidth = [](std::string_view text) {
+        int width = 0;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, width);
+        return parsed.ec == std::errc{} && parsed.ptr == end && width >= 0 ? std::min(width, 550) : 0;
+    };
     for(std::string preference;std::getline(prefs,preference);) {
         if(preference=="note-names=sharps")flatNames_=false;
         else if(preference=="note-names=flats")flatNames_=true;
+        else if(preference=="keep-note-positions=on")keepNotePositionsOnReferenceEdit_=true;
         else if(preference=="cross-track-notes=on")rollCrossTrackNotes_=true;
         else if(preference=="cross-track-notes=off")rollCrossTrackNotes_=false;
         else if(preference=="auto-place-new-patterns=on")autoPlaceNewPatterns_=true;
         else if(preference=="auto-place-new-patterns=off")autoPlaceNewPatterns_=false;
-        else if(preference=="note-labels=on")showNoteLabels_=true;
-        else if(preference=="note-labels=off")showNoteLabels_=false;
+        else if(preference=="note-labels=on")showBlackNoteLabels_=showWhiteNoteLabels_=true;
+        else if(preference=="note-labels=off")showBlackNoteLabels_=showWhiteNoteLabels_=false;
+        else if(preference=="black-note-labels=on")showBlackNoteLabels_=true;
+        else if(preference=="black-note-labels=off")showBlackNoteLabels_=false;
+        else if(preference=="white-note-labels=on")showWhiteNoteLabels_=true;
+        else if(preference=="white-note-labels=off")showWhiteNoteLabels_=false;
+        else if(preference.starts_with("playlist-picker-width="))playlistPickerWidth_.preferred=paneWidth(std::string_view(preference).substr(22));
+        else if(preference.starts_with("roll-keyboard-width="))rollKeyboardWidth_.preferred=paneWidth(std::string_view(preference).substr(20));
         else if(preference=="midi-expression=on")midiExpressionInput_=true;
         else if(preference=="midi-expression=off")midiExpressionInput_=false;
         else if(preference.starts_with("midi-input="))midiPreferredInput_=preference.substr(11);
@@ -244,7 +258,11 @@ void AppShell::savePreferences() {
          << uiThemeChoice_ << "\n"
          << pathToUtf8(browserDirectory_) << "\n"
          << "note-names=" << (flatNames_ ? "flats" : "sharps") << "\n"
-         << "note-labels=" << (showNoteLabels_ ? "on" : "off") << "\n"
+         << "keep-note-positions=" << (keepNotePositionsOnReferenceEdit_ ? "on" : "off") << "\n"
+         << "black-note-labels=" << (showBlackNoteLabels_ ? "on" : "off") << "\n"
+         << "white-note-labels=" << (showWhiteNoteLabels_ ? "on" : "off") << "\n"
+         << "playlist-picker-width=" << playlistPickerWidth_.preferred << "\n"
+         << "roll-keyboard-width=" << rollKeyboardWidth_.preferred << "\n"
          << "cross-track-notes=" << (rollCrossTrackNotes_ ? "on" : "off") << "\n"
          << "auto-place-new-patterns=" << (autoPlaceNewPatterns_ ? "on" : "off") << "\n"
          << "midi-expression=" << (midiExpressionInput_ ? "on" : "off") << "\n"
@@ -261,8 +279,8 @@ void AppShell::setFlatNames(bool flats) {
     savePreferences();
     if(g_)g().requestRedraw();
 }
-void AppShell::setShowNoteLabels(bool visible) {
-    showNoteLabels_=visible;
+void AppShell::setShowNoteLabels(bool black, bool visible) {
+    (black ? showBlackNoteLabels_ : showWhiteNoteLabels_) = visible;
     savePreferences();
     if(g_)g().requestRedraw();
 }
@@ -489,6 +507,8 @@ void AppShell::reconcilePatternSelection(const Document &before) {
         return std::ranges::find(document_.patterns, id, &Pattern::id);
     };
     if (rollTimeRange_ && findPattern(rollTimeRange_->patternId) == document_.patterns.end()) rollTimeRange_.reset();
+    if (patternPlaybackCursor_ && findPattern(patternPlaybackCursor_->patternId) == document_.patterns.end())
+        patternPlaybackCursor_.reset();
     const auto oldIndex = std::min(patternIndex_, before.patterns.size() - 1);
     const auto &previousPattern = before.patterns[oldIndex];
     auto active = findPattern(previousPattern.id);
@@ -505,6 +525,7 @@ void AppShell::reconcilePatternSelection(const Document &before) {
         std::min(oldIndex, document_.patterns.size() - 1);
 }
 void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<ProgramRestartEdits> *restartEdits) {
+    liveBaseTempoDeadline_.reset();
     if(pendingProgramSelection_)pendingProgramSelection_->job->cancel();
     if (recorder_) { finishRecording(); return; }
     if (midiTake_) { finishMidiRecording(true); return; }
@@ -585,6 +606,7 @@ void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<P
         status_="Stopped. Space plays from the selected position.";
 }
 void AppShell::pause() {
+    liveBaseTempoDeadline_.reset();
     if (recorder_) { finishRecording(); return; }
     if (midiTake_) { finishMidiRecording(true); return; }
     if (!playing_)
@@ -982,6 +1004,7 @@ void AppShell::completeProjectAction() {
         auditionEngine_.releasePrepared();
         openingPluginEditors_.clear();
         midiInputHistory_.clear();if(!++midiInputProject_)midiInputProject_=1;document_ = std::move(next);pluginFailure_=false;
+        if(action==ProjectAction::New)resetTimeGrid();
         if (g_) g().closeAllPopups();
         channelRenameDraft_.reset();
         rackPatternNameDraft_.reset();
@@ -1016,10 +1039,12 @@ void AppShell::completeProjectAction() {
         if(auditionGraph_ && auditionGraph_->range)auditionEngine_.releasePrepared();
         preparedDocument_.reset();auditionGraph_.reset();clipSelection_.clear();rackPatternDeleteId_.clear();automationPoint_.clear();automationLaneId_.clear();tempoPoint_.clear();automationAll_=tempoAll_=false;
         playlistClipSelection_.clear();playlistSelectionBase_.clear();playlistSelecting_=false;playlistSliceStart_.reset();
+        playlistClipboard_={};
         channelIndex_ = patternIndex_ = 0;noteSelection_.clear();selected_.clear();seekBeat_ = 0;
         playbackAnchor_.reset();
+        patternPlaybackCursor_.reset();
         rollTimeRange_.reset();rollRangeButton_=-1;rollQuantizing_=false;
-        rollViewDrag_.reset();playlistViewDrag_.reset();rollKeyLabelDraft_.reset();
+        rollViewDrag_.reset();playlistViewDrag_.reset();rollKeyLabelDraft_.reset();rollKeyLabelFeedback_.reset();
         if (action == ProjectAction::New) showPlaylist();
         sfPath_ = pathToUtf8(sf2Path());
         refreshResources(true);
@@ -1178,6 +1203,13 @@ void AppShell::updatePlaybackAfterEdit(const Document &before,bool retry) {
             preparedDocument_ = std::make_shared<const Document>(document_);
         return;
     }
+    if((playing_ || rollPreview_) && !recordingOwnsTimeline() && before.bpm!=document_.bpm &&
+       onlyTempoMapChanged(before,document_)) {
+        // Changing the base BPM changes the score from beat zero, so the
+        // unchanged-prefix live publication cannot adopt it mid-song.
+        liveBaseTempoDeadline_=std::chrono::steady_clock::now()+std::chrono::milliseconds(90);
+        return;
+    }
     if(rollPreview_)stop();
     if(loopRangeActivation_ && !loopRangeActivation_->targets(document_))clearLoopRangeActivation();
     if(pluginLoopPreview_){if(playing_ || paused_)seekBeat_=playbackBeat();stop();return;}
@@ -1248,6 +1280,28 @@ void AppShell::updatePlaybackAfterEdit(const Document &before,bool retry) {
     if(keepStoppedAudioAfterEdit(before))return; // The installed score is refreshed on Play.
     if(playing_ || paused_)seekBeat_=playbackBeat();
     stop();
+}
+void AppShell::pollLiveBaseTempo() {
+    if(!liveBaseTempoDeadline_ || std::chrono::steady_clock::now()<*liveBaseTempoDeadline_)return;
+    liveBaseTempoDeadline_.reset();
+    if(recordingOwnsTimeline())return;
+    try {
+        if(rollPreview_ && auditionGraph_) {
+            const auto range=*rollPreview_;
+            Document preview=*auditionGraph_->score;
+            const auto rate=auditionDevice_ ? auditionDevice_->sampleRate() : 48000.;
+            const double beat=TempoMap(preview).beatAt(double(auditionEngine_.position())/rate);
+            const bool repeat=preview.loopRange;
+            if(!repeat && beat>=range.end)return;
+            preview.bpm=document_.bpm;
+            if(!range.wholePattern)preview.tempo=document_.tempo;
+            startRollPreview(std::move(preview),range,repeat,
+                             std::clamp(beat,range.start,std::nextafter(range.end,range.start)));
+        } else if(playing_ && renderedTimeline().bpm!=document_.bpm) {
+            seekBeat_=playbackBeat();
+            play();
+        }
+    } catch(const std::exception &error) {status_=L(error.what());}
 }
 void AppShell::changed(const Document &before) {
     syncAudioClipArrangement(before);
@@ -1763,6 +1817,7 @@ void AppShell::tick() {
         liveSourceRestartPending_=false;
     if(!planPublicationPending){queuedScoreBefore_.reset();queuedScoreAfter_.reset();}
     pollPlaybackCompilation();
+    pollLiveBaseTempo();
     if(!engine_.playbackUpdatePending() && !pendingSourceReplay_ && !timedPlayback_)sourceHandoffQueued_=false;
     auditionEngine_.mainThreadTick();
     pollKeyboardSf2();
@@ -1943,6 +1998,7 @@ void AppShell::draw(gui::Gui &gui) {
     builtinEffectsPanel();
     tuningPanel();
     tempoPanel();
+    tempoToolsPanels();
     if (extensions_ && extensions_->active()) extensions_->drawPanels(gui);
     basicSettingsPanel();
     audioSettingsPanel();

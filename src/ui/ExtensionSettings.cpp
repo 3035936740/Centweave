@@ -44,6 +44,57 @@ void AppShell::initExtensions(bool suspended) {
         reconcileDocumentEditors(before);
         changed(before);
     };
+    host.localize = [this](std::string_view key) { const std::string text(key); return std::string(L(text.c_str())); };
+    host.selectedNotes = [this] {
+        const auto &pattern = document_.patterns.at(patternIndex_);
+        const auto ids = effectiveNoteSelection();
+        const auto channel = channelIndex_ < document_.channels.size() ? document_.channels[channelIndex_].id : "";
+        Json notes = Json::array();
+        if (!ids.empty()) for (const auto &note : pattern.notes) {
+            if (note.channelId != channel || !ids.contains(note.id)) continue;
+            const auto hz = note.pitch.hz(document_.referenceHz);
+            notes.push_back({{"id", note.id}, {"beat", note.start.value()}, {"hz", hz},
+                             {"name", describePitch(hz, document_.referenceHz, flatNames_).name}});
+            if (notes.size() == 512) break;
+        }
+        return Json{{"pattern", pattern.id}, {"channel", channel}, {"notes", std::move(notes)}, {"count", ids.size()}};
+    };
+    host.retune = [this, checkEditable](const Json &batch) {
+        checkEditable();
+        const auto &pattern = document_.patterns.at(patternIndex_);
+        const auto ids = effectiveNoteSelection();
+        const auto channel = channelIndex_ < document_.channels.size() ? document_.channels[channelIndex_].id : "";
+        const auto &targets = batch.at("notes");
+        if (pattern.id != batch.at("pattern").get_ref<const std::string &>() ||
+            channel != batch.at("channel").get_ref<const std::string &>() ||
+            !targets.is_array() || targets.empty() || targets.size() > 512)
+            throw std::runtime_error("The note selection changed. Preview again.");
+        std::map<std::string, const Json *, std::less<>> proposed;
+        for (const auto &target : targets) {
+            auto id = target.at("id").get<std::string>();
+            if (!ids.contains(id) || !proposed.emplace(std::move(id), &target).second)
+                throw std::runtime_error("The note selection changed. Preview again.");
+        }
+        auto next = document_;
+        for (auto &note : next.patterns[patternIndex_].notes) {
+            const auto target = proposed.find(note.id);
+            if (target == proposed.end() || note.channelId != channel) continue;
+            const auto oldHz = note.pitch.hz(next.referenceHz);
+            const auto expected = target->second->at("from").get<double>();
+            const auto hz = target->second->at("to").get<double>();
+            if (!std::isfinite(hz) || hz <= 0 || !std::isfinite(expected) || std::abs(oldHz - expected) > oldHz * 1e-10)
+                throw std::runtime_error("The note selection changed. Preview again.");
+            if (std::abs(oldHz - hz) > oldHz * 1e-10) {
+                note.pitch.value = note.pitch.binding == PitchBinding::AbsoluteHz ? hz : std::log2(hz) - std::log2(next.referenceHz);
+                note.pitch.exactRatio.reset();
+                note.pitch.hz(next.referenceHz);
+            }
+            proposed.erase(target);
+        }
+        if (!proposed.empty()) throw std::runtime_error("The note selection changed. Preview again.");
+        auto before = std::exchange(document_, std::move(next));
+        changed(before);
+    };
     host.context = [this] {
         const bool patternPlaying = rollPreview_ && rollPreview_->wholePattern && auditionGraph_;
         const auto &timeline = patternPlaying ? *auditionGraph_->score : (playing_ || paused_ ? renderedTimeline() : document_);
@@ -98,7 +149,7 @@ void AppShell::initExtensions(bool suspended) {
         return std::max(engine_.busPeak(bus), auditionEngine_.busPeak(bus));
     };
     try {
-        extensions_ = std::make_unique<extensions::WorkspaceExtensions>(user_, std::move(host), suspended);
+        extensions_ = std::make_unique<extensions::WorkspaceExtensions>(user_, std::move(host), suspended, base_ / "resources/extensions");
     } catch (const std::exception &e) {
         extensionMessage_ = e.what();
     }
@@ -144,13 +195,29 @@ void AppShell::drawExtensionSettings(Form &form) {
     form.popDisabled();
     if (extensions_->installing()) form.dim(L("Unpacking extension..."));
     if (extensions_->suspended()) form.warning(L("Extensions are suspended for this session."));
+    const auto removed = extensions_->removedOfficial();
+    if (!removed.empty() && form.beginCombo(L("Restore official extension"), L("Select an extension..."))) {
+        std::string restore;
+        for (const auto &[id, name] : removed) {
+            gui::Gui::Scope scope(g(), id);
+            if (form.option(L(name.c_str()), false)) restore = id;
+        }
+        form.endCombo();
+        if (!restore.empty()) {
+            try {
+                extensions_->restoreOfficial(restore);
+                extensionMessage_ = L("Official extension restored.");
+            } catch (const std::exception &e) { extensionMessage_ = extensionError(e.what()); }
+        }
+    }
     if (!extensionMessage_.empty()) form.wrapped(extensionMessage_);
     form.separator();
     const auto items = extensions_->list();
     if (items.empty()) form.dim(L("No workspace extensions installed."));
     for (const auto &item : items) {
         gui::Gui::Scope scope(g(), item.id);
-        form.heading(item.name);
+        form.heading(item.bundled ? L(item.name.c_str()) : item.name);
+        if (item.bundled) form.dim(L("Official add-on"));
         form.dim(item.id + (item.version.empty() ? "" : "  ·  " + item.version));
         using Status = extensions::ExtensionStatus;
         const char *status = "Extension disabled";
@@ -172,18 +239,39 @@ void AppShell::drawExtensionSettings(Form &form) {
             if (form.button(L("Remove extension..."))) extensionRemoveId_ = item.id;
             if (!item.error.empty()) form.warning(extensionError(item.error));
             if (!item.log.empty() && form.button(L("Show crash log in folder"))) revealInFileManager(item.log);
-            if (extensionRemoveId_ == item.id) {
-                form.wrapped(L("Remove this installed extension?"));
-                if (form.button(L("Remove extension"), gui::ButtonStyle::Danger)) {
-                    extensions_->remove(item.id);
-                    extensionRemoveId_.clear();
-                    extensionMessage_ = L("Extension removed.");
-                }
-                form.sameLine();
-                if (form.button(L("Cancel"))) extensionRemoveId_.clear();
-            }
         } catch (const std::exception &e) { extensionMessage_ = L(e.what()); }
         form.separator();
     }
+    if (extensionRemoveId_.empty()) return;
+    const auto item = std::ranges::find(items, extensionRemoveId_, &extensions::ExtensionInfo::id);
+    if (item == items.end()) { extensionRemoveId_.clear(); return; }
+    bool open = true, remove = false;
+    if (g().beginModal("remove-workspace-extension", L("Remove this installed extension?"), 392, 148, &open)) {
+        auto &ui = g();
+        const auto &theme = ui.theme();
+        const auto content = ui.windowContent().shrink(14, 12);
+        const auto footer = content.takeBottom(27);
+        const auto name = content.takeTop(24);
+        ui.label(name, item->bundled ? L(item->name.c_str()) : item->name, theme.textBright, theme.fontSize + 2);
+        ui.textWrapped(content.takeTop(std::max(0.f, footer.y - content.y - 9)).cutTop(28),
+                       L(item->bundled ? "You can restore this official extension from settings." :
+                                         "The installed files will be deleted."), theme.textDim);
+        ui.dl().hline(footer.x, footer.right(), footer.y - 8, theme.separator);
+
+        const auto *removeLabel = L("Remove extension");
+        const float buttonWidth = std::min((footer.w - 8) * .5f,
+            std::max(108.f, std::ceil(ui.font().measure(removeLabel, theme.fontSize)) + 24));
+        gui::Row buttons(footer, 8);
+        if (ui.button(L("Cancel"), buttons.fromRight(buttonWidth))) open = false;
+        remove = open && ui.button(removeLabel, buttons.fromRight(buttonWidth), gui::ButtonStyle::Danger);
+    }
+    g().endModal();
+    if (remove) {
+        try {
+            extensions_->remove(extensionRemoveId_);
+            extensionMessage_ = L("Extension removed.");
+        } catch (const std::exception &e) { extensionMessage_ = extensionError(e.what()); }
+    }
+    if (remove || !open) extensionRemoveId_.clear();
 }
 } // namespace cw

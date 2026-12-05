@@ -192,6 +192,7 @@ set(CW_UI_SOURCES src/ui/AudioCompPanel.cpp src/ui/AppShell.cpp src/ui/Workspace
 add_executable(Centweave src/app/Main.cpp src/app/UiTests.cpp src/app/PresentationProbe.cpp ${CW_UI_SOURCES} src/platform/MiniaudioBackend.cpp ${CW_PLATFORM_APP_SOURCES})
 target_compile_definitions(Centweave PRIVATE "CW_APP_VERSION=\"${PROJECT_VERSION}\"")
 target_sources(Centweave PRIVATE src/ui/StorageSettings.cpp src/ui/LanguageSettings.cpp src/ui/ThemePack.cpp src/ui/ThemeSettings.cpp)
+target_sources(Centweave PRIVATE src/ui/TempoTools.cpp)
 target_sources(Centweave PRIVATE src/extensions/ExtensionPackage.cpp src/extensions/LuaExtension.cpp src/extensions/WorkspaceExtensions.cpp src/extensions/ExtensionJournal.cpp src/ui/ExtensionSettings.cpp)
 target_link_libraries(Centweave PRIVATE centweave_lua archive_static)
 target_compile_definitions(Centweave PRIVATE LIBARCHIVE_STATIC)

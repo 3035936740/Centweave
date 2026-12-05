@@ -29,7 +29,7 @@ struct UiSmoke {
     SDL_SharedObject *routingModule=nullptr;
     unsigned (*routingControl)(unsigned)=nullptr;
     static void largeRoll(AppShell &app,bool cache=true,bool mixer=false){
-        app.rollPitchCache_=cache;app.showNoteLabels_=true;
+        app.rollPitchCache_=cache;app.showBlackNoteLabels_=app.showWhiteNoteLabels_=true;
         app.stop();app.document_=demoDocument();app.playlistVisible_=false;app.mixerVisible_=mixer;app.automationVisible_=false;
         app.lowMidi_=36;app.highMidi_=84;app.beatWidth_=50;app.channelIndex_=0;app.frequency_=false;app.firstBeat_=0;
         auto &notes=app.document_.patterns[0].notes;notes.clear();notes.reserve(100000);

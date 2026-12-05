@@ -111,6 +111,11 @@ struct Vst3OutputIdentity {
     bool main=false;
     auto operator<=>(const Vst3OutputIdentity &) const=default;
 };
+struct InstrumentKeyLabel {
+    std::string name;
+    bool hidePitchName = false;
+    bool operator==(const InstrumentKeyLabel &) const = default;
+};
 struct Channel {
     static constexpr auto defaultPianoName = "FM Electric Piano";
     static constexpr auto defaultPianoAsset = "resources/soundfonts/FM-Electric-Piano.sf2";
@@ -133,7 +138,7 @@ struct Channel {
     std::string rackGroup;
     static constexpr int firstRollKey = 12, lastRollKey = 143;
     static constexpr std::size_t maxKeyLabelBytes = 256;
-    std::map<int, std::string> keyLabels;
+    std::map<int, InstrumentKeyLabel> keyLabels;
     static bool validKeyLabel(std::string_view label) noexcept;
     bool operator==(const Channel &) const = default;
 };
@@ -421,7 +426,7 @@ struct Document {
     double bpm = defaultBpm, referenceHz = defaultReferenceHz, masterGain = defaultMasterGain;
     int edo = 12;
     TuningScale tuning;
-    bool timeSnap = true, pitchSnap = false;
+    bool timeSnap = true, pitchSnap = true;
     bool explicitPitchSnapTuning = false;
     bool loopRange = false;
     Beat loopStart, loopEnd{8};

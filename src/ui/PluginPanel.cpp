@@ -224,7 +224,7 @@ void AppShell::pollPluginProgramSelection(){
         else{pendingProgramSelection_->job->cancel();pendingProgramSelection_->cancelling=true;}
     }}
 }
-void AppShell::factoryPluginMenu(bool enabled, std::optional<std::size_t> bus) {
+void AppShell::factoryPluginMenu(bool enabled, std::optional<std::size_t> bus, std::string_view replacement) {
     if(factoryPluginPlatform.empty())return;
     struct Preset {
         const char *name, *file;
@@ -243,12 +243,13 @@ void AppShell::factoryPluginMenu(bool enabled, std::optional<std::size_t> bus) {
         if(std::filesystem::exists(base_/factoryPluginDirectory/preset.file,error))
             available.push_back(&preset);
     }
-    if(available.empty() || (!bus && !g().beginMenu(L("Preset plugins"),enabled,218)))return;
+    if(available.empty() || (!bus && !g().beginMenu(L(replacement.empty()?"Preset plugins":"Replace with preset plugin"),enabled,235)))return;
     for(const auto *preset:available) {
         if(g().menuItem(preset->name,{},false,enabled,gui::Icon::Plugin)) {
             try {
                 queuePluginImport({base_/factoryPluginDirectory/preset->file,
-                    bus?PluginDestination::Effect:PluginDestination::Instrument,{},bus.value_or(0)});
+                    bus?PluginDestination::Effect:(replacement.empty()?PluginDestination::Instrument:PluginDestination::Replacement),
+                    std::string(replacement),bus.value_or(0)});
             } catch(const std::exception &e) {status_=e.what();}
         }
     }

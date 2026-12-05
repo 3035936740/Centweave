@@ -11,8 +11,18 @@ public:
     ~LuaExtension();
     LuaExtension(const LuaExtension &) = delete;
     void load();
-    struct Command { std::string id, title, menu; int callback; };
-    struct Panel { std::string id, title; int callback; gui::Rect rect; bool open = false, placed = false; };
+    struct Command {
+        std::string id, title, menu;
+        int callback;
+        gui::Icon icon = gui::Icon::None;
+    };
+    struct Panel {
+        std::string id, title;
+        int callback;
+        gui::Rect rect;
+        gui::Icon icon = gui::Icon::None;
+        bool open = false, placed = false, raise = false;
+    };
     struct Surface { std::string name; bool replace; int callback; };
     std::vector<Command> commands;
     std::vector<Panel> panels;

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
 #include "core/AutomationEdit.h"
+#include "core/NoteCurveEdit.h"
 #include "core/ArrangementRows.h"
 #include "core/Paths.h"
 #include <functional>
@@ -185,7 +186,20 @@ void AppShell::automationValueEditPanel() {
     if(!automationValueDraft_)return;
     auto &draft = *automationValueDraft_;
     double *target = nullptr;
-    if(draft.lane.empty()) {
+    if(draft.noteCurveAt) {
+        const auto pattern = std::ranges::find(document_.patterns, draft.lane, &Pattern::id);
+        if(pattern != document_.patterns.end()) {
+            const auto note = std::ranges::find(pattern->notes, draft.point, &Note::id);
+            if(note != pattern->notes.end())
+                visitNoteCurve(*note, draft.noteCurveVolume ? NoteCurveType::Volume : NoteCurveType::Pitch, [&](auto &curve) {
+                    const auto point = std::ranges::find_if(curve, [&](const auto &entry) {return entry.at == *draft.noteCurveAt;});
+                    if(point == curve.end())return false;
+                    if constexpr(requires {point->cents;})target = &point->cents;
+                    else target = &point->value;
+                    return true;
+                });
+        }
+    } else if(draft.lane.empty()) {
         const auto point = std::ranges::find(document_.tempo, draft.point, &TempoPoint::id);
         if(point != document_.tempo.end())target = &point->bpm;
     } else {
@@ -205,7 +219,7 @@ void AppShell::automationValueEditPanel() {
         const auto area = g().windowContent().shrink(12);
         gui::Row field(area.takeTop(24));
         g().label(field.next(100), draft.unit);
-        if(draft.focus) {g().focus(g().id("value"));draft.focus = false;}
+        if(draft.focus) {g().focusSelectAll(g().id("value"));draft.focus = false;}
         const bool enter = g().keyDownAny(gui::Key::Enter);
         g().textField("value", field.rest(), draft.text, {}, open, true);
         if(g().keyDownAny(gui::Key::Escape))open = false;
@@ -223,6 +237,7 @@ void AppShell::automationValueEditPanel() {
         applied = open && valid && (confirmed || (enter && !draft.focus));
     }
     g().endModal();
+    if(draft.noteCurveVolume)value /= 100.;
     if(applied && *target != value) {
         auto before = document_;
         *target = value;

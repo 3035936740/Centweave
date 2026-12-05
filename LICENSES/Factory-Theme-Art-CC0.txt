@@ -11,8 +11,10 @@ Centweave converted, resized and toned the source textures in PNG format.
 The cover and brass highlights are original Centweave procedural artwork.
 
 Frutiger Aero
-Sky, clouds, hills, sun rays, lake reflections, soap bubbles, glass highlights and cover are original Centweave procedural artwork.
-Style reference: https://github.com/3035936740/memos-plus
+The meadow, skyline, sky, clouds, soap bubbles, glass highlights and cover are original Centweave procedural artwork.
+Style reference: https://cari.institute/aesthetics/frutiger-aero
+Historical context: https://uwaterloo.ca/computer-museum/exhibits/frutiger-aero-future-2000s
+Bubble motion reference: https://linusheidfeld.com/project/frutiger-aero
 
 The art is provided under CC0-1.0. Theme generation code retains the repository MIT license.
 

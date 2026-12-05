@@ -11,37 +11,52 @@
 
 namespace cw::extensions {
 namespace fs = std::filesystem;
-WorkspaceExtensions::WorkspaceExtensions(fs::path user, Host host, bool suspended)
+WorkspaceExtensions::WorkspaceExtensions(fs::path user, Host host, bool suspended, fs::path bundled)
     : directory_(user / "extensions"), state_(user / "extension-state"), logs_(user / "logs"),
-      host_(std::move(host)), suspended_(suspended), journal_(std::make_unique<ExtensionJournal>(state_ / ".running")) {
+      bundled_(std::move(bundled)), host_(std::move(host)), suspended_(suspended),
+      journal_(std::make_unique<ExtensionJournal>(state_ / ".running")) {
     reload();
 }
 WorkspaceExtensions::~WorkspaceExtensions() = default;
 void WorkspaceExtensions::reload() {
     journal_->recover([this](auto id, auto phase, auto callback, auto error) {
-        if (validId(id) && fs::is_directory(directory_ / id) && !fs::exists(state_ / id / "crashed.json"))
+        if (validId(id) && (fs::is_directory(directory_ / id) || (!bundled_.empty() && fs::is_directory(bundled_ / id))) &&
+            !fs::exists(state_ / id / "crashed.json"))
             saveFault(id, phase, callback, error);
     });
     order_.clear();
     pending_.clear();
     calls_.clear();
     slots_.clear();
+    removedOfficial_.clear();
     fs::create_directories(directory_);
-    for (const auto &entry : fs::directory_iterator(directory_)) {
-        const auto id = pathToUtf8(entry.path().filename());
-        if (!validId(id) || !fs::is_directory(entry.symlink_status())) continue;
-        auto &slot = slots_[id];
-        slot.path = entry.path();
-        slot.manifest.id = slot.manifest.name = id;
-        try {
-            auto manifest = readManifest(entry.path());
-            if (manifest.id != id) throw std::runtime_error("Extension ID must match the installed directory.");
-            slot.manifest = std::move(manifest);
-        } catch (const std::exception &e) { slot.error = e.what(); }
-        slot.fault = readFault(id);
-        slot.enabled = !slot.fault && !fs::exists(state_ / id / "disabled");
-    }
+    const auto scan = [&](const fs::path &source, bool bundled) {
+        for (const auto &entry : fs::directory_iterator(source)) {
+            const auto id = pathToUtf8(entry.path().filename());
+            if (!validId(id) || !fs::is_directory(entry.symlink_status()) || slots_.contains(id)) continue;
+            auto slot = readSlot(entry.path(), id, bundled);
+            if (bundled && fs::exists(state_ / id / "official-removed"))
+                removedOfficial_.emplace(id, slot.manifest.name);
+            else slots_.emplace(id, std::move(slot));
+        }
+    };
+    if (!bundled_.empty() && fs::is_directory(bundled_)) scan(bundled_, true);
+    scan(directory_, false);
     resolve();
+}
+WorkspaceExtensions::Slot WorkspaceExtensions::readSlot(const fs::path &path, const std::string &id, bool bundled) const {
+    Slot slot;
+    slot.bundled = bundled;
+    slot.path = path;
+    slot.manifest.id = slot.manifest.name = id;
+    try {
+        auto manifest = readManifest(path);
+        if (manifest.id != id) throw std::runtime_error("Extension ID must match the installed directory.");
+        slot.manifest = std::move(manifest);
+    } catch (const std::exception &e) { slot.error = e.what(); }
+    slot.fault = readFault(id);
+    slot.enabled = !slot.fault && !fs::exists(state_ / id / "disabled");
+    return slot;
 }
 void WorkspaceExtensions::resolve() {
     order_.clear();
@@ -114,7 +129,7 @@ std::vector<ExtensionInfo> WorkspaceExtensions::list() const {
                 }
             }
         }
-        result.push_back({id, slot.manifest.name, slot.manifest.version, std::move(error), std::move(log), slot.enabled, status});
+        result.push_back({id, slot.manifest.name, slot.manifest.version, std::move(error), std::move(log), slot.enabled, status, slot.bundled});
     }
     return result;
 }
@@ -150,15 +165,39 @@ void WorkspaceExtensions::enable(const std::string &id, bool enabled) {
 }
 void WorkspaceExtensions::remove(const std::string &id) {
     auto &slot = slots_.at(id);
-    const auto removed = directory_.parent_path() / (".cwv-removed-" + newId());
-    fs::rename(slot.path, removed);
+    const bool bundled = slot.bundled;
+    fs::path removed;
+    if (bundled) {
+        const auto marker = state_ / id / "official-removed";
+        if (!fs::exists(marker)) writeManagedPack(marker, "", "Could not save the extension setting.");
+        removedOfficial_.insert_or_assign(id, slot.manifest.name);
+    } else {
+        removed = directory_.parent_path() / (".cwv-removed-" + newId());
+        fs::rename(slot.path, removed);
+    }
     order_.clear();
     pending_.clear();
     slots_.erase(id);
     resolve();
-    fs::remove_all(removed);
-    fs::remove(state_ / id / "disabled");
-    fs::remove(state_ / id / "crashed.json");
+    if (!bundled) {
+        fs::remove_all(removed);
+        fs::remove(state_ / id / "disabled");
+        fs::remove(state_ / id / "crashed.json");
+    }
+}
+std::vector<std::pair<std::string, std::string>> WorkspaceExtensions::removedOfficial() const {
+    std::vector<std::pair<std::string, std::string>> result;
+    for (const auto &[id, name] : removedOfficial_)
+        if (!slots_.contains(id)) result.emplace_back(id, name);
+    return result;
+}
+void WorkspaceExtensions::restoreOfficial(const std::string &id) {
+    if (!removedOfficial_.contains(id) || slots_.contains(id)) return;
+    auto slot = readSlot(bundled_ / id, id, true);
+    fs::remove(state_ / id / "official-removed");
+    slots_.emplace(id, std::move(slot));
+    removedOfficial_.erase(id);
+    resolve();
 }
 std::optional<WorkspaceExtensions::Fault> WorkspaceExtensions::readFault(const std::string &id) const {
     const auto file = state_ / id / "crashed.json";
@@ -250,7 +289,9 @@ void WorkspaceExtensions::drawMenu(gui::Gui &gui, std::string_view key) {
         for (const auto &command : vm.commands) if (command.menu == key) {
             if (first) { gui.menuSeparator(); first = false; }
             gui::Gui::Scope item(gui, command.id);
-            if (gui.menuItem(command.title) && calls_.size() < 1024) queueCommand(vm, command.id);
+            if (gui.menuItem(slot->bundled ? host_.localize(command.title) : command.title, {}, false, true, command.icon) &&
+                calls_.size() < 1024)
+                queueCommand(vm, command.id);
         }
     }
 }
@@ -284,7 +325,9 @@ void WorkspaceExtensions::drawPanels(gui::Gui &gui) {
                 panel.rect = gui.screen().centered(panel.rect.w, panel.rect.h);
                 panel.placed = true;
             }
-            if (gui.beginWindow(key, panel.title, panel.rect, &panel.open))
+            if (std::exchange(panel.raise, false)) gui.bringToFront(key);
+            if (gui.beginWindow(key, slot->bundled ? host_.localize(panel.title) : panel.title,
+                                panel.rect, &panel.open, gui::WindowNone, panel.icon))
                 invoke(*slot, "panel", key, panel.callback, nullptr, &gui, gui.windowContent());
             gui.endWindow();
             if (!slot->enabled) break;

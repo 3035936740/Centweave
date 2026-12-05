@@ -105,7 +105,8 @@ std::filesystem::path AppShell::defaultDialogDirectory(FileDialogKind kind) cons
     case FileDialogKind::ExportMidi:
     case FileDialogKind::SysExSave:return storageDirectory(StorageLocation::Exports);
     case FileDialogKind::SpectralWav:return storageDirectory(StorageLocation::Media);
-    case FileDialogKind::AudioFile:return storageDirectory(StorageLocation::Samples);
+    case FileDialogKind::AudioFile:
+    case FileDialogKind::InstrumentFile:return storageDirectory(StorageLocation::Samples);
     case FileDialogKind::PluginFile:return storageDirectory(StorageLocation::Plugins);
     case FileDialogKind::RasterToneBank:
     case FileDialogKind::RasterSfx:
