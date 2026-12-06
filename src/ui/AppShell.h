@@ -92,7 +92,10 @@ class AppShell {
     PanelWindow playlistWin_, rollWin_{{}, false}, rackWin_, mixerWin_;
     gui::Rect workspace_{}, lastWorkspace_{};
     bool browserVisible_ = true;
-    float browserWidth_ = 240, browserResizeStart_ = 240, rackScroll_ = 0, mixerScroll_ = 0;
+    static constexpr float defaultBrowserWidth_ = 170.f;
+    bool resetWindowLayout_ = false;
+    float browserWidth_ = defaultBrowserWidth_, browserResizeStart_ = defaultBrowserWidth_;
+    float rackScroll_ = 0, mixerScroll_ = 0;
     struct SidePaneWidth {
         int preferred = 0;
         float widthAtPress = 0;
@@ -124,6 +127,9 @@ class AppShell {
     float mixerSplitGrab_ = 0;
     bool previewCulling_ = true; // Diagnostic comparison with the uncropped preview.
     NoteTimeIndex rollTimeIndex_;
+    NoteTimeIndex rollPlaybackIndex_;
+    std::weak_ptr<const Document> rollPlaybackScore_;
+    std::string rollPlaybackPatternId_;
     std::unordered_map<std::string,NoteTimeIndex> rollCrossTrackIndices_;
     bool rollCrossTrackNotes_ = true;
     NotePreviewGeometry rackPreviewGeometry_;
@@ -142,7 +148,11 @@ class AppShell {
     void togglePanel(std::string_view key,bool &open);
     void menuBar(gui::Rect r);
     void toolbar(gui::Rect r);
-    static constexpr float compactToolbarWidth_=1408.f, performancePanelWidth_=168.f;
+    static constexpr float compactToolbarWidth_=1436.f, performancePanelWidth_=168.f;
+    enum class PlaybackScroll { Off, Page, Continuous };
+    PlaybackScroll playbackScroll_ = PlaybackScroll::Off;
+    float playlistScrollAnchor_ = 0.f, rollScrollAnchor_ = 0.f;
+    void followPlaybackCursor(float &firstBeat, gui::Rect grid, float beatWidth, double cursor, float anchor);
     void drawAudioPerformance(gui::Rect);
     std::array<float,48> audioLoadHistory_{};
     std::size_t audioLoadHistoryNext_=0, audioLoadHistorySize_=0;
@@ -380,8 +390,9 @@ class AppShell {
     bool midiRouteChanging_=false;
     void releaseMidiNotes(bool resetControllers=false);
     bool hasPluginInputHistory(const Channel &);
-    void primeMidiControls(AudioEngine &,std::size_t); // Device must be stopped.
-    void prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2 = {});
+    void primeMidiControls(AudioEngine &,std::size_t,std::unique_ptr<IInstrument> prepared = {}); // Device must be stopped.
+    void prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2 = {},
+                                 std::span<InitialGraphPlugin> sources = {},std::unique_ptr<IInstrument> midiSeed = {});
     bool auditionGraphMatches(double rate,std::uint32_t bridge,const std::filesystem::path &worker) const;
     std::optional<std::size_t> reusableKeyboardChannel(double rate,std::uint32_t bridge,const std::filesystem::path &worker) const;
     void pollKeyboardSf2();
@@ -517,12 +528,27 @@ class AppShell {
     void prepareMainAudio(double rate,std::uint32_t bridgeFrames,InitialGraphPlugin initial = {},
                           std::span<InitialGraphPlugin> projectSources = {});
     bool prepareStoppedMainAudio(double rate,std::uint32_t bridgeFrames);
+    struct PreparedProjectPlugin {
+        std::string id;
+        std::filesystem::path path;
+        std::string state;
+        int index=0;
+        std::unique_ptr<PluginWorkerAudioClient::Standby> playback,midi;
+        std::optional<std::string> inputOrigin;
+        void load(const std::filesystem::path &,double,const std::atomic<bool> &,bool captureOrigin,bool preloadMidi);
+        InitialGraphPlugin takePlayback(const std::filesystem::path &,double,std::uint32_t);
+        InitialGraphPlugin takeMidi(const std::filesystem::path &,double,std::uint32_t);
+    };
     struct ProjectAudioLoad {
         std::shared_ptr<const Document> project;
         struct Source { const Channel *channel; const PluginSlot *effect; };
         std::vector<Source> sources;
         std::vector<InitialGraphPlugin> loaded;
         std::future<std::unique_ptr<IInstrument>> builtin;
+        std::future<PreparedProjectPlugin> isolated;
+        std::future<std::vector<PreparedProjectPlugin>> keyboard;
+        std::shared_ptr<std::atomic<bool>> cancel=std::make_shared<std::atomic<bool>>(false);
+        InitialGraphPlugin midiSeed;
         std::filesystem::path worker;
         double rate;
         std::uint32_t bridge;
@@ -607,6 +633,7 @@ class AppShell {
     std::optional<RollKeyLabelFeedback> rollKeyLabelFeedback_;
     void rollKeyLabelPanel();
     int rollControlLane_ = 0;
+    bool canEditNotePan(std::size_t channel);
     struct RollCurveDrag { std::size_t index; std::string noteId; Beat at; };
     std::optional<RollCurveDrag> rollCurveDrag_;
     struct RollVelocityRamp {
@@ -614,6 +641,9 @@ class AppShell {
         double beat, value;
         std::vector<std::size_t> edited;
         int button = 1;
+        int lane = 0;
+        std::optional<std::pair<std::size_t, std::size_t>> knot;
+        bool moved = false;
     };
     std::optional<RollVelocityRamp> rollVelocityRamp_;
     bool rollRightAudition_=false;
@@ -652,10 +682,12 @@ class AppShell {
     bool rollPitchLocked_ = false, rollIgnoreInitialShift_ = false;
     float dragX_ = 0, dragY_ = 0, dragPitchViewOffset_ = 0;
     float rollDragScrollVelocity_ = 0;
-    gui::Vec2 rollPanSpeed_{};
+    float rollRulerScrollVelocity_ = 0;
+    gui::Vec2 rollPanSpeed_{}, rollArrowSpeed_{};
     double rollDragScrollTime_ = 0;
     float lowMidi_ = 59.5f, highMidi_ = 76.5f, beatWidth_ = 100, firstBeat_ = 0;
     float playlistBeatWidth_ = 36, playlistFirstBeat_ = 0, playlistRowHeight_ = 46;
+    static constexpr float playlistMinBeatWidth = 4, playlistMaxBeatWidth = 360;
     unsigned rollNoteColor_ = 0;
     enum class RollTool {Draw, Paint, Delete, Select, Slice, Mute};
     RollTool rollTool_ = RollTool::Draw;
@@ -690,6 +722,7 @@ class AppShell {
     void markerMeterFields(Form &, int &numerator, int &denominator, bool &customNumerator, bool &customDenominator);
     std::optional<double> playbackAnchor_;
     void setPlaybackCursor(double);
+    double playbackCursorLimit() const;
     void stopAtPlaybackAnchor();
     void rememberStoppedPlayback(std::uint64_t frame,double rate,const Document &rendered);
     void saveProjectAs();
@@ -880,7 +913,7 @@ class AppShell {
     void restoreHistory(bool redo, std::size_t steps=1);
     enum class StopReason { Normal, PluginRestart };
     void stop(std::uint64_t *stoppedFrame=nullptr, StopReason reason=StopReason::Normal,
-              std::vector<ProgramRestartEdits> *restartEdits=nullptr);
+              std::vector<ProgramRestartEdits> *restartEdits=nullptr, bool keepPreparedMidi=false);
     void play(int countInBars=0,std::span<const ProgramRestartEdits> restartEdits={});
     void pause();
     void toggleTransport();
@@ -983,6 +1016,20 @@ class AppShell {
     double tempoEdit_ = 120, tempoEditBeat_ = 0;
     void automationPanel(gui::Rect area);
     void tempoAutomationCanvas(gui::Rect area, bool floating = false);
+    struct AutomationGraphView {
+        std::string laneId;
+        std::optional<std::pair<double, double>> values;
+        std::optional<float> beatWidth;
+        float firstBeat = 0;
+        gui::Vec2 panSpeed{}, arrowSpeed{};
+        double panTime = 0;
+    };
+    AutomationGraphView automationGraphView_, floatingTempoGraphView_;
+    gui::Id automationPanWidget_ = 0;
+    gui::Vec2 automationEdgeVelocity_{};
+    double automationViewTime_ = 0;
+    void updateAutomationGraphView(AutomationGraphView &, gui::Id, gui::Rect, float &firstBeat, float &beatWidth,
+                                   double &low, double &high, double minValue, double maxValue, bool editable);
     bool automationDeleteKey(bool focused, bool hasPoints, bool hasSelection, bool &all, std::string &point);
     bool automationKeyboardFocus_ = false, automationAll_ = false, tempoAll_ = false;
     std::string tempoPoint_, automationLaneId_;
@@ -1033,6 +1080,8 @@ class AppShell {
     void ensureAutomation(std::string owner, std::string key, double value, std::string name = {});
     void linkAutomationToPattern(AutomationLane &lane);
     std::pair<Beat, Beat> automationRange() const;
+    std::optional<Beat> automationEditBeat(double beat, double minimum = 0., double maximum = 1000000.) const;
+    void drawAutomationTimeGrid(gui::Rect plot, double firstBeat, float beatWidth, bool barLabels = false);
     std::string mixerAutomationLane_;
     struct AutomationClipDrag { std::string laneId; float pointerX; double start; };
     std::optional<AutomationClipDrag> automationClipDrag_;
@@ -1065,9 +1114,11 @@ class AppShell {
     void importAudioClips(std::span<const std::filesystem::path>, double, double sourceOffsetSeconds=0,
                           bool recordedTake=false);
     double playlistBeatAt(float x, std::optional<bool> bypassSnap = {}) const;
-    void playlistSlice(gui::Rect grid,float rowHeight,int firstRow,int rowCount,bool enabled);
+    void playlistSlice(gui::Rect grid,float rowHeight,float trackOffset,int rowCount,bool enabled);
     std::optional<gui::Vec2> playlistSliceStart_;
     double snapPlaylistBeat(double beat, bool bypass) const;
+    double playlistBarEnd(const MeterPosition &) const;
+    std::pair<double, double> playlistSnapNeighbors(double beat) const;
     void finishPlaylistRangeDrag();
     void finishPlaylistClipDrag();
     void deletePlaylistClips(const std::unordered_set<std::string> &ids);
@@ -1084,6 +1135,7 @@ class AppShell {
     std::optional<LoopRangeActivation> loopRangeActivation_;
     void clearLoopRangeActivation();
     void toggleLoop();
+    void setMetronomeEnabled(bool enabled);
     struct PlaylistLoopRange {Beat start,end;};
     double rangeAnchor_ = 0;
     PlaylistLoopRange rangeDraft_;
@@ -1096,7 +1148,7 @@ class AppShell {
     void recordingLoopRangeControls(Form &);
     bool playlistVisible_ = true;
     std::size_t patternIndex_ = 0;
-    int trackOffset_ = 0;
+    float trackOffset_ = 0; // Fractional tracks keep vertical scrolling continuous at any zoom.
     std::string clipSelection_;
     bool partPropertiesOpen_ = false;
     RollTool playlistTool_ = RollTool::Draw;
@@ -1105,11 +1157,10 @@ class AppShell {
     bool playlistDragCloned_ = false;
     bool playlistCtrlBoxClick_ = false;
     gui::Vec2 playlistDragOrigin_{}, playlistPaintAt_{}, playlistSelectOrigin_{};
-    float playlistSelectionScrollSpeed_ = 0, playlistSelectionScrollPixels_ = 0;
+    float playlistSelectionScrollSpeed_ = 0;
     double playlistDragOriginBeat_ = 0;
     float playlistDragScrollVelocity_ = 0;
-    gui::Vec2 playlistPanSpeed_{};
-    float playlistPanTrackPixels_ = 0;
+    gui::Vec2 playlistPanSpeed_{}, playlistArrowSpeed_{};
     double playlistDragScrollTime_ = 0;
     bool playlistOwnsClipDrop_ = false;
     double playlistBrushStart_ = 0, playlistBrushSize_ = 4;

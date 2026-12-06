@@ -34,6 +34,8 @@ void drawIcon(DrawList &dl, Icon icon, Rect box, Rgba color) {
     switch(icon) {
     case Icon::None: break;
     case Icon::Play: g.tri(4, 2.5f, 13.5f, 8, 4, 13.5f);break;
+    case Icon::AutoScroll:
+        g.line(2.5f, 8, 12, 8, 1.6f);g.poly({{9, 4}, {13, 8}, {9, 12}}, 1.6f);break;
     case Icon::Pause: g.round(3.5f, 2.5f, 3.2f, 11, .6f);g.round(9.3f, 2.5f, 3.2f, 11, .6f);break;
     case Icon::Stop: g.round(3, 3, 10, 10, 1);break;
     case Icon::Record: g.disc(8, 8, 5.2f);break;

@@ -150,13 +150,13 @@ void DrawList::roundFill(Rect r, float radius, Rgba c) {
     if(!alpha(c) || r.empty())return;
     auto cmd = base(DrawCmd::RoundFill, r);cmd.p0 = radius;cmd.c0 = c;push(cmd);
 }
-void DrawList::roundGradient(Rect r, float radius, Rgba top, Rgba bottom) {
+void DrawList::roundGradient(Rect r, float radius, Rgba top, Rgba bottom, float upperLeftCut) {
     if(r.empty())return;
-    auto cmd = base(DrawCmd::RoundGradient, r);cmd.p0 = radius;cmd.c0 = top;cmd.c1 = bottom;push(cmd);
+    auto cmd = base(DrawCmd::RoundGradient, r);cmd.p0 = radius;cmd.p2 = upperLeftCut;cmd.c0 = top;cmd.c1 = bottom;push(cmd);
 }
-void DrawList::roundStroke(Rect r, float radius, Rgba c, float width) {
+void DrawList::roundStroke(Rect r, float radius, Rgba c, float width, float upperLeftCut) {
     if(!alpha(c) || r.empty())return;
-    auto cmd = base(DrawCmd::RoundStroke, r);cmd.p0 = radius;cmd.p1 = width;cmd.c0 = c;push(cmd);
+    auto cmd = base(DrawCmd::RoundStroke, r);cmd.p0 = radius;cmd.p1 = width;cmd.p2 = upperLeftCut;cmd.c0 = c;push(cmd);
 }
 void DrawList::stroke(Rect r, Rgba c, float width) {
     fill({r.x, r.y, r.w, width}, c);
@@ -418,14 +418,16 @@ void Renderer::strokeRound(Rect r, float radius, float width, Rgba c, const Rect
         ringAt(r0, b.x1);
     }
 }
-void Renderer::fillStrokeRound(Rect r,float radius,float width,Rgba top,Rgba bottom,Rgba border,const Rect &clip) {
+void Renderer::fillStrokeRound(Rect r,float radius,float width,Rgba top,Rgba bottom,Rgba border,
+                               const Rect &clip,float upperLeftCut) {
     radius=std::clamp(radius,0.f,std::min(r.w,r.h)*.5f);
-    if(radius<.5f){fillGradient(r,top,bottom,clip);strokeRound(r,radius,width,border,clip);return;}
+    const float cut=std::clamp(upperLeftCut,0.f,std::min(r.w,r.h));
+    if(radius<.5f && cut==0){fillGradient(r,top,bottom,clip);strokeRound(r,radius,width,border,clip);return;}
     const auto b=bounds(r,clip);if(b.x0>=b.x1 || b.y0>=b.y1)return;
     // Piano-roll notes have integer Y/height/radius/stroke. Their exact
     // coverage repeats across pitch rows; retain X to preserve float rounding.
     // Other geometry retains the reference kernel. Bounded GUI-thread cache.
-    if(optimized_ && std::abs(r.x)<100000 && std::abs(r.y)<100000 && r.w<=128 && r.h<=64 &&
+    if(optimized_ && cut==0 && std::abs(r.x)<100000 && std::abs(r.y)<100000 && r.w<=128 && r.h<=64 &&
        r.y==std::floor(r.y) && r.h==std::floor(r.h) && radius==std::floor(radius) && width==std::floor(width)){
         const int x0=int(std::floor(r.x)),y0=int(r.y),w=int(std::ceil(r.right()))-x0,h=int(r.h);
         if(w>0 && h>0 && w*h<=1024){
@@ -495,9 +497,19 @@ void Renderer::fillStrokeRound(Rect r,float radius,float width,Rgba top,Rgba bot
             const int left=int(std::ceil(r.x+width))+1,right=int(std::floor(r.right()-width))-1;
             if(right>left){edgeFirst=std::clamp(left,b.x0,b.x1);edgeLast=std::clamp(right,b.x0,b.x1);}
         }
+        const float cutEdgeX=r.x+cut-(py-r.y);
+        if (cut>0) {
+            // Leave the diagonal and its stroke to the exact coverage loop.
+            const int safeSpan=int(std::ceil(cutEdgeX + (width + .5f) * 1.41421356f));
+            fillFirst=std::max(fillFirst,std::min(safeSpan,b.x1));
+            edgeFirst=std::max(edgeFirst,std::min(safeSpan,b.x1));
+        }
         const int first=std::max(fillFirst,edgeFirst),last=std::min(fillLast,edgeLast);
         auto exact=[&](int from,int to){for(int x=from;x<to;++x){
-            const float d=roundDistance(x+.5f,py,r,radius),coverage=clamp01(.5f-d);
+            const float px=x+.5f;
+            float d=roundDistance(px,py,r,radius);
+            if(cut>0)d=std::max(d,(cutEdgeX-px)*.70710678f);
+            const float coverage=clamp01(.5f-d);
             const auto edge=x>=edgeFirst && x<edgeLast?constantEdge:weight(border,coverage-clamp01(.5f-d-width));
             if(edge>=256)row[x]=0xff000000u|border;
             else {plot(row[x],color,weight(color,x>=fillFirst && x<fillLast?1.f:coverage));plot(row[x],border,edge);}
@@ -775,14 +787,14 @@ void Renderer::blurBackdrop(const BackdropBlur &effect, float scale) {
 
 bool canFuseRoundCommands(const DrawCmd &fill,const DrawCmd &edge){
     return (fill.type==DrawCmd::RoundGradient || fill.type==DrawCmd::RoundFill) && edge.type==DrawCmd::RoundStroke &&
-        edge.rect==fill.rect && edge.clip==fill.clip && edge.p0==fill.p0;
+        edge.rect==fill.rect && edge.clip==fill.clip && edge.p0==fill.p0 && edge.p2==fill.p2;
 }
 DrawCmd scaleDrawCommand(DrawCmd cmd,float scale){
     cmd.rect={cmd.rect.x*scale,cmd.rect.y*scale,cmd.rect.w*scale,cmd.rect.h*scale};
     cmd.clip={cmd.clip.x*scale,cmd.clip.y*scale,cmd.clip.w*scale,cmd.clip.h*scale};
     switch(cmd.type){
-    case DrawCmd::RoundFill: case DrawCmd::RoundGradient: cmd.p0*=scale;break;
-    case DrawCmd::RoundStroke: cmd.p0*=scale;cmd.p1*=scale;break;
+    case DrawCmd::RoundFill: case DrawCmd::RoundGradient: cmd.p0*=scale;cmd.p2*=scale;break;
+    case DrawCmd::RoundStroke: cmd.p0*=scale;cmd.p1*=scale;cmd.p2*=scale;break;
     case DrawCmd::Line: cmd.p0*=scale;cmd.p1*=scale;cmd.p2*=scale;cmd.p3*=scale;cmd.p4*=scale;break;
     case DrawCmd::Polyline: cmd.p4*=scale;break;
     case DrawCmd::Circle: case DrawCmd::Ring: case DrawCmd::Arc: cmd.p0*=scale;cmd.p1*=scale;cmd.p2*=scale;cmd.p4*=scale;break;
@@ -807,8 +819,8 @@ void Renderer::render(const DrawList &list, float scale,const PreparedText *layo
         if(optimized_ && index+1<commands.size()){
             const auto &edge=prepared?geometry->commands[index+1].draw:commands[index+1];
             if(prepared?geometry->commands[index].fuseNext:canFuseRoundCommands(cmd,edge)){
-                if(prepared)fillStrokeRound(cmd.rect,cmd.p0,edge.p1,cmd.c0,cmd.type==DrawCmd::RoundFill?cmd.c0:cmd.c1,edge.c0,cmd.clip);
-                else fillStrokeRound(rect(cmd.rect),cmd.p0*scale,edge.p1*scale,cmd.c0,cmd.type==DrawCmd::RoundFill?cmd.c0:cmd.c1,edge.c0,rect(cmd.clip));
+                if(prepared)fillStrokeRound(cmd.rect,cmd.p0,edge.p1,cmd.c0,cmd.type==DrawCmd::RoundFill?cmd.c0:cmd.c1,edge.c0,cmd.clip,cmd.p2);
+                else fillStrokeRound(rect(cmd.rect),cmd.p0*scale,edge.p1*scale,cmd.c0,cmd.type==DrawCmd::RoundFill?cmd.c0:cmd.c1,edge.c0,rect(cmd.clip),cmd.p2*scale);
                 ++index;continue;
             }
         }
@@ -817,8 +829,14 @@ void Renderer::render(const DrawList &list, float scale,const PreparedText *layo
         case DrawCmd::Fill: fillGradient(cmd.rect, cmd.c0, cmd.c0, cmd.clip);break;
         case DrawCmd::Gradient: fillGradient(cmd.rect, cmd.c0, cmd.c1, cmd.clip);break;
         case DrawCmd::RoundFill: fillRound(cmd.rect, cmd.p0, cmd.c0, cmd.c0, cmd.clip);break;
-        case DrawCmd::RoundGradient: fillRound(cmd.rect, cmd.p0, cmd.c0, cmd.c1, cmd.clip);break;
-        case DrawCmd::RoundStroke: strokeRound(cmd.rect, cmd.p0, cmd.p1, cmd.c0, cmd.clip);break;
+        case DrawCmd::RoundGradient:
+            if (cmd.p2>0) fillStrokeRound(cmd.rect,cmd.p0,0,cmd.c0,cmd.c1,0,cmd.clip,cmd.p2);
+            else fillRound(cmd.rect,cmd.p0,cmd.c0,cmd.c1,cmd.clip);
+            break;
+        case DrawCmd::RoundStroke:
+            if (cmd.p2>0) fillStrokeRound(cmd.rect,cmd.p0,cmd.p1,0,0,cmd.c0,cmd.clip,cmd.p2);
+            else strokeRound(cmd.rect,cmd.p0,cmd.p1,cmd.c0,cmd.clip);
+            break;
         case DrawCmd::Line: line({cmd.p0, cmd.p1}, {cmd.p2, cmd.p3}, cmd.p4, cmd.c0, cmd.clip);break;
         case DrawCmd::Polyline:
             for(std::uint32_t i = 1; i < cmd.count; ++i)line(point(points[cmd.offset + i - 1]), point(points[cmd.offset + i]), cmd.p4, cmd.c0, cmd.clip);

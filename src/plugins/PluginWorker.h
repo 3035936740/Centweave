@@ -22,6 +22,8 @@ class PluginWorkerAudioClient {
         bool available() const noexcept { return bool(impl_); }
         // Prepare a fresh child off the GUI thread, then transfer it to the control owner.
         void loadForInsert(const std::filesystem::path &plugin,double rate,const std::atomic<bool> &cancel);
+        void loadPlugin(const std::filesystem::path &plugin,double rate,int index,const std::string &state,
+                        const std::atomic<bool> &cancel,std::string *inputOrigin=nullptr);
         // Submit a small VST3 state to this child. The control owner still
         // constructs its client from the completed reply.
         bool beginVst3Load(const std::filesystem::path &plugin,double rate,int index,const std::string &state);
@@ -100,6 +102,7 @@ class PluginWorkerAudioClient {
     bool supportsMpeMasterExpression(bool brightness) const;
     bool supportsPressure() const;
     bool supportsBrightness() const;
+    bool supportsNotePan() const;
     bool midiMetadataValid() const; // Persistent gate until exclusive refresh/state restore.
     std::optional<MpeOutputConfig> mpeOutputConfiguration() const;
     bool configureMpeOutput(MpeOutputConfig);

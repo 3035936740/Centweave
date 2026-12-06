@@ -90,6 +90,7 @@ public:
     // requires group quiescence; envelope reclaim requires an ownership ack.
     // prepareReceiver reads only immutable group metadata and may overlap audio.
     explicit PluginProgramVoices(std::vector<Receiver>,std::optional<std::uint32_t> fixedLatency={});
+    explicit PluginProgramVoices(const IInstrument &prototype,std::optional<std::uint32_t> fixedLatency);
     PluginProgramVoices(const PluginProgramVoices &)=delete;
     PluginProgramVoices &operator=(const PluginProgramVoices &)=delete;
     std::uint32_t latencyFrames() const noexcept{return latency_;}

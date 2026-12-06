@@ -38,6 +38,7 @@ struct LivePluginProgramInput::Impl {
     std::array<std::array<std::uint32_t,2>,16> pedalParameters{};
     std::array<std::array<std::uint32_t,128>,16> mappedParameterIds{};bool mapped=false;
     std::unique_ptr<PluginProgramVoices> bank;
+    std::unique_ptr<IInstrument> seed;
     std::array<Slot,capacity> slots;
     std::array<unsigned,16> current{},admitted{}; // Pending input destination and last admitted receiver, respectively.
     std::array<Claim,256> claims{};
@@ -56,11 +57,12 @@ struct LivePluginProgramInput::Impl {
         // Such an output cannot carry independent logical source CC on the
         // same physical zone. Prepare private origins before audio attaches.
         sourceScoped=!source->midiNoteChannelMask() && source->supportsLivePitch();
-        for(const auto &p:source->parameters())if(p.id!=UINT32_MAX && parameterCount<parameterIds.size() && source->supportsParameterAutomation(p.id))parameterIds[parameterCount++]=p.id;
+        for(const auto &p:source->parameterSnapshot())if(p.id!=UINT32_MAX && parameterCount<parameterIds.size() && source->supportsParameterAutomation(p.id))parameterIds[parameterCount++]=p.id;
         std::sort(parameterIds.begin(),parameterIds.begin()+parameterCount);
         for(auto &p:pedalParameters)p.fill(UINT32_MAX);
         if(auto mapping=source->midiParameterMap()){mapped=true;for(unsigned ch=0;ch<16;++ch){pedalParameters[ch]={(*mapping)[ch][64].id,(*mapping)[ch][66].id};for(unsigned cc=0;cc<128;++cc)mappedParameterIds[ch][cc]=(*mapping)[ch][cc].id;}}
-        std::vector<PluginProgramVoices::Receiver> seed;seed.push_back({1,std::move(source)});bank=std::make_unique<PluginProgramVoices>(std::move(seed),fixedLatency);bank->retire(1);current.fill(capacity);admitted.fill(capacity);history.reserve(4096);inputOrders.reserve(4096);
+        bank=std::make_unique<PluginProgramVoices>(*source,fixedLatency);
+        seed=std::move(source);current.fill(capacity);admitted.fill(capacity);history.reserve(4096);inputOrders.reserve(4096);
     }
     void control()const{if(std::this_thread::get_id()!=owner)throw std::logic_error("Live Program input requires its control owner");}
     void fail(const char *text){reason=text;error.store(true,std::memory_order_release);}
@@ -122,9 +124,12 @@ void LivePluginProgramInput::prime(const PluginInputContinuation &snapshot,std::
         if(s.sourceScoped || plan.selectedProgram)config.projectMidiSource=slot.channel;
         slot.owned=std::make_unique<Epoch>(*s.bank,std::move(config),Epoch::Request{{slot.key,1},{0,slot.channel<16?slot.channel:0},{},frame});
         histories.push_back(pluginInputReceiverHistory(snapshot,plan));
-        if(!slot.owned->start(histories.back()))throw std::runtime_error(slot.owned->status().reason);
+        const bool ready=plans.size()==1 && slot.channel==16 && !s.config.projectMidiSource && histories.back().empty();
+        if(!(ready?slot.owned->startPrepared(std::move(s.seed)):slot.owned->start(histories.back())))
+            throw std::runtime_error(slot.owned->status().reason);
         for(unsigned ch=0;ch<16;++ch)if(plan.channels&(1u<<ch))s.current[ch]=unsigned(i);
     }
+    s.seed.reset();
     for(bool waiting=true;waiting;){waiting=false;
         for(std::size_t i=0;i<plans.size();++i){auto &slot=s.slots[i];if(slot.state.load(std::memory_order_relaxed)==Impl::Published)continue;
             slot.owned->pump();const auto status=slot.owned->status();
@@ -151,20 +156,8 @@ void LivePluginProgramInput::prime(const PluginInputContinuation &snapshot,std::
     if(snapshot.pedals)for(unsigned ch=0;ch<16;++ch)if(snapshot.pedals->channels&(1u<<ch)){s.damper[ch]=snapshot.pedals->damper[ch];s.sostenuto[ch]=snapshot.pedals->sostenuto[ch];}
 }
 void LivePluginProgramInput::prime(std::uint64_t frame){
-    auto &s=*impl_;s.control();if(s.serial!=1 || s.closed)throw std::logic_error("Live Program baseline can only be primed once before input");
-    if(s.sourceScoped){PluginInputContinuation initial;initial.origin=s.config.origin;prime(initial,frame);return;}
-    auto &slot=s.slots[0];slot.channel=16;slot.key=++s.serial;slot.frame=frame;slot.selected=true;
-    auto config=s.config;config.receiverKey=slot.key;
-    slot.owned=std::make_unique<Epoch>(*s.bank,std::move(config),Epoch::Request{{slot.key,1},{0,0},{},frame});
-    if(!slot.owned->start({}))throw std::runtime_error(slot.owned->status().reason);
-    for(;;){slot.owned->pump();const auto status=slot.owned->status();
-        if(status.preparation==Epoch::Preparation::Submitted)break;
-        if(status.preparation==Epoch::Preparation::Failed || status.preparation==Epoch::Preparation::Cancelled)throw std::runtime_error(status.reason.empty()?"Restored input baseline preparation failed":status.reason);std::this_thread::yield();
-    }
-    s.current.fill(0);slot.state.store(Impl::Published,std::memory_order_release);
-    // Initial handoff while the device is stopped: no notes or DSP are run on
-    // this control owner. The ready baseline transfers to audio before restart.
-    process(frame);slot.owned->pump();if(slot.owned->playbackPhase()!=Epoch::Playback::Playing)throw std::runtime_error("Restored input baseline admission failed");
+    PluginInputContinuation initial;initial.origin=impl_->config.origin;
+    prime(initial,frame);
 }
 void LivePluginProgramInput::invalidateHistory(const char *reason){
     auto &s=*impl_;s.control();if(s.reason.empty())s.reason=reason?reason:"Plugin input history incomplete";

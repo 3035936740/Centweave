@@ -37,6 +37,7 @@ class Sf2Instrument final : public IInstrument {
         float onsetCoarse=0,onsetFine=0;
         int onsetVoiceCount=0;
         double noteVolume=1.;
+        double notePan=0.;
     };
     struct Controller {MidiControlAddress address{};std::uint64_t generation=0;bool active=false;int bank=0,program=0;std::int64_t pressureReset=INT64_MIN,brightnessReset=INT64_MIN;int masterPressure=-1,masterBrightness=-1;};
     struct PendingRestore {Slot restored;const Slot *from=nullptr;Sf2Instrument *source=nullptr;std::size_t sourceChannel=0,channel=0,replacedChannel=SIZE_MAX;bool fadeRequested=false,historicalTail=false;};
@@ -211,6 +212,8 @@ class Sf2Instrument final : public IInstrument {
     bool setBrightness(std::uint64_t,double) override;
     void setNoteVolume(std::uint64_t,double) override;
     void applyNoteVolume(std::size_t) noexcept;
+    void setNotePan(std::uint64_t,double) override;
+    void applyNotePan(std::size_t) noexcept;
     bool isNoteHeld(std::uint64_t) const override;
     void noteOff(std::uint64_t id) override;
     void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override;

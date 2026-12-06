@@ -42,8 +42,11 @@ Sf2ClipHistory compileSf2ClipHistory(const Document &d,const std::string &clipId
         // A sub-sample key can still be held by a pedal. Preserve its On/Off
         // pair even when both round to one sample; the boundary order decides.
         prefixIds.insert(id);const auto end=std::max(start+1,std::min(naturalEnd,result.audibleStart+1));
-        const auto history=compilePitchHistory(n,p.tempo,d.referenceHz,rate,noteOrigin,start,end,0,work,cancel,masters.at(channelId,n.midiChannel),referenceCurve);
-        PlaybackEvent on{result.toReplay(start),id,0,n.velocity,true,channel};on.midi={controlled.contains(n.midiChannel)?scope:UINT64_MAX,n.midiChannel};on.midiProgram=programs.at(channelId,n);on.playback={scope,0,start,n.start.value(),true};history.assign(on,rate,result.frameBias);addNote(on,n.start.value());
+        const auto *noteReferenceCurve = (clip.audioSource || pattern.audioClip) &&
+            n.pitch.binding == PitchBinding::AbsoluteHz ? nullptr : referenceCurve;
+        const auto history = compilePitchHistory(n, p.tempo, d.referenceHz, rate, noteOrigin, start, end,
+            0, work, cancel, masters.at(channelId, n.midiChannel), noteReferenceCurve);
+        PlaybackEvent on{result.toReplay(start),id,0,n.velocity,true,channel};on.pan=n.pan;on.midi={controlled.contains(n.midiChannel)?scope:UINT64_MAX,n.midiChannel};on.midiProgram=programs.at(channelId,n);on.playback={scope,0,start,n.start.value(),true};history.assign(on,rate,result.frameBias);addNote(on,n.start.value());
         if(naturalEnd<=result.audibleStart){auto off=on;off.frame=result.toReplay(naturalEnd);off.on=false;history.assign(off,rate,result.frameBias);addNote(off,std::min(n.start.value()+n.duration.value(),offset+window));}
         appendNoteExpressions(p.events,n.pressureCurve,1,0,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true);
         appendNoteExpressions(p.events,n.brightnessCurve,2,64./127,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true);

@@ -708,12 +708,13 @@ class Vst3Instrument final : public IInstrument {
         NoteExpressionTypeID type = kInvalidTypeID;
         double minimum = 0, maximum = 1;
         bool onsetOnly = false;
+        int32 stepCount = 0;
     };
     struct ChannelNoteExpressions {
-        NoteExpressionRoute pressure, brightness, tuning;
+        NoteExpressionRoute pressure, brightness, tuning, pan;
     };
     std::array<ChannelNoteExpressions, 16> noteExpressions_{};
-    bool pressure_ = false, brightness_ = false;
+    bool pressure_ = false, brightness_ = false, notePan_ = false;
 
     bool noteExpressionMappingValid() const noexcept {
         return !(metadataReasons_.load(std::memory_order_acquire) & kNoteExpressionChanged);
@@ -727,6 +728,15 @@ class Vst3Instrument final : public IInstrument {
         if (voice == voices_.end())
             return false;
         const auto &target = noteExpressions_[voice->channel].*route;
+        if (target.type == kInvalidTypeID) return false;
+        if (target.onsetOnly) {
+            const auto pending = std::span(events_.values).first(std::size_t(events_.count));
+            if (std::ranges::none_of(pending, [&](const Event &event) {
+                return event.type == Event::kNoteOnEvent && event.noteOn.noteId == voice->noteId;
+            })) return false;
+        }
+        if (target.stepCount > 0)
+            value = std::round(value * target.stepCount) / target.stepCount;
         Event event{};
         event.type = Event::kNoteExpressionValueEvent;
         event.noteExpressionValue = {
@@ -910,7 +920,7 @@ class Vst3Instrument final : public IInstrument {
         boundAudioChannels_=std::size_t(offset);
     }
     void scanNoteExpression() {
-        expression_ = pressure_ = brightness_ = false;
+        expression_ = pressure_ = brightness_ = notePan_ = false;
         noteExpressions_ = {};
         INoteExpressionController *expression = nullptr;
         if (!controller_ ||
@@ -933,7 +943,7 @@ class Vst3Instrument final : public IInstrument {
             const auto midiChannel = static_cast<int16>(channel);
             const bool mapped = physical &&
                 physical->getPhysicalUIMapping(0, midiChannel, mappingList) == kResultOk;
-            NoteExpressionRoute pressure, brightness, slide, tuning;
+            NoteExpressionRoute pressure, brightness, slide, tuning, pan;
             const int32 count = expression->getNoteExpressionCount(0, midiChannel);
             for (int32 i = 0; i < count; ++i) {
                 NoteExpressionTypeInfo info{};
@@ -943,6 +953,11 @@ class Vst3Instrument final : public IInstrument {
                 const bool scalarType = info.typeId <= kBrightnessTypeID ||
                     (info.typeId >= kCustomStart && info.typeId <= kCustomEnd);
                 const bool onsetOnly=(info.flags & NoteExpressionTypeInfo::kIsOneShot)!=0;
+                if (info.typeId == kPanTypeID) {
+                    if (desc.stepCount >= 0 && std::isfinite(desc.minimum) && std::isfinite(desc.maximum) &&
+                        desc.minimum >= 0 && desc.maximum <= 1 && desc.minimum < desc.maximum)
+                        pan = {info.typeId, desc.minimum, desc.maximum, onsetOnly, desc.stepCount};
+                }
                 if (!scalarType || (onsetOnly && info.typeId != kTuningTypeID) || desc.stepCount != 0 ||
                     !std::isfinite(desc.minimum) || !std::isfinite(desc.maximum) ||
                     desc.minimum < 0 || desc.maximum > 1 || desc.minimum >= desc.maximum)
@@ -961,8 +976,9 @@ class Vst3Instrument final : public IInstrument {
             }
             if (brightness.type == kInvalidTypeID || brightness.type == pressure.type)
                 brightness = slide.type == pressure.type ? NoteExpressionRoute{} : slide;
-            noteExpressions_[channel] = {pressure, brightness, tuning};
+            noteExpressions_[channel] = {pressure, brightness, tuning, pan};
             expression_ |= tuning.type != kInvalidTypeID && !tuning.onsetOnly;
+            notePan_ |= pan.type != kInvalidTypeID;
             pressure_ &= pressure.type != kInvalidTypeID;
             brightness_ &= brightness.type != kInvalidTypeID;
         }
@@ -1438,6 +1454,10 @@ class Vst3Instrument final : public IInstrument {
     bool supportsLivePitch() const override{return expression_;}
     bool supportsPressure() const override { return pressure_; }
     bool supportsBrightness() const override { return brightness_; }
+    bool supportsNotePan() const override {return notePan_ && noteExpressionMappingValid();}
+    void setNotePan(std::uint64_t id, double pan) override {
+        if (supportsNotePan()) sendNoteExpression(id, (pan + 1.) * .5, &ChannelNoteExpressions::pan);
+    }
     bool setPressure(std::uint64_t id, double value) override {
         return pressure_ && sendNoteExpression(id, value, &ChannelNoteExpressions::pressure);
     }
@@ -2633,6 +2653,17 @@ public:
         preparedMidiMappingRevision_.store(mappingRevision,std::memory_order_release);
         programsInvalid_.store(false,std::memory_order_release);
         stateRestoreFault_=false;commandFlushFault_.store(false,std::memory_order_release);
+        if (sixSines121_ && controller_) {
+            // The wrapped processor can stay silent after restoring an
+            // unchanged patch. Resend its saved output gain to latch the DSP
+            // state, including an intentional zero gain.
+            constexpr ParamID outputGain = 556;
+            const bool wasDirty = stateDirty_.load(std::memory_order_relaxed);
+            if (applyProjectParameter(outputGain, controller_->getParamNormalized(outputGain))) {
+                flushRestoredParameterEdits();
+                stateDirty_.store(wasDirty, std::memory_order_relaxed);
+            }
+        }
     }
     void hideEditor() override{editor_.hide();}
     bool showEditor() override {

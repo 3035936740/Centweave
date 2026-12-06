@@ -621,6 +621,10 @@ bool Gui::beginModal(std::string_view key, std::string_view title, float w, floa
     if(open && !*open)return false;
     const bool opening = !l.visibleLastFrame && l.frame != frame_;
     if (opening) {
+        closeAllPopups();
+        // A popup may already have drawn before the modal opened this frame.
+        for (auto &layer : layers_)
+            if (layer->kind == Layer::Popup && layer->frame == frame_) layer->frame = 0;
         nextTooltip_.clear();
         if (focused_ && textFocusModal_ != mid) unfocus();
     }

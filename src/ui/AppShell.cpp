@@ -449,6 +449,7 @@ void AppShell::dropFiles(std::span<const gui::FileDrop> drops) {
     }
 }
 AppShell::~AppShell() {
+    if(projectAudioLoad_)projectAudioLoad_->cancel->store(true,std::memory_order_release);
     cancelPluginImports();
     midiInputHistoryEnabled_=false;
     if(compCancel_)compCancel_->store(true);if(compWaveCancel_)compWaveCancel_->store(true);
@@ -524,7 +525,8 @@ void AppShell::reconcilePatternSelection(const Document &before) {
     patternIndex_ = active != document_.patterns.end() ? std::size_t(active - document_.patterns.begin()) :
         std::min(oldIndex, document_.patterns.size() - 1);
 }
-void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<ProgramRestartEdits> *restartEdits) {
+void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<ProgramRestartEdits> *restartEdits,
+                    bool keepPreparedMidi) {
     liveBaseTempoDeadline_.reset();
     if(pendingProgramSelection_)pendingProgramSelection_->job->cancel();
     if (recorder_) { finishRecording(); return; }
@@ -547,6 +549,7 @@ void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<P
     if(timedPlayback_){engine_.mainThreadTick();settleTimedPlayback(false);}
     keyboardOff();
     rollPreview_.reset();
+    auditionEngine_.setMetronome(false);
     auditioning_ = false;
     auditionChannel_.clear();
     auditionChannelIndex_=0;
@@ -596,7 +599,25 @@ void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<P
     sourceHandoffQueued_=false;
     if(stoppedFrame)*stoppedFrame=engine_.position();
     if(restartEdits)*restartEdits=engine_.captureProgramRestartEdits();
-    engine_.reset();
+    if(keepPreparedMidi && preparedDocument_ && *preparedDocument_==document_ &&
+       engine_.pluginInputPrimed(channelIndex_)){
+        const auto &source=document_.channels[channelIndex_];
+        const auto generation=midiControlInput_.generation();
+        const auto prepared=engine_.capturePluginInputContinuation(channelIndex_);
+        const auto saved=midiInputHistory_.get(source,base_,generation);
+        const auto pristine=[](const PluginInputContinuation &input){
+            const auto hasValue=[](const auto &values){
+                return std::ranges::any_of(values,[](const auto &value){return bool(value);});
+            };
+            return !input.failed && !input.collapsedDevicePrefix && input.controls.empty() &&
+                input.rejectedDeviceControls.empty() && (!input.pedals || !input.pedals->channels) &&
+                !hasValue(input.masterPitch) && !hasValue(input.masterPressure) && !hasValue(input.masterBrightness);
+        };
+        keepPreparedMidi=prepared.deviceSession==generation && pristine(prepared) &&
+            pluginInputDeviceHistory(midiControlInput_,midiInputOwner(source.id)).empty() &&
+            (!saved || (saved->origin==prepared.origin && pristine(*saved)));
+    }else keepPreparedMidi=false;
+    if(!keepPreparedMidi)engine_.reset();
     preserveRetiredSourceStates();
     playing_ = false;inputRunning_=false;
     // Stop is also used internally by save/import/error recovery. Replace only
@@ -760,6 +781,35 @@ bool AppShell::beginAddedAudioLoad() {
     return projectAudioLoad_.has_value();
 }
 
+void AppShell::PreparedProjectPlugin::load(const std::filesystem::path &worker,double rate,
+                                            const std::atomic<bool> &cancel,bool captureOrigin,bool preloadMidi){
+    const bool savedOrigin=captureOrigin && pluginStateHasParameterSnapshot(state);
+    const auto loadMidi=[&](const std::string &origin) -> std::unique_ptr<PluginWorkerAudioClient::Standby>{
+        try{
+            auto receiver=std::make_unique<PluginWorkerAudioClient::Standby>(worker);
+            receiver->loadPlugin(path,rate,index,origin,cancel);
+            return receiver;
+        }catch(const std::exception &){return {};}
+    };
+    // Both receivers restore the same authoritative project snapshot. A fresh
+    // plugin without saved state needs a captured baseline before it can be cloned.
+    std::future<std::unique_ptr<PluginWorkerAudioClient::Standby>> savedMidi;
+    if(preloadMidi && savedOrigin)
+        savedMidi=std::async(std::launch::async,[&]{return loadMidi(state);});
+    playback=std::make_unique<PluginWorkerAudioClient::Standby>(worker);
+    playback->loadPlugin(path,rate,index,state,cancel,captureOrigin && !savedOrigin?&inputOrigin.emplace():nullptr);
+    if(savedOrigin)inputOrigin=state;
+    if(preloadMidi)midi=savedMidi.valid()?savedMidi.get():loadMidi(*inputOrigin);
+}
+InitialGraphPlugin AppShell::PreparedProjectPlugin::takePlayback(const std::filesystem::path &worker,double rate,
+                                                                std::uint32_t bridge){
+    return {id,makeRemotePlugin(worker,path,rate,index,state,bridge,playback.get()),std::move(inputOrigin)};
+}
+InitialGraphPlugin AppShell::PreparedProjectPlugin::takeMidi(const std::filesystem::path &worker,double rate,
+                                                            std::uint32_t bridge){
+    if(!midi)return {};
+    return {id,makeRemotePlugin(worker,path,rate,index,*inputOrigin,bridge,midi.get())};
+}
 void AppShell::beginProjectAudioLoad(bool addition) {
     addedAudioPending_ = false;
     if(!device_)return;
@@ -778,6 +828,29 @@ void AppShell::beginProjectAudioLoad(bool addition) {
     if(addition)load.initial = std::move(addedAudioPlugin_);
     else addedAudioPlugin_ = {};
     load.loaded.reserve(load.sources.size());
+    if(midiInput_ && !midiHistoryQuarantined_ && !load.worker.empty() && channelIndex_<load.project->channels.size()){
+        const auto &channel=load.project->channels[channelIndex_];
+        if((channel.kind=="clap" || channel.kind=="vst3") && !hasPluginInputHistory(channel)){
+            try{
+                if(!auditionDevice_)auditionDevice_=std::make_unique<MiniaudioBackend>(auditionEngine_,audioSettings_);
+                load.keyboard=std::async(std::launch::async,[project=load.project,selected=channelIndex_,worker=load.worker,
+                                                              root=base_,rate=auditionDevice_->sampleRate(),cancel=load.cancel]{
+                    const auto &source=project->channels[selected];
+                    const auto atRoot=[&](const std::string &asset){
+                        auto path=pathFromUtf8(asset);return path.is_relative()?root/path:path;
+                    };
+                    std::vector<PreparedProjectPlugin> plugins;
+                    plugins.push_back({source.id,atRoot(source.asset),source.pluginState,source.preset});
+                    plugins.back().load(worker,rate,*cancel,true,true);
+                    for(const auto &bus:project->mixer)for(const auto &effect:bus.effects)if(effect.enabled){
+                        plugins.push_back({effect.id,atRoot(effect.asset),effect.state,effect.index});
+                        plugins.back().load(worker,rate,*cancel,false,false);
+                    }
+                    return plugins;
+                });
+            }catch(const std::exception &error){midiError_=error.what();}
+        }
+    }
     projectAudioLoad_.emplace(std::move(load));
 }
 void AppShell::pollProjectAudioLoad() {
@@ -786,10 +859,39 @@ void AppShell::pollProjectAudioLoad() {
     std::string name;
     try {
         if(load.loaded.size()==load.sources.size()){
+            if(load.keyboard.valid() && load.keyboard.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
             engine_.setLoop(loop_);
             openingPluginEditors_.clear();
             prepareMainAudio(load.rate,load.bridge,{},load.loaded);
             engine_.prepareInputOrigins();
+            if(midiInput_ && channelIndex_<document_.channels.size()){
+                const auto &kind=document_.channels[channelIndex_].kind;
+                if(kind=="clap" || kind=="vst3"){
+                    // The stopped graph can prepare the live receiver before
+                    // playback. Play reuses it for the same MIDI device epoch.
+                    try{
+                        auto seed=load.midiSeed.id==document_.channels[channelIndex_].id?
+                            std::move(load.midiSeed.source):nullptr;
+                        primeMidiControls(engine_,channelIndex_,std::move(seed));
+                    }
+                    catch(const std::exception &error){midiError_=error.what();}
+                }
+            }
+            if(load.keyboard.valid()){
+                try{
+                    auto plugins=load.keyboard.get();
+                    if(midiInput_ && auditionDevice_ && channelIndex_<document_.channels.size() &&
+                       plugins.front().id==document_.channels[channelIndex_].id){
+                        const auto rate=auditionDevice_->sampleRate();
+                        const auto bridge=auditionDevice_->pluginBridgeFrames();
+                        auto midi=plugins.front().takeMidi(load.worker,rate,bridge);
+                        std::vector<InitialGraphPlugin> sources;
+                        sources.reserve(plugins.size());
+                        for(auto &plugin:plugins)sources.push_back(plugin.takePlayback(load.worker,rate,bridge));
+                        prepareKeyboardAudition({},sources,std::move(midi.source));
+                    }
+                }catch(const std::exception &error){midiError_=error.what();}
+            }
             projectAudioLoad_.reset();
             status_="Project audio ready.";
             if(g_)g().requestRedraw();
@@ -816,12 +918,30 @@ void AppShell::pollProjectAudioLoad() {
             if(path.is_relative())path=base_/path;
             const auto &state=channel?channel->pluginState:effect->state;
             const int index=channel?channel->preset:effect->index;
-            // Native plugin instances belong to the UI owner, including isolated clients.
-            source=load.worker.empty()?makePlugin(path,load.rate,index,state):
-                                        makeRemotePlugin(load.worker,path,load.rate,index,state,load.bridge);
+            if(load.worker.empty())source=makePlugin(path,load.rate,index,state);
+            else{
+                if(!load.isolated.valid()){
+                    const bool preloadMidi=channel && midiInput_ && !midiHistoryQuarantined_ &&
+                        channelIndex_<load.project->channels.size() && channel==&load.project->channels[channelIndex_] &&
+                        !hasPluginInputHistory(*channel);
+                    load.isolated=std::async(std::launch::async,[worker=load.worker,rate=load.rate,cancel=load.cancel,
+                                                              id,path,index,state,instrument=bool(channel),preloadMidi]{
+                        PreparedProjectPlugin result{id,path,state,index};
+                        result.load(worker,rate,*cancel,instrument,preloadMidi);
+                        return result;
+                    });
+                    return;
+                }
+                if(load.isolated.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+                auto isolated=load.isolated.get();
+                if(channel && isolated.midi)load.midiSeed=isolated.takeMidi(load.worker,load.rate,load.bridge);
+                load.loaded.push_back(isolated.takePlayback(load.worker,load.rate,load.bridge));
+                return;
+            }
         }
         load.loaded.push_back({id,std::move(source)});
     }catch(const std::exception &error){
+        load.cancel->store(true,std::memory_order_release);
         projectAudioLoad_.reset();
         preparedDocument_.reset();
         engine_.releasePrepared();
@@ -899,14 +1019,21 @@ void AppShell::play(int countInBars,std::span<const ProgramRestartEdits> restart
     const bool resetByStop = !recorder_ && !midiTake_;
     // Space has already reset the transport on Stop. Keep that graph and seek
     // it directly unless a take, preview, or pending edit still needs settling.
-    const bool alreadyStopped=preparedDocument_ && engine_.position()==0 &&
-        !playing_ && !paused_ && !enginePreviewing_ && !auditioning_ && !rollPreview_ &&
-        !recorder_ && !midiTake_ && !pluginTake_ && !midiInput_ && !inputSession_ &&
+    const bool idleMain=preparedDocument_ && engine_.position()==0 &&
+        !playing_ && !paused_ && !enginePreviewing_ && !rollPreview_ &&
+        !recorder_ && !midiTake_ && !pluginTake_ && !inputSession_ &&
         !pendingProgramSelection_ && !playbackCompileTicket_ && !playbackReady_ &&
         !pendingSourceReplay_ && !timedPlayback_ && !engine_.playbackUpdatePending() &&
         !engine_.effectReplacementPending() && !engine_.programOriginRestartPending() &&
-        (!device_ || !device_->running()) && (!auditionDevice_ || !auditionDevice_->running());
-    if(!alreadyStopped)stop();
+        (!device_ || !device_->running());
+    const bool alreadyStopped=idleMain && !midiInput_ && !auditioning_ && (!auditionDevice_ || !auditionDevice_->running());
+    if(!alreadyStopped){
+        // Stop the keyboard preview without discarding an unused playback
+        // receiver. If MIDI controls changed, Stop falls back to a full reset.
+        const bool keepPreparedMidi=idleMain && midiInput_ && midiAudioEngine_!=&engine_ &&
+            engine_.pluginInputPrimed(channelIndex_);
+        stop(nullptr,StopReason::Normal,nullptr,keepPreparedMidi);
+    }
     if (!device_ && !headlessAudio_) {
         status_ = "No audio device. WAV export is available.";
         return;
@@ -1038,6 +1165,9 @@ void AppShell::completeProjectAction() {
         browserScroll_[std::size_t(BrowserTab::History)]=0;mixBefore_.reset();mixEdited_ = false;editCommitted_ = true;
         if(auditionGraph_ && auditionGraph_->range)auditionEngine_.releasePrepared();
         preparedDocument_.reset();auditionGraph_.reset();clipSelection_.clear();rackPatternDeleteId_.clear();automationPoint_.clear();automationLaneId_.clear();tempoPoint_.clear();automationAll_=tempoAll_=false;
+        automationGraphView_ = {};
+        floatingTempoGraphView_ = {};
+        automationPanWidget_ = 0;
         playlistClipSelection_.clear();playlistSelectionBase_.clear();playlistSelecting_=false;playlistSliceStart_.reset();
         playlistClipboard_={};
         channelIndex_ = patternIndex_ = 0;noteSelection_.clear();selected_.clear();seekBeat_ = 0;
@@ -1151,20 +1281,28 @@ bool AppShell::openPluginEditor(IInstrument *plugin) {
         const bool opened=plugin->showEditor();resume();return opened;
     }catch(...){resume();throw;}
 }
+double AppShell::playbackCursorLimit() const {
+    double end = 8;
+    for (const auto &clip : document_.clips)
+        end = std::max(end, clip.start.value() + clip.length.value());
+    return end;
+}
 void AppShell::setPlaybackCursor(double beat) {
     if(recordingOwnsTimeline()){status_="Finish the take before seeking.";return;}
     restartResumePoint_.reset();
     const bool monitor=inputSession_ && inputRunning_ && !recorder_;
     bool resume = playing_;
     stop();
-    double end = 8;
-    for (const auto &c : document_.clips)
-        end = std::max(end, c.start.value() + c.length.value());
-    seekBeat_ = std::clamp(beat, 0., end);
+    seekBeat_ = std::clamp(beat, 0., playbackCursorLimit());
     playbackAnchor_ = seekBeat_;
     if (resume)
         play();
     else if(monitor)startInputSession(nullptr,false);
+}
+void AppShell::setMetronomeEnabled(bool enabled) {
+    metronome_ = enabled;
+    engine_.setMetronome(enabled);
+    auditionEngine_.setMetronome(enabled && rollPreview_ && rollPreview_->wholePattern);
 }
 void AppShell::clearLoopRangeActivation(){
     if(!loopRangeActivation_)return;
@@ -1848,6 +1986,7 @@ void AppShell::tick() {
             }
         }catch(const std::exception &e){status_=e.what();}
         auditionEngine_.releasePrepared();
+        auditionEngine_.setMetronome(false);
         auditionGraph_.reset();
         auditioning_=false;auditionChannel_.clear();rollPreview_.reset();
     }
@@ -1906,6 +2045,7 @@ void AppShell::draw(gui::Gui &gui) {
         finishPlaylistRangeDrag();
         finishPlaylistClipDrag();
         finishAutomationDrag();
+        automationPanWidget_ = 0;
         finishExpressionEdit();
         finishSpectralMaskGesture();
         if (spectralRegionDragging_) {
@@ -1961,6 +2101,7 @@ void AppShell::draw(gui::Gui &gui) {
     surface("app.status", {0, height - 22, width, 22}, [&](gui::Rect r) { statusBar(r); });
     const float workspaceTop=24+toolbarHeight;
     gui::Rect main{0, workspaceTop, width, std::max(40.f, height - workspaceTop - 22)};
+    if (resetWindowLayout_) browserWidth_ = defaultBrowserWidth_;
     if (browserVisible_) {
         const float maxBrowserWidth=std::max(170.f,width*.45f);
         browserWidth_=std::clamp(browserWidth_,170.f,maxBrowserWidth);
@@ -1983,7 +2124,8 @@ void AppShell::draw(gui::Gui &gui) {
     for (float y = workspace_.y + 24; y < workspace_.bottom(); y += 24)
         g().dl().hline(workspace_.x, workspace_.right(), std::floor(y), t.desktopLine);
     });
-    layoutWindows(false);
+    layoutWindows(resetWindowLayout_);
+    resetWindowLayout_ = false;
     playlist();
     audioClipEditPanel();
     channelRack();

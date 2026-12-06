@@ -26,7 +26,7 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
     auto frame=[&](double beat){const double value=tempo.secondsAt(beat)*rate;
         if(!std::isfinite(value) || std::abs(value)>double(INT64_MAX/2))throw std::runtime_error("Playback pitch history timeline exceeds supported limits");
         return std::int64_t(std::llround(value));};
-    const bool tune = note.pitch.binding != PitchBinding::AbsoluteHz && referenceCurve &&
+    const bool tune = referenceCurve &&
         referenceCurve->enabled && !referenceCurve->outsideArrangement && !referenceCurve->points.empty();
     const double baseHz = note.pitch.hz(reference);
     auto masterFrame=[&](const auto *e){return frame(originBeat+e->at.value()-note.start.value());};

@@ -40,7 +40,7 @@ bool processFiniteSamples(const float *source,float *output,unsigned count) noex
     return true;
 }
 
-std::vector<PluginOutputBus> receiverPorts(IInstrument &instrument){
+std::vector<PluginOutputBus> receiverPorts(const IInstrument &instrument){
     auto ports=instrument.outputBusInfo();
     if(ports.empty() && instrument.outputBusCount()==1)ports.push_back({0,"Main",2,true,false});
     if(ports.empty() || ports.size()>32 || ports.size()!=instrument.outputBusCount())throw std::runtime_error("Invalid program receiver output layout");
@@ -51,6 +51,15 @@ std::vector<PluginOutputBus> receiverPorts(IInstrument &instrument){
     }
     return ports;
 }
+}
+PluginProgramVoices::PluginProgramVoices(const IInstrument &prototype,std::optional<std::uint32_t> fixedLatency)
+    :latency_(fixedLatency.value_or(prototype.latencyFrames())),outputs_(receiverPorts(prototype)){
+    identity_=nextProgramGroupIdentity.fetch_add(1,std::memory_order_relaxed);
+    if(!identity_)throw std::runtime_error("Program receiver group identity exhausted");
+    if(prototype.latencyFrames()>latency_)throw std::runtime_error("Initial program receiver exceeds the current latency budget");
+    if(latency_>480000)throw std::runtime_error("Program receiver latency exceeds limit");
+    slots_.reserve(maxReceivers);
+    mixed_.resize(outputs_.size());
 }
 PluginProgramVoices::PluginProgramVoices(std::vector<Receiver> receivers,std::optional<std::uint32_t> fixedLatency){
     identity_=nextProgramGroupIdentity.fetch_add(1,std::memory_order_relaxed);

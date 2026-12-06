@@ -301,6 +301,8 @@ std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind, const
     case FileDialogKind::InstrumentFile:
         // The built-in browser can select VST3 bundle directories alongside audio files.
         return std::nullopt;
+    case FileDialogKind::AudioClip:
+        return fileDialog(false,L"Audio files\0*.wav;*.flac;*.ogg;*.mp3;*.aif;*.aiff\0\0",directory);
     case FileDialogKind::AudioFile:
         return fileDialog(false,L"Audio and SoundFont\0*.wav;*.flac;*.ogg;*.mp3;*.aif;*.aiff;*.sf2\0"
             L"Audio files\0*.wav;*.flac;*.ogg;*.mp3;*.aif;*.aiff\0SoundFont\0*.sf2\0\0",directory);

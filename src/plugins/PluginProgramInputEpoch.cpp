@@ -18,6 +18,31 @@ struct PluginProgramInputEpoch::Impl {
     void control()const{if(std::this_thread::get_id()!=owner)throw std::logic_error("Program input epoch requires its control owner");}
     void publish()noexcept{queued.store(input->queued(),std::memory_order_relaxed);held.store(input->held(),std::memory_order_relaxed);delay.store(input->delayFrames(),std::memory_order_relaxed);}
     void fail(const char *text){reason=text;preparation.store(Preparation::Failed,std::memory_order_release);cancelled.store(true,std::memory_order_release);}
+    void submitReceiver(std::unique_ptr<IInstrument> instrument){
+        // Preparation already used the final render mode. Switching
+        // modes now could reactivate/reset the retained DSP instance.
+        if(instrument->takeRestartRequest())throw std::runtime_error("Program input metadata changed before submission");
+        // prepareReceiver reads the final tail while still stopped.
+        (void)instrument->takeTailChange();
+        if(request.program && instrument->latencyFrames()>bank.latencyFrames()){
+            preparation.store(Preparation::LatencyRejected,std::memory_order_release);
+            return;
+        }
+        view.instrument=instrument.get();view.controls=instrument->midiCCCapabilities();
+        if(auto mapping=instrument->midiParameterMap()){
+            view.mapped=true;view.parameters=(*mapping)[request.address.channel];
+            for(unsigned ch=0;ch<16;++ch)view.pedalParameters[ch]={(*mapping)[ch][64].id,(*mapping)[ch][66].id};
+            for(unsigned ch=0;ch<16;++ch)for(unsigned cc=0;cc<128;++cc){const auto id=(*mapping)[ch][cc].id;view.mappedParameterIds[ch][cc]=id;if(id==UINT32_MAX)continue;
+                for(unsigned gate=0;gate<16;++gate){if((*mapping)[gate][64].id==id)view.pedalAliases[ch][cc]|=1;if((*mapping)[gate][66].id==id)view.pedalAliases[ch][cc]|=2;}}
+        }
+        view.pitch=instrument->supportsLivePitch();view.pressure=instrument->supportsPressure();view.brightness=instrument->supportsBrightness();view.inputs=instrument->inputBusCount();
+        PluginProgramVoices::Receiver receiver{config.receiverKey,std::move(instrument)};
+        receiver.followTailChanges=true;
+        auto envelope=bank.prepareReceiver(std::move(receiver),true);
+        submitted=queue.submit(envelope,request.address,request.program.value_or(0));
+        if(!submitted)throw std::runtime_error("Program input admission queue is full");
+        preparation.store(Preparation::Submitted,std::memory_order_release);
+    }
 };
 PluginProgramInputEpoch::PluginProgramInputEpoch(PluginProgramVoices &bank,Config config,Request request):impl_(std::make_unique<Impl>(bank,std::move(config),request)){
     if(!impl_->config.receiverKey || (request.program && *request.program>127) || !impl_->input->begin(request.ticket,request.address,request.frame))throw std::invalid_argument("Invalid program input epoch");
@@ -30,6 +55,15 @@ bool PluginProgramInputEpoch::start(std::span<const PluginPresetControl> history
         if(s.request.program){const auto *last=history.empty()?nullptr:std::get_if<MidiProgramMessage>(&history.back());if(!last || last->channel!=s.request.address.channel || last->program!=*s.request.program)throw std::invalid_argument("Program input history does not end at the requested Program");}
         s.job=std::make_unique<PluginPresetPreparationJob>(s.config.plugin,s.config.rate,s.config.index,s.config.origin,history,s.request.ticket.generation,s.config.worker,s.config.bridgeFrames,std::stop_token{},PluginPresetPreparationJob::UnavailablePolicy::Fail,PluginPresetPreparationJob::ReceiverMode::PreserveControls,s.config.offline,s.config.projectMidiSource);
         s.total=history.size();s.preparation.store(Preparation::Loading,std::memory_order_release);return true;
+    }catch(const std::exception &e){s.fail(e.what());return false;}
+}
+bool PluginProgramInputEpoch::startPrepared(std::unique_ptr<IInstrument> instrument){
+    auto &s=*impl_;s.control();
+    if(!instrument || s.request.program || s.config.projectMidiSource ||
+       s.preparation.load()!=Preparation::Idle || s.cancelled.load())return false;
+    try{
+        s.submitReceiver(std::move(instrument));
+        return true;
     }catch(const std::exception &e){s.fail(e.what());return false;}
 }
 void PluginProgramInputEpoch::cancel()noexcept{impl_->cancelled.store(true,std::memory_order_release);}
@@ -45,30 +79,8 @@ void PluginProgramInputEpoch::pump(){
                 auto ready=s.job->takeReceiver(s.request.ticket.generation);
                 if(!ready)return;
                 if(s.cancelled.load()){s.preparation.store(Preparation::Cancelled,std::memory_order_release);s.job.reset();return;}
-                // Preparation already used the final render mode. Switching
-                // modes now could reactivate/reset the retained DSP instance.
-                if(ready->instrument->takeRestartRequest())throw std::runtime_error("Program input metadata changed before submission");
-                // prepareReceiver reads the final tail while still stopped.
-                (void)ready->instrument->takeTailChange();
-                if(s.request.program && ready->instrument->latencyFrames()>s.bank.latencyFrames()){
-                    s.job.reset();
-                    s.preparation.store(Preparation::LatencyRejected,std::memory_order_release);
-                    return;
-                }
-                s.view.instrument=ready->instrument.get();s.view.controls=ready->instrument->midiCCCapabilities();
-                if(auto mapping=ready->instrument->midiParameterMap()){
-                    s.view.mapped=true;s.view.parameters=(*mapping)[s.request.address.channel];
-                    for(unsigned ch=0;ch<16;++ch)s.view.pedalParameters[ch]={(*mapping)[ch][64].id,(*mapping)[ch][66].id};
-                    for(unsigned ch=0;ch<16;++ch)for(unsigned cc=0;cc<128;++cc){const auto id=(*mapping)[ch][cc].id;s.view.mappedParameterIds[ch][cc]=id;if(id==UINT32_MAX)continue;
-                        for(unsigned gate=0;gate<16;++gate){if((*mapping)[gate][64].id==id)s.view.pedalAliases[ch][cc]|=1;if((*mapping)[gate][66].id==id)s.view.pedalAliases[ch][cc]|=2;}}
-                }
-                s.view.pitch=ready->instrument->supportsLivePitch();s.view.pressure=ready->instrument->supportsPressure();s.view.brightness=ready->instrument->supportsBrightness();s.view.inputs=ready->instrument->inputBusCount();
-                PluginProgramVoices::Receiver receiver{s.config.receiverKey,std::move(ready->instrument)};
-                receiver.followTailChanges=true;
-                auto envelope=s.bank.prepareReceiver(std::move(receiver),true);
-                s.submitted=s.queue.submit(envelope,s.request.address,s.request.program.value_or(0));
-                if(!s.submitted)throw std::runtime_error("Program input admission queue is full");
-                s.preparation.store(Preparation::Submitted,std::memory_order_release);s.job.reset();
+                s.submitReceiver(std::move(ready->instrument));
+                s.job.reset();
             }
         }
         if(s.cancelled.load() && s.submitted)s.queue.cancel(*s.submitted);

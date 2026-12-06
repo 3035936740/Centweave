@@ -199,7 +199,7 @@ void SynthEngine::updateSequences(const Preset& preset, int)
             const double hz=noteFrequency(float(note),intervalDivisions_,0,440)*float(seq.rootHz/seq.referenceHz);
             if(!std::isfinite(hz) || hz<=0 || hz>=sampleRate*.49 || hz>=outputSampleRate*.5){for(auto &v:voices)if(v.active && v.owner==seq.owner && v.lane==e.lane){v.releasing=true;v.releaseStart=v.env;}continue;}
             auto &v=startVoice(note,note,seq.velocity,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope,seq.owner,e.lane);
-            v.noteId=seq.noteId;v.noteVolume=seq.noteVolume;v.targetCents=seq.targetCents;v.targetHz=float(hz);v.keyReleased=seq.keyReleased;
+            v.noteId=seq.noteId;v.noteVolume=seq.noteVolume;v.notePan=seq.notePan;v.targetCents=seq.targetCents;v.targetHz=float(hz);v.keyReleased=seq.keyReleased;
         }
         // LC2's event grid follows its internal BARS/BPM clock rather than
         // wall-clock seconds. The plug-in's BARS control is deliberately
@@ -605,6 +605,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
 
     float pan = 0.0f;
     if (v.pan == 1) pan = -1.0f; else if (v.pan == 15) pan = 1.0f; else if (v.pan > 1) pan = map((float) v.pan, 1.0f, 15.0f, -1.0f, 1.0f);
+    pan = std::lerp(pan, std::copysign(1.f, v.notePan), std::abs(v.notePan));
     const float left = std::sqrt(0.5f * (1.0f - pan));
     const float right = std::sqrt(0.5f * (1.0f + pan));
     return { sample * left, sample * right };
@@ -654,6 +655,12 @@ void SynthEngine::setNoteVolume(std::uint64_t id, float value) {
         if (sequence.active && sequence.noteId == id) sequence.noteVolume = value;
     for (auto &voice : voices)
         if (voice.active && voice.noteId == id) voice.noteVolume = value;
+}
+void SynthEngine::setNotePan(std::uint64_t id, float value) {
+    for (auto &sequence : sequences)
+        if (sequence.active && sequence.noteId == id) sequence.notePan = value;
+    for (auto &voice : voices)
+        if (voice.active && voice.noteId == id) voice.notePan = value;
 }
 std::size_t SynthEngine::logicalVoices() const {
     return std::count_if(voices.begin(), voices.end(), [](auto &v) { return v.active && !v.owner && !v.releasing && !v.keyReleased; })+std::count_if(sequences.begin(),sequences.end(),[](const auto &s){return s.active && !s.keyReleased;});

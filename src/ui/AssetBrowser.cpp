@@ -316,7 +316,7 @@ void AppShell::placeBrowserAsset(const std::filesystem::path &path) {
     sfPath_=pathToUtf8(sf2Path());
     const int visibleRows=std::max(1,int(playlistDropRect_.h/playlistRowHeight_));
     const int arrangementRow=document_.clips.back().row;
-    trackOffset_=std::clamp(trackOffset_,std::max(0,arrangementRow-visibleRows+1),arrangementRow);
+    trackOffset_=std::clamp(trackOffset_,float(std::max(0,arrangementRow-visibleRows+1)),float(arrangementRow));
     changed(before);
     showPlaylist();
     status_=L("Current pattern placed on the new SoundFont track.");
@@ -402,7 +402,8 @@ std::optional<std::size_t> AppShell::reusableKeyboardChannel(double rate,std::ui
        score.mixer==document_.mixer && score.masterGain==document_.masterGain)return 0;
     return {};
 }
-void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2) {
+void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2,
+                                      std::span<InitialGraphPlugin> sources,std::unique_ptr<IInstrument> midiSeed) {
     if (document_.channels.empty()) throw std::runtime_error(L("No instrument track"));
     keyboardMain_ = playing_ || (enginePreviewing_ && !paused_);
     keyboardChannel_ = keyboardMain_ ? channelIndex_ : 0;
@@ -415,7 +416,8 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
             auditionDevice_ = std::make_unique<MiniaudioBackend>(auditionEngine_, audioSettings_);
         const auto &source=document_.channels[channelIndex_];
         if(auditioning_ && auditionChannel_==source.id){keyboardChannel_=auditionChannelIndex_;return;}
-        detachMidiAudio();
+        // A project preload leaves pending driver events for the first MIDI tick.
+        detachMidiAudio(sources.empty());
         auditioning_=false;
         auditionChannel_.clear();
         if(auditionDevice_ && !auditionDevice_->stop()){
@@ -438,7 +440,7 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
             preview.masterGain = document_.masterGain;
             preview.patterns[0].notes.clear();
             auditionEngine_.prepare(preview, base_, rate, false, worker, bridge,
-                                    false, directVst3PlaybackProtectionFrames, false, std::move(preloadedSf2));
+                                    false, directVst3PlaybackProtectionFrames, false, std::move(preloadedSf2), {}, sources);
             auditionGraph_=AuditionGraph{std::make_shared<const Document>(std::move(preview)),base_,worker,
                 auditionEngine_.playbackGeneration(),false};
         }
@@ -448,7 +450,7 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
         // Without MIDI input or retained controls, preview the existing
         // receiver directly. Building a private MIDI session opens more SDK instances.
         if(!plugin || midiInput_ || hasPluginInputHistory(source))
-            primeMidiControls(auditionEngine_,keyboardChannel_);
+            primeMidiControls(auditionEngine_,keyboardChannel_,std::move(midiSeed));
         if(auditionDevice_)auditionDevice_->start();
         auditioning_=true;
         auditionChannel_=source.id;

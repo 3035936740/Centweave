@@ -331,6 +331,7 @@ bool Sf2Instrument::controlChangeImpl(MidiControlAddress address,unsigned cc,uns
         if((cc==74 || cc==121) && controllers_[state].masterBrightness>=0){slot.brightness=combineExpression(cc==121?(slot.brightnessFrame>=controllers_[state].brightnessReset?slot.authoredBrightness:-1):slot.brightness,controllers_[state].masterBrightness,true);if(fluid_synth_cc(synth_,int(i),74,slot.brightness)!=FLUID_OK){controllerError_=true;return false;}}
         applyTone(int(i),128+int(state));
         if(slot.noteVolume!=1.)applyNoteVolume(i);
+        if(slot.notePan!=0.)applyNotePan(i);
         applyPitch(i);
     }
     return true;
@@ -477,7 +478,7 @@ void Sf2Instrument::applyMidiVoiceEdits(std::span<const MidiVoiceEdit> edits){
     for(const auto &e:edits)for(std::size_t i=0;i<slots_.size();++i){auto &slot=slots_[i];if(slot.id!=e.id || slot.noteOffSent)continue;
         if(e.after.killed){fluid_synth_all_sounds_off(synth_,int(i));slot={};}
         else if(!e.after.active){slot.releasing=true;slot.sostenuto=false;fluid_synth_cc(synth_,int(i),64,0);fluid_synth_cc(synth_,int(i),66,0);fluid_synth_noteoff(synth_,int(i),slot.key);slot.noteOffSent=true;}
-        else {const auto state=controller(e.address,false);if(state==controllers_.size()){controllerError_=true;continue;}slot.state=state;slot.generation=controllers_[state].generation;slot.midi=e.address;slot.playback=e.playback;slot.releasing=e.after.released;slot.sostenuto=e.after.sostenuto;if(e.pitch)setPitch(e.id,e.hz);retargetSlotFromController(i);releaseIfUnheld(i);}
+        else {const auto state=controller(e.address,false);if(state==controllers_.size()){controllerError_=true;continue;}slot.state=state;slot.generation=controllers_[state].generation;slot.midi=e.address;slot.playback=e.playback;slot.releasing=e.after.released;slot.sostenuto=e.after.sostenuto;if(e.pan)slot.notePan=*e.pan;if(e.pitch)setPitch(e.id,e.hz);retargetSlotFromController(i);releaseIfUnheld(i);}
     }
 }
 void Sf2Instrument::setPitch(std::uint64_t id, double hz) {
@@ -540,6 +541,27 @@ void Sf2Instrument::applyNoteVolume(std::size_t index) noexcept {
 }
 void Sf2Instrument::setNoteVolume(std::uint64_t id,double value){
     for(std::size_t i=0;i<slots_.size();++i)if(slots_[i].id==id){slots_[i].noteVolume=value;applyNoteVolume(i);}
+}
+void Sf2Instrument::applyNotePan(std::size_t index) noexcept {
+    const auto &slot = slots_[index];
+    const float base = fluid_synth_get_gen(synth_, 128 + int(slot.state), GEN_CUSTOM_BALANCE);
+    const double amount = std::abs(slot.notePan);
+    // An endpoint mutes the opposite side even if the preset or MIDI sets its own balance.
+    const float pan = amount >= 1. ? float(std::copysign(4096., slot.notePan))
+        : fluid_synth_get_gen(synth_, 128 + int(slot.state), GEN_PAN);
+    const float balance = amount >= 1. ? float(std::copysign(4096., slot.notePan))
+        : base + float(std::copysign(-200. * std::log10(1. - amount), slot.notePan));
+    if (fluid_synth_get_gen(synth_, int(index), GEN_PAN) != pan)
+        fluid_synth_set_gen(synth_, int(index), GEN_PAN, pan);
+    if (fluid_synth_get_gen(synth_, int(index), GEN_CUSTOM_BALANCE) != balance)
+        fluid_synth_set_gen(synth_, int(index), GEN_CUSTOM_BALANCE, balance);
+}
+void Sf2Instrument::setNotePan(std::uint64_t id, double value) {
+    for (std::size_t i = 0; i < slots_.size(); ++i)
+        if (slots_[i].id == id) {
+            slots_[i].notePan = value;
+            applyNotePan(i);
+        }
 }
 void Sf2Instrument::releaseAllNotes(std::uint64_t throughId) {
     for (const auto &slot : slots_) if (slot.id && slot.id<=throughId && !slot.releasing) noteOff(slot.id);

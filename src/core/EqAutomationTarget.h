@@ -28,7 +28,7 @@ inline std::string mixerFaderKey(MixerFaderTarget target) {
     if (!target.pan && target.bus == 0) return "gainDb";
     return "fader:" + std::to_string(target.bus) + (target.pan ? ":pan" : ":db");
 }
-inline constexpr unsigned defaultEqBands = 3, maxEqBands = 7;
+inline constexpr unsigned minEqBands = 1, defaultEqBands = 3, maxEqBands = 7;
 enum class EqParameter {Frequency,GainDb,Q};
 struct EqAutomationTarget {std::size_t bus,band;EqParameter parameter;bool operator==(const EqAutomationTarget &) const=default;};
 inline std::optional<EqAutomationTarget> eqAutomationTarget(std::string_view text){

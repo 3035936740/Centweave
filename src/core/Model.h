@@ -69,6 +69,7 @@ struct Note {
     unsigned noteColor = 0; // 0 uses the editor theme, 1–16 select a palette swatch.
     bool muted = false;
     std::vector<NoteExpressionPoint> volumeCurve;
+    double pan = 0; // -1 left, 0 original stereo balance, +1 right.
     bool operator==(const Note &) const = default;
 };
 struct SampleProcessing {

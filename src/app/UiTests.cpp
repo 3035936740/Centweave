@@ -675,6 +675,323 @@ struct UiTests {
         }
     }
 #endif
+    static int checkNoteControls(const std::filesystem::path &base, const std::filesystem::path &output,
+                                 Language language, bool light) {
+        const auto user = output / "user-data";
+        std::filesystem::create_directories(user);
+        gui::Font font;
+        font.load(base / "resources/fonts/CentweaveSansSC-Regular.ttf");
+        gui::Gui gui(font);
+        auto owner = std::make_unique<AppShell>(base, user, false);
+        auto &app = *owner;
+        app.fileChooser_ = [](FileDialogKind) { return std::optional<std::filesystem::path>{}; };
+        app.configureUi(language, light, false);
+        double clock = 0.;
+        const auto frame = [&](gui::Input input = {}) {
+            clock += 1. / 30.;
+            gui.beginFrame(input, 1440, 900, clock);
+            app.draw(gui);
+            gui.endFrame();
+        };
+        app.document_ = Document{};
+        auto &pattern = app.document_.patterns.front();
+        const auto &channel = app.document_.channels.front();
+        for (int i = 0; i < 3; ++i) {
+            Note note{newId(), Beat(i < 2 ? 1 : 3), Beat(1),
+                      Pitch{PitchBinding::AbsoluteHz, standardHz(64 + i * 3)}, .4 + i * .15, channel.id};
+            note.pan = -.4 + i * .4;
+            note.volumeCurve = {{Beat(0), .45 + i * .15}, {Beat(1), .8}};
+            note.pitchCurve = {{Beat(0), -40. + i * 40.}, {Beat(1), 210.}};
+            pattern.notes.push_back(std::move(note));
+        }
+        const auto initial = app.document_;
+        const auto &original = initial.patterns.front().notes;
+        app.rollKeyboardWidth_.preferred = 110;
+        app.firstBeat_ = 0;
+        app.beatWidth_ = 90;
+        app.lowMidi_ = 58;
+        app.highMidi_ = 78;
+        frame();
+        app.showPianoRoll();
+        gui.bringToFront("roll");
+        frame();
+        frame();
+        const auto editor = app.rollDropRect_;
+        const float laneHeight = std::clamp(editor.h * .2f, 48.f, 90.f);
+        const auto lanePoint = [&](double beat, float proportion, bool curve) {
+            return gui::Vec2{editor.x + 110.f + float(beat) * app.beatWidth_,
+                editor.bottom() - (curve ? 5.f : 4.f) - proportion * (laneHeight - 10.f)};
+        };
+        const auto gesture = [&](int button, unsigned mods, gui::Vec2 from, gui::Vec2 to) {
+            gui::Input input;
+            input.mouse = from;
+            input.mods = mods;
+            frame(input);
+            input.buttons[button] = true;
+            input.presses[button] = 1;
+            frame(input);
+            input.presses[button] = 0;
+            input.mouse = to;
+            frame(input);
+            input.buttons[button] = false;
+            input.releases[button] = 1;
+            frame(input);
+            frame();
+        };
+        const auto reset = [&](bool selected) {
+            app.document_ = initial;
+            app.selected_ = selected ? original.front().id : "";
+            app.noteSelection_.clear();
+            if (selected) app.noteSelection_.insert(app.selected_);
+            frame();
+        };
+        const auto edited = [&]() -> const std::vector<Note> & { return app.document_.patterns.front().notes; };
+        bool passed = true;
+        for (int lane = 0; lane < 4; ++lane) {
+            app.rollControlLane_ = lane;
+            const bool curve = lane == 1 || lane == 2;
+            const auto value = [&](const Note &note, double offset) {
+                switch (lane) {
+                    case 1: return noteExpressionCurveAt(note.volumeCurve, offset, 1.);
+                    case 2: return .5 + notePitchCurveAt(note, offset) / (2. * app.expressionPitchRange_);
+                    case 3: return (note.pan + 1.) * .5;
+                    default: return note.velocity;
+                }
+            };
+            const auto closeEnough = [](double a, double b) { return std::abs(a - b) < .002; };
+            reset(false);
+            gesture(1, gui::ModShift, lanePoint(.5, .68f, curve), lanePoint(4.25, .25f, curve));
+            const bool levels = std::ranges::all_of(edited(), [&](const Note &note) {
+                return closeEnough(value(note, .25), .68) && closeEnough(value(note, .75), .68);
+            });
+            reset(true);
+            gesture(1, gui::ModShift, lanePoint(.5, .68f, curve), lanePoint(4.25, .25f, curve));
+            const bool selectedSweep = closeEnough(value(edited()[0], .5), .68) &&
+                edited()[1] == original[1] && edited()[2] == original[2];
+            reset(true);
+            gesture(0, 0, lanePoint(1.4, .7f, curve), lanePoint(1.4, .83f, curve));
+            const bool singleEdit = edited()[0] != original[0] &&
+                edited()[1] == original[1] && edited()[2] == original[2];
+            reset(false);
+            gesture(0, 0, lanePoint(1.4, .7f, curve), lanePoint(1.4, .83f, curve));
+            const bool stackedEdit = edited()[0] != original[0] && edited()[1] != original[1] &&
+                edited()[2] == original[2] && closeEnough(value(edited()[0], .4), value(edited()[1], .4));
+            std::cout << std::array{"Velocity", "Volume", "Pitch bend", "Pan"}[lane]
+                      << " flat=" << levels << " selected-sweep=" << selectedSweep
+                      << " single=" << singleEdit << " coincident=" << stackedEdit << '\n';
+            passed &= levels && selectedSweep && singleEdit && stackedEdit;
+        }
+        require(passed, "Piano Roll control-lane interaction failed");
+        return 0;
+    }
+
+    static int checkPluginNotePan(const std::filesystem::path &base, const std::filesystem::path &output,
+                                  const std::filesystem::path &fixture, bool roundtrip = false) {
+        std::filesystem::create_directories(output);
+        const bool saved = fixture.extension() == ".cwv";
+        Document score = saved ? loadProject(fixture) : Document{};
+        auto &channel = score.channels.front();
+        const auto module = std::filesystem::absolute(saved ? pathFromUtf8(channel.asset) : fixture);
+        const bool clap = module.extension() == ".clap";
+        require(clap || module.extension() == ".vst3", "Expected a CLAP or VST3 instrument");
+        constexpr int rate = 48000;
+        auto seed = makePlugin(module, rate, channel.preset, channel.pluginState);
+        require(seed->supportsNotePan(), "Instrument did not expose a native per-note pan route");
+        channel.kind = clap ? "clap" : "vst3";
+        channel.name = pathToUtf8(module.stem());
+        channel.asset = pathToUtf8(module);
+        std::optional<std::pair<std::uint32_t, double>> expectedPatch;
+        if (roundtrip || saved) {
+            const auto parameters = seed->parameters();
+            const auto waveform = std::ranges::find(parameters, "Op 1 Source Waveform", &PluginParameter::name);
+            require(waveform != parameters.end(), "Six Sines waveform control is unavailable");
+            if (roundtrip) {
+                const auto edited = seed->applyProjectParameter(waveform->id, 3. / 21.);
+                require(edited && std::abs(*edited - waveform->value) > .01, "Could not change the saved waveform");
+                channel.pluginState = capturePluginState(*seed);
+                expectedPatch = std::pair{waveform->id, *edited};
+            } else {
+                expectedPatch = std::pair{waveform->id, waveform->value};
+            }
+        }
+        seed.reset();
+        auto &pattern = score.patterns.front();
+        if (saved) {
+            require(pattern.notes.size()==2 && pattern.notes[0].pan == -1. && pattern.notes[1].pan == 1.,
+                    "Saved project lost its separate note pan");
+        } else {
+            pattern.notes = {
+            {newId(), Beat(0), Beat(4), Pitch{PitchBinding::AbsoluteHz, standardHz(69)}, .6, channel.id},
+            {newId(), Beat(0), Beat(4), Pitch{PitchBinding::AbsoluteHz, standardHz(76)}, .6, channel.id},
+            };
+            score.clips.front().length = Beat(4);
+        }
+        bool passed = true;
+        for (const bool swap : {false, true}) {
+            pattern.notes[0].pan = swap ? 1. : -1.;
+            pattern.notes[1].pan = -pattern.notes[0].pan;
+            const auto take = swap ? "swapped" : "left-right";
+            if (!swap) saveProject(score, output / "left-right.cwv");
+            for (const bool isolated : {false, true}) {
+                const auto mode = isolated ? "isolated" : "direct";
+                const auto file = output / (std::string(mode) + "-" + take + ".wav");
+                const auto renderScore = !swap ? loadProject(output / "left-right.cwv") : score;
+                if (expectedPatch && !swap && !isolated) {
+                    auto restored = makePlugin(module, rate, channel.preset, renderScore.channels.front().pluginState);
+                    const auto parameters = restored->parameters();
+                    const auto waveform = std::ranges::find(parameters, expectedPatch->first, &PluginParameter::id);
+                    require(waveform != parameters.end() && std::abs(waveform->value - expectedPatch->second) < 1e-5,
+                            "Reopened Six Sines project lost the authored waveform");
+                    std::cout << "Reopened waveform=" << waveform->value << '\n';
+                }
+                exportWav(renderScore, base, file, rate, nullptr, 0, WavEncoding::Pcm24, false, -96, .25,
+                          nullptr, isolated ? currentExecutable() : std::filesystem::path{});
+                SF_INFO info{};
+#ifdef _WIN32
+                auto *reader = sf_wchar_open(file.c_str(), SFM_READ, &info);
+#else
+                auto *reader = sf_open(file.c_str(), SFM_READ, &info);
+#endif
+                require(reader, "Could not read rendered note pan WAV");
+                std::vector<float> samples(std::size_t(info.frames) * info.channels);
+                const auto count = sf_readf_float(reader, samples.data(), info.frames);
+                sf_close(reader);
+                require(info.channels == 2 && info.samplerate == rate && count >= rate * 3 / 2,
+                        "Expected at least 1.5 seconds of stereo output");
+                for (int i = 0; i < 2; ++i) {
+                    const auto amplitude = [&](int side) {
+                        double re = 0., im = 0.;
+                        for (int frame = rate / 2; frame < rate * 3 / 2; ++frame) {
+                            const double t = double(frame - rate / 2) / rate;
+                            const double w = .5 - .5 * std::cos(2. * std::numbers::pi * t);
+                            const double phase = 2. * std::numbers::pi * t * pattern.notes[i].pitch.value;
+                            const double sample = w * samples[2 * frame + side];
+                            re += sample * std::cos(phase);
+                            im += sample * std::sin(phase);
+                        }
+                        return 4. * std::hypot(re, im) / rate;
+                    };
+                    const int expected = swap ? 1 - i : i;
+                    const double main = amplitude(expected), leakage = amplitude(1 - expected);
+                    const double separation = 20. * std::log10(main / std::max(leakage, 1e-12));
+                    std::cout << mode << ' ' << take << ' ' << pattern.notes[i].pitch.value
+                              << " Hz expected=" << (expected ? "R" : "L") << " main=" << main
+                              << " other=" << leakage << " separationDb=" << separation << '\n';
+                    passed &= main > .001 && separation > 30.;
+                }
+            }
+        }
+        require(passed, "Two simultaneous notes did not follow their independent pan settings");
+        return 0;
+    }
+
+#ifdef _WIN32
+    static int checkPluginFirstPlayWithMidi(const std::filesystem::path &base,
+                                           const std::filesystem::path &output,
+                                           const std::filesystem::path &fixture) {
+        using Clock = std::chrono::steady_clock;
+        using namespace std::chrono_literals;
+        std::filesystem::create_directories(output);
+        auto owner = std::make_unique<AppShell>(base, output / "user-data", true, true);
+        auto &app = *owner;
+        require(bool(app.device_), "WASAPI output is required for the project-switch test");
+        app.startupMidiPending_ = false;
+        app.isolatePlugins_ = true;
+        app.replaceMidiInput(MidiInputPort::createLoopback(), "Test MIDI loopback");
+        for (const std::string_view scenario : {"vst3", "clap", "clap-saved"}) {
+            const std::string format = scenario == "vst3" ? "vst3" : "clap";
+            Document project;
+            project.masterGain = .1;
+            auto &channel = project.channels.front();
+            channel.kind = format;
+            channel.asset = pathToUtf8(std::filesystem::absolute(fixture.parent_path() /
+                                                                ("Six Sines." + format)));
+            std::optional<std::pair<std::uint32_t,double>> expectedPatch;
+            if(scenario=="clap-saved"){
+                auto source=makeRemotePlugin(app.pluginWorkerExecutable(),pathFromUtf8(channel.asset),
+                                             app.device_->sampleRate(),0);
+                const auto parameters=source->parameters();
+                const auto waveform=std::ranges::find(parameters,"Op 1 Source Waveform",&PluginParameter::name);
+                require(waveform!=parameters.end(),"Six Sines waveform control is unavailable");
+                const auto edited=source->applyProjectParameter(waveform->id,3./21.);
+                require(edited && std::abs(*edited-waveform->value)>.01,"Could not change the fixture tone");
+                expectedPatch=std::pair{waveform->id,*edited};
+                channel.pluginState=captureSuspendedProjectPluginState(*source);
+            }
+            project.patterns.front().notes = {
+                {newId(), Beat{}, Beat(4), Pitch{PitchBinding::AbsoluteHz, 440.}, .6, channel.id},
+            };
+            const auto file = output / (std::string(scenario) + "-first-play.cwv");
+            saveProject(project, file);
+            app.pendingProjectAction_ = AppShell::ProjectAction::Open;
+            app.pendingProjectPath_ = file;
+            const auto begin = Clock::now();
+            app.completeProjectAction();
+            const auto opening = Clock::now();
+            double sourcePollMs = 0., graphPollMs = 0., longestPollMs = 0.;
+            const auto ms = [](auto duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
+            while (app.projectAudioLoad_ && Clock::now() - opening < 90s) {
+                const auto start = Clock::now();
+                const bool sourcesReady = app.projectAudioLoad_->loaded.size() == app.projectAudioLoad_->sources.size();
+                app.projectAudioLoad_->presented = true;
+                app.pollProjectAudioLoad();
+                const auto elapsed = ms(Clock::now() - start);
+                (sourcesReady ? graphPollMs : sourcePollMs) += elapsed;
+                longestPollMs = std::max(longestPollMs, elapsed);
+                std::this_thread::sleep_for(2ms);
+            }
+            const auto projectReady = Clock::now();
+            require(!app.projectAudioLoad_ && app.preparedDocument_, "Plugin project did not become ready");
+            require(app.engine_.pluginInputPrimed(0), "The loaded graph was published before preparing MIDI input");
+            require(app.auditioning_ && app.auditionEngine_.pluginInputPrimed(0),
+                    "The isolated keyboard preview was not prepared with the project");
+            if(expectedPatch){
+                for(auto *source:{app.engine_.instrument(0),app.auditionEngine_.instrument(0)}){
+                    const auto parameters=source->parameterSnapshot();
+                    const auto restored=std::ranges::find(parameters,expectedPatch->first,&PluginParameter::id);
+                    require(restored!=parameters.end() && std::abs(restored->value-expectedPatch->second)<1e-5,
+                            "The saved CLAP waveform did not survive project reopening");
+                }
+            }
+            const auto worker = isolatedStartupTiming(*app.engine_.instrument(0));
+            std::cout << scenario << " switchMs=" << ms(opening - begin) << " projectReadyMs=" << ms(projectReady - opening)
+                      << " sourcePollMs=" << sourcePollMs << " graphPollMs=" << graphPollMs
+                      << " maxLoadPollMs=" << longestPollMs << " workerLaunchMs=" << worker.launchMs
+                      << " workerReplyMs=" << worker.replyMs << " pluginInitMs=" << worker.pluginMs
+                      << " workerSetupMs=" << worker.workerSetupMs << " workerMetadataMs=" << worker.metadataMs
+                      << " workerRestoreMs=" << worker.restoreMs << " workerInputOriginMs=" << worker.inputOriginMs
+                      << std::endl;
+            app.refreshMidiAudio(); // Exercise the idle keyboard preview that precedes a real Play click.
+            std::cout << scenario << " idleMidiMs=" << ms(Clock::now() - projectReady) << std::endl;
+            const auto midiMessage=[&](unsigned packet){
+                const auto now=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch());
+                require(app.midiInput_->inject({packet,0,std::uint64_t(now.count())}),"MIDI loopback rejected a test note");
+                app.midiTick();
+            };
+            const auto idleOn=Clock::now();
+            midiMessage(0x90u|(69u<<8)|(100u<<16));
+            while(app.auditionEngine_.peak()<=.001 && Clock::now()-idleOn<2s)
+                std::this_thread::sleep_for(2ms);
+            require(app.auditionEngine_.peak()>.001 && app.engine_.position()==0,"MIDI preview did not sound independently");
+            std::cout << scenario << " idleAudibleMs=" << ms(Clock::now()-idleOn) << std::endl;
+            midiMessage(0x80u|(69u<<8));
+            const auto pressed = Clock::now();
+            app.play();
+            const auto returned = Clock::now();
+            while (app.engine_.peak() <= .001 && Clock::now() - returned < 2s)
+                std::this_thread::sleep_for(2ms);
+            const auto audible = Clock::now();
+            require(app.playing_ && app.engine_.peak() > .001, "No output after first Play");
+            std::cout << scenario << " openAndAttachMs=" << ms(projectReady - opening)
+                      << " playMs=" << std::chrono::duration<double, std::milli>(returned - pressed).count()
+                      << " audibleMs=" << std::chrono::duration<double, std::milli>(audible - pressed).count() << '\n';
+            require(returned - pressed < 2s, "First Play waited for a new MIDI receiver");
+            app.stop();
+        }
+        return 0;
+    }
+#endif
+
     static int run(const std::filesystem::path &base, const std::filesystem::path &output, Language language, bool light, std::string_view test,const std::filesystem::path &fixture={},bool texturePresent=false) {
 #ifdef _WIN32
         if (test == "edit-playback" || test == "edit-playback-direct")
@@ -1695,10 +2012,38 @@ struct UiTests {
             std::cout<<"PASS MIDI export UI: actual output button, 96 voices / 7 private ports and SysEx source-channel repeated Clips / 2 isolated ports, reports, receiver warnings and unchanged projects\n";return 0;
         }
         if(test=="raster-tuning"){
-            app.document_=demoDocument();auto &channel=app.document_.channels[0];channel.kind="raster";channel.name="RasterTone";channel.asset.clear();RasterSettings settings;settings.intervalDivisions=0;channel.pluginState=writeRasterSettings(settings);const auto original=app.document_;app.channelSettingsOpen_=true;shot("raster-native-tuning");textPoint(localized("Native five-limit just intonation",language));const auto at=textPoint(localized("Native interval tuning",language));click({app.dialogRects_.at("channel-settings").x+300,at.y});click(textPoint("1-EDO"));const auto changed=app.document_;require(readRasterSettings(changed.channels[0].pluginState).intervalDivisions==1 && changed.patterns==original.patterns && changed.referenceHz==original.referenceHz,"Native tuning selection changed notes or failed to update");require(nlohmann::json::parse(documentJson(changed))["formatVersion"]==32,"Native tuning format gate missing");key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Native tuning undo failed");key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==changed,"Native tuning redo failed");app.saveTo(output/"native-tuning.cwv");require(loadProject(output/"native-tuning.cwv")==changed,"Native tuning project roundtrip failed");shot("raster-native-tuning-edited");
-            auto openAndScroll=[&](const char *label,const char *visibleItem){const auto at=textPoint(localized(label,language));click({app.dialogRects_.at("channel-settings").x+300,at.y});const auto inside=textPoint(visibleItem);gui::Input input;input.mouse=inside;input.wheel.y=-100;frame(input);input.wheel={};frame(input);};
-            openAndScroll("Native interval tuning","1-EDO");click(textPoint("93-EDO"));require(readRasterSettings(app.document_.channels[0].pluginState).intervalDivisions==93,"Last native tuning entry cannot be selected by scrolling");
-            openAndScroll("Native preset","EDIT TONE");click(textPoint("74  FAST ARP.NOISE"));const auto last=readRasterSettings(app.document_.channels[0].pluginState);require(last.namedPreset==74 && last.intervalDivisions==93 && app.document_.channels[0].preset==3,"Last native preset cannot be selected by scrolling");app.saveTo(output/"last-native-preset.cwv");require(loadProject(output/"last-native-preset.cwv")==app.document_,"Last native choices did not save");shot("raster-last-preset");std::cout<<"PASS Native tuning UI: just/EDO control, unchanged notes/Hz, undo/redo and format32 save/reopen\n";return 0;
+            app.document_ = demoDocument();
+            auto &channel = app.document_.channels[0];
+            channel.kind = "raster";
+            channel.name = "RasterTone";
+            channel.asset.clear();
+            RasterSettings legacy;
+            legacy.intervalDivisions = 93;
+            channel.pluginState = writeRasterSettings(legacy);
+            const auto original = app.document_;
+            app.channelSettingsOpen_ = true;
+            shot("raster-native-tuning");
+
+            const auto preset = textPoint(localized("Native preset", language));
+            click({app.dialogRects_.at("channel-settings").x + 300, preset.y});
+            gui::Input scroll;
+            scroll.mouse = textPoint("EDIT TONE");
+            scroll.wheel.y = -100;
+            frame(scroll);
+            scroll.wheel = {};
+            frame(scroll);
+            click(textPoint("74  FAST ARP.NOISE"));
+
+            const auto &edited = app.document_.channels[0];
+            const auto settings = readRasterSettings(edited.pluginState);
+            require(settings.namedPreset == 74 && edited.preset == 3, "Last native preset cannot be selected by scrolling");
+            require(settings.intervalDivisions == 93 && app.document_.patterns == original.patterns &&
+                    app.document_.referenceHz == original.referenceHz, "Preset edit changed legacy tuning or note pitch");
+            app.saveTo(output / "last-native-preset.cwv");
+            require(loadProject(output / "last-native-preset.cwv") == app.document_, "Legacy RasterTone tuning did not round-trip");
+            shot("raster-last-preset");
+            std::cout << "PASS RasterTone preset UI and legacy interval tuning round-trip\n";
+            return 0;
         }
         if(test=="raster-sfx"){
             app.document_=demoDocument();auto &channel=app.document_.channels[0];channel.kind="raster";channel.asset.clear();channel.name="RasterTone";channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;const auto original=app.document_;const auto file=output/"sfx.json";{std::ofstream out(file);out<<R"({"version":1,"presets":[{"id":1,"title":"First","speed":12,"events":[[0,0,60,5,4,0,12,0,0],[2,0,72,5,4,0,12,0,0]]},{"id":2,"title":"Second","speed":6,"events":[[0,0,60,0,4,0,12,0,0]]}]})";}
@@ -12962,6 +13307,12 @@ int runUiScreenshots(const std::filesystem::path &base, const std::filesystem::p
     return UiTests::run(base, output, language, light, "smoke");
 }
 int runUiTest(const std::filesystem::path &base, const std::filesystem::path &output, Language language, bool light, std::string_view test,const std::filesystem::path &fixture,bool texturePresent) {
+    if (test == "note-control-lanes") return UiTests::checkNoteControls(base, output, language, light);
+    if (test == "plugin-note-pan") return UiTests::checkPluginNotePan(base, output, fixture);
+    if (test == "plugin-note-pan-reopen") return UiTests::checkPluginNotePan(base, output, fixture, true);
+#ifdef _WIN32
+    if (test == "plugin-first-play-with-midi") return UiTests::checkPluginFirstPlayWithMidi(base, output, fixture);
+#endif
 #ifdef _WIN32
     if(test.starts_with("audition-restart-device-")){
         const auto mode=test.substr(std::string_view("audition-restart-device-").size());

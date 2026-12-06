@@ -41,6 +41,7 @@ public:
     // History ends at the requested Program, not at later input CC (those are
     // buffered separately). Baseline requests may supply pre-input history.
     bool start(std::span<const PluginPresetControl>);
+    bool startPrepared(std::unique_ptr<IInstrument>);
     void pump(); // Control owner; SDK callbacks and envelope reclamation.
     void cancel()noexcept; // Atomic request only; no SDK/stop callbacks here.
     Status status()const; // Control owner; published audio counters.

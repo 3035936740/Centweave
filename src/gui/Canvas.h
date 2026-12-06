@@ -96,8 +96,8 @@ class DrawList {
     void fill(Rect r, Rgba c);
     void gradient(Rect r, Rgba top, Rgba bottom);
     void roundFill(Rect r, float radius, Rgba c);
-    void roundGradient(Rect r, float radius, Rgba top, Rgba bottom);
-    void roundStroke(Rect r, float radius, Rgba c, float width = 1);
+    void roundGradient(Rect r, float radius, Rgba top, Rgba bottom, float upperLeftCut = 0);
+    void roundStroke(Rect r, float radius, Rgba c, float width = 1, float upperLeftCut = 0);
     void stroke(Rect r, Rgba c, float width = 1); // crisp, inside the rect
     void hline(float x0, float x1, float y, Rgba c, float width = 1);
     void vline(float x, float y0, float y1, Rgba c, float width = 1);
@@ -179,7 +179,8 @@ class Renderer {
     void textLayout(const Font &,const PreparedText &,std::size_t command,Rgba,const Rect &);
     Box bounds(const Rect &r, const Rect &clip) const;
     void blendPixel(int x, int y, Rgba c, float coverage);
-    void fillStrokeRound(Rect r, float radius, float width, Rgba top, Rgba bottom, Rgba border, const Rect &clip);
+    void fillStrokeRound(Rect r, float radius, float width, Rgba top, Rgba bottom, Rgba border,
+                         const Rect &clip, float upperLeftCut);
     Surface &s_;
     bool optimized_;
     int firstRow_,lastRow_;

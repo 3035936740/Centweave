@@ -36,6 +36,7 @@ class SamplerInstrument final : public IInstrument {
         bool editTail=false;double editGainFrom=0,lastGain=0;unsigned editGainRemaining=0;
         double editTailGain=0;unsigned editTailRemaining=0;
         double ccLeft=1,ccRight=1;
+        double notePan=0.;
         int memberPressure=0,memberBrightness=64;
         double tone=0,lowLeft=0,lowRight=0;
     };
@@ -229,6 +230,7 @@ class SamplerInstrument final : public IInstrument {
     bool supportsPressure() const override {return true;}
     bool supportsBrightness() const override {return true;}
     void setNoteVolume(std::uint64_t id,double value) override;
+    void setNotePan(std::uint64_t id,double value) override;
     bool setPressure(std::uint64_t id,double value) override {return setMemberExpression(id,value,false);}
     bool setBrightness(std::uint64_t id,double value) override {return setMemberExpression(id,value,true);}
     bool supportsPlaybackMasterExpression(MidiControlAddress address,bool) const override {return address.channel<16;}

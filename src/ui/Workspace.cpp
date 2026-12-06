@@ -65,7 +65,8 @@ void AppShell::layoutWindows(bool force) {
     const bool first = playlistWin_.rect.w <= 0;
     const bool resized=force || first || lastWorkspace_.w!=w.w || lastWorkspace_.h!=w.h || lastWorkspace_.x!=w.x || lastWorkspace_.y!=w.y;
     if(force || first) {
-        const float split = std::round(w.h * .58f), rack = std::round(std::min(470.f, w.w * .4f));
+        const float split = std::min(std::round(w.h * .69f), std::max(168.f, w.h - 184.f));
+        const float rack = std::max(230.f, std::round(w.w * .208f));
         playlistWin_.rect = {w.x + 4, w.y + 4, w.w - rack - 12, split - 8};
         rackWin_.rect = {w.right() - rack - 4, w.y + 4, rack, split - 8};
         mixerWin_.rect = {w.x + 4, w.y + split, w.w - 8, w.h - split - 4};
@@ -763,7 +764,7 @@ void AppShell::menuBar(Rect r) {
         g().menuSeparator();
         lastTweakedEffectMenu(true);
         if(g().menuItem(L("Import audio clip"), {}, false, !full, Icon::Wave))
-            requestFile(FileDialogKind::AudioFile, [this](const std::filesystem::path &file) {
+            requestFile(FileDialogKind::AudioClip, [this](const std::filesystem::path &file) {
                 try {importAudioClip(file, seekBeat_, 0);showPlaylist();} catch(const std::exception &e) {status_ = e.what();}
             });
         if(g().menuItem(L("Add insert"), {}, false, document_.mixer.size() < 33, Icon::Mixer)) {
@@ -791,7 +792,7 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Piano roll"), "F7", rollWin_.open, true))rollWin_.open && g().isWindowFront("roll") ? (void)(rollWin_.open = false) : showPianoRoll();
         if(g().menuItem(L("Browser"), "F8", browserVisible_, true))browserVisible_ = !browserVisible_;
         if(g().menuItem(L("Mixer"), "F9", mixerWin_.open, true))togglePanel("mixer",mixerWin_.open);
-        if(g().menuItem(L("Reset window layout")))layoutWindows(true);
+        if(g().menuItem(L("Reset window layout")))resetWindowLayout_ = true;
         g().menuSeparator();
         if(g().menuItem(L("Automation"), {}, automationVisible_))automationVisible_ = !automationVisible_;
         if(g().menuItem(L("Tempo map"), {}, tempoOpen_)) {tempoEditBeat_=playbackBeat();tempoEdit_=TempoMap(document_).bpmAt(tempoEditBeat_);togglePanel("tempo",tempoOpen_);}
@@ -809,8 +810,10 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Audio settings"), {}, false, true, Icon::Speaker))openAudioSettings();
         if(g().menuItem(L("MIDI input"), {}, false, true, Icon::Midi))openMidiPanel();
         g().menuSeparator();
-        if(g().menuItem(L("Metronome"), {}, metronome_, true, Icon::Metronome)) {metronome_ = !metronome_;engine_.setMetronome(metronome_);}
+        if(g().menuItem(L("Metronome"), {}, metronome_, true, Icon::Metronome)) setMetronomeEnabled(!metronome_);
         if(g().menuItem(L("Loop"), {}, loop_ || loopRangeActivation_, !pluginTake_ && !recorder_, Icon::Loop)) toggleLoop();
+        if(g().menuItem(L("Auto scrolling"), {}, playbackScroll_ != PlaybackScroll::Off, true, Icon::AutoScroll))
+            playbackScroll_ = playbackScroll_ == PlaybackScroll::Off ? PlaybackScroll::Page : PlaybackScroll::Off;
         if(g().menuItem(L("Time snap"), {}, document_.timeSnap))document_.timeSnap = !document_.timeSnap;
         if(g().menuItem(L("Pitch snap"), {}, document_.pitchSnap))document_.pitchSnap = !document_.pitchSnap;
         g().endPopup();
@@ -914,6 +917,21 @@ void AppShell::drawAudioPerformance(Rect panel) {
     else if(g().hoverable(tracks))g().hint(L("Instrument tracks rendered in the latest audio callback."));
 }
 
+void AppShell::followPlaybackCursor(float &firstBeat, Rect grid, float beatWidth, double cursor, float anchor) {
+    if (playbackScroll_ == PlaybackScroll::Off || grid.empty() || g().anyActive() ||
+        g().dragging() || g().focusLost() || g().modalOpen() || g().popupOpen() ||
+        g().wheel().x || g().wheel().y) return;
+    for (int button = 0; button < 3; ++button)
+        if (g().pressed(button) || g().down(button) || g().released(button)) return;
+
+    const double visibleBeats = grid.w / beatWidth;
+    if (playbackScroll_ == PlaybackScroll::Continuous)
+        firstBeat = float(std::max(0., cursor - anchor * visibleBeats));
+    else if (cursor + .5 / beatWidth < firstBeat || cursor >= firstBeat + .94 * visibleBeats)
+        firstBeat = float(std::max(0., cursor));
+    g().requestRedraw(1. / 60);
+}
+
 void AppShell::toolbar(Rect r) {
     const auto &t = g().theme();
     g().dl().gradient(r, t.toolbarTop, t.toolbarBottom);
@@ -929,7 +947,7 @@ void AppShell::toolbar(Rect r) {
     };
     // Hint panel: shows what the hovered control does, or the latest status.
     const Rect hintBox{x,compact?auxiliaryY:y,
-        compact?std::clamp(r.w-550.f,60.f,460.f):std::clamp(r.w-1324.f,76.f,236.f),h};
+        compact?std::clamp(r.w-550.f,60.f,460.f):std::clamp(r.w-1352.f,76.f,236.f),h};
     g().inset(hintBox);
     {
         const auto message = toolbarMessage();
@@ -996,10 +1014,17 @@ void AppShell::toolbar(Rect r) {
         if (g().controlResetMenu("loop", loopControl, loopEditable) && loop) toggleLoop();
         x += 28;
         const Rect click{x, smallControlY, 26, 26};
-        if (g().iconButton("metronome", Icon::Metronome, click, metronome_, L("Metronome"))) {
-            metronome_ = !metronome_;engine_.setMetronome(metronome_);
-        }
-        if (g().controlResetMenu("metronome", click)) {metronome_ = false;engine_.setMetronome(false);}
+        if (g().iconButton("metronome", Icon::Metronome, click, metronome_, L("Metronome")))
+            setMetronomeEnabled(!metronome_);
+        if (g().controlResetMenu("metronome", click)) setMetronomeEnabled(false);
+        x += 28;
+        const Rect scroll{x, smallControlY, 26, 26};
+        const bool continuous = playbackScroll_ == PlaybackScroll::Continuous;
+        if (g().iconButton("playback-scroll", Icon::AutoScroll, scroll, playbackScroll_ != PlaybackScroll::Off,
+                           L("Left-click for continuous scrolling. Right-click for page scrolling.")))
+            playbackScroll_ = continuous ? PlaybackScroll::Off : PlaybackScroll::Continuous;
+        if (g().pressed(1) && !g().anyActive() && g().hoverable(scroll))
+            playbackScroll_ = playbackScroll_ == PlaybackScroll::Page ? PlaybackScroll::Off : PlaybackScroll::Page;
         x += 36;
         divider(x - 5);
     }

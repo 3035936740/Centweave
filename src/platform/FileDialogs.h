@@ -9,7 +9,7 @@ enum class FileDialogKind {
     AudioFile, PluginFile, InstrumentFile, LanguagePack, ThemePack, RasterToneBank, RasterSfx, ScaleFile, KeyboardMappingFile, ScaleExport, KeyboardMappingExport,
     AdditivePresetOpen, AdditivePresetSave, CustomScaleOpen, CustomScaleSave, ProjectOpen, ProjectSave, ExportFile, SpectralWav, SysExSave, Folder,
     InstrumentKeyLabelsOpen, InstrumentKeyLabelsSave,
-    ExportWav, ExportFlac, ExportOgg, ExportMp3, ExportM4a, ExportMidi, WorkspaceExtension
+    ExportWav, ExportFlac, ExportOgg, ExportMp3, ExportM4a, ExportMidi, WorkspaceExtension, AudioClip
 };
 struct FileDialogSpec {
     bool save = false, folder = false;

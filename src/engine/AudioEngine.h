@@ -79,6 +79,7 @@ struct PlaybackEvent {
     bool mpeMember=false;
     bool tempoPitchFromIdentity=false;
     double volume=-1; // Chase value; -1 leaves the voice at unity gain.
+    double pan=0;
     NotePlaybackHistory historyAt(std::uint64_t at,double rate) const noexcept {
         if(!hasPitchHistory){const auto age=elapsedSeconds+double(at-frame)/rate;return {age,hz*age,sampleOffsetSeconds};}
         return {(double(at)-double(pitchOriginFrame))/rate,frequencySeconds+hz*(double(at)-double(pitchAnchorFrame))/rate,sampleOffsetSeconds};
@@ -497,6 +498,7 @@ std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChange(const Document &,const
 struct InitialGraphPlugin {
     std::string id;
     std::unique_ptr<IInstrument> source;
+    std::optional<std::string> inputOrigin;
 };
 class AudioEngine {
     std::vector<std::unique_ptr<IInstrument>> instruments_;
@@ -880,7 +882,7 @@ class AudioEngine {
     void dispatchRealtimeMidi(std::uint32_t,std::uint64_t inputOrder) noexcept;
     void cancelRealtimeMidi(bool preservePrograms=false) noexcept;
     void drainPreview(bool collect=false,bool flushStopped=false) noexcept;
-    std::size_t primePluginInputHistoryImpl(std::size_t,std::span<const PluginPresetControl>,bool,std::span<const std::uint64_t>,std::uint64_t);
+    std::size_t primePluginInputHistoryImpl(std::size_t,std::span<const PluginPresetControl>,bool,std::span<const std::uint64_t>,std::uint64_t,std::unique_ptr<IInstrument> prepared={});
 
     std::size_t event_ = 0;
     std::size_t midiEvent_=0;
@@ -1129,7 +1131,7 @@ class AudioEngine {
     // Both audio callback and driver sink must be stopped/detached during configuration.
     void configureMidiInput(std::size_t,const std::array<double,128> &,const MidiPerformance &,unsigned leadFrames);
     std::size_t primePluginInputHistory(std::size_t,std::span<const PluginPresetControl>,bool preserveHistory=false); // Control owner, device stopped; returns skipped count.
-    std::size_t primePluginInputDeviceHistory(std::size_t,std::span<const PluginInputDeviceControl>,std::uint64_t deviceSession); // Exact history and accepted/rejected device receipts.
+    std::size_t primePluginInputDeviceHistory(std::size_t,std::span<const PluginInputDeviceControl>,std::uint64_t deviceSession,std::unique_ptr<IInstrument> prepared={}); // Exact history and accepted/rejected device receipts.
     PluginInputContinuation capturePluginInputContinuation(std::size_t,bool flushQueued=false); // Control owner, ingress/audio detached; optionally settle accepted queued input without advancing transport.
     void primePluginInputContinuation(std::size_t,const PluginInputContinuation &); // Transactional candidate; explicitly chosen plugin track.
     bool pluginInputPrimed(std::size_t channel)const noexcept{return liveProgramsPrimed_ && liveProgramsChannel_==channel && livePrograms_ && livePrograms_->accepting();}

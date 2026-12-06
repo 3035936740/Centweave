@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <type_traits>
 namespace cw::worker {
-inline constexpr std::uint32_t protocolVersion=72; // Legacy RasterTone tuning status.
+inline constexpr std::uint32_t protocolVersion=73; // Native per-note pan.
 inline constexpr std::uint32_t activatedLatencySnapshot=2;
 inline constexpr std::int64_t unsetTransportSample=INT64_MIN;
 constexpr std::int64_t transportSampleAt(std::int64_t start,unsigned offset) noexcept {
@@ -16,7 +16,9 @@ constexpr std::int64_t transportSampleAt(std::int64_t start,unsigned offset) noe
 }
 inline constexpr std::uint32_t mpeDamperMembersFlag=64, mpeDeferredPedalsFlag=128;
 inline constexpr std::uint32_t mpeSostenutoMembersFlag=256, globalPitchBendOnlyFlag=512,
-                               sharedMidiPitchBendFlag=1024, rasterToneLegacyPitchFlag=2048, allExpressionFlags=4095;
+                               sharedMidiPitchBendFlag=1024, rasterToneLegacyPitchFlag=2048,
+                               notePanFlag=4096, allExpressionFlags=8191;
+inline constexpr std::uint32_t notePanEvent=17; // Normalized balance in hz, addressed by note ID.
 inline constexpr std::uint32_t restoreInlineState=24,enableDeferredClapRestart=25,confirmReplayControls=26,deferEditorParameter=29;
 inline constexpr std::uint32_t refreshStoppedKeepingPorts=28;
 enum class RestartNotification : std::uint32_t {None, Suspend, KeepPlaying};

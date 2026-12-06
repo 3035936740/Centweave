@@ -56,6 +56,7 @@ std::uint32_t expressionFlags(const IInstrument &plugin) {
            (plugin.reservesMpeSostenutoMembers()?worker::mpeSostenutoMembersFlag:0u)|
            (plugin.usesGlobalPitchBendOnly()?worker::globalPitchBendOnlyFlag:0u)|
            (plugin.usesSharedMidiPitchBend()?worker::sharedMidiPitchBendFlag:0u)|
+           (plugin.supportsNotePan()?worker::notePanFlag:0u)|
            (std::string_view(plugin.pitchSupport())==rasterToneLegacyPitchStatus?worker::rasterToneLegacyPitchFlag:0u);
 }
 DWORD waitControlHandles(const HANDLE *handles,DWORD count,DWORD timeout){
@@ -81,6 +82,7 @@ struct PluginWorkerAudioClient::Impl {
         int index;
         Clock::time_point requested;
         Result result=Result::Pending;
+        bool initialized=false;
     };
     std::optional<PreparedLoad> preparedLoad;
     const std::atomic<bool> *insertCancel=nullptr;
@@ -335,34 +337,44 @@ void PluginWorkerAudioClient::Impl::waitForInsertReply(){
         if(result==WAIT_OBJECT_0+1)return;
         if(result==WAIT_OBJECT_0)throwStartupExit(process.value);
         if(result!=WAIT_TIMEOUT)throw std::runtime_error("Plugin worker startup wait failed");
-        if(!slice)throw std::runtime_error("Plugin worker startup timed out after 5 seconds");
+        if(!slice)throw std::runtime_error("Plugin worker startup timed out");
     }
 }
 void PluginWorkerAudioClient::Standby::loadForInsert(const std::filesystem::path &plugin,double rate,
                                                    const std::atomic<bool> &cancel){
+    loadPlugin(plugin,rate,0,{},cancel);
+}
+void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &plugin,double rate,int index,
+                                                  const std::string &state,const std::atomic<bool> &cancel,
+                                                  std::string *inputOrigin){
     const auto extension=lowerExtension(plugin);
     require(impl_ && !impl_->preparedLoad && !impl_->pending && !impl_->failed &&
             (extension==L".clap" || extension==L".vst3") &&
-            std::isfinite(rate) && rate>=8000 && rate<=384000,"Invalid plugin insertion worker configuration");
+            index>=0 && std::isfinite(rate) && rate>=8000 && rate<=384000,"Invalid prepared plugin worker configuration");
     require(!cancel.load(std::memory_order_acquire),"Plugin loading cancelled");
     PluginWorkerAudioClient client(std::move(impl_));
     auto &p=*client.impl_;
     const auto requested=Impl::Clock::now();
-    p.preparedLoad.emplace(Impl::PreparedLoad{plugin,{},rate,0,requested});
+    p.preparedLoad.emplace(Impl::PreparedLoad{plugin,state,rate,index,requested});
     p.owner=std::this_thread::get_id();
     p.insertCancel=&cancel;
-    p.insertDeadline=GetTickCount64()+5000;
+    p.insertDeadline=GetTickCount64()+(state.empty() && !inputOrigin?5000:15000);
     try{
         p.pending=true;
-        p.sendLoad(plugin,rate,0,{},nullptr);
+        const bool inlineState=p.sendLoad(plugin,rate,index,state,nullptr);
         p.waitForInsertReply();
         MemoryBarrier();
         p.pending=false;
         p.startup.replyMs=std::chrono::duration<double,std::milli>(Impl::Clock::now()-requested).count();
         const auto &wire=*p.view.value;
         require(wire.status==1,wire.error.front() && !wire.error.back()?wire.error.data():"Plugin worker rejected startup");
-        require(wire.initialState==0,"Worker did not acknowledge empty startup state");
-        client.finishStartup(extension,{},false);
+        require(wire.initialState==(inlineState?2u:0u),"Worker did not acknowledge startup state");
+        client.finishStartup(extension,state,inlineState);
+        if(inputOrigin){
+            const auto begin=Impl::Clock::now();
+            *inputOrigin=client.saveProjectState();
+            p.startup.inputOriginMs=std::chrono::duration<double,std::milli>(Impl::Clock::now()-begin).count();
+        }
         require(!cancel.load(std::memory_order_acquire),"Plugin loading cancelled");
     }catch(...){
         if(p.pending || p.failed || cancel.load(std::memory_order_acquire)){
@@ -375,6 +387,7 @@ void PluginWorkerAudioClient::Standby::loadForInsert(const std::filesystem::path
     p.insertCancel=nullptr;
     p.owner={};
     p.preparedLoad->result=Result::Ready;
+    p.preparedLoad->initialized=true;
     impl_=std::move(client.impl_);
 }
 bool PluginWorkerAudioClient::Standby::beginVst3Load(const std::filesystem::path &plugin,double rate,int index,const std::string &state){
@@ -413,19 +426,19 @@ PluginWorkerAudioClient::PluginWorkerAudioClient(const std::filesystem::path &ex
     require(timeoutMs>=10 && timeoutMs<=60000 && index>=0 && std::isfinite(rate) && rate>=8000 && rate<=384000,
         "Invalid worker client configuration");
     const bool loaded=standby && standby->impl_ && standby->impl_->preparedLoad;
-    bool insert=false;
+    bool initialized=false;
     if(loaded){
         const auto &load=*standby->impl_->preparedLoad;
-        insert=load.state.empty();
+        initialized=load.initialized;
         require(executable==standby->executable_ && plugin==load.plugin && rate==load.rate &&
                 index==load.index && initialState==load.state,"Prepared worker load does not match the requested plugin");
-        if(insert)require(load.result==Result::Ready && !standby->impl_->preparing,"Prepared insertion worker is not ready");
+        if(initialized)require(load.result==Result::Ready && !standby->impl_->preparing,"Prepared plugin worker is not ready");
         else require(standby->pollVst3Load()==Result::Ready,"Prepared VST3 worker is not ready");
     }
     if(standby && standby->executable_==executable && standby->impl_ &&
        WaitForSingleObject(standby->impl_->process.value,0)==WAIT_TIMEOUT){
         impl_=std::move(standby->impl_);
-        impl_->startup.launchMs=0; // Process creation was outside the handoff.
+        if(!initialized)impl_->startup.launchMs=0; // Process creation was outside the handoff.
     }
     if(!impl_){
         if(loaded)throwStartupExit(standby->impl_->process.value);
@@ -435,10 +448,7 @@ PluginWorkerAudioClient::PluginWorkerAudioClient(const std::filesystem::path &ex
     auto &p=*impl_;p.owner=std::this_thread::get_id();p.timeoutMs=timeoutMs;
     auto &wire=*p.view.value;
     p.preparedLoad.reset();
-    if(insert){
-        require(wire.initialState==0,"Worker did not acknowledge empty startup state");
-        return;
-    }
+    if(initialized)return;
     const auto extension=lowerExtension(plugin);
     // CLAP may need a separate startup restart settled before state restore.
     // Small VST3 states fit in the startup request and need no upload RPCs.
@@ -476,17 +486,25 @@ void PluginWorkerAudioClient::finishStartup(const std::wstring &extension,const 
     if(extension==L".vst3"){
         require(wire.presentationEpoch!=0,"Worker did not publish startup parameters");
         p.readParameters();
-    }else parameters();
+    }else if(initialState.empty())parameters();
+    else{
+        // Service startup callbacks without requesting a parameter table that
+        // loadProjectState will immediately replace with the restored values.
+        p.control(worker::confirmReplayControls);
+    }
     // The worker may process a CLAP startup callback while querying its
     // parameters. Settle that restart before exposing the first receiver.
     if(extension==L".clap" && p.programMetadataInvalid.load(std::memory_order_acquire))
         (void)refreshStoppedMetadata();
+    const auto metadataReady=Impl::Clock::now();
+    p.startup.metadataMs=milliseconds(metadataReady-replied);
     if(!initialState.empty() && !inlineState){
         loadProjectState(initialState);
         // Some CLAP plugins request a second restart while publishing a restored preset.
         if(extension==L".clap" && p.programMetadataInvalid.load(std::memory_order_acquire))
             (void)refreshStoppedMetadata();
     }
+    p.startup.restoreMs=milliseconds(Impl::Clock::now()-metadataReady);
     p.preparing=false;
     p.startup.clientMs=milliseconds(Impl::Clock::now()-replied);
 }
@@ -900,6 +918,7 @@ bool PluginWorkerAudioClient::defersMpeNoteOffForPedals() const {
 bool PluginWorkerAudioClient::supportsMpeMasterExpression(bool brightness) const{return !impl_->failed && !impl_->programMetadataInvalid && (impl_->expressionMask&(brightness?32u:16u))!=0;}
 bool PluginWorkerAudioClient::supportsPressure() const{return !impl_->failed && (impl_->expressionMask&1)!=0;}
 bool PluginWorkerAudioClient::supportsBrightness() const{return !impl_->failed && (impl_->expressionMask&2)!=0;}
+bool PluginWorkerAudioClient::supportsNotePan() const{return !impl_->failed && (impl_->expressionMask&worker::notePanFlag)!=0;}
 bool PluginWorkerAudioClient::midiMetadataValid() const{return !impl_->failed && !impl_->programMetadataInvalid.load(std::memory_order_acquire);}
 std::optional<MidiParameterMap> PluginWorkerAudioClient::midiParameterMap() const{return midiMetadataValid()?impl_->midiParameters:std::nullopt;}
 void PluginWorkerAudioClient::refreshMidiParameterMap(){auto &p=*impl_;p.checkControl();require(midiMetadataValid(),"Worker MIDI mapping requires stopped metadata refresh");p.control(20);p.readMidiParameters();}
@@ -1206,7 +1225,7 @@ int runPluginWorker(const std::filesystem::path &name){
                         remainingCC=std::size_t(event.serial);
                     }
                     if(remainingCC)--remainingCC;
-                    require(event.type>=1 && event.type<=16 && event.offset<wire.frames && (!i || event.offset>=wire.events[i-1].offset),"Invalid worker event type or offset");
+                    require(event.type>=1 && event.type<=worker::notePanEvent && event.offset<wire.frames && (!i || event.offset>=wire.events[i-1].offset),"Invalid worker event type or offset");
                     require(event.type==4 || event.type==5 || event.type==8 || event.type==9 || event.type==11 || event.type==12 || event.type==13 || event.type==14 || event.type==15 || event.type==16 || event.id!=0,"Invalid worker note ID");
                     if(event.type==15 || event.type==16)require(event.id==0 && event.velocity==0 && std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker MPE manager expression");
                     if(event.type==14)require(event.id==0 && event.velocity==0 && validMpeMasterPitch(event.hz,true),"Invalid worker MPE master pitch");
@@ -1216,6 +1235,8 @@ int runPluginWorker(const std::filesystem::path &name){
                     if(event.type==1 || event.type==3 || event.type==10)require(std::isfinite(event.hz) && event.hz>0 && event.hz<wire.rate*.5,"Invalid worker frequency");
                     if(event.type==5 || event.type==8)require(event.id<=UINT32_MAX && std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker automation event");
                     if(event.type==6 || event.type==7)require(std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker expression value");
+                    if(event.type==worker::notePanEvent)
+                        require(std::isfinite(event.hz) && event.hz>=0 && event.hz<=1 && event.velocity==0,"Invalid worker note pan");
                     require(event.type==9 || (event.type==8?event.serial!=0:(event.type==10?event.serial<16:event.serial==0)),"Invalid worker parameter serial");
                     if(event.type==1 || event.type==10)require(std::isfinite(event.velocity) && event.velocity>=0 && event.velocity<=1,"Invalid worker velocity");
                 }
@@ -1266,6 +1287,9 @@ int runPluginWorker(const std::filesystem::path &name){
                             else if(event.type==10)require(plugin->noteOnMidiChannel(event.id,event.hz,event.velocity,unsigned(event.serial)),"Worker channel note rejected");
                             else if(event.type==2)plugin->noteOff(event.id);
                             else if(event.type==3)plugin->setPitch(event.id,event.hz);
+                            else if(event.type==worker::notePanEvent){
+                                if(plugin->supportsNotePan())plugin->setNotePan(event.id,2.*event.hz-1.);
+                            }
                             else if(event.type==15 || event.type==16)require(plugin->setMpeMasterExpression(event.hz,event.type==16),"Worker MPE manager expression rejected");
                             else if(event.type==14)require(plugin->setMpeMasterPitch(event.hz),"Worker MPE master pitch rejected");
                             else if(event.type==4)plugin->silence();

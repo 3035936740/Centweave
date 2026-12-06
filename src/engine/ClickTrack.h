@@ -8,7 +8,8 @@
 #include <utility>
 namespace cw {
 class ClickPulse {
-    double rate_ = 48000, hz_ = 1120;
+    static constexpr double duration = .020;
+    double rate_ = 48000, hz_ = 1120, attackHz_ = 2700;
     unsigned age_ = 1000000;
     float level_ = 0;
 
@@ -21,17 +22,23 @@ class ClickPulse {
         age_ = 1000000;
         level_ = 0;
     }
-    void trigger(bool accent) {
+    void trigger(bool accent, float gain = 1.f) {
         age_ = 0;
         hz_ = accent ? 1760 : 1120;
-        level_ = accent ? .12f : .075f;
+        attackHz_ = accent ? 3400 : 2700;
+        level_ = (accent ? .12f : .075f) * gain;
     }
-    bool active() const noexcept {return age_ < rate_ * .015;}
+    bool active() const noexcept {return age_ < rate_ * duration;}
     float sample() noexcept {
         if (!active())
             return 0;
         const double t = age_++ / rate_;
-        return float(level_ * (1 - t / .015) * std::sin(2 * std::numbers::pi * hz_ * t));
+        const double phase = 2 * std::numbers::pi * t;
+        const double decay = 1 - t / duration;
+        const double body = .85 * std::sin(hz_ * phase);
+        // A short bright attack keeps the beat distinct when pitched notes overlap it.
+        const double strike = t < .006 ? .24 * (1 - t / .006) * std::sin(attackHz_ * phase) : 0;
+        return float(level_ * decay * decay * (body + strike));
     }
 };
 // Configured off the audio thread; playback only reads fixed storage.
@@ -104,7 +111,7 @@ class ClickTrack {
         if (lastFrame_ == std::numeric_limits<std::uint64_t>::max() || frame != lastFrame_ + 1)
             seek(frame);
         if (frame >= nextFrame_) {
-            pulse_.trigger(accent_);
+            pulse_.trigger(accent_, 3.f);
             schedule(nextBeat_ + 1e-7);
         }
         lastFrame_ = frame;

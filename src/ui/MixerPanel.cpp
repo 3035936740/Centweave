@@ -671,10 +671,14 @@ void AppShell::builtinEqPanel(Form &f, std::size_t bus, bool editable) {
         }
     }
     std::optional<EqAutomationTarget> selectEq;
+    std::optional<std::size_t> removeBand;
     for (int band = 0; band < int(fx.eqBandCount); ++band) {
         gui::Gui::Scope scope(g(), std::uint64_t(band) + 7000);
         const Rect row = f.row(46);
         g().label({row.x, row.y, 40, 14}, "EQ " + std::to_string(band + 1), t.clipColors[std::size_t(band)], t.smallFont);
+        if (g().iconButton("delete-eq-band", gui::Icon::Trash, {row.right() - 18, row.y - 1, 18, 17}, false,
+                           L("Delete EQ band"), editable && !pluginTake_ && fx.eqBandCount > minEqBands))
+            removeBand = std::size_t(band);
         struct Control {const char *key;EqParameter parameter;double lo, hi, step, def;const char *format;};
         const Control controls[] = {{"hz", EqParameter::Frequency, 20, 20000, 10, 1000, "%.0f Hz"}, {"db", EqParameter::GainDb, -24, 24, .1, 0, "%.1f dB"}, {"q", EqParameter::Q, .1, 10, .01, .707, "Q %.2f"}};
         const float w = (row.w - 4) / 3;
@@ -700,6 +704,48 @@ void AppShell::builtinEqPanel(Form &f, std::size_t bus, bool editable) {
             const std::string automateKey = std::string("automate-") + control.key;
             if (g().iconButton(automateKey, gui::Icon::Automation, {box.right() + 1, box.y + 1, 20, 20}, false, L("Automate"), editable) || automate) selectEq = eqTarget;
         }
+    }
+    if (removeBand) {
+        const auto band = *removeBand;
+        auto before = mixBefore_ ? std::move(*mixBefore_) : document_;
+        mixBefore_.reset();
+        mixEdited_ = false;
+        std::shift_left(fx.eq.begin() + band, fx.eq.begin() + fx.eqBandCount, 1);
+        --fx.eqBandCount;
+        fx.eq[fx.eqBandCount] = MixerStrip{}.eq[fx.eqBandCount];
+        auto &strip = document_.mixer[bus];
+        strip.eq = fx.eq;
+        strip.eqBandCount = fx.eqBandCount;
+        strip.eqEnabled = fx.eqEnabled;
+        std::erase_if(document_.automation, [&](const AutomationLane &lane) {
+            const auto target = eqAutomationTarget(lane.parameter);
+            if (!target || target->bus != bus || target->band != band) return false;
+            std::erase(document_.automationClipOrder, lane.id);
+            if (playlistAutomationSelection_ == lane.id) playlistAutomationSelection_.reset();
+            if (automationLaneId_ == lane.id) {
+                automationLaneId_.clear();
+                automationPoint_.clear();
+                automationAll_ = false;
+                automationClipDrag_.reset();
+            }
+            if (automationValueDraft_ && !automationValueDraft_->noteCurveAt &&
+                automationValueDraft_->lane == lane.id) automationValueDraft_.reset();
+            if (automationClipDraft_ && automationClipDraft_->id == lane.id) automationClipDraft_.reset();
+            return true;
+        });
+        for (auto &lane : document_.automation)
+            if (auto target = eqAutomationTarget(lane.parameter); target && target->bus == bus && target->band > band) {
+                --target->band;
+                lane.parameter = eqAutomationKey(*target);
+            }
+        if (automationParameter_ == 5 && automationEq_.bus == bus) {
+            if (automationEq_.band > band) --automationEq_.band;
+            else if (automationEq_.band == band) automationParameter_ = 0;
+        }
+        if (eqDragBus_ == int(bus)) eqDragBand_ = -1;
+        changed(before);
+        g().requestRedraw();
+        return;
     }
     if(fxEdited) {
         if(!mixBefore_)mixBefore_ = document_;

@@ -28,6 +28,7 @@ public:
     void noteOff(std::uint64_t id) override { engine_.noteOff(id); }
     void setPitch(std::uint64_t id, double hz) override { engine_.setPitch(id, hz); }
     void setNoteVolume(std::uint64_t id, double value) override { engine_.setNoteVolume(id, float(value)); }
+    void setNotePan(std::uint64_t id, double value) override { engine_.setNotePan(id, float(value)); }
     bool supportsLivePitch() const override {return true;}
     bool isNoteHeld(std::uint64_t id) const override {return engine_.isNoteHeld(id);}
     void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override { engine_.releaseAllNotes(throughId); }

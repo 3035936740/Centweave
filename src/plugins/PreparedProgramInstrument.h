@@ -55,7 +55,7 @@ private:
     std::optional<std::uint32_t> tail_=0,releaseTail_=0;
     unsigned restartRenderPrefix_=0;
     std::int64_t frame_=-1,end_=-1;int rendered_=0;
-    bool pitch_=true,pressure_=true,brightness_=true,exhausted_=false;
+    bool pitch_=true,pressure_=true,brightness_=true,notePan_=false,exhausted_=false;
     struct Transport {double bpm=120,beat=0,loopStart=0,loopEnd=0,increment=0;int numerator=4,denominator=4;bool playing=false,loop=false,valid=false;} transport_;
     std::optional<std::int64_t> transportSamplePosition_;
     double rate_;
@@ -143,6 +143,8 @@ public:
     void setPitch(std::uint64_t id,double hz)override;
     bool supportsPressure()const override{return pressure_;}
     bool supportsBrightness()const override{return brightness_;}
+    bool supportsNotePan() const override {return notePan_;}
+    void setNotePan(std::uint64_t,double) override;
     bool setPressure(std::uint64_t id,double value)override{return setExpression(id,value,false);}
     bool setBrightness(std::uint64_t id,double value)override{return setExpression(id,value,true);}
     std::uint32_t latencyFrames()const override{return voices_->latencyFrames();}

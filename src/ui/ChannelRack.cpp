@@ -1221,9 +1221,6 @@ void AppShell::channelSettings(Form &f, bool busy) {
             }
             if(f.button(L("Reset selected custom tone"))){tone=defaultRasterToneBank()[channel.preset-15];edited=true;}
         }
-        std::vector<std::string> intervals{L("Native five-limit just intonation")};for(int n=1;n<=93;++n)intervals.push_back(std::to_string(n)+"-EDO");
-        edited|=f.combo(L("Native interval tuning"),settings.intervalDivisions,intervals);
-        f.dim(L("Changes effect and SFX intervals; preserves the note's target Hz."));
         edited|=f.number(L("Raster output"),settings.gain,0,RasterSettings::maxGain,.01,"%.3f");
         if(!settings.sequence){
             if (!customTone) edited|=f.integer(L("Tone effect"),settings.effect,0,15);

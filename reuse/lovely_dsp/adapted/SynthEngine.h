@@ -23,6 +23,7 @@ public:
     void releaseAllNotes(std::uint64_t throughId=UINT64_MAX); // Centweave: release without resetting oscillator/history.
     void setPitch(std::uint64_t id, double hz);
     void setNoteVolume(std::uint64_t id, float value);
+    void setNotePan(std::uint64_t id, float value);
     std::size_t logicalVoices() const;
     bool isNoteHeld(std::uint64_t) const;
 
@@ -38,7 +39,7 @@ private:
         float pan = 0.f;
         int envelopeType = 0, lane = -1;
         std::uint64_t owner=0;
-        float velocity = 1.0f, noteVolume = 1.0f, env = 0.0f, releaseStart = 1.0f;
+        float velocity = 1.0f, noteVolume = 1.0f, notePan = 0.0f, env = 0.0f, releaseStart = 1.0f;
         // phase is a sample counter modulo the currently latched period,
         // matching Pyxel/Doxel 1.3.2's Oscillator::Output.
         double phase = 0.0, phaserPhase = 0.0, age = 0.0;
@@ -67,7 +68,7 @@ private:
         bool keyReleased=false;
         int transpose=0,nextEvent=0;
         double rootCents=0,rootHz=0,referenceHz=440;
-        float targetCents=0,velocity=1,noteVolume=1;
+        float targetCents=0,velocity=1,noteVolume=1,notePan=0;
         double samplePosition = 0.0;
     };
 

@@ -2,8 +2,33 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include "gui/Gui.h"
 
 namespace cw {
+inline gui::Vec2 editorArrowPan(gui::Gui &ui, gui::Vec2 &speed, float dt, bool enabled) {
+    if (!enabled || ui.mods() || ui.keyboardCaptured() || ui.anyActive() ||
+        ui.focusLost() || ui.popupOpen() || ui.modalOpen() ||
+        ui.down(0) || ui.down(1) || ui.down(2)) {
+        speed = {};
+        return {};
+    }
+    const auto axis = [&](gui::Key positive, gui::Key negative, float &velocity) {
+        const int direction = int(ui.keyHeld(positive)) - int(ui.keyHeld(negative));
+        const float target = 1360.f * direction;
+        const float tau = direction ? .080f : .030f;
+        // Start with one animation step even if the input frame arrives immediately.
+        const float step = direction && velocity == 0.f ? 1.f / 60.f : std::min(dt, .025f);
+        const float before = velocity;
+        velocity = std::lerp(target, before, std::exp(-step / tau));
+        if (!direction && std::abs(velocity) < 5.f) velocity = 0;
+        return target * step + (before - velocity) * tau;
+    };
+    const gui::Vec2 delta{axis(gui::Key::Right, gui::Key::Left, speed.x),
+                          axis(gui::Key::Down, gui::Key::Up, speed.y)};
+    if (speed.x || speed.y) ui.requestRedraw(1. / 60);
+    return delta;
+}
+
 inline float editorCoast(float &speed, float dt) {
     const float before = speed;
     speed *= std::exp(-dt / .095f);
@@ -26,5 +51,19 @@ inline float dragEdgeScrollVelocity(float cursor, float first, float last, float
     const float ease = 1.f - std::exp(-dt / (target == 0.f ? .045f : .085f));
     const float velocity = previous + (target - previous) * ease;
     return std::abs(velocity) < .5f ? 0.f : velocity;
+}
+
+inline bool scrollTimelineForCursor(float &firstBeat, float &velocity, float mouseX,
+                                    float left, float right, float beatWidth, double endBeat, float dt) {
+    velocity = dragEdgeScrollVelocity(mouseX, left, right, velocity, dt, true);
+    if (velocity == 0.f) return false;
+    const double mouseOffset = (std::clamp(mouseX, left, right) - left) / beatWidth;
+    const double maxFirst = std::max(double(firstBeat), endBeat - mouseOffset);
+    const double desired = double(firstBeat) + velocity * dt / beatWidth;
+    const auto next = float(std::clamp(desired, 0., maxFirst));
+    const bool scrolled = next != firstBeat;
+    if (!scrolled) velocity = 0.f;
+    firstBeat = next;
+    return scrolled;
 }
 }

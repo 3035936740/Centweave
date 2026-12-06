@@ -312,7 +312,7 @@ bool AppShell::hasPluginInputHistory(const Channel &source) {
     return !pluginInputDeviceHistory(midiControlInput_,midiInputOwner(source.id)).empty() ||
         bool(midiInputHistory_.get(source,base_,midiControlInput_.generation()));
 }
-void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel) {
+void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel,std::unique_ptr<IInstrument> prepared) {
     if(midiHistoryQuarantined_)return;
     auto *instrument=engine.instrument(channel);if(!instrument)return;
     const auto &kind=document_.channels[channelIndex_].kind;
@@ -324,7 +324,7 @@ void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel) {
         if(auto cached=midiInputHistory_.get(source,base_,midiControlInput_.generation())){
             const auto merged=mergePluginInputDeviceHistory(*cached,midiControlInput_.generation(),deviceHistory);
             engine.primePluginInputContinuation(channel,merged);status_="Plugin input history restored for this track";
-        }else if(engine.primePluginInputDeviceHistory(channel,deviceHistory,midiControlInput_.generation()))midiError_="Unavailable historical plugin controls skipped; previous valid sound retained";
+        }else if(engine.primePluginInputDeviceHistory(channel,deviceHistory,midiControlInput_.generation(),std::move(prepared)))midiError_="Unavailable historical plugin controls skipped; previous valid sound retained";
         if(midiInputHistory_.invalidations()!=invalidations)midiError_="Plugin input cache invalidated; source or device session changed";
         return;
     }

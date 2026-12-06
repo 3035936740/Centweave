@@ -13,7 +13,12 @@ using gui::Icon;
 using gui::Rect;
 FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     switch(kind) {
-    case FileDialogKind::AudioFile: return {false, false, {".wav", ".sf2", ".flac", ".ogg", ".mp3", ".aif", ".aiff"}, {}};
+    case FileDialogKind::AudioClip: return {false, false, {".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff"}, {}};
+    case FileDialogKind::AudioFile: {
+        auto spec = fileDialogSpec(FileDialogKind::AudioClip);
+        spec.extensions.push_back(".sf2");
+        return spec;
+    }
     case FileDialogKind::PluginFile: return {false, false, {".clap", ".vst3"}, {}};
     case FileDialogKind::InstrumentFile: {
         auto spec=fileDialogSpec(FileDialogKind::AudioFile);
@@ -68,6 +73,7 @@ bool isPluginBundle(FileDialogKind kind, const std::filesystem::path &path) {
 }
 const char *dialogTitle(FileDialogKind kind) {
     switch(kind) {
+    case FileDialogKind::AudioClip:
     case FileDialogKind::AudioFile: return "Choose audio file";
     case FileDialogKind::PluginFile: return "Choose plugin";
     case FileDialogKind::InstrumentFile: return "Replace instrument...";

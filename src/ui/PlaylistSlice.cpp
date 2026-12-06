@@ -4,8 +4,9 @@
 #include <algorithm>
 #include <cmath>
 namespace cw {
-void AppShell::playlistSlice(gui::Rect grid,float rowHeight,int firstRow,int rowCount,bool enabled){
+void AppShell::playlistSlice(gui::Rect grid,float rowHeight,float trackOffset,int rowCount,bool enabled){
     const auto press=g().behavior(g().id("playlist-slice-gesture"),grid,enabled);
+    const int firstRow = int(std::floor(trackOffset));
     if(!enabled || grid.empty() || rowCount<=firstRow || g().focusLost() || g().modalOpen()){
         playlistSliceStart_.reset();
         return;
@@ -20,12 +21,14 @@ void AppShell::playlistSlice(gui::Rect grid,float rowHeight,int firstRow,int row
     if(press.released)playlistSliceStart_.reset();
     const float top=std::min(start.y,end.y),bottom=std::max(start.y,end.y);
     const bool horizontal=std::abs(end.y-start.y)<.001f;
-    const int first=std::max(firstRow,firstRow+int(std::floor((top-grid.y)/rowHeight)));
-    const int last=std::min(rowCount-1,firstRow+int(std::floor((std::nextafter(bottom,top)-grid.y)/rowHeight)));
+    const auto rowAt = [&](float y) {return int(std::floor(trackOffset + (y - grid.y) / rowHeight));};
+    const auto rowY = [&](int row) {return grid.y + (float(row) - trackOffset) * rowHeight;};
+    const int first=std::max(firstRow,rowAt(top));
+    const int last=std::min(rowCount-1,rowAt(std::nextafter(bottom,top)));
     std::vector<Beat> rowBeats;
     for(int row=first;row<=last;++row){
         // A partial endpoint row uses the closest point on the gesture to its centre.
-        const float center=std::clamp(grid.y+(float(row-firstRow)+.5f)*rowHeight,top,bottom);
+        const float center=std::clamp(rowY(row)+.5f*rowHeight,top,bottom);
         const float x=horizontal?end.x:std::lerp(start.x,end.x,(center-start.y)/(end.y-start.y));
         rowBeats.push_back(Beat::fromDouble(std::clamp(playlistBeatAt(x),0.,1000000.)));
     }
@@ -43,7 +46,7 @@ void AppShell::playlistSlice(gui::Rect grid,float rowHeight,int firstRow,int row
         if(offset.whole<0 || (!offset.whole && !offset.numerator) ||
            !beatDifferenceLess(offset,beatDifference(clip.length,Beat{})))continue;
         cuts.emplace_back(i,at);
-        const float y=grid.y+float(row-firstRow)*rowHeight+2;
+        const float y=rowY(row)+2;
         const float left=xAt(clip.start.value()),right=xAt(clip.start.value()+clip.length.value());
         draw.roundStroke({left,y,right-left,rowHeight-5},2,gui::withAlpha(theme.yellow,.7f));
         draw.vline(xAt(at.value()),y,y+rowHeight-5,theme.yellow,2);

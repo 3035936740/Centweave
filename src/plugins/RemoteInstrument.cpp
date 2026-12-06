@@ -495,6 +495,10 @@ public:
     }
     bool supportsPressure() const override{return !failed_ && client_.supportsPressure();}
     bool supportsBrightness() const override{return !failed_ && client_.supportsBrightness();}
+    bool supportsNotePan() const override {return !failed_ && client_.supportsNotePan();}
+    void setNotePan(std::uint64_t id, double pan) override {
+        if (supportsNotePan()) expression(id, (pan + 1.) * .5, worker::notePanEvent);
+    }
     bool setPressure(std::uint64_t id,double value) override{return supportsPressure() && expression(id,value,6);}
     bool setBrightness(std::uint64_t id,double value) override{return supportsBrightness() && expression(id,value,7);}
     std::uint32_t midiNoteChannelMask() const override{return client_.midiNoteChannelMask();}

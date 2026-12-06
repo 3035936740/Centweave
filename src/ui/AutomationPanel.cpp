@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "ui/DragEdgeScroll.h"
 #include "core/AutomationEdit.h"
 #include "core/NoteCurveEdit.h"
 #include "core/ArrangementRows.h"
@@ -304,6 +305,7 @@ void AppShell::openAutomationClip(const AutomationLane *lane) {
 
 void AppShell::openAutomationEditor(int target) {
     automationParameter_ = target;
+    automationGraphView_ = {};
     automationClipDrag_.reset();
     automationVisible_ = true;
     automationPoint_.clear();
@@ -450,8 +452,164 @@ void AppShell::finishAutomationDrag() {
         return;
     automationDragging_ = false;
     automationDragWidget_ = 0;
+    automationEdgeVelocity_ = {};
     changed(automationBefore_);
 }
+std::optional<Beat> AppShell::automationEditBeat(double beat, double minimum, double maximum) const {
+    if (minimum > maximum) return {};
+    const double position = std::clamp(beat, minimum, maximum);
+    if (!document_.timeSnap || g_->alt()) return Beat::fromDouble(position);
+
+    // If the nearest grid line is beyond a neighboring point, use the other
+    // grid line when it fits. Preserve the point's time if neither fits.
+    const auto [lower, upper] = playlistSnapNeighbors(position);
+    const bool lowerFits = lower >= minimum && lower <= maximum;
+    const bool upperFits = upper >= minimum && upper <= maximum;
+    if (lowerFits && (!upperFits || position - lower < upper - position)) return Beat::fromDouble(lower);
+    if (upperFits) return Beat::fromDouble(upper);
+    return {};
+}
+void AppShell::drawAutomationTimeGrid(gui::Rect plot, double firstBeat, float beatWidth, bool barLabels) {
+    const auto &theme = g().theme();
+    auto &draw = g().dl();
+    const double endBeat = std::min(1000000., firstBeat + plot.w / beatWidth);
+    const auto x = [&](double beat) { return plot.x + float(beat - firstBeat) * beatWidth; };
+    const auto beatColor = gui::mix(theme.lcdGhost, theme.lcdText, .08f);
+    const auto barColor = gui::mix(theme.lcdGhost, theme.lcdText, .20f);
+    const auto line = [&](double beat, gui::Rgba color) {
+        if (beat >= firstBeat && beat <= endBeat)
+            draw.vline(std::floor(x(beat)), plot.y, plot.bottom(), color);
+    };
+    float lastLabel = plot.x - 45;
+    for (double bar = meterAt(document_, firstBeat).barStart; bar <= endBeat;) {
+        const auto meter = meterAt(document_, bar + 1e-8);
+        const double next = playlistBarEnd(meter);
+        const double step = timeGridStep(meter);
+        const double beatStep = 4. / meter.denominator;
+        if (timeGridMode_ == TimeGridMode::Fraction && step * beatWidth >= 6)
+            for (int division = 1; bar + division * step < next - 1e-8; ++division)
+                line(bar + division * step, theme.lcdGhost);
+        if (beatStep * beatWidth >= 4)
+            for (int beat = 1; beat < meter.numerator && bar + beat * beatStep < next - 1e-8; ++beat)
+                line(bar + beat * beatStep, beatColor);
+        line(bar, barColor);
+        const float px = x(bar);
+        if (barLabels && px >= plot.x && px >= lastLabel + 45 && px < plot.right() - 24) {
+            g().label({px + 2, plot.bottom() + 3, 41, 15}, std::to_string(meter.bar), theme.textDim, theme.smallFont);
+            lastLabel = px;
+        }
+        // Skip subpixel bars at the overview scale.
+        bar = (next - bar) * beatWidth >= 4 ? next :
+            std::max(next, meterAt(document_, std::min(endBeat, bar + 4. / beatWidth)).barStart);
+    }
+}
+void AppShell::updateAutomationGraphView(AutomationGraphView &view, gui::Id widget, gui::Rect plot,
+                                         float &firstBeat, float &beatWidth, double &low, double &high,
+                                         double minValue, double maxValue, bool editable) {
+    if (view.values) {
+        low = view.values->first;
+        high = view.values->second;
+    }
+    auto &ui = g();
+    const auto mouse = ui.mouse();
+    const auto wheel = ui.wheel();
+    const bool wheelMoved = wheel.x != 0.f || wheel.y != 0.f;
+    const bool available = !ui.focusLost() && !ui.popupOpen() && !ui.modalOpen();
+    const double panElapsed = ui.time() - view.panTime;
+    view.panTime = ui.time();
+    const float panDt = std::clamp(float(panElapsed), 0.f, .05f);
+    if (!available || ui.pressed(0) || ui.pressed(1) || ui.pressed(2) || wheelMoved || panElapsed > .15)
+        view.panSpeed = {};
+    if (!available || (!ui.down(2) && !ui.released(2)) || ui.down(0)) automationPanWidget_ = 0;
+    const bool startPan = available && !ui.anyActive() && !automationDragging_ &&
+        ui.pressed(2) && ui.down(2) && ui.hoverable(plot);
+    if (startPan)
+        automationPanWidget_ = widget;
+    const bool panning = automationPanWidget_ == widget;
+    const bool movingPoint = editable && available && automationDragWidget_ == widget &&
+        ui.isActive(widget) && ui.down(0) &&
+        (std::abs(mouse.x - automationPointPress_.x) > 2 || std::abs(mouse.y - automationPointPress_.y) > 2);
+    const bool wheeling = available && !ui.anyActive() && !automationDragging_ && ui.hoverable(plot) && wheelMoved;
+    const auto arrow = editorArrowPan(ui, view.arrowSpeed, panDt,
+                                      available && !panning && !movingPoint && !wheeling && ui.hoverable(plot));
+    const bool arrowMoving = arrow.x || arrow.y;
+    if (arrowMoving) view.panSpeed = {};
+    const bool coasting = !panning && (view.panSpeed.x != 0.f || view.panSpeed.y != 0.f);
+    if (!panning && !movingPoint && !wheeling && !coasting && !arrowMoving) return;
+
+    gui::Vec2 delta;
+    if (arrowMoving) {
+        delta = arrow;
+        if (arrow.y && high - low >= maxValue - minValue) {
+            // Leave room to move when the entire value range is visible.
+            const double span = (high - low) * .85;
+            low = arrow.y < 0 ? minValue : maxValue - span;
+            high = low + span;
+            view.values = std::pair{low, high};
+        }
+    } else if (panning) {
+        const auto movement = startPan ? gui::Vec2{} : ui.mouseDelta();
+        delta = {-movement.x, -movement.y};
+        const bool releasing = !ui.down(2);
+        view.panSpeed.x = editorPanSpeed(view.panSpeed.x, delta.x, panDt, releasing);
+        view.panSpeed.y = editorPanSpeed(view.panSpeed.y, delta.y, panDt, releasing);
+        if (releasing) automationPanWidget_ = 0;
+        ui.setCursor(gui::Cursor::Move);
+        if (wheeling) ui.consumeWheel();
+    } else if (movingPoint) {
+        const auto elapsed = ui.time() - automationViewTime_;
+        const float dt = elapsed > .15 ? 1.f / 60 : std::clamp(float(elapsed), 0.f, .05f);
+        automationViewTime_ = ui.time();
+        automationEdgeVelocity_.x = dragEdgeScrollVelocity(mouse.x, plot.x, plot.right(), automationEdgeVelocity_.x, dt, true);
+        automationEdgeVelocity_.y = dragEdgeScrollVelocity(mouse.y, plot.y, plot.bottom(), automationEdgeVelocity_.y, dt, true);
+        delta = {automationEdgeVelocity_.x * dt, automationEdgeVelocity_.y * dt};
+    } else if (coasting) {
+        delta = {editorCoast(view.panSpeed.x, panDt), editorCoast(view.panSpeed.y, panDt)};
+    } else {
+        delta.x = wheel.x * 80.f;
+        if (wheel.y != 0.f && ui.ctrl()) {
+            const double offset = mouse.x - plot.x;
+            const double anchor = firstBeat + offset / beatWidth;
+            const float minimumWidth = std::min(playlistMinBeatWidth, beatWidth);
+            beatWidth = std::clamp(beatWidth * float(std::pow(1.15, wheel.y)), minimumWidth, playlistMaxBeatWidth);
+            firstBeat = float(std::max(0., anchor - offset / beatWidth));
+        } else if (wheel.y != 0.f && ui.alt()) {
+            const double fraction = (mouse.y - plot.y) / plot.h;
+            const double anchor = std::lerp(high, low, fraction);
+            const double range = maxValue - minValue;
+            const double span = std::clamp((high - low) * std::pow(1.15, -wheel.y), range / 1000., range);
+            low = std::clamp(anchor - (1. - fraction) * span, minValue, maxValue - span);
+            high = low + span;
+            view.values = std::pair{low, high};
+        } else if (ui.shift()) {
+            delta.x -= wheel.y * 160.f;
+        } else {
+            delta.y = -wheel.y * 32.f;
+        }
+        ui.consumeWheel();
+        ui.requestRedraw();
+    }
+    const auto oldStart = firstBeat;
+    const auto oldLow = low;
+    const double lastStart = std::max(0., 1000000. - plot.w / beatWidth);
+    const double nextStart = double(firstBeat) + delta.x / beatWidth;
+    const double boundedStart = std::clamp(nextStart, 0., lastStart);
+    firstBeat = float(boundedStart);
+    if (nextStart != boundedStart) view.panSpeed.x = 0.f;
+    const double span = high - low;
+    if (span >= maxValue - minValue) {
+        view.panSpeed.y = 0.f;
+    } else if (delta.y != 0.f) {
+        const double nextLow = low - delta.y * span / plot.h;
+        low = std::clamp(nextLow, minValue, maxValue - span);
+        if (low != nextLow) view.panSpeed.y = 0.f;
+        high = low + span;
+        if (low != oldLow) view.values = std::pair{low, high};
+    }
+    if (firstBeat != oldStart || low != oldLow || view.panSpeed.x != 0.f || view.panSpeed.y != 0.f)
+        ui.requestRedraw(1. / 60);
+}
+
 bool AppShell::automationDeleteKey(bool focused, bool hasPoints, bool hasSelection, bool &all, std::string &point) {
     if (!focused || g().keyboardCaptured() || g().popupOpen() || g().modalOpen() ||
         g().anyActive() || automationDragging_ || recordingOwnsTimeline() || exportFuture_.valid()) return false;
@@ -716,19 +874,29 @@ void AppShell::automationPanel(gui::Rect area) {
     const Rect canvas{area.x, area.y + 81, area.w, std::max(12.f, area.h - 85)};
     const Rect plot{canvas.x + header, canvas.y + 4, canvas.w - header, canvas.h - 8};
     if (plot.w <= 0 || plot.h <= 0) return;
+    const bool editable = !recordingOwnsTimeline() && !exportFuture_.valid();
+    const auto widget = g().id("automation-canvas");
+    if (automationGraphView_.laneId != lane->id) automationGraphView_ = {lane->id};
+    updateAutomationGraphView(automationGraphView_, widget, plot, playlistFirstBeat_, playlistBeatWidth_,
+                              minimum, maximum, editMinimum, editMaximum, editable);
     dl.fill(plot, t.lcd);
+    drawAutomationTimeGrid(plot, playlistFirstBeat_, playlistBeatWidth_);
     auto x = [&](double beat) { return plot.x + float(beat - playlistFirstBeat_) * playlistBeatWidth_; };
     auto y = [&](double value) { return plot.y + float((maximum - value) / (maximum - minimum)) * plot.h; };
     if (automationClipDrag_ && automationClipDrag_->laneId != lane->id) automationClipDrag_.reset();
+    std::optional<float> clipSnapGuide;
     if (lane->points.size() >= 2) {
         const Rect strip{plot.x, area.y + 58, plot.w, 20};
         const auto first = lane->points.front().at.value();
         const auto duration = lane->points.back().at.value() - first;
         double start = first;
-        if (automationClipDrag_) {
-            start = automationClipDrag_->start + (g().mouse().x - automationClipDrag_->pointerX) / playlistBeatWidth_;
-            if (document_.timeSnap && !g().alt()) start = std::round(start * 4) / 4;
-            start = std::clamp(start, 0., 1000000. - duration);
+        const bool clipMoved = automationClipDrag_ && std::abs(g().mouse().x - automationClipDrag_->pointerX) > 2;
+        if (clipMoved) {
+            const double candidate = automationClipDrag_->start + (g().mouse().x - automationClipDrag_->pointerX) / playlistBeatWidth_;
+            if (const auto snapped = automationEditBeat(candidate, 0., 1000000. - duration)) {
+                start = snapped->value();
+                if (document_.timeSnap && !g().alt()) clipSnapGuide = x(start);
+            }
         }
         const Rect clip = Rect{x(start), strip.y, std::max(4.f, x(start + duration) - x(start)), strip.h}.intersect(strip);
         dl.fill(strip, t.panelInset);
@@ -744,9 +912,8 @@ void AppShell::automationPanel(gui::Rect area) {
         if (grip.pressed) automationClipDrag_ = AutomationClipDrag{lane->id, g().mouse().x, first};
         if (automationClipDrag_ && !g().down(0) && !grip.pressed) {
             const auto laneId = std::move(automationClipDrag_->laneId);
-            const bool moved = std::abs(g().mouse().x - automationClipDrag_->pointerX) > 2;
             automationClipDrag_.reset();
-            if (editable && moved && start != first) {
+            if (editable && clipMoved && start != first) {
                 auto before = document_;
                 try { transformAutomation(document_, laneId, Beat::fromDouble(start), Beat(1)); changed(before); }
                 catch (const std::exception &error) { status_ = L(error.what()); }
@@ -763,6 +930,8 @@ void AppShell::automationPanel(gui::Rect area) {
         dl.hline(plot.x, plot.right(), std::floor(yy), t.lcdGhost);
     }
     dl.pushClip(plot.grow(4));
+    if (clipSnapGuide && *clipSnapGuide >= plot.x && *clipSnapGuide <= plot.right())
+        dl.vline(std::floor(*clipSnapGuide), plot.y, plot.bottom(), t.selectionBorder);
     int hit = -1;
     const auto mouse = g().mouse();
     if (!lane->points.empty()) {
@@ -786,15 +955,16 @@ void AppShell::automationPanel(gui::Rect area) {
     }
     dl.vline(x(playbackBeat()), plot.y, plot.bottom(), t.playhead);
     dl.popClip();
-    const bool editable = !recordingOwnsTimeline() && !exportFuture_.valid();
-    const auto widget = g().id("automation-canvas");
     const auto press = g().behavior(widget, plot, editable);
     auto beatAt = [&] {
-        const double beat = std::max(0., double(playlistFirstBeat_ + (mouse.x - plot.x) / playlistBeatWidth_));
-        return std::min(1000000., document_.timeSnap && !g().alt() ? std::round(beat * 4) / 4 : beat);
+        const float px = std::clamp(mouse.x, plot.x, plot.right());
+        return double(playlistFirstBeat_) + double(px - plot.x) / playlistBeatWidth_;
     };
-    auto valueAt = [&] {return std::clamp(maximum - (mouse.y - plot.y) / plot.h * (maximum - minimum), minimum, editMaximum);};
-    if (press.hovered) {
+    auto valueAt = [&] {
+        const float py = std::clamp(mouse.y, plot.y, plot.bottom());
+        return std::clamp(maximum - (py - plot.y) / plot.h * (maximum - minimum), editMinimum, editMaximum);
+    };
+    if (press.hovered && automationPanWidget_ != widget) {
         g().setCursor(hit >= 0 ? gui::Cursor::Move : gui::Cursor::Crosshair);
         g().hint(L("Click to add points, drag to edit, right-click for curve styles."));
     }
@@ -822,15 +992,17 @@ void AppShell::automationPanel(gui::Rect area) {
     if (press.pressed) {
         automationBefore_ = document_;
         automationPointPress_ = mouse;
+        automationViewTime_ = g().time();
         automationPoint_.clear();
         automationAll_ = false;
         if (hit < 0 && lane->points.size() < 10000) {
-            const double beat = beatAt();
-            auto existing = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return std::abs(p.at.value() - beat) < 1e-6; });
+            const auto beat = automationEditBeat(beatAt());
+            if (!beat) return;
+            auto existing = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return std::abs(p.at.value() - beat->value()) < 1e-6; });
             if (existing != lane->points.end())
                 automationPoint_ = existing->id;
             else {
-                lane->points.push_back({newId(), Beat::fromDouble(beat), valueAt()});
+                lane->points.push_back({newId(), *beat, valueAt()});
                 automationPoint_ = lane->points.back().id;
                 std::sort(lane->points.begin(), lane->points.end(), [](auto &a, auto &b) { return a.at.value() < b.at.value(); });
             }
@@ -840,11 +1012,16 @@ void AppShell::automationPanel(gui::Rect area) {
         automationDragWidget_ = automationDragging_ ? widget : 0;
         selected = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return p.id == automationPoint_; });
     }
-    if (automationDragWidget_ == widget && press.held && selected != lane->points.end() &&
+    if (editable && automationDragWidget_ == widget && press.held && selected != lane->points.end() &&
         (std::abs(mouse.x - automationPointPress_.x) > 2 || std::abs(mouse.y - automationPointPress_.y) > 2)) {
         const double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
         const double high = selected + 1 == lane->points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
-        if (high >= low) selected->at = Beat::fromDouble(std::clamp(beatAt(), low, high));
+        if (const auto beat = automationEditBeat(beatAt(), low, high)) {
+            selected->at = *beat;
+            const float px = x(beat->value());
+            if (document_.timeSnap && !g().alt() && px >= plot.x && px <= plot.right())
+                dl.vline(std::floor(px), plot.y, plot.bottom(), t.selectionBorder);
+        }
         selected->value = valueAt();
     }
 }
@@ -952,14 +1129,26 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
     for (const auto &p : scalePoints) { low = std::min(low, p.bpm); high = std::max(high, p.bpm); }
     low = std::max(Document::minBpm, std::floor((low - 24) / 10) * 10);
     high = std::min(Document::maxBpm, std::ceil((high + 24) / 10) * 10);
-    const double start = floating ? 0. : playlistFirstBeat_;
+    auto &view = floating ? floatingTempoGraphView_ : automationGraphView_;
+    if (!floating && !view.laneId.empty()) view = {};
+    auto &start = floating ? view.firstBeat : playlistFirstBeat_;
     double end = automationRange().second.value();
     if (!scalePoints.empty()) end = std::max(end, scalePoints.back().at.value());
     end = std::max(8., std::ceil(end / 4) * 4);
-    const double width = floating ? plot.w / end : playlistBeatWidth_;
+    float width = floating ? view.beatWidth.value_or(float(plot.w / end)) : playlistBeatWidth_;
+    const float beforeWidth = width;
+    const auto widget = g().id("tempo-automation-canvas");
+    updateAutomationGraphView(view, widget, plot, start, width, low, high,
+                              Document::minBpm, Document::maxBpm, editable);
+    if (floating) {
+        if (width != beforeWidth) view.beatWidth = width;
+    } else {
+        playlistBeatWidth_ = width;
+    }
     const auto x = [&](double beat) { return plot.x + float((beat - start) * width); };
     const auto y = [&](double value) { return plot.bottom() - float((value - low) / (high - low)) * plot.h; };
     draw.roundFill(plot, floating ? 4.f : 0.f, theme.lcd);
+    drawAutomationTimeGrid(plot, start, width, floating);
     const int horizontalLines = floating ? 5 : 4;
     for (int i = 0; i <= horizontalLines; ++i) {
         const double value = low + (high - low) * i / horizontalLines;
@@ -968,16 +1157,6 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
         draw.hline(plot.x, plot.right(), y(value), theme.lcdGhost);
         g().label({area.x, y(value) - 7, plot.x - area.x - 6, 14}, text, theme.textDim, theme.smallFont, gui::Align::Right);
     }
-    const double tickStep = std::max(1., std::ceil((floating ? 50. : 32.) / width));
-    for (double beat = std::ceil(start / tickStep) * tickStep; x(beat) < plot.right(); beat += tickStep) {
-        const float px = x(beat);
-        draw.vline(px, plot.y, plot.bottom(), theme.lcdGhost);
-        if (floating && px < plot.right() - 30) {
-            const auto text = std::to_string(static_cast<long long>(beat));
-            g().label({px + 2, plot.bottom() + 3, 55, 15}, text, theme.textDim, theme.smallFont);
-        }
-    }
-
     const auto mouse = g().mouse();
     auto hit = points.end();
     float hitDistance = 81.f;
@@ -998,16 +1177,14 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
     if (previous.x < plot.right()) draw.hline(std::max(plot.x, previous.x), plot.right(), previous.y, theme.lcdText, 2);
     draw.vline(x(playhead), plot.y, plot.bottom(), theme.playhead);
     draw.popClip();
-    const auto widget = g().id("tempo-automation-canvas");
     const auto press = g().behavior(widget, plot.grow(4), editable);
-    if (press.hovered) {
+    if (press.hovered && automationPanWidget_ != widget) {
         g().setCursor(hit == points.end() ? gui::Cursor::Crosshair : gui::Cursor::Move);
         g().hint(L("Click to add points, drag to edit, right-click for curve styles."));
     }
     const auto beatAt = [&] {
-        double beat = start + (mouse.x - plot.x) / width;
-        if (document_.timeSnap && !g().alt()) beat = std::round(beat * 4) / 4;
-        return std::clamp(beat, 0., 1000000.);
+        const float px = std::clamp(mouse.x, plot.x, plot.right());
+        return double(start) + double(px - plot.x) / width;
     };
     const auto valueAt = [&] {
         const double fraction = std::clamp(double(plot.bottom() - mouse.y) / plot.h, 0., 1.);
@@ -1038,13 +1215,17 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
     if (press.pressed) {
         automationBefore_ = document_;
         automationPointPress_ = mouse;
+        automationViewTime_ = g().time();
         tempoAll_ = false;
         if (hit == points.end()) {
-            const auto beat = Beat::fromDouble(beatAt());
-            hit = std::ranges::lower_bound(points, beat.value(), {}, [](const TempoPoint &p) { return p.at.value(); });
-            if (hit == points.end() || hit->at != beat) {
+            const auto beat = automationEditBeat(beatAt());
+            if (!beat) return;
+            hit = std::ranges::lower_bound(points, beat->value(), {}, [](const TempoPoint &p) { return p.at.value(); });
+            if (hit != points.begin() && beat->value() - (hit - 1)->at.value() < 1e-6)
+                --hit;
+            else if (hit == points.end() || hit->at.value() - beat->value() >= 1e-6) {
                 if (points.size() >= Document::maxTempoPoints) return;
-                hit = points.insert(hit, {newId(), beat, valueAt(), true});
+                hit = points.insert(hit, {newId(), *beat, valueAt(), true});
             }
         }
         selected = hit;
@@ -1056,7 +1237,12 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
         (std::abs(mouse.x - automationPointPress_.x) > 2 || std::abs(mouse.y - automationPointPress_.y) > 2)) {
         const double left = selected == points.begin() ? 0 : (selected - 1)->at.value() + .00001;
         const double right = selected + 1 == points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
-        if (right >= left) selected->at = Beat::fromDouble(std::clamp(beatAt(), left, right));
+        if (const auto beat = automationEditBeat(beatAt(), left, right)) {
+            selected->at = *beat;
+            const float px = x(beat->value());
+            if (document_.timeSnap && !g().alt() && px >= plot.x && px <= plot.right())
+                draw.vline(std::floor(px), plot.y, plot.bottom(), theme.selectionBorder);
+        }
         selected->bpm = valueAt();
     }
 }

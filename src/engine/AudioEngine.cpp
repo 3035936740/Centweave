@@ -418,9 +418,16 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                                      }) -
                         d.channels.begin();
                     const auto originBeat=clip.start.value()+occurrence.start-occurrence.elapsed;
-                    const auto history=compilePitchHistory(n,p.tempo,d.referenceHz,sr,originBeat,start,end,occurrence.elapsed,pitchHistoryWork,cancel,masterTimeline.at(d.channels[channel].id,n.midiChannel),referenceCurve);
+                    // Fixed-Hz Pattern notes use their stored pitch as the base for A4 automation.
+                    // Audio clips retain their source pitch unless their note follows project tuning.
+                    const auto *noteReferenceCurve = (clip.audioSource || pattern.audioClip) &&
+                        n.pitch.binding == PitchBinding::AbsoluteHz ? nullptr : referenceCurve;
+                    const auto history = compilePitchHistory(n, p.tempo, d.referenceHz, sr, originBeat, start, end,
+                        occurrence.elapsed, pitchHistoryWork, cancel,
+                        masterTimeline.at(d.channels[channel].id, n.midiChannel), noteReferenceCurve);
                     PlaybackEvent onset{start,id,0,n.velocity,true,std::size_t(channel),false,
                         p.tempo.secondsAt(clip.start.value()+occurrence.start)-p.tempo.secondsAt(originBeat)};
+                    onset.pan = n.pan;
                     onset.sampleOffsetSeconds=d.channels[channel].kind=="sampler"?n.sampleOffsetSeconds:0;
                     // A mapped VST3 controller may be added while this note sounds.
                     // Keep its clip ownership stable even before the first CC exists.
@@ -3174,6 +3181,10 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     if(!offline)for(std::size_t i=0;i<instruments_.size();++i)
         tempoAudition_[i]=std::make_unique<TempoAuditionInput>(dynamic_cast<SamplerInstrument *>(instruments_[i].get()),sampleRate,tempoAuditionScope(i));
     liveProgramOrigins_.fill(std::nullopt);
+    for(std::size_t i=0;i<d.channels.size();++i){
+        const auto found=std::ranges::find(projectSources,d.channels[i].id,&InitialGraphPlugin::id);
+        if(found!=projectSources.end())liveProgramOrigins_[i]=std::move(found->inputOrigin);
+    }
     audioInstruments_.fill(nullptr);for(std::size_t i=0;i<instruments_.size();++i)audioInstruments_[i]=instruments_[i].get();
     sourceRoot_=std::filesystem::absolute(overrideFile?(asset.parent_path().empty()?std::filesystem::current_path():asset.parent_path()):asset);
     sourceOverride_=overrideFile?std::filesystem::absolute(asset):std::filesystem::path{};offline_=offline;overrideKind_=d.channels.empty()?std::string{}:d.channels.front().kind;overrideAsset_=d.channels.empty()?std::string{}:d.channels.front().asset;
@@ -6966,19 +6977,22 @@ void AudioEngine::configureMidiInput(std::size_t channel,const std::array<double
 std::size_t AudioEngine::primePluginInputHistory(std::size_t channel,std::span<const PluginPresetControl> history,bool preserveHistory){
     return primePluginInputHistoryImpl(channel,history,preserveHistory,{},0);
 }
-std::size_t AudioEngine::primePluginInputDeviceHistory(std::size_t channel,std::span<const PluginInputDeviceControl> history,std::uint64_t deviceSession){
+std::size_t AudioEngine::primePluginInputDeviceHistory(std::size_t channel,std::span<const PluginInputDeviceControl> history,std::uint64_t deviceSession,std::unique_ptr<IInstrument> prepared){
     PluginInputContinuation empty;empty.deviceSession=deviceSession;
     const auto identified=mergePluginInputDeviceHistory(empty,deviceSession,history); // Reject ambiguous identities before touching SDKs.
-    return primePluginInputHistoryImpl(channel,identified.controls,true,identified.inputOrders,deviceSession);
+    return primePluginInputHistoryImpl(channel,identified.controls,true,identified.inputOrders,deviceSession,std::move(prepared));
 }
-std::size_t AudioEngine::primePluginInputHistoryImpl(std::size_t channel,std::span<const PluginPresetControl> history,bool preserveHistory,std::span<const std::uint64_t> inputOrders,std::uint64_t deviceSession){
+std::size_t AudioEngine::primePluginInputHistoryImpl(std::size_t channel,std::span<const PluginPresetControl> history,bool preserveHistory,std::span<const std::uint64_t> inputOrders,std::uint64_t deviceSession,std::unique_ptr<IInstrument> seed){
     if(channel>=instruments_.size() || (preparedChannels_[channel].kind!="clap" && preparedChannels_[channel].kind!="vst3"))throw std::invalid_argument("Plugin input history requires a plugin track");
     if(!liveProgramOrigins_[channel])liveProgramOrigins_[channel]=capturePluginState(*instruments_[channel]);
     if(history.empty() && !preserveHistory){liveHistoryAccepted_.clear();return 0;}
     const auto &descriptor=preparedChannels_[channel];auto path=sourceOverride_.empty()?cw::pathFromUtf8(descriptor.asset):sourceOverride_;if(path.is_relative())path=sourceRoot_/path;
-    auto restored=restorePluginInputHistory(path,sampleRate_,descriptor.preset,*liveProgramOrigins_[channel],history,sourceWorkerExecutable_,sourceBridgeFrames_);
+    PluginInputHistoryRestore restored;
+    if(!history.empty())
+        restored=restorePluginInputHistory(path,sampleRate_,descriptor.preset,*liveProgramOrigins_[channel],history,
+                                           sourceWorkerExecutable_,sourceBridgeFrames_);
     const auto &origin=preserveHistory?*liveProgramOrigins_[channel]:restored.preset.state;
-    auto seed=sourceWorkerExecutable_.empty()?makePlugin(path,sampleRate_,descriptor.preset,origin):makeRemotePlugin(sourceWorkerExecutable_,path,sampleRate_,descriptor.preset,origin,sourceBridgeFrames_);
+    if(!seed || !history.empty())seed=sourceWorkerExecutable_.empty()?makePlugin(path,sampleRate_,descriptor.preset,origin):makeRemotePlugin(sourceWorkerExecutable_,path,sampleRate_,descriptor.preset,origin,sourceBridgeFrames_);
     if(offline_)seed->setOfflineRender(true);
     const auto budget=liveProgramLatencyBudget(channel,*seed);
     auto session=std::make_unique<LivePluginProgramInput>(PluginProgramInputEpoch::Config{path,sourceWorkerExecutable_,sampleRate_,descriptor.preset,origin,sourceBridgeFrames_,0,offline_},std::move(seed),budget);
@@ -7733,7 +7747,7 @@ NoteReadiness AudioEngine::prepareMidiVoiceBatch(const PlanUpdate &update) noexc
     const bool inclusive=!update.linearProgramReplacement && cursorConsumed();
     for(std::size_t i=0;i<count;++i){const auto &d=update.deltas[(*liveEditScratch_)[i]];if(!d.midiGateEdit)continue;const auto &a=d.before,&b=d.after;const auto channel=b.on.id?b.on.channel:a.on.channel;auto &e=(*midiVoiceEdits_)[next[channel]++];e={};e.id=d.id;e.before=midiGateAt(a.gates,position_,inclusive);e.after=midiGateAt(b.gates,position_,inclusive);
         e.preserve=a.on.id && b.on.id && a.on.channel==b.on.channel && a.on.frame==b.on.frame && a.on.elapsedSeconds==b.on.elapsedSeconds && a.on.sampleOffsetSeconds==b.on.sampleOffsetSeconds && (a.on.midi==b.on.midi || (update.midiControlMask&(std::uint32_t(1)<<channel))) && a.on.mpeMember==b.on.mpeMember && a.on.midiProgram==b.on.midiProgram && a.on.pluginProgramReceiver==b.on.pluginProgramReceiver && a.on.captureOrder==b.on.captureOrder;
-        if(b.on.id){e.playback=b.on.playback;e.playback.iteration=loopOffset_;e.address={b.on.midi.context,mpeInputNoteChannel(*audioInstruments_[channel],b.on.midi.channel,b.on.mpeMember)};e.velocity=b.on.velocity;e.velocityChanged=!a.on.id || a.on.velocity!=b.on.velocity;e.pitch=true;if(e.after.active){
+        if(b.on.id){e.playback=b.on.playback;e.playback.iteration=loopOffset_;e.address={b.on.midi.context,mpeInputNoteChannel(*audioInstruments_[channel],b.on.midi.channel,b.on.mpeMember)};e.velocity=b.on.velocity;e.velocityChanged=!a.on.id || a.on.velocity!=b.on.velocity;e.pan=b.on.pan;e.pitch=true;if(e.after.active){
             // The prepared SF2 state leaves an unconsumed bend for normal event dispatch.
             const bool usePreparedPrefix=update.sf2Restore &&
                 (update.sf2Restore->mask()&(std::uint32_t(1)<<channel)) && !inclusive;
@@ -7859,6 +7873,7 @@ bool AudioEngine::reconcilePlayback(PlanUpdate &update, std::uint32_t restarting
             if(instrument.supportsBrightness())instrument.setPlaybackExpression(d.id,2,b.valueAt(2,position_,64./127),expressionStampAt(b,2,position_));
         }
         if(started && (!a.values[3].empty() || !b.values[3].empty()))instrument.setNoteVolume(d.id,b.valueAt(3,position_,1.));
+        if(started && (preserve ? a.on.pan != b.on.pan : b.on.pan != 0.))instrument.setNotePan(d.id,b.on.pan);
         if(started && !preserve && (gate.released || gate.sostenuto) &&
            !instrument.restoreMidiNoteState(d.id,gate.released,gate.sostenuto))return false;
     }

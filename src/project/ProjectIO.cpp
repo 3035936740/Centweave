@@ -197,11 +197,18 @@ static constexpr int extendedEqProjectVersion=73;
 static constexpr int expandedRasterProjectVersion=74;
 static constexpr int instrumentKeyLabelsProjectVersion=75;
 static constexpr int hiddenKeyPitchNameProjectVersion=76;
-static constexpr int newestProjectVersion=hiddenKeyPitchNameProjectVersion;
+static constexpr int notePanProjectVersion=77;
+static constexpr int reducedEqProjectVersion=78;
+static constexpr int newestProjectVersion=reducedEqProjectVersion;
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if (std::ranges::any_of(d.mixer, [](const MixerStrip &strip) {return strip.eqBandCount < defaultEqBands;}))
+        return reducedEqProjectVersion;
+    for (const auto &pattern : d.patterns)
+        if (std::ranges::any_of(pattern.notes, [](const Note &note) {return note.pan != 0.;}))
+            return notePanProjectVersion;
     if (std::ranges::any_of(d.channels, [](const Channel &channel) {return hidesPitchName(channel.keyLabels);}))
         return hiddenKeyPitchNameProjectVersion;
     if (std::ranges::any_of(d.channels, [](const Channel &channel) {return !channel.keyLabels.empty();}))
@@ -528,6 +535,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                                    {"glideBeats", n.glideBeats},
                                    {"channelId", n.channelId}});
             if(n.noteColor)jp["notes"].back()["noteColor"]=n.noteColor;
+            if(n.pan != 0.)jp["notes"].back()["pan"]=n.pan;
             if(n.muted)jp["notes"].back()["muted"]=true;
             if(n.midiChannel)jp["notes"].back()["midiChannel"]=n.midiChannel;
             if(n.mpeMember)jp["notes"].back()["mpeMember"]=true;
@@ -948,6 +956,11 @@ Document parseProjectData(json j) {
                                y.value("glideCents", 0.), y.value("glideBeats", 1.)});
             if((y.contains("noteColor") || y.contains("muted")) && version < noteStyleProjectVersion)
                 throw std::runtime_error("Note colors and mute require project format 51");
+            if(y.contains("pan")) {
+                if(version < notePanProjectVersion || !y.at("pan").is_number())
+                    throw std::runtime_error("Invalid note pan");
+                p.notes.back().pan = y.at("pan").get<double>();
+            }
             if(y.contains("noteColor")) {
                 const auto &color=y.at("noteColor");
                 if(!color.is_number_integer() || color.get<std::uint64_t>() > Note::colorCount)
@@ -1118,7 +1131,8 @@ Document parseProjectData(json j) {
             if (v.contains("eq")) {
                 const auto &bands = v["eq"];
                 const auto maximum = version >= extendedEqProjectVersion ? maxEqBands : defaultEqBands;
-                if (!bands.is_array() || bands.size() < defaultEqBands || bands.size() > maximum)
+                const auto minimum = version >= reducedEqProjectVersion ? minEqBands : defaultEqBands;
+                if (!bands.is_array() || bands.size() < minimum || bands.size() > maximum)
                     throw std::runtime_error("Invalid EQ band count");
                 m.eqBandCount = unsigned(bands.size());
                 for (unsigned b = 0; b < m.eqBandCount; ++b)

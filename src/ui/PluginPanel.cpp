@@ -676,7 +676,8 @@ void AppShell::pluginPanel(Form &f) {
     };
     const auto expression = std::string(L("Per-note pressure")) + "  " +
         expressionStatus(plugin->supportsPressure()) + "   /   " +
-        L("Per-note brightness") + "  " + expressionStatus(plugin->supportsBrightness());
+        L("Per-note brightness") + "  " + expressionStatus(plugin->supportsBrightness()) + "   /   " +
+        L("Per-note pan") + "  " + expressionStatus(plugin->supportsNotePan());
     f.wrapped(expression, t.textDim);
     f.heading(L("Plugin programs"));
     if(pendingProgramSelection_){

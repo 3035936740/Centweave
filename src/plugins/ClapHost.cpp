@@ -606,14 +606,16 @@ class ClapInstrument final : public IInstrument {
     }
     void scanParameters() {
         if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter metadata requires owner thread");
-        displayParameterRevision_.fetch_add(1,std::memory_order_release);
+        const auto revision=displayParameterRevision_.fetch_add(1,std::memory_order_acq_rel)+1;
         const auto count=parameterCount();
         std::vector<OutputParameter> outputs;std::vector<clap_param_info_t> automatable;
+        std::vector<DisplayParameter> catalog;catalog.reserve(count);
         std::vector<clap_id> ids;outputs.reserve(count);automatable.reserve(count);ids.reserve(count);
         for(std::uint32_t i=0;i<count;++i){
             const auto info=parameterInfo(i);ids.push_back(info.id);
             if(info.max_value==info.min_value)continue; // Constant parameters cannot be normalized.
             outputs.push_back({info,false});
+            catalog.push_back({describedParameter(info),info.min_value,info.max_value});
             if((info.flags&CLAP_PARAM_IS_AUTOMATABLE) && !(info.flags&CLAP_PARAM_IS_READONLY))automatable.push_back(info);
         }
         std::sort(ids.begin(),ids.end());
@@ -621,6 +623,7 @@ class ClapInstrument final : public IInstrument {
         std::sort(outputs.begin(),outputs.end(),[](const auto &a,const auto &b){return a.info.id<b.info.id;});
         // Retain the prepared tables if any SDK query or allocation fails.
         outputParameters_.swap(outputs);automatable_.swap(automatable);
+        displayCatalog_.swap(catalog);displayCatalogRevision_=revision;
     }
     struct NotePortChoice {
         int rank=0;
@@ -1559,6 +1562,23 @@ class ClapInstrument final : public IInstrument {
         return true;
     }
     bool supportsBrightness() const override{return nativeNotes_ || (mpeNotes_ && !dexed101_);}
+    bool supportsNotePan() const override {return nativeNotes_;}
+    void setNotePan(std::uint64_t id, double pan) override {
+        if (!nativeNotes_ || !id) return;
+        for (const auto &voice : voices_) if (voice.id == id) {
+            Event event{};
+            event.expression.header = {sizeof(clap_event_note_expression_t), 0, CLAP_CORE_EVENT_SPACE_ID,
+                                       CLAP_EVENT_NOTE_EXPRESSION, 0};
+            event.expression.expression_id = CLAP_NOTE_EXPRESSION_PAN;
+            event.expression.note_id = voice.noteId;
+            event.expression.port_index = notePort_;
+            event.expression.channel = std::int16_t(voice.channel);
+            event.expression.key = std::int16_t(voice.key);
+            event.expression.value = (pan + 1.) * .5;
+            if (!add(event)) processingError_.store(true);
+            return;
+        }
+    }
     bool setPressure(std::uint64_t id,double value) override {
         if(!supportsPressure() || !id || !std::isfinite(value) || value<0 || value>1)return false;
         for(const auto &voice:voices_)if(voice.id==id){
@@ -1910,40 +1930,34 @@ class ClapInstrument final : public IInstrument {
                 bool(info.flags&CLAP_PARAM_IS_READONLY),(info.default_value-info.min_value)/(info.max_value-info.min_value)};
     }
     std::vector<PluginParameter> parameters() override {
-        if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter query requires owner thread");
-        std::vector<PluginParameter> list;
-        if (!params_)
-            return list;
-        const auto count=parameterCount();
-        std::vector<clap_id> ids;ids.reserve(count);list.reserve(count);
-        for(std::uint32_t i=0;i<count;++i){
-            const auto info=parameterInfo(i);ids.push_back(info.id);
-            if(info.max_value==info.min_value)continue;
-            list.push_back(describedParameter(info,parameterValue(info.id,info.min_value,info.max_value)));
-        }
-        std::sort(ids.begin(),ids.end());
-        if(std::adjacent_find(ids.begin(),ids.end())!=ids.end())throw std::runtime_error("CLAP duplicate parameter ID");
-        return list;
+        return readParameters(true,{});
     }
     std::vector<PluginParameter> displayParameters(bool,const KeepHiddenPluginParameter &keepHidden) override {
+        return readParameters(false,keepHidden);
+    }
+    std::vector<PluginParameter> readParameters(bool includeHidden,const KeepHiddenPluginParameter &keepHidden) {
         if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter query requires owner thread");
         const auto revision=displayParameterRevision_.load(std::memory_order_acquire);
         if(displayCatalogRevision_!=revision){
             std::vector<DisplayParameter> catalog;
             const auto count=parameterCount();
             catalog.reserve(count);
+            std::vector<clap_id> ids;ids.reserve(count);
             for(std::uint32_t index=0;index<count;++index){
-                const auto info=parameterInfo(index);
+                const auto info=parameterInfo(index);ids.push_back(info.id);
                 if(info.max_value!=info.min_value)
                     catalog.push_back({describedParameter(info),info.min_value,info.max_value});
             }
+            std::sort(ids.begin(),ids.end());
+            if(std::adjacent_find(ids.begin(),ids.end())!=ids.end())throw std::runtime_error("CLAP duplicate parameter ID");
             displayCatalog_=std::move(catalog);
             displayCatalogRevision_=revision;
         }
         std::vector<PluginParameter> values;
+        values.reserve(displayCatalog_.size());
         for(const auto &entry:displayCatalog_){
             const auto &parameter=entry.parameter;
-            if(parameter.hidden && (!keepHidden || !keepHidden(parameter.id)))continue;
+            if(!includeHidden && parameter.hidden && (!keepHidden || !keepHidden(parameter.id)))continue;
             auto &value=values.emplace_back(parameter);
             value.value=parameterValue(parameter.id,entry.minimum,entry.maximum);
         }

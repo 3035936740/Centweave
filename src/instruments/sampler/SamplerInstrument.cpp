@@ -324,6 +324,9 @@ void SamplerInstrument::restoreEnvelope(Voice &v,double seconds) noexcept {
 void SamplerInstrument::setNoteVolume(std::uint64_t id,double value){
     if(auto *voice=editVoice(id))voice->noteVolume=value;
 }
+void SamplerInstrument::setNotePan(std::uint64_t id,double value){
+    if(auto *voice=editVoice(id))voice->notePan=value;
+}
 double SamplerInstrument::voiceGain(Voice &v){if(v.editTailRemaining){const auto gain=v.editTailGain*double(v.editTailRemaining-1)/64;--v.editTailRemaining;if(!v.editTailRemaining)v.id=0;return v.lastGain=gain;}const auto target=envelope(v)*v.velocity*v.noteVolume;if(!v.editGainRemaining)return v.lastGain=target;const auto t=double(65-v.editGainRemaining)/64;--v.editGainRemaining;return v.lastGain=v.editGainFrom*(1-t)+target*t;}
 const SamplerInstrument::Voice *SamplerInstrument::editVoice(std::uint64_t id) const noexcept {
     const Voice *result=nullptr;for(const auto &v:voices_)if(id && v.id==id && !v.editTail){if(!result || (result->stage==Stage::Release && v.stage!=Stage::Release) || ((result->stage==Stage::Release)==(v.stage==Stage::Release) && result->age<v.age))result=&v;}return result;
@@ -353,6 +356,7 @@ void SamplerInstrument::applyMidiVoiceEdits(std::span<const MidiVoiceEdit> edits
         if(!voice)continue;voice->playback=e.playback;voice->midi=e.address;const double previous=voice->lastGain;const bool resume=voice->stage==Stage::Release;
         if(resume)restoreEnvelope(*voice,e.history.seconds);if(e.pitch)if(const auto step=pitchStep(e.hz))voice->step=*step;
         if(e.velocityChanged || created)voice->velocity=e.velocity;
+        if(e.pan)voice->notePan=*e.pan;
         if(created || resume || e.velocityChanged){voice->editGainFrom=created?0:previous;voice->editGainRemaining=64;}
         const auto state=controller(e.address,false);if(state==controllers_.size()){controllerError_=true;continue;}voice->controller=state;voice->controllerGeneration=controllers_[state].generation;applyControls(*voice,controllers_[state].values);
         voice->keyReleased=e.after.released;voice->sostenuto=e.after.sostenuto;releaseIfUnheld(*voice);
@@ -459,8 +463,18 @@ void SamplerInstrument::mixVoice(Voice &voice,float *out,double left,double righ
         left+=voice.tone*(left-voice.lowLeft);
         right+=voice.tone*(right-voice.lowRight);
     }
-    out[0]+=float(left*gain*voice.ccLeft);
-    out[1]+=float(right*gain*voice.ccRight);
+    if (voice.notePan == 0.) {
+        out[0] += float(left * gain * voice.ccLeft);
+        out[1] += float(right * gain * voice.ccRight);
+        return;
+    }
+    left *= voice.ccLeft;
+    right *= voice.ccRight;
+    const double mono = (left + right) * .5;
+    const double leftPan = std::max(0., -voice.notePan);
+    const double rightPan = std::max(0., voice.notePan);
+    out[0] += float(std::lerp(left, mono, leftPan) * (1. - rightPan) * gain);
+    out[1] += float(std::lerp(right, mono, rightPan) * (1. - leftPan) * gain);
 }
 void SamplerInstrument::mixTempoBlock(Voice &voice,TempoStretchVoice &source,float *output,
                                      std::span<const float> input) {

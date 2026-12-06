@@ -26,6 +26,7 @@ PreparedProgramInstrument::PreparedProgramInstrument(std::vector<Receiver> recei
         if(!tail)tail_.reset();else if(tail_)tail_=std::max(*tail_,*tail);
         if(!tail || r.opaqueSysEx)releaseTail_.reset();else if(releaseTail_)releaseTail_=std::max(*releaseTail_,*tail);
         pitch_&=r.instrument->supportsLivePitch();pressure_&=r.instrument->supportsPressure();brightness_&=r.instrument->supportsBrightness();
+        notePan_ |= r.instrument->supportsNotePan();
         const auto cc=r.instrument->midiCCCapabilities();
         Slot slot{r.key,r.address,r.program,r.retireAt,r.instrument.get(),cc};
         slot.releaseFrames=tail.value_or(0);
@@ -201,6 +202,13 @@ bool PreparedProgramInstrument::setMasterExpression(MidiControlAddress address,d
     }
     for(auto &s:slots_)if(inScope(s)){(brightness?s.mpeMasterBrightness:s.mpeMasterPressure)=value;s.scheduledExpressions=scheduled;}
     return true;
+}
+void PreparedProgramInstrument::setNotePan(std::uint64_t id, double pan) {
+    const auto receiver = voices_->noteReceiver(id);
+    if (!receiver) return;
+    auto *target = slot(*receiver);
+    if (target && target->source && target->source->supportsNotePan())
+        target->source->setNotePan(id, pan);
 }
 bool PreparedProgramInstrument::setExpression(std::uint64_t id,double value,bool brightness,bool healthyOnly){
     if((!healthyOnly && invalid_.load()) || exhausted_ || !id || !std::isfinite(value) || value<0 || value>1)return false;

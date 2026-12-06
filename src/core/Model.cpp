@@ -289,7 +289,7 @@ void validate(const Document &d) {
                     throw std::runtime_error("Invalid plugin auxiliary input route");
             }
         }
-        if (m.eqBandCount < defaultEqBands || m.eqBandCount > maxEqBands)
+        if (m.eqBandCount < minEqBands || m.eqBandCount > maxEqBands)
             throw std::runtime_error("Invalid EQ band count");
         for (auto &b : m.eq)
             if (!std::isfinite(b.hz) || b.hz < 20 || b.hz > 20000 || !std::isfinite(b.gainDb) ||
@@ -449,7 +449,8 @@ void validate(const Document &d) {
             }
 
             if (n.start.value() < 0 || n.duration.value() <= 0 || n.midiChannel>15 || !channels.contains(n.channelId) ||
-                !std::isfinite(n.velocity) || n.velocity < 0 || n.velocity > 1)
+                !std::isfinite(n.velocity) || n.velocity < 0 || n.velocity > 1 ||
+                !std::isfinite(n.pan) || n.pan < -1 || n.pan > 1)
                 throw std::invalid_argument("Invalid note");
             for(const auto *curve:{&n.pressureCurve,&n.brightnessCurve,&n.volumeCurve}){
                 if(curve->size()>4096)throw std::invalid_argument("Note expression curve limit exceeded");double prior=-1;
@@ -879,7 +880,7 @@ HistoryAction noteEditAction(const Note &before, const Note &after) {
     if(before.velocity!=after.velocity)return HistoryAction::ChangeVelocity;
     if(before.muted!=after.muted)return HistoryAction::ChangeNoteMute;
     if(before.noteColor!=after.noteColor)return HistoryAction::ChangeNoteColor;
-    if(before.pitchCurve!=after.pitchCurve || before.volumeCurve!=after.volumeCurve ||
+    if(before.pan!=after.pan || before.pitchCurve!=after.pitchCurve || before.volumeCurve!=after.volumeCurve ||
        before.pressureCurve!=after.pressureCurve || before.brightnessCurve!=after.brightnessCurve ||
        before.glideCents!=after.glideCents || before.glideBeats!=after.glideBeats)
         return HistoryAction::ChangeExpression;

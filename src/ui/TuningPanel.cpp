@@ -60,7 +60,7 @@ void AppShell::tuningPanel() {
         const float scalePopupWidth = language_ == Language::Chinese ? 460.f : 0.f;
         f->heading(L("Tuning system"));
         const bool defaultTuning = usesDefaultPitchSnapTuning(document_, editingPattern ? &*pattern.pitchGrid : nullptr);
-        const std::string defaultLabel = L("Default (12-EDO)");
+        const std::string defaultLabel = L("Default (follow markers, else 12-EDO)");
         const auto current = defaultTuning ? defaultLabel : tuningScaleLabel(tuning, edo, language_);
         if(f->beginCombo(L("Scale"), current, scalePopupWidth)) {
             if(f->option(defaultLabel, defaultTuning)) {

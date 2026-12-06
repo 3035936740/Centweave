@@ -29,7 +29,10 @@ bool restorePlaybackNote(IInstrument &instrument,const PlaybackEvent &event,std:
             ?instrument.noteOnWithMidi(event.id,event.hz,event.velocity,output)
             :instrument.seekNoteWithMidi(event.id,event.hz,event.velocity,history,output);
     }
-    if(started)instrument.bindPlaybackVoice(event.id,identity);
+    if(started) {
+        instrument.bindPlaybackVoice(event.id,identity);
+        if(event.pan != 0.)instrument.setNotePan(event.id,event.pan);
+    }
     return started;
 }
 }

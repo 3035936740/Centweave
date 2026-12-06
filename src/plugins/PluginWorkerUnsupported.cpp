@@ -14,6 +14,8 @@ struct PluginWorkerAudioClient::Impl {
 };
 PluginWorkerAudioClient::Standby::Standby(const std::filesystem::path &,bool){unavailable();}
 void PluginWorkerAudioClient::Standby::loadForInsert(const std::filesystem::path &,double,const std::atomic<bool> &){unavailable();}
+void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &,double,int,const std::string &,
+                                                  const std::atomic<bool> &,std::string *){unavailable();}
 bool PluginWorkerAudioClient::Standby::beginVst3Load(const std::filesystem::path &,double,int,const std::string &){return false;}
 PluginWorkerAudioClient::Result PluginWorkerAudioClient::Standby::pollVst3Load() noexcept{return Result::Failed;}
 PluginWorkerAudioClient::Standby::~Standby()=default;
@@ -73,6 +75,7 @@ bool PluginWorkerAudioClient::defersMpeNoteOffForPedals() const {return false;}
 bool PluginWorkerAudioClient::supportsMpeMasterExpression(bool) const {return false;}
 bool PluginWorkerAudioClient::supportsPressure() const {return false;}
 bool PluginWorkerAudioClient::supportsBrightness() const {return false;}
+bool PluginWorkerAudioClient::supportsNotePan() const {return false;}
 bool PluginWorkerAudioClient::midiMetadataValid() const {return false;}
 std::optional<MpeOutputConfig> PluginWorkerAudioClient::mpeOutputConfiguration() const {return {};}
 std::span<const PluginAudioConfiguration> PluginWorkerAudioClient::audioConfigurations() const {return {};}

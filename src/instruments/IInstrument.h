@@ -56,6 +56,7 @@ struct MidiVoiceEdit {
         std::array<std::int64_t,2> stamp{};
     };
     Boundary oldBoundary,newBoundary;
+    std::optional<double> pan;
 };
 class IInstrument {
   public:
@@ -299,6 +300,8 @@ class IInstrument {
     virtual bool supportsBrightness() const {return false;}
     virtual bool setPressure(std::uint64_t,double) {return false;} // Audio thread, normalized 0..1.
     virtual void setNoteVolume(std::uint64_t,double) {}
+    virtual bool supportsNotePan() const {return false;}
+    virtual void setNotePan(std::uint64_t,double) {}
     virtual bool setBrightness(std::uint64_t,double) {return false;} // Audio thread, normalized 0..1.
     virtual void noteOff(std::uint64_t id) = 0;
     virtual void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) = 0; // Audio owner: Note Off only; preserve release, plugin state and delay buffers.

@@ -376,7 +376,7 @@ bool Gui::number(std::string_view key, Rect r, double &value, double lo, double 
     const double before = value;
     const auto p = behavior(nid, r, enabled);
     if(p.pressed) {dragStartValue_ = value;dragStartMouse_ = input_.mouse;}
-    if(p.doubleClicked && enabled) {
+    if((p.doubleClicked || menu.beginTyping) && enabled) {
         typedNumbers_[nid] = format(fmt, value);
         while(!typedNumbers_[nid].empty() && typedNumbers_[nid].back() == ' ')typedNumbers_[nid].pop_back();
         focus(nid);edit_.selectAllOnFocus = true;

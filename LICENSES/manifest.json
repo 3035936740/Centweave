@@ -40,61 +40,6 @@
       "version": "release-3.4.18",
       "license": "zlib",
       "notices": [
-        {
-          "file": "preset-plugins/PlainOldSynth-0.9.1-MIT.txt",
-          "sha256": "9d24ae7caeb0027d87f9569c70b6e5c63c9b23f13316fcc8dd951318fc56d167",
-          "upstream": "https://github.com/erickampman/unlikelyware/releases/download/v0.9.1/PlainOldSynth-0.9.1-linux-x86_64.tar.gz"
-        },
-        {
-          "file": "preset-plugins/PlainOldSynth-0.9.1-Third-Party-Notices.md",
-          "sha256": "d27eedcb2c30a3a015b78ffb12bb8d18fce38f671e3abd28ea9f51ab3c4b629d",
-          "upstream": "https://github.com/erickampman/unlikelyware/releases/download/v0.9.1/PlainOldSynth-0.9.1-linux-x86_64.tar.gz"
-        },
-        {
-          "file": "preset-plugins/Oiko-Wow-0.5.1-linux-x64.zip",
-          "sha256": "5da46669f528b77773860454c01ac51e643cb3ceb4a5c1de34a55485e8698439",
-          "upstream": "https://oikoaudio.com/downloads/wow/latest/wow-linux-x86_64.tar.gz"
-        },
-        {
-          "file": "preset-plugins/Oiko-Weft-0.5.1-linux-x64.zip",
-          "sha256": "59366ccba0118eda684c6124c2773893e7a0340930933ca16181fc7322079091",
-          "upstream": "https://oikoaudio.com/downloads/weft/latest/weft-linux-x86_64.tar.gz"
-        },
-        {
-          "file": "preset-plugins/Chiptune-Synth-MIT.txt",
-          "sha256": "6b3c83a09f5416afd3919331395a36be898ed9b80033cb8751c94fba803766bb",
-          "upstream": "https://github.com/AgustinMoyanoD/chiptune_synth/blob/a3c44f3e695767b32f54e457db8ac725a337c858/LICENSE"
-        },
-        {
-          "file": "preset-plugins/Chiptune-Synth-CLAP-MIT.txt",
-          "sha256": "ced49f9ef950277afdb56199369ea6e8165ebfdbfbb37ebfe1827e0de892088d",
-          "upstream": "https://github.com/AgustinMoyanoD/chiptune_synth/tree/5b8d6ec250395da718988274e7a66f7a7083af57/external/clap/LICENSE"
-        },
-        {
-          "file": "preset-plugins/GCC-13.1-GPL-3.txt",
-          "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
-          "upstream": "https://github.com/gcc-mirror/gcc/blob/releases/gcc-13.1.0/COPYING3"
-        },
-        {
-          "file": "preset-plugins/GCC-13.1-Runtime-Exception.txt",
-          "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
-          "upstream": "https://github.com/gcc-mirror/gcc/blob/releases/gcc-13.1.0/COPYING.RUNTIME"
-        },
-        {
-          "file": "preset-plugins/MinGW-w64-runtime-notices.txt",
-          "sha256": "e9b2dc02451ea29092a1f25fa0f3c07207ed421f1807dffb0c4e6dce69dee7bd",
-          "upstream": "https://github.com/mingw-w64/mingw-w64/blob/v11.0.0/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt"
-        },
-        {
-          "file": "preset-plugins/Oiko-Wow-0.5.1.zip",
-          "sha256": "569b5ebc97ccd6eb711e7f5034202e628c29587e6207f8d0e958a7a8f71d6aca",
-          "upstream": "https://oikoaudio.com/downloads/wow/latest/wow-windows-x86_64.zip"
-        },
-        {
-          "file": "preset-plugins/Oiko-Weft-0.5.1.zip",
-          "sha256": "c43163bf693ef2ad5cfb53aa3bbc5bf0c77d6c7c4fb376c80e1372b5ca2dadd5",
-          "upstream": "https://oikoaudio.com/downloads/weft/latest/weft-windows-x86_64.zip"
-        },
         "SDL-zlib.txt",
         "SDL-yuv2rgb-BSD3.txt",
         "Khronos-platform-MIT.txt",
@@ -492,6 +437,61 @@
   ],
   "notices": [
     {
+      "file": "preset-plugins/PlainOldSynth-0.9.1-MIT.txt",
+      "sha256": "9d24ae7caeb0027d87f9569c70b6e5c63c9b23f13316fcc8dd951318fc56d167",
+      "upstream": "https://github.com/erickampman/unlikelyware/releases/download/v0.9.1/PlainOldSynth-0.9.1-linux-x86_64.tar.gz"
+    },
+    {
+      "file": "preset-plugins/PlainOldSynth-0.9.1-Third-Party-Notices.md",
+      "sha256": "d27eedcb2c30a3a015b78ffb12bb8d18fce38f671e3abd28ea9f51ab3c4b629d",
+      "upstream": "https://github.com/erickampman/unlikelyware/releases/download/v0.9.1/PlainOldSynth-0.9.1-linux-x86_64.tar.gz"
+    },
+    {
+      "file": "preset-plugins/Oiko-Wow-0.5.1-linux-x64.zip",
+      "sha256": "5da46669f528b77773860454c01ac51e643cb3ceb4a5c1de34a55485e8698439",
+      "upstream": "https://oikoaudio.com/downloads/wow/latest/wow-linux-x86_64.tar.gz"
+    },
+    {
+      "file": "preset-plugins/Oiko-Weft-0.5.1-linux-x64.zip",
+      "sha256": "59366ccba0118eda684c6124c2773893e7a0340930933ca16181fc7322079091",
+      "upstream": "https://oikoaudio.com/downloads/weft/latest/weft-linux-x86_64.tar.gz"
+    },
+    {
+      "file": "preset-plugins/Chiptune-Synth-MIT.txt",
+      "sha256": "6b3c83a09f5416afd3919331395a36be898ed9b80033cb8751c94fba803766bb",
+      "upstream": "https://github.com/AgustinMoyanoD/chiptune_synth/blob/a3c44f3e695767b32f54e457db8ac725a337c858/LICENSE"
+    },
+    {
+      "file": "preset-plugins/Chiptune-Synth-CLAP-MIT.txt",
+      "sha256": "ced49f9ef950277afdb56199369ea6e8165ebfdbfbb37ebfe1827e0de892088d",
+      "upstream": "https://github.com/AgustinMoyanoD/chiptune_synth/tree/5b8d6ec250395da718988274e7a66f7a7083af57/external/clap/LICENSE"
+    },
+    {
+      "file": "preset-plugins/GCC-13.1-GPL-3.txt",
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "upstream": "https://github.com/gcc-mirror/gcc/blob/releases/gcc-13.1.0/COPYING3"
+    },
+    {
+      "file": "preset-plugins/GCC-13.1-Runtime-Exception.txt",
+      "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+      "upstream": "https://github.com/gcc-mirror/gcc/blob/releases/gcc-13.1.0/COPYING.RUNTIME"
+    },
+    {
+      "file": "preset-plugins/MinGW-w64-runtime-notices.txt",
+      "sha256": "e9b2dc02451ea29092a1f25fa0f3c07207ed421f1807dffb0c4e6dce69dee7bd",
+      "upstream": "https://github.com/mingw-w64/mingw-w64/blob/v11.0.0/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt"
+    },
+    {
+      "file": "preset-plugins/Oiko-Wow-0.5.1.zip",
+      "sha256": "569b5ebc97ccd6eb711e7f5034202e628c29587e6207f8d0e958a7a8f71d6aca",
+      "upstream": "https://oikoaudio.com/downloads/wow/latest/wow-windows-x86_64.zip"
+    },
+    {
+      "file": "preset-plugins/Oiko-Weft-0.5.1.zip",
+      "sha256": "c43163bf693ef2ad5cfb53aa3bbc5bf0c77d6c7c4fb376c80e1372b5ca2dadd5",
+      "upstream": "https://oikoaudio.com/downloads/weft/latest/weft-windows-x86_64.zip"
+    },
+    {
       "file": "Lua-MIT.txt",
       "sha256": "05980eef8a3ee9b12778219e987a47120501b02481ff344643e2d8bd40ae878e",
       "source": "third_party/sources/lua/src/lua.h",
@@ -503,6 +503,11 @@
       "sha256": "30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229",
       "source": "third_party/sources/libarchive/COPYING",
       "sourceSha256": "30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229"
+    },
+    {
+      "file": "libarchive-source-notices.txt",
+      "sha256": "c30a19b17b3adba6b1c767638abc0e0c8a51cd130e223bff2eb35f609491a28d",
+      "upstream": "https://github.com/libarchive/libarchive/tree/v3.8.11/libarchive"
     },
     {
       "file": "liblzma-0BSD.txt",

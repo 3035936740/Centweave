@@ -67,6 +67,7 @@ enum class KnobStyle : std::uint8_t {Unipolar, Bipolar};
 struct ControlMenu {
     std::optional<double> defaultValue{};
     bool *createAutomation = nullptr;
+    bool beginTyping = false;
 };
 
 // Row/column helpers for explicit layouts.
