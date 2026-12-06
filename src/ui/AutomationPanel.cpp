@@ -1,4 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/AutomationEdit.h"
 #include "ui/AppShell.h"
 #include "ui/DragEdgeScroll.h"
 #include "core/AutomationEdit.h"
@@ -152,19 +153,11 @@ void AppShell::automationClipMenu(gui::Rect row, const AutomationLane *lane, std
 
 void AppShell::deleteAutomationClip(std::string_view id) {
     auto before = document_;
-    if(id.empty()) {
-        document_.tempo.clear();
-        document_.tempoAutomationEnabled = true;
-        document_.tempoOutsideArrangement = false;
-        document_.tempoAutomationName.clear();
-        document_.tempoAutomationColor.reset();
-        document_.tempoAutomationRow.reset();
+    eraseAutomationClipContent(document_, id);
+    if (id.empty()) {
         tempoPoint_.clear();
         tempoAll_ = false;
-    } else {
-        std::erase_if(document_.automation, [id](const AutomationLane &lane) {return lane.id == id;});
     }
-    std::erase(document_.automationClipOrder, id);
     if(playlistAutomationSelection_ && *playlistAutomationSelection_ == id)playlistAutomationSelection_.reset();
     if(automationLaneId_ == id) {
         automationLaneId_.clear();

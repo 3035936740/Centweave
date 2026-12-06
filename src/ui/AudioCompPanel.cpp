@@ -6,8 +6,8 @@
 #include "instruments/sampler/SampleAsset.h"
 #include <cstdio>
 namespace cw {
-void AppShell::newCompFromTakes(){
-    if(document_.audioComps.size()>=64)throw std::runtime_error("Audio comp limit exceeded");auto comp=audioCompFromTakes(document_,channelIndex_);const auto before=document_;compSelected_=comp.id;compSplitSeconds_=double(comp.frames)/comp.rate/2;document_.audioComps.push_back(std::move(comp));changed(before);channelSettingsOpen_=false;showPanel("audio-comp",compOpen_);compError_.clear();
+void AppShell::newCompFromTakes(std::optional<std::size_t> channel){
+    if(document_.audioComps.size()>=64)throw std::runtime_error("Audio comp limit exceeded");auto comp=audioCompFromTakes(document_,channel.value_or(channelIndex_));const auto before=document_;compSelected_=comp.id;compSplitSeconds_=double(comp.frames)/comp.rate/2;document_.audioComps.push_back(std::move(comp));changed(before);closeChannelSettings(channel);showPanel("audio-comp",compOpen_);compError_.clear();
 }
 void AppShell::newCompFromFile(const std::filesystem::path &path){
     const auto info=SampleAsset::inspect(path);AudioComp c;c.id=newId();c.name=pathToUtf8(path.stem())+" [comp]";c.channelId=newId();c.patternId=newId();c.noteId=newId();c.at=recordingBeat(playbackBeat());c.rate=audioSettings_.sampleRate;c.takes={{newId(),pathToUtf8(path.filename()),pathToUtf8(std::filesystem::absolute(path)),unsigned(info.sampleRate),0,info.frames,0}};c.frames=compTakeFrames(c.takes[0],c.rate);c.sections={{newId(),c.takes[0].id,0,c.frames,0,1}};validateAudioComp(c);

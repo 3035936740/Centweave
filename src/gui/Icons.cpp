@@ -136,6 +136,12 @@ void drawIcon(DrawList &dl, Icon icon, Rect box, Rgba color) {
     case Icon::Cpu: g.frame(4, 4, 8, 8, 1);for(int k = 0; k < 3; ++k) {const float o = 5.5f + k * 2.5f;g.line(o, 1.5f, o, 4);g.line(o, 12, o, 14.5f);g.line(1.5f, o, 4, o);g.line(12, o, 14.5f, o);}break;
     case Icon::Monitor: g.frame(1.5f, 2.5f, 13, 9, 1);g.line(8, 11.5f, 8, 14, 1.4f);g.line(5, 14, 11, 14, 1.4f);break;
     case Icon::Wave: g.poly({{1, 8}, {2.5f, 4}, {4, 12}, {5.5f, 2}, {7, 14}, {8.5f, 5}, {10, 11}, {11.5f, 6}, {13, 10}, {15, 8}}, 1.2f);break;
+    case Icon::ConvertTuning:
+        g.round(1, 12, 5.5f, 2.8f, .6f);
+        g.round(9.5f, 1, 5.5f, 2.8f, .6f);
+        g.line(3.5f, 8, 12.5f, 8, 1.5f);
+        g.poly({{9.5f, 5.5f}, {12.5f, 8}, {9.5f, 10.5f}}, 1.5f);
+        break;
     case Icon::Frequency: g.line(2, 14, 2, 2, 1.2f);g.line(2, 14, 14, 14, 1.2f);g.poly({{3, 12}, {6, 11}, {8, 6}, {9.5f, 3}, {11, 7}, {13, 12}}, 1.4f);break;
     case Icon::Maximize: g.frame(2.5f, 2.5f, 11, 11, .5f, 1.4f);g.rect(2.5f, 2.5f, 11, 2.4f);break;
     case Icon::Restore: g.frame(2, 5, 9, 9, .5f, 1.3f);g.poly({{5, 5}, {5, 2}, {14, 2}, {14, 11}, {11, 11}}, 1.3f);break;

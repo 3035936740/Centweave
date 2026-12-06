@@ -6,6 +6,20 @@
 #include <limits>
 #include <numeric>
 namespace cw {
+inline void eraseAutomationClipContent(Document &document, std::string_view id) {
+    if (id.empty()) {
+        document.tempo.clear();
+        document.tempoAutomationEnabled = true;
+        document.tempoOutsideArrangement = false;
+        document.tempoAutomationName.clear();
+        document.tempoAutomationColor.reset();
+        document.tempoAutomationRow.reset();
+    } else {
+        std::erase_if(document.automation, [id](const AutomationLane &lane) {return lane.id == id;});
+    }
+    std::erase(document.automationClipOrder, id);
+}
+
 inline Beat combineAutomationBeat(const Beat &a,const Beat &b,int sign) {
     if(sign!=1 && sign!=-1) throw std::invalid_argument("Invalid automation time operation");
     try { return combineBeat(a,b,sign); }

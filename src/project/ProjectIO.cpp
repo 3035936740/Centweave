@@ -199,11 +199,14 @@ static constexpr int instrumentKeyLabelsProjectVersion=75;
 static constexpr int hiddenKeyPitchNameProjectVersion=76;
 static constexpr int notePanProjectVersion=77;
 static constexpr int reducedEqProjectVersion=78;
-static constexpr int newestProjectVersion=reducedEqProjectVersion;
+static constexpr int markerTemperamentProjectVersion=79;
+static constexpr int newestProjectVersion=markerTemperamentProjectVersion;
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if (std::ranges::any_of(d.markers, [](const Marker &marker) {return !marker.scaleTemperament.empty();}))
+        return markerTemperamentProjectVersion;
     if (std::ranges::any_of(d.mixer, [](const MixerStrip &strip) {return strip.eqBandCount < defaultEqBands;}))
         return reducedEqProjectVersion;
     for (const auto &pattern : d.patterns)
@@ -585,6 +588,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             if(m.scaleSnap)saved["scaleSnap"]=true;
             saved["scaleGrid"] = {{"scale", scaleJson(m.scaleGrid->scale)}, {"edo", m.scaleGrid->edo}};
             if (!m.scaleSpelling.empty()) saved["scaleSpelling"] = m.scaleSpelling;
+            if (!m.scaleTemperament.empty()) saved["scaleTemperament"] = m.scaleTemperament;
         }
         j["markers"].push_back(std::move(saved));
     }
@@ -1051,6 +1055,11 @@ Document parseProjectData(json j) {
                  metric("denominator", 1, Marker::maxMeterDenominator),
                  x.at("grouping").get<std::vector<int>>()};
         m.scaleSnap = readSnapFlag(x, "scaleSnap");
+        if (x.contains("scaleTemperament")) {
+            if (version < markerTemperamentProjectVersion)
+                throw std::runtime_error("Marker temperaments require project format 79.");
+            m.scaleTemperament = x.at("scaleTemperament").get<std::string>();
+        }
         if (version < markerProjectVersion) {
             if (m.type == "scale" || !std::has_single_bit(unsigned(m.denominator)) ||
                 x.contains("patternId") || x.contains("channelId") || x.contains("scaleId") ||

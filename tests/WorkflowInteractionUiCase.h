@@ -67,7 +67,7 @@ if(test=="workflow-interactions"){
         Document lastDrop;
         for(unsigned target=0;target<6;++target){
             show(target==3?"playlist":target==1 || target==2?"roll":"rack");app.channelIndex_=target==0 || target==3 || target==5?1:0;app.firstBeat_=0;app.lowMidi_=63;app.highMidi_=75;app.beatWidth_=72;
-            if(target==5){app.channelSettingsOpen_=true;frame();gui.bringToFront("channel-settings");}
+            if(target==5){app.openChannelSettings();frame();gui.bringToFront(app.channelSettingsKey());}
             frame();frame();
             gui::Vec2 destination;
             if(target==0)destination=point(app.trackDropRects_.at(1));
@@ -76,8 +76,8 @@ if(test=="workflow-interactions"){
             else if(target==2)destination=hintPoint(localized("Instrument track",language),{app.rollWin_.rect.x,app.rollWin_.rect.y+22,app.rollWin_.rect.w,70});
             else if(target==4)destination=point(hitText(localized("Add instrument  |  drop WAV / SF2 here",language),app.rackWin_.rect));
             else {
-                require(!app.channelSettingsDropRect_.empty(),"Channel settings drop target is clipped");
-                destination=point(app.channelSettingsDropRect_);
+                require(!app.channelSettingsState().drop.empty(),"Channel settings drop target is clipped");
+                destination=point(app.channelSettingsState().drop);
             }
             const auto before=app.document_;gesture(point(hitText("tone.wav",all)),destination);
             const auto affected=target==4?before.channels.size():target==0 || target==3 || target==5?1u:0u;
@@ -100,7 +100,7 @@ if(test=="workflow-interactions"){
             }
             // The SF2 and sampler forms have different heights, so auto-sizing
             // can move the floating window after an undo/redo.
-            if (target==5) destination=point(app.channelSettingsDropRect_);
+            if (target==5) destination=point(app.channelSettingsState().drop);
             gui::Input nativeDrop;
             nativeDrop.drops.push_back({pathToUtf8(tone), destination});
             frame(nativeDrop);frame();
@@ -115,13 +115,13 @@ if(test=="workflow-interactions"){
                         lastDrop.channels[1].id==before.channels[1].id &&
                         lastDrop.channels[1].mixer==before.channels[1].mixer,
                         "Settings drop modified the other instrument, track identity or mixer routing");
-                destination=point(app.channelSettingsDropRect_);
+                destination=point(app.channelSettingsState().drop);
                 gui::Input batch;
                 batch.drops={{pathToUtf8(tone),destination,1},{pathToUtf8(tone),destination,1}};
                 frame(batch);frame();
                 require(app.document_==before && app.status_==app.L("Drop one instrument file at a time."),
                         "Settings source slot partly accepted a multi-file drop");
-                const auto panel=app.dialogRects_.at("channel-settings");
+                const auto panel=app.dialogRects_.at(app.channelSettingsKey());
                 gui::Input outside;
                 outside.drops.push_back({pathToUtf8(tone),{panel.x+24,panel.y+12}});
                 frame(outside);frame();
@@ -131,7 +131,7 @@ if(test=="workflow-interactions"){
                 std::ofstream(scale)<<"Other scale\n2\n700.0\n2/1\n";
                 std::filesystem::create_directories(folder/"folder.wav");
                 for(const auto &file:{otherProject,scale,folder/"subfolder",folder/"folder.wav"}){
-                    for(const auto at:{point(app.channelSettingsDropRect_),gui::Vec2{panel.x+24,panel.y+12}}){
+                    for(const auto at:{point(app.channelSettingsState().drop),gui::Vec2{panel.x+24,panel.y+12}}){
                         gui::Input unsupported;
                         unsupported.drops.push_back({pathToUtf8(file),at});
                         frame(unsupported);frame();
@@ -140,7 +140,7 @@ if(test=="workflow-interactions"){
                                 "Settings drop opened a project, imported tuning or changed the Browser folder");
                     }
                 }
-                app.channelSettingsOpen_=false;
+                app.closeChannelSettings();
                 frame();
             }
         }

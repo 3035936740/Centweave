@@ -1,6 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
-#include "core/Model.h"
+#include "core/TuningPresets.h"
 #include <algorithm>
 #include <array>
 #include <initializer_list>
@@ -86,12 +86,31 @@ inline const MarkerScale *findMarkerScale(std::string_view id) noexcept {
     return scale == scales.end() ? nullptr : &*scale;
 }
 
+inline const TuningPreset *findHistoricalTemperament(std::string_view name) {
+    if (name.empty()) return nullptr;
+    const auto &presets = tuningPresets();
+    const auto found = std::ranges::find_if(presets, [name](const TuningPreset &preset) {
+        return preset.family == "Historical temperaments" && preset.name == name;
+    });
+    return found == presets.end() ? nullptr : &*found;
+}
+
+inline const TuningPreset &markerJustTemperament() {
+    static const TuningPreset preset{"", "Just intonation (5-limit)", "", justScale()};
+    return preset;
+}
+
+inline const TuningPreset *findMarkerTemperament(std::string_view name) {
+    if (name == markerJustTemperament().name) return &markerJustTemperament();
+    return findHistoricalTemperament(name);
+}
+
 inline const char *markerScaleName(const MarkerScale &scale, bool chinese) noexcept {
     return chinese ? scale.chineseName : scale.name;
 }
 
 inline PatternPitchGrid markerScaleGrid(const MarkerScale &mode, int rootClass,
-                                        double rootOffsetCents = 0) {
+                                        double rootOffsetCents = 0, const TuningPreset *temperament = nullptr) {
     if (rootClass < 0 || rootClass > 11 || !std::isfinite(rootOffsetCents) ||
         std::abs(rootOffsetCents) > 100 || !(mode.pitchClasses & 1u) || mode.pitchClasses > 0xfff)
         throw std::invalid_argument("Invalid marker scale");
@@ -101,8 +120,17 @@ inline PatternPitchGrid markerScaleGrid(const MarkerScale &mode, int rootClass,
     scale.rootCents = (rootClass - 9) * 100. + rootOffsetCents;
     for (unsigned semitone = 1; semitone < 12; ++semitone)
         if (mode.pitchClasses & (1u << semitone))
-            scale.intervals.push_back(std::to_string(semitone * 100) + ".0");
-    scale.intervals.push_back("1200.0");
+            scale.intervals.push_back(temperament ? temperament->scale.intervals[semitone - 1]
+                                                  : std::to_string(semitone * 100) + ".0");
+    scale.intervals.push_back(temperament ? temperament->scale.intervals.back() : "1200.0");
     return {std::move(scale), 12};
+}
+
+inline PatternPitchGrid markerTemperamentGrid(const Marker &marker) {
+    PatternPitchGrid grid;
+    if (const auto *temperament = findMarkerTemperament(marker.scaleTemperament))
+        grid.scale = temperament->scale;
+    grid.scale.rootCents = (marker.scaleRoot - 9) * 100. + marker.scaleRootOffsetCents;
+    return grid;
 }
 } // namespace cw

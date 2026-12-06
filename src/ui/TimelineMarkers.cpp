@@ -270,7 +270,8 @@ void AppShell::markerEditorPanel() {
                 }
                 if(const auto *choice=markerScaleFamilyOptions(form,language_,mode,draft.expandedScaleFamily)){
                     marker.scaleId=choice->id;
-                    marker.scaleGrid=markerScaleGrid(*choice,marker.scaleRoot,marker.scaleRootOffsetCents);
+                    marker.scaleGrid = markerScaleGrid(*choice, marker.scaleRoot, marker.scaleRootOffsetCents,
+                                                       findMarkerTemperament(marker.scaleTemperament));
                     resetScaleView();
                 }
                 g().menuSeparator();
@@ -284,6 +285,29 @@ void AppShell::markerEditorPanel() {
                 form.endCombo();
             } else {
                 draft.expandedScaleFamily = mode ? std::optional{mode->family} : std::nullopt;
+            }
+            if (const auto *selected = findMarkerScale(marker.scaleId)) {
+                const auto *temperament = findMarkerTemperament(marker.scaleTemperament);
+                const auto preview = L(temperament ? temperament->name.c_str() : "12-EDO");
+                if (form.beginCombo(L("Scale temperament"), preview, popupWidth)) {
+                    const auto option = [&](const TuningPreset &choice) {
+                        const bool defaultChoice = choice.name == "12-EDO";
+                        if (form.option(bilingualLabel(choice.name, L(choice.name.c_str())),
+                                        temperament == &choice || (!temperament && defaultChoice))) {
+                            marker.scaleTemperament = defaultChoice ? std::string{} : choice.name;
+                            marker.scaleGrid = markerScaleGrid(*selected, marker.scaleRoot,
+                                                               marker.scaleRootOffsetCents,
+                                                               defaultChoice ? nullptr : &choice);
+                            resetScaleView();
+                        }
+                    };
+                    for (const auto &choice : tuningPresets())
+                        if (choice.family == "Historical temperaments") option(choice);
+                    option(markerJustTemperament());
+                    form.endCombo();
+                }
+            } else {
+                marker.scaleTemperament.clear();
             }
             const bool custom = marker.scaleId == customScale;
             if(custom) {
@@ -311,7 +335,8 @@ void AppShell::markerEditorPanel() {
             form.popDisabled();
             if(!custom && (rootChanged || offsetChanged)) {
                 if(const auto *selected = findMarkerScale(marker.scaleId))
-                    marker.scaleGrid = markerScaleGrid(*selected, marker.scaleRoot, marker.scaleRootOffsetCents);
+                    marker.scaleGrid = markerScaleGrid(*selected, marker.scaleRoot, marker.scaleRootOffsetCents,
+                                                       findMarkerTemperament(marker.scaleTemperament));
                 else marker.scaleGrid->scale.rootCents += 100 * (marker.scaleRoot - oldRoot) + marker.scaleRootOffsetCents - oldOffset;
             }
             if(custom) {
@@ -434,6 +459,7 @@ void AppShell::markerEditorPanel() {
                     replacement.scaleGrid = customMarkerScaleGrid(customPreset(replacement, draft.customName));
                 else replacement.scaleSpelling.clear();
                 const auto *mode = findMarkerScale(replacement.scaleId);
+                if (!mode) replacement.scaleTemperament.clear();
                 replacement.label = mode ? markerScaleName(*mode, language_ == Language::Chinese) :
                     replacement.scaleGrid->scale.mode == "edo" ? std::to_string(replacement.scaleGrid->edo) + " EDO" :
                     L(replacement.scaleGrid->scale.name.c_str());

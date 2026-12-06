@@ -4,6 +4,7 @@
 #include "core/EqAutomationTarget.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
+#include "core/MarkerScales.h"
 #include "core/PatternEdit.h"
 #include "core/ClipSourceWindow.h"
 #include "core/MidiSysExData.h"
@@ -578,9 +579,12 @@ void validate(const Document &d) {
                 m.scaleGrid->edo < 1 || m.scaleGrid->edo > 4096 ||
                 m.scaleGrid->scale.intervals.size() > 4096)
                 throw std::invalid_argument("Invalid scale marker");
+            if (!m.scaleTemperament.empty() &&
+                (!findMarkerScale(m.scaleId) || !findMarkerTemperament(m.scaleTemperament)))
+                throw std::invalid_argument("Invalid marker temperament");
             validateTuningScale(m.scaleGrid->scale);
         } else if (!m.scaleId.empty() || m.scaleRoot != 0 || m.scaleRootOffsetCents != 0 ||
-                   m.scaleFold || m.scaleSnap || m.scaleGrid || !m.scaleSpelling.empty()) {
+                   m.scaleFold || m.scaleSnap || m.scaleGrid || !m.scaleSpelling.empty() || !m.scaleTemperament.empty()) {
             throw std::invalid_argument("Scale settings require a scale marker");
         }
     }

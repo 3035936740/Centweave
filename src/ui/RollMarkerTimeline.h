@@ -1,6 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
-#include "core/Model.h"
+#include "core/MarkerScales.h"
 #include "gui/Gui.h"
 #include <algorithm>
 #include <string_view>
@@ -37,12 +37,19 @@ inline RollArrangementWindow rollArrangementWindow(const Clip *clip, double curs
 }
 
 inline std::vector<Marker> rollMarkers(const Document &document, std::string_view pattern,
-                                        std::string_view channel, std::string_view selectedClip, double cursor, bool snappingOnly = false) {
+                                        std::string_view channel, std::string_view selectedClip, double cursor, bool pitchSnapOnly = false) {
     const auto *chosen=rollArrangementClip(document,pattern,channel,selectedClip,cursor);
     const auto [origin,local,limit]=rollArrangementWindow(chosen,cursor);
     std::vector<Marker> global,result;
     for(const auto &mark:document.markers){
-        if(snappingOnly && (mark.type != "scale" || !mark.scaleSnap || !mark.scaleGrid))continue;
+        if (pitchSnapOnly) {
+            if (mark.type != "scale" || !mark.scaleGrid) continue;
+            const auto &scale = mark.scaleGrid->scale;
+            const bool temperament = mark.scaleId == "tuning" &&
+                (scale.mode == "edo" || scale.mode == "just" ||
+                 (scale.mode == "scala" && findHistoricalTemperament(scale.name)));
+            if (!mark.scaleSnap && !findMarkerScale(mark.scaleId) && !temperament) continue;
+        }
         if(mark.patternId.empty()){
             if(mark.channelId.empty() || mark.channelId==channel)global.push_back(mark);
         }else if(mark.patternId==pattern && mark.channelId==channel)result.push_back(mark);
@@ -64,7 +71,7 @@ inline std::vector<Marker> rollMarkers(const Document &document, std::string_vie
         result.push_back(std::move(mark));
     };
     if(chosen){
-        if(!snappingOnly && !localOverrides("meter",local)){
+        if(!pitchSnapOnly && !localOverrides("meter",local)){
             // Preserve the global beat phase at the clip's source offset.
             const auto meter=meterAt(std::span<const Marker>{global},origin);
             Marker baseline;
@@ -89,6 +96,24 @@ inline std::vector<Marker> rollMarkers(const Document &document, std::string_vie
     std::stable_sort(result.begin(),result.end(),[](const Marker &a,const Marker &b){return a.at.value()<b.at.value();});
     return result;
 }
+inline std::vector<Marker> rollPitchSnapMarkers(const Document &document, const Pattern &pattern,
+                                                 std::string_view channel, std::string_view selectedClip,
+                                                 double cursor) {
+    if (!usesDefaultPitchSnapTuning(document, pattern.pitchGrid ? &*pattern.pitchGrid : nullptr)) return {};
+    auto markers = rollMarkers(document, pattern.id, channel, selectedClip, cursor, true);
+    for (auto &marker : markers) {
+        if (!marker.scaleSnap && findMarkerScale(marker.scaleId))
+            marker.scaleGrid = markerTemperamentGrid(marker);
+    }
+    return markers;
+}
+
+inline const Marker *rollPitchSnapMarkerAt(std::span<const Marker> markers, double beat) {
+    const auto next = std::upper_bound(markers.begin(), markers.end(), beat + 1e-8,
+        [](double at, const Marker &marker) {return at < marker.at.value();});
+    return next == markers.begin() ? nullptr : &*std::prev(next);
+}
+
 inline std::string timelineMarkerLabel(const Marker &mark){
     if(mark.type=="meter")return std::to_string(mark.numerator)+"/"+std::to_string(mark.denominator);
     return mark.label;

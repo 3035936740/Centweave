@@ -246,36 +246,52 @@ static std::vector<double> normalizedDegrees(const TuningScale &scale, double &p
     std::sort(values.begin(), values.end());
     return values;
 }
-double tuningSnap(double hz, const Document &d, const PatternPitchGrid *overrideGrid) {
+TuningSnapGrid::TuningSnapGrid(const Document &d, const PatternPitchGrid *overrideGrid) {
     const auto &scale = overrideGrid ? overrideGrid->scale : d.tuning;
     const int edo = overrideGrid ? overrideGrid->edo : d.edo;
-    if (scale.mode == "edo")
-        return edoSnap(hz, edo, d.referenceHz * std::exp2(scale.rootCents / 1200));
-    if (scale.keyboardMapping) {
-        double best = hz, distance = std::numeric_limits<double>::infinity();
-        for (auto [key, candidate] : mappedKeyFrequencies(scale)) {
-            auto delta = std::abs(hzToCents(hz, candidate));
-            if (delta < distance) {
-                distance = delta;
-                best = candidate;
-            }
-        }
-        if (!std::isfinite(distance))
-            throw std::runtime_error("Keyboard mapping has no playable keys");
-        return best;
+    if (scale.keyboardMapping && scale.mode != "edo") {
+        for (const auto &[key, hz] : mappedKeyFrequencies(scale)) degrees_.push_back(hz);
+        if (degrees_.empty()) throw std::runtime_error("Keyboard mapping has no playable keys");
+        std::sort(degrees_.begin(), degrees_.end());
+        return;
     }
-    double period = 0;
-    auto degrees = normalizedDegrees(scale, period);
-    auto cents = hzToCents(hz, d.referenceHz) - scale.rootCents;
-    double best = 0, distance = std::numeric_limits<double>::infinity();
-    for (auto c : degrees) {
-        auto candidate = c + std::round((cents - c) / period) * period;
-        if (std::abs(candidate - cents) < distance) {
-            distance = std::abs(candidate - cents);
-            best = candidate;
-        }
+    rootLog2_ = std::log2(d.referenceHz) + scale.rootCents / 1200.;
+    if (scale.mode == "edo") {
+        if (edo < 1 || edo > 4096) throw std::invalid_argument("EDO must be 1..4096");
+        period_ = 1200. / edo;
+    } else {
+        degrees_ = normalizedDegrees(scale, period_);
     }
-    return d.referenceHz * std::exp2((scale.rootCents + best) / 1200);
+}
+
+double TuningSnapGrid::nearest(double hz) const {
+    if (!std::isfinite(hz) || hz <= 0) throw std::invalid_argument("Invalid frequency");
+    constexpr double tieTolerance = 1e-8;
+    const double pitch = std::log2(hz);
+    if (period_ == 0) {
+        const auto upper = std::lower_bound(degrees_.begin(), degrees_.end(), hz);
+        if (upper == degrees_.begin()) return *upper;
+        if (upper == degrees_.end()) return degrees_.back();
+        const double lower = *std::prev(upper);
+        return 1200. * (2. * pitch - std::log2(lower) - std::log2(*upper)) <= tieTolerance
+            ? lower : *upper;
+    }
+
+    const double cents = (pitch - rootLog2_) * 1200.;
+    const double base = std::floor(cents / period_) * period_;
+    const double position = cents - base;
+    double lower = 0, upper = period_;
+    if (!degrees_.empty()) {
+        const auto next = std::upper_bound(degrees_.begin(), degrees_.end(), position);
+        lower = next == degrees_.begin() ? degrees_.back() - period_ : *std::prev(next);
+        upper = next == degrees_.end() ? degrees_.front() + period_ : *next;
+    }
+    const double nearest = position - lower <= upper - position + tieTolerance ? lower : upper;
+    return std::exp2(rootLog2_ + (base + nearest) / 1200.);
+}
+
+double tuningSnap(double hz, const Document &d, const PatternPitchGrid *overrideGrid) {
+    return TuningSnapGrid(d, overrideGrid).nearest(hz);
 }
 std::vector<double> tuningGrid(const Document &d, double low, double high,
                                const PatternPitchGrid *overrideGrid) {

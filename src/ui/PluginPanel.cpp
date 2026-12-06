@@ -474,6 +474,7 @@ void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
 }
 void AppShell::pluginPanel(Form &f) {
     const auto &channel = document_.channels[channelIndex_];
+    auto &draft = channelSettingsState();
     if(channel.kind != "clap" && channel.kind != "vst3")return;
     const auto &t = g().theme();
     // Never expose the outgoing instance as the newly selected plugin.
@@ -647,22 +648,26 @@ void AppShell::pluginPanel(Form &f) {
     }
     if(channel.kind=="clap"){
         try{
-            if(mpeDraftChannel_!=channel.id || mpeDraftState_!=channel.pluginState){mpeSaved_=pluginMpeOutputState(channel.pluginState).value_or(MpeOutputConfig{});mpeDraft_=mpeSaved_;mpeDraftChannel_=channel.id;mpeDraftState_=channel.pluginState;}
+            if (draft.mpeState != channel.pluginState) {
+                draft.mpeSaved = pluginMpeOutputState(channel.pluginState).value_or(MpeOutputConfig{});
+                draft.mpeDraft = draft.mpeSaved;
+                draft.mpeState = channel.pluginState;
+            }
             f.heading(L("MPE output"));
             f.wrapped(L("Each instrument uses one MPE zone. Automatic mode follows an explicit MPE preference on the selected port."),t.textDim);
             f.wrapped(L("MPE pitch bend is quantized; smaller bend ranges improve pitch resolution."),t.textDim);
-            if(mpeDraft_.useMidiMpe || (plugin && plugin->supportsMpeMasterPitch()))
+            if(draft.mpeDraft.useMidiMpe || (plugin && plugin->supportsMpeMasterPitch()))
                 f.dim(L("Held notes keep their last playable pitch when the bend goes out of range."));
             f.pushDisabled(busy || playing_ || paused_ || auditioning_ || bool(pendingProgramSelection_));
-            int zone=mpeDraft_.upper?1:0,members=int(mpeDraft_.members),bend=int(mpeDraft_.bendSemitones);
+            int zone=draft.mpeDraft.upper?1:0,members=int(draft.mpeDraft.members),bend=int(draft.mpeDraft.bendSemitones);
             f.combo(L("MPE zone"),zone,{L("Lower zone (manager 1)"),L("Upper zone (manager 16)")});
             f.integer(L("MPE member channels"),members,1,15);f.integer(L("Bend range (st)"),bend,1,96);
-            bool useMidiMpe=mpeDraft_.useMidiMpe;
+            bool useMidiMpe=draft.mpeDraft.useMidiMpe;
             f.checkbox(L("Use MIDI-MPE for notes"),useMidiMpe);
             if(useMidiMpe)f.dim(L("If the plugin has its own MPE switch, enable it and match its bend range."));
-            mpeDraft_={zone==1,unsigned(members),unsigned(bend),useMidiMpe};
-            f.pushDisabled(mpeDraft_==mpeSaved_);
-            if(f.button(L("Apply MPE output"))){f.popDisabled();f.popDisabled();try{applyPluginMpeOutput(mpeDraft_);}catch(const std::exception &e){status_=e.what();}return;}
+            draft.mpeDraft={zone==1,unsigned(members),unsigned(bend),useMidiMpe};
+            f.pushDisabled(draft.mpeDraft==draft.mpeSaved);
+            if(f.button(L("Apply MPE output"))){f.popDisabled();f.popDisabled();try{applyPluginMpeOutput(draft.mpeDraft);}catch(const std::exception &e){status_=e.what();}return;}
             f.popDisabled();f.popDisabled();
             f.dim(L("Stop playback before changing MPE output."));
         }catch(const std::exception &e){f.warning(e.what());}
@@ -685,26 +690,26 @@ void AppShell::pluginPanel(Form &f) {
         if(f.button(L("Cancel program preparation")))pendingProgramSelection_->job->cancel();
     }
     const auto programs=plugin->midiProgramCapabilities();
-    f.integer(L("Program MIDI channel"),pluginProgramChannel_,1,16);
-    const auto count=programs.counts[std::clamp(pluginProgramChannel_,1,16)-1];
-    f.checkbox(L("Send Bank Select"),pluginSelectBank_);
+    f.integer(L("Program MIDI channel"),draft.programChannel,1,16);
+    const auto count=programs.counts[std::clamp(draft.programChannel,1,16)-1];
+    f.checkbox(L("Send Bank Select"),draft.selectBank);
     const auto controls=plugin->midiCCCapabilities();
-    const auto sourceChannel=unsigned(std::clamp(pluginProgramChannel_,1,16)-1);
+    const auto sourceChannel=unsigned(std::clamp(draft.programChannel,1,16)-1);
     const bool bankSupported=controls.supports(sourceChannel,0) && controls.supports(sourceChannel,32);
-    if(pluginSelectBank_){
-        f.integer(L("Bank MSB (CC0)"),pluginBankMsb_,0,127);
-        f.integer(L("Bank LSB (CC32)"),pluginBankLsb_,0,127);
+    if(draft.selectBank){
+        f.integer(L("Bank MSB (CC0)"),draft.bankMsb,0,127);
+        f.integer(L("Bank LSB (CC32)"),draft.bankLsb,0,127);
         f.wrapped(L("Bank is prepared before Program; the destination list is checked before committing."),t.textDim);
         if(!bankSupported)f.wrapped(L("Plugin does not declare Bank Select on this MIDI channel."),t.textDim);
     }
-    const int programLimit=pluginSelectBank_?128:std::max(1,int(count));
-    pluginProgramNumber_=std::clamp(pluginProgramNumber_,1,programLimit);
-    f.integer(L("Program (1-based)"),pluginProgramNumber_,1,programLimit);
+    const int programLimit=draft.selectBank?128:std::max(1,int(count));
+    draft.programNumber=std::clamp(draft.programNumber,1,programLimit);
+    f.integer(L("Program (1-based)"),draft.programNumber,1,programLimit);
     const bool inLoop=canSelectPluginProgramDuringPlayback();
-    f.pushDisabled(bool(pendingProgramSelection_) || (pluginSelectBank_?!bankSupported:!count) || busy || (playing_ && !inLoop) || auditioning_ || latencyProbe_ || playbackCompileTicket_ || engine_.playbackUpdatePending());
+    f.pushDisabled(bool(pendingProgramSelection_) || (draft.selectBank?!bankSupported:!count) || busy || (playing_ && !inLoop) || auditioning_ || latencyProbe_ || playbackCompileTicket_ || engine_.playbackUpdatePending());
     if(f.button(L("Apply plugin program"))){
-        try{applyPluginProgram(sourceChannel,unsigned(pluginProgramNumber_-1),pluginSelectBank_?
-            std::optional<std::array<unsigned,2>>{{unsigned(pluginBankMsb_),unsigned(pluginBankLsb_)}}:std::nullopt);}
+        try{applyPluginProgram(sourceChannel,unsigned(draft.programNumber-1),draft.selectBank?
+            std::optional<std::array<unsigned,2>>{{unsigned(draft.bankMsb),unsigned(draft.bankLsb)}}:std::nullopt);}
         catch(const std::exception &e){status_=e.what();}
         f.popDisabled();return;
     }

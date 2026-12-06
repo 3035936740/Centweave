@@ -1901,7 +1901,7 @@ struct UiTests {
             key(gui::Key::Z,gui::ModCtrl);
             auto onlyTake=withNewRange;onlyTake.loopStart=original.loopStart;onlyTake.loopEnd=original.loopEnd;
             require(app.document_==onlyTake,"Undoing a queued audio range removed its take");
-            const auto saved=app.document_;app.channelSettingsOpen_=true;frame();frame();
+            const auto saved=app.document_;app.openChannelSettings();frame();frame();
             auto takeLabel=[&](unsigned index){const auto &g=*app.document_.channels.back().recordedTakes;const auto &r=g.regions[index];char text[96];std::snprintf(text,sizeof(text),"%s %llu | %.3f s",localized("Take",language),static_cast<unsigned long long>(r.pass+1),double(r.frames)/g.rate);return std::string(text);};
             const auto firstLabel=takeLabel(0);click(textPoint(takeLabel(2)));click(textPoint(firstLabel));require(app.document_.channels.back().recordedTakes->selected==0,"Actual take combo did not select first pass");
             const auto selected=app.document_;shot("audio-loop-selection");key(gui::Key::Z,gui::ModCtrl);require(app.document_==saved,"Take selection undo failed");key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==selected,"Take selection redo failed");
@@ -1911,7 +1911,7 @@ struct UiTests {
             key(gui::Key::Z,gui::ModCtrl);require(app.document_==saved,"Undo selection after save failed");key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Loop import not one undo transaction");key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==saved,"Loop import redo failed");
             const auto journal=recordingJournalPath(rawPath);auto checkpoint=nlohmann::json::parse(std::ifstream(journal));checkpoint["acknowledged"]=false;
             {std::ofstream file(journal,std::ios::binary);file<<checkpoint.dump();require(bool(file),"Recovery fixture checkpoint write failed");}
-            app.channelSettingsOpen_=false;app.recordingRecoveryRows_={readRecordingTake(journal)};app.recordingRecoveryRow_=0;app.startRecordingRecovery();
+            app.closeChannelSettings();app.recordingRecoveryRows_={readRecordingTake(journal)};app.recordingRecoveryRow_=0;app.startRecordingRecovery();
             const auto recoveryDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
             while(app.recordingRecoveryFuture_.valid() && std::chrono::steady_clock::now()<recoveryDeadline){frame();std::this_thread::sleep_for(std::chrono::milliseconds(2));}
             require(app.recoveredRecording_ && app.recordingRecoveryError_.empty(),"Loop recovery copy failed");app.addRecoveredRecording();
@@ -2021,11 +2021,11 @@ struct UiTests {
             legacy.intervalDivisions = 93;
             channel.pluginState = writeRasterSettings(legacy);
             const auto original = app.document_;
-            app.channelSettingsOpen_ = true;
+            app.openChannelSettings();
             shot("raster-native-tuning");
 
             const auto preset = textPoint(localized("Native preset", language));
-            click({app.dialogRects_.at("channel-settings").x + 300, preset.y});
+            click({app.dialogRects_.at(app.channelSettingsKey()).x + 300, preset.y});
             gui::Input scroll;
             scroll.mouse = textPoint("EDIT TONE");
             scroll.wheel.y = -100;
@@ -2047,37 +2047,37 @@ struct UiTests {
         }
         if(test=="raster-sfx"){
             app.document_=demoDocument();auto &channel=app.document_.channels[0];channel.kind="raster";channel.asset.clear();channel.name="RasterTone";channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;const auto original=app.document_;const auto file=output/"sfx.json";{std::ofstream out(file);out<<R"({"version":1,"presets":[{"id":1,"title":"First","speed":12,"events":[[0,0,60,5,4,0,12,0,0],[2,0,72,5,4,0,12,0,0]]},{"id":2,"title":"Second","speed":6,"events":[[0,0,60,0,4,0,12,0,0]]}]})";}
-            app.fileChooser_=[&](FileDialogKind kind){require(kind==FileDialogKind::RasterSfx,"Wrong SFX chooser filter");return std::optional<std::filesystem::path>(file);};app.channelSettingsOpen_=true;frame();frame();click(textPoint(localized("Import SFX library...",language)));const auto imported=app.document_;auto state=readRasterSettings(imported.channels[0].pluginState);require(state.sequence && state.sequence->sourceId==1 && imported.patterns==original.patterns && imported.referenceHz==original.referenceHz,"SFX chooser lost sequence or modified notes");
-            auto choose=[&](const char *label,const char *item){const auto point=textPoint(localized(label,language));click({app.dialogRects_.at("channel-settings").x+300,point.y});click(textPoint(item));};choose("SFX preset","2  Second");state=readRasterSettings(app.document_.channels[0].pluginState);require(state.sequence && state.sequence->sourceId==2,"Actual SFX choice did not change source");choose("Native preset","4  PIANO LIKE");state=readRasterSettings(app.document_.channels[0].pluginState);require(!state.sequence && state.namedPreset==4 && state.effect==3,"Native preset did not return to instrument mode");key(gui::Key::Z,gui::ModCtrl);const auto selected=app.document_;state=readRasterSettings(selected.channels[0].pluginState);require(state.sequence && state.sequence->sourceId==2,"Preset undo lost imported sequence");
+            app.fileChooser_=[&](FileDialogKind kind){require(kind==FileDialogKind::RasterSfx,"Wrong SFX chooser filter");return std::optional<std::filesystem::path>(file);};app.openChannelSettings();frame();frame();click(textPoint(localized("Import SFX library...",language)));const auto imported=app.document_;auto state=readRasterSettings(imported.channels[0].pluginState);require(state.sequence && state.sequence->sourceId==1 && imported.patterns==original.patterns && imported.referenceHz==original.referenceHz,"SFX chooser lost sequence or modified notes");
+            auto choose=[&](const char *label,const char *item){const auto point=textPoint(localized(label,language));click({app.dialogRects_.at(app.channelSettingsKey()).x+300,point.y});click(textPoint(item));};choose("SFX preset","2  Second");state=readRasterSettings(app.document_.channels[0].pluginState);require(state.sequence && state.sequence->sourceId==2,"Actual SFX choice did not change source");choose("Native preset","4  PIANO LIKE");state=readRasterSettings(app.document_.channels[0].pluginState);require(!state.sequence && state.namedPreset==4 && state.effect==3,"Native preset did not return to instrument mode");key(gui::Key::Z,gui::ModCtrl);const auto selected=app.document_;state=readRasterSettings(selected.channels[0].pluginState);require(state.sequence && state.sequence->sourceId==2,"Preset undo lost imported sequence");
             auto instrument=makeBuiltinInstrument(selected.channels[0],base,48000,true);require(instrument->noteOn(1,431.25,.8),"UI SFX root rejected");std::vector<float> out(4096);instrument->render(out.data(),2048);require(std::any_of(out.begin(),out.end(),[](float v){return v!=0;}),"UI imported SFX silent");app.saveTo(output/"sfx.cwv");require(loadProject(output/"sfx.cwv")==selected && nlohmann::json::parse(documentJson(selected))["formatVersion"]==31,"SFX UI save/reopen lost data");shot("raster-sfx-selected");std::cout<<"PASS SFX UI: actual import, source selection, native preset, undo, audio and format31 save/reopen\n";return 0;
         }
         if(test=="raster-import"){
             app.document_=demoDocument();auto &channel=app.document_.channels[0];channel.kind="raster";channel.asset.clear();channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;
             RasterSettings originalSettings;applyRasterNamedPreset(originalSettings,channel.preset,4);originalSettings.gain=.8;channel.pluginState=writeRasterSettings(originalSettings);const auto original=app.document_;auto bank=defaultRasterToneBank();for(unsigned i=0;i<64;++i)bank[0].waveform[i]=float(std::sin(2*3.141592653589793*i/64));bank[1].pitch[3]=.5f;bank[2].volume[8]=.25f;const auto file=output/"original-tone-bank.vstpreset";const auto data=raster_fixture::preset(raster_fixture::native(raster_fixture::xml(bank)));{std::ofstream out(file,std::ios::binary);out.write(data.data(),data.size());}
-            app.fileChooser_=[&](FileDialogKind kind){require(kind==FileDialogKind::RasterToneBank,"Import used wrong file filter");return std::optional<std::filesystem::path>(file);};app.channelSettingsOpen_=true;shot("raster-import-before");click(textPoint(localized("Import custom tone bank...",language)));const auto changed=app.document_;const auto settings=readRasterSettings(changed.channels[0].pluginState);
+            app.fileChooser_=[&](FileDialogKind kind){require(kind==FileDialogKind::RasterToneBank,"Import used wrong file filter");return std::optional<std::filesystem::path>(file);};app.openChannelSettings();shot("raster-import-before");click(textPoint(localized("Import custom tone bank...",language)));const auto changed=app.document_;const auto settings=readRasterSettings(changed.channels[0].pluginState);
             require(settings.namedPreset== -1 && settings.customTones && *settings.customTones==bank && settings.gain==originalSettings.gain,"Actual import button lost source bank or current parameters");require(changed.patterns==original.patterns && changed.clips==original.clips && changed.markers==original.markers && changed.referenceHz==original.referenceHz && changed.edo==original.edo && changed.channels[0].preset==15,"Tone import modified notes, tuning or wrong source");
             auto instrument=makeBuiltinInstrument(changed.channels[0],base,48000,true);require(instrument->noteOn(1,431,.8),"Imported GUI bank cannot play");std::vector<float> audio(8192);instrument->render(audio.data(),4096);require(std::any_of(audio.begin(),audio.end(),[](float v){return v!=0;}),"Imported GUI bank audio silent");
             key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Tone import undo failed");key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==changed,"Tone import redo failed");app.saveTo(output/"imported.cwv");require(loadProject(output/"imported.cwv")==changed,"Imported tone project did not reopen");shot("raster-import-after");
-            {std::ofstream out(file,std::ios::binary|std::ios::trunc);out<<"broken";}app.dialogScroll_["channel-settings"]=0;frame();frame();click(textPoint(localized("Import custom tone bank...",language)));require(app.document_==changed && app.status_=="Invalid or unsupported RasterTone tone bank","Failed import modified project or omitted error");std::cout<<"PASS Raster import UI: actual VST3 preset chooser, all slots, preserved notes/tuning, audio, undo/redo, save/reopen and failed import atomicity\n";return 0;
+            {std::ofstream out(file,std::ios::binary|std::ios::trunc);out<<"broken";}app.dialogScroll_[app.channelSettingsKey()]=0;frame();frame();click(textPoint(localized("Import custom tone bank...",language)));require(app.document_==changed && app.status_=="Invalid or unsupported RasterTone tone bank","Failed import modified project or omitted error");std::cout<<"PASS Raster import UI: actual VST3 preset chooser, all slots, preserved notes/tuning, audio, undo/redo, save/reopen and failed import atomicity\n";return 0;
         }
         if(test=="raster-custom"){
             app.document_=demoDocument();auto &channel=app.document_.channels[0];channel.kind="raster";channel.name="RasterTone";channel.asset.clear();channel.preset=15;channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;RasterSettings settings;settings.customTones=defaultRasterToneBank();channel.pluginState=writeRasterSettings(settings);
             auto rendered=[&]{auto instrument=makeBuiltinInstrument(app.document_.channels[0],base,48000,true);require(instrument->noteOn(1,431,.8),"Custom GUI note rejected");std::vector<float> out(8192);instrument->render(out.data(),4096);return out;};
-            const auto original=app.document_;const auto oldAudio=rendered();app.channelSettingsOpen_=true;shot("raster-custom-tables");const auto label=textPoint(localized("Waveform table",language));click({label.x,label.y+50});
-            for(const char *name:{"Pitch table","Volume table"}){if(std::string_view(name)=="Volume table"){app.dialogScroll_["channel-settings"]=350;frame();frame();}const auto at=textPoint(localized(name,language));click({at.x,at.y+50});}
+            const auto original=app.document_;const auto oldAudio=rendered();app.openChannelSettings();shot("raster-custom-tables");const auto label=textPoint(localized("Waveform table",language));click({label.x,label.y+50});
+            for(const char *name:{"Pitch table","Volume table"}){if(std::string_view(name)=="Volume table"){app.dialogScroll_[app.channelSettingsKey()]=350;frame();frame();}const auto at=textPoint(localized(name,language));click({at.x,at.y+50});}
             const auto changed=app.document_;require(changed!=original,"Actual custom waveform drawing did not change state");const auto current=readRasterSettings(changed.channels[0].pluginState);require((*current.customTones)[0].waveform!=(*settings.customTones)[0].waveform && (*current.customTones)[0].pitch!=(*settings.customTones)[0].pitch && (*current.customTones)[0].volume!=(*settings.customTones)[0].volume && (*current.customTones)[1]==(*settings.customTones)[1] && (*current.customTones)[2]==(*settings.customTones)[2] && (*current.customTones)[3]==(*settings.customTones)[3],"Custom drawing modified wrong slot");require(rendered()!=oldAudio,"Custom drawing did not change actual audio");
             for(int i=0;i<3;++i)key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Custom waveform undo failed");for(int i=0;i<3;++i)key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==changed,"Custom waveform redo failed");app.saveTo(output/"custom-tone.cwv");require(loadProject(output/"custom-tone.cwv")==changed,"Custom GUI project roundtrip failed");require(nlohmann::json::parse(documentJson(changed))["formatVersion"]==30,"Custom GUI format gate missing");shot("raster-custom-edited");std::cout<<"PASS Custom Raster UI: drawing, independent slots, changed audio, undo/redo and format30 save/reopen\n";return 0;
         }
         if(test=="raster-params"){
             app.document_=demoDocument();auto &channel=app.document_.channels[0];channel.kind="raster";channel.name="RasterTone";channel.asset.clear();channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;
-            const auto original=app.document_;app.channelSettingsOpen_=true;shot("raster-parameters");textPoint(localized("Raster output",language));textPoint(localized("Tone volume",language));
-            app.dialogScroll_["channel-settings"]=100000;frame();frame();click(textPoint(localized("Follow project tempo",language)));
+            const auto original=app.document_;app.openChannelSettings();shot("raster-parameters");textPoint(localized("Raster output",language));textPoint(localized("Tone volume",language));
+            app.dialogScroll_[app.channelSettingsKey()]=100000;frame();frame();click(textPoint(localized("Follow project tempo",language)));
             require(readRasterSettings(app.document_.channels[0].pluginState).followTempo,"Actual Raster tempo checkbox did not save native state");
             const auto saved=app.document_;require(nlohmann::json::parse(documentJson(saved))["formatVersion"]==29,"Raster UI edit omitted project version gate");
             app.saveTo(output/"raster-parameters.cwv");require(loadProject(output/"raster-parameters.cwv")==saved,"Raster UI settings did not reopen");
             key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"Raster UI edit undo failed");key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==saved,"Raster UI edit redo failed");
             click(textPoint(localized("Reset RasterTone parameters",language)));require(readRasterSettings(app.document_.channels[0].pluginState)==RasterSettings{},"Actual Raster reset button did not restore native defaults");
-            require(app.dialogRects_.at("channel-settings").bottom()<=height,"Raster settings extend below screen");shot("raster-parameters-scrolled");
+            require(app.dialogRects_.at(app.channelSettingsKey()).bottom()<=height,"Raster settings extend below screen");shot("raster-parameters-scrolled");
             std::cout<<"PASS Raster UI: native controls, actual tempo checkbox/reset, state/version29, undo/redo, save/reopen and visible scroll region\n";return 0;
         }
         if(test.starts_with("plugin-program-preset")){
@@ -2089,12 +2089,12 @@ struct UiTests {
             auto &channel=app.document_.channels[0];channel.kind=vst3?"vst3":"clap";channel.name="Program preset receiver";channel.asset=pathToUtf8(std::filesystem::absolute(fixture));
             auto seed=makePlugin(fixture,48000,0,{});channel.pluginState=capturePluginState(*seed);seed.reset();
             require(!app.document_.patterns[0].notes.empty(),"Preset UI needs microtonal notes");app.document_.patterns[0].notes[0].pitch={PitchBinding::AbsoluteHz,564.707394928,{}};
-            app.isolatePlugins_=isolated;app.isolatePluginsDraft_=isolated;app.headlessAudio_=true;app.channelSettingsOpen_=true;
+            app.isolatePlugins_=isolated;app.isolatePluginsDraft_=isolated;app.headlessAudio_=true;app.openChannelSettings();
             if(!test.starts_with("plugin-program-preset-dynamic"))app.ensurePluginPreview();
             const auto original=app.document_;
             if(realDexed){
-                app.dialogRects_["channel-settings"]={470,30,610,850};
-                frame();gui.bringToFront("channel-settings");frame();
+                app.dialogRects_[app.channelSettingsKey()]={470,30,610,850};
+                frame();gui.bringToFront(app.channelSettingsKey());frame();
                 shot("dexed-program-before");
                 require(app.engine_.instrument(0) &&
                         app.engine_.instrument(0)->midiProgramCapabilities().supports(0,31),
@@ -2137,8 +2137,8 @@ struct UiTests {
                     }
                 };
                 const auto apply=[&]{
-                    app.pluginProgramChannel_=1;
-                    app.pluginProgramNumber_=32;
+                    app.channelSettingsState().programChannel=1;
+                    app.channelSettingsState().programNumber=32;
                     frame();
                     click(textPoint(localized("Apply plugin program",language)));
                     require(bool(app.pendingProgramSelection_),"Dexed program button did not start preparation");
@@ -2643,9 +2643,9 @@ struct UiTests {
                     app.pendingProjectPath_=file;
                     app.completeProjectAction();
                     require(app.document_==reopened,"AppShell did not open the saved Dexed project");
-                    app.channelSettingsOpen_=true;
-                    app.dialogRects_["channel-settings"]={470,30,610,850};
-                    frame();gui.bringToFront("channel-settings");frame();
+                    app.openChannelSettings();
+                    app.dialogRects_[app.channelSettingsKey()]={470,30,610,850};
+                    frame();gui.bringToFront(app.channelSettingsKey());frame();
                     verifySelectedEditor(1.);
 
                     app.stop();
@@ -2672,8 +2672,8 @@ struct UiTests {
                     const auto generation=app.engine_.playbackGeneration();
                     const auto *originalEditorOwner=app.engine_.instrument(0);
                     const auto loopPattern=app.document_.patterns[0];
-                    app.pluginProgramChannel_=1;
-                    app.pluginProgramNumber_=1;
+                    app.channelSettingsState().programChannel=1;
+                    app.channelSettingsState().programNumber=1;
                     frame();
                     click(textPoint(localized("Apply plugin program",language)));
                     require(app.pendingProgramSelection_ && visibleEditors()==1,
@@ -3060,7 +3060,7 @@ struct UiTests {
                 std::cout<<"PASS dynamic Program project recovery isolated="<<isolated<<std::endl;
                 return 0;
             }
-            app.pluginProgramChannel_=3;app.pluginProgramNumber_=vst3?8:128;
+            app.channelSettingsState().programChannel=3;app.channelSettingsState().programNumber=vst3?8:128;
             shot("plugin-program-before");click(textPoint(localized("Apply plugin program",language)));
             const auto programDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
             while(app.pendingProgramSelection_){app.tick();require(std::chrono::steady_clock::now()<programDeadline,"Asynchronous program selection timed out");std::this_thread::sleep_for(std::chrono::milliseconds(1));}
@@ -3084,9 +3084,9 @@ struct UiTests {
             const auto ordinaryGeneration=app.engine_.playbackGeneration();
             const auto *ordinaryOwner=app.engine_.instrument(0);
             app.engine_.process(audio.data(),256);
-            app.pluginProgramNumber_=2;
-            app.dialogRects_["channel-settings"]={470,60,470,810};
-            frame();gui.bringToFront("channel-settings");frame();
+            app.channelSettingsState().programNumber=2;
+            app.dialogRects_[app.channelSettingsKey()]={470,60,470,810};
+            frame();gui.bringToFront(app.channelSettingsKey());frame();
             require(app.canSelectPluginProgramDuringPlayback(),
                     ("Ordinary playback did not enable Program selection, input primed="+
                      std::to_string(app.engine_.pluginInputPrimed(0))+" source matches="+
@@ -3124,14 +3124,14 @@ struct UiTests {
             app.document_.loopRange=true;app.document_.loopStart=Beat(1);app.document_.loopEnd=Beat(2);
             app.loop_=true;app.seekBeat_=1;
             app.play();
-            app.channelSettingsOpen_=true;
+            app.openChannelSettings();
             const auto loopBefore=app.document_;
             auto generation=app.engine_.playbackGeneration();
             auto *oldOwner=app.engine_.instrument(0);
             app.engine_.process(audio.data(),256);
-            app.pluginProgramNumber_=2;
-            app.dialogRects_["channel-settings"]={470,60,470,810};
-            frame();gui.bringToFront("channel-settings");frame();
+            app.channelSettingsState().programNumber=2;
+            app.dialogRects_[app.channelSettingsKey()]={470,60,470,810};
+            frame();gui.bringToFront(app.channelSettingsKey());frame();
             require(app.canSelectPluginProgramDuringPlayback(),"Program button did not enable for a plugin playback pool");
             click(textPoint(localized("Apply plugin program",language)));
             require(app.playing_ && (app.pendingProgramSelection_ || app.playbackCompileTicket_),
@@ -3166,8 +3166,8 @@ struct UiTests {
             generation=app.engine_.playbackGeneration();
             oldOwner=app.engine_.instrument(0);
             app.engine_.process(audio.data(),256);
-            app.pluginProgramNumber_=3;
-            frame();gui.bringToFront("channel-settings");frame();
+            app.channelSettingsState().programNumber=3;
+            frame();gui.bringToFront(app.channelSettingsKey());frame();
             require(app.canSelectPluginProgramDuringPlayback(),"Program button did not enable for linear playback");
             click(textPoint(localized("Apply plugin program",language)));
             require(app.playing_ && (app.pendingProgramSelection_ || app.playbackCompileTicket_),
@@ -3911,8 +3911,8 @@ struct UiTests {
             boundaryDifference=0;for(std::size_t i=0;i<adopted.size();++i)
                 boundaryDifference=std::max(boundaryDifference,std::abs(double(adopted[i])-secondReference[i]));
             require(boundaryDifference<1e-6 && !boundaryEngine->takePluginProcessingError(),"Second sampler loop controls failed PCM reference");
-            app.channelSettingsOpen_=true;shot("sampler-cc-mapping");textPoint(localized("MIDI controllers",language));textPoint(localized("CC 7: volume; 10: stereo balance; 11: expression.",language));
-            require(app.dialogRects_.at("channel-settings").y>=0 && app.dialogRects_.at("channel-settings").bottom()<=height,"Sampler settings grew beyond the visible screen");
+            app.openChannelSettings();shot("sampler-cc-mapping");textPoint(localized("MIDI controllers",language));textPoint(localized("CC 7: volume; 10: stereo balance; 11: expression.",language));
+            require(app.dialogRects_.at(app.channelSettingsKey()).y>=0 && app.dialogRects_.at(app.channelSettingsKey()).bottom()<=height,"Sampler settings grew beyond the visible screen");
             std::cout<<"PASS sampler CC UI: MIDI input, mute/expression/pan/sustain, actual Keep, source/lifetime, undo/redo, save/reopen and replay audio\n";return 0;
         }
         if(test=="midi-cc"){
@@ -4844,7 +4844,7 @@ struct UiTests {
             auto panelClick=[&](gui::Vec2 point,int count=1){gui::Input input;input.mouse=point;panelFrame(input);input.buttons[0]=true;input.presses[0]=1;input.clickCount[0]=count;panelFrame(input);input.buttons[0]=false;input.presses[0]=0;input.clickCount[0]=0;input.releases[0]=1;panelFrame(input);panelFrame();};
             if(staleMpeOutput){
                 panelFrame();panelFrame();
-                require(app.mpeDraft_.useMidiMpe,"MPE setting did not expose the old binding");
+                require(app.channelSettingsState().mpeDraft.useMidiMpe,"MPE setting did not expose the old binding");
                 panelClick(textPoint(localized("Use MIDI-MPE for notes",language)));
                 panelClick(textPoint(localized("Apply MPE output",language)));
                 auto repaired=original;repaired.channels[0].pluginState=currentPreset;
@@ -4865,13 +4865,13 @@ struct UiTests {
             panelFrame();panelFrame();panelClick({220,textPoint(localized("MPE zone",language)).y});panelClick(textPoint(localized("Upper zone (manager 16)",language)));
             number("MPE member channels","7");number("Bend range (st)","24");
             panelClick(textPoint(localized("Use MIDI-MPE for notes",language)));
-            require(app.document_==original && app.mpeDraft_==MpeOutputConfig{true,7,24,true},"MPE draft controls changed document before Apply or lost numeric input");
+            require(app.document_==original && app.channelSettingsState().mpeDraft==MpeOutputConfig{true,7,24,true},"MPE draft controls changed document before Apply or lost numeric input");
             panelClick(textPoint(localized("Apply MPE output",language)));const auto edited=app.document_;
             require(pluginMpeOutputState(edited.channels[0].pluginState)==MpeOutputConfig{true,7,24,true} && edited.patterns==original.patterns,"Actual MPE Apply lost config or changed notes");
             key(gui::Key::Z,gui::ModCtrl);require(app.document_==original,"MPE config Undo failed");
             key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(app.document_==edited,"MPE config Redo failed");
             app.play();require(app.playing_ && app.engine_.instrument(0)->mpeOutputConfiguration()==MpeOutputConfig{true,7,24,true},"Play did not prepare saved MPE zone");
-            panelFrame();const auto beforePlaying=app.document_;panelClick({220,textPoint(localized("MPE zone",language)).y});require(app.playing_ && app.document_==beforePlaying && app.mpeDraft_==MpeOutputConfig{true,7,24,true},"Disabled MPE controls edited a playing source");app.stop();
+            panelFrame();const auto beforePlaying=app.document_;panelClick({220,textPoint(localized("MPE zone",language)).y});require(app.playing_ && app.document_==beforePlaying && app.channelSettingsState().mpeDraft==MpeOutputConfig{true,7,24,true},"Disabled MPE controls edited a playing source");app.stop();
             app.saveTo(output/"mpe-output.cwv");require(loadProject(output/"mpe-output.cwv")==app.document_ && pluginMpeOutputState(app.document_.channels[0].pluginState)==MpeOutputConfig{true,7,24,true},"MPE UI save/reopen lost config");
             panelFrame();surface.resize(int(width),int(height));rasterizer.render(surface,gui.drawOrder(),1,gui.theme().desktop);gui::writePng(surface,output/"mpe-output.png");
             std::cout<<"PASS MPE settings UI: actual dialect/zone/numeric controls, staged Apply, Undo/Redo, prepared playback, playing guard and save/reopen\n";return 0;
@@ -10034,7 +10034,7 @@ struct UiTests {
                                 app.channelIndex_=0;
                                 app.playing_=true;
                                 app.loop_=true;
-                                app.channelSettingsOpen_=true;
+                                app.openChannelSettings();
                                 frame();frame();
                                 click(textPoint(localized("Unassigned",language)));
                                 click(textPoint(std::string(localized("Insert",language))+" 1"));
@@ -10203,7 +10203,7 @@ struct UiTests {
                             rescanOutput(1,false);
                             rescanOutput(2,true);
 #endif
-                            app.channelSettingsOpen_=false;
+                            app.closeChannelSettings();
                             app.stop();
                         }else engine->stopProcessing();
                     }
@@ -13271,9 +13271,9 @@ struct UiTests {
         app.mixerWin_.open = true;
         gui.bringToFront("mixer");
         shot("mixer");
-        app.channelSettingsOpen_ = true;
+        app.openChannelSettings();
         shot("channel-settings");
-        app.channelSettingsOpen_ = false;
+        app.closeChannelSettings();
         app.tuningOpen_ = true;
         shot("tuning");
         app.tuningOpen_ = false;

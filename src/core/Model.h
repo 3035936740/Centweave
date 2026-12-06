@@ -194,6 +194,7 @@ struct Marker {
     std::optional<PatternPitchGrid> scaleGrid;
     std::string scaleSpelling;
     bool scaleSnap = false;
+    std::string scaleTemperament;
     bool arrangementGlobal() const noexcept { return patternId.empty() && channelId.empty(); }
     bool operator==(const Marker &) const = default;
 };
@@ -520,6 +521,13 @@ MeterPosition meterAt(const Document &, double beat);
 // Callers supply markers already projected into one playback or editor timeline.
 MeterPosition meterAt(std::span<const Marker>, double beat);
 TuningScale modeScale(const std::string &, int root);
+class TuningSnapGrid {
+    double rootLog2_ = 0, period_ = 0;
+    std::vector<double> degrees_; // Periodic cents, or absolute Hz for a keyboard mapping.
+public:
+    explicit TuningSnapGrid(const Document &, const PatternPitchGrid * = nullptr);
+    double nearest(double hz) const;
+};
 double tuningSnap(double hz, const Document &, const PatternPitchGrid * = nullptr);
 std::vector<double> tuningGrid(const Document &, double lowHz, double highHz,
                                const PatternPitchGrid * = nullptr);
@@ -549,6 +557,7 @@ class History {
     bool redo(Document &, std::size_t steps=1);
     bool canUndo() const noexcept {return !undo_.empty();}
     bool canRedo() const noexcept {return !redo_.empty();}
+    std::span<const Document> undoSnapshots() const noexcept {return undo_;}
     void setActionLimit(std::size_t limit);
     std::span<const Action> actions() const noexcept {return actions_;}
     bool actionApplied(std::size_t index) const noexcept {return firstAction_+index<position_;}

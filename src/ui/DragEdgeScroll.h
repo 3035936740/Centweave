@@ -5,6 +5,22 @@
 #include "gui/Gui.h"
 
 namespace cw {
+// Use the middle of the line's passage through the note, including when it
+// crosses an edge before reaching the note's pitch center.
+inline std::optional<double> sliceIntersectionX(gui::Vec2 from, gui::Vec2 to, gui::Rect note) {
+    if(note.empty())return {};
+    double enter=0,exit=1;
+    const auto clipAxis=[&](double start,double end,double low,double high) {
+        if(start==end)return start>=low && start<=high;
+        const auto [a,b]=std::minmax({(low-start)/(end-start),(high-start)/(end-start)});
+        enter=std::max(enter,a);
+        exit=std::min(exit,b);
+        return enter<=exit;
+    };
+    if(!clipAxis(from.x,to.x,note.x,note.right()) || !clipAxis(from.y,to.y,note.y,note.bottom()))return {};
+    return std::lerp(double(from.x),double(to.x),(enter+exit)*.5);
+}
+
 inline gui::Vec2 editorArrowPan(gui::Gui &ui, gui::Vec2 &speed, float dt, bool enabled) {
     if (!enabled || ui.mods() || ui.keyboardCaptured() || ui.anyActive() ||
         ui.focusLost() || ui.popupOpen() || ui.modalOpen() ||

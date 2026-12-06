@@ -327,8 +327,9 @@ void AppShell::dropFile(const char *text, float x, float y, std::optional<bool> 
         }
         return;
     }
-    if (layer && *layer == g().id("channel-settings")) {
-        if (!channelSettingsDropRect_.contains(point)) return;
+    const auto *settingsChannel = layer ? channelSettingsDropId(*layer) : nullptr;
+    if (settingsChannel) {
+        if (!channelSettingsWindows_.at(*settingsChannel).drop.contains(point)) return;
         if (assetKind(path).empty() || !std::filesystem::is_regular_file(path)) {
             status_ = L("Select an existing audio or SF2 file");
             return;
@@ -337,7 +338,7 @@ void AppShell::dropFile(const char *text, float x, float y, std::optional<bool> 
             status_ = L("Finish recording or export before replacing an instrument.");
             return;
         }
-        const auto channel = std::ranges::find(document_.channels, channelSettingsDropId_, &Channel::id);
+        const auto channel = std::ranges::find(document_.channels, *settingsChannel, &Channel::id);
         if (channel != document_.channels.end())
             useAsset(path, std::size_t(channel - document_.channels.begin()));
         return;
@@ -379,8 +380,9 @@ void AppShell::dropFiles(std::span<const gui::FileDrop> drops) {
         drops=drops.subspan(count);
         const auto layer=g().fileDropLayerAt(first.point);
         if (!layer) continue;
-        const bool onSettings = *layer == g().id("channel-settings");
-        if (onSettings && !channelSettingsDropRect_.contains(first.point)) continue;
+        const auto *settingsChannel = channelSettingsDropId(*layer);
+        const bool onSettings = settingsChannel != nullptr;
+        if (onSettings && !channelSettingsWindows_.at(*settingsChannel).drop.contains(first.point)) continue;
         if (!onSettings && std::any_of(group.begin(), group.end(),
                                 [](const gui::FileDrop &drop) { return isProjectDrop(drop.path); })) {
             if (count != 1) {
@@ -480,26 +482,40 @@ AppShell::~AppShell() {
     try { finishMidiRecording(true); } catch (...) { midiTake_.reset();midiControlTake_.reset(); }
     stop();
 }
-std::filesystem::path AppShell::sf2Path() const {
+std::filesystem::path AppShell::sf2Path(std::optional<std::size_t> channel) const {
     if (document_.channels.empty()) return {};
     auto path = cw::pathFromUtf8(
-        document_.channels[std::min(channelIndex_, document_.channels.size() - 1)].asset);
+        document_.channels[std::min(channel.value_or(channelIndex_), document_.channels.size() - 1)].asset);
     return path.is_absolute() ? path : base_ / path;
 }
 void AppShell::deleteInstrumentTrack(std::size_t index) {
-    if(index>=document_.channels.size() || recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid())return;
+    if (index >= document_.channels.size()) return;
+    const std::array ids{document_.channels[index].id};
+    deleteInstrumentTracks(ids);
+}
+
+void AppShell::deleteInstrumentTracks(std::span<const std::string> ids) {
+    if (ids.empty() || recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid()) return;
+    if (std::ranges::none_of(document_.channels, [&](const Channel &channel) {
+        return std::ranges::find(ids, channel.id) != ids.end();
+    })) return;
+    const auto selectedId = channelIndex_ < document_.channels.size() ?
+        document_.channels[channelIndex_].id : std::string{};
     stop();
     try { engine_.captureStates(document_); if(auditionStateEditable())auditionEngine_.captureStates(document_); }
     catch(const std::exception &error){status_=error.what();return;}
     auto next=document_;
-    if(!removeInstrumentChannel(next,document_.channels[index].id))return;
+    for (const auto &id : ids) removeInstrumentChannel(next, id);
     try {validate(next);} catch(const std::exception &error){status_=L(error.what());return;}
     auto before=std::exchange(document_,std::move(next));
-    channelIndex_ = document_.channels.empty() ? 0 : std::min(index, document_.channels.size() - 1);
+    const auto selected = std::ranges::find(document_.channels, selectedId, &Channel::id);
+    channelIndex_ = selected != document_.channels.end() ? std::size_t(selected - document_.channels.begin()) :
+        document_.channels.empty() ? 0 : std::min(channelIndex_, document_.channels.size() - 1);
+    for (const auto &id : ids) std::erase(rackChannelSelection_, id);
     reconcilePatternSelection(before);
     selected_.clear();noteSelection_.clear();sfPath_ = pathToUtf8(sf2Path());
     engine_.releasePrepared();auditionEngine_.releasePrepared();preparedDocument_.reset();
-    changed(before);status_="Instrument track deleted; Ctrl+Z restores it.";
+    changed(std::move(before));
 }
 void AppShell::reconcilePatternSelection(const Document &before) {
     const auto clip = std::ranges::find(document_.clips, clipSelection_, &Clip::id);
@@ -1143,6 +1159,7 @@ void AppShell::completeProjectAction() {
         lastEffectTweak_.reset();
         playlistAutomationSelection_.reset();
         arrangementColorDraft_.reset();arrangementRenameDraft_.reset();arrangementDeleteRow_.reset();
+        batchDeleteDraft_.reset();
         rackPatternId_.clear();
         pendingPluginEditorId_.clear();
         pluginEditorIssueChannel_.clear();
@@ -1168,7 +1185,10 @@ void AppShell::completeProjectAction() {
         automationGraphView_ = {};
         floatingTempoGraphView_ = {};
         automationPanWidget_ = 0;
-        playlistClipSelection_.clear();playlistSelectionBase_.clear();playlistSelecting_=false;playlistSliceStart_.reset();
+        playlistClipSelection_.clear();playlistSelectionBase_.clear();playlistSelecting_=false;playlistSliceStart_.reset();playlistEraseSweep_.reset();
+        playlistPatternSelection_.clear();playlistAudioSelection_.clear();playlistAutomationAssetSelection_.clear();
+        playlistAudioSourceId_.clear();playlistPickerDrag_.reset();playlistTrackSelection_.clear();
+        channelSettingsWindows_.clear();rackChannelSelection_.clear();
         playlistClipboard_={};
         channelIndex_ = patternIndex_ = 0;noteSelection_.clear();selected_.clear();seekBeat_ = 0;
         playbackAnchor_.reset();
@@ -1257,10 +1277,6 @@ void AppShell::capturePluginStates() {
 void AppShell::addPluginFromPath(const std::filesystem::path &path) {
     if (path.empty()) return;
     queuePluginImport({path, PluginDestination::Instrument, {}});
-}
-void AppShell::replacePluginFromPath(const std::filesystem::path &path) {
-    if (path.empty()) return;
-    queuePluginImport({path, PluginDestination::Replacement, document_.channels.at(channelIndex_).id});
 }
 void AppShell::addPlugin() {
     requestFile(FileDialogKind::PluginFile, [this](const std::filesystem::path &path) {
@@ -2085,7 +2101,7 @@ void AppShell::draw(gui::Gui &gui) {
     trackDropRects_.assign(document_.channels.size(), {});
     playlistTrackDropRects_.assign(document_.channels.size(), {});
     rollInstrumentDropRect_ = rollDropRect_ = playlistDropRect_ = {};
-    channelSettingsDropRect_ = {};
+    for (auto &[id, settings] : channelSettingsWindows_) settings.drop = {};
 
     const auto &t = g().theme();
     const float width = g().width(), height = g().height();
@@ -2166,6 +2182,7 @@ void AppShell::draw(gui::Gui &gui) {
     rollKeyLabelPanel();
     rackPatternNamePanel();
     rackPatternDeletePanel();
+    batchDeletePanel();
     rackGroupPanel();
     midiImportPanel();
     automationClipEditPanel();

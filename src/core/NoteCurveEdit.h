@@ -5,6 +5,7 @@
 #include <type_traits>
 namespace cw {
 enum class NoteCurveType {Pitch,Pressure,Brightness,Volume};
+inline constexpr std::size_t noteCurvePointLimit = 4096;
 template<class Point> double curvePointValue(const Point &p){if constexpr(std::is_same_v<std::remove_cvref_t<Point>,NotePitchPoint>)return p.cents;else return p.value;}
 template<class Point> void setCurvePointValue(Point &p,double value){if constexpr(std::is_same_v<std::remove_cvref_t<Point>,NotePitchPoint>)p.cents=value;else p.value=value;}
 template<class NoteType,class Function> bool visitNoteCurve(NoteType &note,NoteCurveType type,Function function){switch(type){case NoteCurveType::Pitch:return function(note.pitchCurve);case NoteCurveType::Pressure:return function(note.pressureCurve);case NoteCurveType::Brightness:return function(note.brightnessCurve);case NoteCurveType::Volume:return function(note.volumeCurve);}return false;}
@@ -13,7 +14,7 @@ inline bool insertNoteCurvePoint(Note &note,NoteCurveType type,Beat at,double va
     if(!validCurveValue(type,at,value))return false;
     return visitNoteCurve(note,type,[&](auto &curve){auto found=std::lower_bound(curve.begin(),curve.end(),at.value(),[](const auto &p,double t){return p.at.value()<t;});
         if(found!=curve.end() && found->at.value()==at.value()){setCurvePointValue(*found,value);return true;}
-        if(curve.size()>=4096)return false;typename std::remove_reference_t<decltype(curve)>::value_type point{};point.at=at;setCurvePointValue(point,value);curve.insert(found,point);return true;});
+        if(curve.size()>=noteCurvePointLimit)return false;typename std::remove_reference_t<decltype(curve)>::value_type point{};point.at=at;setCurvePointValue(point,value);curve.insert(found,point);return true;});
 }
 inline bool setNoteCurvePoint(Note &note,NoteCurveType type,std::size_t index,Beat at,double value){
     if(!validCurveValue(type,at,value))return false;

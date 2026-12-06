@@ -127,17 +127,17 @@ void AppShell::addFactorySoundFont(const std::string &asset, const std::string &
     document_.channels.push_back(std::move(channel));
     changed(before);
     selectChannel(document_.channels.size()-1);
-    showPanel("channel-settings",channelSettingsOpen_);
+    openChannelSettings();
 }
 
-void AppShell::sf2PresetControls(Form &form,Channel &channel) {
-    const auto path=sf2Path();
+void AppShell::sf2PresetControls(Form &form, Channel &channel, ChannelSettingsWindow &window) {
+    const auto path=sf2Path(std::size_t(&channel - document_.channels.data()));
     std::error_code error;
     const auto modified=std::filesystem::last_write_time(path,error);
-    if(path!=sf2CatalogPath_ || modified!=sf2CatalogTime_) {
-        sf2Catalog_.clear();
-        sf2CatalogPath_=path;
-        sf2CatalogTime_=modified;
+    if(path!=window.sf2CatalogPath || modified!=window.sf2CatalogTime) {
+        window.sf2Catalog.clear();
+        window.sf2CatalogPath=path;
+        window.sf2CatalogTime=modified;
         std::ifstream stream(path,std::ios::binary|std::ios::ate);
         const auto size=std::streamoff(stream.tellg());
         stream.seekg(0);
@@ -157,19 +157,19 @@ void AppShell::sf2PresetControls(Form &form,Channel &channel) {
                 if(bytes>length-12 || bytes%38 || bytes<76 || bytes/38>16385)break;
                 for(unsigned n=1;n<bytes/38;++n) {
                     char entry[38];
-                    if(!stream.read(entry,38)){sf2Catalog_.clear();break;}
+                    if(!stream.read(entry,38)){window.sf2Catalog.clear();break;}
                     const auto program=riffNumber(entry+20,2),bank=riffNumber(entry+22,2);
                     if(program>127 || bank>16383)continue;
                     std::string name(entry,std::find(entry,entry+20,'\0'));
                     for(auto &c:name)if(static_cast<unsigned char>(c)<32 || static_cast<unsigned char>(c)>126)c='?';
-                    sf2Catalog_.push_back({int(bank),int(program),std::move(name)});
+                    window.sf2Catalog.push_back({int(bank),int(program),std::move(name)});
                 }
                 break;
             }
-            std::ranges::sort(sf2Catalog_,{},[](const auto &preset){return std::pair{preset.bank,preset.program};});
+            std::ranges::sort(window.sf2Catalog,{},[](const auto &preset){return std::pair{preset.bank,preset.program};});
         }
     }
-    if(sf2Catalog_.empty()) {
+    if(window.sf2Catalog.empty()) {
         form.integer(L("Bank"),channel.bank,0,16383,0);
         form.integer(L("Preset"),channel.preset,0,127,0);
         return;
@@ -177,9 +177,9 @@ void AppShell::sf2PresetControls(Form &form,Channel &channel) {
     const auto label=[](const Sf2PresetEntry &preset) {
         return std::to_string(preset.bank)+":"+std::to_string(preset.program)+"  "+preset.name;
     };
-    const auto selected=std::ranges::find_if(sf2Catalog_,[&](const auto &p){return p.bank==channel.bank && p.program==channel.preset;});
-    if(form.beginCombo(L("Preset"),selected==sf2Catalog_.end()?L("Select SoundFont preset"):label(*selected),335)) {
-        for(const auto &preset:sf2Catalog_) {
+    const auto selected=std::ranges::find_if(window.sf2Catalog,[&](const auto &p){return p.bank==channel.bank && p.program==channel.preset;});
+    if(form.beginCombo(L("Preset"),selected==window.sf2Catalog.end()?L("Select SoundFont preset"):label(*selected),335)) {
+        for(const auto &preset:window.sf2Catalog) {
             if(!form.option(label(preset),preset.bank==channel.bank && preset.program==channel.preset))continue;
             channel.bank=preset.bank;
             channel.preset=preset.program;
@@ -486,6 +486,14 @@ void AppShell::channelRack() {
     const float contentH = float(displayed) * (rowH + 2) + rowH + 12;
     const auto origin = g().beginScroll("rows", body, contentH, rackScroll_);
     const float barW = contentH > body.h ? 10.f : 0.f;
+    if (g().pressed(0) && g().hoverable(body.cutRight(barW))) {
+        const auto pointer = g().leftPressPosition();
+        const float offset = pointer.y - origin.y - 4;
+        const bool overChannel = offset >= 0 && offset < float(displayed) * (rowH + 2) &&
+            std::fmod(offset, rowH + 2) < rowH &&
+            pointer.x >= origin.x + 4 && pointer.x < body.right() - barW - 4;
+        if (!overChannel) rackChannelSelection_.clear();
+    }
     const auto &pattern = document_.patterns[rackPatternIndex];
     if(rackPreviewIndex_.sync(pattern.notes,document_.referenceHz))rackPreviewGeometry_.clear();
     double patternBeats = 4;
@@ -523,6 +531,12 @@ void AppShell::channelRack() {
     std::string replacementChannel;
     std::filesystem::path replacementFile;
     const bool anySolo = hasChannelSolo(document_);
+    std::erase_if(rackChannelSelection_, [&](const std::string &id) {
+        return std::ranges::find(document_.channels, id, &Channel::id) == document_.channels.end();
+    });
+    const auto rackSelected = [&](std::string_view id) {
+        return std::ranges::find(rackChannelSelection_, id) != rackChannelSelection_.end();
+    };
     std::size_t visibleIndex = 0;
     for(std::size_t i = 0; i < document_.channels.size(); ++i) {
         auto &channel = document_.channels[i];
@@ -534,8 +548,9 @@ void AppShell::channelRack() {
         std::string midiFile;
         if(!busy && g().dropTarget(rackMidiRows_[i], "midi-file", &midiFile))
             beginMidiImport(pathFromUtf8(midiFile), i);
-        const bool selected = i == channelIndex_;
-        g().dl().roundGradient(row, 2, selected ? lighten(t.panel, .05f) : t.panel, selected ? t.panel : t.panelAlt);
+        const bool selected = rackSelected(channel.id);
+        g().dl().roundGradient(row, 2, selected ? lighten(t.panel, .05f) : t.panel,
+                               selected ? t.panel : t.panelAlt);
         g().dl().roundStroke(row, 2, selected ? t.accentDim : t.border);
         gui::Row cells(compact?row.shrink(5,3).takeTop(24):row.shrink(5,3),5);
         // Mute light (on = audible) with a context menu for solo and reset.
@@ -579,17 +594,33 @@ void AppShell::channelRack() {
             g().icon({button.x + 8, button.cy() - 7, 14, 14}, kindIcon(channel.kind), selected ? t.accent : t.textDim);
             g().label({button.x + 27, button.y, button.w - 31, button.h}, channel.name, selected ? t.textBright : t.text);
             if(press.hovered)g().hint(std::string(L(kindLabel(channel.kind))) + "  |  " + L("Click selects, double-click opens settings, drag to playlist"));
-            if(press.pressed)selectChannel(i);
-            if(press.doubleClicked)showPanel("channel-settings",channelSettingsOpen_);
+            const bool toggle = g().leftPressMods() & gui::ModCtrl;
+            if (press.pressed) {
+                if (toggle) {
+                    if (!std::erase(rackChannelSelection_, channel.id)) {
+                        rackChannelSelection_.push_back(channel.id);
+                        selectChannel(i);
+                    }
+                } else {
+                    rackChannelSelection_ = {channel.id};
+                    selectChannel(i);
+                }
+            }
+            if (press.doubleClicked && !toggle) openChannelSettings(i);
             if(press.held && !g().dragging()) {
                 const auto at = g().pressPosition();
                 if(std::abs(g().mouse().x - at.x) + std::abs(g().mouse().y - at.y) > 6)g().startDrag("channel", channel.id, channel.name);
             }
-            if(press.rightClicked) {selectChannel(i);g().openPopup("channel-menu");}
+            if (press.rightClicked) {
+                if (!rackSelected(channel.id)) rackChannelSelection_ = {channel.id};
+                selectChannel(i);
+                g().openPopup(rackChannelSelection_.size() > 1 ? "channel-batch-menu" : "channel-menu");
+            }
+            if (rackSelected(channel.id) && rackChannelSelection_.size() > 1) rackChannelBatchMenu(button, !busy);
             if(g().beginPopup("channel-menu", {g().mouse().x, g().mouse().y, 1, 1}, 210, 0, gui::Side::Cursor)) {
                 g().menuLabel(channel.name);
                 if(g().menuItem(L("Piano roll"), "F7", false, true, Icon::PianoRoll))openRoll = i;
-                if(g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))showPanel("channel-settings",channelSettingsOpen_);
+                if(g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))openChannelSettings(i);
                 if(g().menuItem(L("Rename instrument track..."), {}, false, !busy, Icon::Pencil))
                     channelRenameDraft_ = ChannelRenameDraft{channel.id, channel.name};
                 if(g().menuItem(L("Replace instrument..."), {}, false, !busy, Icon::Open))
@@ -750,14 +781,16 @@ void AppShell::beginRackPatternCreate(std::string_view insertBefore) {
 }
 
 void AppShell::commitPatternList(Document next, std::string newPatternId) {
-    if(newPatternId.empty() && !next.patterns.empty()) {
+    const bool explicitlyCreated = !newPatternId.empty();
+    ensureEditablePattern(next);
+    if(!explicitlyCreated) {
         const auto &last = next.patterns.back();
         if(!last.arrangementOnly && std::ranges::find(document_.patterns, last.id, &Pattern::id) == document_.patterns.end())
             newPatternId = last.id;
     }
     const auto pattern = std::ranges::find(next.patterns, newPatternId, &Pattern::id);
     std::optional<Clip> placement;
-    if(pattern != next.patterns.end() && autoPlaceNewPatterns_) {
+    if(explicitlyCreated && pattern != next.patterns.end() && autoPlaceNewPatterns_) {
         placement = makeArrangementPatternClip(*pattern, firstFreeArrangementRow(next), 0);
         next.clips.push_back(*placement);
     }
@@ -766,6 +799,7 @@ void AppShell::commitPatternList(Document next, std::string newPatternId) {
     reconcilePatternSelection(before);
     if(select) {
         rackPatternId_ = std::move(newPatternId);
+        playlistPatternSelection_ = {rackPatternId_};
         patternIndex_ = activeUserPatternIndex();
         selected_.clear();
         noteSelection_.clear();
@@ -903,31 +937,141 @@ void AppShell::channelRenamePanel() {
     }
 }
 
+void AppShell::rackChannelBatchMenu(Rect row, bool editable) {
+    if (!g().beginPopup("channel-batch-menu", row, 240, 0, gui::Side::Cursor)) return;
+    std::vector<Channel *> channels;
+    for (const auto &id : rackChannelSelection_) {
+        const auto channel = std::ranges::find(document_.channels, id, &Channel::id);
+        if (channel != document_.channels.end()) channels.push_back(&*channel);
+    }
+    g().menuLabel(L("Selection") + std::string(" (") + std::to_string(channels.size()) + ")");
+    if (g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))
+        for (const auto *channel : channels) openChannelSettings(std::size_t(channel - document_.channels.data()));
+    const auto apply = [&](auto edit) {
+        auto before = document_;
+        for (auto *channel : channels) edit(*channel);
+        changed(std::move(before));
+    };
+    const bool muted = std::ranges::all_of(channels, [](const Channel *channel) {return channel->muted;});
+    const bool solo = std::ranges::all_of(channels, [](const Channel *channel) {return channel->solo;});
+    if (g().menuItem(L("Mute"), {}, muted)) apply([&](Channel &channel) {channel.muted = !muted;});
+    if (g().menuItem(L("Solo"), {}, solo)) {
+        auto before = document_;
+        if (!solo) for (auto &channel : document_.channels) channel.solo = false;
+        for (auto *channel : channels) {
+            channel->solo = !solo;
+            if (!solo) channel->muted = false;
+        }
+        changed(std::move(before));
+    }
+    if (g().beginMenu(L("Mixer insert"), true, 210)) {
+        for (std::size_t i = 0; i < document_.mixer.size(); ++i) {
+            const auto label = i ? std::string(L("Insert")) + " " + std::to_string(i) : std::string(L("Master"));
+            if (g().menuItem(label))
+                apply([&](Channel &channel) {channel.mixer = int(i);});
+        }
+        g().endMenu();
+    }
+    if (g().beginMenu(L("Move to filter group"), editable, 210)) {
+        if (g().menuItem(L("Ungrouped channels"))) apply([](Channel &channel) {channel.rackGroup.clear();});
+        for (const auto &group : document_.rackGroups)
+            if (g().menuItem(group)) apply([&](Channel &channel) {channel.rackGroup = group;});
+        g().endMenu();
+    }
+    g().menuSeparator();
+    if (g().menuItem(L("Delete selected instrument tracks..."), {}, false, editable, Icon::Trash))
+        batchDeleteDraft_ = BatchDeleteDraft{BatchDeleteDraft::Kind::Instruments, rackChannelSelection_};
+    g().endPopup();
+}
+
+std::string AppShell::channelSettingsKey(std::string_view id) {
+    return "channel-settings/" + std::string(id);
+}
+
+std::string AppShell::channelSettingsKey() const {
+    return channelSettingsKey(document_.channels.at(channelIndex_).id);
+}
+
+AppShell::ChannelSettingsWindow &AppShell::channelSettingsState() {
+    return channelSettingsWindows_[document_.channels.at(channelIndex_).id];
+}
+
+void AppShell::openChannelSettings(std::optional<std::size_t> channel) {
+    const auto index = channel.value_or(channelIndex_);
+    if (index >= document_.channels.size()) return;
+    const auto &instrument = document_.channels[index];
+    const auto key = channelSettingsKey(instrument.id);
+    auto &state = channelSettingsWindows_[instrument.id];
+    if (g_ && !dialogRects_.contains(key)) {
+        const float width = std::min(g().width(), instrument.kind == "additive" ? 680.f : 470.f);
+        auto &rect = dialogRect(key, width, 160);
+        for (const auto &[id, existing] : channelSettingsWindows_) {
+            if (id == instrument.id || !existing.open) continue;
+            const auto position = dialogRects_.find(channelSettingsKey(id));
+            if (position == dialogRects_.end()) continue;
+            const auto other = position->second;
+            const float maxX = std::max(0.f, g().width() - width);
+            const float right = std::clamp(other.right() + 8.f, 0.f, maxX);
+            const float left = std::clamp(other.x - width - 8.f, 0.f, maxX);
+            rect.x = right - other.x >= other.x - left ? right : left;
+            rect.y = std::min(other.y + 24.f, std::max(0.f, g().height() - 80.f));
+            break;
+        }
+    }
+    showPanel(key, state.open);
+}
+
+void AppShell::closeChannelSettings(std::optional<std::size_t> channel) {
+    const auto index = channel.value_or(channelIndex_);
+    if (index >= document_.channels.size()) return;
+    const auto found = channelSettingsWindows_.find(document_.channels[index].id);
+    if (found != channelSettingsWindows_.end()) found->second.open = false;
+}
+
+const std::string *AppShell::channelSettingsDropId(gui::Id layer) const {
+    if (layer == 0) return nullptr;
+    for (const auto &[id, state] : channelSettingsWindows_)
+        if (state.open && state.layer == layer) return &id;
+    return nullptr;
+}
+
 void AppShell::channelSettingsPanel() {
-    if (document_.channels.empty()) return;
-    if(channelIndex_ >= document_.channels.size())return;
-    const std::string title = std::string(L("Channel settings")) + " - " + document_.channels[channelIndex_].name;
     const bool busy = recorder_ || midiTake_ || bool(pluginTake_) || recordingOpen_ ||
         recordingFuture_.valid() || exportFuture_.valid();
-    constexpr auto key = "channel-settings";
-    const auto &kind = document_.channels[channelIndex_].kind;
-    const float width = std::min(g().width(), kind == "additive" ? 680.f : 470.f);
-    auto &rect = dialogRect(key, width, 160);
-    if (rect.w != width) {
-        rect.x = std::clamp(rect.x, 0.f, std::max(0.f, g().width() - width));
-        rect.w = width;
+    std::erase_if(channelSettingsWindows_, [&](const auto &entry) {
+        return std::ranges::find(document_.channels, entry.first, &Channel::id) == document_.channels.end();
+    });
+    for (auto &[id, state] : channelSettingsWindows_) {
+        state.layer = 0;
+        if (!state.open) continue;
+        const auto channel = std::ranges::find(document_.channels, id, &Channel::id);
+        if (channel == document_.channels.end()) continue;
+        const auto index = std::size_t(channel - document_.channels.begin());
+        const std::string title = std::string(L("Channel settings")) + " - " + channel->name;
+        const auto key = channelSettingsKey(id);
+        const float width = std::min(g().width(), channel->kind == "additive" ? 680.f : 470.f);
+        auto &rect = dialogRect(key, width, 160);
+        if (rect.w != width) {
+            rect.x = std::clamp(rect.x, 0.f, std::max(0.f, g().width() - width));
+            rect.w = width;
+        }
+        state.layer = g().id(key);
+        if (state.asset != channel->asset) {
+            state.asset = channel->asset;
+            state.assetDraft = pathToUtf8(sf2Path(index));
+        }
+        auto form = dialog(key.c_str(), title.c_str(), state.open, width);
+        if (form) {
+            channelSettings(*form, busy, index, state);
+            if (!busy && state.open && index < document_.channels.size() && document_.channels[index].id == id)
+                assetDropTarget(state.drop, index);
+        }
+        endDialog(key.c_str(), form);
     }
-    auto f = dialog(key, title.c_str(), channelSettingsOpen_, width);
-    if (f) {
-        channelSettings(*f, busy);
-        if (!busy && channelSettingsOpen_ && channelIndex_ < document_.channels.size() &&
-            document_.channels[channelIndex_].id == channelSettingsDropId_)
-            assetDropTarget(channelSettingsDropRect_, channelIndex_);
-    }
-    endDialog("channel-settings", f);
 }
-void AppShell::channelSettings(Form &f, bool busy) {
-    auto &channel = document_.channels[channelIndex_];
+
+void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSettingsWindow &window) {
+    auto &channel = document_.channels[index];
     const auto &t = g().theme();
     auto mixEdit = [&] {
         if(!mixBefore_)mixBefore_ = document_;
@@ -942,8 +1086,7 @@ void AppShell::channelSettings(Form &f, bool busy) {
         g().dl().roundStroke(slot, 3, t.border);
         g().label(slot, L("Drop audio or SF2 here"), busy ? t.textDim : t.accent,
                   t.smallFont, gui::Align::Center);
-        channelSettingsDropRect_ = slot.intersect(g().clip());
-        channelSettingsDropId_ = channel.id;
+        window.drop = slot.intersect(g().clip());
     }
     const auto sourceName = channel.asset.empty() ? std::string(L(kindLabel(channel.kind))) :
         pathToUtf8(pathFromUtf8(channel.asset).stem());
@@ -961,7 +1104,7 @@ void AppShell::channelSettings(Form &f, bool busy) {
         const Rect panBox = cells.next(48);
         if(g().knob("pan", panBox.takeTop(38).centered(38, 38), pan, -1, 1, 0, L("Channel pan"), gui::KnobStyle::Bipolar, "%.2f", true, busy ? nullptr : &automatePan)) {mixEdit();channel.pan = pan;}
         g().label(panBox.takeBottom(14), L("Pan"), t.textDim, t.smallFont, gui::Align::Center);
-        if (automateGain || automatePan) selectMixAutomation(channelIndex_, automatePan, false);
+        if (automateGain || automatePan) selectMixAutomation(index, automatePan, false);
         const Rect toggles = cells.next(170);
         bool muted = channel.muted, solo = channel.solo;
         if(g().checkbox(L("Mute"), {toggles.x, toggles.y + 4, 80, 22}, muted, true, {}, {false})) {mixEdit();channel.muted = muted;}
@@ -975,10 +1118,17 @@ void AppShell::channelSettings(Form &f, bool busy) {
         f.wrapped(channel.asset, t.textDim);
         f.pushDisabled(busy);
         if(f.button(L("Replace plugin...")))
-            requestFile(FileDialogKind::PluginFile, [this](const std::filesystem::path &path) {
-                try {replacePluginFromPath(path);} catch(const std::exception &e) {status_ = e.what();}
+            requestFile(FileDialogKind::PluginFile, [this, id = channel.id](const std::filesystem::path &path) {
+                if (!path.empty() && std::ranges::find(document_.channels, id, &Channel::id) != document_.channels.end())
+                    queuePluginImport({path, PluginDestination::Replacement, id});
             });
         f.popDisabled();
+        // Plugin operations use the active engine channel. Scope that index to this panel.
+        struct RestoreIndex {
+            std::size_t &index, previous;
+            ~RestoreIndex() {index = previous;}
+        } restore{channelIndex_, channelIndex_};
+        channelIndex_ = index;
         pluginPanel(f);
     } else if(channel.kind == "additive") {
         auto settings=readAdditiveSettings(channel.pluginState);bool edited=false;
@@ -999,7 +1149,7 @@ void AppShell::channelSettings(Form &f, bool busy) {
                 if(normalized!=writeAdditiveSettings(readAdditiveSettings(found->pluginState))){
                     const auto before=document_;
                     found->pluginState=std::move(normalized);
-                    additivePartialIndex_=0;
+                    channelSettingsWindows_[id].additivePartial = 0;
                     changed(before);
                 }
                 status_=L("Additive preset imported.");
@@ -1026,19 +1176,19 @@ void AppShell::channelSettings(Form &f, bool busy) {
             });
         }
         f.sameLine();
-        if(f.button(L("Pure sine"))){settings={};additivePartialIndex_=0;edited=true;}f.sameLine();
+        if(f.button(L("Pure sine"))){settings={};window.additivePartial=0;edited=true;}f.sameLine();
         if(f.button(L("Harmonic series"))){settings={};settings.partials.clear();for(int n=1;n<=8;++n){AdditivePartial p;p.ratio=n;p.amplitude=1./n;settings.partials.push_back(p);}edited=true;}
         edited |= f.slider(L("Synth gain"), settings.gain, 0, 1, "%.3f", AdditiveSettings{}.gain);
         f.heading(L("Partial levels"));
-        additivePartialIndex_=std::clamp(additivePartialIndex_,0,int(settings.partials.size()-1));
+        window.additivePartial=std::clamp(window.additivePartial,0,int(settings.partials.size()-1));
         const Rect area = f.row(145);
         const Rect plot = area.shrink(8).cutLeft(35).cutBottom(18);
         const int count = int(settings.partials.size());
         const float width = plot.w / count;
         const auto hit = g().behavior(g().id("partial-levels"), plot, !busy);
         if (hit.pressed)
-            additivePartialIndex_ = std::clamp(int((g().mouse().x - plot.x) / width), 0, count - 1);
-        auto &level = settings.partials[additivePartialIndex_].amplitude;
+            window.additivePartial = std::clamp(int((g().mouse().x - plot.x) / width), 0, count - 1);
+        auto &level = settings.partials[window.additivePartial].amplitude;
         const double delta = g().pressPosition().y - g().mouse().y;
         const double shown = !busy && (hit.held || hit.released) && std::abs(delta) >= 2
             ? std::clamp(level + delta / plot.h, 0., 1.) : level;
@@ -1059,7 +1209,7 @@ void AppShell::channelSettings(Form &f, bool busy) {
         }
         for (int i = 0; i < count; ++i) {
             const Rect column{plot.x + i * width, plot.y, width, plot.h};
-            const bool selected = i == additivePartialIndex_;
+            const bool selected = i == window.additivePartial;
             const auto color = selected ? t.accent : t.green;
             if (selected) draw.fill(column, withAlpha(color, .12f));
             const float height = std::max(2.f, float(selected ? shown : settings.partials[i].amplitude) * plot.h);
@@ -1072,12 +1222,12 @@ void AppShell::channelSettings(Form &f, bool busy) {
                           t.smallFont, gui::Align::Center);
         }
         f.pushDisabled(settings.partials.size()>=32);
-        if(f.button(L("Add partial"))){AdditivePartial p;p.ratio=settings.partials.size()+1;p.amplitude=1./p.ratio;settings.partials.push_back(p);additivePartialIndex_=int(settings.partials.size()-1);edited=true;}f.popDisabled();f.sameLine();
+        if(f.button(L("Add partial"))){AdditivePartial p;p.ratio=settings.partials.size()+1;p.amplitude=1./p.ratio;settings.partials.push_back(p);window.additivePartial=int(settings.partials.size()-1);edited=true;}f.popDisabled();f.sameLine();
         f.pushDisabled(settings.partials.size()<=1);
-        if(f.button(L("Remove partial"))){settings.partials.erase(settings.partials.begin()+additivePartialIndex_);additivePartialIndex_=std::min(additivePartialIndex_,int(settings.partials.size()-1));edited=true;}f.popDisabled();
-        auto &p=settings.partials[additivePartialIndex_];
-        f.heading(std::string(L("Partial")) + " " + std::to_string(additivePartialIndex_ + 1));
-        gui::Gui::Scope partialScope(g(), std::uint64_t(additivePartialIndex_));
+        if(f.button(L("Remove partial"))){settings.partials.erase(settings.partials.begin()+window.additivePartial);window.additivePartial=std::min(window.additivePartial,int(settings.partials.size()-1));edited=true;}f.popDisabled();
+        auto &p=settings.partials[window.additivePartial];
+        f.heading(std::string(L("Partial")) + " " + std::to_string(window.additivePartial + 1));
+        gui::Gui::Scope partialScope(g(), std::uint64_t(window.additivePartial));
         edited=f.number(L("Frequency ratio"),p.ratio,.001,1024,.01,"%.6f",{},AdditivePartial{}.ratio)||edited;
         edited=f.number(L("Partial cents"),p.cents,-9600,9600,1,"%.3f",{},AdditivePartial{}.cents)||edited;
         edited=f.number(L("Partial amplitude"),p.amplitude,0,1,.01,"%.4f",{},AdditivePartial{}.amplitude)||edited;
@@ -1183,7 +1333,7 @@ void AppShell::channelSettings(Form &f, bool busy) {
             edited|=f.integer(L("Custom effect"),tone.effect,0,15);
             edited|=f.combo(L("Wave resolution"),tone.waveformType,{L("32 samples / 4-bit"),L("64 samples / float")});
             const std::string_view tabs[]{L("Waveform table"), L("Pitch table"), L("Volume table")};
-            rasterTableIndex_ = g().segmented("raster-tables", f.row(26), tabs, rasterTableIndex_);
+            window.rasterTable = g().segmented("raster-tables", f.row(26), tabs, window.rasterTable);
             auto table=[&](const char *name,auto &values,float low,float high){
                 gui::Gui::Scope scope(g(), name);
                 const auto plot = f.row(106).shrink(2, 4);
@@ -1205,9 +1355,9 @@ void AppShell::channelSettings(Form &f, bool busy) {
                 for(unsigned i=0;i<values.size();++i){const float y=plot.bottom()-(values[i]-low)/(high-low)*plot.h;dl.line({plot.x+i*width,y},{plot.x+(i+1)*width,y},t.accent,2);if(i)dl.line({plot.x+i*width,plot.bottom()-(values[i-1]-low)/(high-low)*plot.h},{plot.x+i*width,y},t.accent,1);}
                 if(press.hovered)g().hint(L("Drag across the table to draw values."));
             };
-            if (rasterTableIndex_ == 0) {
+            if (window.rasterTable == 0) {
                 table("Waveform table",tone.waveform,-1,1);
-            } else if (rasterTableIndex_ == 1) {
+            } else if (window.rasterTable == 1) {
                 table("Pitch table",tone.pitch,-1,1);
                 edited|=f.integer(L("Pitch table speed"),tone.pitchSpeed,1,RasterCustomTone::maxTableSpeed);
                 edited|=f.integer(L("Pitch table depth"),tone.pitchDepth,1,RasterCustomTone::maxTableDepth);
@@ -1253,14 +1403,14 @@ void AppShell::channelSettings(Form &f, bool busy) {
         if(edited)channel.pluginState=writeRasterSettings(settings);
     } else {
         f.heading(L(channel.kind == "sf2" ? "SoundFont" : "Sample"));
-        f.textField(L("Audio asset"), sfPath_);
+        f.textField(L("Audio asset"), window.assetDraft);
         f.pushDisabled(busy);
         const bool applyAsset = f.button(L("Apply asset"));
         f.sameLine();
         const bool chooseAsset = f.button(L("Choose file..."));
         f.popDisabled();
         if (applyAsset) {
-            useAsset(pathFromUtf8(sfPath_), channelIndex_);
+            useAsset(pathFromUtf8(window.assetDraft), index);
             return;
         }
         if (chooseAsset) {
@@ -1275,10 +1425,10 @@ void AppShell::channelSettings(Form &f, bool busy) {
         f.dim(L("Drop WAV / SF2 on a channel button to replace its sound; notes are preserved."));
         if(channel.kind == "sf2") {
             f.pushDisabled(busy);
-            sf2PresetControls(f,channel);
+            sf2PresetControls(f,channel,window);
             if(channel.asset==factoryBank)f.dim("MuseScore General 0.2 · MIT");
-            f.checkbox(L("SoundFont tone controls"),sf2ToneExpanded_, false);
-            if(sf2ToneExpanded_) {
+            f.checkbox(L("SoundFont tone controls"),window.sf2ToneExpanded, false);
+            if(window.sf2ToneExpanded) {
                 constexpr const char *shortLabels[]{"Attack","Decay","Sustain","Release","LFO Delay","LFO Depth","LFO Rate",
                     "Cutoff","Resonance","Reverb","Chorus"};
                 constexpr const char *units[]{"tc","tc","dB","tc","tc","¢","¢","¢","dB","%","%"};
@@ -1323,20 +1473,20 @@ void AppShell::channelSettings(Form &f, bool busy) {
             int chosen=int(takes.selected);f.heading(L("Recorded loop takes"));
             f.pushDisabled(busy || recordingFuture_.valid());
             if(f.combo(L("Active take"),chosen,names)){
-                try{selectRecordedAudioTake(document_,channelIndex_,unsigned(chosen));status_="Recorded take selected; other passes and the original WAV are retained.";}catch(const std::exception &e){status_=e.what();}
+                try{selectRecordedAudioTake(document_,index,unsigned(chosen));status_="Recorded take selected; other passes and the original WAV are retained.";}catch(const std::exception &e){status_=e.what();}
                 f.popDisabled();return;
             }
             f.pushDisabled(takes.regions.size()<2);
             if(f.button(L("Remove selected pass"))){
                 try{
-                    removeRecordedAudioTake(document_,channelIndex_);status_="Pass removed from the take list; original WAV retained. Undo restores it.";
+                    removeRecordedAudioTake(document_,index);status_="Pass removed from the take list; original WAV retained. Undo restores it.";
                 }catch(const std::exception &e){status_=e.what();}
                 f.popDisabled();f.popDisabled();return;
             }
             f.popDisabled();f.popDisabled();
             f.dim(L("Take selection and removal can be undone. The continuous WAV is never rewritten."));
             f.pushDisabled(busy || compFuture_.valid());
-            if(f.button(L("Create comp from takes"))){try{newCompFromTakes();}catch(const std::exception &e){status_=e.what();}}
+            if(f.button(L("Create comp from takes"))){try{newCompFromTakes(index);}catch(const std::exception &e){status_=e.what();}}
             f.popDisabled();
         }
         auto &settings = channel.sampler;
@@ -1348,7 +1498,7 @@ void AppShell::channelSettings(Form &f, bool busy) {
         if(waveformFuture_.valid()) {
             if(f.button(L("Cancel waveform loading")))waveformCancel_->store(true);
         } else if(f.button(L("Load waveform preview"))) {
-            try {startWaveform();} catch(const std::exception &error) {status_ = error.what();}
+            try {startWaveform(index);} catch(const std::exception &error) {status_ = error.what();}
         }
         const auto *peaks = waveformAsset_ == channel.asset && !waveform_.empty() ? &waveform_ :
             (channel.asset.empty() ? nullptr : playlistWaveform(channel.asset));
@@ -1370,15 +1520,15 @@ void AppShell::channelSettings(Form &f, bool busy) {
         if(speedChanged && speed!=settings.playbackRate){
             try {
                 auto before=document_, next=document_;
-                changeSampleSpeed(next,channelIndex_,speed);
+                changeSampleSpeed(next,index,speed);
                 document_=std::move(next);
                 changed(before);
                 return;
             }catch(const std::exception &error){status_=L(error.what());}
         }
-        if(f.button(L("Detect tempo..."), gui::ButtonStyle::Normal, 132)) startAudioTempo(sf2Path(), &channel, false);
+        if(f.button(L("Detect tempo..."), gui::ButtonStyle::Normal, 132)) startAudioTempo(sf2Path(index), &channel, false);
         f.sameLine();
-        if(f.button(L("Fit to tempo..."), gui::ButtonStyle::Normal, 132)) startAudioTempo(sf2Path(), &channel, true);
+        if(f.button(L("Fit to tempo..."), gui::ButtonStyle::Normal, 132)) startAudioTempo(sf2Path(index), &channel, true);
         f.checkbox(L("Follow project Tempo"),settings.tempoSync, SamplerSettings{}.tempoSync);
         if(settings.tempoSync){
             f.number(L("Source BPM"),settings.sourceBpm,20,999,.1,"%.3f",{},SamplerSettings{}.sourceBpm);
@@ -1430,8 +1580,8 @@ void AppShell::channelSettings(Form &f, bool busy) {
     f.pushDisabled(busy);
     if(f.button(L("Delete instrument track"), gui::ButtonStyle::Danger)) {
         f.popDisabled();
-        channelSettingsOpen_ = false;
-        deleteInstrumentTrack(channelIndex_);
+        window.open = false;
+        deleteInstrumentTrack(index);
         return;
     }
     f.popDisabled();

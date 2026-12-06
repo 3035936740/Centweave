@@ -145,10 +145,11 @@ void AppShell::toggleBrowserFavorite(const AssetEntry &entry){
         browserFavorites_=std::move(next);
     }catch(const std::exception &){status_=L("Could not save asset browser preferences.");}
 }
-void AppShell::startWaveform(){
-    if(document_.channels.empty())return;
-    if(waveformFuture_.valid())return;
-    const auto path=sf2Path();waveformJobAsset_=document_.channels[channelIndex_].asset;
+void AppShell::startWaveform(std::optional<std::size_t> channel){
+    const auto index = channel.value_or(channelIndex_);
+    if(index >= document_.channels.size() || waveformFuture_.valid())return;
+    const auto path = sf2Path(index);
+    waveformJobAsset_ = document_.channels[index].asset;
     waveformCancel_=std::make_shared<std::atomic<bool>>(false);auto cancel=waveformCancel_;
     waveformFuture_=std::async(std::launch::async,[path,cancel]{return SampleAsset::waveform(path,256,cancel.get());});
     status_=L("Loading waveform in background...");

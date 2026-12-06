@@ -53,11 +53,43 @@ void AppShell::toggleArrangementSolo(int row) {
 }
 
 void AppShell::setArrangementColor(const ArrangementColorTarget &target, std::optional<std::uint32_t> color) {
+    if (!target.trackRows.empty()) {
+        auto before = document_;
+        for (const int row : target.trackRows) {
+            auto track = arrangementTrack(document_, row);
+            track.color = color;
+            track.automaticColor = !color;
+            if (track == ArrangementTrack{}) eraseArrangementTrack(document_, row);
+            else storeArrangementTrack(document_, row, std::move(track));
+        }
+        changed(std::move(before));
+        g().requestRedraw();
+        return;
+    }
     if(target.row>=0) {
         auto track=arrangementTrack(document_,target.row);
         track.color=color;
         track.automaticColor=!color;
         setArrangementTrack(target.row,std::move(track));
+        return;
+    }
+    if (!target.pickerIds.empty()) {
+        auto before = document_;
+        for (const auto &id : target.pickerIds) {
+            if (target.automationId) {
+                if (id.empty()) {
+                    if (!document_.tempo.empty()) document_.tempoAutomationColor = color;
+                } else if (const auto lane = std::ranges::find(document_.automation, id, &AutomationLane::id);
+                           lane != document_.automation.end()) {
+                    lane->clipColor = color;
+                }
+            } else if (const auto pattern = std::ranges::find(document_.patterns, id, &Pattern::id);
+                       pattern != document_.patterns.end()) {
+                pattern->clipColor = color;
+            }
+        }
+        changed(std::move(before));
+        g().requestRedraw();
         return;
     }
     if(target.automationId) {
@@ -86,7 +118,7 @@ void AppShell::arrangementColorMenu(const ArrangementColorTarget &target, gui::R
                                     std::optional<std::uint32_t> overrideColor, bool editable) {
     if(!g().beginMenu(L(target.row >= 0 ? "Track color" : target.automationId ? "Automation color" : target.audio ? "Audio clip color" : "Pattern color"),editable,224))return;
     const auto &theme=g().theme();
-    if(g().menuItem(L(target.row>=0?"Automatic track color":target.automationId?"Automatic clip color":"Follow track color"),{},!overrideColor) && overrideColor)
+    if(g().menuItem(L(target.row>=0?"Automatic track color":target.automationId?"Automatic clip color":"Follow track color"),{},!overrideColor) && (overrideColor || !target.pickerIds.empty() || !target.trackRows.empty()))
         setArrangementColor(target,std::nullopt);
     constexpr std::size_t columns=8;
     for(std::size_t first=0;first<theme.clipColors.size();first+=columns) {

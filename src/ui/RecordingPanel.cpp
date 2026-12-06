@@ -31,7 +31,7 @@ void AppShell::importLoopRecordedTake(const std::filesystem::path &wav,const Rec
     stop();const auto before=document_;document_=std::move(next);channelIndex_=index;
     const auto &pattern=document_.channels[index].recordedTakes->patternId;
     patternIndex_=std::find_if(document_.patterns.begin(),document_.patterns.end(),[&](const auto &p){return p.id==pattern;})-document_.patterns.begin();
-    changed(before);showPanel("channel-settings",channelSettingsOpen_);playlistVisible_=true;
+    changed(before);openChannelSettings();playlistVisible_=true;
 }
 void AppShell::importPunchRecordedTake(const std::filesystem::path &wav,const RecordingPunchOrigin &origin,unsigned rate,std::int64_t advance,std::span<const std::uint64_t> boundaries,const std::filesystem::path &snapshotPath){
     const auto info=SampleAsset::inspect(wav);if(info.sampleRate!=rate)throw std::runtime_error("Punch recording sample rate does not match its checkpoint");
@@ -39,7 +39,7 @@ void AppShell::importPunchRecordedTake(const std::filesystem::path &wav,const Re
     auto next=addRecordedPunchTrack(document_,snapshot,origin,rate,info.frames,advance,boundaries,pathToUtf8(wav),pathToUtf8(wav.stem()));
     for(std::size_t i = document_.patterns.size(); i < next.patterns.size(); ++i) next.patterns[i].arrangementOnly = true;
     stop();const auto before=document_;document_=std::move(next);channelIndex_=document_.channels.size()-1;patternIndex_=document_.patterns.size()-1;
-    changed(before);playlistVisible_=true;channelSettingsOpen_=false;
+    changed(before);playlistVisible_=true;
 }
 void AppShell::importRecordedTake(const std::filesystem::path &wav,double fallbackBeat){
     const auto journal=recordingJournalPath(wav);
