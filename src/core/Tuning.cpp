@@ -114,7 +114,7 @@ static std::int64_t floorDivide(std::int64_t value, std::int64_t divisor) {
     auto q = value / divisor, r = value % divisor;
     return q - (r < 0 ? 1 : 0);
 }
-static std::optional<std::int64_t> keyboardDegree(const KeyboardMapping &m, int key) {
+std::optional<std::int64_t> keyboardDegree(const KeyboardMapping &m, int key) {
     const auto offset = std::int64_t(key) - m.middleKey;
     if (!m.size)
         return offset;

@@ -3,6 +3,7 @@
 #include "instruments/MidiSysExTransport.h"
 #include "instruments/MidiCC.h"
 #include "instruments/MpeOutput.h"
+#include "instruments/PluginEditorChrome.h"
 #include "plugins/PluginEditEvents.h"
 #include <algorithm>
 #include <array>
@@ -115,6 +116,8 @@ class IInstrument {
     virtual PluginEditorOpenResult pollEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}
     virtual void cancelEditorOpen() noexcept {}
     virtual bool showEditor() {return false;}
+    virtual void setEditorAppearance(const PluginEditorAppearance &) noexcept {}
+    virtual PluginPresetAction takePresetMenuRequest() noexcept {return PluginPresetAction::None;}
     virtual std::string_view editorOpenError() const noexcept {return {};}
     virtual void hideEditor() {}
     virtual void mainThreadTick() {}

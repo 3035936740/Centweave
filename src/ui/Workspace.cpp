@@ -134,9 +134,11 @@ Rect &AppShell::dialogRect(const std::string &key, float width, float height) {
     }
     return it->second;
 }
-std::optional<Form> AppShell::dialog(const char *key, const char *title, bool &open, float width, float height) {
+std::optional<Form> AppShell::dialog(const char *key, const char *title, bool &open, float width, float height,
+                                     gui::WindowTitleButton *titleButton) {
     auto &rect = dialogRect(key, width, height > 0 ? height : 160);
-    if(!g().beginWindow(key, title, rect, &open, height > 0 ? 0u : unsigned(gui::WindowNoResize)))return std::nullopt;
+    if(!g().beginWindow(key, title, rect, &open, height > 0 ? 0u : unsigned(gui::WindowNoResize),
+                       Icon::None, {220,120}, titleButton))return std::nullopt;
     const Rect content = g().windowContent();
     auto &scroll = dialogScroll_[key];
     const float contentHeight = dialogContent_[key];

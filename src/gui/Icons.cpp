@@ -146,6 +146,7 @@ void drawIcon(DrawList &dl, Icon icon, Rect box, Rgba color) {
     case Icon::Maximize: g.frame(2.5f, 2.5f, 11, 11, .5f, 1.4f);g.rect(2.5f, 2.5f, 11, 2.4f);break;
     case Icon::Restore: g.frame(2, 5, 9, 9, .5f, 1.3f);g.poly({{5, 5}, {5, 2}, {14, 2}, {14, 11}, {11, 11}}, 1.3f);break;
     case Icon::Menu: g.rect(2, 3, 12, 1.8f);g.rect(2, 7.1f, 12, 1.8f);g.rect(2, 11.2f, 12, 1.8f);break;
+    case Icon::MoreVertical: g.disc(8, 3.5f, 1.5f);g.disc(8, 8, 1.5f);g.disc(8, 12.5f, 1.5f);break;
     case Icon::Home: g.poly({{2, 8}, {8, 2.5f}, {14, 8}}, 1.5f);g.poly({{4, 7}, {4, 14}, {12, 14}, {12, 7}}, 1.5f);break;
     case Icon::Up: g.line(8, 14, 8, 3, 1.6f);g.tri(3.5f, 7, 12.5f, 7, 8, 1.8f);break;
     case Icon::Note: g.disc(5.5f, 12, 2.6f);g.line(7.8f, 12, 7.8f, 2.5f, 1.4f);g.poly({{7.8f, 2.5f}, {12, 4.5f}, {12, 7}}, 1.4f);break;

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "gui/Gui.h"
+#include "gui/MenuAppearance.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -655,22 +656,15 @@ bool Gui::menuBarItem(std::string_view key, std::string_view labelText, Rect r) 
     return nowOpen;
 }
 bool Gui::menuItem(std::string_view labelText, std::string_view shortcut, bool checked, bool enabled, Icon ic) {
-    const Rect r = menuRow(22);
+    const Rect r = menuRow(menuItemHeight);
     const Id mid = id(labelText);
     const auto p = behavior(mid, r, enabled);
-    const auto &t = theme_;
     if(p.hovered) {
-        dl().fill(r, t.menuHover);
         // Hovering an item of this menu closes submenus opened from it.
         const auto self = std::find(openPopups_.begin(), openPopups_.end(), popupStack_.empty() ? 0 : popupStack_.back());
         if(self != openPopups_.end() && self + 1 != openPopups_.end())openPopups_.erase(self + 1, openPopups_.end());
     }
-    const Rgba text = !enabled ? t.textDisabled : p.hovered ? t.textOnAccent : t.menuText;
-    if(checked)drawIcon(dl(), Icon::Check, {r.x + 5, r.cy() - 6, 12, 12}, p.hovered ? t.textOnAccent : t.accent);
-    else if(ic != Icon::None)drawIcon(dl(), ic, {r.x + 5, r.cy() - 6, 12, 12}, p.hovered ? t.textOnAccent : t.textDim);
-    const float shortcutWidth = shortcut.empty() ? 0 : font_.measure(shortcut, t.smallFont) + 12;
-    dl().textIn(font_, {r.x + 24, r.y, r.w - 30 - shortcutWidth, r.h}, visible(labelText), text, t.fontSize);
-    if(!shortcut.empty())dl().textIn(font_, {r.right() - shortcutWidth - 4, r.y, shortcutWidth, r.h}, shortcut, p.hovered ? t.textOnAccent : t.menuShortcut, t.smallFont, Align::Right);
+    drawMenuItem(dl(), font_, theme_, r, visible(labelText), shortcut, checked, enabled, p.hovered, ic);
     if(p.clicked && enabled) {closeAllPopups();return true;}
     return false;
 }
@@ -694,7 +688,6 @@ void Gui::menuSeparator() {
     dl().hline(r.x + 4, r.right() - 4, r.y + 3, theme_.separator);
 }
 void Gui::menuLabel(std::string_view s) {
-    const Rect r = menuRow(20);
-    dl().textIn(font_, r.shrink(8, 0), s, theme_.textDim, theme_.smallFont);
+    drawMenuLabel(dl(), font_, theme_, menuRow(menuLabelHeight), s);
 }
 } // namespace cw::gui

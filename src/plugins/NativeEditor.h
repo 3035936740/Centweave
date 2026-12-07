@@ -11,6 +11,7 @@
 #include <shellapi.h>
 #include "platform/windows/WindowOwner.h"
 #include "platform/windows/ModalWindows.h"
+#include "plugins/NativeEditorChrome.h"
 #include <memory>
 #include <array>
 #include <algorithm>
@@ -25,6 +26,7 @@ class NativeEditor {
     std::filesystem::path iconModule_;
     std::wstring windowTitle_=L"Centweave - Plugin";
     HICON pluginIconLarge_=nullptr, pluginIconSmall_=nullptr;
+    NativeEditorChrome chrome_;
     bool checkedModuleIcon_=false;
 
     void applyIcon() {
@@ -101,19 +103,11 @@ class NativeEditor {
         }
         return TRUE;
     }
-    bool hasReachableCaption(const RECT &rect) const {
+    bool hasReachableCaption() const {
         const auto dpi=GetDpiForWindow(window_);
         if(!dpi)return false;
-        const auto style=GetWindowLongW(window_,GWL_STYLE);
-        const auto padding=GetSystemMetricsForDpi(SM_CXPADDEDBORDER,dpi);
-        const auto borderX=GetSystemMetricsForDpi(SM_CXSIZEFRAME,dpi)+padding;
-        const auto borderY=GetSystemMetricsForDpi(SM_CYSIZEFRAME,dpi)+padding;
-        const auto captionHeight=GetSystemMetricsForDpi(SM_CYCAPTION,dpi);
-        const auto icon=(style&WS_SYSMENU)?GetSystemMetricsForDpi(SM_CXSMICON,dpi):0;
-        const auto buttonCount=(style&WS_SYSMENU)?((style&(WS_MINIMIZEBOX|WS_MAXIMIZEBOX))?3:1):0;
-        const auto buttons=buttonCount*GetSystemMetricsForDpi(SM_CXSIZE,dpi);
-        RECT draggable{rect.left+borderX+icon,rect.top+borderY,
-                       rect.right-borderX-buttons,rect.top+borderY+captionHeight};
+        auto draggable=NativeEditorChrome::draggableCaption(window_);
+        const auto captionHeight=draggable.bottom-draggable.top;
         if(draggable.right<=draggable.left || captionHeight<=0)return false;
         // A partially visible editor can stay where the user or OS placed it
         // as long as there is enough title bar left to drag it back.
@@ -125,7 +119,7 @@ class NativeEditor {
     void keepTitleBarReachable(){
         if(!window_ || IsIconic(window_) || IsZoomed(window_))return;
         RECT rect{};if(!GetWindowRect(window_,&rect))return;
-        if(hasReachableCaption(rect))return;
+        if(hasReachableCaption())return;
         const auto monitor=MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST);
         MONITORINFO info{};info.cbSize=sizeof(info);if(!GetMonitorInfoW(monitor,&info))return;
         const auto x=reachablePosition(rect.left,info.rcWork.left,info.rcWork.right,rect.right-rect.left);
@@ -145,9 +139,9 @@ class NativeEditor {
     }
     bool clientOuterRect(int width,int height,UINT dpi,RECT &outer) const {
         if(!window_ || !dpi || width<=0 || height<=0 || width>16384 || height>16384)return false;
-        outer={0,0,width,height};
-        return AdjustWindowRectExForDpi(&outer,GetWindowLongW(window_,GWL_STYLE),FALSE,
-                                        GetWindowLongW(window_,GWL_EXSTYLE),dpi)!=FALSE;
+        const auto margins=NativeEditorChrome::frameInsets(dpi,window_);
+        outer={-margins.left,-margins.top,width+margins.right,height+margins.bottom};
+        return true;
     }
     bool positionClient(int width,int height,const RECT *position=nullptr){
         if(!window_)return false;
@@ -203,6 +197,8 @@ class NativeEditor {
             if(down || up || pointer || PluginModalInputFilter::textInput(message))if(auto *self=messageOwner(message.hwnd)){
                     if(!IsWindowEnabled(self->window_) || pluginEditorModalBlocked()){
                         message.message=WM_NULL;message.wParam=0;message.lParam=0;
+                    }else if((down || up) && self->chrome_.menuKey(message.wParam,down)){
+                        message.message=WM_NULL;message.wParam=0;message.lParam=0;
                     }else if(GetAncestor(message.hwnd,GA_ROOT)==self->window_ && (down || up) && self->keyEvent && message.wParam<256 && message.wParam!=VK_PROCESSKEY && message.wParam!=VK_PACKET){
                         const auto key=unsigned(message.wParam);const bool prior=self->consumedKeys_[key];
                         bool handled=false;
@@ -239,6 +235,7 @@ class NativeEditor {
             if(w>1)return 0;
             try{return self->observeModalOwner(w!=0,reinterpret_cast<HWND>(l))?1:0;}catch(...){return 0;}
         }
+        if(self)if(const auto result=self->chrome_.handle(window,message,w,l))return *result;
         if(self && message==WM_TIMER && w==modalObservationTimer_){
             // A timed-out IPC request is not cancelled by Windows. Recover on
             // the worker GUI thread even if its matching release never arrives.
@@ -300,9 +297,8 @@ class NativeEditor {
         }
         if(self && message==WM_SIZING && self->constrain){
             auto *outer=reinterpret_cast<RECT *>(l);if(!outer)return FALSE;
-            RECT border{0,0,0,0};
-            AdjustWindowRectExForDpi(&border,GetWindowLongW(window,GWL_STYLE),FALSE,GetWindowLongW(window,GWL_EXSTYLE),GetDpiForWindow(window));
-            const int bw=border.right-border.left,bh=border.bottom-border.top;
+            const auto margins=NativeEditorChrome::frameInsets(GetDpiForWindow(window),window);
+            const int bw=margins.right+margins.left,bh=margins.bottom+margins.top;
             const auto proposedWidth=LONGLONG(outer->right)-outer->left-bw,proposedHeight=LONGLONG(outer->bottom)-outer->top-bh;
             int width=proposedWidth>0 && proposedWidth<=16384?int(proposedWidth):0;
             int height=proposedHeight>0 && proposedHeight<=16384?int(proposedHeight):0;
@@ -380,26 +376,33 @@ public:
         if(pluginIconLarge_)DestroyIcon(pluginIconLarge_);
         if(pluginIconSmall_ && pluginIconSmall_ != pluginIconLarge_)DestroyIcon(pluginIconSmall_);
     }
+    void setAppearance(const PluginEditorAppearance &appearance) noexcept {chrome_.setAppearance(window_,appearance);}
+    PluginPresetAction takePresetMenuRequest() noexcept {return chrome_.takeAction();}
     HWND create(int width,int height,bool visible=true){
         if(width<=0 || height<=0 || width>16384 || height>16384)return nullptr;
         if(!window_){WNDCLASSW cls{};cls.lpfnWndProc=proc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"CentweavePluginEditor";cls.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassW(&cls);
         const auto owner=pluginEditorWindowOwner();
         const auto dpi=normalPlacement_.dpi?normalPlacement_.dpi:owner?GetDpiForWindow(owner):96u;
-        RECT rect{0,0,width,height};
-        if(!AdjustWindowRectExForDpi(&rect,WS_OVERLAPPEDWINDOW,FALSE,0,dpi?dpi:96u))return nullptr;
-        const auto outerWidth=rect.right-rect.left,outerHeight=rect.bottom-rect.top;
-        int x=CW_USEDEFAULT,y=CW_USEDEFAULT;
+        const auto margins=NativeEditorChrome::frameInsets(dpi);
+        const auto outerWidth=width+margins.left+margins.right,outerHeight=height+margins.top+margins.bottom;
+        int x=0,y=0;
         if(normalPlacement_.dpi){
             x=normalPlacement_.topLeft.x;y=normalPlacement_.topLeft.y;
-        }else if(owner){
+        }else{
             RECT parent{};MONITORINFO info{};info.cbSize=sizeof(info);
-            if(GetWindowRect(owner,&parent) && GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&info)){
+            const auto monitor=owner?MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST):
+                                     MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY);
+            if(GetMonitorInfoW(monitor,&info)){
+                if(!owner || !GetWindowRect(owner,&parent))parent=info.rcWork;
                 x=int(reachablePosition(parent.left+(parent.right-parent.left-outerWidth)/2,info.rcWork.left,info.rcWork.right,outerWidth));
                 y=int(reachablePosition(parent.top+(parent.bottom-parent.top-outerHeight)/2,info.rcWork.top,info.rcWork.bottom,outerHeight));
             }
         }
-        window_=CreateWindowExW(0,cls.lpszClassName,windowTitle_.c_str(),WS_OVERLAPPEDWINDOW,x,y,outerWidth,outerHeight,owner,nullptr,cls.hInstance,this);
-        if(window_)applyIcon();
+        // The host draws its own caption. Keep the sizing and system commands
+        // without granting Windows a second caption to paint on activation.
+        constexpr DWORD editorStyle=WS_POPUP|WS_THICKFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_CLIPCHILDREN;
+        window_=CreateWindowExW(0,cls.lpszClassName,windowTitle_.c_str(),editorStyle,x,y,outerWidth,outerHeight,owner,nullptr,cls.hInstance,this);
+        if(window_){applyIcon();chrome_.install(window_);}
         }
         if(window_ && !hooked_){
             if(!messageHook_)messageHook_=SetWindowsHookExW(WH_GETMESSAGE,messageProc,nullptr,GetCurrentThreadId());
@@ -456,6 +459,7 @@ public:
     }
     void hide(){
         notifyFocus(false);
+        chrome_.closeMenu();
         if(window_){
             RemovePropW(window_,pluginModalHiddenProperty);
             ShowWindow(window_,SW_HIDE);
@@ -468,6 +472,7 @@ public:
 };
 }
 #else
+#include "instruments/PluginEditorChrome.h"
 namespace cw {
 // Native plugin editor windows are implemented for Win32 only. Elsewhere the
 // editor cannot be created and hosts fall back to parameter controls.
@@ -493,6 +498,8 @@ public:
     bool clientSize(int &,int &) const {return false;}
     void hide(){}
     bool show(){return false;}
+    void setAppearance(const PluginEditorAppearance &) noexcept {}
+    PluginPresetAction takePresetMenuRequest() noexcept{return PluginPresetAction::None;}
 };
 }
 #endif

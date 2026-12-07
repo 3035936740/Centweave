@@ -1,6 +1,7 @@
 #include "core/AdditiveSettings.h"
 #include "core/AudioLoopRecording.h"
 #include "core/AssetLibrary.h"
+#include "core/InstrumentNames.h"
 #include "core/RasterSettings.h"
 #include "core/RasterPresets.h"
 #include "core/RasterToneImport.h"
@@ -121,7 +122,7 @@ void AppShell::addFactorySoundFont(const std::string &asset, const std::string &
     Channel channel;
     channel.id=newId();
     channel.asset=asset;
-    channel.name=name;
+    channel.name=uniqueInstrumentName(document_.channels, name);
     channel.gain=gain;
     channel.mixer=std::min(int(document_.channels.size()+1),int(document_.mixer.size()-1));
     document_.channels.push_back(std::move(channel));
@@ -220,23 +221,59 @@ void AppShell::addChannel(const std::string &kind) {
     channel.asset.clear();
     channel.preset = 0;
     channel.mixer = std::min(int(document_.channels.size() + 1), int(document_.mixer.size() - 1));
-    const auto number = std::to_string(document_.channels.size() + 1);
     if(kind == "sf2") {
-        channel.name = "SF2 " + number;
         channel.asset = !document_.channels.empty() && document_.channels[channelIndex_].kind == "sf2"
             ? document_.channels[channelIndex_].asset : Channel::defaultPianoAsset;
+        channel.name = channel.asset.empty() ? Channel::defaultPianoName : instrumentAssetName(pathFromUtf8(channel.asset));
     } else if(kind == "raster") {
-        channel.name = "RasterTone " + number;
+        channel.name = "RasterTone";
         RasterSettings settings;
         applyRasterNamedPreset(settings,channel.preset,rasterEditTonePreset);
         settings.volume = RasterSettings::defaultVolume;
         channel.pluginState=writeRasterSettings(settings);
-    } else if(kind == "additive")channel.name = "Additive " + number;
-    else channel.name = "Sampler " + number;
-    document_.channels.push_back(channel);
+    } else if(kind == "additive")channel.name = "Additive";
+    else channel.name = "Sampler";
+    channel.name = uniqueInstrumentName(document_.channels, channel.name);
+    document_.channels.push_back(std::move(channel));
     changed(before);
     selectChannel(document_.channels.size() - 1);
     if(kind == "sampler")status_ = "Sampler added. Drop a WAV on its channel button or choose a sample in its settings.";
+}
+
+void AppShell::cloneInstrumentTracks(std::span<const std::string> ids) {
+    if (ids.empty() || ids.size() + document_.channels.size() > 32 || !presetEditAllowed()) return;
+    try {
+        const auto isSelectedPlugin = [&](const Channel &channel) {
+            return (channel.kind == "clap" || channel.kind == "vst3") &&
+                std::ranges::find(ids, channel.id) != ids.end();
+        };
+        if (std::ranges::any_of(document_.channels, isSelectedPlugin)) capturePluginStates();
+        stop();
+        auto next = document_;
+        std::vector<std::string> clones;
+        clones.reserve(ids.size());
+        for (const auto &id : ids) {
+            const auto source = std::ranges::find(document_.channels, id, &Channel::id);
+            if (source == document_.channels.end()) continue;
+            Channel clone = *source;
+            clone.id = newId();
+            clone.name = uniqueInstrumentName(next.channels, instrumentNameBase(source->name));
+            // The sample and its current slice are copied with the parameters;
+            // the take list owns separate Pattern and note identities.
+            clone.recordedTakes.reset();
+            clones.push_back(clone.id);
+            next.channels.push_back(std::move(clone));
+        }
+        if (clones.empty()) return;
+        validate(next);
+        auto before = std::exchange(document_, std::move(next));
+        const auto first = before.channels.size();
+        changed(std::move(before));
+        selectChannel(first);
+        rackChannelSelection_ = std::move(clones);
+        status_ = L("Instruments cloned.");
+        g().requestRedraw();
+    } catch (const std::exception &e) {status_ = L(e.what());}
 }
 
 void AppShell::placeRackPattern(std::size_t index) {
@@ -526,6 +563,7 @@ void AppShell::channelRack() {
         return channel==score.channels.end()?0.f:engine.channelPeak(std::size_t(channel-score.channels.begin()));
     };
     std::optional<std::size_t> deleteTrack, openRoll, placePattern;
+    std::vector<std::string> cloneTracks;
     std::optional<std::pair<std::size_t,std::size_t>> reorder;
     bool replacedAsset=false;
     std::string replacementChannel;
@@ -616,14 +654,18 @@ void AppShell::channelRack() {
                 selectChannel(i);
                 g().openPopup(rackChannelSelection_.size() > 1 ? "channel-batch-menu" : "channel-menu");
             }
-            if (rackSelected(channel.id) && rackChannelSelection_.size() > 1) rackChannelBatchMenu(button, !busy);
+            if (rackSelected(channel.id) && rackChannelSelection_.size() > 1) rackChannelBatchMenu(button, !busy, cloneTracks);
+            if (!cloneTracks.empty()) break;
             if(g().beginPopup("channel-menu", {g().mouse().x, g().mouse().y, 1, 1}, 210, 0, gui::Side::Cursor)) {
                 g().menuLabel(channel.name);
                 if(g().menuItem(L("Piano roll"), "F7", false, true, Icon::PianoRoll))openRoll = i;
                 if(g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))openChannelSettings(i);
-                if(g().menuItem(L("Rename instrument track..."), {}, false, !busy, Icon::Pencil))
+                if(g().menuItem(L("Rename"), {}, false, !busy, Icon::Pencil))
                     channelRenameDraft_ = ChannelRenameDraft{channel.id, channel.name};
-                if(g().menuItem(L("Replace instrument..."), {}, false, !busy, Icon::Open))
+                if(g().menuItem(L("Clone"), {}, false,
+                    !busy && presetEditAllowed() && document_.channels.size() < 32, Icon::Duplicate))
+                    cloneTracks.push_back(channel.id);
+                if(g().menuItem(L("Replace instrument"), {}, false, !busy, Icon::Open))
                     replacementChannel=channel.id;
                 replacementFile=factorySoundFontMenu(!busy,true);
                 if(!replacementFile.empty())replacementChannel=channel.id;
@@ -643,7 +685,7 @@ void AppShell::channelRack() {
                 g().menuSeparator();
                 if(g().menuItem(L("Delete instrument track"), {}, false, !busy, Icon::Trash))deleteTrack = i;
                 g().endPopup();
-                if(!replacementChannel.empty())break;
+                if(!replacementChannel.empty() || !cloneTracks.empty())break;
             }
         }
         std::string dragged;
@@ -726,6 +768,12 @@ void AppShell::channelRack() {
         }
     }
     if(replacedAsset){g().endScroll();g().endWindow();return;}
+    if (!cloneTracks.empty()) {
+        g().endScroll();
+        g().endWindow();
+        cloneInstrumentTracks(cloneTracks);
+        return;
+    }
     if(!replacementChannel.empty()) {
         g().endScroll();
         g().endWindow();
@@ -937,7 +985,7 @@ void AppShell::channelRenamePanel() {
     }
 }
 
-void AppShell::rackChannelBatchMenu(Rect row, bool editable) {
+void AppShell::rackChannelBatchMenu(Rect row, bool editable, std::vector<std::string> &cloneTracks) {
     if (!g().beginPopup("channel-batch-menu", row, 240, 0, gui::Side::Cursor)) return;
     std::vector<Channel *> channels;
     for (const auto &id : rackChannelSelection_) {
@@ -947,6 +995,9 @@ void AppShell::rackChannelBatchMenu(Rect row, bool editable) {
     g().menuLabel(L("Selection") + std::string(" (") + std::to_string(channels.size()) + ")");
     if (g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))
         for (const auto *channel : channels) openChannelSettings(std::size_t(channel - document_.channels.data()));
+    if (g().menuItem(L("Clone selected instruments or plugins"), {}, false,
+        editable && presetEditAllowed() && document_.channels.size() + channels.size() <= 32, Icon::Duplicate))
+        cloneTracks = rackChannelSelection_;
     const auto apply = [&](auto edit) {
         auto before = document_;
         for (auto *channel : channels) edit(*channel);
@@ -1047,7 +1098,9 @@ void AppShell::channelSettingsPanel() {
         const auto channel = std::ranges::find(document_.channels, id, &Channel::id);
         if (channel == document_.channels.end()) continue;
         const auto index = std::size_t(channel - document_.channels.begin());
-        const std::string title = std::string(L("Channel settings")) + " - " + channel->name;
+        const PresetTarget preset{PresetTarget::Kind::Channel, id};
+        std::string title = std::string(L("Channel settings")) + " - " + channel->name;
+        if (const auto name = presetName(preset); !name.empty()) title += " · " + name;
         const auto key = channelSettingsKey(id);
         const float width = std::min(g().width(), channel->kind == "additive" ? 680.f : 470.f);
         auto &rect = dialogRect(key, width, 160);
@@ -1060,8 +1113,10 @@ void AppShell::channelSettingsPanel() {
             state.asset = channel->asset;
             state.assetDraft = pathToUtf8(sf2Path(index));
         }
-        auto form = dialog(key.c_str(), title.c_str(), state.open, width);
+        gui::WindowTitleButton presetButton{Icon::MoreVertical, L("Presets")};
+        auto form = dialog(key.c_str(), title.c_str(), state.open, width, 0, &presetButton);
         if (form) {
+            presetMenu(preset, presetButton.bounds, presetButton.clicked, !busy, true);
             channelSettings(*form, busy, index, state);
             if (!busy && state.open && index < document_.channels.size() && document_.channels[index].id == id)
                 assetDropTarget(state.drop, index);

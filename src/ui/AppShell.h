@@ -138,7 +138,8 @@ class AppShell {
     std::map<std::string, float> dialogContent_;
     std::map<std::string, float> dialogScroll_;
     // Floating dialog with a scrollable form body; height 0 fits the content.
-    std::optional<Form> dialog(const char *key, const char *title, bool &open, float width, float height = 0);
+    std::optional<Form> dialog(const char *key, const char *title, bool &open, float width, float height = 0,
+                               gui::WindowTitleButton *titleButton = nullptr);
     void endDialog(const char *key, std::optional<Form> &form, float height = 0);
     void layoutWindows(bool force);
     void showPlaylist();
@@ -224,8 +225,25 @@ class AppShell {
     void closeChannelSettings(std::optional<std::size_t> index = {});
     void channelSettingsPanel();
     void channelSettings(Form &, bool busy, std::size_t index, ChannelSettingsWindow &);
+    struct PresetTarget {
+        enum class Kind {Channel, PluginEffect, BuiltinEffect};
+        Kind kind;
+        std::string id;
+        std::size_t bus = 0;
+        int tab = 0;
+        auto operator<=>(const PresetTarget &) const = default;
+    };
+    using PresetAction = PluginPresetAction;
+    bool showPresetNames_ = true;
+    std::map<PresetTarget, std::string> presetNames_;
+    std::string presetName(const PresetTarget &) const;
+    bool presetEditAllowed() const;
+    bool presetMenu(const PresetTarget &, gui::Rect, bool clicked, bool enabled, bool titleBar = false);
+    void runPresetAction(PresetTarget, PresetAction, bool reopenEditor = false);
+    PluginEditorAppearance nativeEditorAppearance(const PresetTarget &) const;
+    void pollNativePresetMenu();
     void sf2PresetControls(Form &, Channel &, ChannelSettingsWindow &);
-    void rackChannelBatchMenu(gui::Rect row, bool editable);
+    void rackChannelBatchMenu(gui::Rect row, bool editable, std::vector<std::string> &cloneTracks);
     void selectChannel(std::size_t index, bool useReusablePattern = true);
     bool noteInspectorOpen_ = false;
     void noteInspectorPanel();
@@ -267,6 +285,7 @@ class AppShell {
     void deleteInstrumentTrack(std::size_t index);
     void deleteInstrumentTracks(std::span<const std::string> ids);
     void addChannel(const std::string &kind);
+    void cloneInstrumentTracks(std::span<const std::string> ids);
     void addFactorySoundFont(const std::string &asset, const std::string &name, double gain=1.);
     std::filesystem::path factorySoundFontMenu(bool enabled, bool replacing = false);
     bool expressionEditorOpen_=false;
@@ -1313,6 +1332,12 @@ class AppShell {
     int scorePreviewTab_ = 0;
     bool scorePreviewShowTree_ = true, scorePreviewShowInspector_ = true, scorePreviewPreferTree_ = true;
     bool scorePreviewAdvanced_ = false, scorePreviewInfo_ = false;
+    bool scoreChordAboutOpen_ = false, scoreChordDetailsOpen_ = false;
+    ScoreChordCache scoreChordCache_;
+    ChordAnnotations scoreMidiChordAnnotations_;
+    std::string scoreChordEditKey_, scoreChordDraft_, scoreChordSearch_;
+    std::string scoreChordEditError_;
+    int scoreChordManualRoot_ = 0;
     bool scorePreviewLoop_ = false, scorePreviewMuted_ = false;
     std::array<std::unique_ptr<gui::Font>, 2> scorePreviewTitleFonts_;
     float scorePreviewTreeScroll_ = 0;
@@ -1363,6 +1388,8 @@ class AppShell {
     ScorePreviewSettings scorePreviewSettings_;
     void openScorePreview();
     void scorePreviewPanel();
+    void scoreChordAbout(Form &);
+    void scoreChordDetails(Form &, bool activeFrame);
     void scorePreviewExportPanel();
     void refreshScorePreview(bool currentProject = false, std::filesystem::path midi = {},
                              std::optional<std::filesystem::path> replacement = {});

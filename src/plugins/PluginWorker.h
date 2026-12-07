@@ -76,6 +76,8 @@ class PluginWorkerAudioClient {
     void cancelEditorOpen() noexcept;
     std::string_view editorOpenError() const noexcept;
     bool showEditor(); // Owner thread, rendering externally suspended.
+    void setEditorAppearance(const PluginEditorAppearance &) noexcept;
+    PluginPresetAction takePresetMenuRequest() noexcept;
     void hideEditor();
     void deferEditorParameter(std::uint32_t);
     bool popPluginEdit(PluginEditEvent &); // Main-thread consumer.

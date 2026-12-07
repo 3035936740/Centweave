@@ -22,14 +22,60 @@
 
 namespace cw {
 namespace {
-constexpr std::array<std::array<gui::Rgba, 8>, 6> palettes{{
-    {0xff70dcce, 0xff8faaff, 0xffffaa76, 0xffcf9eff, 0xffa7d879, 0xfff790a9, 0xff6ec6e9, 0xffefd075},
-    {0xff00dfec, 0xff8764ff, 0xffff578e, 0xff55e982, 0xffffae21, 0xfff45df2, 0xff649eff, 0xffffeb5e},
-    {0xffd7a4ff, 0xff8876ff, 0xfffa91e5, 0xffa28af6, 0xffbdc5ff, 0xffcf6bfa, 0xff916dcd, 0xffe9ccff},
-    {0xfffbd88d, 0xffed896b, 0xffb2c99d, 0xffdeabc1, 0xffe9c08f, 0xff9db8c3, 0xffb9a3ca, 0xffe9af9b},
-    {0xff5be8af, 0xff76ecf1, 0xffa0e682, 0xff8f9fff, 0xff64bdf5, 0xffd3a4ff, 0xffd3f595, 0xff75c2c8},
-    {0xfff4f7fb, 0xffaebdce, 0xffdae3ed, 0xff8f9db0, 0xffbccbe3, 0xffedf1f8, 0xff9fb2c2, 0xffc2cfdf}
+enum PresetLine { SolidLine = 0, GradientLine = 1, OutlineLine = 2, BrushLine = 3, DottedLine = 5,
+                  DoubleRailLine = 6, CapsuleLine = 7, TaperedLine = 8, WaveRibbonLine = 11,
+                  CenterStripeLine = 12, PulseTrainLine = 14 };
+enum PresetMarker { DiamondMarker = 0, HeartMarker = 1, CircleMarker = 3, TriangleMarker = 5,
+                    StarMarker = 6, CrescentMarker = 10, DropletMarker = 14, ShieldMarker = 16 };
+enum PresetHit { RingHit = 0, GlowHit = 1, DoubleWaveHit = 3, StarburstHit = 4,
+                 SquarePulseHit = 5, OrbitHit = 9, PetalsHit = 10, CometHit = 11 };
+struct ScorePreviewPreset {
+    const char *name;
+    std::array<gui::Rgba, 8> colors;
+    const char *background;
+    int line = SolidLine, marker = scorePreviewNoMarker, hit = scorePreviewNoHitEffect, grade = 0;
+    bool bloom = false;
+    double noteWidth = ScorePreviewSettings::defaultNoteWidth;
+};
+constexpr std::array<ScorePreviewPreset, 16> presets{{
+    {"Default", {0xff70dcce, 0xff8faaff, 0xffffaa76, 0xffcf9eff, 0xffa7d879, 0xfff790a9, 0xff6ec6e9, 0xffefd075},
+     "#000000"},
+    {"Neon Pulse", {0xff00dfec, 0xff8764ff, 0xffff578e, 0xff55e982, 0xffffae21, 0xfff45df2, 0xff649eff, 0xffffeb5e},
+     "#100D25", GradientLine, DiamondMarker, GlowHit, 0, true, 100.},
+    {"Mystic Violet", {0xffd7a4ff, 0xff8876ff, 0xfffa91e5, 0xffa28af6, 0xffbdc5ff, 0xffcf6bfa, 0xff916dcd, 0xffe9ccff},
+     "#1F1632", SolidLine, DiamondMarker, scorePreviewNoHitEffect, 2, true, 100.},
+    {"Lo-Fi Tape", {0xfffbd88d, 0xffed896b, 0xffb2c99d, 0xffdeabc1, 0xffe9c08f, 0xff9db8c3, 0xffb9a3ca, 0xffe9af9b},
+     "#291F20", GradientLine, DiamondMarker, scorePreviewNoHitEffect, 1, false, 100.},
+    {"Aurora Flow", {0xff5be8af, 0xff76ecf1, 0xffa0e682, 0xff8f9fff, 0xff64bdf5, 0xffd3a4ff, 0xffd3f595, 0xff75c2c8},
+     "#0D2226", SolidLine, DiamondMarker, RingHit, 0, true, 100.},
+    {"Minimal Mono", {0xfff4f7fb, 0xffaebdce, 0xffdae3ed, 0xff8f9db0, 0xffbccbe3, 0xffedf1f8, 0xff9fb2c2, 0xffc2cfdf},
+     "#12161D", SolidLine, scorePreviewNoMarker, scorePreviewNoHitEffect, 0, false, 24.},
+    {"Solar Flare", {0xffff623d, 0xffffaa26, 0xffffe47c, 0xffff497c, 0xffbb83ff, 0xffed7044, 0xffffbe90, 0xfff73daf},
+     "#200910", TaperedLine, StarMarker, StarburstHit, 0, true, 170.},
+    {"Deep Ocean", {0xff24dfce, 0xff589eff, 0xff1ab9ec, 0xff79ebaa, 0xffb0baff, 0xff2fc6ac, 0xff9eeef9, 0xff6f87dc},
+     "#041521", WaveRibbonLine, DropletMarker, DoubleWaveHit, 0, false, 160.},
+    {"Cherry Blossom", {0xffff92b5, 0xffe985dd, 0xffffd0b0, 0xffd6b1fa, 0xff8bd3af, 0xfff06d92, 0xffffe0eb, 0xffb2c2ed},
+     "#271326", CapsuleLine, HeartMarker, PetalsHit, 0, false, 160.},
+    {"Verdigris", {0xff55d7b5, 0xffffa271, 0xffacd17a, 0xffe7c39a, 0xff4cb9c6, 0xffb48d65, 0xff89dab2, 0xffdf795d},
+     "#14221E", DoubleRailLine, ShieldMarker, scorePreviewNoHitEffect, 0, false, 215.},
+    {"Arctic Glass", {0xffc5f4ff, 0xff5ac6ff, 0xffa6b8ff, 0xff90e4db, 0xfff7e9ba, 0xff8d9de5, 0xffd9f6e8, 0xff7ebcdf},
+     "#0B172B", OutlineLine, DiamondMarker, GlowHit, 0, true, 200.},
+    {"Tangerine Pop", {0xffff842f, 0xff26dcc6, 0xffffd647, 0xffff5896, 0xff72abff, 0xffa4e364, 0xffbf84ff, 0xffffae85},
+     "#241A13", PulseTrainLine, CircleMarker, scorePreviewConfetti, 0, false, 225.},
+    {"Moonlit Ink", {0xffabb2ec, 0xffd6e2ff, 0xff9979da, 0xff7ab6c5, 0xffe5c5e3, 0xff7888bc, 0xffc5adfb, 0xff9faec6},
+     "#070A19", DottedLine, CrescentMarker, OrbitHit, 0, true, 190.},
+    {"Desert Dusk", {0xffe8a16b, 0xffbc7468, 0xfff2ce86, 0xffbc8ea8, 0xff8ab0a3, 0xffe18262, 0xffd7b78f, 0xff8e89ac},
+     "#231916", BrushLine, scorePreviewNoMarker, scorePreviewNoHitEffect, 0, false, 220.},
+    {"Arcade CRT", {0xff8bff35, 0xff19edff, 0xffff45d2, 0xffffeb32, 0xff568bff, 0xffff6638, 0xffbc75ff, 0xff46ff95},
+     "#0A1106", CenterStripeLine, TriangleMarker, SquarePulseHit, 0, true, 180.},
+    {"Pastel Clouds", {0xffb3e2ff, 0xffffb9d9, 0xffc0ebbc, 0xffffe5a5, 0xffceb8ff, 0xffffc8a4, 0xffabefe5, 0xffead4ff},
+     "#293445", GradientLine, CircleMarker, CometHit, 0, false, 150.}
 }};
+constexpr auto presetNames = [] {
+    std::array<const char *, presets.size()> names{};
+    for (std::size_t i = 0; i < presets.size(); ++i) names[i] = presets[i].name;
+    return names;
+}();
 constexpr double fadeIn = .45, fadeOut = .65;
 float lensCurve(float pitch) {
     const float x = 2 * pitch - 1;
@@ -61,6 +107,85 @@ constexpr unsigned chordMask(std::initializer_list<int> intervals) {
 
 struct ScoreChord { std::string symbol = "N.C.", notes, tuning; };
 
+template<class Visit>
+void visitChordNotes(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
+                     const ScorePreviewSettings &look, double seconds, Visit visit) {
+    if (seconds < 0) return;
+    const auto first = std::ranges::upper_bound(scene.maxEnds, seconds);
+    for (std::size_t i = std::size_t(first - scene.maxEnds.begin()); i < scene.notes.size(); ++i) {
+        const auto &note = scene.notes[i];
+        if (note.start > seconds) break;
+        if (note.end <= seconds || !layers.groups[note.group].color) continue;
+        const auto [patternIndex, channelIndex] = scene.groupSources[note.group];
+        const auto &channel = scene.score->channels[channelIndex];
+        if (channel.muted || (!look.soloInstruments.empty() && !look.soloInstruments.contains(channel.id))) continue;
+        if (!look.chordTracks.empty()) {
+            const auto group = look.chordTracks.find(scene.score->patterns[patternIndex].id);
+            if (group == look.chordTracks.end() || !group->second.contains(channel.id)) continue;
+        }
+        visit(note);
+    }
+}
+
+double scorePitchOffset(const Note &note, double elapsed, std::span<const Pattern::MasterPitchEvent *const> bends) {
+    double cents = notePitchCurveAt(note, elapsed);
+    if (note.glideBeats > 0) cents += note.glideCents * std::min(1.,elapsed/note.glideBeats);
+    const auto next = std::upper_bound(bends.begin(),bends.end(),note.start.value()+elapsed,
+        [](double beat, const auto *bend) {return beat < bend->at.value();});
+    if (next != bends.begin()) cents += (*std::prev(next))->cents;
+    return cents;
+}
+
+// Stable across preview rebuilds and export, including Patterns without a placed clip.
+std::uint64_t chordOccurrence(std::string_view placement, std::string_view channel, std::string_view note, unsigned repeat) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (auto part : {placement,channel,note}) {
+        for (unsigned char c : part) hash = (hash ^ c) * 1099511628211ull;
+        hash = (hash ^ 255u) * 1099511628211ull;
+    }
+    return (hash ^ repeat) * 1099511628211ull;
+}
+
+ScoreChord microScoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
+        const ScorePreviewSettings &look, double seconds, ScoreChordCache &cache, const ChordAnnotations &annotations) {
+    const double beat = scene.tempo.beatAt(std::max(0.,seconds));
+    const auto &score = *scene.score;
+    const auto *reference = referenceAutomation(score);
+    const double referenceCents = reference ?
+        hzToCents(automationValueAtBeat(*reference,beat,score.referenceHz),score.referenceHz) : 0.;
+    std::vector<ChordVoice> voices;
+    visitChordNotes(scene,layers,look,seconds,[&](const auto &bar) {
+        const auto &note = *bar.source;
+        const double elapsed = std::max(0.,beat-bar.originBeat);
+        const double base = hzToCents(note.pitch.hz(score.referenceHz),score.referenceHz);
+        const double cents = base + referenceCents + scorePitchOffset(note,elapsed,scene.bendLanes[bar.bendLane]);
+        const auto &lane = scene.tuningLanes[bar.tuningLane];
+        const auto next = std::upper_bound(lane.changes.begin(),lane.changes.end(),note.start.value()+elapsed,
+            [](double at, const auto &change) {return at < change.first;});
+        const auto index = next == lane.changes.begin() ? lane.initial : std::prev(next)->second;
+        voices.push_back({cents,base,&scene.microTunings[index],bar.occurrence,referenceCents});
+    });
+    if (voices != cache.voices || cache.tolerance != look.chordTolerance || cache.flats != look.flatPitchNames ||
+        cache.namingEdo != look.chordNamingEdo) {
+        cache.voices = voices;
+        cache.flats = look.flatPitchNames;
+        cache.tolerance = look.chordTolerance;
+        cache.namingEdo = look.chordNamingEdo;
+        cache.result = recognizeMicroChord(std::move(voices),cache.flats,cache.tolerance,cache.namingEdo);
+    }
+    const auto &result = cache.result;
+    ScoreChord display{result.symbol,result.notes,result.tuning};
+    if (const auto found = chordAnnotationPosition(annotations,result.signature);
+        found != annotations.end() && found->first == result.signature) {
+        const auto &chosen = found->second;
+        const auto *candidate = result.reading(chosen,cache.voices);
+        display.symbol = chosen.native ? formatNativeChord(*chosen.native) :
+                         candidate ? candidate->symbol : chosen.label;
+    }
+    if (display.tuning.empty() && !scene.chordTunings.empty()) display.tuning = scene.chordTunings.front();
+    return display;
+}
+
 ScoreChord scoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
                         const ScorePreviewSettings &look, double seconds) {
     ScoreChord result;
@@ -68,20 +193,11 @@ ScoreChord scoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers
     std::vector<double> pitches;
     std::vector<std::size_t> tunings;
     bool supported = true;
-    const auto first = std::ranges::upper_bound(scene.maxEnds, seconds);
-    for (std::size_t i = std::size_t(first - scene.maxEnds.begin()); i < scene.notes.size(); ++i) {
-        const auto &note = scene.notes[i];
-        if (note.start > seconds) break;
-        const auto &channel = scene.score->channels[scene.groupChannels[note.group]];
-        if (note.end > seconds && layers.groups[note.group].color && !channel.muted &&
-            (look.soloInstruments.empty() || look.soloInstruments.contains(channel.id)) &&
-            (look.chordTracks.empty() || look.chordTracks.contains(channel.id))) {
-            pitches.push_back(note.midi);
-            supported &= note.chordTemperament;
-            if (std::ranges::find(tunings, note.chordTuning) == tunings.end())
-                tunings.push_back(note.chordTuning);
-        }
-    }
+    visitChordNotes(scene,layers,look,seconds,[&](const auto &note) {
+        pitches.push_back(note.midi);
+        supported &= note.chordTemperament;
+        if (std::ranges::find(tunings, note.chordTuning) == tunings.end()) tunings.push_back(note.chordTuning);
+    });
     if (tunings.empty() && !scene.chordTunings.empty()) tunings.push_back(0);
     for (const auto id : tunings) {
         if (!result.tuning.empty()) result.tuning += " / ";
@@ -166,25 +282,23 @@ bool supportsScoreChordTemperament(const TuningScale &scale, int edo) {
     return preset && sameScaleForm(scale, preset->scale);
 }
 
-std::string scoreTuningName(const TuningScale &scale, int edo) {
-    if (scale.mode == "edo") return std::to_string(edo) + "-EDO";
-    if (scale.mode == "just") return markerJustTemperament().name;
-    return scale.name;
-}
 }
 
+std::span<const char *const> scorePreviewPresetNames() { return presetNames; }
+
 std::array<gui::Rgba, 8> scorePreviewPalette(const ScorePreviewSettings &look) {
-    if (look.palette < int(palettes.size())) return palettes[std::max(0, look.palette)];
-    auto colors = palettes.front();
+    if (look.palette < int(presets.size())) return presets[std::max(0, look.palette)].colors;
+    auto colors = presets.front().colors;
     for (std::size_t i = 0; i < colors.size(); ++i) colors[i] = previewColor(look.customColors[i], colors[i]);
     return colors;
 }
 
 gui::Rgba scorePreviewInstrumentColor(std::size_t index, const ScorePreviewSettings &look, std::string_view overrideColor) {
-    const auto slot = index % palettes.front().size();
-    const auto palette = look.palette < int(palettes.size()) ? palettes[std::max(0, look.palette)][slot] :
-        previewColor(look.customColors[slot], palettes.front()[slot]);
-    return previewColor(overrideColor, look.colors == 3 ? previewColor(look.accent, palettes.front()[0]) : palette);
+    const auto &defaults = presets.front().colors;
+    const auto slot = index % defaults.size();
+    const auto palette = look.palette < int(presets.size()) ? presets[std::max(0, look.palette)].colors[slot] :
+        previewColor(look.customColors[slot], defaults[slot]);
+    return previewColor(overrideColor, look.colors == 3 ? previewColor(look.accent, defaults[0]) : palette);
 }
 
 namespace {
@@ -215,21 +329,29 @@ std::vector<std::size_t> scorePreviewInstrumentOrder(const ScorePreviewScene &sc
     return indices;
 }
 
+std::string scorePreviewInstrumentName(const ScorePreviewScene &scene, std::size_t pattern, std::size_t channel) {
+    const auto &name = scene.score->channels[channel].name;
+    const auto &numbers = scene.instrumentNumbers[pattern];
+    const auto number = numbers.find(channel);
+    return number == numbers.end() ? name : std::to_string(number->second) + ". " + name;
+}
+
 void applyScorePreviewPreset(ScorePreviewSettings &look) {
-    constexpr std::array backgrounds{"#000000", "#100D25", "#1F1632", "#291F20", "#0D2226", "#12161D"};
-    constexpr std::array accents{"#70DCCE", "#00DFEC", "#D7A4FF", "#FBD88D", "#5BE8AF", "#F4F7FB"};
-    const int i = std::clamp(look.preset, 0, int(backgrounds.size()) - 1);
-    look.background = backgrounds[i];
-    look.accent = accents[i];
+    const int i = std::clamp(look.preset, 0, int(presets.size()) - 1);
+    const auto &preset = presets[i];
+    look.background = preset.background;
+    char accent[8];
+    std::snprintf(accent, sizeof(accent), "#%06X", unsigned(preset.colors.front() & 0xffffff));
+    look.accent = accent;
     look.colors = 0;
-    look.line = i == 1 || i == 3 ? 1 : 0;
-    look.marker = i == 0 || i == 5 ? scorePreviewNoMarker : 0;
-    look.ripple = i == 1 ? 1 : i == 4 ? 0 : scorePreviewNoHitEffect;
+    look.line = preset.line;
+    look.marker = preset.marker;
+    look.ripple = preset.hit;
     look.rounded = false;
-    look.bloom = i == 1 || i == 2 || i == 4;
+    look.bloom = preset.bloom;
     look.bloomColor = 0;
-    look.grade = i == 2 ? 2 : i == 3 ? 1 : 0;
-    look.noteWidth = i == 0 ? ScorePreviewSettings::defaultNoteWidth : i == 5 ? 24. : 100.;
+    look.grade = preset.grade;
+    look.noteWidth = preset.noteWidth;
 }
 
 std::shared_ptr<const gui::Texture> readScorePreviewBackdrop(const std::filesystem::path &path) {
@@ -317,7 +439,16 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
                                                           const ScorePreviewSettings &settings,
                                                           std::shared_ptr<const ScorePreviewSoundtrack> soundtrack) {
     auto scene = std::make_shared<ScorePreviewScene>();
-    scene->chordTunings.push_back(scoreTuningName(score.tuning, score.edo));
+    const auto microTuning = [&](const TuningScale &scale, int edo) {
+        const auto found = std::ranges::find_if(scene->microTunings,[&](const auto &t) {
+            return t.divisions == edo && t.scale == scale;
+        });
+        if (found != scene->microTunings.end()) return std::size_t(found-scene->microTunings.begin());
+        scene->microTunings.emplace_back(scale,edo,score.referenceHz);
+        return scene->microTunings.size()-1;
+    };
+    microTuning(score.tuning,score.edo);
+    scene->chordTunings.push_back(chordTuningName(score.tuning, score.edo));
     const auto tuningIndex = [&](std::string name) {
         const auto found = std::ranges::find(scene->chordTunings, name);
         if (found != scene->chordTunings.end()) return std::size_t(found - scene->chordTunings.begin());
@@ -333,6 +464,7 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
     std::unordered_set<std::string> placedPatterns;
     std::unordered_set<std::string_view> unscopedPatterns;
     scene->patternInstruments.resize(score.patterns.size());
+    scene->instrumentNumbers.resize(score.patterns.size());
     scene->instrumentGroups.resize(score.patterns.size());
     for (const auto &clip : score.clips) {
         placedPatterns.insert(clip.patternId);
@@ -352,6 +484,28 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
         std::ranges::sort(instruments);
         instruments.erase(std::unique(instruments.begin(), instruments.end()), instruments.end());
     }
+    // Use source order so dragging preview layers does not renumber their labels.
+    struct NameCount {std::size_t rows = 0, singleUse = 0, next = 0;};
+    std::unordered_map<std::string_view, NameCount> names;
+    std::vector<std::size_t> channelUses(score.channels.size());
+    for (std::size_t i = 0; i < score.patterns.size(); ++i) {
+        if (score.patterns[i].arrangementOnly) continue;
+        for (const auto channel : scene->patternInstruments[i]) {
+            ++channelUses[channel];
+            ++names[score.channels[channel].name].rows;
+        }
+    }
+    for (std::size_t channel = 0; channel < score.channels.size(); ++channel)
+        if (channelUses[channel] == 1) ++names.at(score.channels[channel].name).singleUse;
+    for (std::size_t i = 0; i < score.patterns.size(); ++i) {
+        if (score.patterns[i].arrangementOnly) continue;
+        for (const auto channel : scene->patternInstruments[i]) {
+            auto &name = names.at(score.channels[channel].name);
+            // A lone single-use instrument can retain its base name next to repeated rows.
+            if (name.rows > 1 && (channelUses[channel] > 1 || name.singleUse != 1))
+                scene->instrumentNumbers[i].emplace(channel, ++name.next);
+        }
+    }
     std::erase_if(score.clips, [&](const Clip &clip) {
         const auto found = patternIndices.find(clip.patternId);
         return found == patternIndices.end() || excluded.contains(clip.patternId) ||
@@ -370,9 +524,9 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
         endBeat += length;
     }
     validate(score);
-    const TempoMap tempo(score);
-    using BendLanes = std::unordered_map<std::string_view,
-        std::array<std::vector<const Pattern::MasterPitchEvent *>, 16>>;
+    scene->tempo = TempoMap(score);
+    const auto &tempo = scene->tempo;
+    using BendLanes = std::unordered_map<std::string_view,std::array<std::size_t,16>>;
     std::vector<std::optional<BendLanes>> bends(patternIndices.size());
     int low = std::numeric_limits<int>::max(), high = std::numeric_limits<int>::min();
     for (const auto &clip : score.clips) {
@@ -381,11 +535,17 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
         if (clip.muted || !arrangementRowAudible(score, clip.row) || clip.audioSource || part.arrangementOnly) continue;
         if (!bends[index]) {
             auto &lanes = bends[index].emplace();
-            for (const auto &bend : part.masterPitch) lanes[bend.channelId][bend.midiChannel].push_back(&bend);
+            for (const auto &bend : part.masterPitch) {
+                auto &id = lanes[bend.channelId][bend.midiChannel];
+                if (!id) {id = scene->bendLanes.size(); scene->bendLanes.emplace_back();}
+                scene->bendLanes[id].push_back(&bend);
+            }
         }
         std::unordered_map<std::string_view, std::vector<Marker>> chordMarkers;
+        std::unordered_map<std::string_view,std::size_t> microLanes;
+        const auto defaultMicro = part.pitchGrid ? microTuning(part.pitchGrid->scale,part.pitchGrid->edo) : 0;
         const auto defaultTuning = part.pitchGrid ?
-            tuningIndex(scoreTuningName(part.pitchGrid->scale, part.pitchGrid->edo)) : 0;
+            tuningIndex(chordTuningName(part.pitchGrid->scale, part.pitchGrid->edo)) : 0;
         const bool defaultChordTemperament = part.pitchGrid ?
             supportsScoreChordTemperament(part.pitchGrid->scale, part.pitchGrid->edo) :
             supportsScoreChordTemperament(score.tuning, score.edo);
@@ -394,15 +554,9 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
             const auto receiver = clip.channelId.empty() ? std::string_view(note.channelId) : std::string_view(clip.channelId);
             if (note.muted || note.velocity <= 0 || !clip.includesChannel(note.channelId)) continue;
             if (scene->notes.size() >= 1000000) throw std::runtime_error("Score preview exceeds one million note instances.");
-            double cents = notePitchCurveAt(note, instance.elapsed);
-            if (note.glideBeats > 0) cents += note.glideCents * std::min(1., instance.elapsed / note.glideBeats);
             const auto channelBends = bends[index]->find(note.channelId);
-            if (channelBends != bends[index]->end()) {
-                const auto &lane = channelBends->second[note.midiChannel];
-                const auto next = std::upper_bound(lane.begin(), lane.end(), note.start.value() + instance.elapsed,
-                    [](double beat, const auto *bend) { return beat < bend->at.value(); });
-                if (next != lane.begin()) cents += (*std::prev(next))->cents;
-            }
+            const auto bendLane = channelBends == bends[index]->end() ? 0 : channelBends->second[note.midiChannel];
+            const double cents = scorePitchOffset(note,instance.elapsed,scene->bendLanes[bendLane]);
             const double hz = note.pitch.hz(score.referenceHz) * std::exp2(cents / 1200.);
             const double midi = 69 + 12 * std::log2(hz / score.referenceHz);
             const auto key = int(std::lround(midi));
@@ -412,25 +566,39 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
                 instrumentIndices.at(receiver), scene->groupNotes.size());
             if (added) {
                 scene->groupNotes.emplace_back();
-                scene->groupChannels.push_back(instrumentIndices.at(receiver));
+                scene->groupSources.push_back({index, group->first});
             }
             bool chordTemperament = defaultChordTemperament;
             auto chordTuning = defaultTuning;
             auto [markers, newChannel] = chordMarkers.try_emplace(receiver);
-            if (newChannel) markers->second = rollPitchSnapMarkers(score, part, receiver, clip.id, clip.start.value());
+            if (newChannel) {
+                markers->second = rollPitchSnapMarkers(score, part, receiver, clip.id, clip.start.value());
+                microLanes.emplace(receiver,scene->tuningLanes.size());
+                auto &lane = scene->tuningLanes.emplace_back(ScorePreviewScene::TuningLane{defaultMicro,{}});
+                for (const auto &mark : markers->second) {
+                    if (mark.type != "scale") continue;
+                    std::size_t id = defaultMicro;
+                    if (mark.scaleGrid && mark.scaleId == "tuning") id = microTuning(mark.scaleGrid->scale,mark.scaleGrid->edo);
+                    else if (const auto grid = markerChromaticGrid(mark)) id = microTuning(grid->scale,grid->edo);
+                    else if (mark.scaleGrid) id = microTuning(mark.scaleGrid->scale,mark.scaleGrid->edo);
+                    lane.changes.emplace_back(mark.at.value(),id);
+                }
+            }
             if (const auto *marker = rollPitchSnapMarkerAt(markers->second, note.start.value() + instance.elapsed)) {
                 if (const auto grid = markerChromaticGrid(*marker)) {
                     chordTemperament = supportsScoreChordTemperament(grid->scale, grid->edo);
-                    chordTuning = tuningIndex(scoreTuningName(grid->scale, grid->edo));
+                    chordTuning = tuningIndex(chordTuningName(grid->scale, grid->edo));
                 } else if (marker->scaleGrid) {
                     chordTemperament = false;
-                    chordTuning = tuningIndex(scoreTuningName(marker->scaleGrid->scale, marker->scaleGrid->edo));
+                    chordTuning = tuningIndex(chordTuningName(marker->scaleGrid->scale, marker->scaleGrid->edo));
                 }
             }
             scene->notes.push_back({tempo.secondsAt(clip.start.value() + instance.start),
                 tempo.secondsAt(clip.start.value() + instance.end), midi,
-                note.noteColor ? palettes.front()[(note.noteColor - 1) % palettes.front().size()] : part.clipColor.value_or(0),
-                group->second, chordTemperament, chordTuning});
+                note.noteColor ? presets.front().colors[(note.noteColor - 1) % presets.front().colors.size()] : part.clipColor.value_or(0),
+                group->second, chordTemperament, chordTuning, &note, clip.start.value()+instance.start-instance.elapsed,
+                bendLane, microLanes.at(receiver),
+                chordOccurrence(placedPatterns.contains(part.id) ? clip.id : part.id,receiver,note.id,instance.repeatIndex)});
         }
     }
     std::ranges::stable_sort(scene->notes, {}, &ScorePreviewScene::NoteBar::start);
@@ -489,7 +657,8 @@ ScorePreviewLayers prepareScorePreviewLayers(const ScorePreviewScene &scene, con
 
 void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
                       const ScorePreviewSettings &look, double seconds, gui::Font *titleFont, std::span<const float> lens,
-                      gui::Vec2 viewPan, double midiOffset, gui::Font *chordFont) {
+                      gui::Vec2 viewPan, double midiOffset, gui::Font *chordFont, ScoreChordCache *chordCache,
+                      const ChordAnnotations *annotations) {
     using namespace gui;
     if (box.empty()) return;
     const double audioSeconds = seconds;
@@ -506,7 +675,7 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
         return withAlpha(color, opacity * midiOpacity);
     };
     const auto background = previewColor(look.background, 0xff000000);
-    const auto accent = previewColor(look.accent, palettes[0][0]);
+    const auto accent = previewColor(look.accent, presets.front().colors[0]);
     constexpr Rgba ink = 0xffecf2ff;
     const bool track = look.style == 1;
     const bool rising = look.style == 2;
@@ -1091,7 +1260,11 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
         dl.textIn(face, titleArea, look.title, withAlpha(color, opacity), size, align);
     }
     if (look.showChords && audioSeconds >= 0) {
-        const auto chord = scoreChordAt(scene, layers, look, seconds);
+        ScoreChordCache scratch;
+        const auto chord = look.chordMode == MicrotonalChordMode ?
+            microScoreChordAt(scene,layers,look,seconds,chordCache ? *chordCache : scratch,
+                              annotations ? *annotations : scene.score->chordAnnotations) :
+            scoreChordAt(scene, layers, look, seconds);
         const int size = std::clamp(int(look.chordSize * unit), 9, 165);
         const int small = std::max(8, size * 3 / 5);
         const float line = float(size) * 1.28f;
@@ -1104,7 +1277,20 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
         }
         auto &face = chordFont ? *chordFont : font;
         const auto color = previewColor(look.chordColor, ink);
-        dl.textIn(face, area.takeTop(line), chord.symbol, color, size, align);
+        const auto symbolArea = area.takeTop(line);
+        int symbolSize = size;
+        auto symbol = chord.symbol;
+        if (look.chordMode == MicrotonalChordMode) {
+            const float width = face.measure(symbol,size);
+            if (width > symbolArea.w && width > 0) {
+                symbolSize = std::clamp(int(size*symbolArea.w/width),8,size);
+                symbol = face.ellipsize(symbol,symbolSize,symbolArea.w);
+            }
+        }
+        auto weightPass = symbolArea;
+        weightPass.x += std::max(1.f, std::round(float(symbolSize) / 32.f));
+        dl.textIn(face, symbolArea, symbol, color, symbolSize, align);
+        dl.textIn(face, weightPass, symbol, color, symbolSize, align);
         dl.textIn(face, area.cutTop(line).takeTop(subline), chord.notes, withAlpha(color, .85f), small, align);
         if (!chord.tuning.empty())
             dl.textIn(face, area.cutTop(line + subline), "Tuning: " + chord.tuning, withAlpha(color, .7f), small, align);
@@ -1115,7 +1301,7 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
 void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettings &settings,
                         const std::filesystem::path &base, const std::filesystem::path &output,
                         const std::atomic<bool> &cancel, std::atomic<float> &progress,
-                        ScorePreviewExportPlayback &playback, ExportOptions options) {
+                        ScorePreviewExportPlayback &playback, ExportOptions options, const ChordAnnotations *annotations) {
     namespace fs = std::filesystem;
     if (fs::exists(output)) throw std::runtime_error("Output exists; choose a new filename");
     const auto scratch = output.parent_path() / pathFromUtf8(".centweave-video-" + newId());
@@ -1164,6 +1350,7 @@ void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettin
     const double outro = settings.outroFadeLength(length);
     const gui::Rect canvas{0, 0, float(settings.width), float(settings.height)};
     const auto layers = prepareScorePreviewLayers(scene, settings);
+    ScoreChordCache chordCache;
     writeScoreMp4(video, scene.soundtrack ? scene.soundtrack->wave : audio, settings, length, duration, cancel, progress, playback.position,
         [&](double presentationTime, bool lastFrame) -> std::span<const std::uint32_t> {
         list.clear();
@@ -1171,7 +1358,7 @@ void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettin
         if (outro > 0 && lastFrame) audioSeconds = std::max(length, audioSeconds);
         drawScorePreview(list, font, canvas, scene, layers, settings, audioSeconds,
             overlayFont.loaded() ? &overlayFont : nullptr, lens, {}, settings.offset,
-            chordFace.loaded() ? &chordFace : nullptr);
+            chordFace.loaded() ? &chordFace : nullptr, &chordCache, annotations);
         renderer.render(list);
         return surface.pixels;
     });

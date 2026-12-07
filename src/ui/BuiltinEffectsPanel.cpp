@@ -138,7 +138,11 @@ void delayDisplay(gui::Gui &g, Rect area, const MixerStrip &strip) {
 } // namespace
 
 void AppShell::builtinEffectsPanel() {
-    auto f = dialog("builtin-effects", L("Built-in effects"), builtinEffectsOpen_, 620);
+    const PresetTarget shown{PresetTarget::Kind::BuiltinEffect, {}, std::size_t(std::max(0, mixerSelection_)), builtinEffectTab_};
+    std::string title = L("Built-in effects");
+    if (const auto name = presetName(shown); !name.empty()) title += " · " + name;
+    gui::WindowTitleButton presetButton{gui::Icon::MoreVertical, L("Presets")};
+    auto f = dialog("builtin-effects", title.c_str(), builtinEffectsOpen_, 620, 0, &presetButton);
     if (!f) engine_.selectMixerTap(33);
     if(f) {
         mixerSelection_ = std::clamp(mixerSelection_, 0, int(document_.mixer.size()) - 1);
@@ -151,6 +155,8 @@ void AppShell::builtinEffectsPanel() {
         builtinEffectTab_ = g().segmented("effect-tab", f->row(27), tabs, builtinEffectTab_);
 
         const auto bus = std::size_t(mixerSelection_);
+        const PresetTarget preset{PresetTarget::Kind::BuiltinEffect, {}, bus, builtinEffectTab_};
+        presetMenu(preset, presetButton.bounds, presetButton.clicked, true, true);
         if (builtinEffectTab_ < 4) {
             engine_.selectMixerTap(unsigned(bus), MixerTapPoint(builtinEffectTab_));
             if (device_) g().requestRedraw(1. / 30);

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Paths.h"
+#include "core/InstrumentNames.h"
 #include "core/AudioLoopRecording.h"
 #include "core/AudioPunchRecording.h"
 #include "instruments/sampler/SampleAsset.h"
@@ -21,7 +22,7 @@ void AppShell::importLoopRecordedTake(const std::filesystem::path &wav,const Rec
     if(info.sampleRate!=rate)throw std::runtime_error("Loop recording sample rate does not match its checkpoint");
     const auto snapshot=loadProject(snapshotPath);
     auto takes=splitRecordedAudioLoop(snapshot,loop,rate,info.frames,advance);
-    auto next=document_;Channel channel;channel.id=newId();channel.name=pathToUtf8(wav.stem());channel.kind="sampler";channel.asset=pathToUtf8(wav);
+    auto next=document_;Channel channel;channel.id=newId();channel.name=uniqueInstrumentName(next.channels, pathToUtf8(wav.stem()));channel.kind="sampler";channel.asset=pathToUtf8(wav);
     channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;channel.sampler.sustain=1;
     channel.mixer=std::min(int(next.channels.size()+1),int(next.mixer.size()-1));channel.recordedTakes=std::move(takes);
     next.channels.push_back(std::move(channel));const auto index=next.channels.size()-1;

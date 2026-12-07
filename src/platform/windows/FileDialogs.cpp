@@ -19,6 +19,61 @@
 #include <algorithm>
 #include <type_traits>
 namespace cw {
+namespace {
+class NativeFileDialogPresentation {
+    HWINEVENTHOOK hook_ = nullptr;
+
+    static void CALLBACK onShow(HWINEVENTHOOK, DWORD, HWND dialog, LONG object, LONG child, DWORD, DWORD) noexcept {
+        if (!dialog || object != OBJID_WINDOW || child != CHILDID_SELF || !IsWindowVisible(dialog)) return;
+        const auto owner = applicationWindowOwner();
+        if (!owner || dialog == owner || GetAncestor(dialog, GA_ROOT) != dialog ||
+            GetAncestor(dialog, GA_ROOTOWNER) != owner) return;
+        wchar_t className[16]{};
+        if (!GetClassNameW(dialog, className, 16) || lstrcmpW(className, L"#32770") != 0) return;
+
+        RECT rect{};
+        if (!GetWindowRect(dialog, &rect)) return;
+        // Recover a caption restored outside the work area after a monitor change.
+        RECT caption = rect;
+        caption.bottom = std::min(caption.bottom, caption.top + GetSystemMetrics(SM_CYCAPTION));
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        RECT visible{};
+        UINT flags = SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+        if (GetMonitorInfoW(MonitorFromRect(&caption, MONITOR_DEFAULTTONEAREST), &monitor) &&
+            IntersectRect(&visible, &caption, &monitor.rcWork) &&
+            visible.right - visible.left >= 48 && visible.bottom - visible.top >= 8) {
+            flags |= SWP_NOMOVE;
+        } else if (GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            const auto &work = monitor.rcWork;
+            rect.left = work.left + std::max(0L, (work.right - work.left - (rect.right - rect.left)) / 2);
+            rect.top = work.top + std::max(0L, (work.bottom - work.top - (rect.bottom - rect.top)) / 2);
+        } else {
+            flags |= SWP_NOMOVE;
+        }
+
+        const auto foreground = GetForegroundWindow();
+        if (foreground && GetAncestor(foreground, GA_ROOTOWNER) != owner) {
+            if (!(flags & SWP_NOMOVE))
+                SetWindowPos(dialog, nullptr, rect.left, rect.top, 0, 0, flags | SWP_NOZORDER);
+            return;
+        }
+        // Run after showing the chooser so the shell cannot overwrite its initial activation.
+        SetWindowPos(dialog, HWND_TOP, rect.left, rect.top, 0, 0, flags);
+        if (foreground != dialog) SetForegroundWindow(dialog);
+    }
+
+public:
+    NativeFileDialogPresentation() {
+        if (applicationWindowOwner())
+            hook_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, onShow,
+                                   GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+    }
+    ~NativeFileDialogPresentation() { if (hook_) UnhookWinEvent(hook_); }
+    NativeFileDialogPresentation(const NativeFileDialogPresentation &) = delete;
+    NativeFileDialogPresentation &operator=(const NativeFileDialogPresentation &) = delete;
+};
+}
+
 void openFolder(const std::filesystem::path &folder) {
     if (!std::filesystem::is_directory(folder))
         throw std::runtime_error("Recording folder is unavailable");
@@ -296,6 +351,7 @@ static std::filesystem::path chooseShellItem(FileDialogKind kind, const std::fil
 }
 std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind, const std::filesystem::path &initialDirectory) {
     ModalPluginWindows modal;
+    const NativeFileDialogPresentation presentation;
     const auto directory = existingDialogDirectory(initialDirectory);
     switch(kind) {
     case FileDialogKind::InstrumentFile:
@@ -322,6 +378,8 @@ std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind, const
     case FileDialogKind::CustomScaleSave: return fileDialog(true,L"Centweave scale (.cws)\0*.cws\0\0",directory,L"cws");
     case FileDialogKind::InstrumentKeyLabelsOpen: return fileDialog(false,L"Centweave key labels (.cwkeys)\0*.cwkeys\0\0",directory,L"cwkeys");
     case FileDialogKind::InstrumentKeyLabelsSave: return fileDialog(true,L"Centweave key labels (.cwkeys)\0*.cwkeys\0\0",directory,L"cwkeys");
+    case FileDialogKind::PresetOpen: return fileDialog(false,L"Centweave preset (.cwpreset)\0*.cwpreset\0\0",directory,L"cwpreset");
+    case FileDialogKind::PresetSave: return fileDialog(true,L"Centweave preset (.cwpreset)\0*.cwpreset\0\0",directory,L"cwpreset");
     case FileDialogKind::ProjectOpen:
     case FileDialogKind::ProjectSave:
     case FileDialogKind::Folder: return chooseShellItem(kind,directory);

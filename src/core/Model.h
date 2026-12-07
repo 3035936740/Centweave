@@ -2,6 +2,7 @@
 #pragma once
 #include "core/SpectralMask.h"
 #include "core/EqAutomationTarget.h"
+#include "analysis/ChordNotation.h"
 #include "core/Sf2ToneSettings.h"
 #include <array>
 #include <cmath>
@@ -338,6 +339,7 @@ KeyboardMapping parseKeyboardMapping(const std::string &text);
 void validateKeyboardMapping(const KeyboardMapping &);
 std::optional<double> mappedKeyHz(const TuningScale &, int key);
 std::vector<std::pair<int, double>> mappedKeyFrequencies(const TuningScale &);
+std::optional<std::int64_t> keyboardDegree(const KeyboardMapping &, int key);
 struct Document;
 std::string serializeScala(const Document &document);
 std::string serializeScala(const TuningScale &, int edo);
@@ -419,6 +421,17 @@ struct ArrangementTrackEntry {
     ArrangementTrack style;
     bool operator==(const ArrangementTrackEntry &) const = default;
 };
+struct ChordAnnotation {
+    std::string identity, label; // The saved display also survives a dictionary revision.
+    std::uint64_t rootVoice = 0;
+    std::optional<NativeChord> native;
+    bool operator==(const ChordAnnotation &) const = default;
+};
+// Sorted by sounding-note signature. A vector keeps whole-document rollback allocation-free.
+using ChordAnnotations = std::vector<std::pair<std::string, ChordAnnotation>>;
+inline auto chordAnnotationPosition(auto &annotations, std::string_view key) {
+    return std::ranges::lower_bound(annotations,key,{},&ChordAnnotations::value_type::first);
+}
 struct Document {
     static constexpr std::size_t maxTempoPoints = 4096;
     static constexpr double minBpm = 1, maxBpm = 65535;
@@ -450,6 +463,7 @@ struct Document {
     std::vector<MixerStrip> mixer = std::vector<MixerStrip>(9);
     std::vector<SpectralMaskEdit> spectralMasks;
     std::vector<std::string> rackGroups;
+    ChordAnnotations chordAnnotations;
     bool operator==(const Document &) const = default;
 };
 // Convert clip edits to the scheduling representation only when a cut exists.

@@ -454,11 +454,19 @@ void AppShell::mixerInsertPanel(Rect area) {
     for (std::size_t slot = 0; slot < document_.mixer[bus].effects.size(); ++slot) {
         auto &effect = document_.mixer[bus].effects[slot];
         const auto stableId = effect.id;
+        const PresetTarget preset{PresetTarget::Kind::PluginEffect, stableId};
         gui::Gui::Scope scope(g(), stableId);
         const Rect row = f.row(24);
         g().checkbox("##enabled", {row.x, row.y + 1, 22, 22}, effect.enabled);
-        if (g().button(pathToUtf8(pathFromUtf8(effect.asset).stem()) + "##open", {row.x + 26, row.y, row.w - 82, 24}, gui::ButtonStyle::Normal, true, L("Open plugin"))) {
+        auto title = pathToUtf8(pathFromUtf8(effect.asset).stem());
+        if (const auto name = presetName(preset); !name.empty()) title += " · " + name;
+        if (g().button(title + "##open", {row.x + 26, row.y, row.w - 108, 24}, gui::ButtonStyle::Normal, true, L("Open plugin"))) {
             pendingPluginEditorId_ = stableId;
+        }
+        const Rect options{row.right() - 78, row.y, 24, 24};
+        if (presetMenu(preset, options, g().iconButton("presets", gui::Icon::MoreVertical, options, false, L("Presets")), true)) {
+            g().endScroll();
+            return;
         }
         const bool expanded = effectsExpanded_.contains(stableId);
         if (g().iconButton("expand", expanded ? gui::Icon::ChevronDown : gui::Icon::ChevronRight, {row.right() - 52, row.y, 24, 24}, expanded, L("Effect parameters"))) {

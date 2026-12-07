@@ -134,6 +134,7 @@ struct PluginWorkerAudioClient::Impl {
     std::uint64_t presentationEpoch=0; // GUI only, paired with the last full list.
     std::uint64_t portNameEpoch=0;
     std::optional<worker::PortNames> latestPortNames; // GUI only.
+    std::optional<PluginEditorAppearance> lastEditorAppearance;
     void drainPortNames(){
         auto &wire=*view.value;
         const auto read=std::atomic_ref(wire.portNameRead).load(std::memory_order_relaxed);
@@ -847,6 +848,19 @@ bool PluginWorkerAudioClient::showEditor(){
     return p.view.value->editorOpened!=0;
 }
 void PluginWorkerAudioClient::hideEditor(){cancelEditorOpen();impl_->control(18);}
+void PluginWorkerAudioClient::setEditorAppearance(const PluginEditorAppearance &appearance) noexcept {
+    auto &p = *impl_;
+    auto &wire = *p.view.value;
+    std::atomic_ref pending(wire.editorAppearancePending);
+    if (p.lastEditorAppearance == appearance || pending.load(std::memory_order_acquire)) return;
+    wire.editorAppearance = appearance;
+    p.lastEditorAppearance = appearance;
+    pending.store(1, std::memory_order_release);
+}
+PluginPresetAction PluginWorkerAudioClient::takePresetMenuRequest() noexcept {
+    const auto action = std::atomic_ref(impl_->view.value->editorPresetMenu).exchange(0, std::memory_order_acq_rel);
+    return action <= std::uint32_t(PluginPresetAction::ShowName) ? PluginPresetAction(action) : PluginPresetAction::None;
+}
 void PluginWorkerAudioClient::stopRemoteProcessing(){auto &p=*impl_;p.control(14);p.resultFrames=0;}
 void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t id){
     auto &p=*impl_;p.checkControl();
@@ -1159,7 +1173,21 @@ int runPluginWorker(const std::filesystem::path &name){
         std::atomic_ref(wire.portNameWrite).store(next,std::memory_order_release);
         portNamesPending=false;
     };
-    auto tickPlugin=[&]{if(plugin){plugin->mainThreadTick();publishPresentation();publishPortNames();}};
+    const auto syncEditorAppearance = [&] {
+        std::atomic_ref pending(wire.editorAppearancePending);
+        if (!pending.load(std::memory_order_acquire)) return;
+        const auto appearance = wire.editorAppearance;
+        pending.store(0, std::memory_order_release);
+        plugin->setEditorAppearance(appearance);
+    };
+    auto tickPlugin=[&]{
+        if(!plugin)return;
+        syncEditorAppearance();
+        if(const auto action=plugin->takePresetMenuRequest();action!=PluginPresetAction::None)
+            std::atomic_ref(wire.editorPresetMenu).store(std::uint32_t(action),std::memory_order_release);
+        plugin->mainThreadTick();
+        publishPresentation();publishPortNames();
+    };
     auto publishMidiParameters=[&]{const auto mpe=plugin->mpeOutputConfiguration();require(!mpe || mpe->valid(),"Invalid plugin MPE output metadata");wire.mpeOutput=mpe?mpe->packed():0;wire.midiSysEx=plugin->midiSysExTransportSupported()?1u:0u;wire.midiPrograms=plugin->midiProgramCapabilities();require(wire.midiPrograms.valid(),"Invalid plugin Program Change capabilities");const auto map=plugin->midiParameterMap();wire.midiParameterModel=map?1u:0u;wire.midiParameters=map.value_or(MidiParameterMap{});};
     auto publishAudioConfigurations=[&]{
         const auto layouts=plugin->audioConfigurations();
@@ -1434,6 +1462,7 @@ int runPluginWorker(const std::filesystem::path &name){
             recordEditorOpenError(wire.editorOpenError,"Invalid worker editor owner.");
             return false;
         }
+        syncEditorAppearance();
         const bool opened=plugin->showEditor();
         recordEditorOpenError(wire.editorOpenError,plugin->editorOpenError());
         return opened;

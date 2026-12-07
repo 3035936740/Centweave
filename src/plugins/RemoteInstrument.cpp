@@ -248,6 +248,8 @@ public:
     void cancelEditorOpen() noexcept override{client_.cancelEditorOpen();}
     std::string_view editorOpenError() const noexcept override{return client_.editorOpenError();}
     bool showEditor() override{control();const bool opened=client_.showEditor();if(opened)editorEventProcessing_.store(true,std::memory_order_release);return opened;}
+    void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {client_.setEditorAppearance(appearance);}
+    PluginPresetAction takePresetMenuRequest() noexcept override{return client_.takePresetMenuRequest();}
     void hideEditor() override{control();client_.hideEditor();}
     void deferEditorParameter(std::uint32_t id) override{control();client_.deferEditorParameter(id);}
     bool popPluginEdit(PluginEditEvent &event) override{if(!client_.popPluginEdit(event))return false;if(event.kind==PluginEditKind::Value)rememberProjectEdit(event.parameter,event.value);return true;}

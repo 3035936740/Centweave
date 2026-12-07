@@ -2,6 +2,7 @@
 #pragma once
 
 #include "gui/Canvas.h"
+#include "analysis/MicrotonalChords.h"
 #include "project/Export.h"
 #include <array>
 #include <memory>
@@ -15,6 +16,7 @@ inline constexpr double scorePreviewAudioFadeIn = .45;
 inline constexpr double scorePreviewMaxMidiOffset = 10.;
 inline constexpr float scorePreviewAudioProgressShare = .12f;
 enum ScorePreviewPitchLabels { NoPitchLabels, MicrotoneLabels, AllPitchLabels };
+enum ScoreChordMode { TraditionalChordMode, MicrotonalChordMode };
 inline constexpr int scorePreviewNoMarker = 2;
 inline constexpr int scorePreviewConfetti = 8;
 inline constexpr std::array scorePreviewMarkers{
@@ -50,6 +52,9 @@ struct ScorePreviewSettings {
     int bloomColor = 0;
     int titlePosition = 3, titleSize = 42, titleFont = 0, titleAnimation = 0;
     int chordPosition = 0, chordSize = 40, chordFont = 0;
+    int chordMode = TraditionalChordMode;
+    int chordNamingEdo = 0; // Automatic or a preferred vocabulary for ambiguous identities.
+    double chordTolerance = 8.; // Maximum residual per matched role, in cents.
     int quality = 2;
     static constexpr double defaultNoteWidth = 200.;
     double spanSeconds = 7, noteWidth = defaultNoteWidth, keyboardHeight = 11, depth = 0;
@@ -70,7 +75,7 @@ struct ScorePreviewSettings {
     bool particles = false, accelerateFisheye = true;
     std::unordered_map<std::string, std::unordered_map<std::string, ScorePreviewInstrument>> instruments;
     std::unordered_set<std::string> mutedInstruments, soloInstruments;
-    std::unordered_set<std::string> chordTracks;
+    std::unordered_map<std::string, std::unordered_set<std::string>> chordTracks;
     std::string chordColor = "#F4F7FF";
     bool showChords = false;
     double outroFadeLength(double contentSeconds) const {
@@ -95,18 +100,34 @@ struct ScorePreviewScene {
         std::size_t group;
         bool chordTemperament;
         std::size_t chordTuning;
+        const Note *source; // Owned by the scene's immutable score.
+        double originBeat;
+        std::size_t bendLane, tuningLane;
+        std::uint64_t occurrence;
     };
     struct GroupNote {
         std::size_t index;
         double maxEnd;
     };
+    struct GroupSource {
+        std::size_t pattern, channel;
+    };
     std::shared_ptr<const Document> score;
     std::shared_ptr<const ScorePreviewSoundtrack> soundtrack;
     std::vector<std::vector<std::size_t>> patternInstruments;
+    std::vector<std::unordered_map<std::size_t, std::size_t>> instrumentNumbers;
     std::vector<std::unordered_map<std::size_t, std::size_t>> instrumentGroups;
     std::vector<std::vector<GroupNote>> groupNotes;
-    std::vector<std::size_t> groupChannels;
+    std::vector<GroupSource> groupSources;
     std::vector<std::string> chordTunings;
+    struct TuningLane {
+        std::size_t initial;
+        std::vector<std::pair<double,std::size_t>> changes; // Pattern-local beats, same clock as master pitch.
+    };
+    std::vector<ChordTuning> microTunings;
+    std::vector<TuningLane> tuningLanes;
+    std::vector<std::vector<const Pattern::MasterPitchEvent *>> bendLanes{{}};
+    TempoMap tempo;
     std::vector<NoteBar> notes;
     std::vector<double> maxEnds;
     double duration = 0;
@@ -132,24 +153,34 @@ struct ScorePreviewLayers {
 };
 
 std::array<gui::Rgba, 8> scorePreviewPalette(const ScorePreviewSettings &);
+std::span<const char *const> scorePreviewPresetNames();
 gui::Rgba scorePreviewInstrumentColor(std::size_t index, const ScorePreviewSettings &, std::string_view overrideColor = {});
 std::vector<std::size_t> scorePreviewPatternOrder(const ScorePreviewScene &, const ScorePreviewSettings &);
 std::vector<std::size_t> scorePreviewInstrumentOrder(const ScorePreviewScene &, const ScorePreviewSettings &, std::size_t pattern);
+std::string scorePreviewInstrumentName(const ScorePreviewScene &, std::size_t pattern, std::size_t channel);
 void applyScorePreviewPreset(ScorePreviewSettings &);
 std::shared_ptr<const gui::Texture> readScorePreviewBackdrop(const std::filesystem::path &);
 Document readScorePreviewMidi(const std::filesystem::path &file);
 std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document, const std::unordered_set<std::string> &excluded,
     const ScorePreviewSettings &, std::shared_ptr<const ScorePreviewSoundtrack> soundtrack = {});
 ScorePreviewLayers prepareScorePreviewLayers(const ScorePreviewScene &, const ScorePreviewSettings &);
+struct ScoreChordCache {
+    std::vector<ChordVoice> voices;
+    MicroChordResult result;
+    bool flats = false;
+    int namingEdo = 0;
+    double tolerance = -1.;
+};
 void drawScorePreview(gui::DrawList &, gui::Font &, gui::Rect, const ScorePreviewScene &, const ScorePreviewLayers &,
                       const ScorePreviewSettings &, double seconds, gui::Font *titleFont = nullptr,
                       std::span<const float> lens = {}, gui::Vec2 viewPan = {}, double midiOffset = 0.,
-                      gui::Font *chordFont = nullptr);
+                      gui::Font *chordFont = nullptr, ScoreChordCache *chordCache = nullptr,
+                      const ChordAnnotations *annotations = nullptr);
 struct ScorePreviewExportPlayback {
     std::atomic<double> position{0.}, duration{0.};
 };
 void exportScorePreview(const ScorePreviewScene &, const ScorePreviewSettings &,
                         const std::filesystem::path &base, const std::filesystem::path &output,
                         const std::atomic<bool> &cancel, std::atomic<float> &progress,
-                        ScorePreviewExportPlayback &, ExportOptions);
+                        ScorePreviewExportPlayback &, ExportOptions, const ChordAnnotations *annotations = nullptr);
 }

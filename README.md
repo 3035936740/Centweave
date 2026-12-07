@@ -2,7 +2,7 @@
   <img src="centweave-icon.svg" alt="Centweave logo" width="112" height="112">
 </p>
 
-<h1 align="center">Centweave · 音织</h1>
+<h1 align="center">Centweave</h1>
 
 <p align="center"><strong>A desktop digital audio workstation for microtonal composition</strong></p>
 

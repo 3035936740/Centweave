@@ -2685,7 +2685,7 @@ void AppShell::rollEditor(Rect area) {
     }
 
     // The focused roll owns its shortcuts even if the pointer is above its toolbar.
-    if(!g().isWindowFront("roll") || g().keyboardCaptured() || g().modalOpen() ||
+    if(!g().isWindowFront("roll") || g().keyboardCaptured() || g().modalOpen() || g().popupOpen() ||
        slicing || placing || dragging_ || selecting_ || velocityDragging_ || erasing_ || rangeDragging_ || rollRangeButton_>=0 ||
        markerCaptured || rollViewDrag_)return;
     auto selectedBounds=[&](const std::unordered_set<std::string> &selection) {
@@ -2744,6 +2744,7 @@ void AppShell::rollEditor(Rect area) {
         firstBeat_=std::max(0.f,center-width*.5f/beatWidth_);
     }
     if(g().key(Key::D, gui::ModCtrl, false))duplicateSelectedNotes();
+    const int timeDirection = int(g().key(Key::Right, gui::ModShift)) - int(g().key(Key::Left, gui::ModShift));
     int direction = 0;
     double cents = 100;
     bool tuningStep=false;
@@ -2753,12 +2754,36 @@ void AppShell::rollEditor(Rect area) {
     else if(g().key(Key::Down, gui::ModShift)) {direction = -1;tuningStep=true;}
     else if(g().key(Key::Up, gui::ModCtrl)) {direction = 1;cents = 1200;}
     else if(g().key(Key::Down, gui::ModCtrl)) {direction = -1;cents = 1200;}
-    if(direction) {
+    if(direction || timeDirection) {
         try {
             auto next = document_;
             auto &target=next.patterns[patternIndex_];
-            const auto selection=effectiveNoteSelection();
+            auto selection=effectiveNoteSelection();
+            if ((tuningStep || timeDirection) &&
+                std::ranges::none_of(target.notes, [&](const Note &note) {
+                    return note.channelId == channelId && selection.contains(note.id);
+                })) {
+                selection.clear();
+                for (const auto &note : target.notes)
+                    if (note.channelId == channelId) selection.insert(note.id);
+            }
             std::size_t count=0;
+            if (timeDirection && !selection.empty()) {
+                double first = 1000000., last = 0.;
+                for (const auto &note : target.notes) if (note.channelId == channelId && selection.contains(note.id)) {
+                    first = std::min(first, note.start.value());
+                    last = std::max(last, note.start.value() + note.duration.value());
+                }
+                const double gridBeat = timeDirection < 0 ? std::max(0., first - 1e-7) : first;
+                const double step = document_.pitchSnap && document_.timeSnap
+                    ? timeGridStep(meterAt(meterMarks, gridBeat)) : 1. / 480;
+                const double delta = std::clamp(timeDirection * step, -first, std::max(0., 1000000. - last));
+                if (delta) for (auto &note : target.notes) {
+                    if (note.channelId != channelId || !selection.contains(note.id)) continue;
+                    note.start = Beat::fromDouble(std::max(0., note.start.value() + delta));
+                    ++count;
+                }
+            }
             if(tuningStep && document_.pitchSnap && !g().alt()){
                 auto adjacent=[&](double hz, double beat) {
                     const auto *grid = snapGridAt(beat);
@@ -2788,7 +2813,7 @@ void AppShell::rollEditor(Rect area) {
                     note.pitch.exactRatio.reset();
                     ++count;
                 }
-            } else count=transposeNotes(target,selection,channelId,direction*cents,document_.referenceHz);
+            } else if (direction) count += transposeNotes(target,selection,channelId,direction*cents,document_.referenceHz);
             validate(next);
             if(count)document_.patterns[patternIndex_] = std::move(target);
         } catch(const std::exception &e) {status_ = e.what();}

@@ -21,6 +21,8 @@ namespace cw::gui {
 struct Font::Impl {
     struct Face {
         std::vector<unsigned char> data;
+        std::string path;
+        int index = 0;
         stbtt_fontinfo info{};
         int ascent = 0, descent = 0, minimumX = 0;
         float scale(int size) const {return stbtt_ScaleForMappingEmToPixels(&info, float(size));}
@@ -31,6 +33,24 @@ struct Font::Impl {
         if (preferred && (index = stbtt_FindGlyphIndex(&preferred->info, int(cp)))) return *preferred;
         index = stbtt_FindGlyphIndex(&base->info, int(cp));
         return *base;
+    }
+    struct GlyphSource {
+        const Face *face;
+        int index;
+        bool subscript = false;
+        float scale(int size) const {return face->scale(size) * (subscript ? .68f : 1.f);}
+    };
+    GlyphSource glyphSource(std::uint32_t cp) const {
+        int index = 0;
+        const auto *face = &forCodepoint(cp,index);
+        if (!index && ((cp >= 0x2080 && cp <= 0x2089) || cp == 0x208b)) {
+            // The bundled SC and JP faces lack Unicode subscripts. Prefer native glyphs when available.
+            const auto baselineChar = cp == 0x208b ? '-' : '0' + (cp-0x2080);
+            face = &forCodepoint(baselineChar,index);
+            if (index) return {face,index,true};
+        }
+        if (!index && cp != ' ') index = stbtt_FindGlyphIndex(&face->info,0x25a1);
+        return {face,index};
     }
     void clearCache() {glyphs.clear();advances.clear();bitmaps.clear();++revision;}
     static std::unique_ptr<Face> loadFace(const std::filesystem::path &, int);
@@ -54,6 +74,9 @@ std::unique_ptr<Font::Impl::Face> Font::Impl::loadFace(const std::filesystem::pa
     if(size <= 0 || size > 64 * 1024 * 1024)throw std::runtime_error("Interface font has an invalid size");
     file.seekg(0);
     auto face = std::make_unique<Face>();
+    const auto utf8 = path.u8string();
+    face->path.assign(reinterpret_cast<const char *>(utf8.data()), utf8.size());
+    face->index = index;
     face->data.resize(std::size_t(size));
     if (face->data.size() < 16 || !file.read(reinterpret_cast<char *>(face->data.data()), size))
         throw std::runtime_error("Interface font cannot be parsed");
@@ -79,6 +102,9 @@ void Font::setPreferredFace(const std::filesystem::path &path, int face) {
     impl_->clearCache();
 }
 bool Font::loaded() const {return bool(impl_->base);}
+std::string_view Font::sourcePath() const {return impl_->base ? std::string_view(impl_->base->path) : std::string_view{};}
+std::string_view Font::preferredPath() const {return impl_->preferred ? std::string_view(impl_->preferred->path) : std::string_view{};}
+int Font::preferredFaceIndex() const {return impl_->preferred ? impl_->preferred->index : 0;}
 std::uint64_t Font::revision() const {return impl_->revision;}
 void Font::setGamma(float gamma) {
     if(impl_->rasterPins)throw std::runtime_error("Cannot change font during raster pass");
@@ -93,10 +119,10 @@ const Glyph &Font::glyph(std::uint32_t cp, int size, int subpixel) {
     if(auto found = d.glyphs.find(key); found != d.glyphs.end())return found->second;
     // Bounded cache: a long session with many sizes rebuilds instead of growing forever.
     if(!d.rasterPins && d.bitmaps.size() > 8 * 1024 * 1024) {d.glyphs.clear();d.bitmaps.clear();}
-    int index = 0;
-    const auto &face = d.forCodepoint(cp, index);
-    if(!index && cp != ' ')index = stbtt_FindGlyphIndex(&face.info, 0x25a1);
-    const float s = face.scale(size), shift = (subpixel & 3) * .25f;
+    const auto source = d.glyphSource(cp);
+    const auto &face = *source.face;
+    const auto index = source.index;
+    const float s = source.scale(size), shift = (subpixel & 3) * .25f;
     int advance = 0, bearing = 0;
     stbtt_GetGlyphHMetrics(&face.info, index, &advance, &bearing);
     Glyph g;
@@ -104,7 +130,8 @@ const Glyph &Font::glyph(std::uint32_t cp, int size, int subpixel) {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     stbtt_GetGlyphBitmapBoxSubpixel(&face.info, index, s, s, shift, 0, &x0, &y0, &x1, &y1);
     if(x1 > x0 && y1 > y0 && cp != ' ') {
-        g.x0 = std::int16_t(x0);g.y0 = std::int16_t(y0);g.w = std::uint16_t(x1 - x0);g.h = std::uint16_t(y1 - y0);
+        g.x0 = std::int16_t(x0);g.y0 = std::int16_t(y0 + (source.subscript ? std::lround(size * .14f) : 0));
+        g.w = std::uint16_t(x1 - x0);g.h = std::uint16_t(y1 - y0);
         g.offset = std::uint32_t(d.bitmaps.size());
         d.bitmaps.resize(d.bitmaps.size() + std::size_t(g.w) * g.h);
         auto *out = d.bitmaps.data() + g.offset;
@@ -128,12 +155,10 @@ float Font::advance(std::uint32_t cp, int size) {
     if(!d.base)return size * .5f;
     const std::uint64_t key = std::uint64_t(cp) | std::uint64_t(size & 0xfff) << 32;
     if(auto found = d.advances.find(key); found != d.advances.end())return found->second;
-    int index = 0;
-    const auto &face = d.forCodepoint(cp, index);
-    if(!index && cp != ' ')index = stbtt_FindGlyphIndex(&face.info, 0x25a1);
+    const auto source = d.glyphSource(cp);
     int adv = 0, bearing = 0;
-    stbtt_GetGlyphHMetrics(&face.info, index, &adv, &bearing);
-    const float value = adv * face.scale(size);
+    stbtt_GetGlyphHMetrics(&source.face->info, source.index, &adv, &bearing);
+    const float value = adv * source.scale(size);
     if(d.advances.size() > 65536)d.advances.clear();
     d.advances.emplace(key, value);
     return value;

@@ -61,6 +61,12 @@ struct Input {
 enum WindowFlags : unsigned {
     WindowNone = 0, WindowNoResize = 1, WindowNoClose = 2, WindowNoMove = 4, WindowNoTitle = 8, WindowCanMaximize = 16
 };
+struct WindowTitleButton {
+    Icon icon;
+    std::string_view hint;
+    Rect bounds{};
+    bool clicked = false;
+};
 enum class Side : std::uint8_t {Below, Above, Right, Left, Cursor};
 enum class ButtonStyle : std::uint8_t {Normal, Accent, Flat, Danger, Tool, Tab};
 enum class KnobStyle : std::uint8_t {Unipolar, Bipolar};
@@ -216,7 +222,7 @@ class Gui {
     // ----- windows and popups
     // Floating window. rect is updated by dragging and resizing; returns false
     // when the window is closed (endWindow must still be called).
-    bool beginWindow(std::string_view key, std::string_view title, Rect &rect, bool *open = nullptr, unsigned flags = 0, Icon icon = Icon::None,Vec2 resizeMinimum={220,120});
+    bool beginWindow(std::string_view key, std::string_view title, Rect &rect, bool *open = nullptr, unsigned flags = 0, Icon icon = Icon::None,Vec2 resizeMinimum={220,120}, WindowTitleButton *titleButton = nullptr);
     void endWindow();
     Rect windowContent() const;
     void bringToFront(std::string_view key);
@@ -331,7 +337,8 @@ class Gui {
     bool placeControl(std::string_view key, Rect &rect) const;
     void layoutPopup(PopupState &p);
     bool clickAway(const Layer &layer) const;
-    void drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool *open, Rect &rect, Icon icon);
+    void drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool *open, Rect &rect, Icon icon,
+                         WindowTitleButton *titleButton = nullptr);
     struct LcdStyle { Rgba color; std::string_view caption; };
     struct LcdLayout {
         float x, y, height, digitWidth;

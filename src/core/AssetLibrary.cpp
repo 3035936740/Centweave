@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/AssetLibrary.h"
+#include "core/InstrumentNames.h"
 #include "core/Paths.h"
 #include <algorithm>
 #include <cctype>
@@ -18,6 +19,11 @@ bool isMidiFile(const std::filesystem::path &path) {
     auto extension = pathToUtf8(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) {return char(std::tolower(c));});
     return extension == ".mid" || extension == ".midi";
+}
+std::string instrumentAssetName(const std::filesystem::path &file) {
+    if (file.filename() == pathFromUtf8(Channel::defaultPianoAsset).filename()) return Channel::defaultPianoName;
+    if (file.filename() == "MuseScore_General.sf2") return "MuseScore General";
+    return pathToUtf8(file.stem());
 }
 std::vector<AssetEntry> listAssets(const std::filesystem::path &root) {
     std::vector<AssetEntry> entries;
@@ -61,7 +67,11 @@ std::size_t setAsset(Document &next, const std::filesystem::path &file,
     if(kind!="sf2")channel.sf2Tone={};
     channel.recordedTakes.reset();
     channel.pluginState.clear();channel.pluginOutputRoutes.clear();channel.pluginOutputIds.clear();channel.vst3OutputIdentities.clear();
-    channel.name = pathToUtf8(file.stem());
+    if (replace) channel.name = pathToUtf8(file.stem());
+    else {
+        const auto existing = std::span<const Channel>(next.channels).first(index);
+        channel.name = uniqueInstrumentName(existing, instrumentAssetName(file));
+    }
     channel.bank = 0;
     channel.preset = 0;
     channel.sampler.startSeconds = 0;

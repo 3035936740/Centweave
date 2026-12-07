@@ -243,6 +243,17 @@ void validate(const Document &d) {
         throw std::invalid_argument("Invalid project settings");
     if (d.channels.size() > 128 || d.patterns.empty())
         throw std::invalid_argument("Unsupported channel or pattern count");
+    if (d.chordAnnotations.size() > 65536) throw std::invalid_argument("Too many chord annotations");
+    std::string_view previousChord;
+    for (const auto &[key, annotation] : d.chordAnnotations) {
+        if (key <= previousChord || key.size() > 20 || key.find_first_not_of("0123456789") != key.npos ||
+            annotation.identity.size() > 128 || annotation.label.empty() || annotation.label.size() > 4096 ||
+            std::ranges::any_of(annotation.label, [](unsigned char c) {return c < 32;}))
+            throw std::invalid_argument("Invalid chord annotation");
+        if (annotation.native && parseNativeChord(annotation.label) != annotation.native)
+            throw std::invalid_argument("Invalid native chord annotation");
+        previousChord = key;
+    }
     if(d.rackGroups.size() > 256)throw std::invalid_argument("Too many channel filter groups.");
     std::unordered_set<std::string_view> rackGroups;
     for(const auto &group : d.rackGroups)

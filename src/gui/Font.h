@@ -23,6 +23,9 @@ class Font {
     Font &operator=(const Font &) = delete;
     void load(const std::filesystem::path &path);
     bool loaded() const;
+    std::string_view sourcePath() const;
+    std::string_view preferredPath() const;
+    int preferredFaceIndex() const;
     std::uint64_t revision() const;
     void setPreferredFace(const std::filesystem::path &path, int face = 0);
     // Subpixel bucket 0..3 selects a quarter-pixel horizontal phase.

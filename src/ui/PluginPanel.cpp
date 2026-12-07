@@ -6,6 +6,7 @@
 #include "plugins/PluginHost.h"
 #include "plugins/RemoteInstrument.h"
 #include "core/Paths.h"
+#include "core/InstrumentNames.h"
 #include "core/EffectAutomationTarget.h"
 #include <utility>
 #include "ui/AppShell.h"
@@ -334,7 +335,7 @@ std::string AppShell::insertScannedPlugin(const PluginImport &request) {
         if (document_.channels.size() >= 32) throw std::runtime_error("32 instrument channel limit");
         Channel channel;
         channel.id = newId();
-        channel.name = name;
+        channel.name = uniqueInstrumentName(document_.channels, name);
         channel.asset = asset;
         channel.kind = kind;
         channel.mixer = std::min(int(document_.channels.size() + 1), int(document_.mixer.size() - 1));
@@ -461,6 +462,8 @@ void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
         }
         ensurePluginPreview(std::move(initial));
         auto *plugin = isInstrument ? engine_.instrument(index) : engine_.effect(effect->bus, effect->slot);
+        if (plugin) plugin->setEditorAppearance(nativeEditorAppearance({isInstrument ? PresetTarget::Kind::Channel :
+                                                                        PresetTarget::Kind::PluginEffect, id}));
         const auto reply = plugin ? plugin->requestEditorOpen() : PluginEditorOpenResult::Failed;
         if (reply == PluginEditorOpenResult::Pending) openingPluginEditors_[id] = plugin;
         else if (reply == PluginEditorOpenResult::Failed ||

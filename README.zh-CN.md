@@ -2,7 +2,7 @@
   <img src="centweave-icon.svg" alt="Centweave 图标" width="112" height="112">
 </p>
 
-<h1 align="center">Centweave · 音织</h1>
+<h1 align="center">Centweave</h1>
 
 <p align="center"><strong>面向微分音作曲的桌面数字音频工作站</strong></p>
 

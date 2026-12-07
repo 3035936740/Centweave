@@ -41,6 +41,8 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::CustomScaleSave: return {true, false, {".cws"}, ".cws"};
     case FileDialogKind::InstrumentKeyLabelsOpen: return {false, false, {".cwkeys"}, {}};
     case FileDialogKind::InstrumentKeyLabelsSave: return {true, false, {".cwkeys"}, ".cwkeys"};
+    case FileDialogKind::PresetOpen: return {false, false, {".cwpreset"}, {}};
+    case FileDialogKind::PresetSave: return {true, false, {".cwpreset"}, ".cwpreset"};
     case FileDialogKind::ProjectOpen: return {false, false, {".cwv"}, {}};
     case FileDialogKind::ProjectSave: return {true, false, {".cwv"}, ".cwv"};
     case FileDialogKind::ExportFile: return {true, false, {".wav", ".flac", ".ogg", ".mp3", ".m4a", ".mid", ".midi"}, ".wav"};
@@ -95,6 +97,8 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::CustomScaleSave: return "Save custom scale...";
     case FileDialogKind::InstrumentKeyLabelsOpen: return "Load key labels...";
     case FileDialogKind::InstrumentKeyLabelsSave: return "Save key labels...";
+    case FileDialogKind::PresetOpen: return "Browse presets...";
+    case FileDialogKind::PresetSave: return "Save preset as...";
     case FileDialogKind::ProjectOpen: return "Open .cwv";
     case FileDialogKind::ProjectSave: return "Save as...";
     case FileDialogKind::ExportFile:
@@ -184,6 +188,7 @@ void AppShell::refreshFileDialog() {
 }
 void AppShell::fileDialogPanel() {
     if(!fileRequest_)return;
+    g().deferInputToModal(fileOverwrite_ ? "overwrite-file" : "file-dialog");
     auto complete = [&](const std::filesystem::path &path) {
         auto done = std::move(fileRequest_->done);
         fileRequest_.reset();fileOverwrite_.reset();fileName_.clear();

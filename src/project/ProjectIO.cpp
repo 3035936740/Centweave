@@ -110,6 +110,37 @@ void saveInstrumentKeyLabels(const std::map<int, InstrumentKeyLabel> &labels, co
 // Shared read/write policy. Large note projects exceed the old 16 MiB JSON
 // ceiling; enforce a finite archive and decompressed limit before allocation.
 static constexpr std::uint64_t projectSizeLimit=256ull*1024*1024;
+nlohmann::json loadPresetData(const std::filesystem::path &path) {
+    const auto size = std::filesystem::file_size(path);
+    if (size == 0 || size > projectSizeLimit) throw std::runtime_error("Invalid Centweave preset file.");
+    std::ifstream input(path, std::ios::binary);
+    std::string text(static_cast<std::size_t>(size), '\0');
+    if (!input.read(text.data(), std::streamsize(size))) throw std::runtime_error("Invalid Centweave preset file.");
+    auto saved = json::parse(text, nullptr, false);
+    if (!saved.is_object() || saved["format"] != "Centweave preset" || saved["version"] != 1 ||
+        !saved.contains("project") || !saved["project"].is_object() ||
+        !saved.contains("target") || !saved["target"].is_string())
+        throw std::runtime_error("Invalid Centweave preset file.");
+    return saved;
+}
+void savePresetData(const nlohmann::json &data, const std::filesystem::path &path) {
+    const auto text = data.dump();
+    constexpr auto error = "Cannot save the preset file.";
+    if (text.size() > projectSizeLimit) throw std::runtime_error(error);
+    auto temporary = path;
+    temporary += "." + newId() + ".tmp";
+    try {
+        std::ofstream output(temporary, std::ios::binary);
+        output.write(text.data(), std::streamsize(text.size()));
+        output.close();
+        if (!output) throw std::runtime_error(error);
+        replaceSavedFile(temporary, path, error);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw;
+    }
+}
 static json beatJson(Beat b) {
     return json{{"n", std::to_string(b.numerator)}, {"d", std::to_string(b.denominator)}};
 }
@@ -200,11 +231,13 @@ static constexpr int hiddenKeyPitchNameProjectVersion=76;
 static constexpr int notePanProjectVersion=77;
 static constexpr int reducedEqProjectVersion=78;
 static constexpr int markerTemperamentProjectVersion=79;
-static constexpr int newestProjectVersion=markerTemperamentProjectVersion;
+static constexpr int chordAnnotationProjectVersion=80;
+static constexpr int newestProjectVersion=chordAnnotationProjectVersion;
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if (!d.chordAnnotations.empty()) return chordAnnotationProjectVersion;
     if (std::ranges::any_of(d.markers, [](const Marker &marker) {return !marker.scaleTemperament.empty();}))
         return markerTemperamentProjectVersion;
     if (std::ranges::any_of(d.mixer, [](const MixerStrip &strip) {return strip.eqBandCount < defaultEqBands;}))
@@ -338,6 +371,18 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
     j["automation"] = json::array();
     if(!d.automationClipOrder.empty())j["automationClipOrder"]=d.automationClipOrder;
     if(!d.tempoAutomationName.empty())j["tempoAutomationName"]=d.tempoAutomationName;
+    if (!d.chordAnnotations.empty()) {
+        auto &saved = j["chordAnnotations"] = json::object();
+        for (const auto &[key, value] : d.chordAnnotations) {
+            saved[key] = {{"identity",value.identity},{"rootVoice",value.rootVoice},{"label",value.label}};
+            if (value.native) {
+                const auto &native = *value.native;
+                auto &shape = saved[key]["native"] = {{"root",native.root},{"rootCents",native.rootCents},
+                    {"globalCents",native.globalCents},{"continuous",native.continuous},{"voices",json::array()}};
+                for (const auto &voice : native.voices) shape["voices"].push_back({voice.degree,voice.cents});
+            }
+        }
+    }
     if(d.tempoAutomationColor)j["tempoAutomationColor"]=*d.tempoAutomationColor;
     if(d.tempoOutsideArrangement)j["tempoOutsideArrangement"]=true;
     if(!d.tempoAutomationEnabled)j["tempoAutomationEnabled"]=false;
@@ -661,6 +706,31 @@ Document parseProjectData(json j) {
         d.tempoAutomationEnabled=j.at("tempoAutomationEnabled").get<bool>();
     }
     d.tempoAutomationName=j.value("tempoAutomationName",std::string{});
+    if (j.contains("chordAnnotations")) {
+        const auto &saved = j.at("chordAnnotations");
+        if (version < chordAnnotationProjectVersion || !saved.is_object() || saved.size() > 65536)
+            throw std::runtime_error("Invalid chord annotations");
+        for (const auto &[key, entry] : saved.items()) {
+            if (!entry.at("rootVoice").is_number_unsigned()) throw std::runtime_error("Invalid chord root");
+            ChordAnnotation value{entry.at("identity").get<std::string>(),entry.at("label").get<std::string>(),
+                entry.at("rootVoice").get<std::uint64_t>()};
+            if (entry.contains("native")) {
+                const auto &shape = entry.at("native");
+                const auto &voices = shape.at("voices");
+                if (!voices.is_array() || voices.empty() || voices.size() > 2048) throw std::runtime_error("Invalid native chord");
+                auto &native = value.native.emplace();
+                native.root = shape.at("root").get<std::string>();
+                native.rootCents = shape.at("rootCents");
+                native.globalCents = shape.at("globalCents");
+                native.continuous = shape.at("continuous");
+                for (const auto &v : voices) {
+                    if (!v.is_array() || v.size()!=2 || !v[0].is_number_integer()) throw std::runtime_error("Invalid chord degree");
+                    native.voices.push_back({v[0].get<std::int64_t>(),v[1].get<double>()});
+                }
+            }
+            d.chordAnnotations.emplace_back(key,std::move(value));
+        }
+    }
     const auto readColor = [version](const json &rgb) {
         if(version < arrangementTrackProjectVersion || !rgb.is_number_integer() || rgb < 0 || rgb > 0xffffffu)
             throw std::runtime_error("Invalid arrangement color");

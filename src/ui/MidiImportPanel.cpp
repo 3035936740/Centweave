@@ -2,6 +2,7 @@
 #include "ui/AppShell.h"
 #include "core/ArrangementRows.h"
 #include "core/Paths.h"
+#include "core/InstrumentNames.h"
 #include "project/MidiImport.h"
 #include <cmath>
 
@@ -149,6 +150,7 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
             channel.id = newId();
             channel.name = trackName(track, trackIndex);
             if(count > 1)channel.name += " / " + std::to_string(midiChannel + 1);
+            channel.name = uniqueInstrumentName(next.channels, channel.name);
             channel.asset = bankAsset;
             channel.rackGroup = group;
             channel.bank = draft.source == 0 && midiChannel == 9 ? 128 : 0;

@@ -122,6 +122,8 @@ std::filesystem::path AppShell::defaultDialogDirectory(FileDialogKind kind) cons
     case FileDialogKind::AdditivePresetSave:
     case FileDialogKind::InstrumentKeyLabelsOpen:
     case FileDialogKind::InstrumentKeyLabelsSave:
+    case FileDialogKind::PresetOpen:
+    case FileDialogKind::PresetSave:
     case FileDialogKind::CustomScaleOpen:
     case FileDialogKind::CustomScaleSave:return storageDirectory(StorageLocation::Presets);
     case FileDialogKind::WorkspaceExtension:

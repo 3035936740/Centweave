@@ -1,11 +1,13 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "gui/Gui.h"
+#include "gui/MenuAppearance.h"
+#include "gui/WindowTitleLayout.h"
 #include <algorithm>
 #include <cstring>
 namespace cw::gui {
 namespace {
 constexpr Id noLayer = ~Id(0);
-constexpr float titleHeight = 22, popupPadding = 3, popupMaxHeight = 440;
+constexpr float titleHeight = windowTitle::height, popupPadding = menuPadding, popupMaxHeight = 440;
 constexpr int zModal = 1000000, zPopup = 2000000, zOverlay = 3000000;
 struct BubbleMotion {float x, size, speed, phase;};
 
@@ -324,7 +326,8 @@ bool Gui::dropTarget(const Rect &r, std::string_view type, std::string *payload,
 }
 
 // ---------------------------------------------------------------- windows
-void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool *open, Rect &rect, Icon icon) {
+void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool *open, Rect &rect, Icon icon,
+                          WindowTitleButton *titleButton) {
     auto &d = l.list;
     const auto &t = theme_;
     const bool front = [&] {
@@ -364,7 +367,8 @@ void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool
         } else d.stroke(rect, t.border);
     }
     if(flags & WindowNoTitle) {l.content = rect.shrink(1);return;}
-    const Rect bar{rect.x + 1, rect.y + 1, rect.w - 2, titleHeight};
+    const Rect bar{rect.x + windowTitle::frame, rect.y + windowTitle::frame,
+                   rect.w - 2 * windowTitle::frame, titleHeight};
     const auto titleTop = front ? t.titleActiveTop : t.titleTop;
     const auto titleBottom = front ? t.titleActiveBottom : t.titleBottom;
     d.gradient(bar, glass.blur > 0 ? withAlpha(titleTop, .78f) : titleTop,
@@ -372,12 +376,23 @@ void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool
     drawSkin(d, bar, t, SkinSurface::TitleBar);
     d.hline(bar.x, bar.right(), bar.bottom() - 1, t.border);
     d.hline(bar.x, bar.right(), bar.y, withAlpha(t.borderLight, front ? .45f : .25f));
-    float textX = bar.x + 8;
-    if(icon != Icon::None) {drawIcon(d, icon, {bar.x + 6, bar.y + 4, 14, 14}, front ? t.accent : t.textDim);textX += 18;}
+    float textX = bar.x + windowTitle::textInset;
+    if (titleButton) {
+        titleButton->bounds = {bar.x + windowTitle::menuX, bar.y + windowTitle::menuY,
+                               windowTitle::menuWidth, windowTitle::menuHeight};
+        const auto hit = behavior(id("title-button"), titleButton->bounds);
+        if (hit.hovered || hit.held) d.roundFill(titleButton->bounds, 2, t.panelLight);
+        drawIcon(d, titleButton->icon, titleButton->bounds.shrink(2), front ? t.titleText : t.textDim);
+        if (hit.hovered) hint(titleButton->hint);
+        titleButton->clicked = hit.clicked;
+        textX = bar.x + windowTitle::buttonTextInset;
+    }
+    if(icon != Icon::None) {drawIcon(d, icon, {textX - 2, bar.y + 4, 14, 14}, front ? t.accent : t.textDim);textX += 18;}
     float buttonsRight = bar.right() - 2;
     if(open && !(flags & WindowNoClose)) {
-        const Rect close{buttonsRight - 20, bar.y + 2, 18, 18};
-        buttonsRight -= 22;
+        const Rect close{bar.right() - windowTitle::closeRight - windowTitle::closeSize,
+                         bar.y + windowTitle::closeY, windowTitle::closeSize, windowTitle::closeSize};
+        buttonsRight = bar.right() - windowTitle::textRight + 4;
         const auto p = behavior(mixId(l.id, "close", 5), close);
         if(p.hovered)d.roundFill(close, 2, withAlpha(t.red, .85f));
         drawIcon(d, Icon::Close, close.shrink(4), p.hovered ? t.textBright : t.titleText);
@@ -387,7 +402,8 @@ void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool
     l.content = {rect.x + 1, bar.bottom(), rect.w - 2, rect.bottom() - bar.bottom() - 1};
     (void)flags;
 }
-bool Gui::beginWindow(std::string_view key, std::string_view title, Rect &rect, bool *open, unsigned flags, Icon icon,Vec2 resizeMinimum) {
+bool Gui::beginWindow(std::string_view key, std::string_view title, Rect &rect, bool *open, unsigned flags, Icon icon,Vec2 resizeMinimum,
+                      WindowTitleButton *titleButton) {
     const Id wid = id(key);
     auto &l = layer(wid, Layer::Window);
     stack_.push_back(&l);
@@ -444,7 +460,8 @@ bool Gui::beginWindow(std::string_view key, std::string_view title, Rect &rect, 
         }
     }
     if (!(flags & WindowNoMove) && !(flags & WindowNoTitle)) {
-        const Rect grab{rect.x, rect.y, rect.w - (open ? 24.f : 0.f), titleHeight + 1};
+        const float left = titleButton ? 24.f : 0.f;
+        const Rect grab{rect.x + left, rect.y, rect.w - left - (open ? 24.f : 0.f), titleHeight + 1};
         const auto p = behavior(moveId, grab);
         if(p.pressed) {l.grab = input_.mouse;l.startRect = rect;}
         if(active_ == moveId) {
@@ -455,7 +472,7 @@ bool Gui::beginWindow(std::string_view key, std::string_view title, Rect &rect, 
     }
     l.rect = rect;
     l.clipPushed = false;
-    drawWindowFrame(l, title, flags, open, rect, icon);
+    drawWindowFrame(l, title, flags, open, rect, icon, titleButton);
     if(!(flags & WindowNoResize)) {
         for(int k = 0; k < 3; ++k) {
             const float o = 4.f + k * 3.5f;

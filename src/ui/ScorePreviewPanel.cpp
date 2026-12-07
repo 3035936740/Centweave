@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
 
+#include "analysis/ChordDictionary.h"
 #include "core/Paths.h"
 #include <SDL3/SDL_misc.h>
 #include <algorithm>
@@ -126,11 +127,28 @@ void AppShell::pollScorePreviewLoad() {
                 scorePreviewSettings_.mutedInstruments.clear();
                 scorePreviewSettings_.soloInstruments.clear();
                 scorePreviewSettings_.chordTracks.clear();
+                scoreMidiChordAnnotations_.clear();
+            }
+            if (!scorePreviewSettings_.chordTracks.empty()) {
+                auto &tracks = scorePreviewSettings_.chordTracks;
+                decltype(scorePreviewSettings_.chordTracks) retained;
+                for (std::size_t i = 0; i < scene->score->patterns.size(); ++i) {
+                    const auto &pattern = scene->score->patterns[i];
+                    const auto selected = tracks.find(pattern.id);
+                    if (pattern.arrangementOnly || selected == tracks.end()) continue;
+                    for (const auto channel : scene->patternInstruments[i]) {
+                        const auto &id = scene->score->channels[channel].id;
+                        if (selected->second.contains(id)) retained[pattern.id].insert(id);
+                    }
+                }
+                tracks = std::move(retained);
             }
             if (load.currentProject) scorePreviewName_.clear();
             else if (!load.midi.empty()) scorePreviewName_ = pathToUtf8(load.midi.filename());
             scorePreviewMidi_ = std::move(midi);
             scorePreviewScene_ = std::move(scene);
+            scoreChordCache_ = {};
+            scoreChordEditKey_.clear();
             scorePreviewLayers_.reset();
             scorePreviewAudio_ = std::move(audio);
             scorePreviewPosition_ = std::min(load.position, scorePreviewDuration());
@@ -238,11 +256,12 @@ void AppShell::startScorePreviewExport(std::filesystem::path output) {
         exportMessage_.clear();
         scorePreviewError_.clear();
         exportFuture_ = std::async(std::launch::async, [this, source, project = std::move(project), excluded = scorePreviewExcluded_,
-                                                       settings, root = base_, output, options]() mutable {
+                                                       settings, midiNames = scoreMidiChordAnnotations_, root = base_, output, options]() mutable {
             try {
                 const auto scene = project ? makeScorePreview(std::move(*project), excluded, settings) : source;
                 if (scene->contentSeconds(settings.offset) <= 0) return std::string("Select a Pattern or open a MIDI file.");
-                exportScorePreview(*scene, settings, root, output, exportCancel_, exportProgress_, scorePreviewExportPlayback_, options);
+                exportScorePreview(*scene, settings, root, output, exportCancel_, exportProgress_, scorePreviewExportPlayback_, options,
+                                   project ? nullptr : &midiNames);
                 return std::string("Export completed.");
             } catch (const std::exception &error) {
                 return std::string(error.what());
@@ -328,6 +347,194 @@ void AppShell::scorePreviewExportPanel() {
     }
     ui.endModal();
     ui.requestRedraw(.1);
+}
+
+void AppShell::scoreChordAbout(Form &form) {
+    const auto label = L("About microtonal analysis");
+    if (form.gui().button(label, form.controlRow(22), ButtonStyle::Normal, true, label))
+        scoreChordAboutOpen_ = !scoreChordAboutOpen_;
+    if (!scoreChordAboutOpen_) return;
+    form.wrapped(L("Sounding intervals are matched against steps in the active EDO, degrees above each possible root, and documented just ratios. The bass is identified separately."));
+    form.wrapped(L("Chord families and ratios come from the Xenharmonic Wiki. Source spellings include Kite Giedraitis's Ups and Downs and William Lynch's 24-EDO notation."));
+    auto &ui = form.gui();
+    const auto link = [&](const char *label, const char *url) {
+        if (ui.selectable(label, form.row(20), false, true, Icon::Link) && !SDL_OpenURL(url))
+            ui.setClipboard(url);
+    };
+    link(L("Chord families and ratios"),"https://en.xen.wiki/w/List_of_31edo_chords");
+    link("Ups and Downs","https://en.xen.wiki/w/Ups_and_downs");
+    constexpr std::array<std::pair<const char *,const char *>,5> edoSources{{
+        {"19-EDO","https://en.xen.wiki/w/19edo_chord_names"},{"22-EDO","https://en.xen.wiki/w/22edo_chord_names"},
+        {"24-EDO","https://en.xen.wiki/w/24edo#Chord_types"},{"31-EDO","https://en.xen.wiki/w/31edo_chord_names"},
+        {"41-EDO","https://en.xen.wiki/w/41edo_chord_names"}}};
+    for (std::size_t i = 0; i < edoSources.size(); i += 3) {
+        const auto row = form.row(20);
+        const float step = row.w / 3.f;
+        for (std::size_t column = 0; column < 3 && i + column < edoSources.size(); ++column) {
+            const auto &[name, url] = edoSources[i + column];
+            const Rect cell{row.x + float(column) * step, row.y, step - 4, row.h};
+            if (ui.button(name, cell, ButtonStyle::Flat, true, url) && !SDL_OpenURL(url))
+                ui.setClipboard(url);
+        }
+    }
+    form.separator();
+    form.wrapped(L("Meantone, Pythagorean and circulating temperaments use the intervals at the sounding root. Scala supplies the scale degrees and period. KBM supplies the key mapping and reference frequency."));
+    link(L("Historical tunings · Kyle Gann"),"https://www.kylegann.com/histune.html");
+    link(L("Scala scale format"),"https://www.huygens-fokker.org/scala/scl_format.html");
+    link(L("Scala keyboard mappings"),"https://www.huygens-fokker.org/scala/help.htm");
+    form.spacing(4);
+    form.dim(L("Centweave uses n for a neutral third, h7 for a harmonic seventh, and I with a subscript for a scale degree. In Cnh7 both the neutral third and harmonic seventh must match."));
+}
+
+void AppShell::scoreChordDetails(Form &form, bool activeFrame) {
+    const auto label = L("Chord analysis details");
+    if (form.gui().button(label, form.controlRow(22), ButtonStyle::Normal, true, label))
+        scoreChordDetailsOpen_ = !scoreChordDetailsOpen_;
+    if (!scoreChordDetailsOpen_) return;
+    auto &look = scorePreviewSettings_;
+    form.number(L("Match tolerance"),look.chordTolerance,.1,30.,.5,"%.1f"," c",8.);
+    constexpr std::array profiles{0,24,31};
+    int profile = look.chordNamingEdo==24 ? 1 : look.chordNamingEdo==31 ? 2 : 0;
+    if (form.combo(L("Naming reference"),profile,{L("Current tuning"),"24-EDO · Lynch","31-EDO · Ups and Downs"}))
+        look.chordNamingEdo = profiles[profile];
+    const auto &result = scoreChordCache_.result;
+    if (!activeFrame || result.signature.empty()) {
+        form.dim(L("Move the playhead to sounding notes."));
+        return;
+    }
+    auto &annotations = scorePreviewMidi_ ? scoreMidiChordAnnotations_ : document_.chordAnnotations;
+    const auto found = chordAnnotationPosition(annotations,result.signature);
+    const std::optional<ChordAnnotation> saved = found != annotations.end() && found->first == result.signature ?
+        std::optional(found->second) : std::nullopt;
+    const auto store = [&](std::optional<ChordAnnotation> value) {
+        if (value == saved) return;
+        if (value && !saved && annotations.size() >= 65536) {
+            scoreChordEditError_ = L("Too many chord annotations");
+            return;
+        }
+        std::optional<Document> before;
+        if (!scorePreviewMidi_) before = document_;
+        const auto at = chordAnnotationPosition(annotations,result.signature);
+        if (at != annotations.end() && at->first == result.signature) {
+            if (value) at->second = std::move(*value);
+            else annotations.erase(at);
+        } else if (value) annotations.emplace(at,result.signature,std::move(*value));
+        if (before) changed(std::move(*before));
+        scoreChordEditKey_.clear();
+        scoreChordEditError_.clear();
+    };
+    const auto &voices = scoreChordCache_.voices;
+    if (scoreChordEditKey_ != result.signature) {
+        scoreChordEditKey_ = result.signature;
+        scoreChordDraft_ = saved ? saved->label : result.native;
+        scoreChordEditError_.clear();
+        const auto bass = std::ranges::min_element(voices,{},&ChordVoice::cents);
+        scoreChordManualRoot_ = int(bass-voices.begin());
+        if (!result.candidates.empty()) {
+            const auto root = std::ranges::find(voices,result.candidates.front().rootVoice,&ChordVoice::occurrence);
+            if (root != voices.end()) scoreChordManualRoot_ = int(root-voices.begin());
+        }
+    }
+    if (!result.candidates.empty()) {
+        const auto &first = result.candidates.front();
+        form.heading(result.candidates.size() > 1 ? L("Multiple readings") :
+                     first.maxError < .05 ? L("Exact match") : L("Close match"));
+        const auto *chosen = saved ? result.reading(*saved,voices) : nullptr;
+        if (form.beginCombo(L("Chord reading"), chosen ? chosen->symbol : saved ? saved->label : L("Automatic"),300)) {
+            if (form.option(L("Automatic"),!saved)) store(std::nullopt);
+            for (const auto &c : result.candidates) {
+                const auto label = c.symbol + " · " + std::string(c.name);
+                if (form.option(label,chosen==&c))
+                    store(ChordAnnotation{std::string(c.id),c.symbol,c.rootVoice});
+            }
+            form.endCombo();
+        }
+        for (const auto &c : result.candidates) {
+            std::string evidence = c.symbol + "  ";
+            for (std::size_t i=0; i<c.evidence.size(); ++i) {
+                if (i) evidence += " / ";
+                evidence += c.evidence[i];
+            }
+            form.wrapped(evidence);
+            std::string residuals = L("Voice residuals");
+            for (double error : c.residuals) residuals += "  " + chordCents(error,true);
+            form.dim(residuals);
+            const auto dict = microtonalChordDictionary();
+            const auto entry = std::ranges::find(dict,c.id,&ChordIdentity::id);
+            const auto root = std::ranges::find(voices,c.rootVoice,&ChordVoice::occurrence);
+            if (entry != dict.end() && root != voices.end()) {
+                const int edo = look.chordNamingEdo ? look.chordNamingEdo : root->tuning->edo;
+                std::string spellings;
+                for (const auto &alias : entry->aliases) {
+                    if (alias.edo && edo && alias.edo != edo) continue;
+                    if (!spellings.empty()) spellings += " / ";
+                    if (alias.edo) spellings += std::to_string(alias.edo) + " " + std::string(alias.profile) + "  ";
+                    spellings += chordRootLabel(*root,look.flatPitchNames,alias.suffix);
+                }
+                if (!spellings.empty()) form.dim(spellings);
+            }
+        }
+    } else {
+        form.dim(L("No dictionary match"));
+    }
+    form.wrapped(std::string(L("Intervals above bass")) + "  " + result.intervalsAboveBass);
+    if (const double shift = voices.front().globalCents; std::abs(shift) >= .005) {
+        const double reference = scorePreviewScene_->score->referenceHz;
+        form.wrapped(std::string(L("A4 reference automation")) + "  " +
+            describePitch(reference*std::exp2(shift/1200.),reference).frequency +
+            " (" + chordCents(shift,true) + ")");
+    }
+    if (result.missingMapping) form.dim(L("A sounding pitch has no mapped key. Its measured interval is shown."));
+    form.wrapped(result.native);
+    form.heading(L("Manual chord name"));
+    std::vector<std::string> roots;
+    roots.reserve(voices.size());
+    for (const auto &v : voices)
+        roots.push_back(chordRootLabel(v,look.flatPitchNames) + " · " + describePitch(
+            scorePreviewScene_->score->referenceHz*std::exp2(v.cents/1200.),scorePreviewScene_->score->referenceHz,
+            look.flatPitchNames).frequency);
+    form.combo(L("Chord root"),scoreChordManualRoot_,roots);
+    const auto &root = voices[std::size_t(scoreChordManualRoot_)];
+    form.textField(L("Find chord name"),scoreChordSearch_);
+    if (form.beginCombo(L("Chord dictionary"),L("Choose a name"),300)) {
+        bool any = false;
+        const int edo = look.chordNamingEdo ? look.chordNamingEdo : root.tuning->edo;
+        const auto matches = [&](std::string_view name) {
+            return std::ranges::search(name,scoreChordSearch_,[](unsigned char a,unsigned char b) {
+                return std::tolower(a)==std::tolower(b);
+            }).begin() != name.end();
+        };
+        for (const auto &entry : microtonalChordDictionary()) {
+            const std::string quality = entry.suffix ? entry.suffix : " · " + std::string(entry.name);
+            const std::string label = chordRootLabel(root,look.flatPitchNames,quality);
+            const bool alias = std::ranges::any_of(entry.aliases,[&](const auto &a) {
+                return (!a.edo || !edo || edo==a.edo) && (a.suffix == scoreChordSearch_ ||
+                    chordRootLabel(root,look.flatPitchNames,a.suffix)==scoreChordSearch_);
+            });
+            if (!scoreChordSearch_.empty() && !matches(entry.name) && !matches(entry.id) && label != scoreChordSearch_ && !alias) continue;
+            any = true;
+            if (form.option(std::string(entry.name) + "  " + label,saved && saved->identity==entry.id && saved->rootVoice==root.occurrence))
+                store(ChordAnnotation{std::string(entry.id),label,root.occurrence});
+        }
+        if (!any) form.gui().label(form.gui().menuRow(22),L("No matching names"));
+        form.endCombo();
+    }
+    form.textField(L("Custom label"),scoreChordDraft_);
+    if (form.button(L("Apply label"))) {
+        auto text = scoreChordDraft_;
+        const auto first = text.find_first_not_of(" \t");
+        if (first != text.npos) text = text.substr(first,text.find_last_not_of(" \t")-first+1);
+        const auto native = parseNativeChord(text);
+        const auto bracket = text.find('[');
+        const bool looksNative = bracket != text.npos && text.find_first_not_of("ABCDEFGb#+-.0123456789c \t−♭♯") >= bracket;
+        if (first==text.npos || text.size()>4096 || std::ranges::any_of(text,[](unsigned char c){return c<32;}))
+            scoreChordEditError_ = L("Enter a chord label (up to 4096 bytes).");
+        else if (looksNative && !native)
+            scoreChordEditError_ = L("Check the bracket, degree subscript and signed cents (for example I₁−35.08c).");
+        else store(ChordAnnotation{{},std::move(text),0,native});
+    }
+    if (saved && form.button(L("Restore automatic name"))) store(std::nullopt);
+    if (!scoreChordEditError_.empty()) form.warning(scoreChordEditError_);
 }
 
 void AppShell::scorePreviewPanel() {
@@ -613,7 +820,8 @@ void AppShell::scorePreviewPanel() {
         drawScorePreview(ui.dl(), ui.font(), canvas, *scorePreviewScene_, *scorePreviewLayers_, look,
                          displayPosition() - look.intro, overlayFont(look.showTitle, look.titleFont), {}, scorePreviewViewPan_,
                          scorePreviewExporting_ || soundtrack ? look.offset : 0.,
-                         overlayFont(look.showChords, look.chordFont));
+                         overlayFont(look.showChords, look.chordFont), &scoreChordCache_,
+                         scorePreviewMidi_ ? &scoreMidiChordAnnotations_ : &document_.chordAnnotations);
         ui.dl().stroke(canvas.grow(1), theme.border);
         ui.dl().stroke(canvas.grow(2), gui::withAlpha(theme.borderLight, .45f));
     } else {
@@ -767,8 +975,9 @@ void AppShell::scorePreviewPanel() {
                 };
                 audioToggle("M", mute, L("Mute preview audio for this instrument"), look.mutedInstruments);
                 audioToggle("S", solo, L("Solo preview audio for this instrument"), look.soloInstruments);
-                ui.label(row.rest(), channel.name, visible ? theme.text : theme.textDim);
-                if (ui.hoverable(row.rest())) ui.tooltip(channel.name);
+                const auto name = scorePreviewInstrumentName(*scene, i, index);
+                ui.label(row.rest(), name, visible ? theme.text : theme.textDim);
+                if (ui.hoverable(row.rest())) ui.tooltip(name);
                 dragLayer(row.rest(), {child.x, child.y, child.w, 28}, pattern.id, channel.id);
             }
         }
@@ -816,7 +1025,8 @@ void AppShell::scorePreviewPanel() {
         }
         const auto view = content.cutTop(34);
         const std::array estimates{
-            620.f + (look.showTitle ? 178.f : 0.f) + (scorePreviewAdvanced_ ? 100.f : 0.f) + (look.showChords ? 145.f : 0.f),
+            620.f + (look.showTitle ? 178.f : 0.f) + (scorePreviewAdvanced_ ? 100.f : 0.f) +
+                (look.showChords ? (look.chordMode == MicrotonalChordMode ? 240.f : 175.f) : 0.f),
             450.f, 500.f + (scorePreviewInfo_ ? 70.f : 0.f)};
         auto &scroll = scorePreviewStyleScroll_[std::size_t(scorePreviewTab_)];
         auto &height = scorePreviewOptionsHeight_[std::size_t(scorePreviewTab_)];
@@ -824,8 +1034,10 @@ void AppShell::scorePreviewPanel() {
         const auto origin = ui.beginScroll("score-settings", view, used, scroll);
         Form form(ui, {origin.x + 3, origin.y + 3, view.w - (used > view.h ? 16.f : 6.f), 10000}, view.w * .48f);
         if (scorePreviewTab_ == 0) {
-            const std::vector<std::string> presets{L("Default"), L("Neon Pulse"), L("Mystic Violet"),
-                L("Lo-Fi Tape"), L("Aurora Flow"), L("Minimal Mono")};
+            const auto presetNames = scorePreviewPresetNames();
+            std::vector<std::string> presets;
+            presets.reserve(presetNames.size());
+            for (const auto *name : presetNames) presets.emplace_back(L(name));
             if (form.combo(L("Preview preset"), look.preset, presets)) {
                 applyScorePreviewPreset(look);
                 scorePreviewLayers_.reset();
@@ -878,7 +1090,9 @@ void AppShell::scorePreviewPanel() {
             form.spacing(6);
             form.heading(L("Background"));
             form.textField(L("Background color"), look.background, "#000000");
-            if (form.button(L("Choose background image..."))) {
+            const auto imageRow = form.controlRow(22);
+            ui.label({form.area().x, imageRow.y, imageRow.x - form.area().x - 8, imageRow.h}, L("Background image"));
+            if (ui.button(L("Choose file..."), imageRow, ButtonStyle::Normal, true, L("Choose background image..."))) {
                 requestFile(FileDialogKind::OpenScoreBackdrop, [this](const auto &path) {
                     try {
                         scorePreviewSettings_.backdrop = readScorePreviewBackdrop(path);
@@ -886,7 +1100,8 @@ void AppShell::scorePreviewPanel() {
                     } catch (const std::exception &error) { scorePreviewError_ = L(error.what()); }
                 });
             }
-            if (look.backdrop && form.button(L("Remove background image"))) look.backdrop.reset();
+            if (look.backdrop && ui.button(L("Remove"), form.controlRow(22), ButtonStyle::Normal, true,
+                                           L("Remove background image"))) look.backdrop.reset();
             form.spacing(6);
             const std::vector<std::string> overlayPositions{L("Top left"), L("Top right"), L("Bottom left"), L("Bottom right"),
                 L("Top center"), L("Bottom center"), L("Middle left"), L("Middle right")};
@@ -908,32 +1123,61 @@ void AppShell::scorePreviewPanel() {
             form.checkbox(L("Show chords"), look.showChords);
             if (look.showChords) {
                 gui::Gui::Scope chordSettings(ui, "score-chord-settings");
-                const auto row = form.row(22);
-                const auto label = row.takeLeft(row.w * .43f);
-                ui.label(label, L("Chord tracks"));
-                const auto field = row.cutLeft(label.w);
-                const auto &tracks = look.chordTracks;
-                auto caption = tracks.empty() ? std::string(L("All tracks")) : std::to_string(tracks.size()) + " · " + L("Chord tracks");
-                if (scorePreviewScene_ && tracks.size() == 1)
-                    for (const auto &channel : scorePreviewScene_->score->channels)
-                        if (tracks.contains(channel.id)) caption = channel.name;
-                if (ui.beginCombo("chord-tracks", field, caption, 240, scorePreviewScene_ != nullptr)) {
+                form.combo(L("Analysis mode"),look.chordMode,{L("Traditional mode"),L("Microtonal analysis")});
+                auto &tracks = look.chordTracks;
+                const auto scene = scorePreviewScene_;
+                std::size_t selectedCount = 0;
+                for (const auto &entry : tracks) selectedCount += entry.second.size();
+                auto caption = selectedCount == 0 ? std::string(L("All tracks")) :
+                    std::to_string(selectedCount) + " · " + L("Chord tracks");
+                if (scene && selectedCount == 1) {
+                    const auto &patterns = scene->score->patterns;
+                    const auto &channels = scene->score->channels;
+                    const auto &[patternId, ids] = *tracks.begin();
+                    const auto pattern = std::ranges::find(patterns, patternId, &Pattern::id);
+                    const auto channel = std::ranges::find(channels, *ids.begin(), &Channel::id);
+                    if (pattern != patterns.end() && channel != channels.end())
+                        caption = pattern->name + " / " + scorePreviewInstrumentName(*scene,
+                            std::size_t(pattern - patterns.begin()), std::size_t(channel - channels.begin()));
+                }
+                form.pushDisabled(!scene);
+                if (form.beginCombo(L("Chord tracks"), caption, 240)) {
                     if (ui.selectable(L("All tracks"), ui.menuRow(22), tracks.empty())) {
-                        look.chordTracks.clear();
+                        tracks.clear();
                         ui.closePopup();
+                        ui.requestRedraw();
                     }
-                    for (const auto &channel : scorePreviewScene_->score->channels) {
-                        gui::Gui::Scope trackScope(ui, channel.id);
-                        if (ui.selectable(channel.name, ui.menuRow(22), tracks.contains(channel.id))) {
-                            if (!look.chordTracks.erase(channel.id)) look.chordTracks.insert(channel.id);
+                    for (const auto pattern : scorePreviewPatternOrder(*scene, look)) {
+                        const auto instruments = scorePreviewInstrumentOrder(*scene, look, pattern);
+                        if (instruments.empty()) continue;
+                        const auto &part = scene->score->patterns[pattern];
+                        gui::Gui::Scope patternScope(ui, part.id);
+                        ui.menuLabel(part.name);
+                        for (const auto channel : instruments) {
+                            const auto &id = scene->score->channels[channel].id;
+                            gui::Gui::Scope trackScope(ui, id);
+                            const auto found = tracks.find(part.id);
+                            const bool selected = found != tracks.end() && found->second.contains(id);
+                            if (ui.selectable(scorePreviewInstrumentName(*scene, pattern, channel), ui.menuRow(22).cutLeft(9), selected)) {
+                                if (selected) {
+                                    found->second.erase(id);
+                                    if (found->second.empty()) tracks.erase(found);
+                                } else tracks[part.id].insert(id);
+                                ui.requestRedraw();
+                            }
                         }
                     }
-                    ui.endCombo();
+                    form.endCombo();
                 }
+                form.popDisabled();
                 form.combo(L("Position"), look.chordPosition, overlayPositions);
                 form.textField(L("Chord color"), look.chordColor, "#F4F7FF");
                 form.integer(L("Chord size"), look.chordSize, 10, 180);
                 form.combo(L("Font"), look.chordFont, overlayFonts);
+                if (look.chordMode == MicrotonalChordMode) {
+                    scoreChordDetails(form,hasScore && !busy && displayPosition() >= look.intro);
+                    scoreChordAbout(form);
+                }
             }
         } else if (scorePreviewTab_ == 1) {
             const auto colorChoices = [&](const auto &colors) {

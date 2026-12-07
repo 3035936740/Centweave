@@ -198,6 +198,7 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
         else if(preference=="black-note-labels=off")showBlackNoteLabels_=false;
         else if(preference=="white-note-labels=on")showWhiteNoteLabels_=true;
         else if(preference=="white-note-labels=off")showWhiteNoteLabels_=false;
+        else if(preference=="show-preset-names=off")showPresetNames_=false;
         else if(preference.starts_with("playlist-picker-width="))playlistPickerWidth_.preferred=paneWidth(std::string_view(preference).substr(22));
         else if(preference.starts_with("roll-keyboard-width="))rollKeyboardWidth_.preferred=paneWidth(std::string_view(preference).substr(20));
         else if(preference=="midi-expression=on")midiExpressionInput_=true;
@@ -261,6 +262,7 @@ void AppShell::savePreferences() {
          << "keep-note-positions=" << (keepNotePositionsOnReferenceEdit_ ? "on" : "off") << "\n"
          << "black-note-labels=" << (showBlackNoteLabels_ ? "on" : "off") << "\n"
          << "white-note-labels=" << (showWhiteNoteLabels_ ? "on" : "off") << "\n"
+         << "show-preset-names=" << (showPresetNames_ ? "on" : "off") << "\n"
          << "playlist-picker-width=" << playlistPickerWidth_.preferred << "\n"
          << "roll-keyboard-width=" << rollKeyboardWidth_.preferred << "\n"
          << "cross-track-notes=" << (rollCrossTrackNotes_ ? "on" : "off") << "\n"
@@ -1165,6 +1167,7 @@ void AppShell::completeProjectAction() {
         batchDeleteDraft_.reset();
         rackPatternId_.clear();
         pendingPluginEditorId_.clear();
+        presetNames_.clear();
         pluginEditorIssueChannel_.clear();
         pluginEditorIssue_.clear();
         rollPlacement_.reset();
@@ -2025,6 +2028,7 @@ void AppShell::tick() {
     pollOpeningPluginEditors();
     pollPluginImports();
     pollPluginEditor();
+    pollNativePresetMenu();
 }
 void AppShell::draw(gui::Gui &gui) {
     g_ = &gui;
@@ -2080,6 +2084,7 @@ void AppShell::draw(gui::Gui &gui) {
         return;
     }
     if (scorePreviewExporting_) gui.deferInputToModal("score-preview-export");
+    else if (fileRequest_) gui.deferInputToModal(fileOverwrite_ ? "overwrite-file" : "file-dialog");
     // Snapshot the document only when this frame can edit it; idle frames stay cheap.
     const bool keyInput = g().hasKeyInput();
     bool frameSnapshot = playing_ || enginePreviewing_ || bool(recorder_) || bool(midiTake_) || bool(pluginTake_) || exportFuture_.valid() ||

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/AutomationEdit.h"
 #include "core/AssetLibrary.h"
+#include "core/InstrumentNames.h"
 #include "core/ArrangementRows.h"
 #include "core/Paths.h"
 #include "core/ChannelSolo.h"
@@ -260,7 +261,7 @@ void AppShell::importAudioClips(std::span<const std::filesystem::path> paths,dou
         const auto sample=SampleAsset::inspect(path);
         const auto row=next.channels.size();
         Channel channel;
-        channel.id=newId();channel.name=pathToUtf8(path.stem());channel.kind="sampler";
+        channel.id=newId();channel.name=uniqueInstrumentName(next.channels, pathToUtf8(path.stem()));channel.kind="sampler";
         channel.asset=pathToUtf8(std::filesystem::absolute(path));
         channel.mixer=std::min(int(row+1),int(next.mixer.size()-1));
         next.channels.push_back(std::move(channel));
@@ -1346,7 +1347,7 @@ void AppShell::playlistAudioPicker(Rect view,bool editable) {
                 renewPatternIds(clone);
                 clone.name+=std::string(" - ")+L("Copy");
                 instrument.id=newId();
-                instrument.name=clone.name;
+                instrument.name=uniqueInstrumentName(document_.channels, instrumentNameBase(channel.name));
                 instrument.solo=false;
                 keepPatternChannel(clone,channel.id);
                 retargetPattern(clone,instrument.id);
@@ -2886,6 +2887,60 @@ void AppShell::playlistEditor(Rect area, bool front) {
             const auto selected=[&](const Clip &clip) {
                 return playlistClipSelection_.empty()?clip.id==clipSelection_:playlistClipSelection_.contains(clip.id);
             };
+            const int shiftTime = int(g().key(Key::Right, gui::ModShift)) - int(g().key(Key::Left, gui::ModShift));
+            const int shiftRow = int(g().key(Key::Down, gui::ModShift)) - int(g().key(Key::Up, gui::ModShift));
+            if (shiftTime || shiftRow) {
+                const bool hasSelectedClip = std::ranges::any_of(document_.clips, selected);
+                const bool moveAll = !hasSelectedClip && !playlistAutomationSelection_;
+                const auto includesClip = [&](const Clip &clip) {
+                    return moveAll || (!playlistAutomationSelection_ && selected(clip));
+                };
+                const auto includesAutomation = [&](const AutomationPart &part) {
+                    return moveAll || (playlistAutomationSelection_ &&
+                        (part.lane ? *playlistAutomationSelection_ == part.lane->id : playlistAutomationSelection_->empty()));
+                };
+                double first = 1000000., last = 0.;
+                int top = Clip::maxRow, bottom = 0;
+                bool found = false;
+                const auto include = [&](double start, double end, int row) {
+                    first = std::min(first, start);
+                    last = std::max(last, end);
+                    top = std::min(top, row);
+                    bottom = std::max(bottom, row);
+                    found = true;
+                };
+                for (const auto &clip : document_.clips)
+                    if (includesClip(clip)) include(clip.start.value(), clip.start.value() + clip.length.value(), clip.row);
+                for (const auto &part : automationParts) if (includesAutomation(part))
+                    include(part.lane ? part.lane->points.front().at.value() : document_.tempo.front().at.value(),
+                            part.lane ? part.lane->points.back().at.value() : document_.tempo.back().at.value(), part.row);
+                if (found) try {
+                    const double gridBeat = shiftTime < 0 ? std::max(0., first - 1e-7) : first;
+                    const double step = document_.timeSnap ? timeGridStep(meterAt(document_, gridBeat)) : 1. / 480;
+                    const double delta = std::clamp(shiftTime * step, -first, std::max(0., 1000000. - last));
+                    const int rowDelta = std::clamp(shiftRow, -top, Clip::maxRow - bottom);
+                    if (delta || rowDelta) {
+                        auto next = document_;
+                        for (auto &clip : next.clips) if (includesClip(clip)) {
+                            if (delta) clip.start = Beat::fromDouble(std::max(0., clip.start.value() + delta));
+                            clip.row += rowDelta;
+                        }
+                        for (const auto &part : automationParts) if (includesAutomation(part)) {
+                            const int row = part.row + rowDelta;
+                            if (delta) {
+                                placeAutomationAsset(next, part.lane ? part.lane->id : std::string{}, row,
+                                    delta + (part.lane ? part.lane->points.front().at.value() : document_.tempo.front().at.value()));
+                            } else if (part.lane) {
+                                next.automation[std::size_t(part.lane - document_.automation.data())].arrangementRow = row;
+                            } else next.tempoAutomationRow = row;
+                        }
+                        validate(next);
+                        auto before = std::exchange(document_, std::move(next));
+                        changed(std::move(before));
+                        return;
+                    }
+                } catch (const std::exception &e) {status_ = L(e.what());}
+            }
             const auto collect=[&] {
                 std::vector<Clip> clips;
                 for(const auto &clip:document_.clips)if(selected(clip)){

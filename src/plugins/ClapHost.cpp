@@ -2138,6 +2138,8 @@ class ClapInstrument final : public IInstrument {
         stateRestoreFault_=false;
     }
     void hideEditor() override{if(guiCreated_ && gui_ && gui_->hide)gui_->hide(plugin_);editor_.hide();}
+    void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {editor_.setAppearance(appearance);}
+    PluginPresetAction takePresetMenuRequest() noexcept override{return editor_.takePresetMenuRequest();}
     std::string_view editorOpenError() const noexcept override{return editorFailure_;}
     bool showEditor() override {
         editorFailure_ = "";
@@ -2160,13 +2162,10 @@ class ClapInstrument final : public IInstrument {
                 (!preferredApi || !*preferredApi || std::strcmp(preferredApi, CLAP_WINDOW_API_WIN32) == 0);
         const bool canFloat = gui_->is_api_supported(plugin_, CLAP_WINDOW_API_WIN32, true);
         const bool useDefaultFloatingApi = preferFloating && (!preferredApi || !*preferredApi);
-        if (preferFloating && (canFloat || useDefaultFloatingApi) &&
-            showFloatingEditor(useDefaultFloatingApi ? "" : CLAP_WINDOW_API_WIN32))
-            return true;
         if (gui_->set_parent && gui_->is_api_supported(plugin_, CLAP_WINDOW_API_WIN32, false) && showEmbeddedEditor())
             return true;
-        if (canFloat && (!preferFloating || useDefaultFloatingApi) && showFloatingEditor(CLAP_WINDOW_API_WIN32))
-            return true;
+        if (useDefaultFloatingApi && showFloatingEditor("")) return true;
+        if (canFloat && showFloatingEditor(CLAP_WINDOW_API_WIN32)) return true;
         if (!*editorFailure_) editorFailed("The plugin does not support a Win32 CLAP GUI.");
         return false;
 #endif

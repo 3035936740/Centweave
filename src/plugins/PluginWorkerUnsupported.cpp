@@ -49,6 +49,8 @@ PluginEditorOpenResult PluginWorkerAudioClient::pollEditorOpen() noexcept {retur
 std::string_view PluginWorkerAudioClient::editorOpenError() const noexcept {return {};}
 void PluginWorkerAudioClient::cancelEditorOpen() noexcept {}
 bool PluginWorkerAudioClient::showEditor() {return false;}
+void PluginWorkerAudioClient::setEditorAppearance(const PluginEditorAppearance &) noexcept {}
+PluginPresetAction PluginWorkerAudioClient::takePresetMenuRequest() noexcept {return PluginPresetAction::None;}
 void PluginWorkerAudioClient::hideEditor() {}
 void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t){unavailable();}
 bool PluginWorkerAudioClient::popPluginEdit(PluginEditEvent &) {return false;}

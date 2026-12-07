@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <type_traits>
 namespace cw::worker {
-inline constexpr std::uint32_t protocolVersion=73; // Native per-note pan.
+inline constexpr std::uint32_t protocolVersion=77; // Shared Centweave preset-menu appearance.
 inline constexpr std::uint32_t activatedLatencySnapshot=2;
 inline constexpr std::int64_t unsetTransportSample=INT64_MIN;
 constexpr std::int64_t transportSampleAt(std::int64_t start,unsigned offset) noexcept {
@@ -114,6 +114,9 @@ struct Wire {
     // the HWND before the worker claims the request. Audio never reads this.
     alignas(4) EditorOpenState editorOpenState=EditorOpenState::Idle;
     std::uint64_t asyncEditorOwner=0;
+    alignas(4) std::uint32_t editorPresetMenu=0;
+    alignas(4) std::uint32_t editorAppearancePending=0;
+    PluginEditorAppearance editorAppearance{};
     std::array<char,256> editorOpenError{};
     std::uint32_t stateBytes=0,stateOffset=0,chunkBytes=0,initialState=0,restartSnapshot=0;
     std::uint32_t announcedRestartLatency=UINT32_MAX;

@@ -2666,6 +2666,8 @@ public:
         }
     }
     void hideEditor() override{editor_.hide();}
+    void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {editor_.setAppearance(appearance);}
+    PluginPresetAction takePresetMenuRequest() noexcept override{return editor_.takePresetMenuRequest();}
     bool showEditor() override {
         if(processMode_==kOffline)return false;
         if (!controller_)
