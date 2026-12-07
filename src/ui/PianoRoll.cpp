@@ -736,7 +736,8 @@ void AppShell::convertRollNoteTuning() {
             if (!source || source->id != marker->id) return {};
             const double cents = hzToCents(hz, reference) - change.rootCents;
             for (std::size_t degree = 0; degree < change.from.size(); ++degree) {
-                if ((source->scaleSnap || marker->scaleSnap) && !(change.scaleMask & (1u << degree))) continue;
+                if ((source->scaleSnap || source->scaleFold || marker->scaleSnap || marker->scaleFold) &&
+                    !(change.scaleMask & (1u << degree))) continue;
                 const double octave = std::round((cents - change.from[degree]) / 1200.);
                 if (std::abs(cents - change.from[degree] - octave * 1200.) < .01)
                     return reference * std::exp2((change.rootCents + octave * 1200. + change.to[degree]) / 1200.);
@@ -861,13 +862,15 @@ void AppShell::rollEditor(Rect area) {
         const auto *marker = snapMarkerAt(beat);
         return marker ? &*marker->scaleGrid : pitchGrid;
     };
+    std::optional<TuningSnapGrid> baseSnap;
+    std::vector<std::optional<TuningSnapGrid>> markerSnaps(snapMarkers.size());
+    const auto snapToPitchGrid = [&](double hz, const Marker *marker) {
+        auto &snap = marker ? markerSnaps[std::size_t(marker - snapMarkers.data())] : baseSnap;
+        if (!snap) snap.emplace(document_, marker ? &*marker->scaleGrid : pitchGrid);
+        return snap->nearest(hz);
+    };
     std::vector<const Marker *> scaleChanges;
     for(const auto &marker:marks)if(marker.type=="scale" && marker.scaleGrid)scaleChanges.push_back(&marker);
-    auto scaleAt=[&](double beat)->const Marker *{
-        const auto next=std::upper_bound(scaleChanges.begin(),scaleChanges.end(),beat,
-            [](double at,const Marker *marker){return at+1e-8<marker->at.value();});
-        return next==scaleChanges.begin()?nullptr:*std::prev(next);
-    };
     const std::string_view lanes[]{L("Velocity"), L("Volume"), L("Pitch bend"), L("Pan")};
     float automaticKeyboard = 70;
     for (auto label : lanes) automaticKeyboard = std::max(automaticKeyboard, std::ceil(g().font().measure(label, t.fontSize)) + 34.f);
@@ -1194,19 +1197,20 @@ void AppShell::rollEditor(Rect area) {
         return std::clamp(snapped,0.,end);
     };
     auto snapHz = [&](double hz,double beat) {
-        return document_.pitchSnap && !g().alt() ? tuningSnap(hz, document_, snapGridAt(beat)) : hz;
+        return document_.pitchSnap && !g().alt() ? snapToPitchGrid(hz, snapMarkerAt(beat)) : hz;
     };
     // ----- background rows and keyboard
     dl.fill(area, t.gridBg);
     dl.pushClip({area.x, grid.y, area.w, grid.h});
     const auto editBlack = gui::darken(t.blue, .25f);
+    std::vector<std::pair<float, Rgba>> basePitchLines;
     for(int key = int(std::floor(lowMidi_)); key <= int(std::ceil(highMidi_)); ++key) {
         const float bottom = yOf(document_.referenceHz * std::exp2((key - 69 - .5) / 12.0));
         const float top = yOf(document_.referenceHz * std::exp2((key - 69 + .5) / 12.0));
         const bool black = blackKey(key);
         const int pc = ((key % 12) + 12) % 12;
         dl.fill({grid.x, top, width, bottom - top}, black ? t.gridRowBlack : t.gridRowWhite);
-        if(!customPitchCells)dl.hline(grid.x, grid.right(), std::floor(bottom), pc == 0 ? t.gridOctave : t.gridStep);
+        if (!customPitchCells) basePitchLines.emplace_back(std::floor(bottom), pc == 0 ? t.gridOctave : t.gridStep);
         // Keyboard: white keys full width, black keys shortened, FL style.
         const bool down = soundingKeys.contains(key);
         const float keyHeight = bottom - top;
@@ -1267,23 +1271,40 @@ void AppShell::rollEditor(Rect area) {
             const auto boundary=(yOf(pitchDegrees[i-1])+yOf(pitchDegrees[i-2]))*.5f;
             pitchBoundaries.push_back(boundary);
             if(boundary>=grid.y && boundary<=grid.bottom())
-                dl.hline(grid.x,grid.right(),std::floor(boundary),t.gridTuning);
+                basePitchLines.emplace_back(std::floor(boundary), t.gridTuning);
         }
     }
     const double endBeat = firstBeat_ + width / beatWidth_;
     struct MarkerPitchCells {std::vector<double> degrees;std::vector<float> boundaries;};
-    std::vector<std::optional<MarkerPitchCells>> markerCells(snapMarkers.size());
-    const auto cellsForMarker = [&](std::size_t index) -> const MarkerPitchCells & {
-        auto &cells = markerCells[index];
-        if(!cells) {
-            cells.emplace();
-            cells->degrees = tuningGrid(document_, minHz, maxHz, &*snapMarkers[index].scaleGrid);
-            const auto &degrees = cells->degrees;
-            cells->boundaries.reserve(degrees.size());
-            for(std::size_t n = degrees.size(); n > 1; --n)
-                cells->boundaries.push_back((yOf(degrees[n - 1]) + yOf(degrees[n - 2])) * .5f);
+    const auto makePitchCells = [&](const PatternPitchGrid &pitch) {
+        MarkerPitchCells cells;
+        cells.degrees = tuningGrid(document_, minHz, maxHz, &pitch);
+        cells.boundaries.reserve(cells.degrees.size());
+        for (std::size_t n = cells.degrees.size(); n > 1; --n)
+            cells.boundaries.push_back((yOf(cells.degrees[n - 1]) + yOf(cells.degrees[n - 2])) * .5f);
+        return cells;
+    };
+    struct MarkerDisplayRows {
+        std::optional<PatternPitchGrid> grid;
+        std::optional<MarkerPitchCells> cells;
+    };
+    std::vector<MarkerDisplayRows> markerRows;
+    markerRows.reserve(snapMarkers.size());
+    for (const auto &marker : snapMarkers)
+        markerRows.push_back({marker.scaleFold ? marker.scaleGrid : markerChromaticGrid(marker), {}});
+    struct DisplayPitchRows {
+        const PatternPitchGrid *grid;
+        const MarkerPitchCells *cells = nullptr;
+    };
+    const auto displayRows = [&](const Marker *snapMarker) -> DisplayPitchRows {
+        if (snapMarker) {
+            auto &rows = markerRows[std::size_t(snapMarker - snapMarkers.data())];
+            if (rows.grid) {
+                if (!rows.cells) rows.cells.emplace(makePitchCells(*rows.grid));
+                return {&*rows.grid, &*rows.cells};
+            }
         }
-        return *cells;
+        return {pitchGrid};
     };
     const auto pitchCell = [&](double hz, const MarkerPitchCells *marker) {
         const auto &boundaries = marker ? marker->boundaries : pitchBoundaries;
@@ -1309,7 +1330,7 @@ void AppShell::rollEditor(Rect area) {
         return std::abs(hzToCents(hz, tuningSnap(hz, document_, activeGrid))) >= pitchTolerance;
     };
     const auto isOutsideNamedScale = [&](double hz, const Marker *marker) {
-        if (!marker || !marker->scaleSnap || !findMarkerScale(marker->scaleId)) return false;
+        if (!marker || (!marker->scaleSnap && !marker->scaleFold) || !findMarkerScale(marker->scaleId)) return false;
         if (!marker->scaleTemperament.empty()) {
             const auto temperament = markerTemperamentGrid(*marker);
             return std::abs(hzToCents(hz, tuningSnap(hz, document_, &temperament))) < pitchTolerance;
@@ -1326,25 +1347,29 @@ void AppShell::rollEditor(Rect area) {
         // Compare in cents and resolve a midpoint toward the lower pitch.
         return hzToCents(hz, lower) <= hzToCents(*upper, hz) + 1e-8 ? lower : *upper;
     };
-    struct ScaleRegion {const Marker *marker;std::vector<double> degrees;};
-    std::vector<ScaleRegion> visibleScales;
+    const auto drawBasePitchLines = [&](float left, float right) {
+        for (const auto &[y, color] : basePitchLines) dl.hline(left, right, y, color);
+    };
+    const double firstScaleBeat = scaleChanges.empty() ? endBeat :
+        std::min(endBeat, scaleChanges.front()->at.value());
+    if (firstScaleBeat > firstBeat_) drawBasePitchLines(grid.x, xOf(firstScaleBeat));
     for(std::size_t i=0;i<scaleChanges.size();++i){
         const auto *marker=scaleChanges[i];
         const double start=std::max(double(firstBeat_),marker->at.value());
         const double end=std::min(endBeat,i+1<scaleChanges.size()?scaleChanges[i+1]->at.value():endBeat);
         if(start>=end)continue;
-        auto degrees=tuningGrid(document_,minHz,maxHz,&*marker->scaleGrid);
-        std::sort(degrees.begin(),degrees.end());
+        const auto degrees = tuningGrid(document_, minHz, maxHz, &*marker->scaleGrid);
         const float left=xOf(start),right=xOf(end);
-        dl.fill({left,grid.y,right-left,grid.h},withAlpha(t.panelDark,.28f));
+        const Rect region{left, grid.y, right - left, grid.h};
+        dl.fill(region, withAlpha(t.panelDark, .28f));
         const auto drawHighlights = [&](double from, double to, const Marker *snapMarker) {
             const float x = xOf(from);
-            const float w = xOf(to) - x;
-            const auto color = withAlpha(t.accent, marker->scaleFold ? .22f : .12f);
+            const float edgeX = xOf(to);
+            const float w = edgeX - x;
+            const auto color = withAlpha(t.accent, .12f);
+            const auto [activeGrid, cells] = displayRows(snapMarker);
             if(document_.pitchSnap) {
-                const auto *cells = snapMarker ? &cellsForMarker(std::size_t(snapMarker - snapMarkers.data())) : nullptr;
                 const auto &snapDegrees = cells ? cells->degrees : pitchDegrees;
-                const auto *activeGrid = snapMarker ? &*snapMarker->scaleGrid : pitchGrid;
                 std::optional<std::pair<float, float>> previous;
                 for(const double degree : degrees) {
                     const auto cell = pitchCell(nearestPitchRow(degree, snapDegrees, activeGrid), cells);
@@ -1354,6 +1379,11 @@ void AppShell::rollEditor(Rect area) {
                     if(bottom > grid.y && top < grid.bottom())
                         dl.fill({x, top, w, bottom - top}, color);
                 }
+                if (cells) {
+                    for (const float boundary : cells->boundaries)
+                        if (boundary >= grid.y && boundary <= grid.bottom())
+                            dl.hline(x, edgeX, std::floor(boundary), t.gridTuning);
+                } else drawBasePitchLines(x, edgeX);
                 return;
             }
             for(std::size_t n=0;n<degrees.size();++n){
@@ -1364,6 +1394,7 @@ void AppShell::rollEditor(Rect area) {
                 const float half=std::clamp(std::min(center-top,bottom-center)*.75f,1.f,7.f);
                 dl.fill({x,center-half,w,half*2},color);
             }
+            drawBasePitchLines(x, edgeX);
         };
         double from = start;
         const auto *active = snapMarkerAt(from);
@@ -1375,26 +1406,7 @@ void AppShell::rollEditor(Rect area) {
             active = &snapMarker;
         }
         drawHighlights(from, end, active);
-        visibleScales.push_back({marker,std::move(degrees)});
     }
-    for(std::size_t i = 0; i < snapMarkers.size(); ++i) {
-        const double start = std::max(double(firstBeat_), snapMarkers[i].at.value());
-        const double end = std::min(endBeat, i + 1 < snapMarkers.size() ? snapMarkers[i + 1].at.value() : endBeat);
-        if(start >= end)continue;
-        for(const auto boundary : cellsForMarker(i).boundaries)
-            if(boundary >= grid.y && boundary <= grid.bottom())
-                dl.hline(xOf(start), xOf(end), std::floor(boundary), t.gridTuning);
-    }
-    auto noteVisible=[&](const Note &note,double hz,bool outsideViewport=false){
-        const auto *marker=scaleAt(note.start.value());
-        if(!marker || !marker->scaleFold)return true;
-        const auto region=std::ranges::find(visibleScales,marker,&ScaleRegion::marker);
-        if(outsideViewport || region==visibleScales.end()){
-            return std::abs(1200.*std::log2(hz/tuningSnap(hz,document_,&*marker->scaleGrid)))<.01;
-        }
-        const auto degree=std::lower_bound(region->degrees.begin(),region->degrees.end(),hz/std::exp2(.01/1200.));
-        return degree!=region->degrees.end() && std::abs(1200.*std::log2(hz/ *degree))<.01;
-    };
     // ----- time grid
     struct BarLabel {float x;int bar;};
     std::vector<BarLabel> bars;
@@ -1562,27 +1574,26 @@ void AppShell::rollEditor(Rect area) {
         const double noteHz = n.pitch.hz(document_.referenceHz);
         const float py = yOf(noteHz);
         const auto *marker = snapMarkerAt(n.start.value());
-        const auto *cells = marker ? &cellsForMarker(std::size_t(marker - snapMarkers.data())) : nullptr;
+        const auto [activeGrid, cells] = displayRows(marker);
         const bool ghost = n.channelId != channelId;
         const auto &degrees = cells ? cells->degrees : pitchDegrees;
-        const auto *activeGrid = marker ? &*marker->scaleGrid : pitchGrid;
-        const bool outsidePitchGrid = document_.pitchSnap && offPitchGrid(noteHz, degrees, activeGrid);
+        const bool outsidePitchGrid = document_.pitchSnap &&
+            std::abs(hzToCents(noteHz, snapToPitchGrid(noteHz, marker))) >= pitchTolerance;
         double rowHz = noteHz;
-        if (outsidePitchGrid && isOutsideNamedScale(noteHz, marker)) {
-            // Use the same semitone and accidental spelling as the visible pitch label.
+        if (outsidePitchGrid && marker && marker->scaleFold && isOutsideNamedScale(noteHz, marker)) {
+            // Keep the accidental on the natural key indicated by its spelling.
             const int key = int(std::floor(69 + 12 * std::log2(noteHz / document_.referenceHz) + .5 - 1e-10));
             if (blackKey(key)) {
                 const int natural = key + (flatNames_ ? 1 : -1);
                 rowHz = document_.referenceHz * std::exp2((natural - 69) / 12.);
             }
-        } else if (outsidePitchGrid) {
-            rowHz = nearestPitchRow(noteHz, degrees, activeGrid);
         }
+        if (document_.pitchSnap && offPitchGrid(rowHz, degrees, activeGrid))
+            rowHz = nearestPitchRow(rowHz, degrees, activeGrid);
         const auto [top, bottom] = document_.pitchSnap ? pitchCell(rowHz, cells) :
             std::pair{py - noteHalf, py + noteHalf};
         const bool outside = bottom < grid.y || top > grid.bottom();
         if(outside && (draft || ghost || !selectionBox))return;
-        if(!noteVisible(n, noteHz, outside))return;
         const float noteTop = document_.pitchSnap ? std::floor(top) + 1 : std::round(top);
         const float noteHeight = document_.pitchSnap ? std::max(2.f, std::floor(bottom) - noteTop) : std::round(noteHalf * 2);
         const Rect r{left, noteTop, std::max(3.f, right - left - 1), noteHeight};
@@ -1905,8 +1916,7 @@ void AppShell::rollEditor(Rect area) {
     if(curveLane) {
         if (curveSupported) for (const auto index : visibleNotes) {
             const auto &note = notes[index];
-            if (note.channelId != channelId || (hasLaneSelection && !inNoteSelection(note)) ||
-                (!hasLaneSelection && !noteVisible(note, note.pitch.hz(document_.referenceHz)))) continue;
+            if (note.channelId != channelId || (hasLaneSelection && !inNoteSelection(note))) continue;
             anyCurve = true;
             const double start = note.start.value(), length = note.duration.value();
             const double localBeat = firstBeat_ + (double(mouse.x) - grid.x) / beatWidth_ - start;
@@ -1967,7 +1977,6 @@ void AppShell::rollEditor(Rect area) {
         };
         for(const auto index:visibleNotes){
             const auto &note=notes[index];
-            if(!noteVisible(note,note.pitch.hz(document_.referenceHz)))continue;
             const bool mine=note.channelId==channelId;
             const bool selected=mine && inNoteSelection(note);
             if(selected && note.id==selected_)frontNote=&note;
@@ -2049,8 +2058,7 @@ void AppShell::rollEditor(Rect area) {
             for(const auto index:indices) {
                 auto &note=notes[index];
                 if(!sameNote(index) || note.channelId!=channelId ||
-                   (hasLaneSelection && !inNoteSelection(note)) ||
-                   !noteVisible(note,note.pitch.hz(document_.referenceHz)))continue;
+                   (hasLaneSelection && !inNoteSelection(note)))continue;
                 if (curveLane) {
                     const double start = note.start.value();
                     const auto low = Beat::fromDouble(std::clamp(first - start, 0., note.duration.value()));
@@ -2162,8 +2170,7 @@ void AppShell::rollEditor(Rect area) {
                 for (const auto i : rollTimeIndex_.query(first, last)) {
                     auto &note = notes[i];
                     if (i >= before->notes.size() || note.id != before->notes[i].id || note.channelId != channelId ||
-                        (hasLaneSelection && !inNoteSelection(note)) ||
-                        !noteVisible(note, note.pitch.hz(document_.referenceHz))) continue;
+                        (hasLaneSelection && !inNoteSelection(note))) continue;
                     const double start = note.start.value();
                     // Sample the latest position inside this tail, even if the stroke passes it between frames.
                     const double sample = std::clamp(beat, start, start + note.duration.value());
@@ -2326,10 +2333,7 @@ void AppShell::rollEditor(Rect area) {
         std::snprintf(detail, sizeof(detail), "%s  |  %.6f Hz  |  %.0f%%", text.name.c_str(), hz, n.velocity * 100);
         g().hint(detail);
         if (hitOffPitchGrid && !g().anyActive() && !g().down(1) && !g().down(2) && !g().popupOpen()) {
-            const auto *activeGrid = hitSnapMarker ? &*hitSnapMarker->scaleGrid : pitchGrid;
-            const auto &degrees = hitSnapMarker ?
-                cellsForMarker(std::size_t(hitSnapMarker - snapMarkers.data())).degrees : pitchDegrees;
-            const double nearestHz = nearestPitchRow(hz, degrees, activeGrid);
+            const double nearestHz = snapToPitchGrid(hz, hitSnapMarker);
             const auto degree = describePitch(nearestHz, document_.referenceHz, flatNames_);
             const bool outsideScale = isOutsideNamedScale(hz, hitSnapMarker);
             char offset[160];

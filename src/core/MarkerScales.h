@@ -133,4 +133,32 @@ inline PatternPitchGrid markerTemperamentGrid(const Marker &marker) {
     grid.scale.rootCents = (marker.scaleRoot - 9) * 100. + marker.scaleRootOffsetCents;
     return grid;
 }
+
+inline bool isFullTemperamentMarker(const Marker &marker) {
+    if (marker.scaleId != "tuning" || !marker.scaleGrid) return false;
+    const auto &scale = marker.scaleGrid->scale;
+    return scale.mode == "edo" || scale.mode == "just" ||
+        (scale.mode == "scala" && findHistoricalTemperament(scale.name));
+}
+
+inline std::optional<PatternPitchGrid> markerChromaticGrid(const Marker &marker) {
+    if (marker.type != "scale" || !marker.scaleGrid) return {};
+    if (isFullTemperamentMarker(marker)) return marker.scaleGrid;
+    if (findMarkerScale(marker.scaleId)) return markerTemperamentGrid(marker);
+    if (marker.scaleId != "tuning") return {};
+
+    const auto &scale = marker.scaleGrid->scale;
+    if (const int edo = presetChromaticEdo(scale)) {
+        PatternPitchGrid grid;
+        grid.edo = edo;
+        grid.scale.rootCents = scale.rootCents;
+        return grid;
+    }
+    return {};
+}
+
+inline std::optional<PatternPitchGrid> markerPitchSnapGrid(const Marker &marker) {
+    if (marker.type == "scale" && (marker.scaleSnap || marker.scaleFold)) return marker.scaleGrid;
+    return markerChromaticGrid(marker);
+}
 } // namespace cw

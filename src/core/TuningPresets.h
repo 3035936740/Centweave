@@ -1,12 +1,18 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/Model.h"
+#include <algorithm>
 #include <array>
 #include <iomanip>
 #include <locale>
 #include <sstream>
 namespace cw {
 struct TuningPreset { std::string family, name, description; TuningScale scale; };
+
+inline bool sameScaleForm(const TuningScale &scale, const TuningScale &form) {
+    return scale.mode == form.mode && scale.name == form.name && scale.intervals == form.intervals;
+}
+
 inline const std::vector<TuningPreset> &tuningPresets() {
     static const auto presets=[] {
         std::vector<TuningPreset> result;
@@ -90,5 +96,22 @@ inline const std::array<MaqamForms, 4> &maqamForms() {
                    {"scala", "Maqam Nahawand (Hijaz on 5)", {"200.0", "300.0", "500.0", "700.0", "800.0", "1100.0", "1200.0"}}},
     };
     return forms;
+}
+
+inline int presetChromaticEdo(const TuningScale &scale) {
+    if (scale.mode != "scala" || scale.keyboardMapping) return 0;
+    const auto &presets = tuningPresets();
+    const auto preset = std::ranges::find_if(presets, [&](const TuningPreset &candidate) {
+        return sameScaleForm(scale, candidate.scale);
+    });
+    if (preset != presets.end()) {
+        if (preset->family == "Arabic Jins" || preset->family == "Arabic Maqam") return 24;
+        if (preset->family == "Indian Thaat") return 12;
+        if (preset->family == "Turkish Makam") return 53;
+        return 0;
+    }
+    return std::ranges::any_of(maqamForms(), [&](const MaqamForms &forms) {
+        return sameScaleForm(scale, forms.alternate);
+    }) ? 24 : 0;
 }
 } // namespace cw

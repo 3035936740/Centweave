@@ -10,10 +10,6 @@
 #include <cstdio>
 
 namespace cw {
-inline bool sameScaleForm(const TuningScale &scale, const TuningScale &form) {
-    return scale.mode == form.mode && scale.name == form.name && scale.intervals == form.intervals;
-}
-
 inline void useTuningScale(TuningScale &target, TuningScale scale) {
     scale.rootCents = target.rootCents;
     target = std::move(scale);

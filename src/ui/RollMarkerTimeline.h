@@ -42,17 +42,17 @@ inline std::vector<Marker> rollMarkers(const Document &document, std::string_vie
     const auto [origin,local,limit]=rollArrangementWindow(chosen,cursor);
     std::vector<Marker> global,result;
     for(const auto &mark:document.markers){
-        if (pitchSnapOnly) {
-            if (mark.type != "scale" || !mark.scaleGrid) continue;
-            const auto &scale = mark.scaleGrid->scale;
-            const bool temperament = mark.scaleId == "tuning" &&
-                (scale.mode == "edo" || scale.mode == "just" ||
-                 (scale.mode == "scala" && findHistoricalTemperament(scale.name)));
-            if (!mark.scaleSnap && !findMarkerScale(mark.scaleId) && !temperament) continue;
+        if (mark.patternId.empty()) {
+            if (!mark.channelId.empty() && mark.channelId != channel) continue;
+        } else if (mark.patternId != pattern || mark.channelId != channel) {
+            continue;
         }
-        if(mark.patternId.empty()){
-            if(mark.channelId.empty() || mark.channelId==channel)global.push_back(mark);
-        }else if(mark.patternId==pattern && mark.channelId==channel)result.push_back(mark);
+        auto &target = mark.patternId.empty() ? global : result;
+        if (!pitchSnapOnly) {
+            target.push_back(mark);
+        } else if (auto grid = markerPitchSnapGrid(mark)) {
+            target.emplace_back(mark).scaleGrid = std::move(grid);
+        }
     }
     std::stable_sort(global.begin(),global.end(),[](const Marker &a,const Marker &b){
         if(a.at.value()!=b.at.value())return a.at.value()<b.at.value();
@@ -100,12 +100,7 @@ inline std::vector<Marker> rollPitchSnapMarkers(const Document &document, const 
                                                  std::string_view channel, std::string_view selectedClip,
                                                  double cursor) {
     if (!usesDefaultPitchSnapTuning(document, pattern.pitchGrid ? &*pattern.pitchGrid : nullptr)) return {};
-    auto markers = rollMarkers(document, pattern.id, channel, selectedClip, cursor, true);
-    for (auto &marker : markers) {
-        if (!marker.scaleSnap && findMarkerScale(marker.scaleId))
-            marker.scaleGrid = markerTemperamentGrid(marker);
-    }
-    return markers;
+    return rollMarkers(document, pattern.id, channel, selectedClip, cursor, true);
 }
 
 inline const Marker *rollPitchSnapMarkerAt(std::span<const Marker> markers, double beat) {

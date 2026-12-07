@@ -423,7 +423,10 @@ void AppShell::markerEditorPanel() {
                 tuningDegreeTable(form, grid.scale, grid.edo, document_.referenceHz, draft.scaleDegreeScroll, 124, language_);
             }
             form.dim(L("This marker guides the piano roll grid from here."));
-            form.checkbox(L("Use for pitch snap"), marker.scaleSnap, false);
+            if (isFullTemperamentMarker(marker))
+                form.dim(L("Default: snap to all pitches in this tuning."));
+            else
+                form.checkbox(L("Snap to scale"), marker.scaleSnap, false);
             form.checkbox(L("Fold to scale"), marker.scaleFold, false);
         }
         if(scopeChoice) {
