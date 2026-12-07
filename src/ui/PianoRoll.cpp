@@ -594,6 +594,7 @@ void AppShell::roll() {
         if(g().menuItem(L("White key note labels"), {}, showWhiteNoteLabels_))setShowNoteLabels(false,!showWhiteNoteLabels_);
         if(g().menuItem(L("Use flats"), {}, flatNames_))setFlatNames(!flatNames_);
         if(g().menuItem(L("Harmonics"), {}, harmonics_))harmonics_ = !harmonics_;
+        if(g().menuItem(L("Show note Hz only"), {}, frequency_))frequency_ = !frequency_;
         loadKeyLabels = g().menuItem(L("Load key labels..."), {}, false, true, Icon::FolderOpen);
         saveKeyLabels = g().menuItem(L("Save key labels..."), {}, false, !channel.keyLabels.empty(), Icon::Save);
         {
@@ -1540,6 +1541,7 @@ void AppShell::rollEditor(Rect area) {
     const auto noteLabelAt = [&](const Note &note, double hz) -> std::string_view {
         const auto key = keyForHz(hz);
         if (!showPitchLabel(key)) return {};
+        if (frequency_) return labels.get(hz, document_.referenceHz, flatNames_).frequency;
         const auto *source = &channel;
         if (note.channelId != channelId) {
             const auto found = std::ranges::find(document_.channels, note.channelId, &Channel::id);
@@ -1560,7 +1562,7 @@ void AppShell::rollEditor(Rect area) {
             }
         }
         const auto &label = labels.get(hz, document_.referenceHz, flatNames_);
-        return frequency_ ? label.frequency : label.name;
+        return label.name;
     };
     const gui::Vec2 erasePoint{
         std::clamp(mouse.x,grid.x,std::max(grid.x,grid.right()-1.f)),

@@ -335,7 +335,9 @@ void AppShell::mixerPanel() {
         // Pan knob.
         if (g().knob("pan", panControl, pan, -1, 1, 0, L("Pan"), gui::KnobStyle::Bipolar, "%.2f", true, canAutomate ? &automatePan : nullptr)) edited = true;
         // Fader and meter.
-        const float peak = std::max((playing_ || enginePreviewing_) ? engine_.busPeak(i) : 0.f, auditioning_ ? auditionEngine_.busPeak(i) : 0.f);
+        const float peak = std::max({(playing_ || enginePreviewing_) ? engine_.busPeak(i) : 0.f,
+            auditioning_ ? auditionEngine_.busPeak(i) : 0.f,
+            scorePreviewPlaying_ && scorePreviewAudio_ ? scorePreviewAudio_->engine.busPeak(i) : 0.f});
         g().meter({faderArea.right() - 10, faderArea.y + 9, 9, faderArea.h - 18}, peak, peak, true);
         double faderDb = gain > 0 ? std::max(-60., 20 * std::log10(gain)) : -60.;
         char hint[48];

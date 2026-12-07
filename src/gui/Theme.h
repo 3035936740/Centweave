@@ -3,7 +3,7 @@
 #include "gui/Canvas.h"
 #include <array>
 namespace cw::gui {
-enum class SkinSurface {Desktop, Panel, TitleBar, Toolbar, Arrangement, PianoRoll, Button, GlassDecoration, Count};
+enum class SkinSurface {Desktop, Panel, TitleBar, Toolbar, Arrangement, PianoRoll, Button, GlassDecoration, ScorePreview, Count};
 struct SkinTexture {
     std::shared_ptr<const Texture> image;
     float opacity = .3f;

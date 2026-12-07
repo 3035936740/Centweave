@@ -356,7 +356,7 @@ def skeuomorphism(source):
         "textures": {
             "desktop": surface("wood", .95, "cover"), "panel": surface("leather", .62, "cover"),
             "titleBar": surface("brushed", .40), "toolbar": surface("brushed", .42),
-            "button": surface("brass", .58),
+            "button": surface("brass", .58), "scorePreview": surface("leather", .24, "cover"),
         },
         "homepage": SKEUO_REFERENCE,
     }, {"wood": wood, "leather": leather, "brushed": brushed, "brass": brass, "cover": preview}, SKEUO_CREDITS
@@ -378,7 +378,7 @@ def frutiger_aero():
             "desktop": surface("sky", 1.0, "cover"), "panel": surface("glass", .66),
             "glassDecoration": surface("bubble", .90),
             "titleBar": surface("strip", .67), "toolbar": surface("strip", .44),
-            "button": surface("button", .72),
+            "button": surface("button", .72), "scorePreview": surface("glass", .44),
         },
         "homepage": AERO_REFERENCE,
     }, {"sky": sky, "glass": glass, "strip": strip, "button": button,

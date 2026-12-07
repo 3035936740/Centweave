@@ -6667,7 +6667,21 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             buses[0][2*i]=l;buses[0][2*i+1]=r;
         }
         busEffects_[0].limit(buses[0].data(),count);
-        std::copy_n(buses[0].data(),count*2,output+offset*2);
+        const bool mutedOutput = auditionOutputMuted_.load(std::memory_order_relaxed);
+        const auto fadeEnd = auditionFadeEnd_.load(std::memory_order_relaxed);
+        const auto fadeInFrames = auditionFadeIn_.load(std::memory_order_relaxed);
+        const auto fadeOutFrames = auditionFadeOut_.load(std::memory_order_relaxed);
+        if (mutedOutput || fadeInFrames || fadeOutFrames) {
+            for (int i = 0; i < count; ++i) {
+                const double sample = std::max(0., double(frame + i) - latency_);
+                const double fadeInGain = fadeInFrames ? sample / fadeInFrames : 1.;
+                const double fadeOutGain = fadeOutFrames ? (double(fadeEnd) - sample) / fadeOutFrames : 1.;
+                const float gain = mutedOutput ? 0.f :
+                    float(std::clamp(fadeInGain, 0., 1.) * std::clamp(fadeOutGain, 0., 1.));
+                output[2 * (offset + i)] = buses[0][2 * i] * gain;
+                output[2 * (offset + i) + 1] = buses[0][2 * i + 1] * gain;
+            }
+        } else std::copy_n(buses[0].data(),count*2,output+offset*2);
         if(mixerBusObserver_ && timeline)
             mixerBusObserver_->capture(position_+loopOffset_+offset,unsigned(count),std::span(buses).first(busCount_));
         for(int i=0;i<count;++i)peaks[0]=std::max({peaks[0],std::abs(buses[0][2*i]),std::abs(buses[0][2*i+1])});

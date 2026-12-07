@@ -543,6 +543,7 @@ void AppShell::reconcilePatternSelection(const Document &before) {
 }
 void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<ProgramRestartEdits> *restartEdits,
                     bool keepPreparedMidi) {
+    pauseScorePreview();
     liveBaseTempoDeadline_.reset();
     if(pendingProgramSelection_)pendingProgramSelection_->job->cancel();
     if (recorder_) { finishRecording(); return; }
@@ -566,6 +567,7 @@ void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<P
     keyboardOff();
     rollPreview_.reset();
     auditionEngine_.setMetronome(false);
+    auditionEngine_.setAuditionOutput();
     auditioning_ = false;
     auditionChannel_.clear();
     auditionChannelIndex_=0;
@@ -1002,6 +1004,7 @@ bool AppShell::prepareStoppedMainAudio(double rate,std::uint32_t bridgeFrames){
 }
 void AppShell::play(int countInBars,std::span<const ProgramRestartEdits> restartEdits) {
     if(projectAudioLoad_ || beginAddedAudioLoad())return;
+    pauseScorePreview();
     if (document_.channels.empty()) {status_ = L("Add an instrument track to play.");return;}
     if (latencyProbe_)
         throw std::runtime_error(L("Finish latency calibration first"));
@@ -1179,7 +1182,7 @@ void AppShell::completeProjectAction() {
         }
         nextRecordingLoopRange_.reset();nextRecordingLoopEditor_.reset();rangeDragging_=false;playlistRangeButton_=-1;
         history_ = History{};history_.setActionLimit(std::size_t(editHistoryLimit_));
-        browserScroll_[std::size_t(BrowserTab::History)]=0;mixBefore_.reset();mixEdited_ = false;editCommitted_ = true;
+        browserScroll_[std::size_t(BrowserTab::History)]=0;mixBefore_.reset();pointerEditBefore_.reset();mixEdited_ = false;editCommitted_ = true;
         if(auditionGraph_ && auditionGraph_->range)auditionEngine_.releasePrepared();
         preparedDocument_.reset();auditionGraph_.reset();clipSelection_.clear();rackPatternDeleteId_.clear();automationPoint_.clear();automationLaneId_.clear();tempoPoint_.clear();automationAll_=tempoAll_=false;
         automationGraphView_ = {};
@@ -2007,6 +2010,7 @@ void AppShell::tick() {
         auditioning_=false;auditionChannel_.clear();rollPreview_.reset();
     }
     if (auditioning_ && auditionEngine_.finished()) {
+        auditionEngine_.setAuditionOutput();
         if(rollPreview_){
             stop();
             status_=L("Roll preview finished.");
@@ -2075,11 +2079,12 @@ void AppShell::draw(gui::Gui &gui) {
         drawProjectAudioLoad();
         return;
     }
+    if (scorePreviewExporting_) gui.deferInputToModal("score-preview-export");
     // Snapshot the document only when this frame can edit it; idle frames stay cheap.
     const bool keyInput = g().hasKeyInput();
     bool frameSnapshot = playing_ || enginePreviewing_ || bool(recorder_) || bool(midiTake_) || bool(pluginTake_) || exportFuture_.valid() ||
                          g().anyActive() || dragging_ || clipDragging_ || rangeDragging_ || velocityDragging_ || automationDragging_ ||
-                         bool(mixBefore_) || g().hasInput();
+                         bool(mixBefore_) || bool(pointerEditBefore_) || g().hasInput();
     if((spectralMaskDragging_ || spectralMaskSelecting_) && !playing_ && !paused_ && !recorder_ && !midiTake_ && !pluginTake_ && !keyInput)frameSnapshot=false;
     const bool otherMouse = g().down(1) || g().down(2) || g().pressed(1) || g().pressed(2) || g().released(1) || g().released(2);
     // Roll wheel navigation changes projection only, not the document. Do not
@@ -2157,6 +2162,7 @@ void AppShell::draw(gui::Gui &gui) {
     tuningPanel();
     tempoPanel();
     tempoToolsPanels();
+    scorePreviewPanel();
     if (extensions_ && extensions_->active()) extensions_->drawPanels(gui);
     basicSettingsPanel();
     audioSettingsPanel();
@@ -2192,7 +2198,7 @@ void AppShell::draw(gui::Gui &gui) {
     customTimeGridPanel();
     projectGuardPanel();
     fileDialogPanel();
-    shortcuts();
+    if (!scorePreviewExporting_) shortcuts();
     if(markerDrag_ && (g().modalOpen() || !g().isActive(markerDrag_->widget) ||
         !(markerDrag_->roll ? rollWin_.open : playlistWin_.open)))cancelMarkerDrag();
     if(typingPianoKey_ != gui::Key::None && !typingPianoAvailable()) {
@@ -2210,7 +2216,18 @@ void AppShell::draw(gui::Gui &gui) {
     if (frameChanged) refreshSaveState();
     if (!dragging_ && !clipDragging_ && !rangeDragging_ && !velocityDragging_ &&
         !automationDragging_ && !wasDragging && !expressionBefore_) {
-        if (!midiTake_ && !recordingOpen_ && !g().keyboardCaptured() && !g().modalOpen()) {
+        const bool pointerHeld = !g().focusLost() && (g().down(0) || g().down(1) || g().down(2));
+        // Generic controls mutate their values each frame. Keep the first
+        // snapshot until the gesture ends, just like the dedicated note drags.
+        if (frameChanged && !mixEdited_ && pointerHeld && !pointerEditBefore_)
+            pointerEditBefore_.emplace(std::move(before));
+        if (pointerEditBefore_ && !pointerHeld) {
+            auto gestureBefore = std::move(*pointerEditBefore_);
+            pointerEditBefore_.reset();
+            changed(gestureBefore);
+            frameChanged = false;
+        }
+        if (!pointerEditBefore_ && !midiTake_ && !recordingOpen_ && !g().keyboardCaptured() && !g().modalOpen()) {
             if (g().key(gui::Key::Z, gui::ModCtrl)) {
                 restoreHistory(false);
                 frameChanged = false; // restoreHistory owns this edit and its dirty state.
@@ -2219,7 +2236,7 @@ void AppShell::draw(gui::Gui &gui) {
                 frameChanged = false;
             }
         }
-        if (frameChanged && !mixEdited_ && !editCommitted_)
+        if (frameChanged && !pointerEditBefore_ && !mixEdited_ && !editCommitted_)
             changed(before);
         if (mixEdited_){
             const auto result=tryApplyMixEdit(document_,mixBefore_,[&](const Document &value){engine_.updateMix(value);});
@@ -2246,7 +2263,7 @@ void AppShell::draw(gui::Gui &gui) {
     }
     // Platform drops use this frame's final layer geometry. Process them
     // after the frame's edit transaction so each import owns its undo entry.
-    if(!g().drops().empty()){
+    if(!scorePreviewExporting_ && !g().drops().empty()){
         dropFiles(g().drops());
         g().requestRedraw(0);
     }
@@ -2260,6 +2277,7 @@ void AppShell::draw(gui::Gui &gui) {
         extensions_->dispatch(gui);
     }
     if (extensions_) extensions_->advanceLoading(gui);
+    scorePreviewExportPanel();
     if (animating())
         g().requestRedraw(playing_ || rollPreview_ || recorder_ || midiTake_ ? 1. / 30 : .1);
 }

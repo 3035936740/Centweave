@@ -103,7 +103,10 @@ std::filesystem::path AppShell::defaultDialogDirectory(FileDialogKind kind) cons
     case FileDialogKind::ExportMp3:
     case FileDialogKind::ExportM4a:
     case FileDialogKind::ExportMidi:
+    case FileDialogKind::ExportScoreVideo:
     case FileDialogKind::SysExSave:return storageDirectory(StorageLocation::Exports);
+    case FileDialogKind::OpenScoreBackdrop:
+    case FileDialogKind::OpenScoreMidi:return storageDirectory(StorageLocation::Projects);
     case FileDialogKind::SpectralWav:return storageDirectory(StorageLocation::Media);
     case FileDialogKind::AudioFile:
     case FileDialogKind::AudioClip:

@@ -1,0 +1,1137 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "ui/AppShell.h"
+
+#include "core/Paths.h"
+#include <SDL3/SDL_misc.h>
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cctype>
+#include <cstdio>
+
+namespace cw {
+using gui::Rect;
+using gui::Icon;
+using gui::ButtonStyle;
+
+static ScorePreviewKeyboard scoreKeyboardStyle(const gui::Theme &t) {
+    return {t.keyWhite, t.keyBlack, t.keyWhiteDown, t.keyBlackDown, t.keyEdge};
+}
+
+double AppShell::ScorePreviewAudio::position() const {
+    return std::max(0., double(engine.position()) - engine.latencyFrames()) / rate;
+}
+
+double AppShell::ScorePreviewAudio::presentationPosition(double leadIn) const {
+    const auto remaining = device ? device->playbackLeadIn() : 0;
+    return leadIn + (remaining ? -double(remaining) / rate : position());
+}
+
+void AppShell::ScorePreviewAudio::seek(double seconds) {
+    if (device) {
+        device->holdPlayback(true);
+        if (device->running() && !device->stop()) throw std::runtime_error("Audio stop failed; check device connection.");
+    }
+    engine.seek(std::uint64_t(std::llround(seconds * rate)), openingFrames);
+    if (device) {
+        device->setPlaybackLeadIn(0);
+        device->start();
+    }
+}
+
+void AppShell::openScorePreview() {
+    if (!scorePreviewOpen_ && !scorePreviewLoad_) refreshScorePreview(true);
+    showPanel("score-preview", scorePreviewOpen_);
+}
+
+void AppShell::refreshScorePreview(bool currentProject, std::filesystem::path midi,
+                                   std::optional<std::filesystem::path> replacement) {
+    if (scorePreviewLoad_ || scorePreviewSeek_.valid()) return;
+    if (replacement && (!scorePreviewMidi_ || currentProject || !midi.empty())) return;
+    pauseScorePreview();
+    scorePreviewScrub_.reset();
+    scorePreviewError_.clear();
+    const bool resetSource = !midi.empty() || (currentProject && (!scorePreviewOpen_ || scorePreviewMidi_));
+    auto &load = scorePreviewLoad_.emplace();
+    load.midi = std::move(midi);
+    load.replacement = std::move(replacement);
+    if (!resetSource && !currentProject && (load.replacement || (scorePreviewScene_ && scorePreviewScene_->soundtrack)))
+        load.position = scorePreviewPosition_;
+    load.currentProject = currentProject;
+    load.resetSource = resetSource;
+    // Give the panel a frame to show the indicator before snapshotting the project.
+    load.startAfter = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    g().requestRedraw();
+}
+
+void AppShell::pollScorePreviewLoad() {
+    if (!scorePreviewLoad_) return;
+    auto &load = *scorePreviewLoad_;
+    try {
+        if (!load.work.valid() && std::chrono::steady_clock::now() >= load.startAfter) {
+            auto input = load.currentProject ? nullptr : scorePreviewMidi_;
+            if (load.midi.empty() && !input) input = std::make_shared<Document>(document_);
+            auto settings = scorePreviewSettings_;
+            auto excluded = scorePreviewExcluded_;
+            auto soundtrack = !load.resetSource && !load.currentProject && scorePreviewMidi_ && scorePreviewScene_
+                ? scorePreviewScene_->soundtrack : nullptr;
+            if (load.resetSource) {
+                excluded.clear();
+                settings.mutedInstruments.clear();
+                settings.soloInstruments.clear();
+            }
+            load.work = std::async(std::launch::async,
+                [input = std::move(input), midi = load.midi, keepMidi = !load.currentProject && bool(scorePreviewMidi_),
+                 replacement = load.replacement, soundtrack = std::move(soundtrack),
+                 position = load.position,
+                 settings = std::move(settings), excluded = std::move(excluded), root = base_,
+                 worker = pluginWorkerExecutable(true), deviceSettings = audioSettings_, headless = headlessAudio_]
+                () mutable -> ScorePreviewLoad::Result {
+                    if (!midi.empty()) input = std::make_shared<Document>(readScorePreviewMidi(midi));
+                    if (replacement) soundtrack = replacement->empty() ? nullptr :
+                        std::make_shared<ScorePreviewSoundtrack>(*replacement);
+                    auto scene = makeScorePreview(*input, excluded, settings, soundtrack);
+                    std::unique_ptr<ScorePreviewAudio> audio;
+                    const double content = scene->contentSeconds(settings.offset);
+                    if (content > 0) {
+                        audio = std::make_unique<ScorePreviewAudio>();
+                        audio->soundtrack = std::move(soundtrack);
+                        if (!headless) audio->device = std::make_unique<MiniaudioBackend>(audio->engine, deviceSettings);
+                        audio->rate = audio->device ? audio->device->sampleRate() : 48000;
+                        audio->openingFrames = audio->device ? audio->device->playbackServiceFrames() : deviceSettings.bufferFrames;
+                        const auto bridge = audio->device ? audio->device->pluginBridgeFrames() : 512;
+                        // Isolated plugin instances keep native UI-thread initialization out of this worker.
+                        if (audio->soundtrack) {
+                            const auto backing = audio->soundtrack->playbackDocument(scene->contentSeconds(scorePreviewMaxMidiOffset));
+                            audio->engine.prepare(backing, root, audio->rate, false, worker, bridge);
+                        } else audio->engine.prepare(*scene->score, root, audio->rate, false, worker, bridge);
+                        audio->engine.setLoop(false);
+                        audio->engine.setMetronome(false);
+                        audio->seek(std::clamp(position - settings.intro, 0., content));
+                    }
+                    return {keepMidi || !midi.empty() ? std::move(input) : nullptr, std::move(scene), std::move(audio)};
+                });
+        }
+        if (load.work.valid() && load.work.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            auto [midi, scene, audio] = load.work.get();
+            if (load.resetSource) {
+                scorePreviewExcluded_.clear();
+                scorePreviewExpanded_.clear();
+                scorePreviewLayerDrag_.reset();
+                scorePreviewTreeScroll_ = 0;
+                scorePreviewViewPan_ = {};
+                scorePreviewSettings_.patternOrder.clear();
+                scorePreviewSettings_.instrumentOrder.clear();
+                scorePreviewSettings_.instruments.clear();
+                scorePreviewSettings_.mutedInstruments.clear();
+                scorePreviewSettings_.soloInstruments.clear();
+                scorePreviewSettings_.chordTracks.clear();
+            }
+            if (load.currentProject) scorePreviewName_.clear();
+            else if (!load.midi.empty()) scorePreviewName_ = pathToUtf8(load.midi.filename());
+            scorePreviewMidi_ = std::move(midi);
+            scorePreviewScene_ = std::move(scene);
+            scorePreviewLayers_.reset();
+            scorePreviewAudio_ = std::move(audio);
+            scorePreviewPosition_ = std::min(load.position, scorePreviewDuration());
+            scorePreviewLoad_.reset();
+        }
+    } catch (const std::exception &error) {
+        scorePreviewError_ = L(error.what());
+        scorePreviewLoad_.reset();
+    }
+    if (scorePreviewLoad_) g().requestRedraw(1. / 30.);
+}
+
+double AppShell::scorePreviewDuration() const {
+    const auto content = scorePreviewScene_ ? scorePreviewScene_->contentSeconds(scorePreviewSettings_.offset) : 0.;
+    return content > 0 ? scorePreviewSettings_.intro + content : 0.;
+}
+
+void AppShell::updateScorePreviewOutput() {
+    const auto &look = scorePreviewSettings_;
+    const double content = scorePreviewScene_->contentSeconds(look.offset);
+    scorePreviewAudio_->engine.setAuditionOutput(scorePreviewMuted_, content,
+        look.volumeFadeIn ? scorePreviewAudioFadeIn : 0., look.outroFadeLength(content));
+}
+
+void AppShell::pauseScorePreview() {
+    scorePreviewStartAfterSeek_ = false;
+    if (!std::exchange(scorePreviewPlaying_, false) || !scorePreviewAudio_) return;
+    auto &audio = *scorePreviewAudio_;
+    if (audio.device) audio.device->holdPlayback(true);
+    scorePreviewPosition_ = std::clamp(audio.presentationPosition(scorePreviewSettings_.intro), 0., scorePreviewDuration());
+}
+
+void AppShell::startPreparedScorePreview() {
+    if (!scorePreviewAudio_ || !scorePreviewOpen_ || recordingOwnsTimeline() || recordingOpen_ ||
+        latencyProbe_ || projectAudioLoad_ || exportFuture_.valid()) return;
+    if (playing_ || enginePreviewing_ || auditioning_ || midiTake_ || recorder_) stop();
+    auto &audio = *scorePreviewAudio_;
+    updateScorePreviewOutput();
+    if (audio.device) {
+        const auto leadIn = std::max(0., scorePreviewSettings_.intro - scorePreviewPosition_);
+        audio.device->setPlaybackLeadIn(std::uint32_t(std::llround(leadIn * audio.rate)));
+        audio.device->holdPlayback(false);
+    }
+    scorePreviewPlaying_ = true;
+    scorePreviewError_.clear();
+}
+
+void AppShell::playScorePreview(double seconds) {
+    if (scorePreviewLoad_ || scorePreviewSeek_.valid() || !scorePreviewScene_ ||
+        scorePreviewDuration() <= 0 || recordingOwnsTimeline() || recordingOpen_ ||
+        latencyProbe_ || projectAudioLoad_ || exportFuture_.valid()) return;
+    if (!scorePreviewAudio_) {
+        refreshScorePreview();
+        return;
+    }
+    const bool resumePosition = std::abs(scorePreviewPosition_ - seconds) <= .001;
+    scorePreviewPosition_ = seconds;
+    const double audioSeconds = std::max(0., seconds - scorePreviewSettings_.intro);
+    const double drift = resumePosition && audioSeconds > 0 ? scorePreviewAudio_->openingFrames / scorePreviewAudio_->rate : .001;
+    if (std::abs(scorePreviewAudio_->position() - audioSeconds) <= drift && !scorePreviewAudio_->engine.finished()) {
+        startPreparedScorePreview();
+        return;
+    }
+    scorePreviewSeek_ = std::async(std::launch::async,
+        [audio = std::move(scorePreviewAudio_), audioSeconds]() mutable {
+            audio->seek(audioSeconds);
+            return std::move(audio);
+        });
+    scorePreviewStartAfterSeek_ = true;
+    g().requestRedraw();
+}
+
+void AppShell::startScorePreviewExport(std::filesystem::path output) {
+    if (scorePreviewLoad_ || exportFuture_.valid() || recordingOpen_ || recordingOwnsTimeline() || projectAudioLoad_) return;
+    try {
+        if (output.extension().empty()) output += ".mp4";
+        auto ext = pathToUtf8(output.extension());
+        std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (ext != ".mp4") throw std::invalid_argument("Choose an MP4 filename.");
+        pauseScorePreview();
+        if (scorePreviewDuration() <= 0) return;
+        std::optional<Document> project;
+        if (!scorePreviewMidi_) {
+            capturePluginStates();
+            project = document_;
+        }
+        const auto source = scorePreviewScene_;
+        auto settings = scorePreviewSettings_;
+        settings.keys = scoreKeyboardStyle(g().theme());
+        settings.flatPitchNames = flatNames_;
+        settings.width &= ~1;
+        settings.height &= ~1;
+        ExportOptions options;
+        options.workerExecutable = pluginWorkerExecutable();
+        options.mainThreadTasks = &pluginMainTasks_;
+        options.progress = &scorePreviewAudioExportProgress_;
+        exportOutput_ = output;
+        exportProgress_ = 0;
+        scorePreviewAudioExportProgress_ = 0;
+        scorePreviewExportPlayback_.position = 0.;
+        scorePreviewExportPlayback_.duration = 0.;
+        exportCancel_ = false;
+        exportMasteringReport_ = {};
+        exportMidiReport_ = {};
+        exportMessage_.clear();
+        scorePreviewError_.clear();
+        exportFuture_ = std::async(std::launch::async, [this, source, project = std::move(project), excluded = scorePreviewExcluded_,
+                                                       settings, root = base_, output, options]() mutable {
+            try {
+                const auto scene = project ? makeScorePreview(std::move(*project), excluded, settings) : source;
+                if (scene->contentSeconds(settings.offset) <= 0) return std::string("Select a Pattern or open a MIDI file.");
+                exportScorePreview(*scene, settings, root, output, exportCancel_, exportProgress_, scorePreviewExportPlayback_, options);
+                return std::string("Export completed.");
+            } catch (const std::exception &error) {
+                return std::string(error.what());
+            }
+        });
+        scorePreviewExporting_ = exportRenderActive_ = true;
+        exportMidiActive_ = false;
+        status_ = "Exporting MP4...";
+        g().requestRedraw();
+    } catch (const std::exception &error) {
+        scorePreviewError_ = L(error.what());
+    }
+}
+
+namespace {
+constexpr double minScorePitchZoom = .275, maxScorePitchZoom = 6.;
+constexpr double minScoreTimeSpan = .5, maxScoreTimeSpan = 48.;
+
+void scoreToolbar(gui::Gui &ui, Rect area) {
+    const auto &theme = ui.theme();
+    ui.dl().gradient(area, theme.toolbarTop, theme.toolbarBottom);
+    gui::drawSkin(ui.dl(), area, theme, gui::SkinSurface::Toolbar);
+    ui.dl().hline(area.x, area.right(), area.bottom() - 1, theme.toolbarLine);
+}
+
+std::string scoreTime(double seconds) {
+    char text[20];
+    const auto total = int(std::clamp(seconds, 0., 359999.));
+    std::snprintf(text, sizeof(text), "%d:%02d", total / 60, total % 60);
+    return text;
+}
+
+std::optional<double> parseScoreTime(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    text = text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+    double elapsed = 0.;
+    for (int part = 0; part < 3; ++part) {
+        const auto colon = text.find(':');
+        const auto field = text.substr(0, colon);
+        if (field.empty() || field.front() < '0' || field.front() > '9') return {};
+        if (colon == std::string_view::npos) {
+            double seconds = 0.;
+            const auto end = field.data() + field.size();
+            const auto [ptr, error] = std::from_chars(field.data(), end, seconds, std::chars_format::fixed);
+            const double total = elapsed + seconds;
+            if (error == std::errc{} && ptr == end && (part == 0 || seconds < 60.) && std::isfinite(total))
+                return total;
+            return {};
+        }
+        unsigned value = 0;
+        const auto end = field.data() + field.size();
+        const auto [ptr, error] = std::from_chars(field.data(), end, value);
+        if (error != std::errc{} || ptr != end || (part > 0 && value >= 60)) return {};
+        elapsed = (elapsed + value) * 60.;
+        text.remove_prefix(colon + 1);
+    }
+    return {};
+}
+}
+
+void AppShell::scorePreviewExportPanel() {
+    if (!scorePreviewExporting_) return;
+    auto &ui = g();
+    ui.deferInputToModal("score-preview-export");
+    if (ui.beginModal("score-preview-export", L("Exporting MP4..."), 432, 154)) {
+        const auto &theme = ui.theme();
+        const auto body = ui.windowContent().shrink(14, 10);
+        const auto videoProgress = exportProgress_.load(std::memory_order_relaxed);
+        const auto audioProgress = scorePreviewAudioExportProgress_.load(std::memory_order_relaxed);
+        const float progress = std::max(videoProgress, scorePreviewAudioProgressShare * audioProgress);
+        const bool cancelling = exportCancel_.load(std::memory_order_relaxed);
+        const auto stage = L(cancelling ? "Cancelling export..." :
+            videoProgress >= .97f ? "Finishing MP4..." :
+            videoProgress > 0.f ? "Encoding video..." : "Rendering audio...");
+        ui.label(body.takeTop(19), pathToUtf8(exportOutput_.filename()), theme.textDim, theme.smallFont);
+        ui.label(body.cutTop(23).takeTop(20), stage, theme.text, theme.fontSize);
+        ui.progress(body.cutTop(48).takeTop(18), progress, std::to_string(int(progress * 100.f)) + "%");
+        if (ui.button(L("Cancel export"), body.cutTop(79).takeTop(26).takeRight(126),
+                      ButtonStyle::Danger, !cancelling) ||
+            (!cancelling && ui.key(gui::Key::Escape, gui::ModNone, false)))
+            exportCancel_ = true;
+    }
+    ui.endModal();
+    ui.requestRedraw(.1);
+}
+
+void AppShell::scorePreviewPanel() {
+    pollScorePreviewLoad();
+    if (scorePreviewSeek_.valid()) {
+        if (scorePreviewSeek_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const bool resume = std::exchange(scorePreviewStartAfterSeek_, false);
+            try {
+                scorePreviewAudio_ = scorePreviewSeek_.get();
+                if (resume) startPreparedScorePreview();
+            } catch (const std::exception &error) { scorePreviewError_ = L(error.what()); }
+        } else g().requestRedraw(1. / 30.);
+    }
+    if (!scorePreviewOpen_) {
+        scorePreviewLayerDrag_.reset();
+        scorePreviewViewDragging_ = false;
+        pauseScorePreview();
+        scorePreviewAudio_.reset();
+        if (scorePreviewScene_ && scorePreviewScene_->soundtrack) scorePreviewScene_.reset();
+        scorePreviewScrub_.reset();
+        scorePreviewArrowResume_.reset();
+        return;
+    }
+    auto &ui = g();
+    const auto &theme = ui.theme();
+    auto &window = dialogRect("score-preview", std::min(1270.f, ui.width() - 24),
+                              std::min(750.f, ui.height() - 70));
+    if (!ui.beginWindow("score-preview", L("Score Preview"), window, &scorePreviewOpen_,
+                        gui::WindowCanMaximize, Icon::Monitor, {690, 410})) {
+        ui.endWindow();
+        if (!scorePreviewOpen_) pauseScorePreview();
+        return;
+    }
+    auto &look = scorePreviewSettings_;
+    look.keys = scoreKeyboardStyle(theme);
+    look.flatPitchNames = flatNames_;
+    const auto scalePitch = [&](double factor) {
+        look.pitchZoom = std::clamp(look.pitchZoom * factor, minScorePitchZoom, maxScorePitchZoom);
+    };
+    const auto scaleTime = [&](double factor) {
+        look.spanSeconds = std::clamp(look.spanSeconds / factor, minScoreTimeSpan, maxScoreTimeSpan);
+    };
+    const bool busy = scorePreviewLoad_ || scorePreviewSeek_.valid() || exportFuture_.valid() || recordingOwnsTimeline() || recordingOpen_ || latencyProbe_ || projectAudioLoad_;
+    const double duration = scorePreviewDuration();
+    const bool hasScore = duration > 0;
+    const auto *soundtrack = scorePreviewScene_ ? scorePreviewScene_->soundtrack.get() : nullptr;
+    const auto play = [&](double seconds) {
+        try { playScorePreview(seconds); }
+        catch (const std::exception &error) { scorePreviewError_ = L(error.what()); }
+    };
+    if (scorePreviewPlaying_ && scorePreviewAudio_) {
+        auto &audio = *scorePreviewAudio_;
+        audio.engine.mainThreadTick();
+        scorePreviewPosition_ = std::clamp(audio.presentationPosition(look.intro), 0., duration);
+        if (audio.engine.takePluginProcessingError()) {
+            scorePreviewError_ = L(audio.engine.processingErrorReason().c_str());
+            pauseScorePreview();
+        } else if (audio.engine.finished() || scorePreviewPosition_ >= duration) {
+            pauseScorePreview();
+            scorePreviewPosition_ = duration;
+            if (scorePreviewLoop_ && !busy) play(0);
+        } else {
+            updateScorePreviewOutput();
+            ui.requestRedraw(1. / 60.);
+        }
+    }
+    const bool arrowSeekEnabled = hasScore && !busy && !scorePreviewScrub_ && ui.isWindowFront("score-preview") &&
+        !ui.keyboardCaptured() && !ui.popupOpen() && !ui.modalOpen() && !ui.focusLost();
+    if (arrowSeekEnabled) {
+        const int step = ui.key(gui::Key::Left) ? -1 : ui.key(gui::Key::Right) ? 1 : 0;
+        if (step) {
+            if (!scorePreviewArrowResume_) {
+                scorePreviewArrowResume_ = scorePreviewPlaying_;
+                pauseScorePreview();
+            }
+            const TempoMap tempo(*scorePreviewScene_->score);
+            const double audioSeconds = scorePreviewPosition_ - look.intro;
+            const double firstBeatSeconds = tempo.secondsAt(1.);
+            const double beat = audioSeconds < 0 ? audioSeconds / firstBeatSeconds : tempo.beatAt(audioSeconds);
+            const double next = beat + step;
+            const double target = std::clamp(look.intro + (next < 0 ? next * firstBeatSeconds : tempo.secondsAt(next)),
+                                             0., duration);
+            scorePreviewPosition_ = target;
+        }
+    }
+    if (scorePreviewArrowResume_ &&
+        (!arrowSeekEnabled || (!ui.keyHeld(gui::Key::Left) && !ui.keyHeld(gui::Key::Right)))) {
+        const bool resume = *std::exchange(scorePreviewArrowResume_, std::nullopt);
+        if (resume && arrowSeekEnabled && scorePreviewPosition_ < duration)
+            play(scorePreviewPosition_);
+    }
+    const double exportDuration = scorePreviewExportPlayback_.duration.load(std::memory_order_relaxed);
+    const double exportPosition = scorePreviewExportPlayback_.position.load(std::memory_order_relaxed);
+    const double displayDuration = scorePreviewExporting_ && scorePreviewScene_ ?
+        (exportDuration > 0. ? exportDuration : scorePreviewScene_->exportSeconds(look)) : duration;
+    const auto displayPosition = [&] {
+        return scorePreviewExporting_ ? exportPosition : scorePreviewScrub_.value_or(scorePreviewPosition_);
+    };
+    const auto togglePlayback = [&] {
+        if (scorePreviewPlaying_) pauseScorePreview();
+        else if (hasScore && !busy) play(scorePreviewPosition_ >= duration ? 0. : scorePreviewPosition_);
+    };
+    const Rect area = ui.windowContent();
+    const Rect toolbar = area.takeTop(46);
+    const Rect body = area.cutTop(46).cutBottom(76).shrink(8);
+    const bool wide = body.w >= 970;
+    const auto treeVisible = [&] {
+        return scorePreviewShowTree_ && (wide || !scorePreviewShowInspector_ || scorePreviewPreferTree_);
+    };
+    const auto inspectorVisible = [&] {
+        return scorePreviewShowInspector_ && (wide || !scorePreviewShowTree_ || !scorePreviewPreferTree_);
+    };
+    scoreToolbar(ui, toolbar);
+    gui::Row actions(toolbar.shrink(10, 8), 6);
+    const bool iconToolbar = area.w < 630;
+    const auto sourceButton = [&](const char *key, const char *label, Icon icon, float width, bool on, bool enabled,
+                                  const char *hint = nullptr) {
+        const auto box = actions.next(iconToolbar ? 32.f : width);
+        if (hint && ui.hoverable(box)) ui.tooltip(L(hint));
+        if (iconToolbar) return ui.iconButton(key, icon, box, on, hint ? "" : L(label), enabled);
+        return ui.button(L(label), box, on && enabled ? ButtonStyle::Accent : ButtonStyle::Normal, enabled);
+    };
+    if (sourceButton("score-source-project", "Current project", Icon::Playlist, 105, !scorePreviewMidi_, !busy)) {
+        refreshScorePreview(true);
+    }
+    if (sourceButton("score-source-midi", "Open MIDI...", Icon::Midi, 100, bool(scorePreviewMidi_), !busy)) {
+        requestFile(FileDialogKind::OpenScoreMidi, [this](const auto &path) { refreshScorePreview(false, path); });
+    }
+    if (sourceButton("score-source-audio", "Replace audio...", Icon::AudioFile, 110, soundtrack != nullptr,
+                     scorePreviewMidi_ && !busy, "Use an audio file for MIDI preview and video export.")) {
+        requestFile(FileDialogKind::AudioClip, [this](const auto &path) { refreshScorePreview(false, {}, path); });
+    }
+    if (soundtrack && ui.iconButton("score-restore-midi-audio", Icon::Undo, actions.next(28), false,
+                                    L("Restore MIDI audio"), !busy)) {
+        refreshScorePreview(false, {}, std::filesystem::path{});
+    }
+    const auto exportButton = actions.fromRight(iconToolbar ? 32.f : 121.f);
+    if (iconToolbar ? ui.iconButton("score-video-export", Icon::Export, exportButton, false, L("Export MP4..."), hasScore && !busy) :
+        ui.button(L("Export MP4..."), exportButton, hasScore && !busy ? ButtonStyle::Accent : ButtonStyle::Normal, hasScore && !busy)) {
+        requestFile(FileDialogKind::ExportScoreVideo,
+            [this](const auto &path) { startScorePreviewExport(path); });
+    }
+    const auto about = actions.fromRight(30);
+    if (ui.iconButton("score-about-button", Icon::Info, about, false, L("About Score Preview"), !busy))
+        ui.openPopup("score-about");
+    if (ui.beginPopup("score-about", about, 338, 132)) {
+        const auto card = ui.popupContent().shrink(12, 9);
+        ui.label(card.takeTop(23), L("About Score Preview"), theme.textBright, theme.titleFont);
+        ui.label(card.cutTop(26).takeTop(20), "Centweave " CW_APP_VERSION " · MIT", theme.textDim);
+        ui.label(card.cutTop(52).takeTop(21), L("Design reference"), theme.text);
+        if (ui.button("VIDI STUDIO", card.cutTop(79).takeTop(24).takeLeft(118))) {
+            constexpr auto site = "https://app.dozingwhale.net/vidi-studio/";
+            if (!SDL_OpenURL(site)) ui.setClipboard(site);
+            ui.closePopup();
+        }
+        ui.endPopup();
+    }
+    if (ui.iconButton("score-show-inspector", Icon::Gear, actions.fromRight(30), inspectorVisible(),
+                      L("Show or hide preview settings"), !busy)) {
+        scorePreviewShowInspector_ = !inspectorVisible();
+        scorePreviewPreferTree_ = false;
+    }
+    if (ui.iconButton("score-show-patterns", Icon::ChannelRack, actions.fromRight(30), treeVisible(),
+                      L("Show or hide Patterns"), !busy)) {
+        scorePreviewShowTree_ = !treeVisible();
+        scorePreviewPreferTree_ = true;
+    }
+    const bool showTree = treeVisible(), showOptions = inspectorVisible();
+    const float treeWidth = std::min(body.w * .47f, std::clamp(body.w * .17f, 192.f, 224.f));
+    const float optionsWidth = std::min(body.w * .49f, std::clamp(body.w * .24f, 254.f, 308.f));
+    const Rect treeArea = body.takeLeft(treeWidth);
+    const Rect optionsArea = body.takeRight(optionsWidth);
+    const Rect center = body.cutLeft(showTree ? treeWidth + 8 : 0.f).cutRight(showOptions ? optionsWidth + 8 : 0.f);
+    const Rect stageHeader = center.takeTop(34);
+    const Rect stage = center.cutTop(33);
+    const Rect strip = area.takeBottom(76);
+    ui.panel(stage, theme.panelInset);
+    auto matte = theme.skin[std::size_t(gui::SkinSurface::ScorePreview)];
+    if (!matte.image) {
+        matte = theme.skin[std::size_t(gui::SkinSurface::Panel)];
+        matte.opacity *= .4f;
+    }
+    gui::drawSkinTexture(ui.dl(), stage, matte);
+    ui.dl().stroke(stage, theme.border);
+    scoreToolbar(ui, stageHeader);
+    ui.dl().stroke(stageHeader, theme.border);
+    gui::Row stageTools(stageHeader.shrink(8, 4), 3);
+    ui.icon(stageTools.next(16).centered(14, 14), scorePreviewMidi_ ? Icon::Midi : Icon::Playlist, theme.textDim);
+    const auto zoom = [&](const char *key, Icon icon, const char *hint) {
+        return ui.iconButton(key, icon, stageTools.fromRight(21), false, L(hint), hasScore && !busy);
+    };
+    if (zoom("score-pitch-zoom-in", Icon::Plus, "Increase pitch zoom")) scalePitch(1.2);
+    if (zoom("score-pitch-zoom-out", Icon::Minus, "Decrease pitch zoom")) scalePitch(1. / 1.2);
+    ui.icon(stageTools.fromRight(17).centered(13, 13), Icon::Transpose, theme.textDim);
+    ui.separator(stageTools.fromRight(6).shrink(0, 5), true);
+    if (zoom("score-zoom-in", Icon::Plus, "Zoom in")) scaleTime(1.2);
+    if (zoom("score-zoom-out", Icon::Minus, "Zoom out")) scaleTime(1. / 1.2);
+    ui.icon(stageTools.fromRight(17).centered(13, 13), Icon::TimeStretch, theme.textDim);
+    ui.separator(stageTools.fromRight(6).shrink(0, 5), true);
+    if (zoom("score-reset-view", Icon::Home, "Restore default view")) {
+        const ScorePreviewSettings defaults;
+        look.spanSeconds = defaults.spanSeconds;
+        look.pitchZoom = defaults.pitchZoom;
+        scorePreviewViewPan_ = {};
+        scorePreviewViewDragging_ = false;
+        ui.requestRedraw();
+    }
+    auto caption = scorePreviewName_.empty() ? std::string(L("Current project")) : scorePreviewName_;
+    if (soundtrack) caption += " · " + pathToUtf8(soundtrack->source.filename());
+    const auto captionArea = stageTools.rest().shrink(4, 0);
+    ui.label(captionArea, caption, theme.textBright);
+    if (ui.hoverable(captionArea) && ui.font().measure(caption, theme.fontSize) > captionArea.w) ui.tooltip(caption);
+
+    const auto overlayFont = [&](bool enabled, int selection) -> gui::Font * {
+        if (!enabled || selection <= 0) return nullptr;
+        auto &face = scorePreviewTitleFonts_[std::size_t(selection - 1)];
+        if (!face) {
+            face = std::make_unique<gui::Font>();
+            face->load(base_ / (selection == 1 ? "resources/fonts/CentweaveSansSC-Regular.ttf" :
+                                                     "resources/fonts/CentweaveSansJP-Regular.ttf"));
+        }
+        return face->loaded() ? face.get() : nullptr;
+    };
+    if (scorePreviewLoad_ || scorePreviewSeek_.valid()) {
+        const auto card = stage.centered(std::min(300.f, stage.w - 20.f), 74);
+        ui.dl().roundFill(card, 6, theme.panelAlt);
+        ui.label(card.takeTop(53), L(scorePreviewSeek_.valid() ? "Positioning score playback..." :
+            scorePreviewLoad_->replacement && !scorePreviewLoad_->replacement->empty() ? "Preparing replacement audio..." :
+            scorePreviewLoad_->midi.empty() ? "Preparing score preview audio..." : "Loading MIDI and preparing audio..."),
+                 theme.textBright, 0, gui::Align::Center);
+        const auto bar = card.cutTop(52).cutBottom(16).shrink(20, 0);
+        const auto now = std::chrono::steady_clock::now();
+        const auto start = scorePreviewLoad_ ? scorePreviewLoad_->startAfter : std::chrono::steady_clock::time_point{};
+        const auto elapsed = std::max(0., std::chrono::duration<double>(now - start).count() + .1);
+        const float phase = float(1. - std::abs(1. - std::fmod(elapsed * 1.8, 2.)));
+        ui.dl().roundFill(bar, 3, theme.panelInset);
+        ui.dl().roundFill({bar.x + bar.w * .70f * phase, bar.y, bar.w * .30f, bar.h}, 3, theme.accent);
+    } else if (hasScore) {
+        const auto bounds = stage.shrink(9);
+        const double aspect = double(look.width) / look.height;
+        const float width = std::min(bounds.w, float(bounds.h * aspect));
+        const auto canvas = bounds.centered(width, float(width / aspect));
+        const bool track = look.style == 1;
+        const auto wheel = ui.wheel();
+        const float scroll = wheel.y ? wheel.y : wheel.x;
+        const bool modifiedWheel = ui.ctrl() || ui.alt() || ui.shift();
+        if (!busy && ui.hoverable(canvas) && (modifiedWheel ? scroll : wheel.y)) {
+            const double factor = std::pow(1.15, std::clamp(scroll, -8.f, 8.f));
+            if (ui.ctrl()) {
+                if (track) scaleTime(factor);
+                else scalePitch(factor);
+            } else if (ui.alt()) {
+                if (track) scalePitch(factor);
+                else scaleTime(factor);
+            } else if (ui.shift()) scorePreviewViewPan_.x += scroll * .055f;
+            else scorePreviewViewPan_.y += wheel.y * .055f;
+            ui.consumeWheel();
+            ui.requestRedraw();
+        }
+        if (busy || ui.focusLost() || !ui.down(2)) scorePreviewViewDragging_ = false;
+        else if (ui.pressed(2) && ui.hoverable(canvas)) scorePreviewViewDragging_ = true;
+        if (scorePreviewViewDragging_) {
+            const auto delta = ui.mouseDelta();
+            scorePreviewViewPan_.x += delta.x / canvas.w;
+            scorePreviewViewPan_.y += delta.y / canvas.h;
+            ui.setCursor(gui::Cursor::Move);
+        }
+        scorePreviewViewPan_.x = std::clamp(scorePreviewViewPan_.x, -.9f, .9f);
+        scorePreviewViewPan_.y = std::clamp(scorePreviewViewPan_.y, -.9f, .9f);
+        if (!look.keyboard && look.playhead && !scorePreviewViewDragging_) {
+            const double position = track ? look.horizontalStrike : look.verticalStrike;
+            const float x = canvas.x + canvas.w * float(position / 100. + scorePreviewViewPan_.x);
+            const float y = canvas.y + canvas.h * float(position / 100. + scorePreviewViewPan_.y);
+            const auto line = track ? Rect{x - 5, canvas.y, 10, canvas.h} : Rect{canvas.x, y - 5, canvas.w, 10};
+            const auto drag = ui.behavior(ui.id("score-playhead-drag"), line.intersect(canvas), !busy);
+            if (drag.hovered || drag.held) ui.setCursor(track ? gui::Cursor::ResizeH : gui::Cursor::ResizeV);
+            if (drag.pressed || drag.held) {
+                const float fraction = track ? (ui.mouse().x - canvas.x) / canvas.w : (ui.mouse().y - canvas.y) / canvas.h;
+                (track ? look.horizontalStrike : look.verticalStrike) = std::clamp((fraction - (track ? scorePreviewViewPan_.x : scorePreviewViewPan_.y)) * 100., 0., 100.);
+            }
+        }
+        if (!scorePreviewLayers_) scorePreviewLayers_ = prepareScorePreviewLayers(*scorePreviewScene_, look);
+        drawScorePreview(ui.dl(), ui.font(), canvas, *scorePreviewScene_, *scorePreviewLayers_, look,
+                         displayPosition() - look.intro, overlayFont(look.showTitle, look.titleFont), {}, scorePreviewViewPan_,
+                         scorePreviewExporting_ || soundtrack ? look.offset : 0.,
+                         overlayFont(look.showChords, look.chordFont));
+        ui.dl().stroke(canvas.grow(1), theme.border);
+        ui.dl().stroke(canvas.grow(2), gui::withAlpha(theme.borderLight, .45f));
+    } else {
+        ui.label(stage, L("Select a Pattern or open a MIDI file."), theme.textDim, 0, gui::Align::Center);
+    }
+
+    bool refresh = false;
+    if (showTree) ui.panel(treeArea, theme.panelAlt, theme.border);
+    if (showTree && !scorePreviewLoad_ && scorePreviewScene_) {
+        const auto scene = scorePreviewScene_;
+        const auto &patterns = scene->score->patterns;
+        const auto &channels = scene->score->channels;
+        const auto inner = treeArea.shrink(8);
+        auto heading = inner.takeTop(22);
+        ui.icon(heading.takeLeft(17), Icon::Folder, theme.accent);
+        ui.label(heading.cutLeft(23), L("Patterns"), theme.textBright);
+        gui::Row selections(inner.cutTop(25).takeTop(23), 4);
+        if (ui.button(L("Select all"), selections.next((inner.w - 4) * .45f), ButtonStyle::Tab,
+                      !busy && !scorePreviewExcluded_.empty())) {
+            scorePreviewExcluded_.clear();
+            refresh = true;
+        }
+        if (ui.button(L("Clear selection"), selections.rest(), ButtonStyle::Tab, !busy)) {
+            for (const auto &pattern : patterns) if (!pattern.arrangementOnly) scorePreviewExcluded_.insert(pattern.id);
+            refresh = true;
+        }
+        ui.separator(inner.cutTop(51).takeTop(6));
+        const auto treeView = inner.cutTop(61);
+        const auto patternOrder = scorePreviewPatternOrder(*scene, look);
+        float treeHeight = 8;
+        for (const auto i : patternOrder) {
+            treeHeight += 30;
+            if (scorePreviewExpanded_.contains(patterns[i].id)) treeHeight += 28.f * scene->patternInstruments[i].size();
+        }
+        if (ui.focusLost()) scorePreviewLayerDrag_.reset();
+        if (scorePreviewLayerDrag_ && ui.down() && ui.mouse().x >= treeView.x && ui.mouse().x < treeView.right()) {
+            const float delta = ui.mouse().y < treeView.y + 20 ? -7.f : ui.mouse().y > treeView.bottom() - 20 ? 7.f : 0.f;
+            if (delta) {
+                scorePreviewTreeScroll_ = std::clamp(scorePreviewTreeScroll_ + delta, 0.f, std::max(0.f, treeHeight - treeView.h));
+                ui.requestRedraw(1. / 60.);
+            }
+        }
+        const auto origin = ui.beginScroll("score-patterns", treeView, treeHeight, scorePreviewTreeScroll_);
+        gui::Column rows({origin.x, origin.y + 2, treeView.w - (treeHeight > treeView.h ? 11.f : 0.f), treeHeight}, 2);
+        std::string target;
+        bool after = false;
+        const auto dragLayer = [&](Rect handle, Rect area, const std::string &pattern, const std::string &instrument) {
+            const auto input = ui.behavior(ui.id("reorder-layer"), handle.intersect(treeView));
+            if (input.hovered || input.held) ui.setCursor(gui::Cursor::Move);
+            if (input.pressed) scorePreviewLayerDrag_.emplace(pattern, instrument);
+            if (!scorePreviewLayerDrag_) return;
+            const auto &[sourcePattern, sourceInstrument] = *scorePreviewLayerDrag_;
+            if (sourceInstrument.empty() != instrument.empty() ||
+                (!instrument.empty() && sourcePattern != pattern) ||
+                !area.intersect(treeView).contains(ui.mouse())) return;
+            target = instrument.empty() ? pattern : instrument;
+            after = ui.mouse().y >= area.cy();
+            const float line = after ? area.bottom() - 1 : area.y + 1;
+            ui.dl().hline(area.x, area.right(), line, theme.accent, 2);
+        };
+        for (const auto i : patternOrder) {
+            const auto &pattern = patterns[i];
+            const auto instruments = scorePreviewInstrumentOrder(*scene, look, i);
+            gui::Gui::Scope scope(ui, pattern.id);
+            const auto header = rows.next(28);
+            bool selected = !scorePreviewExcluded_.contains(pattern.id);
+            if (ui.hoverable(header)) ui.dl().roundFill(header, 3, theme.hover);
+            ui.dl().hline(header.x, header.right(), header.bottom(), gui::withAlpha(theme.separator, .65f));
+            if (selected) ui.dl().fill(header.takeLeft(2).shrink(0, 5), theme.accent);
+            gui::Row items(header.shrink(3, 2), 3);
+            const bool expanded = scorePreviewExpanded_.contains(pattern.id);
+            if (ui.iconButton("expand", expanded ? Icon::ChevronDown : Icon::ChevronRight, items.next(20),
+                              false, L("Show instruments"), !instruments.empty())) {
+                if (expanded) scorePreviewExpanded_.erase(pattern.id);
+                else scorePreviewExpanded_.insert(pattern.id);
+            }
+            if (ui.checkbox("##include-pattern", items.next(15), selected, !busy, L("Play this Pattern"))) {
+                if (selected) scorePreviewExcluded_.erase(pattern.id);
+                else scorePreviewExcluded_.insert(pattern.id);
+                refresh = true;
+            }
+            ui.icon(items.next(15), expanded ? Icon::FolderOpen : Icon::Folder, selected ? theme.accent : theme.textDim);
+            ui.label(items.rest(), pattern.name, selected ? theme.textBright : theme.textDim);
+            const Rect groupArea{header.x, header.y, header.w, 30.f + (expanded ? 28.f * float(instruments.size()) : 0.f)};
+            dragLayer(items.rest(), groupArea, pattern.id, {});
+            if (!expanded) continue;
+            for (const auto index : instruments) {
+                const auto &channel = channels[index];
+                gui::Gui::Scope channelScope(ui, channel.id);
+                const auto child = rows.next(26).cutLeft(14);
+                ui.dl().roundFill(child, 3, theme.panel);
+                gui::Row row(child.shrink(3, 2), 3);
+                const auto group = look.instruments.find(pattern.id);
+                const ScorePreviewInstrument *pref = nullptr;
+                if (group != look.instruments.end()) {
+                    const auto it = group->second.find(channel.id);
+                    if (it != group->second.end()) pref = &it->second;
+                }
+                bool visible = !pref || pref->visible;
+                if (ui.checkbox("##show-midi", row.next(15), visible, true, L("Show this instrument's MIDI in the preview and video"))) {
+                    look.instruments[pattern.id][channel.id].visible = visible;
+                    scorePreviewLayers_.reset();
+                }
+                const auto swatch = row.fromRight(22);
+                const auto color = scorePreviewInstrumentColor(look.colors == 1 ? i : index, look,
+                                                               pref ? std::string_view(pref->color) : std::string_view{});
+                const auto swatchState = ui.behavior(ui.id("midi-color-swatch"), swatch);
+                ui.dl().circle({swatch.cx(), swatch.cy()}, 6.f, visible ? color : gui::mix(color, theme.panelDark, .65f));
+                if (swatchState.hovered) {
+                    ui.dl().ring({swatch.cx(), swatch.cy()}, 8.f, theme.accent);
+                    ui.tooltip(L("MIDI note color"));
+                }
+                if (swatchState.clicked) ui.openPopup("score-note-color");
+                if (ui.beginPopup("score-note-color", swatch, 207, 108)) {
+                    auto &edit = look.instruments[pattern.id][channel.id].color;
+                    const auto picker = ui.popupContent().shrink(8);
+                    ui.label(picker.takeTop(19), L("MIDI note color"), theme.textBright);
+                    gui::Row swatches(picker.cutTop(23).takeTop(22), 2);
+                    for (const auto candidate : scorePreviewPalette(look)) {
+                        gui::Gui::Scope colorScope(ui, std::uint64_t(candidate));
+                        const auto cell = swatches.next(21);
+                        const auto state = ui.behavior(ui.id("choose-color"), cell);
+                        ui.dl().roundFill(cell.shrink(1), 4, candidate);
+                        if (state.hovered || candidate == color) ui.dl().roundStroke(cell, 4, theme.textBright, 1.2f);
+                        if (state.clicked) {
+                            char hex[10];
+                            std::snprintf(hex, sizeof(hex), "#%06X", unsigned(candidate & 0xffffff));
+                            edit = hex;
+                            scorePreviewLayers_.reset();
+                        }
+                    }
+                    gui::Row colorFields(picker.cutTop(54).takeTop(23), 5);
+                    if (ui.textField("midi-color-hex", colorFields.next(79), edit, "#RRGGBB")) scorePreviewLayers_.reset();
+                    if (ui.button(L("Reset color"), colorFields.rest(), ButtonStyle::Tab)) {
+                        edit.clear();
+                        scorePreviewLayers_.reset();
+                    }
+                    ui.endPopup();
+                }
+                const auto solo = row.fromRight(19);
+                const auto mute = row.fromRight(19);
+                const auto audioToggle = [&](std::string_view label, Rect box, std::string_view hint,
+                                             std::unordered_set<std::string> &ids) {
+                    const bool on = ids.contains(channel.id);
+                    if (ui.button(label, box, on && !soundtrack ? ButtonStyle::Accent : ButtonStyle::Tab, !busy && !soundtrack)) {
+                        if (on) ids.erase(channel.id);
+                        else ids.insert(channel.id);
+                        refresh = true;
+                    }
+                    if (ui.hoverable(box)) ui.tooltip(soundtrack ? L("The replacement audio is a single mix.") : hint);
+                };
+                audioToggle("M", mute, L("Mute preview audio for this instrument"), look.mutedInstruments);
+                audioToggle("S", solo, L("Solo preview audio for this instrument"), look.soloInstruments);
+                ui.label(row.rest(), channel.name, visible ? theme.text : theme.textDim);
+                if (ui.hoverable(row.rest())) ui.tooltip(channel.name);
+                dragLayer(row.rest(), {child.x, child.y, child.w, 28}, pattern.id, channel.id);
+            }
+        }
+        if (scorePreviewLayerDrag_ && ui.released()) {
+            const auto [pattern, instrument] = std::move(*scorePreviewLayerDrag_);
+            scorePreviewLayerDrag_.reset();
+            const auto &source = instrument.empty() ? pattern : instrument;
+            if (!target.empty() && target != source) {
+                const auto reorder = [&](const auto &indices, const auto &entries, auto &saved) {
+                    saved.clear();
+                    for (const auto i : indices) {
+                        const auto &id = entries[i].id;
+                        if (id != source) saved.push_back(id);
+                    }
+                    const auto position = std::ranges::find(saved, target);
+                    if (position != saved.end()) saved.insert(position + int(after), source);
+                };
+                if (instrument.empty()) reorder(patternOrder, patterns, look.patternOrder);
+                else {
+                    const auto group = std::ranges::find(patterns, pattern, &Pattern::id);
+                    if (group != patterns.end()) {
+                        const auto indices = scorePreviewInstrumentOrder(*scene, look, std::size_t(group - patterns.begin()));
+                        reorder(indices, channels, look.instrumentOrder[pattern]);
+                    }
+                }
+                scorePreviewLayers_.reset();
+                ui.requestRedraw();
+            }
+        }
+        ui.endScroll();
+    }
+
+    if (showOptions) {
+        ui.panel(optionsArea, theme.panelAlt, theme.border);
+        const auto tabBar = optionsArea.shrink(1).takeTop(34);
+        scoreToolbar(ui, tabBar);
+        const auto content = optionsArea.shrink(9);
+        gui::Row tabs(content.takeTop(21), 4);
+        const std::array tabNames{L("Visual style"), L("FX"), L("Export")};
+        for (int tab = 0; tab != int(tabNames.size()); ++tab) {
+            const auto cell = tabs.next((content.w - 8) / 3);
+            if (ui.button(tabNames[tab], cell, ButtonStyle::Flat, !busy)) scorePreviewTab_ = tab;
+            if (scorePreviewTab_ == tab)
+                ui.dl().fill(cell.takeBottom(2).shrink(4, 0), theme.accent);
+        }
+        const auto view = content.cutTop(34);
+        const std::array estimates{
+            620.f + (look.showTitle ? 178.f : 0.f) + (scorePreviewAdvanced_ ? 100.f : 0.f) + (look.showChords ? 145.f : 0.f),
+            450.f, 500.f + (scorePreviewInfo_ ? 70.f : 0.f)};
+        auto &scroll = scorePreviewStyleScroll_[std::size_t(scorePreviewTab_)];
+        auto &height = scorePreviewOptionsHeight_[std::size_t(scorePreviewTab_)];
+        const auto used = height > 0 ? height : estimates[scorePreviewTab_];
+        const auto origin = ui.beginScroll("score-settings", view, used, scroll);
+        Form form(ui, {origin.x + 3, origin.y + 3, view.w - (used > view.h ? 16.f : 6.f), 10000}, view.w * .48f);
+        if (scorePreviewTab_ == 0) {
+            const std::vector<std::string> presets{L("Default"), L("Neon Pulse"), L("Mystic Violet"),
+                L("Lo-Fi Tape"), L("Aurora Flow"), L("Minimal Mono")};
+            if (form.combo(L("Preview preset"), look.preset, presets)) {
+                applyScorePreviewPreset(look);
+                scorePreviewLayers_.reset();
+            }
+            auto palettes = presets;
+            palettes.emplace_back(L("Custom"));
+            if (form.combo(L("Track color set"), look.palette, palettes)) scorePreviewLayers_.reset();
+            form.spacing(6);
+            form.heading(L("View"));
+            form.combo(L("Playback layout"), look.style, {L("Full piano"), L("Track mode"), L("Rising notes")});
+            form.checkbox(L("Show keyboard"), look.keyboard);
+            form.checkbox(L("Show playhead"), look.playhead);
+            form.pushDisabled(look.keyboard && look.style != 1);
+            form.slider(L("Playhead position"), look.style == 1 ? look.horizontalStrike : look.verticalStrike,
+                        0., 100., "%.0f%%");
+            form.popDisabled();
+            form.spacing(6);
+            form.heading(L("Notes"));
+            form.combo(L("Line style"), look.line, {
+                L("Solid"), L("Gradient"), L("Outline"), L("Brush"), L("Dashed line"), L("Dotted line"),
+                L("Double rail"), L("Capsule"), L("Tapered line"), L("Chevrons"), L("Stair step"),
+                L("Wave ribbon"), L("Center stripe"), L("End caps"), L("Pulse train"), L("Hatched line")});
+            form.checkbox(L("Rounded notes"), look.rounded);
+            form.slider(L("MIDI width"), look.noteWidth, 8., 400., "%.0f%%");
+            form.slider(L("MIDI depth"), look.depth, 0., 100., "%.0f");
+            if (form.combo(L("Color mode"), look.colors, {L("Instrument palette"), L("Pattern palette"), L("Project colors"), L("Single color")}))
+                scorePreviewLayers_.reset();
+            if (form.textField(L("All track color"), look.accent, "#70DCCE", true)) {
+                look.colors = 3;
+                scorePreviewLayers_.reset();
+            }
+            if (look.palette == int(presets.size())) {
+                const auto colors = scorePreviewPalette(look);
+                for (std::size_t i = 0; i < colors.size(); ++i) {
+                    gui::Gui::Scope scope(ui, i);
+                    char placeholder[10];
+                    std::snprintf(placeholder, sizeof(placeholder), "#%06X", unsigned(colors[i] & 0xffffff));
+                    if (form.textField(std::string(L("Color")) + " " + std::to_string(i + 1), look.customColors[i], placeholder))
+                        scorePreviewLayers_.reset();
+                }
+            }
+            form.checkbox(L("Advanced"), scorePreviewAdvanced_);
+            if (scorePreviewAdvanced_) {
+                form.slider(L("Visible time"), look.spanSeconds, minScoreTimeSpan, maxScoreTimeSpan, "%.1f s");
+                form.pushDisabled(!look.keyboard);
+                form.slider(L("Key size"), look.keyboardHeight, 4., 25., "%.0f%%");
+                form.popDisabled();
+                form.combo(L("Pitch labels"), look.pitchLabels, {L("None"), L("Label microtones"), L("Label note names")});
+            }
+            form.spacing(6);
+            form.heading(L("Background"));
+            form.textField(L("Background color"), look.background, "#000000");
+            if (form.button(L("Choose background image..."))) {
+                requestFile(FileDialogKind::OpenScoreBackdrop, [this](const auto &path) {
+                    try {
+                        scorePreviewSettings_.backdrop = readScorePreviewBackdrop(path);
+                        scorePreviewError_.clear();
+                    } catch (const std::exception &error) { scorePreviewError_ = L(error.what()); }
+                });
+            }
+            if (look.backdrop && form.button(L("Remove background image"))) look.backdrop.reset();
+            form.spacing(6);
+            const std::vector<std::string> overlayPositions{L("Top left"), L("Top right"), L("Bottom left"), L("Bottom right"),
+                L("Top center"), L("Bottom center"), L("Middle left"), L("Middle right")};
+            const std::vector<std::string> overlayFonts{L("Default"), "Centweave Sans SC", "Centweave Sans JP"};
+            form.heading(L("Title"));
+            form.checkbox(L("Show title"), look.showTitle);
+            if (look.showTitle) {
+                form.textField(L("Title"), look.title);
+                form.combo(L("Position"), look.titlePosition, overlayPositions);
+                form.textField(L("Title color"), look.titleColor, "#F4F7FF");
+                form.integer(L("Title size"), look.titleSize, 10, 180);
+                form.combo(L("Font"), look.titleFont, overlayFonts);
+                form.combo(L("Title animation"), look.titleAnimation, {L("None"), L("Fade"), L("Slide")});
+                if (look.titleAnimation != 0)
+                    form.number(L("Title animation duration"), look.titleAnimationSeconds, 0., 10., .1, "%.1f", " s");
+            }
+            form.spacing(6);
+            form.heading(L("Chord display"));
+            form.checkbox(L("Show chords"), look.showChords);
+            if (look.showChords) {
+                gui::Gui::Scope chordSettings(ui, "score-chord-settings");
+                const auto row = form.row(22);
+                const auto label = row.takeLeft(row.w * .43f);
+                ui.label(label, L("Chord tracks"));
+                const auto field = row.cutLeft(label.w);
+                const auto &tracks = look.chordTracks;
+                auto caption = tracks.empty() ? std::string(L("All tracks")) : std::to_string(tracks.size()) + " · " + L("Chord tracks");
+                if (scorePreviewScene_ && tracks.size() == 1)
+                    for (const auto &channel : scorePreviewScene_->score->channels)
+                        if (tracks.contains(channel.id)) caption = channel.name;
+                if (ui.beginCombo("chord-tracks", field, caption, 240, scorePreviewScene_ != nullptr)) {
+                    if (ui.selectable(L("All tracks"), ui.menuRow(22), tracks.empty())) {
+                        look.chordTracks.clear();
+                        ui.closePopup();
+                    }
+                    for (const auto &channel : scorePreviewScene_->score->channels) {
+                        gui::Gui::Scope trackScope(ui, channel.id);
+                        if (ui.selectable(channel.name, ui.menuRow(22), tracks.contains(channel.id))) {
+                            if (!look.chordTracks.erase(channel.id)) look.chordTracks.insert(channel.id);
+                        }
+                    }
+                    ui.endCombo();
+                }
+                form.combo(L("Position"), look.chordPosition, overlayPositions);
+                form.textField(L("Chord color"), look.chordColor, "#F4F7FF");
+                form.integer(L("Chord size"), look.chordSize, 10, 180);
+                form.combo(L("Font"), look.chordFont, overlayFonts);
+            }
+        } else if (scorePreviewTab_ == 1) {
+            const auto colorChoices = [&](const auto &colors) {
+                std::vector<std::string> choices;
+                choices.reserve(colors.size());
+                for (const auto &[name, rgb] : colors) choices.emplace_back(L(name));
+                return choices;
+            };
+            const auto comboWithNoneFirst = [&](const char *label, int &value, const auto &names, int none) {
+                std::vector<std::string> choices;
+                choices.reserve(names.size());
+                choices.emplace_back(L(names[none]));
+                for (int i = 0; i < int(names.size()); ++i)
+                    if (i != none) choices.emplace_back(L(names[i]));
+                int displayed = value == none ? 0 : value + (value < none ? 1 : 0);
+                if (form.combo(L(label), displayed, choices))
+                    value = displayed == 0 ? none : displayed - (displayed <= none ? 1 : 0);
+            };
+            form.heading(L("Notes"));
+            comboWithNoneFirst("Note marker", look.marker, scorePreviewMarkers, scorePreviewNoMarker);
+            comboWithNoneFirst("Ripple", look.ripple, scorePreviewHitEffects, scorePreviewNoHitEffect);
+            form.combo(L("Animation"), look.animation, {L("Scroll"), L("Pulse")});
+            form.checkbox(L("Sink notes at playhead"), look.noteSink);
+            form.checkbox(L("Dim played notes"), look.dimPlayedNotes);
+            form.checkbox(L("Highlight playing notes"), look.highlightPlayingNotes);
+            form.spacing(6);
+            form.heading(L("Post-processing"));
+            form.checkbox(L("Bloom"), look.bloom);
+            form.pushDisabled(!look.bloom);
+            form.combo(L("Bloom color"), look.bloomColor, colorChoices(scorePreviewBloomColors));
+            form.popDisabled();
+            form.combo(L("Color grade"), look.grade, colorChoices(scorePreviewGrades));
+            form.checkbox(L("Transition"), look.transition);
+            form.checkbox(L("Audio fade-in"), look.volumeFadeIn);
+            form.separator();
+            form.heading(L("Camera"));
+            form.checkbox(L("Shake"), look.shake);
+            form.checkbox(L("Fisheye"), look.fisheye);
+            form.separator();
+            form.checkbox(L("Particles"), look.particles);
+        } else {
+            form.pushDisabled(busy);
+            form.heading(L("Video"));
+            constexpr std::array ratios{16./9., 4./3., 1., 3./4., 9./16.};
+            constexpr std::array resolutions{480, 720, 1080};
+            const int shortSide = std::min(look.width, look.height);
+            const double current = double(look.width) / look.height;
+            int ratio = int(ratios.size()), resolution = int(resolutions.size());
+            for (int i = 0; i < int(ratios.size()); ++i) if (std::abs(current - ratios[i]) < .006) ratio = i;
+            for (int i = 0; i < int(resolutions.size()); ++i) if (shortSide == resolutions[i]) resolution = i;
+            const auto resize = [&](double aspect, int side) {
+                look.width = aspect < 1 ? side : int(std::lround(side * aspect / 2)) * 2;
+                look.height = aspect < 1 ? int(std::lround(side / aspect / 2)) * 2 : side;
+            };
+            if (form.combo(L("Aspect ratio"), ratio, {"16:9", "4:3", "1:1", "3:4", "9:16", L("Custom")}) && ratio < int(ratios.size())) {
+                const double aspect = ratios[ratio];
+                resize(aspect, std::min(shortSide, int(3840 / std::max(aspect, 1. / aspect)) & ~1));
+            }
+            if (form.combo(L("Resolution"), resolution, {"480p", "720p", "1080p", L("Custom")}) && resolution < int(resolutions.size())) {
+                const double aspect = ratio < int(ratios.size()) ? ratios[ratio] : current;
+                const int side = std::min(resolutions[resolution], int(3840 / std::max(aspect, 1. / aspect)) & ~1);
+                resize(aspect, side);
+            }
+            form.integer(L("Video width"), look.width, 160, 3840);
+            form.integer(L("Video height"), look.height, 160, 3840);
+            int fps = look.fps == 30 ? 0 : look.fps == 60 ? 1 : 2;
+            if (form.combo(L("Frame rate"), fps, {"30 FPS", "60 FPS", L("Custom")}) && fps < 2)
+                look.fps = fps == 0 ? 30 : 60;
+            form.integer(L("Custom FPS"), look.fps, 15, 60);
+            form.combo(L("Quality"), look.quality, {L("Low"), L("Medium"), L("High")});
+            form.pushDisabled(!look.fisheye);
+            form.checkbox(L("Fisheye acceleration"), look.accelerateFisheye);
+            form.popDisabled();
+            form.separator();
+            form.heading(L("Timing"));
+            const double previousIntro = look.intro;
+            form.pushDisabled(scorePreviewPlaying_);
+            if (form.number(L("Intro"), look.intro, 0., 10., .1, "%.1f", " s") && scorePreviewPosition_ > 0) {
+                if (scorePreviewPosition_ >= previousIntro) scorePreviewPosition_ += look.intro - previousIntro;
+                else scorePreviewPosition_ = std::min(scorePreviewPosition_, look.intro);
+            }
+            form.popDisabled();
+            form.number(L("Intro MIDI fade-in"), look.introFadeSeconds, 0., 10., .1, "%.1f", " s");
+            form.checkbox(L("Outro fade-out"), look.outroFade);
+            form.pushDisabled(!look.outroFade);
+            form.number(L("Outro fade duration"), look.outroFadeSeconds, 0., 30., .1, "%.1f", " s");
+            form.popDisabled();
+            form.number(L("MIDI offset"), look.offset, -scorePreviewMaxMidiOffset, scorePreviewMaxMidiOffset, .01, "%.2f", " s");
+            if (ui.hoverable(form.lastRect())) ui.tooltip(L("Positive values delay the MIDI visuals relative to the audio."));
+            form.checkbox(L("Export info"), scorePreviewInfo_);
+            if (scorePreviewInfo_) {
+                form.valueRow(L("Format"), "MP4 · H.264 / AAC");
+                form.valueRow(L("Duration"), scoreTime(hasScore ? scorePreviewScene_->exportSeconds(look) : 0.));
+            }
+            form.popDisabled();
+        }
+        height = form.used() + 8;
+        ui.endScroll();
+    }
+
+    ui.panel(strip, theme.panelAlt);
+    ui.dl().hline(strip.x, strip.right(), strip.y, theme.border);
+    const auto timeline = strip.shrink(14, 0).cutTop(5).takeTop(30);
+    const auto seek = timeline.cutTop(13);
+    const auto bar = seek.centered(seek.w, 7);
+    ui.dl().roundFill(bar, 3, theme.scrollTrack);
+    if (displayDuration > 0.) {
+        const int ticks = displayDuration < 8 ? 2 : timeline.w >= 960 ? 8 : 4;
+        for (int tick = 0; tick <= ticks; ++tick) {
+            const float x = timeline.x + timeline.w * float(tick) / float(ticks);
+            const float left = std::clamp(x - 24.f, timeline.x, timeline.right() - 48.f);
+            ui.label({left, timeline.y, 48, 13}, scoreTime(displayDuration * tick / ticks), theme.textDim,
+                     theme.smallFont, tick == 0 ? gui::Align::Left : tick == ticks ? gui::Align::Right : gui::Align::Center);
+            ui.dl().vline(std::min(x, timeline.right() - 1), seek.y + 1, bar.y, theme.textDim);
+        }
+    }
+    const auto scrub = ui.behavior(ui.id("score-seek"), seek, hasScore && !busy && seek.w > 0);
+    if (scrub.pressed) {
+        scorePreviewResumeAfterScrub_ = scorePreviewPlaying_;
+        pauseScorePreview();
+        scorePreviewScrub_ = scorePreviewPosition_;
+    }
+    if (scorePreviewScrub_ && (scrub.pressed || scrub.held || scrub.released))
+        scorePreviewScrub_ = duration * std::clamp(double((ui.mouse().x - seek.x) / seek.w), 0., 1.);
+    if (scorePreviewScrub_ && scrub.released) {
+        scorePreviewPosition_ = *scorePreviewScrub_;
+        scorePreviewScrub_.reset();
+        if (scorePreviewResumeAfterScrub_ && scorePreviewPosition_ < duration) play(scorePreviewPosition_);
+    } else if (ui.focusLost()) scorePreviewScrub_.reset();
+    if (displayDuration > 0.) {
+        const float fraction = float(std::clamp(displayPosition() / displayDuration, 0., 1.));
+        ui.dl().roundFill(bar.takeLeft(fraction * bar.w), 3, theme.accentDim);
+        ui.dl().circle({bar.x + fraction * bar.w, bar.cy()}, scrub.hovered || scrub.held ? 5.2f : 4.4f, theme.accent);
+    }
+
+    const auto transportBar = strip.cutTop(37);
+    scoreToolbar(ui, transportBar);
+    gui::Row transport(transportBar.shrink(10, 5), 5);
+    if (ui.iconButton("score-play", scorePreviewPlaying_ ? Icon::Pause : Icon::Play, transport.next(26),
+                      scorePreviewPlaying_, L(scorePreviewPlaying_ ? "Pause" : "Play"), hasScore && !busy)) togglePlayback();
+    if (ui.iconButton("score-stop", Icon::Stop, transport.next(25), false, L("Stop"), hasScore && !busy)) {
+        pauseScorePreview();
+        scorePreviewPosition_ = 0;
+    }
+    if (ui.iconButton("score-loop", Icon::Loop, transport.next(24), scorePreviewLoop_, L("Loop playback"), !busy))
+        scorePreviewLoop_ = !scorePreviewLoop_;
+    if (ui.iconButton("score-mute", scorePreviewMuted_ ? Icon::Mute : Icon::Speaker,
+                      transport.next(24), scorePreviewMuted_, L("Mute preview playback"), !busy))
+        scorePreviewMuted_ = !scorePreviewMuted_;
+    const auto clock = transport.next(112);
+    constexpr auto timeInput = "##score-time-entry";
+    const auto timeId = ui.id(timeInput);
+    if (ui.focused() == timeId) {
+        const bool clickedAway = (ui.pressed() || ui.pressed(1)) && !clock.contains(ui.mouse());
+        if (ui.textField(timeInput, clock, scorePreviewTimeInput_, "0:00", hasScore && !busy, true) &&
+            !clickedAway && !ui.focusLost() && !busy) {
+            if (const auto seconds = parseScoreTime(scorePreviewTimeInput_)) {
+                const bool resume = scorePreviewPlaying_;
+                pauseScorePreview();
+                scorePreviewError_.clear();
+                scorePreviewPosition_ = std::min(*seconds, duration);
+                if (resume && scorePreviewPosition_ < duration) play(scorePreviewPosition_);
+            } else scorePreviewError_ = L("Enter seconds or a time such as 1:30.");
+        }
+    } else {
+        const auto editClock = ui.behavior(ui.id("score-clock"), clock, hasScore && !busy);
+        ui.panel(clock, theme.field, editClock.hovered ? theme.fieldFocus : theme.fieldBorder, 3);
+        ui.label(clock, scoreTime(displayPosition()) + " / " + scoreTime(displayDuration),
+                 theme.fieldText, theme.fontSize, gui::Align::Center);
+        if (editClock.hovered) {
+            ui.setCursor(gui::Cursor::Text);
+            ui.tooltip(L("Click to enter a playback time"));
+        }
+        if (editClock.clicked) {
+            scorePreviewTimeInput_ = scoreTime(scorePreviewPosition_);
+            ui.focusSelectAll(timeId);
+        }
+    }
+    if (hasScore) {
+        char tempo[26];
+        std::snprintf(tempo, sizeof(tempo), "%.1f BPM", scorePreviewScene_->score->bpm);
+        ui.label(transport.fromRight(82), tempo, theme.text, theme.smallFont, gui::Align::Right);
+        const auto dimensions = std::to_string(look.width) + " × " + std::to_string(look.height);
+        ui.label(transport.fromRight(104), dimensions, theme.text, theme.smallFont, gui::Align::Right);
+    }
+    if (refresh) {
+        refreshScorePreview();
+        ui.requestRedraw();
+    }
+    const auto statusLine = transport.rest().shrink(8, 0);
+    if (!scorePreviewError_.empty()) {
+        ui.label(statusLine, scorePreviewError_, theme.text, theme.smallFont);
+        if (ui.hoverable(statusLine)) ui.tooltip(scorePreviewError_);
+    } else if (!exportMessage_.empty()) {
+        const auto ext = exportOutput_.extension();
+        if (ext == ".mp4" || ext == ".MP4")
+            ui.label(statusLine, L(exportMessage_.c_str()), theme.textDim, theme.smallFont);
+    }
+    ui.endWindow();
+}
+}

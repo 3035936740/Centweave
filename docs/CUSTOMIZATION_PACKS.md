@@ -65,7 +65,7 @@ LICENSE.txt
 - `name` 可以用单个名称，也可以按语言标签提供翻译。`base` 支持 `dark`、`light`、`porcelain`，未填写时使用深色主题。
 - 颜色和贴图只需填写想覆盖的部分。其余控件使用基础主题的外观。
 - `colors` 里的颜色接受 `#RRGGBB` 或 `#RRGGBBAA`。完整色键见 [ThemePack.cpp](../src/ui/ThemePack.cpp)。
-- `cover` 选填。留空时主题卡片显示「没有提供封面」。`textures` 支持 `desktop`、`panel`、`titleBar`、`toolbar`、`arrangement`、`pianoRoll`、`button`。`fit` 支持拉伸填满（`stretch`）或保持比例裁切填满（`cover`），`opacity` 范围为 0～1。
+- `cover` 选填。留空时主题卡片显示「没有提供封面」。`textures` 支持 `desktop`、`panel`、`titleBar`、`toolbar`、`arrangement`、`pianoRoll`、`button`、`scorePreview`。`scorePreview` 用于铺面预览的视频画框外侧。`fit` 支持拉伸填满（`stretch`）或保持比例裁切填满（`cover`），`opacity` 范围为 0～1。
 - 封面和贴图使用 `assets/` 下的 PNG。包最大 20 MiB，单图最大 2048 × 2048 像素。发布社区主题时请确认你有权分发其中的图片。
 - `windowGlass` 可设置窗口毛玻璃，例如 `{"blur": 16, "tintOpacity": 0.56}`。模糊半径以界面像素为单位，范围 0～32。玻璃下方会采样并柔化已绘制的窗口和桌面。可选的 `textures.glassDecoration` 贴图绘制在控件下方。将 `windowGlass.riseSpeed` 设为正数可让贴图在桌面和玻璃面板中从下向上缓缓漂浮，范围 0～120 个界面像素每秒，默认 0。
 

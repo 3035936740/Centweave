@@ -1,0 +1,155 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#pragma once
+
+#include "gui/Canvas.h"
+#include "project/Export.h"
+#include <array>
+#include <memory>
+#include <span>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace cw {
+inline constexpr double scorePreviewAudioTail = 1.25;
+inline constexpr double scorePreviewAudioFadeIn = .45;
+inline constexpr double scorePreviewMaxMidiOffset = 10.;
+inline constexpr float scorePreviewAudioProgressShare = .12f;
+enum ScorePreviewPitchLabels { NoPitchLabels, MicrotoneLabels, AllPitchLabels };
+inline constexpr int scorePreviewNoMarker = 2;
+inline constexpr int scorePreviewConfetti = 8;
+inline constexpr std::array scorePreviewMarkers{
+    "Diamond", "Heart", "None", "Circle", "Square", "Triangle", "Five-point star", "Plus sign",
+    "Diagonal cross", "Hexagon", "Crescent", "Arrow", "Lightning bolt", "Leaf", "Droplet",
+    "Eighth note", "Shield", "Hourglass", "Infinity"};
+inline constexpr std::array scorePreviewHitEffects{
+    "Ring", "Glow", "Sparks", "Double wave", "Starburst", "Square pulse", "Cross flash",
+    "Light beam", "Confetti", "Orbit", "Petals", "Comet", "Scan brackets", "None"};
+inline constexpr int scorePreviewNoHitEffect = int(scorePreviewHitEffects.size()) - 1;
+inline constexpr std::array<std::pair<const char *, gui::Rgba>, 10> scorePreviewGrades{{
+    {"None", 0}, {"Warm", 0xfffbb77c}, {"Cool", 0xffa591ff}, {"Monochrome", 0xffd6dce8},
+    {"Rose tint", 0xfff084ad}, {"Mint tint", 0xff72e8b0}, {"Ocean tint", 0xff51bbee},
+    {"Amber tint", 0xfff8c465}, {"Violet tint", 0xffc98bfd}, {"Copper tint", 0xffdb7950}
+}};
+inline constexpr std::array<std::pair<const char *, gui::Rgba>, 8> scorePreviewBloomColors{{
+    {"Follow note color", 0}, {"Pearl white", 0xfff7f4ff}, {"Rose tint", 0xffff73b2},
+    {"Mint tint", 0xff77ffbe}, {"Ocean tint", 0xff51cfff}, {"Amber tint", 0xffffc456},
+    {"Violet tint", 0xffc384ff}, {"Copper tint", 0xffff8755}
+}};
+struct ScorePreviewInstrument {
+    bool visible = true;
+    std::string color;
+};
+struct ScorePreviewKeyboard {
+    gui::Rgba white = 0xffdee2e4, black = 0xff24282c, whiteDown = 0xfff7b05c, blackDown = 0xffc47a2c;
+    gui::Rgba edge = 0xff969ea3;
+};
+struct ScorePreviewSettings {
+    int width = 1440, height = 1080, fps = 30;
+    int style = 1, palette = 0, colors = 0, preset = 0;
+    int marker = scorePreviewNoMarker, line = 0, ripple = scorePreviewNoHitEffect, animation = 0, grade = 0;
+    int bloomColor = 0;
+    int titlePosition = 3, titleSize = 42, titleFont = 0, titleAnimation = 0;
+    int chordPosition = 0, chordSize = 40, chordFont = 0;
+    int quality = 2;
+    static constexpr double defaultNoteWidth = 200.;
+    double spanSeconds = 7, noteWidth = defaultNoteWidth, keyboardHeight = 11, depth = 0;
+    double pitchZoom = 1;
+    double horizontalStrike = 46, verticalStrike = 88, intro = 2, offset = 0;
+    double introFadeSeconds = 0, outroFadeSeconds = 8, titleAnimationSeconds = 1.5;
+    std::string title, titleColor = "#F4F7FF", background = "#000000", accent = "#70DCCE";
+    std::shared_ptr<const gui::Texture> backdrop;
+    ScorePreviewKeyboard keys;
+    std::array<std::string, 8> customColors;
+    std::vector<std::string> patternOrder;
+    std::unordered_map<std::string, std::vector<std::string>> instrumentOrder;
+    int pitchLabels = NoPitchLabels;
+    bool flatPitchNames = false;
+    bool keyboard = false, rounded = false, playhead = true, showTitle = false;
+    bool bloom = false, transition = false, volumeFadeIn = false, outroFade = true, shake = false, fisheye = true;
+    bool noteSink = true, highlightPlayingNotes = true, dimPlayedNotes = false;
+    bool particles = false, accelerateFisheye = true;
+    std::unordered_map<std::string, std::unordered_map<std::string, ScorePreviewInstrument>> instruments;
+    std::unordered_set<std::string> mutedInstruments, soloInstruments;
+    std::unordered_set<std::string> chordTracks;
+    std::string chordColor = "#F4F7FF";
+    bool showChords = false;
+    double outroFadeLength(double contentSeconds) const {
+        return outroFade ? std::min(outroFadeSeconds, contentSeconds) : 0.;
+    }
+};
+
+struct ScorePreviewSoundtrack {
+    explicit ScorePreviewSoundtrack(const std::filesystem::path &source);
+    ~ScorePreviewSoundtrack();
+    ScorePreviewSoundtrack(const ScorePreviewSoundtrack &) = delete;
+    ScorePreviewSoundtrack &operator=(const ScorePreviewSoundtrack &) = delete;
+    const std::filesystem::path source, wave;
+    double seconds = 0;
+    Document playbackDocument(double length) const;
+};
+
+struct ScorePreviewScene {
+    struct NoteBar {
+        double start, end, midi;
+        std::uint32_t rgb;
+        std::size_t group;
+        bool chordTemperament;
+        std::size_t chordTuning;
+    };
+    struct GroupNote {
+        std::size_t index;
+        double maxEnd;
+    };
+    std::shared_ptr<const Document> score;
+    std::shared_ptr<const ScorePreviewSoundtrack> soundtrack;
+    std::vector<std::vector<std::size_t>> patternInstruments;
+    std::vector<std::unordered_map<std::size_t, std::size_t>> instrumentGroups;
+    std::vector<std::vector<GroupNote>> groupNotes;
+    std::vector<std::size_t> groupChannels;
+    std::vector<std::string> chordTunings;
+    std::vector<NoteBar> notes;
+    std::vector<double> maxEnds;
+    double duration = 0;
+    int lowKey = 48, highKey = 72;
+    double contentSeconds(double midiOffset = 0.) const {
+        if (soundtrack) return std::max(soundtrack->seconds, duration > 0 ? duration + midiOffset : 0.);
+        return duration > 0 ? duration + scorePreviewAudioTail : 0.;
+    }
+    double exportSeconds(const ScorePreviewSettings &look) const {
+        return look.intro + contentSeconds(look.offset) + (soundtrack ? 0. : std::max(0., look.offset));
+    }
+};
+
+struct ScorePreviewLayers {
+    struct Style {
+        gui::Rgba color = 0;
+        float distance = 0;
+        bool useNoteColor = false;
+    };
+    std::vector<Style> groups;
+    std::vector<std::size_t> frontToBack;
+    float farthestDistance = 1;
+};
+
+std::array<gui::Rgba, 8> scorePreviewPalette(const ScorePreviewSettings &);
+gui::Rgba scorePreviewInstrumentColor(std::size_t index, const ScorePreviewSettings &, std::string_view overrideColor = {});
+std::vector<std::size_t> scorePreviewPatternOrder(const ScorePreviewScene &, const ScorePreviewSettings &);
+std::vector<std::size_t> scorePreviewInstrumentOrder(const ScorePreviewScene &, const ScorePreviewSettings &, std::size_t pattern);
+void applyScorePreviewPreset(ScorePreviewSettings &);
+std::shared_ptr<const gui::Texture> readScorePreviewBackdrop(const std::filesystem::path &);
+Document readScorePreviewMidi(const std::filesystem::path &file);
+std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document, const std::unordered_set<std::string> &excluded,
+    const ScorePreviewSettings &, std::shared_ptr<const ScorePreviewSoundtrack> soundtrack = {});
+ScorePreviewLayers prepareScorePreviewLayers(const ScorePreviewScene &, const ScorePreviewSettings &);
+void drawScorePreview(gui::DrawList &, gui::Font &, gui::Rect, const ScorePreviewScene &, const ScorePreviewLayers &,
+                      const ScorePreviewSettings &, double seconds, gui::Font *titleFont = nullptr,
+                      std::span<const float> lens = {}, gui::Vec2 viewPan = {}, double midiOffset = 0.,
+                      gui::Font *chordFont = nullptr);
+struct ScorePreviewExportPlayback {
+    std::atomic<double> position{0.}, duration{0.};
+};
+void exportScorePreview(const ScorePreviewScene &, const ScorePreviewSettings &,
+                        const std::filesystem::path &base, const std::filesystem::path &output,
+                        const std::atomic<bool> &cancel, std::atomic<float> &progress,
+                        ScorePreviewExportPlayback &, ExportOptions);
+}

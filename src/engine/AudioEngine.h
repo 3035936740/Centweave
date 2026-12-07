@@ -823,6 +823,8 @@ class AudioEngine {
     std::array<AtomicStrip, 33> busMix_;
     std::array<std::atomic<float>, 33> busPeaks_{};
     std::atomic<float> masterGain_{.7f};
+    std::atomic<bool> auditionOutputMuted_{false};
+    std::atomic<std::uint64_t> auditionFadeEnd_{0}, auditionFadeIn_{0}, auditionFadeOut_{0};
     std::size_t busCount_ = 0;
     double sampleRate_ = 48000;
     MixerAudioTap mixerTap_;
@@ -978,6 +980,13 @@ class AudioEngine {
     void processInputAt(const float *input,unsigned channels,float *output,std::uint32_t frames,
                         std::uint64_t clockNs,PreviewClockBlock previewClock={}) noexcept;
     void setInputMonitor(bool enabled,int route,double gainDb) noexcept;
+    void setAuditionOutput(bool mute = false, double fadeEndSeconds = 0,
+                           double fadeInSeconds = 0, double fadeOutSeconds = 0) noexcept {
+        auditionOutputMuted_.store(mute, std::memory_order_relaxed);
+        auditionFadeEnd_.store(std::uint64_t(fadeEndSeconds * sampleRate_), std::memory_order_relaxed);
+        auditionFadeIn_.store(std::uint64_t(fadeInSeconds * sampleRate_), std::memory_order_relaxed);
+        auditionFadeOut_.store(std::uint64_t(fadeOutSeconds * sampleRate_), std::memory_order_relaxed);
+    }
     void setInputOnly(bool enabled) noexcept {inputOnly_.store(enabled,std::memory_order_relaxed);}
     void beginPostroll() noexcept; // Audio owner: release held notes, suppress future events, retain DSP/PDC.
     void stopProcessing(); // Audio thread, no concurrent process.

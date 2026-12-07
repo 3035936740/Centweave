@@ -2,6 +2,34 @@
   "formatVersion": 1,
   "dependencies": [
     {
+      "name": "minih264",
+      "repository": "lieff/minih264",
+      "tag": "fb3fa2faf21d588b39ab68999a919940abe301a5",
+      "license": "CC0-1.0",
+      "url": "https://raw.githubusercontent.com/lieff/minih264/fb3fa2faf21d588b39ab68999a919940abe301a5/minih264e.h",
+      "sha256": "292bc580b3a8cd02d7e4cf7b738736276662a4a3acb9821c1ab2d493d0a2a199",
+      "kind": "header",
+      "file": "minih264e.h"
+    },
+    {
+      "name": "minimp4",
+      "repository": "lieff/minimp4",
+      "tag": "741a704744895416258daef4a789965c528130c2",
+      "license": "CC0-1.0",
+      "url": "https://codeload.github.com/lieff/minimp4/zip/741a704744895416258daef4a789965c528130c2",
+      "sha256": "89f030e5247ba1c3b5b89c658c93aadf2c03f06560731372ade6071990c62d4b",
+      "kind": "zip"
+    },
+    {
+      "name": "vo-aacenc",
+      "repository": "mstorsjo/vo-aacenc",
+      "tag": "a277487e051e92e99a532294eed3c673f4d879f2",
+      "license": "Apache-2.0",
+      "url": "https://codeload.github.com/mstorsjo/vo-aacenc/zip/a277487e051e92e99a532294eed3c673f4d879f2",
+      "sha256": "b11ba0c86be777f7c1a50282b5ba0b7251b658e2b12d8799f62d0c3aefe49364",
+      "kind": "zip"
+    },
+    {
       "name": "lua",
       "repository": "lua/lua",
       "tag": "5.4.8",

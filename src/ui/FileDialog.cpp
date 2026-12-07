@@ -50,6 +50,9 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::ExportMp3: return {true, false, {".mp3"}, ".mp3"};
     case FileDialogKind::ExportM4a: return {true, false, {".m4a"}, ".m4a"};
     case FileDialogKind::ExportMidi: return {true, false, {".mid", ".midi"}, ".mid"};
+    case FileDialogKind::OpenScoreMidi: return {false, false, {".mid", ".midi"}, {}};
+    case FileDialogKind::OpenScoreBackdrop: return {false, false, {".png"}, {}};
+    case FileDialogKind::ExportScoreVideo: return {true, false, {".mp4"}, ".mp4"};
     case FileDialogKind::SpectralWav: return {true, false, {".wav"}, ".wav"};
     case FileDialogKind::SysExSave: return {true, false, {".syx"}, ".syx"};
     case FileDialogKind::Folder: return {false, true, {}, {}};
@@ -101,6 +104,9 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::ExportMp3:
     case FileDialogKind::ExportM4a:
     case FileDialogKind::ExportMidi: return "Export";
+    case FileDialogKind::OpenScoreMidi: return "Open MIDI...";
+    case FileDialogKind::OpenScoreBackdrop: return "Choose background image...";
+    case FileDialogKind::ExportScoreVideo: return "Export MP4...";
     case FileDialogKind::SpectralWav: return "Save WAV";
     case FileDialogKind::SysExSave: return "Save received SysEx";
     case FileDialogKind::Folder: return "Choose folder";

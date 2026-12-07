@@ -392,6 +392,7 @@ void AppShell::startExport(const std::filesystem::path &path) {
 void AppShell::pollExport() {
     if(!exportFuture_.valid() || exportFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)return;
     status_ = exportFuture_.get();
+    scorePreviewExporting_ = false;
     if(partStretchJob_){
         const auto job=std::move(*partStretchJob_);partStretchJob_.reset();collectingResources_=false;
         if(status_=="Audio stretch completed." && exportCancel_.load()){
@@ -823,6 +824,7 @@ void AppShell::menuBar(Rect r) {
         g().menuSeparator();
         if(g().menuItem(L("Tap tempo"), {}, false, true, Icon::Tempo))
             showPanel("tap-tempo", tapTempoOpen_);
+        if(g().menuItem(L("Score Preview"), {}, scorePreviewOpen_, true, Icon::Monitor)) openScorePreview();
         if(g().menuItem(L("Detect audio tempo..."), {}, false, !audioTempoJob_.valid(), Icon::Wave))
             requestFile(FileDialogKind::AudioFile, [this](const std::filesystem::path &file) { startAudioTempo(file, nullptr, false); });
         if(g().menuItem(L("Record audio"), {}, false, true, Icon::Microphone))openRecording();
@@ -1258,6 +1260,7 @@ void AppShell::toolbar(Rect r) {
         {"win-mixer", Icon::Mixer, "Mixer (F9)", mixerWin_.open, 4},
         {"win-browser", Icon::Browser, "Browser (F8)", browserVisible_, 3},
         {"win-roll", Icon::PianoRoll, "Piano roll (F7)", rollWin_.open, 2},
+        {"win-score-preview", Icon::Monitor, "Score Preview", scorePreviewOpen_, 5},
         {"win-rack", Icon::ChannelRack, "Channel rack (F6)", rackWin_.open, 1},
         {"win-playlist", Icon::Playlist, "Playlist (F5)", playlistWin_.open, 0},
     };
@@ -1269,6 +1272,8 @@ void AppShell::toolbar(Rect r) {
             case 1: togglePanel("rack",rackWin_.open);break;
             case 2: if(rollWin_.open && g().isWindowFront("roll"))rollWin_.open = false;else showPianoRoll();break;
             case 3: browserVisible_ = !browserVisible_;break;
+            case 5: if(scorePreviewOpen_ && g().isWindowFront("score-preview")) scorePreviewOpen_ = false;
+                    else openScorePreview();break;
             default: togglePanel("mixer",mixerWin_.open);break;
             }
         }
@@ -1313,7 +1318,14 @@ void AppShell::shortcuts() {
     if(g().keyboardCaptured() || g().modalOpen())return;
     if(!recordingOpen_ || recorder_) {
         if(g().key(Key::Space, gui::ModNone, false)) {
-            try {if(midiTake_)finishMidiRecording(true);else toggleTransport();} catch(const std::exception &e) {status_ = e.what();}
+            try {
+                if(midiTake_)finishMidiRecording(true);
+                else if (scorePreviewOpen_ && g().isWindowFront("score-preview")) {
+                    if (scorePreviewPlaying_) pauseScorePreview();
+                    else if (scorePreviewScene_)
+                        playScorePreview(scorePreviewPosition_ >= scorePreviewDuration() ? 0. : scorePreviewPosition_);
+                } else toggleTransport();
+            } catch(const std::exception &e) {status_ = e.what();}
         }
     }
     if(g().key(Key::F5, gui::ModNone, false)) {if(playlistWin_.open && g().isWindowFront("playlist"))playlistWin_.open = false;else showPlaylist();}

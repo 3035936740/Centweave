@@ -1,0 +1,1183 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "ui/ScorePreview.h"
+
+#include "core/NotePitchCurve.h"
+#include "core/PatternEdit.h"
+#include "core/Paths.h"
+#include "core/MarkerScales.h"
+#include "gui/Font.h"
+#include "instruments/BuiltinFactory.h"
+#include "project/MidiImport.h"
+#include "ui/ThemePack.h"
+#include "ui/ScoreMp4.h"
+#include "ui/RollMarkerTimeline.h"
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <unordered_map>
+
+namespace cw {
+namespace {
+constexpr std::array<std::array<gui::Rgba, 8>, 6> palettes{{
+    {0xff70dcce, 0xff8faaff, 0xffffaa76, 0xffcf9eff, 0xffa7d879, 0xfff790a9, 0xff6ec6e9, 0xffefd075},
+    {0xff00dfec, 0xff8764ff, 0xffff578e, 0xff55e982, 0xffffae21, 0xfff45df2, 0xff649eff, 0xffffeb5e},
+    {0xffd7a4ff, 0xff8876ff, 0xfffa91e5, 0xffa28af6, 0xffbdc5ff, 0xffcf6bfa, 0xff916dcd, 0xffe9ccff},
+    {0xfffbd88d, 0xffed896b, 0xffb2c99d, 0xffdeabc1, 0xffe9c08f, 0xff9db8c3, 0xffb9a3ca, 0xffe9af9b},
+    {0xff5be8af, 0xff76ecf1, 0xffa0e682, 0xff8f9fff, 0xff64bdf5, 0xffd3a4ff, 0xffd3f595, 0xff75c2c8},
+    {0xfff4f7fb, 0xffaebdce, 0xffdae3ed, 0xff8f9db0, 0xffbccbe3, 0xffedf1f8, 0xff9fb2c2, 0xffc2cfdf}
+}};
+constexpr double fadeIn = .45, fadeOut = .65;
+float lensCurve(float pitch) {
+    const float x = 2 * pitch - 1;
+    return .5f + .5f * (1.22f * x - .22f * x * x * x);
+}
+
+bool previewBlackKey(int key) {
+    const int pc = (key % 12 + 12) % 12;
+    return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
+}
+
+gui::Rgba previewColor(std::string_view text, gui::Rgba fallback) {
+    if (text.starts_with('#')) text.remove_prefix(1);
+    if (text.size() != 6) return fallback;
+    std::uint32_t rgb = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), rgb, 16);
+    return error == std::errc{} && end == text.data() + text.size() ? rgb | 0xff000000u : fallback;
+}
+
+void checkScoreExport(const std::atomic<bool> &cancel) {
+    if (cancel.load(std::memory_order_relaxed)) throw std::runtime_error("Export cancelled");
+}
+
+constexpr unsigned chordMask(std::initializer_list<int> intervals) {
+    unsigned mask = 0;
+    for (int interval : intervals) mask |= 1u << interval;
+    return mask;
+}
+
+struct ScoreChord { std::string symbol = "N.C.", notes, tuning; };
+
+ScoreChord scoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
+                        const ScorePreviewSettings &look, double seconds) {
+    ScoreChord result;
+    if (seconds < 0) return result;
+    std::vector<double> pitches;
+    std::vector<std::size_t> tunings;
+    bool supported = true;
+    const auto first = std::ranges::upper_bound(scene.maxEnds, seconds);
+    for (std::size_t i = std::size_t(first - scene.maxEnds.begin()); i < scene.notes.size(); ++i) {
+        const auto &note = scene.notes[i];
+        if (note.start > seconds) break;
+        const auto &channel = scene.score->channels[scene.groupChannels[note.group]];
+        if (note.end > seconds && layers.groups[note.group].color && !channel.muted &&
+            (look.soloInstruments.empty() || look.soloInstruments.contains(channel.id)) &&
+            (look.chordTracks.empty() || look.chordTracks.contains(channel.id))) {
+            pitches.push_back(note.midi);
+            supported &= note.chordTemperament;
+            if (std::ranges::find(tunings, note.chordTuning) == tunings.end())
+                tunings.push_back(note.chordTuning);
+        }
+    }
+    if (tunings.empty() && !scene.chordTunings.empty()) tunings.push_back(0);
+    for (const auto id : tunings) {
+        if (!result.tuning.empty()) result.tuning += " / ";
+        result.tuning += scene.chordTunings[id];
+    }
+    if (pitches.empty()) return result;
+    std::ranges::sort(pitches);
+    const int bassKey = int(std::floor(pitches.front() + .5 - 1e-10));
+    const double offset = pitches.front() - bassKey;
+    const auto pitchClass = [](int key) { return (key % 12 + 12) % 12; };
+    const int bass = pitchClass(bassKey);
+    std::vector<int> roots;
+    unsigned mask = 0;
+    bool nearTempered = true;
+    bool detunedIntervals = false;
+    for (double midi : pitches) {
+        const auto interval = int(std::lround(midi - pitches.front()));
+        const double deviation = std::abs(midi - pitches.front() - interval);
+        nearTempered &= deviation <= .35;
+        detunedIntervals |= deviation >= .05;
+        const int pc = pitchClass(bassKey + interval);
+        if (mask & (1u << pc)) continue;
+        mask |= 1u << pc;
+        roots.push_back(pc);
+        if (!result.notes.empty()) result.notes += ", ";
+        result.notes += pitchClassName(pc, look.flatPitchNames);
+        const double cents = (midi - (bassKey + interval)) * 100.;
+        if (std::abs(cents) >= .01) {
+            char text[24];
+            std::snprintf(text, sizeof(text), " %+.2fc", cents);
+            result.notes += text;
+        }
+    }
+    if (!nearTempered || !supported) {
+        if (roots.size() >= 3 && detunedIntervals) result.symbol = "M.C.";
+        return result;
+    }
+    // As in VIDI STUDIO, match the pitch-class set first, then allow a separate bass.
+    constexpr std::pair<unsigned, std::string_view> shapes[]{
+        {chordMask({0,7}), "5"}, {chordMask({0,4,7}), ""}, {chordMask({0,3,7}), "m"},
+        {chordMask({0,3,6}), "dim"}, {chordMask({0,4,8}), "aug"},
+        {chordMask({0,2,7}), "sus2"}, {chordMask({0,5,7}), "sus4"},
+        {chordMask({0,4,7,11}), "maj7"}, {chordMask({0,4,7,10}), "7"}, {chordMask({0,3,7,10}), "m7"},
+        {chordMask({0,3,7,11}), "m(maj7)"}, {chordMask({0,3,6,10}), "m7b5"}, {chordMask({0,3,6,9}), "dim7"},
+        {chordMask({0,4,6,10}), "7b5"}, {chordMask({0,5,7,10}), "7sus4"}, {chordMask({0,7,10}), "7(no3)"},
+        {chordMask({0,4,7,9}), "6"}, {chordMask({0,3,7,9}), "m6"},
+        {chordMask({0,2,4,7}), "add9"}, {chordMask({0,2,3,7}), "m(add9)"},
+        {chordMask({0,2,4,7,10}), "9"}, {chordMask({0,2,3,7,10}), "m9"}, {chordMask({0,2,4,7,11}), "maj9"},
+        {chordMask({0,3,4,7,10}), "7(#9)"}, {chordMask({0,1,4,7,10}), "7(b9)"},
+        {chordMask({0,4,6,7,10}), "7(#11)"}, {chordMask({0,2,4,6,7,10}), "9(#11)"},
+        {chordMask({0,2,4,5,7,10}), "11"}, {chordMask({0,2,3,5,7,10}), "m11"}, {chordMask({0,2,4,5,7,11}), "maj11"},
+        {chordMask({0,2,4,5,7,9,10}), "13"}, {chordMask({0,2,3,5,7,9,10}), "m13"}, {chordMask({0,2,4,5,7,9,11}), "maj13"}
+    };
+    for (bool omitBass : {false, true}) {
+        if (omitBass && roots.size() < 4) break;
+        const unsigned notes = omitBass ? mask & ~(1u << bass) : mask;
+        for (int root : roots) {
+            if (omitBass && root == bass) continue;
+            const unsigned relative = ((notes >> root) | (notes << (12 - root))) & 4095u;
+            const auto found = std::ranges::find_if(shapes, [&](const auto &shape) { return relative == shape.first; });
+            if (found == std::end(shapes)) continue;
+            result.symbol = pitchClassName(root, look.flatPitchNames);
+            result.symbol += found->second;
+            if (bass != root) { result.symbol += '/'; result.symbol += pitchClassName(bass, look.flatPitchNames); }
+            if (std::abs(offset) >= .0001) {
+                char text[24];
+                std::snprintf(text, sizeof(text), " %+.2fc", offset * 100.);
+                result.symbol += text;
+            }
+            return result;
+        }
+    }
+    if (roots.size() >= 3 && detunedIntervals) result.symbol = "M.C.";
+    return result;
+}
+
+bool supportsScoreChordTemperament(const TuningScale &scale, int edo) {
+    if (scale.keyboardMapping) return false;
+    if (scale.mode == "edo") return edo == 12;
+    if (scale.mode == "just") return scale.intervals == markerJustTemperament().scale.intervals;
+    const auto *preset = findHistoricalTemperament(scale.name);
+    return preset && sameScaleForm(scale, preset->scale);
+}
+
+std::string scoreTuningName(const TuningScale &scale, int edo) {
+    if (scale.mode == "edo") return std::to_string(edo) + "-EDO";
+    if (scale.mode == "just") return markerJustTemperament().name;
+    return scale.name;
+}
+}
+
+std::array<gui::Rgba, 8> scorePreviewPalette(const ScorePreviewSettings &look) {
+    if (look.palette < int(palettes.size())) return palettes[std::max(0, look.palette)];
+    auto colors = palettes.front();
+    for (std::size_t i = 0; i < colors.size(); ++i) colors[i] = previewColor(look.customColors[i], colors[i]);
+    return colors;
+}
+
+gui::Rgba scorePreviewInstrumentColor(std::size_t index, const ScorePreviewSettings &look, std::string_view overrideColor) {
+    const auto slot = index % palettes.front().size();
+    const auto palette = look.palette < int(palettes.size()) ? palettes[std::max(0, look.palette)][slot] :
+        previewColor(look.customColors[slot], palettes.front()[slot]);
+    return previewColor(overrideColor, look.colors == 3 ? previewColor(look.accent, palettes.front()[0]) : palette);
+}
+
+namespace {
+void applyPreviewOrder(std::vector<std::size_t> &indices, const auto &entries, const std::vector<std::string> &order) {
+    if (order.empty()) return;
+    std::unordered_map<std::string_view, std::size_t> ranks;
+    for (std::size_t i = 0; i < order.size(); ++i) ranks.emplace(order[i], i);
+    std::ranges::stable_sort(indices, {}, [&](std::size_t i) {
+        const auto it = ranks.find(entries[i].id);
+        return it == ranks.end() ? order.size() : it->second;
+    });
+}
+}
+
+std::vector<std::size_t> scorePreviewPatternOrder(const ScorePreviewScene &scene, const ScorePreviewSettings &look) {
+    std::vector<std::size_t> indices;
+    for (std::size_t i = 0; i < scene.score->patterns.size(); ++i)
+        if (!scene.score->patterns[i].arrangementOnly) indices.push_back(i);
+    applyPreviewOrder(indices, scene.score->patterns, look.patternOrder);
+    return indices;
+}
+
+std::vector<std::size_t> scorePreviewInstrumentOrder(const ScorePreviewScene &scene, const ScorePreviewSettings &look,
+                                                      std::size_t pattern) {
+    auto indices = scene.patternInstruments[pattern];
+    if (const auto it = look.instrumentOrder.find(scene.score->patterns[pattern].id); it != look.instrumentOrder.end())
+        applyPreviewOrder(indices, scene.score->channels, it->second);
+    return indices;
+}
+
+void applyScorePreviewPreset(ScorePreviewSettings &look) {
+    constexpr std::array backgrounds{"#000000", "#100D25", "#1F1632", "#291F20", "#0D2226", "#12161D"};
+    constexpr std::array accents{"#70DCCE", "#00DFEC", "#D7A4FF", "#FBD88D", "#5BE8AF", "#F4F7FB"};
+    const int i = std::clamp(look.preset, 0, int(backgrounds.size()) - 1);
+    look.background = backgrounds[i];
+    look.accent = accents[i];
+    look.colors = 0;
+    look.line = i == 1 || i == 3 ? 1 : 0;
+    look.marker = i == 0 || i == 5 ? scorePreviewNoMarker : 0;
+    look.ripple = i == 1 ? 1 : i == 4 ? 0 : scorePreviewNoHitEffect;
+    look.rounded = false;
+    look.bloom = i == 1 || i == 2 || i == 4;
+    look.bloomColor = 0;
+    look.grade = i == 2 ? 2 : i == 3 ? 1 : 0;
+    look.noteWidth = i == 0 ? ScorePreviewSettings::defaultNoteWidth : i == 5 ? 24. : 100.;
+}
+
+std::shared_ptr<const gui::Texture> readScorePreviewBackdrop(const std::filesystem::path &path) {
+    if (std::filesystem::file_size(path) > 16 * 1024 * 1024)
+        throw std::runtime_error("Choose a PNG image under 16 MB and up to 2048 × 2048.");
+    std::ifstream file(path, std::ios::binary);
+    const std::string png{std::istreambuf_iterator<char>(file), {}};
+    std::size_t pixels = 2048 * 2048;
+    try {
+        return readPackTexture(png, pixels);
+    } catch (const std::exception &) {
+        throw std::runtime_error("Choose a PNG image under 16 MB and up to 2048 × 2048.");
+    }
+}
+
+Document readScorePreviewMidi(const std::filesystem::path &file) {
+    const auto midi = readMidiFile(file);
+    Document result;
+    result.channels.clear();
+    result.patterns.clear();
+    result.clips.clear();
+    std::array<std::string, 16> channels;
+    const auto asBeat = [&](ImportedMidi::Tick tick) { return Beat(std::int64_t(tick), midi.division); };
+    const auto channelFor = [&](unsigned index) -> const std::string & {
+        auto &id = channels[index];
+        if (id.empty()) {
+            Channel channel;
+            id = channel.id = newId();
+            channel.name = "MIDI " + std::to_string(index + 1);
+            channel.asset = "resources/soundfonts/MuseScore_General.sf2";
+            channel.bank = index == 9 ? 128 : 0;
+            result.channels.push_back(std::move(channel));
+        }
+        return id;
+    };
+    for (std::size_t i = 0; i < midi.tracks.size(); ++i) {
+        const auto &track = midi.tracks[i];
+        if (track.notes.empty() && track.controls.empty() && track.bends.empty()) continue;
+        Pattern part;
+        part.id = newId();
+        part.name = track.name.empty() ? "MIDI " + std::to_string(i + 1) : track.name;
+        double end = 0;
+        for (const auto &source : track.notes) {
+            Note note;
+            note.id = newId();
+            note.channelId = channelFor(source.channel);
+            note.start = asBeat(source.start);
+            note.duration = asBeat(source.end - source.start);
+            note.pitch = Pitch::relative((int(source.key) - 69) * 100.);
+            note.velocity = source.velocity / 127.;
+            note.midiChannel = source.channel;
+            end = std::max(end, asBeat(source.end).value());
+            part.notes.push_back(std::move(note));
+        }
+        for (const auto &source : track.controls) {
+            part.midiControls.push_back({newId(), asBeat(source.at), channelFor(source.channel),
+                source.channel, source.number, source.value, false,
+                source.program ? MidiControlKind::ProgramChange : MidiControlKind::Controller});
+            end = std::max(end, asBeat(source.at + 1).value());
+        }
+        for (const auto &source : track.bends) {
+            part.masterPitch.push_back({newId(), asBeat(source.at), channelFor(source.channel), source.channel, source.cents});
+            end = std::max(end, asBeat(source.at + 1).value());
+        }
+        result.clips.push_back(Clip{.id = newId(), .patternId = part.id, .length = Beat::fromDouble(end),
+                                   .row = std::min(Clip::maxRow, int(result.clips.size()))});
+        result.patterns.push_back(std::move(part));
+    }
+    if (result.patterns.empty() || std::ranges::none_of(result.patterns, [](const auto &part) { return !part.notes.empty(); }))
+        throw std::runtime_error("The MIDI file contains no notes.");
+    if (midi.tempo.contains(0)) result.bpm = midi.tempo.at(0);
+    double previous = result.bpm;
+    for (const auto &[tick, bpm] : midi.tempo) {
+        if (!tick || bpm == previous) continue;
+        if (result.tempo.empty()) result.tempo.push_back({newId(), Beat{}, result.bpm, false});
+        result.tempo.push_back({newId(), asBeat(tick), bpm, false});
+        previous = bpm;
+    }
+    validate(result);
+    return result;
+}
+
+std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
+                                                          const std::unordered_set<std::string> &excluded,
+                                                          const ScorePreviewSettings &settings,
+                                                          std::shared_ptr<const ScorePreviewSoundtrack> soundtrack) {
+    auto scene = std::make_shared<ScorePreviewScene>();
+    scene->chordTunings.push_back(scoreTuningName(score.tuning, score.edo));
+    const auto tuningIndex = [&](std::string name) {
+        const auto found = std::ranges::find(scene->chordTunings, name);
+        if (found != scene->chordTunings.end()) return std::size_t(found - scene->chordTunings.begin());
+        scene->chordTunings.push_back(std::move(name));
+        return scene->chordTunings.size() - 1;
+    };
+    scene->soundtrack = std::move(soundtrack);
+    score.loopRange = false;
+    std::unordered_map<std::string_view, std::size_t> patternIndices;
+    for (std::size_t i = 0; i < score.patterns.size(); ++i) patternIndices.emplace(score.patterns[i].id, i);
+    std::unordered_map<std::string_view, std::size_t> instrumentIndices;
+    for (std::size_t i = 0; i < score.channels.size(); ++i) instrumentIndices.emplace(score.channels[i].id, i);
+    std::unordered_set<std::string> placedPatterns;
+    std::unordered_set<std::string_view> unscopedPatterns;
+    scene->patternInstruments.resize(score.patterns.size());
+    scene->instrumentGroups.resize(score.patterns.size());
+    for (const auto &clip : score.clips) {
+        placedPatterns.insert(clip.patternId);
+        if (clip.channelId.empty()) unscopedPatterns.insert(clip.patternId);
+        else if (const auto i = instrumentIndices.find(clip.channelId); i != instrumentIndices.end())
+            scene->patternInstruments[patternIndices.at(clip.patternId)].push_back(i->second);
+    }
+    for (std::size_t i = 0; i < score.patterns.size(); ++i) {
+        const auto &part = score.patterns[i];
+        auto &instruments = scene->patternInstruments[i];
+        if (!placedPatterns.contains(part.id) || unscopedPatterns.contains(part.id)) {
+            std::unordered_set<std::size_t> used;
+            for (const auto &note : part.notes) used.insert(instrumentIndices.at(note.channelId));
+            for (const auto &control : part.midiControls) used.insert(instrumentIndices.at(control.channelId));
+            instruments.insert(instruments.end(), used.begin(), used.end());
+        }
+        std::ranges::sort(instruments);
+        instruments.erase(std::unique(instruments.begin(), instruments.end()), instruments.end());
+    }
+    std::erase_if(score.clips, [&](const Clip &clip) {
+        const auto found = patternIndices.find(clip.patternId);
+        return found == patternIndices.end() || excluded.contains(clip.patternId) ||
+            (!excluded.empty() && (clip.audioSource || score.patterns[found->second].arrangementOnly));
+    });
+    double endBeat = 0;
+    for (const auto &clip : score.clips)
+        endBeat = std::max(endBeat, clip.start.value() + clip.length.value());
+    for (const auto &part : score.patterns) {
+        if (part.arrangementOnly || excluded.contains(part.id) || placedPatterns.contains(part.id) || !patternHasEvents(part))
+            continue;
+        const double length = patternPlaybackLength(score, part);
+        if (endBeat + length > 1000000.) throw std::runtime_error("Score preview exceeds the project timeline.");
+        score.clips.push_back(Clip{.id = newId(), .patternId = part.id, .start = Beat::fromDouble(endBeat),
+            .length = Beat::fromDouble(length), .row = score.arrangementSoloRow.value_or(0)});
+        endBeat += length;
+    }
+    validate(score);
+    const TempoMap tempo(score);
+    using BendLanes = std::unordered_map<std::string_view,
+        std::array<std::vector<const Pattern::MasterPitchEvent *>, 16>>;
+    std::vector<std::optional<BendLanes>> bends(patternIndices.size());
+    int low = std::numeric_limits<int>::max(), high = std::numeric_limits<int>::min();
+    for (const auto &clip : score.clips) {
+        const auto index = patternIndices.at(clip.patternId);
+        const auto &part = score.patterns[index];
+        if (clip.muted || !arrangementRowAudible(score, clip.row) || clip.audioSource || part.arrangementOnly) continue;
+        if (!bends[index]) {
+            auto &lanes = bends[index].emplace();
+            for (const auto &bend : part.masterPitch) lanes[bend.channelId][bend.midiChannel].push_back(&bend);
+        }
+        std::unordered_map<std::string_view, std::vector<Marker>> chordMarkers;
+        const auto defaultTuning = part.pitchGrid ?
+            tuningIndex(scoreTuningName(part.pitchGrid->scale, part.pitchGrid->edo)) : 0;
+        const bool defaultChordTemperament = part.pitchGrid ?
+            supportsScoreChordTemperament(part.pitchGrid->scale, part.pitchGrid->edo) :
+            supportsScoreChordTemperament(score.tuning, score.edo);
+        for (const auto &instance : clipNotes(clip, part)) {
+            const auto &note = *instance.note;
+            const auto receiver = clip.channelId.empty() ? std::string_view(note.channelId) : std::string_view(clip.channelId);
+            if (note.muted || note.velocity <= 0 || !clip.includesChannel(note.channelId)) continue;
+            if (scene->notes.size() >= 1000000) throw std::runtime_error("Score preview exceeds one million note instances.");
+            double cents = notePitchCurveAt(note, instance.elapsed);
+            if (note.glideBeats > 0) cents += note.glideCents * std::min(1., instance.elapsed / note.glideBeats);
+            const auto channelBends = bends[index]->find(note.channelId);
+            if (channelBends != bends[index]->end()) {
+                const auto &lane = channelBends->second[note.midiChannel];
+                const auto next = std::upper_bound(lane.begin(), lane.end(), note.start.value() + instance.elapsed,
+                    [](double beat, const auto *bend) { return beat < bend->at.value(); });
+                if (next != lane.begin()) cents += (*std::prev(next))->cents;
+            }
+            const double hz = note.pitch.hz(score.referenceHz) * std::exp2(cents / 1200.);
+            const double midi = 69 + 12 * std::log2(hz / score.referenceHz);
+            const auto key = int(std::lround(midi));
+            low = std::min(low, key);
+            high = std::max(high, key);
+            const auto [group, added] = scene->instrumentGroups[index].try_emplace(
+                instrumentIndices.at(receiver), scene->groupNotes.size());
+            if (added) {
+                scene->groupNotes.emplace_back();
+                scene->groupChannels.push_back(instrumentIndices.at(receiver));
+            }
+            bool chordTemperament = defaultChordTemperament;
+            auto chordTuning = defaultTuning;
+            auto [markers, newChannel] = chordMarkers.try_emplace(receiver);
+            if (newChannel) markers->second = rollPitchSnapMarkers(score, part, receiver, clip.id, clip.start.value());
+            if (const auto *marker = rollPitchSnapMarkerAt(markers->second, note.start.value() + instance.elapsed)) {
+                if (const auto grid = markerChromaticGrid(*marker)) {
+                    chordTemperament = supportsScoreChordTemperament(grid->scale, grid->edo);
+                    chordTuning = tuningIndex(scoreTuningName(grid->scale, grid->edo));
+                } else if (marker->scaleGrid) {
+                    chordTemperament = false;
+                    chordTuning = tuningIndex(scoreTuningName(marker->scaleGrid->scale, marker->scaleGrid->edo));
+                }
+            }
+            scene->notes.push_back({tempo.secondsAt(clip.start.value() + instance.start),
+                tempo.secondsAt(clip.start.value() + instance.end), midi,
+                note.noteColor ? palettes.front()[(note.noteColor - 1) % palettes.front().size()] : part.clipColor.value_or(0),
+                group->second, chordTemperament, chordTuning});
+        }
+    }
+    std::ranges::stable_sort(scene->notes, {}, &ScorePreviewScene::NoteBar::start);
+    scene->maxEnds.reserve(scene->notes.size());
+    double maxEnd = 0;
+    for (std::size_t i = 0; i < scene->notes.size(); ++i) {
+        const auto &note = scene->notes[i];
+        maxEnd = std::max(maxEnd, note.end);
+        scene->maxEnds.push_back(maxEnd);
+        auto &group = scene->groupNotes[note.group];
+        group.push_back({i, group.empty() ? note.end : std::max(group.back().maxEnd, note.end)});
+    }
+    if (!scene->notes.empty()) {
+        scene->lowKey = low - 3;
+        scene->highKey = std::max(scene->lowKey + 12, high + 3);
+    }
+    scene->duration = tempo.secondsAt(endBeat);
+    if (!settings.soloInstruments.empty())
+        for (auto &channel : score.channels) channel.solo = settings.soloInstruments.contains(channel.id);
+    for (auto &channel : score.channels)
+        if (settings.mutedInstruments.contains(channel.id)) channel.muted = true;
+    scene->score = std::make_shared<const Document>(std::move(score));
+    return scene;
+}
+
+ScorePreviewLayers prepareScorePreviewLayers(const ScorePreviewScene &scene, const ScorePreviewSettings &look) {
+    ScorePreviewLayers layers;
+    layers.groups.resize(scene.groupNotes.size());
+    for (const auto pattern : scorePreviewPatternOrder(scene, look)) {
+        const auto styles = look.instruments.find(scene.score->patterns[pattern].id);
+        for (const auto channel : scorePreviewInstrumentOrder(scene, look, pattern)) {
+            const auto group = scene.instrumentGroups[pattern].find(channel);
+            if (group == scene.instrumentGroups[pattern].end()) continue;
+            gui::Rgba customColor = 0;
+            if (styles != look.instruments.end()) {
+                const auto style = styles->second.find(scene.score->channels[channel].id);
+                if (style != styles->second.end()) {
+                    if (!style->second.visible) continue;
+                    customColor = previewColor(style->second.color, 0);
+                }
+            }
+            auto &paint = layers.groups[group->second];
+            paint.color = customColor ? customColor : scorePreviewInstrumentColor(look.colors == 1 ? pattern : channel, look);
+            paint.useNoteColor = look.colors == 2 && !customColor;
+            layers.frontToBack.push_back(group->second);
+        }
+    }
+    if (layers.frontToBack.size() > 1) {
+        const auto distance = [](std::size_t rank) { return -std::expm1(-.25f * float(rank)); };
+        layers.farthestDistance = distance(layers.frontToBack.size() - 1);
+        for (std::size_t rank = 1; rank < layers.frontToBack.size(); ++rank)
+            layers.groups[layers.frontToBack[rank]].distance = distance(rank);
+    }
+    return layers;
+}
+
+void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
+                      const ScorePreviewSettings &look, double seconds, gui::Font *titleFont, std::span<const float> lens,
+                      gui::Vec2 viewPan, double midiOffset, gui::Font *chordFont) {
+    using namespace gui;
+    if (box.empty()) return;
+    const double audioSeconds = seconds;
+    const double presentationSeconds = std::max(0., audioSeconds + look.intro);
+    const double contentSeconds = scene.contentSeconds(midiOffset);
+    const double outro = look.outroFadeLength(contentSeconds);
+    float midiOpacity = look.introFadeSeconds > 0 ?
+        float(std::clamp(presentationSeconds / look.introFadeSeconds, 0., 1.)) : 1.f;
+    if (outro > 0)
+        midiOpacity = std::min(midiOpacity, float(std::clamp((contentSeconds - audioSeconds) / outro, 0., 1.)));
+    // The visual lead-in can show upcoming notes, while no onset crosses the line before the music starts.
+    seconds = audioSeconds < 0 ? std::min(audioSeconds, audioSeconds - midiOffset) : audioSeconds - midiOffset;
+    const auto noteAlpha = [midiOpacity](Rgba color, float opacity = 1.f) {
+        return withAlpha(color, opacity * midiOpacity);
+    };
+    const auto background = previewColor(look.background, 0xff000000);
+    const auto accent = previewColor(look.accent, palettes[0][0]);
+    constexpr Rgba ink = 0xffecf2ff;
+    const bool track = look.style == 1;
+    const bool rising = look.style == 2;
+    const float unit = std::min(box.w / 960.f, box.h / 540.f);
+    const float keys = look.keyboard ? (track ? box.w : box.h) * float(look.keyboardHeight / 100.) : 0.f;
+    const auto plot = track ? box.cutLeft(keys) : rising ? box.cutTop(keys) : box.cutBottom(keys);
+    const auto keyboard = track ? box.takeLeft(keys) : rising ? box.takeTop(keys) : box.takeBottom(keys);
+    const float strikeFraction = track ? float(look.horizontalStrike / 100.) :
+        keys > 0 ? (rising ? 0.f : 1.f) : float(look.verticalStrike / 100.);
+    const float spanPixels = track ? plot.w : plot.h;
+    const float pixelsPerSecond = spanPixels / float(look.spanSeconds);
+    const float timePan = track ? viewPan.x : viewPan.y;
+    const float strike = (track ? plot.x : plot.y) + spanPixels * (strikeFraction + timePan);
+    const float direction = track || rising ? 1.f : -1.f;
+    const double before = look.spanSeconds * (direction > 0 ? strikeFraction : 1 - strikeFraction);
+    const double firstTime = seconds - before - direction * double(timePan) * look.spanSeconds;
+    const double lastTime = firstTime + look.spanSeconds;
+    const int low = track ? scene.lowKey : std::min(21, scene.lowKey);
+    const int high = track ? scene.highKey : std::max(108, scene.highKey);
+    const int pitches = high - low + 1;
+    const float cell = (track ? plot.h : plot.w) * float(look.pitchZoom) / pitches;
+    const float thickness = std::max(.8f, cell * float(look.noteWidth / 100.) * .46f);
+    const float shake = look.shake ? 2.5f * unit * std::sin(float(seconds * 13)) : 0.f;
+    const auto pitch = [&](double midi) {
+        float f = float((midi - low + .5) / pitches);
+        if (look.fisheye && f >= 0 && f <= 1) {
+            if (lens.empty()) f = lensCurve(f);
+            else {
+                const float x = f * float(lens.size() - 1);
+                const auto i = std::min(std::size_t(x), lens.size() - 2);
+                f = std::lerp(lens[i], lens[i + 1], x - float(i));
+            }
+        }
+        f = .5f + (f - .5f) * float(look.pitchZoom);
+        return (track ? plot.bottom() - f * plot.h : plot.x + f * plot.w) + shake + (track ? viewPan.y * plot.h : viewPan.x * plot.w);
+    };
+    const auto time = [&](double at, float scale = 1.f) {
+        return strike + direction * float(at - seconds) * pixelsPerSecond * scale;
+    };
+    const auto point = [&](float at, float tone) { return track ? Vec2{at, tone} : Vec2{tone, at}; };
+    const auto timeLine = [&](float at, Rgba color, float weight) {
+        if (track) dl.vline(at, plot.y, plot.bottom(), color, weight);
+        else dl.hline(plot.x, plot.right(), at, color, weight);
+    };
+    const auto grade = [&](Rgba color) {
+        if (!look.grade) return color;
+        return mix(color, scorePreviewGrades[look.grade].second, look.grade == 3 ? .72f : look.grade < 4 ? .22f : .45f);
+    };
+    dl.pushClip(box);
+    dl.gradient(box, background, darken(background, .38f));
+    if (look.backdrop) {
+        const auto &tex = look.backdrop;
+        const float scale = std::max(box.w / tex->width, box.h / tex->height);
+        const auto crop = box.centered(tex->width * scale, tex->height * scale);
+        dl.texture(crop, tex);
+        dl.fill(box, withAlpha(background, .25f));
+    }
+    dl.pushClip(plot);
+    for (int key = low; key <= high; ++key) {
+        if (key % 12 != 0) continue;
+        const float p = pitch(key);
+        if (track) dl.hline(plot.x, plot.right(), p, withAlpha(ink, .08f));
+        else dl.vline(p, plot.y, plot.bottom(), withAlpha(ink, .10f));
+    }
+    const double tick = look.spanSeconds <= 6 ? .5 : 1.;
+    for (double at = std::max(0., std::ceil(firstTime / tick) * tick); at < lastTime; at += tick)
+        timeLine(time(at), withAlpha(ink, .055f), 1);
+    if (look.playhead) timeLine(strike, withAlpha(accent, keys > 0 && !track ? .85f : .40f), std::max(1.f, unit));
+
+    constexpr double hitSeconds = .42;
+    constexpr double markerAttack = .18, markerRelease = .22;
+    const bool hasMarker = look.marker >= 0 && look.marker < int(scorePreviewMarkers.size()) &&
+                           look.marker != scorePreviewNoMarker;
+    const bool triggerEnabled = look.ripple != scorePreviewNoHitEffect || look.particles;
+    struct Hit { float center; Rgba color; std::size_t note; double age, duration; float drop, scale; bool active; };
+    std::vector<Hit> hits;
+    std::vector<Rgba> lit(keyboard.empty() ? 0 : std::size_t(pitches), 0);
+    const float depth = layers.frontToBack.size() > 1 ? float(look.depth / 100.) : 0.f;
+    const double reach = 1. / (1. - .9 * depth);
+    const double firstNoteTime = std::min(firstTime, seconds + (firstTime - seconds) * reach);
+    const double firstHitTime = hasMarker ? std::min(firstNoteTime, seconds - markerRelease) : firstNoteTime;
+    const double lastNoteTime = std::max(lastTime, seconds + (lastTime - seconds) * reach);
+    const float pitchCenter = track ? plot.cy() + viewPan.y * plot.h : plot.cx() + viewPan.x * plot.w;
+    const auto drawNote = [&](std::size_t i, const ScorePreviewLayers::Style &style, float timeScale, float pitchScale) {
+        const auto &note = scene.notes[i];
+        const auto color = grade(style.useNoteColor && note.rgb ? note.rgb | 0xff000000u : style.color);
+        const double age = seconds - note.start;
+        const double duration = note.end - note.start;
+        const bool active = age >= 0 && age < duration;
+        const bool past = age >= duration;
+        float drop = 0.f;
+        if (look.noteSink && age >= 0 && age < duration + .18) {
+            const double press = -std::expm1(-std::min(age, duration) / .045);
+            const double release = std::clamp((age - duration) / .18, 0., 1.);
+            drop = float(press * (1. - release) * (1. - release)) * 9.f * unit * pitchScale;
+        }
+        float center = keyboard.empty() ? std::lerp(pitchCenter, pitch(note.midi), pitchScale) : pitch(note.midi);
+        if (track) center += drop;
+        if (active || (age >= 0 && ((triggerEnabled && age < hitSeconds) ||
+                                   (hasMarker && age < duration + markerRelease))))
+            hits.push_back({center, color, i, age, duration, drop, pitchScale, active});
+        if (note.end <= firstNoteTime) return;
+        const float a = time(std::max(firstNoteTime, note.start), timeScale);
+        const float b = time(std::min(lastNoteTime, note.end), timeScale);
+        const float start = std::min(a, b) + (track ? 0.f : drop);
+        const float length = std::max(1.f, std::abs(b - a));
+        const float grow = look.animation == 1 && !past ?
+            1.f + .37f * float(std::exp(-5. * std::abs(seconds - note.start))) : 1.f;
+        const float width = std::max(.65f, thickness * grow * pitchScale);
+        const float radius = look.rounded ? std::min(width, length) * .5f : 0.f;
+        const Rect bar = track ? Rect{start, center - width * .5f, length, width} :
+            Rect{center - width * .5f, start, width, length};
+        const bool dim = past && look.dimPlayedNotes;
+        const auto faceColor = active && look.highlightPlayingNotes ? lighten(color, .47f) : color;
+        const auto barColor = noteAlpha(faceColor, dim ? .45f : .90f);
+        if (look.bloom && !dim) {
+            const auto glow = look.bloomColor ? scorePreviewBloomColors[look.bloomColor].second : color;
+            dl.roundFill(bar.grow(std::max(1.f, 4 * unit)), radius + 2 * unit, noteAlpha(glow, .12f));
+            dl.roundFill(bar.grow(std::max(.5f, 2 * unit)), radius + unit, noteAlpha(glow, .17f));
+        }
+        const auto at = [&](float x, float y) { return point(start + x, center + y * width); };
+        const auto band = [&](float x, float y, float w, float h) {
+            return track ? Rect{start + x, center + y * width, w, h * width} :
+                           Rect{center + y * width, start + x, h * width, w};
+        };
+        const float lineWeight = std::max(.7f, width * .22f);
+        const auto drawRepeated = [&](float spacing, auto draw) {
+            const int count = std::clamp(int(std::ceil(length / spacing)), 1, 36);
+            const float stride = length / float(count);
+            for (int i = 0; i < count; ++i) draw(float(i) * stride, stride);
+        };
+        switch (look.line) {
+        case 1: {
+            const auto head = noteAlpha(lighten(faceColor, .30f), dim ? .45f : .90f);
+            const auto tail = noteAlpha(darken(faceColor, .24f), dim ? .45f : .90f);
+            if (!track) {
+                dl.roundGradient(bar, radius, rising ? head : tail, rising ? tail : head);
+                break;
+            }
+            const int segments = std::clamp(int(std::ceil(length / std::max(2.f, 6.f * unit))), 1, 28);
+            for (int i = 0; i < segments; ++i) {
+                const float from = start + length * float(i) / float(segments);
+                const float to = start + length * float(i + 1) / float(segments);
+                const auto tint = mix(head, tail, (float(i) + .5f) / float(segments));
+                const Rect slice{from, bar.y, to - from, bar.h};
+                if (radius > 0) {
+                    dl.pushClip(slice);
+                    dl.roundFill(bar, radius, tint);
+                    dl.popClip();
+                } else dl.fill(slice, tint);
+            }
+            break;
+        }
+        case 2:
+            dl.roundStroke(bar, radius, barColor, std::min(width, std::max(.8f, 1.4f * unit)));
+            break;
+        case 3: {
+            const float stride = std::max({2.f, 3.4f * unit, length / 72.f});
+            const float anchor = std::min(time(note.start, timeScale), time(note.end, timeScale)) + (track ? 0.f : drop);
+            auto segment = std::int64_t(std::floor((start - anchor) / stride));
+            const auto edgeNoise = [&](std::int64_t part, std::uint32_t salt) {
+                auto bits = std::uint32_t(part) * 0x9e3779b9u + std::uint32_t(i) * 0x85ebca6bu + salt;
+                bits = (bits ^ (bits >> 16)) * 0x7feb352du;
+                return .29f + .33f * float((bits >> 16) & 255u) / 255.f;
+            };
+            for (float from = start; from < start + length; ++segment) {
+                const float to = std::min(start + length, std::max(from + .5f, anchor + float(segment + 1) * stride));
+                const auto a = point(from, center - width * edgeNoise(segment, 11));
+                const auto b = point(to, center - width * edgeNoise(segment + 1, 11));
+                const auto c = point(to, center + width * edgeNoise(segment + 1, 71));
+                const auto d = point(from, center + width * edgeNoise(segment, 71));
+                dl.triangle(a, b, c, barColor);
+                dl.triangle(a, c, d, barColor);
+                from = to;
+            }
+            break;
+        }
+        case 4: // Dashed line
+            drawRepeated(std::max(9 * unit, 3 * width), [&](float x, float stride) {
+                dl.roundFill(band(x, -.35f, stride * .68f, .7f), radius * .6f, barColor);
+            });
+            break;
+        case 5: // Dotted line
+            drawRepeated(std::max(5 * unit, 1.65f * width), [&](float x, float stride) {
+                dl.circle(at(x + stride * .5f, 0), std::min(stride * .4f, width * .36f), barColor);
+            });
+            break;
+        case 6: // Double rail
+            dl.fill(band(0, -.5f, length, .23f), barColor);
+            dl.fill(band(0, .27f, length, .23f), barColor);
+            break;
+        case 7: // Capsule
+            dl.roundFill(bar, std::min(width, length) * .5f, barColor);
+            break;
+        case 8: { // Tapered line, growing toward the note end
+            const float front = track || rising ? 0.f : length;
+            const float back = length - front;
+            const auto a = at(front, 0), b = at(back, -.5f), c = at(back, .5f);
+            dl.triangle(a, b, c, barColor);
+            break;
+        }
+        case 9: // Chevrons
+            drawRepeated(std::max(7 * unit, 2.2f * width), [&](float x, float stride) {
+                const float a = x + stride * (track || rising ? .16f : .84f);
+                const float b = x + stride * (track || rising ? .84f : .16f);
+                dl.line(at(a, -.42f), at(b, 0), barColor, lineWeight);
+                dl.line(at(b, 0), at(a, .42f), barColor, lineWeight);
+            });
+            break;
+        case 10: { // Stair step
+            const float step = length / 3;
+            dl.line(at(0, .35f), at(step, .35f), barColor, lineWeight);
+            dl.line(at(step, .35f), at(step, 0), barColor, lineWeight);
+            dl.line(at(step, 0), at(2 * step, 0), barColor, lineWeight);
+            dl.line(at(2 * step, 0), at(2 * step, -.35f), barColor, lineWeight);
+            dl.line(at(2 * step, -.35f), at(length, -.35f), barColor, lineWeight);
+            break;
+        }
+        case 11: // Wave ribbon
+            drawRepeated(std::max(12 * unit, 4 * width), [&](float x, float stride) {
+                auto previous = at(x, 0);
+                for (int i = 1; i <= 8; ++i) {
+                    const float t = float(i) / 8;
+                    const auto next = at(x + stride * t, .35f * std::sin(6.2831853f * t));
+                    dl.line(previous, next, barColor, std::max(.85f, width * .44f));
+                    previous = next;
+                }
+            });
+            break;
+        case 12: // Center stripe
+            dl.roundFill(bar, radius, noteAlpha(darken(faceColor, .32f), dim ? .45f : .90f));
+            dl.fill(band(0, -.15f, length, .30f), noteAlpha(lighten(faceColor, .3f), dim ? .45f : .90f));
+            break;
+        case 13: { // End caps
+            const float cap = std::min(length * .35f, std::max(1.f, width * .28f));
+            dl.fill(band(0, -.10f, length, .20f), barColor);
+            dl.fill(band(0, -.5f, cap, 1), barColor);
+            dl.fill(band(length - cap, -.5f, cap, 1), barColor);
+            break;
+        }
+        case 14: // Pulse train
+            dl.fill(band(0, -.10f, length, .20f), barColor);
+            drawRepeated(std::max(8 * unit, 2.5f * width), [&](float x, float stride) {
+                dl.fill(band(x + stride * .18f, -.48f, stride * .34f, .96f), barColor);
+            });
+            break;
+        case 15: // Hatched line
+            drawRepeated(std::max(4 * unit, 1.35f * width), [&](float x, float stride) {
+                dl.line(at(x + stride * .12f, .46f), at(x + stride * .76f, -.46f), barColor, lineWeight);
+            });
+            break;
+        default:
+            dl.roundFill(bar, radius, barColor);
+            break;
+        }
+        if (!active) return;
+        const int key = int(std::lround(note.midi));
+        if (key >= low && key <= high && !keyboard.empty())
+            lit[std::size_t(key - low)] = color;
+    };
+    if (midiOpacity > 0 && depth > 0) {
+        // Each group is already chronological. Paint from back to front without sorting notes per frame.
+        for (auto layer = layers.frontToBack.rbegin(); layer != layers.frontToBack.rend(); ++layer) {
+            const auto &style = layers.groups[*layer];
+            const float distance = depth * style.distance / layers.farthestDistance;
+            const float timeScale = 1.f - .90f * distance, pitchScale = 1.f - .56f * distance;
+            // Include the glow, note sink and subpixel edges. Keep active notes for keyboard hits even when panned.
+            const double margin = (14.f * unit + 3.f) / (pixelsPerSecond * timeScale);
+            const double groupFirst = std::max(firstNoteTime, seconds + std::min(0., (firstTime - seconds) / timeScale) - margin);
+            const double groupLast = std::min(lastNoteTime, seconds + std::max(0., (lastTime - seconds) / timeScale) + margin);
+            const double groupFirstHit = hasMarker ? std::min(groupFirst, seconds - markerRelease) : groupFirst;
+            const auto &group = scene.groupNotes[*layer];
+            auto it = std::ranges::upper_bound(group, groupFirstHit, {}, &ScorePreviewScene::GroupNote::maxEnd);
+            for (; it != group.end(); ++it) {
+                const auto &note = scene.notes[it->index];
+                if (note.start >= groupLast) break;
+                if (note.end > groupFirstHit) drawNote(it->index, style, timeScale, pitchScale);
+            }
+        }
+    } else if (midiOpacity > 0) {
+        // Flat notes and overlapping keys keep their original chronological paint order.
+        const auto first = std::ranges::upper_bound(scene.maxEnds, firstHitTime);
+        for (std::size_t i = std::size_t(first - scene.maxEnds.begin()); i < scene.notes.size(); ++i) {
+            const auto &note = scene.notes[i];
+            if (note.start >= lastNoteTime) break;
+            const auto &style = layers.groups[note.group];
+            if (note.end > firstHitTime && style.color) drawNote(i, style, 1.f, 1.f);
+        }
+    }
+    dl.popClip();
+
+    if (!keyboard.empty()) {
+        const auto &style = look.keys;
+        dl.pushClip(keyboard);
+        dl.fill(keyboard, style.white);
+        const auto keyRect = [&](float a, float b, float fraction) {
+            const float start = std::min(a, b), size = std::abs(a - b);
+            if (track) return Rect{keyboard.x, start, keyboard.w * fraction, size};
+            return Rect{start, rising ? keyboard.bottom() - keyboard.h * fraction : keyboard.y, size, keyboard.h * fraction};
+        };
+        for (int key = low; key <= high; ++key) {
+            const bool black = previewBlackKey(key);
+            const bool active = lit[std::size_t(key - low)] != 0;
+            const int pc = (key % 12 + 12) % 12;
+            const float a = pitch(key - .5), b = pitch(key + .5);
+            const auto face = keyRect(a, b, black ? .62f : 1.f);
+            const auto idle = black ? style.black : style.white;
+            const auto pressed = black ? style.blackDown : style.whiteDown;
+            const auto color = active ? mix(idle, pressed, midiOpacity) : idle;
+            if (black) dl.roundFill(face, std::max(.65f, 1.5f * unit), color);
+            else dl.fill(face, color);
+            const auto edge = pc == 0 || pc == 5 ? style.edge : withAlpha(style.edge, .45f);
+            if (track) dl.hline(keyboard.x, keyboard.right(), std::floor(std::max(a, b)), edge);
+            else dl.vline(std::floor(std::max(a, b)), keyboard.y, keyboard.bottom(), edge);
+        }
+        dl.popClip();
+    }
+
+    dl.pushClip(box);
+    for (const auto &hit : hits) {
+        auto center = point(strike, hit.center);
+        if (!track) center.y += hit.drop;
+        const auto light = lighten(hit.color, .42f);
+        const float rad = std::max(2.f, std::clamp(thickness * .62f * hit.scale, 3 * unit * hit.scale, 7 * unit * hit.scale));
+        if (triggerEnabled && hit.age < hitSeconds) {
+            const float f = float(hit.age / hitSeconds);
+            const float tail = 1 - f, reach = rad * (1 + 4 * f), stroke = std::max(1.f, unit);
+            const auto ink = noteAlpha(light, tail * .8f);
+            const auto xy = [&](float x, float y) { return Vec2{center.x + x, center.y + y}; };
+            const auto axes = [&](float time, float pitch) { return track ? xy(time, pitch) : xy(pitch, time); };
+            constexpr float turn = 6.2831853f;
+            const auto polar = [&](float angle, float distance) { return xy(std::cos(angle) * distance, std::sin(angle) * distance); };
+            // Seed each onset so a particle keeps its trajectory when seeking or exporting.
+            const auto random = [&](std::uint32_t piece, std::uint32_t stream) {
+                auto bits = std::uint32_t(hit.note) * 0x9e3779b9u + piece * 0x85ebca6bu + stream;
+                bits = (bits ^ (bits >> 16)) * 0x7feb352du;
+                bits = (bits ^ (bits >> 15)) * 0x846ca68bu;
+                return float((bits ^ (bits >> 16)) & 65535u) / 65536.f;
+            };
+            switch (look.ripple) {
+            case 0: // Ring
+                dl.ring(center, rad * (1 + f * 3), noteAlpha(light, tail * .62f), stroke);
+                break;
+            case 1: // Glow
+                dl.circle(center, rad * (1 + f * 2), noteAlpha(light, tail * .32f));
+                break;
+            case 3: // Double wave
+                dl.ring(center, reach, ink, stroke);
+                dl.ring(center, reach * .58f, noteAlpha(light, tail * .42f), stroke);
+                break;
+            case 4: // Starburst
+                for (int i = 0; i < 8; ++i) {
+                    const float a = turn * (random(0, 21) + (float(i) + .72f * (random(i, 22) - .5f)) / 8);
+                    dl.line(polar(a, reach * .52f), polar(a, reach * (i % 2 ? .83f : 1.16f)), ink, stroke);
+                }
+                break;
+            case 5: // Square pulse
+                dl.stroke({center.x - reach, center.y - reach, 2 * reach, 2 * reach}, ink, stroke);
+                break;
+            case 6: // Cross flash
+                dl.line(xy(-reach, 0), xy(reach, 0), ink, stroke * 1.7f);
+                dl.line(xy(0, -reach), xy(0, reach), ink, stroke * 1.7f);
+                dl.circle(center, rad * (.4f + tail), noteAlpha(0xffffffff, tail * tail));
+                break;
+            case 7: { // Light beam
+                const auto a = axes(-reach * .25f, 0), b = axes(reach * 2.7f, 0);
+                dl.line(a, b, noteAlpha(light, tail * .24f), rad * 1.7f);
+                dl.line(a, b, ink, stroke);
+                break;
+            }
+            case scorePreviewConfetti:
+                for (std::uint32_t piece = 0; piece < 10; ++piece) {
+                    const float angle = turn * random(piece, 1);
+                    const float spread = rad * (.9f + f * (3.f + 5.f * random(piece, 2)));
+                    auto p = polar(angle, spread);
+                    p.y += rad * 5.f * f * f;
+                    const float flutter = 1.f + .10f * std::sin(turn * (2.5f * f + random(piece, 10)));
+                    const float size = std::max(.8f, rad * (.24f + .30f * random(piece, 3))) * (.7f + .3f * tail) * flutter;
+                    const float rotation = turn * (random(piece, 4) + f * (random(piece, 5) - .5f) * 2.f);
+                    const float edge = size * (.18f + .42f * std::abs(std::cos(turn * (random(piece, 6) + f))));
+                    const Vec2 u{size * std::cos(rotation), size * std::sin(rotation)};
+                    const Vec2 v{-edge * std::sin(rotation), edge * std::cos(rotation)};
+                    const auto a = Vec2{p.x - u.x - v.x, p.y - u.y - v.y};
+                    const auto b = Vec2{p.x + u.x - v.x, p.y + u.y - v.y};
+                    const auto c = Vec2{p.x + u.x + v.x, p.y + u.y + v.y};
+                    const auto d = Vec2{p.x - u.x + v.x, p.y - u.y + v.y};
+                    const auto varied = hsv(random(piece, 7), .65f, 1.f);
+                    const auto tint = noteAlpha(piece < 7 ? mix(hit.color, varied, random(piece, 8) * .17f) : varied,
+                                                tail * (.65f + .35f * random(piece, 9)));
+                    dl.triangle(a, b, c, tint);
+                    dl.triangle(a, c, d, tint);
+                }
+                break;
+            case 9: { // Orbit
+                const float phase = random(0, 31) + f;
+                dl.arc(center, reach, turn * phase, turn * (phase + .68f), ink, stroke);
+                for (int i = 0; i < 3; ++i)
+                    dl.circle(polar(turn * (phase + (float(i) + .4f * random(i, 32)) / 3), reach),
+                              std::max(stroke, rad * .32f), ink);
+                break;
+            }
+            case 10: // Petals
+                for (int i = 0; i < 5; ++i)
+                    dl.circle(polar(turn * (random(0, 41) + (float(i) + .5f * random(i, 42)) / 5 + .12f * f),
+                                    reach * .75f), reach * .32f,
+                              noteAlpha(light, tail * .40f));
+                break;
+            case 11: // Comet
+                for (int i = 0; i < 5; ++i) {
+                    const float t = std::max(0.f, f - .10f * float(i));
+                    dl.circle(axes(rad * 10 * t, -rad * 4 * t * t), std::max(.65f, rad * (.58f - .10f * float(i))),
+                              noteAlpha(light, tail * (1 - .17f * float(i))));
+                }
+                break;
+            case 12: // Scan brackets
+                for (const float side : {-1.f, 1.f}) {
+                    const float x = side * reach, y = reach * .54f, tip = side * reach * .68f;
+                    dl.line(axes(x, -y), axes(x, y), ink, stroke);
+                    dl.line(axes(x, -y), axes(tip, -y), ink, stroke);
+                    dl.line(axes(x, y), axes(tip, y), ink, stroke);
+                }
+                break;
+            }
+            if (look.ripple == 2 || look.particles) {
+                for (int ray = 0; ray < 6; ++ray) {
+                    const float angle = turn * (random(0, 51) + (float(ray) + .82f * random(ray, 52)) / 6);
+                    const float distance = rad * (1.f + f * (3.f + ray % 3));
+                    const Vec2 p{center.x + std::cos(angle) * distance, center.y + std::sin(angle) * distance};
+                    dl.circle(p, std::max(.7f, rad * .30f * (1 - f)), noteAlpha(light, 1 - f));
+                }
+            }
+        }
+    }
+    // Keep sustained markers above all onset effects, including effects from other notes.
+    for (const auto &hit : hits) {
+        const bool showMarker = hasMarker && hit.age < hit.duration + markerRelease;
+        if (!hit.active && !showMarker) continue;
+        auto center = point(strike, hit.center);
+        if (!track) center.y += hit.drop;
+        const auto light = lighten(hit.color, .28f);
+        const float rad = std::max(9.f, unit * 13.5f);
+        if (showMarker) {
+            const double attackDuration = std::min(markerAttack, hit.duration);
+            const float t = attackDuration > 0 ? float(std::clamp(hit.age / attackDuration, 0., 1.)) : 1.f;
+            const float remaining = 1 - t;
+            const float release = std::clamp(float((hit.age - hit.duration) / markerRelease), 0.f, 1.f);
+            const float scale = (.12f + .88f * (1 - remaining * remaining * remaining)) *
+                                (1 - release * release);
+            const float r = rad * hit.scale * scale;
+            const auto color = noteAlpha(light);
+            const auto at = [&](float x, float y) { return Vec2{center.x + x * r, center.y + y * r}; };
+            const auto triangle = [&](Vec2 a, Vec2 b, Vec2 c) { dl.triangle(a, b, c, color); };
+            const auto stroke = [&](Vec2 a, Vec2 b, float width) { dl.line(a, b, color, r * width); };
+            const auto polygon = [&](std::initializer_list<Vec2> points) {
+                for (auto p = points.begin() + 1; p + 1 != points.end(); ++p)
+                    triangle(*points.begin(), *p, *(p + 1));
+            };
+            const auto dot = [&](float x, float y, float size) { dl.circle(at(x, y), size * r, color); };
+            constexpr float pi = 3.14159265f;
+            switch (look.marker) {
+            case 0:
+                triangle(at(-1,.06f), at(0,-1), at(1,.06f));
+                triangle(at(-1,-.06f), at(0,1), at(1,-.06f));
+                break;
+            case 1:
+                dot(-.43f, -.30f, .57f);
+                dot(.43f, -.30f, .57f);
+                triangle(at(-.93f, -.02f), at(.93f, -.02f), at(0, 1));
+                break;
+            case 3: dot(0, 0, .91f); break;
+            case 4: dl.fill({center.x - .74f*r, center.y - .74f*r, 1.48f*r, 1.48f*r}, color); break;
+            case 5: triangle(at(0,-1), at(.94f,.79f), at(-.94f,.79f)); break;
+            case 6:
+            case 9: {
+                const int count = look.marker == 6 ? 10 : 6;
+                const auto vertex = [&](int i) {
+                    const float angle = 2*pi*float(i)/float(count) - pi/2;
+                    const float size = count == 10 && i % 2 ? .44f : 1.f;
+                    return at(size*std::cos(angle), size*std::sin(angle));
+                };
+                for (int i=0; i<count; ++i) triangle(center, vertex(i), vertex(i+1));
+                break;
+            }
+            case 7:
+                stroke(at(-.77f,0), at(.77f,0), .4f);
+                stroke(at(0,-.77f), at(0,.77f), .4f);
+                break;
+            case 8:
+                stroke(at(-.65f,-.65f), at(.65f,.65f), .4f);
+                stroke(at(-.65f,.65f), at(.65f,-.65f), .4f);
+                break;
+            case 10: dl.arc(at(.11f,0), .72f*r, .26f*pi, 1.74f*pi, color, .43f*r); break;
+            case 11:
+                stroke(at(-.8f,0), at(.38f,0), .48f);
+                triangle(at(.94f,0), at(.10f,-.68f), at(.10f,.68f));
+                break;
+            case 12:
+                triangle(at(.26f,-1), at(-.78f,.17f), at(.65f,.17f));
+                triangle(at(-.13f,1), at(.76f,-.19f), at(-.42f,-.19f));
+                break;
+            case 13:
+                polygon({at(.79f,-.86f), at(.78f,.08f), at(.12f,.76f), at(-.55f,.74f),
+                         at(-.77f,.19f), at(-.5f,-.38f)});
+                break;
+            case 14:
+                dot(0,.27f,.65f);
+                triangle(at(0,-.98f), at(.59f,.03f), at(-.59f,.03f));
+                break;
+            case 15:
+                dot(-.36f,.63f,.38f);
+                stroke(at(-.04f,.53f), at(-.04f,-.9f), .22f);
+                stroke(at(-.04f,-.88f), at(.61f,-.46f), .24f);
+                break;
+            case 16:
+                polygon({at(-.82f,-.79f), at(.82f,-.79f), at(.71f,.30f), at(0,.95f), at(-.71f,.30f)});
+                break;
+            case 17:
+                triangle(at(-.75f,-.84f), at(.75f,-.84f), at(0,.12f));
+                triangle(at(-.75f,.84f), at(.75f,.84f), at(0,-.12f));
+                break;
+            case 18:
+                dl.ring(at(-.48f,0), .44f*r, color, .23f*r);
+                dl.ring(at(.48f,0), .44f*r, color, .23f*r);
+                break;
+            }
+        }
+        if (!hit.active || look.pitchLabels == NoPitchLabels) continue;
+        const auto &note = scene.notes[hit.note];
+        const int key = int(std::floor(note.midi + .5 - 1e-10));
+        const double cents = (note.midi - key) * 100.;
+        const bool microtone = std::abs(cents) >= .01;
+        if (microtone || look.pitchLabels == AllPitchLabels) {
+            const int pc = (key % 12 + 12) % 12;
+            const int octave = (key - pc) / 12 - 1;
+            const auto *name = pitchClassName(pc, look.flatPitchNames);
+            char label[48];
+            if (microtone) std::snprintf(label, sizeof(label), "%s%d %+.2f cent", name, octave, cents);
+            else std::snprintf(label, sizeof(label), "%s%d", name, octave);
+            const int size = std::max(8, int(13 * unit));
+            const float w = font.measure(label, size) + 8 * unit;
+            const Rect area = track ? Rect{center.x + rad + 3 * unit, center.y - size * 1.6f, w, float(size + 4)} :
+                Rect{center.x - w * .5f, center.y - size * 1.6f - rad, w, float(size + 4)};
+            dl.roundFill(area, 3 * unit, noteAlpha(background, .92f));
+            dl.textIn(font, area, label, noteAlpha(light), size, Align::Center);
+        }
+    }
+    dl.popClip();
+    if (look.transition) {
+        const float fade = float(std::min(presentationSeconds / fadeIn, (contentSeconds - audioSeconds) / fadeOut));
+        dl.fill(box, withAlpha(background, 1 - std::clamp(fade, 0.f, 1.f)));
+    }
+    const auto overlay = plot.shrink(std::max(7.f, 20 * unit));
+    const auto bottomPosition = [](int position) { return position == 2 || position == 3 || position == 5; };
+    const auto overlayAlign = [](int position) {
+        if (position == 4 || position == 5) return Align::Center;
+        return position == 1 || position == 3 || position == 7 ? Align::Right : Align::Left;
+    };
+    const auto overlayArea = [&](int position, float height) {
+        if (position >= 6) return overlay.centered(overlay.w, height);
+        return bottomPosition(position) ? overlay.takeBottom(height) : overlay.takeTop(height);
+    };
+    if (look.showTitle && !look.title.empty()) {
+        float opacity = 1;
+        const bool bottom = bottomPosition(look.titlePosition);
+        const int size = std::clamp(int(look.titleSize * unit), 9, 165);
+        const float inset = std::max(7.f, 20 * unit);
+        const float height = float(size) * 1.28f;
+        auto titleArea = overlayArea(look.titlePosition, height);
+        if (look.titleAnimation != 0 && look.titleAnimationSeconds > 0)
+            opacity = std::clamp(float(presentationSeconds / look.titleAnimationSeconds), 0.f, 1.f);
+        if (look.titleAnimation == 2) {
+            // Cubic ease-out moves quickly off the edge, then settles as opacity reaches 100%.
+            const float distanceLeft = 1.f - opacity;
+            titleArea.y += (bottom ? 1 : -1) * (height + inset) * distanceLeft * distanceLeft * distanceLeft;
+        }
+        const auto color = previewColor(look.titleColor, ink);
+        auto &face = titleFont ? *titleFont : font;
+        const auto align = overlayAlign(look.titlePosition);
+        auto shadow = titleArea;
+        shadow.y += std::max(1.f, unit);
+        dl.textIn(face, shadow, look.title, withAlpha(0xff000000, opacity * .85f), size, align);
+        dl.textIn(face, titleArea, look.title, withAlpha(color, opacity), size, align);
+    }
+    if (look.showChords && audioSeconds >= 0) {
+        const auto chord = scoreChordAt(scene, layers, look, seconds);
+        const int size = std::clamp(int(look.chordSize * unit), 9, 165);
+        const int small = std::max(8, size * 3 / 5);
+        const float line = float(size) * 1.28f;
+        const auto align = overlayAlign(look.chordPosition);
+        const float subline = float(small) * 1.3f;
+        auto area = overlayArea(look.chordPosition, line + subline * 2);
+        if (look.showTitle && !look.title.empty() && look.titlePosition == look.chordPosition) {
+            const float gap = float(std::clamp(int(look.titleSize * unit), 9, 165)) * 1.28f + 4 * unit;
+            area.y += bottomPosition(look.chordPosition) ? -gap : gap;
+        }
+        auto &face = chordFont ? *chordFont : font;
+        const auto color = previewColor(look.chordColor, ink);
+        dl.textIn(face, area.takeTop(line), chord.symbol, color, size, align);
+        dl.textIn(face, area.cutTop(line).takeTop(subline), chord.notes, withAlpha(color, .85f), small, align);
+        if (!chord.tuning.empty())
+            dl.textIn(face, area.cutTop(line + subline), "Tuning: " + chord.tuning, withAlpha(color, .7f), small, align);
+    }
+    dl.popClip();
+}
+
+void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettings &settings,
+                        const std::filesystem::path &base, const std::filesystem::path &output,
+                        const std::atomic<bool> &cancel, std::atomic<float> &progress,
+                        ScorePreviewExportPlayback &playback, ExportOptions options) {
+    namespace fs = std::filesystem;
+    if (fs::exists(output)) throw std::runtime_error("Output exists; choose a new filename");
+    const auto scratch = output.parent_path() / pathFromUtf8(".centweave-video-" + newId());
+    if (!fs::create_directory(scratch)) throw std::runtime_error("Cannot create temporary video output.");
+    const double duration = scene.exportSeconds(settings);
+    const double length = scene.contentSeconds(settings.offset);
+    playback.duration.store(duration, std::memory_order_relaxed);
+    const auto audio = scratch / "audio.wav";
+    const auto video = scratch / "video.mp4";
+    struct Cleanup {
+        fs::path audio, video, dir;
+        ~Cleanup() { std::error_code ec; fs::remove(audio, ec); fs::remove(video, ec); fs::remove(dir, ec); }
+    } cleanup{audio, video, scratch};
+    if (!scene.soundtrack) {
+        options.tailSeconds = scorePreviewAudioTail;
+        options.sampleRate = scoreMp4SampleRate;
+        options.audioChannels = 2;
+        // Only hosted plugins need the UI thread for preparation and periodic servicing.
+        if (options.mainThreadTasks && std::ranges::all_of(scene.score->channels, isBuiltinInstrument) &&
+            std::ranges::all_of(scene.score->mixer, [](const MixerStrip &strip) { return strip.effects.empty(); }))
+            options.mainThreadTasks = nullptr;
+        exportProject(*scene.score, base, audio, &cancel, options);
+    }
+    checkScoreExport(cancel);
+    progress = scorePreviewAudioProgressShare;
+
+    gui::Surface surface;
+    surface.resize(settings.width, settings.height);
+    gui::Font font;
+    font.load(base / "resources/fonts/CentweaveSansSC-Regular.ttf");
+    gui::Font overlayFont;
+    if (settings.titleFont > 0)
+        overlayFont.load(base / (settings.titleFont == 1 ? "resources/fonts/CentweaveSansSC-Regular.ttf" :
+                                                      "resources/fonts/CentweaveSansJP-Regular.ttf"));
+    gui::Font chordFace;
+    if (settings.showChords && settings.chordFont > 0)
+        chordFace.load(base / (settings.chordFont == 1 ? "resources/fonts/CentweaveSansSC-Regular.ttf" :
+                                                        "resources/fonts/CentweaveSansJP-Regular.ttf"));
+    std::vector<float> lens;
+    if (settings.fisheye && settings.accelerateFisheye) {
+        lens.resize(std::size_t(std::max(settings.width, settings.height)) + 1);
+        for (std::size_t i = 0; i < lens.size(); ++i) lens[i] = lensCurve(float(i) / float(lens.size() - 1));
+    }
+    gui::DrawList list;
+    gui::Renderer renderer(surface);
+    const double outro = settings.outroFadeLength(length);
+    const gui::Rect canvas{0, 0, float(settings.width), float(settings.height)};
+    const auto layers = prepareScorePreviewLayers(scene, settings);
+    writeScoreMp4(video, scene.soundtrack ? scene.soundtrack->wave : audio, settings, length, duration, cancel, progress, playback.position,
+        [&](double presentationTime, bool lastFrame) -> std::span<const std::uint32_t> {
+        list.clear();
+        double audioSeconds = presentationTime - settings.intro;
+        if (outro > 0 && lastFrame) audioSeconds = std::max(length, audioSeconds);
+        drawScorePreview(list, font, canvas, scene, layers, settings, audioSeconds,
+            overlayFont.loaded() ? &overlayFont : nullptr, lens, {}, settings.offset,
+            chordFace.loaded() ? &chordFace : nullptr);
+        renderer.render(list);
+        return surface.pixels;
+    });
+    checkScoreExport(cancel);
+    if (fs::exists(output)) throw std::runtime_error("Output exists; choose a new filename");
+    fs::rename(video, output);
+    progress = 1.f;
+}
+}

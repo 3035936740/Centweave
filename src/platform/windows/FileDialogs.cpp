@@ -332,6 +332,9 @@ std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind, const
     case FileDialogKind::ExportMp3: return fileDialog(true, L"MP3 audio\0*.mp3\0\0", directory, L"mp3");
     case FileDialogKind::ExportM4a: return fileDialog(true, L"M4A audio\0*.m4a\0\0", directory, L"m4a");
     case FileDialogKind::ExportMidi: return fileDialog(true, L"MIDI files\0*.mid;*.midi\0\0", directory, L"mid");
+    case FileDialogKind::OpenScoreMidi: return fileDialog(false, L"MIDI files\0*.mid;*.midi\0\0", directory);
+    case FileDialogKind::OpenScoreBackdrop: return fileDialog(false, L"PNG image\0*.png\0\0", directory);
+    case FileDialogKind::ExportScoreVideo: return fileDialog(true, L"MP4 video\0*.mp4\0\0", directory, L"mp4");
     case FileDialogKind::SpectralWav: return chooseSpectralWavFile(directory);
     case FileDialogKind::SysExSave: return fileDialog(true,L"MIDI SysEx (.syx)\0*.syx\0\0",directory,L"syx");
     }

@@ -255,8 +255,8 @@
       "designReference": "https://cari.institute/aesthetics/frutiger-aero",
       "modified": true,
       "generator": "tools/build_factory_themes.py",
-      "sha256": "c70d41591523763763ddf710c17e6012e9b104b91b970446e7bf90233a7e710d",
-      "size": 429632
+      "sha256": "21161ec4d6ac8471ea0f5531db113363776b2cbc142a44378211e40907ac424a",
+      "size": 429648
     },
     {
       "name": "Skeuomorphism official theme",
@@ -270,8 +270,8 @@
       "designReference": "https://github.com/3035936740/memos-plus/tree/main/example/stylepacks/skeuomorphism",
       "modified": true,
       "generator": "tools/build_factory_themes.py",
-      "sha256": "1f15dab686065a0c4669047399773b7066647ec557430f1e9012fa9b83d447a5",
-      "size": 573425
+      "sha256": "fc3fa15cbb63c0a67f2da39f46d4fca248fddd4b425eac0e515a36f7d9b4bf26",
+      "size": 573441
     }
   ]
 }

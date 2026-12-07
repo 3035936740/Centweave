@@ -1,13 +1,4 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
-#define MA_NO_DECODING
-#define MA_NO_ENCODING
-#define MA_NO_RESOURCE_MANAGER
-#define MA_NO_NODE_GRAPH
-#define MA_NO_ENGINE
-#define MA_NO_GENERATION
-#define MA_NO_FLAC
-#define MA_NO_MP3
-#define MA_NO_WAV
 #define MINIAUDIO_IMPLEMENTATION
 #include "platform/MiniaudioBackend.h"
 #include "engine/AudioEngine.h"
@@ -21,7 +12,7 @@
 #include <thread>
 #include <algorithm>
 #include <string_view>
-#include <miniaudio.h>
+#include "platform/MiniaudioConfig.h"
 #ifdef CW_WASAPI_PADDING_PROBE
 #include <audioclient.h>
 #include <array>
@@ -131,6 +122,8 @@ struct MiniaudioBackend::Impl {
     unsigned requestedBuffer=256;
     DevicePreviewClock previewClock;
     std::atomic<bool> clickOnly{false};
+    std::atomic<bool> playbackHeld{false};
+    std::atomic<std::uint32_t> playbackLeadInFrames{0};
     std::atomic<unsigned> requestedClick{0};
     ClickPulse previewClick;
     bool clickInProgress=false;
@@ -151,31 +144,41 @@ struct MiniaudioBackend::Impl {
                 self.stopAcknowledged.store(true,std::memory_order_release);
             }
             std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
+        } else if (self.playbackHeld.load(std::memory_order_acquire)) {
+            std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
         }else{
-            const auto measured=now();
-            const auto preview=self.previewClock.next(measured,frames,device->sampleRate,self.previewStallNs);
-            if(self.observer)self.observer->previewClock(preview,measured);
-            if(clickOnly)std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
-            else if(self.input)self.input->process(static_cast<const float *>(input),static_cast<float *>(output),
-                frames,self.deviceEvents.streamDisrupted(),measured,preview);
-            else self.engine->processInputAt(nullptr,0,static_cast<float *>(output),frames,measured,preview);
-            if(const auto request=self.requestedClick.exchange(0,std::memory_order_relaxed)) {
-                self.previewClick.prepare(device->sampleRate);
-                self.previewClick.trigger(request==2);
-                self.clickInProgress=true;
-            }
-            if(self.clickInProgress) {
-                auto *out=static_cast<float *>(output);
-                for(ma_uint32 i=0;i<frames && self.previewClick.active();++i) {
-                    const auto click=self.previewClick.sample();
-                    out[2*i]=std::clamp(out[2*i]+click,-1.f,1.f);
-                    out[2*i+1]=std::clamp(out[2*i+1]+click,-1.f,1.f);
+            auto remaining = self.playbackLeadInFrames.load(std::memory_order_acquire);
+            auto silence = std::min<std::uint32_t>(frames, remaining);
+            if (silence && !self.playbackLeadInFrames.compare_exchange_strong(remaining, remaining - silence,
+                    std::memory_order_acq_rel)) silence = frames;
+            auto *samples = static_cast<float *>(output);
+            if (silence) std::fill_n(samples, std::size_t(silence) * 2, 0.f);
+            if (const auto count = frames - silence; count) {
+                samples += std::size_t(silence) * 2;
+                const auto *capture = input ? static_cast<const float *>(input) +
+                    std::size_t(silence) * device->capture.channels : nullptr;
+                const auto measured=now();
+                const auto preview=self.previewClock.next(measured,count,device->sampleRate,self.previewStallNs);
+                if(self.observer)self.observer->previewClock(preview,measured);
+                if(clickOnly)std::fill_n(samples,std::size_t(count)*2,0.f);
+                else if(self.input)self.input->process(capture,samples,
+                    count,self.deviceEvents.streamDisrupted(),measured,preview);
+                else self.engine->processInputAt(nullptr,0,samples,count,measured,preview);
+                if(const auto request=self.requestedClick.exchange(0,std::memory_order_relaxed)) {
+                    self.previewClick.prepare(device->sampleRate);
+                    self.previewClick.trigger(request==2);
+                    self.clickInProgress=true;
                 }
-                self.clickInProgress=self.previewClick.active();
-            }
-            if(frames){
+                if(self.clickInProgress) {
+                    for(ma_uint32 i=0;i<count && self.previewClick.active();++i) {
+                        const auto click=self.previewClick.sample();
+                        samples[2*i]=std::clamp(samples[2*i]+click,-1.f,1.f);
+                        samples[2*i+1]=std::clamp(samples[2*i+1]+click,-1.f,1.f);
+                    }
+                    self.clickInProgress=self.previewClick.active();
+                }
                 const auto work=now()-measured;
-                const double load=double(work)*device->sampleRate/(100000.*frames);
+                const double load=double(work)*device->sampleRate/(100000.*count);
                 self.callbackLoadHundredths.store(unsigned((std::min)(load,99900.)),std::memory_order_relaxed);
             }
         }
@@ -445,6 +448,17 @@ std::string MiniaudioBackend::name() const {
 }
 void MiniaudioBackend::start() {
     startPlayback(false);
+}
+void MiniaudioBackend::setPlaybackLeadIn(std::uint32_t frames) noexcept {
+    impl_->playbackLeadInFrames.store(frames, std::memory_order_release);
+}
+
+std::uint32_t MiniaudioBackend::playbackLeadIn() const noexcept {
+    return impl_->playbackLeadInFrames.load(std::memory_order_acquire);
+}
+
+void MiniaudioBackend::holdPlayback(bool held) noexcept {
+    impl_->playbackHeld.store(held, std::memory_order_release);
 }
 void MiniaudioBackend::previewMetronomeClick(bool accent) {
     impl_->requestedClick.store(accent?2u:1u,std::memory_order_relaxed);

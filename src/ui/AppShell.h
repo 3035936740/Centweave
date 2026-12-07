@@ -36,6 +36,7 @@
 #include "platform/MiniaudioBackend.h"
 #include "platform/MidiInputPort.h"
 #include "ui/Form.h"
+#include "ui/ScorePreview.h"
 #include "ui/ThemePack.h"
 #include <array>
 #include <filesystem>
@@ -806,6 +807,7 @@ class AppShell {
     bool exportRenderActive_=false, exportMidiActive_=false;
     std::optional<bool> exportEncoderAvailable_;
     std::atomic<float> exportProgress_{0};
+    std::atomic<float> scorePreviewAudioExportProgress_{0};
     std::filesystem::path exportOutput_, completedExport_;
     std::string exportMessage_;
     int exportEncodingIndex_ = 0;
@@ -1294,6 +1296,7 @@ class AppShell {
     int editHistoryLimit_=200;
     std::string browserPath_, browserSearch_, browserError_;
     std::optional<Document> mixBefore_;
+    std::optional<Document> pointerEditBefore_;
     bool paused_ = false, toolbarPaused_ = false, keyboardMain_ = false;
     bool autoPreview_ = true, mixerDetails_ = false, auditioning_ = false, mixEdited_ = false;
     int activeKey_ = -1, mixerSelection_ = 0;
@@ -1306,6 +1309,70 @@ class AppShell {
         bool range;
     };
     std::optional<AuditionGraph> auditionGraph_;
+    bool scorePreviewOpen_ = false, scorePreviewPlaying_ = false, scorePreviewExporting_ = false;
+    int scorePreviewTab_ = 0;
+    bool scorePreviewShowTree_ = true, scorePreviewShowInspector_ = true, scorePreviewPreferTree_ = true;
+    bool scorePreviewAdvanced_ = false, scorePreviewInfo_ = false;
+    bool scorePreviewLoop_ = false, scorePreviewMuted_ = false;
+    std::array<std::unique_ptr<gui::Font>, 2> scorePreviewTitleFonts_;
+    float scorePreviewTreeScroll_ = 0;
+    std::array<float, 3> scorePreviewStyleScroll_{}, scorePreviewOptionsHeight_{};
+    double scorePreviewPosition_ = 0;
+    gui::Vec2 scorePreviewViewPan_{};
+    bool scorePreviewViewDragging_ = false;
+    std::optional<double> scorePreviewScrub_;
+    ScorePreviewExportPlayback scorePreviewExportPlayback_;
+    bool scorePreviewResumeAfterScrub_ = false;
+    std::optional<bool> scorePreviewArrowResume_;
+    std::string scorePreviewTimeInput_;
+    std::string scorePreviewName_, scorePreviewError_;
+    std::shared_ptr<const Document> scorePreviewMidi_;
+    struct ScorePreviewAudio {
+        std::shared_ptr<const ScorePreviewSoundtrack> soundtrack;
+        AudioEngine engine;
+        std::unique_ptr<MiniaudioBackend> device;
+        double rate = 48000;
+        unsigned openingFrames = 256;
+        double position() const;
+        double presentationPosition(double leadIn) const;
+        void seek(double seconds);
+    };
+    std::unique_ptr<ScorePreviewAudio> scorePreviewAudio_;
+    std::future<std::unique_ptr<ScorePreviewAudio>> scorePreviewSeek_;
+    bool scorePreviewStartAfterSeek_ = false;
+    struct ScorePreviewLoad {
+        std::filesystem::path midi;
+        // Absent keeps this MIDI's soundtrack. An empty path restores its instruments.
+        std::optional<std::filesystem::path> replacement;
+        double position = 0.;
+        bool resetSource = false, currentProject = false;
+        std::chrono::steady_clock::time_point startAfter;
+        struct Result {
+            std::shared_ptr<const Document> midi;
+            std::shared_ptr<const ScorePreviewScene> scene;
+            std::unique_ptr<ScorePreviewAudio> audio;
+        };
+        std::future<Result> work;
+    };
+    std::optional<ScorePreviewLoad> scorePreviewLoad_;
+    std::unordered_set<std::string> scorePreviewExcluded_;
+    std::unordered_set<std::string> scorePreviewExpanded_;
+    std::optional<std::pair<std::string, std::string>> scorePreviewLayerDrag_;
+    std::shared_ptr<const ScorePreviewScene> scorePreviewScene_;
+    std::optional<ScorePreviewLayers> scorePreviewLayers_;
+    ScorePreviewSettings scorePreviewSettings_;
+    void openScorePreview();
+    void scorePreviewPanel();
+    void scorePreviewExportPanel();
+    void refreshScorePreview(bool currentProject = false, std::filesystem::path midi = {},
+                             std::optional<std::filesystem::path> replacement = {});
+    void pollScorePreviewLoad();
+    void pauseScorePreview();
+    double scorePreviewDuration() const;
+    void updateScorePreviewOutput();
+    void startPreparedScorePreview();
+    void playScorePreview(double seconds);
+    void startScorePreviewExport(std::filesystem::path);
     bool auditionStateEditable() const noexcept {
         return !rollPreview_ && (!auditionGraph_ || !auditionGraph_->range ||
             (auditioning_ && !auditionChannel_.empty() && auditionGraph_->score->channels.size()==1 &&

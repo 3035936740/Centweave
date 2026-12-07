@@ -3,6 +3,33 @@
   "applicationCopyright": "Copyright (c) 2026 BingAlpha",
   "dependencies": [
     {
+      "name": "minih264",
+      "version": "fb3fa2faf21d588b39ab68999a919940abe301a5",
+      "license": "CC0-1.0",
+      "notices": [
+        "minih264-CC0.txt"
+      ]
+    },
+    {
+      "name": "minimp4",
+      "version": "741a704744895416258daef4a789965c528130c2",
+      "license": "CC0-1.0",
+      "notices": [
+        "minimp4-CC0.txt"
+      ]
+    },
+    {
+      "name": "vo-aacenc",
+      "version": "a277487e051e92e99a532294eed3c673f4d879f2",
+      "license": "Apache-2.0",
+      "notices": [
+        "vo-aacenc-Apache-2.0.txt",
+        "vo-aacenc-NOTICE.txt",
+        "vo-aacenc-codec-NOTICE.txt",
+        "vo-aacenc-common-NOTICE.txt"
+      ]
+    },
+    {
       "name": "lua",
       "version": "5.4.8",
       "license": "MIT",
@@ -436,6 +463,30 @@
     }
   ],
   "notices": [
+    {
+      "file": "minih264-CC0.txt",
+      "sha256": "6a1ee543e5282cd9061881edf462e6fdab181f328da71fc2c9a6950a80e94d01"
+    },
+    {
+      "file": "minimp4-CC0.txt",
+      "sha256": "6a1ee543e5282cd9061881edf462e6fdab181f328da71fc2c9a6950a80e94d01"
+    },
+    {
+      "file": "vo-aacenc-Apache-2.0.txt",
+      "sha256": "8b3f1762349248d444ab9acbafe73941254e36e1064954da56bb9ddbd5873ddb"
+    },
+    {
+      "file": "vo-aacenc-NOTICE.txt",
+      "sha256": "e2ae60e14bece975eeab49210fcaf4ee529b77e6ca13e7d6556b6bb203897b31"
+    },
+    {
+      "file": "vo-aacenc-codec-NOTICE.txt",
+      "sha256": "38751245389e1e23f73e6f5384b5cbe7fa972cc4410c5adc9c04b082a0b9561a"
+    },
+    {
+      "file": "vo-aacenc-common-NOTICE.txt",
+      "sha256": "38751245389e1e23f73e6f5384b5cbe7fa972cc4410c5adc9c04b082a0b9561a"
+    },
     {
       "file": "preset-plugins/PlainOldSynth-0.9.1-MIT.txt",
       "sha256": "9d24ae7caeb0027d87f9569c70b6e5c63c9b23f13316fcc8dd951318fc56d167",

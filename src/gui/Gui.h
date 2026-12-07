@@ -231,6 +231,8 @@ class Gui {
     void closePopup();
     void closeAllPopups();
     Rect popupContent() const;
+    // Suppress input from the rest of the frame until this modal is drawn.
+    void deferInputToModal(std::string_view key);
     bool beginModal(std::string_view key, std::string_view title, float width, float height, bool *open = nullptr,
                     float backdropOpacity = 1.f);
     void endModal();
@@ -350,6 +352,8 @@ class Gui {
     Font &font_;
     Theme theme_;
     Input input_;
+    std::optional<Input> deferredModalInput_;
+    Id deferredInputModal_ = 0;
     float width_ = 0, height_ = 0;
     double time_ = 0;
     std::uint64_t frame_ = 0;

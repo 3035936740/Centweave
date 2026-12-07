@@ -195,7 +195,7 @@ The human author explicitly requested integration of their own lovely-vst source
 
 The original research/redistribution wording is retained in `reuse/lovely_dsp/original_notices/README-license-excerpt.txt`. Human authorization covers their own code integration; it does not license third-party factory banks, graphics, skins, JUCE implementation, or Lovely Composer data. Those resources are excluded. The original plugin project remains unmodified. A locally installed RasterTone.vst3 is loaded only for an optional integration test and is not bundled.
 
-OGG/MP3 uses a user-installed FFmpeg executable. FFmpeg is not distributed in the application package; its installed build has its own license and enabled-codec configuration.
+Standalone FLAC, OGG, MP3 and M4A export locates a user-installed FFmpeg executable through PATH.
 
 ## FluidSynth continuous-pitch local modification
 
@@ -249,3 +249,14 @@ The optional Japanese language pack uses Centweave Sans JP Regular, a static 400
 ## Factory theme artwork
 
 Skeuomorphism uses CC0 textures prepared by Memos Plus from Poly Haven, and original Centweave artwork. Frutiger Aero uses original Centweave artwork. Both external packs include the CC0 terms and credits. See [Factory-Theme-Art-CC0.txt](LICENSES/Factory-Theme-Art-CC0.txt) for sources and authors.
+
+
+## Score preview MP4 export
+
+Score preview exports H.264 video and AAC-LC audio with the following components:
+
+- [minih264](https://github.com/lieff/minih264) (CC0-1.0) encodes video.
+- [minimp4](https://github.com/lieff/minimp4) (CC0-1.0) writes MP4. The build adapts its writer to record AAC encoder delay in an edit list.
+- [VisualOn AAC encoder](https://github.com/mstorsjo/vo-aacenc) (Apache-2.0) encodes audio.
+
+Source revisions and license files are recorded in `dependencies.lock.json` and `LICENSES/manifest.json`.

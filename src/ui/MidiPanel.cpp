@@ -313,7 +313,7 @@ bool AppShell::hasPluginInputHistory(const Channel &source) {
         bool(midiInputHistory_.get(source,base_,midiControlInput_.generation()));
 }
 void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel,std::unique_ptr<IInstrument> prepared) {
-    if(midiHistoryQuarantined_)return;
+    if(midiHistoryQuarantined_ || channelIndex_ >= document_.channels.size())return;
     auto *instrument=engine.instrument(channel);if(!instrument)return;
     const auto &kind=document_.channels[channelIndex_].kind;
     const auto owner=midiInputOwner(document_.channels[channelIndex_].id);

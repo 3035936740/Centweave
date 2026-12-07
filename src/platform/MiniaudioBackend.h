@@ -60,6 +60,9 @@ class MiniaudioBackend {
     std::string name() const;
     ~MiniaudioBackend();
     void start();
+    void setPlaybackLeadIn(std::uint32_t frames) noexcept; // Set while playback is held.
+    std::uint32_t playbackLeadIn() const noexcept;
+    void holdPlayback(bool held) noexcept; // Keep the device running without advancing the engine.
     void previewMetronomeClick(bool accent);
     void stopMetronomePreview();
     bool running() const;

@@ -22,7 +22,7 @@ constexpr auto surfaces = std::to_array<std::pair<std::string_view, SkinSurface>
     {"desktop", SkinSurface::Desktop}, {"panel", SkinSurface::Panel}, {"titleBar", SkinSurface::TitleBar},
     {"toolbar", SkinSurface::Toolbar}, {"arrangement", SkinSurface::Arrangement},
     {"pianoRoll", SkinSurface::PianoRoll}, {"button", SkinSurface::Button},
-    {"glassDecoration", SkinSurface::GlassDecoration}
+    {"glassDecoration", SkinSurface::GlassDecoration}, {"scorePreview", SkinSurface::ScorePreview}
 });
 constexpr auto palette = std::to_array<std::pair<std::string_view, Rgba gui::Theme::*>>({
 #define COLOR(name) {#name, &gui::Theme::name}

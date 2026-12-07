@@ -113,6 +113,8 @@ void Gui::beginFrame(const Input &input, float width, float height, double secon
     previousMouse_ = input_.mouse;
     if(previousMouse_.x < -1e5f)previousMouse_ = input.mouse;
     input_ = input;
+    deferredModalInput_.reset();
+    deferredInputModal_ = 0;
     // SDL may queue the key before the composition update or after the
     // commit. Treat the whole batch as IME input before routing shortcuts.
     if(input_.textOwner && input_.textOwner==focused_ &&
@@ -613,12 +615,31 @@ Rect Gui::menuRow(float h) {
 }
 
 // ---------------------------------------------------------------- modal dialogs
+void Gui::deferInputToModal(std::string_view key) {
+    if (deferredModalInput_) return;
+    deferredInputModal_ = id(key);
+    if (!layer(deferredInputModal_, Layer::Modal).visibleLastFrame) {
+        cancelPointerCapture();
+        unfocus();
+        enterButton_ = 0;
+    }
+    deferredModalInput_.emplace(std::move(input_));
+    input_ = {};
+    input_.mouse = deferredModalInput_->mouse;
+    hoveredLayer_ = noLayer;
+}
+
 bool Gui::beginModal(std::string_view key, std::string_view title, float w, float h, bool *open, float backdropOpacity) {
     const Id mid = id(key);
     auto &l = layer(mid, Layer::Modal);
     stack_.push_back(&l);
     idStack_.push_back(mid);
     if(open && !*open)return false;
+    if (deferredInputModal_ == mid && deferredModalInput_) {
+        input_ = std::move(*deferredModalInput_);
+        deferredModalInput_.reset();
+        hoveredLayer_ = mid;
+    }
     const bool opening = !l.visibleLastFrame && l.frame != frame_;
     if (opening) {
         closeAllPopups();
@@ -629,7 +650,7 @@ bool Gui::beginModal(std::string_view key, std::string_view title, float w, floa
         if (focused_ && textFocusModal_ != mid) unfocus();
     }
     l.frame = frame_;
-    l.z = zModal + int(modalStack_.size());
+    l.z = deferredInputModal_ == mid ? zPopup - 1 : zModal + int(modalStack_.size());
     modalStack_.push_back(mid);
     w = std::min(w, std::max(1.f, width_ - 16));
     h = std::min(h, std::max(1.f, height_ - 16));
