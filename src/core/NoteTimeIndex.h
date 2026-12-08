@@ -3,6 +3,7 @@
 #include "core/Model.h"
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 namespace cw {
 // GUI-owned interval index. Synchronization checks actual time data, so edits,
@@ -60,6 +61,26 @@ public:
         const auto last=std::upper_bound(first,entries_.end(),end,[](double t,const auto &e){return t<e.start;});
         result.reserve(std::size_t(last-first));for(auto it=first;it!=last;++it)result.push_back(it->index);
         std::sort(result.begin(),result.end());return result;
+    }
+
+    template<class Match>
+    std::optional<double> startAtOrBefore(double beat, Match matches) const {
+        auto it = std::upper_bound(entries_.begin(), entries_.end(), beat,
+                                   [](double time, const Entry &entry) { return time < entry.start; });
+        while (it != entries_.begin()) {
+            --it;
+            if (matches(it->index)) return it->start;
+        }
+        return {};
+    }
+
+    template<class Match>
+    std::optional<double> nextStartAfter(double beat, Match matches) const {
+        auto it = std::upper_bound(entries_.begin(), entries_.end(), beat,
+                                   [](double time, const Entry &entry) { return time < entry.start; });
+        for (; it != entries_.end(); ++it)
+            if (matches(it->index)) return it->start;
+        return {};
     }
 };
 }

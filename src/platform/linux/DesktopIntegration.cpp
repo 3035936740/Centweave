@@ -24,11 +24,6 @@ std::string fileUri(const std::filesystem::path &path) {
     return uri;
 }
 } // namespace
-// The built-in browser is used everywhere except Windows; it needs no portal,
-// zenity or D-Bus and works over remote X11 sessions.
-std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind, const std::filesystem::path &) {
-    return std::nullopt;
-}
 void openFolder(const std::filesystem::path &folder) {
     if(!std::filesystem::is_directory(folder))throw std::runtime_error("Recording folder is unavailable");
     const auto opener = findExecutable("xdg-open");

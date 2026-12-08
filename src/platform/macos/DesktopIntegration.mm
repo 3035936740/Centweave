@@ -7,10 +7,6 @@
 #include <stdexcept>
 
 namespace cw {
-std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind, const std::filesystem::path &) {
-    return std::nullopt; // Use the in-app file browser.
-}
-
 void openFolder(const std::filesystem::path &folder) {
     if(!std::filesystem::is_directory(folder))throw std::runtime_error("Recording folder is unavailable");
     const auto result=runProcess("/usr/bin/open",{pathToUtf8(std::filesystem::absolute(folder))},5000);

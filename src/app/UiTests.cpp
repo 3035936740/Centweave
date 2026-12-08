@@ -29,6 +29,7 @@
 #include "gui/Png.h"
 #include "gui/ParallelRenderer.h"
 #include "gui/Viewport.h"
+#include "gui/WindowTitleLayout.h"
 #include "app/WindowPresentation.h"
 #include "app/WindowFileDrops.h"
 #include "app/WindowTextInput.h"
@@ -782,6 +783,163 @@ struct UiTests {
             passed &= levels && selectedSweep && singleEdit && stackedEdit;
         }
         require(passed, "Piano Roll control-lane interaction failed");
+        auto linked = initial;
+        linked.patterns.front().notes.front().slide = NoteSlide{original.back().id, AutomationShape::Smooth};
+        for (int lane = 0; lane < 4; ++lane) {
+            app.document_ = linked;
+            app.selected_ = original.back().id;
+            app.noteSelection_ = {app.selected_};
+            app.rollControlLane_ = lane;
+            frame();
+            const bool curve = lane == 1 || lane == 2;
+            gesture(0, 0, lanePoint(2.5, .62f, curve), lanePoint(2.5, .72f, curve));
+            require(edited().front() != linked.patterns.front().notes.front() &&
+                    edited()[1] == original[1] && edited().back() == original.back(),
+                    "Editing a slide control in the gap failed to address the connected source");
+            app.document_ = initial;
+            frame();
+            gesture(0, 0, lanePoint(2.5, .62f, curve), lanePoint(2.5, .72f, curve));
+            require(edited() == original, "Disconnected notes still shared an edit in the glide gap");
+        }
+        std::cout << "PASS linked velocity, pan and expression controls, plus independent editing after disconnect\n";
+        app.rollControlLane_ = 0;
+        reset(false);
+        gesture(0, 0, lanePoint(2.5, .8f, false), lanePoint(2.5, .8f, false));
+        require(edited()[0].velocity == .8 && edited()[1].velocity == .8 && edited()[2] == original[2],
+                "Velocity range did not reach seven eighths of the next onset gap or group coincident onsets");
+        reset(false);
+        gesture(0, 0, lanePoint(2.9, .8f, false), lanePoint(2.9, .8f, false));
+        require(edited() == original, "Velocity editing spilled past the onset's seven-eighths range");
+        app.document_.patterns.front().notes = {original.back()};
+        frame();
+        gesture(0, 0, lanePoint(3.95, .8f, false), lanePoint(3.95, .8f, false));
+        require(edited().front() == original.back(), "Velocity editing spilled past seven eighths of a lone note");
+        gesture(0, 0, lanePoint(3.8, .8f, false), lanePoint(3.8, .8f, false));
+        require(edited().front().velocity == .8, "The end of a lone note's editable velocity range did not respond");
+
+        reset(false);
+        require(!app.rollSlideMode_, "Slide mode did not start disabled");
+        std::optional<gui::Vec2> slideToggle;
+        for (const auto *list : gui.drawOrder())
+            for (const auto &command : list->commands())
+                if (command.type == gui::DrawCmd::Text &&
+                    std::string_view(list->textData()).substr(command.offset, command.count) == localized("Slide mode", language))
+                    slideToggle = gui::Vec2{command.rect.cx(), command.rect.cy()};
+        require(slideToggle.has_value(), "The slide mode toggle was missing from the Piano Roll toolbar");
+        gesture(0, 0, *slideToggle, *slideToggle);
+        require(app.rollSlideMode_, "The slide mode toggle did not respond");
+        const auto gridPoint = [&](double beat, float midi, float offset) {
+            const auto height = std::max(16.f, editor.h - 40.f - laneHeight - 4.f);
+            const auto y = editor.y + 40.f + (app.highMidi_ - midi) * height / (app.highMidi_ - app.lowMidi_);
+            return gui::Vec2{lanePoint(beat, .5f, false).x + offset, y};
+        };
+        const auto source = gridPoint(2., 64.f, -13.f);
+        const auto target = gridPoint(3., 70.f, 12.f);
+        const auto targetMarker = gridPoint(4., 70.f, -13.f);
+        const auto markerNear = [&](gui::DrawCmd::Type type, gui::Vec2 point, float xTolerance) {
+            for (const auto *list : gui.drawOrder())
+                for (const auto &cmd : list->commands())
+                    if (cmd.type == type && std::abs(cmd.rect.cx() - point.x) <= xTolerance &&
+                        std::abs(cmd.rect.cy() - point.y) <= 5.f &&
+                        (type != gui::DrawCmd::Fill || (cmd.rect.w <= 2.f && cmd.rect.h >= 4.f && cmd.rect.h <= 25.f)))
+                        return true;
+            return false;
+        };
+        require(markerNear(gui::DrawCmd::Triangle, source, 12.f) &&
+                markerNear(gui::DrawCmd::Triangle, targetMarker, 12.f), "Unlinked notes did not display their slide triangles");
+        gesture(0, 0, source, source);
+        require(app.rollSlideSource_ == original.front().id, "A single click did not arm the slide source");
+        gesture(0, 0, target, target);
+        require(edited().front().slide && edited().front().slide->target == original.back().id,
+                "A single click did not confirm the slide target");
+        const auto shortEdge = gridPoint(2., 64.f, -3.f);
+        const auto longEdge = gridPoint(3., 64.f, -3.f);
+        const auto targetPitch = 70.f + float(notePitchCurveAt(edited().back(), 0.) / 100.);
+        require(!markerNear(gui::DrawCmd::Triangle, source, 12.f) &&
+                !markerNear(gui::DrawCmd::Triangle, targetMarker, 12.f) &&
+                markerNear(gui::DrawCmd::Circle, gridPoint(3., targetPitch, 0.f), 5.f),
+                "Connected notes did not switch from slide triangles to connection dots");
+        require(!markerNear(gui::DrawCmd::Fill, shortEdge, 2.f), "The resize edge stayed highlighted without hover");
+        gui::Input hoverResize;
+        hoverResize.mouse = shortEdge;
+        frame(hoverResize);
+        require(gui.cursor() == gui::Cursor::ResizeH, "The slide handle consumed the note's resize edge");
+        require(markerNear(gui::DrawCmd::Fill, shortEdge, 2.f), "Hover did not highlight the resize edge");
+        gesture(0, 0, shortEdge, longEdge);
+        require(edited().front().duration == Beat(2) && app.rollSlideSource_.empty() &&
+                edited().front().slide && edited().front().slide->target == original.back().id,
+                "Dragging the edge failed to lengthen the linked note without arming reconnection");
+        gesture(0, 0, longEdge, shortEdge);
+        require(edited().front().duration == Beat(1) && edited().front().slide &&
+                edited().front().slide->target == original.back().id,
+                "Dragging the edge failed to shorten the linked note and preserve the slide");
+        const auto &slideSource = edited().front();
+        const auto slideStartMidi = 64.f + float(notePitchCurveAt(slideSource, slideSource.duration.value()) / 100.);
+        const auto grip = gridPoint(2., slideStartMidi, 6.f);
+        gui::Input hoverSource;
+        hoverSource.mouse = grip;
+        frame(hoverSource);
+        require(gui.cursor() == gui::Cursor::Hand, "The connected start point was missing the hand cursor");
+        gesture(0, 0, grip, grip);
+        require(app.rollSlideSource_ == original.front().id, "The connected start point did not arm reconnection");
+        const auto empty = gridPoint(2.5, 61.f, 0.f);
+        gesture(1, 0, empty, empty);
+        require(app.rollSlideSource_.empty() && edited().front().slide->target.empty(),
+                "Right-clicking empty space during reconnection did not disconnect the original slide");
+
+        auto notationScore = initial;
+        auto &notationPattern = notationScore.patterns.front();
+        const auto channelId = notationScore.channels.front().id;
+        const auto quarterTone = Pitch{PitchBinding::AbsoluteHz, standardHz(60.5)};
+        notationPattern.notes = {{newId(), Beat(0), Beat(1), quarterTone, .6, channelId},
+                                 {newId(), Beat(2), Beat(1), quarterTone, .6, channelId}};
+        Marker scaleMarker;
+        scaleMarker.id = newId();
+        scaleMarker.type = "scale";
+        scaleMarker.at = Beat(2);
+        scaleMarker.patternId = notationPattern.id;
+        scaleMarker.channelId = channelId;
+        scaleMarker.scaleId = "tuning";
+        scaleMarker.scaleGrid = PatternPitchGrid{TuningScale{}, 24};
+        notationScore.markers.push_back(std::move(scaleMarker));
+        notationScore.pitchSnap = false;
+        app.document_ = std::move(notationScore);
+        app.rollSlideMode_ = false;
+        app.setRollNotation(AppShell::RollNotation::Framework);
+        app.firstBeat_ = 0;
+        frame();
+        const auto rollTextPoint = [&](std::string_view label) -> std::optional<gui::Vec2> {
+            for (const auto *list : gui.drawOrder()) {
+                for (const auto &command : list->commands()) {
+                    if (command.type == gui::DrawCmd::Text && !command.rect.intersect(command.clip).empty() &&
+                        std::string_view(list->textData()).substr(command.offset, command.count) == label)
+                        return gui::Vec2{command.rect.cx(), command.rect.cy()};
+                }
+            }
+            return {};
+        };
+        require(rollTextPoint("C4 +50.00 cent") && rollTextPoint("C^4"),
+                "Note notation did not follow the active scale marker with pitch snap disabled");
+        const auto restoredNotation = [&] {
+            return std::make_unique<AppShell>(base, user, false)->rollNotation_;
+        };
+        require(restoredNotation() == AppShell::RollNotation::Framework, "Restart lost the framework notation preference");
+        const auto &rollRect = app.rollWin_.rect;
+        const gui::Vec2 viewMenu{rollRect.right() - 19.f, rollRect.y + gui::windowTitle::frame + gui::windowTitle::height + 16.f};
+        gesture(0, 0, viewMenu, viewMenu);
+        const auto notationMenu = rollTextPoint(localized("Note notation", language));
+        require(notationMenu.has_value(), "The piano roll view menu omitted note notation");
+        gui::Input hoverNotation;
+        hoverNotation.mouse = *notationMenu;
+        frame(hoverNotation);
+        frame(hoverNotation);
+        const auto frequencyNotation = rollTextPoint(localized("Frequency notation (Hz)", language));
+        require(frequencyNotation.has_value(), "The note notation menu omitted frequency notation");
+        gesture(0, 0, *frequencyNotation, *frequencyNotation);
+        require(app.frequencyView() && restoredNotation() == AppShell::RollNotation::Frequency,
+                "Choosing Hz notation from the menu failed to persist it");
+        app.toggleFrequencyView();
+        require(restoredNotation() == AppShell::RollNotation::TwelveTone, "Restart lost the 12-tone notation preference");
         return 0;
     }
 
@@ -1187,7 +1345,7 @@ struct UiTests {
         if(vst3Restart)test="plugin-restart-latency";
         else if(nativeRestart)test.remove_suffix(7);
         const bool staleMpeOutput=test=="plugin-mpe-output-stale" || test=="plugin-mpe-output-stale-isolated";
-        require(test=="browser-settings" || test=="arrangement-tools" || test=="form-columns" || staleMpeOutput || steppeHotLayout || clapAudioLayoutCase || ordrumboxProgramCase || test == "effect-loop-edge" || test == "effect-loop-edge-isolated" || test == "effect-loop-native" || test == "effect-loop-native-isolated" || test == "effect-loop-take" || test == "effect-loop-take-isolated" || test == "eq-loop-take" || test == "plugin-loop-native-parameter-short-isolated" || test == "plugin-loop-parameter-clock" || test == "plugin-loop-parameter-clock-isolated" || test == "plugin-loop-parameter-write" || test == "plugin-loop-parameter-write-isolated" || test == "plugin-clap-native-parameter" || test == "plugin-clap-native-parameter-isolated" || test == "plugin-loop-native-parameter" || test == "plugin-loop-native-parameter-isolated" || test == "plugin-native-parameter" || test == "plugin-native-parameter-isolated" || test == "plugin-timeline-parameter" || test == "plugin-timeline-parameter-isolated" || test == "plugin-loop-first" || test == "plugin-loop-first-isolated" || test == "plugin-loop-history" || test == "plugin-loop-history-isolated" || test == "plugin-input-edit-loss" || test == "plugin-input-edit-loss-isolated" || test == "plugin-mpe-output" || test == "plugin-mpe-output-isolated" || test == "workflow-interactions" || test == "plugin-midi-cc-realtime" || test == "transport-feedback" || test == "responsive-workspace" || test == "responsive-panels" || test == "responsive-toolbar" || test == "future-cc-update" || test == "future-cc-update-isolated" || test == "future-cc-device" || test == "future-cc-device-isolated" || test == "future-cc-device-add" || test == "future-cc-device-add-isolated" || test == "future-cc-device-first" || test == "future-cc-device-first-isolated" || test == "future-cc-device-first-late-isolated" || test == "future-cc-device-first-loop" || test == "future-cc-device-first-loop-isolated" || test == "future-cc-device-first-loop-history" || test == "future-cc-device-first-loop-history-isolated" || test == "future-cc-deadline" || test == "sysex-note-update" || test == "sysex-note-update-isolated" || test == "shortcut-focus" || test == "tempo-sampler" || (test == "tempo-sampler-device" || test == "tempo-sampler-device-half" || test == "tempo-sampler-device-half-trace" || test == "tempo-sampler-device-normal" || test == "tempo-sampler-device-double" || test == "tempo-sampler-device-double-unison" || test == "tempo-sampler-device-double-transposed" || test == "tempo-sampler-device-double-transposed-trace" || test == "tempo-sampler-device-burst") || test == "additive" || test == "spectral-mask" || test == "harmonics" || test == "plugin-input-parameter" || test == "plugin-input-parameter-isolated" || test == "plugin-midi-repair" || test == "plugin-midi-repair-isolated" || test == "plugin-midi-bank" || test == "plugin-midi-bank-isolated" || test == "plugin-midi-history" || test == "plugin-midi-history-isolated" || test == "midi-sysex-recording" || test == "midi-sysex" || test == "plugin-program-preset" || test == "plugin-program-preset-isolated" || test == "plugin-program-preset-dexed" || test == "plugin-program-preset-dexed-isolated" || test == "plugin-program-preset-dexed-bank-cc" || test == "plugin-program-preset-dexed-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap" || test == "plugin-program-preset-dexed-clap-isolated" || test == "plugin-program-preset-dexed-clap-bank" || test == "plugin-program-preset-dexed-clap-bank-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc" || test == "plugin-program-preset-dexed-clap-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc-learn" || test == "plugin-program-preset-dexed-clap-bank-cc-learn-isolated" || test == "plugin-program-preset-dynamic" || test == "plugin-program-preset-dynamic-isolated" || test == "plugin-program-preset-dynamic-ports" || test == "plugin-program-preset-dynamic-ports-isolated" || test == "plugin-program-preset-dynamic-latency" || test == "sf2-deadline-retry" || test == "sf2-ended-restore" || test == "sf2-limiter-bypass-live" || test == "sf2-limiter-lookahead-rebuild" || test == "sf2-reverb-predelay-live" || test == "sf2-pitch-live-ui" || test == "sf2-pressure-live-ui" || test == "sf2-brightness-live-ui" || test == "sf2-note-loop-undo" || test == "sf2-note-undo" || test == "sf2-automatic-restore" || test == "sf2-expression-reset" || test == "sf2-control-history" || test == "playback-registry" || test == "sampler-control-history" || test == "midi-gate-edit" || test == "midi-held-pitch" || test == "midi-note-update" || test == "audio-comp" || test == "audio-punch" || test == "audio-loop" || test == "midi-realtime" || test == "midi-events" || test == "midi-program" || test == "performance-window" || test == "performance-1080p" || test == "plugin-midi-cc-isolated" || test == "plugin-midi-cc" || test == "raster-tuning" || test == "raster-sfx" || test == "raster-import" || test == "raster-custom" || test == "raster-params" || test == "sampler-cc" || test == "midi-cc" || test == "midi-export" || test == "midi-mpe" || test == "time-stretch" || test == "plugin-sidechain" || test == "plugin-restart-latency" || test == "plugin-restart-layout" || test == "plugin-restart" || test == "plugin-failure" || test == "performance-unique" || test == "performance" || test == "smoke" || test == "layout" || test == "transport" || test == "roll" || test == "playlist" || test.starts_with("playlist-plugin-history") || test == "playlist-sf2-linear" || test == "mixer" || test == "dialogs", "Unknown GUI test case");
+        require(test=="browser-settings" || test=="arrangement-tools" || test=="delete-shortcuts" || test=="form-columns" || staleMpeOutput || steppeHotLayout || clapAudioLayoutCase || ordrumboxProgramCase || test == "effect-loop-edge" || test == "effect-loop-edge-isolated" || test == "effect-loop-native" || test == "effect-loop-native-isolated" || test == "effect-loop-take" || test == "effect-loop-take-isolated" || test == "eq-loop-take" || test == "plugin-loop-native-parameter-short-isolated" || test == "plugin-loop-parameter-clock" || test == "plugin-loop-parameter-clock-isolated" || test == "plugin-loop-parameter-write" || test == "plugin-loop-parameter-write-isolated" || test == "plugin-clap-native-parameter" || test == "plugin-clap-native-parameter-isolated" || test == "plugin-loop-native-parameter" || test == "plugin-loop-native-parameter-isolated" || test == "plugin-native-parameter" || test == "plugin-native-parameter-isolated" || test == "plugin-timeline-parameter" || test == "plugin-timeline-parameter-isolated" || test == "plugin-loop-first" || test == "plugin-loop-first-isolated" || test == "plugin-loop-history" || test == "plugin-loop-history-isolated" || test == "plugin-input-edit-loss" || test == "plugin-input-edit-loss-isolated" || test == "plugin-mpe-output" || test == "plugin-mpe-output-isolated" || test == "workflow-interactions" || test == "plugin-midi-cc-realtime" || test == "transport-feedback" || test == "responsive-workspace" || test == "responsive-panels" || test == "responsive-toolbar" || test == "future-cc-update" || test == "future-cc-update-isolated" || test == "future-cc-device" || test == "future-cc-device-isolated" || test == "future-cc-device-add" || test == "future-cc-device-add-isolated" || test == "future-cc-device-first" || test == "future-cc-device-first-isolated" || test == "future-cc-device-first-late-isolated" || test == "future-cc-device-first-loop" || test == "future-cc-device-first-loop-isolated" || test == "future-cc-device-first-loop-history" || test == "future-cc-device-first-loop-history-isolated" || test == "future-cc-deadline" || test == "sysex-note-update" || test == "sysex-note-update-isolated" || test == "shortcut-focus" || test == "tempo-sampler" || (test == "tempo-sampler-device" || test == "tempo-sampler-device-half" || test == "tempo-sampler-device-half-trace" || test == "tempo-sampler-device-normal" || test == "tempo-sampler-device-double" || test == "tempo-sampler-device-double-unison" || test == "tempo-sampler-device-double-transposed" || test == "tempo-sampler-device-double-transposed-trace" || test == "tempo-sampler-device-burst") || test == "additive" || test == "spectral-mask" || test == "harmonics" || test == "plugin-input-parameter" || test == "plugin-input-parameter-isolated" || test == "plugin-midi-repair" || test == "plugin-midi-repair-isolated" || test == "plugin-midi-bank" || test == "plugin-midi-bank-isolated" || test == "plugin-midi-history" || test == "plugin-midi-history-isolated" || test == "midi-sysex-recording" || test == "midi-sysex" || test == "plugin-program-preset" || test == "plugin-program-preset-isolated" || test == "plugin-program-preset-dexed" || test == "plugin-program-preset-dexed-isolated" || test == "plugin-program-preset-dexed-bank-cc" || test == "plugin-program-preset-dexed-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap" || test == "plugin-program-preset-dexed-clap-isolated" || test == "plugin-program-preset-dexed-clap-bank" || test == "plugin-program-preset-dexed-clap-bank-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc" || test == "plugin-program-preset-dexed-clap-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc-learn" || test == "plugin-program-preset-dexed-clap-bank-cc-learn-isolated" || test == "plugin-program-preset-dynamic" || test == "plugin-program-preset-dynamic-isolated" || test == "plugin-program-preset-dynamic-ports" || test == "plugin-program-preset-dynamic-ports-isolated" || test == "plugin-program-preset-dynamic-latency" || test == "sf2-deadline-retry" || test == "sf2-ended-restore" || test == "sf2-limiter-bypass-live" || test == "sf2-limiter-lookahead-rebuild" || test == "sf2-reverb-predelay-live" || test == "sf2-pitch-live-ui" || test == "sf2-pressure-live-ui" || test == "sf2-brightness-live-ui" || test == "sf2-note-loop-undo" || test == "sf2-note-undo" || test == "sf2-automatic-restore" || test == "sf2-expression-reset" || test == "sf2-control-history" || test == "playback-registry" || test == "sampler-control-history" || test == "midi-gate-edit" || test == "midi-held-pitch" || test == "midi-note-update" || test == "audio-comp" || test == "audio-punch" || test == "audio-loop" || test == "midi-realtime" || test == "midi-events" || test == "midi-program" || test == "performance-window" || test == "performance-1080p" || test == "plugin-midi-cc-isolated" || test == "plugin-midi-cc" || test == "raster-tuning" || test == "raster-sfx" || test == "raster-import" || test == "raster-custom" || test == "raster-params" || test == "sampler-cc" || test == "midi-cc" || test == "midi-export" || test == "midi-mpe" || test == "time-stretch" || test == "plugin-sidechain" || test == "plugin-restart-latency" || test == "plugin-restart-layout" || test == "plugin-restart" || test == "plugin-failure" || test == "performance-unique" || test == "performance" || test == "smoke" || test == "layout" || test == "transport" || test == "roll" || test == "playlist" || test.starts_with("playlist-plugin-history") || test == "playlist-sf2-linear" || test == "mixer" || test == "dialogs", "Unknown GUI test case");
         std::filesystem::create_directories(output);
         const auto user = test=="browser-settings"
             ? output/("browser-settings-user-"+newId()) : output/"user-data";
@@ -1256,7 +1414,7 @@ struct UiTests {
             require(point.has_value(), "Expected UI text was not rendered");
             return *point;
         };
-        if(test=="arrangement-tools"){
+        if(test=="arrangement-tools" || test=="delete-shortcuts"){
             using gui::Key;
             Document score;
             score.channels.resize(3);
@@ -1281,6 +1439,92 @@ struct UiTests {
             app.playlistFirstBeat_=0;app.trackOffset_=0;app.playlistBeatWidth_=64;app.snapDivision_=16;
             app.showPlaylist();app.rollWin_.open=true;
             frame();frame();gui.bringToFront("playlist");frame();
+            if (test == "delete-shortcuts") {
+                app.showPianoRoll();
+                gui.bringToFront("roll");
+                frame();frame();
+                app.noteSelection_.clear();
+                app.selected_ = pattern.notes.front().id;
+                key(Key::Delete);
+                auto oneNoteDeleted = score;
+                oneNoteDeleted.patterns.front().notes.erase(oneNoteDeleted.patterns.front().notes.begin());
+                require(app.document_ == oneNoteDeleted, "Piano Roll Delete removed notes outside the selection");
+                gui::Input repeatDelete;
+                repeatDelete.keys.push_back({Key::Delete, gui::ModNone, true});
+                frame(repeatDelete);
+                require(app.document_ == oneNoteDeleted, "Holding Delete cleared the remaining notes after deleting a selection");
+                key(Key::Delete);
+                auto instrumentCleared = score;
+                std::erase_if(instrumentCleared.patterns.front().notes, [&](const Note &note) {
+                    return note.channelId == score.channels.front().id;
+                });
+                require(app.document_ == instrumentCleared, "Piano Roll Delete did not clear just the current instrument");
+                key(Key::Z, gui::ModCtrl);
+                require(app.document_ == oneNoteDeleted, "One undo did not restore the instrument's cleared notes");
+
+                auto mixedArrangement = score;
+                mixedArrangement.clips.back().audioSource = true;
+                AutomationLane lane;
+                lane.id = newId();
+                lane.channelId = score.channels.front().id;
+                lane.arrangementRow = 3;
+                lane.points = {{newId(), Beat{}, -6.}, {newId(), Beat(4), -12.}};
+                mixedArrangement.automation.push_back(lane);
+                auto unplaced = lane;
+                unplaced.id = newId();
+                unplaced.channelId = score.channels.back().id;
+                unplaced.arrangementRow.reset();
+                unplaced.outsideArrangement = true;
+                for (auto &point : unplaced.points) point.id = newId();
+                mixedArrangement.automation.push_back(unplaced);
+                mixedArrangement.tempo = {{newId(), Beat{}, 120.}, {newId(), Beat(4), 132.}};
+                mixedArrangement.tempoAutomationRow = 4;
+                validate(mixedArrangement);
+                app.document_ = mixedArrangement;
+                app.history_ = History{};
+                app.rollWin_.open = false;
+                gui.bringToFront("playlist");
+                frame();frame();
+                key(Key::Escape);
+                key(Key::Backspace);
+                require(app.document_ == mixedArrangement, "Backspace cleared the arrangement without a selection");
+                key(Key::Delete);
+                auto arrangementCleared = mixedArrangement;
+                arrangementCleared.clips.clear();
+                arrangementCleared.automation.front().outsideArrangement = true;
+                arrangementCleared.automation.front().arrangementRow.reset();
+                arrangementCleared.tempoOutsideArrangement = true;
+                arrangementCleared.tempoAutomationRow.reset();
+                require(app.document_ == arrangementCleared, "Arrangement Delete failed to clear placements or changed source data");
+                key(Key::Z, gui::ModCtrl);
+                require(app.document_ == mixedArrangement, "One undo did not restore the mixed arrangement");
+
+                app.openAutomationClip(&app.document_.automation.front());
+                frame();frame();
+                app.automationPoint_ = lane.points.front().id;
+                key(Key::Delete);
+                auto onePointDeleted = mixedArrangement;
+                onePointDeleted.automation.front().points.erase(onePointDeleted.automation.front().points.begin());
+                require(app.document_ == onePointDeleted, "Automation Delete removed points outside the selection");
+                frame(repeatDelete);
+                require(app.document_ == onePointDeleted, "Holding Delete cleared the remaining automation points after deleting a selection");
+                key(Key::Delete);
+                auto curveCleared = mixedArrangement;
+                curveCleared.automation.front().points.clear();
+                require(app.document_ == curveCleared, "Automation Delete did not clear just the current curve");
+                key(Key::Z, gui::ModCtrl);
+                require(app.document_ == onePointDeleted, "One undo did not restore the cleared automation points");
+
+                app.openAutomationClip(nullptr);
+                frame();frame();
+                key(Key::Escape);
+                key(Key::Delete);
+                auto tempoCleared = onePointDeleted;
+                tempoCleared.tempo.clear();
+                require(app.document_ == tempoCleared, "Tempo automation Delete did not clear just the tempo points");
+                std::cout<<"PASS scoped Delete shortcuts, undo, and key repeat protection\n";
+                return 0;
+            }
             key(Key::C);
             require(app.playlistTool_==AppShell::RollTool::Slice && app.rollTool_==AppShell::RollTool::Draw,
                     "C did not select Slice only in the focused Playlist");
@@ -12045,7 +12289,8 @@ struct UiTests {
             pan.buttons[2]=false;pan.releases[2]=1;frame(pan);
             require(gui.cursor()!=gui::Cursor::Hand,"Hand cursor remained after releasing middle button");
             require(app.document_.patterns[app.patternIndex_].notes == notes, "Pitch zoom modified notes");
-            app.frequency_ = true;frame();app.frequency_ = false;frame();
+            app.rollNotation_ = AppShell::RollNotation::Frequency;frame();
+            app.rollNotation_ = AppShell::RollNotation::TwelveTone;frame();
             require(app.document_.patterns[app.patternIndex_].notes == notes, "Roll view switch modified notes");
             // Drawing and deleting must go through the actual hit testing, with undo.
             app.firstBeat_ = 8;frame();frame();
@@ -13225,7 +13470,10 @@ struct UiTests {
             std::filesystem::create_directories(fixture / "subfolder");
             std::ofstream(fixture / "sample.wav") << "fixture";
             std::ofstream(fixture / "hidden.txt") << "fixture";
-            app.fileDirectory_ = fixture;
+            const auto history = app.user_ / "file-dialog-history";
+            std::filesystem::create_directories(history);
+            std::ofstream(history / "audio-file", std::ios::binary) << pathToUtf8(fixture);
+            std::ofstream(history / "project-save", std::ios::binary) << pathToUtf8(fixture);
             app.requestFile(FileDialogKind::AudioFile, [&](const auto &path) {completed = path.filename() == "sample.wav";});
             require(app.fileRequest_.has_value() && app.fileEntries_.size() == 2, "Built-in file filter omitted folder/audio or included unrelated file");
             shot("file-dialog");
@@ -13326,7 +13574,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
         return UiTests::checkDeviceChannelModes(base,fixture,output,test.ends_with("-isolated"),
                                                 test.starts_with("plugin-channel-mode-batch"));
     if(test.starts_with("edit-playback") || test=="playlist-sf2-linear" || test=="midi-realtime" || test=="midi-sysex" || test=="midi-sysex-recording" || test=="midi-cc" || test=="midi-mpe" || test=="midi-program" || test=="midi-events" ||
-       test=="arrangement-tools" || test=="form-columns" || test=="browser-settings" ||
+       test=="arrangement-tools" || test=="delete-shortcuts" || test=="form-columns" || test=="browser-settings" || test=="responsive-panels" ||
        test=="workflow-interactions" || test=="shortcut-focus" || test=="sf2-deadline-retry" || test.starts_with("future-cc-") || test.starts_with("sysex-note-update") || test=="tempo-sampler" || test.starts_with("tempo-sampler-device") || test=="smoke" ||
        test=="roll" || test=="playlist" || test.starts_with("playlist-plugin-history") || test=="spectral-mask" || test=="audio-loop" || test=="audio-punch" || test=="audio-comp" || test.starts_with("transport") ||
        test=="sf2-control-history" || test=="sampler-control-history" || test.starts_with("plugin-program-preset") ||

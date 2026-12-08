@@ -31,7 +31,7 @@ struct UiSmoke {
     static void largeRoll(AppShell &app,bool cache=true,bool mixer=false){
         app.rollPitchCache_=cache;app.showBlackNoteLabels_=app.showWhiteNoteLabels_=true;
         app.stop();app.document_=demoDocument();app.playlistVisible_=false;app.mixerVisible_=mixer;app.automationVisible_=false;
-        app.lowMidi_=36;app.highMidi_=84;app.beatWidth_=50;app.channelIndex_=0;app.frequency_=false;app.firstBeat_=0;
+        app.lowMidi_=36;app.highMidi_=84;app.beatWidth_=50;app.channelIndex_=0;app.rollNotation_=AppShell::RollNotation::TwelveTone;app.firstBeat_=0;
         auto &notes=app.document_.patterns[0].notes;notes.clear();notes.reserve(100000);
         for(int i=0;i<100000;++i){Note n;n.id=newId();n.channelId=app.document_.channels[0].id;n.start=Beat::fromDouble(i<5000?double(i%100)*.16:1000+double(i-5000)*.25);n.duration=Beat(1,2);n.pitch.value=standardHz(40+i%40);notes.push_back(std::move(n));}
         notes[0].start=Beat(1);notes[0].pitch.value=standardHz(60);

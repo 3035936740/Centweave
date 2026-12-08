@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/Model.h"
+#include "core/FrameworkNotation.h"
 #include <algorithm>
 #include <array>
 #include <iomanip>
@@ -16,6 +17,10 @@ inline bool sameScaleForm(const TuningScale &scale, const TuningScale &form) {
 inline const std::vector<TuningPreset> &tuningPresets() {
     static const auto presets=[] {
         std::vector<TuningPreset> result;
+        auto colorJi = chromaticColorJustScale();
+        auto fifthsJi = chromaticJustFifths();
+        result.push_back({"Just intonation", colorJi.name, "Exact color ratios from the 31-tone framework in Alt-Tuner.", std::move(colorJi)});
+        result.push_back({"Just intonation", fifthsJi.name, "An octave of 53 pitches from an extended chain of pure fifths.", std::move(fifthsJi)});
         auto add=[&](std::string family,std::string name,std::vector<double> cents,std::string description) {
             TuningScale scale;scale.mode="scala";scale.name=name;
             for(auto c:cents) { std::ostringstream text;text.imbue(std::locale::classic());text<<std::fixed<<std::setprecision(15)<<c;scale.intervals.push_back(text.str()); }

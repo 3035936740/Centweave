@@ -262,9 +262,10 @@ class AppShell {
     struct FileRequest {
         FileDialogKind kind = FileDialogKind::AudioFile;
         std::function<void(const std::filesystem::path &)> done;
+        std::filesystem::path shortcutDirectory;
     };
     std::optional<FileRequest> fileRequest_;
-    // Platform chooser is injectable so headless UI tests never open OS windows.
+    // Allows headless UI tests to inject a selection or cancellation.
     std::function<std::optional<std::filesystem::path>(FileDialogKind)> fileChooser_;
     std::filesystem::path fileDirectory_;
     std::optional<std::filesystem::path> fileOverwrite_;
@@ -273,7 +274,7 @@ class AppShell {
     float fileScroll_ = 0;
     int fileSelection_ = -1;
     void requestFile(FileDialogKind kind, std::function<void(const std::filesystem::path &)> done,
-                     std::filesystem::path initialDirectory = {});
+                     std::filesystem::path shortcutDirectory = {});
     void refreshFileDialog();
     void fileDialogPanel();
 
@@ -327,7 +328,6 @@ class AppShell {
     std::string storagePathError_;
     std::filesystem::path resolveStorageDirectory(StorageLocation,const StoragePathSet &) const;
     std::filesystem::path storageDirectory(StorageLocation) const;
-    std::filesystem::path defaultDialogDirectory(FileDialogKind) const;
     void loadStoragePaths();
     void applyStoragePaths(const StoragePathSet &);
     void resetStorageSettingsDraft();
@@ -715,7 +715,18 @@ class AppShell {
     void pollLiveBaseTempo();
     Document velocityBefore_;
     std::string status_ = "Ready. Draw between the keys.", selected_;
-    bool playing_ = false, loop_ = false, frequency_ = false, dragging_ = false,
+    enum class RollNotation { TwelveTone, Frequency, Framework };
+    struct RollNotationOption { RollNotation mode; std::string_view preference; const char *label; };
+    static constexpr RollNotationOption rollNotationOptions_[]{
+        {RollNotation::TwelveTone, "12-tone", "12-tone notation"},
+        {RollNotation::Frequency, "hz", "Frequency notation (Hz)"},
+        {RollNotation::Framework, "framework", "Ups and Downs / Color Notation"},
+    };
+    RollNotation rollNotation_ = RollNotation::TwelveTone;
+    void setRollNotation(RollNotation mode);
+    bool frequencyView() const { return rollNotation_ == RollNotation::Frequency; }
+    void toggleFrequencyView() { setRollNotation(frequencyView() ? RollNotation::TwelveTone : RollNotation::Frequency); }
+    bool playing_ = false, loop_ = false, dragging_ = false,
          resizing_ = false;
     struct RollNotePlacement {
         Note note;
@@ -749,6 +760,8 @@ class AppShell {
         bool moved=false;
     };
     std::optional<RollSlice> rollSlice_;
+    std::string rollSlideSource_, rollSlideMenuNote_;
+    bool rollSlideMode_ = false;
     bool painting_ = false, erasing_ = false;
     double paintNext_ = 0;
     Document eraseBefore_;
@@ -1107,7 +1120,7 @@ class AppShell {
     double automationViewTime_ = 0;
     void updateAutomationGraphView(AutomationGraphView &, gui::Id, gui::Rect, float &firstBeat, float &beatWidth,
                                    double &low, double &high, double minValue, double maxValue, bool editable);
-    bool automationDeleteKey(bool focused, bool hasPoints, bool hasSelection, bool &all, std::string &point);
+    bool automationDeleteKey(bool focused, bool hasPoints, bool &all, std::string &point);
     bool automationKeyboardFocus_ = false, automationAll_ = false, tempoAll_ = false;
     std::string tempoPoint_, automationLaneId_;
     struct AutomationClipDraft { std::string id, name; bool remove = false, focus = true; };
@@ -1146,8 +1159,13 @@ class AppShell {
     void rackPatternNamePanel();
     void reconcilePatternSelection(const Document &before);
     void reconcileDocumentEditors(const Document &before);
-    struct AutomationPointAction { bool remove; AutomationShape shape; };
-    std::optional<AutomationPointAction> automationPointMenu(gui::Rect plot, AutomationShape shape, bool tempo, bool editable);
+    struct AutomationPointAction {
+        enum class Kind { Delete, SetShape, Link };
+        Kind kind;
+        AutomationShape shape;
+    };
+    std::optional<AutomationPointAction> automationPointMenu(gui::Rect plot, AutomationShape shape, bool tempo, bool editable,
+                                                           bool allowDelete = true, bool allowSlideLink = false);
     std::vector<const AutomationLane *> orderedAutomationClips() const;
     std::string automationLabel(const AutomationLane &lane) const;
     void openAutomationClip(const AutomationLane *lane);

@@ -2,10 +2,23 @@
 #pragma once
 #include "core/Model.h"
 #include <algorithm>
+#include <unordered_map>
 namespace cw {
 // A copied part owns new editing identities; capture order/provenance stays intact.
 inline void renewPatternIds(Pattern &p){
-    p.id=newId();for(auto &n:p.notes)n.id=newId();
+    p.id=newId();
+    std::unordered_map<std::string, std::string> ids;
+    const bool remapSlides = std::ranges::any_of(p.notes, [](const Note &note) {return note.slide.has_value();});
+    if (remapSlides) ids.reserve(p.notes.size());
+    for (auto &note : p.notes) {
+        auto id = newId();
+        if (remapSlides) ids.emplace(note.id, id);
+        note.id = std::move(id);
+    }
+    for (auto &note : p.notes) if (note.slide) {
+        const auto target = ids.find(note.slide->target);
+        note.slide->target = target == ids.end() ? std::string{} : target->second;
+    }
     for(auto &e:p.masterPitch)e.id=newId();
     for(auto &e:p.masterExpression)e.id=newId();
     for(auto &e:p.midiControls)e.id=newId();

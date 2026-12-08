@@ -92,46 +92,6 @@ std::filesystem::path AppShell::storageDirectory(StorageLocation location) const
     return resolveStorageDirectory(location,storagePaths_);
 }
 
-std::filesystem::path AppShell::defaultDialogDirectory(FileDialogKind kind) const {
-    switch(kind) {
-    case FileDialogKind::ProjectOpen:
-    case FileDialogKind::ProjectSave:return storageDirectory(StorageLocation::Projects);
-    case FileDialogKind::ExportFile:
-    case FileDialogKind::ExportWav:
-    case FileDialogKind::ExportFlac:
-    case FileDialogKind::ExportOgg:
-    case FileDialogKind::ExportMp3:
-    case FileDialogKind::ExportM4a:
-    case FileDialogKind::ExportMidi:
-    case FileDialogKind::ExportScoreVideo:
-    case FileDialogKind::SysExSave:return storageDirectory(StorageLocation::Exports);
-    case FileDialogKind::OpenScoreBackdrop:
-    case FileDialogKind::OpenScoreMidi:return storageDirectory(StorageLocation::Projects);
-    case FileDialogKind::SpectralWav:return storageDirectory(StorageLocation::Media);
-    case FileDialogKind::AudioFile:
-    case FileDialogKind::AudioClip:
-    case FileDialogKind::InstrumentFile:return storageDirectory(StorageLocation::Samples);
-    case FileDialogKind::PluginFile:return storageDirectory(StorageLocation::Plugins);
-    case FileDialogKind::RasterToneBank:
-    case FileDialogKind::RasterSfx:
-    case FileDialogKind::ScaleFile:
-    case FileDialogKind::KeyboardMappingFile:
-    case FileDialogKind::ScaleExport:
-    case FileDialogKind::KeyboardMappingExport:
-    case FileDialogKind::AdditivePresetOpen:
-    case FileDialogKind::AdditivePresetSave:
-    case FileDialogKind::InstrumentKeyLabelsOpen:
-    case FileDialogKind::InstrumentKeyLabelsSave:
-    case FileDialogKind::PresetOpen:
-    case FileDialogKind::PresetSave:
-    case FileDialogKind::CustomScaleOpen:
-    case FileDialogKind::CustomScaleSave:return storageDirectory(StorageLocation::Presets);
-    case FileDialogKind::WorkspaceExtension:
-    case FileDialogKind::Folder:return {};
-    }
-    return {};
-}
-
 void AppShell::loadStoragePaths() {
     try {
         std::ifstream input(user_/"storage-paths.json",std::ios::binary);

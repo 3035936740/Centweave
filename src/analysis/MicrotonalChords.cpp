@@ -6,10 +6,14 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <tuple>
 #include <unordered_set>
 
 namespace cw {
 namespace {
+constexpr double centsRoundoff = 1.e-7;
+constexpr double alignedPitchCents = .35;
+constexpr double structureRatioCents = 10.;
 double fold(double cents, double period) {
     return cents - std::floor(cents / period) * period;
 }
@@ -19,30 +23,37 @@ std::string noteName(double cents, bool flats, double &residual) {
     residual = cents - (key - 69) * 100.;
     return pitchClassName((key % 12 + 12) % 12, flats);
 }
-bool knownChromaticScale(const std::vector<double> &degrees) {
+bool hasChromaticDegrees(std::span<const double> degrees) {
     if (degrees.size() != 12) return false;
-    static const auto forms = [] {
-        std::vector<std::vector<double>> forms{scaleCents(justScale())};
-        for (const auto &preset : tuningPresets())
-            if (preset.family == "Historical temperaments") forms.push_back(scaleCents(preset.scale));
-        return forms;
-    }();
-    return std::ranges::any_of(forms, [&](const auto &form) {
-        return std::equal(degrees.begin(), degrees.end(), form.begin(),
-            [](double a, double b) {return std::abs(a-b) < .02;});
-    });
+    // Each degree must have its own unambiguous chromatic spelling.
+    // The target intervals still come from the scale at the sounding root.
+    for (std::size_t i = 0; i < degrees.size(); ++i)
+        if (std::abs(degrees[i] - 100.*i) >= 50. - centsRoundoff) return false;
+    return true;
 }
 } // namespace
 
 std::string chordTuningName(const TuningScale &scale, int divisions) {
-    if (scale.mode == "edo") return std::to_string(divisions) + "-EDO";
+    const auto equalName=[](int count) {return "Equal Temperament ("+std::to_string(count)+"-EDO)";};
+    if (scale.mode == "edo") return equalName(divisions);
+    if (scale.mode == "measured") return scale.name;
+    const auto degrees=scaleCents(scale);
+    const auto count=degrees.size()-1;
+    const double period=degrees.back();
+    bool uniform=true;
+    for (std::size_t i=1;i<count;++i) uniform &= std::abs(degrees[i]-period*i/count)<.01;
+    if (uniform) {
+        if (octave(period)) return equalName(int(count));
+        return "Equal Temperament ("+std::to_string(count)+" divisions of "+scale.intervals.back()+")";
+    }
     const auto &just = markerJustTemperament();
     if (scale.mode == "just" && scale.intervals == just.scale.intervals) return just.name;
     return scale.name;
 }
 
 ChordTuning::ChordTuning(const TuningScale &source, int count, double referenceHz)
-    : scale(source), divisions(count), origin(source.rootCents) {
+    : scale(source), divisions(count), label(chordTuningName(source,count)), origin(source.rootCents) {
+    if (source.mode=="measured") return;
     if (source.mode == "edo") {
         edo = count;
         chromatic = count == 12;
@@ -57,7 +68,7 @@ ChordTuning::ChordTuning(const TuningScale &source, int count, double referenceH
         for (std::int64_t i = 0; i < size; ++i)
             uniform &= std::abs(degrees_[i] - i * period / size) < .01;
         if (uniform) edo = int(size);
-        chromatic = edo == 12 || knownChromaticScale(degrees_);
+        chromatic = hasChromaticDegrees(degrees_);
     }
     if (source.keyboardMapping) {
         const auto &map = *source.keyboardMapping;
@@ -80,6 +91,7 @@ double ChordTuning::at(std::int64_t index) const {
     return origin + ((index - degree) / size) * period + degrees_[degree];
 }
 std::optional<ChordGridPoint> ChordTuning::nearest(double cents) const {
+    if (scale.mode=="measured") return {};
     if (degrees_.empty()) {
         const auto index = std::int64_t(std::llround((cents-origin) * divisions / period));
         return ChordGridPoint{index, at(index)};
@@ -150,6 +162,26 @@ NativeChord nativeShape(std::span<const ChordVoice> voices, const ChordTuning *c
     return chord;
 }
 
+// The automatic title describes distinct tones. The inspector and manual editor keep the full voicing.
+std::string compactNative(NativeChord chord, const ChordTuning *grid, bool octaveEquivalent) {
+    if (octaveEquivalent && chord.continuous) {
+        for (auto &tone : chord.voices) {
+            tone.cents = fold(tone.cents,1200.);
+            if (std::llround(tone.cents * 100.) == 120000) tone.cents = 0.;
+        }
+    } else if (octaveEquivalent) {
+        const auto steps = grid->scale.mode == "edo" ? grid->divisions : std::int64_t(grid->scale.intervals.size());
+        for (auto &tone : chord.voices) tone.degree = (tone.degree % steps + steps) % steps;
+    }
+    const auto key = [](const NativeChordTone &tone) {
+        return std::pair{tone.degree,std::llround(tone.cents * 100.)};
+    };
+    std::ranges::sort(chord.voices,{},key);
+    const auto repeats = std::ranges::unique(chord.voices,{},key);
+    chord.voices.erase(repeats.begin(),repeats.end());
+    return formatNativeChord(chord);
+}
+
 // Fifth-chain spelling for common chromatic roles in other octave EDOs.
 // A registered step table for the identity in this EDO takes precedence.
 std::optional<double> spelledTarget(const ChordTuning &grid, ChordGridPoint root, int role) {
@@ -158,28 +190,178 @@ std::optional<double> spelledTarget(const ChordTuning &grid, ChordGridPoint root
     if (!grid.edo) return {};
     constexpr std::array<int,12> fifths{0,-5,2,-3,4,-1,6,1,-4,3,-2,5};
     const int fifth = int(std::lround(grid.edo * std::log2(1.5)));
-    const int steps = (fifths[role%12] * fifth % grid.edo + grid.edo) % grid.edo;
+    // When both thirds land on the same degree, their distinction cannot justify a
+    // major/minor quality. An explicitly registered EDO spelling still takes precedence.
+    if ((role%12==3 || role%12==4) && 7*fifth%grid.edo==0) return {};
+    // b5 and #11, or m3 and #9, can be different steps outside twelve equal divisions.
+    const int chain = role == 6 ? -6 : role == 15 ? 9 : fifths[role%12];
+    const int steps = (chain * fifth % grid.edo + grid.edo) % grid.edo;
     const double value = (role/12)*1200. + 1200.*steps/grid.edo;
     if (std::abs(value-100.*role) > 52.) return {};
     return value;
+}
+
+struct ChordTone {
+    double position; // Cents above the bass, folded only in an octave-equivalent tuning.
+    std::size_t voice;
+};
+struct ChordVoicing {
+    std::vector<ChordTone> tones;
+    std::vector<std::size_t> toneOfVoice;
+    struct AlignedVoice {
+        std::size_t tone;
+        const ChordTuning *grid;
+        double pitch;
+        ChordGridPoint point;
+    };
+    std::vector<AlignedVoice> aligned;
+
+    bool preservesDegrees(std::span<const double> residuals, std::size_t firstTone) const {
+        for (const auto &v : aligned) {
+            if (v.tone < firstTone) continue;
+            const double error = residuals[v.tone-firstTone];
+            if (std::abs(error) <= centsRoundoff) continue;
+            // Compare the target in the actual voice's register, including for ratio templates.
+            const auto target = v.grid->nearest(v.pitch-error);
+            if (!target || std::abs(target->cents-v.point.cents) > centsRoundoff) return false;
+        }
+        return true;
+    }
+};
+ChordVoicing groupVoices(std::span<const ChordVoice> voices, bool octaveEquivalent) {
+    std::vector<ChordTone> sorted;
+    sorted.reserve(voices.size());
+    for (std::size_t i=0; i<voices.size(); ++i) {
+        double position = voices[i].cents-voices.front().cents;
+        if (octaveEquivalent) {
+            position = fold(position,1200.);
+            if (position > 1200.-centsRoundoff) position = 0.;
+        }
+        sorted.push_back({position,i});
+    }
+    std::ranges::sort(sorted,{},&ChordTone::position);
+    ChordVoicing voicing;
+    voicing.toneOfVoice.resize(voices.size());
+    for (auto tone : sorted) {
+        if (voicing.tones.empty() || tone.position-voicing.tones.back().position > centsRoundoff)
+            voicing.tones.push_back(tone);
+        else
+            voicing.tones.back().voice = std::min(voicing.tones.back().voice,tone.voice);
+        voicing.toneOfVoice[tone.voice] = voicing.tones.size()-1;
+        const auto &v = voices[tone.voice];
+        if (!v.tuning) continue;
+        const double pitch = v.cents-v.globalCents;
+        const auto point = v.tuning->nearest(pitch);
+        // Allow for MIDI pitch-bend quantization. On very fine or irregular grids,
+        // only lock an observation well inside the cell of its sounding degree.
+        if (!point || std::abs(pitch-point->cents) > alignedPitchCents) continue;
+        const auto inside = v.tuning->nearest(point->cents + 2.*(pitch-point->cents));
+        if (inside && inside->degree == point->degree)
+            voicing.aligned.push_back({voicing.tones.size()-1,v.tuning,pitch,*point});
+    }
+    return voicing;
+}
+
+// With no tuning grid, a second inflection close to the bass is ambiguous as
+// a separate harmonic part. Keep near-unison/octave doublings with the bass
+// and require the upper chord to stand clear of it before suggesting a slash.
+std::optional<ChordVoicing> measuredBassVoicing(const ChordVoicing &original) {
+    ChordVoicing result;
+    result.tones.push_back(original.tones.front());
+    std::vector<std::size_t> newIndex(original.tones.size());
+    double low = 0., high = 0.;
+    for (std::size_t i=1; i<original.tones.size(); ++i) {
+        const double offset = std::remainder(original.tones[i].position,1200.);
+        if (std::abs(offset) < 50.) {
+            low=std::min(low,offset);
+            high=std::max(high,offset);
+            if (high-low > defaultChordToleranceCents+centsRoundoff) return std::nullopt;
+        } else {
+            newIndex[i]=result.tones.size();
+            result.tones.push_back(original.tones[i]);
+        }
+    }
+    for (auto index : original.toneOfVoice) result.toneOfVoice.push_back(newIndex[index]);
+    return result;
 }
 
 struct Match {
     double score = 0., worst = 0.;
     std::vector<double> residuals;
 };
-std::optional<Match> matchVoices(std::span<const ChordVoice> voices, double root,
-        std::span<const double> targets, bool octaveEquivalent, double tolerance) {
-    if (voices.size() < targets.size()) return {};
+bool fitsTightly(const MicroChordCandidate &candidate) {
+    constexpr double limit = defaultChordToleranceCents + centsRoundoff;
+    if (candidate.maxError > limit) return false;
+    double low = 0., high = 0.;
+    for (auto error : candidate.residuals) {
+        if (!error) continue;
+        low=std::min(low,*error);
+        high=std::max(high,*error);
+    }
+    return high-low <= limit;
+}
+bool sameUpperTargets(const MicroChordCandidate &full, const MicroChordCandidate &upper, bool octaveEquivalent) {
+    double rootDistance = upper.rootCents-full.rootCents;
+    if (octaveEquivalent) rootDistance=std::remainder(rootDistance,1200.);
+    if (std::abs(rootDistance) > centsRoundoff) return false;
+    for (std::size_t i=0; i<upper.residuals.size(); ++i)
+        if (upper.residuals[i] && std::abs(*upper.residuals[i]-*full.residuals[i]) > .01) return false;
+    return true;
+}
+auto fitOrder(double score, double namingBias) {
+    return std::pair{std::llround(score*100.),namingBias};
+}
+auto readingOrder(const MicroChordCandidate &candidate) {
+    return std::tuple{fitOrder(candidate.score,candidate.namingBias),
+                      candidate.spelling != MicroChordCandidate::Spelling::Traditional,candidate.rootCents};
+}
+struct RoleFit {
+    double position = 0., residual = 0.;
+    double low = std::numeric_limits<double>::infinity(), high = -std::numeric_limits<double>::infinity();
+};
+
+// Earth mover's distance in cents between two harmonic spectra. Give every chord
+// role the same energy and the first six partials power proportional to 1 / h^2.
+double spectrumDistance(std::span<const RoleFit> roles) {
+    static const auto partials = [] {
+        std::array<std::pair<double,int>,6> result;
+        for (int h = 1; h <= 6; ++h) result[h-1] = {1200.*std::log2(double(h)),3600/(h*h)};
+        return result;
+    }();
+    std::array<std::pair<double,int>, 8 * 6 * 2> events;
+    std::size_t count = 0;
+    int totalPower = 0;
+    for (const auto &role : roles) {
+        for (const auto &[offset,power] : partials) {
+            const double actual = role.position+offset;
+            events[count++] = {actual,power};
+            events[count++] = {actual-role.residual,-power};
+            totalPower += power;
+        }
+    }
+    auto peaks = std::span(events).first(count);
+    std::ranges::sort(peaks);
+    double distance = 0., previous = peaks.front().first;
+    int balance = 0;
+    for (const auto &[pitch,power] : peaks) {
+        distance += std::abs(balance)*(pitch-previous);
+        balance += power;
+        previous = pitch;
+    }
+    return distance/totalPower;
+}
+
+std::optional<Match> matchTones(std::span<const ChordTone> tones, double root,
+        std::span<const double> targets, bool octaveEquivalent, double tolerance, double coreWindow, double doublingWindow) {
     std::uint32_t seen = 0;
-    double sum = 0., worst = 0.;
     const auto errorAt = [&](double interval, double target) {
         return octaveEquivalent ? std::remainder(interval-target, 1200.) : interval-target;
     };
-    std::array<double, 8> roleErrors{};
+    std::array<RoleFit,8> fits;
+    auto roles = std::span(fits).first(targets.size());
     Match match;
-    for (const auto &voice : voices) {
-        const double interval = voice.cents-root;
+    for (const auto &tone : tones) {
+        const double interval = tone.position-root;
         double best = std::numeric_limits<double>::infinity();
         std::size_t role = 0;
         for (std::size_t i = 0; i < targets.size(); ++i) {
@@ -187,91 +369,184 @@ std::optional<Match> matchVoices(std::span<const ChordVoice> voices, double root
             if (std::abs(residual) < std::abs(best)) {best = residual; role = i;}
         }
         if (std::abs(best) > tolerance) return {};
+        auto &fit = roles[role];
+        if (!(seen & (1u << role)) || std::abs(best) > std::abs(fit.residual)) {
+            fit.position = tone.position;
+            fit.residual = best;
+        }
+        fit.low = std::min(fit.low,best);
+        fit.high = std::max(fit.high,best);
+        if (fit.high-fit.low > doublingWindow) return {}; // Distinct inflections cannot become a single doubled role.
         seen |= 1u << role;
-        roleErrors[role] = std::max(roleErrors[role],std::abs(best));
-        worst = std::max(worst,std::abs(best));
+        match.worst = std::max(match.worst,std::abs(best));
         match.residuals.push_back(best);
     }
     if (seen != (1u << targets.size())-1) return {};
-    // Weight each structural role once; doubling the root must not inflate a fit.
-    for (double error : roleErrors) sum += error*error;
-    match.score = std::sqrt(sum/targets.size());
-    match.worst = worst;
+    double low = 0., high = 0., squares = 0., pairSquares = 0.;
+    double closeSupport = 0., outlyingError = 0.;
+    std::size_t supported = 0;
+    for (std::size_t i=0; i<roles.size(); ++i) {
+        const auto &role = roles[i];
+        low = std::min(low,role.low);
+        high = std::max(high,role.high);
+        const double errorSize = std::abs(role.residual);
+        if (errorSize <= coreWindow) {
+            ++supported;
+            closeSupport += coreWindow-errorSize;
+        } else outlyingError += errorSize;
+        squares += role.residual*role.residual;
+        for (std::size_t j=0; j<i; ++j) {
+            const double error = role.residual-roles[j].residual;
+            pairSquares += error*error;
+        }
+    }
+    // Every inter-voice interval must fit too. At wide tolerances a majority
+    // of the distinct roles must still establish the chord's identity.
+    // A large inflection needs several close, distinct roles to support it.
+    // Doublings and a lone fifth cannot justify moving a third pitch almost a semitone.
+    if (high-low > tolerance || 2*supported <= roles.size() || outlyingError > closeSupport) return {};
+    if (match.worst > centsRoundoff) {
+        const double n = double(roles.size());
+        const double roleMse = squares/n;
+        const double intervalMse = pairSquares/(n*(n-1.)/2.);
+        const double spectral = spectrumDistance(roles);
+        // MIDI gives us the pitches. Its overtone envelope is modeled, so it
+        // gets half the weight of either pitch-based measurement.
+        match.score = std::sqrt((2.*roleMse + 2.*intervalMse + spectral*spectral)/5.);
+    }
     return match;
 }
 
-void matchRoot(MicroChordResult &result, std::span<const ChordVoice> voices, const ChordVoice &root,
-               const ChordTuning *grid, bool octaveEquivalent, bool flats, double tolerance, int namingEdo) {
+void matchRoot(MicroChordResult &result, std::span<const ChordVoice> voices, const ChordVoicing &voicing,
+               ChordTone rootTone, bool separateBass, const ChordTuning *grid, bool octaveEquivalent,
+               bool flats, double tolerance, double coreWindow, int namingEdo, bool describeStructure) {
+    const auto &root = voices[rootTone.voice];
+    const auto tones = std::span(voicing.tones).subspan(separateBass ? 1 : 0);
     const auto anchor = grid ? grid->nearest(root.cents-root.globalCents) : std::nullopt;
-    const double bassDistance = root.cents - voices.front().cents;
-    const bool inversion = std::abs(octaveEquivalent ? std::remainder(bassDistance,1200.) : bassDistance) > .1;
+    const bool onGrid = grid && voicing.aligned.size()==voices.size();
+    const bool inversion = separateBass || std::abs(octaveEquivalent ?
+        std::remainder(rootTone.position,1200.) : rootTone.position) > result.rootMergeCents;
     for (const auto &chord : microtonalChordDictionary()) {
         std::optional<MicroChordCandidate> candidate;
+        std::vector<double> bestResiduals;
         bool chromaticReading = false;
+        bool measuredSpellingWins = false;
         const bool hasTable = grid && grid->edo && std::ranges::any_of(chord.realizations,
             [&](const auto &shape) {return shape.edo == grid->edo;});
         for (const auto &shape : chord.realizations) {
-            if (shape.tones.size() > voices.size()) continue;
+            if (shape.tones.size() > tones.size() || (separateBass && shape.tones.size() < 3)) continue;
             if (shape.basis == ChordBasis::EdoSteps && (!grid || grid->edo != shape.edo)) continue;
             std::array<double,8> spelled{};
             std::span<const double> targets = shape.cents;
+            // On an unresolved tuning, conventional roles can describe a spelling.
+            // These targets are never used for a dictionary match or to infer a tuning.
+            const bool measuredSpelling = describeStructure && grid && grid->scale.mode=="measured" &&
+                shape.basis==ChordBasis::SpelledDegrees && shape.tones.size()>=3 && chord.traditionalSuffix &&
+                std::ranges::all_of(shape.tones,[](int role){return role>=0;});
             if (shape.basis == ChordBasis::SpelledDegrees) {
-                if (hasTable || !anchor || !grid || !octaveEquivalent) continue;
+                if (!measuredSpelling && (hasTable || !anchor || !grid || !octaveEquivalent)) continue;
                 bool resolved = true;
                 for (std::size_t i=0; i<shape.tones.size(); ++i) {
-                    const auto cents = spelledTarget(*grid,*anchor,shape.tones[i]);
+                    const auto cents = measuredSpelling ? std::optional{100.*shape.tones[i]} :
+                                                          spelledTarget(*grid,*anchor,shape.tones[i]);
                     if (!cents) {resolved = false; break;}
                     spelled[i] = *cents;
                 }
                 if (!resolved) continue;
                 targets = std::span(spelled).first(shape.tones.size());
             }
-            const double limit = shape.basis == ChordBasis::EdoSteps ?
-                std::min(tolerance, .45*1200./shape.edo) : tolerance;
-            auto match = matchVoices(voices,root.cents,targets,octaveEquivalent,limit);
-            if (!match) continue;
-            if (shape.basis == ChordBasis::SpelledDegrees && grid->chromatic &&
+            if (separateBass && std::ranges::any_of(targets,[&](double target) {
+                const double interval = voicing.tones.front().position-rootTone.position-target;
+                return std::abs(octaveEquivalent ? std::remainder(interval,1200.) : interval) <= coreWindow;
+            })) continue;
+            const double limit = describeStructure && (!measuredSpelling || separateBass) ?
+                std::min(tolerance,structureRatioCents+centsRoundoff) : tolerance;
+            const double doublingWindow = describeStructure ? std::min(defaultChordToleranceCents+centsRoundoff,coreWindow) : coreWindow;
+            auto match = matchTones(tones,rootTone.position,targets,octaveEquivalent,limit,coreWindow,doublingWindow);
+            if (!match || ((separateBass || onGrid) && match->worst > coreWindow) ||
+                !voicing.preservesDegrees(match->residuals,separateBass ? 1 : 0)) continue;
+            if (shape.basis == ChordBasis::SpelledDegrees && (measuredSpelling || grid->chromatic) &&
                 std::ranges::all_of(shape.tones, [](int role) {return role >= 0;}))
                 chromaticReading = true;
-            double score = match->score + (inversion ? .3 : 0.);
-            if (shape.basis == ChordBasis::Ratio && grid && grid->edo) score += hasTable ? .15 : .6;
+            // Leaving the bass outside the template needs stronger evidence in
+            // the upper voices. A near-exact triad pays only the minimum cost.
+            const double bassCost = separateBass ? std::clamp(2.*match->worst,coreWindow/5.,coreWindow) : 0.;
+            const double score = match->score + bassCost;
+            double namingBias = inversion ? .3 : 0.;
+            if (shape.basis == ChordBasis::Ratio && grid && grid->edo) namingBias += hasTable ? .15 : .6;
             // The same 6:7:9 reading has different names in the Lynch and 31-EDO vocabularies.
             if ((namingEdo==24 && (chord.id=="subminor" || chord.id=="supermajor")) ||
-                (namingEdo==31 && (chord.id=="inframinor" || chord.id=="ultramajor"))) score += 3.;
+                (namingEdo==31 && (chord.id=="inframinor" || chord.id=="ultramajor"))) namingBias += 3.;
             std::string evidence = shape.description;
-            if (shape.basis == ChordBasis::SpelledDegrees) evidence = grid->scale.name + " [" + evidence + "]";
+            if (shape.basis == ChordBasis::SpelledDegrees) {
+                if (grid->edo && std::ranges::all_of(shape.tones,[](int role){return role>=0;})) {
+                    evidence=std::to_string(grid->edo)+"-EDO [";
+                    for (std::size_t i=0;i<targets.size();++i) {
+                        if (i) evidence+=", ";
+                        evidence+=formatChordDegree(std::llround(targets[i]*grid->edo/1200.));
+                    }
+                    evidence+="]";
+                } else if (measuredSpelling) evidence="Chromatic roles ("+evidence+")";
+                else evidence=grid->label+" (roles "+evidence+")";
+            }
             if (!candidate) {
                 candidate = MicroChordCandidate{chord.id,chord.name,{},root.occurrence,root.cents,
-                    score,match->worst,{},std::move(match->residuals)};
-            } else if (score < candidate->score) {
+                    score,match->worst,{},{}};
+                candidate->namingBias = namingBias;
+                measuredSpellingWins = measuredSpelling;
+                bestResiduals = std::move(match->residuals);
+            } else if (fitOrder(score,namingBias) < fitOrder(candidate->score,candidate->namingBias)) {
                 candidate->score = score;
+                candidate->namingBias = namingBias;
                 candidate->maxError = match->worst;
-                candidate->residuals = std::move(match->residuals);
+                measuredSpellingWins = measuredSpelling;
+                bestResiduals = std::move(match->residuals);
                 candidate->evidence.insert(candidate->evidence.begin(),std::move(evidence));
                 continue;
             }
             candidate->evidence.push_back(std::move(evidence));
         }
         if (!candidate) continue;
-        candidate->chromaticReading = chromaticReading;
-        const std::string quality = chord.suffix ? chord.suffix : " · " + std::string(chord.name);
-        if (inversion && chromaticReading) {
-            double rootOffset;
-            candidate->symbol = rootName(root,flats,rootOffset) + quality;
-        } else {
-            candidate->symbol = chordRootLabel(root,flats,quality);
+        candidate->residuals.reserve(voices.size());
+        for (auto tone : voicing.toneOfVoice) {
+            if (separateBass && tone == 0) candidate->residuals.emplace_back(std::nullopt);
+            else candidate->residuals.emplace_back(bestResiduals[tone - (separateBass ? 1 : 0)]);
         }
-        if (inversion) candidate->symbol += "/" + chordRootLabel(voices.front(),flats);
+        if (chromaticReading) candidate->spelling = chord.traditionalSuffix ?
+            MicroChordCandidate::Spelling::Traditional : MicroChordCandidate::Spelling::Chromatic;
+        const char *suffix = (measuredSpellingWins || candidate->maxError > coreWindow) && chord.traditionalSuffix ?
+            chord.traditionalSuffix : chord.suffix;
+        const std::string quality = suffix ? suffix : " · " + std::string(chord.name);
+        candidate->symbol=chordPitchLabel(root,flats,quality);
+        if (inversion && chromaticReading && !separateBass) {
+            double rootOffset,bassOffset;
+            auto name=rootName(root,flats,rootOffset);
+            const auto bassName=rootName(voices.front(),flats,bassOffset);
+            if (std::round(rootOffset*100.) == std::round(bassOffset*100.)) {
+                candidate->symbol=name+quality+"/"+bassName;
+                if (std::abs(bassOffset)>=.005) candidate->symbol += " " + chordCents(bassOffset,true);
+                result.candidates.push_back(std::move(*candidate));
+                continue;
+            }
+        }
+        if (inversion) candidate->symbol += "/" + chordPitchLabel(voices.front(),flats);
         result.candidates.push_back(std::move(*candidate));
     }
 }
 } // namespace
 
-std::string chordRootLabel(const ChordVoice &voice, bool flats, std::string_view suffix) {
+std::string chordRootLabel(const ChordVoice &voice, bool flats) {
+    double offset = 0;
+    auto name = rootName(voice,flats,offset);
+    if (std::abs(offset) >= .005) name += " " + chordCents(offset,true);
+    return name;
+}
+
+std::string chordPitchLabel(const ChordVoice &voice, bool flats, std::string_view suffix) {
     double offset = 0;
     auto name = rootName(voice,flats,offset);
     name += suffix;
-    if (std::abs(offset) >= .005) name += " " + chordCents(offset,true);
+    if (std::abs(offset) >= .005) name += '(' + chordCents(offset,true) + ')';
     return name;
 }
 
@@ -285,7 +560,7 @@ const MicroChordCandidate *MicroChordResult::reading(const ChordAnnotation &save
         return v.tuning && !octave(v.tuning->period);
     })) return nullptr;
     for (const auto &candidate : candidates)
-        if (candidate.id == saved.identity && std::abs(std::remainder(candidate.rootCents-root->cents,1200.)) < .01)
+        if (candidate.id == saved.identity && std::abs(std::remainder(candidate.rootCents-root->cents,1200.)) <= rootMergeCents)
             return &candidate;
     return nullptr;
 }
@@ -311,7 +586,7 @@ MicroChordResult recognizeMicroChord(std::vector<ChordVoice> voices, bool flats,
             if (std::ranges::find(tunings,voice.tuning) == tunings.end()) {
                 tunings.push_back(voice.tuning);
                 if (!result.tuning.empty()) result.tuning += " / ";
-                result.tuning += chordTuningName(voice.tuning->scale,voice.tuning->divisions);
+                result.tuning += voice.tuning->label;
             }
         }
         occurrences.push_back(voice.occurrence);
@@ -332,56 +607,188 @@ MicroChordResult recognizeMicroChord(std::vector<ChordVoice> voices, bool flats,
         for (int i=0; i<8; ++i) {fingerprint = (fingerprint ^ (id & 255u))*1099511628211ull; id >>= 8;}
     }
     result.signature = std::to_string(fingerprint);
-    result.native = formatNativeChord(nativeShape(voices,common,flats));
+    auto native = nativeShape(voices,common,flats);
+    result.native = formatNativeChord(native);
     if (voices.size() < 2) return result;
-    result.symbol = result.native;
-    // More than seven disjoint tolerance bands cannot fit any dictionary entry.
-    std::vector<std::pair<double,std::size_t>> roots;
-    for (std::size_t i=0; i<voices.size(); ++i) {
-        double position = voices[i].cents;
-        if (octaveEquivalent) {
-            position = fold(position-voices.front().cents,1200.);
-            if (position > 1199.99) position = 0.;
-        }
-        roots.emplace_back(position,i);
-    }
-    std::ranges::sort(roots);
-    if (octaveEquivalent && std::ranges::all_of(roots,[](const auto &root) {
-        return root.first < .01;
-    })) {result.symbol = "N.C."; return result;}
+    const auto voicing = groupVoices(voices,octaveEquivalent);
+    if (std::ranges::all_of(voicing.tones,[&](const auto &tone) {
+        return std::abs(octaveEquivalent ? std::remainder(tone.position,1200.) : tone.position) < .01;
+    })) return result;
     if (!namingEdo && common) namingEdo = common->edo;
-    tolerance = std::clamp(tolerance,.1,30.);
-    double band = -std::numeric_limits<double>::infinity();
-    unsigned bands = 0;
-    for (const auto &[cents,index] : roots) {
-        if (cents <= band) continue;
-        band = cents + 2*tolerance;
-        if (++bands > (octaveEquivalent ? 8u : 7u)) return result;
+    tolerance = std::isfinite(tolerance) ? std::clamp(tolerance,0.,maxChordToleranceCents) : defaultChordToleranceCents;
+    tolerance += centsRoundoff; // Inclusive bounds, including exact intervals converted from Hz at zero.
+    // A quarter semitone, or half a step on finer EDO grids, anchors a named reading.
+    const double coreWindow = (common && common->edo ? std::min(25.,600./common->edo) : 25.) + centsRoundoff;
+    result.rootMergeCents=std::min(2.,tolerance);
+    if (common && common->edo) result.rootMergeCents=std::min(result.rootMergeCents,540./common->edo);
+    double structureLimit = 0.;
+    if (octaveEquivalent && common && !result.missingMapping) {
+        if (common->scale.mode=="measured") structureLimit=coreWindow;
+        else if (voicing.aligned.size()==voices.size())
+            structureLimit=std::min(coreWindow,2.*alignedPitchCents+centsRoundoff);
     }
-    for (std::size_t next = 0; next < roots.size();) {
-        auto [cents,index] = roots[next++];
-        while (next < roots.size() && roots[next].first-cents < .01)
-            index = std::min(index,roots[next++].second);
-        matchRoot(result,voices,voices[index],result.missingMapping ? nullptr : common,octaveEquivalent,flats,tolerance,namingEdo);
-    }
-    // At equal fit, prefer the first sounding root above the bass. Octave arithmetic can add roundoff.
-    std::ranges::stable_sort(result.candidates,{},[](const auto &candidate) {
-        return std::pair{std::llround(candidate.score * 1.e6), candidate.rootCents};
-    });
-    if (!result.candidates.empty()) {
-        const double cutoff = result.candidates.front().score + std::min(2., tolerance*.25);
-        std::erase_if(result.candidates,[&](const auto &c) {return c.score > cutoff;});
-        const auto &first = result.candidates.front();
-        result.symbol = first.symbol;
-        bool alternativeShown = false;
-        for (const auto &other : std::span(result.candidates).subspan(1)) {
-            // Alternate conventional roots of the same voicing remain selectable in the inspector.
-            if (first.chromaticReading && other.chromaticReading && other.rootVoice != first.rootVoice) continue;
-            if (alternativeShown) {result.symbol += " …"; break;}
-            result.symbol += " | " + other.symbol;
-            alternativeShown = true;
+    std::string intervalTitle;
+    std::optional<MicroChordCandidate> intervalStructure;
+    const double strictIntervalLimit = std::min(tolerance,coreWindow);
+    double intervalError = std::max(strictIntervalLimit,std::min(structureLimit,structureRatioCents+centsRoundoff));
+    if (octaveEquivalent && voicing.tones.size()==2) {
+        struct Interval {int n,d;const char *name;};
+        constexpr Interval intervals[]{
+            {16,15,"Minor second"},{10,9,"Minor whole tone"},{9,8,"Major whole tone"},
+            {7,6,"Septimal minor third"},{6,5,"Minor third"},{11,9,"Neutral third"},{27,22,"Neutral third"},
+            {5,4,"Major third"},{9,7,"Septimal major third"},{4,3,"Perfect fourth"},{3,2,"Perfect fifth"},
+            {8,5,"Minor sixth"},{5,3,"Major sixth"},{7,4,"Harmonic seventh"},
+            {16,9,"Minor seventh"},{9,5,"Minor seventh"},{15,8,"Major seventh"}};
+        const Interval *closest = nullptr;
+        double signedError = 0.;
+        for (const auto &interval : intervals) {
+            const auto &[n,d,name] = interval;
+            const double residual=voicing.tones[1].position-1200.*std::log2(double(n)/d);
+            if (std::abs(residual)>intervalError) continue;
+            if (!voicing.preservesDegrees(std::array{0.,residual},0)) continue;
+            intervalError=std::abs(residual);
+            closest=&interval;
+            signedError=residual;
+        }
+        if (closest) {
+            const auto ratio=std::to_string(closest->n)+"/"+std::to_string(closest->d);
+            auto title=chordPitchLabel(voices.front(),flats)+" · "+closest->name+" ("+ratio+")";
+            if (intervalError <= strictIntervalLimit) {
+                intervalTitle=std::move(title);
+                result.intervalReading=ratio+" · "+closest->name+" ("+chordCents(signedError,true)+")";
+            } else {
+                intervalStructure=MicroChordCandidate{{},closest->name,std::move(title),voices.front().occurrence,
+                    voices.front().cents,intervalError,intervalError,{ratio},{}};
+                for (auto tone : voicing.toneOfVoice) intervalStructure->residuals.emplace_back(tone ? signedError : 0.);
+            }
         }
     }
+    const auto findReadings = [&](MicroChordResult &readings, const ChordVoicing &sounding, bool separateBass,
+                                  double limit, bool describeStructure) {
+        const auto tones = std::span(sounding.tones).subspan(separateBass ? 1 : 0);
+        // Seven roles can occupy eight bands when one octave-equivalent role straddles the fold.
+        double band = -std::numeric_limits<double>::infinity();
+        unsigned bands = 0;
+        for (const auto &tone : tones) {
+            if (tone.position <= band) continue;
+            band = tone.position + std::min(2*limit,coreWindow);
+            if (++bands > (octaveEquivalent ? 8u : 7u)) return;
+        }
+        // Close inflections are still measured individually; try one root at the displayed cent precision.
+        for (std::size_t next=0; next<tones.size();) {
+            auto root = tones[next++];
+            const double position = root.position;
+            while (next < tones.size() && tones[next].position-position < .01) {
+                if (tones[next].voice < root.voice) root = tones[next];
+                ++next;
+            }
+            matchRoot(readings,voices,sounding,root,separateBass,result.missingMapping ? nullptr : common,
+                      octaveEquivalent,flats,limit,coreWindow,namingEdo,describeStructure);
+        }
+    };
+    findReadings(result,voicing,false,tolerance,false);
+    const double alternateMargin = std::min(2., tolerance*.25);
+    // A complete chord wins an exact tie. Only skip upper structures when even
+    // a perfect one cannot reach the displayed readings.
+    if (voicing.tones.size() >= 4 && std::ranges::none_of(result.candidates,[&](const auto &c) {
+        return c.score + alternateMargin < coreWindow / 5. && fitsTightly(c);
+    })) {
+        const auto fullCount = result.candidates.size();
+        findReadings(result,voicing,true,tolerance,false);
+        const auto upper = std::span(result.candidates).subspan(fullCount);
+        const auto endFull = result.candidates.begin()+fullCount;
+        // If both templates predict the same upper notes, an out-of-core bass
+        // alone cannot justify the more specific, full-chord name.
+        const auto redundant = std::remove_if(result.candidates.begin(),endFull,[&](const auto &full) {
+            if (std::abs(*full.residuals.front()) <= coreWindow) return false;
+            return std::ranges::any_of(upper,[&](const auto &u) {
+                return sameUpperTargets(full,u,octaveEquivalent);
+            });
+        });
+        result.candidates.erase(redundant,endFull);
+    }
+    if (!intervalTitle.empty())
+        std::erase_if(result.candidates,[&](const auto &c) {return c.maxError > intervalError+centsRoundoff;});
+    if (result.candidates.empty()) {
+        if (!intervalTitle.empty()) {
+            result.symbol = std::move(intervalTitle);
+            return result;
+        }
+        if (structureLimit>0. && (common->scale.mode=="measured" || tolerance<structureLimit)) {
+            MicroChordResult descriptive;
+            descriptive.rootMergeCents=common->edo ? std::min(defaultChordToleranceCents,540./common->edo) : defaultChordToleranceCents;
+            findReadings(descriptive,voicing,false,structureLimit,true);
+            if (voicing.tones.size()>=4) {
+                if (common->scale.mode=="measured") {
+                    const auto separated=measuredBassVoicing(voicing);
+                    if (separated && separated->tones.size()>=4) findReadings(descriptive,*separated,true,structureLimit,true);
+                } else findReadings(descriptive,voicing,true,structureLimit,true);
+            }
+            if (intervalStructure) {
+                std::erase_if(descriptive.candidates,[&](const auto &c){return c.maxError>intervalError+centsRoundoff;});
+            }
+            const auto best=std::ranges::min_element(descriptive.candidates,{},readingOrder);
+            if (best!=descriptive.candidates.end()) result.structure=std::move(*best);
+            else result.structure=std::move(intervalStructure);
+        }
+        result.symbol = result.structure ? "≈ "+result.structure->symbol : compactNative(std::move(native),common,octaveEquivalent);
+        return result;
+    }
+    // At equal fit use a conventional spelling first, then the lowest sounding representative of each root.
+    std::ranges::stable_sort(result.candidates,{},readingOrder);
+    const auto &best = result.candidates.front();
+    const double cutoff = best.score + alternateMargin;
+    const double preferredCutoff = cutoff + best.namingBias;
+    // If the full reading needs the wider tolerance, keep independently supported
+    // upper structures that already met the strict pitch and inter-voice limits.
+    double upperCutoff = -1., upperPreferred = -1.;
+    if (best.residuals.front() && !fitsTightly(best)) {
+        const auto upper = std::ranges::find_if(result.candidates,[](const auto &c) {
+            return !c.residuals.front() && fitsTightly(c);
+        });
+        if (upper != result.candidates.end()) {
+            upperCutoff = upper->score + std::min(alternateMargin,defaultChordToleranceCents*.25);
+            upperPreferred = upperCutoff + upper->namingBias;
+        }
+    }
+    // An inflected extension may support the primary name. Give a second name
+    // only when its own roles fit, and the primary doesn't explain the same
+    // root and bass at least as well on every voice.
+    auto alternatives = std::ranges::remove_if(std::span(result.candidates).subspan(1),[&](const auto &c) {
+        if (!c.residuals.front() && c.score <= upperCutoff && c.score+c.namingBias <= upperPreferred && fitsTightly(c))
+            return false;
+        if (c.score > cutoff || c.score+c.namingBias > preferredCutoff || c.maxError > coreWindow) return true;
+        double root = c.rootCents-best.rootCents;
+        if (octaveEquivalent) root=std::remainder(root,1200.);
+        if (std::abs(root) > centsRoundoff) return false;
+        double largestLoss = 0.;
+        for (std::size_t i=0; i<c.residuals.size(); ++i) {
+            const auto a=c.residuals[i], b=best.residuals[i];
+            if (a.has_value()!=b.has_value()) return false;
+            if (!a) continue;
+            const double loss=std::abs(*a)-std::abs(*b);
+            if (loss < -.01) return false;
+            largestLoss=std::max(largestLoss,loss);
+        }
+        return largestLoss > defaultChordToleranceCents;
+    });
+    result.candidates.resize(result.candidates.size()-alternatives.size());
+    // Keep the actual residual of every doubling. Only consolidate equivalent readings
+    // after each root has independently passed the role-by-role test.
+    std::vector<MicroChordCandidate> distinct;
+    for (auto &c : result.candidates) {
+        const auto duplicate=std::ranges::find_if(distinct,[&](const auto &other) {
+            double distance=c.rootCents-other.rootCents;
+            if (octaveEquivalent) distance=std::remainder(distance,1200.);
+            return c.id==other.id && std::abs(distance)<=result.rootMergeCents;
+        });
+        if (duplicate==distinct.end()) distinct.push_back(std::move(c));
+        else if (c.rootVoice==voices.front().occurrence && std::llround(c.score*100.)==std::llround(duplicate->score*100.))
+            *duplicate=std::move(c);
+    }
+    result.candidates=std::move(distinct);
+    std::ranges::stable_sort(result.candidates,{},readingOrder);
+    result.symbol = result.candidates.front().symbol;
     return result;
 }
 }

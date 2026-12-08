@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "project/MidiTuning.h"
 #include "ui/ScorePreview.h"
+#include "analysis/ChordDictionary.h"
 
 #include "core/NotePitchCurve.h"
 #include "core/PatternEdit.h"
@@ -99,13 +101,85 @@ void checkScoreExport(const std::atomic<bool> &cancel) {
     if (cancel.load(std::memory_order_relaxed)) throw std::runtime_error("Export cancelled");
 }
 
-constexpr unsigned chordMask(std::initializer_list<int> intervals) {
-    unsigned mask = 0;
-    for (int interval : intervals) mask |= 1u << interval;
-    return mask;
+struct ScoreChord {
+    std::string symbol = "N.C.", notes, tuning;
+    std::vector<std::string_view> alternatives;
+};
+
+struct ChordTextRun {
+    std::string_view text;
+    bool centGroup = false;
+
+    int fontSize(int size) const { return centGroup ? (size+1)/2 : size; }
+};
+
+std::vector<ChordTextRun> chordTextRuns(std::string_view text, bool bareOffsets = false) {
+    std::vector<ChordTextRun> runs;
+    std::size_t start = 0;
+    const char marker = bareOffsets ? ' ' : '(';
+    for (auto pos = text.find(marker); pos != text.npos; pos = text.find(marker,pos+1)) {
+        const auto group = pos + (bareOffsets ? 1 : 0);
+        const auto rest = text.substr(group);
+        std::size_t length = 0;
+        if (!bareOffsets) length = chordCentGroupLength(rest);
+        else if (rest.starts_with('+') || rest.starts_with('-') || rest.starts_with("−")) {
+            const auto number = rest.starts_with("−") ? std::string_view("−").size() : 1;
+            const auto end = rest.find_first_not_of("0123456789.",number);
+            if (end > number && end < rest.size() && rest[end]=='c' &&
+                (end+1==rest.size() || rest[end+1]==',')) length = end+1;
+        }
+        if (!length) continue;
+        if (group > start) runs.push_back({text.substr(start,group-start)});
+        runs.push_back({text.substr(group,length),true});
+        start = group+length;
+    }
+    if (start < text.size()) runs.push_back({text.substr(start)});
+    return runs;
 }
 
-struct ScoreChord { std::string symbol = "N.C.", notes, tuning; };
+float chordTextWidth(gui::Font &font, std::span<const ChordTextRun> runs, int size) {
+    float width = 0;
+    for (const auto &run : runs) width += font.measure(run.text,run.fontSize(size));
+    return width;
+}
+
+void drawChordText(gui::DrawList &draw, gui::Font &font, gui::Rect area, std::vector<ChordTextRun> runs,
+                   gui::Rgba color, int size, gui::Align align, float weight = 0) {
+    std::string shortened;
+    float width = chordTextWidth(font,runs,size);
+    if (width > area.w) {
+        constexpr std::string_view ellipsis = "…";
+        const float ellipsisWidth = font.measure(ellipsis,size);
+        float available = area.w;
+        for (std::size_t i = 0; i < runs.size(); ++i) {
+            const auto &run = runs[i];
+            const float runWidth = font.measure(run.text,run.fontSize(size));
+            if (runWidth + ellipsisWidth <= available) {
+                available -= runWidth;
+                continue;
+            }
+            shortened = run.centGroup ? std::string(ellipsis) : font.ellipsize(run.text,size,available);
+            if (shortened == run.text) shortened = ellipsis;
+            runs.resize(i+1);
+            runs.back() = {shortened};
+            break;
+        }
+        width = chordTextWidth(font,runs,size);
+    }
+    float x = area.x;
+    if (align == gui::Align::Center) x = std::floor(area.cx()-width*.5f);
+    else if (align == gui::Align::Right) x = std::floor(area.right()-width);
+    const float baseline = std::floor(area.cy()) + float(font.centerBaseline(size));
+    draw.pushClip(area.grow(1));
+    for (const auto &run : runs) {
+        const int runSize = run.fontSize(size);
+        const float y = baseline - float(font.ascent(runSize));
+        draw.text(font,x,y,run.text,color,runSize);
+        if (weight) draw.text(font,x+weight,y,run.text,color,runSize);
+        x += font.measure(run.text,runSize);
+    }
+    draw.popClip();
+}
 
 template<class Visit>
 void visitChordNotes(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
@@ -119,21 +193,13 @@ void visitChordNotes(const ScorePreviewScene &scene, const ScorePreviewLayers &l
         const auto [patternIndex, channelIndex] = scene.groupSources[note.group];
         const auto &channel = scene.score->channels[channelIndex];
         if (channel.muted || (!look.soloInstruments.empty() && !look.soloInstruments.contains(channel.id))) continue;
+        if (look.chordTracks.empty() && isGmDrumKit(channel)) continue;
         if (!look.chordTracks.empty()) {
             const auto group = look.chordTracks.find(scene.score->patterns[patternIndex].id);
             if (group == look.chordTracks.end() || !group->second.contains(channel.id)) continue;
         }
         visit(note);
     }
-}
-
-double scorePitchOffset(const Note &note, double elapsed, std::span<const Pattern::MasterPitchEvent *const> bends) {
-    double cents = notePitchCurveAt(note, elapsed);
-    if (note.glideBeats > 0) cents += note.glideCents * std::min(1.,elapsed/note.glideBeats);
-    const auto next = std::upper_bound(bends.begin(),bends.end(),note.start.value()+elapsed,
-        [](double beat, const auto *bend) {return beat < bend->at.value();});
-    if (next != bends.begin()) cents += (*std::prev(next))->cents;
-    return cents;
 }
 
 // Stable across preview rebuilds and export, including Patterns without a placed clip.
@@ -158,7 +224,7 @@ ScoreChord microScoreChordAt(const ScorePreviewScene &scene, const ScorePreviewL
         const auto &note = *bar.source;
         const double elapsed = std::max(0.,beat-bar.originBeat);
         const double base = hzToCents(note.pitch.hz(score.referenceHz),score.referenceHz);
-        const double cents = base + referenceCents + scorePitchOffset(note,elapsed,scene.bendLanes[bar.bendLane]);
+        const double cents = base + referenceCents + soundingPitchOffset(note,elapsed,scene.bendLanes[bar.bendLane]);
         const auto &lane = scene.tuningLanes[bar.tuningLane];
         const auto next = std::upper_bound(lane.changes.begin(),lane.changes.end(),note.start.value()+elapsed,
             [](double at, const auto &change) {return at < change.first;});
@@ -179,10 +245,16 @@ ScoreChord microScoreChordAt(const ScorePreviewScene &scene, const ScorePreviewL
         found != annotations.end() && found->first == result.signature) {
         const auto &chosen = found->second;
         const auto *candidate = result.reading(chosen,cache.voices);
-        display.symbol = chosen.native ? formatNativeChord(*chosen.native) :
+        display.symbol = chosen.native ? formatNativeChord(*chosen.native,true) :
                          candidate ? candidate->symbol : chosen.label;
+    } else {
+        for (const auto &candidate : result.candidates) {
+            if (candidate.symbol != display.symbol &&
+                std::ranges::find(display.alternatives,candidate.symbol) == display.alternatives.end())
+                display.alternatives.emplace_back(candidate.symbol);
+        }
     }
-    if (display.tuning.empty() && !scene.chordTunings.empty()) display.tuning = scene.chordTunings.front();
+    if (display.tuning.empty()) display.tuning = scene.chordTunings[scene.defaultChordTuning];
     return display;
 }
 
@@ -198,7 +270,7 @@ ScoreChord scoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers
         supported &= note.chordTemperament;
         if (std::ranges::find(tunings, note.chordTuning) == tunings.end()) tunings.push_back(note.chordTuning);
     });
-    if (tunings.empty() && !scene.chordTunings.empty()) tunings.push_back(0);
+    if (tunings.empty() && !scene.chordTunings.empty()) tunings.push_back(scene.defaultChordTuning);
     for (const auto id : tunings) {
         if (!result.tuning.empty()) result.tuning += " / ";
         result.tuning += scene.chordTunings[id];
@@ -236,31 +308,16 @@ ScoreChord scoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers
         return result;
     }
     // As in VIDI STUDIO, match the pitch-class set first, then allow a separate bass.
-    constexpr std::pair<unsigned, std::string_view> shapes[]{
-        {chordMask({0,7}), "5"}, {chordMask({0,4,7}), ""}, {chordMask({0,3,7}), "m"},
-        {chordMask({0,3,6}), "dim"}, {chordMask({0,4,8}), "aug"},
-        {chordMask({0,2,7}), "sus2"}, {chordMask({0,5,7}), "sus4"},
-        {chordMask({0,4,7,11}), "maj7"}, {chordMask({0,4,7,10}), "7"}, {chordMask({0,3,7,10}), "m7"},
-        {chordMask({0,3,7,11}), "m(maj7)"}, {chordMask({0,3,6,10}), "m7b5"}, {chordMask({0,3,6,9}), "dim7"},
-        {chordMask({0,4,6,10}), "7b5"}, {chordMask({0,5,7,10}), "7sus4"}, {chordMask({0,7,10}), "7(no3)"},
-        {chordMask({0,4,7,9}), "6"}, {chordMask({0,3,7,9}), "m6"},
-        {chordMask({0,2,4,7}), "add9"}, {chordMask({0,2,3,7}), "m(add9)"},
-        {chordMask({0,2,4,7,10}), "9"}, {chordMask({0,2,3,7,10}), "m9"}, {chordMask({0,2,4,7,11}), "maj9"},
-        {chordMask({0,3,4,7,10}), "7(#9)"}, {chordMask({0,1,4,7,10}), "7(b9)"},
-        {chordMask({0,4,6,7,10}), "7(#11)"}, {chordMask({0,2,4,6,7,10}), "9(#11)"},
-        {chordMask({0,2,4,5,7,10}), "11"}, {chordMask({0,2,3,5,7,10}), "m11"}, {chordMask({0,2,4,5,7,11}), "maj11"},
-        {chordMask({0,2,4,5,7,9,10}), "13"}, {chordMask({0,2,3,5,7,9,10}), "m13"}, {chordMask({0,2,4,5,7,9,11}), "maj13"}
-    };
     for (bool omitBass : {false, true}) {
         if (omitBass && roots.size() < 4) break;
         const unsigned notes = omitBass ? mask & ~(1u << bass) : mask;
         for (int root : roots) {
             if (omitBass && root == bass) continue;
             const unsigned relative = ((notes >> root) | (notes << (12 - root))) & 4095u;
-            const auto found = std::ranges::find_if(shapes, [&](const auto &shape) { return relative == shape.first; });
-            if (found == std::end(shapes)) continue;
+            const char *suffix = traditionalChordSuffix(relative);
+            if (!suffix) continue;
             result.symbol = pitchClassName(root, look.flatPitchNames);
-            result.symbol += found->second;
+            result.symbol += suffix;
             if (bass != root) { result.symbol += '/'; result.symbol += pitchClassName(bass, look.flatPitchNames); }
             if (std::abs(offset) >= .0001) {
                 char text[24];
@@ -395,14 +452,7 @@ Document readScorePreviewMidi(const std::filesystem::path &file) {
         part.name = track.name.empty() ? "MIDI " + std::to_string(i + 1) : track.name;
         double end = 0;
         for (const auto &source : track.notes) {
-            Note note;
-            note.id = newId();
-            note.channelId = channelFor(source.channel);
-            note.start = asBeat(source.start);
-            note.duration = asBeat(source.end - source.start);
-            note.pitch = Pitch::relative((int(source.key) - 69) * 100.);
-            note.velocity = source.velocity / 127.;
-            note.midiChannel = source.channel;
+            auto note = importedMidiNote(source,midi.division,channelFor(source.channel));
             end = std::max(end, asBeat(source.end).value());
             part.notes.push_back(std::move(note));
         }
@@ -412,16 +462,14 @@ Document readScorePreviewMidi(const std::filesystem::path &file) {
                 source.program ? MidiControlKind::ProgramChange : MidiControlKind::Controller});
             end = std::max(end, asBeat(source.at + 1).value());
         }
-        for (const auto &source : track.bends) {
-            part.masterPitch.push_back({newId(), asBeat(source.at), channelFor(source.channel), source.channel, source.cents});
-            end = std::max(end, asBeat(source.at + 1).value());
-        }
         result.clips.push_back(Clip{.id = newId(), .patternId = part.id, .length = Beat::fromDouble(end),
                                    .row = std::min(Clip::maxRow, int(result.clips.size()))});
         result.patterns.push_back(std::move(part));
     }
     if (result.patterns.empty() || std::ranges::none_of(result.patterns, [](const auto &part) { return !part.notes.empty(); }))
         throw std::runtime_error("The MIDI file contains no notes.");
+    const auto tuning=inferMidiTuning(result,result.patterns,midi);
+    for (auto &part : result.patterns) part.midiTuning=tuning;
     if (midi.tempo.contains(0)) result.bpm = midi.tempo.at(0);
     double previous = result.bpm;
     for (const auto &[tick, bpm] : midi.tempo) {
@@ -543,9 +591,10 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
         }
         std::unordered_map<std::string_view, std::vector<Marker>> chordMarkers;
         std::unordered_map<std::string_view,std::size_t> microLanes;
-        const auto defaultMicro = part.pitchGrid ? microTuning(part.pitchGrid->scale,part.pitchGrid->edo) : 0;
-        const auto defaultTuning = part.pitchGrid ?
-            tuningIndex(chordTuningName(part.pitchGrid->scale, part.pitchGrid->edo)) : 0;
+        const auto *grid=patternTuningGrid(score,part);
+        const auto defaultMicro = grid ? microTuning(grid->scale,grid->edo) :
+            usesMidiTuning(score,part) ? microTuning(TuningScale{"measured","Measured pitches (unresolved tuning)",{}},0) : 0;
+        const auto defaultTuning = tuningIndex(scene->microTunings[defaultMicro].label);
         const bool defaultChordTemperament = part.pitchGrid ?
             supportsScoreChordTemperament(part.pitchGrid->scale, part.pitchGrid->edo) :
             supportsScoreChordTemperament(score.tuning, score.edo);
@@ -556,7 +605,7 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
             if (scene->notes.size() >= 1000000) throw std::runtime_error("Score preview exceeds one million note instances.");
             const auto channelBends = bends[index]->find(note.channelId);
             const auto bendLane = channelBends == bends[index]->end() ? 0 : channelBends->second[note.midiChannel];
-            const double cents = scorePitchOffset(note,instance.elapsed,scene->bendLanes[bendLane]);
+            const double cents = soundingPitchOffset(note,instance.elapsed,scene->bendLanes[bendLane]);
             const double hz = note.pitch.hz(score.referenceHz) * std::exp2(cents / 1200.);
             const double midi = 69 + 12 * std::log2(hz / score.referenceHz);
             const auto key = int(std::lround(midi));
@@ -602,6 +651,7 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
         }
     }
     std::ranges::stable_sort(scene->notes, {}, &ScorePreviewScene::NoteBar::start);
+    if (!scene->notes.empty()) scene->defaultChordTuning=scene->notes.front().chordTuning;
     scene->maxEnds.reserve(scene->notes.size());
     double maxEnd = 0;
     for (std::size_t i = 0; i < scene->notes.size(); ++i) {
@@ -1267,33 +1317,69 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
             scoreChordAt(scene, layers, look, seconds);
         const int size = std::clamp(int(look.chordSize * unit), 9, 165);
         const int small = std::max(8, size * 3 / 5);
+        const int alternateSize = std::max(8, size * 7 / 10);
         const float line = float(size) * 1.28f;
         const auto align = overlayAlign(look.chordPosition);
         const float subline = float(small) * 1.3f;
-        auto area = overlayArea(look.chordPosition, line + subline * 2);
+        const float alternateLine = chord.alternatives.empty() ? 0.f : float(alternateSize) * 1.22f;
+        auto area = overlayArea(look.chordPosition, line + alternateLine + subline * 2);
         if (look.showTitle && !look.title.empty() && look.titlePosition == look.chordPosition) {
-            const float gap = float(std::clamp(int(look.titleSize * unit), 9, 165)) * 1.28f + 4 * unit;
-            area.y += bottomPosition(look.chordPosition) ? -gap : gap;
+            const float titleHeight = float(std::clamp(int(look.titleSize * unit), 9, 165)) * 1.28f;
+            const float gap = 4 * unit;
+            if (alternateLine > 0 && look.chordPosition >= 6) area.y = overlay.cy() + titleHeight * .5f + gap;
+            else area.y += (bottomPosition(look.chordPosition) ? -1 : 1) * (titleHeight + gap);
         }
         auto &face = chordFont ? *chordFont : font;
         const auto color = previewColor(look.chordColor, ink);
         const auto symbolArea = area.takeTop(line);
+        const auto fitSize = [&](std::span<const ChordTextRun> runs, int preferred, float width) {
+            while (preferred > 8 && chordTextWidth(face,runs,preferred) > width) --preferred;
+            return preferred;
+        };
         int symbolSize = size;
-        auto symbol = chord.symbol;
-        if (look.chordMode == MicrotonalChordMode) {
-            const float width = face.measure(symbol,size);
-            if (width > symbolArea.w && width > 0) {
-                symbolSize = std::clamp(int(size*symbolArea.w/width),8,size);
-                symbol = face.ellipsize(symbol,symbolSize,symbolArea.w);
-            }
+        const bool traditional = look.chordMode != MicrotonalChordMode;
+        if (!traditional) {
+            auto runs = chordTextRuns(chord.symbol);
+            symbolSize = fitSize(runs,size,symbolArea.w);
+            const float weight = std::max(1.f,std::round(float(symbolSize)/32.f));
+            drawChordText(dl,face,symbolArea,std::move(runs),color,symbolSize,align,weight);
+        } else {
+            const float weight = std::max(1.f,std::round(float(size)/32.f));
+            drawChordText(dl,face,symbolArea,chordTextRuns(chord.symbol,true),color,size,align,weight);
         }
-        auto weightPass = symbolArea;
-        weightPass.x += std::max(1.f, std::round(float(symbolSize) / 32.f));
-        dl.textIn(face, symbolArea, symbol, color, symbolSize, align);
-        dl.textIn(face, weightPass, symbol, color, symbolSize, align);
-        dl.textIn(face, area.cutTop(line).takeTop(subline), chord.notes, withAlpha(color, .85f), small, align);
+        if (!chord.alternatives.empty()) {
+            const auto alternativesArea = area.cutTop(line).takeTop(alternateLine);
+            constexpr std::string_view separator = "  |  ";
+            std::string alternatives;
+            std::vector<std::size_t> ends;
+            for (const auto candidate : chord.alternatives) {
+                if (!alternatives.empty()) alternatives += separator;
+                alternatives += candidate;
+                ends.push_back(alternatives.size());
+            }
+            const auto alternateWidth = [&] { return chordTextWidth(face,chordTextRuns(alternatives),8); };
+            if (alternateWidth() > alternativesArea.w) {
+                // Keep complete names and pitch offsets on cramped previews.
+                const auto count = ends.size();
+                auto shown = count;
+                do {
+                    --shown;
+                    alternatives.resize(shown ? ends[shown-1] : 0);
+                    if (shown) alternatives += separator;
+                    alternatives += "+" + std::to_string(count-shown);
+                } while (shown && alternateWidth() > alternativesArea.w);
+            }
+            // Prefer a smaller size than the main label even when the main label had to shrink.
+            const int preferred = std::max(8,std::min(alternateSize,symbolSize-1));
+            auto runs = chordTextRuns(alternatives);
+            const int fittedSize = fitSize(runs,preferred,alternativesArea.w);
+            drawChordText(dl,face,alternativesArea,std::move(runs),withAlpha(color,.78f),fittedSize,align);
+        }
+        const auto infoArea = area.cutTop(line + alternateLine);
+        drawChordText(dl,face,infoArea.takeTop(subline),chordTextRuns(chord.notes,true),
+                      withAlpha(color,.85f),small,align);
         if (!chord.tuning.empty())
-            dl.textIn(face, area.cutTop(line + subline), "Tuning: " + chord.tuning, withAlpha(color, .7f), small, align);
+            dl.textIn(face, infoArea.cutTop(subline), "Tuning: " + chord.tuning, withAlpha(color, .7f), small, align);
     }
     dl.popClip();
 }

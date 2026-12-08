@@ -54,7 +54,7 @@ struct ScorePreviewSettings {
     int chordPosition = 0, chordSize = 40, chordFont = 0;
     int chordMode = TraditionalChordMode;
     int chordNamingEdo = 0; // Automatic or a preferred vocabulary for ambiguous identities.
-    double chordTolerance = 8.; // Maximum residual per matched role, in cents.
+    double chordTolerance = defaultChordToleranceCents; // Maximum residual per matched role, in cents.
     int quality = 2;
     static constexpr double defaultNoteWidth = 200.;
     double spanSeconds = 7, noteWidth = defaultNoteWidth, keyboardHeight = 11, depth = 0;
@@ -120,6 +120,7 @@ struct ScorePreviewScene {
     std::vector<std::vector<GroupNote>> groupNotes;
     std::vector<GroupSource> groupSources;
     std::vector<std::string> chordTunings;
+    std::size_t defaultChordTuning = 0;
     struct TuningLane {
         std::size_t initial;
         std::vector<std::pair<double,std::size_t>> changes; // Pattern-local beats, same clock as master pitch.

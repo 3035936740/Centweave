@@ -656,6 +656,16 @@ bool Gui::beginModal(std::string_view key, std::string_view title, float w, floa
         input_ = std::move(*deferredModalInput_);
         deferredModalInput_.reset();
         hoveredLayer_ = mid;
+        if (l.visibleLastFrame) {
+            // Keep pointer input on an open combo inside the prioritized modal.
+            for (auto it = openPopups_.rbegin(); it != openPopups_.rend(); ++it) {
+                const auto &popup = layer(*it, Layer::Popup);
+                if (popup.visibleLastFrame && popup.hit.contains(input_.mouse)) {
+                    hoveredLayer_ = popup.id;
+                    break;
+                }
+            }
+        }
     }
     const bool opening = !l.visibleLastFrame && l.frame != frame_;
     if (opening) {

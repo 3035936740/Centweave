@@ -53,7 +53,7 @@ void AppShell::importTuningFile(const std::filesystem::path &path, const std::st
     status_ = L("Tuning imported; existing notes unchanged.");
 }
 void AppShell::auditionKey(int key) {
-    if (!frequency_ && document_.tuning.keyboardMapping) {
+    if (!frequencyView() && document_.tuning.keyboardMapping) {
         if (auto hz = mappedKeyHz(document_.tuning, key)) {
             keyboardOn(*hz);
             activeKey_ = keyboardId_ ? key : -1;

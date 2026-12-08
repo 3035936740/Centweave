@@ -800,7 +800,7 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Automation"), {}, automationVisible_))automationVisible_ = !automationVisible_;
         if(g().menuItem(L("Tempo map"), {}, tempoOpen_)) {tempoEditBeat_=playbackBeat();tempoEdit_=TempoMap(document_).bpmAt(tempoEditBeat_);togglePanel("tempo",tempoOpen_);}
         g().menuSeparator();
-        if(g().menuItem(L("Frequency view"), {}, frequency_))frequency_ = !frequency_;
+        if(g().menuItem(L("Frequency view"), {}, frequencyView()))toggleFrequencyView();
         if(g().menuItem(L("Black key note labels"), {}, showBlackNoteLabels_))setShowNoteLabels(true,!showBlackNoteLabels_);
         if(g().menuItem(L("White key note labels"), {}, showWhiteNoteLabels_))setShowNoteLabels(false,!showWhiteNoteLabels_);
         if(g().menuItem(L("Use flats"), {}, flatNames_))setFlatNames(!flatNames_);

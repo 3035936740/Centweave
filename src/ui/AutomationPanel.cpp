@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/AutomationEdit.h"
 #include "ui/AppShell.h"
+#include "ui/AutomationCurveDrawing.h"
 #include "ui/DragEdgeScroll.h"
 #include "core/AutomationEdit.h"
 #include "core/NoteCurveEdit.h"
@@ -22,36 +23,22 @@ constexpr const char *shapeLabels[]{
 };
 static_assert(std::size(shapeLabels) == unsigned(AutomationShape::Wave) + 1);
 
-void drawAutomationSegment(gui::DrawList &draw, gui::Rect plot, gui::Vec2 start, gui::Vec2 end,
-                           AutomationShape shape, gui::Rgba color) {
-    if (end.x < plot.x || start.x > plot.right()) return;
-    const bool continuous = continuousAutomationShape(shape);
-    const int divisions = shape == AutomationShape::Hold || shape == AutomationShape::Linear ? 1 : 48;
-    auto previous = start;
-    for (int i = 1; i <= divisions; ++i) {
-        const double fraction = double(i) / divisions;
-        const auto level = i == divisions ? 1. : automationShapeFraction(shape, fraction);
-        const gui::Vec2 next{std::lerp(start.x, end.x, float(fraction)), std::lerp(start.y, end.y, float(level))};
-        if (!continuous) {
-            const gui::Vec2 corner{next.x, previous.y};
-            draw.line(previous, corner, color, 2);
-            draw.line(corner, next, color, 2);
-        } else draw.line(previous, next, color, 2);
-        previous = next;
-    }
-}
+
 }
 
 std::optional<AppShell::AutomationPointAction> AppShell::automationPointMenu(
-    gui::Rect plot, AutomationShape shape, bool tempo, bool editable) {
+    gui::Rect plot, AutomationShape shape, bool tempo, bool editable, bool allowDelete, bool allowSlideLink) {
     if (!g().beginPopup("automation-point-menu", plot, 190, 0, gui::Side::Cursor)) return {};
+    using Kind = AutomationPointAction::Kind;
     std::optional<AutomationPointAction> result;
-    if (g().menuItem(L("Delete"), {}, false, editable, gui::Icon::Trash))
-        result = AutomationPointAction{true, shape};
+    if (allowSlideLink && g().menuItem(L("Create slide curve"), {}, false, editable, gui::Icon::Link))
+        result = AutomationPointAction{Kind::Link, shape};
+    if (g().menuItem(L("Delete"), {}, false, editable && allowDelete, gui::Icon::Trash))
+        result = AutomationPointAction{Kind::Delete, shape};
     g().menuLabel(L("Shape to next point"));
     for (unsigned i = tempo ? 1 : 0; i < std::size(shapeLabels); ++i) {
         if (g().menuItem(L(shapeLabels[i]), {}, i == unsigned(shape), editable))
-            result = AutomationPointAction{false, static_cast<AutomationShape>(i)};
+            result = AutomationPointAction{Kind::SetShape, static_cast<AutomationShape>(i)};
     }
     g().endPopup();
     return result;
@@ -603,12 +590,12 @@ void AppShell::updateAutomationGraphView(AutomationGraphView &view, gui::Id widg
         ui.requestRedraw(1. / 60);
 }
 
-bool AppShell::automationDeleteKey(bool focused, bool hasPoints, bool hasSelection, bool &all, std::string &point) {
+bool AppShell::automationDeleteKey(bool focused, bool hasPoints, bool &all, std::string &point) {
     if (!focused || g().keyboardCaptured() || g().popupOpen() || g().modalOpen() ||
         g().anyActive() || automationDragging_ || recordingOwnsTimeline() || exportFuture_.valid()) return false;
     if (g().key(gui::Key::A, gui::ModCtrl, false)) all = hasPoints;
     if (g().key(gui::Key::Escape, gui::ModNone, false)) { all = false; point.clear(); }
-    return g().key(gui::Key::Delete, gui::ModNone, false) && (all || hasSelection);
+    return hasPoints && g().key(gui::Key::Delete, gui::ModNone, false);
 }
 void AppShell::automationPanel(gui::Rect area) {
     using gui::Rect;
@@ -822,18 +809,18 @@ void AppShell::automationPanel(gui::Rect area) {
     }
     const double editMinimum = minimum, editMaximum = maximum;
     automationPreview_ = automationValueAtBeat(*lane, playbackBeat(), staticValue);
+    const bool deletePoints = automationDeleteKey(automationKeyboardFocus_ && g().isWindowFront("playlist"),
+                                                  !lane->points.empty(), automationAll_, automationPoint_);
     auto selected = std::ranges::find(lane->points, automationPoint_, &AutomationPoint::id);
-    if (automationDeleteKey(automationKeyboardFocus_ && g().isWindowFront("playlist"), !lane->points.empty(),
-                            selected != lane->points.end(), automationAll_, automationPoint_)) {
+    if (deletePoints) {
         auto before = document_;
-        if (automationAll_) lane->points.clear();
+        if (automationAll_ || selected == lane->points.end()) lane->points.clear();
         else lane->points.erase(selected);
         automationAll_ = false;
         automationPoint_.clear();
         changed(before);
         return;
     }
-    selected = std::ranges::find(lane->points, automationPoint_, &AutomationPoint::id);
     if (selected != lane->points.end() && tools.remaining() > 200) {
         double at = selected->at.value(), value = selected->value;
         const double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
@@ -970,7 +957,7 @@ void AppShell::automationPanel(gui::Rect area) {
     if (const auto action = automationPointMenu(plot, selected != lane->points.end() ? selected->shape : AutomationShape::Inherit,
                                                 false, editable && selected != lane->points.end())) {
         auto before = document_;
-        if (action->remove) { lane->points.erase(selected); automationPoint_.clear(); }
+        if (action->kind == AutomationPointAction::Kind::Delete) { lane->points.erase(selected); automationPoint_.clear(); }
         else selected->shape = action->shape;
         changed(before);
         return;
@@ -1028,20 +1015,20 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
         : Rect{area.x + 126, area.y + 61, area.w - 126, area.h - 66};
     if (plot.w <= 0 || plot.h <= 0) return;
     const bool keyFocus = floating ? g().isWindowFront("tempo") : automationKeyboardFocus_ && g().isWindowFront("playlist");
+    const bool deletePoints = automationDeleteKey(keyFocus, !points.empty(), tempoAll_, tempoPoint_);
     auto selected = std::ranges::find(points, tempoPoint_, &TempoPoint::id);
     auto removeSelected = [&] {
         const auto before = document_;
-        if (tempoAll_) points.clear();
+        if (tempoAll_ || selected == points.end()) points.clear();
         else points.erase(selected);
         tempoAll_ = false;
         tempoPoint_.clear();
         changed(before);
     };
-    if (automationDeleteKey(keyFocus, !points.empty(), selected != points.end(), tempoAll_, tempoPoint_)) {
+    if (deletePoints) {
         removeSelected();
         return;
     }
-    selected = std::ranges::find(points, tempoPoint_, &TempoPoint::id);
     const double playhead = playbackBeat();
     if (floating) {
         const Rect summary{area.x, area.y, area.w, 34};
@@ -1113,7 +1100,7 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
         }
         if (selected != points.end() && !tempoAll_)
             g().label(controls.next(108), L(shapeLabels[unsigned(tempoPointShape(*selected))]), theme.accent, theme.smallFont);
-        g().label(controls.rest(), L(tempoAll_ ? "All automation points selected" : "Ctrl+A selects all points. Delete removes selection."),
+        g().label(controls.rest(), L(tempoAll_ ? "All automation points selected" : "Delete clears the curve when no points are selected."),
                   theme.textDim, theme.smallFont);
     }
 
@@ -1191,7 +1178,7 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
     }
     if (const auto action = automationPointMenu(plot, selected != points.end() ? tempoPointShape(*selected) : AutomationShape::Hold,
                                                 true, editable && selected != points.end())) {
-        if (action->remove) removeSelected();
+        if (action->kind == AutomationPointAction::Kind::Delete) removeSelected();
         else {
             const auto before = document_;
             selected->shape = action->shape;

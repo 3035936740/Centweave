@@ -1,6 +1,8 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "analysis/ChordDictionary.h"
+#include "analysis/ChordNotation.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <initializer_list>
 
@@ -11,13 +13,14 @@ using Tones = std::initializer_list<int>;
 ChordRealization realization(ChordBasis basis, int edo, Tones tones) {
     ChordRealization result{basis, edo, tones, {}, {}};
     for (const auto value : tones) {
-        if (!result.description.empty()) result.description += basis == ChordBasis::Ratio ? ':' : ',';
+        if (!result.description.empty()) result.description += basis == ChordBasis::Ratio ? ":" : ", ";
         if (basis == ChordBasis::Ratio) {
             result.cents.push_back(1200. * std::log2(double(value) / *tones.begin()));
         } else if (basis == ChordBasis::EdoSteps) {
             result.cents.push_back(1200. * value / edo);
         }
-        result.description += value < 0 ? std::to_string(-value) + "/4" : std::to_string(value);
+        if (basis==ChordBasis::EdoSteps) result.description+=formatChordDegree(value);
+        else result.description += value < 0 ? std::to_string(-value) + "/4" : std::to_string(value);
     }
     if (basis == ChordBasis::EdoSteps) result.description = std::to_string(edo) + "-EDO [" + result.description + "]";
     return result;
@@ -32,15 +35,20 @@ std::vector<ChordIdentity> makeDictionary() {
         if (steps31.size()) shapes.push_back(realization(ChordBasis::EdoSteps, 31, steps31));
         if (roles.size()) shapes.push_back(realization(ChordBasis::SpelledDegrees, 0, roles));
     };
+    const auto standard = [&](std::string_view id, std::string_view name, const char *suffix,
+                              Tones roles, Tones partials = {}, Tones steps31 = {}, const char *traditional = nullptr) {
+        add(id,name,suffix,partials,steps31,roles);
+        entries.back().traditionalSuffix = traditional ? traditional : suffix;
+    };
     const auto extra = [&](std::string_view id, int edo, Tones tones) {
         auto &chord = *std::ranges::find(entries, id, &ChordIdentity::id);
         chord.realizations.push_back(realization(edo ? ChordBasis::EdoSteps : ChordBasis::Ratio, edo, tones));
     };
 
     // Xen Wiki, List of 31edo chords. Utonal rows use ascending frequencies relative to the written root.
-    add("power", "Power Chord", "5", {2,3}, {0,18}, {0,7});
-    add("major", "Major", "", {4,5,6}, {0,10,18}, {0,4,7});
-    add("minor", "Minor", "m", {10,12,15}, {0,8,18}, {0,3,7});
+    standard("power", "Power Chord", "5", {0,7}, {2,3}, {0,18});
+    standard("major", "Major", "", {0,4,7}, {4,5,6}, {0,10,18});
+    standard("minor", "Minor", "m", {0,3,7}, {10,12,15}, {0,8,18});
     add("inframinor", "Inframinor", "vm", {6,7,9});
     add("subminor", "Subminor", "smin", {6,7,9}, {0,7,18});
     add("neutral", "Neutral", "n", {18,22,27}, {0,9,18});
@@ -48,10 +56,10 @@ std::vector<ChordIdentity> makeDictionary() {
     add("supermajor", "Supermajor", "smaj", {14,18,21}, {0,11,18});
     add("ultramajor", "Ultramajor", "^", {14,18,21});
     extra("ultramajor", 0, {10,13,15});
-    add("diminished", "Diminished", "dim", {25,30,36}, {0,8,16}, {0,3,6});
-    add("augmented", "Augmented", "aug", {16,20,25}, {0,10,20}, {0,4,8});
-    add("sus2", "Suspended Second", "sus2", {8,9,12}, {0,5,18}, {0,2,7});
-    add("sus4", "Suspended Fourth", "sus4", {6,8,9}, {0,13,18}, {0,5,7});
+    standard("diminished", "Diminished", "dim", {0,3,6}, {25,30,36}, {0,8,16});
+    standard("augmented", "Augmented", "aug", {0,4,8}, {16,20,25}, {0,10,20});
+    standard("sus2", "Suspended Second", "sus2", {0,2,7}, {8,9,12}, {0,5,18});
+    standard("sus4", "Suspended Fourth", "sus4", {0,5,7}, {6,8,9}, {0,13,18});
     add("harmonic_diminished", "Harmonic Diminished", nullptr, {5,6,7}, {0,8,15});
     add("subminor_diminished", "Subminor Diminished", nullptr, {30,35,42}, {0,7,15});
     add("wolf_major", "Septimal Wolf Major", nullptr, {21,27,32}, {0,11,19});
@@ -63,10 +71,11 @@ std::vector<ChordIdentity> makeDictionary() {
     add("orwell", "Orwell", nullptr, {24,28,33}, {0,7,14});
     add("squares", "Squares", nullptr, {11,14,18}, {0,11,22});
 
-    add("major_seventh", "Major Seventh", "maj7", {8,10,12,15}, {0,10,18,28}, {0,4,7,11});
-    add("dominant_seventh", "Dominant Seventh", "7", {}, {}, {0,4,7,10});
-    add("minor_seventh", "Minor Seventh", "m7", {10,12,15,18}, {0,8,18,26}, {0,3,7,10});
-    add("minor_major_seventh", "Minor-major Seventh", "m(maj7)", {}, {}, {0,3,7,11});
+    standard("major_seventh", "Major Seventh", "maj7", {0,4,7,11}, {8,10,12,15}, {0,10,18,28});
+    add("augmented_major_seventh", "Augmented Major Seventh", "maj7(#5)", {16,20,25,30}, {}, {0,4,8,11});
+    standard("dominant_seventh", "Dominant Seventh", "7", {0,4,7,10});
+    standard("minor_seventh", "Minor Seventh", "m7", {0,3,7,10}, {10,12,15,18}, {0,8,18,26});
+    standard("minor_major_seventh", "Minor-major Seventh", "m(maj7)", {0,3,7,11}, {40,48,60,75});
     add("harmonic_seventh", "Harmonic Seventh", "h7", {4,5,6,7}, {0,10,18,25}, {0,4,7,-7});
     add("neutral_seventh", "Neutral Seventh", "n7", {18,22,27,33}, {0,9,18,27});
     add("neutral_harmonic_seventh", "Neutral Harmonic Seventh", "nh7", {36,44,54,63}, {0,9,18,25});
@@ -74,16 +83,16 @@ std::vector<ChordIdentity> makeDictionary() {
     add("inframinor_seventh", "Inframinor Seventh", "smin7");
     add("subminor_seventh", "Subminor Seventh", "smin7", {12,14,18,21}, {0,7,18,25});
     add("supermajor_seventh", "Supermajor Seventh", "smaj7", {14,18,21,27}, {0,11,18,29});
-    add("diminished_seventh", "Diminished Seventh", "dim7", {}, {}, {0,3,6,9});
-    add("half_diminished", "Half-diminished Seventh", "m7b5", {}, {}, {0,3,6,10});
+    standard("diminished_seventh", "Diminished Seventh", "dim7", {0,3,6,9});
+    standard("half_diminished", "Half-diminished Seventh", "m7b5", {0,3,6,10}, {45,54,64,80});
     add("augmented_seventh", "Augmented Seventh", "aug(7)", {}, {}, {0,4,8,10});
-    add("major_sixth", "Major Sixth", "6", {}, {}, {0,4,7,9});
-    add("minor_sixth", "Minor Sixth", "m6", {}, {}, {0,3,7,9});
+    standard("major_sixth", "Major Sixth", "6", {0,4,7,9}, {12,15,18,20});
+    standard("minor_sixth", "Minor Sixth", "m6", {0,3,7,9}, {30,36,45,50});
     add("minor_augmented_sixth", "Minor Augmented Sixth", "m+6");
     add("minor_seven_flat_six", "Minor Seven Flat Six", "m7(b6)");
     add("supermajor_seven_sharp_five", "Supermajor Seventh Sharp Five", "smaj7(#5)");
 
-    add("mu", "Mu", nullptr, {8,9,10,12}, {0,5,10,18}, {0,2,4,7});
+    standard("mu", "Mu", nullptr, {0,2,4,7}, {8,9,10,12}, {0,5,10,18}, "add9");
     add("nu", "Nu", nullptr, {30,36,40,45}, {0,8,13,18}, {0,3,5,7});
     add("subminor_tetrad", "Subminor Tetrad", nullptr, {6,7,8,9}, {0,7,13,18});
     add("supermajor_tetrad", "Supermajor Tetrad", nullptr, {56,63,72,84}, {0,5,11,18});
@@ -116,6 +125,29 @@ std::vector<ChordIdentity> makeDictionary() {
     add("subharmonic_seventh", "Subharmonic Seventh", "s7", {60,70,84,105}, {0,7,15,25});
     add("subharmonic_sixth", "Subharmonic Sixth", "s6", {70,84,105,120}, {0,8,18,24});
     add("subharmonic_ninth", "Subharmonic Ninth", "s9", {140,180,210,252,315}, {0,11,18,26,36});
+
+    // Compound degrees retain their spelling in the active tuning. Traditional detection folds them into a mask.
+    standard("dominant_flat_fifth", "Dominant Seventh Flat Five", "7b5", {0,4,6,10});
+    standard("dominant_sus4", "Suspended Dominant Seventh", "7sus4", {0,5,7,10});
+    standard("dominant_no_third", "Dominant Seventh without Third", "7(no3)", {0,7,10}, {18,27,32});
+    standard("minor_add_ninth", "Minor Add Nine", "m(add9)", {0,3,7,14}, {40,48,60,90});
+    add("major_sixth_ninth", "Major Six Nine", "6/9", {24,27,30,36,40});
+    standard("dominant_ninth", "Dominant Ninth", "9", {0,4,7,10,14});
+    standard("minor_ninth", "Minor Ninth", "m9", {0,3,7,10,14});
+    standard("major_ninth", "Major Ninth", "maj9", {0,4,7,11,14});
+    standard("dominant_sharp_ninth", "Dominant Seventh Sharp Nine", "7(#9)", {0,4,7,10,15});
+    standard("dominant_flat_ninth", "Dominant Seventh Flat Nine", "7(b9)", {0,4,7,10,13});
+    standard("dominant_sharp_eleventh", "Dominant Seventh Sharp Eleven", "7(#11)", {0,4,7,10,18});
+    standard("dominant_ninth_sharp_eleventh", "Dominant Ninth Sharp Eleven", "9(#11)", {0,4,7,10,14,18});
+    standard("dominant_eleventh", "Dominant Eleventh", "11", {0,4,7,10,14,17});
+    standard("minor_eleventh", "Minor Eleventh", "m11", {0,3,7,10,14,17});
+    standard("major_eleventh", "Major Eleventh", "maj11", {0,4,7,11,14,17});
+    standard("dominant_thirteenth", "Dominant Thirteenth", "13", {0,4,7,10,14,17,21});
+    standard("minor_thirteenth", "Minor Thirteenth", "m13", {0,3,7,10,14,17,21});
+    standard("major_thirteenth", "Major Thirteenth", "maj13", {0,4,7,11,14,17,21});
+
+    // Equiheptatonic stacked thirds (Robert Walker, 7 Equal Trio).
+    extra("neutral",7,{0,2,4}); extra("neutral_seventh",7,{0,2,4,6});
 
     // William Lynch / 24-EDO. A written E lowered by a quarter tone is still measurable in a 12-EDO project.
     extra("inframinor",24,{0,5,14}); extra("minor",24,{0,6,14}); extra("neutral",24,{0,7,14});
@@ -178,6 +210,13 @@ std::vector<ChordIdentity> makeDictionary() {
     namedSteps("mid_fourth","Mid Fourth","~4",41,{0,19,24});
     add("lynch_neutral", "Lynch Neutral", nullptr, {12,18,22,33}, {0,18,27,45});
     add("joan", "Joan", nullptr, {8,11,15}, {0,14,28});
+    // Xen Wiki, 20edo, chord names in ups and downs notation. Some spellings coincide.
+    extra("minor",20,{0,4,12}); extra("sus2",20,{0,4,12}); extra("upminor",20,{0,5,12});
+    extra("neutral",20,{0,6,12}); extra("downmajor",20,{0,7,12});
+    extra("major",20,{0,8,12}); extra("sus4",20,{0,8,12});
+    extra("minor_seventh",20,{0,4,12,16}); extra("minor_sixth",20,{0,4,12,16});
+    extra("dominant_seventh",20,{0,8,12,16}); extra("major_sixth",20,{0,8,12,16});
+    extra("downmajor_seventh",20,{0,7,12,19}); extra("upminor_seventh",20,{0,5,12,17});
 
     // Scoped source spellings. In particular the 31-EDO Color table prints h7 for both sizes.
     const auto aliases = [&](std::string_view id, int edo, std::string_view profile,
@@ -186,6 +225,8 @@ std::vector<ChordIdentity> makeDictionary() {
         for (auto spelling : spellings) entry.aliases.push_back({edo,profile,spelling});
     };
     aliases("half_diminished",0,"",{"m7(b5)","ø7"});
+    aliases("mu",0,"",{"add9"});
+    aliases("neutral",20,"Ups and Downs",{"~"}); aliases("downmajor",20,"Ups and Downs",{"v"});
     aliases("neutral",24,"Lynch",{"~","neu"}); aliases("neutral",31,"Ups and Downs",{"~","neu"});
     aliases("neutral_seventh",24,"Lynch",{"n7","neu7"}); aliases("harmonic_seventh",24,"Lynch",{"h7"});
     aliases("inframinor",24,"Lynch",{"vm"}); aliases("ultramajor",24,"Lynch",{"^"});
@@ -215,5 +256,19 @@ std::vector<ChordIdentity> makeDictionary() {
 std::span<const ChordIdentity> microtonalChordDictionary() {
     static const auto entries = makeDictionary();
     return entries;
+}
+const char *traditionalChordSuffix(unsigned pitchClassMask) {
+    static const auto suffixes = [] {
+        std::array<const char *,4096> table{};
+        for (const auto &chord : microtonalChordDictionary()) {
+            if (!chord.traditionalSuffix) continue;
+            const auto shape = std::ranges::find(chord.realizations,ChordBasis::SpelledDegrees,&ChordRealization::basis);
+            unsigned mask = 0;
+            for (int role : shape->tones) mask |= 1u << (role % 12);
+            table[mask] = chord.traditionalSuffix;
+        }
+        return table;
+    }();
+    return suffixes.at(pitchClassMask);
 }
 }

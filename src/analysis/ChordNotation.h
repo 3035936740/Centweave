@@ -15,11 +15,13 @@ struct NativeChordTone {
 struct NativeChord {
     std::string root;
     double rootCents = 0, globalCents = 0;
-    bool continuous = false;
+    bool continuous = false; // The tones hold measured intervals instead of degree offsets.
     std::vector<NativeChordTone> voices;
     bool operator==(const NativeChord &) const = default;
 };
 std::optional<NativeChord> parseNativeChord(std::string_view);
-std::string formatNativeChord(const NativeChord &);
+std::string formatChordDegree(std::int64_t);
+std::string formatNativeChord(const NativeChord &, bool preservePrecision = false);
 std::string chordCents(double value, bool signedValue = false);
+std::size_t chordCentGroupLength(std::string_view);
 }

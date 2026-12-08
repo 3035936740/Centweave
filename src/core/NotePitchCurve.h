@@ -2,6 +2,7 @@
 #pragma once
 #include "core/Model.h"
 #include <algorithm>
+#include <span>
 namespace cw {
 template<class Point,class Value> inline double noteCurveValueAt(const std::vector<Point> &points,double elapsed,double fallback,Value value) noexcept {
     if(points.empty())return fallback;
@@ -11,5 +12,13 @@ template<class Point,class Value> inline double noteCurveValueAt(const std::vect
     return value(previous)+(value(*next)-value(previous))*(elapsed-previous.at.value())/(next->at.value()-previous.at.value());
 }
 inline double notePitchCurveAt(const Note &note,double elapsed) noexcept {return noteCurveValueAt(note.pitchCurve,elapsed,0.,[](const auto &p){return p.cents;});}
+inline double soundingPitchOffset(const Note &note, double elapsed, std::span<const Pattern::MasterPitchEvent *const> bends) {
+    double cents = notePitchCurveAt(note, elapsed);
+    if (note.glideBeats > 0) cents += note.glideCents * std::min(1.,elapsed/note.glideBeats);
+    const auto next = std::upper_bound(bends.begin(),bends.end(),note.start.value()+elapsed,
+        [](double beat, const auto *bend) {return beat < bend->at.value();});
+    if (next != bends.begin()) cents += (*std::prev(next))->cents;
+    return cents;
+}
 inline double noteExpressionCurveAt(const std::vector<NoteExpressionPoint> &points,double elapsed,double fallback) noexcept {return noteCurveValueAt(points,elapsed,fallback,[](const auto &p){return p.value;});}
 }

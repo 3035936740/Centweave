@@ -40,6 +40,15 @@ struct Pitch {
     static Pitch relative(double cents);
     bool operator==(const Pitch &) const = default;
 };
+enum class AutomationShape : unsigned {
+    Inherit, Hold, Linear, Smooth, EaseIn, EaseOut, EaseInStrong, EaseOutStrong,
+    EaseInOut, EaseOutIn, HalfSine, Stairs, SmoothStairs, Pulse, Wave
+};
+struct NoteSlide {
+    std::string target; // An empty target is the editable starting node.
+    AutomationShape shape = AutomationShape::Smooth;
+    bool operator==(const NoteSlide &) const = default;
+};
 struct NotePitchPoint {Beat at;double cents=0;bool stepToNext=false;bool operator==(const NotePitchPoint &) const = default;};
 struct NoteExpressionPoint {Beat at;double value=0;bool stepToNext=false;bool operator==(const NoteExpressionPoint &) const = default;};
 struct NoteKeyRelease {
@@ -71,6 +80,7 @@ struct Note {
     bool muted = false;
     std::vector<NoteExpressionPoint> volumeCurve;
     double pan = 0; // -1 left, 0 original stereo balance, +1 right.
+    std::optional<NoteSlide> slide;
     bool operator==(const Note &) const = default;
 };
 struct SampleProcessing {
@@ -145,6 +155,9 @@ struct Channel {
     bool operator==(const Channel &) const = default;
 };
 enum class MidiControlKind : std::uint8_t {Controller,ProgramChange};
+inline bool isGmDrumKit(const Channel &channel) {
+    return channel.kind=="sf2" && channel.bank==128;
+}
 struct MidiControlCommand {
     unsigned controller=0,value=0;MidiControlKind kind=MidiControlKind::Controller;
     bool operator==(const MidiControlCommand &) const=default;
@@ -179,6 +192,11 @@ struct PatternPitchGrid {
     int edo = 12;
     bool allowMarkerSnap = false;
     bool operator==(const PatternPitchGrid &) const = default;
+};
+// An imported part may have measured pitches without evidence for a fixed tuning.
+struct MidiTuningEstimate {
+    std::optional<PatternPitchGrid> grid;
+    bool operator==(const MidiTuningEstimate &) const = default;
 };
 struct Marker {
     static constexpr int maxMeterNumerator = 32, maxMeterDenominator = 64;
@@ -265,6 +283,7 @@ struct Pattern {
     };
     std::vector<MasterExpressionEvent> masterExpression;
     std::optional<PatternPitchGrid> pitchGrid;
+    std::optional<MidiTuningEstimate> midiTuning;
     // A clip can own independent source material without adding a reusable pattern.
     bool arrangementOnly = false;
     std::optional<std::uint32_t> clipColor; // RGB, empty inherits the arrangement track.
@@ -346,10 +365,6 @@ std::string serializeScala(const TuningScale &, int edo);
 void importKeyboardMapping(Document &, const std::string &);
 TuningScale justScale();
 std::vector<double> scaleCents(const TuningScale &scale);
-enum class AutomationShape : unsigned {
-    Inherit, Hold, Linear, Smooth, EaseIn, EaseOut, EaseInStrong, EaseOutStrong,
-    EaseInOut, EaseOutIn, HalfSine, Stairs, SmoothStairs, Pulse, Wave
-};
 double automationShapeFraction(AutomationShape shape, double fraction) noexcept;
 bool continuousAutomationShape(AutomationShape shape) noexcept;
 struct AutomationPoint {
@@ -495,6 +510,14 @@ inline bool usesDefaultPitchSnapTuning(const Document &document, const PatternPi
     const bool permitsDefault = grid ? grid->allowMarkerSnap : !document.explicitPitchSnapTuning;
     return permitsDefault && edo == 12 && tuning.mode == "edo" &&
         tuning.rootCents == -900. && !tuning.keyboardMapping;
+}
+inline bool usesMidiTuning(const Document &document, const Pattern &pattern) {
+    return pattern.midiTuning && !pattern.pitchGrid && usesDefaultPitchSnapTuning(document);
+}
+inline const PatternPitchGrid *patternTuningGrid(const Document &document, const Pattern &pattern) {
+    if (pattern.pitchGrid) return &*pattern.pitchGrid;
+    if (usesMidiTuning(document,pattern) && pattern.midiTuning->grid) return &*pattern.midiTuning->grid;
+    return nullptr;
 }
 inline std::span<const TempoPoint> playbackTempoPoints(const Document &document) noexcept {
     return document.tempoAutomationEnabled && !document.tempoOutsideArrangement ? std::span<const TempoPoint>(document.tempo) : std::span<const TempoPoint>{};

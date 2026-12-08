@@ -18,10 +18,6 @@ struct FileDialogSpec {
     std::string defaultExtension;
 };
 FileDialogSpec fileDialogSpec(FileDialogKind kind);
-// Platform dialog. nullopt means none is available and the caller shows the
-// built-in browser; an empty path means the user cancelled.
-std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind,
-    const std::filesystem::path &initialDirectory = {});
 void openFolder(const std::filesystem::path &);
 enum class FileContextMenuResult { Dismissed, Invoked, RecycleRequested };
 bool fileContextMenuAvailable() noexcept;

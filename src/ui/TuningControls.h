@@ -74,11 +74,11 @@ inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language langua
         tuning.keyboardMapping.reset();
         changed = true;
     }
-    if(form.option(label("Just intonation (5-limit)"), highlight && tuning.mode == "just")) {
+    if(form.option(label("Just intonation (5-limit)"), highlight && sameScaleForm(tuning, justScale()))) {
         useTuningScale(tuning, justScale());
         changed = true;
     }
-    for(const char *family : {"Historical temperaments", "Arabic Jins", "Arabic Maqam", "Indian Thaat", "Turkish Makam"}) {
+    for(const char *family : {"Just intonation", "Historical temperaments", "Arabic Jins", "Arabic Maqam", "Indian Thaat", "Turkish Makam"}) {
         g.menuSeparator();
         g.menuLabel(localized(family, language));
         for(const auto &preset : tuningPresets()) {

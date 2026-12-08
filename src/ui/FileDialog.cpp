@@ -1,5 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
-// Built-in file browser used when the platform has no native dialog.
+// File browser shared by open, save, and folder-selection actions.
 #include "core/Paths.h"
 #include "platform/LocalFileOperation.h"
 #include "ui/AppShell.h"
@@ -7,7 +7,12 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <SDL3/SDL_filesystem.h>
+#ifdef _WIN32
+#include "platform/windows/WindowOwner.h"
+#endif
 namespace cw {
 using gui::Icon;
 using gui::Rect;
@@ -128,33 +133,103 @@ Icon entryIcon(const std::filesystem::directory_entry &entry) {
     return ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".aif" || ext == ".aiff" ? Icon::AudioFile : Icon::File;
 }
 } // namespace
+static std::filesystem::path directoryHistory(const std::filesystem::path &user, FileDialogKind kind) {
+    switch (kind) {
+    case FileDialogKind::ProjectOpen: return user / "last-project-open-directory";
+    case FileDialogKind::OpenScoreMidi: return user / "last-midi-open-directory";
+    case FileDialogKind::AudioFile: return user / "file-dialog-history" / "audio-file";
+    case FileDialogKind::PluginFile: return user / "file-dialog-history" / "plugin-file";
+    case FileDialogKind::InstrumentFile: return user / "file-dialog-history" / "instrument-file";
+    case FileDialogKind::LanguagePack: return user / "file-dialog-history" / "language-pack";
+    case FileDialogKind::ThemePack: return user / "file-dialog-history" / "theme-pack";
+    case FileDialogKind::RasterToneBank: return user / "file-dialog-history" / "raster-tone-bank";
+    case FileDialogKind::RasterSfx: return user / "file-dialog-history" / "raster-sfx";
+    case FileDialogKind::ScaleFile: return user / "file-dialog-history" / "scale-file";
+    case FileDialogKind::KeyboardMappingFile: return user / "file-dialog-history" / "keyboard-mapping-file";
+    case FileDialogKind::ScaleExport: return user / "file-dialog-history" / "scale-export";
+    case FileDialogKind::KeyboardMappingExport: return user / "file-dialog-history" / "keyboard-mapping-export";
+    case FileDialogKind::AdditivePresetOpen: return user / "file-dialog-history" / "additive-preset-open";
+    case FileDialogKind::AdditivePresetSave: return user / "file-dialog-history" / "additive-preset-save";
+    case FileDialogKind::CustomScaleOpen: return user / "file-dialog-history" / "custom-scale-open";
+    case FileDialogKind::CustomScaleSave: return user / "file-dialog-history" / "custom-scale-save";
+    case FileDialogKind::ProjectSave: return user / "file-dialog-history" / "project-save";
+    case FileDialogKind::ExportFile: return user / "file-dialog-history" / "export-file";
+    case FileDialogKind::SpectralWav: return user / "file-dialog-history" / "spectral-wav";
+    case FileDialogKind::SysExSave: return user / "file-dialog-history" / "sys-ex-save";
+    case FileDialogKind::Folder: return user / "file-dialog-history" / "folder";
+    case FileDialogKind::InstrumentKeyLabelsOpen: return user / "file-dialog-history" / "instrument-key-labels-open";
+    case FileDialogKind::InstrumentKeyLabelsSave: return user / "file-dialog-history" / "instrument-key-labels-save";
+    case FileDialogKind::PresetOpen: return user / "file-dialog-history" / "preset-open";
+    case FileDialogKind::PresetSave: return user / "file-dialog-history" / "preset-save";
+    case FileDialogKind::ExportWav: return user / "file-dialog-history" / "export-wav";
+    case FileDialogKind::ExportFlac: return user / "file-dialog-history" / "export-flac";
+    case FileDialogKind::ExportOgg: return user / "file-dialog-history" / "export-ogg";
+    case FileDialogKind::ExportMp3: return user / "file-dialog-history" / "export-mp3";
+    case FileDialogKind::ExportM4a: return user / "file-dialog-history" / "export-m4a";
+    case FileDialogKind::ExportMidi: return user / "file-dialog-history" / "export-midi";
+    case FileDialogKind::WorkspaceExtension: return user / "file-dialog-history" / "workspace-extension";
+    case FileDialogKind::AudioClip: return user / "file-dialog-history" / "audio-clip";
+    case FileDialogKind::OpenScoreBackdrop: return user / "file-dialog-history" / "open-score-backdrop";
+    case FileDialogKind::ExportScoreVideo: return user / "file-dialog-history" / "export-score-video";
+    }
+    return {};
+}
+
+static std::filesystem::path readDirectoryHistory(const std::filesystem::path &history) {
+    std::ifstream in(history, std::ios::binary);
+    const std::string saved{std::istreambuf_iterator<char>(in), {}};
+    try { return existingDialogDirectory(pathFromUtf8(saved)); }
+    catch (const std::filesystem::filesystem_error &) { return {}; }
+}
+
+static std::filesystem::path homeDirectory(const std::filesystem::path &fallback) {
+    const auto home = SDL_GetUserFolder(SDL_FOLDER_HOME);
+    return home && *home ? pathFromUtf8(home) : fallback;
+}
+
+static void rememberDirectory(const std::filesystem::path &history, FileDialogKind kind,
+                              const std::filesystem::path &selection) {
+    const auto dir = kind == FileDialogKind::Folder ? selection : selection.parent_path();
+    if (history.empty() || dir.empty()) return;
+    std::error_code error;
+    const auto absolute = std::filesystem::absolute(dir, error);
+    if (error) return;
+    std::filesystem::create_directories(history.parent_path(), error);
+    if (error) return;
+    std::ofstream out(history, std::ios::binary | std::ios::trunc);
+    if (out) out << pathToUtf8(absolute);
+}
+
 void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::filesystem::path &)> done,
-                           std::filesystem::path initialDirectory) {
+                           std::filesystem::path shortcutDirectory) {
     fileOverwrite_.reset();
     fileRequest_.reset();
     try {
-        if(initialDirectory.empty()) initialDirectory = defaultDialogDirectory(kind);
-        initialDirectory = existingDialogDirectory(initialDirectory);
-        if(auto native = fileChooser_ ? fileChooser_(kind) : nativeFileDialog(kind, initialDirectory)) {
-            if(!native->empty())done(*native);
+        const auto history = directoryHistory(user_, kind);
+        if(auto selection = fileChooser_ ? fileChooser_(kind) : std::nullopt) {
+            if(!selection->empty()) {
+                rememberDirectory(history, kind, *selection);
+                done(*selection);
+            }
             return;
         }
+        const auto home = homeDirectory(base_);
+        fileDirectory_ = readDirectoryHistory(history);
+        if (fileDirectory_.empty()) fileDirectory_ = home;
+        fileRequest_ = FileRequest{kind, std::move(done), std::move(shortcutDirectory)};
+        fileName_.clear();
+        if(kind == FileDialogKind::ProjectSave && !projectPath_.empty())fileName_ = pathToUtf8(pathFromUtf8(projectPath_).filename());
+        fileSelection_ = -1;
+        fileScroll_ = 0;
+        refreshFileDialog();
+        if (!fileError_.empty() && fileDirectory_ != home) {
+            fileDirectory_ = home;
+            refreshFileDialog();
+        }
     } catch(const std::exception &e) {
+        fileRequest_.reset();
         status_ = e.what();
-        return;
     }
-    fileRequest_ = FileRequest{kind, std::move(done)};
-    if(!initialDirectory.empty()) fileDirectory_ = std::move(initialDirectory);
-    std::error_code error;
-    if(fileDirectory_.empty() || !std::filesystem::is_directory(fileDirectory_, error)) {
-        const char *home = std::getenv("HOME");
-        fileDirectory_ = home && *home ? pathFromUtf8(home) : base_;
-    }
-    fileName_.clear();
-    if(kind == FileDialogKind::ProjectSave && !projectPath_.empty())fileName_ = pathToUtf8(pathFromUtf8(projectPath_).filename());
-    fileSelection_ = -1;
-    fileScroll_ = 0;
-    refreshFileDialog();
 }
 void AppShell::refreshFileDialog() {
     fileEntries_.clear();
@@ -162,7 +237,7 @@ void AppShell::refreshFileDialog() {
     if(!fileRequest_)return;
     const auto spec = fileDialogSpec(fileRequest_->kind);
     std::error_code error;
-    for(std::filesystem::directory_iterator it(fileDirectory_, std::filesystem::directory_options::skip_permission_denied, error), end;
+    for(std::filesystem::directory_iterator it(fileDirectory_, error), end;
         !error && it != end; it.increment(error)) {
         const auto name = pathToUtf8(it->path().filename());
         if(name.empty() || name[0] == '.')continue;
@@ -190,9 +265,11 @@ void AppShell::fileDialogPanel() {
     if(!fileRequest_)return;
     g().deferInputToModal(fileOverwrite_ ? "overwrite-file" : "file-dialog");
     auto complete = [&](const std::filesystem::path &path) {
+        const auto kind = fileRequest_->kind;
+        const auto history = directoryHistory(user_, kind);
         auto done = std::move(fileRequest_->done);
         fileRequest_.reset();fileOverwrite_.reset();fileName_.clear();
-        try {done(path);} catch(const std::exception &e) {status_ = e.what();}
+        try {rememberDirectory(history, kind, path);done(path);} catch(const std::exception &e) {status_ = e.what();}
     };
     if(fileOverwrite_) {
         bool open = true, replace = false;
@@ -217,6 +294,7 @@ void AppShell::fileDialogPanel() {
     std::optional<std::filesystem::path> chosen;
     auto navigate = [&](const std::filesystem::path &folder) {
         fileDirectory_ = folder;
+        if (!spec.save) fileName_.clear();
         fileSelection_ = -1;
         fileScroll_ = 0;
         refreshFileDialog();
@@ -228,10 +306,30 @@ void AppShell::fileDialogPanel() {
         if(g().iconButton("up", Icon::Up, top.next(24), false, L("Parent folder")) && fileDirectory_.has_parent_path())
             navigate(fileDirectory_.parent_path());
         if(g().iconButton("home", Icon::Home, top.next(24), false, L("Home folder"))) {
-            const char *home = std::getenv("HOME");
-            navigate(home && *home ? pathFromUtf8(home) : base_);
+            navigate(homeDirectory(base_));
         }
         if(g().iconButton("resources", Icon::SoundFont, top.next(24), false, L("Bundled resources")))navigate(base_ / "resources");
+        if (!fileRequest_->shortcutDirectory.empty() &&
+            g().iconButton("dialog-location-shortcut", Icon::FolderOpen, top.next(24), false,
+                           pathToUtf8(fileRequest_->shortcutDirectory))) navigate(fileRequest_->shortcutDirectory);
+#ifdef _WIN32
+        const auto currentDrive = pathToUtf8(fileDirectory_.root_name());
+        const auto driveLabel = currentDrive.size() == 2 && currentDrive.back() == ':' ? currentDrive : L("Drives");
+        if (g().beginCombo("file-dialog-drive", top.next(65), driveLabel, 90, true, L("Drives"))) {
+            const DWORD drives = GetLogicalDrives();
+            for (unsigned i = 0; i < 26; ++i) {
+                if (!(drives & (DWORD{1} << i))) continue;
+                const std::string drive{char('A' + i), ':'};
+                if (g().selectable(drive, g().menuRow(22), drive == currentDrive)) {
+                    auto root = existingDialogDirectory(pathFromUtf8(drive + "/"));
+                    if (root.empty()) fileError_ = L("Folder not found");
+                    else navigate(root);
+                    g().closePopup();
+                }
+            }
+            g().endPopup();
+        }
+#endif
         std::string path = pathToUtf8(fileDirectory_);
         if(g().textField("path", top.rest(), path, {}, true, true)) {
             std::error_code error;

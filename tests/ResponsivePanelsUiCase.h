@@ -41,10 +41,12 @@ if(test=="responsive-panels"){
         click(textPoint("Responsive flute"));click(textPoint(name));require(app.channelIndex_==0 && app.document_==musical,"Narrow roll could not return to original track");
         const gui::Rect tools{app.rollWin_.rect.x,app.rollWin_.rect.y+23,app.rollWin_.rect.w,32};
         const auto menu=findHint(localized("View and selection",language),tools);click(menu);click(textPoint(localized("Note operations",language)));frame();frame();
-        for(const auto *label:{"Quantize selected (Ctrl+Q)","Transpose selected","Adjust selected velocity","Transform selected time","Repeat selection","Note expression curves","MIDI event editor","Note properties","Tuning scale","Frequency view"})require(visibleText(localized(label,language)).has_value(),"Roll overflow menu omitted a note operation");
+        for(const auto *label:{"Quantize selected (Ctrl+Q)","Transpose selected","Adjust selected velocity","Transform selected time","Repeat selection","Note expression curves","MIDI event editor","Note properties","Tuning scale","Convert note tuning"})require(visibleText(localized(label,language)).has_value(),"Roll overflow menu omitted a note operation");
+        require(!visibleText(localized("Frequency view",language)).has_value(),"Roll overflow menu still has a duplicate frequency action");
         shot(("responsive-roll-menu-"+std::to_string(cases)).c_str());
-        click(textPoint(localized("Frequency view",language)));require(app.frequency_ && app.document_==musical,"Narrow roll frequency action changed note data");
-        app.frequency_=false;frame();++cases;
+        click(textPoint(localized("Note notation",language)));
+        click(textPoint(localized("Frequency notation (Hz)",language)));require(app.frequencyView() && app.document_==musical,"Narrow roll notation menu changed note data");
+        app.rollNotation_=AppShell::RollNotation::TwelveTone;frame();++cases;
     }
     std::cout<<"PASS responsive panels: "<<cases<<" viewport/mixer/roll sizes, scroll and actual dB entry, Undo/Redo/save, details/strips, instrument switching and 10 reachable note actions\n";return 0;
 }

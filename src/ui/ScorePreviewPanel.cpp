@@ -354,7 +354,10 @@ void AppShell::scoreChordAbout(Form &form) {
     if (form.gui().button(label, form.controlRow(22), ButtonStyle::Normal, true, label))
         scoreChordAboutOpen_ = !scoreChordAboutOpen_;
     if (!scoreChordAboutOpen_) return;
+    form.wrapped(L("MIDI tuning is inferred from sounding pitches and stable bends. Equal Temperament shows the fitted division count. A ratio or step count written in the file is checked against its notes."));
     form.wrapped(L("Sounding intervals are matched against steps in the active EDO, degrees above each possible root, and documented just ratios. The bass is identified separately."));
+    form.wrapped(L("Octave doublings count once. Tolerance limits errors in chord tones and intervals between voices. The fit also considers the first six harmonics. A pitch aligned to its tuning degree keeps that degree. A close upper chord can be named over a separate bass. Alternative names require every chord tone to fit closely."));
+    form.wrapped(L("If no dictionary reading meets the selected tolerance, ≈ marks a recognizable chord or interval. Its reference and the deviations of the sounding notes are shown in the details."));
     form.wrapped(L("Chord families and ratios come from the Xenharmonic Wiki. Source spellings include Kite Giedraitis's Ups and Downs and William Lynch's 24-EDO notation."));
     auto &ui = form.gui();
     const auto link = [&](const char *label, const char *url) {
@@ -363,8 +366,9 @@ void AppShell::scoreChordAbout(Form &form) {
     };
     link(L("Chord families and ratios"),"https://en.xen.wiki/w/List_of_31edo_chords");
     link("Ups and Downs","https://en.xen.wiki/w/Ups_and_downs");
-    constexpr std::array<std::pair<const char *,const char *>,5> edoSources{{
-        {"19-EDO","https://en.xen.wiki/w/19edo_chord_names"},{"22-EDO","https://en.xen.wiki/w/22edo_chord_names"},
+    constexpr std::array<std::pair<const char *,const char *>,7> edoSources{{
+        {"7-EDO","https://en.xen.wiki/w/7edo"},{"19-EDO","https://en.xen.wiki/w/19edo_chord_names"},
+        {"20-EDO","https://en.xen.wiki/w/20edo#Chord_names_in_color_notation"},{"22-EDO","https://en.xen.wiki/w/22edo_chord_names"},
         {"24-EDO","https://en.xen.wiki/w/24edo#Chord_types"},{"31-EDO","https://en.xen.wiki/w/31edo_chord_names"},
         {"41-EDO","https://en.xen.wiki/w/41edo_chord_names"}}};
     for (std::size_t i = 0; i < edoSources.size(); i += 3) {
@@ -392,7 +396,6 @@ void AppShell::scoreChordDetails(Form &form, bool activeFrame) {
         scoreChordDetailsOpen_ = !scoreChordDetailsOpen_;
     if (!scoreChordDetailsOpen_) return;
     auto &look = scorePreviewSettings_;
-    form.number(L("Match tolerance"),look.chordTolerance,.1,30.,.5,"%.1f"," c",8.);
     constexpr std::array profiles{0,24,31};
     int profile = look.chordNamingEdo==24 ? 1 : look.chordNamingEdo==31 ? 2 : 0;
     if (form.combo(L("Naming reference"),profile,{L("Current tuning"),"24-EDO · Lynch","31-EDO · Ups and Downs"}))
@@ -426,21 +429,33 @@ void AppShell::scoreChordDetails(Form &form, bool activeFrame) {
     const auto &voices = scoreChordCache_.voices;
     if (scoreChordEditKey_ != result.signature) {
         scoreChordEditKey_ = result.signature;
-        scoreChordDraft_ = saved ? saved->label : result.native;
+        scoreChordDraft_ = saved ? (saved->native ? formatNativeChord(*saved->native,true) : saved->label) : result.native;
         scoreChordEditError_.clear();
         const auto bass = std::ranges::min_element(voices,{},&ChordVoice::cents);
         scoreChordManualRoot_ = int(bass-voices.begin());
-        if (!result.candidates.empty()) {
-            const auto root = std::ranges::find(voices,result.candidates.front().rootVoice,&ChordVoice::occurrence);
+        const auto *automatic = !result.candidates.empty() ? &result.candidates.front() :
+                                result.structure ? &*result.structure : nullptr;
+        if (automatic) {
+            const auto root = std::ranges::find(voices,automatic->rootVoice,&ChordVoice::occurrence);
             if (root != voices.end()) scoreChordManualRoot_ = int(root-voices.begin());
         }
     }
+    const auto showResiduals = [&](const MicroChordCandidate &c) {
+        std::string residuals = L("Voice residuals");
+        for (auto error : c.residuals) {
+            residuals += "  ";
+            residuals += error ? chordCents(*error,true) : L("Independent bass");
+        }
+        form.dim(residuals);
+    };
     if (!result.candidates.empty()) {
         const auto &first = result.candidates.front();
         form.heading(result.candidates.size() > 1 ? L("Multiple readings") :
                      first.maxError < .05 ? L("Exact match") : L("Close match"));
         const auto *chosen = saved ? result.reading(*saved,voices) : nullptr;
-        if (form.beginCombo(L("Chord reading"), chosen ? chosen->symbol : saved ? saved->label : L("Automatic"),300)) {
+        const auto current=chosen ? chosen->symbol : saved && saved->native ? formatNativeChord(*saved->native,true) :
+            saved ? saved->label : L("Automatic");
+        if (form.beginCombo(L("Chord reading"),current,300)) {
             if (form.option(L("Automatic"),!saved)) store(std::nullopt);
             for (const auto &c : result.candidates) {
                 const auto label = c.symbol + " · " + std::string(c.name);
@@ -456,27 +471,36 @@ void AppShell::scoreChordDetails(Form &form, bool activeFrame) {
                 evidence += c.evidence[i];
             }
             form.wrapped(evidence);
-            std::string residuals = L("Voice residuals");
-            for (double error : c.residuals) residuals += "  " + chordCents(error,true);
-            form.dim(residuals);
+            showResiduals(c);
             const auto dict = microtonalChordDictionary();
             const auto entry = std::ranges::find(dict,c.id,&ChordIdentity::id);
             const auto root = std::ranges::find(voices,c.rootVoice,&ChordVoice::occurrence);
             if (entry != dict.end() && root != voices.end()) {
                 const int edo = look.chordNamingEdo ? look.chordNamingEdo : root->tuning->edo;
+                const auto bass="/"+chordPitchLabel(voices.front(),look.flatPitchNames);
+                const bool inverted = c.symbol.ends_with(bass) ||
+                    c.symbol.ends_with("/"+chordRootLabel(voices.front(),look.flatPitchNames));
                 std::string spellings;
                 for (const auto &alias : entry->aliases) {
                     if (alias.edo && edo && alias.edo != edo) continue;
                     if (!spellings.empty()) spellings += " / ";
                     if (alias.edo) spellings += std::to_string(alias.edo) + " " + std::string(alias.profile) + "  ";
-                    spellings += chordRootLabel(*root,look.flatPitchNames,alias.suffix);
+                    spellings += chordPitchLabel(*root,look.flatPitchNames,alias.suffix);
+                    if (inverted) spellings+=bass;
                 }
                 if (!spellings.empty()) form.dim(spellings);
             }
         }
-    } else {
+    } else if (result.structure) {
+        const auto &reading = *result.structure;
+        form.heading(L("Approximate structure"));
+        form.wrapped(result.symbol + "  " + reading.evidence.front());
+        form.dim(std::string(L("Maximum pitch deviation")) + "  " + chordCents(reading.maxError));
+        showResiduals(reading);
+    } else if (result.intervalReading.empty()) {
         form.dim(L("No dictionary match"));
     }
+    if (!result.intervalReading.empty()) form.wrapped(std::string(L("Interval reading"))+"  "+result.intervalReading);
     form.wrapped(std::string(L("Intervals above bass")) + "  " + result.intervalsAboveBass);
     if (const double shift = voices.front().globalCents; std::abs(shift) >= .005) {
         const double reference = scorePreviewScene_->score->referenceHz;
@@ -506,10 +530,10 @@ void AppShell::scoreChordDetails(Form &form, bool activeFrame) {
         };
         for (const auto &entry : microtonalChordDictionary()) {
             const std::string quality = entry.suffix ? entry.suffix : " · " + std::string(entry.name);
-            const std::string label = chordRootLabel(root,look.flatPitchNames,quality);
+            const std::string label = chordPitchLabel(root,look.flatPitchNames,quality);
             const bool alias = std::ranges::any_of(entry.aliases,[&](const auto &a) {
                 return (!a.edo || !edo || edo==a.edo) && (a.suffix == scoreChordSearch_ ||
-                    chordRootLabel(root,look.flatPitchNames,a.suffix)==scoreChordSearch_);
+                    chordPitchLabel(root,look.flatPitchNames,a.suffix)==scoreChordSearch_);
             });
             if (!scoreChordSearch_.empty() && !matches(entry.name) && !matches(entry.id) && label != scoreChordSearch_ && !alias) continue;
             any = true;
@@ -526,12 +550,18 @@ void AppShell::scoreChordDetails(Form &form, bool activeFrame) {
         if (first != text.npos) text = text.substr(first,text.find_last_not_of(" \t")-first+1);
         const auto native = parseNativeChord(text);
         const auto bracket = text.find('[');
-        const bool looksNative = bracket != text.npos && text.find_first_not_of("ABCDEFGb#+-.0123456789c \t−♭♯") >= bracket;
+        const bool looksNative = bracket != text.npos && text.find_first_not_of("ABCDEFGb#+-.0123456789c() \t−♭♯") >= bracket;
         if (first==text.npos || text.size()>4096 || std::ranges::any_of(text,[](unsigned char c){return c<32;}))
             scoreChordEditError_ = L("Enter a chord label (up to 4096 bytes).");
         else if (looksNative && !native)
-            scoreChordEditError_ = L("Check the bracket, degree subscript and signed cents (for example I₁−35.08c).");
-        else store(ChordAnnotation{{},std::move(text),0,native});
+            scoreChordEditError_ = L("Check the bracket, degree subscript and signed cents (for example I₁(−35.08c)).");
+        else {
+            if (native) {
+                auto canonical=formatNativeChord(*native,true);
+                if (canonical.size()<=4096) text=std::move(canonical);
+            }
+            store(ChordAnnotation{{},std::move(text),0,native});
+        }
     }
     if (saved && form.button(L("Restore automatic name"))) store(std::nullopt);
     if (!scoreChordEditError_.empty()) form.warning(scoreChordEditError_);
@@ -1124,11 +1154,14 @@ void AppShell::scorePreviewPanel() {
             if (look.showChords) {
                 gui::Gui::Scope chordSettings(ui, "score-chord-settings");
                 form.combo(L("Analysis mode"),look.chordMode,{L("Traditional mode"),L("Microtonal analysis")});
+                if (look.chordMode == MicrotonalChordMode && form.number(L("Match tolerance"),look.chordTolerance,
+                        0.,maxChordToleranceCents,.1,"%.2f","c",defaultChordToleranceCents))
+                    ui.requestRedraw();
                 auto &tracks = look.chordTracks;
                 const auto scene = scorePreviewScene_;
                 std::size_t selectedCount = 0;
                 for (const auto &entry : tracks) selectedCount += entry.second.size();
-                auto caption = selectedCount == 0 ? std::string(L("All tracks")) :
+                auto caption = selectedCount == 0 ? std::string(L("Melodic tracks (auto)")) :
                     std::to_string(selectedCount) + " · " + L("Chord tracks");
                 if (scene && selectedCount == 1) {
                     const auto &patterns = scene->score->patterns;
@@ -1142,8 +1175,15 @@ void AppShell::scorePreviewPanel() {
                 }
                 form.pushDisabled(!scene);
                 if (form.beginCombo(L("Chord tracks"), caption, 240)) {
-                    if (ui.selectable(L("All tracks"), ui.menuRow(22), tracks.empty())) {
+                    if (ui.selectable(L("Melodic tracks (auto)"), ui.menuRow(22), tracks.empty())) {
                         tracks.clear();
+                        ui.closePopup();
+                        ui.requestRedraw();
+                    }
+                    if (ui.selectable(L("All tracks"),ui.menuRow(22),selectedCount && selectedCount==scene->groupSources.size())) {
+                        tracks.clear();
+                        for (const auto &[pattern,channel] : scene->groupSources)
+                            tracks[scene->score->patterns[pattern].id].insert(scene->score->channels[channel].id);
                         ui.closePopup();
                         ui.requestRedraw();
                     }

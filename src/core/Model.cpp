@@ -5,6 +5,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
 #include "core/MarkerScales.h"
+#include "core/NoteSlides.h"
 #include "core/PatternEdit.h"
 #include "core/ClipSourceWindow.h"
 #include "core/MidiSysExData.h"
@@ -17,6 +18,7 @@
 #include <random>
 #include <sstream>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 namespace cw {
 double automationShapeFraction(AutomationShape shape, double t) noexcept {
@@ -375,8 +377,9 @@ void validate(const Document &d) {
             throw std::invalid_argument("Invalid audio clip settings");
         id(p.id);
         patterns.insert(p.id);
-        if (p.pitchGrid) {
-            const auto &grid = *p.pitchGrid;
+        for (const auto *stored : {&p.pitchGrid, p.midiTuning ? &p.midiTuning->grid : nullptr}) {
+            if (!stored || !*stored) continue;
+            const auto &grid = **stored;
             if (grid.edo < 1 || grid.edo > 4096 || grid.scale.intervals.size() > 4096 || grid.scale.keyboardMapping)
                 throw std::invalid_argument("Invalid pattern pitch grid");
             validateTuningScale(grid.scale);
@@ -469,6 +472,9 @@ void validate(const Document &d) {
                 for(const auto &point:*curve){const auto at=point.at.value();if(!std::isfinite(at) || at<0 || at>1000000 || at<=prior || !std::isfinite(point.value) || point.value<0 || point.value>1)throw std::invalid_argument("Invalid note expression curve");prior=at;}
             }
             if(n.pitchCurve.size()>4096)throw std::invalid_argument("Note pitch curve limit exceeded");
+            if (n.slide && (n.slide->target == n.id || n.slide->shape <= AutomationShape::Inherit ||
+                            n.slide->shape > AutomationShape::Wave))
+                throw std::invalid_argument("Invalid note slide");
             double lastPitchTime=-1;
             for(const auto &point:n.pitchCurve){const auto at=point.at.value();
                 if(!std::isfinite(at) || at<0 || at>1000000 || at<=lastPitchTime || !std::isfinite(point.cents) || std::abs(point.cents)>25600)throw std::invalid_argument("Invalid note pitch curve");
@@ -764,6 +770,131 @@ std::pair<Clip,Clip> sliceClip(const Clip &clip,Beat at){
     else right.sourceOffset=combineBeat(clip.sourceOffset,offset,1);
     return {std::move(left),std::move(right)};
 }
+std::vector<std::size_t> noteSlideDestinations(const Pattern &pattern, bool audibleOnly) {
+    const auto &notes = pattern.notes;
+    if (pattern.audioClip ||
+        !std::ranges::any_of(notes, [](const Note &n) {return n.slide && !n.slide->target.empty();})) return {};
+    const auto none = notes.size();
+    std::unordered_map<std::string_view, std::size_t> ids;
+    ids.reserve(notes.size());
+    for (std::size_t i = 0; i < notes.size(); ++i) ids.emplace(notes[i].id, i);
+    std::vector<std::size_t> next(notes.size(), none);
+    std::vector<bool> incoming(notes.size());
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        const auto &source = notes[i];
+        if (!source.slide || source.slide->target.empty() || (audibleOnly && source.muted)) continue;
+        const auto target = ids.find(source.slide->target);
+        if (target == ids.end() || incoming[target->second]) continue;
+        const auto &destination = notes[target->second];
+        if (!canLinkNoteSlide(source, destination) || (audibleOnly && destination.muted)) continue;
+        next[i] = target->second;
+        incoming[target->second] = true;
+    }
+    return next;
+}
+
+void bakeNoteSlides(Pattern &pattern, double referenceHz) {
+    auto &notes = pattern.notes;
+    const auto next = noteSlideDestinations(pattern, true);
+    if (next.empty()) return;
+    const auto none = notes.size();
+    std::vector<bool> incoming(none);
+    for (const auto target : next) if (target != none) incoming[target] = true;
+    for (std::size_t first = 0; first < notes.size(); ++first) {
+        if (incoming[first] || next[first] == none) continue;
+        auto &head = notes[first];
+        const auto origin = head.start.value();
+        const auto baseHz = head.pitch.hz(referenceHz);
+        std::vector<NotePitchPoint> curve;
+        std::vector<NoteExpressionPoint> volume;
+        bool hasVolume = false;
+        for (auto i = first; i != none; i = next[i])
+            hasVolume |= !notes[i].volumeCurve.empty();
+        bool volumeFits = hasVolume;
+        const auto appendVolume = [&](double beat, double value, bool hold) {
+            if (!volumeFits) return;
+            const NoteExpressionPoint point{Beat::fromDouble(std::clamp(beat - origin, 0., 1000000.)), value, hold};
+            if (!volume.empty() && volume.back().at == point.at) volume.back() = point;
+            else if (volume.size() < 4096) volume.push_back(point);
+            else volumeFits = false;
+        };
+        bool viable = true;
+        const auto append = [&](double beat, double cents, bool hold) {
+            if (!std::isfinite(cents) || std::abs(cents) > 25600. || beat - origin > 1000000.) {
+                viable = false;
+                return;
+            }
+            const NotePitchPoint point{Beat::fromDouble(std::max(0., beat - origin)), cents, hold};
+            if (!curve.empty() && curve.back().at == point.at) curve.back() = point;
+            else if (curve.size() < 4096) curve.push_back(point);
+            else viable = false;
+        };
+        double end = origin;
+        for (auto i = first; i != none && viable; i = next[i]) {
+            const auto &note = notes[i];
+            const auto start = note.start.value();
+            const auto *target = next[i] == none ? nullptr : &notes[next[i]];
+            end = target ? noteSlideStart(note, *target) : start + note.duration.value();
+            const double baseOffset = 1200. * std::log2(note.pitch.hz(referenceHz) / baseHz);
+            const auto centsAt = [&](double elapsed) {return baseOffset + authoredNotePitchOffset(note, elapsed);};
+            const auto holdsAt = [&](double elapsed) {
+                const auto point = std::ranges::upper_bound(note.pitchCurve, elapsed, {}, [](const auto &p) {return p.at.value();});
+                return point != note.pitchCurve.begin() && std::prev(point)->stepToNext;
+            };
+            append(start, centsAt(0.), holdsAt(0.));
+            const auto length = end - start;
+            if (volumeFits) {
+                const auto &points = note.volumeCurve;
+                appendVolume(start, noteExpressionCurveAt(points, 0., 1.),
+                             !points.empty() && points.front().at == Beat{} && points.front().stepToNext);
+                for (const auto &point : points) {
+                    const auto at = point.at.value();
+                    if (at >= length) break;
+                    if (at > 0.) appendVolume(start + at, point.value, point.stepToNext);
+                }
+                appendVolume(end, noteExpressionCurveAt(points, length, 1.), false);
+            }
+            bool glideKnot = note.glideCents != 0 && note.glideBeats < length;
+            for (const auto &point : note.pitchCurve) {
+                const auto at = point.at.value();
+                if (!viable || at >= length) break;
+                if (glideKnot && note.glideBeats < at) {
+                    append(start + note.glideBeats, centsAt(note.glideBeats), holdsAt(note.glideBeats));
+                    glideKnot = false;
+                }
+                if (at > 0.) append(start + at, centsAt(at), point.stepToNext);
+            }
+            if (glideKnot) append(start + note.glideBeats, centsAt(note.glideBeats), holdsAt(note.glideBeats));
+            if (!target) {
+                append(end, centsAt(length), false);
+                continue;
+            }
+            const auto shape = note.slide->shape;
+            const auto from = centsAt(length);
+            const auto arrival = target->start.value();
+            const auto to = 1200. * std::log2(target->pitch.hz(referenceHz) / baseHz) + authoredNotePitchOffset(*target, 0.);
+            const bool stepped = !continuousAutomationShape(shape);
+            const int steps = shape == AutomationShape::Hold || shape == AutomationShape::Linear ? 1 : 48;
+            for (int point = 0; point <= steps && viable; ++point) {
+                const double t = double(point) / steps;
+                const double level = point == steps ? 1. : automationShapeFraction(shape, t);
+                append(std::lerp(end, arrival, t), std::lerp(from, to, level), stepped && point < steps);
+            }
+        }
+        if (!viable) continue;
+        head.duration = Beat::fromDouble(end - origin);
+        head.pitchCurve = std::move(curve);
+        if (volumeFits) head.volumeCurve = std::move(volume);
+        head.glideCents = 0;
+        head.midiKeyRelease.reset();
+        head.midiOffOrder = 0;
+        head.midiOrder = 0;
+        // Keep editing identities available to capture and clip metadata.
+        for (auto i = next[first]; i != none; i = next[i]) notes[i].velocity = 0;
+    }
+    for (auto &note : notes) note.slide.reset();
+}
+
 std::optional<Document> projectClipPlayback(const Document &document){
     const bool slices=std::ranges::any_of(document.clips,[](const auto &clip) {return !clip.sliceGroup.empty() || clip.repeatPhase.numerator;});
     const bool trackMask=document.arrangementSoloRow || std::ranges::any_of(document.arrangementTracks,[](const auto &row) {return row.style.muted;});
@@ -773,9 +904,13 @@ std::optional<Document> projectClipPlayback(const Document &document){
             const auto channel=std::ranges::find(document.channels,audioClipChannelId(pattern),&Channel::id);
             if(channel!=document.channels.end() && channel->kind=="sampler")selfCut.insert(pattern.id);
         }
-    if(!slices && !trackMask && selfCut.empty())return {};
+    const bool slides = std::ranges::any_of(document.patterns, [](const Pattern &pattern) {
+        return std::ranges::any_of(pattern.notes, [](const Note &note) {return note.slide && !note.slide->target.empty();});
+    });
+    if(!slices && !trackMask && selfCut.empty() && !slides)return {};
     validate(document);
     auto projected=document;
+    if (slides) for (auto &pattern : projected.patterns) bakeNoteSlides(pattern, document.referenceHz);
     if(trackMask) {
         for(auto &clip : projected.clips)
             if(!arrangementRowAudible(document,clip.row))clip.muted=true;
@@ -814,7 +949,7 @@ std::optional<Document> projectClipPlayback(const Document &document){
     };
     if(!slices) {
         const bool cut=cutOverlappingAudio(projected.clips);
-        if(cut || trackMask)return projected;
+        if(cut || trackMask || slides)return projected;
         return {};
     }
     auto clips=std::move(projected.clips);
@@ -897,7 +1032,7 @@ HistoryAction noteEditAction(const Note &before, const Note &after) {
     if(before.noteColor!=after.noteColor)return HistoryAction::ChangeNoteColor;
     if(before.pan!=after.pan || before.pitchCurve!=after.pitchCurve || before.volumeCurve!=after.volumeCurve ||
        before.pressureCurve!=after.pressureCurve || before.brightnessCurve!=after.brightnessCurve ||
-       before.glideCents!=after.glideCents || before.glideBeats!=after.glideBeats)
+       before.glideCents!=after.glideCents || before.glideBeats!=after.glideBeats || before.slide!=after.slide)
         return HistoryAction::ChangeExpression;
     return HistoryAction::EditNotes;
 }

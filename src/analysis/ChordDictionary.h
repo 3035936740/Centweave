@@ -20,6 +20,8 @@ struct ChordIdentity {
     std::vector<ChordRealization> realizations;
     struct Alias { int edo; std::string_view profile, suffix; };
     std::vector<Alias> aliases;
+    const char *traditionalSuffix = nullptr;
 };
 std::span<const ChordIdentity> microtonalChordDictionary();
+const char *traditionalChordSuffix(unsigned pitchClassMask);
 }

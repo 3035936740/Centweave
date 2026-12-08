@@ -247,6 +247,46 @@ int main(int argc,char **argv){try{
         for(const auto &region:std::array<std::array<double,3>,3>{{{4000,12000,440},{30000,40000,440*std::exp2(100./1200)},{54000,64000,440*std::exp2(220./1200)}}}){const auto observed=frequency(unsigned(region[0]),unsigned(region[1]));std::cout<<"STEP_AUDIO from="<<region[0]<<" observed="<<observed<<" expected="<<region[2]<<"\n";check(std::abs(1200*std::log2(observed/region[2]))<.1,"Recorded SF2 anticipated a MIDI pitch change");}
         engine->stopProcessing();
     }
+    {
+        Document slide;
+        slide.bpm = 120;
+        const auto channel = slide.channels.front().id;
+        slide.clips.front().length = Beat(7);
+        auto &notes = slide.patterns.front().notes;
+        notes = {
+            {"slide-a",Beat(0),Beat(1),{PitchBinding::AbsoluteHz,440},.8,channel},
+            {"slide-b",Beat(3),Beat(1),{PitchBinding::AbsoluteHz,392},.8,channel},
+            {"slide-c",Beat(5),Beat(2),{PitchBinding::AbsoluteHz,466},.8,channel}
+        };
+        notes[0].slide = NoteSlide{"slide-b"};
+        notes[1].slide = NoteSlide{"slide-c",AutomationShape::Linear};
+        notes[0].pan = -.25;
+        notes[0].volumeCurve = {{Beat{}, .5}};
+        notes[1].volumeCurve = {{Beat{}, .75}};
+        const auto projected = projectClipPlayback(slide);
+        check(projected.has_value(), "Linked slide did not reach playback");
+        const auto &voice = projected->patterns.front().notes.front();
+        const auto firstDelta = 1200. * std::log2(392. / 440.);
+        check(voice.duration == Beat(7) && std::abs(notePitchCurveAt(voice, 1.5) - firstDelta * .15625) < 1e-8 &&
+            std::abs(notePitchCurveAt(voice, 3.) - firstDelta) < 1e-8 &&
+            std::abs(notePitchCurveAt(voice, 6.) - 1200. * std::log2(466. / 440.)) < 1e-8,
+            "Linked slide did not preserve its smooth segment, targets, or final note length");
+        check(voice.pan == -.25 && std::abs(noteExpressionCurveAt(voice.volumeCurve, 2., 1.) - .625) < 1e-8 &&
+            std::abs(noteExpressionCurveAt(voice.volumeCurve, 3.5, 1.) - .75) < 1e-8,
+            "The sustained slide voice did not keep its shared pan and connected volume");
+        const auto plan = compilePlayback(slide, 48000);
+        const auto onset = [](const auto &event) {return event.on && !event.pitch && !event.expression;};
+        const auto release = [](const auto &event) {return !event.on && !event.pitch && !event.expression;};
+        check(std::ranges::count_if(plan.events,onset) == 1 && std::ranges::count_if(plan.events,release) == 1,
+            "Slide targets retriggered the sustained voice");
+        auto silentSlide = slide;
+        silentSlide.patterns.front().notes.front().velocity = 0.;
+        check(std::ranges::none_of(compilePlayback(silentSlide, 48000).events, onset),
+            "A zero-velocity slide head allowed its continuation notes to retrigger");
+        const auto file = root / "linked-note-slide.cwv";
+        saveProject(slide, file);
+        check(loadProject(file).patterns.front().notes == notes, "Linked slide changed on reopen");
+    }
     MidiControlTake take(d.channels[0].id,4);
     for(unsigned ch=0;ch<16;++ch)for(unsigned cc=0;cc<128;++cc)take.capture({176|ch,cc,(cc+ch)%128},4.25,cc==74);
     const auto events=take.snapshot(4.25);check(events.size()==2048 && take.snapshot(4).empty(),"All-controller snapshot lost data or included future messages");

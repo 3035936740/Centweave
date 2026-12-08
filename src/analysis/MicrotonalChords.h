@@ -4,6 +4,9 @@
 #include <span>
 
 namespace cw {
+inline constexpr double defaultChordToleranceCents = 2.5;
+inline constexpr double maxChordToleranceCents = 100.;
+
 struct ChordGridPoint {
     std::int64_t degree = 0;
     double cents = 0;
@@ -13,6 +16,7 @@ public:
     ChordTuning(const TuningScale &, int divisions, double referenceHz);
     const TuningScale scale;
     const int divisions;
+    std::string label;
     int edo = 0; // Set only for equal divisions of an octave, including equivalent SCL files.
     double period = 1200., origin = 0.;
     bool chromatic = false;
@@ -36,16 +40,21 @@ struct MicroChordCandidate {
     std::uint64_t rootVoice;
     double rootCents, score, maxError;
     std::vector<std::string> evidence;
-    std::vector<double> residuals; // In sounding pitch order, including doublings.
-    bool chromaticReading = false; // All roles matched conventional degrees of this chromatic tuning.
+    std::vector<std::optional<double>> residuals; // In sounding order. An independent bass has no chord-role residual.
+    enum class Spelling { Other, Chromatic, Traditional };
+    Spelling spelling = Spelling::Other;
+    double namingBias = 0.; // Breaks ties at the displayed cent precision.
 };
 struct MicroChordResult {
-    std::string symbol = "N.C.", notes, intervalsAboveBass, native, tuning, signature;
+    std::string symbol = "N.C.", notes, intervalsAboveBass, native, tuning, signature, intervalReading;
     std::vector<MicroChordCandidate> candidates;
+    std::optional<MicroChordCandidate> structure; // Descriptive title when no reading meets the selected tolerance.
     bool missingMapping = false;
+    double rootMergeCents = .01;
     const MicroChordCandidate *reading(const ChordAnnotation &, std::span<const ChordVoice>) const;
 };
 std::string chordTuningName(const TuningScale &, int divisions);
-std::string chordRootLabel(const ChordVoice &, bool flats, std::string_view suffix = {});
+std::string chordRootLabel(const ChordVoice &, bool flats);
+std::string chordPitchLabel(const ChordVoice &, bool flats, std::string_view suffix = {});
 MicroChordResult recognizeMicroChord(std::vector<ChordVoice>, bool flats, double tolerance, int namingEdo);
 }

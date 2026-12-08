@@ -198,6 +198,11 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
         else if(preference=="black-note-labels=off")showBlackNoteLabels_=false;
         else if(preference=="white-note-labels=on")showWhiteNoteLabels_=true;
         else if(preference=="white-note-labels=off")showWhiteNoteLabels_=false;
+        else if(preference.starts_with("roll-notation=")) {
+            const auto value = std::string_view(preference).substr(std::string_view("roll-notation=").size());
+            const auto option = std::ranges::find(rollNotationOptions_, value, &RollNotationOption::preference);
+            if (option != std::end(rollNotationOptions_)) rollNotation_ = option->mode;
+        }
         else if(preference=="show-preset-names=off")showPresetNames_=false;
         else if(preference.starts_with("playlist-picker-width="))playlistPickerWidth_.preferred=paneWidth(std::string_view(preference).substr(22));
         else if(preference.starts_with("roll-keyboard-width="))rollKeyboardWidth_.preferred=paneWidth(std::string_view(preference).substr(20));
@@ -255,6 +260,7 @@ void AppShell::configureUi(Language language, bool light, bool persist) {
 }
 void AppShell::savePreferences() {
     std::ofstream file(user_ / "preferences.txt");
+    const auto notation = std::ranges::find(rollNotationOptions_, rollNotation_, &RollNotationOption::mode);
     file << uiLanguageChoice_ << "\n"
          << uiThemeChoice_ << "\n"
          << pathToUtf8(browserDirectory_) << "\n"
@@ -262,6 +268,7 @@ void AppShell::savePreferences() {
          << "keep-note-positions=" << (keepNotePositionsOnReferenceEdit_ ? "on" : "off") << "\n"
          << "black-note-labels=" << (showBlackNoteLabels_ ? "on" : "off") << "\n"
          << "white-note-labels=" << (showWhiteNoteLabels_ ? "on" : "off") << "\n"
+         << "roll-notation=" << notation->preference << "\n"
          << "show-preset-names=" << (showPresetNames_ ? "on" : "off") << "\n"
          << "playlist-picker-width=" << playlistPickerWidth_.preferred << "\n"
          << "roll-keyboard-width=" << rollKeyboardWidth_.preferred << "\n"
@@ -269,6 +276,12 @@ void AppShell::savePreferences() {
          << "auto-place-new-patterns=" << (autoPlaceNewPatterns_ ? "on" : "off") << "\n"
          << "midi-expression=" << (midiExpressionInput_ ? "on" : "off") << "\n"
          << "midi-input=" << midiPreferredInput_ << "\n";
+}
+void AppShell::setRollNotation(RollNotation mode) {
+    if (rollNotation_ == mode) return;
+    rollNotation_ = mode;
+    savePreferences();
+    if(g_)g().requestRedraw();
 }
 void AppShell::setRollCrossTrackNotes(bool visible) {
     rollCrossTrackNotes_ = visible;

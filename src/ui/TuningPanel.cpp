@@ -27,14 +27,18 @@ void AppShell::tuningPanel() {
         if(tuningPatternScope_) {
             f->text(pattern.name);
             if(pattern.pitchGrid) {
-                if(f->button(L("Use project grid for this pattern")))pattern.pitchGrid.reset();
+                if(f->button(L("Use project grid for this pattern"))) {pattern.pitchGrid.reset();pattern.midiTuning.reset();}
             } else {
-                f->dim(L("This pattern uses the project pitch grid."));
+                const auto *detected=patternTuningGrid(document_,pattern);
+                if (usesMidiTuning(document_,pattern)) {
+                    f->dim(std::string(L("Detected MIDI tuning"))+"  "+
+                        (detected ? chordTuningName(detected->scale,detected->edo) : L("Measured pitches (unresolved tuning)")));
+                } else f->dim(L("This pattern uses the project pitch grid."));
                 if(f->button(L("Create pattern pitch grid"))) {
                     auto scale = document_.tuning.mode == "edo" ? TuningScale{} : document_.tuning;
                     scale.rootCents = document_.tuning.rootCents;
                     scale.keyboardMapping.reset();
-                    pattern.pitchGrid = PatternPitchGrid{std::move(scale), document_.edo};
+                    pattern.pitchGrid = detected ? *detected : PatternPitchGrid{std::move(scale), document_.edo};
                 }
             }
         }

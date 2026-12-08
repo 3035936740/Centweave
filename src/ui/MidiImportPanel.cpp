@@ -4,6 +4,7 @@
 #include "core/Paths.h"
 #include "core/InstrumentNames.h"
 #include "project/MidiImport.h"
+#include "project/MidiTuning.h"
 #include <cmath>
 
 namespace cw {
@@ -127,7 +128,7 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
     const std::string bankAsset = draft.source == 0 ? "resources/soundfonts/MuseScore_General.sf2" : Channel{}.asset;
     if(!targeted && !std::filesystem::is_regular_file(base_ / pathFromUtf8(bankAsset)))
         throw std::runtime_error("Bundled SoundFont missing. Rebuild or repair the installation.");
-    bool hasEvents = false;
+    bool hasEvents = false, hasNewNotes = false;
     for(std::size_t trackIndex = 0; trackIndex < midi.tracks.size(); ++trackIndex) {
         if(draft.track && std::size_t(draft.track) != trackIndex + 1)continue;
         const auto &track = midi.tracks[trackIndex];
@@ -161,19 +162,8 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
         for(const auto &source : track.notes) {
             const auto &target = targets[source.channel];
             if(target.empty())continue;
-            Note note;
-            note.id = newId();
-            note.channelId = target;
-            note.start = beat(source.start);
-            note.duration = beat(source.end - source.start);
-            note.pitch = Pitch::relative((int(source.key) - 69) * 100.);
-            note.velocity = source.velocity / 127.;
-            note.midiChannel = source.channel;
-            imported.notes.push_back(std::move(note));
-        }
-        for(const auto &source : track.bends) {
-            const auto &target = targets[source.channel];
-            if(!target.empty())imported.masterPitch.push_back({newId(), beat(source.at), target, source.channel, source.cents});
+            imported.notes.push_back(importedMidiNote(source,midi.division,target));
+            hasNewNotes = true;
         }
         for(const auto &source : track.controls) {
             if(!retainController(source))continue;
@@ -184,6 +174,7 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
         }
     }
     if(!hasEvents)throw std::runtime_error("The selected MIDI tracks and channels contain no notes or controllers.");
+    if (hasNewNotes) imported.midiTuning=inferMidiTuning(next,std::span(&imported,1),midi,draft.track);
     std::ranges::stable_sort(imported.notes, {}, [](const Note &note) {return note.start.value();});
     std::ranges::stable_sort(imported.midiControls, {}, [](const MidiControlEvent &event) {return event.at.value();});
     std::ranges::stable_sort(imported.masterPitch, {}, [](const Pattern::MasterPitchEvent &event) {return event.at.value();});

@@ -3056,6 +3056,10 @@ void AppShell::playlistEditor(Rect area, bool front) {
             (pressMods & gui::ModShift) && !(pressMods & (gui::ModCtrl | gui::ModAlt)) &&
             (playlistTool_==RollTool::Draw || (playlistTool_==RollTool::Select &&
              playlistClipSelection_.contains(document_.clips[std::size_t(hit)].id)));
+        const bool overBrowser = browserVisible_ && !g().layerHovered() &&
+            Rect{0, workspace_.y, browserWidth_, workspace_.h}.contains(mouse);
+        const bool deleteKey = editKeys && !cloneDrag && !overBrowser && !g().anyActive() &&
+            g().key(Key::Delete, gui::ModNone, false);
         if(cloneDrag) {
             clipBefore_=document_;
             const auto anchor=document_.clips[std::size_t(hit)].id;
@@ -3075,17 +3079,31 @@ void AppShell::playlistEditor(Rect area, bool front) {
             document_.clips.insert(document_.clips.end(),copies.begin(),copies.end());
             beginMove(*std::ranges::find(document_.clips,clipSelection_,&Clip::id),false);
             playlistDragCloned_=true;
-        } else if (editKeys && (g().key(Key::Delete, gui::ModNone, false) ||
-                                g().key(Key::Backspace, gui::ModNone, false))) {
+        } else if (deleteKey || (editKeys && g().key(Key::Backspace, gui::ModNone, false))) {
             if(playlistAutomationSelection_) {
                 const auto id = *playlistAutomationSelection_;
-                if(id.empty() ? !document_.tempo.empty() :
-                   std::ranges::find(document_.automation, id, &AutomationLane::id) != document_.automation.end())
+                const bool isPlaced = std::ranges::any_of(automationParts, [&](const AutomationPart &part) {
+                    return part.lane ? part.lane->id == id : id.empty();
+                });
+                if (isPlaced) {
                     removePlaylistAutomation(id);
+                    return;
+                }
                 playlistAutomationSelection_.reset();
-                return;
             }
-            deletePlaylistClips(playlistClipSelection_.empty() ? std::unordered_set{clipSelection_} : playlistClipSelection_);
+            auto ids = playlistClipSelection_;
+            if (ids.empty() && !clipSelection_.empty() &&
+                std::ranges::find(document_.clips, clipSelection_, &Clip::id) != document_.clips.end())
+                ids.insert(clipSelection_);
+            std::unordered_set<std::string> automationIds;
+            if (deleteKey && ids.empty()) {
+                ids.reserve(document_.clips.size());
+                for (const auto &clip : document_.clips) ids.insert(clip.id);
+                for (const auto &part : automationParts)
+                    automationIds.insert(part.lane ? part.lane->id : std::string{});
+            }
+            deletePlaylistClips(ids, automationIds);
+            return;
         } else if (trackEditing && hit >= 0 && press.rightClicked) {
             const auto &clip = document_.clips[std::size_t(hit)];
             const auto pattern = std::ranges::find(document_.patterns, clip.patternId, &Pattern::id);

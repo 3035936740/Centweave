@@ -232,11 +232,24 @@ static constexpr int notePanProjectVersion=77;
 static constexpr int reducedEqProjectVersion=78;
 static constexpr int markerTemperamentProjectVersion=79;
 static constexpr int chordAnnotationProjectVersion=80;
-static constexpr int newestProjectVersion=chordAnnotationProjectVersion;
+static constexpr int midiTuningProjectVersion=81;
+static constexpr int indexedMeasuredChordProjectVersion=82;
+static constexpr int noteSlideProjectVersion=83;
+static constexpr int newestProjectVersion=noteSlideProjectVersion;
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    for (const auto &pattern : d.patterns)
+        if (std::ranges::any_of(pattern.notes, [](const Note &note) {return note.slide.has_value();}))
+            return noteSlideProjectVersion;
+    if (std::ranges::any_of(d.chordAnnotations,[](const auto &entry) {
+        const auto &annotation=entry.second;
+        return annotation.native && annotation.native->continuous &&
+            annotation.label.find('(')!=std::string::npos;
+    })) return indexedMeasuredChordProjectVersion;
+    if (std::ranges::any_of(d.patterns,[](const Pattern &p){return p.midiTuning.has_value();}))
+        return midiTuningProjectVersion;
     if (!d.chordAnnotations.empty()) return chordAnnotationProjectVersion;
     if (std::ranges::any_of(d.markers, [](const Marker &marker) {return !marker.scaleTemperament.empty();}))
         return markerTemperamentProjectVersion;
@@ -535,6 +548,10 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             jp["pitchGrid"] = {{"scale", scaleJson(p.pitchGrid->scale)}, {"edo", p.pitchGrid->edo}};
             if(p.pitchGrid->allowMarkerSnap)jp["pitchGrid"]["allowMarkerSnap"]=true;
         }
+        if (p.midiTuning) {
+            const auto &grid = p.midiTuning->grid;
+            jp["midiTuning"] = grid ? json{{"scale",scaleJson(grid->scale)},{"edo",grid->edo}} : json(nullptr);
+        }
         if(!p.midiCaptureId.empty())jp["midiCaptureId"]=p.midiCaptureId;
         if(!p.pluginInputStates.empty()){
             jp["pluginInputStates"]=json::array();
@@ -585,6 +602,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             if(n.noteColor)jp["notes"].back()["noteColor"]=n.noteColor;
             if(n.pan != 0.)jp["notes"].back()["pan"]=n.pan;
             if(n.muted)jp["notes"].back()["muted"]=true;
+            if (n.slide) jp["notes"].back()["slide"]={{"target",n.slide->target},{"shape",unsigned(n.slide->shape)}};
             if(n.midiChannel)jp["notes"].back()["midiChannel"]=n.midiChannel;
             if(n.mpeMember)jp["notes"].back()["mpeMember"]=true;
             if(n.sampleOffsetSeconds)jp["notes"].back()["sampleOffsetSeconds"]=n.sampleOffsetSeconds;
@@ -726,6 +744,14 @@ Document parseProjectData(json j) {
                 for (const auto &v : voices) {
                     if (!v.is_array() || v.size()!=2 || !v[0].is_number_integer()) throw std::runtime_error("Invalid chord degree");
                     native.voices.push_back({v[0].get<std::int64_t>(),v[1].get<double>()});
+                }
+            }
+            if (value.identity.empty()) {
+                const auto parsed=parseNativeChord(value.label);
+                if (!value.native) value.native=parsed;
+                if (parsed && parsed==value.native) {
+                    auto canonical=formatNativeChord(*parsed,true);
+                    if (canonical.size()<=4096) value.label=std::move(canonical);
                 }
             }
             d.chordAnnotations.emplace_back(key,std::move(value));
@@ -945,6 +971,11 @@ Document parseProjectData(json j) {
             p.audioClip=AudioClipSettings{audio.value("group",std::string{}),audio.at("icon").get<int>(),
                 audio.value("cutSelf",false),audio.value("channelId",std::string{})};
         }
+        if (const auto tuning=x.find("midiTuning"); tuning!=x.end()) {
+            if (version<midiTuningProjectVersion) throw std::runtime_error("MIDI tuning estimate requires project format 81");
+            p.midiTuning.emplace();
+            if (!tuning->is_null()) p.midiTuning->grid=readPitchGrid(*tuning,false);
+        }
         if (x.contains("pitchGrid")) {
             if (version < 50)
                 throw std::runtime_error("Pattern pitch grids require project format 50");
@@ -1085,6 +1116,13 @@ Document parseProjectData(json j) {
                 if(version<21 && !y["pitchCurve"].empty())throw std::runtime_error("Pitch curves require project format 21");
                 if(!y["pitchCurve"].is_array() || y["pitchCurve"].size()>4096)throw std::runtime_error("Invalid pitch curve array");
                 for(const auto &point:y["pitchCurve"])p.notes.back().pitchCurve.push_back({readBeat(point.at("at")),point.at("cents"),point.value("stepToNext",false)});
+            }
+            if (const auto slide = y.find("slide"); slide != y.end()) {
+                const auto &shape = slide->at("shape");
+                if (version < noteSlideProjectVersion || !shape.is_number_integer() ||
+                    shape < 1 || shape > unsigned(AutomationShape::Wave))
+                    throw std::runtime_error("Invalid note slide");
+                p.notes.back().slide = NoteSlide{slide->at("target").get<std::string>(), AutomationShape(shape.get<unsigned>())};
             }
         }
         d.patterns.push_back(p);

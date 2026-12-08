@@ -7,7 +7,6 @@
 #include "platform/windows/WindowOwner.h"
 #include "platform/windows/ModalWindows.h"
 
-#include <commdlg.h>
 #include <commctrl.h>
 #include <shobjidl.h>
 #include <shellapi.h>
@@ -19,61 +18,6 @@
 #include <algorithm>
 #include <type_traits>
 namespace cw {
-namespace {
-class NativeFileDialogPresentation {
-    HWINEVENTHOOK hook_ = nullptr;
-
-    static void CALLBACK onShow(HWINEVENTHOOK, DWORD, HWND dialog, LONG object, LONG child, DWORD, DWORD) noexcept {
-        if (!dialog || object != OBJID_WINDOW || child != CHILDID_SELF || !IsWindowVisible(dialog)) return;
-        const auto owner = applicationWindowOwner();
-        if (!owner || dialog == owner || GetAncestor(dialog, GA_ROOT) != dialog ||
-            GetAncestor(dialog, GA_ROOTOWNER) != owner) return;
-        wchar_t className[16]{};
-        if (!GetClassNameW(dialog, className, 16) || lstrcmpW(className, L"#32770") != 0) return;
-
-        RECT rect{};
-        if (!GetWindowRect(dialog, &rect)) return;
-        // Recover a caption restored outside the work area after a monitor change.
-        RECT caption = rect;
-        caption.bottom = std::min(caption.bottom, caption.top + GetSystemMetrics(SM_CYCAPTION));
-        MONITORINFO monitor{sizeof(MONITORINFO)};
-        RECT visible{};
-        UINT flags = SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
-        if (GetMonitorInfoW(MonitorFromRect(&caption, MONITOR_DEFAULTTONEAREST), &monitor) &&
-            IntersectRect(&visible, &caption, &monitor.rcWork) &&
-            visible.right - visible.left >= 48 && visible.bottom - visible.top >= 8) {
-            flags |= SWP_NOMOVE;
-        } else if (GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) {
-            const auto &work = monitor.rcWork;
-            rect.left = work.left + std::max(0L, (work.right - work.left - (rect.right - rect.left)) / 2);
-            rect.top = work.top + std::max(0L, (work.bottom - work.top - (rect.bottom - rect.top)) / 2);
-        } else {
-            flags |= SWP_NOMOVE;
-        }
-
-        const auto foreground = GetForegroundWindow();
-        if (foreground && GetAncestor(foreground, GA_ROOTOWNER) != owner) {
-            if (!(flags & SWP_NOMOVE))
-                SetWindowPos(dialog, nullptr, rect.left, rect.top, 0, 0, flags | SWP_NOZORDER);
-            return;
-        }
-        // Run after showing the chooser so the shell cannot overwrite its initial activation.
-        SetWindowPos(dialog, HWND_TOP, rect.left, rect.top, 0, 0, flags);
-        if (foreground != dialog) SetForegroundWindow(dialog);
-    }
-
-public:
-    NativeFileDialogPresentation() {
-        if (applicationWindowOwner())
-            hook_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, onShow,
-                                   GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
-    }
-    ~NativeFileDialogPresentation() { if (hook_) UnhookWinEvent(hook_); }
-    NativeFileDialogPresentation(const NativeFileDialogPresentation &) = delete;
-    NativeFileDialogPresentation &operator=(const NativeFileDialogPresentation &) = delete;
-};
-}
-
 void openFolder(const std::filesystem::path &folder) {
     if (!std::filesystem::is_directory(folder))
         throw std::runtime_error("Recording folder is unavailable");
@@ -83,44 +27,6 @@ void openFolder(const std::filesystem::path &folder) {
         throw std::runtime_error("Cannot open recording folder");
 }
 
-static std::filesystem::path fileDialog(bool save, const wchar_t *filter,
-                                       const std::filesystem::path &initialDirectory,
-                                       const wchar_t *defaultExtension = nullptr, DWORD *selectedFilter = nullptr) {
-    wchar_t filename[32768]{};
-    OPENFILENAMEW d{};
-    d.lStructSize = sizeof(d);
-    d.hwndOwner = applicationWindowOwner();
-    d.lpstrFile = filename;
-    d.nMaxFile = 32768;
-    d.lpstrFilter = filter;
-    d.lpstrDefExt = defaultExtension;
-    d.lpstrInitialDir = initialDirectory.empty() ? nullptr : initialDirectory.c_str();
-    d.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
-    if (!(save ? GetSaveFileNameW(&d) : GetOpenFileNameW(&d))) return {};
-    if (selectedFilter) *selectedFilter = d.nFilterIndex;
-    return std::filesystem::path(filename);
-}
-static std::filesystem::path chooseScaleExportFile(bool keyboardMapping, const std::filesystem::path &directory) {
-    auto path=fileDialog(true,keyboardMapping?L"Scala mapping (.kbm)\0*.kbm\0\0":L"Scala scale (.scl)\0*.scl\0\0",
-                         directory,keyboardMapping?L"kbm":L"scl");
-    auto ext=keyboardMapping?L".kbm":L".scl";
-    auto upper=keyboardMapping?L".KBM":L".SCL";
-    if(!path.empty() && path.extension()!=ext && path.extension()!=upper) path+=ext;
-    return path;
-}
-static std::filesystem::path chooseSpectralWavFile(const std::filesystem::path &directory) {
-    auto path=fileDialog(true,L"WAV audio\0*.wav\0\0",directory,L"wav");
-    if(!path.empty() && path.extension()!=L".wav" && path.extension()!=L".WAV")path+=L".wav";
-    return path;
-}
-static std::filesystem::path chooseExportFile(const std::filesystem::path &directory) {
-    DWORD selectedFilter = 0;
-    auto path = fileDialog(true,L"WAV audio\0*.wav\0OGG Vorbis\0*.ogg\0MP3 audio\0*.mp3\0MIDI notes\0*.mid\0\0",
-                           directory,nullptr,&selectedFilter);
-    const wchar_t *extensions[]={L".wav",L".ogg",L".mp3",L".mid"};
-    if(!path.empty() && path.extension().empty())path+=extensions[std::clamp(int(selectedFilter)-1,0,3)];
-    return path;
-}
 struct ReleaseShellItem {
     void operator()(IUnknown *value) const noexcept { value->Release(); }
 };
@@ -291,111 +197,4 @@ void moveToRecycleBin(const std::filesystem::path &path) {
     if (result != S_OK || !recycled) throw std::runtime_error("This item could not be moved to the Recycle Bin");
 }
 
-static std::filesystem::path chooseShellItem(FileDialogKind kind, const std::filesystem::path &directory) {
-    const bool folder = kind == FileDialogKind::Folder;
-    const bool save = kind == FileDialogKind::ProjectSave;
-    const auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    struct Apartment {
-        bool initialized;
-        ~Apartment() { if (initialized) CoUninitialize(); }
-    } apartment{SUCCEEDED(hr)};
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
-        throw std::runtime_error("Cannot initialize Windows file dialog");
-
-    IFileDialog *rawDialog = nullptr;
-    const auto &dialogClass = save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog;
-    if (FAILED(CoCreateInstance(dialogClass, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&rawDialog))))
-        throw std::runtime_error("Cannot open Windows file dialog");
-    std::unique_ptr<IFileDialog, ReleaseShellItem> dialog(rawDialog);
-    if (!folder) {
-        // Opening and saving projects share their history, isolated from asset pickers.
-        constexpr GUID projectDialogId{0x0d4cab42, 0xb88d, 0x4532, {0x89, 0x38, 0x80, 0x56, 0xa8, 0x35, 0xaa, 0x19}};
-        const COMDLG_FILTERSPEC type{L"Centweave project", L"*.cwv"};
-        if (FAILED(dialog->SetClientGuid(projectDialogId)) ||
-            FAILED(dialog->SetFileTypes(1, &type)) ||
-            FAILED(dialog->SetDefaultExtension(L"cwv")))
-            throw std::runtime_error("Cannot configure Windows project dialog");
-
-        IShellItem *documents = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Documents, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&documents)))) {
-            std::unique_ptr<IShellItem, ReleaseShellItem> defaultDirectory(documents);
-            dialog->SetDefaultFolder(defaultDirectory.get());
-        }
-    }
-
-    FILEOPENDIALOGOPTIONS options{};
-    if (FAILED(dialog->GetOptions(&options)))
-        throw std::runtime_error("Cannot read Windows file dialog options");
-    const auto purpose = folder ? FOS_PICKFOLDERS : save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST;
-    if (FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | purpose)))
-        throw std::runtime_error("Cannot configure Windows file dialog options");
-    if (!directory.empty()) {
-        IShellItem *rawInitialFolder = nullptr;
-        if (SUCCEEDED(SHCreateItemFromParsingName(directory.c_str(), nullptr, IID_PPV_ARGS(&rawInitialFolder)))) {
-            const std::unique_ptr<IShellItem, ReleaseShellItem> initialFolder(rawInitialFolder);
-            dialog->SetFolder(initialFolder.get());
-        }
-    }
-    if (FAILED(dialog->Show(applicationWindowOwner())))
-        return {};
-
-    IShellItem *rawItem = nullptr;
-    if (FAILED(dialog->GetResult(&rawItem)))
-        return {};
-    std::unique_ptr<IShellItem, ReleaseShellItem> item(rawItem);
-    PWSTR rawName = nullptr;
-    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawName)))
-        return {};
-    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(rawName, CoTaskMemFree);
-    return std::filesystem::path(name.get());
-}
-std::optional<std::filesystem::path> nativeFileDialog(FileDialogKind kind, const std::filesystem::path &initialDirectory) {
-    ModalPluginWindows modal;
-    const NativeFileDialogPresentation presentation;
-    const auto directory = existingDialogDirectory(initialDirectory);
-    switch(kind) {
-    case FileDialogKind::InstrumentFile:
-        // The built-in browser can select VST3 bundle directories alongside audio files.
-        return std::nullopt;
-    case FileDialogKind::AudioClip:
-        return fileDialog(false,L"Audio files\0*.wav;*.flac;*.ogg;*.mp3;*.aif;*.aiff\0\0",directory);
-    case FileDialogKind::AudioFile:
-        return fileDialog(false,L"Audio and SoundFont\0*.wav;*.flac;*.ogg;*.mp3;*.aif;*.aiff;*.sf2\0"
-            L"Audio files\0*.wav;*.flac;*.ogg;*.mp3;*.aif;*.aiff\0SoundFont\0*.sf2\0\0",directory);
-    case FileDialogKind::PluginFile: return fileDialog(false,L"Audio plugins\0*.clap;*.vst3\0CLAP\0*.clap\0VST3\0*.vst3\0\0",directory);
-    case FileDialogKind::RasterSfx: return fileDialog(false,L"RasterTone SFX\0*.json;*.jsonl\0\0",directory);
-    case FileDialogKind::RasterToneBank: return fileDialog(false,L"RasterTone tone bank\0*.vstpreset;*.xml;*.bin;*.json\0\0",directory);
-    case FileDialogKind::WorkspaceExtension: return fileDialog(false,L"Centweave workspace extension\0*.zip;*.rar;*.7z\0\0",directory,L"zip");
-    case FileDialogKind::LanguagePack: return fileDialog(false,L"Centweave language pack\0*.json\0\0",directory,L"json");
-    case FileDialogKind::ThemePack: return fileDialog(false,L"Centweave theme pack\0*.cwt;*.zip\0\0",directory,L"cwt");
-    case FileDialogKind::ScaleFile: return fileDialog(false,L"Scala scale (.scl)\0*.scl\0\0",directory);
-    case FileDialogKind::KeyboardMappingFile: return fileDialog(false,L"Scala keyboard mapping (.kbm)\0*.kbm\0\0",directory);
-    case FileDialogKind::ScaleExport: return chooseScaleExportFile(false,directory);
-    case FileDialogKind::KeyboardMappingExport: return chooseScaleExportFile(true,directory);
-    case FileDialogKind::AdditivePresetOpen: return fileDialog(false,L"Centweave additive preset (.cwa)\0*.cwa\0\0",directory,L"cwa");
-    case FileDialogKind::AdditivePresetSave: return fileDialog(true,L"Centweave additive preset (.cwa)\0*.cwa\0\0",directory,L"cwa");
-    case FileDialogKind::CustomScaleOpen: return fileDialog(false,L"Centweave scale (.cws)\0*.cws\0\0",directory,L"cws");
-    case FileDialogKind::CustomScaleSave: return fileDialog(true,L"Centweave scale (.cws)\0*.cws\0\0",directory,L"cws");
-    case FileDialogKind::InstrumentKeyLabelsOpen: return fileDialog(false,L"Centweave key labels (.cwkeys)\0*.cwkeys\0\0",directory,L"cwkeys");
-    case FileDialogKind::InstrumentKeyLabelsSave: return fileDialog(true,L"Centweave key labels (.cwkeys)\0*.cwkeys\0\0",directory,L"cwkeys");
-    case FileDialogKind::PresetOpen: return fileDialog(false,L"Centweave preset (.cwpreset)\0*.cwpreset\0\0",directory,L"cwpreset");
-    case FileDialogKind::PresetSave: return fileDialog(true,L"Centweave preset (.cwpreset)\0*.cwpreset\0\0",directory,L"cwpreset");
-    case FileDialogKind::ProjectOpen:
-    case FileDialogKind::ProjectSave:
-    case FileDialogKind::Folder: return chooseShellItem(kind,directory);
-    case FileDialogKind::ExportFile: return chooseExportFile(directory);
-    case FileDialogKind::ExportWav: return fileDialog(true, L"WAV audio\0*.wav\0\0", directory, L"wav");
-    case FileDialogKind::ExportFlac: return fileDialog(true, L"FLAC audio\0*.flac\0\0", directory, L"flac");
-    case FileDialogKind::ExportOgg: return fileDialog(true, L"OGG Vorbis\0*.ogg\0\0", directory, L"ogg");
-    case FileDialogKind::ExportMp3: return fileDialog(true, L"MP3 audio\0*.mp3\0\0", directory, L"mp3");
-    case FileDialogKind::ExportM4a: return fileDialog(true, L"M4A audio\0*.m4a\0\0", directory, L"m4a");
-    case FileDialogKind::ExportMidi: return fileDialog(true, L"MIDI files\0*.mid;*.midi\0\0", directory, L"mid");
-    case FileDialogKind::OpenScoreMidi: return fileDialog(false, L"MIDI files\0*.mid;*.midi\0\0", directory);
-    case FileDialogKind::OpenScoreBackdrop: return fileDialog(false, L"PNG image\0*.png\0\0", directory);
-    case FileDialogKind::ExportScoreVideo: return fileDialog(true, L"MP4 video\0*.mp4\0\0", directory, L"mp4");
-    case FileDialogKind::SpectralWav: return chooseSpectralWavFile(directory);
-    case FileDialogKind::SysExSave: return fileDialog(true,L"MIDI SysEx (.syx)\0*.syx\0\0",directory,L"syx");
-    }
-    return std::filesystem::path{};
-}
 } // namespace cw
