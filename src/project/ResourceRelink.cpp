@@ -31,7 +31,7 @@ const PluginSlot *effectFor(const Document &d,const std::string &id){for(const a
 bool sameOwner(const Channel &a,const Channel &b){return a.id==b.id && a.kind==b.kind && a.asset==b.asset && a.bank==b.bank && a.preset==b.preset && a.sampler==b.sampler && a.pluginState==b.pluginState && a.pluginOutputRoutes==b.pluginOutputRoutes && a.pluginOutputIds==b.pluginOutputIds && a.vst3OutputIdentities==b.vst3OutputIdentities;}
 bool sameOwner(const PluginSlot &a,const PluginSlot &b){return a.id==b.id && a.asset==b.asset && a.state==b.state && a.index==b.index;}
 const CompTake *compTakeFor(const Document &d,const std::string &id){for(const auto &comp:d.audioComps)for(const auto &take:comp.takes)if(take.id==id)return &take;return nullptr;}
-bool pluginKind(const std::string &kind){return kind=="vst3" || kind=="clap";}
+bool pluginKind(const std::string &kind){return isPluginKind(kind);}
 }
 std::vector<ProjectResource> projectResourceReferences(const Document &d,const std::filesystem::path &base){
     std::vector<ProjectResource> result;

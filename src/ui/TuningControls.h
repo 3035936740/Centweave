@@ -2,16 +2,24 @@
 #pragma once
 
 #include "core/Localization.h"
+#include "core/ScaleAppearance.h"
 #include "core/MarkerScales.h"
 #include "core/TuningPresets.h"
 #include "ui/Form.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <limits>
 
 namespace cw {
+inline bool edoDivisionsField(Form &form,int &edo,Language language) {
+    return form.integer(localized("Divisions per octave",language),edo,1,maxTuningDegrees,12);
+}
+
 inline void useTuningScale(TuningScale &target, TuningScale scale) {
     scale.rootCents = target.rootCents;
+    scale.equalRows = target.equalRows;
     target = std::move(scale);
 }
 
@@ -78,7 +86,7 @@ inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language langua
         useTuningScale(tuning, justScale());
         changed = true;
     }
-    for(const char *family : {"Just intonation", "Historical temperaments", "Arabic Jins", "Arabic Maqam", "Indian Thaat", "Turkish Makam"}) {
+    for(const char *family : {"Just intonation", "Historical temperaments"}) {
         g.menuSeparator();
         g.menuLabel(localized(family, language));
         for(const auto &preset : tuningPresets()) {
@@ -133,45 +141,135 @@ inline bool tuningMaqamField(Form &form, TuningScale &tuning, const MaqamChoice 
     return changed;
 }
 
+inline constexpr float editableDegreeRowHeight=24;
 inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, double referenceHz,
-                              float &scroll, float height, Language language) {
+                              float &scroll, float height, Language language,
+                              ScaleAppearance *appearance=nullptr, const FrameworkNotation *notation=nullptr) {
     using gui::Rect;
     auto &g = form.gui();
     const auto &t = g.theme();
     const bool equal = tuning.mode == "edo";
+    const auto mapping=tuning.keyboardMapping?mappedKeyFrequencies(tuning):std::vector<std::pair<int,double>>{};
     const auto degrees = equal ? std::vector<double>{} : scaleCents(tuning);
-    const auto count = equal ? std::size_t(edo) + 1 : degrees.size();
+    const auto count = tuning.keyboardMapping?mapping.size():equal?std::size_t(edo)+1:degrees.size();
     const double root = referenceHz * std::exp2(tuning.rootCents / 1200.);
-    constexpr float rowH = 20;
+    const float rowH = appearance?editableDegreeRowHeight:20.f;
     const Rect box = form.row(std::min(height, rowH * float(count + 1) + 4));
     g.inset(box);
     const Rect head{box.x + 1, box.y + 1, box.w - 2, rowH};
     const Rect list{box.x + 1, head.bottom(), box.w - 2, box.h - rowH - 2};
     const float width = list.w - (float(count) * rowH > list.h + .5f ? 10.f : 0.f);
-    constexpr float columns[] = {0, .14f, .47f, .72f, 1};
+    constexpr float plainColumns[] = {0, .14f, .47f, .72f, 1};
+    constexpr float namedColumns[] = {0,.075f,.22f,.42f,.58f,.74f,.87f,1};
+    const auto *columns=appearance?namedColumns:plainColumns;
     const auto cellRect = [&](int column, float y) {
         return Rect{list.x + columns[column] * width + 6, y,
             (columns[column + 1] - columns[column]) * width - 10, rowH};
     };
-    const char *headers[] = {"Degree", "Ratio / cents", "Cents", "Hz"};
+    const char *headers[] = {tuning.keyboardMapping?"MIDI key":"Degree",
+                             tuning.keyboardMapping?"Pitch":"Ratio / cents", "Cents", "Hz"};
     g.dl().fill(head, t.panelDark);
-    for(int c = 0; c < 4; ++c)g.label(cellRect(c, head.y), localized(headers[c], language), t.textDim, t.smallFont);
+    for(int c = 0; c < 4; ++c) {
+        const int column=c>=2 && appearance?c+3:c;
+        g.label(cellRect(column, head.y), localized(headers[c], language), t.textDim, t.smallFont);
+    }
+    if (appearance) {
+        const auto columnToggle=[&](int column,const char *label,const char *hint,bool &value) {
+            g.checkbox(localized(label,language),cellRect(column,head.y),value,form.enabled(),localized(hint,language));
+        };
+        columnToggle(2,"Pitch name","Enable pitch names",appearance->degreesEnabled);
+        columnToggle(3,"Note color","Enable scale note colors",appearance->noteColorsEnabled);
+        columnToggle(4,"Background color","Enable scale backgrounds",appearance->backgroundEnabled);
+    }
     const auto origin = g.beginScroll("degrees", list, float(count) * rowH, scroll);
     for(std::size_t i = std::size_t(scroll / rowH); i < count; ++i) {
         const float y = origin.y + float(i) * rowH;
         if(y >= list.bottom())break;
         if(i % 2)g.dl().fill({list.x, y, width, rowH}, t.hover);
-        const double cents = equal ? 1200. * double(i) / edo : degrees[i];
+        const int degree=int(!tuning.keyboardMapping && i+1==count?0:i);
+        const auto *mapped=tuning.keyboardMapping?&mapping[i]:nullptr;
+        const double cents=mapped?hzToCents(mapped->second,tuning.keyboardMapping->referenceHz):
+            equal?1200.*double(i)/edo:degrees[i];
         char cell[64];
-        std::snprintf(cell, sizeof(cell), "%zu", i);
+        std::snprintf(cell, sizeof(cell), "%zu", mapped?std::size_t(mapped->first):i);
         g.label(cellRect(0, y), cell, t.text, t.smallFont);
-        if(i == 0 || !equal)g.label(cellRect(1, y), i == 0 ? "1/1" : tuning.intervals[i - 1].c_str(), t.text, t.smallFont);
-        else g.label(cellRect(1, y), "—", t.textDim, t.smallFont);
-        std::snprintf(cell, sizeof(cell), "%.4f", cents);
-        g.label(cellRect(2, y), cell, t.text, t.smallFont);
-        if(tuning.keyboardMapping)std::snprintf(cell, sizeof(cell), "-");
-        else std::snprintf(cell, sizeof(cell), "%.4f", root * std::exp2(cents / 1200.));
-        g.label(cellRect(3, y), cell, t.lcdText, t.smallFont);
+        const auto intervalCell = cellRect(1,y);
+        if (mapped) {
+            g.label(intervalCell,describePitch(mapped->second,referenceHz).name,t.text,t.smallFont);
+        } else if (i == 0 || !equal) {
+            std::string_view interval = i == 0 ? "1/1" : tuning.intervals[i - 1].c_str();
+            if (interval.find('.') != interval.npos && interval.find('/') == interval.npos) {
+                std::snprintf(cell,sizeof(cell),"%.2f",cents);
+                interval = cell;
+            }
+            g.label(intervalCell,interval,t.text,t.smallFont);
+            if (g.hoverable(intervalCell) && g.font().measure(interval,t.smallFont) > intervalCell.w)
+                g.tooltip(interval);
+        } else {
+            g.label(intervalCell,"—",t.textDim,t.smallFont);
+        }
+        const double hz=mapped?mapped->second:root*std::exp2(cents/1200.);
+        if (appearance) {
+            const gui::Gui::Scope scope(g,std::uint64_t(i));
+            const auto id=mapped?mapped->first:degree;
+            auto &style=appearance->degrees[id];
+            const auto preset=notation?notation->label(hz):FrameworkPitchLabel{};
+            auto name=style.noteName.empty()?style.degreeName:style.noteName;
+            if (g.textField("pitch-name",cellRect(2,y).shrink(0,2),name,
+                            appearance->frameworkNotes || appearance->frameworkDegrees?preset.name:"",form.enabled())) {
+                style.noteName=std::move(name);
+                style.degreeName.clear();
+            }
+            const auto color=[&](int column,const char *id,std::string &value,bool usePreset) {
+                const auto rgb=value.empty() && usePreset?preset.rgb:appearanceColor(value);
+                char hint[8]="#RRGGBB";
+                if (usePreset && preset.rgb)std::snprintf(hint,sizeof(hint),"#%06X",unsigned(*preset.rgb));
+                const auto cell=cellRect(column,y).shrink(0,2);
+                const auto swatch=cell.takeRight(14);
+                const auto popup=std::string(id)+"-palette";
+                const auto trigger=g.behavior(g.id(popup),swatch,form.enabled());
+                if (trigger.hovered) {
+                    g.setCursor(gui::Cursor::Hand);
+                    g.tooltip(localized("Color palette",language));
+                }
+                if (trigger.clicked)g.togglePopup(popup);
+                const auto chip=swatch.shrink(1,3);
+                g.dl().roundFill(chip,2,rgb?gui::Rgba{0xff000000u|*rgb}:t.panelInset);
+                g.dl().roundStroke(chip,2,trigger.hovered?t.accent:t.border);
+                g.textField(id,cell.cutRight(16),value,hint,form.enabled());
+                if (g.beginPopup(popup,swatch,224)) {
+                    g.menuLabel(localized("Color palette",language));
+                    for (int row=0;row<5;++row) {
+                        const auto palette=g.menuRow(24).shrink(4,2);
+                        const float w=palette.w/8;
+                        for (int col=0;col<8;++col) {
+                            const gui::Gui::Scope sampleScope(g,std::uint64_t(row*8+col));
+                            const Rect sample{palette.x+col*w,palette.y,w-3,palette.h};
+                            const auto color=row==4?gui::hsv(0.f,0.f,float(col)/7.f):
+                                gui::hsv(float(col)/8.f, row<2?.78f:.42f, row%2==0?.95f:.62f);
+                            const auto input=g.behavior(g.id("palette-sample"),sample);
+                            g.dl().roundFill(sample,2,color);
+                            g.dl().roundStroke(sample,2,input.hovered?t.textBright:t.border);
+                            if (input.clicked) {
+                                char hex[8];
+                                std::snprintf(hex,sizeof(hex),"#%06X",unsigned(color&0xffffffu));
+                                value=hex;
+                                g.closePopup();
+                            }
+                        }
+                    }
+                    if (g.menuItem(localized("Reset color",language),{},false,!value.empty()))value.clear();
+                    g.endPopup();
+                }
+            };
+            color(3,"note-color",style.noteColor,appearance->frameworkNotes);
+            color(4,"background-color",style.background,appearance->frameworkBackground);
+            if (style==ScaleDegreeAppearance{})appearance->degrees.erase(id);
+        }
+        std::snprintf(cell, sizeof(cell), "%.2f", cents);
+        g.label(cellRect(appearance?5:2, y), cell, t.text, t.smallFont);
+        std::snprintf(cell,sizeof(cell),"%.4f",hz);
+        g.label(cellRect(appearance?6:3, y), cell, t.lcdText, t.smallFont);
     }
     g.endScroll();
 }

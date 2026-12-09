@@ -192,7 +192,7 @@ PreparedPluginProgram PluginProgramPreparation::prepare(std::stop_token cancel)c
 PluginProgramPreparation compilePluginProgramPreparation(const RenderPlan &plan,std::size_t receiver,
         const Channel &source,const std::filesystem::path &root,double rate,const std::filesystem::path &worker,std::uint32_t bridgeFrames){
     if(receiver>=plan.pluginProgramReceivers.size() || source.id.empty() ||
-       (source.kind!="clap" && source.kind!="vst3") || source.preset<0 || !std::isfinite(rate) || rate<=0 || rate>768000)
+       (!isPluginKind(source.kind)) || source.preset<0 || !std::isfinite(rate) || rate<=0 || rate>768000)
         throw std::runtime_error("Invalid plugin program preparation source");
     const auto &r=plan.pluginProgramReceivers[receiver];
     if(r.history>=plan.pluginProgramHistories.size())throw std::runtime_error("Program preparation history missing");

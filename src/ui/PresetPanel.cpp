@@ -99,7 +99,7 @@ void AppShell::runPresetAction(PresetTarget target, PresetAction action, bool re
         const bool saving = action == PresetAction::Save || action == PresetAction::Favorite;
         if (saving) {
             if (target.kind == Kind::PluginEffect ||
-                (target.kind == Kind::Channel && (channel->kind == "vst3" || channel->kind == "clap")))
+                (target.kind == Kind::Channel && (isPluginKind(channel->kind))))
                 capturePluginStates();
             Document snapshot;
             if (target.kind == Kind::Channel) {
@@ -143,7 +143,8 @@ void AppShell::runPresetAction(PresetTarget target, PresetAction action, bool re
                 auto data = loadPresetData(path);
                 if (data["target"] != category) throw std::runtime_error(mismatch);
                 const auto saved = parseProjectData(std::move(data["project"]));
-                if (target.kind == Kind::PluginEffect || category == "channel-vst3" || category == "channel-clap")
+                if (target.kind == Kind::PluginEffect ||
+                    (category.starts_with("channel-") && isPluginKind(std::string_view(category).substr(8))))
                     capturePluginStates();
                 auto draft = document_;
                 bool plugin = false, rebuild = false;
@@ -160,7 +161,7 @@ void AppShell::runPresetAction(PresetTarget target, PresetAction action, bool re
                     if (saved.channels.size() != 1) throw std::runtime_error(invalid);
                     const auto &source = saved.channels.front();
                     if (it->kind != source.kind) throw std::runtime_error(mismatch);
-                    plugin = source.kind == "vst3" || source.kind == "clap";
+                    plugin = isPluginKind(source.kind);
                     if (plugin) {
                         if (it->preset != source.preset || !samePresetPlugin(base_, it->asset, source.asset))
                             throw std::runtime_error(mismatch);
@@ -311,7 +312,7 @@ void AppShell::pollNativePresetMenu() {
     const auto &live = *preparedDocument_;
     for (std::size_t i = 0; i < live.channels.size(); ++i) {
         const auto &channel = live.channels[i];
-        if ((channel.kind == "clap" || channel.kind == "vst3") &&
+        if ((isPluginKind(channel.kind)) &&
             update(engine_.instrument(i), {PresetTarget::Kind::Channel, channel.id})) return;
     }
     for (std::size_t bus = 0; bus < live.mixer.size(); ++bus)

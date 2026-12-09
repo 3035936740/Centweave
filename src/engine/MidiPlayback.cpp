@@ -195,7 +195,7 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
             if(!clip.includesChannel(e.channelId))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
-            if(c==document.channels.end() || (c->kind!="clap" && c->kind!="vst3" && c->kind!="sf2" && c->kind!="sampler"))throw std::runtime_error("Independent manager-expression playback is not yet available for this instrument");
+            if(c==document.channels.end() || (!isPluginKind(c->kind) && c->kind!="sf2" && c->kind!="sampler"))throw std::runtime_error("Independent manager-expression playback is not yet available for this instrument");
             groups.try_emplace(std::pair{std::size_t(c-document.channels.begin()),e.midiChannel});
         }
         for(const auto &e:pattern->masterPitch){
@@ -261,7 +261,7 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
                     firstControl=std::min(firstControl,compiled.frame);
                     compiled.sourceBeat=e->at.value();compiled.sourceIndex=std::size_t(e-pattern->midiControls.data());
                     if(!pattern->midiCaptureId.empty() && e->order && e->orderAt==e->at)compiled.captureOrder=e->order;
-                    if(e->kind==MidiControlKind::ProgramChange && (document.channels[group.first].kind=="clap" || document.channels[group.first].kind=="vst3"))
+                    if(e->kind==MidiControlKind::ProgramChange && (isPluginKind(document.channels[group.first].kind)))
                         compiled.pluginProgramReceiver=pluginProgramReceiverKey(document.channels[group.first].id,address,e->id);
                     plan.midiEvents.push_back(compiled);
                     if(plan.midiEvents.size()>1000000)throw std::runtime_error("Playback MIDI controller event limit exceeded");

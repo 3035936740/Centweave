@@ -48,10 +48,7 @@ void appendAccidentals(std::string &name, int value, std::string_view positive, 
     const auto symbol = value > 0 ? positive : negative;
     const auto count = std::abs(value);
     if (count == 2 && value > 0 && !doubled.empty()) name += doubled;
-    else if (count >= 3) {
-        name += symbol;
-        name += std::to_string(count);
-    } else for (int i = 0; i < count; ++i) name += symbol;
+    else for (int i = 0; i < count; ++i) name += symbol;
 }
 
 std::string spelledNote(int letter, int alteration, int micro, int octave) {
@@ -114,6 +111,38 @@ std::optional<RatioDegree> ratioDegree(std::string_view token) {
     }
     if (degree.color.empty()) degree.color = "w";
     return degree;
+}
+
+constexpr int justFifthsCount = 53;
+constexpr std::array justFifthsPalette{
+    white, red, blue, 0x568f42u, 0x78d5a0u, yellow, 0xf19857u, 0x57cbd9u, green
+};
+constexpr std::array justFifthsBands{9, 9, 9, 4, 9, 9, 4};
+constexpr auto justFifthsDegreeColors = [] {
+    std::array<std::uint32_t, justFifthsCount> colors{};
+    std::size_t degree = 0;
+    for (const auto length : justFifthsBands)
+        for (int i = 0; i < length; ++i) colors.at(degree++) = justFifthsPalette.at(i);
+    return colors;
+}();
+static_assert(justFifthsDegreeColors.back() != 0);
+
+int justFifthsStep(double cents) {
+    return wrap(int(std::lround(cents * justFifthsCount / 1200.)), justFifthsCount);
+}
+
+const auto &justFifthsColors() {
+    // Section 5.11 maps a JI rung to the nearest 53-EDO step, then
+    // uses that step's representative on the pure-fifth chain.
+    static const auto colors = [] {
+        std::array<std::string, justFifthsCount> result;
+        for (const auto ratio : colorRatios) {
+            if (const auto degree = ratioDegree(ratio))
+                result[justFifthsStep(degree->cents)] = degree->color;
+        }
+        return result;
+    }();
+    return colors;
 }
 
 int fifth(int edo) {
@@ -185,19 +214,23 @@ std::optional<std::uint32_t> referenceEdoColor(int step, int edo) {
         case 'o': return colorRgb("1o");
         case 'u': return colorRgb("1u");
         case 'h': return colorRgb("3o");
+        case 'd': return colorRgb("3u");
         case 'c': return colorRgb("zg");
         case 't': return colorRgb("ry");
         default: return colorRgb(profile.substr(std::size_t(step), 1));
         }
     };
-    // Part V tables 5.5.8, 5.10.1–4 and 5.11.1. When a table lists
-    // several ratios at one step, select one representative color.
+    // Part V figures 5.4.4 and 5.5.8, and tables 5.10.1, 5.10.3–4,
+    // 5.10.6–7 and 5.11.1. Choose one representative when a step has
+    // several JI readings.
     switch (edo) {
-    case 12: return fromProfile("wgwgywywgyzy");
+    case 12: return fromProfile("wgwgywtwgyzy");
     case 17: return fromProfile("wzurzorwouwzhrzor");
-    case 19: return fromProfile("wzgyrzgyrwctwrzgygy");
+    case 19: return fromProfile("wzgyrgyrwctwrgyzgyr");
     case 22: return fromProfile("wzgywzgyrwgcywzgyrzgyr");
     case 24: return fromProfile("woguyrgoyrwoyuwrghyzgoyu");
+    case 26: return fromProfile("woguyrzgyrzwotuwrzhyrzgoyu");
+    case 27: return fromProfile("wochyrzgoyrwoctuwzghyrzgdtu");
     case 31: return fromProfile("wozguyrzgoyrzwoctuwrzghyrzgoyru");
     default: break;
     }
@@ -256,12 +289,20 @@ FrameworkNotation::FrameworkNotation(const TuningScale &scale, int edo, double r
             std::abs(cents - 1200.) > pitchTolerance) return;
     }
     const bool usePresetPalette = std::ranges::equal(scale.intervals, colorRatios);
+    static const auto justFifths = chromaticJustFifths();
+    const bool useJustFifthsPalette = scale.intervals == justFifths.intervals;
     degrees_.push_back({0., 0, 0, "w", white});
     for (std::size_t i = 0; i + 1 < scale.intervals.size(); ++i) {
         auto degree = ratioDegree(scale.intervals[i]);
         if (!degree) continue;
         const int octaves = int(std::floor((degree->cents + 1e-9) / 1200.));
-        const auto rgb = usePresetPalette ? std::optional{colorScalePalette[i + 1]} : colorRgb(degree->color);
+        if (useJustFifthsPalette) {
+            const auto &color = justFifthsColors()[justFifthsStep(degree->cents)];
+            if (!color.empty()) degree->color = color;
+        }
+        auto rgb = colorRgb(degree->color);
+        if (usePresetPalette) rgb = colorScalePalette[i + 1];
+        if (useJustFifthsPalette) rgb = justFifthsDegreeColors[justFifthsStep(degree->cents)];
         degrees_.push_back({degree->cents - octaves * 1200., degree->diatonic - octaves * 7,
                             degree->semitones - octaves * 12, std::move(degree->color), rgb});
     }
@@ -316,7 +357,7 @@ TuningScale chromaticColorJustScale() {
 
 TuningScale chromaticJustFifths() {
     // Section 5.11: tune the centered extended-Pythagorean fifth chain justly.
-    constexpr int count = 53;
+    constexpr int count = justFifthsCount;
     TuningScale scale{"just", "53-tone just fifths", {}, -900.};
     std::vector<std::pair<double, std::string>> ratios;
     for (int steps = -count / 2; steps < (count + 1) / 2; ++steps) {

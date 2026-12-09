@@ -447,7 +447,7 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
         }
         auditionEngine_.setAuditionOnly(true);
         auditionEngine_.setLoop(false);
-        const bool plugin=source.kind=="clap" || source.kind=="vst3";
+        const bool plugin=isPluginKind(source.kind);
         // Without MIDI input or retained controls, preview the existing
         // receiver directly. Building a private MIDI session opens more SDK instances.
         if(!plugin || midiInput_ || hasPluginInputHistory(source))

@@ -586,11 +586,11 @@ RenderPlan compilePluginSysExPlayback(const Document &d,double sr,const std::set
     data->timeline=compileSysExTimeline(d,sr,[&]{cancel.check();});
     auto channels=independent;
     for(const auto &id:independent){const auto c=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &v){return v.id==id;});
-        if(c==d.channels.end() || (c->kind!="clap" && c->kind!="vst3"))throw std::runtime_error("Invalid independent plugin replay channel");}
+        if(c==d.channels.end() || (!isPluginKind(c->kind)))throw std::runtime_error("Invalid independent plugin replay channel");}
     if(data->timeline.contexts.empty())return compilePlaybackImpl(d,sr,cancel,channels);
     for(const auto &ctx:data->timeline.contexts){
         cancel.check();const auto c=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==ctx.channelId;});
-        if(c==d.channels.end() || (c->kind!="clap" && c->kind!="vst3"))throw std::runtime_error("Instrument does not support project SysEx playback");
+        if(c==d.channels.end() || (!isPluginKind(c->kind)))throw std::runtime_error("Instrument does not support project SysEx playback");
         channels.insert(c->id);data->bindings.push_back({std::size_t(c-d.channels.begin()),midiClipContext(ctx.clipId,ctx.cycle)});
     }
     data->document=std::make_shared<const Document>(d);
@@ -600,7 +600,7 @@ RenderPlan compilePluginSysExPlayback(const Document &d,double sr,const std::set
 RenderPlan compilePluginReplay(const Document &d,double sr,const std::set<std::string> &independent,const PlaybackCancellation &cancel){
     if(auto projected=projectClipPlayback(d))return compilePluginReplay(*projected,sr,independent,cancel);
     for(const auto &id:independent){cancel.check();const auto c=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==id;});
-        if(c==d.channels.end() || (c->kind!="clap" && c->kind!="vst3"))throw std::runtime_error("Invalid independent plugin replay channel");}
+        if(c==d.channels.end() || (!isPluginKind(c->kind)))throw std::runtime_error("Invalid independent plugin replay channel");}
     return hasScheduledSysEx(d)?compilePluginSysExPlayback(d,sr,independent,cancel):compilePlaybackImpl(d,sr,cancel,independent);
 }
 AudioEngine::~AudioEngine() {
@@ -622,7 +622,7 @@ void AudioEngine::stopProcessing() {
 }
 PlaybackPlanUpdate::~PlaybackPlanUpdate(){if(loopPublication)loopPublication->reject();if(programLoop)programLoop->reject();}
 std::uint32_t AudioEngine::programSourceMask()const noexcept{return programSources_?programSources_->mask():0;}
-bool AudioEngine::supportsPluginLoopPublication(std::size_t channel)const noexcept{return programSources_ && channel<preparedChannels_.size() && (preparedChannels_[channel].kind=="clap" || preparedChannels_[channel].kind=="vst3");}
+bool AudioEngine::supportsPluginLoopPublication(std::size_t channel)const noexcept{return programSources_ && channel<preparedChannels_.size() && (isPluginKind(preparedChannels_[channel].kind));}
 void AudioEngine::adoptPlaybackPlan(PlanUpdate &update,std::optional<PlanCursors> replayCursors) noexcept {
     if(update.sf2Restore && update.sf2Restore->state()==Sf2PreparedRestore::State::Complete){
         // Imported tails have new native instances. Publish their current
@@ -781,7 +781,7 @@ void AudioEngine::reclaimPlaybackUpdate(PlanUpdate *update,bool duringPlayback) 
         auto *restartEdits=source.previousQuiesced && source.native && source.native->restartProjectEdits?
             &*source.native->restartProjectEdits:nullptr;
         if(restartEdits && source.previous)clearDirectVst3RestartEditRoute(*source.previous,*restartEdits);
-        if(preparedChannels_[source.channel].kind=="clap" || preparedChannels_[source.channel].kind=="vst3"){
+        if(isPluginKind(preparedChannels_[source.channel].kind)){
             try{
                 RetiredSourceState state{preparedChannels_[source.channel],source.descriptor};
                 // Restart has already captured the old instance at the
@@ -864,11 +864,11 @@ static bool nativeControlChanges(const Document &before,const Document &after,co
         if(x==before.channels.end() || y==after.channels.end())return false;
         if(!sameInstrumentSource(*x,*y)){
             if(allowSourceReplacement && supportsSourceReplay(*x,*y))return true;
-            return allowPluginReplacement && (x->kind=="clap" || x->kind=="vst3") &&
-                (y->kind=="clap" || y->kind=="vst3");
+            return allowPluginReplacement && (isPluginKind(x->kind)) &&
+                (isPluginKind(y->kind));
         }
         return x->kind=="sampler" || x->kind=="sf2" ||
-            ((x->kind=="clap" || x->kind=="vst3") && (e.kind==MidiControlKind::Controller || loopBoundary));
+            ((isPluginKind(x->kind)) && (e.kind==MidiControlKind::Controller || loopBoundary));
     };
     std::vector<MidiControlEvent> x,y;for(const auto &e:a.midiControls)if(!editable(e))x.push_back(e);for(const auto &e:b.midiControls)if(!editable(e))y.push_back(e);return x==y;
 }
@@ -904,7 +904,7 @@ static std::optional<std::uint32_t> loopAutomationChangeMask(const Document &bef
             return true;
         }
         const auto source=std::find_if(before.channels.begin(),before.channels.end(),[&](const auto &c){return c.id==lane.channelId;});
-        if(source==before.channels.end() || (source->kind!="clap" && source->kind!="vst3"))return false;
+        if(source==before.channels.end() || (!isPluginKind(source->kind)))return false;
         const auto channel=std::size_t(source-before.channels.begin());if(channel>=32)return false;
         mask|=std::uint32_t(1)<<channel;return true;
     };
@@ -979,7 +979,7 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
                 if(channel==after.channels.end())return false;
                 if(channel->kind=="sampler" || channel->kind=="sf2")
                     return part.pluginInputStates.empty();
-                if(channel->kind!="clap" && channel->kind!="vst3")return false;
+                if(!isPluginKind(channel->kind))return false;
                 const auto index=std::size_t(channel-after.channels.begin());
                 return !requirePrepared || (index<32 && (preparedPrograms&(std::uint32_t(1)<<index)));
             };
@@ -1101,7 +1101,7 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
     for(std::size_t i=0;i<before.channels.size();++i){const auto &a=before.channels[i],&b=after.channels[i];
         if(a.id!=b.id)return false;
         const bool changed=(restartingSource&(std::uint32_t(1)<<i)) || !sameInstrumentSource(a,b);
-        auto known=[](const Channel &c){return isBuiltinInstrument(c) || c.kind=="clap" || c.kind=="vst3";};
+        auto known=[](const Channel &c){return isBuiltinInstrument(c) || isPluginKind(c.kind);};
         if(changed){
             const bool pluginReplay=native && !isBuiltinInstrument(a) && !isBuiltinInstrument(b);
             const bool sourceReplay=(supportsSourceReplay(a,b) || pluginReplay) && !opaque && !opaqueSources.contains(a.id);
@@ -1132,7 +1132,7 @@ bool onlyTempoMapChanged(const Document &a,const Document &b){
 }
 static bool compatibleLiveLoopRange(const Document &a,const Document &b,bool native){
     const auto supported=[native](const Channel &channel){
-        return isBuiltinInstrument(channel) || (native && (channel.kind=="clap" || channel.kind=="vst3"));
+        return isBuiltinInstrument(channel) || (native && (isPluginKind(channel.kind)));
     };
     if(std::tie(a.loopRange,a.loopStart,a.loopEnd)==std::tie(b.loopRange,b.loopStart,b.loopEnd) ||
        !std::all_of(a.channels.begin(),a.channels.end(),supported))return false;
@@ -1948,7 +1948,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             // Keep the original plugin and cached start/loop state when only
             // future performance controllers affect its scheduled MIDI.
             if(!loopBoundary && !(context.programMask&bit) && context.midi &&
-               (source.kind=="clap" || source.kind=="vst3") && sameInstrumentSource(before.channels[channel],source)){
+               (isPluginKind(source.kind)) && sameInstrumentSource(before.channels[channel],source)){
                 const auto deadline=firstMidiChannelChange(old,next,channel,true);
                 if(deadline>=context.frame && deadline>=next.loopStart &&
                    sameMidiChannelExceptPerformanceControls(old,next,channel)){
@@ -2788,7 +2788,7 @@ PlaybackQueueResult AudioEngine::queueCompiledPlayback(std::unique_ptr<PlaybackP
                 throw std::runtime_error("Native source no longer available for publication");
         }
         for(auto &source:update->sources)if(source.native && !source.instrument)source.instrument=source.native->claim();
-        for(auto &source:update->sources)if(!source.manualMirror && (source.descriptor.kind=="clap" || source.descriptor.kind=="vst3"))
+        for(auto &source:update->sources)if(!source.manualMirror && (isPluginKind(source.descriptor.kind)))
             source.manualMirror=PreparedProgramPosition::manualMirror(source.channel,*source.instrument,sampleRate_);
     };
     if(update->rebuiltLoopProgramMask){
@@ -3087,7 +3087,7 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     std::size_t primeTarget=0;
     if(!offline && !workerExecutable.empty()){
         const auto pluginInstruments=std::count_if(d.channels.begin(),d.channels.end(),
-            [](const auto &channel){return channel.kind=="vst3" || channel.kind=="clap";});
+            [](const auto &channel){return isPluginKind(channel.kind);});
         const bool hasInsert=std::any_of(d.mixer.begin(),d.mixer.end(),[](const auto &bus){
             return std::any_of(bus.effects.begin(),bus.effects.end(),[](const auto &effect){return effect.enabled;});
         });
@@ -3111,7 +3111,7 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
         auto path = overrideFile ? asset : cw::pathFromUtf8(channel.asset);
         if (!overrideFile && path.is_relative())
             path = asset / path;
-        if(channel.kind=="clap" || channel.kind=="vst3")instruments.push_back(createPlugin(channel.id,path,channel.preset,channel.pluginState));
+        if(isPluginKind(channel.kind))instruments.push_back(createPlugin(channel.id,path,channel.preset,channel.pluginState));
         else if (preloadedSf2) instruments.push_back(std::move(preloadedSf2));
         else if(auto prepared=takePreloaded(channel.id))instruments.push_back(std::move(prepared));
         else instruments.push_back(makeBuiltinInstrument(channel,std::filesystem::is_directory(asset)?asset:asset.parent_path(),sampleRate,offline,overrideFile?std::filesystem::absolute(asset):std::filesystem::path{},&d));
@@ -3703,7 +3703,7 @@ bool AudioEngine::requestSourceQuiescence(std::size_t channel){
        !instruments_[channel]->processingSuspendedForRestart())return false;
     if(hasPreparedProgramSource(channel)){
         const auto &kind=preparedChannels_[channel].kind;
-        if(kind!="clap" && kind!="vst3")return false;
+        if(!isPluginKind(kind))return false;
     }else if(!canQuiesceOrdinarySource(channel))return false;
     int idle=-1;
     const auto requestedFrame=capturePosition();
@@ -5352,7 +5352,7 @@ void AudioEngine::captureUnchangedStates(Document &document,const Document &base
         return nullptr;
     };
     for(std::size_t i=0;i<preparedChannels_.size();++i){const auto &source=preparedChannels_[i];
-        if(source.kind!="clap" && source.kind!="vst3")continue;
+        if(!isPluginKind(source.kind))continue;
         auto *current=channel(document,source);const auto *before=channel(baseline,source);
         if(current && before && current->pluginState==before->pluginState){
             if(!stopReleasedNativeRestartSource(i))throw std::runtime_error("VST3 could not stop for state capture");
@@ -5389,7 +5389,7 @@ void AudioEngine::captureStates(Document &d,bool preserveRestartRoutes,const Plu
     std::vector<std::pair<std::size_t,std::string>> capturedSources;
     for (std::size_t i = 0; i < preparedChannels_.size(); ++i) {
         auto &original = preparedChannels_[i];
-        if (original.kind != "clap" && original.kind != "vst3")
+        if (!isPluginKind(original.kind))
             continue;
         for (auto &current : next.channels)
             if (current.id == original.id && sameInstrumentSource(current,original)){
@@ -5551,7 +5551,7 @@ void AudioEngine::prepareDirectVst3RestartOpening(std::uint64_t startFrame) {
 void AudioEngine::prepareInputOrigins() {
     // Capture before chase queues any events on the receiver.
     for(std::size_t i=0;i<instruments_.size();++i)
-        if((preparedChannels_[i].kind=="clap" || preparedChannels_[i].kind=="vst3") && !liveProgramOrigins_[i])
+        if((isPluginKind(preparedChannels_[i].kind)) && !liveProgramOrigins_[i])
             liveProgramOrigins_[i]=capturePluginState(*instruments_[i]);
 }
 void AudioEngine::seek(std::uint64_t frame,unsigned openingFrames,SeekState state) {
@@ -6963,7 +6963,7 @@ void AudioEngine::configureMidiInput(std::size_t channel,const std::array<double
     const auto programs=instruments_[channel]->midiProgramCapabilities();
     const auto controls=instruments_[channel]->midiCCCapabilities();
     const bool rawControllers=std::any_of(controls.channels.begin(),controls.channels.end(),[](const auto &bits){return bits[0] || bits[1];});
-    const bool plugin=descriptor.kind=="clap" || descriptor.kind=="vst3";
+    const bool plugin=isPluginKind(descriptor.kind);
     if(plugin && !liveProgramOrigins_[channel])liveProgramOrigins_[channel]=capturePluginState(*instruments_[channel]);
     if(!primed && plugin && (rawControllers || std::any_of(programs.counts.begin(),programs.counts.end(),[](auto count){return count!=0;}))){
         auto path=sourceOverride_.empty()?cw::pathFromUtf8(descriptor.asset):sourceOverride_;if(path.is_relative())path=sourceRoot_/path;
@@ -6997,7 +6997,7 @@ std::size_t AudioEngine::primePluginInputDeviceHistory(std::size_t channel,std::
     return primePluginInputHistoryImpl(channel,identified.controls,true,identified.inputOrders,deviceSession,std::move(prepared));
 }
 std::size_t AudioEngine::primePluginInputHistoryImpl(std::size_t channel,std::span<const PluginPresetControl> history,bool preserveHistory,std::span<const std::uint64_t> inputOrders,std::uint64_t deviceSession,std::unique_ptr<IInstrument> seed){
-    if(channel>=instruments_.size() || (preparedChannels_[channel].kind!="clap" && preparedChannels_[channel].kind!="vst3"))throw std::invalid_argument("Plugin input history requires a plugin track");
+    if(channel>=instruments_.size() || (!isPluginKind(preparedChannels_[channel].kind)))throw std::invalid_argument("Plugin input history requires a plugin track");
     if(!liveProgramOrigins_[channel])liveProgramOrigins_[channel]=capturePluginState(*instruments_[channel]);
     if(history.empty() && !preserveHistory){liveHistoryAccepted_.clear();return 0;}
     const auto &descriptor=preparedChannels_[channel];auto path=sourceOverride_.empty()?cw::pathFromUtf8(descriptor.asset):sourceOverride_;if(path.is_relative())path=sourceRoot_/path;
@@ -7033,7 +7033,7 @@ PluginInputContinuation AudioEngine::capturePluginInputContinuation(std::size_t 
     return livePrograms_->captureContinuation();
 }
 void AudioEngine::primePluginInputContinuation(std::size_t channel,const PluginInputContinuation &snapshot){
-    if(channel>=instruments_.size() || (preparedChannels_[channel].kind!="clap" && preparedChannels_[channel].kind!="vst3"))throw std::invalid_argument("Plugin input continuation requires a plugin track");
+    if(channel>=instruments_.size() || (!isPluginKind(preparedChannels_[channel].kind)))throw std::invalid_argument("Plugin input continuation requires a plugin track");
     (void)planPluginInputContinuation(snapshot);
     const auto &descriptor=preparedChannels_[channel];auto path=sourceOverride_.empty()?cw::pathFromUtf8(descriptor.asset):sourceOverride_;if(path.is_relative())path=sourceRoot_/path;
     auto seed=sourceWorkerExecutable_.empty()?makePlugin(path,sampleRate_,descriptor.preset,snapshot.origin):makeRemotePlugin(sourceWorkerExecutable_,path,sampleRate_,descriptor.preset,snapshot.origin,sourceBridgeFrames_);
@@ -9256,7 +9256,7 @@ bool exportWav(const Document &d, const std::filesystem::path &sf2,
             if(bus.delayEnabled)silenceSeconds=std::max(silenceSeconds,bus.delayMs/1000.+.05);
             if(std::any_of(bus.effects.begin(),bus.effects.end(),[](const auto &effect){return effect.enabled;}))silenceSeconds=std::max(silenceSeconds,3.);
         }
-        for(const auto &channel:d.channels)if(channel.kind=="vst3" || channel.kind=="clap")silenceSeconds=std::max(silenceSeconds,3.);
+        for(const auto &channel:d.channels)if(isPluginKind(channel.kind))silenceSeconds=std::max(silenceSeconds,3.);
     }
     // Conservatively sum declarations: serial effect tails can accumulate. This
     // also overestimates parallel branches, but never shortens a declared tail.

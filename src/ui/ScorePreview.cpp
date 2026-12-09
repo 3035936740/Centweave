@@ -212,8 +212,8 @@ std::uint64_t chordOccurrence(std::string_view placement, std::string_view chann
     return (hash ^ repeat) * 1099511628211ull;
 }
 
-ScoreChord microScoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
-        const ScorePreviewSettings &look, double seconds, ScoreChordCache &cache, const ChordAnnotations &annotations) {
+std::vector<ChordVoice> soundingChordVoices(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
+                                          const ScorePreviewSettings &look, double seconds) {
     const double beat = scene.tempo.beatAt(std::max(0.,seconds));
     const auto &score = *scene.score;
     const auto *reference = referenceAutomation(score);
@@ -231,6 +231,74 @@ ScoreChord microScoreChordAt(const ScorePreviewScene &scene, const ScorePreviewL
         const auto index = next == lane.changes.begin() ? lane.initial : std::prev(next)->second;
         voices.push_back({cents,base,&scene.microTunings[index],bar.occurrence,referenceCents});
     });
+    return voices;
+}
+
+ScoreChord pitchCollectionAt(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
+                             const ScorePreviewSettings &look, double seconds) {
+    auto voices = soundingChordVoices(scene,layers,look,seconds);
+    std::ranges::stable_sort(voices,{},&ChordVoice::cents);
+
+    struct Collection {
+        const ChordTuning *tuning;
+        std::vector<std::string> pitches;
+    };
+    std::vector<Collection> collections;
+    for (const auto &voice : voices) {
+        const auto &tuning = *voice.tuning;
+        const double pitch = voice.cents - voice.globalCents;
+        std::string label;
+        if (look.pitchCollectionFormat == CollectionNoteCents) {
+            const double semitones = voice.cents / 100.;
+            const int nearest = int(std::floor(semitones + .5 - 1e-10));
+            label = pitchClassName(69 + nearest,look.flatPitchNames);
+            const double offset = voice.cents - 100. * nearest;
+            if (std::abs(offset) >= .005) {
+                char suffix[24];
+                std::snprintf(suffix,sizeof(suffix),"%+.2fc",offset);
+                label += suffix;
+            }
+        } else if (look.pitchCollectionFormat == CollectionScaleDegree) {
+            const auto point = tuning.nearest(pitch);
+            if (point && (!tuning.scale.keyboardMapping || std::abs(pitch-point->cents) < .02)) {
+                label = formatChordDegree(point->degree);
+                const double offset = pitch - point->cents;
+                if (std::abs(offset) >= .005) label += '(' + chordCents(offset,true) + ')';
+            }
+        }
+        if (label.empty()) {
+            char frequency[48];
+            std::snprintf(frequency,sizeof(frequency),"%.2f Hz",scene.score->referenceHz * std::exp2(voice.cents/1200.));
+            label = frequency;
+        }
+
+        auto group = std::ranges::find(collections,voice.tuning,&Collection::tuning);
+        if (group == collections.end()) {
+            collections.push_back({voice.tuning,{std::move(label)}});
+        } else if (std::ranges::find(group->pitches,label) == group->pitches.end()) {
+            group->pitches.push_back(std::move(label));
+        }
+    }
+
+    ScoreChord display{"", "", ""};
+    for (const auto &collection : collections) {
+        if (!display.symbol.empty()) display.symbol += "  |  ";
+        if (collections.size() > 1) {
+            const int edo = collection.tuning->edo;
+            display.symbol += (edo ? std::to_string(edo) + "-EDO" : collection.tuning->label) + ": ";
+        }
+        for (std::size_t i = 0; i < collection.pitches.size(); ++i) {
+            if (i) display.symbol += ", ";
+            display.symbol += collection.pitches[i];
+        }
+    }
+    if (collections.size() == 1) display.tuning = collections.front().tuning->label;
+    return display;
+}
+
+ScoreChord microScoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
+        const ScorePreviewSettings &look, double seconds, ScoreChordCache &cache, const ChordAnnotations &annotations) {
+    auto voices = soundingChordVoices(scene,layers,look,seconds);
     if (voices != cache.voices || cache.tolerance != look.chordTolerance || cache.flats != look.flatPitchNames ||
         cache.namingEdo != look.chordNamingEdo) {
         cache.voices = voices;
@@ -1311,10 +1379,12 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
     }
     if (look.showChords && audioSeconds >= 0) {
         ScoreChordCache scratch;
-        const auto chord = look.chordMode == MicrotonalChordMode ?
-            microScoreChordAt(scene,layers,look,seconds,chordCache ? *chordCache : scratch,
-                              annotations ? *annotations : scene.score->chordAnnotations) :
-            scoreChordAt(scene, layers, look, seconds);
+        const bool pitchCollection = look.chordMode == PitchCollectionMode;
+        const auto chord = pitchCollection ? pitchCollectionAt(scene,layers,look,seconds) :
+            look.chordMode == MicrotonalChordMode ?
+                microScoreChordAt(scene,layers,look,seconds,chordCache ? *chordCache : scratch,
+                                  annotations ? *annotations : scene.score->chordAnnotations) :
+                scoreChordAt(scene,layers,look,seconds);
         const int size = std::clamp(int(look.chordSize * unit), 9, 165);
         const int small = std::max(8, size * 3 / 5);
         const int alternateSize = std::max(8, size * 7 / 10);
@@ -1322,7 +1392,8 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
         const auto align = overlayAlign(look.chordPosition);
         const float subline = float(small) * 1.3f;
         const float alternateLine = chord.alternatives.empty() ? 0.f : float(alternateSize) * 1.22f;
-        auto area = overlayArea(look.chordPosition, line + alternateLine + subline * 2);
+        const float infoHeight = pitchCollection ? (chord.tuning.empty() ? 0.f : subline) : subline * 2;
+        auto area = overlayArea(look.chordPosition, line + alternateLine + infoHeight);
         if (look.showTitle && !look.title.empty() && look.titlePosition == look.chordPosition) {
             const float titleHeight = float(std::clamp(int(look.titleSize * unit), 9, 165)) * 1.28f;
             const float gap = 4 * unit;
@@ -1337,7 +1408,7 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
             return preferred;
         };
         int symbolSize = size;
-        const bool traditional = look.chordMode != MicrotonalChordMode;
+        const bool traditional = look.chordMode == TraditionalChordMode;
         if (!traditional) {
             auto runs = chordTextRuns(chord.symbol);
             symbolSize = fitSize(runs,size,symbolArea.w);
@@ -1376,10 +1447,12 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
             drawChordText(dl,face,alternativesArea,std::move(runs),withAlpha(color,.78f),fittedSize,align);
         }
         const auto infoArea = area.cutTop(line + alternateLine);
-        drawChordText(dl,face,infoArea.takeTop(subline),chordTextRuns(chord.notes,true),
-                      withAlpha(color,.85f),small,align);
+        if (!pitchCollection)
+            drawChordText(dl,face,infoArea.takeTop(subline),chordTextRuns(chord.notes,true),
+                          withAlpha(color,.85f),small,align);
         if (!chord.tuning.empty())
-            dl.textIn(face, infoArea.cutTop(subline), "Tuning: " + chord.tuning, withAlpha(color, .7f), small, align);
+            dl.textIn(face, pitchCollection ? infoArea : infoArea.cutTop(subline),
+                      "Tuning: " + chord.tuning, withAlpha(color,.7f), small, align);
     }
     dl.popClip();
 }

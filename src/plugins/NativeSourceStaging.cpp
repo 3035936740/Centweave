@@ -16,7 +16,7 @@ void PreparedPluginSource::detach(IInstrument *source) noexcept {if(active==sour
 NativeSourceStaging::~NativeSourceStaging(){close();}
 std::shared_ptr<PreparedPluginSource> NativeSourceStaging::request(const Channel &c,const std::filesystem::path &root,double rate,bool offline,const std::filesystem::path &worker,std::uint32_t bridgeFrames){
     if(std::this_thread::get_id()!=owner_)throw std::logic_error("Native source request requires GUI owner");
-    if(c.kind!="clap" && c.kind!="vst3")throw std::invalid_argument("Not a native plugin source");
+    if(!isPluginKind(c.kind))throw std::invalid_argument("Not a native plugin source");
     for(const auto &source:sources_)if(!source->claimed && source->phase.load()!=PreparedPluginSource::Phase::Failed && source->phase.load()!=PreparedPluginSource::Phase::Canceled && source->descriptor.id==c.id && sameInstrumentSource(source->descriptor,c) && source->root==root && source->worker==worker && source->rate==rate && source->offline==offline && source->bridgeFrames==bridgeFrames)return source;
     if(sources_.size()>=64)throw std::runtime_error("Native source preparation queue full");
     auto source=std::make_shared<PreparedPluginSource>();source->descriptor=c;source->root=root;source->worker=worker;source->rate=rate;source->offline=offline;source->bridgeFrames=bridgeFrames;source->afterPump=pumps_+1;sources_.push_back(source);return source;

@@ -29,7 +29,7 @@ public:
     PluginInputSessionCache(const PluginInputSessionCache &)=delete;
     Stored put(const Channel &c,const std::filesystem::path &root,PluginInputContinuation input){
         check();(void)planPluginInputContinuation(input);
-        if((c.kind!="clap" && c.kind!="vst3") || c.id.empty() || c.asset.empty() || c.asset.size()>32768 || c.preset<0 || input.origin.size()>16*1024*1024 || !input.deviceSession || input.collapsedDevicePrefix)
+        if((!isPluginKind(c.kind)) || c.id.empty() || c.asset.empty() || c.asset.size()>32768 || c.preset<0 || input.origin.size()>16*1024*1024 || !input.deviceSession || input.collapsedDevicePrefix)
             throw std::invalid_argument("Plugin input cache requires an identified source history");
         std::vector<PluginInputDeviceControl> observed=input.rejectedDeviceControls;
         for(std::size_t i=input.inheritedControls;i<input.controls.size();++i)if(!std::holds_alternative<PluginPresetParameter>(input.controls[i]))observed.push_back({input.inputOrders.empty()?0:input.inputOrders[i],input.controls[i]});

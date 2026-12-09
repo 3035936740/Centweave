@@ -111,7 +111,7 @@ void AppShell::resourcePanel(){
             if(!selected.error.empty())f->text(selected.error,t.red);
             if(f->textField("##replacement-path",resourceReplacement_,L("Replacement path")))resourcePlans_.clear();
             auto choose=[this](const std::filesystem::path &path){if(!path.empty()){resourceReplacement_=pathToUtf8(path);resourcePlans_.clear();}};
-            const bool plugin=selected.kind=="vst3" || selected.kind=="clap";
+            const bool plugin=isPluginKind(selected.kind);
             if(f->button(L("Choose replacement...")))requestFile(plugin?FileDialogKind::PluginFile:FileDialogKind::AudioFile,choose);
             if(selected.kind=="vst3"){f->sameLine();if(f->button(L("Choose bundle folder...")))requestFile(FileDialogKind::Folder,choose);}
             f->sameLine();

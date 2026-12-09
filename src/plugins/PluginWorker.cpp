@@ -73,6 +73,7 @@ DWORD waitControlHandles(const HANDLE *handles,DWORD count,DWORD timeout){
     }
 }
 }
+#ifndef CW_VST2_X86_WORKER
 struct PluginWorkerAudioClient::Impl {
     using Clock=std::chrono::steady_clock;
     struct PreparedLoad {
@@ -350,9 +351,14 @@ void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &p
                                                   std::string *inputOrigin){
     const auto extension=lowerExtension(plugin);
     require(impl_ && !impl_->preparedLoad && !impl_->pending && !impl_->failed &&
-            (extension==L".clap" || extension==L".vst3") &&
+            !pluginFileKind(plugin).empty() &&
             index>=0 && std::isfinite(rate) && rate>=8000 && rate<=384000,"Invalid prepared plugin worker configuration");
     require(!cancel.load(std::memory_order_acquire),"Plugin loading cancelled");
+    if(const auto target=pluginWorkerExecutableFor(executable_,plugin);target!=executable_){
+        impl_=std::make_unique<Impl>();
+        executable_=target;
+        impl_->launch(executable_);
+    }
     PluginWorkerAudioClient client(std::move(impl_));
     auto &p=*client.impl_;
     const auto requested=Impl::Clock::now();
@@ -426,24 +432,25 @@ PluginWorkerAudioClient::PluginWorkerAudioClient(std::unique_ptr<Impl> impl) noe
 PluginWorkerAudioClient::PluginWorkerAudioClient(const std::filesystem::path &executable,const std::filesystem::path &plugin,double rate,int index,std::uint32_t timeoutMs,const std::string &initialState,Standby *standby){
     require(timeoutMs>=10 && timeoutMs<=60000 && index>=0 && std::isfinite(rate) && rate>=8000 && rate<=384000,
         "Invalid worker client configuration");
+    const auto workerExecutable=pluginWorkerExecutableFor(executable,plugin);
     const bool loaded=standby && standby->impl_ && standby->impl_->preparedLoad;
     bool initialized=false;
     if(loaded){
         const auto &load=*standby->impl_->preparedLoad;
         initialized=load.initialized;
-        require(executable==standby->executable_ && plugin==load.plugin && rate==load.rate &&
+        require(workerExecutable==standby->executable_ && plugin==load.plugin && rate==load.rate &&
                 index==load.index && initialState==load.state,"Prepared worker load does not match the requested plugin");
         if(initialized)require(load.result==Result::Ready && !standby->impl_->preparing,"Prepared plugin worker is not ready");
         else require(standby->pollVst3Load()==Result::Ready,"Prepared VST3 worker is not ready");
     }
-    if(standby && standby->executable_==executable && standby->impl_ &&
+    if(standby && standby->executable_==workerExecutable && standby->impl_ &&
        WaitForSingleObject(standby->impl_->process.value,0)==WAIT_TIMEOUT){
         impl_=std::move(standby->impl_);
         if(!initialized)impl_->startup.launchMs=0; // Process creation was outside the handoff.
     }
     if(!impl_){
         if(loaded)throwStartupExit(standby->impl_->process.value);
-        impl_=std::make_unique<Impl>();impl_->launch(executable);
+        impl_=std::make_unique<Impl>();impl_->launch(workerExecutable);
     }
     // Empty processes have no plugin state, window or host control owner.
     auto &p=*impl_;p.owner=std::this_thread::get_id();p.timeoutMs=timeoutMs;
@@ -1067,6 +1074,7 @@ void probePluginWorkerOrphan(const std::filesystem::path &executable,const std::
     require(WaitForSingleObject(worker.value,5000)==WAIT_OBJECT_0,"Hung worker survived parent exit");DWORD code=0;GetExitCodeProcess(worker.value,&code);require(code==0x43575044u,"Worker supervisor exit code missing");
     std::cout<<"Hung worker parent-death supervisor PASS\n";
 }
+#endif
 int runPluginWorker(const std::filesystem::path &name){
     // Workers start before SDL video initialization. Use the same DPI mode as
     // the main window before COM or a plugin can create native windows.
@@ -1206,6 +1214,7 @@ int runPluginWorker(const std::filesystem::path &name){
     auto observeRestart=[&]{
         if(!plugin->takeRestartRequest())return false;
         stoppedMetadataNeedsPublication=false;
+#ifndef CW_VST2_X86_WORKER
         if(!restartPending && canRenderDeferredClapRestart(*plugin)){
             if(!deferredRestartReported){
                 deferredRestartReported=true;
@@ -1213,6 +1222,7 @@ int runPluginWorker(const std::filesystem::path &name){
             }
             return false;
         }
+#endif
         restartPending=true;
         return true;
     };
@@ -1646,7 +1656,9 @@ int runPluginWorker(const std::filesystem::path &name){
             }
             else if(wire.command==worker::enableDeferredClapRestart){
                 require(plugin && !uploading && !stateFault && !restartPending,"Worker deferred restart policy unavailable");
+#ifndef CW_VST2_X86_WORKER
                 allowDeferredClapRestart(*plugin);
+#endif
             }
             else if(wire.command==worker::deferEditorParameter){
                 require(plugin && !uploading && !stateFault,"Worker editor parameter unavailable");
@@ -1669,6 +1681,7 @@ int runPluginWorker(const std::filesystem::path &name){
         MemoryBarrier();SetEvent(response.value);
     }
 }
+#ifndef CW_VST2_X86_WORKER
 void probePluginWorker(const std::filesystem::path &executable,const std::filesystem::path &plugin,bool expectCrash,bool verifyParameters,bool verifyState){
     const auto key=L"Local\\CentweaveWorker-"+pathFromUtf8(newId()).wstring();
     Handle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Wire),key.c_str()));require(mapping.value,"Worker probe mapping failed");
@@ -1771,4 +1784,5 @@ void probePluginWorkerExpressionBurst(const std::filesystem::path &exe,const std
     require(voices==128 && std::any_of(audio.begin(),audio.end(),[](float x){return std::abs(x)>1e-5f;}),"Expression burst lost voices or audio");
     client.stopRemoteProcessing();std::cout<<"Remote expression burst PASS: 384 logical events, 128 active notes, finite nonzero audio\n";
 }
+#endif
 }

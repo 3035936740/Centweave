@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.26)
-project(Centweave VERSION 0.5.0 LANGUAGES C CXX)
+project(Centweave VERSION 1.0.0 LANGUAGES C CXX)
+set(CW_APP_VERSION "${PROJECT_VERSION}a")
 include(cmake/DetectMsvcPrefix.cmake)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -144,6 +145,10 @@ endif()
 add_library(centweave_core STATIC src/project/AudioMastering.cpp src/plugins/NativeSourceStaging.cpp src/instruments/BuiltinFactory.cpp src/analysis/SpectralMask.cpp src/analysis/Spectrum.cpp src/analysis/HarmonicAnalysis.cpp src/analysis/SpectralTracking.cpp src/analysis/SpectralResynthesis.cpp src/plugins/RemoteInstrument.cpp src/plugins/PluginRenderPipeline.cpp src/plugins/PluginHost.cpp src/plugins/ClapHost.cpp src/plugins/Vst3Host.cpp third_party/sources/vst3/pluginterfaces/base/funknown.cpp third_party/sources/vst3/pluginterfaces/base/coreiids.cpp src/mixer/BusEffects.cpp src/project/Export.cpp reuse/lovely_dsp/adapted/SynthEngine.cpp src/core/Tuning.cpp src/core/Model.cpp src/core/AssetLibrary.cpp src/core/Localization.cpp src/core/LanguagePack.cpp src/project/ProjectIO.cpp src/project/ProjectResources.cpp src/project/ResourceRelink.cpp src/engine/AudioEngine.cpp src/engine/PlaybackCompiler.cpp src/engine/LatencyProfile.cpp src/engine/LatencyCalibration.cpp src/engine/AudioInputBridge.cpp src/engine/AudioRecorder.cpp src/engine/RecordingRecovery.cpp src/platform/Process.cpp src/instruments/sf2/Sf2Instrument.cpp src/instruments/sampler/SampleAsset.cpp src/instruments/sampler/StreamedSample.cpp src/instruments/sampler/SamplerInstrument.cpp src/instruments/sampler/SincVoice.cpp ${CW_PLATFORM_CORE_SOURCES})
 target_include_directories(centweave_core PUBLIC src "${DEPS}/json/include")
 target_sources(centweave_core PRIVATE src/core/FrameworkNotation.cpp)
+target_sources(centweave_core PRIVATE src/core/ExternalTuning.cpp src/core/ScaleBuilder.cpp src/core/WorkshopPresets.cpp)
+target_sources(centweave_core PRIVATE src/core/PianoNoteTools.cpp)
+target_sources(centweave_core PRIVATE src/plugins/Vst2Host.cpp)
+set_property(SOURCE src/plugins/Vst2Host.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/reuse/openmpt_vst2")
 target_sources(centweave_core PRIVATE src/analysis/ChordDictionary.cpp src/analysis/ChordNotation.cpp src/analysis/MicrotonalChords.cpp)
 target_sources(centweave_core PRIVATE src/project/MidiTuning.cpp)
 target_sources(centweave_core PRIVATE src/core/AdditiveSettings.cpp src/instruments/additive/AdditiveInstrument.cpp)
@@ -196,7 +201,10 @@ endif()
 
 set(CW_UI_SOURCES src/ui/AudioCompPanel.cpp src/ui/AppShell.cpp src/ui/Workspace.cpp src/ui/ChannelRack.cpp src/ui/PluginPanel.cpp src/ui/PianoRoll.cpp src/ui/TuningPanel.cpp src/ui/QuantizePanel.cpp src/ui/PlaylistPanel.cpp src/ui/ArrangementColor.cpp src/ui/PlaylistSlice.cpp src/ui/MixerPanel.cpp src/ui/BuiltinEffectsPanel.cpp src/ui/AssetBrowser.cpp src/ui/AutomationPanel.cpp src/ui/TempoPanel.cpp src/ui/TimelineMarkers.cpp src/ui/AudioSettingsPanel.cpp src/ui/LatencyCalibrationPanel.cpp src/ui/InputMonitoringPanel.cpp src/ui/RecordingPanel.cpp src/ui/RecordingRecoveryPanel.cpp src/ui/ResourcePanel.cpp src/ui/ExportMasteringPanel.cpp src/ui/SpectrumPanel.cpp src/ui/SpectralRegionPanel.cpp src/ui/SpectralMaskPanel.cpp src/ui/ExpressionEditor.cpp src/ui/MidiPanel.cpp src/ui/MidiImportPanel.cpp src/ui/MidiRecordingPanel.cpp src/ui/MidiEventPanel.cpp src/ui/PluginAutomationRecording.cpp src/ui/PlaybackUpdates.cpp src/ui/TuningImport.cpp src/ui/FileDialog.cpp src/ui/Form.cpp)
 add_executable(Centweave src/app/Main.cpp src/app/UiTests.cpp src/app/PresentationProbe.cpp ${CW_UI_SOURCES} src/platform/MiniaudioBackend.cpp ${CW_PLATFORM_APP_SOURCES})
-target_compile_definitions(Centweave PRIVATE "CW_APP_VERSION=\"${PROJECT_VERSION}\"")
+target_sources(Centweave PRIVATE src/ui/PianoToolsPanel.cpp)
+target_sources(Centweave PRIVATE src/ui/TuningBuildControls.cpp)
+target_compile_definitions(Centweave PRIVATE "CW_APP_VERSION=\"${CW_APP_VERSION}\"")
+target_sources(Centweave PRIVATE src/platform/ReleaseCheck.cpp)
 target_sources(Centweave PRIVATE src/ui/StorageSettings.cpp src/ui/LanguageSettings.cpp src/ui/ThemePack.cpp src/ui/ThemeSettings.cpp src/ui/PresetPanel.cpp)
 target_sources(Centweave PRIVATE src/ui/TempoTools.cpp)
 include(cmake/ScoreVideoCodecs.cmake)
@@ -259,6 +267,32 @@ set_property(SOURCE src/ui/PluginPanel.cpp APPEND PROPERTY COMPILE_DEFINITIONS
  "CW_FACTORY_PLUGIN_PLATFORM=\"${CW_FACTORY_PLUGIN_PLATFORM}\"")
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+if(CW_FACTORY_PLUGIN_PLATFORM STREQUAL "windows-x64" AND MSVC)
+ include(ExternalProject)
+ set(CW_VST2_WORKER_BUILD "${CMAKE_BINARY_DIR}/vst2-x86")
+ set(CW_VST2_WORKER "${CW_VST2_WORKER_BUILD}/Release/CentweaveVST2-x86.exe")
+ set(CW_VST2_WINDOW_GUARD "${CW_VST2_WORKER_BUILD}/Release/centweave_window_guard-x86.dll")
+ string(REGEX MATCH "^[0-9.]+" cw_vst2_windows_sdk "$ENV{WindowsSDKVersion}")
+ set(cw_vst2_platform Win32)
+ if(cw_vst2_windows_sdk)
+  string(APPEND cw_vst2_platform ",version=${cw_vst2_windows_sdk}")
+ endif()
+ ExternalProject_Add(centweave_vst2_x86_build
+  SOURCE_DIR "${CMAKE_SOURCE_DIR}/cmake/vst2-x86"
+  BINARY_DIR "${CW_VST2_WORKER_BUILD}"
+  CMAKE_GENERATOR "Visual Studio 17 2022"
+  CMAKE_GENERATOR_PLATFORM "${cw_vst2_platform}"
+  BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --config Release --parallel 4
+  BUILD_ALWAYS TRUE BUILD_BYPRODUCTS "${CW_VST2_WORKER}" "${CW_VST2_WINDOW_GUARD}"
+  INSTALL_COMMAND "")
+ add_custom_target(centweave_vst2_runtime
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CENTWEAVE_RUNTIME_DIR}"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CW_VST2_WORKER}" "${CENTWEAVE_RUNTIME_DIR}/CentweaveVST2-x86.exe"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CW_VST2_WINDOW_GUARD}" "${CENTWEAVE_RUNTIME_DIR}/centweave_window_guard-x86.dll"
+  DEPENDS centweave_vst2_x86_build VERBATIM)
+ add_dependencies(Centweave centweave_vst2_runtime)
+ install(PROGRAMS "${CW_VST2_WORKER}" "${CW_VST2_WINDOW_GUARD}" DESTINATION . COMPONENT CentweaveRuntime)
+endif()
 set(CW_RUNTIME_LIBRARIES $<TARGET_FILE:libfluidsynth> $<TARGET_FILE:sndfile>)
 set(CW_RUNTIME_GUIDES)
 foreach(guide CUSTOMIZATION_PACKS.md WORKSPACE_EXTENSIONS.md)

@@ -4,6 +4,7 @@
 #include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
 #include "project/ProjectIO.h"
+#include "core/ScaleAppearance.h"
 #include "project/InstrumentKeyLabelIO.h"
 #include "core/PatternEdit.h"
 #include <unordered_map>
@@ -21,6 +22,70 @@
 #endif
 namespace cw {
 using nlohmann::json;
+namespace {
+json scaleAppearanceData(const ScaleAppearance &a) {
+    auto rows=json::array();
+    for (const auto &[id, style] : a.degrees)
+        rows.push_back({{"id",id},{"degreeName",style.degreeName},{"noteName",style.noteName},
+                        {"background",style.background},{"noteColor",style.noteColor}});
+    return {{"frameworkBackground",a.frameworkBackground},{"frameworkDegrees",a.frameworkDegrees},
+            {"frameworkNotes",a.frameworkNotes},{"degrees",std::move(rows)},
+            {"backgroundEnabled",a.backgroundEnabled},{"degreesEnabled",a.degreesEnabled},
+            {"noteColorsEnabled",a.noteColorsEnabled}};
+}
+
+ScaleAppearance readScaleAppearance(const json &data) {
+    ScaleAppearance result;
+    result.frameworkBackground=data.value("frameworkBackground",false);
+    result.frameworkDegrees=data.value("frameworkDegrees",false);
+    result.frameworkNotes=data.value("frameworkNotes",false);
+    result.backgroundEnabled=data.value("backgroundEnabled",true);
+    result.degreesEnabled=data.value("degreesEnabled",true);
+    result.noteColorsEnabled=data.value("noteColorsEnabled",true);
+    const auto &rows=data.at("degrees");
+    if (!rows.is_array() || rows.size()>maxTuningDegrees) throw std::invalid_argument("Invalid scale appearance preset.");
+    for (const auto &row : rows) {
+        const auto id=row.at("id").get<int>();
+        if (!result.degrees.emplace(id,ScaleDegreeAppearance{row.value("degreeName",""),row.value("noteName",""),
+                                             row.value("background",""),row.value("noteColor","")}).second)
+            throw std::invalid_argument("Invalid scale appearance preset.");
+    }
+    return result;
+}
+}
+
+void saveScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &grid,const ScaleAppearance &appearance) {
+    validateScaleAppearance(appearance,grid);
+    const AppearancePitchGrid layout(grid,440.);
+    savePresetData({{"format","Centweave preset"},{"version",1},{"target","scale-appearance"},
+                    {"project",{{"mapped",layout.mapped()},{"keys",layout.keys()},
+                                {"positions",layout.positions()},{"appearance",scaleAppearanceData(appearance)}}}},path);
+}
+
+ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &grid) {
+    std::error_code error;
+    const auto status=std::filesystem::status(path,error);
+    if (error==std::errc::no_such_file_or_directory || status.type()==std::filesystem::file_type::not_found)
+        throw std::invalid_argument("The selected scale appearance preset file does not exist.");
+    if (error || !std::filesystem::is_regular_file(status))
+        throw std::runtime_error("Cannot read the scale appearance preset.");
+    json preset;
+    try {preset=loadPresetData(path);}
+    catch (const std::filesystem::filesystem_error &) {
+        throw std::runtime_error("Cannot read the scale appearance preset.");
+    }
+    if (preset.at("target")!="scale-appearance") throw std::invalid_argument("Invalid scale appearance preset.");
+    const auto &data=preset.at("project");
+    const AppearancePitchGrid layout(grid,440.);
+    if (data.at("mapped")!=layout.mapped() || data.at("keys")!=json(layout.keys()))
+        throw std::invalid_argument("This preset uses a different pitch grid.");
+    const auto positions=data.at("positions").get<std::vector<double>>();
+    if (!std::ranges::equal(positions,layout.positions(),[](double a,double b){return std::abs(a-b)<.001;}))
+        throw std::invalid_argument("This preset uses a different pitch grid.");
+    auto appearance=readScaleAppearance(data.at("appearance"));
+    validateScaleAppearance(appearance,grid);
+    return appearance;
+}
 namespace {
 constexpr auto keyLabelFileKind = "centweave.instrument-key-labels";
 constexpr int keyLabelFileVersion = 2;
@@ -150,6 +215,7 @@ static Beat readBeat(const json &j) {
 static json scaleJson(const TuningScale &scale) {
     json result = {{"mode", scale.mode}, {"name", scale.name}, {"intervals", scale.intervals},
                    {"rootCents", scale.rootCents}};
+    if (scale.equalRows)result["equalRows"]=true;
     if (scale.keyboardMapping) {
         const auto &m = *scale.keyboardMapping;
         json degrees = json::array();
@@ -165,6 +231,7 @@ static json scaleJson(const TuningScale &scale) {
 static TuningScale readScale(const json &scale, bool allowKeyboardMapping) {
     TuningScale result{scale.at("mode"), scale.at("name"), scale.at("intervals").get<std::vector<std::string>>(),
                        scale.at("rootCents")};
+    result.equalRows=scale.value("equalRows",false);
     if (allowKeyboardMapping && scale.contains("keyboardMapping")) {
         const auto &v = scale.at("keyboardMapping");
         for (auto field : {"size", "firstKey", "lastKey", "middleKey", "referenceKey", "formalOctave"})
@@ -196,10 +263,10 @@ static PatternPitchGrid readPitchGrid(const json &grid, bool allowKeyboardMappin
     const auto &edo = grid.at("edo");
     const auto &scale = grid.at("scale");
     const auto &intervals = scale.at("intervals");
-    if (!edo.is_number_integer() || edo < 1 || edo > 4096 ||
-        !intervals.is_array() || intervals.size() > 4096 ||
+    if (!edo.is_number_integer() || edo < 1 || edo > maxTuningDegrees ||
+        !intervals.is_array() || intervals.size() > maxTuningDegrees ||
         (!allowKeyboardMapping && scale.contains("keyboardMapping")))
-        throw std::runtime_error(allowKeyboardMapping ? "Invalid scale marker pitch grid" : "Invalid pattern pitch grid");
+        throw std::runtime_error("Invalid saved pitch grid");
     return {readScale(scale, allowKeyboardMapping), edo.get<int>()};
 }
 static constexpr int noteStyleProjectVersion=51;
@@ -652,6 +719,11 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             saved["scaleGrid"] = {{"scale", scaleJson(m.scaleGrid->scale)}, {"edo", m.scaleGrid->edo}};
             if (!m.scaleSpelling.empty()) saved["scaleSpelling"] = m.scaleSpelling;
             if (!m.scaleTemperament.empty()) saved["scaleTemperament"] = m.scaleTemperament;
+            if (hasScaleAppearance(m.appearance)) saved["scaleAppearance"] = scaleAppearanceData(m.appearance);
+            if (m.equalRows)saved["equalRows"]=true;
+            if (const auto &source=m.scaleBuildSource)
+                saved["scaleBuildSource"]={{"method",source->method},{"preset",source->preset},
+                    {"inputs",source->inputs},{"usePresetRoot",source->usePresetRoot}};
         }
         j["markers"].push_back(std::move(saved));
     }
@@ -979,7 +1051,7 @@ Document parseProjectData(json j) {
         if (x.contains("pitchGrid")) {
             if (version < 50)
                 throw std::runtime_error("Pattern pitch grids require project format 50");
-            p.pitchGrid = readPitchGrid(x.at("pitchGrid"), false);
+            p.pitchGrid = readPitchGrid(x.at("pitchGrid"), true);
             p.pitchGrid->allowMarkerSnap = readSnapFlag(x.at("pitchGrid"), "allowMarkerSnap");
         }
         if(x.contains("pluginInputStates")){
@@ -1172,7 +1244,8 @@ Document parseProjectData(json j) {
             if (m.type == "scale" || !std::has_single_bit(unsigned(m.denominator)) ||
                 x.contains("patternId") || x.contains("channelId") || x.contains("scaleId") ||
                 x.contains("scaleRoot") || x.contains("scaleRootOffsetCents") ||
-                x.contains("scaleFold") || x.contains("scaleGrid") || x.contains("scaleSpelling"))
+                x.contains("scaleFold") || x.contains("scaleGrid") || x.contains("scaleSpelling") ||
+                x.contains("scaleAppearance") || x.contains("scaleBuildSource") || x.value("equalRows",false))
                 throw std::runtime_error("Scoped, scale and fractional meter markers require project format 52");
         } else {
             m.patternId = x.value("patternId", std::string{});
@@ -1182,6 +1255,12 @@ Document parseProjectData(json j) {
             m.scaleRootOffsetCents = x.value("scaleRootOffsetCents", 0.);
             m.scaleFold = x.value("scaleFold", false);
             if (x.contains("scaleGrid")) m.scaleGrid = readPitchGrid(x.at("scaleGrid"), true);
+            if (x.contains("scaleAppearance")) m.appearance = readScaleAppearance(x.at("scaleAppearance"));
+            m.equalRows=x.value("equalRows",false);
+            if (const auto source=x.find("scaleBuildSource");source!=x.end())
+                m.scaleBuildSource=ScaleBuildSource{source->at("method").get<std::string>(),
+                    source->at("preset").get<std::string>(),source->at("inputs").get<std::vector<std::string>>(),
+                    source->value("usePresetRoot",false)};
             m.scaleSpelling = x.value("scaleSpelling", std::string{});
         }
         d.markers.push_back(std::move(m));

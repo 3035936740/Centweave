@@ -4,6 +4,7 @@
 #include "core/EqAutomationTarget.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
+#include "core/ScaleAppearance.h"
 #include "core/MarkerScales.h"
 #include "core/NoteSlides.h"
 #include "core/PatternEdit.h"
@@ -129,8 +130,8 @@ double hzToCents(double hz, double referenceHz) {
     return 1200 * std::log2(hz / referenceHz);
 }
 double edoSnap(double hz, int divisions, double rootHz) {
-    if (divisions < 1 || divisions > 4096)
-        throw std::invalid_argument("EDO must be 1..4096");
+    if (divisions < 1 || divisions > maxTuningDegrees)
+        throw std::invalid_argument("EDO must be 1..8192");
     return rootHz * std::exp2(std::round(hzToCents(hz, rootHz) * divisions / 1200) / divisions);
 }
 std::string newId() {
@@ -241,7 +242,7 @@ void validate(const Document &d) {
     validateTuningScale(d.tuning);
     if (!std::isfinite(d.bpm) || d.bpm < Document::minBpm || d.bpm > Document::maxBpm || !std::isfinite(d.referenceHz) ||
         d.referenceHz < 1 || d.referenceHz > 100000 || !std::isfinite(d.masterGain) ||
-        d.masterGain < 0 || d.masterGain > MixerStrip::maxGain || d.edo < 1 || d.edo > 4096)
+        d.masterGain < 0 || d.masterGain > MixerStrip::maxGain || d.edo < 1 || d.edo > maxTuningDegrees)
         throw std::invalid_argument("Invalid project settings");
     if (d.channels.size() > 128 || d.patterns.empty())
         throw std::invalid_argument("Unsupported channel or pattern count");
@@ -341,12 +342,11 @@ void validate(const Document &d) {
         }
         if(c.kind=="additive"){readAdditiveSettings(c.pluginState);if(!c.asset.empty() || c.bank || c.preset)throw std::invalid_argument("Additive instrument has no external asset or MIDI preset");}
         if(c.kind=="raster"){const auto settings=readRasterSettings(c.pluginState);if(c.preset>18 || (c.preset>=15 && !settings.customTones))throw std::invalid_argument("RasterTone custom oscillator requires a tone bank");}
-        if (c.kind != "sf2" && c.kind != "sampler" && c.kind != "raster" && c.kind != "clap" &&
-            c.kind != "vst3" && c.kind != "additive")
+        if (c.kind != "sf2" && c.kind != "sampler" && c.kind != "raster" && !isPluginKind(c.kind) && c.kind != "additive")
             throw std::invalid_argument("Unsupported instrument kind");
         if (c.mixer < 0 || std::size_t(c.mixer) >= d.mixer.size())
             throw std::invalid_argument("Invalid mixer route");
-        if(c.pluginOutputRoutes.size()>32 || (!c.pluginOutputRoutes.empty() && c.kind!="clap" && c.kind!="vst3"))throw std::invalid_argument("Invalid plugin output routes");
+        if(c.pluginOutputRoutes.size()>32 || (!c.pluginOutputRoutes.empty() && !isPluginKind(c.kind)))throw std::invalid_argument("Invalid plugin output routes");
         if(!c.pluginOutputIds.empty()){
             if(c.kind!="clap" || c.pluginOutputIds.size()!=c.pluginOutputRoutes.size())throw std::invalid_argument("Invalid stable output routes");
             auto ids=c.pluginOutputIds;std::sort(ids.begin(),ids.end());
@@ -380,7 +380,8 @@ void validate(const Document &d) {
         for (const auto *stored : {&p.pitchGrid, p.midiTuning ? &p.midiTuning->grid : nullptr}) {
             if (!stored || !*stored) continue;
             const auto &grid = **stored;
-            if (grid.edo < 1 || grid.edo > 4096 || grid.scale.intervals.size() > 4096 || grid.scale.keyboardMapping)
+            if (grid.edo < 1 || grid.edo > maxTuningDegrees || grid.scale.intervals.size() > maxTuningDegrees ||
+                (stored != &p.pitchGrid && grid.scale.keyboardMapping))
                 throw std::invalid_argument("Invalid pattern pitch grid");
             validateTuningScale(grid.scale);
         }
@@ -388,7 +389,7 @@ void validate(const Document &d) {
         std::unordered_set<std::string> initialChannels;
         for(const auto &s:p.pluginInputStates){
             if(!channels.contains(s.channelId) || !initialChannels.insert(s.channelId).second ||
-               (s.sourceKind!="clap" && s.sourceKind!="vst3") || s.sourceAsset.empty() || s.sourceAsset.size()>32768 || s.sourceIndex<0 ||
+               (!isPluginKind(s.sourceKind)) || s.sourceAsset.empty() || s.sourceAsset.size()>32768 || s.sourceIndex<0 ||
                s.origin.size()>16*1024*1024 || s.origin.size()>64*1024*1024-pluginInputBytes ||
                s.controls.size()>4096 || s.controls.size()>65536-pluginInputControls)
                 throw std::invalid_argument("Invalid plugin input initial state");
@@ -565,7 +566,7 @@ void validate(const Document &d) {
         if(fader && (!lane.channelId.empty() || fader->bus >= d.mixer.size())) throw std::invalid_argument("Invalid mixer automation bus");
         if(plugin) {
             const auto channel=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==lane.channelId;});
-            if(!effectIds.contains(lane.channelId) && (channel==d.channels.end() || (channel->kind!="vst3" && channel->kind!="clap")))throw std::invalid_argument("Plugin automation requires plugin instrument");
+            if(!effectIds.contains(lane.channelId) && (channel==d.channels.end() || (!isPluginKind(channel->kind))))throw std::invalid_argument("Plugin automation requires plugin instrument");
         }
         double previous = -1;
         for (auto &point : lane.points) {
@@ -592,16 +593,25 @@ void validate(const Document &d) {
             if (m.scaleId.empty() || m.scaleId.size() > 256 || !m.scaleGrid ||
                 m.scaleRoot < 0 || m.scaleRoot > 11 ||
                 !std::isfinite(m.scaleRootOffsetCents) || std::abs(m.scaleRootOffsetCents) > 100 ||
-                m.scaleSpelling.size() > 4096 || (!m.scaleSpelling.empty() && m.scaleId != "custom") ||
-                m.scaleGrid->edo < 1 || m.scaleGrid->edo > 4096 ||
-                m.scaleGrid->scale.intervals.size() > 4096)
+                m.scaleSpelling.size() > 1024*1024 || (!m.scaleSpelling.empty() && m.scaleId != "custom") ||
+                m.scaleGrid->edo < 1 || m.scaleGrid->edo > maxTuningDegrees ||
+                m.scaleGrid->scale.intervals.size() > maxTuningDegrees)
                 throw std::invalid_argument("Invalid scale marker");
             if (!m.scaleTemperament.empty() &&
                 (!findMarkerScale(m.scaleId) || !findMarkerTemperament(m.scaleTemperament)))
                 throw std::invalid_argument("Invalid marker temperament");
             validateTuningScale(m.scaleGrid->scale);
+            validateScaleAppearance(m.appearance,*m.scaleGrid);
+            if (const auto &source=m.scaleBuildSource) {
+                if (m.scaleId!="tuning" || source->method.empty()==source->preset.empty() ||
+                    source->method.size()>128 || source->preset.size()>256 || source->inputs.size()>32 ||
+                    (!source->preset.empty() && !source->inputs.empty()) ||
+                    std::ranges::any_of(source->inputs,[](const auto &text){return text.size()>1024*1024;}))
+                    throw std::invalid_argument("Invalid scale builder source");
+            }
         } else if (!m.scaleId.empty() || m.scaleRoot != 0 || m.scaleRootOffsetCents != 0 ||
-                   m.scaleFold || m.scaleSnap || m.scaleGrid || !m.scaleSpelling.empty() || !m.scaleTemperament.empty()) {
+                   m.scaleFold || m.scaleSnap || m.scaleGrid || !m.scaleSpelling.empty() || !m.scaleTemperament.empty() ||
+                   hasScaleAppearance(m.appearance) || m.scaleBuildSource || m.equalRows) {
             throw std::invalid_argument("Scale settings require a scale marker");
         }
     }

@@ -151,6 +151,7 @@ MusicBoxDesigner: Copyright (c) 2023 BioHazard, MIT, pinned commit 56531b9e8319b
 | nlohmann/json | 3.12.0 | MIT, LICENSES/JSON-MIT.txt | non-real-time serialization |
 | CLAP SDK | a47f6badb49d948fd009998f28309cdab78979c9 | MIT, LICENSES/CLAP-MIT.txt | native plugin host ABI |
 | VST3 pluginterfaces | 4f547e8e102b47de4a8b8aaf343c73b700786372 | MIT, LICENSES/VST3-Pluginterfaces-MIT.txt | host interfaces and FUnknown implementation |
+| OpenMPT VST2 declarations | [f223a2800b90ed2032ed81e3b7b102307deb1199](https://github.com/OpenMPT/openmpt/blob/f223a2800b90ed2032ed81e3b7b102307deb1199/mptrack/plugins/VstDefinitions.h) | BSD-3-Clause, LICENSES/OpenMPT-VST2-BSD-3-Clause.txt | VST2 ABI declarations adapted to use standard C++ types and headers |
 | miniz | 3.0.2 | MIT, LICENSES/miniz-MIT.txt | project ZIP container |
 | Centweave Sans SC Regular (Noto Sans SC derivative) | wght=400 from pinned source | OFL-1.1, LICENSES/NotoSansSC-OFL.txt | UI font; weight instantiation and family rename, recorded in manifest |
 | Upright Piano KW small | SF2 archive 20190703 | CC0-1.0; package license retained in resources/soundfonts | factory piano |
@@ -260,3 +261,7 @@ Score preview exports H.264 video and AAC-LC audio with the following components
 - [VisualOn AAC encoder](https://github.com/mstorsjo/vo-aacenc) (Apache-2.0) encodes audio.
 
 Source revisions and license files are recorded in `dependencies.lock.json` and `LICENSES/manifest.json`.
+
+## Scale Workshop
+
+The 64 scale presets are derived from [Scale Workshop 3.6.0's preset catalog](https://github.com/xenharmonic-devs/scale-workshop/blob/3e92d4f1df388279a5859978f083e50f02ce4a6c/src/presets.json). Scale Workshop's generation panels also serve as references for the Centweave builders. The preset pitches are compiled into Centweave. The website and JavaScript runtime are not bundled. The original MIT notice is in [Scale-Workshop-MIT.txt](LICENSES/Scale-Workshop-MIT.txt).

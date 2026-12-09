@@ -31,16 +31,16 @@ std::set<std::string> pluginProgramChannels(const Document &document,const Playb
             if(!clip.includesChannel(e.channelId))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
-            if(c!=document.channels.end() && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);
+            if(c!=document.channels.end() && (isPluginKind(c->kind)))result.insert(id);
         }
         for(const auto &e:pattern->masterPitch){
             if(!clip.includesChannel(e.channelId))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
-            if(c!=document.channels.end() && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);
+            if(c!=document.channels.end() && (isPluginKind(c->kind)))result.insert(id);
         }
         if(clip.sourceOffset.value()>0){
-            auto include=[&](const std::string &id){const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});if(c!=document.channels.end() && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);};
+            auto include=[&](const std::string &id){const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});if(c!=document.channels.end() && (isPluginKind(c->kind)))result.insert(id);};
             for(const auto &note:pattern->notes){cancel.check();if(clip.includesChannel(note.channelId) && note.velocity>0)include(clip.channelId.empty()?note.channelId:clip.channelId);}
             for(const auto &event:pattern->midiControls){cancel.check();if(clip.includesChannel(event.channelId) && !event.consumed)include(clip.channelId.empty()?event.channelId:clip.channelId);}
         }
@@ -53,14 +53,14 @@ std::set<std::string> pluginProgramChannels(const Document &document,const Playb
             // passive parameters retain their lightweight state path; ordered
             // pedal capture and increment/reset commands require independent replay.
             if(channel!=document.channels.end() &&
-               ((event.kind==MidiControlKind::ProgramChange && (channel->kind=="clap" || channel->kind=="vst3")) ||
+               ((event.kind==MidiControlKind::ProgramChange && (isPluginKind(channel->kind))) ||
                 (event.kind==MidiControlKind::Controller && (channel->kind=="clap" || (channel->kind=="vst3" && pluginControllerNeedsHistory(event.controller))))))result.insert(id);
         }
         const auto sourceWindow=clipSourceWindow(clip);
         for(const auto &e:pattern->midiSysEx){cancel.check();if(!clip.includesChannel(e.channelId) || !beatDifferenceLess(beatDifference(e.at,clip.sourceOffset),sourceWindow))continue;
             const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
-            if(c!=document.channels.end() && !channelMutedByMix(c->muted, c->solo, solo) && (c->kind=="clap" || c->kind=="vst3"))result.insert(id);
+            if(c!=document.channels.end() && !channelMutedByMix(c->muted, c->solo, solo) && (isPluginKind(c->kind)))result.insert(id);
         }
     }
     return result;
@@ -205,7 +205,7 @@ void compilePluginProgramSchedule(const Document &document,RenderPlan &plan,cons
             cancel.check();
             if(!clip.includesChannel(e.channelId) || e.consumed)continue;const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
             const auto c=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
-            if(c!=document.channels.end() && (c->kind=="clap" || c->kind=="vst3"))groups[{std::size_t(c-document.channels.begin()),e.midiChannel}].push_back(&e);
+            if(c!=document.channels.end() && (isPluginKind(c->kind)))groups[{std::size_t(c-document.channels.begin()),e.midiChannel}].push_back(&e);
         }
         for(const auto &note:pattern->notes){
             cancel.check();if(!clip.includesChannel(note.channelId))continue;
@@ -326,7 +326,7 @@ void attachGlobalAutomationReceivers(const Document &document,RenderPlan &plan,s
     if(plan.pluginSysEx)throw std::runtime_error("Global automation replay cannot merge opaque histories");
     for(std::size_t channel=0;channel<document.channels.size() && channel<32;++channel)if(mask&(std::uint32_t(1)<<channel)){
         cancel.check();const auto &source=document.channels[channel];
-        if(source.kind!="clap" && source.kind!="vst3")throw std::runtime_error("Global automation requires a native instrument");
+        if(!isPluginKind(source.kind))throw std::runtime_error("Global automation requires a native instrument");
         if(std::any_of(plan.midiEvents.begin(),plan.midiEvents.end(),[&](const auto &e){return e.channel==channel;}))throw std::runtime_error("Global automation control history requires an explicit replay adapter");
         const MidiControlAddress address{midiClipContext("automation:"+source.id,0),0};
         const auto key=pluginProgramReceiverKey(source.id,address,{});

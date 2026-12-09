@@ -354,6 +354,9 @@ void AppShell::scoreChordAbout(Form &form) {
     if (form.gui().button(label, form.controlRow(22), ButtonStyle::Normal, true, label))
         scoreChordAboutOpen_ = !scoreChordAboutOpen_;
     if (!scoreChordAboutOpen_) return;
+    form.wrapped(L("Microtonal analysis is deprecated and provided for entertainment only. Its rules cover selected cases and lack broad consensus."));
+    form.wrapped(L("For example, a major triad may be identified by the just ratio 4:5:6 or by the major third of the current tuning, which may use a ratio other than 5/4."));
+    form.separator();
     form.wrapped(L("MIDI tuning is inferred from sounding pitches and stable bends. Equal Temperament shows the fitted division count. A ratio or step count written in the file is checked against its notes."));
     form.wrapped(L("Sounding intervals are matched against steps in the active EDO, degrees above each possible root, and documented just ratios. The bass is identified separately."));
     form.wrapped(L("Octave doublings count once. Tolerance limits errors in chord tones and intervals between voices. The fit also considers the first six harmonics. A pitch aligned to its tuning degree keeps that degree. A close upper chord can be named over a separate bass. Alternative names require every chord tone to fit closely."));
@@ -1056,7 +1059,7 @@ void AppShell::scorePreviewPanel() {
         const auto view = content.cutTop(34);
         const std::array estimates{
             620.f + (look.showTitle ? 178.f : 0.f) + (scorePreviewAdvanced_ ? 100.f : 0.f) +
-                (look.showChords ? (look.chordMode == MicrotonalChordMode ? 240.f : 175.f) : 0.f),
+                (look.showChords ? (look.chordMode == MicrotonalChordMode ? 240.f : look.chordMode == PitchCollectionMode ? 202.f : 175.f) : 0.f),
             450.f, 500.f + (scorePreviewInfo_ ? 70.f : 0.f)};
         auto &scroll = scorePreviewStyleScroll_[std::size_t(scorePreviewTab_)];
         auto &height = scorePreviewOptionsHeight_[std::size_t(scorePreviewTab_)];
@@ -1149,11 +1152,15 @@ void AppShell::scorePreviewPanel() {
                     form.number(L("Title animation duration"), look.titleAnimationSeconds, 0., 10., .1, "%.1f", " s");
             }
             form.spacing(6);
-            form.heading(L("Chord display"));
-            form.checkbox(L("Show chords"), look.showChords);
+            const bool pitchCollection = look.chordMode == PitchCollectionMode;
+            form.heading(L(pitchCollection ? "Pitch collection display" : "Chord display"));
+            form.checkbox(L(pitchCollection ? "Show pitch collection" : "Show chords"), look.showChords);
             if (look.showChords) {
                 gui::Gui::Scope chordSettings(ui, "score-chord-settings");
-                form.combo(L("Analysis mode"),look.chordMode,{L("Traditional mode"),L("Microtonal analysis")});
+                form.combo(L("Analysis mode"),look.chordMode,{L("Traditional mode"),L("Pitch collection analysis"),L("Microtonal analysis (deprecated)")});
+                if (look.chordMode == PitchCollectionMode)
+                    form.combo(L("Pitch collection format"),look.pitchCollectionFormat,
+                               {L("Frequency notation (Hz)"),L("Note name ± cents"),L("Scale degree")});
                 if (look.chordMode == MicrotonalChordMode && form.number(L("Match tolerance"),look.chordTolerance,
                         0.,maxChordToleranceCents,.1,"%.2f","c",defaultChordToleranceCents))
                     ui.requestRedraw();
@@ -1211,8 +1218,8 @@ void AppShell::scorePreviewPanel() {
                 }
                 form.popDisabled();
                 form.combo(L("Position"), look.chordPosition, overlayPositions);
-                form.textField(L("Chord color"), look.chordColor, "#F4F7FF");
-                form.integer(L("Chord size"), look.chordSize, 10, 180);
+                form.textField(L(pitchCollection ? "Pitch collection color" : "Chord color"), look.chordColor, "#F4F7FF");
+                form.integer(L(pitchCollection ? "Pitch collection size" : "Chord size"), look.chordSize, 10, 180);
                 form.combo(L("Font"), look.chordFont, overlayFonts);
                 if (look.chordMode == MicrotonalChordMode) {
                     scoreChordDetails(form,hasScore && !busy && displayPosition() >= look.intro);

@@ -255,6 +255,14 @@
   ],
   "resources": [
     {
+      "name": "Scale Workshop presets",
+      "version": "3e92d4f1df388279a5859978f083e50f02ce4a6c",
+      "license": "MIT",
+      "notices": [
+        "Scale-Workshop-MIT.txt"
+      ]
+    },
+    {
       "name": "PlainOldSynth",
       "version": "0.9.1",
       "license": "MIT",
@@ -463,6 +471,12 @@
     }
   ],
   "notices": [
+    {
+      "file": "Scale-Workshop-MIT.txt",
+      "sha256": "c43925b315390aa60848b6c1be909afec62f944e97690c97e393135782fce8ac",
+      "sourceUrl": "https://github.com/xenharmonic-devs/scale-workshop/blob/3e92d4f1df388279a5859978f083e50f02ce4a6c/LICENSE",
+      "scope": "Scale Workshop preset data and scale generation references"
+    },
     {
       "file": "minih264-CC0.txt",
       "sha256": "6a1ee543e5282cd9061881edf462e6fdab181f328da71fc2c9a6950a80e94d01"

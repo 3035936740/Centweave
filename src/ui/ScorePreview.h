@@ -16,7 +16,8 @@ inline constexpr double scorePreviewAudioFadeIn = .45;
 inline constexpr double scorePreviewMaxMidiOffset = 10.;
 inline constexpr float scorePreviewAudioProgressShare = .12f;
 enum ScorePreviewPitchLabels { NoPitchLabels, MicrotoneLabels, AllPitchLabels };
-enum ScoreChordMode { TraditionalChordMode, MicrotonalChordMode };
+enum ScoreChordMode { TraditionalChordMode, PitchCollectionMode, MicrotonalChordMode };
+enum ScorePitchCollectionFormat { CollectionFrequency, CollectionNoteCents, CollectionScaleDegree };
 inline constexpr int scorePreviewNoMarker = 2;
 inline constexpr int scorePreviewConfetti = 8;
 inline constexpr std::array scorePreviewMarkers{
@@ -53,6 +54,7 @@ struct ScorePreviewSettings {
     int titlePosition = 3, titleSize = 42, titleFont = 0, titleAnimation = 0;
     int chordPosition = 0, chordSize = 40, chordFont = 0;
     int chordMode = TraditionalChordMode;
+    int pitchCollectionFormat = CollectionFrequency;
     int chordNamingEdo = 0; // Automatic or a preferred vocabulary for ambiguous identities.
     double chordTolerance = defaultChordToleranceCents; // Maximum residual per matched role, in cents.
     int quality = 2;

@@ -24,7 +24,15 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
         spec.extensions.push_back(".sf2");
         return spec;
     }
-    case FileDialogKind::PluginFile: return {false, false, {".clap", ".vst3"}, {}};
+    case FileDialogKind::PluginFile: {
+        FileDialogSpec spec{false, false, {".clap", ".vst3"}, {}};
+#if defined(_WIN32)
+        spec.extensions.push_back(".dll");
+#elif defined(__linux__)
+        spec.extensions.push_back(".so");
+#endif
+        return spec;
+    }
     case FileDialogKind::InstrumentFile: {
         auto spec=fileDialogSpec(FileDialogKind::AudioFile);
         const auto plugin=fileDialogSpec(FileDialogKind::PluginFile);
@@ -36,7 +44,7 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::LanguagePack: return {false,false,{".json"},{}};
     case FileDialogKind::ThemePack: return {false,false,{".cwt",".zip"},{}};
     case FileDialogKind::WorkspaceExtension: return {false,false,{".zip",".rar",".7z"},{}};
-    case FileDialogKind::ScaleFile: return {false, false, {".scl"}, {}};
+    case FileDialogKind::ScaleFile: return {false, false, {".scl", ".tun", ".swi"}, {}};
     case FileDialogKind::KeyboardMappingFile: return {false, false, {".kbm"}, {}};
     case FileDialogKind::ScaleExport: return {true, false, {".scl"}, ".scl"};
     case FileDialogKind::KeyboardMappingExport: return {true, false, {".kbm"}, ".kbm"};
@@ -44,6 +52,8 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::AdditivePresetSave: return {true, false, {".cwa"}, ".cwa"};
     case FileDialogKind::CustomScaleOpen: return {false, false, {".cws"}, {}};
     case FileDialogKind::CustomScaleSave: return {true, false, {".cws"}, ".cws"};
+    case FileDialogKind::ScaleAppearanceOpen: return {false, false, {".json"}, {}};
+    case FileDialogKind::ScaleAppearanceSave: return {true, false, {".json"}, ".json"};
     case FileDialogKind::InstrumentKeyLabelsOpen: return {false, false, {".cwkeys"}, {}};
     case FileDialogKind::InstrumentKeyLabelsSave: return {true, false, {".cwkeys"}, ".cwkeys"};
     case FileDialogKind::PresetOpen: return {false, false, {".cwpreset"}, {}};
@@ -92,7 +102,7 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::LanguagePack: return "Import language pack...";
     case FileDialogKind::ThemePack: return "Import theme pack...";
     case FileDialogKind::WorkspaceExtension: return "Add extension package...";
-    case FileDialogKind::ScaleFile: return "Import Scala .scl";
+    case FileDialogKind::ScaleFile: return "Import tuning file...";
     case FileDialogKind::KeyboardMappingFile: return "Import Scala .kbm";
     case FileDialogKind::ScaleExport: return "Export Scala .scl";
     case FileDialogKind::KeyboardMappingExport: return "Export Scala .kbm";
@@ -100,6 +110,8 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::AdditivePresetSave: return "Export additive preset";
     case FileDialogKind::CustomScaleOpen: return "Load custom scale...";
     case FileDialogKind::CustomScaleSave: return "Save custom scale...";
+    case FileDialogKind::ScaleAppearanceOpen: return "Import appearance preset...";
+    case FileDialogKind::ScaleAppearanceSave: return "Export appearance preset...";
     case FileDialogKind::InstrumentKeyLabelsOpen: return "Load key labels...";
     case FileDialogKind::InstrumentKeyLabelsSave: return "Save key labels...";
     case FileDialogKind::PresetOpen: return "Browse presets...";
@@ -124,7 +136,7 @@ const char *dialogTitle(FileDialogKind kind) {
 }
 Icon entryIcon(const std::filesystem::directory_entry &entry) {
     const auto ext = lower(pathToUtf8(entry.path().extension()));
-    if(ext == ".vst3" || ext == ".clap")return Icon::Plugin;
+    if(!pluginFileKind(entry.path()).empty())return Icon::Plugin;
     if(entry.is_directory())return Icon::Folder;
     if(ext == ".sf2")return Icon::SoundFont;
     if(ext == ".cwv")return Icon::Note;
@@ -152,6 +164,8 @@ static std::filesystem::path directoryHistory(const std::filesystem::path &user,
     case FileDialogKind::AdditivePresetSave: return user / "file-dialog-history" / "additive-preset-save";
     case FileDialogKind::CustomScaleOpen: return user / "file-dialog-history" / "custom-scale-open";
     case FileDialogKind::CustomScaleSave: return user / "file-dialog-history" / "custom-scale-save";
+    case FileDialogKind::ScaleAppearanceOpen:
+    case FileDialogKind::ScaleAppearanceSave: return user / "file-dialog-history" / "scale-appearance";
     case FileDialogKind::ProjectSave: return user / "file-dialog-history" / "project-save";
     case FileDialogKind::ExportFile: return user / "file-dialog-history" / "export-file";
     case FileDialogKind::SpectralWav: return user / "file-dialog-history" / "spectral-wav";
@@ -219,6 +233,7 @@ void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::fi
         fileRequest_ = FileRequest{kind, std::move(done), std::move(shortcutDirectory)};
         fileName_.clear();
         if(kind == FileDialogKind::ProjectSave && !projectPath_.empty())fileName_ = pathToUtf8(pathFromUtf8(projectPath_).filename());
+        if(kind == FileDialogKind::ScaleAppearanceSave)fileName_ = "scale-appearance.json";
         fileSelection_ = -1;
         fileScroll_ = 0;
         refreshFileDialog();
@@ -226,6 +241,7 @@ void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::fi
             fileDirectory_ = home;
             refreshFileDialog();
         }
+        fileAddress_ = pathToUtf8(fileDirectory_);
     } catch(const std::exception &e) {
         fileRequest_.reset();
         status_ = e.what();
@@ -294,6 +310,7 @@ void AppShell::fileDialogPanel() {
     std::optional<std::filesystem::path> chosen;
     auto navigate = [&](const std::filesystem::path &folder) {
         fileDirectory_ = folder;
+        fileAddress_ = pathToUtf8(fileDirectory_);
         if (!spec.save) fileName_.clear();
         fileSelection_ = -1;
         fileScroll_ = 0;
@@ -330,11 +347,15 @@ void AppShell::fileDialogPanel() {
             g().endPopup();
         }
 #endif
-        std::string path = pathToUtf8(fileDirectory_);
-        if(g().textField("path", top.rest(), path, {}, true, true)) {
+        if(g().textField("path", top.rest(), fileAddress_, {}, true, true) &&
+            fileAddress_ != pathToUtf8(fileDirectory_)) {
             std::error_code error;
-            const auto target = pathFromUtf8(path);
-            if(std::filesystem::is_directory(target, error))navigate(target);
+            std::string_view address = fileAddress_;
+            if(address.size() >= 2 && address.front() == '"' && address.back() == '"')
+                address = address.substr(1, address.size() - 2);
+            auto target = pathFromUtf8(address);
+            if(target.is_relative())target = fileDirectory_ / target;
+            if(!address.empty() && std::filesystem::is_directory(target, error))navigate(target.lexically_normal());
             else fileError_ = L("Folder not found");
         }
         const float bottom = 64;

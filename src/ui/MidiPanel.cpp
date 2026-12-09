@@ -317,7 +317,7 @@ void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel,std::un
     auto *instrument=engine.instrument(channel);if(!instrument)return;
     const auto &kind=document_.channels[channelIndex_].kind;
     const auto owner=midiInputOwner(document_.channels[channelIndex_].id);
-    if(kind=="clap" || kind=="vst3"){
+    if(isPluginKind(kind)){
         if(engine.pluginInputPrimed(channel) && engine.capturePluginInputContinuation(channel).deviceSession==midiControlInput_.generation())return; // Attach once, only within the same device cohort.
         const auto &source=document_.channels[channelIndex_];const auto deviceHistory=pluginInputDeviceHistory(midiControlInput_,owner);
         const auto invalidations=midiInputHistory_.invalidations();
@@ -349,7 +349,7 @@ void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel,std::un
 }
 bool AppShell::retainMidiInputHistory(MidiDrain mode){
     if(!midiInputHistoryEnabled_ || midiRouteChanging_ || channelIndex_>=document_.channels.size() || midiHistoryQuarantined_)return true;
-    const auto &source=document_.channels[channelIndex_];if(source.kind!="clap" && source.kind!="vst3")return true;
+    const auto &source=document_.channels[channelIndex_];if(!isPluginKind(source.kind))return true;
     AudioEngine *engine=nullptr;std::size_t channel=0;MiniaudioBackend *device=nullptr;
     if(midiAudioEngine_ && midiAudioTrack_==source.id){engine=midiAudioEngine_;channel=midiAudioChannel_;device=engine==&engine_?device_.get():auditionDevice_.get();}
     else if((playing_ || enginePreviewing_) && engine_.pluginInputSourceMatches(channelIndex_,source)){engine=&engine_;channel=channelIndex_;device=device_.get();}
@@ -454,7 +454,7 @@ void AppShell::releaseMidiNotes(bool resetControllers) {
         try{
             const auto rate=device?device->sampleRate():48000;const auto bridge=device?device->pluginBridgeFrames():512;
             const auto invalidations=staged->invalidations();std::optional<PluginInputContinuation> selected;
-            for(const auto &source:document_.channels)if(source.kind=="clap" || source.kind=="vst3"){
+            for(const auto &source:document_.channels)if(isPluginKind(source.kind)){
                 if(auto cached=staged->get(source,base_,next.generation())){
                     auto path=pathFromUtf8(source.asset);if(path.is_relative())path=base_/path;
                     auto reset=appendPluginInputDeviceHistory(*cached,pluginInputDeviceHistory(next,midiInputOwner(source.id)),path,rate,source.preset,pluginWorkerExecutable(),bridge);

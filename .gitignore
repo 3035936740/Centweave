@@ -6,6 +6,8 @@
 /.toolchain/
 /logs/
 /test-output/
+/labs/**/bin/
+/labs/**/build/
 /Centweave-src*.tar.gz
 /docs/*
 !/docs/MUSICBOX_INTERCHANGE.md

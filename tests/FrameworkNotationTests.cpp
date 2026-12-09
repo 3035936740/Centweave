@@ -28,6 +28,28 @@ int main() try {
             equal24.label(hzAtCents(75.1)).name == equal24.label(equalHz(2, 24)).name + " -24.90 cent" &&
             equal24.label(hzAtCents(-25.)).name == equal24.label(equalHz(-1, 24)).name + " +25.00 cent",
             "Equal-division notation did not measure from the nearest step and prefer the lower step at a midpoint");
+    const auto checkPalette = [&](int edo, std::string_view palette) {
+        constexpr std::string_view keys = "wrgzyouhc td";
+        constexpr std::array colors{
+            0xf0eee9u, 0xee6d56u, 0x7cce50u, 0x6f94edu, 0xf1d549u, 0xb391e3u,
+            0xb391e3u, 0x78d5a0u, 0x57cbd9u, 0u, 0xf19857u, 0x60b8bau
+        };
+        require(palette.size() == std::size_t(edo),"A reference palette omitted a degree");
+        const FrameworkNotation notation(equal,edo,reference,true);
+        for (int step = 0; step <= edo; ++step) {
+            const auto color = colors.at(keys.find(palette[step % edo]));
+            require(notation.label(equalHz(step,edo)).rgb == color,
+                    "An equal-temperament degree differed from its reference palette");
+        }
+    };
+    checkPalette(12,"wgwgywtwgyzy");
+    checkPalette(17,"wzurzorwouwzhrzor");
+    checkPalette(19,"wzgyrgyrwctwrgyzgyr");
+    checkPalette(22,"wzgywzgyrwgcywzgyrzgyr");
+    checkPalette(24,"woguyrgoyrwoyuwrghyzgoyu");
+    checkPalette(26,"woguyrzgyrzwotuwrzhyrzgoyu");
+    checkPalette(27,"wochyrzgoyrwoctuwzghyrzgdtu");
+    checkPalette(31,"wozguyrzgoyrzwoctuwrzghyrzgoyru");
     const auto chromatic = chromaticColorJustScale();
     const FrameworkNotation color(chromatic, 0, reference, true);
     const auto third = color.label(tonic * 1.25);
@@ -78,12 +100,35 @@ int main() try {
         require(std::ranges::any_of(degrees, [fraction](double cents) { return std::abs(cents - fraction * 1200.) < 1e-7; }),
                 "The 53-tone scale missed a position in the pure-fifth chain");
         const auto pitch = pythagorean.label(tonic * std::exp2(fraction));
-        require(pitch.name.starts_with('w') && pitch.rgb == unison.rgb,
-                "A pure fifth in the extended chain lost its white notation");
+        require(pitch.rgb.has_value() && pitch.name.find("cent") == pitch.name.npos,
+                "An exact note in the pure-fifth chain lost its marking");
     }
-    require(pythagorean.label(tonic * 8192. / 6561.).name == "wF♭4" &&
-            pythagorean.label(tonic * 8388608. / 4782969.).name == "wC♭♭5",
-            "The extended-Pythagorean spellings differ from the -8 or -14 generator spans in Chapter 5.11");
+    constexpr std::string_view bands = "01234567801234567801234567801230123456780123456780123";
+    constexpr std::array fifthsColors{
+        0xf0eee9u, 0xee6d56u, 0x6f94edu, 0x568f42u, 0x78d5a0u, 0xf1d549u, 0xf19857u, 0x57cbd9u, 0x7cce50u
+    };
+    require(bands.size() + 1 == degrees.size(), "The 53-tone bands must cover every non-octave degree");
+    for (std::size_t i = 0; i < degrees.size(); ++i) {
+        const auto hz = hzAtCents(degrees[i]);
+        const auto expected = fifthsColors[bands[i % bands.size()] - '0'];
+        require(pythagorean.label(hz).rgb == expected && pythagorean.label(hz * .5).rgb == expected,
+                "The 53-tone palette must restart at each band and across octaves");
+    }
+    const auto checkFifthsMark = [&](int span, std::string_view name) {
+        const auto octaves = span * std::log2(1.5);
+        const auto hz = tonic * std::exp2(octaves - std::floor(octaves));
+        const auto mark = pythagorean.label(hz);
+        require(mark.name == name, "A Chapter 5.11 rung has the wrong name on the 53-tone chain");
+        const auto nearby = pythagorean.label(hz * std::exp2(1. / 1200.));
+        require(nearby.name == std::string(name) + " +1.00 cent" && !nearby.rgb,
+                "A detuned note did not retain its nearest 53-tone marking");
+    };
+    checkFifthsMark(-8, "yF♭4");
+    checkFifthsMark(-14, "zC♭♭5");
+    checkFifthsMark(23, "1oD♯♯♯4");
+    checkFifthsMark(20, "3oF♯♯♯4");
+    checkFifthsMark(-24, "1uE♭♭♭♭5");
+    checkFifthsMark(4, "wE4");
     const FrameworkNotation unsupported(equal, 96, reference, true);
     require(unsupported.label(equalHz(1, 96)).name.find("cent") != std::string::npos &&
             !unsupported.label(equalHz(1, 96)).rgb, "Unsupported equal division did not use cents");

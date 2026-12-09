@@ -1,0 +1,570 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/ScaleBuilder.h"
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <iomanip>
+#include <locale>
+#include <numeric>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+
+namespace cw {
+namespace {
+constexpr int degreeLimit=maxTuningDegrees;
+constexpr double epsilon=1e-8;
+constexpr std::uint64_t exactLimit=9007199254740991ULL;
+using Field=ScaleBuilderField;
+
+constexpr Field equalFields[]={{"Divisions","12"},{"Equave","2/1"},{"Degree indices (blank for all)",""}};
+constexpr Field rankFields[]={{"Generator interval","3/2"},{"Generators up","5"},{"Generators down","1"},
+    {"Period","2/1"},{"Number of periods","1"}};
+constexpr Field seriesFields[]={{"Lowest partial","8"},{"Highest partial","16"},{"Subdivisions per step","1"}};
+constexpr Field chordFields[]={{"Chord tones (colon or space separated)","4:5:6:8"},{"Subdivisions per step","1"},
+    {"Reverse intervals (0 or 1)","0"}};
+constexpr Field stepsFields[]={{"Step intervals","9/8 10/9 16/15 9/8 10/9 9/8 16/15"}};
+constexpr Field cpsFields[]={{"Factors","1 3 5 7"},{"Factors per combination","2"},{"Equave","2/1"},
+    {"Keep original unison (0 or 1)","0"}};
+constexpr Field mosFields[]={{"Number of large steps","5"},{"Number of small steps","2"},
+    {"Large step size","2"},{"Small step size","1"},{"Brightness (generators up)","5"},{"Equave","2/1"}};
+constexpr Field historicalFields[]={{"Pure generator","3/2"},{"Comma","81/80"},{"Comma fraction per generator","-1/4"},
+    {"Generators up","8"},{"Generators down","3"},{"Period","2/1"},{"Comma fractions for well temperament (optional)",""}};
+constexpr Field eulerFields[]={{"Guide tone","45"},{"Root tone","1"},{"Integer equave","2"}};
+constexpr Field latticeFields[]={{"Generator intervals","3/2 5/4"},{"Generators up","3 2"},
+    {"Generators down","0 0"},{"Equave","2/1"}};
+constexpr Field sequenceFields[]={{"Generator intervals","8/7 7/6"},{"Scale size","7"},{"Period","2/1"},
+    {"Number of periods","1"}};
+constexpr Field shellFields[]={{"Lowest partial","32"},{"Exclusive upper partial","128"},{"Divisions","22"},
+    {"Tolerance in cents","3.5"},{"Equave","2/1"},{"Output exact harmonics (0 or 1)","0"},
+    {"Free alignment result (0 for rooted)","0"}};
+constexpr Field sv3Fields[]={{"Step word (L, M, s)","LsMLsMs"},{"Large step size","3"},
+    {"Medium step size","2"},{"Small step size","1"},{"Equave","2/1"},
+    {"Exact L, M, s intervals (optional)",""}};
+constexpr Field fokkerFields[]={{"Scale size","7"},
+    {"MOS factors (large count:large size:small size:brightness)","4:2:1:0 5:2:1:0"},{"Equave","2/1"}};
+
+constexpr ScaleBuilderSpec specs[]{
+    {"Equal temperament",equalFields},{"Rank-2 temperament",rankFields},
+    {"Harmonic series segment",seriesFields},{"Subharmonic series segment",seriesFields},
+    {"Enumerate chord",chordFields},{"Stack steps",stepsFields},{"Combination product set",cpsFields},
+    {"Moment of symmetry scale",mosFields},{"Historical temperament",historicalFields},
+    {"Euler-Fokker genus",eulerFields},{"Parallelotope / Lattice",latticeFields},
+    {"Generator sequence",sequenceFields},{"Concordance shell",shellFields},
+    {"Strict Variety 3",sv3Fields},{"Fokker block",fokkerFields},
+};
+enum Method {Equal,Rank,Harmonics,Subharmonics,Chord,Steps,Cps,Mos,Historical,Euler,Lattice,Sequence,Shell,Sv3,Fokker};
+
+[[noreturn]] void invalid(const char *message) {throw std::invalid_argument(message);}
+void checkSize(std::size_t size) {
+    if(size>degreeLimit)invalid("The generated scale exceeds 8192 degrees.");
+}
+constexpr std::string_view spaces=" \t\r\n";
+std::string_view trim(std::string_view text) {
+    const auto start=text.find_first_not_of(spaces);
+    return start==text.npos?std::string_view{}:text.substr(start,text.find_last_not_of(spaces)-start+1);
+}
+template<class T>
+T parseNumber(std::string_view text) {
+    text=trim(text);
+    if(text.starts_with('+'))text.remove_prefix(1);
+    if(text.empty())invalid("Invalid number in scale builder.");
+    T value{};
+    const auto [end,ec]=std::from_chars(text.data(),text.data()+text.size(),value);
+    if(ec!=std::errc{} || end!=text.data()+text.size() || !std::isfinite(double(value)))
+        invalid("Invalid number in scale builder.");
+    return value;
+}
+int integer(std::string_view text,int low,int high) {
+    const auto value=parseNumber<int>(text);
+    if(value<low || value>high)invalid("Scale builder parameter is out of range.");
+    return value;
+}
+double fraction(std::string_view text) {
+    const auto slash=text.find('/');
+    if(slash==text.npos)return parseNumber<double>(text);
+    const auto numerator=parseNumber<double>(text.substr(0,slash));
+    const auto denominator=parseNumber<double>(text.substr(slash+1));
+    if(!denominator)invalid("Scale builder fraction has a zero denominator.");
+    const auto value=numerator/denominator;
+    if(!std::isfinite(value))invalid("Invalid number in scale builder.");
+    return value;
+}
+std::vector<std::string_view> tokens(std::string_view text,std::string_view separators=" \t\r\n,;") {
+    std::vector<std::string_view> values;
+    for(auto start=text.find_first_not_of(separators);start!=text.npos;){
+        const auto end=text.find_first_of(separators,start);
+        values.push_back(text.substr(start,end==text.npos?end:end-start));
+        checkSize(values.size());
+        if(end==text.npos)break;
+        start=text.find_first_not_of(separators,end);
+    }
+    return values;
+}
+
+struct Interval {
+    double cents=0.;
+    std::uint64_t numerator=1,denominator=1; // Zero marks an inexact ratio.
+};
+Interval cents(double value) {return {value,0,0};}
+Interval ratio(std::uint64_t n,std::uint64_t d) {
+    if(!n || !d || n>exactLimit || d>exactLimit)invalid("Scale builder ratios must use positive integers.");
+    const auto gcd=std::gcd(n,d);n/=gcd;d/=gcd;
+    return {1200.*std::log2(double(n)/double(d)),n,d};
+}
+Interval compose(Interval a,Interval b) {
+    const double value=a.cents+b.cents;
+    if(!a.numerator || !b.numerator)return cents(value);
+    const auto crossA=std::gcd(a.numerator,b.denominator),crossB=std::gcd(a.denominator,b.numerator);
+    a.numerator/=crossA;b.denominator/=crossA;
+    a.denominator/=crossB;b.numerator/=crossB;
+    if(a.numerator>exactLimit/b.numerator || a.denominator>exactLimit/b.denominator)return cents(value);
+    return {value,a.numerator*b.numerator,a.denominator*b.denominator};
+}
+Interval inverse(Interval a) {return {-a.cents,a.denominator,a.numerator};}
+Interval power(Interval value,std::int64_t exponent) {
+    Interval result;
+    if(exponent<0){value=inverse(value);exponent=-exponent;}
+    for(;exponent;exponent/=2){
+        if(exponent%2)result=compose(result,value);
+        if(exponent>1)value=compose(value,value);
+    }
+    return result;
+}
+Interval parseInterval(std::string_view text) {
+    text=trim(text);
+    const auto slash=text.find('/');
+    const auto ed=text.find('\\');
+    if(ed!=text.npos){
+        const auto open=text.find('<',ed+1);
+        const auto steps=integer(text.substr(0,ed),-1000000,1000000);
+        const auto divisions=integer(text.substr(ed+1,open==text.npos?open:open-ed-1),1,1000000);
+        if(open!=text.npos && (!text.ends_with('>') || text.substr(open+1).find('<')!=text.npos))
+            invalid("Invalid equal-division interval.");
+        const auto period=open==text.npos?1200.:parseInterval(text.substr(open+1,text.size()-open-2)).cents;
+        return cents(period*steps/divisions);
+    }
+    if(slash!=text.npos)
+        return ratio(parseNumber<std::uint64_t>(text.substr(0,slash)),parseNumber<std::uint64_t>(text.substr(slash+1)));
+    if(text.ends_with('c') || text.ends_with("cent")){
+        text.remove_suffix(text.ends_with('c')?1:4);
+        return cents(parseNumber<double>(text));
+    }
+    if(text.find_first_of(".eE")!=text.npos)return cents(parseNumber<double>(text));
+    return ratio(parseNumber<std::uint64_t>(text),1);
+}
+Interval checkedInterval(std::string_view text) {
+    const auto value=parseInterval(text);
+    if(std::abs(value.cents)>120000.)invalid("Scale builder interval is out of range.");
+    return value;
+}
+Interval equave(std::string_view text) {
+    const auto value=checkedInterval(text);
+    if(value.cents<1.)invalid("The equave must be at least one cent.");
+    return value;
+}
+Interval reduce(Interval a,Interval period) {
+    const auto wraps=std::int64_t(std::floor((a.cents+epsilon)/period.cents));
+    return compose(a,power(period,-wraps));
+}
+std::vector<Interval> intervalList(std::string_view text,std::string_view separators=" \t\r\n,;") {
+    std::vector<Interval> result;
+    for(auto token:tokens(text,separators))result.push_back(checkedInterval(token));
+    if(result.empty())invalid("Enter at least one interval.");
+    return result;
+}
+bool changedPitch(Interval a,Interval b) {return std::abs(a.cents-b.cents)>epsilon;}
+void sortUnique(std::vector<Interval> &notes) {
+    std::stable_sort(notes.begin(),notes.end(),[](auto a,auto b){return a.cents<b.cents;});
+    notes.erase(std::unique(notes.begin(),notes.end(),[](auto a,auto b){return !changedPitch(a,b);}),notes.end());
+}
+std::vector<Interval> periodic(std::vector<Interval> notes,Interval period,int repeats=1) {
+    for(auto &pitch:notes)pitch=reduce(pitch,period);
+    sortUnique(notes);
+    std::erase_if(notes,[](auto note){return std::abs(note.cents)<=epsilon;});
+    notes.push_back(period);
+    checkSize(notes.size()*std::size_t(repeats));
+    std::vector<Interval> output;
+    output.reserve(notes.size()*std::size_t(repeats));
+    for(int repeat=0;repeat<repeats;++repeat){
+        const auto shift=power(period,repeat);
+        for(auto note:notes)output.push_back(compose(note,shift));
+    }
+    return output;
+}
+std::vector<Interval> ranked(Interval step,int up,int down,Interval period,int repeats) {
+    if(up%repeats || down%repeats)invalid("Each generator count must be divisible by the number of periods.");
+    checkSize(std::size_t(up+down+repeats));
+    std::vector<Interval> notes;
+    for(int i=-down/repeats;i<=up/repeats;++i)notes.push_back(power(step,i));
+    return periodic(std::move(notes),period,repeats);
+}
+std::vector<Interval> interpolate(const std::vector<Interval> &notes,int divisions) {
+    checkSize(notes.size()*std::size_t(divisions));
+    if(divisions==1)return notes;
+    std::vector<Interval> result;
+    double previous=0.;
+    for(auto interval:notes){
+        for(int i=1;i<divisions;++i)result.push_back(cents(std::lerp(previous,interval.cents,double(i)/divisions)));
+        result.push_back(interval);
+        previous=interval.cents;
+    }
+    return result;
+}
+std::vector<Interval> stack(const std::vector<Interval> &steps) {
+    Interval total;
+    std::vector<Interval> notes;
+    notes.reserve(steps.size());
+    for(auto step:steps){total=compose(total,step);notes.push_back(total);}
+    return notes;
+}
+std::vector<Interval> harmonicChord(std::vector<Interval> notes,bool reverse,int divisions) {
+    sortUnique(notes);
+    if(notes.size()<2)invalid("Enter at least two distinct chord tones.");
+    const auto start=reverse?notes.back():notes.front();
+    if(reverse)std::ranges::reverse(notes);
+    notes.erase(notes.begin());
+    for(auto &note:notes)note=reverse?compose(start,inverse(note)):compose(note,inverse(start));
+    return interpolate(notes,divisions);
+}
+std::string mosWord(int large,int small,int up) {
+    const int size=large+small,gcd=std::gcd(large,small);
+    if(up>size-gcd || up%gcd)invalid("Invalid MOS brightness for this step pattern.");
+    std::string word;
+    word.reserve(size);
+    for(int l=0,s=0;l<large || s<small;){
+        if(large*(s+1)<=small*l){word.push_back('s');++s;}
+        else{word.push_back('L');++l;}
+    }
+    std::vector<std::string> rotations;
+    for(int i=0;i<size/gcd;++i)rotations.push_back(word.substr(i)+word.substr(0,i));
+    std::ranges::sort(rotations);
+    return rotations[(size-gcd-up)/gcd];
+}
+std::vector<Interval> normalizedSteps(std::vector<double> weights,Interval period) {
+    double sum=std::accumulate(weights.begin(),weights.end(),0.);
+    if(!std::isfinite(sum) || sum<=0.)invalid("Invalid step sizes.");
+    double total=0.;
+    std::vector<Interval> scale;
+    for(double step:weights){
+        if(!(step>0.))invalid("Step sizes must be positive.");
+        total+=step;
+        scale.push_back(cents(period.cents*total/sum));
+    }
+    scale.back()=period;
+    return scale;
+}
+std::vector<double> mosWeights(std::string_view word,double large,double small) {
+    std::vector<double> steps;
+    for(char step:word)steps.push_back(step=='L'?large:small);
+    return steps;
+}
+std::vector<Interval> combinations(const std::vector<Interval> &factors,int count,bool keepUnison,Interval period) {
+    const auto size=int(factors.size());
+    if(count>size || size>256)invalid("Use at most 256 factors and a valid combination size.");
+    std::vector<int> index(count);
+    std::iota(index.begin(),index.end(),0);
+    std::vector<Interval> notes;
+    for(;;){
+        Interval note;
+        for(int i:index)note=compose(note,factors[i]);
+        notes.push_back(note);
+        checkSize(notes.size());
+        int last=count-1;
+        while(last>=0 && index[last]==size-count+last)--last;
+        if(last<0)break;
+        ++index[last];
+        for(int next=last+1;next<count;++next)index[next]=index[next-1]+1;
+    }
+    if(!keepUnison){
+        const auto root=std::ranges::min_element(notes,{},&Interval::cents);
+        const auto shift=inverse(*root);
+        for(auto &note:notes)note=compose(note,shift);
+    }
+    return periodic(std::move(notes),period);
+}
+std::vector<Interval> lattice(const std::vector<Interval> &basis,const std::vector<std::string_view> &up,
+                             const std::vector<std::string_view> &down,Interval period) {
+    if((!up.empty() && up.size()!=basis.size()) || (!down.empty() && down.size()!=basis.size()) || basis.size()>32)
+        invalid("Give one lattice count per generator (up to 32 generators).");
+    std::vector<Interval> notes{{}};
+    for(std::size_t i=0;i<basis.size();++i){
+        const int above=up.empty()?1:integer(up[i],0,degreeLimit);
+        const int below=down.empty()?0:integer(down[i],0,degreeLimit);
+        checkSize(notes.size()*std::size_t(above+below+1));
+        std::vector<Interval> expanded;
+        for(int n=-below;n<=above;++n){
+            const auto offset=power(basis[i],n);
+            for(auto note:notes)expanded.push_back(compose(note,offset));
+        }
+        notes=std::move(expanded);
+    }
+    return periodic(std::move(notes),period);
+}
+struct AlignedHarmonic {
+    Interval pitch;
+    int degree;
+};
+struct FreeAlignment {
+    double error;
+    std::vector<AlignedHarmonic> notes;
+};
+
+FreeAlignment alignFreely(std::vector<AlignedHarmonic> notes,double step) {
+    // Cutting the largest gap between grid phases gives the shortest arc
+    // containing every pitch, and therefore the minimax shared offset.
+    std::vector<double> phases;
+    phases.reserve(notes.size());
+    for(auto note:notes)phases.push_back(std::fmod(note.pitch.cents,step));
+    std::ranges::sort(phases);
+    double cut=phases.front(),gap=step+cut-phases.back();
+    for(std::size_t i=1;i<phases.size();++i){
+        const auto distance=phases[i]-phases[i-1];
+        if(distance>gap){gap=distance;cut=phases[i];}
+    }
+    const auto root=std::floor((notes.front().pitch.cents-cut+epsilon)/step);
+    for(auto &note:notes)note.degree=int(std::floor((note.pitch.cents-cut+epsilon)/step)-root);
+    return {(step-gap)/2.,std::move(notes)};
+}
+
+std::vector<AlignedHarmonic> rootedShell(int low,int high,double tolerance,Interval period,double step) {
+    constexpr double witnessTolerance=1e-6;
+    std::set<double> witnesses;
+    std::vector<AlignedHarmonic> notes;
+    for(int harmonic=low;harmonic<high;++harmonic){
+        const auto pitch=ratio(harmonic,low);
+        const int degree=int(std::round(pitch.cents/step));
+        if(std::abs(pitch.cents-degree*step)>tolerance)continue;
+        const auto phase=reduce(pitch,period).cents;
+        const auto next=witnesses.lower_bound(phase);
+        const auto previous=next==witnesses.begin()?witnesses.end():std::prev(next);
+        if((next!=witnesses.end() && std::abs(*next-phase)<witnessTolerance) ||
+           (previous!=witnesses.end() && std::abs(phase-*previous)<witnessTolerance))continue;
+        if(!witnesses.empty() && (period.cents+*witnesses.begin()-phase<witnessTolerance ||
+                                period.cents+phase-*witnesses.rbegin()<witnessTolerance))continue;
+        witnesses.insert(phase);
+        notes.push_back({pitch,degree});
+        checkSize(notes.size());
+    }
+    return notes;
+}
+
+std::vector<Interval> concordance(int low,int high,int divisions,double tolerance,Interval period,bool exact,int free) {
+    const double step=period.cents/divisions;
+    if(tolerance<0. || tolerance>120000.)invalid("Concordance-shell tolerance is out of range.");
+    auto notes=rootedShell(low,high,tolerance,period,step);
+    if(free){
+        if(high-low>1024)invalid("Free concordance alignment can search up to 1024 partials.");
+        auto candidates=rootedShell(low,high,2.*tolerance,period,step);
+        std::vector<std::vector<AlignedHarmonic>> alternatives;
+        int probes=10000;
+        const auto search=[&](const auto &extend,const std::vector<AlignedHarmonic> &selected,std::size_t first)->void{
+            if(selected.size()+candidates.size()-first<5 || probes<=0 || alternatives.size()>=20)return;
+            bool grew=false;
+            for(;first<candidates.size() && --probes>=0;++first){
+                auto candidate=selected;
+                candidate.push_back(candidates[first]);
+                auto aligned=alignFreely(std::move(candidate),step);
+                if(aligned.error>tolerance)continue;
+                grew=true;
+                extend(extend,aligned.notes,first+1);
+                if(alternatives.size()>=20 || probes<=0)break;
+            }
+            if(grew || selected.size()<5 || alternatives.size()>=20)return;
+            const auto subset=[&](const auto &prior){
+                return std::ranges::includes(prior,selected,{},[](auto note){return note.pitch.cents;},
+                                                              [](auto note){return note.pitch.cents;});
+            };
+            if(std::ranges::none_of(alternatives,subset))alternatives.push_back(selected);
+        };
+        search(search,{candidates.front()},1);
+        std::stable_sort(alternatives.begin(),alternatives.end(),[](const auto &a,const auto &b){return a.size()>b.size();});
+        if(std::size_t(free)<=alternatives.size())notes=std::move(alternatives[free-1]);
+        else if(!alternatives.empty() || free!=1)invalid("The requested free concordance result was not found.");
+    }
+    std::vector<Interval> result;
+    if(exact){
+        if(notes.size()<2)invalid("The concordance search produced fewer than two distinct harmonics.");
+        for(std::size_t i=1;i<notes.size();++i)result.push_back(notes[i].pitch);
+        if(result.back().cents<1.)invalid("The final harmonic interval is smaller than one cent.");
+    }else{
+        for(auto note:notes){
+            const int degree=note.degree%divisions;
+            if(degree)result.push_back(cents(step*degree));
+        }
+        sortUnique(result);
+        result.push_back(period);
+    }
+    return result;
+}
+
+std::vector<Interval> generate(Method method,std::span<const std::string> value) {
+    switch(method){
+    case Equal:{
+        const auto divisions=integer(value[0],1,degreeLimit);
+        const auto period=equave(value[1]);
+        std::vector<Interval> notes;
+        const auto selected=tokens(value[2]);
+        if(selected.empty())
+            for(int i=1;i<divisions;++i)notes.push_back(cents(period.cents*i/divisions));
+        else for(auto degree:selected){
+            const int index=integer(degree,0,divisions);
+            if(index && index!=divisions)notes.push_back(cents(period.cents*index/divisions));
+        }
+        sortUnique(notes);
+        notes.push_back(period);
+        return notes;
+    }
+    case Rank:return ranked(checkedInterval(value[0]),integer(value[1],0,degreeLimit),integer(value[2],0,degreeLimit),
+                            equave(value[3]),integer(value[4],1,degreeLimit));
+    case Harmonics:
+    case Subharmonics:{
+        const auto low=integer(value[0],1,1000000000),high=integer(value[1],low+1,low+1000);
+        std::vector<Interval> notes;
+        for(int i=1;i<=high-low;++i)
+            notes.push_back(method==Harmonics?ratio(low+i,low):ratio(high,high-i));
+        return interpolate(notes,integer(value[2],1,degreeLimit));
+    }
+    case Chord:return harmonicChord(intervalList(value[0]," \t\r\n,:;"),integer(value[2],0,1)!=0,
+                                    integer(value[1],1,degreeLimit));
+    case Steps:return stack(intervalList(value[0]));
+    case Cps:return combinations(intervalList(value[0]),integer(value[1],1,degreeLimit),integer(value[3],0,1)!=0,
+                                 equave(value[2]));
+    case Mos:{
+        const auto large=integer(value[0],1,1000),small=integer(value[1],1,1000);
+        const auto l=fraction(value[2]),s=fraction(value[3]);
+        if(s>l)invalid("A MOS large step must not be smaller than its small step.");
+        return normalizedSteps(mosWeights(mosWord(large,small,integer(value[4],0,large+small-1)),l,s),equave(value[5]));
+    }
+    case Historical:{
+        const auto pure=checkedInterval(value[0]),comma=checkedInterval(value[1]),period=equave(value[5]);
+        const auto up=integer(value[3],0,128),down=integer(value[4],0,128);
+        const auto distribution=tokens(value[6]);
+        const auto tempered=[&](std::string_view text){
+            const auto amount=fraction(text);
+            if(std::abs(amount)>1000)invalid("Comma fraction is too large.");
+            if(std::trunc(amount)==amount)return compose(pure,power(comma,int(amount)));
+            return cents(pure.cents+amount*comma.cents);
+        };
+        if(distribution.empty())return ranked(tempered(value[2]),up,down,period,1);
+        if(int(distribution.size())!=up+down)invalid("Give one comma fraction per step in the historical generator chain.");
+        std::vector<Interval> steps;
+        for(auto token:distribution)steps.push_back(tempered(token));
+        auto notes=stack(steps);
+        notes.insert(notes.begin(),Interval{});
+        const auto origin=inverse(notes[down]);
+        for(auto &note:notes)note=compose(note,origin);
+        return periodic(std::move(notes),period);
+    }
+    case Euler:{
+        auto guide=integer(value[0],1,1000000000);
+        const auto tonic=integer(value[1],1,1000000000),repeat=integer(value[2],2,1000000000);
+        if(guide%tonic)invalid("The root tone must divide the guide tone.");
+        while(guide%repeat==0)guide/=repeat;
+        std::vector<Interval> notes;
+        for(int divisor=1;divisor<=guide/divisor;++divisor)if(guide%divisor==0){
+            notes.push_back(ratio(divisor,tonic));
+            if(guide/divisor!=divisor)notes.push_back(ratio(guide/divisor,tonic));
+        }
+        return periodic(std::move(notes),ratio(repeat,1));
+    }
+    case Lattice:return lattice(intervalList(value[0]),tokens(value[1]),tokens(value[2]),equave(value[3]));
+    case Sequence:{
+        const auto generators=intervalList(value[0]);
+        const auto size=integer(value[1],1,degreeLimit),repeats=integer(value[3],1,size);
+        if(size%repeats)invalid("The scale size must be divisible by the number of periods.");
+        std::vector<Interval> steps;
+        for(int i=0;i<size/repeats-1;++i)steps.push_back(generators[i%generators.size()]);
+        return periodic(stack(steps),equave(value[2]),repeats);
+    }
+    case Shell:{
+        const auto low=integer(value[0],1,1000000000),high=integer(value[1],low+1,low+20000);
+        return concordance(low,high,integer(value[2],1,degreeLimit),fraction(value[3]),equave(value[4]),
+                           integer(value[5],0,1)!=0,integer(value[6],0,20));
+    }
+    case Sv3:{
+        const auto word=trim(value[0]);
+        if(word.size()<3 || word.size()>128 || word.find_first_not_of("LMs")!=word.npos)
+            invalid("Enter 3 to 128 letters L, M and s in the step word.");
+        const auto exact=tokens(value[5]);
+        std::array<double,3> sizes;
+        std::vector<Interval> exactSizes;
+        if(exact.empty())sizes={fraction(value[1]),fraction(value[2]),fraction(value[3])};
+        else {
+            if(exact.size()!=3)invalid("Enter exactly three intervals for L, M and s.");
+            for(auto token:exact)exactSizes.push_back(checkedInterval(token));
+            for(int i=0;i<3;++i)sizes[i]=exactSizes[i].cents;
+        }
+        if(!(sizes[0]>sizes[1] && sizes[1]>sizes[2] && sizes[2]>0.))
+            invalid("Strict Variety 3 requires L > M > s > 0.");
+        std::vector<double> steps;
+        std::vector<Interval> exactSteps;
+        for(char symbol:word){
+            const auto i=std::string_view("LMs").find(symbol);
+            steps.push_back(sizes[i]);
+            if(!exactSizes.empty())exactSteps.push_back(exactSizes[i]);
+        }
+        for(std::size_t span=1;span<steps.size();++span){
+            std::vector<Interval> variants;
+            for(std::size_t i=0;i<steps.size();++i){
+                double sum=0.;
+                for(std::size_t n=0;n<span;++n)sum+=steps[(i+n)%steps.size()];
+                variants.push_back(cents(sum));
+            }
+            sortUnique(variants);
+            if(variants.size()!=3)invalid("The chosen step word and sizes do not have strict variety 3.");
+        }
+        return exactSteps.empty()?normalizedSteps(std::move(steps),equave(value[4])):stack(exactSteps);
+    }
+    case Fokker:{
+        const auto size=integer(value[0],2,1000);
+        const auto factors=tokens(value[1]);
+        if(factors.size()<2 || factors.size()>16)invalid("Use 2 to 16 MOS factors for a Fokker block.");
+        std::vector<double> average(size,0.);
+        for(auto factor:factors){
+            const auto fields=tokens(factor,":");
+            if(fields.size()!=4)invalid("Each Fokker factor needs large count, large size, small size and brightness.");
+            const auto large=integer(fields[0],1,size-1);
+            const auto steps=mosWeights(mosWord(large,size-large,integer(fields[3],0,size-1)),
+                integer(fields[1],1,1000),integer(fields[2],1,1000));
+            const auto total=std::accumulate(steps.begin(),steps.end(),0.);
+            for(int i=0;i<size;++i)average[i]+=steps[i]/total;
+        }
+        return normalizedSteps(std::move(average),equave(value[2]));
+    }
+    }
+    invalid("Unknown scale builder method.");
+}
+} // namespace
+
+std::span<const ScaleBuilderSpec> scaleBuilderSpecs() {return specs;}
+
+PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> values) {
+    if(method>=std::size(specs) || values.size()!=specs[method].fields.size())invalid("Invalid scale builder parameters.");
+    for(const auto &value:values)if(value.size()>65536)invalid("Scale builder input is too large.");
+    const auto notes=generate(Method(method),values);
+    if(notes.empty())invalid("No scale degrees were generated.");
+
+    PatternPitchGrid result;
+    const auto &spec=specs[method];
+    result.scale.name=std::string(spec.name);
+    if(method==Equal && std::abs(notes.back().cents-1200.)<=epsilon && trim(values[2]).empty()){
+        result.edo=int(notes.size());
+        result.scale.name=std::to_string(result.edo)+"-EDO";
+        return result;
+    }
+    result.scale.mode="scala";
+    for(auto note:notes){
+        if(note.numerator)result.scale.intervals.push_back(std::to_string(note.numerator)+"/"+std::to_string(note.denominator));
+        else{
+            std::ostringstream text;
+            text.imbue(std::locale::classic());
+            text<<std::fixed<<std::setprecision(12)<<note.cents;
+            result.scale.intervals.push_back(text.str());
+        }
+    }
+    (void)scaleCents(result.scale);
+    return result;
+}
+} // namespace cw

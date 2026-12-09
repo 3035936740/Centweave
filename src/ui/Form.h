@@ -24,6 +24,7 @@ class Form {
     // Include it when auto-sizing dialogs and scroll extents.
     float used() const {return y_ - area_.y + (inline_ ? rowHeight_ + 5.f : 0.f);}
     float width() const {return area_.w;}
+    float labelWidth() const noexcept {return labelWidth_;}
     gui::Rect area() const {return area_;}
     // ----- disabled scope
     void pushDisabled(bool disabled);

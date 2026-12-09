@@ -77,7 +77,7 @@ unsigned riffNumber(const char *bytes, unsigned count) {
 Icon kindIcon(const std::string &kind) {
     if(kind == "sf2")return Icon::SoundFont;
     if(kind == "raster" || kind == "additive")return Icon::Synth;
-    if(kind == "clap" || kind == "vst3")return Icon::Plugin;
+    if(isPluginKind(kind))return Icon::Plugin;
     return Icon::AudioFile;
 }
 const char *kindLabel(const std::string &kind) {
@@ -86,6 +86,7 @@ const char *kindLabel(const std::string &kind) {
     if(kind == "raster")return "RasterTone";
     if(kind == "clap")return "CLAP";
     if(kind == "vst3")return "VST3";
+    if(kind == "vst2")return "VST2";
     return "Sampler";
 }
 } // namespace
@@ -244,7 +245,7 @@ void AppShell::cloneInstrumentTracks(std::span<const std::string> ids) {
     if (ids.empty() || ids.size() + document_.channels.size() > 32 || !presetEditAllowed()) return;
     try {
         const auto isSelectedPlugin = [&](const Channel &channel) {
-            return (channel.kind == "clap" || channel.kind == "vst3") &&
+            return (isPluginKind(channel.kind)) &&
                 std::ranges::find(ids, channel.id) != ids.end();
         };
         if (std::ranges::any_of(document_.channels, isSelectedPlugin)) capturePluginStates();
@@ -427,78 +428,6 @@ void AppShell::channelRack() {
     g().dl().gradient(header, t.panelLight, t.panel);
     g().dl().hline(header.x, header.right(), header.bottom() - 1, t.border);
     gui::Row bar(header.shrink(6, 4), 4);
-    const auto view = bar.fromRight(24);
-    if(g().iconButton("rack-automation-view", rackAutomationView_ ? Icon::ChannelRack : Icon::Automation,
-                      view, rackAutomationView_, L(rackAutomationView_ ? "Show instruments" : "Show automation clips"))) {
-        rackAutomationView_ = !rackAutomationView_;
-        g().requestRedraw();
-    }
-    if(rackAutomationView_) {
-        trackDropRects_.assign(document_.channels.size(), {});
-        g().label(bar.rest(), L("Automation clips"), t.textBright);
-        const auto body = content.cutTop(30);
-        rackMidiDropRect_ = body;
-        g().dl().fill(body, t.panelDark);
-        auto clips = orderedAutomationClips();
-        const bool editable = !busy && !recordingOwnsTimeline() && !recordingOpen_;
-        std::optional<std::pair<std::size_t,std::size_t>> reorder;
-        if(clips.empty())g().label(body.shrink(10, 4).takeTop(25), L("No automation yet"), t.textDim);
-        constexpr float rowHeight = 30;
-        const float listHeight = 8 + rowHeight * float(clips.size());
-        const auto origin = g().beginScroll("rack-automation-list", body, listHeight, rackAutomationScroll_);
-        const float width = body.w - 8 - (listHeight > body.h + .5f ? 10 : 0);
-        for(std::size_t i = 0; i < clips.size(); ++i) {
-            const auto *lane = clips[i];
-            const Rect row{origin.x + 4, origin.y + 4 + float(i) * rowHeight, width, rowHeight - 2};
-            if(row.bottom() <= body.y || row.y >= body.bottom())continue;
-            const std::string_view id = lane ? std::string_view(lane->id) : std::string_view{};
-            gui::Gui::Scope scope(g(), id);
-            const bool selected = automationVisible_ && (lane ? automationLaneId_ == lane->id :
-                automationLaneId_.empty() && automationParameter_ == 6);
-            const auto name = lane ? automationLabel(*lane) :
-                document_.tempoAutomationName.empty() ? std::string(L("Tempo automation")) : document_.tempoAutomationName;
-            const bool enabled = lane ? lane->enabled : document_.tempoAutomationEnabled;
-            const auto icon = enabled ? Icon::Automation : Icon::Mute;
-            const auto press = g().behavior(g().id("automation-row"), row);
-            if(selected || press.hovered)g().dl().roundFill(row, 3, selected ? t.accentDim : t.hover);
-            if(selected)g().dl().fill({row.x, row.y + 3, 2, row.h - 6}, t.accent);
-            g().icon({row.x + 7, row.cy() - 7, 14, 14}, icon,
-                     enabled ? automationClipColor(lane) : t.textDim);
-            g().label(row.cutLeft(27).cutRight(6), name, selected ? t.textBright : t.text);
-            if(press.hovered)g().tooltip(name);
-            if(press.clicked && !g().dragging())openAutomationClip(lane);
-            if(press.rightClicked)g().openPopup("automation-asset-menu");
-            automationClipMenu(row, lane, name, editable);
-            if(!editable || clips.size() < 2)continue;
-            if(press.held && !g().dragging() && std::abs(g().mouse().y - g().pressPosition().y) > 5.f)
-                g().startDrag("rack-automation-order", std::string(id), name);
-            std::string dragged;
-            if(g().dropTarget(row.intersect(body), "rack-automation-order", &dragged)) {
-                const auto from = std::ranges::find_if(clips, [&](const AutomationLane *clip) {
-                    return clip ? clip->id == dragged : dragged.empty();
-                });
-                if(from != clips.end() && std::size_t(from - clips.begin()) != i)
-                    reorder = {std::size_t(from - clips.begin()), i};
-            }
-        }
-        g().endScroll();
-        if(reorder) {
-            const auto [from,to] = *reorder;
-            if(from < to)std::rotate(clips.begin() + from, clips.begin() + from + 1, clips.begin() + to + 1);
-            else std::rotate(clips.begin() + to, clips.begin() + from, clips.begin() + from + 1);
-            auto before = document_;
-            auto &order = document_.automationClipOrder;
-            order.clear();
-            order.reserve(clips.size());
-            for(const auto *lane : clips)order.push_back(lane ? lane->id : std::string{});
-            changed(std::move(before));
-            g().requestRedraw();
-        }
-        std::string midiFile;
-        if(editable && g().dropTarget(body, "midi-file", &midiFile))beginMidiImport(pathFromUtf8(midiFile), std::nullopt);
-        g().endWindow();
-        return;
-    }
     const Rect trackCount = bar.fromRight(header.w < 290.f ? 46 : 60);
     const Rect previewMode = bar.fromRight(24);
     rackGroupsBar(bar.next(std::min(196.f,bar.remaining())), !busy && !recordingOpen_);
@@ -1168,7 +1097,7 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
         int mixer = channel.mixer;
         if(g().integer("route", {toggles.x + 74, toggles.y + 30, 70, 22}, mixer, 0, std::max(0, int(document_.mixer.size()) - 1), true, {}, {Channel::defaultMixer})) {mixEdit();channel.mixer = mixer;}
     }
-    if(channel.kind == "clap" || channel.kind == "vst3") {
+    if(isPluginKind(channel.kind)) {
         f.heading(L("Plugin"));
         f.wrapped(channel.asset, t.textDim);
         f.pushDisabled(busy);

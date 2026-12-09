@@ -4,16 +4,21 @@
 #include "core/Model.h"
 #include "core/Paths.h"
 #include "platform/Process.h"
+#ifndef CW_VST2_X86_WORKER
+#include "plugins/RemoteInstrument.h"
+#endif
 #include <algorithm>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <cmath>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 namespace cw {
 namespace {
 constexpr std::string_view snapshotPrefix="cwv-plugin-state:";
+#ifndef CW_VST2_X86_WORKER
 constexpr unsigned pluginScanSchema = 1;
 constexpr std::uintmax_t maxScanJsonBytes = 512 * 1024;
 
@@ -55,6 +60,7 @@ struct CleanupScanPath {
         std::filesystem::remove(path, error);
     }
 };
+#endif
 
 int snapshotVersion(const nlohmann::json &saved){
     const auto &version=saved.at("version");
@@ -110,12 +116,36 @@ public:
     }
 };
 }
+#ifndef CW_VST2_X86_WORKER
+std::filesystem::path pluginWorkerExecutableFor(const std::filesystem::path &host,const std::filesystem::path &plugin) {
+#ifdef _WIN32
+    if(pluginFileKind(plugin)=="vst2"){
+        std::ifstream file(plugin,std::ios::binary);
+        unsigned char dos[64]{};
+        if(!file.read(reinterpret_cast<char *>(dos),sizeof dos) || dos[0]!='M' || dos[1]!='Z')
+            throw std::runtime_error("The VST2 DLL does not have a Windows PE header");
+        const auto offset=std::uint32_t(dos[60])|(std::uint32_t(dos[61])<<8)|(std::uint32_t(dos[62])<<16)|(std::uint32_t(dos[63])<<24);
+        unsigned char pe[6]{};
+        if(!file.seekg(offset) || !file.read(reinterpret_cast<char *>(pe),sizeof pe) || std::memcmp(pe,"PE\0\0",4)!=0)
+            throw std::runtime_error("Invalid VST2 DLL PE header");
+        const auto machine=unsigned(pe[4])|(unsigned(pe[5])<<8);
+        if(machine==0x8664)return host;
+        if(machine!=0x014c)throw std::runtime_error("The VST2 DLL has an unsupported CPU architecture");
+        auto helper=host.parent_path()/"CentweaveVST2-x86.exe";
+        if(!std::filesystem::is_regular_file(helper))throw std::runtime_error("The 32-bit VST2 worker is missing from the Centweave installation");
+        return helper;
+    }
+#else
+    (void)plugin;
+#endif
+    return host;
+}
 void scanPluginIsolated(const std::filesystem::path &path, const std::filesystem::path &cache,
                         const std::atomic<bool> *cancel) {
     checkScanCancellation(cancel);
     const auto requested = std::filesystem::absolute(path);
     const auto pathname = pathToUtf8(requested);
-    const auto executable = currentExecutable();
+    const auto executable = pluginWorkerExecutableFor(currentExecutable(),requested);
     const auto binaryIdentity = scanFileSignature(requested);
     const auto hostIdentity = scanFileSignature(executable);
     nlohmann::json receipt;
@@ -171,6 +201,7 @@ void scanPluginIsolated(const std::filesystem::path &path, const std::filesystem
     checkScanCancellation(cancel);
     if (output) std::filesystem::rename(temporary.path, receiptPath, error);
 }
+#endif
 std::string encodePluginState(const std::vector<std::uint8_t> &data) {
     static const char hex[] = "0123456789abcdef";
     std::string text;
@@ -225,15 +256,23 @@ static std::string captureState(IInstrument &plugin,const std::vector<std::uint8
 }
 std::string capturePluginState(IInstrument &plugin){return captureState(plugin,plugin.saveState(),false);}
 std::optional<std::string> captureStoppedDirectVst3ShadowState(IInstrument &plugin){
+#ifndef CW_VST2_X86_WORKER
     if(auto state=captureStoppedDirectVst3ShadowNativeState(plugin))return captureState(plugin,*state,false);
+#else
+    (void)plugin;
+#endif
     return std::nullopt;
 }
 std::string capturePluginRestartState(IInstrument &plugin,bool activateLatency){
+#ifndef CW_VST2_X86_WORKER
     if(activateLatency && !activateSuspendedVst3LatencyForSnapshot(plugin))
         throw std::runtime_error("VST3 could not activate its pending latency before snapshot");
     deactivateClapForRestartCapture(plugin);
     std::vector<std::uint32_t> pending;
     if(auto native=captureSuspendedVst3State(plugin,pending))return captureState(plugin,*native,false,pending);
+#else
+    (void)activateLatency;
+#endif
     return capturePluginState(plugin);
 }
 std::string capturePluginActualState(IInstrument &plugin,const std::vector<std::uint8_t> &native){return captureState(plugin,native,true);}
@@ -323,10 +362,19 @@ void restorePluginState(IInstrument &plugin,const std::string &state) {
 }
 std::unique_ptr<IInstrument> makePlugin(const std::filesystem::path &path, double sr, int index,
                                         const std::string &state) {
-    auto ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return char(std::tolower(c)); });
-    auto instrument = ext == ".clap" ? makeClap(path, sr, index) : makeVst3(path, sr, index);
+    const auto kind=pluginFileKind(path);
+#ifdef CW_VST2_X86_WORKER
+    if(kind!="vst2")throw std::runtime_error("This worker only loads 32-bit VST2 modules");
+    auto instrument=makeVst2(path,sr,index);
+#else
+#ifdef _WIN32
+    if(kind=="vst2"){
+        const auto host=currentExecutable();
+        if(pluginWorkerExecutableFor(host,path)!=host)return makeRemotePlugin(host,path,sr,index,state);
+    }
+#endif
+    auto instrument=kind=="vst2"?makeVst2(path,sr,index):kind=="clap"?makeClap(path,sr,index):makeVst3(path,sr,index);
+#endif
     if (!state.empty())
         restorePluginState(*instrument,state);
     instrument->setMidiControlPreparation(true);

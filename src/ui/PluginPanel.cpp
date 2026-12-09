@@ -121,7 +121,7 @@ void AppShell::applyPluginProgram(unsigned midiChannel,unsigned program,std::opt
     if((playing_ && !inLoop) || auditioning_ || pluginTake_ || recorder_ || midiTake_ || exportFuture_.valid() || latencyProbe_ || playbackCompileTicket_ || engine_.playbackUpdatePending())
         throw std::runtime_error("Stop playback and recording before selecting a plugin program.");
     const auto &selected=document_.channels.at(channelIndex_);
-    if(selected.kind!="vst3" && selected.kind!="clap")throw std::runtime_error("Plugin program selection requires an audio plugin");
+    if(!isPluginKind(selected.kind))throw std::runtime_error("Plugin program selection requires an audio plugin");
     if(!inLoop)capturePluginStates(); // Live preparation uses the committed preset without pausing the device.
     auto target=document_.channels[channelIndex_];
     auto path=pathFromUtf8(target.asset);if(path.is_relative())path=base_/path;
@@ -316,9 +316,8 @@ std::string AppShell::insertScannedPlugin(const PluginImport &request) {
     const auto relative = request.path.lexically_relative(std::filesystem::absolute(base_).lexically_normal());
     const bool factoryAsset=!factoryPluginPlatform.empty() && relative.parent_path()==factoryPluginDirectory;
     const auto asset = pathToUtf8(factoryAsset ? relative : request.path);
-    auto ext = request.path.extension().wstring();
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](auto c) { return std::towlower(c); });
-    const auto kind = ext == L".clap" ? "clap" : "vst3";
+    const std::string kind(pluginFileKind(request.path));
+    if(kind.empty())throw std::invalid_argument("Unsupported plugin file format");
     const auto name = pathToUtf8(request.path.stem());
     if (request.destination == PluginDestination::Effect) {
         if (request.bus >= document_.mixer.size()) return {};
@@ -440,14 +439,15 @@ void AppShell::pollOpeningPluginEditors() {
 }
 
 void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
-    if (pendingPluginEditorId_.empty() || !g_ || g().modalOpen() || fileRequest_) return;
+    if (pendingPluginEditorId_.empty() || addedAudioPending_ || projectAudioLoad_ ||
+        !g_ || g().modalOpen() || fileRequest_) return;
     const auto id = std::exchange(pendingPluginEditorId_, {});
     const auto channel = std::ranges::find(document_.channels, id, &Channel::id);
     const auto effect = effectLocation(document_, id);
     if (channel == document_.channels.end() && !effect) return;
     const bool isInstrument = channel != document_.channels.end();
     const auto index = std::size_t(channel - document_.channels.begin());
-    if (isInstrument && channel->kind != "clap" && channel->kind != "vst3") return;
+    if (isInstrument && !isPluginKind(channel->kind)) return;
     if (isInstrument) {
         pluginEditorIssueChannel_ = id;
         pluginEditorIssue_.clear();
@@ -478,7 +478,7 @@ void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
 void AppShell::pluginPanel(Form &f) {
     const auto &channel = document_.channels[channelIndex_];
     auto &draft = channelSettingsState();
-    if(channel.kind != "clap" && channel.kind != "vst3")return;
+    if(!isPluginKind(channel.kind))return;
     const auto &t = g().theme();
     // Never expose the outgoing instance as the newly selected plugin.
     if((playbackCompileTicket_ || engine_.playbackUpdatePending() || !playbackCompileError_.empty()) && !engine_.sourceMatches(channelIndex_, channel)) {

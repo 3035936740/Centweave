@@ -13,6 +13,7 @@
 #include "instruments/sampler/SampleAsset.h"
 #include "platform/FileDialogs.h"
 #include "ui/AppShell.h"
+#include "ui/EditorAbout.h"
 #include "ui/DragEdgeScroll.h"
 #include "ui/ArrangementTrackColor.h"
 #include "ui/RollMarkerTimeline.h"
@@ -530,6 +531,7 @@ void AppShell::playlist() {
     const bool hasClip = std::any_of(document_.clips.begin(), document_.clips.end(), [&](const auto &c) {return c.id == clipSelection_;});
     if (g().iconButton("part", Icon::Gear, bar.next(24), partPropertiesOpen_, L("Part properties"), hasClip))
         togglePanel("part-properties",partPropertiesOpen_);
+    editorAbout(g(),bar.next(24),false,language_);
     bar.next(6);
     if (document_.loopRange && bar.remaining() > 260) {
         char text[96];
@@ -1742,7 +1744,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
         rangeDragging_ = true;
         bool compatibleSources = bool(preparedDocument_);
         if (preparedDocument_) for (const auto &source : preparedDocument_->channels)
-            compatibleSources &= isBuiltinInstrument(source) || source.kind == "clap" || source.kind == "vst3";
+            compatibleSources &= isBuiltinInstrument(source) || isPluginKind(source.kind);
         if (!recordingRange && (!playing_ || !compatibleSources || playlistLoopPreview_)) stop();
     }
 
@@ -1866,12 +1868,14 @@ void AppShell::playlistEditor(Rect area, bool front) {
     if (cursorScrolled) g().requestRedraw(1. / 60);
 
     const double cursor = playbackBeat();
+    const bool rulerInteracting=cursorCaptured || playlistRangeButton_>=0 ||
+        ((g().pressed(0) || g().pressed(1)) && g().hoverable(rulerRect));
     const bool zoomFollowing = playing_ && playbackScroll_ == PlaybackScroll::Continuous &&
         playlistViewDrag_ && playlistViewDrag_->kind == ViewDrag::HorizontalZoom;
     if (zoomFollowing) {
         zoomTime(playlistBeatWidth_, cursor, playlistScrollAnchor_ * grid.w);
         g().requestRedraw(1. / 60);
-    } else if (playing_ && !playlistViewDrag_ && playlistPanSpeed_.x == 0.f && playlistPanSpeed_.y == 0.f &&
+    } else if (playing_ && !rulerInteracting && !playlistViewDrag_ && playlistPanSpeed_.x == 0.f && playlistPanSpeed_.y == 0.f &&
                !arrowPan.x && !arrowPan.y && !playlistEraseSweep_ && !followClip && !playlistOwnsClipDrop_ &&
                (!automationVisible_ || (automationGraphView_.panSpeed.x == 0.f && automationGraphView_.arrowSpeed.x == 0.f)))
         followPlaybackCursor(playlistFirstBeat_, grid, playlistBeatWidth_, cursor, playlistScrollAnchor_);
@@ -2698,7 +2702,8 @@ void AppShell::playlistEditor(Rect area, bool front) {
         }
     } else if (!recordingRange && rulerPress.pressed && !rangeModifier) {
         g().setActive(rulerSeekId);
-        setPlaybackCursor(beatAt(dragX));
+        const float pressX=std::clamp(g().leftPressPosition().x,grid.x,std::max(grid.x,grid.right()-1.f));
+        setPlaybackCursor(beatAt(pressX));
     }
     const auto cursorDrag = g().behavior(rulerSeekId, rulerRect, false);
     if (draggingCursor && cursorDrag.held && (cursorScrolled || g().mouseDelta().x != 0)) {

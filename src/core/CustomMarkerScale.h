@@ -20,7 +20,7 @@ struct CustomMarkerScale {
 };
 
 inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
-    if(preset.name.size() > 256 || preset.notes.size() > 4096 || preset.rootClass < 0 || preset.rootClass > 11 ||
+    if(preset.name.size() > 256 || preset.notes.size() > 1024*1024 || preset.rootClass < 0 || preset.rootClass > 11 ||
        !std::isfinite(preset.rootOffsetCents) || std::abs(preset.rootOffsetCents) > 100)
         throw std::invalid_argument("Invalid custom scale settings");
 

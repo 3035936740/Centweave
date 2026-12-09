@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/SpectralMask.h"
+#include "core/PluginFormat.h"
 #include "core/EqAutomationTarget.h"
 #include "analysis/ChordNotation.h"
 #include "core/Sf2ToneSettings.h"
@@ -179,12 +180,14 @@ struct KeyboardMapping {
     std::vector<std::optional<int>> degrees;
     bool operator==(const KeyboardMapping &) const = default;
 };
+inline constexpr int maxTuningDegrees = 8192;
 struct TuningScale {
     std::string mode = "edo", name = "12-EDO";
     // Imported interval tokens remain authoritative, preserving exact rational spelling.
     std::vector<std::string> intervals;
     double rootCents = -900; // C4 relative to the project A4 reference.
     std::optional<KeyboardMapping> keyboardMapping;
+    bool equalRows = false;
     bool operator==(const TuningScale &) const = default;
 };
 struct PatternPitchGrid {
@@ -197,6 +200,22 @@ struct PatternPitchGrid {
 struct MidiTuningEstimate {
     std::optional<PatternPitchGrid> grid;
     bool operator==(const MidiTuningEstimate &) const = default;
+};
+struct ScaleDegreeAppearance {
+    std::string degreeName, noteName, background, noteColor;
+    bool operator==(const ScaleDegreeAppearance &) const = default;
+};
+struct ScaleAppearance {
+    bool frameworkBackground = false, frameworkDegrees = false, frameworkNotes = false;
+    std::map<int, ScaleDegreeAppearance> degrees;
+    bool backgroundEnabled = true, degreesEnabled = true, noteColorsEnabled = true;
+    bool operator==(const ScaleAppearance &) const = default;
+};
+struct ScaleBuildSource {
+    std::string method, preset;
+    std::vector<std::string> inputs;
+    bool usePresetRoot=false;
+    bool operator==(const ScaleBuildSource &) const = default;
 };
 struct Marker {
     static constexpr int maxMeterNumerator = 32, maxMeterDenominator = 64;
@@ -214,6 +233,9 @@ struct Marker {
     std::string scaleSpelling;
     bool scaleSnap = false;
     std::string scaleTemperament;
+    ScaleAppearance appearance;
+    std::optional<ScaleBuildSource> scaleBuildSource;
+    bool equalRows = false;
     bool arrangementGlobal() const noexcept { return patternId.empty() && channelId.empty(); }
     bool operator==(const Marker &) const = default;
 };
@@ -564,8 +586,13 @@ class TuningSnapGrid {
 public:
     explicit TuningSnapGrid(const Document &, const PatternPitchGrid * = nullptr);
     double nearest(double hz) const;
+    // Frequency bounds of the nearest row, halfway to its neighbors in cents.
+    std::pair<double,double> rowBounds(double hz) const;
+    double equalRowLog2(double logHz) const;
+    double pitchLog2AtEqualRow(double logPosition) const;
 };
 double tuningSnap(double hz, const Document &, const PatternPitchGrid * = nullptr);
+double minimumTuningStepCents(const TuningScale &, int edo);
 std::vector<double> tuningGrid(const Document &, double lowHz, double highHz,
                                const PatternPitchGrid * = nullptr);
 double edoSnap(double hz, int divisions, double rootHz);

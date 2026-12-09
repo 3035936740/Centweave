@@ -68,7 +68,9 @@ void AppShell::tuningPanel() {
         const auto current = defaultTuning ? defaultLabel : tuningScaleLabel(tuning, edo, language_);
         if(f->beginCombo(L("Scale"), current, scalePopupWidth)) {
             if(f->option(defaultLabel, defaultTuning)) {
+                const bool equalRows=tuning.equalRows;
                 tuning = TuningScale{};
+                tuning.equalRows=equalRows;
                 edo = 12;
                 if(editingPattern)pattern.pitchGrid->allowMarkerSnap = true;
                 else document_.explicitPitchSnapTuning = false;
@@ -79,7 +81,15 @@ void AppShell::tuningPanel() {
             }
             f->endCombo();
         }
-        if(tuning.mode == "edo")f->integer(L("Divisions per octave"), edo, 1, 4096);
+        if(auto built=tuningBuildControls(*f,tuningBuilder_,language_,tuning.rootCents,document_.referenceHz)){
+            edo=built->edo;
+            built->scale.equalRows=tuning.equalRows;
+            tuning=std::move(built->scale);
+            if(editingPattern)pattern.pitchGrid->allowMarkerSnap=false;
+            else document_.explicitPitchSnapTuning=true;
+            tuningScroll_=0;
+        }
+        if(tuning.mode == "edo")edoDivisionsField(*f,edo,language_);
         const auto maqam = tuningMaqamChoice(tuning);
         if(maqam)tuningMaqamField(*f, tuning, *maqam, language_, scalePopupWidth);
         {
@@ -113,6 +123,7 @@ void AppShell::tuningPanel() {
                             auto grid=customMarkerScaleGrid(loadCustomMarkerScale(path));
                             auto before=document_;
                             auto &target=patternId.empty()?document_.tuning:patternPitchGrid(patternId).scale;
+                            grid.scale.equalRows=target.equalRows;
                             target=std::move(grid.scale);
                             changed(before);
                         } catch(const std::exception &e) {status_=L(e.what());}
@@ -133,8 +144,8 @@ void AppShell::tuningPanel() {
         f->dim(L(editingPattern ? "This grid guides note editing in the selected pattern."
                                : "Preset changes affect the grid only; existing notes keep their pitch."));
         // ----- Scala exchange
-        f->heading("Scala");
-        if(f->button(L("Import Scala .scl"))) {
+        f->heading(L("Tuning files"));
+        if(f->button(L("Import tuning file..."),gui::ButtonStyle::Normal,0,".scl / .tun / .swi")) {
             requestFile(FileDialogKind::ScaleFile, [this, patternId](const std::filesystem::path &path) {
                 try {importTuningFile(path, patternId);} catch(const std::exception &e) {status_ = L(e.what());}
             });
@@ -151,6 +162,8 @@ void AppShell::tuningPanel() {
             requestFile(FileDialogKind::ScaleExport, [this, patternId](const std::filesystem::path &path) {
                 try {exportTuningFile(path, patternId);status_ = L("Scala scale exported.");} catch(const std::exception &e) {status_ = L(e.what());}
             });
+        f->sameLine();
+        f->checkbox(L("Equal scale rows"),tuning.equalRows,false);
         f->dim(L("SCL contains intervals only; root Hz, KBM and notes remain in the project."));
         if(!editingPattern) {
             f->pushDisabled(tuning.mode == "edo");
@@ -173,8 +186,8 @@ void AppShell::tuningPanel() {
             }
             f->sameLine();
             if(f->button(L("Export Scala .kbm")))
-                requestFile(FileDialogKind::KeyboardMappingExport, [this](const std::filesystem::path &path) {
-                    try {exportTuningFile(path);status_ = L("Scala mapping exported.");} catch(const std::exception &e) {status_ = L(e.what());}
+                requestFile(FileDialogKind::KeyboardMappingExport, [this,patternId](const std::filesystem::path &path) {
+                    try {exportTuningFile(path,patternId);status_ = L("Scala mapping exported.");} catch(const std::exception &e) {status_ = L(e.what());}
                 });
             f->dim(L("Export the matching SCL too; KBM alone contains no scale intervals."));
             if(f->button(L("Remove keyboard mapping"), gui::ButtonStyle::Danger))tuning.keyboardMapping.reset();
@@ -222,7 +235,7 @@ void AppShell::tuningPanel() {
                         break;
                     }
             }
-            if(tuning.keyboardMapping)f->dim(L("Hz depends on KBM mapping; this table shows relative intervals."));
+            if(tuning.keyboardMapping)f->dim(L("Cents are relative to the mapped reference key."));
             tuningDegreeTable(*f, tuning, edo, document_.referenceHz, tuningScroll_, 200, language_);
         }
     }
@@ -243,6 +256,7 @@ void AppShell::tuningPanel() {
                 auto scale = parseScala(scaleEditorText_);
                 auto &target = scaleEditorPatternId_.empty() ? document_.tuning : patternPitchGrid(scaleEditorPatternId_).scale;
                 scale.rootCents = target.rootCents;
+                scale.equalRows = target.equalRows;
                 target = std::move(scale);
                 scaleEditorOpen_ = false;
             } catch(const std::exception &e) {scaleEditorError_ = L(e.what());}

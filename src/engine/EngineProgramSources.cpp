@@ -497,7 +497,7 @@ public:
         auto targetLatency=latencyFrames();
         if(replacement){
             if(!configured_ || !replacementOrigin || replacementOrigin==origin_ || replacement->id!=descriptor_.id ||
-               sameInstrumentSource(*replacement,descriptor_) || (replacement->kind!="clap" && replacement->kind!="vst3"))
+               sameInstrumentSource(*replacement,descriptor_) || (!isPluginKind(replacement->kind)))
                 throw std::invalid_argument("Loop source replacement needs a distinct prepared plugin");
             auto outputs=replacementOrigin->outputBusInfo();
             if(outputs.empty() && replacementOrigin->outputBusCount()==1)outputs.push_back({0,"Main",2,true,false});
@@ -4000,7 +4000,7 @@ std::shared_ptr<EngineProgramLoopUpdate> EngineProgramSources::prepareLoopUpdate
         auto *source=impl_->published[i].load(std::memory_order_acquire);
         const bool replacing=(replacementMask&(std::uint32_t(1)<<i))!=0;
         if(!source || replacing){
-            if(i>=descriptors.size() || i>=origins.size() || !origins[i] || (descriptors[i].kind!="clap" && descriptors[i].kind!="vst3"))return {};
+            if(i>=descriptors.size() || i>=origins.size() || !origins[i] || (!isPluginKind(descriptors[i].kind)))return {};
             auto descriptor=descriptors[i];if(!impl_->overrideFile.empty() && descriptor.kind==impl_->overrideKind && descriptor.asset==impl_->overrideAsset)descriptor.asset=pathToUtf8(impl_->overrideFile);
             if(replacing){
                 if(!source)return {};
@@ -4235,7 +4235,7 @@ void EngineProgramSources::refreshManualMirrors(std::span<const Channel> channel
     // Stopped device/control owner only. Build first, then publish atomically.
     std::array<std::shared_ptr<PreparedProgramPosition>,32> next;
     for(std::size_t i=0;i<std::min<std::size_t>({32,channels.size(),origins.size()});++i)
-        if(channels[i].kind=="clap" || channels[i].kind=="vst3")next[i]=PreparedProgramPosition::manualMirror(i,*origins[i],impl_->rate);
+        if(isPluginKind(channels[i].kind))next[i]=PreparedProgramPosition::manualMirror(i,*origins[i],impl_->rate);
     for(std::size_t i=0;i<32;++i)swapManualMirror(i,next[i]);
 }
 void EngineProgramSources::swapManualMirror(std::size_t channel,std::shared_ptr<PreparedProgramPosition> &next)noexcept{

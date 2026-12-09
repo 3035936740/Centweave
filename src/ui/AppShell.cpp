@@ -143,7 +143,7 @@ bool AppShell::differsOnlyByPluginRoutes(const Document &prepared, const Documen
     for (std::size_t i = 0; i < prepared.channels.size(); ++i) {
         const auto &before = prepared.channels[i];
         auto &channel = normalized.channels[i];
-        if(before.kind!="clap" && before.kind!="vst3")continue;
+        if(!isPluginKind(before.kind))continue;
         channel.pluginOutputIds = before.pluginOutputIds;
         channel.vst3OutputIdentities = before.vst3OutputIdentities;
         channel.pluginOutputRoutes = before.pluginOutputRoutes;
@@ -358,11 +358,13 @@ void AppShell::dropFile(const char *text, float x, float y, std::optional<bool> 
             useAsset(path, std::size_t(channel - document_.channels.begin()));
         return;
     }
-    if(path.extension()==L".scl" || path.extension()==L".SCL" || path.extension()==L".kbm" || path.extension()==L".KBM") {
+    auto tuningExtension=pathToUtf8(path.extension());
+    for(auto &ch:tuningExtension)if(ch>='A' && ch<='Z')ch+=('a'-'A');
+    if(tuningExtension==".scl" || tuningExtension==".kbm" || tuningExtension==".tun" || tuningExtension==".swi") {
         try { importTuningFile(path); } catch(const std::exception &e) { status_=L(e.what()); }
         return;
     }
-    if (path.extension() == L".vst3" || path.extension() == L".clap") {
+    if (!pluginFileKind(path).empty()) {
         try {
             addPluginFromPath(path);
         } catch (const std::exception &e) {
@@ -742,7 +744,7 @@ void AppShell::toggleToolbarPlayback(){
         return;
     }
     if (patternTransport_) playCurrentPattern();
-    else play();
+    else if (!toggleRollPlayback()) play();
 }
 void AppShell::setPatternTransport(bool pattern) {
     if (patternTransport_ == pattern) return;
@@ -846,6 +848,7 @@ InitialGraphPlugin AppShell::PreparedProjectPlugin::takeMidi(const std::filesyst
 void AppShell::beginProjectAudioLoad(bool addition) {
     addedAudioPending_ = false;
     if(!device_)return;
+    preparedRollPlugins_.reset();
 
     ProjectAudioLoad load;
     load.project=std::make_shared<const Document>(document_);
@@ -861,9 +864,34 @@ void AppShell::beginProjectAudioLoad(bool addition) {
     if(addition)load.initial = std::move(addedAudioPlugin_);
     else addedAudioPlugin_ = {};
     load.loaded.reserve(load.sources.size());
+    const auto hasVst2=[](const Channel &channel){return channel.kind=="vst2";};
+    if(std::ranges::any_of(load.project->channels,hasVst2)){
+        try{
+            if(!auditionDevice_)auditionDevice_=std::make_unique<MiniaudioBackend>(auditionEngine_,audioSettings_);
+            load.rollRate=auditionDevice_->sampleRate();
+            load.rollBridge=auditionDevice_->pluginBridgeFrames();
+            load.rollPlugins=std::async(std::launch::async,[project=load.project,root=base_,worker=load.worker,
+                rate=load.rollRate,cancel=load.cancel,hasVst2]{
+                const auto host=currentExecutable();
+                std::vector<PreparedProjectPlugin> plugins;
+                for(const auto &channel:project->channels){
+                    if(cancel->load())break;
+                    if(!hasVst2(channel))continue;
+                    auto path=pathFromUtf8(channel.asset);
+                    if(path.is_relative())path=root/path;
+                    auto &plugin=plugins.emplace_back(PreparedProjectPlugin{
+                        channel.id,std::move(path),channel.pluginState,channel.preset});
+                    if(!worker.empty() || pluginWorkerExecutableFor(host,plugin.path)!=host)
+                        plugin.load(worker.empty()?host:worker,rate,*cancel,false,false);
+                    else plugin.direct=makePlugin(plugin.path,rate,plugin.index,plugin.state);
+                }
+                return plugins;
+            });
+        }catch(const std::exception &error){status_=std::string(L("Pattern plugin preload failed."))+" "+error.what();}
+    }
     if(midiInput_ && !midiHistoryQuarantined_ && !load.worker.empty() && channelIndex_<load.project->channels.size()){
         const auto &channel=load.project->channels[channelIndex_];
-        if((channel.kind=="clap" || channel.kind=="vst3") && !hasPluginInputHistory(channel)){
+        if((isPluginKind(channel.kind)) && !hasPluginInputHistory(channel)){
             try{
                 if(!auditionDevice_)auditionDevice_=std::make_unique<MiniaudioBackend>(auditionEngine_,audioSettings_);
                 load.keyboard=std::async(std::launch::async,[project=load.project,selected=channelIndex_,worker=load.worker,
@@ -893,13 +921,14 @@ void AppShell::pollProjectAudioLoad() {
     try {
         if(load.loaded.size()==load.sources.size()){
             if(load.keyboard.valid() && load.keyboard.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+            if(load.rollPlugins.valid() && load.rollPlugins.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
             engine_.setLoop(loop_);
             openingPluginEditors_.clear();
             prepareMainAudio(load.rate,load.bridge,{},load.loaded);
             engine_.prepareInputOrigins();
             if(midiInput_ && channelIndex_<document_.channels.size()){
                 const auto &kind=document_.channels[channelIndex_].kind;
-                if(kind=="clap" || kind=="vst3"){
+                if(isPluginKind(kind)){
                     // The stopped graph can prepare the live receiver before
                     // playback. Play reuses it for the same MIDI device epoch.
                     try{
@@ -925,8 +954,22 @@ void AppShell::pollProjectAudioLoad() {
                     }
                 }catch(const std::exception &error){midiError_=error.what();}
             }
-            projectAudioLoad_.reset();
             status_="Project audio ready.";
+            if(load.rollPlugins.valid()){
+                try{
+                    std::vector<InitialGraphPlugin> sources;
+                    for(auto &plugin:load.rollPlugins.get()){
+                        if(plugin.direct)sources.push_back({plugin.id,std::move(plugin.direct)});
+                        else sources.push_back(plugin.takePlayback(load.worker.empty()?currentExecutable():load.worker,
+                                                                  load.rollRate,load.rollBridge));
+                    }
+                    preparedRollPlugins_.emplace(PreparedRollPlugins{load.project,std::move(sources),load.worker,
+                        load.rollRate,load.rollBridge});
+                }catch(const std::exception &error){
+                    status_=std::string(L("Pattern plugin preload failed."))+" "+error.what();
+                }
+            }
+            projectAudioLoad_.reset();
             if(g_)g().requestRedraw();
             return;
         }
@@ -1080,7 +1123,7 @@ void AppShell::play(int countInBars,std::span<const ProgramRestartEdits> restart
         restartResumePoint_.reset();
     const auto frame=restartResumePoint_?restartResumePoint_->frame:std::uint64_t(seconds*rate);
     const auto &source=document_.channels[channelIndex_];
-    const bool plugin=source.kind=="clap" || source.kind=="vst3";
+    const bool plugin=isPluginKind(source.kind);
     // A disconnected plugin can keep previous MIDI controls on a private receiver.
     const bool controlHistory=plugin && !midiInput_ && hasPluginInputHistory(source);
     engine_.setDirectVst3ShadowCover(coverDirectVst3OpeningRestarts_ &&
@@ -1117,7 +1160,7 @@ void AppShell::ensurePluginPreview(InitialGraphPlugin initial) {
     engine_.setAuditionOnly(true);
     if(channelIndex_<document_.channels.size()){
         const auto &source=document_.channels[channelIndex_];
-        const bool plugin=source.kind=="clap" || source.kind=="vst3";
+        const bool plugin=isPluginKind(source.kind);
         if(!plugin || midiInput_ || hasPluginInputHistory(source))
             primeMidiControls(engine_,channelIndex_);
     }
@@ -1180,6 +1223,7 @@ void AppShell::completeProjectAction() {
         batchDeleteDraft_.reset();
         rackPatternId_.clear();
         pendingPluginEditorId_.clear();
+        preparedRollPlugins_.reset();
         presetNames_.clear();
         pluginEditorIssueChannel_.clear();
         pluginEditorIssue_.clear();
@@ -1729,7 +1773,7 @@ void AppShell::tick() {
         const auto canProbeConfiguration=[&](std::size_t channel){
             if(channel>=document_.channels.size())return false;
             const auto &kind=document_.channels[channel].kind;
-            return (kind=="clap" || kind=="vst3") && cursor>=sourceRestartRecoveredAt_[channel] &&
+            return (isPluginKind(kind)) && cursor>=sourceRestartRecoveredAt_[channel] &&
                 cursor-sourceRestartRecoveredAt_[channel]>=std::max(256u,engine_.latencyFrames());
         };
         const auto cooledSource=[&](std::size_t channel){
@@ -2113,7 +2157,7 @@ void AppShell::draw(gui::Gui &gui) {
        rollWin_.open && rollDropRect_.contains(g().mouse()) && g().isWindowFront("roll") && !g().modalOpen() &&
        !(g().ctrl() && g().alt()) && g().wheelOnlyInput())frameSnapshot=false;
     // A stopped note drag already owns its start snapshot and commits on release.
-    if(dragging_ && !playing_ && !paused_ && (!enginePreviewing_ || (channelIndex_<document_.channels.size() && document_.channels[channelIndex_].kind!="clap" && document_.channels[channelIndex_].kind!="vst3")) && !recorder_ && !midiTake_ && !pluginTake_ && !exportFuture_.valid() && !clipDragging_ && !rangeDragging_ && !velocityDragging_ && !automationDragging_ && !mixBefore_ && !keyInput && !otherMouse && g().typed().empty() && g().wheel().y==0 && g().wheel().x==0)frameSnapshot=false;
+    if(dragging_ && !playing_ && !paused_ && (!enginePreviewing_ || (channelIndex_<document_.channels.size() && !isPluginKind(document_.channels[channelIndex_].kind))) && !recorder_ && !midiTake_ && !pluginTake_ && !exportFuture_.valid() && !clipDragging_ && !rangeDragging_ && !velocityDragging_ && !automationDragging_ && !mixBefore_ && !keyInput && !otherMouse && g().typed().empty() && g().wheel().y==0 && g().wheel().x==0)frameSnapshot=false;
     Document before;
     if(frameSnapshot)before=document_;
     else {before.bpm=document_.bpm;before.referenceHz=document_.referenceHz;}
@@ -2191,6 +2235,7 @@ void AppShell::draw(gui::Gui &gui) {
     compPanel();
     if (!document_.channels.empty()) {
         quantizePanel();
+        pianoToolsPanel();
         transposePanel();
         velocityAdjustPanel();
         noteTimeTransformPanel();

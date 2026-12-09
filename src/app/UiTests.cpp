@@ -3,6 +3,11 @@
 // renderer without a window or audio device and writes one PNG per view.
 #include "instruments/sampler/TempoOnsetPool.h"
 #include "core/Paths.h"
+#include "core/MarkerScales.h"
+#include "core/ScaleBuilder.h"
+#include "core/WorkshopPresets.h"
+#include "ui/RollMarkerTimeline.h"
+#include "core/NoteQuantize.h"
 #include "engine/MidiPlayback.h"
 #ifdef CW_TEMPO_INVERSE_WORKER
 #include "engine/TempoInverseWorker.h"
@@ -71,6 +76,711 @@ namespace cw {
 void sendMidiIdentityRequest(const MidiDevice &output);
 #endif
 struct UiTests {
+    static int checkScorePitchCollection(const std::filesystem::path &base) {
+        Document score;
+        score.edo = 31;
+        for (const auto [degree, offset] : {std::pair{0,0.}, {0,0.}, {10,3.}, {18,0.}}) {
+            Note note;
+            note.id = newId();
+            note.channelId = score.channels.front().id;
+            note.pitch = Pitch::relative(-900. + degree * 1200. / score.edo + offset);
+            score.patterns.front().notes.push_back(std::move(note));
+        }
+        for (double cents : {-874.67,-833.87}) {
+            Note note;
+            note.id = newId();
+            note.channelId = score.channels.front().id;
+            note.start = Beat{2};
+            note.pitch = Pitch::relative(cents);
+            score.patterns.front().notes.push_back(std::move(note));
+        }
+        ScorePreviewSettings look;
+        look.chordMode = PitchCollectionMode;
+        look.showChords = true;
+        const auto scene = makeScorePreview(std::move(score),{},look);
+        const auto layers = prepareScorePreviewLayers(*scene,look);
+        gui::Font font;
+        font.load(base/"resources/fonts/CentweaveSansSC-Regular.ttf");
+        const auto overlayText = [&](double seconds) {
+            gui::DrawList list;
+            drawScorePreview(list,font,{0,0,960,540},*scene,layers,look,seconds);
+            std::string written;
+            for (const auto &cmd : list.commands())
+                if (cmd.type == gui::DrawCmd::Text) {
+                    written.append(list.textData(),cmd.offset,cmd.count);
+                    written += '\n';
+                }
+            return written;
+        };
+        require(overlayText(0.).find("261.63 Hz") != std::string::npos,"Pitch collection must default to frequency");
+        look.pitchCollectionFormat = CollectionNoteCents;
+        look.flatPitchNames = true;
+        const auto notesAt = scene->tempo.secondsAt(2.) + .01;
+        require(overlayText(notesAt).find("C+25.33c, Db-33.87c") != std::string::npos,
+                "Note-name notation lost a cent offset or the flat spelling");
+        look.flatPitchNames = false;
+        require(overlayText(notesAt).find("C+25.33c, C#-33.87c") != std::string::npos,
+                "Note-name notation ignored sharp spelling");
+        look.pitchCollectionFormat = CollectionScaleDegree;
+        const auto active = overlayText(0.);
+        require((active.find("I₀, I₁₀\n") != active.npos && active.find("(+3.00c)\n") != active.npos && active.find(", I₁₈\n") != active.npos),"Pitch collection lost a degree or detuning");
+        require(overlayText(scene->duration).find("I₀") == std::string::npos,"A released pitch stayed in the collection");
+        look.chordMode = TraditionalChordMode;
+        require(overlayText(0.).find("I₀") == std::string::npos,"Traditional mode showed the pitch collection");
+        return 0;
+    }
+    static int checkTuningWorkshop(const std::filesystem::path &base,const std::filesystem::path &output,
+                                   Language language,bool light) {
+        const auto methods=scaleBuilderSpecs();
+        require(methods.size()==15,"Missing scale builder");
+        for(std::size_t i=0;i<methods.size();++i){
+            std::vector<std::string> defaults;
+            for(const auto &field:methods[i].fields)defaults.emplace_back(field.initial);
+            const auto grid=buildScale(i,defaults);
+            if(grid.scale.mode!="edo")require(scaleCents(grid.scale).size()>1,"Builder made an empty scale");
+        }
+        const auto &catalog=workshopPresets();
+        require(catalog.size()==64,"Incomplete workshop preset catalog");
+        for(const auto &preset:catalog)
+            require(scaleCents(preset.scale).size()==preset.scale.intervals.size()+1,"Invalid preset");
+        std::filesystem::create_directories(output);
+        const auto tun=output/"unequal.Tun";
+        const auto swi=output/"absolute.swi";
+        {
+            std::ofstream out(tun);
+            out<<"[Tuning]\n";
+            for(int i=0;i<128;++i)out<<"note "<<i<<" = "<<i*100<<"\n";
+            out<<"[Exact Tuning]\n";
+            for(int i=0;i<128;++i)out<<"note "<<i<<" = "<<i*100+(i==70?12.5:0.)<<"\n";
+        }
+        std::ofstream(swi)<<"\"Absolute test\"\n1 = [1 1>@Hz.432\n[-2 0 1>\n[-1 1>\n[1>\n";
+
+        gui::Font font;
+        font.load(base/"resources/fonts/CentweaveSansSC-Regular.ttf");
+        gui::Gui gui(font);
+        auto owner=std::make_unique<AppShell>(base,output/"user-data",false);
+        auto &app=*owner;
+        app.configureUi(language,light,false);
+        app.document_=Document{};
+        double time=0.;
+        float frameHeight=900.f;
+        const auto frame=[&](gui::Input input={}){
+            gui.beginFrame(input,1440,frameHeight,time+=1./30.);
+            app.draw(gui);
+            gui.endFrame();
+        };
+        const auto l=[&](const char *key){return std::string_view(localized(key,language));};
+        const auto findText=[&](std::string_view value){
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Text && std::string_view(list->textData()).substr(cmd.offset,cmd.count)==value)
+                    return gui::Vec2{cmd.rect.cx(),cmd.rect.cy()};
+            throw std::runtime_error("Missing text: "+std::string(value));
+        };
+        const auto click=[&](gui::Vec2 point){
+            gui::Input input;input.mouse=point;frame(input);
+            input.buttons[0]=true;input.presses[0]=1;frame(input);
+            input.buttons[0]=false;input.presses[0]=0;input.releases[0]=1;frame(input);
+            input.releases[0]=0;frame(input);frame(input);
+        };
+        const auto shot=[&](const char *name){
+            gui::Surface surface;surface.resize(1440,900);gui::ParallelRenderer renderer;
+            renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(surface,output/name);
+        };
+        app.tuningOpen_=true;
+        frame();frame();frame();
+        require(!app.document_.tuning.equalRows,"The tuning should start with proportional rows");
+        click(findText(l("Equal scale rows")));
+        require(app.document_.tuning.equalRows,"The tuning panel did not enable equal rows");
+        click(findText(l("Equal scale rows")));
+        click(findText(l("About tuning tools")));
+        findText("Scale Workshop");
+        shot("tuning-about.png");
+        gui.closeAllPopups();frame();frame();
+        click(findText(l("Build scale...")));
+        shot("tuning-builder.png");
+        click(findText(l("Use scale")));
+        shot("tuning-builder-applied.png");
+        require(app.document_.tuning.name=="Pelog" && scaleCents(app.document_.tuning).back()==1215.,("Preset failed to apply (name: "+app.document_.tuning.name+", builder open: "+std::to_string(app.tuningBuilder_.open)+")").c_str());
+        app.tuningOpen_=false;
+
+        auto &pattern=app.document_.patterns.front();
+        pattern.pitchGrid=PatternPitchGrid{};
+        app.importTuningFile(tun,pattern.id);
+        const auto tunHz=standardHz(70)*std::exp2(12.5/1200.);
+        require(std::abs(mappedKeyHz(pattern.pitchGrid->scale,70).value_or(0.)-tunHz)<1e-6,
+                "Pattern TUN lost its precise key mapping");
+        app.fileChooser_=[&](FileDialogKind kind)->std::optional<std::filesystem::path>{
+            require(kind==FileDialogKind::ScaleFile,"Wrong chooser for tuning");
+            return swi;
+        };
+        Marker marker{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=PatternPitchGrid{}};
+        app.markerDraft_=AppShell::MarkerDraft{std::move(marker)};
+        frame();frame();frame();
+        require(!app.markerDraft_->value.equalRows,"A new marker should start with proportional rows");
+        click(findText(l("Equal scale rows")));
+        require(app.markerDraft_->value.equalRows,"The scale marker did not enable equal rows");
+        click(findText(l("About tuning tools")));
+        findText("Scale Workshop");
+        shot("marker-about.png");
+        gui.closeAllPopups();frame();frame();
+        click(findText(l("Import tuning file...")));
+        require(app.markerDraft_->value.scaleGrid && app.markerDraft_->value.scaleGrid->scale.name=="Absolute test",
+                "SWI did not load in the scale marker");
+        click(findText(l("Apply")));
+        const auto path=output/"tuning-workshop.cwv";
+        saveProject(app.document_,path);
+        const auto loaded=loadProject(path);
+        require(loaded==app.document_,"Tuning did not round-trip through the project");
+        require(std::abs(mappedKeyHz(loaded.markers.back().scaleGrid->scale,61).value_or(0.)-540.)<1e-6,
+                "Absolute SWI lost the tonic or the exact third");
+        auto &appearanceMarker=app.document_.markers.back();
+        appearanceMarker.appearance.degrees.emplace(61,ScaleDegreeAppearance{"Dbv","Dbv5","#8452A0","#B286FF"});
+        appearanceMarker.appearance.backgroundEnabled=false;
+        appearanceMarker.appearance.noteColorsEnabled=false;
+        const auto appearanceFile=output/"scale-appearance.json";
+        const auto appearanceOpenSpec=fileDialogSpec(FileDialogKind::ScaleAppearanceOpen);
+        const auto appearanceSaveSpec=fileDialogSpec(FileDialogKind::ScaleAppearanceSave);
+        require(!appearanceOpenSpec.folder && !appearanceOpenSpec.save && !appearanceSaveSpec.folder &&
+                appearanceSaveSpec.save && appearanceSaveSpec.defaultExtension==".json",
+                "Appearance presets must use file open and save dialogs");
+        saveScaleAppearancePreset(appearanceFile,*appearanceMarker.scaleGrid,appearanceMarker.appearance);
+        require(loadScaleAppearancePreset(appearanceFile,*appearanceMarker.scaleGrid)==appearanceMarker.appearance,
+                "Appearance preset lost an override or an independent enable switch");
+        bool missingFileReported=false;
+        try { (void)loadScaleAppearancePreset(output/"missing-preset.json",*appearanceMarker.scaleGrid); }
+        catch(const std::invalid_argument &e) {
+            missingFileReported=std::string_view(e.what())=="The selected scale appearance preset file does not exist.";
+        }
+        require(missingFileReported,"Missing preset file did not produce a localizable message");
+        bool wrongTuningRejected=false;
+        try { (void)loadScaleAppearancePreset(appearanceFile,PatternPitchGrid{TuningScale{},31}); }
+        catch (const std::invalid_argument &) {wrongTuningRejected=true;}
+        require(wrongTuningRejected,"An absolute SWI preset was applied to unrelated 31-EDO degrees");
+        const auto periodicFile=output/"periodic-appearance.json";
+        const PatternPitchGrid thirtyOne{TuningScale{},31};
+        ScaleAppearance periodicAppearance;
+        periodicAppearance.frameworkNotes=true;
+        periodicAppearance.degrees[3]={"Dbv","","#8452A0","#B286FF"};
+        saveScaleAppearancePreset(periodicFile,thirtyOne,periodicAppearance);
+        const PatternPitchGrid sameScl{parseScala(serializeScala(thirtyOne.scale,31)),12};
+        require(loadScaleAppearancePreset(periodicFile,sameScl)==periodicAppearance,
+                "A matching SCL did not accept the 31-EDO appearance preset");
+        saveProject(app.document_,path);
+        require(loadProject(path)==app.document_,"Scale appearance did not survive a project round-trip");
+        app.markerDraft_=AppShell::MarkerDraft{appearanceMarker,{}, {},true};
+        frame();frame();frame();
+        require(app.markerDraft_->appearanceDegree==61 &&
+                app.markerDraft_->value.appearance==appearanceMarker.appearance,
+                "Reopening a marked scale did not reveal its retained appearance and custom key");
+        findText(l("Pitch name"));
+        const auto appearancePreset=findText(std::string(l("Appearance preset"))+" · "+std::string(l("None")));
+        const auto appearanceImport=findText(l("Import appearance preset..."));
+        const auto appearanceExport=findText(l("Export appearance preset..."));
+        require(appearanceImport.x>appearancePreset.x && appearanceExport.x>appearanceImport.x &&
+                std::abs(appearanceImport.y-appearancePreset.y)<1.f &&
+                std::abs(appearanceExport.y-appearancePreset.y)<1.f,
+                "Appearance import and export were not aligned with the table actions");
+        click(findText("Dbv5"));
+        gui::Input selectName;selectName.mods=gui::ModCtrl;selectName.keys={{gui::Key::A,gui::ModCtrl,false}};
+        frame(selectName);
+        gui::Input newName;newName.text="Dbv edited";frame(newName);frame();
+        require(app.markerDraft_->value.appearance.degrees.at(61).noteName=="Dbv edited",
+                "The note name cell could not be edited in the degree table");
+        std::optional<gui::Vec2> noteColorChip;
+        for (const auto *list:gui.drawOrder())
+            for (const auto &cmd:list->commands())
+                if (cmd.type==gui::DrawCmd::RoundFill && cmd.c0==0xffb286ffu && !cmd.rect.intersect(cmd.clip).empty())
+                    noteColorChip=gui::Vec2{cmd.rect.cx(),cmd.rect.cy()};
+        require(noteColorChip.has_value(),"The editable note color chip was missing");
+        click(*noteColorChip);
+        findText(l("Color palette"));
+        gui.closeAllPopups();frame();frame();
+        shot("marker-appearance-reopened.png");
+        frameHeight=470;
+        frame();frame();
+        const auto startTableScroll=app.markerDraft_->scaleDegreeScroll;
+        const auto startFormScroll=app.markerDraft_->scaleFormScroll;
+        gui::Input wheel;
+        wheel.mouse=findText("Dbv edited");
+        wheel.wheel.y=-1;
+        frame(wheel);frame();
+        require(app.markerDraft_->scaleDegreeScroll>startTableScroll &&
+                app.markerDraft_->scaleFormScroll==startFormScroll,"The outer marker form captured the degree table wheel");
+        wheel.mouse=findText(l("Root note"));
+        frame(wheel);frame();
+        require(app.markerDraft_->scaleFormScroll>startFormScroll,"The marker form did not scroll outside the degree table");
+        frameHeight=900;
+        app.markerDraft_->scaleFormScroll=0;
+        frame();frame();
+        const auto markedGrid=app.markerDraft_->value.scaleGrid;
+        click(findText(l("Clear scale markings")));
+        require(app.markerDraft_->value.appearance==ScaleAppearance{} &&
+                app.markerDraft_->value.scaleGrid==markedGrid &&
+                app.markerDraft_->value.appearance!=appearanceMarker.appearance,
+                "Clearing the markings should only affect the draft appearance");
+        Marker generated{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=PatternPitchGrid{}};
+        app.markerDraft_=AppShell::MarkerDraft{std::move(generated)};
+        auto &builder=app.markerDraft_->scaleBuilder;
+        builder.open=true;
+        builder.method=1;
+        builder.inputs={"31","2/1",""};
+        builder.preview=buildScale(0,builder.inputs);
+        frame();frame();frame();
+        click(findText(l("Use scale")));
+        require(app.markerDraft_->value.scaleBuildSource &&
+                app.markerDraft_->value.scaleBuildSource->inputs.front()=="31",
+                "Using a generated scale lost its original source");
+        const auto generatedMarker=app.markerDraft_->value;
+        app.document_.markers.push_back(generatedMarker);
+        saveProject(app.document_,path);
+        const auto reopened=loadProject(path).markers.back();
+        ScaleBuildDraft restored;
+        restoreScaleBuildControls(restored,*reopened.scaleGrid,reopened.scaleBuildSource);
+        require(restored.method==1 && restored.inputs==std::vector<std::string>{"31","2/1",""},
+                "The saved marker source or its generator inputs failed to restore");
+
+        Marker cps{.id=newId(),.type="scale",.scaleId="current",.scaleRoot=2,.scaleRootOffsetCents=75.,
+                   .scaleGrid=PatternPitchGrid{TuningScale{.rootCents=(2-9)*100.+75.},12}};
+        app.markerDraft_=AppShell::MarkerDraft{std::move(cps)};
+        auto &cpsBuilder=app.markerDraft_->scaleBuilder;
+        cpsBuilder.open=true;
+        cpsBuilder.method=7; // Combination product set
+        cpsBuilder.inputs={"1 3 5 7","2","2/1","0"};
+        frame();frame();frame();
+        const auto previewLabel=findText(l("Scale preview"));
+        const auto useButton=findText(l("Use scale"));
+        require(std::abs(previewLabel.y-useButton.y)<1.5f,"Scale preview was not aligned with Use scale");
+        click(useButton);
+        const auto builtCps=app.markerDraft_->value;
+        require(builtCps.scaleRoot==2 && std::abs(builtCps.scaleRootOffsetCents-75.)<1e-9 &&
+                std::abs(builtCps.scaleGrid->scale.rootCents-((2-9)*100.+75.))<1e-9,
+                "Scale builder altered the marker's chosen tonic or root offset");
+        require(isFullTemperamentMarker(builtCps) && markerChromaticGrid(builtCps)==builtCps.scaleGrid &&
+                markerPitchSnapGrid(builtCps)==builtCps.scaleGrid,
+                "Built scale marker did not become the active pitch snap and row grid by default");
+        Document snapDoc;
+        snapDoc.markers.push_back(builtCps);
+        const auto activeSnap=rollPitchSnapMarkers(snapDoc,snapDoc.patterns.front(),snapDoc.channels.front().id,{},0.);
+        require(activeSnap.size()==1 && activeSnap.front().scaleGrid==builtCps.scaleGrid,
+                "Built scale marker was ignored by roll pitch snap markers");
+        const double expectedRootHz=snapDoc.referenceHz*std::exp2(((2-9)*100.+75.)/1200.);
+        const double expectedSecondHz=expectedRootHz*(7./6.);
+        require(std::abs(tuningSnap(expectedRootHz*1.005,snapDoc,&*activeSnap.front().scaleGrid)-expectedRootHz)<1e-6 &&
+                std::abs(tuningSnap(expectedSecondHz*0.995,snapDoc,&*activeSnap.front().scaleGrid)-expectedSecondHz)<1e-6,
+                "Built scale marker did not snap to the tonic and root-offset frequencies");
+        const auto maqamPreset=std::ranges::find(tuningPresets(),"Maqam Rast (24-EDO)",&TuningPreset::name);
+        require(maqamPreset!=tuningPresets().end(),"Missing Maqam Rast preset");
+        Marker maqamMarker{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=PatternPitchGrid{maqamPreset->scale,12}};
+        require(!isFullTemperamentMarker(maqamMarker) && markerChromaticGrid(maqamMarker) &&
+                markerChromaticGrid(maqamMarker)->edo==24,"Maqam preset lost its 24-EDO chromatic parent");
+        std::cout<<"PASS 15 builders, 64 presets, both About controls, TUN pattern and SWI marker round-trip\n";
+        return 0;
+    }
+    static int checkPianoNoteTools(const std::filesystem::path &base,const std::filesystem::path &output,
+                                  Language language,bool light){
+        std::filesystem::create_directories(output);
+        nlohmann::json report;
+        try{
+            Document score;
+            score.edo=31;
+            const auto channel=score.channels.front().id;
+            auto &pattern=score.patterns.front();
+            const Marker meter{.id=newId(),.type="meter",.numerator=3,.denominator=4};
+            PianoNoteToolSettings random;
+            random.generate=true;random.step=.25;random.gate=100.;random.amount=100.;
+            applyPianoNoteTool(pattern,score,channel,{},PianoNoteTool::Random,random,{},std::span(&meter,1));
+            require(pattern.notes.size()==48,"Empty 3/4 roll did not generate four bars");
+            const auto &last=pattern.notes.back();
+            require(std::abs(last.start.value()+last.duration.value()-12.)<1e-8,"Random tool exceeded four bars");
+            bool fractional=false;
+            for(const auto &note:pattern.notes){
+                const auto hz=note.pitch.hz(score.referenceHz);
+                const auto grid=tuningSnap(hz,score);
+                require(std::abs(hzToCents(hz,grid))<1e-7,"Random note missed 31-EDO");
+                const auto semitones=hzToCents(hz,score.referenceHz)/100.;
+                fractional|=std::abs(semitones-std::round(semitones))>.01;
+            }
+            require(fractional,"Random tool rounded pitches to MIDI keys");
+            report["randomNotes"]=pattern.notes.size();
+            pattern.notes.resize(2);
+            auto &a=pattern.notes[0];auto &b=pattern.notes[1];
+            a.start=Beat(1,10);b.start=Beat(1);
+            a.duration=b.duration=Beat(1);
+            a.pitch=Pitch::relative(-37.25);b.pitch=Pitch::relative(135.);
+            a.slide=NoteSlide{b.id,AutomationShape::Smooth};
+            pattern.midiControls.push_back({newId(),a.start,channel,0,1,64});
+            require(quantizeNotes(pattern,{a.id},channel,{.moveControllers=true})==1,"Quantizer made no edit");
+            require(pattern.notes[0].start==Beat{} && pattern.midiControls.front().at==Beat{} &&
+                    pattern.notes[0].pitch==Pitch::relative(-37.25) && pattern.notes[0].slide.has_value(),
+                    "Quantization changed pitch, lost slide, or missed an aligned controller");
+            const auto original=pattern;
+            const auto all=pianoToolTargets(pattern,{},channel);
+            PianoNoteToolSettings limit;
+            limit.fine=17.5;
+            applyPianoNoteTool(pattern,score,channel,{pattern.notes[0].id},PianoNoteTool::Limit,limit);
+            require(std::abs(hzToCents(pattern.notes[0].pitch.hz(440.),440.)+19.75)<1e-8 &&
+                    pattern.notes[1]==original.notes[1],"Limiter rounded a microtone or edited an unselected note");
+            const auto altered=pattern;
+            const auto run=[&](PianoNoteTool tool,PianoNoteToolSettings settings){
+                pattern=altered;
+                applyPianoNoteTool(pattern,score,channel,all,tool,settings);
+                validate(score);
+            };
+            run(PianoNoteTool::Chop,{.step=.25,.gate=100.});
+            require(pattern.notes.size()==8,"Chopper did not divide both notes");
+            run(PianoNoteTool::Flam,{.spacing=.08});
+            require(pattern.notes.size()==4,"Flam did not insert both grace notes");
+            run(PianoNoteTool::Claw,{.step=.25,.gate=75.,.spacing=.25});
+            require(pattern.notes.size()==8 && pattern.notes.front().duration.value()<.25,"Claw did not shorten slices");
+            run(PianoNoteTool::Articulate,{.gate=50.});
+            require(pattern.notes.front().duration.value()==.5,"Articulation did not change note length");
+            run(PianoNoteTool::Levels,{.gain=60.});
+            require(pattern.notes.front().velocity!=altered.notes.front().velocity,"Level scaling made no edit");
+            run(PianoNoteTool::Lfo,{.rate=2.,.property=PianoNoteProperty::Pitch});
+            require(pattern.notes.front().pitchCurve.size()>10,"Pitch LFO did not produce a curve");
+            run(PianoNoteTool::Flip,{});
+            require(pattern.notes.back().slide && pattern.notes.back().slide->target==pattern.notes.front().id,
+                    "Time flip lost the reversed glide");
+            run(PianoNoteTool::Legato,{});
+            require(pattern.notes.front().start.value()+pattern.notes.front().duration.value()==
+                    pattern.notes.back().start.value(),"Quick legato missed the next note");
+            pattern=altered;
+            pattern.notes[1].start=Beat{};
+            applyPianoNoteTool(pattern,score,channel,all,PianoNoteTool::Arpeggiate,{});
+            require(pattern.notes.size()==4 && pattern.notes[0].pitch!=pattern.notes[1].pitch,"Arpeggiator did not sequence the chord");
+            pattern=altered;pattern.notes[1].start=Beat{};
+            applyPianoNoteTool(pattern,score,channel,all,PianoNoteTool::Strum,{.spacing=.05});
+            require(pattern.notes[1].start.value()==.05,"Strum did not stagger the chord");
+            pattern=altered;pattern.notes[0].slide.reset();pattern.notes[1].pitch=pattern.notes[0].pitch;
+            applyPianoNoteTool(pattern,score,channel,all,PianoNoteTool::Glue,{});
+            require(pattern.notes.size()==1 && pattern.notes.front().duration==Beat(2),"Glue did not join adjacent microtones");
+            saveProject(score,output/"piano-tools.cwv");
+            require(loadProject(output/"piano-tools.cwv")==score,"Edited pitches failed to round trip");
+
+            gui::Font font;
+            font.load(base/"resources/fonts/CentweaveSansSC-Regular.ttf");
+            gui::Gui gui(font);
+            auto owner=std::make_unique<AppShell>(base,output/"user-data",false);
+            auto &app=*owner;
+            app.configureUi(language,light,false);
+            app.document_=score;
+            double clock=0.;
+            const auto frame=[&](gui::Input input={}){
+                gui.beginFrame(input,1440,900,clock+=1./30.);
+                app.draw(gui);
+                gui.endFrame();
+            };
+            frame();app.showPianoRoll();gui.bringToFront("roll");frame();frame();
+            gui::Surface surface;surface.resize(1440,900);
+            gui::ParallelRenderer renderer;
+            const auto screenshot=[&](const char *name){
+                renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+                gui::writePng(surface,output/name);
+            };
+            gui::Input click;
+            click.mouse={app.rollDropRect_.right()-97.f,app.rollDropRect_.y-17.f};
+            click.buttons[0]=true;click.presses[0]=1;frame(click);
+            click.buttons[0]=false;click.presses[0]=0;click.releases[0]=1;frame(click);frame();
+            screenshot("more.png");
+            gui::Input key;
+            key.keys={{gui::Key::Escape,0,false}};
+            frame(key);frame();
+            key.keys={{gui::Key::Q,gui::ModAlt,false}};
+            frame(key);frame();
+            require(app.quantizePopupOpen_,"Alt+Q did not open the Quantizer");
+            screenshot("quantizer.png");
+            app.quantizePopupOpen_=false;gui.bringToFront("roll");frame();
+            key.keys={{gui::Key::R,gui::ModAlt,false}};
+            frame(key);frame();
+            require(app.pianoToolsOpen_ && app.pianoTool_==PianoNoteTool::Random,
+                    "Alt+R did not open Randomize");
+            screenshot("randomize.png");
+            report["passed"]=true;
+        }catch(const std::exception &error){report["passed"]=false;report["error"]=error.what();}
+        std::ofstream(output/"piano-note-tools.json") << report.dump(2) << '\n';
+        return report["passed"]==true?0:1;
+    }
+#ifdef _WIN32
+    static int checkLegacyVst2(const std::filesystem::path &base, const std::filesystem::path &output,
+                               const std::filesystem::path &fixture, bool liveEditor = false,
+                               bool firstTransport = false) {
+        using Clock = std::chrono::steady_clock;
+        using namespace std::chrono_literals;
+        std::filesystem::create_directories(output);
+        nlohmann::json report;
+        try {
+            require(std::filesystem::is_regular_file(fixture), "Missing VST2 fixture");
+            gui::Font font;
+            font.load(base / "resources/fonts/CentweaveSansSC-Regular.ttf");
+            gui::Gui gui(font);
+            auto shell = std::make_unique<AppShell>(base, output / "user-data", liveEditor || firstTransport, true);
+            auto &app = *shell;
+            if (liveEditor) require(bool(app.device_), "The editor regression test needs a WASAPI output");
+            app.startupMidiPending_ = false;
+            app.document_ = Document{};
+            app.document_.channels.clear();
+            app.channelIndex_ = app.patternIndex_ = 0;
+            app.isolatePlugins_ = true;
+            app.configureUi(Language::English, true, false);
+            const auto start = Clock::now();
+            const auto frame = [&] {
+                if(firstTransport)app.pendingPluginEditorId_.clear();
+                gui.beginFrame({}, 1440, 900, std::chrono::duration<double>(Clock::now() - start).count());
+                app.draw(gui);
+                gui.endFrame();
+            };
+            const auto until = [&](auto ready) {
+                const auto deadline = Clock::now() + 30s;
+                do {
+                    frame();
+                    if (ready()) return;
+                    std::this_thread::sleep_for(5ms);
+                } while (Clock::now() < deadline);
+                throw std::runtime_error("Timeout: " + app.status_);
+            };
+            app.addPluginFromPath(fixture);
+            until([&] { return app.pluginImports_.empty() && !app.addedAudioPending_ && !app.projectAudioLoad_ &&
+                               app.pendingPluginEditorId_.empty() && app.openingPluginEditors_.empty(); });
+            require(app.document_.channels.size() == 1, app.status_.c_str());
+            const auto channel = app.document_.channels.front();
+            require(channel.kind == "vst2" && pathFromUtf8(channel.asset) == std::filesystem::absolute(fixture),
+                    "Unexpected imported channel");
+            report["channel"] = channel.name;
+            require(app.pluginEditorIssue_.empty(), app.pluginEditorIssue_.c_str());
+            if(firstTransport){
+                require(bool(app.device_) && bool(app.auditionDevice_), "Playback devices were not prepared");
+                auto *song=app.engine_.instrument(0);
+                require(song && app.preparedRollPlugins_ && app.preparedRollPlugins_->plugins.size()==1,
+                        "VST2 SONG and PAT receivers should be ready after insertion");
+                auto *pattern=app.preparedRollPlugins_->plugins.front().source.get();
+                const auto before=app.document_;
+                app.document_.clips.front().channelId=channel.id;
+                app.document_.patterns.front().notes={
+                    {newId(),Beat{},Beat(2),Pitch{PitchBinding::AbsoluteHz,standardHz(69)},.8,channel.id},
+                };
+                app.changed(before);
+                app.setPatternTransport(false);
+                app.toggleTransport();
+                require(app.playing_ && app.engine_.instrument(0)==song,"First SONG playback rebuilt the VST2 receiver");
+                until([&]{require(!app.pluginFailure_,app.status_.c_str());return app.engine_.position()>=4096;});
+                report["songFrames"]=app.engine_.position();
+                app.toggleTransport();
+                app.setPatternTransport(true);
+                app.toggleTransport();
+                require(app.auditioning_ && app.auditionEngine_.instrument(0)==pattern,
+                        "First PAT playback rebuilt the VST2 receiver");
+                until([&]{require(!app.pluginFailure_,app.status_.c_str());return app.auditionEngine_.position()>=4096;});
+                report["patternFrames"]=app.auditionEngine_.position();
+                app.stop();
+                report["passed"]=true;
+                std::ofstream(output / "legacy-vst2.json") << report.dump(2) << '\n';
+                return 0;
+            }
+            struct Editor { std::wstring expected, title; DWORD machine = 0; HWND window = nullptr; };
+            Editor editor{fixture.stem().wstring()};
+            if (const auto buildMark = editor.expected.find(L" ("); buildMark != std::wstring::npos)
+                editor.expected.resize(buildMark);
+            EnumWindows([](HWND window, LPARAM data) -> BOOL {
+                wchar_t name[64]{};
+                if (!IsWindowVisible(window) || !GetClassNameW(window, name, 64) ||
+                    std::wstring_view(name) != L"CentweavePluginEditor") return TRUE;
+                auto &result = *reinterpret_cast<Editor *>(data);
+                wchar_t title[256]{};
+                if (!GetWindowTextW(window, title, 256) || !std::wstring_view(title).starts_with(result.expected)) return TRUE;
+                DWORD pid = 0;
+                GetWindowThreadProcessId(window, &pid);
+                if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                    USHORT machine = 0, native = 0;
+                    if (IsWow64Process2(process, &machine, &native)) result.machine = machine ? machine : native;
+                    CloseHandle(process);
+                }
+                result.title = title;
+                result.window = window;
+                return FALSE;
+            }, reinterpret_cast<LPARAM>(&editor));
+            require(!editor.title.empty(), "Visible VST2 editor not found");
+            report["editorMachine"] = editor.machine;
+            report["editorTitle"] = pathToUtf8(std::filesystem::path(editor.title));
+            const auto worker = pluginWorkerExecutableFor(currentExecutable(), fixture);
+            const auto machine = worker.filename() == L"CentweaveVST2-x86.exe" ? IMAGE_FILE_MACHINE_I386 : IMAGE_FILE_MACHINE_AMD64;
+            require(editor.machine == machine, "VST2 editor ran in the wrong architecture");
+            if (liveEditor) {
+                const auto keepOpen = [&] {
+                    const auto deadline = Clock::now() + 1200ms;
+                    do {
+                        frame();
+                        require(!app.pluginFailure_ && app.device_ && app.device_->running(), app.status_.c_str());
+                        require(IsWindowVisible(editor.window), "VST2 editor disappeared after opening");
+                        std::this_thread::sleep_for(3ms);
+                    } while (Clock::now() < deadline);
+                };
+                keepOpen();
+                app.engine_.instrument(0)->hideEditor();
+                app.pendingPluginEditorId_ = channel.id;
+                until([&] { return app.pendingPluginEditorId_.empty() && app.openingPluginEditors_.empty(); });
+                require(app.pluginEditorIssue_.empty(), app.pluginEditorIssue_.c_str());
+                keepOpen();
+                report["editorWithAudioDevice"] = true;
+                report["previewRate"] = app.device_->sampleRate();
+            } else {
+            auto *source = app.engine_.instrument(0);
+            require(source != nullptr, "Imported plugin has no receiver");
+            const auto parameters = source->parameters();
+            report["parameterCount"] = parameters.size();
+            require(!parameters.empty(), "VST2 parameter list is empty");
+            source->hideEditor();
+            app.document_.clips.front().channelId = channel.id;
+            app.document_.patterns.front().notes = {
+                {newId(), Beat{}, Beat(2), Pitch{PitchBinding::AbsoluteHz, standardHz(60)}, .75, channel.id},
+            };
+            const auto play = [&](std::string_view stage) {
+                app.seekBeat_ = 0.;
+                app.play();
+                require(app.playing_, app.status_.c_str());
+                std::array<float, 512> pcm{};
+                double peak = 0.;
+                for (int block = 0; block < 72; ++block) {
+                    app.engine_.process(pcm.data(), 256);
+                    for (float sample : pcm) {
+                        require(std::isfinite(sample), "VST2 produced non-finite audio");
+                        peak = std::max(peak, std::abs(double(sample)));
+                    }
+                    std::this_thread::sleep_for(5ms);
+                }
+                const auto position = app.engine_.position();
+                const auto *receiver = app.engine_.instrument(0);
+                const bool failed = app.engine_.instrument(0)->takeProcessingError();
+                report[stage] = {{"peak", peak}, {"frames", position}, {"processingError", failed},
+                                 {"pluginLatency", receiver->latencyFrames()}};
+                if (const auto diagnostic = isolatedDiagnostics(*receiver))
+                    report[stage]["bridge"] = {{"submitted", diagnostic->submitted}, {"completed", diagnostic->completed},
+                                               {"failure", diagnostic->failure}};
+                require(!failed, receiver->processingErrorReason());
+                require(peak > .0001 && position >= 72 * 256, "VST2 arrangement playback did not produce audio");
+                app.stop();
+            };
+            play("firstPlayback");
+            source = app.engine_.instrument(0);
+            std::optional<std::pair<std::uint32_t, double>> edited;
+            for (const auto &param : source->parameters()) {
+                if (param.readOnly) continue;
+                const auto value = source->applyProjectParameter(param.id, param.value > .5 ? .35 : .65);
+                if (value && std::abs(*value - param.value) > .01) {
+                    edited = std::pair{param.id, *value};
+                    break;
+                }
+            }
+            require(edited.has_value(), "No testable VST2 parameter");
+            const auto project = output / "legacy-vst2.cwv";
+            app.saveTo(project);
+            const auto saved = loadProject(project);
+            require(!saved.channels.at(0).pluginState.empty(), "VST2 plugin state was not saved");
+            app.pendingProjectAction_ = AppShell::ProjectAction::Open;
+            app.pendingProjectPath_ = project;
+            app.completeProjectAction();
+            until([&] { return !app.projectAudioLoad_; });
+            require(app.document_ == saved, "Saved VST2 project did not reopen");
+            app.ensurePluginPreview();
+            source = app.engine_.instrument(0);
+            require(source != nullptr, "Reopened project has no VST2 receiver");
+            const auto restored = source->parameters();
+            const auto param = std::ranges::find(restored, edited->first, &PluginParameter::id);
+            require(param != restored.end() && std::abs(param->value - edited->second) < 1e-4,
+                    "VST2 parameter was not restored");
+            report["restoredParameter"] = param->name;
+            report["restoredValue"] = param->value;
+            play("reopenedPlayback");
+            }
+            report["passed"] = true;
+        } catch (const std::exception &error) {
+            report["passed"] = false;
+            report["error"] = error.what();
+        }
+        std::ofstream json(output / "legacy-vst2.json");
+        json << report.dump(2) << '\n';
+        return report["passed"] == true ? 0 : 1;
+    }
+    static int checkLegacyVst2Pitch(const std::filesystem::path &base, const std::filesystem::path &output,
+                                   const std::filesystem::path &fixture, bool wide=false) {
+        const auto hz = [](double midi) { return 440. * std::exp2((midi - 69.) / 12.); };
+        constexpr unsigned rate = 48000, window = 8192;
+        std::filesystem::create_directories(output);
+        nlohmann::json report;
+        try {
+            Document d;
+            auto &channel = d.channels.front();
+            channel.kind = "vst2";
+            channel.asset = pathToUtf8(std::filesystem::absolute(fixture));
+            auto &notes = d.patterns.front().notes;
+            const double start=wide?69.:69.4, end=wide?63.:70.7;
+            notes = {
+                {newId(), Beat{}, Beat(1, 2), Pitch{PitchBinding::AbsoluteHz, hz(start)}, .82, channel.id},
+                {newId(), Beat(2), Beat(1), Pitch{PitchBinding::AbsoluteHz, hz(end)}, .82, channel.id},
+            };
+            notes.front().slide = NoteSlide{notes.back().id, AutomationShape::Linear};
+            auto engine = std::make_unique<AudioEngine>();
+            engine->prepare(d, base, rate, true, currentExecutable());
+            auto *receiver = engine->instrument(0);
+            require(receiver && receiver->supportsLivePitch(), "VST2 pitch capability is missing");
+            const bool independent = receiver->supportsMpeMasterPitch();
+            require(independent, "VST2 receiver did not provide independent pitch");
+            report["bendSemitones"]=receiver->mpeOutputConfiguration()->bendSemitones;
+            channel.pluginState=capturePluginState(*receiver);
+            if (independent) {
+                notes.push_back({newId(), Beat{}, Beat(3), Pitch{PitchBinding::AbsoluteHz, hz(75.63)}, .78, channel.id});
+                engine->prepare(d, base, rate, true, currentExecutable());
+            }
+            std::vector<float> audio(2 * 61440);
+            for (unsigned frame = 0; frame < audio.size() / 2; frame += 256) {
+                engine->process(audio.data() + frame * 2, 256);
+                require(!engine->takePluginProcessingError(), engine->processingErrorReason().data());
+            }
+            const auto measure = [&](double second, double midi, double tolerance=13.) {
+                const double expected = hz(midi);
+                double best = 0., actual = 0.;
+                const auto begin = unsigned(second * rate) - window / 2;
+                for (double f = expected - 20.; f <= expected + 20.; f += .2) {
+                    const double step = 2. * std::numbers::pi * f / rate;
+                    const double c = std::cos(step), s = std::sin(step);
+                    double a = 1., b = 0., re = 0., im = 0.;
+                    for (unsigned i = 0; i < window; ++i) {
+                        const double sample = audio[(begin + i) * 2] *
+                            (.5 - .5 * std::cos(2. * std::numbers::pi * i / (window - 1)));
+                        re += sample * a; im += sample * b;
+                        const double next = a * c - b * s;
+                        b = a * s + b * c; a = next;
+                    }
+                    if (const double power = re * re + im * im; power > best) {best = power; actual = f;}
+                }
+                require(best > 1e-8, "VST2 pitch test received silence");
+                const auto error = 1200. * std::log2(actual / expected);
+                report["measures"].push_back({{"second", second}, {"expectedHz", expected},
+                    {"measuredHz", actual}, {"errorCents", error}});
+                require(std::abs(error) < tolerance, "Measured VST2 pitch differs from the score");
+                return actual;
+            };
+            const auto initialPitch = measure(.17,start);
+            const auto middlePitch = measure(.625,(start+end)*.5,wide?62.:20.);
+            require(wide?initialPitch>middlePitch:initialPitch<middlePitch,"VST2 pitch did not follow the glide");
+            measure(1.13,end);
+            if (independent) {
+                measure(.17, 75.63);
+                measure(.625, 75.63);
+                measure(1.13, 75.63);
+            }
+            saveProject(d, output / "vst2-pitch.cwv");
+            report["independentChannels"] = independent;
+            report["passed"] = true;
+        } catch (const std::exception &error) {
+            report["passed"] = false;
+            report["error"] = error.what();
+        }
+        std::ofstream json(output / "legacy-vst2-pitch.json");
+        json << report.dump(2) << '\n';
+        return report["passed"] == true ? 0 : 1;
+    }
+#endif
     static SNDFILE *openWaveOutput(const std::filesystem::path &path,SF_INFO &info) {
 #ifdef _WIN32
         return sf_wchar_open(path.c_str(),SFM_WRITE,&info);
@@ -819,6 +1529,14 @@ struct UiTests {
 
         reset(false);
         require(!app.rollSlideMode_, "Slide mode did not start disabled");
+        Marker colored;
+        colored.id=newId();
+        colored.type="scale";
+        colored.scaleId="tuning";
+        colored.scaleGrid=PatternPitchGrid{};
+        colored.appearance.frameworkNotes=true;
+        app.document_.markers.push_back(std::move(colored));
+        frame();
         std::optional<gui::Vec2> slideToggle;
         for (const auto *list : gui.drawOrder())
             for (const auto &command : list->commands())
@@ -836,10 +1554,11 @@ struct UiTests {
         const auto source = gridPoint(2., 64.f, -13.f);
         const auto target = gridPoint(3., 70.f, 12.f);
         const auto targetMarker = gridPoint(4., 70.f, -13.f);
-        const auto markerNear = [&](gui::DrawCmd::Type type, gui::Vec2 point, float xTolerance) {
+        const auto markerNear = [&](gui::DrawCmd::Type type, gui::Vec2 point, float xTolerance,
+                                    std::optional<gui::Rgba> color = {}) {
             for (const auto *list : gui.drawOrder())
                 for (const auto &cmd : list->commands())
-                    if (cmd.type == type && std::abs(cmd.rect.cx() - point.x) <= xTolerance &&
+                    if (cmd.type == type && (!color || cmd.c0 == *color) && std::abs(cmd.rect.cx() - point.x) <= xTolerance &&
                         std::abs(cmd.rect.cy() - point.y) <= 5.f &&
                         (type != gui::DrawCmd::Fill || (cmd.rect.w <= 2.f && cmd.rect.h >= 4.f && cmd.rect.h <= 25.f)))
                         return true;
@@ -847,6 +1566,9 @@ struct UiTests {
         };
         require(markerNear(gui::DrawCmd::Triangle, source, 12.f) &&
                 markerNear(gui::DrawCmd::Triangle, targetMarker, 12.f), "Unlinked notes did not display their slide triangles");
+        require(markerNear(gui::DrawCmd::Triangle, source, 12.f, 0xff171922u) &&
+                markerNear(gui::DrawCmd::Triangle, gridPoint(2., 67.f, -13.f), 12.f, 0xff171922u),
+                "The slide triangles lacked contrast on yellow and white notation notes");
         gesture(0, 0, source, source);
         require(app.rollSlideSource_ == original.front().id, "A single click did not arm the slide source");
         gesture(0, 0, target, target);
@@ -856,9 +1578,12 @@ struct UiTests {
         const auto longEdge = gridPoint(3., 64.f, -3.f);
         const auto targetPitch = 70.f + float(notePitchCurveAt(edited().back(), 0.) / 100.);
         require(!markerNear(gui::DrawCmd::Triangle, source, 12.f) &&
-                !markerNear(gui::DrawCmd::Triangle, targetMarker, 12.f) &&
+                markerNear(gui::DrawCmd::Triangle, targetMarker, 12.f) &&
                 markerNear(gui::DrawCmd::Circle, gridPoint(3., targetPitch, 0.f), 5.f),
-                "Connected notes did not switch from slide triangles to connection dots");
+                "The slide target did not keep its outgoing triangle beside the incoming dot");
+        require(markerNear(gui::DrawCmd::Circle, gridPoint(3., targetPitch, 0.f), 5.f,
+                           gui::darken(gui.theme().accent, .78f)),
+                "The color notation connection dot lacked its contrasting outline");
         require(!markerNear(gui::DrawCmd::Fill, shortEdge, 2.f), "The resize edge stayed highlighted without hover");
         gui::Input hoverResize;
         hoverResize.mouse = shortEdge;
@@ -887,6 +1612,27 @@ struct UiTests {
         require(app.rollSlideSource_.empty() && edited().front().slide->target.empty(),
                 "Right-clicking empty space during reconnection did not disconnect the original slide");
 
+        auto &chain = app.document_.patterns.front().notes;
+        chain.front().slide->target = original.back().id;
+        chain.back().duration = Beat(1, 8);
+        chain.back().pitchCurve.clear();
+        const auto chainEndId = newId();
+        chain.push_back({chainEndId, Beat(5), Beat(1), {PitchBinding::AbsoluteHz, standardHz(72)}, .6, original.back().channelId});
+        frame();
+        const auto continuation = gridPoint(3., 70.f, 5.f);
+        require(markerNear(gui::DrawCmd::Triangle, continuation, 2.f) &&
+                markerNear(gui::DrawCmd::Circle, gridPoint(3., 70.f, 0.f), 2.f),
+                "A short target note did not show both ends of its slide controls");
+        gesture(0, 0, continuation, continuation);
+        require(app.rollSlideSource_ == original.back().id, "The incoming slide dot stole the outgoing triangle click");
+        const auto chainEnd = gridPoint(5., 72.f, 12.f);
+        gesture(0, 0, chainEnd, chainEnd);
+        require(edited().front().slide->target == original.back().id &&
+                edited()[2].slide && edited()[2].slide->target == chainEndId &&
+                !markerNear(gui::DrawCmd::Triangle, continuation, 2.f) &&
+                markerNear(gui::DrawCmd::Triangle, gridPoint(6., 72.f, -13.f), 12.f),
+                "Adding a second slide broke the incoming link or hid the new end note's outgoing triangle");
+
         auto notationScore = initial;
         auto &notationPattern = notationScore.patterns.front();
         const auto channelId = notationScore.channels.front().id;
@@ -901,11 +1647,12 @@ struct UiTests {
         scaleMarker.channelId = channelId;
         scaleMarker.scaleId = "tuning";
         scaleMarker.scaleGrid = PatternPitchGrid{TuningScale{}, 24};
+        scaleMarker.appearance.frameworkNotes = true;
         notationScore.markers.push_back(std::move(scaleMarker));
         notationScore.pitchSnap = false;
         app.document_ = std::move(notationScore);
         app.rollSlideMode_ = false;
-        app.setRollNotation(AppShell::RollNotation::Framework);
+        app.setRollNotation(AppShell::RollNotation::TwelveTone);
         app.firstBeat_ = 0;
         frame();
         const auto rollTextPoint = [&](std::string_view label) -> std::optional<gui::Vec2> {
@@ -920,10 +1667,39 @@ struct UiTests {
         };
         require(rollTextPoint("C4 +50.00 cent") && rollTextPoint("C^4"),
                 "Note notation did not follow the active scale marker with pitch snap disabled");
+        auto &localAppearance=app.document_.markers.back().appearance;
+        localAppearance.degrees[1]={"Dbv","Dbv4","#8452A0","#B286FF"};
+        frame();
+        require(rollTextPoint("Dbv4").has_value(),"Custom scale note name did not render");
+        const auto hasCustomBackground=[&] {
+            for (const auto *list : gui.drawOrder())
+                for (const auto &command : list->commands())
+                    if (command.type==gui::DrawCmd::Fill && command.c0==gui::withAlpha(0xff8452a0u,.18f))
+                        return true;
+            return false;
+        };
+        require(hasCustomBackground(),"The custom scale background did not render");
+        localAppearance.backgroundEnabled=false;
+        localAppearance.noteColorsEnabled=false;
+        frame();
+        require(!hasCustomBackground() && rollTextPoint("Dbv4").has_value(),"Appearance switches affected each other");
+        localAppearance.degrees.at(1).noteName="bbb";
+        app.selected_=app.document_.patterns.front().notes.back().id;
+        app.noteInspectorOpen_=true;
+        frame();frame();
+        int namedLabels=0;
+        for (const auto *list:gui.drawOrder())
+            for (const auto &cmd:list->commands())
+                if (cmd.type==gui::DrawCmd::Text &&
+                    std::string_view(list->textData()).substr(cmd.offset,cmd.count)=="bbb 4")
+                    ++namedLabels;
+        require(namedLabels>=2,"The note inspector and roll did not share the custom name and octave");
+        app.noteInspectorOpen_=false;
+        frame();
         const auto restoredNotation = [&] {
             return std::make_unique<AppShell>(base, user, false)->rollNotation_;
         };
-        require(restoredNotation() == AppShell::RollNotation::Framework, "Restart lost the framework notation preference");
+        require(restoredNotation() == AppShell::RollNotation::TwelveTone, "The marker changed the global notation preference");
         const auto &rollRect = app.rollWin_.rect;
         const gui::Vec2 viewMenu{rollRect.right() - 19.f, rollRect.y + gui::windowTitle::frame + gui::windowTitle::height + 16.f};
         gesture(0, 0, viewMenu, viewMenu);
@@ -935,6 +1711,8 @@ struct UiTests {
         frame(hoverNotation);
         const auto frequencyNotation = rollTextPoint(localized("Frequency notation (Hz)", language));
         require(frequencyNotation.has_value(), "The note notation menu omitted frequency notation");
+        require(!rollTextPoint(localized("Ups and Downs / Color Notation",language)),
+                "The roll menu still shows the marker-local notation mode");
         gesture(0, 0, *frequencyNotation, *frequencyNotation);
         require(app.frequencyView() && restoredNotation() == AppShell::RollNotation::Frequency,
                 "Choosing Hz notation from the menu failed to persist it");
@@ -1402,6 +2180,13 @@ struct UiTests {
         };
         auto key = [&](gui::Key key, unsigned mods = 0) {
             gui::Input input;input.mods = mods;input.keys.push_back({key, mods, false});frame(input);frame();
+        };
+        const auto toolbarPoint=[&](const char *hint){
+            for(float x=8.f;x<width-8.f;x+=4.f){
+                gui::Input input;input.mouse={x,50.f};frame(input);
+                if(gui.hintText()==localized(hint,language))return input.mouse;
+            }
+            throw std::runtime_error(std::string("Transport control is unreachable: ")+hint);
         };
         auto textPoint = [&](std::string_view text) {
             std::optional<gui::Vec2> point;
@@ -12198,8 +12983,8 @@ struct UiTests {
             app.stop();
             require(app.document_ == original, "Transport modified the document");
 
-            const gui::Vec2 playButton{width<1280?27.f:273.f,51.f};
-            const gui::Vec2 stopButton{playButton.x+44,playButton.y};
+            const auto playButton=toolbarPoint("Play");
+            const auto stopButton=toolbarPoint("Stop");
             click(playButton);
             require(app.playing_ && gui.hintText()==localized("Pause",language),"Playing toolbar did not expose Pause");
             app.engine_.process(audio.data(),512);
@@ -12208,6 +12993,7 @@ struct UiTests {
             click(stopButton);
             require(!app.paused_ && app.seekBeat_==0,"Stop lost the original start when no mouse anchor had been placed");
             app.showPlaylist();gui.bringToFront("playlist");frame();frame();
+            app.snapDivision_=8;
             const auto grid=app.playlistDropRect_;
             constexpr double anchor=1.5;
             click({grid.x+float(anchor-app.playlistFirstBeat_)*app.playlistBeatWidth_,grid.y-12});
@@ -12289,6 +13075,119 @@ struct UiTests {
             pan.buttons[2]=false;pan.releases[2]=1;frame(pan);
             require(gui.cursor()!=gui::Cursor::Hand,"Hand cursor remained after releasing middle button");
             require(app.document_.patterns[app.patternIndex_].notes == notes, "Pitch zoom modified notes");
+            auto &pattern=app.document_.patterns[app.patternIndex_];
+            const auto originalGrid=pattern.pitchGrid;
+            const auto checkZoom=[&](PatternPitchGrid grid,double expectedSpan) {
+                pattern.pitchGrid=std::move(grid);
+                app.lowMidi_=59.5f;
+                app.highMidi_=76.5f;
+                frame();
+                input.mods=gui::ModAlt;
+                input.wheel.y=100;
+                frame(input);frame();
+                require(std::abs(app.highMidi_-app.lowMidi_-expectedSpan)<.00002,
+                        "Dense pitch grid did not reach a three-degree viewport");
+            };
+            for (const auto edo : {118,257,5000})
+                checkZoom({TuningScale{},edo},36./edo);
+            auto dense=parseScala(serializeScala(TuningScale{},5000));
+            require(dense.intervals.size()==5000,"Dense Scala file lost its intervals");
+            dense.intervals[1]="0.30";
+            checkZoom({std::move(dense),12},.0018);
+            require(parseProjectData(projectData(app.document_,true))==app.document_,
+                    "Dense custom tuning did not survive a project round-trip");
+            pattern.pitchGrid=originalGrid;
+            {
+                const auto saved=app.document_;
+                const auto savedBeat=app.firstBeat_;
+                app.document_.markers.clear();
+                app.document_.tuning=TuningScale{};
+                app.document_.edo=12;
+                app.document_.explicitPitchSnapTuning=false;
+                app.document_.pitchSnap=true;
+                pattern.pitchGrid.reset();
+                pattern.midiTuning.reset();
+                const PatternPitchGrid tuning{chromaticColorJustScale(),31};
+                Marker marker{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=tuning};
+                marker.appearance.frameworkBackground=true;
+                marker.appearance.frameworkNotes=true;
+                app.document_.markers.push_back(std::move(marker));
+                pattern.notes.clear();
+                const auto degrees=tuningGrid(app.document_,standardHz(63),standardHz(71),&tuning);
+                const auto middle=std::size_t(std::lower_bound(degrees.begin(),degrees.end(),standardHz(67))-degrees.begin());
+                const auto midi=[&](double hz){return 69.+12.*std::log2(hz/app.document_.referenceHz);};
+                for (int i=0;i<3;++i)
+                    pattern.notes.push_back({newId(),Beat(i),Beat(3,4),{PitchBinding::AbsoluteHz,degrees[middle+i-1]},
+                                             .75,app.document_.channels[app.channelIndex_].id});
+                app.firstBeat_=0;
+                for (const float offset:{-.33f,0.f,.33f}) {
+                    app.lowMidi_=float(midi(degrees[middle]))+offset-.36f;
+                    app.highMidi_=app.lowMidi_+.72f;
+                    frame();frame();
+                    int bodies=0;
+                    for (const auto *list:gui.drawOrder()) for (const auto &cmd:list->commands()) {
+                        if (cmd.type!=gui::DrawCmd::RoundGradient || cmd.p0!=2.f ||
+                            std::abs(cmd.rect.w-(.75f*app.beatWidth_-1.f))>.05f)continue;
+                        const int index=int(std::lround((cmd.rect.x-cmd.clip.x)/app.beatWidth_));
+                        if (index<0 || index>=3 ||
+                            std::abs(cmd.rect.x-cmd.clip.x-index*app.beatWidth_)>.05f)continue;
+                        const auto degree=middle+index-1;
+                        const auto y=[&](double pitch) {
+                            return cmd.clip.y+(app.highMidi_-pitch)/(app.highMidi_-app.lowMidi_)*cmd.clip.h;
+                        };
+                        const auto top=y((midi(degrees[degree])+midi(degrees[degree+1]))*.5);
+                        const auto bottom=y((midi(degrees[degree])+midi(degrees[degree-1]))*.5);
+                        require(cmd.rect.y>=std::floor(top)-.01 && cmd.rect.bottom()<=std::floor(bottom)+.01,
+                                "A zoomed 31-tone note spilled outside its tuning row");
+                        ++bodies;
+                    }
+                    require(bodies>0,"Expected a 31-tone note clipped at the viewport edge");
+                }
+                // A narrow or distant render window must not affect the scale neighbors.
+                const TuningSnapGrid rows(app.document_,&tuning);
+                const auto [below,above]=rows.rowBounds(degrees[middle]);
+                require(std::abs(hzToCents(below,std::sqrt(degrees[middle]*degrees[middle-1])))<1e-7 &&
+                        std::abs(hzToCents(above,std::sqrt(degrees[middle]*degrees[middle+1])))<1e-7,
+                        "The just-intonation cell did not use its actual adjacent degrees");
+                app.document_.markers.back().equalRows=true;
+                app.lowMidi_=float(midi(degrees[middle]))-1.2f;
+                app.highMidi_=app.lowMidi_+2.4f;
+                frame();frame();
+                std::vector<float> equalHeights;
+                for (const auto *list:gui.drawOrder()) for (const auto &cmd:list->commands()) {
+                    if (cmd.type!=gui::DrawCmd::RoundGradient || cmd.p0!=2.f ||
+                        std::abs(cmd.rect.w-(.75f*app.beatWidth_-1.f))>=.05f)continue;
+                    const double beat=(cmd.rect.x-cmd.clip.x)/app.beatWidth_;
+                    if (beat>=-.001 && beat<=2.001 && std::abs(beat-std::round(beat))<.001)
+                        equalHeights.push_back(cmd.rect.h);
+                }
+                for (const auto h:equalHeights)std::cout<<"Equal note height: "<<h<<"\n";
+                require(equalHeights.size()==3 &&
+                        *std::ranges::max_element(equalHeights)-*std::ranges::min_element(equalHeights)<=1.f,
+                        "Equal rows did not give three neighboring just-intonation notes the same height");
+                for (const auto hz:degrees) {
+                    const double logHz=std::log2(hz);
+                    require(std::abs(rows.pitchLog2AtEqualRow(rows.equalRowLog2(logHz))-logHz)<1e-10,
+                            "Equal row projection lost the authored pitch");
+                }
+                app.document_.tuning.equalRows=true;
+                const auto reopened=parseProjectData(projectData(app.document_,true));
+                require(reopened.tuning.equalRows && reopened.markers.back().equalRows,
+                        "The equal row options did not survive project reload");
+                TuningScale mapped{"scala","Mapped edge",{"30.0","2/1"}};
+                mapped.keyboardMapping=KeyboardMapping{.size=2,.firstKey=60,.lastKey=61,.middleKey=60,
+                    .referenceKey=60,.referenceHz=standardHz(60),.formalOctave=2,.degrees={0,1}};
+                const PatternPitchGrid mappedGrid{std::move(mapped),12};
+                const TuningSnapGrid mappedRows(app.document_,&mappedGrid);
+                const auto [edgeLow,edgeHigh]=mappedRows.rowBounds(standardHz(60));
+                require(std::abs(hzToCents(edgeLow,standardHz(60))+15.)<1e-7 &&
+                        std::abs(hzToCents(edgeHigh,standardHz(60))-15.)<1e-7,
+                        "The first mapped key fell back to a semitone-height row");
+                app.document_=saved;
+                app.firstBeat_=savedBeat;
+            }
+            app.lowMidi_=59.5f;
+            app.highMidi_=76.5f;
             app.rollNotation_ = AppShell::RollNotation::Frequency;frame();
             app.rollNotation_ = AppShell::RollNotation::TwelveTone;frame();
             require(app.document_.patterns[app.patternIndex_].notes == notes, "Roll view switch modified notes");
@@ -13320,6 +14219,8 @@ struct UiTests {
         }
         if(test == "playlist") {
             app.showPlaylist();gui.bringToFront("playlist");frame();frame();
+            app.snapDivision_=16;
+            app.playbackScroll_=AppShell::PlaybackScroll::Off;
             const auto document = app.document_;
             const auto grid = app.playlistDropRect_;
             click({grid.x + 2 * app.playlistBeatWidth_, grid.y - 12});
@@ -13357,7 +14258,7 @@ struct UiTests {
                 frame();
                 const auto generation=app.engine_.playbackGeneration();
                 const auto *instrument=app.engine_.instrument(0);
-                auto after=before;after.loopStart=Beat(1,2);after.loopEnd=ahead?Beat(9,4):Beat(1);
+                auto after=before;after.loopStart=Beat(1,2);after.loopEnd=ahead?Beat(2):Beat(3,4);
                 std::vector<std::uint8_t> referenceMappedState;
                 if(mapped){
                     auto reference=std::make_unique<AudioEngine>();
@@ -13477,9 +14378,23 @@ struct UiTests {
             app.requestFile(FileDialogKind::AudioFile, [&](const auto &path) {completed = path.filename() == "sample.wav";});
             require(app.fileRequest_.has_value() && app.fileEntries_.size() == 2, "Built-in file filter omitted folder/audio or included unrelated file");
             shot("file-dialog");
+            const auto folder = fixture / "subfolder";
+            const auto copiedAddress = '"' + pathToUtf8(folder) + '"';
+            gui.clipboardGet = [&] {return copiedAddress;};
+            click(textPoint(app.fileAddress_));
+            key(gui::Key::A, gui::ModCtrl);
+            key(gui::Key::V, gui::ModCtrl);
+            frame();
+            require(std::filesystem::equivalent(app.fileDirectory_, fixture) && app.fileAddress_ == copiedAddress,
+                    "The file picker overwrote a pasted address before confirmation");
+            key(gui::Key::Enter);
+            require(std::filesystem::equivalent(app.fileDirectory_, folder) && app.fileAddress_ == pathToUtf8(app.fileDirectory_),
+                    "The file picker did not navigate to the pasted address");
+            gui.clipboardGet = {};
             key(gui::Key::Escape);
             require(!app.fileRequest_ && !completed, "Cancel invoked the file callback");
             app.requestFile(FileDialogKind::AudioFile, [&](const auto &path) {completed = path.filename() == "sample.wav";});
+            require(std::filesystem::equivalent(app.fileDirectory_, fixture), "Cancelling a pasted navigation changed the remembered directory");
             frame();frame();
             click(textPoint("sample.wav"), 2);
             require(completed && !app.fileRequest_, "Double-clicking a file did not complete the browser");
@@ -13555,7 +14470,36 @@ int runUiScreenshots(const std::filesystem::path &base, const std::filesystem::p
     return UiTests::run(base, output, language, light, "smoke");
 }
 int runUiTest(const std::filesystem::path &base, const std::filesystem::path &output, Language language, bool light, std::string_view test,const std::filesystem::path &fixture,bool texturePresent) {
+#ifdef _WIN32
+    if (test == "legacy-vst2") return UiTests::checkLegacyVst2(base, output, fixture);
+    if (test == "legacy-vst2-live-editor") return UiTests::checkLegacyVst2(base, output, fixture, true);
+    if (test == "legacy-vst2-first-transport") return UiTests::checkLegacyVst2(base, output, fixture, false, true);
+    if (test == "legacy-vst2-pitch") return UiTests::checkLegacyVst2Pitch(base, output, fixture);
+    if (test == "legacy-vst2-wide-glide") return UiTests::checkLegacyVst2Pitch(base, output, fixture, true);
+#endif
     if (test == "note-control-lanes") return UiTests::checkNoteControls(base, output, language, light);
+    if (test == "piano-note-tools") return UiTests::checkPianoNoteTools(base,output,language,light);
+    if (test == "release-update" || test == "release-update-live") {
+        using Status = ReleaseCheck::Status;
+        if (test == "release-update-live") {
+            const auto result = checkReleaseUpdate(CW_APP_VERSION);
+            if (result.status != Status::Current && result.status != Status::Available)
+                throw std::runtime_error("Could not read the live GitHub release version");
+            std::cout << "Installed: " << CW_APP_VERSION << ", GitHub: " << result.version << '\n';
+            return 0;
+        }
+        const auto check = [](std::string_view releases) { return compareReleaseVersions(releases,CW_APP_VERSION).status; };
+        if (check(R"([{"tag_name":"release","name":"1.0.0a","draft":false}])") != Status::Current ||
+            check(R"([{"tag_name":"v1.0.0","name":"Stable"}])") != Status::Available ||
+            check(R"([{"tag_name":"v1.0.0-alpha.1","prerelease":true}])") != Status::Available ||
+            check(R"([{"tag_name":"v1.10.0","draft":true},{"tag_name":"v0.99.99"}])") != Status::Current ||
+            check(R"([{"tag_name":"release","name":"Nightly"}])") != Status::UnknownVersion ||
+            check("[]") != Status::NoRelease || check("{}") != Status::Failed)
+            throw std::runtime_error("Release update comparison did not handle release metadata correctly");
+        return 0;
+    }
+    if (test == "score-pitch-collection") return UiTests::checkScorePitchCollection(base);
+    if (test == "tuning-workshop") return UiTests::checkTuningWorkshop(base,output,language,light);
     if (test == "plugin-note-pan") return UiTests::checkPluginNotePan(base, output, fixture);
     if (test == "plugin-note-pan-reopen") return UiTests::checkPluginNotePan(base, output, fixture, true);
 #ifdef _WIN32
@@ -13574,7 +14518,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
         return UiTests::checkDeviceChannelModes(base,fixture,output,test.ends_with("-isolated"),
                                                 test.starts_with("plugin-channel-mode-batch"));
     if(test.starts_with("edit-playback") || test=="playlist-sf2-linear" || test=="midi-realtime" || test=="midi-sysex" || test=="midi-sysex-recording" || test=="midi-cc" || test=="midi-mpe" || test=="midi-program" || test=="midi-events" ||
-       test=="arrangement-tools" || test=="delete-shortcuts" || test=="form-columns" || test=="browser-settings" || test=="responsive-panels" ||
+       test=="arrangement-tools" || test=="delete-shortcuts" || test=="form-columns" || test=="browser-settings" || test=="responsive-panels" || test=="dialogs" ||
        test=="workflow-interactions" || test=="shortcut-focus" || test=="sf2-deadline-retry" || test.starts_with("future-cc-") || test.starts_with("sysex-note-update") || test=="tempo-sampler" || test.starts_with("tempo-sampler-device") || test=="smoke" ||
        test=="roll" || test=="playlist" || test.starts_with("playlist-plugin-history") || test=="spectral-mask" || test=="audio-loop" || test=="audio-punch" || test=="audio-comp" || test.starts_with("transport") ||
        test=="sf2-control-history" || test=="sampler-control-history" || test.starts_with("plugin-program-preset") ||

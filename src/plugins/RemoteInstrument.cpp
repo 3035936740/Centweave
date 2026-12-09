@@ -77,6 +77,7 @@ class RemoteInstrument final:public IInstrument {
     std::uint64_t transportLoopOffset_=0;
     std::atomic<bool> error_{false},feedbackLost_{false};
     bool failed_=false,offline_=false,processedAudio_=false;
+    bool legacyVst2_=false;
     bool preparing_=false,replayAhead_=false;std::stop_token preparationCancel_;
     enum class Failure {None,Processing,Events,Exit,Timeout,Transport,Plugin,Deadline,Block,Drain};
     std::atomic<Failure> failure_{Failure::None};
@@ -187,7 +188,8 @@ public:
     RemoteInstrument(const std::filesystem::path &exe,const std::filesystem::path &plugin,double rate,int index,
                      std::uint32_t bridgeFrames,const std::string &state,PluginWorkerAudioClient::Standby *standby,
                      PluginRenderStandby *renderStandby)
-        :client_(exe,plugin,rate,index,5000,state,standby),pipeline_(client_,bridgeFrames,renderStandby),rate_(rate){
+        :client_(exe,plugin,rate,index,5000,state,standby),pipeline_(client_,bridgeFrames,renderStandby),rate_(rate),
+         legacyVst2_(pluginFileKind(plugin)=="vst2"){
         adoptMidiMap();
         for(std::size_t bus=0;bus<=client_.outputBusInfo().size();++bus)
             offlineDelays_[bus].prepare(pipeline_.latencyFrames());
@@ -364,6 +366,9 @@ public:
     bool usesGlobalPitchBendOnly() const override{return !failed_ && client_.usesGlobalPitchBendOnly();}
     bool usesSharedMidiPitchBend() const override{return !failed_ && client_.usesSharedMidiPitchBend();}
     const char *pitchSupport() const override{
+        if(legacyVst2_)return supportsMpeMasterPitch()?
+            "VST2 per-channel pitch bend":
+            "VST2 shared pitch bend (±2 semitones). Simultaneous notes share a bend.";
         if(client_.rasterToneNeedsPitchUpgrade())return rasterToneLegacyPitchStatus;
         return usesGlobalPitchBendOnly()?globalPitchBendOnlyStatus:usesSharedMidiPitchBend()?sharedMidiPitchStatus:
             "Remote plugin pitch events; actual capability depends on plugin";

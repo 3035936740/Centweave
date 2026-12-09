@@ -7,6 +7,8 @@
 #include "plugins/PluginProgramPreset.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include "ui/TuningBuildControls.h"
+#include "core/PianoNoteTools.h"
 #include "core/AssetLibrary.h"
 #include "analysis/Spectrum.h"
 #include "analysis/SpectralResynthesis.h"
@@ -37,6 +39,7 @@
 #include "platform/MidiInputPort.h"
 #include "ui/Form.h"
 #include "ui/ScorePreview.h"
+#include "platform/ReleaseCheck.h"
 #include "ui/ThemePack.h"
 #include <array>
 #include <filesystem>
@@ -147,6 +150,8 @@ class AppShell {
     void showPanel(std::string_view key,bool &open);
     void togglePanel(std::string_view key,bool &open);
     void menuBar(gui::Rect r);
+    std::future<ReleaseCheck> releaseCheckJob_;
+    std::optional<ReleaseCheck> releaseCheckResult_;
     void toolbar(gui::Rect r);
     static constexpr float compactToolbarWidth_=1436.f, performancePanelWidth_=168.f;
     enum class PlaybackScroll { Off, Page, Continuous };
@@ -192,6 +197,9 @@ class AppShell {
         bool customNumerator = false, customDenominator = false;
         float scaleFormHeight = 350.f, scaleFormScroll = 0, scaleDegreeScroll = 0;
         std::optional<MarkerScaleFamily> expandedScaleFamily;
+        ScaleBuildDraft scaleBuilder;
+        int appearanceDegree=0;
+        std::optional<PatternPitchGrid> appearanceGrid;
     };
     std::optional<RulerMarkerTarget> rulerMarkerMenuTarget_;
     std::optional<MarkerDraft> markerDraft_;
@@ -270,7 +278,7 @@ class AppShell {
     std::filesystem::path fileDirectory_;
     std::optional<std::filesystem::path> fileOverwrite_;
     std::vector<std::filesystem::directory_entry> fileEntries_;
-    std::string fileName_, fileError_;
+    std::string fileName_, fileAddress_, fileError_;
     float fileScroll_ = 0;
     int fileSelection_ = -1;
     void requestFile(FileDialogKind kind, std::function<void(const std::filesystem::path &)> done,
@@ -357,6 +365,17 @@ class AppShell {
     void duplicateSelectedNotes();
     void noteTimeTransformPanel();
     void openQuantize();
+    void quickQuantize(bool startsOnly);
+    void pianoToolsMenu(gui::Rect);
+    void pianoToolsShortcuts();
+    void pianoToolsPanel();
+    void openPianoTool(PianoNoteTool tool,bool immediate=false);
+    void applyPianoTool();
+    PianoNoteTool pianoTool_=PianoNoteTool::Articulate;
+    PianoNoteToolSettings pianoToolSettings_;
+    std::string pianoToolPattern_,pianoToolChannel_;
+    bool pianoToolsOpen_=false,pianoToolPending_=false;
+    int quickQuantizePending_=0;
     bool transposeOpen_=false,velocityAdjustOpen_=false,noteTimeOpen_=false;
     Beat noteTimeOrigin_;
     double noteTimeStart_=0;
@@ -367,7 +386,10 @@ class AppShell {
     int transposeSemitones_=0;
     double transposeCents_=0;
     int quantizeDivision_=16, quantizeNumerator_=1;
-    bool quantizeStarts_=true,quantizeLengths_=false,quantizePopupOpen_=false;
+    bool quantizeStarts_=true,quantizePopupOpen_=false;
+    bool quantizeSoft_=false,quantizeMoveCc_=false;
+    int quantizePreset_=0,quantizeTuplet_=0,quantizeCatch_=0,quantizeSafe_=0,quantizeRough_=0,quantizeEndMode_=0;
+    std::array<double,4> quantizeGroove_{};
     float quantizeStrength_=100,quantizeSwing_=0;
     void midiTick();
     void startMidiRecording();
@@ -573,6 +595,7 @@ class AppShell {
         int index=0;
         std::unique_ptr<PluginWorkerAudioClient::Standby> playback,midi;
         std::optional<std::string> inputOrigin;
+        std::unique_ptr<IInstrument> direct;
         void load(const std::filesystem::path &,double,const std::atomic<bool> &,bool captureOrigin,bool preloadMidi);
         InitialGraphPlugin takePlayback(const std::filesystem::path &,double,std::uint32_t);
         InitialGraphPlugin takeMidi(const std::filesystem::path &,double,std::uint32_t);
@@ -585,15 +608,24 @@ class AppShell {
         std::future<std::unique_ptr<IInstrument>> builtin;
         std::future<PreparedProjectPlugin> isolated;
         std::future<std::vector<PreparedProjectPlugin>> keyboard;
+        std::future<std::vector<PreparedProjectPlugin>> rollPlugins;
         std::shared_ptr<std::atomic<bool>> cancel=std::make_shared<std::atomic<bool>>(false);
         InitialGraphPlugin midiSeed;
         std::filesystem::path worker;
-        double rate;
-        std::uint32_t bridge;
+        double rate,rollRate=0.;
+        std::uint32_t bridge,rollBridge=0;
         bool presented=false, addition=false;
         InitialGraphPlugin initial;
     };
     std::optional<ProjectAudioLoad> projectAudioLoad_;
+    struct PreparedRollPlugins {
+        std::shared_ptr<const Document> project;
+        std::vector<InitialGraphPlugin> plugins;
+        std::filesystem::path worker;
+        double rate;
+        std::uint32_t bridge;
+    };
+    std::optional<PreparedRollPlugins> preparedRollPlugins_;
     bool addedAudioPending_ = false;
     InitialGraphPlugin addedAudioPlugin_;
     void queueAddedAudio(const Document &before);
@@ -715,12 +747,11 @@ class AppShell {
     void pollLiveBaseTempo();
     Document velocityBefore_;
     std::string status_ = "Ready. Draw between the keys.", selected_;
-    enum class RollNotation { TwelveTone, Frequency, Framework };
+    enum class RollNotation { TwelveTone, Frequency };
     struct RollNotationOption { RollNotation mode; std::string_view preference; const char *label; };
     static constexpr RollNotationOption rollNotationOptions_[]{
-        {RollNotation::TwelveTone, "12-tone", "12-tone notation"},
+        {RollNotation::TwelveTone, "12-tone", "Default"},
         {RollNotation::Frequency, "hz", "Frequency notation (Hz)"},
-        {RollNotation::Framework, "framework", "Ups and Downs / Color Notation"},
     };
     RollNotation rollNotation_ = RollNotation::TwelveTone;
     void setRollNotation(RollNotation mode);
@@ -990,6 +1021,7 @@ class AppShell {
     void finishRollErase();
     PatternPitchGrid &patternPitchGrid(const std::string &patternId);
     static std::string readScalaFile(const std::filesystem::path &);
+    static TuningScale readTuningScale(const std::filesystem::path &);
     static void writeScalaFile(const std::filesystem::path &, const std::string &);
     void exportTuningFile(const std::filesystem::path &, const std::string &patternId = {});
     void importTuningFile(const std::filesystem::path &, const std::string &patternId = {});
@@ -1002,6 +1034,7 @@ class AppShell {
     int scaleRootClass_=0,scaleRootOctave_=4;
     double scaleRootOffset_=0;
     float tuningScroll_ = 0;
+    ScaleBuildDraft tuningBuilder_;
     void playlist();
     void playlistEditor(gui::Rect area, bool front);
     void playlistPicker(gui::Rect area);
@@ -1143,9 +1176,7 @@ class AppShell {
     gui::Vec2 automationPointPress_{};
     float automationHeight_ = 190.f;
     bool rackStepView_ = false;
-    bool rackAutomationView_ = false;
     int builtinEffectTab_ = 0;
-    float rackAutomationScroll_ = 0;
     std::string rackPatternId_;
     std::string rackPatternDeleteId_;
     struct PatternNameDraft { std::string id, name; bool focusName = true; std::string insertBefore{}; };

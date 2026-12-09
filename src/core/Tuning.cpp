@@ -33,8 +33,8 @@ static double intervalCents(const std::string &token) {
 std::vector<double> scaleCents(const TuningScale &scale) {
     if (scale.mode != "just" && scale.mode != "scala")
         throw std::runtime_error("Unknown ratio scale mode");
-    if (scale.intervals.empty() || scale.intervals.size() > 4096)
-        throw std::runtime_error("Scale must contain 1 to 4096 intervals");
+    if (scale.intervals.empty() || scale.intervals.size() > maxTuningDegrees)
+        throw std::runtime_error("Scale must contain 1 to 8192 intervals");
     std::vector<double> values{0};
     for (auto &token : scale.intervals) {
         auto c = intervalCents(token);
@@ -69,8 +69,8 @@ TuningScale parseScala(const std::string &text) {
         lines[0].erase(0, 3);
     std::istringstream countLine(lines[1]);
     int count = 0;
-    if (!(countLine >> count) || count < 1 || count > 4096)
-        throw std::runtime_error("Scala note count must be 1 to 4096");
+    if (!(countLine >> count) || count < 1 || count > maxTuningDegrees)
+        throw std::runtime_error("Scala note count must be 1 to 8192");
     TuningScale scale{"scala", lines[0], {}, -900};
     for (std::size_t i = 2; i < lines.size() && scale.intervals.size() < std::size_t(count); ++i) {
         std::istringstream entry(lines[i]);
@@ -89,7 +89,7 @@ std::string serializeScala(const Document &d) {
 std::string serializeScala(const TuningScale &source, int edo) {
     auto scale=source;
     if(scale.mode=="edo") {
-        if(edo<1 || edo>4096) throw std::invalid_argument("Invalid EDO divisions");
+        if(edo<1 || edo>maxTuningDegrees) throw std::invalid_argument("Invalid EDO divisions");
         scale.mode="scala";scale.name=std::to_string(edo)+"-EDO";scale.intervals.clear();
         for(int i=1;i<=edo;++i) {
             std::ostringstream token;token.imbue(std::locale::classic());
@@ -244,7 +244,27 @@ static std::vector<double> normalizedDegrees(const TuningScale &scale, double &p
     for (auto &c : values)
         c -= std::floor(c / period) * period;
     std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(),values.end()),values.end());
     return values;
+}
+double minimumTuningStepCents(const TuningScale &scale,int edo) {
+    if (scale.mode=="edo") return 1200./edo;
+    double minimum=std::numeric_limits<double>::infinity();
+    const auto include=[&](double difference) {
+        if (difference>1e-7)minimum=std::min(minimum,difference);
+    };
+    if (scale.keyboardMapping) {
+        std::vector<double> cents;
+        for (const auto &[key,hz]:mappedKeyFrequencies(scale))cents.push_back(hzToCents(hz,440.));
+        std::ranges::sort(cents);
+        for (std::size_t i=1;i<cents.size();++i)include(cents[i]-cents[i-1]);
+    } else {
+        double period=0.;
+        const auto degrees=normalizedDegrees(scale,period);
+        include(degrees.front()+period-degrees.back());
+        for (std::size_t i=1;i<degrees.size();++i)include(degrees[i]-degrees[i-1]);
+    }
+    return std::isfinite(minimum)?minimum:100.;
 }
 TuningSnapGrid::TuningSnapGrid(const Document &d, const PatternPitchGrid *overrideGrid) {
     const auto &scale = overrideGrid ? overrideGrid->scale : d.tuning;
@@ -253,11 +273,12 @@ TuningSnapGrid::TuningSnapGrid(const Document &d, const PatternPitchGrid *overri
         for (const auto &[key, hz] : mappedKeyFrequencies(scale)) degrees_.push_back(hz);
         if (degrees_.empty()) throw std::runtime_error("Keyboard mapping has no playable keys");
         std::sort(degrees_.begin(), degrees_.end());
+        degrees_.erase(std::unique(degrees_.begin(),degrees_.end()),degrees_.end());
         return;
     }
     rootLog2_ = std::log2(d.referenceHz) + scale.rootCents / 1200.;
     if (scale.mode == "edo") {
-        if (edo < 1 || edo > 4096) throw std::invalid_argument("EDO must be 1..4096");
+        if (edo < 1 || edo > maxTuningDegrees) throw std::invalid_argument("EDO must be 1..8192");
         period_ = 1200. / edo;
     } else {
         degrees_ = normalizedDegrees(scale, period_);
@@ -292,6 +313,79 @@ double TuningSnapGrid::nearest(double hz) const {
 
 double tuningSnap(double hz, const Document &d, const PatternPitchGrid *overrideGrid) {
     return TuningSnapGrid(d, overrideGrid).nearest(hz);
+}
+
+std::pair<double,double> TuningSnapGrid::rowBounds(double hz) const {
+    const double centerHz=nearest(hz);
+    const double center=std::log2(centerHz);
+    double below,above;
+    if (period_==0.) {
+        const auto upper=std::lower_bound(degrees_.begin(),degrees_.end(),centerHz);
+        if (degrees_.size()==1) return {std::exp2(center-1./24.),std::exp2(center+1./24.)};
+        below=upper==degrees_.begin()?2.*center-std::log2(*std::next(upper)):std::log2(*std::prev(upper));
+        above=std::next(upper)==degrees_.end()?2.*center-below:std::log2(*std::next(upper));
+    } else if (degrees_.empty()) {
+        below=center-period_/1200.;
+        above=center+period_/1200.;
+    } else {
+        // Find the center by scale degree in logarithmic space. Match across the
+        // period seam too, where exp2/log2 round trips can land on either side.
+        const double cents=(center-rootLog2_)*1200.;
+        double base=std::floor(cents/period_)*period_;
+        const auto next=std::lower_bound(degrees_.begin(),degrees_.end(),cents-base);
+        const auto high=next==degrees_.end()?degrees_.begin():next;
+        const auto low=next==degrees_.begin()?std::prev(degrees_.end()):std::prev(next);
+        const double highBase=base+(next==degrees_.end()?period_:0.);
+        const double lowBase=base-(next==degrees_.begin()?period_:0.);
+        auto current=high;
+        base=highBase;
+        if (std::abs(lowBase+*low-cents)<std::abs(highBase+*high-cents)) {
+            current=low;
+            base=lowBase;
+        }
+        const auto prev=current==degrees_.begin()?std::prev(degrees_.end()):std::prev(current);
+        const auto after=std::next(current)==degrees_.end()?degrees_.begin():std::next(current);
+        below=rootLog2_+(base+*prev-(current==degrees_.begin()?period_:0.))/1200.;
+        above=rootLog2_+(base+*after+(after==degrees_.begin()?period_:0.))/1200.;
+    }
+    return {std::exp2((below+center)*.5),std::exp2((center+above)*.5)};
+}
+
+double TuningSnapGrid::equalRowLog2(double logHz) const {
+    if (degrees_.size()<2) return logHz;
+    if (period_==0.) {
+        const double first=std::log2(degrees_.front());
+        const double step=(std::log2(degrees_.back())-first)/(degrees_.size()-1);
+        const auto upper=std::upper_bound(degrees_.begin(),degrees_.end(),std::exp2(logHz));
+        const auto i=std::clamp<std::ptrdiff_t>(upper-degrees_.begin()-1,0,degrees_.size()-2);
+        const double left=std::log2(degrees_[i]), right=std::log2(degrees_[i+1]);
+        return first+(i+(logHz-left)/(right-left))*step;
+    }
+    const double cents=(logHz-rootLog2_)*1200.;
+    const double repeat=std::floor(cents/period_);
+    const double position=cents-repeat*period_;
+    const auto upper=std::upper_bound(degrees_.begin(),degrees_.end(),position);
+    const auto i=std::max<std::ptrdiff_t>(0,upper-degrees_.begin()-1);
+    const double next=upper==degrees_.end()?period_:*upper;
+    const double fraction=(position-degrees_[i])/(next-degrees_[i]);
+    return rootLog2_+(repeat+(i+fraction)/degrees_.size())*period_/1200.;
+}
+
+double TuningSnapGrid::pitchLog2AtEqualRow(double logPosition) const {
+    if (degrees_.size()<2) return logPosition;
+    if (period_==0.) {
+        const double first=std::log2(degrees_.front());
+        const double step=(std::log2(degrees_.back())-first)/(degrees_.size()-1);
+        const double position=(logPosition-first)/step;
+        const auto i=std::size_t(std::clamp(std::floor(position),0.,double(degrees_.size()-2)));
+        return std::lerp(std::log2(degrees_[i]),std::log2(degrees_[i+1]),position-i);
+    }
+    const double total=(logPosition-rootLog2_)*1200./period_;
+    const double repeat=std::floor(total);
+    const double position=(total-repeat)*degrees_.size();
+    const auto i=std::min(std::size_t(position),degrees_.size()-1);
+    const double next=i+1==degrees_.size()?period_:degrees_[i+1];
+    return rootLog2_+(repeat*period_+std::lerp(degrees_[i],next,position-i))/1200.;
 }
 std::vector<double> tuningGrid(const Document &d, double low, double high,
                                const PatternPitchGrid *overrideGrid) {

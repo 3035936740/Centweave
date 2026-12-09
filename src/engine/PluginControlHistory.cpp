@@ -15,7 +15,7 @@ static PluginSourceControlHistory compileControlHistory(const Document &d,std::s
     if(!std::isfinite(rate) || rate<=0 || rate>768000)throw std::runtime_error("Invalid plugin history sample rate");
     const auto clip=std::find_if(d.clips.begin(),d.clips.end(),[&](const auto &c){return c.id==clipId;});
     const auto source=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==channelId;});
-    if(clip==d.clips.end() || source==d.channels.end() || (plugin && source->kind!="clap" && source->kind!="vst3"))
+    if(clip==d.clips.end() || source==d.channels.end() || (plugin && !isPluginKind(source->kind)))
         throw std::runtime_error("Plugin history source context missing");
     if(!clip->channelId.empty() && clip->channelId!=channelId)throw std::runtime_error("Plugin history channel override mismatch");
     const auto pattern=std::find_if(d.patterns.begin(),d.patterns.end(),[&](const auto &p){return p.id==clip->patternId;});

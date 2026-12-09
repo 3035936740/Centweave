@@ -98,7 +98,7 @@ public:
             loop_=LoopWindow{lo,hi,std::uint64_t(first),std::uint64_t(last),tempo_.secondsAt(double(lo)/1000000),tempo_.secondsAt(double(hi)/1000000)};
         }
         if(originFrame){start_=latest_=beatAtFrame(*originFrame);if(start_>1000000)throw std::invalid_argument("Invalid automation take origin frame");}
-        if(!eqBus_ && !effectLocation(document,channel_) && (source==document.channels.end() || (source->kind!="clap" && source->kind!="vst3")))throw std::invalid_argument("Automation take requires plugin instrument or effect");
+        if(!eqBus_ && !effectLocation(document,channel_) && (source==document.channels.end() || (!isPluginKind(source->kind))))throw std::invalid_argument("Automation take requires plugin instrument or effect");
         for(const auto &[id,value]:parameters){
             if(!validValue(id,value) || std::any_of(targets_.begin(),targets_.end(),[&](const auto &p){return p.id==id;}))throw std::invalid_argument("Invalid automation take parameter");
             Target target{id,value,value};const auto parameter=parameterKey(id);

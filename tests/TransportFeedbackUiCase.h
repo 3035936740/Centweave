@@ -8,28 +8,30 @@ if(test=="transport-feedback"){
             if(c.type==gui::DrawCmd::Text && std::string_view(list->textData()).substr(c.offset,c.count)==expected)return true;
         return false;
     };
-    auto stopPoint=[&]{
-        for(float y:{50.f,96.f})for(float x=8;x<width-8;x+=8){
-            gui::Input input;input.mouse={x,y};frame(input);
-            if(gui.hintText()==localized("Stop",language))return gui::Vec2{x,y};
-        }
-        throw std::runtime_error("Stop control is unreachable");
-    };
     unsigned cases=0;app.loop_=false;
     const auto original=app.document_;
-    for(const auto size:{gui::Vec2{800,500},gui::Vec2{1280,720}}){
-        width=size.x;height=size.y;frame();frame();const auto stopButton=stopPoint();
+    for(const auto size:{gui::Vec2{800,500},gui::Vec2{1440,900}}){
+        width=size.x;height=size.y;frame();frame();const auto stopButton=toolbarPoint("Stop");
         for(const char *panel:{"playlist","rack","roll","mixer"}){
             app.playlistWin_.open=app.rackWin_.open=app.rollWin_.open=app.mixerWin_.open=true;
+            app.setPlaybackCursor(0);
+            app.firstBeat_=app.playlistFirstBeat_=0;
+            app.beatWidth_=48;
+            app.playlistBeatWidth_=36;
+            app.playlistPickerOpen_=false;
+            app.rollKeyboardWidth_.preferred=100;
             gui.bringToFront(panel);frame();frame();
             if(std::string_view(panel)=="roll"){
                 const auto area=app.rollDropRect_;
-                click({area.x+100,area.y+8});
+                click({area.x+100+2*app.beatWidth_,area.y+8});
             }else if(std::string_view(panel)=="playlist"){
                 const auto grid=app.playlistDropRect_;
-                click({grid.x+100,grid.y-8});
+                click({grid.x+2*app.playlistBeatWidth_,grid.y-32});
             }else app.setPlaybackCursor(.5);
-            require(app.playbackAnchor_ && *app.playbackAnchor_>0,"Ruler did not set an anchor");
+            const auto expected=std::string_view(panel)=="roll" || std::string_view(panel)=="playlist"?2.:.5;
+            if(app.playbackAnchor_!=expected)
+                throw std::runtime_error(std::string(panel)+" did not set beat "+std::to_string(expected)+
+                    " at width "+std::to_string(width)+" (anchor "+std::to_string(app.playbackAnchor_.value_or(-1.))+")");
             const auto selected=*app.playbackAnchor_;
             const auto start=std::uint64_t(TempoMap(app.document_).secondsAt(selected)*48000);
             key(gui::Key::Space);require(app.playing_ && !app.paused_,"Space failed from a main panel");

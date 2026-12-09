@@ -1,6 +1,8 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/CustomMarkerScale.h"
 #include "core/MarkerScales.h"
+#include "core/ScaleAppearance.h"
+#include "project/ProjectIO.h"
 #include "ui/AppShell.h"
 #include "ui/RollMarkerTimeline.h"
 #include "ui/TuningControls.h"
@@ -27,16 +29,19 @@ const char *addMarkerTitle(std::string_view type) {
     return "Add text marker";
 }
 
+void syncMarkerRoot(Marker &marker) {
+    const double cents = marker.scaleGrid->scale.rootCents;
+    const int semitones = int(std::lround((cents + 900) / 100));
+    marker.scaleRoot = (semitones % 12 + 12) % 12;
+    marker.scaleRootOffsetCents = cents - (semitones * 100 - 900);
+}
 void copyCurrentTuning(Marker &marker, const Document &document) {
     marker.scaleId = currentTuning;
     const auto pattern = std::ranges::find(document.patterns, marker.patternId, &Pattern::id);
     marker.scaleGrid = pattern != document.patterns.end() && pattern->pitchGrid ? *pattern->pitchGrid :
         PatternPitchGrid{document.tuning, document.edo};
     marker.scaleGrid->allowMarkerSnap = false;
-    const double cents = marker.scaleGrid->scale.rootCents;
-    const int semitones = int(std::lround((cents + 900) / 100));
-    marker.scaleRoot = (semitones % 12 + 12) % 12;
-    marker.scaleRootOffsetCents = cents - (semitones * 100 - 900);
+    syncMarkerRoot(marker);
 }
 
 constexpr std::array meterNumerators{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
@@ -156,6 +161,8 @@ void AppShell::rulerMarkerMenu(gui::Rect ruler, Beat at, bool patternScope, std:
         const bool editable = hit->type == "section" || hit->type == "meter" || hit->type == "scale";
         if(g().menuItem(L("Edit marker"), {}, false, enabled && editable, gui::Icon::Pencil)) {
             markerDraft_ = MarkerDraft{*hit, channel, {}, true};
+            if(hit->scaleGrid && hit->scaleId==tuningPreset)
+                restoreScaleBuildControls(markerDraft_->scaleBuilder,*hit->scaleGrid,hit->scaleBuildSource);
             if(hit->scaleId == customScale && hit->scaleGrid)
                 markerDraft_->customName = hit->scaleGrid->scale.name;
         }
@@ -211,16 +218,19 @@ void AppShell::markerEditorPanel() {
     const bool useCustomDenominator = draft.customDenominator || isCustomMeterValue(marker.denominator, meterDenominators);
     const float scopeHeight = scopeChoice ? 27.f : 0.f;
     const float errorHeight = draft.error.empty() ? 0.f : 34.f;
-    const float height = errorHeight + (scaleMarker ? draft.scaleFormHeight + 88.f : scopeHeight + (section ? 124.f :
+    const bool reopeningAppearance=scaleMarker && draft.editing && !draft.appearanceGrid && hasScaleAppearance(marker.appearance);
+    const float scaleHeight=reopeningAppearance?std::max(draft.scaleFormHeight, g().height()-104.f):draft.scaleFormHeight;
+    const float height = errorHeight + (scaleMarker ? scaleHeight + 88.f : scopeHeight + (section ? 124.f :
         148.f + (useCustomNumerator ? 27.f : 0.f) + (useCustomDenominator ? 27.f : 0.f)));
     bool open = true, apply = false;
     if(g().beginModal("timeline-marker", L(draft.editing ? "Edit marker" : addMarkerTitle(marker.type)),
-                     scaleMarker ? 560.f : 450.f, height, &open)) {
+                     scaleMarker ? 680.f : 450.f, height, &open)) {
         if(g().key(gui::Key::Escape))open = false;
         const auto content = g().windowContent().shrink(12);
         auto body = content.cutBottom(42.f + errorHeight);
         if(scaleMarker) {
-            const auto origin = g().beginScroll("scale-form", body, draft.scaleFormHeight, draft.scaleFormScroll);
+            const auto origin = g().beginScroll("scale-form", body, draft.scaleFormHeight, draft.scaleFormScroll,
+                                                0, nullptr, false);
             if(draft.scaleFormHeight > body.h + .5f)body.w -= 12.f;
             body.y = origin.y;
         }
@@ -251,7 +261,11 @@ void AppShell::markerEditorPanel() {
             const auto preview = mode ? modeLabel(*mode) : marker.scaleId == currentTuning ? currentLabel :
                 marker.scaleId == customScale ? customLabel :
                 tuningScaleLabel(marker.scaleGrid->scale, marker.scaleGrid->edo, language_);
-            const auto resetScaleView = [&] {
+            const auto resetScaleView = [&](bool clearSource=true) {
+                if(clearSource) {
+                    marker.scaleBuildSource.reset();
+                    draft.scaleBuilder={};
+                }
                 draft.error.clear();
                 draft.scaleDegreeScroll = 0;
                 g().requestRedraw();
@@ -309,6 +323,16 @@ void AppShell::markerEditorPanel() {
             } else {
                 marker.scaleTemperament.clear();
             }
+            const double previousRoot = markerRootCents(marker);
+            if(auto built=tuningBuildControls(form,draft.scaleBuilder,language_,previousRoot,document_.referenceHz,
+                                              &marker.scaleBuildSource)){
+                marker.scaleId=tuningPreset;
+                marker.scaleTemperament.clear();
+                marker.scaleGrid=std::move(*built);
+                if(std::abs(marker.scaleGrid->scale.rootCents - previousRoot) > 1e-9)
+                    syncMarkerRoot(marker);
+                resetScaleView(false);
+            }
             const bool custom = marker.scaleId == customScale;
             if(custom) {
                 form.textField(L("Scale name"), draft.customName, L("Custom scale"));
@@ -316,7 +340,7 @@ void AppShell::markerEditorPanel() {
                 form.dim(L("Write the notes in the scale, with optional cent offsets."));
             } else {
                 auto &grid = *marker.scaleGrid;
-                if(grid.scale.mode == "edo" && form.integer(L("Divisions per octave"), grid.edo, 1, 4096, 12)) {
+                if(grid.scale.mode == "edo" && edoDivisionsField(form,grid.edo,language_)) {
                     marker.scaleId = tuningPreset;
                     resetScaleView();
                 }
@@ -338,6 +362,8 @@ void AppShell::markerEditorPanel() {
                     marker.scaleGrid = markerScaleGrid(*selected, marker.scaleRoot, marker.scaleRootOffsetCents,
                                                        findMarkerTemperament(marker.scaleTemperament));
                 else marker.scaleGrid->scale.rootCents += 100 * (marker.scaleRoot - oldRoot) + marker.scaleRootOffsetCents - oldOffset;
+                draft.scaleBuilder.usePresetRoot = false;
+                if(marker.scaleBuildSource) marker.scaleBuildSource->usePresetRoot = false;
             }
             if(custom) {
                 gui::Row files(form.row(24).cutLeft(markerLabelWidth), 6);
@@ -373,16 +399,21 @@ void AppShell::markerEditorPanel() {
                     } catch(const std::exception &e) {draft.error = L(e.what());}
                 }
             }
-            form.heading("Scala");
-            if(form.button(L("Import Scala .scl"))) {
+            form.heading(L("Tuning files"));
+            if(form.button(L("Import tuning file..."),gui::ButtonStyle::Normal,0,".scl / .tun / .swi")) {
                 requestFile(FileDialogKind::ScaleFile, [this](const auto &path) {
                     if(!markerDraft_ || markerDraft_->value.type != "scale")return;
                     auto &draft = *markerDraft_;
                     try {
-                        auto scale = parseScala(readScalaFile(path));
-                        scale.rootCents = markerRootCents(draft.value);
+                        auto scale = readTuningScale(path);
+                        const bool mapped = bool(scale.keyboardMapping);
+                        if(!mapped)scale.rootCents=markerRootCents(draft.value);
                         draft.value.scaleId = scalaScale;
+                        draft.value.scaleTemperament.clear();
                         draft.value.scaleGrid = PatternPitchGrid{std::move(scale), document_.edo};
+                        draft.value.scaleBuildSource.reset();
+                        draft.scaleBuilder={};
+                        if(mapped)syncMarkerRoot(draft.value);
                         draft.error.clear();
                         draft.scaleDegreeScroll = 0;
                     } catch(const std::exception &e) {draft.error = L(e.what());}
@@ -417,10 +448,88 @@ void AppShell::markerEditorPanel() {
                     });
                 } catch(const std::exception &e) {draft.error = L(e.what());g().requestRedraw();}
             }
-            if(!custom) {
-                const auto &grid = *marker.scaleGrid;
+            form.sameLine();
+            form.checkbox(L("Equal scale rows"),marker.equalRows,false);
+            // A preset follows the actual pitches and their order, rather than a tuning name.
+            if (!custom || !marker.scaleSpelling.empty()) try {
+                const auto grid = custom ? customMarkerScaleGrid(customPreset(marker,draft.customName)) : *marker.scaleGrid;
+                const AppearancePitchGrid layout(grid,document_.referenceHz);
+                if (draft.appearanceGrid != grid) {
+                    if (!draft.appearanceGrid && draft.editing && hasScaleAppearance(marker.appearance)) {
+                        if (!marker.appearance.degrees.empty()) {
+                            const int id=marker.appearance.degrees.begin()->first;
+                            draft.appearanceDegree=layout.mapped()
+                                ? int(std::ranges::find(layout.keys(),id)-layout.keys().begin()) : id;
+                        }
+                    }
+                    if (draft.appearanceGrid && !sameAppearanceLayout(layout,AppearancePitchGrid(*draft.appearanceGrid,document_.referenceHz))) {
+                        marker.appearance={};
+                        draft.appearanceDegree=0;
+                    }
+                    draft.appearanceGrid=grid;
+                }
+                auto &appearance=marker.appearance;
+                const auto notationGrid=frameworkAppearanceGrid(grid);
+                const bool supported=notationGrid.has_value();
+                if (!supported)
+                    appearance.frameworkBackground=appearance.frameworkDegrees=appearance.frameworkNotes=false;
+                std::optional<FrameworkNotation> degreeNotation;
+                if (supported && (appearance.frameworkDegrees || appearance.frameworkNotes || appearance.frameworkBackground))
+                    degreeNotation.emplace(notationGrid->scale,notationGrid->scale.mode=="edo"?notationGrid->edo:0,
+                                           document_.referenceHz,flatNames_);
+                if (reopeningAppearance)
+                    draft.scaleDegreeScroll=editableDegreeRowHeight*draft.appearanceDegree;
                 form.spacing(4);
-                tuningDegreeTable(form, grid.scale, grid.edo, document_.referenceHz, draft.scaleDegreeScroll, 124, language_);
+                tuningDegreeTable(form,grid.scale,grid.edo,document_.referenceHz,draft.scaleDegreeScroll,148,language_,
+                                  &appearance,degreeNotation?&*degreeNotation:nullptr);
+                const auto actions=form.row(24);
+                const auto buttonWidth=[&](const char *label) {
+                    return std::max(64.f,g().font().measure(label,g().theme().fontSize)+24.f);
+                };
+                gui::Row buttons(actions,6);
+                const auto importLabel=L("Import appearance preset...");
+                const auto exportLabel=L("Export appearance preset...");
+                const auto clearLabel=L("Clear scale markings");
+                const auto exportButton=buttons.fromRight(buttonWidth(exportLabel));
+                const auto importButton=buttons.fromRight(buttonWidth(importLabel));
+                const auto clearButton=buttons.fromRight(buttonWidth(clearLabel));
+                if (g().button(clearLabel,clearButton,gui::ButtonStyle::Normal,open && hasScaleAppearance(appearance)))
+                    appearance={};
+                if (g().button(importLabel, importButton, gui::ButtonStyle::Normal, open))
+                    requestFile(FileDialogKind::ScaleAppearanceOpen,[this,grid](const auto &path) {
+                        if (!markerDraft_) return;
+                        try {
+                            markerDraft_->value.appearance=loadScaleAppearancePreset(path,grid);
+                            markerDraft_->error.clear();
+                        } catch(const std::exception &e) {markerDraft_->error=L(e.what());}
+                    });
+                if (g().button(exportLabel, exportButton, gui::ButtonStyle::Normal, open))
+                    requestFile(FileDialogKind::ScaleAppearanceSave,[this,grid,appearance](const auto &path) {
+                        if (!markerDraft_) return;
+                        try {
+                            saveScaleAppearancePreset(path,grid,appearance);
+                            markerDraft_->error.clear();
+                            status_=L("Scale appearance preset saved.");
+                        } catch(const std::exception &e) {markerDraft_->error=L(e.what());}
+                    });
+                const bool uniform=appearance.frameworkBackground==appearance.frameworkDegrees &&
+                    appearance.frameworkDegrees==appearance.frameworkNotes;
+                const auto presetLabel=uniform?L(appearance.frameworkNotes?"Ups and Downs / Color Notation":"None"):
+                    L("Mixed settings");
+                const auto available=buttons.remaining();
+                const auto presetButton=buttons.fromRight(std::min(220.f,available));
+                const auto preview=std::string(L("Appearance preset"))+" · "+presetLabel;
+                if (g().beginCombo("appearance-preset",presetButton,preview,270,open && supported,L("Appearance preset"))) {
+                    const auto applyPreset=[&](bool enabled) {
+                        appearance.frameworkBackground=appearance.frameworkDegrees=appearance.frameworkNotes=enabled;
+                    };
+                    if (form.option(L("None"),uniform && !appearance.frameworkNotes))applyPreset(false);
+                    if (form.option(L("Ups and Downs / Color Notation"),uniform && appearance.frameworkNotes))applyPreset(true);
+                    form.endCombo();
+                }
+                if (!supported)form.dim(L("The notation preset is unavailable for this tuning."));
+            } catch (const std::exception &) {
+                // Custom scale text may be incomplete while it is being edited.
             }
             form.dim(L("This marker guides the piano roll grid from here."));
             if (isFullTemperamentMarker(marker))
@@ -436,7 +545,7 @@ void AppShell::markerEditorPanel() {
         }
         form.popDisabled();
         if(scaleMarker) {
-            g().endScroll();
+            g().endScroll(true);
             const float used = form.used();
             if(std::abs(draft.scaleFormHeight - used) > .5f) {
                 draft.scaleFormHeight = used;

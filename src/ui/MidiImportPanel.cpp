@@ -241,7 +241,6 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
     } else {
         rackFilter_ = group;
         rackScroll_ = 0;
-        rackAutomationView_ = false;
         rackPatternId_ = id;
         selectChannel(firstNewChannel);
         const auto &clip = document_.clips.back();

@@ -32,6 +32,8 @@ struct ClapNotePortScan {
 // Capture declarations from the stopped layout scan during default-state construction.
 std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &,double sampleRate,int index,ClapNotePortScan &);
 std::unique_ptr<IInstrument> makeVst3(const std::filesystem::path &, double sampleRate,int index);
+std::unique_ptr<IInstrument> makeVst2(const std::filesystem::path &, double sampleRate,int index);
+std::filesystem::path pluginWorkerExecutableFor(const std::filesystem::path &host,const std::filesystem::path &plugin);
 // Query the native VST3 controller on its metadata thread. A declaration
 // alone does not establish that the processor applies pitch bend per channel.
 std::array<std::optional<std::uint32_t>,16> vst3PitchBendAssignments(const IInstrument &);

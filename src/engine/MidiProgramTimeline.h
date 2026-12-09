@@ -49,7 +49,7 @@ class MidiProgramTimeline {
 public:
     MidiProgramTimeline(const Document &d,const Pattern &pattern,const Clip &clip):captureId_(pattern.midiCaptureId){
         for(const auto &e:pattern.midiControls){if(!clip.includesChannel(e.channelId) || e.consumed || (e.kind==MidiControlKind::Controller && e.controller!=0 && e.controller!=32))continue;const auto &id=clip.channelId.empty()?e.channelId:clip.channelId;
-            const auto c=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==id;});if(c==d.channels.end() || (c->kind!="sf2" && c->kind!="clap" && c->kind!="vst3"))continue;
+            const auto c=std::find_if(d.channels.begin(),d.channels.end(),[&](const auto &c){return c.id==id;});if(c==d.channels.end() || (c->kind!="sf2" && !isPluginKind(c->kind)))continue;
             auto [it,created]=groups_.try_emplace({c->id,e.midiChannel});auto &group=it->second;
             if(created){group.plugin=c->kind!="sf2";group.initial={group.plugin?0:unsigned(c->bank),group.plugin?0:unsigned(c->preset)};group.points.push_back({-1,group.initial});}
             group.captured.push_back(&e);

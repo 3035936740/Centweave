@@ -135,17 +135,19 @@ inline PatternPitchGrid markerTemperamentGrid(const Marker &marker) {
 }
 
 inline bool isFullTemperamentMarker(const Marker &marker) {
-    if (marker.scaleId != "tuning" || !marker.scaleGrid) return false;
+    if (!marker.scaleGrid) return false;
+    if (marker.scaleId == "scala") return true;
+    if (marker.scaleId != "tuning" && marker.scaleId != "current") return false;
     const auto &scale = marker.scaleGrid->scale;
-    return scale.mode == "edo" || scale.mode == "just" ||
-        (scale.mode == "scala" && findHistoricalTemperament(scale.name));
+    if (scale.mode == "edo" || scale.mode == "just") return true;
+    return scale.mode == "scala" && presetChromaticEdo(scale) == 0;
 }
 
 inline std::optional<PatternPitchGrid> markerChromaticGrid(const Marker &marker) {
     if (marker.type != "scale" || !marker.scaleGrid) return {};
     if (isFullTemperamentMarker(marker)) return marker.scaleGrid;
     if (findMarkerScale(marker.scaleId)) return markerTemperamentGrid(marker);
-    if (marker.scaleId != "tuning") return {};
+    if (marker.scaleId != "tuning" && marker.scaleId != "current") return {};
 
     const auto &scale = marker.scaleGrid->scale;
     if (const int edo = presetChromaticEdo(scale)) {

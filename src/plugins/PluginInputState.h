@@ -7,7 +7,7 @@ namespace cw {
 inline Pattern::PluginInputState savePluginInputState(const Channel &source,const PluginInputContinuation &snapshot){
     if(snapshot.collapsedDevicePrefix)throw std::invalid_argument("Saving an exact plugin input history requires its original, uncollapsed root");
     (void)planPluginInputContinuation(snapshot);
-    if((source.kind!="clap" && source.kind!="vst3") || source.id.empty() || source.asset.empty() || source.asset.size()>32768 || source.preset<0 || snapshot.origin.size()>16*1024*1024)
+    if((!isPluginKind(source.kind)) || source.id.empty() || source.asset.empty() || source.asset.size()>32768 || source.preset<0 || snapshot.origin.size()>16*1024*1024)
         throw std::runtime_error("Invalid plugin input state source");
     Pattern::PluginInputState result{source.id,source.kind,source.asset,source.preset,snapshot.origin};
     for(const auto &control:snapshot.controls)std::visit([&](const auto &c){
@@ -22,7 +22,7 @@ inline Pattern::PluginInputState savePluginInputState(const Channel &source,cons
 inline PluginInputContinuation loadPluginInputState(const Channel &source,const Pattern::PluginInputState &saved){
     if(source.id!=saved.channelId || source.kind!=saved.sourceKind || source.asset!=saved.sourceAsset || source.preset!=saved.sourceIndex)
         throw std::runtime_error("Plugin input initial state belongs to a different instrument");
-    if((source.kind!="clap" && source.kind!="vst3") || source.id.empty() || source.asset.empty() || source.asset.size()>32768 || source.preset<0 || saved.controls.size()>PluginInputContinuation::capacity || saved.origin.size()>16*1024*1024)
+    if((!isPluginKind(source.kind)) || source.id.empty() || source.asset.empty() || source.asset.size()>32768 || source.preset<0 || saved.controls.size()>PluginInputContinuation::capacity || saved.origin.size()>16*1024*1024)
         throw std::runtime_error("Invalid persisted plugin input source");
     PluginInputContinuation result;result.origin=saved.origin;
     using Kind=Pattern::PluginInputControl::Kind;

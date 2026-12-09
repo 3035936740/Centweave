@@ -36,7 +36,7 @@ void AppShell::startMidiRecording() {
     }
     std::optional<PluginInputContinuation> continued;
     const auto &source=document_.channels[channelIndex_];
-    if((source.kind=="clap" || source.kind=="vst3") && !midiHistoryQuarantined_){
+    if((isPluginKind(source.kind)) && !midiHistoryQuarantined_){
         AudioEngine *previous=nullptr;std::size_t previousChannel=0;MiniaudioBackend *previousDevice=nullptr;
         if(midiAudioEngine_ && midiAudioTrack_==source.id){previous=midiAudioEngine_;previousChannel=midiAudioChannel_;previousDevice=previous==&engine_?device_.get():auditionDevice_.get();}
         else if((playing_ || enginePreviewing_) && preparedDocument_ && channelIndex_<preparedDocument_->channels.size() && preparedDocument_->channels[channelIndex_].id==source.id){previous=&engine_;previousChannel=channelIndex_;previousDevice=device_.get();}
@@ -71,7 +71,7 @@ void AppShell::startMidiRecording() {
     try{
         const auto &channel=document_.channels[channelIndex_];
         auto *instrument=engine_.instrument(channelIndex_);
-        const bool plugin=channel.kind=="clap" || channel.kind=="vst3";
+        const bool plugin=isPluginKind(channel.kind);
         const bool pluginExpression=plugin && instrument &&
             (instrument->supportsMpeMasterExpression(false) || instrument->supportsPressure()) &&
             (instrument->supportsMpeMasterExpression(true) || instrument->supportsBrightness());
@@ -245,7 +245,7 @@ bool AppShell::midiLoopNeedsFullHistory() const {
     // Existing and newly staged private pools replay the initial state/source
     // windows. Opaque capture and unknown MPE routing retain the take without
     // publishing it into the current graph.
-    if((channel.kind=="clap" || channel.kind=="vst3") && engine_.supportsPluginLoopPublication(channelIndex_) &&
+    if((isPluginKind(channel.kind)) && engine_.supportsPluginLoopPublication(channelIndex_) &&
        !midiTakeSysEx_ && !midiControlInput_.hasUnsupportedMpeRaw() &&
        (!midiControlTake_ || midiControlTake_->sysExEvents().empty()))return false;
     return midiTakeInputState_ || (midiTake_ && !nativeControls && !midiTake_->masterExpression().empty()) ||

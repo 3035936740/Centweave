@@ -16,4 +16,6 @@ nlohmann::json projectData(const Document &, bool currentSchema);
 Document parseProjectData(nlohmann::json);
 nlohmann::json loadPresetData(const std::filesystem::path &);
 void savePresetData(const nlohmann::json &, const std::filesystem::path &);
+void saveScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &,const ScaleAppearance &);
+ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &);
 } // namespace cw

@@ -8,6 +8,7 @@
 #include "project/Export.h"
 #include "project/ProjectIO.h"
 #include "project/PartStretch.h"
+#include <SDL3/SDL_misc.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -32,6 +33,10 @@ using gui::Key;
 using gui::Rect;
 using gui::darken;
 namespace {
+void openProjectLink(gui::Gui &gui, const char *url) {
+    if (!SDL_OpenURL(url)) gui.setClipboard(url);
+}
+
 std::optional<std::uint64_t> residentMemoryBytes() {
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS counters{};
@@ -677,6 +682,20 @@ void AppShell::drawAboutSettings(Form &form) {
     const auto logo=form.row(26);
     g().label(logo,L("Centweave"),g().theme().accent,20);
     form.valueRow(L("Version"),CW_APP_VERSION);
+    constexpr auto repositoryLabel = "GitHub · 3035936740/Centweave";
+    const auto licenseLabel = L("MIT license");
+    const auto links = form.row(24);
+    const auto repositoryWidth = g().font().measure(repositoryLabel,g().theme().fontSize) + 18;
+    const auto licenseWidth = g().font().measure(licenseLabel,g().theme().fontSize) + 18;
+    constexpr float gap = 8;
+    const auto licenseRow = links.w >= repositoryWidth + gap + licenseWidth
+        ? links.cutLeft(repositoryWidth + gap) : form.row(24);
+    if (g().button(repositoryLabel,links.takeLeft(repositoryWidth),gui::ButtonStyle::Flat,
+                   true,centweaveRepository))
+        openProjectLink(g(),centweaveRepository);
+    if (g().button(licenseLabel,licenseRow.takeLeft(licenseWidth),gui::ButtonStyle::Flat,
+                   true,centweaveLicense))
+        openProjectLink(g(),centweaveLicense);
     form.dim(L("Beyond the Twelve Notes."));
     form.text(L("Copyright (c) 2026 BingAlpha"));
     form.wrapped(L("Centweave original application code is licensed under MIT. Third-party components retain their own licenses."));
@@ -840,6 +859,34 @@ void AppShell::menuBar(Rect r) {
             if(!document_.channels.empty() && document_.channels[channelIndex_].kind == "sampler")spectrumPath_ = sf2Path();
         }
         if(g().menuItem(L("Built-in effects..."), {}, false, true, Icon::Effects))showPanel("builtin-effects",builtinEffectsOpen_);
+        g().endPopup();
+    }
+    if (releaseCheckJob_.valid() && releaseCheckJob_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        releaseCheckResult_ = releaseCheckJob_.get();
+    if (top("update", L("UPDATE"))) {
+        const bool checking = releaseCheckJob_.valid();
+        if (g().selectable(L("Check for updates"),g().menuRow(22),false,!checking)) {
+            releaseCheckResult_.reset();
+            releaseCheckJob_ = std::async(std::launch::async,[] { return checkReleaseUpdate(CW_APP_VERSION); });
+        }
+        g().menuLabel(std::string(L("Version")) + " " + CW_APP_VERSION);
+        if (releaseCheckJob_.valid()) {
+            g().menuLabel(L("Checking GitHub releases..."));
+            g().requestRedraw(.1);
+        } else if (releaseCheckResult_) {
+            using Status = ReleaseCheck::Status;
+            const auto &[status,version] = *releaseCheckResult_;
+            switch (status) {
+            case Status::Available: g().menuLabel(std::string(L("Update available")) + " " + version); break;
+            case Status::Current: g().menuLabel(L("You are up to date")); break;
+            case Status::NoRelease: g().menuLabel(L("No published releases")); break;
+            case Status::UnknownVersion: g().menuLabel(L("Could not read a release version")); break;
+            case Status::Failed: g().menuLabel(L("Could not check for updates")); break;
+            }
+        }
+        g().menuSeparator();
+        if (g().menuItem(L("Open GitHub releases"),{},false,true,Icon::Link))
+            openProjectLink(g(),centweaveReleases);
         g().endPopup();
     }
     if(top("help", L("HELP"))) {
