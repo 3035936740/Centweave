@@ -66,7 +66,8 @@ void Gui::separator(Rect r, bool vertical) {
 void Gui::icon(Rect r, Icon i, Rgba color) {drawIcon(dl(), i, r, pick(color, theme_.text));}
 
 // ---------------------------------------------------------------- buttons
-bool Gui::button(std::string_view labelText, Rect r, ButtonStyle style, bool enabled, std::string_view hintText) {
+bool Gui::button(std::string_view labelText, Rect r, ButtonStyle style, bool enabled, std::string_view hintText,
+                 float flatRadius) {
     if (!placeControl(labelText, r)) return false;
     const auto p = behavior(id(labelText), r, enabled);
     const auto &t = theme_;
@@ -80,7 +81,7 @@ bool Gui::button(std::string_view labelText, Rect r, ButtonStyle style, bool ena
         break;
     case ButtonStyle::Flat:
     case ButtonStyle::Tool:
-        if(p.hovered || down)dl().roundFill(r, 2, down ? t.panelInset : t.hover);
+        if(p.hovered || down)dl().roundFill(r, flatRadius, down ? t.panelInset : t.hover);
         break;
     case ButtonStyle::Danger: {
         const auto base=enabled ? t.dangerButton : t.dangerDisabled;

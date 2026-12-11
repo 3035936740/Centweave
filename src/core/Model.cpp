@@ -8,6 +8,7 @@
 #include "core/ScaleAppearance.h"
 #include "core/MarkerScales.h"
 #include "core/NoteSlides.h"
+#include "core/TuningRatio.h"
 #include "core/PatternEdit.h"
 #include "core/ClipSourceWindow.h"
 #include "core/MidiSysExData.h"
@@ -458,6 +459,13 @@ void validate(const Document &d) {
             id(n.id);
             n.pitch.hz(d.referenceHz);
             if(n.noteColor > Note::colorCount)throw std::invalid_argument("Invalid note color");
+            if(!n.diagramRatio.empty()) {
+                const auto r=parseTuningRatio(n.diagramRatio);
+                if(n.diagramParent.empty() || n.diagramInterval || !r ||
+                   r->numerator>1000000000 || r->denominator>1000000000 ||
+                   n.diagramRatio!=std::to_string(r->numerator)+"/"+std::to_string(r->denominator))
+                    throw std::invalid_argument("Invalid linked note ratio");
+            }
             if(!std::isfinite(n.sampleOffsetSeconds) || n.sampleOffsetSeconds<0 || n.sampleOffsetSeconds>86400)throw std::invalid_argument("Invalid note sample offset");
             if((!n.midiOrder && n.midiOrderAt!=Beat{}) || (!n.midiOrder && !n.midiOffOrder && !n.midiKeyRelease && !n.midiCaptureId.empty()) ||
                ((n.midiOrder || n.midiOffOrder || n.midiKeyRelease) && (n.midiCaptureId.empty() || n.midiCaptureId.size()>128)) ||

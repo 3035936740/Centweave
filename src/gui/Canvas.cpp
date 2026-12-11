@@ -170,20 +170,20 @@ void DrawList::hline(float x0, float x1, float y, Rgba c, float width) {
 void DrawList::vline(float x, float y0, float y1, Rgba c, float width) {
     fill({x, std::min(y0, y1), width, std::abs(y1 - y0)}, c);
 }
-void DrawList::line(Vec2 a, Vec2 b, Rgba c, float width) {
+void DrawList::line(Vec2 a, Vec2 b, Rgba c, float width, LineCap cap) {
     if(!alpha(c))return;
     const float m = width * .5f + 1;
     auto cmd = base(DrawCmd::Line, {std::min(a.x, b.x) - m, std::min(a.y, b.y) - m, std::abs(b.x - a.x) + 2 * m, std::abs(b.y - a.y) + 2 * m});
-    cmd.p0 = a.x;cmd.p1 = a.y;cmd.p2 = b.x;cmd.p3 = b.y;cmd.p4 = width;cmd.c0 = c;push(cmd);
+    cmd.p0 = a.x;cmd.p1 = a.y;cmd.p2 = b.x;cmd.p3 = b.y;cmd.p4 = width;cmd.p5 = float(cap);cmd.c0 = c;push(cmd);
 }
-void DrawList::polyline(const Vec2 *p, std::size_t n, Rgba c, float width) {
+void DrawList::polyline(const Vec2 *p, std::size_t n, Rgba c, float width, LineCap cap) {
     if(n < 2 || !alpha(c))return;
     float x0 = p[0].x, y0 = p[0].y, x1 = x0, y1 = y0;
     for(std::size_t i = 1; i < n; ++i) {x0 = std::min(x0, p[i].x);y0 = std::min(y0, p[i].y);x1 = std::max(x1, p[i].x);y1 = std::max(y1, p[i].y);}
     const float m = width * .5f + 1;
     auto cmd = base(DrawCmd::Polyline, {x0 - m, y0 - m, x1 - x0 + 2 * m, y1 - y0 + 2 * m});
     if(cmd.clip.empty() || !cmd.clip.overlaps(cmd.rect))return;
-    cmd.offset = std::uint32_t(points_.size());cmd.count = std::uint32_t(n);cmd.p4 = width;cmd.c0 = c;
+    cmd.offset = std::uint32_t(points_.size());cmd.count = std::uint32_t(n);cmd.p4 = width;cmd.p5 = float(cap);cmd.c0 = c;
     points_.insert(points_.end(), p, p + n);
     cmds_.push_back(cmd);
 }
@@ -523,19 +523,56 @@ void Renderer::fillStrokeRound(Rect r,float radius,float width,Rgba top,Rgba bot
         }
     }
 }
-void Renderer::line(Vec2 a, Vec2 b, float width, Rgba c, const Rect &clip) {
+bool Renderer::horizontalStroke(const Vec2 *points,std::size_t count,float scale,float width,Rgba c,const Rect &clip) {
+    // A pitch connector follows increasing or decreasing pitch without turning back.
+    const bool reverse=points[0].y>points[count-1].y;
+    const auto point=[&](std::size_t i) {
+        const auto p=points[reverse?count-1-i:i];
+        return Vec2{p.x*scale,p.y*scale};
+    };
+    const float top=point(0).y,bottom=point(count-1).y,half=width*.5f,margin=half+1.f;
+    float left=point(0).x,right=left,previous=top;
+    for(std::size_t i=1;i<count;++i) {
+        const auto p=point(i);
+        if(p.y<=previous)return false;
+        left=std::min(left,p.x);right=std::max(right,p.x);previous=p.y;
+    }
+    const auto box=bounds({left-margin,top-1,right-left+2*margin,bottom-top+2},clip);
+    std::size_t segment=1;
+    auto a=point(0),b=point(1);
+    for(int y=box.y0;y<box.y1;y+=rowStep_) {
+        const float py=y+.5f;
+        const float cap=std::min(py-top,bottom-py)+.5f;
+        if(cap<=0)continue;
+        while(py>b.y && segment+1<count){a=b;b=point(++segment);}
+        const float center=std::lerp(a.x,b.x,std::clamp((py-a.y)/(b.y-a.y),0.f,1.f));
+        const int first=std::max(box.x0,int(std::floor(center-margin)));
+        const int last=std::min(box.x1,int(std::ceil(center+margin)));
+        for(int x=first;x<last;++x)
+            blendPixel(x,y,c,std::min(cap,half+.5f-std::abs(x+.5f-center)));
+    }
+    return true;
+}
+void Renderer::line(Vec2 a, Vec2 b, float width, Rgba c, const Rect &clip,
+                    bool flatStart, bool flatEnd) {
     const float hw = width * .5f, dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
-    if(len2 < 1e-6f) {disc(a, hw, 0, c, clip);return;}
+    if(len2 < 1e-6f) {
+        if(!flatStart && !flatEnd)disc(a, hw, 0, c, clip);
+        return;
+    }
     const float m = hw + 1;
     const Rect box{std::min(a.x, b.x) - m, std::min(a.y, b.y) - m, std::abs(dx) + 2 * m, std::abs(dy) + 2 * m};
     const auto bb = bounds(box, clip);
     if(bb.x0 >= bb.x1 || bb.y0 >= bb.y1)return;
     const float len = std::sqrt(len2);
     auto coverage = [&](float px, float py) {
-        float t = ((px - a.x) * dx + (py - a.y) * dy) / len2;
-        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const float along = ((px - a.x) * dx + (py - a.y) * dy) / len2;
+        const float t = std::clamp(along, 0.f, 1.f);
         const float ex = px - (a.x + t * dx), ey = py - (a.y + t * dy);
-        return hw + .5f - std::sqrt(ex * ex + ey * ey);
+        float ink = hw + .5f - std::sqrt(ex * ex + ey * ey);
+        if(flatStart)ink = std::min(ink, .5f + along * len);
+        if(flatEnd)ink = std::min(ink, .5f + (1.f - along) * len);
+        return ink;
     };
     if(std::abs(dx) >= std::abs(dy)) {
         const float spread = m * len / std::abs(dx) + 1;
@@ -837,9 +874,18 @@ void Renderer::render(const DrawList &list, float scale,const PreparedText *layo
             if (cmd.p2>0) fillStrokeRound(cmd.rect,cmd.p0,cmd.p1,0,0,cmd.c0,cmd.clip,cmd.p2);
             else strokeRound(cmd.rect,cmd.p0,cmd.p1,cmd.c0,cmd.clip);
             break;
-        case DrawCmd::Line: line({cmd.p0, cmd.p1}, {cmd.p2, cmd.p3}, cmd.p4, cmd.c0, cmd.clip);break;
+        case DrawCmd::Line: {
+            const Vec2 ends[]{{cmd.p0,cmd.p1},{cmd.p2,cmd.p3}};
+            if(cmd.p5==float(LineCap::Horizontal) && horizontalStroke(ends,2,1,cmd.p4,cmd.c0,cmd.clip))break;
+            line(ends[0],ends[1],cmd.p4,cmd.c0,cmd.clip,cmd.p5!=0,cmd.p5!=0);
+            break;
+        }
         case DrawCmd::Polyline:
-            for(std::uint32_t i = 1; i < cmd.count; ++i)line(point(points[cmd.offset + i - 1]), point(points[cmd.offset + i]), cmd.p4, cmd.c0, cmd.clip);
+            if(cmd.p5==float(LineCap::Horizontal) &&
+               horizontalStroke(points.data()+cmd.offset,cmd.count,prepared?1.f:scale,cmd.p4,cmd.c0,cmd.clip))break;
+            for(std::uint32_t i = 1; i < cmd.count; ++i)
+                line(point(points[cmd.offset + i - 1]), point(points[cmd.offset + i]), cmd.p4, cmd.c0, cmd.clip,
+                    cmd.p5!=0 && i==1, cmd.p5!=0 && i+1==cmd.count);
             break;
         case DrawCmd::Circle: disc({cmd.p0, cmd.p1}, cmd.p2, 0, cmd.c0, cmd.clip);break;
         case DrawCmd::Ring: disc({cmd.p0, cmd.p1}, cmd.p2, cmd.p4, cmd.c0, cmd.clip);break;

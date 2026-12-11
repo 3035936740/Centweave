@@ -1,6 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
-#include "core/Model.h"
+#include "core/PitchLinks.h"
 #include <algorithm>
 #include <unordered_map>
 namespace cw {
@@ -8,17 +8,22 @@ namespace cw {
 inline void renewPatternIds(Pattern &p){
     p.id=newId();
     std::unordered_map<std::string, std::string> ids;
-    const bool remapSlides = std::ranges::any_of(p.notes, [](const Note &note) {return note.slide.has_value();});
-    if (remapSlides) ids.reserve(p.notes.size());
+    const bool remap = hasPitchLinks(p) ||
+        std::ranges::any_of(p.notes, [](const Note &note) {return note.slide.has_value();});
+    if (remap) ids.reserve(p.notes.size());
     for (auto &note : p.notes) {
         auto id = newId();
-        if (remapSlides) ids.emplace(note.id, id);
+        if (remap) ids.emplace(note.id, id);
         note.id = std::move(id);
     }
     for (auto &note : p.notes) if (note.slide) {
         const auto target = ids.find(note.slide->target);
         note.slide->target = target == ids.end() ? std::string{} : target->second;
     }
+    for(auto &note:p.notes)if(!note.pitchLinks.empty())remapPitchLinks(note,[&](std::string_view source) {
+        const auto found=ids.find(std::string(source));
+        return found==ids.end()?std::string{}:found->second;
+    });
     for(auto &e:p.masterPitch)e.id=newId();
     for(auto &e:p.masterExpression)e.id=newId();
     for(auto &e:p.midiControls)e.id=newId();
@@ -27,6 +32,13 @@ inline void renewPatternIds(Pattern &p){
 inline void keepPatternChannel(Pattern &pattern, const std::string &channel) {
     const auto otherChannel = [&](const auto &entry) { return entry.channelId != channel; };
     std::erase_if(pattern.notes, otherChannel);
+    if(hasPitchLinks(pattern)) {
+        std::unordered_map<std::string_view,const Note *> surviving;
+        for(const auto &note:pattern.notes)surviving.emplace(note.id,&note);
+        for(auto &note:pattern.notes)
+            std::erase_if(note.pitchLinks,[&](const PitchLink &link){return !surviving.contains(link.source);});
+        selectPitchLinkAnchors(pattern);
+    }
     std::erase_if(pattern.midiControls, otherChannel);
     std::erase_if(pattern.midiSysEx, otherChannel);
     std::erase_if(pattern.masterPitch, otherChannel);

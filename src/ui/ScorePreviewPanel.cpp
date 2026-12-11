@@ -15,6 +15,17 @@ using gui::Rect;
 using gui::Icon;
 using gui::ButtonStyle;
 
+namespace {
+constexpr char microtonalDeprecationWarning[] =
+    "Do not use this analysis. The current implementation can return completely incorrect chord names.";
+constexpr char microtonalDeprecationReason[] =
+    "There is no common standard for defining or naming chords across microtonal tuning systems. These rules cover only a subset of cases.";
+constexpr char microtonalDeprecationExample[] =
+    "For example, a major triad may be identified by the just ratio 4:5:6 or by the major third of the current tuning, which may use a ratio other than 5/4.";
+constexpr char microtonalDeprecationLimits[] =
+    "Even exact frequencies can support several chord names. The root, spelling and harmonic function depend on context. MIDI rounding, pitch bends and the selected tolerance can also change the suggested match.";
+}
+
 static ScorePreviewKeyboard scoreKeyboardStyle(const gui::Theme &t) {
     return {t.keyWhite, t.keyBlack, t.keyWhiteDown, t.keyBlackDown, t.keyEdge};
 }
@@ -354,8 +365,10 @@ void AppShell::scoreChordAbout(Form &form) {
     if (form.gui().button(label, form.controlRow(22), ButtonStyle::Normal, true, label))
         scoreChordAboutOpen_ = !scoreChordAboutOpen_;
     if (!scoreChordAboutOpen_) return;
-    form.wrapped(L("Microtonal analysis is deprecated and provided for entertainment only. Its rules cover selected cases and lack broad consensus."));
-    form.wrapped(L("For example, a major triad may be identified by the just ratio 4:5:6 or by the major third of the current tuning, which may use a ratio other than 5/4."));
+    form.warning(L(microtonalDeprecationWarning));
+    form.wrapped(L(microtonalDeprecationReason));
+    form.wrapped(L(microtonalDeprecationExample));
+    form.wrapped(L(microtonalDeprecationLimits));
     form.separator();
     form.wrapped(L("MIDI tuning is inferred from sounding pitches and stable bends. Equal Temperament shows the fitted division count. A ratio or step count written in the file is checked against its notes."));
     form.wrapped(L("Sounding intervals are matched against steps in the active EDO, degrees above each possible root, and documented just ratios. The bass is identified separately."));
@@ -1157,7 +1170,32 @@ void AppShell::scorePreviewPanel() {
             form.checkbox(L(pitchCollection ? "Show pitch collection" : "Show chords"), look.showChords);
             if (look.showChords) {
                 gui::Gui::Scope chordSettings(ui, "score-chord-settings");
-                form.combo(L("Analysis mode"),look.chordMode,{L("Traditional mode"),L("Pitch collection analysis"),L("Microtonal analysis (deprecated)")});
+                const std::array modes{L("Traditional mode"),L("Pitch collection analysis"),L("Microtonal analysis (deprecated)")};
+                constexpr auto noticeId="microtonal-analysis-deprecation";
+                float modeMenuWidth=0.f;
+                for (const auto label : modes)
+                    modeMenuWidth=std::max(modeMenuWidth,ui.font().measure(label,ui.fontSize())+24.f);
+                if (form.beginCombo(L("Analysis mode"),modes[std::size_t(std::clamp(look.chordMode,0,2))],modeMenuWidth)) {
+                    bool showNotice=false;
+                    for (std::size_t mode=0;mode<modes.size();++mode) {
+                        if (!form.option(modes[mode],int(mode)==look.chordMode)) continue;
+                        look.chordMode=int(mode);
+                        showNotice=look.chordMode==MicrotonalChordMode;
+                    }
+                    form.endCombo();
+                    if (showNotice) ui.openPopup(noticeId);
+                }
+                if (ui.beginPopup(noticeId,form.lastRect().cutLeft(form.labelWidth()),std::min(380.f,ui.width()-4.f))) {
+                    ui.menuLabel(L("Why microtonal analysis is deprecated"));
+                    for (const auto *copy : {microtonalDeprecationWarning,microtonalDeprecationReason,
+                                             microtonalDeprecationExample,microtonalDeprecationLimits}) {
+                        const auto text=L(copy);
+                        const auto row=ui.menuRow(ui.wrappedHeight(ui.popupContent().w-26.f,text)+10.f).shrink(5,3);
+                        ui.textWrapped(row,text,copy==microtonalDeprecationWarning ? theme.red : theme.text);
+                    }
+                    ui.menuItem(L("OK"));
+                    ui.endPopup();
+                }
                 if (look.chordMode == PitchCollectionMode)
                     form.combo(L("Pitch collection format"),look.pitchCollectionFormat,
                                {L("Frequency notation (Hz)"),L("Note name ± cents"),L("Scale degree")});

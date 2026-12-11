@@ -15,6 +15,7 @@ struct ScaleBuildDraft {
     std::string error;
 };
 
+void fixedOctaveScaleNotice(gui::Gui &,gui::Rect anchor,Language);
 std::optional<PatternPitchGrid> tuningBuildControls(Form &, ScaleBuildDraft &, Language,
                                                     double rootCents,double referenceHz,
                                                     std::optional<ScaleBuildSource> *source=nullptr);

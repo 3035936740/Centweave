@@ -7,6 +7,7 @@
 #include "ui/RollMarkerTimeline.h"
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <utility>
 
 namespace cw {
@@ -36,7 +37,7 @@ void AppShell::initExtensions(bool suspended) {
         }
         auto data = projectData(source, true);
         data.patch_inplace(operations);
-        return parseProjectData(std::move(data));
+        return parseEditedProjectData(std::move(data),source);
     };
     host.patchProject = [this, checkEditable, applyPatch](const Json &operations) {
         checkEditable();
@@ -49,6 +50,28 @@ void AppShell::initExtensions(bool suspended) {
         changed(before);
     };
     host.locale = [this] { return activeLocale_; };
+    host.presetFile = [this](std::string owner,std::string suffix,std::optional<Json> preset) {
+        const auto kind=preset?FileDialogKind::ExtensionPresetSave:FileDialogKind::ExtensionPresetOpen;
+        auto spec=fileDialogSpec(kind);
+        if(suffix!=".json")spec.extensions.insert(spec.extensions.begin(),suffix);
+        if(preset)spec.defaultExtension=suffix;
+        if(preset && (!preset->is_object() || preset->dump().size()>1024*1024))
+            throw std::runtime_error("Invalid extension preset.");
+        requestFile(kind,[this,owner=std::move(owner),preset=std::move(preset)](const auto &path) {
+            if(preset) {savePresetData(*preset,path);return;}
+            const auto size=std::filesystem::file_size(path);
+            if(!size || size>1024*1024)throw std::runtime_error("Invalid extension preset.");
+            std::ifstream in(path,std::ios::binary);
+            std::string bytes(std::size_t(size),'\0');
+            if(!in.read(bytes.data(),std::streamsize(size)))throw std::runtime_error("Cannot read extension preset.");
+            const auto data=Json::parse(bytes,[](int depth,Json::parse_event_t,Json &){
+                if(depth>48)throw std::runtime_error("Extension preset is nested too deeply.");
+                return true;
+            });
+            if(!data.is_object())throw std::runtime_error("Invalid extension preset.");
+            if(extensions_)extensions_->event("extension."+owner+".preset-imported",data);
+        },{},std::move(spec));
+    };
     host.localize = [this](std::string_view key) { const std::string text(key); return std::string(L(text.c_str())); };
     host.selectedNotes = [this] {
         const auto &pattern = document_.patterns.at(patternIndex_);
@@ -115,30 +138,45 @@ void AppShell::initExtensions(bool suspended) {
                     {"channel_id", channelIndex_ < document_.channels.size() ? document_.channels[channelIndex_].id : ""},
                     {"selected_notes", std::move(selected)}, {"locale", activeLocale_}, {"theme", uiThemeChoice_}};
     };
-    host.snapRoll = [this](double beat,std::optional<double> hz) {
-        const auto &pattern=document_.patterns.at(patternIndex_);
-        const auto &channel=document_.channels.at(channelIndex_).id;
+    const auto rollMeter=[this](double beat) {
         const auto position=playbackBeat();
+        const auto *clip=rollArrangementClip(document_,document_.patterns.at(patternIndex_).id,
+                                             document_.channels.at(channelIndex_).id,clipSelection_,position);
+        const auto timeline=rollArrangementWindow(clip,position);
+        const auto offset=timeline.origin-timeline.local;
+        return std::pair{meterAt(document_,beat+offset),offset};
+    };
+    host.rollTimeStep = [this,rollMeter](double beat) {
+        return document_.timeSnap && !g().alt() ? timeGridStep(rollMeter(beat).first) : 0.;
+    };
+    host.snapRoll = [this,rollMeter](double beat,std::optional<double> hz) {
         if(hz) {
-            if(!document_.pitchSnap || g().alt())return *hz;
-            const auto markers=rollPitchSnapMarkers(document_,pattern,channel,clipSelection_,position);
+            if(!rollPitchSnap() || g().alt())return *hz;
+            const auto &pattern=document_.patterns.at(patternIndex_);
+            const auto &channel=document_.channels.at(channelIndex_).id;
+            const auto markers=rollPitchSnapMarkers(document_,pattern,channel,clipSelection_,playbackBeat());
             const auto *mark=rollPitchSnapMarkerAt(markers,beat);
             return tuningSnap(*hz,document_,mark?&*mark->scaleGrid:patternTuningGrid(document_,pattern));
         }
-        const auto *clip=rollArrangementClip(document_,pattern.id,channel,clipSelection_,position);
-        const auto timeline=rollArrangementWindow(clip,position);
-        const auto meter=meterAt(document_,beat+timeline.origin-timeline.local);
+        if(!document_.timeSnap || g().alt())return beat;
+        const auto [meter,offset]=rollMeter(beat);
         const auto step=timeGridStep(meter);
-        if(step<=0 || !document_.timeSnap || g().alt())return beat;
-        const double anchor=meter.barStart-timeline.origin+timeline.local;
+        if(step<=0)return beat;
+        const double anchor=meter.barStart-offset;
         return anchor+std::round((beat-anchor)/step)*step;
     };
     host.action = [this, checkEditable, applyPatch](std::string_view name, const Json &argument) {
         if(name=="view.roll.editor") {
-            const auto id=argument.get<std::string>();
+            const auto id=(argument.is_object()?argument.at("id"):argument).get<std::string>();
             if(!extensions_->hasRollEditor(id))throw std::runtime_error("Unknown roll editor.");
+            std::optional<bool> pitchSnap;
+            if(rollEditorId_!=id && argument.is_object() && argument.contains("pitchSnap"))
+                pitchSnap=argument.at("pitchSnap").get<bool>();
             keyboardOff();rollEditorAuditionUntil_=0;
+            rollViewDrag_.reset();
+            rollPanSpeed_={};rollArrowSpeed_={};
             rollEditorId_=rollEditorId_==id?std::string{}:id;
+            rollEditorPitchSnap_=pitchSnap;
             return;
         }
         if (name == "view.settings") { openBasicSettings(SettingsSection::Extensions); return; }

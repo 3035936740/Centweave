@@ -7,6 +7,13 @@ uses libarchive (BSD), liblzma from XZ Utils (0BSD) and zlib (Zlib). Their notic
 are in `LICENSES/Lua-MIT.txt`, `LICENSES/libarchive-COPYING.txt`, `LICENSES/libarchive-source-notices.txt`,
 `LICENSES/liblzma-0BSD.txt` and `LICENSES/zlib-LICENSE.txt`.
 
+The optional Chord Diagram Lua package credits LΛMPLIGHT for Shasavistic notation
+and Rtt for Nafchanaphata. BingAlpha adapted the interval and chord tools in
+`ji_intervals.lua` and `tuning.lua` from JI-DAW by Elisamin123456 and its contributors.
+These modules use the JI-DAW Noncommercial Fan Community Source License 1.0
+(`LicenseRef-JI-DAW-NC-1.0`). The extension ZIP includes its Lua source,
+upstream license, third-party notices and build instructions. [JI-DAW](https://github.com/Elisamin123456/JI-DAW) · [Original license](https://github.com/Elisamin123456/JI-DAW/blob/4a85aa6b2a457605a127a30da2a89da7236f4e55/LICENSE)
+
 ## Optional Windows installer
 
 The Windows setup executable uses an NSIS installer stub with zlib compression.

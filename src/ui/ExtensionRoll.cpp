@@ -14,6 +14,11 @@ bool AppShell::rollEditorActive() const {
     return !rollEditorId_.empty() && extensions_ && extensions_->hasRollEditor(rollEditorId_);
 }
 
+bool &AppShell::rollPitchSnap() {
+    if(rollEditorPitchSnap_.has_value() && rollEditorActive()) return *rollEditorPitchSnap_;
+    return document_.pitchSnap;
+}
+
 void AppShell::extensionRollAction(std::string_view action,const extensions::Json &data) {
     if(!rollEditorActive() || data.at("pattern")!=document_.patterns.at(patternIndex_).id ||
        data.at("channel")!=document_.channels.at(channelIndex_).id)return;
@@ -81,6 +86,7 @@ void AppShell::extensionRollAction(std::string_view action,const extensions::Jso
             if(item.value("create",false)) {
                 if(at!=candidate.notes.end() || candidate.notes.size()>=100000)throw std::runtime_error("Invalid new note.");
                 candidate.notes.emplace_back();at=std::prev(candidate.notes.end());at->id=id;at->channelId=channel;
+                at->noteColor=rollNoteColor_;
             }
             if(at==candidate.notes.end() || at->channelId!=channel)throw std::runtime_error("Note selection changed.");
             if(item.contains("hz")) {
@@ -91,8 +97,15 @@ void AppShell::extensionRollAction(std::string_view action,const extensions::Jso
             if(item.contains("start"))at->start=Beat::fromDouble(item.at("start").get<double>());
             if(item.contains("duration"))at->duration=Beat::fromDouble(item.at("duration").get<double>());
             if(item.contains("velocity"))at->velocity=item.at("velocity").get<double>();
+            if(item.contains("colorIndex")) {
+                const auto &color=item.at("colorIndex");
+                if(!color.is_number_integer() || color<0 || color>Note::colorCount)throw std::runtime_error("Invalid note color");
+                at->noteColor=color.get<unsigned>();
+            }
             if(item.contains("muted"))at->muted=item.at("muted").get<bool>();
             if(item.contains("parent"))at->diagramParent=item.at("parent").get<std::string>();
+            if(item.contains("ratio"))
+                at->diagramRatio=item.at("ratio").is_null()?std::string{}:item.at("ratio").get<std::string>();
             if(item.contains("interval")) {
                 if(item.at("interval").is_null())at->diagramInterval.reset();
                 else {const int index=item.at("interval");if(index < -7 || index > 7)throw std::runtime_error("Invalid interval.");at->diagramInterval=index;}
@@ -158,13 +171,24 @@ void AppShell::extensionRollEditor(Rect area) {
     extensions::Json state={{"pattern",pattern.id},{"channel",channel.id},{"first",firstBeat_},{"width",beatWidth_},
         {"low",lowMidi_},{"high",highMidi_},{"reference",reference},
         {"tonic",std::exp2(document_.tuning.rootCents/1200.)*reference}};
+    const auto it=std::ranges::find(document_.extensionSettings,rollEditorId_,&std::pair<std::string,std::string>::first);
+    if(it!=document_.extensionSettings.end())
+        state["editorSettings"]=it->second;
     extensions_->drawRollSurface(rollEditorId_,"roll.editor.toolbar",ui,controls,state);
     ui.dl().fill(ruler,theme.panelDark);
-    if(highMidi_<=lowMidi_+.5f)highMidi_=lowMidi_+.5f;
-    if(running && !ui.down() && rollRangeButton_<0)
+    constexpr float minimumPitchSpan=.5f;
+    if(highMidi_<=lowMidi_+minimumPitchSpan)highMidi_=lowMidi_+minimumPitchSpan;
+    const bool overGrid=ui.hoverable(grid),overRuler=ui.hoverable(ruler);
+    const bool viewInput=!ui.popupOpen() && !ui.modalOpen();
+    const auto arrowPan=updateRollViewDrag(grid,overGrid || overRuler,false,overRuler,minimumPitchSpan,viewInput);
+    rollDragScrollTime_=ui.time();
+    if(rollViewDrag_)ui.setCursor(rollViewDrag_->cursor());
+    if(viewInput && (overGrid || overRuler))scrollRollView(grid,minimumPitchSpan);
+    if(running && !ui.down() && rollRangeButton_<0 && !rollViewDrag_ &&
+       rollPanSpeed_.x==0.f && rollPanSpeed_.y==0.f && !arrowPan.x && !arrowPan.y &&
+       !ui.pressed(2) && !ui.released(2))
         followPlaybackCursor(firstBeat_,grid,beatWidth_,cursor,rollScrollAnchor_);
     const auto beatAt=[&](float x){return firstBeat_+double(x-grid.x)/beatWidth_;};
-    const auto midiAt=[&](float y){return highMidi_-(y-grid.y)*(highMidi_-lowMidi_)/grid.h;};
     const auto xOf=[&](double beat){return grid.x+float((beat-firstBeat_)*beatWidth_);};
     const auto snapTime=[&](double beat) {
         beat=std::clamp(beat,0.,maxBeat-minBeat);
@@ -174,29 +198,15 @@ void AppShell::extensionRollEditor(Rect area) {
         const double anchor=meter.barStart-timeline.origin+timeline.local;
         return std::clamp(anchor+std::round((beat-anchor)/step)*step,0.,maxBeat-minBeat);
     };
-    if(ui.hoverable(grid) && ui.wheel().y!=0) {
-        const double zoom=std::exp2(-.22*ui.wheel().y);
-        if(ui.ctrl()) {
-            const double anchor=beatAt(mouse.x);
-            beatWidth_=float(std::clamp(beatWidth_/zoom,8.,1800.));
-            firstBeat_=float(std::clamp(anchor-(mouse.x-grid.x)/beatWidth_,0.,maxBeat-1.));
-        } else {
-            const double anchor=midiAt(mouse.y);
-            const double fraction=(mouse.y-grid.y)/grid.h;
-            const double span=std::clamp((highMidi_-lowMidi_)*zoom,.5,144.);
-            highMidi_=float(anchor+fraction*span);
-            lowMidi_=float(highMidi_-span);
-        }
-        ui.consumeWheel();
-        ui.requestRedraw();
-    }
-
-
+    const bool notePointerActive=overGrid && viewInput && !rollViewDrag_ && !ui.down(2);
     state["first"]=firstBeat_;state["width"]=beatWidth_;state["low"]=lowMidi_;state["high"]=highMidi_;
     state["editable"]=!recordingOwnsTimeline() && !recorder_ && !midiTake_ && !pluginTake_ && !pattern.audioClip;
-    state["lost"]=ui.focusLost();state["down"]=ui.down();state["right"]=ui.pressed(1) && ui.hoverable(grid) && !ui.popupOpen();
+    state["lost"]=ui.focusLost();state["down"]=ui.down();
+    state["right"]=notePointerActive && ui.pressed(1) && !ui.down(0) && !ui.anyActive();
     state["shift"]=(ui.leftPressMods() & gui::ModShift)!=0;
-    state["mouseActive"]=ui.hoverable(grid);
+    state["mouseActive"]=notePointerActive;
+    state["pitchSnap"]=rollPitchSnap() && !ui.alt();
+    state["flatNames"]=flatNames_;
     state["notes"]=extensions::Json::array();
     for(const auto &n:notes) {
         const bool own=n.channelId==channel.id;
@@ -206,6 +216,8 @@ void AppShell::extensionRollEditor(Rect area) {
             {"selected",own && (n.id==selected_ || noteSelection_.contains(n.id))}};
         if(!n.diagramParent.empty())item["parent"]=n.diagramParent;
         if(n.diagramInterval)item["interval"]=*n.diagramInterval;
+        if(!n.diagramRatio.empty())item["ratio"]=n.diagramRatio;
+        if(n.noteColor){item["colorIndex"]=n.noteColor;item["color"]=noteColor(n.noteColor,theme);}
         state["notes"].push_back(std::move(item));
     }
     const double endBeat=beatAt(grid.right());
@@ -235,7 +247,7 @@ void AppShell::extensionRollEditor(Rect area) {
             const float x=xOf(startHandle?range.start:range.end);
             const Rect handleRect{x-6.f,ruler.y+13.f,12.f,13.f};
             const auto state=ui.behavior(ui.id(startHandle?"editor-loop-start":"editor-loop-end"),
-                                         handleRect,!recordingOwnsTimeline() && !recordingOpen_);
+                                         handleRect,!rollViewDrag_ && !recordingOwnsTimeline() && !recordingOpen_);
             if(state.hovered || state.held) {
                 ui.setCursor(gui::Cursor::ResizeH);
                 ui.hint(L(startHandle?"Drag loop start":"Drag loop end"));
@@ -277,7 +289,8 @@ void AppShell::extensionRollEditor(Rect area) {
     ui.dl().triangle({anchorX-6,ruler.bottom()-9},{anchorX+6,ruler.bottom()-9},{anchorX,ruler.bottom()-1},theme.playhead);
     ui.dl().popClip();
 
-    const bool canSeek=!markerCaptured && !loopHandleCaptured && !recordingOwnsTimeline() && !recordingOpen_;
+    const bool canSeek=!markerCaptured && !loopHandleCaptured && !rollViewDrag_ &&
+        !recordingOwnsTimeline() && !recordingOpen_;
     const auto rulerPress=ui.behavior(ui.id("extension-roll-ruler"),ruler,canSeek);
     const bool rangeModifier=ui.shift() || ui.ctrl();
     const auto at=snapTime(beatAt(std::clamp(mouse.x,ruler.x,ruler.right())));
@@ -319,7 +332,7 @@ void AppShell::extensionRollEditor(Rect area) {
     rulerMarkerMenu(ruler,Beat::fromDouble(openMarkerMenu?rollRangeAnchor_:at),true,markerHit,openMarkerMenu);
 
     if(ui.isWindowFront("roll") && !ui.popupOpen() && !ui.modalOpen() && !ui.keyboardCaptured() &&
-       !ui.down() && !rulerPress.held && !markerCaptured && rollRangeButton_<0) {
+       !ui.down() && !rollViewDrag_ && !rulerPress.held && !markerCaptured && rollRangeButton_<0) {
         if(ui.key(gui::Key::Space,gui::ModNone,false)) {
             if(rollEditorAuditionUntil_>0.) {
                 keyboardOff();

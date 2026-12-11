@@ -53,6 +53,8 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::CustomScaleOpen: return {false, false, {".cws"}, {}};
     case FileDialogKind::KeyboardLayoutOpen: return {false,false,{".json"},{}};
     case FileDialogKind::KeyboardLayoutSave: return {true,false,{".json"},".json"};
+    case FileDialogKind::ExtensionPresetOpen: return {false,false,{".json"},{}};
+    case FileDialogKind::ExtensionPresetSave: return {true,false,{".json"},".json"};
     case FileDialogKind::CustomScaleSave: return {true, false, {".cws"}, ".cws"};
     case FileDialogKind::ScaleAppearanceOpen: return {false, false, {".json"}, {}};
     case FileDialogKind::ScaleAppearanceSave: return {true, false, {".json"}, ".json"};
@@ -113,6 +115,8 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::CustomScaleOpen: return "Load custom scale...";
     case FileDialogKind::KeyboardLayoutOpen: return "Load keyboard layout...";
     case FileDialogKind::KeyboardLayoutSave: return "Save keyboard layout...";
+    case FileDialogKind::ExtensionPresetOpen: return "Import";
+    case FileDialogKind::ExtensionPresetSave: return "Save preset as...";
     case FileDialogKind::CustomScaleSave: return "Save custom scale...";
     case FileDialogKind::ScaleAppearanceOpen: return "Import appearance preset...";
     case FileDialogKind::ScaleAppearanceSave: return "Export appearance preset...";
@@ -172,6 +176,8 @@ static std::filesystem::path directoryHistory(const std::filesystem::path &user,
     case FileDialogKind::CustomScaleSave: return user / "file-dialog-history" / "custom-scale-save";
     case FileDialogKind::ScaleAppearanceOpen:
     case FileDialogKind::ScaleAppearanceSave: return user / "file-dialog-history" / "scale-appearance";
+    case FileDialogKind::ExtensionPresetOpen:
+    case FileDialogKind::ExtensionPresetSave: return user / "file-dialog-history" / "extension-preset";
     case FileDialogKind::ProjectSave: return user / "file-dialog-history" / "project-save";
     case FileDialogKind::ExportFile: return user / "file-dialog-history" / "export-file";
     case FileDialogKind::SpectralWav: return user / "file-dialog-history" / "spectral-wav";
@@ -221,7 +227,7 @@ static void rememberDirectory(const std::filesystem::path &history, FileDialogKi
 }
 
 void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::filesystem::path &)> done,
-                           std::filesystem::path shortcutDirectory) {
+                           std::filesystem::path shortcutDirectory, std::optional<FileDialogSpec> spec) {
     fileOverwrite_.reset();
     fileRequest_.reset();
     try {
@@ -236,7 +242,7 @@ void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::fi
         const auto home = homeDirectory(base_);
         fileDirectory_ = readDirectoryHistory(history);
         if (fileDirectory_.empty()) fileDirectory_ = home;
-        fileRequest_ = FileRequest{kind, std::move(done), std::move(shortcutDirectory)};
+        fileRequest_ = FileRequest{kind, std::move(done), std::move(shortcutDirectory), spec ? std::move(*spec) : fileDialogSpec(kind)};
         fileName_.clear();
         if(kind == FileDialogKind::ProjectSave && !projectPath_.empty())fileName_ = pathToUtf8(pathFromUtf8(projectPath_).filename());
         if(kind == FileDialogKind::ScaleAppearanceSave)fileName_ = "scale-appearance.json";
@@ -258,7 +264,7 @@ void AppShell::refreshFileDialog() {
     fileEntries_.clear();
     fileError_.clear();
     if(!fileRequest_)return;
-    const auto spec = fileDialogSpec(fileRequest_->kind);
+    const auto &spec = fileRequest_->spec;
     std::error_code error;
     for(std::filesystem::directory_iterator it(fileDirectory_, error), end;
         !error && it != end; it.increment(error)) {
@@ -312,7 +318,7 @@ void AppShell::fileDialogPanel() {
         } else if(!open)fileOverwrite_.reset();
         return;
     }
-    const auto spec = fileDialogSpec(fileRequest_->kind);
+    const auto &spec = fileRequest_->spec;
     bool open = true;
     std::optional<std::filesystem::path> chosen;
     auto navigate = [&](const std::filesystem::path &folder) {

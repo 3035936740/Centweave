@@ -36,6 +36,8 @@ inline std::pair<Note,Note> splitRollNote(const Note &note, double beat, double 
     right.duration=Beat::fromDouble(note.duration.value()-left.duration.value());
     right.id=newId();
     left.slide.reset();
+    right.pitchLinks.clear();
+    right.pitchLinkAnchor=false;
     if(note.glideCents!=0) {
         const auto consumed=std::min(1.,left.duration.value()/note.glideBeats);
         const auto offset=note.glideCents*consumed;

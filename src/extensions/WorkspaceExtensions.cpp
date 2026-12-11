@@ -358,7 +358,7 @@ void WorkspaceExtensions::drawPanels(gui::Gui &gui) {
             }
             if (std::exchange(panel.raise, false)) gui.bringToFront(key);
             if (gui.beginWindow(key, localized(vm.id, panel.title),
-                                panel.rect, &panel.open, gui::WindowNone, panel.icon))
+                                panel.rect, &panel.open, gui::WindowNone, panel.icon, panel.minimum))
                 invoke(*slot, "panel", key, panel.callback, nullptr, &gui, gui.windowContent());
             gui.endWindow();
             if (!slot->enabled) break;

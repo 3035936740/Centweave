@@ -1,11 +1,47 @@
 -- Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 local ui = cwv.ui
+local T=require("tuning")
 local M = {}
 M.ratios = {[0]=1,2,3/2,5/4,7/4,11/4,13/4,17/4}
 M.ink = {[0]=0xffaaaaaa,0xffaaaaaa,0xfff27992,0xff6cd985,0xffb598ee,0xffffc247,0xffb5b500,0xffed9877}
 M.canvas = 0xff676681
 function M.ratio(i) return i<0 and 1/M.ratios[-i] or M.ratios[i] end
 function M.clamp(x,a,b) return math.max(a,math.min(b,x)) end
+local sharps={"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"}
+local flats={"C","Db","D","Eb","E","F","Gb","G","Ab","A","Bb","B"}
+local function semitones(hz,reference) return 12*math.log(hz/reference,2) end
+function M.snapPitch(hz,state)
+    if not state.pitchSnap then return hz end
+    return T.snap(hz,state.tuningGrid,state.reference)
+end
+function M.referenceLabel(hz,state)
+    local pitch=69+semitones(hz,state.reference)
+    local key=math.floor(pitch+.5)
+    local name=(state.flatNames and flats or sharps)[key%12+1]..(key//12-1)
+    local cents=(pitch-key)*100
+    return math.abs(cents)<.005 and name or name..string.format("%+.2fc",cents)
+end
+local ratiosByDimension={"2/1","3/2","5/4","7/4","11/4","13/4","17/4"}
+function M.noteLabel(note,parent,ratio,state,settings)
+    local pitch=settings.pitches and M.referenceLabel(note.hz,state)
+    local fraction,interval
+    if settings.ratios and parent then
+        local value=note.hz/parent.hz
+        interval=string.format("%.2fc",1200*math.log(value,2))
+        if ratio then fraction=ratio.text
+        elseif note.interval and parent.id==note.parent and
+            math.abs(note.hz-parent.hz*M.ratio(note.interval))<=(1+M.ratio(note.interval))/32+1e-9 then
+            fraction=ratiosByDimension[math.abs(note.interval)] or "1/1"
+            if note.interval<0 then fraction=fraction:gsub("(%d+)/(%d+)","%2/%1") end
+        end
+    end
+    local compact=pitch or fraction or interval
+    if not compact then return end
+    if pitch and fraction then compact=pitch.." · "..fraction end
+    local full=compact
+    if interval and compact~=interval then full=compact.." ("..interval..")" end
+    return full,compact,pitch or fraction
+end
 function M.graph(notes)
     local g={by={},children={},bass={}}
     for _,n in ipairs(notes) do if n.own then g.by[n.id]=n end end
@@ -14,13 +50,20 @@ function M.graph(notes)
             if n.id~=n.parent and g.by[n.parent] then
                 local children=g.children[n.parent] or {}
                 g.children[n.parent]=children; children[#children+1]=n
-            elseif not g.bass[n.start] or n.hz<g.bass[n.start].hz then g.bass[n.start]=n end
+            elseif not n.parent and (not g.bass[n.start] or n.hz<g.bass[n.start].hz) then
+                g.bass[n.start]=n
+            end
         end
     end
     return g
 end
-function M.branch(g,n)
+function M.branch(g,n,includeRoot)
     local all,seen={n},{[n.id]=true}
+    if includeRoot then
+        for id,c in pairs(g.by) do
+            if not seen[id] and includeRoot(c) then seen[id]=true;all[#all+1]=c end
+        end
+    end
     local i=1
     while all[i] do
         for _,child in ipairs(g.children[all[i].id] or {}) do
@@ -51,21 +94,6 @@ function M.dimension(n,p)
     end
     return 0
 end
-function M.nominal(g)
-    local result,queue={},{}
-    for id,n in pairs(g.by) do if not g.by[n.parent] then queue[#queue+1]=n;result[id]=n.hz end end
-    local i=1
-    while queue[i] do
-        local n=queue[i]
-        for _,child in ipairs(g.children[n.id] or {}) do
-            local dim,explicit=M.dimension(child,n)
-            result[child.id]=explicit and result[n.id]*M.ratio(dim) or child.hz
-            queue[#queue+1]=child
-        end
-        i=i+1
-    end
-    return result
-end
 function M.link(a,b,from,to,dim,width)
     if math.abs(to-from)<.15 then return end
     local i=math.abs(dim)
@@ -78,14 +106,14 @@ function M.link(a,b,from,to,dim,width)
         if (from>to)==(i==4) then x,z=early,late else x,z=late,early end
     end
     local ink=M.ink[i]
-    if i<6 then ui.line(x,from,z,to,ink,i==0 and 1 or i==1 and 3 or 7);return end
+    if i<6 then ui.line(x,from,z,to,ink,i==0 and 1 or i==1 and 3 or 7,"horizontal");return end
     local bend=math.min(16,(b-a)*.24)*(i==6 and -1 or 1)
     local points={}
     for k=0,8 do
         local t=k/8
         points[#points+1]=x+4*bend*t*(1-t);points[#points+1]=from+(to-from)*t
     end
-    ui.polyline(points,ink,7)
+    ui.polyline(points,ink,7,"horizontal")
 end
 function M.glyph(x,y,i)
     local ink=M.ink[i]

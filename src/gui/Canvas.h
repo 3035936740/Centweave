@@ -77,6 +77,7 @@ struct DrawCmd {
 };
 DrawCmd scaleDrawCommand(DrawCmd,float);
 bool canFuseRoundCommands(const DrawCmd &,const DrawCmd &);
+enum class LineCap { Round, Flat, Horizontal };
 struct BackdropBlur {
     Rect area;
     float radius = 0;
@@ -101,8 +102,8 @@ class DrawList {
     void stroke(Rect r, Rgba c, float width = 1); // crisp, inside the rect
     void hline(float x0, float x1, float y, Rgba c, float width = 1);
     void vline(float x, float y0, float y1, Rgba c, float width = 1);
-    void line(Vec2 a, Vec2 b, Rgba c, float width = 1);
-    void polyline(const Vec2 *points, std::size_t n, Rgba c, float width = 1);
+    void line(Vec2 a, Vec2 b, Rgba c, float width = 1, LineCap cap = LineCap::Round);
+    void polyline(const Vec2 *points, std::size_t n, Rgba c, float width = 1, LineCap cap = LineCap::Round);
     void circle(Vec2 center, float radius, Rgba c);
     void ring(Vec2 center, float radius, Rgba c, float width = 1);
     void arc(Vec2 center, float radius, float from, float to, Rgba c, float width = 1);
@@ -165,7 +166,9 @@ class Renderer {
     void fillGradient(Rect r, Rgba top, Rgba bottom, const Rect &clip);
     void fillRound(Rect r, float radius, Rgba top, Rgba bottom, const Rect &clip);
     void strokeRound(Rect r, float radius, float width, Rgba c, const Rect &clip);
-    void line(Vec2 a, Vec2 b, float width, Rgba c, const Rect &clip);
+    void line(Vec2 a, Vec2 b, float width, Rgba c, const Rect &clip,
+              bool flatStart, bool flatEnd);
+    bool horizontalStroke(const Vec2 *points, std::size_t count, float scale, float width, Rgba c, const Rect &clip);
     void disc(Vec2 center, float radius, float width, Rgba c, const Rect &clip); // width<=0 fills
     void arc(Vec2 center, float radius, float from, float to, float width, Rgba c, const Rect &clip);
     void triangle(Vec2 a, Vec2 b, Vec2 c, Rgba color, const Rect &clip);

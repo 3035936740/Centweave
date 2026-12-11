@@ -14,6 +14,7 @@ Document loadProject(const std::filesystem::path &);
 std::string documentJson(const Document &);
 nlohmann::json projectData(const Document &, bool currentSchema);
 Document parseProjectData(nlohmann::json);
+Document parseEditedProjectData(nlohmann::json,const Document &before);
 nlohmann::json loadPresetData(const std::filesystem::path &);
 void savePresetData(const nlohmann::json &, const std::filesystem::path &);
 void saveScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &,const ScaleAppearance &);

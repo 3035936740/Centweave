@@ -4,6 +4,7 @@
 #include "core/JustScaleGenerator.h"
 #include "core/TuningRatio.h"
 #include "core/WorkshopPresets.h"
+#include "gui/MenuAppearance.h"
 #include <charconv>
 #include <cstdio>
 #include <sstream>
@@ -158,17 +159,48 @@ bool justGeneratorFields(Form &form,std::vector<std::string> &v,Language languag
     return changed;
 }
 
-void tuningAbout(gui::Gui &g,gui::Rect anchor,Language language) {
-    if(!g.beginPopup("about-tuning-tools",anchor,350))return;
+void fixedOctaveScaleAbout(gui::Gui &g,Language language) {
     const auto l=[&](const char *label){return localized(label,language);};
     const auto paragraph=[&](const char *copy){
         const auto text=l(copy);
-        const auto row=g.menuRow(g.wrappedHeight(319,text)+9).shrink(5,3);
+        const auto row=g.menuRow(g.wrappedHeight(g.popupContent().w-20,text)+6).shrink(5,2);
         g.textWrapped(row,text,g.theme().textDim);
     };
     const auto link=[&](const char *name,const char *url){
         if(g.menuItem(l(name),{},false,true,gui::Icon::Link) && !SDL_OpenURL(url))g.setClipboard(url);
     };
+    g.menuLabel(l("About the tuning system"));
+    paragraph("The piano roll repeats a fixed set of degrees using the selected scale period. The default is the octave (2/1). Other periods, such as the tritave (3/1), are supported.");
+    paragraph("In just intonation and other unequal tunings, each degree uses the frequency ratio chosen by the preset. The same note name can have other pitches in different harmonic contexts.");
+    paragraph("In 5-limit just intonation, stacking four perfect fifths gives 81/16 (path A). Two octaves and a just major third give 5/1 (path B).");
+    paragraph("The paths differ by 81/80, or about 21.506 cents. This interval is the syntonic comma.");
+    paragraph("Centweave uses fixed scale degrees and does not retune pitches based on harmony. Whether a fifth or a major third realizes 3/2 or 5/4 depends on the degrees chosen.");
+    paragraph("All presets are available for music creation.");
+    g.menuSeparator();
+    g.menuLabel(l("Theory references · Xenharmonic Wiki"));
+    link("Period","https://en.xen.wiki/w/Period");
+    link("Just intonation","https://en.xen.wiki/w/Just_intonation");
+    link("Adaptive just intonation","https://en.xen.wiki/w/Adaptive_just_intonation");
+    link("Gallery of 12-tone just intonation scales","https://en.xen.wiki/w/Gallery_of_12-tone_just_intonation_scales");
+}
+
+void tuningAbout(gui::Gui &g,gui::Rect anchor,Language language) {
+    if(!g.beginPopup("about-tuning-tools",anchor,std::min(520.f,g.width()-4)))return;
+    const auto l=[&](const char *label){return localized(label,language);};
+    const auto paragraph=[&](const char *copy){
+        const auto text=l(copy);
+        const auto row=g.menuRow(g.wrappedHeight(g.popupContent().w-20,text)+9).shrink(5,3);
+        g.textWrapped(row,text,g.theme().textDim);
+    };
+    const auto link=[&](const char *name,const char *url){
+        if(g.menuItem(l(name),{},false,true,gui::Icon::Link) && !SDL_OpenURL(url))g.setClipboard(url);
+    };
+    fixedOctaveScaleAbout(g,language);
+    g.menuSeparator();
+    if(!g.beginMenu(l("Tuning tools and references"),true,350)) {
+        g.endPopup();
+        return;
+    }
     g.menuLabel(l("Centweave tuning tools"));
     paragraph("Build and import pitch grids for note editing. Supported input files are Scala SCL, AnaMark TUN and SonicWeave SWI.");
     paragraph("Scale Workshop presets provide fixed pitch collections. Maqam, jins and makam practice can use pitches and phrases that vary by context.");
@@ -242,8 +274,16 @@ void tuningAbout(gui::Gui &g,gui::Rect anchor,Language language) {
     link("Source and MIT license","https://github.com/xenharmonic-devs/scale-workshop/blob/3e92d4f1df388279a5859978f083e50f02ce4a6c/LICENSE");
     link("MaqamWorld","https://www.maqamworld.com/en/maqam.php");
     link("Alsiadi maqam examples","https://www.alsiadi.com/maqamat.html");
+    g.endMenu();
     g.endPopup();
 }
+}
+
+void fixedOctaveScaleNotice(gui::Gui &g,gui::Rect anchor,Language language) {
+    if(!g.beginPopup("fixed-octave-scale-notice",anchor,std::min(520.f,g.width()-4),0,gui::Side::Right))return;
+    fixedOctaveScaleAbout(g,language);
+    if(g.selectable(localized("OK",language),g.menuRow(gui::menuItemHeight),false))g.closePopup();
+    g.endPopup();
 }
 
 std::optional<PatternPitchGrid> tuningBuildControls(Form &form,ScaleBuildDraft &draft,Language language,
@@ -254,12 +294,9 @@ std::optional<PatternPitchGrid> tuningBuildControls(Form &form,ScaleBuildDraft &
     const auto buttonWidth=[&](std::string_view label){
         return std::max(64.f,g.font().measure(label,g.fontSize())+24.f);
     };
-    const auto toggleLabel=l(draft.open?"Hide scale builder":"Build scale...");
     const auto aboutLabel=l("About tuning tools");
     const auto header=form.row(24);
-    const auto toggle=header.takeRight(buttonWidth(toggleLabel));
-    auto about=header.takeRight(toggle.w+6+buttonWidth(aboutLabel)).takeLeft(buttonWidth(aboutLabel));
-    if(g.button(toggleLabel,toggle,gui::ButtonStyle::Normal))draft.open=!draft.open;
+    const auto about=header.takeRight(buttonWidth(aboutLabel));
     if(g.button(aboutLabel,about,gui::ButtonStyle::Flat))g.togglePopup("about-tuning-tools");
     tuningAbout(g,about,language);
     if(!draft.open)return {};

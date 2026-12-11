@@ -6,6 +6,7 @@
 #include "analysis/ChordNotation.h"
 #include "core/Sf2ToneSettings.h"
 #include "core/KeyboardLayout.h"
+#include "core/TuningRatio.h"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -61,6 +62,24 @@ struct NoteKeyRelease {
     std::optional<Beat> logicalEndAnchor; // Original pedal-extended endpoint; edits invalidate physical scheduling.
     bool operator==(const NoteKeyRelease &) const=default;
 };
+struct PitchLinkInterval {
+    // Factors are directed. A factor below unity lowers the target pitch.
+    // Keeping factors separately preserves exact products beyond uint64_t.
+    std::vector<TuningRatio> factors;
+    double cents=0.;
+    bool downAtUnison=false;
+    bool operator==(const PitchLinkInterval &) const = default;
+};
+struct PitchLinkEndpoints {
+    bool sourceTail=false, targetTail=false;
+    bool operator==(const PitchLinkEndpoints &) const = default;
+};
+struct PitchLink {
+    std::string source; // The containing note is the target.
+    PitchLinkInterval interval;
+    PitchLinkEndpoints endpoints;
+    bool operator==(const PitchLink &) const = default;
+};
 struct Note {
     static constexpr unsigned colorCount = 16;
     static constexpr double velocityPlaybackGain = 4.;
@@ -85,6 +104,9 @@ struct Note {
     std::optional<NoteSlide> slide;
     std::string diagramParent; // Note ID for explicitly linked chord-diagram tones.
     std::optional<int> diagramInterval; // Signed Nafchanaphata dimension on the edge to that parent.
+    std::string diagramRatio; // Reduced child/parent frequency ratio for an explicitly authored interval.
+    std::vector<PitchLink> pitchLinks;
+    bool pitchLinkAnchor=false;
     bool operator==(const Note &) const = default;
 };
 struct SampleProcessing {
@@ -522,6 +544,7 @@ struct Document {
     std::vector<SpectralMaskEdit> spectralMasks;
     std::vector<std::string> rackGroups;
     ChordAnnotations chordAnnotations;
+    std::vector<std::pair<std::string,std::string>> extensionSettings; // Extension ID and canonical JSON, sorted by ID.
     bool operator==(const Document &) const = default;
 };
 // Convert clip edits to the scheduling representation only when a cut exists.

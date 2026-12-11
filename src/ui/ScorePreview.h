@@ -101,7 +101,7 @@ struct ScorePreviewScene {
         std::uint32_t rgb;
         std::size_t group;
         bool chordTemperament;
-        std::size_t chordTuning;
+        // std::size_t chordTuning; // Tuning caption in the chord overlay.
         const Note *source; // Owned by the scene's immutable score.
         double originBeat;
         std::size_t bendLane, tuningLane;
@@ -121,8 +121,8 @@ struct ScorePreviewScene {
     std::vector<std::unordered_map<std::size_t, std::size_t>> instrumentGroups;
     std::vector<std::vector<GroupNote>> groupNotes;
     std::vector<GroupSource> groupSources;
-    std::vector<std::string> chordTunings;
-    std::size_t defaultChordTuning = 0;
+    // std::vector<std::string> chordTunings;
+    // std::size_t defaultChordTuning = 0;
     struct TuningLane {
         std::size_t initial;
         std::vector<std::pair<double,std::size_t>> changes; // Pattern-local beats, same clock as master pitch.

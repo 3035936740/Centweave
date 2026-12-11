@@ -21,6 +21,7 @@ public:
         int callback;
         gui::Rect rect;
         gui::Icon icon = gui::Icon::None;
+        gui::Vec2 minimum{220,120};
         bool open = false, placed = false, raise = false;
     };
     struct Surface { std::string name; bool replace; int callback; };

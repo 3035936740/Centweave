@@ -7,6 +7,7 @@
 #include "project/ProjectIO.h"
 #include "core/ScaleAppearance.h"
 #include "core/TuningRatio.h"
+#include "core/PitchLinks.h"
 #include "project/InstrumentKeyLabelIO.h"
 #include "core/KeyboardRows.h"
 #include "core/PatternEdit.h"
@@ -16,6 +17,7 @@
 #include "core/RasterSettings.h"
 #include <bit>
 #include <fstream>
+#include <numeric>
 #include <miniz.h>
 #include <nlohmann/json.hpp>
 #ifdef _WIN32
@@ -352,11 +354,25 @@ static constexpr int keyboardFallbackProjectVersion=85;
 static constexpr int markerKeyboardProjectVersion=86;
 static constexpr int markerKeyboardReferenceProjectVersion=87;
 static constexpr int pedalAutomationProjectVersion=88;
-static constexpr int newestProjectVersion=pedalAutomationProjectVersion;
+static constexpr int linkedNoteRatioProjectVersion=89;
+static constexpr int extensionSettingsProjectVersion=90;
+static constexpr int pitchLinkProjectVersion=91;
+static constexpr int pitchLinkEndpointsProjectVersion=92;
+static constexpr int newestProjectVersion=pitchLinkEndpointsProjectVersion;
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    for(const auto &pattern:d.patterns)
+        for(const auto &note:pattern.notes)
+            if(std::ranges::any_of(note.pitchLinks,[](const PitchLink &link) {
+                return link.endpoints.sourceTail || link.endpoints.targetTail;
+            }))return pitchLinkEndpointsProjectVersion;
+    if(std::ranges::any_of(d.patterns,hasPitchLinks))return pitchLinkProjectVersion;
+    if(!d.extensionSettings.empty())return extensionSettingsProjectVersion;
+    for(const auto &p:d.patterns)
+        if(std::ranges::any_of(p.notes,[](const Note &n){return !n.diagramRatio.empty();}))
+            return linkedNoteRatioProjectVersion;
     if(std::ranges::any_of(d.automation,[](const AutomationLane &lane){return pedalAutomationTarget(lane.parameter)!=nullptr;}))
         return pedalAutomationProjectVersion;
     if(std::ranges::any_of(d.markers,[](const Marker &marker){return marker.keyboardReferenceEdo!=0;}))
@@ -613,6 +629,10 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                               {"releaseMs", m.releaseMs},
                               {"sidechain", m.sidechain}});
     }
+    if(currentSchema || !d.extensionSettings.empty()) {
+        auto &settings=j["extensionSettings"]=json::object();
+        for(const auto &[id,data]:d.extensionSettings)settings[id]=json::parse(data);
+    }
     if(d.explicitPitchSnapTuning)j["explicitPitchSnapTuning"]=true;
     if(!d.rackGroups.empty())j["rackGroups"]=d.rackGroups;
     for (auto &c : d.channels) {
@@ -733,9 +753,27 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             if(n.pan != 0.)jp["notes"].back()["pan"]=n.pan;
             if(n.muted)jp["notes"].back()["muted"]=true;
             if (n.slide) jp["notes"].back()["slide"]={{"target",n.slide->target},{"shape",unsigned(n.slide->shape)}};
+            if(n.pitchLinkAnchor)jp["notes"].back()["pitchLinkAnchor"]=true;
+            if(!n.pitchLinks.empty()) {
+                auto &links=jp["notes"].back()["pitchLinks"]=json::array();
+                for(const auto &link:n.pitchLinks) {
+                    auto factors=json::array();
+                    for(const auto factor:link.interval.factors)
+                        factors.push_back({{"n",std::max(factor.numerator,factor.denominator)},
+                                           {"d",std::min(factor.numerator,factor.denominator)},
+                                           {"down",factor.numerator<factor.denominator ||
+                                                   (factor.numerator==factor.denominator && link.interval.downAtUnison)}});
+                    links.push_back({{"source",link.source},{"target",n.id},{"factors",std::move(factors)},
+                                     {"cents",std::abs(link.interval.cents)},{"down",link.interval.cents<0. ||
+                                       (link.interval.factors.empty() && link.interval.downAtUnison)}});
+                    if(link.endpoints.sourceTail)links.back()["sourceTail"]=true;
+                    if(link.endpoints.targetTail)links.back()["targetTail"]=true;
+                }
+            }
             if(!n.diagramParent.empty()) {
                 jp["notes"].back()["diagramParent"]=n.diagramParent;
                 if(n.diagramInterval)jp["notes"].back()["diagramInterval"]=*n.diagramInterval;
+                if(!n.diagramRatio.empty())jp["notes"].back()["diagramRatio"]=n.diagramRatio;
             }
             if(n.midiChannel)jp["notes"].back()["midiChannel"]=n.midiChannel;
             if(n.mpeMember)jp["notes"].back()["mpeMember"]=true;
@@ -806,7 +844,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
 std::string documentJson(const Document &d) {
     return projectData(d, false).dump(2);
 }
-Document parseProjectData(json j) {
+static Document parseProjectDataImpl(json j,const Document *before) {
     const auto &format=j.at("formatVersion");
     if(!format.is_number_integer())throw std::runtime_error("Unsupported project version; original file preserved");
     int version=0;
@@ -817,6 +855,16 @@ Document parseProjectData(json j) {
     if (version < 1 || version > newestProjectVersion)
         throw std::runtime_error("Unsupported project version; original file preserved");
     Document d;
+    if(auto settings=j.find("extensionSettings");settings!=j.end()) {
+        if(version<extensionSettingsProjectVersion || !settings->is_object() || settings->size()>256)
+            throw std::runtime_error("Invalid workspace extension settings.");
+        for(const auto &[id,item]:settings->items()) {
+            if(id.empty() || id.size()>128 || !item.is_object())throw std::runtime_error("Invalid workspace extension settings.");
+            auto data=item.dump();
+            if(data.size()>1024*1024)throw std::runtime_error("Extension settings exceed 1 MiB.");
+            d.extensionSettings.emplace_back(id,std::move(data));
+        }
+    }
     if(j.contains("spectralMasks")){
         if(version<39 || !j["spectralMasks"].is_array() || j["spectralMasks"].size()>8)throw std::runtime_error("Spectral masks require project format 39 and at most 8 entries");
         auto number=[](const json &v,const char *key,std::uint64_t maximum){if(!v.at(key).is_number_unsigned())throw std::runtime_error("Invalid spectral mask integer");const auto n=v.at(key).get<std::uint64_t>();if(n>maximum)throw std::runtime_error("Spectral mask integer exceeds limit");return n;};
@@ -1216,6 +1264,44 @@ Document parseProjectData(json j) {
             p.notes.push_back({y.at("id"), readBeat(y.at("start")), readBeat(y.at("duration")),
                                pitch, y.at("velocity"), y.at("channelId"),
                                y.value("glideCents", 0.), y.value("glideBeats", 1.)});
+            if(y.contains("pitchLinks") || y.contains("pitchLinkAnchor")) {
+                if(version<pitchLinkProjectVersion)throw std::runtime_error("Pitch links require project format 91");
+                auto &note=p.notes.back();
+                note.pitchLinkAnchor=y.value("pitchLinkAnchor",false);
+                if(const auto links=y.find("pitchLinks");links!=y.end()) {
+                    if(!links->is_array() || links->size()>100000)throw std::runtime_error("Invalid pitch links");
+                    for(const auto &entry:*links) {
+                        const auto &factors=entry.at("factors");
+                        const auto cents=entry.at("cents").get<double>();
+                        if(!factors.is_array() || factors.size()>100000 || !std::isfinite(cents) || cents<0. ||
+                           entry.at("target").get<std::string>()!=note.id)
+                            throw std::runtime_error("Invalid pitch link interval");
+                        PitchLink link{entry.at("source").get<std::string>(),{}};
+                        if(entry.contains("sourceTail") || entry.contains("targetTail")) {
+                            if(version<pitchLinkEndpointsProjectVersion)
+                                throw std::runtime_error("Pitch link endpoints require project format 92");
+                            link.endpoints={entry.value("sourceTail",false),entry.value("targetTail",false)};
+                        }
+                        const bool down=entry.at("down").get<bool>();
+                        link.interval.cents=down && cents!=0.?-cents:cents;
+                        link.interval.downAtUnison=factors.empty() && cents==0. && down;
+                        for(const auto &factor:factors) {
+                            if(!factor.at("n").is_number_unsigned() || !factor.at("d").is_number_unsigned())
+                                throw std::runtime_error("Invalid pitch link ratio");
+                            auto numerator=factor.at("n").get<std::uint64_t>();
+                            auto denominator=factor.at("d").get<std::uint64_t>();
+                            if(!denominator || numerator<denominator || std::gcd(numerator,denominator)!=1)
+                                throw std::runtime_error("Invalid pitch link ratio");
+                            if(factor.at("down").get<bool>()) {
+                                if(numerator==denominator && cents==0. && factors.size()==1)link.interval.downAtUnison=true;
+                                std::swap(numerator,denominator);
+                            }
+                            link.interval.factors.push_back({numerator,denominator});
+                        }
+                        note.pitchLinks.push_back(std::move(link));
+                    }
+                }
+            }
             if((y.contains("noteColor") || y.contains("muted")) && version < noteStyleProjectVersion)
                 throw std::runtime_error("Note colors and mute require project format 51");
             if(y.contains("pan")) {
@@ -1235,6 +1321,10 @@ Document parseProjectData(json j) {
                 p.notes.back().muted=muted.get<bool>();
             }
             p.notes.back().diagramParent=y.value("diagramParent",std::string{});
+            if(y.contains("diagramRatio")) {
+                if(version<linkedNoteRatioProjectVersion)throw std::runtime_error("Linked note ratio requires project format 89");
+                p.notes.back().diagramRatio=y.at("diagramRatio").get<std::string>();
+            }
             if(p.notes.back().diagramParent.size()>256)
                 throw std::runtime_error("Invalid chord diagram parent");
             if(const auto interval=y.find("diagramInterval");interval!=y.end()) {
@@ -1290,7 +1380,12 @@ Document parseProjectData(json j) {
                 p.notes.back().slide = NoteSlide{slide->at("target").get<std::string>(), AutomationShape(shape.get<unsigned>())};
             }
         }
-        d.patterns.push_back(p);
+        if(before) {
+            const auto prior=std::ranges::find(before->patterns,p.id,&Pattern::id);
+            if(prior!=before->patterns.end())reconcilePitchLinks(p,*prior,d.referenceHz);
+        }
+        validatePitchLinks(p,d.referenceHz);
+        d.patterns.push_back(std::move(p));
     }
     for (auto &x : j.at("clips"))
         d.clips.push_back({x.at("id"), x.at("patternId"), readBeat(x.at("start")),
@@ -1472,6 +1567,12 @@ Document parseProjectData(json j) {
         throw std::runtime_error("Mixer boost above +6.02 dB requires a newer project format");
     validate(d);
     return d;
+}
+Document parseProjectData(json data) {
+    return parseProjectDataImpl(std::move(data),nullptr);
+}
+Document parseEditedProjectData(json data,const Document &before) {
+    return parseProjectDataImpl(std::move(data),&before);
 }
 static Document readProjectArchive(const std::filesystem::path &path) {
     if (std::filesystem::file_size(path) > projectSizeLimit)

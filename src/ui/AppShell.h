@@ -204,6 +204,7 @@ class AppShell {
         float scaleFormHeight = 350.f, scaleFormScroll = 0, scaleDegreeScroll = 0;
         std::optional<MarkerScaleFamily> expandedScaleFamily;
         std::optional<HistoricalTuningGroup> expandedHistoricalGroup;
+        bool showMorePresets = false;
         ScaleBuildDraft scaleBuilder;
         int appearanceDegree=0;
         std::optional<PatternPitchGrid> appearanceGrid;
@@ -264,6 +265,9 @@ class AppShell {
     void rackChannelBatchMenu(gui::Rect row, bool editable, std::vector<std::string> &cloneTracks);
     void selectChannel(std::size_t index, bool useReusablePattern = true);
     bool noteInspectorOpen_ = false;
+    int noteTransposeKind_=0;
+    std::array<std::string,2> noteTransposeAmounts_{"100","3/2"};
+    std::string noteTransposeError_;
     void noteInspectorPanel();
     void midiEventPanel();
     bool editMidiEvents(const std::function<void(Pattern &)> &);
@@ -281,6 +285,7 @@ class AppShell {
         FileDialogKind kind = FileDialogKind::AudioFile;
         std::function<void(const std::filesystem::path &)> done;
         std::filesystem::path shortcutDirectory;
+        FileDialogSpec spec;
     };
     std::optional<FileRequest> fileRequest_;
     // Allows headless UI tests to inject a selection or cancellation.
@@ -292,7 +297,7 @@ class AppShell {
     float fileScroll_ = 0;
     int fileSelection_ = -1;
     void requestFile(FileDialogKind kind, std::function<void(const std::filesystem::path &)> done,
-                     std::filesystem::path shortcutDirectory = {});
+                     std::filesystem::path shortcutDirectory = {}, std::optional<FileDialogSpec> spec = {});
     void refreshFileDialog();
     void fileDialogPanel();
 
@@ -778,6 +783,7 @@ class AppShell {
     bool tunedNoteNotation(bool tuningKeyboard) const;
     gui::Rgba keyboardGridColor(const PitchRowDescriptor &);
     gui::Rgba keyboardFaceColor(const PitchRowDescriptor &,bool shoulder=false);
+    void drawKeyboardGreyShoulder(const PitchRowDescriptor &,gui::Rect key,bool vertical);
     struct RollNotationOption { RollNotation mode; std::string_view preference; const char *label; };
     static constexpr RollNotationOption rollNotationOptions_[]{
         {RollNotation::TwelveTone, "12-tone", "Default"},
@@ -831,6 +837,19 @@ class AppShell {
     std::optional<RollSlice> rollSlice_;
     std::string rollSlideSource_, rollSlideMenuNote_;
     bool rollSlideMode_ = false;
+    bool rollPitchLinkMode_ = false;
+    bool rollPitchLinkLabelArrows_ = false;
+    struct PitchLinkGesture {
+        std::string source;
+        bool tail=false, dragging=false;
+        std::optional<gui::Vec2> press;
+    } rollPitchLinkGesture_;
+    struct PitchLinkEditor {
+        std::string source, target, value, error;
+        int kind=0, direction=0;
+        PitchLinkEndpoints endpoints;
+        std::optional<Note> draft;
+    } rollPitchLinkEditor_;
     bool painting_ = false, erasing_ = false;
     double paintNext_ = 0;
     Document eraseBefore_;
@@ -1053,11 +1072,24 @@ class AppShell {
     bool patternTransport_ = false;
     void roll();
     void rollEditor(gui::Rect area);
+    bool editRollPitchLinks(Pattern &,std::string_view channel,gui::Rect grid,
+                            std::span<const std::size_t> visible,
+                            const std::function<gui::Vec2(const Note &,bool tail)> &point,
+                            const std::function<std::pair<Note,float>(gui::Vec2)> &draftAt,
+                            const Note *hit,bool left,bool right,bool editable,bool &handleHovered);
+    void zoomRollTime(float beatWidth, double anchor, double offset);
+    void zoomRollPitch(float span, double anchor, double fraction, float minPitchSpan);
+    gui::Vec2 updateRollViewDrag(gui::Rect grid, bool overEditor, bool overKeys, bool overRuler,
+                                float minPitchSpan, bool canStart);
+    void scrollRollView(gui::Rect grid, float minPitchSpan);
     void seekRollPlayback(double localBeat, double songBeat);
     void rollNavigationShortcuts(float gridWidth);
     void rollSelectionShortcuts(double pointerBeat, double cursorBeat);
     bool rollEditorActive() const;
+    bool &rollPitchSnap();
+    static gui::Rgba noteColor(unsigned index, const gui::Theme &theme);
     std::string rollEditorId_;
+    std::optional<bool> rollEditorPitchSnap_;
     std::optional<RollTimeRange> editorSongRange(const Pattern &) const;
     std::optional<RollTimeRange> rollEditorLoopDraft_;
     double rollEditorAuditionUntil_=0.;
@@ -1081,6 +1113,7 @@ class AppShell {
     bool tuningPatternScope_ = false;
     std::optional<MarkerScaleFamily> tuningExpandedScaleFamily_;
     std::optional<HistoricalTuningGroup> tuningExpandedHistoricalGroup_;
+    bool tuningShowMorePresets_ = false;
     int scaleRootClass_=0,scaleRootOctave_=4;
     double scaleRootOffset_=0;
     float tuningScroll_ = 0;

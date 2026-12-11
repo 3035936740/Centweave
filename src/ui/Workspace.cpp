@@ -217,7 +217,7 @@ void AppShell::basicSettingsPanel() {
         const bool nestedLicense = page.section == SettingsSection::About;
         const auto origin=g().beginScroll("body",view,height,dialogScroll_[page.key],0,nullptr,!nestedLicense);
         const auto scrollbar=height>view.h+.5f ? 10.f : 0.f;
-        Form form(g(),{origin.x+12,origin.y+10,view.w-24-scrollbar,100000});
+        Form form(g(),{origin.x+12,origin.y+10,view.w-24-scrollbar,nestedLicense ? view.h-18 : 100000.f});
         (this->*page.draw)(form);
         const auto used=form.used()+18;
         if(std::abs(height-used)>.5f) {
@@ -709,15 +709,13 @@ void AppShell::drawAboutSettings(Form &form) {
     if(!licenseTexts_.empty()) {
         std::vector<std::string> names;
         for(const auto &license : licenseTexts_)names.push_back(license.first);
-        constexpr float licenseWidthLimit=640.f;
         const auto field=form.row(22);
-        const auto width=std::min(field.w,licenseWidthLimit);
         const auto label=L("License");
         g().label(field.takeLeft(form.labelWidth()-8),label);
-        const auto combo=field.takeLeft(width).cutLeft(form.labelWidth());
+        const auto combo=field.cutLeft(form.labelWidth());
         if(g().combo(label,combo,licenseIndex_,std::span<const std::string>(names)))licenseScroll_=0;
         licenseIndex_=std::clamp(licenseIndex_,0,int(licenseTexts_.size())-1);
-        const auto box=form.row(260).takeLeft(width);
+        const auto box=form.row(std::max(120.f,form.area().h-form.used()-5.f));
         g().inset(box);
         const auto &text=licenseTexts_[std::size_t(licenseIndex_)].second;
         const auto h=g().wrappedHeight(box.w-26,text,g().theme().smallFont);
@@ -1028,10 +1026,11 @@ void AppShell::toolbar(Rect r) {
         !exportFuture_.valid() && !latencyProbe_;
     const float modeWidth = std::max(42.f, std::ceil(g().font().measure("SONG", t.smallFont)) + 16.f);
     const Rect modeSwitch{x, y + 4, modeWidth, 34};
+    constexpr float modeRadius = 6.f;
     const auto modeSurface = gui::mix(t.toolbarBottom, t.panelInset, .6f);
-    g().panel(modeSwitch, modeSurface, gui::withAlpha(t.toolbarLine, .65f), 6.f);
+    g().panel(modeSwitch, modeSurface, gui::withAlpha(t.toolbarLine, .65f), modeRadius);
     const auto modeHint = L(patternTransport_ ? "Play the song arrangement" : "Play only the current pattern");
-    if (g().button("##transport-mode", modeSwitch, gui::ButtonStyle::Flat, modeEditable, modeHint)) {
+    if (g().button("##transport-mode", modeSwitch, gui::ButtonStyle::Flat, modeEditable, modeHint, modeRadius)) {
         try { setPatternTransport(!patternTransport_); }
         catch (const std::exception &e) { status_ = e.what(); }
         g().requestRedraw();

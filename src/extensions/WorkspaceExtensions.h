@@ -22,6 +22,8 @@ struct Host {
     std::function<void(std::string_view, const Json &)> action;
     std::function<double(int)> meter;
     std::function<double(double, std::optional<double>)> snapRoll;
+    std::function<double(double)> rollTimeStep;
+    std::function<void(std::string, std::string, std::optional<Json>)> presetFile;
 };
 enum class ExtensionStatus { Disabled, Loading, Active, Waiting, Failed, Crashed, Suspended };
 struct ExtensionInfo {

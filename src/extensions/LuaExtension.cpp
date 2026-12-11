@@ -23,6 +23,10 @@ std::string stringArg(lua_State *L, int at, std::size_t max = 1024) {
     return {s, size};
 }
 void pushString(lua_State *L, std::string_view s) { lua_pushlstring(L, s.data(), s.size()); }
+gui::LineCap lineCapArg(lua_State *L,int at) {
+    if(lua_type(L,at)==LUA_TSTRING && stringArg(L,at)=="horizontal")return gui::LineCap::Horizontal;
+    return lua_toboolean(L,at)?gui::LineCap::Flat:gui::LineCap::Round;
+}
 gui::Icon iconArg(lua_State *L, int at) {
     using gui::Icon;
     if (lua_isnoneornil(L, at)) return Icon::None;
@@ -122,7 +126,7 @@ Json value(lua_State *L, int at) {
 }
 enum Op {
     On, RegisterCommand, RegisterPanel, RegisterSurface, RegisterLayout, Run, Show, Action, Context, NewId, Asset, Emit, Array, Module,
-    ReadProject, PatchProject, SelectedNotes, Retune, Localize, ReadState, WriteState, Meter, DecodeJson, SnapRoll,
+    ReadProject, PatchProject, SelectedNotes, Retune, Localize, ReadState, WriteState, Meter, DecodeJson, SnapRoll, RollTimeStep, PresetFile,
     Popup, OpenPopup, ClosePopup, Polyline, Triangle, Ring, IconButton, Hint, WebLink,
     Label, Button, Checkbox, Slider, Number, TextField, Fill, Stroke, Gradient, Line, Image, Region, Mouse, ThemeColor, Redraw
 };
@@ -234,13 +238,14 @@ int LuaExtension::initialize(lua_State *L) {
         lua_newtable(L);
         bind({{"on",On},{"command",RegisterCommand},{"panel",RegisterPanel},{"surface",RegisterSurface},{"layout",RegisterLayout},{"run",Run},{"show",Show},
               {"action",Action},{"context",Context},{"new_id",NewId},{"asset",Asset},{"emit",Emit},{"array",Array},{"meter",Meter},
-              {"localize",Localize},{"json_decode",DecodeJson},{"roll_snap",SnapRoll}});
+              {"localize",Localize},{"json_decode",DecodeJson},{"roll_snap",SnapRoll},{"roll_time_step",RollTimeStep}});
         lua_pushinteger(L, 1); lua_setfield(L, -2, "api_version");
         pushString(L, vm.id); lua_setfield(L, -2, "id");
         lua_pushlightuserdata(L, &nullToken); lua_setfield(L, -2, "null");
         lua_newtable(L); bind({{"get",ReadProject},{"patch",PatchProject},{"selected_notes",SelectedNotes},{"retune",Retune}});
         lua_setfield(L, -2, "project");
         lua_newtable(L); bind({{"read",ReadState},{"write",WriteState}}); lua_setfield(L, -2, "storage");
+        lua_pushinteger(L,PresetFile);lua_pushcclosure(L,binding,1);lua_setfield(L,-2,"preset_file");
         lua_newtable(L); bind({{"label",Label},{"button",Button},{"checkbox",Checkbox},{"slider",Slider},{"number",Number},
             {"text_field",TextField},{"fill",Fill},{"stroke",Stroke},{"gradient",Gradient},{"line",Line},{"image",Image},{"region",Region},
             {"mouse",Mouse},{"color",ThemeColor},{"redraw",Redraw},{"popup",Popup},{"open_popup",OpenPopup},
@@ -380,7 +385,9 @@ int LuaExtension::api(lua_State *L, int op) {
                     throw std::runtime_error("Duplicate panel or too many panels.");
                 const float w = lua_isnoneornil(L, 4) ? 400.f : std::clamp(coordinate(L, 4), 220.f, 4096.f);
                 const float h = lua_isnoneornil(L, 5) ? 260.f : std::clamp(coordinate(L, 5), 120.f, 4096.f);
-                panels.push_back({key, title, registerCallback(3), {0, 0, w, h}, iconArg(L, 6)});
+                const float minW = lua_isnoneornil(L, 7) ? 220.f : std::clamp(coordinate(L, 7), 220.f, w);
+                const float minH = lua_isnoneornil(L, 8) ? 120.f : std::clamp(coordinate(L, 8), 120.f, h);
+                panels.push_back({key, title, registerCallback(3), {0, 0, w, h}, iconArg(L, 6), {minW,minH}});
             }
         }
         return 0;
@@ -407,6 +414,15 @@ int LuaExtension::api(lua_State *L, int op) {
     if (op == SnapRoll) {
         lua_pushnumber(L,host.snapRoll(number(L,1),lua_isnoneornil(L,2)?std::nullopt:std::optional(number(L,2))));
         return 1;
+    }
+    if (op == RollTimeStep) { lua_pushnumber(L,host.rollTimeStep(number(L,1))); return 1; }
+    if (op == PresetFile) {
+        if(gui_)throw std::runtime_error("Open the file chooser from an extension command.");
+        auto suffix=stringArg(L,1,16);
+        if(suffix.empty() || suffix.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789")!=std::string::npos)
+            throw std::runtime_error("Invalid preset file extension.");
+        host.presetFile(id,"."+suffix,lua_isnoneornil(L,2)?std::nullopt:std::optional(value(L,2)));
+        return 0;
     }
     if (op == Meter) { lua_pushnumber(L, host.meter(int(luaL_checkinteger(L, 1)))); return 1; }
     if (op == ReadProject || op == PatchProject || op == SelectedNotes || op == Retune) {
@@ -480,7 +496,7 @@ int LuaExtension::api(lua_State *L, int op) {
             lua_rawgeti(L,1,i);lua_rawgeti(L,1,i+1);
             points.push_back({rect_.x+coordinate(L,-2),rect_.y+coordinate(L,-1)});lua_pop(L,2);
         }
-        g.dl().polyline(points.data(),points.size(),color(2),coordinate(L,3));return 0;
+        g.dl().polyline(points.data(),points.size(),color(2),coordinate(L,3),lineCapArg(L,4));return 0;
     }
     case Triangle:
         g.dl().triangle({rect_.x+coordinate(L,1),rect_.y+coordinate(L,2)},
@@ -553,8 +569,12 @@ int LuaExtension::api(lua_State *L, int op) {
         return 0;
     }
     case Gradient: g.dl().gradient(rect(1), color(5), color(6)); return 0;
-    case Line: g.dl().line({rect_.x + coordinate(L, 1), rect_.y + coordinate(L, 2)},
-                       {rect_.x + coordinate(L, 3), rect_.y + coordinate(L, 4)}, color(5),lua_isnoneornil(L,6)?1.f:coordinate(L,6)); return 0;
+    case Line: {
+        g.dl().line({rect_.x+coordinate(L,1),rect_.y+coordinate(L,2)},
+                    {rect_.x+coordinate(L,3),rect_.y+coordinate(L,4)},color(5),
+                    lua_isnoneornil(L,6)?1.f:coordinate(L,6),lineCapArg(L,7));
+        return 0;
+    }
     case Image: {
         auto file = stringArg(L, 1);
         auto &texture = images_[file];

@@ -31,6 +31,8 @@ void newAttack(Note &note) {
     note.midiKeyRelease.reset();
     note.midiCaptureId.clear();
     note.slide.reset();
+    note.pitchLinks.clear();
+    note.pitchLinkAnchor=false;
 }
 double cycle(double position,int shape){
     const auto fraction=position-std::floor(position);

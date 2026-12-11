@@ -296,13 +296,15 @@ void AppShell::markerEditorPanel() {
                 g().menuSeparator();
                 PatternPitchGrid preset = marker.scaleGrid.value_or(PatternPitchGrid{TuningScale{}, document_.edo});
                 preset.scale.rootCents = markerRootCents(marker);
-                if(tuningPresetOptions(form, preset.scale, language_, draft.expandedHistoricalGroup, marker.scaleId == tuningPreset)) {
+                if(tuningPresetOptions(form, preset.scale, language_, draft.showMorePresets,
+                                       draft.expandedHistoricalGroup, draft.scaleBuilder, marker.scaleId == tuningPreset)) {
                     marker.scaleId = tuningPreset;
                     marker.scaleGrid = std::move(preset);
                     resetScaleView();
                 }
                 form.endCombo();
             } else {
+                draft.showMorePresets = false;
                 draft.expandedScaleFamily = mode ? std::optional{mode->family} : std::nullopt;
             }
             if (const auto *selected = findMarkerScale(marker.scaleId)) {

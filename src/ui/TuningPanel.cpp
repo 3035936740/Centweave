@@ -81,12 +81,13 @@ void AppShell::tuningPanel() {
                 edo = 12;
                 document_.explicitPitchSnapTuning = false;
             }
-            if(tuningPresetOptions(*f, tuning, language_, tuningExpandedHistoricalGroup_, !defaultTuning)) {
+            if(tuningPresetOptions(*f, tuning, language_, tuningShowMorePresets_,
+                                   tuningExpandedHistoricalGroup_, tuningBuilder_, !defaultTuning)) {
                 if(editingPattern)pattern.pitchGrid->allowMarkerSnap = false;
                 else document_.explicitPitchSnapTuning = true;
             }
             f->endCombo();
-        }
+        } else tuningShowMorePresets_ = false;
         if(auto built=tuningBuildControls(*f,tuningBuilder_,language_,tuning.rootCents,document_.referenceHz)){
             edo=built->edo;
             built->scale.equalRows=tuning.equalRows;

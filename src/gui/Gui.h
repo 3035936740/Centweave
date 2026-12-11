@@ -276,7 +276,8 @@ class Gui {
     float wrappedHeight(float width, std::string_view text, int size = 0);
     void separator(Rect r, bool vertical = false);
     void icon(Rect r, Icon icon, Rgba color = 0);
-    bool button(std::string_view label, Rect r, ButtonStyle style = ButtonStyle::Normal, bool enabled = true, std::string_view hint = {});
+    bool button(std::string_view label, Rect r, ButtonStyle style = ButtonStyle::Normal, bool enabled = true,
+                std::string_view hint = {}, float flatRadius = 2.f);
     bool iconButton(std::string_view key, Icon icon, Rect r, bool on = false, std::string_view hint = {}, bool enabled = true, Rgba onColor = 0);
     bool toggle(std::string_view label, Rect r, bool &value, bool enabled = true, std::string_view hint = {});
     bool checkbox(std::string_view label, Rect r, bool &value, bool enabled = true, std::string_view hint = {}, ControlMenu menu = {});

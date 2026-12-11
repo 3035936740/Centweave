@@ -82,7 +82,7 @@ namespace cw {
 void sendMidiIdentityRequest(const MidiDevice &output);
 #endif
 struct UiTests {
-    static int checkScorePitchCollection(const std::filesystem::path &base) {
+    static int checkScorePitchCollection(const std::filesystem::path &base,const std::filesystem::path &output) {
         Document score;
         score.edo = 31;
         for (const auto [degree, offset] : {std::pair{0,0.}, {0,0.}, {10,3.}, {18,0.}}) {
@@ -116,6 +116,7 @@ struct UiTests {
                     written.append(list.textData(),cmd.offset,cmd.count);
                     written += '\n';
                 }
+            require(written.find("Tuning: ")==std::string::npos,"The chord overlay still displays the tuning caption");
             return written;
         };
         require(overlayText(0.).find("261.63 Hz") != std::string::npos,"Pitch collection must default to frequency");
@@ -133,6 +134,51 @@ struct UiTests {
         require(overlayText(scene->duration).find("I₀") == std::string::npos,"A released pitch stayed in the collection");
         look.chordMode = TraditionalChordMode;
         require(overlayText(0.).find("I₀") == std::string::npos,"Traditional mode showed the pitch collection");
+        look.chordMode = MicrotonalChordMode;
+        overlayText(0.);
+
+        std::filesystem::create_directories(output);
+        auto owner=std::make_unique<AppShell>(base,output/"user-data",false);
+        auto &app=*owner;
+        app.configureUi(Language::English,false,false);
+        app.scorePreviewScene_=scene;
+        app.scorePreviewOpen_=true;
+        app.scorePreviewSettings_.showChords=true;
+        app.dialogRects_["score-preview"]={20,55,1400,1240};
+        gui::Gui ui(font);
+        double time=0.;
+        const auto frame=[&](gui::Input input={}) {
+            ui.beginFrame(input,1450,1330,time+=1./60.);
+            app.draw(ui);
+            ui.endFrame();
+        };
+        const auto findText=[&](std::string_view label,bool last=false) {
+            std::optional<gui::Vec2> point;
+            for(const auto *list:ui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Text &&
+                    std::string_view(list->textData()).substr(cmd.offset,cmd.count)==label) {
+                    point=gui::Vec2{cmd.rect.cx(),cmd.rect.cy()};
+                    if(!last)return point;
+                }
+            return point;
+        };
+        const auto click=[&](std::string_view label,bool last=false) {
+            const auto point=findText(label,last);
+            if(!point)throw std::runtime_error("Missing score preview control: "+std::string(label));
+            gui::Input input;
+            input.mouse=*point;frame(input);
+            input.buttons[0]=true;input.presses[0]=1;frame(input);
+            input.buttons[0]=false;input.presses[0]=0;input.releases[0]=1;frame(input);
+            frame();frame();
+        };
+        frame();frame();frame();
+        click("Traditional mode");
+        click("Microtonal analysis (deprecated)",true);
+        require(app.scorePreviewSettings_.chordMode==MicrotonalChordMode &&
+                findText("Why microtonal analysis is deprecated"),"Selecting deprecated analysis did not open the notice");
+        click("OK");
+        require(!ui.popupOpen() && app.scorePreviewSettings_.chordMode==MicrotonalChordMode,
+                "Dismissing the notice must keep microtonal analysis active");
         return 0;
     }
     static constexpr auto diagramId="centweave.chord-diagram";
@@ -150,8 +196,10 @@ struct UiTests {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     }
+    enum class DiagramScenario { Resave, EditNotes, DeleteRoot };
     static int checkDiagramPlaythrough(const std::filesystem::path &base,const std::filesystem::path &output,
-                                       const std::filesystem::path &fixture,Language language,bool light) {
+                                       const std::filesystem::path &fixture,Language language,bool light,
+                                       DiagramScenario scenario) {
         std::filesystem::create_directories(output);
         auto owner=std::make_unique<AppShell>(base,output/"user-data",false);
         auto &app=*owner;
@@ -237,24 +285,110 @@ struct UiTests {
                 "Uninstall left the external editor installed");
         app.rollEditorId_.clear();
 
-        const auto reopen=[&](const std::filesystem::path &path) {
+        const auto reopen=[&](const std::filesystem::path &path,const Document &expected) {
             app.requestProjectAction(AppShell::ProjectAction::New);
             require(app.document_.patterns.front().notes.empty(),"Could not close the previous score");
             app.requestProjectAction(AppShell::ProjectAction::Open,path);
             if(app.pendingProjectPopup_)app.resolveProjectAction(AppShell::SaveChoice::Discard,{});
-            require(!app.projectAudioLoad_ && app.document_==original,"Opening the saved project changed score data");
+            require(!app.projectAudioLoad_ && app.document_==expected,"Opening the saved project changed score data");
             app.showPanel("roll",app.rollWin_.open);
             frame();frame();
         };
-        reopen(imported);
+        reopen(imported,original);
         require(!app.rollEditorActive() && app.rollGridRect_.w>0 && app.rollGridRect_.h>0,
                 "Project did not open in the piano roll without the extension");
+        auto expected=original;
+        if(scenario!=DiagramScenario::Resave) {
+            app.firstBeat_=0;
+            app.beatWidth_=160;
+            const auto midi=[&](const Note &note) {
+                return 69.+12.*std::log2(note.pitch.hz(original.referenceHz)/original.referenceHz);
+            };
+            auto &notes=expected.patterns.front().notes;
+            const auto [low,high]=std::ranges::minmax_element(notes,{},midi);
+            app.lowMidi_=float(midi(*low)-5);
+            app.highMidi_=float(midi(*high)+5);
+            app.rollSlideMode_=false;
+            const auto notePoint=[&](const Note &note,double fraction) {
+                const auto grid=app.rollGridRect_;
+                const double beat=note.start.value()+note.duration.value()*fraction;
+                return gui::Vec2{grid.x+float(beat-app.firstBeat_)*app.beatWidth_,
+                    grid.y+float(app.highMidi_-midi(note))*grid.h/(app.highMidi_-app.lowMidi_)};
+            };
+
+            const auto dragNote=[&](Note &note,int semitones,double lengthChange) {
+                const bool resize=lengthChange!=0;
+                // Keep the selected note away from the roll's auto-scroll margins.
+                app.firstBeat_=float(std::max(0.,note.start.value()-2.));
+                frame();frame();
+                const auto grid=app.rollGridRect_;
+                const float pixelsPerSemitone=grid.h/(app.highMidi_-app.lowMidi_);
+                const double start=note.start.value(),length=note.duration.value();
+                const double hitBeat=resize?start+length:start+length*.5;
+                gui::Input input;
+                input.mods=gui::ModAlt;
+                input.mouse={grid.x+float(hitBeat-app.firstBeat_)*app.beatWidth_-(resize?3.f:0.f),
+                             grid.y+float(app.highMidi_-midi(note))*pixelsPerSemitone};
+                frame(input);
+                input.buttons[0]=true;input.presses[0]=1;frame(input);
+                if(!app.dragging_ || app.selected_!=note.id || app.resizing_!=resize)
+                    throw std::runtime_error("Piano roll missed the intended note or resize handle: "+note.id);
+                input.presses[0]=0;
+                input.mouse.x+=float(lengthChange)*app.beatWidth_;
+                input.mouse.y-=float(semitones)*pixelsPerSemitone;
+                frame(input);
+                input.buttons[0]=false;input.releases[0]=1;frame(input);
+                frame();
+                const auto &edited=app.document_.patterns.front().notes;
+                const auto after=std::ranges::find(edited,note.id,&Note::id);
+                require(after!=edited.end(),"Piano roll lost an edited note");
+                if(resize)note.duration=Beat::fromDouble(length+lengthChange);
+                else {
+                    const double newHz=note.pitch.hz(original.referenceHz)*std::exp2(semitones/12.);
+                    const double actualHz=after->pitch.hz(original.referenceHz);
+                    require(std::abs(hzToCents(actualHz,newHz))<.001,"Piano roll dragged to the wrong pitch");
+                    note.pitch=after->pitch;
+                }
+                require(app.document_==expected,"Piano roll drifted timing, links, mute state or other score data");
+            };
+
+            if(scenario==DiagramScenario::DeleteRoot) {
+                const auto root=std::ranges::find(notes,"r1",&Note::id);
+                require(root!=notes.end() && root->diagramParent.empty() &&
+                        std::ranges::find(notes,root->id,&Note::diagramParent)!=notes.end(),
+                        "Expected a root with descendants");
+                app.firstBeat_=float(std::max(0.,root->start.value()-2.));
+                frame();frame();
+                const auto at=notePoint(*root,.5);
+                click(at);
+                require(app.selected_==root->id && app.effectiveNoteSelection().size()==1,
+                        "Piano roll did not select just the root");
+                gui::Input erase;
+                erase.mouse=at;
+                erase.keys.push_back({gui::Key::Delete,gui::ModNone,false});
+                frame(erase);frame();
+                notes.erase(root);
+                require(app.document_==expected,"Deleting the root changed one or more surviving notes");
+            } else {
+                const auto nested=std::ranges::find(notes,"r0.0.0",&Note::id);
+                const auto later=std::ranges::find(notes,"r3.0.0.0",&Note::id);
+                const auto muted=std::ranges::find(notes,true,&Note::muted);
+                require(nested!=notes.end() && later!=notes.end() && muted!=notes.end(),
+                        "Expected the demo's nested and muted notes");
+                dragNote(*nested,1,0);
+                dragNote(*nested,0,.25);
+                dragNote(*later,-1,0);
+                dragNote(*muted,0,-.25);
+            }
+            require(app.hasUnsavedChanges() && !app.extensions_->hasRollEditor(diagramId),
+                    "Expected piano roll edits without the editor installed");
+        }
         app.saveTo(rollSaved);
-        require(loadProject(rollSaved)==original,"Saving from the piano roll dropped score data");
+        require(loadProject(rollSaved)==expected,"Saving from the piano roll dropped score data");
         installDiagram(app,base);
         for(int i=0;i<20 && !app.extensions_->hasRollEditor(diagramId);++i)frame();
         require(app.extensions_->hasRollEditor(diagramId),"Reinstalled editor did not activate");
-        reopen(rollSaved);
+        reopen(rollSaved,expected);
         const auto rollWindow=app.rollWin_.rect;
         click({rollWindow.right()-19,rollWindow.y+gui::windowTitle::frame+gui::windowTitle::height+16});
         click(find("Chord diagram"));
@@ -289,6 +423,16 @@ struct UiTests {
                std::abs(cmd.rect.cy()-(grid.y-14.5f))<.1f)
                 result["handles"].push_back(xBeat(cmd.rect.cx()));
         }
+        if(scenario==DiagramScenario::DeleteRoot) {
+            for(const auto &note:pattern.notes) {
+                if(note.diagramParent!="r1")continue;
+                const auto marked=std::ranges::any_of(result.at("roots"),[&](const auto &point) {
+                    return std::abs(point.at(0).template get<double>()-note.start.value())*app.beatWidth_<9 &&
+                        std::abs(hzToCents(point.at(1).template get<double>(),note.pitch.hz(document.referenceHz)))<.005;
+                });
+                require(marked,"A child whose parent was deleted should render as its own branch");
+            }
+        }
         const auto plan=compilePlayback(document,48000.);
         for(const auto &event:plan.events)if(!event.expression && !event.pitch)
             result["events"].push_back({event.frame,event.id,event.hz,event.on});
@@ -318,8 +462,28 @@ struct UiTests {
             app.stop();
         }
         std::ofstream(output/"observed.json")<<result.dump(1);
+        if(scenario==DiagramScenario::DeleteRoot) {
+            auto &notes=expected.patterns.front().notes;
+            const auto child=std::ranges::find(notes,"r1.0",&Note::id);
+            require(child!=notes.end() && child->diagramParent=="r1","Expected a surviving child of the deleted root");
+            const double end=child->start.value()+child->duration.value();
+            const float y=grid.y+float((app.highMidi_-pitch(*child))/(app.highMidi_-app.lowMidi_))*grid.h;
+            gui::Input drag;
+            drag.mods=gui::ModAlt;
+            drag.mouse={grid.x+float(end-app.firstBeat_)*app.beatWidth_-3.f,y};
+            frame(drag);
+            drag.buttons[0]=true;drag.presses[0]=1;frame(drag);
+            drag.presses[0]=0;drag.mouse.x-=app.beatWidth_*.25f;frame(drag);
+            drag.buttons[0]=false;drag.releases[0]=1;frame(drag);
+            frame();frame();
+            child->duration=Beat::fromDouble(child->duration.value()-.25);
+            require(app.document_==expected,"Could not resize the surviving child without changing its descendants");
+            const auto edited=output/"after-child-edit.cwv";
+            app.saveTo(edited);
+            require(loadProject(edited)==expected,"Saving the surviving child's edit changed score data");
+        }
         std::cout<<"PASS diagram uninstall, piano roll save, reinstall, reopen and playback: "
-                 <<pattern.notes.size()<<" notes\n";
+                 <<app.document_.patterns.front().notes.size()<<" notes\n";
         return 0;
     }
     static int checkTuningWorkshop(const std::filesystem::path &base,const std::filesystem::path &output,
@@ -456,6 +620,53 @@ struct UiTests {
         click(tuningField);
         gui::Input historyHover;
         const auto historicalLabel=[&](const char *key){return bilingualLabel(key,l(key));};
+        const auto hasTextFragment=[&](std::string_view fragment) {
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Text &&
+                   std::string_view(list->textData()).substr(cmd.offset,cmd.count).find(fragment)!=std::string_view::npos)
+                    return true;
+            return false;
+        };
+        const auto moreScalePresets=[&] {
+            const auto layers=gui.drawOrder();
+            for (auto layer=layers.rbegin();layer!=layers.rend();++layer)
+                for (const auto &cmd:(*layer)->commands())
+                    if (cmd.type==gui::DrawCmd::Text &&
+                        std::string_view((*layer)->textData()).substr(cmd.offset,cmd.count)==l("More"))
+                        return gui::Vec2{cmd.rect.cx(),cmd.rect.cy()};
+            throw std::runtime_error("Missing More scale presets group");
+        };
+        const auto checkCollapsedPresets=[&] {
+            moreScalePresets();
+            require(!hasTextFragment("Wagogo") && !hasTextFragment("Werckmeister") &&
+                    !hasTextFragment(historicalLabel("Just intonation (5-limit)")) &&
+                    !hasTextFragment(l("Build scale...")),
+                    "Legacy tuning presets were visible before expanding the group");
+        };
+        const auto checkGridAbout=[&] {
+            findText(l("About the tuning system"));
+            findText(l("Theory references · Xenharmonic Wiki"));
+            findText(l("Adaptive just intonation"));
+            findText(l("Gallery of 12-tone just intonation scales"));
+            require(hasTextFragment("2/1") && hasTextFragment("3/1"),
+                    "The tuning explanation must show the default and a non-octave period");
+            require(hasTextFragment("81/16") && hasTextFragment("5/1") &&
+                    hasTextFragment("81/80") && hasTextFragment("21.506"),
+                    "The grid explanation must show both interval paths and their pitch difference");
+        };
+        const auto expandMorePresets=[&] {
+            click(moreScalePresets());
+            checkGridAbout();
+            click(findText(l("OK")));
+            require(!hasTextFragment(l("About the tuning system")),
+                    "Dismissing the notice did not return to the legacy options");
+        };
+        checkCollapsedPresets();
+        expandMorePresets();
+        findText(historicalLabel("Equal temperament"));
+        findText(historicalLabel("Just intonation (5-limit)"),true);
+        findText(l("Build scale..."));
+        findText(historicalLabel("Wagogo pentatonic (manual example)"),true);
         auto previous=findText(historicalLabel("12-EDO"));
         for(const auto *key:{"Pythagorean (Eb-G# fifth chain)","Salinas (third-comma meantone, Eb-G#)",
                              "Werckmeister IV","Kellner (Bach-inspired, 1975)"}) {
@@ -463,9 +674,16 @@ struct UiTests {
             require(row.y>previous.y,"Standalone historical tunings must follow 12-EDO");
             previous=row;
         }
-        const auto well=findText(l("Well Temperament"));
-        require(well.y>previous.y,"Historical groups must follow the standalone tunings");
         gui::Input scrollHistory;
+        const auto scrollToHistoricalGroups=[&] {
+            scrollHistory.mouse=findText(historicalLabel("Equal temperament"));
+            scrollHistory.wheel.y=-2;
+            frame(scrollHistory);scrollHistory.wheel.y=0;frame(scrollHistory);
+        };
+        scrollToHistoricalGroups();
+        const auto well=findText(l("Well Temperament"));
+        require(well.y>findText(historicalLabel("Kellner (Bach-inspired, 1975)"),true).y,
+                "Historical groups must follow the standalone tunings");
         scrollHistory.mouse=well;scrollHistory.wheel.y=-4;
         frame(scrollHistory);scrollHistory.wheel.y=0;frame(scrollHistory);
         auto meantone=findText(l("Meantone Temperaments"));
@@ -475,6 +693,8 @@ struct UiTests {
         require(app.document_.tuning.name=="Kellner (Bach-inspired, 1975)",
                 "Could not apply a standalone historical tuning directly");
         click(tuningField);
+        expandMorePresets();
+        scrollToHistoricalGroups();
         click(findText(l("Well Temperament")));
         scrollHistory.mouse=findText(l("Well Temperament"));scrollHistory.wheel.y=-4;
         frame(scrollHistory);scrollHistory.wheel.y=0;frame(scrollHistory);
@@ -484,14 +704,19 @@ struct UiTests {
         click(findText("Young II"));
         require(app.document_.tuning.name=="Young II","The historical submenu did not select Young II");
         click(findText(l("About tuning tools")));
-        findText("Scale Workshop");
+        checkGridAbout();
         shot("tuning-about.png");
+        historyHover.mouse=findText(l("Tuning tools and references"));
+        frame(historyHover);frame(historyHover);
+        findText("Scale Workshop");
         historyHover.mouse=findText(l("Historical tuning sources"));
         frame(historyHover);frame(historyHover);
         findText(l("Historical temperaments - Xen Wiki"));
         findText(l("Original publications"));
         shot("historical-tuning-sources.png");
         gui.closeAllPopups();frame();frame();
+        click(tuningField);
+        expandMorePresets();
         click(findText(l("Build scale...")));
         shot("tuning-builder.png");
         click(findText(l("Use scale")));
@@ -565,6 +790,19 @@ struct UiTests {
         Marker marker{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=PatternPitchGrid{}};
         app.markerDraft_=AppShell::MarkerDraft{std::move(marker)};
         frame();frame();frame();
+        auto markerField=findText(l("Scale"));markerField.x+=200;
+        click(markerField);
+        checkCollapsedPresets();
+        findText(historicalLabel("Custom scale"));
+        shot("marker-presets-collapsed.png");
+        expandMorePresets();
+        findText(historicalLabel("Equal temperament"));
+        findText(historicalLabel("Just intonation (5-limit)"),true);
+        findText(l("Build scale..."));
+        shot("marker-presets-expanded.png");
+        click(findText(historicalLabel("Wagogo pentatonic (manual example)"),true));
+        require(app.markerDraft_->value.scaleGrid->scale.name=="Wagogo pentatonic (manual example)",
+                "Could not choose the JI preset from the expanded Add Scale menu");
         require(!app.markerDraft_->value.equalRows,"A new marker should start with proportional rows");
         app.markerDraft_->scopeChannel=app.document_.channels.front().id;
         frame();frame();
@@ -578,7 +816,7 @@ struct UiTests {
         click(findText(l("Equal scale rows")));
         require(app.markerDraft_->value.equalRows,"The scale marker did not enable equal rows");
         click(findText(l("About tuning tools")));
-        findText("Scale Workshop");
+        checkGridAbout();
         shot("marker-about.png");
         gui.closeAllPopups();frame();frame();
         click(findText(l("Import tuning file...")));
@@ -989,22 +1227,93 @@ struct UiTests {
         const auto extText=[&](const char *key){return app.extensions_->localized(diagramId,key);};
         const auto roll=app.rollWin_.rect;
         const gui::Vec2 more{roll.right()-19,roll.y+gui::windowTitle::frame+gui::windowTitle::height+16};
+        app.document_.pitchSnap=false;
+        app.document_.edo=17;
+        app.document_.timeSnap=true;
         click(more);
         click(findText(extText("Chord diagram")));
         require(app.rollEditorActive(),"The roll menu did not switch to the chord diagram");
-        app.document_.pitchSnap=false;
+        require(app.rollPitchSnap() && !app.document_.pitchSnap && app.document_.timeSnap,
+                "Entering the diagram must enable only its own 12-EDO pitch snap");
         app.firstBeat_=0;
         app.lowMidi_=48;
         app.highMidi_=77;
         frame();frame();
         const auto diagram=app.rollGridRect_;
         require(diagram.w>250 && diagram.h>100,"The chord diagram editor did not render");
-        const gui::Vec2 insertion{diagram.x+app.beatWidth_+25,diagram.y+diagram.h*.69f};
+        const auto diagramWheel=[&](float delta,unsigned modifiers=gui::ModNone) {
+            gui::Input input;
+            input.mouse={diagram.cx(),diagram.cy()};input.mods=modifiers;input.wheel.y=delta;
+            frame(input);
+        };
+        const float originalWidth=app.beatWidth_,originalLow=app.lowMidi_,originalHigh=app.highMidi_;
+        diagramWheel(1.f);
+        require(app.lowMidi_==originalLow+3.f && app.highMidi_==originalHigh+3.f &&
+                app.beatWidth_==originalWidth && app.firstBeat_==0.f,
+                "Plain wheel must scroll the diagram vertically without changing zoom");
+        diagramWheel(-1.f);
+        require(app.lowMidi_==originalLow && app.highMidi_==originalHigh,"Reverse wheel did not scroll back");
+        diagramWheel(-1.f,gui::ModShift);
+        require(app.firstBeat_>0.f && app.beatWidth_==originalWidth && app.lowMidi_==originalLow,
+                "Shift-wheel must use the host's horizontal scroll");
+        diagramWheel(1.f,gui::ModCtrl);
+        require(app.beatWidth_>originalWidth && app.lowMidi_==originalLow && app.highMidi_==originalHigh,
+                "Ctrl-wheel must use the host's horizontal zoom");
+        const float zoomedWidth=app.beatWidth_;
+        diagramWheel(1.f,gui::ModAlt);
+        require(app.highMidi_-app.lowMidi_<originalHigh-originalLow && app.beatWidth_==zoomedWidth,
+                "Alt-wheel must use the host's vertical zoom");
+        app.firstBeat_=0;app.beatWidth_=originalWidth;app.lowMidi_=originalLow;app.highMidi_=originalHigh;
+
+        const auto movePointer=[&](int button,gui::Vec2 start,gui::Vec2 delta,unsigned modifiers=gui::ModNone) {
+            gui::Input input;
+            input.mouse=start;input.mods=modifiers;frame(input);
+            input.buttons[button]=true;input.presses[button]=1;frame(input);
+            input.presses[button]=0;input.mouse={start.x+delta.x,start.y+delta.y};frame(input);
+            input.buttons[button]=false;input.releases[button]=1;frame(input);
+        };
+        movePointer(0,{diagram.cx(),diagram.cy()},{-75.f,36.f});
+        require(app.firstBeat_==0.f && app.lowMidi_==originalLow &&
+                app.document_.patterns.front().notes.empty(),"A left drag in empty space must not pan or create a note");
+        movePointer(2,{diagram.cx(),diagram.y-14.f},{48.f,0.f});
+        require(app.beatWidth_>originalWidth && app.lowMidi_==originalLow && app.seekBeat_==0.,
+                "Middle-drag on the ruler must zoom time without seeking");
+        app.firstBeat_=0;app.beatWidth_=originalWidth;
+        const gui::Vec2 insertion{diagram.x+app.beatWidth_+25,diagram.y+diagram.h*.683f};
+        click(insertion);
+        require(app.document_.patterns.front().notes.size()==1,"Snapped insertion did not create a note");
+        const auto snapped=app.document_.patterns.front().notes.front().pitch.hz(app.document_.referenceHz);
+        const double rawMidi=app.highMidi_-(insertion.y-diagram.y)*(app.highMidi_-app.lowMidi_)/diagram.h;
+        require(std::abs(hzToCents(snapped,standardHz(int(std::round(rawMidi)))))<1e-5 &&
+                std::abs(hzToCents(snapped,tuningSnap(snapped,app.document_)))>1.,
+                "Diagram snapping must use 12-EDO even over a 17-EDO project");
+        const auto notesBeforePan=app.document_.patterns.front().notes;
+        const auto &created=notesBeforePan.front();
+        const auto pitch=69.+12.*std::log2(snapped/app.document_.referenceHz);
+        const gui::Vec2 onNote{diagram.x+float(created.start.value()+.5)*originalWidth,
+            diagram.y+float((originalHigh-pitch)/(originalHigh-originalLow))*diagram.h};
+        movePointer(2,onNote,{-48.f,54.f});
+        require(app.firstBeat_>0.f && app.lowMidi_>originalLow &&
+                app.beatWidth_==originalWidth &&
+                std::abs(app.highMidi_-app.lowMidi_-(originalHigh-originalLow))<1e-4f &&
+                app.document_.patterns.front().notes==notesBeforePan && !gui.popupOpen(),
+                "Middle-drag over a note must pan both axes without editing the score");
+        app.rollPanSpeed_={};
+        app.firstBeat_=0;app.lowMidi_=originalLow;app.highMidi_=originalHigh;
+        app.restoreHistory(false);
+        require(app.document_.patterns.front().notes.empty(),"Could not undo the snapped test note");
+        click(more);click(findText(extText("Chord diagram")));
+        require(!app.rollEditorActive() && !app.rollPitchSnap(),"Diagram snapping changed the native roll setting");
+        click(more);click(findText(extText("Chord diagram")));
+        require(app.rollEditorActive() && app.rollPitchSnap(),"Re-entering the diagram must restore 12-EDO snapping");
+        click(findText(l("Pitch snap")));
         click(insertion);
         auto &diagramNotes=app.document_.patterns.front().notes;
         require(diagramNotes.size()==1,"Clicking empty space did not add a root note");
         const auto root=diagramNotes.front();
         const double rootHz=root.pitch.hz(app.document_.referenceHz);
+        require(std::abs(69.+12.*std::log2(rootHz/app.document_.referenceHz)-rawMidi)<1e-5 &&
+                std::abs(hzToCents(rootHz,snapped))>1.,"Free insertion used the tuning grid");
         const auto notePoint=[&](const Note &note,double fraction) {
             const auto pitch=69.+12.*std::log2(note.pitch.hz(app.document_.referenceHz)/app.document_.referenceHz);
             return gui::Vec2{diagram.x+float((note.start.value()+fraction*note.duration.value()-app.firstBeat_)*app.beatWidth_),
@@ -1036,6 +1345,7 @@ struct UiTests {
         click(notePoint(root,.45));
         require(!gui.popupOpen() && app.selected_==root.id,
                 "Left click must select without opening chord diagram settings");
+        std::cout<<"PASS chord diagram wheel, CWV zoom modifiers, middle-drag and left-click input\n";
         extendThird(root);
         require(diagramNotes.size()==2 && diagramNotes.back().diagramParent==root.id &&
                 std::abs(diagramNotes.back().pitch.hz(app.document_.referenceHz)/rootHz-1.25)<1e-10,
@@ -1044,7 +1354,6 @@ struct UiTests {
         drag.mouse=notePoint(root,.45);frame(drag);
         drag.buttons[0]=true;drag.presses[0]=1;frame(drag);
         drag.presses[0]=0;
-        drag.mouse.x+=app.beatWidth_;
         drag.mouse.y-=24;frame(drag);
         drag.buttons[0]=false;drag.releases[0]=1;frame(drag);frame();
         require(diagramNotes.front().start==root.start &&
@@ -1089,9 +1398,16 @@ struct UiTests {
         const double groupedPitch=hz(diagramNotes[0])/hz(beforeDrag[0]);
         require(groupedPitch<.995,"A left drag must change the selected notes' pitch");
         for(std::size_t i=0;i<4;++i)
-            require(diagramNotes[i].start==beforeDrag[i].start && diagramNotes[i].duration==beforeDrag[i].duration &&
+            require(closeEnough(diagramNotes[i].start.value(),beforeDrag[i].start.value()+.25) && diagramNotes[i].duration==beforeDrag[i].duration &&
                     std::abs(hz(diagramNotes[i])/hz(beforeDrag[i])-groupedPitch)<1e-10,
-                    "Left body drag must keep group timing and transpose the selected branches together");
+                    "Diagonal drag must move and transpose the selected branches together");
+        beforeDrag=diagramNotes;
+        dragLine(beforeDrag[0],.45,-.25,0);
+        for(std::size_t i=0;i<4;++i) {
+            auto expected=beforeDrag[i];
+            expected.start=Beat::fromDouble(expected.start.value()-.25);
+            require(diagramNotes[i]==expected,"Horizontal drag must change only the selected branches' onsets");
+        }
         diagramClick(notePoint(diagramNotes[2],.45),0,gui::ModShift);
         require(app.noteSelection_.size()==1 && app.noteSelection_.contains(diagramNotes[0].id),
                 "Shift-click must allow deselecting one of several notes");
@@ -1145,7 +1461,7 @@ struct UiTests {
         dragLine(beforeDrag[0],.96,.25,0);
         require(diagramNotes[2]==beforeDrag[2] && diagramNotes[3]==beforeDrag[3],"Disabling ripple still moved later roots");
         beforeDrag=diagramNotes;
-        dragLine(beforeDrag[0],.5,.5,20.f,gui::ModAlt | gui::ModShift);
+        dragLine(beforeDrag[0],.5,0.,20.f,gui::ModAlt | gui::ModShift);
         const double transposition=hz(diagramNotes[0])/hz(beforeDrag[0]);
         require(transposition<.99,"Shift body drag did not transpose the source root");
         for(std::size_t i=0;i<4;++i)
@@ -1158,7 +1474,7 @@ struct UiTests {
         require(diagramNotes.size()==5 && diagramNotes[4].diagramParent==diagramNotes[1].id,
                 "The child note did not acquire its own child");
         beforeDrag=diagramNotes;
-        dragLine(beforeDrag[1],.5,.25,-18.f);
+        dragLine(beforeDrag[1],.5,0.,-18.f);
         require(diagramNotes[1].start==beforeDrag[1].start && diagramNotes[1].duration==beforeDrag[1].duration &&
                 hz(diagramNotes[1])>hz(beforeDrag[1]) && diagramNotes[0]==beforeDrag[0] &&
                 diagramNotes[4].start==beforeDrag[4].start && diagramNotes[4].duration==beforeDrag[4].duration &&
@@ -1194,6 +1510,8 @@ struct UiTests {
         require(gui.isWindowFront("extension:centweave.chord-diagram:about"),"The roll menu did not open chord diagram attribution");
         findText(extText("Shasavistic chord diagrams by LΛMPLIGHT."));
         findText(extText("Nafchanaphata repository"));
+        findText(extText("JI-DAW by Elisamin123456 and contributors"));
+        findText(extText("JI-DAW Noncommercial Fan Community Source License 1.0"));
         click(more);
         click(findText(extText("Chord diagram")));
         require(!app.rollEditorActive() && app.document_.patterns.front().notes==storedDiagramNotes,
@@ -1336,7 +1654,7 @@ struct UiTests {
         diagramKey(gui::Key::Escape);
         std::cout<<"PASS chord diagram compound pitch marks and cents fallback\n";
 
-        click(findText(extText("Diagram guides")));
+        click(findText(extText("Guides and labels")));
         click(findText(extText("Follow project tuning")));
         findText(extText("Reference frequency (Hz)"));
         gui::Input typeGuide;
@@ -1385,7 +1703,8 @@ struct UiTests {
             }
             if(cmd.type!=gui::DrawCmd::Line)continue;
             octaveLink|=cmd.c0==gui::rgba(170,170,170) && std::abs(cmd.p0-dashPoint.x)<.05f &&
-                        cmd.p0==cmd.p2 && std::abs(cmd.p1-baseY)<.05f && std::abs(cmd.p3-dashPoint.y)<.05f;
+                        cmd.p0==cmd.p2 && std::abs(cmd.p1-(baseY+1.25))<.05f &&
+                        std::abs(cmd.p3-(dashPoint.y-1.5f))<.05f;
             pitchDash|=cmd.c0==gui::rgba(255,255,255) && std::abs(cmd.p1-dashPoint.y)<.05f &&
                        cmd.p1==cmd.p3 && std::abs(cmd.p2-cmd.p0-app.beatWidth_*10.f/48.f)<.05f &&
                        cmd.p0<dashPoint.x && cmd.p2>dashPoint.x;
@@ -1456,6 +1775,219 @@ struct UiTests {
         std::cout<<"PASS chord diagram canvas and interval glyphs\n";
         std::cout<<"PASS chord diagram right-click settings, multi-selection, SONG/PAT seek and Space transport\n";
 
+        exampleNotes.clear();
+        app.firstBeat_=0;app.lowMidi_=48;app.highMidi_=84;
+        const auto jiRoot=addExample(2.,2.,320.);
+        exampleNotes.front().noteColor=10;
+        frame();frame();
+        const auto openJi=[&](const std::string &id) {
+            openIntervalMark(id);
+            click(findText(extText("JI ratios and chords")));
+            findText(extText("Frequency ratio"));
+        };
+        const auto enterRatio=[&](const char *value) {
+            auto field=findText(extText("Frequency ratio"));field.x+=130.f;
+            click(field);diagramKey(gui::Key::A,gui::ModCtrl);
+            gui::Input input;input.text=value;frame(input);frame();
+        };
+        openJi(jiRoot);
+        enterRatio("1/0");
+        findText(extText("Enter a positive fraction (e.g. 19/16)."));
+        click(findText(extText("Add ratio child")));
+        require(exampleNotes.size()==1 && gui.popupOpen(),"An invalid ratio must leave the score and editor intact");
+        enterRatio("38/32");
+        click(findText(extText("Add ratio child")));
+        require(exampleNotes.size()==2 && exampleNotes.back().diagramParent==jiRoot &&
+                exampleNotes.back().diagramRatio=="19/16" && closeEnough(hz(exampleNotes.back()),380.) &&
+                exampleNotes.back().noteColor==10,"JI child lost its reduced ratio, sound frequency or color");
+        const auto middleId=exampleNotes.back().id;
+        openJi(middleId);enterRatio("23/19");
+        click(findText(extText("Add ratio child")));
+        require(exampleNotes.size()==3 && exampleNotes.back().diagramParent==middleId &&
+                closeEnough(hz(exampleNotes.back()),460.),"Nested JI child was not tuned from its parent");
+        const auto topId=exampleNotes.back().id;
+        bool has23Band=false;
+        for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+            has23Band|=cmd.type==gui::DrawCmd::Line && cmd.c0==gui::rgba(93,155,255) &&
+                       cmd.p4==9.f && cmd.p0==cmd.p2;
+        require(has23Band,"The 23-limit interval did not draw its JI-DAW line");
+        openJi(middleId);enterRatio("5/4");click(findText(extText("Invert")));
+        click(findText(extText("Move by ratio")));
+        require(exampleNotes.size()==4,"Moving by a fraction did not create a reference");
+        const auto &anchor=exampleNotes.back();
+        require(anchor.muted && anchor.diagramParent==jiRoot && anchor.diagramRatio=="19/16" &&
+                closeEnough(hz(anchor),380.) && exampleNotes[1].id==middleId && !exampleNotes[1].muted &&
+                exampleNotes[1].diagramParent==anchor.id && exampleNotes[1].diagramRatio=="4/5" &&
+                closeEnough(hz(exampleNotes[1]),304.) && exampleNotes[2].id==topId &&
+                exampleNotes[2].diagramParent==anchor.id && closeEnough(hz(exampleNotes[2]),460.),
+                "Ratio movement must keep a silent reference, the sounding note and the existing branches");
+        const auto beforeChord=exampleNotes;
+        openJi(jiRoot);click(findText(extText("Chords")));click(findText("4:5:6"));
+        require(exampleNotes.size()==6 && exampleNotes[4].diagramRatio=="5/4" && closeEnough(hz(exampleNotes[4]),400.) &&
+                exampleNotes[5].diagramRatio=="3/2" && closeEnough(hz(exampleNotes[5]),480.),
+                "One-click 4:5:6 did not produce both exact voices");
+        const auto withChord=exampleNotes;
+        openJi(jiRoot);click(findText(extText("Chords")));click(findText("4:5:6"));
+        findText(extText("These notes already exist."));diagramKey(gui::Key::Escape);
+        pressUndoShortcut(gui::ModCtrl);
+        require(app.document_.patterns.front().notes==beforeChord,"One undo must remove the entire chord");
+        pressUndoShortcut(gui::ModCtrl|gui::ModShift);
+        require(app.document_.patterns.front().notes==withChord,"Redo did not restore the full JI chord");
+        const auto jiFile=output/"ji-ratios.cwv";
+        saveProject(app.document_,jiFile);
+        require(loadProject(jiFile).patterns.front().notes==withChord,"CWV round-trip lost ratios, mute or branches");
+        shot("ji-daw-ratios.png");
+        std::cout<<"PASS JI-DAW 12-EDO snap, free pitch, custom ratios, nested links, silent reference, chord undo and save/reopen\n";
+
+        {
+            app.firstBeat_=0;app.beatWidth_=112;app.lowMidi_=38;app.highMidi_=70;app.flatNames_=false;
+            app.document_.timeSnap=true;
+            app.resetTimeGrid();
+            app.document_.patterns.front().notes.clear();
+            auto &notes=app.document_.patterns.front().notes;
+            Note bass{newId(),Beat::fromDouble(2.125),Beat(2),{PitchBinding::AbsoluteHz,110.},.75,app.document_.channels.front().id};
+            bass.muted=true;
+            Note child=bass;
+            child.id=newId();child.muted=false;child.pitch={PitchBinding::AbsoluteHz,110.*13/7};
+            child.diagramRatio="13/7";child.diagramParent=bass.id;
+            notes={bass,child};
+            frame();frame();
+            click(findText(extText("Guides and labels")));
+            click(findText(extText("12-EDO pitch ± cents")));
+            diagramKey(gui::Key::Escape);
+            findText("G#3-28.30c · 13/7 (1071.70c)");
+            findText("A2");
+            int dashes=0;
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Line && cmd.c0==gui::rgba(181,181,0) && cmd.p4==9.f)++dashes;
+            require(dashes>4,"The 13/7 connection to its silent reference must be a dashed curve");
+            shot("diagram-pitch-labels.png");
+
+            dragLine(child,.985,.72,0,gui::ModNone);
+            auto updated=app.document_.patterns.front().notes[1];
+            require(updated.start==child.start && updated.duration==Beat(3) && updated.pitch==child.pitch,
+                    "Quarter-note resizing must snap the duration at an off-grid onset");
+            app.snapDivision_=16;
+            dragLine(updated,.985,-.38,0,gui::ModNone);
+            updated=app.document_.patterns.front().notes[1];
+            require(updated.start==child.start && closeEnough(updated.duration.value(),2.5),
+                    "A 1/16 tail drag must use the selected time value");
+            dragLine(updated,.015,.27,0,gui::ModNone);
+            updated=app.document_.patterns.front().notes[1];
+            require(closeEnough(updated.start.value(),2.375) && closeEnough(endBeat(updated),4.625) &&
+                    updated.diagramParent==bass.id && updated.pitch==child.pitch,"A 1/16 head drag must keep the far end anchored");
+            dragLine(updated,.985,.137,0,gui::ModAlt);
+            require(closeEnough(app.document_.patterns.front().notes[1].duration.value(),updated.duration.value()+.137),
+                    "Alt must bypass the duration grid");
+            app.resetTimeGrid();
+            if(!app.rollPitchSnap())click(findText(l("Pitch snap")));
+            const auto beforeTuning=app.document_.patterns.front().notes;
+
+            const auto tuningFile=output/"diagram-a-minor.jituning";
+            app.fileChooser_=[&](FileDialogKind kind)->std::optional<std::filesystem::path>{
+                require(kind==FileDialogKind::ExtensionPresetSave || kind==FileDialogKind::ExtensionPresetOpen,
+                        "Incorrect tuning file dialog");return tuningFile;
+            };
+            const auto choose=[&](const char *title,const char *item){
+                auto field=findText(extText(title));field.y+=21;click(field);
+                require(gui.popupOpen(),"The tuning field did not open its selector");
+                std::optional<gui::Vec2> option;
+                for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                    if(cmd.type==gui::DrawCmd::Text && std::string_view(list->textData()).substr(cmd.offset,cmd.count)==extText(item))
+                        option=gui::Vec2{cmd.rect.cx(),cmd.rect.cy()};
+                require(option.has_value(),"Missing tuning menu option");click(*option);
+                require(!gui.popupOpen(),"The tuning menu option did not close its selector");
+            };
+            click(findText(extText("Tuning settings")));
+            choose("Tonic","A");choose("Tuning system","Fixed modes");choose("Mode","Minor (natural and melodic)");
+            const auto previewHeading=findText(extText("Scale degrees"));
+            require(previewHeading.x>findText(extText("Tuning system")).x &&
+                    previewHeading.y>findText(extText("Tonic")).y,"The tuning preview lost its place beside the form");
+            shot("diagram-a-minor-tuning.png");
+            for(const auto &pair:std::array<std::pair<const char*,const char*>,9>{{
+                    {"A","1/1"},{"B","9/8"},{"C","6/5"},{"D","4/3"},{"E","3/2"},
+                    {"F","8/5"},{"F#","5/3"},{"G","9/5"},{"G#","15/8"}}}) {
+                const auto ratio=findText(pair.second);
+                gui::Rect cell;
+                for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                    if(cmd.type==gui::DrawCmd::RoundFill && cmd.rect.h>=21 && cmd.rect.h<=34 &&
+                       cmd.c0==gui.theme().field &&
+                       cmd.rect.contains(ratio))cell=cmd.rect;
+                bool matched=false;
+                for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands()) {
+                    if(cmd.type==gui::DrawCmd::Text && cell.contains({cmd.rect.cx(),cmd.rect.cy()}) &&
+                       std::string_view(list->textData()).substr(cmd.offset,cmd.count)==pair.first)matched=true;
+                }
+                if(!matched)throw std::runtime_error(std::string("A minor preview cell mismatch: ")+pair.first+" "+pair.second);
+            }
+            const auto tuningContent=[&] {
+                for(const auto *list:gui.drawOrder()) {
+                    const bool preview=std::ranges::any_of(list->commands(),[&](const auto &cmd){
+                        return cmd.type==gui::DrawCmd::Text &&
+                               std::string_view(list->textData()).substr(cmd.offset,cmd.count)==extText("Scale degrees");
+                    });
+                    if(preview)for(const auto &cmd:list->commands())
+                        if(cmd.type==gui::DrawCmd::RoundFill && cmd.c0==gui.theme().field && cmd.rect.h>50)
+                            return cmd.clip;
+                }
+                throw std::runtime_error("Missing tuning preview");
+            };
+            const auto full=tuningContent();
+            gui::Input resize;
+            resize.mouse={full.right()-2,full.bottom()-2};frame(resize);
+            resize.buttons[0]=true;resize.presses[0]=1;frame(resize);
+            resize.presses[0]=0;resize.mouse.x-=230;resize.mouse.y-=95;frame(resize);
+            resize.buttons[0]=false;resize.releases[0]=1;frame(resize);frame();
+            const auto compact=tuningContent();
+            require(compact.w<full.w-80 && compact.h<full.h-5,"Resizing did not exercise the compact tuning layout");
+            for(const auto *ratio:{"1/1","9/8","6/5","4/3","3/2","8/5","5/3","9/5","15/8"})
+                require(compact.contains(findText(ratio)),"A degree disappeared at the minimum window size");
+            require(findText("15/8").y<findText(extText("Fit new ratio intervals to this tuning")).y,
+                    "Degree preview overlaps the options at the minimum size");
+            shot("diagram-a-minor-compact.png");
+            require(app.document_.extensionSettings.empty(),"Previewing a tuning should leave the project unchanged");
+            click(findText(extText("Period and reference")));
+            require(gui.popupOpen(),"The advanced tuning controls did not open");
+            findText(extText("Period (cents)"));findText(extText("Reference Hz (0 = auto)"));
+            gui::Input escape;escape.keys.push_back({gui::Key::Escape,0,false});frame(escape);frame();
+            require(!gui.popupOpen(),"The reference settings did not close");
+            click(findText(extText("Export")));
+            const auto exported=nlohmann::json::parse(std::ifstream(tuningFile));
+            require(exported.at("system")=="preset" && exported.at("mode")=="aeolian" && exported.at("tonic")==9,
+                    "JI-DAW export lost the selected tonic or mode");
+            click(findText(extText("Apply")));
+            require(app.document_.patterns.front().notes==beforeTuning && app.document_.extensionSettings.size()==1 &&
+                    nlohmann::json::parse(app.document_.extensionSettings.front().second)==exported,
+                    "Applying the diagram tuning changed existing notes or lost the tuning");
+            const auto tunedProject=output/"diagram-tuning-roundtrip.cwv";
+            saveProject(app.document_,tunedProject);
+            require(loadProject(tunedProject)==app.document_,"The tuning or the note graph was lost on CWV reopen");
+            Note probe=bass;
+            probe.start=Beat(7);probe.pitch={PitchBinding::AbsoluteHz,185.};
+            click(notePoint(probe,0));
+            require(app.document_.patterns.front().notes.size()==3 &&
+                    std::abs(hz(app.document_.patterns.front().notes.back())-110.*5/3)<1e-7,
+                    "The added note did not snap to F# at 5/3 of A2");
+            probe=app.document_.patterns.front().notes.back();
+            const auto expectedY=notePoint(probe,.5).y;
+            auto next=probe;next.pitch={PitchBinding::AbsoluteHz,197.};
+            dragLine(probe,.5,0,notePoint(next,.5).y-expectedY,gui::ModNone);
+            require(std::abs(hz(app.document_.patterns.front().notes.back())-198.)<1e-7,
+                    "Dragging a tuned note did not use the selected A minor seventh");
+            click(findText(extText("Tuning settings")));
+            choose("Tuning system","Equal divisions");
+            click(findText(extText("Apply")));
+            click(findText(extText("Tuning settings")));
+            click(findText(extText("Import")));
+            findText(extText("Tuning imported"));
+            require(nlohmann::json::parse(app.document_.extensionSettings.front().second)==exported,
+                    "Import did not restore the .jituning definition");
+            click(findText(extText("Set as default")));findText(extText("Default tuning saved"));
+            choose("Tonic","C");choose("Tuning system","Equal divisions");
+            click(findText(extText("Set as default")));click(findText(extText("Apply")));
+            app.fileChooser_={};
+            std::cout<<"PASS diagram 13/7 ghost curve and signed labels, off-grid 1/4 and 1/16 resizing, A-minor nine-note preview, snap, import/export and CWV reopen\n";
+        }
         click(more);
         click(findText(extText("Chord diagram")));
         app.document_=afterShortening;
@@ -1467,15 +1999,315 @@ struct UiTests {
         settings={35,60,1230,720};
         frame();frame();
         const auto licenseText=findText(l("License"));
-        bool boundedLicense=false;
+        bool expandedLicense=false;
         for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
             if(cmd.type==gui::DrawCmd::Fill && cmd.rect.y>licenseText.y &&
-               std::abs(cmd.rect.h-260.)<2. && cmd.rect.w>=630 && cmd.rect.w<=641)
-                boundedLicense=true;
-        require(boundedLicense,"The license text area stretched with the About window");
+               cmd.rect.h>300.f && cmd.rect.w>=settings.w-36.f &&
+               cmd.rect.bottom()>settings.bottom()-24.f)
+                expandedLicense=true;
+        require(expandedLicense,"The license text area did not fill the available About window space");
         shot("about-wide-license.png");
 
+        app.basicSettingsOpen_=false;
+        frame();frame();
+        gui::Input transportPress;
+        transportPress.mouse=findText("PAT");
+        frame(transportPress);
+        const bool wasPatternMode=app.patternTransport_;
+        transportPress.buttons[0]=true;
+        transportPress.presses[0]=1;
+        frame(transportPress);
+        bool roundedPress=false;
+        for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+            if(cmd.type==gui::DrawCmd::RoundFill && cmd.rect.h==34.f && cmd.rect.contains(transportPress.mouse)
+               && cmd.c0==gui.theme().panelInset && cmd.p0==6.f)
+                roundedPress=true;
+        require(roundedPress,"The held PAT/SONG button lost its six-pixel corner radius");
+        transportPress.buttons[0]=false;
+        transportPress.presses[0]=0;
+        transportPress.releases[0]=1;
+        frame(transportPress);
+        require(app.patternTransport_!=wasPatternMode,"PAT/SONG did not toggle on release");
+
         std::cout<<"PASS 17 builders, 64 workshop presets, regular temperament, historical menu, marker round-trip, TUN and SWI\n";
+        return 0;
+    }
+    static int checkPitchLinking(const std::filesystem::path &base,const std::filesystem::path &output,
+                                 Language language,bool light) {
+        std::filesystem::create_directories(output);
+        {
+            const auto defaults=std::make_unique<AppShell>(base,output/"default-user-data",false);
+            require(!defaults->rollPitchLinkLabelArrows_,"Pitch link label arrows must default to off");
+        }
+        gui::Font font;
+        font.load(base/"resources/fonts/CentweaveSansSC-Regular.ttf");
+        gui::Gui gui(font);
+        auto owner=std::make_unique<AppShell>(base,output/"user-data",false);
+        auto &app=*owner;
+        app.configureUi(language,light,false);
+        app.document_=Document{};
+        auto &notes=app.document_.patterns.front().notes;
+        notes={
+            Note{.id="a",.start=Beat(1),.pitch={PitchBinding::AbsoluteHz,256.,{}}},
+            Note{.id="b",.start=Beat(2),.pitch={PitchBinding::AbsoluteHz,380.,{}}},
+            Note{.id="c",.start=Beat(3),.pitch={PitchBinding::AbsoluteHz,474.,{}}}
+        };
+        app.firstBeat_=0;
+        app.lowMidi_=48;
+        app.highMidi_=84;
+        app.beatWidth_=112;
+        app.rollKeyboard_.tuning=false;
+        app.rollPitchLinkLabelArrows_=true;
+        double time=0.;
+        const auto frame=[&](gui::Input input={}) {
+            gui.beginFrame(input,1440,900,time+=1./60.);
+            app.draw(gui);
+            gui.endFrame();
+        };
+        const auto pointer=[&](gui::Vec2 where,bool down,int press,int release) {
+            gui::Input input;
+            input.mouse=where;input.buttons[0]=down;input.presses[0]=press;input.releases[0]=release;
+            frame(input);
+        };
+        const auto click=[&](gui::Vec2 where) {
+            pointer(where,false,0,0);pointer(where,true,1,0);pointer(where,false,0,1);pointer(where,false,0,0);
+        };
+        const auto key=[&](gui::Key key,unsigned mods=0) {
+            gui::Input input;
+            input.mods=mods;
+            input.keys.push_back({key,mods,false});
+            frame(input);frame();
+        };
+        const auto textAt=[&](std::string_view value) {
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands()) {
+                if(cmd.type==gui::DrawCmd::Text &&
+                   std::string_view(list->textData()).substr(cmd.offset,cmd.count)==value)
+                    return gui::Vec2{cmd.rect.cx(),cmd.rect.cy()};
+            }
+            throw std::runtime_error("Missing text: "+std::string(value));
+        };
+        const auto position=[&](const Note &note,float inset) {
+            const auto area=app.rollGridRect_;
+            const auto midi=69.+12.*std::log2(note.pitch.hz(440.)/440.);
+            return gui::Vec2{area.x+float(note.start.value()-app.firstBeat_)*app.beatWidth_+inset,
+                             area.y+float((app.highMidi_-midi)/(app.highMidi_-app.lowMidi_))*area.h};
+        };
+        frame();app.showPianoRoll();gui.bringToFront("roll");frame();frame();
+        click(textAt(localized("Pitch Linking",language)));
+        require(app.rollPitchLinkMode_,"Toolbar did not enter Pitch Linking");
+        const auto countHandles=[&] {
+            int count=0;
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Ring && cmd.c0==gui.theme().textBright &&
+                   app.rollGridRect_.contains({cmd.p0,cmd.p1}))++count;
+            return count;
+        };
+        require(countHandles()==6,"Both link handles must be visible even when the mouse is over the toolbar");
+        click(position(notes[0],5));
+        const Note guide{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,416.,{}}};
+        const Note nearGuide{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,417.,{}}};
+        pointer(position(nearGuide,2),false,0,0);
+        textAt("↑ 13/8");
+        bool grayCell=false;
+        const auto guideAt=position(guide,0);
+        const auto gray=gui.theme().dark?gui::rgba(196,196,196):gui::rgba(91,91,91);
+        for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+            if(cmd.type==gui::DrawCmd::Fill && cmd.c0==gui::withAlpha(gray,.24f) &&
+               std::abs(cmd.rect.x-guideAt.x)<.1f && std::abs(cmd.rect.cy()-guideAt.y)<.1f)
+                grayCell=true;
+        require(grayCell && notes.size()==3,"Moving the cursor must show a gray cell at the snapped pitch");
+        gui::Surface surface;
+        surface.resize(1440,900);
+        gui::ParallelRenderer renderer;
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-link-snap.png");
+        const Note below{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,205.,{}}};
+        pointer(position(below,2),false,0,0);
+        textAt("↓ 5/4");
+        click(position(notes[1],25));
+        require(gui.popupOpen() && !app.rollPitchLinkEditor_.draft,"An existing target should have no new-note preview");
+        click(textAt(localized("Apply",language)));
+        require(notes[1].pitchLinks.size()==1 && notes[1].pitchLinks[0].source=="a" &&
+                notes[1].pitch.hz(440.)==384.,"Link popup did not apply an exact 3/2");
+        const auto toggleLinkArrows=[&] {
+            const auto &area=app.rollDropRect_;
+            const float toolbarCenter=area.w+editorNavigationSize<930.f?48.f:16.f;
+            click({area.right()+editorNavigationSize-18.f,area.y-editorNavigationSize-toolbarCenter});
+            click(textAt(localized("Pitch link arrows in labels",language)));
+        };
+        toggleLinkArrows();
+        require(!app.rollPitchLinkLabelArrows_,"The roll View menu did not switch off label arrows");
+        textAt("3/2");
+        click(position(notes[0],9));
+        const Note reciprocalGuide{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,192.,{}}};
+        pointer(position(reciprocalGuide,2),false,0,0);
+        textAt("3/4");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-link-reciprocal.png");
+        key(gui::Key::Escape);
+        toggleLinkArrows();
+        require(app.rollPitchLinkLabelArrows_,"The roll View menu did not restore label arrows");
+        require(std::make_unique<AppShell>(base,output/"user-data",false)->rollPitchLinkLabelArrows_,
+                "The roll View menu did not save the label arrows preference");
+        textAt("↑ 3/2");
+        const auto sourceTail=position(notes[1],app.beatWidth_-6);
+        const auto targetTail=position(notes[2],app.beatWidth_-6);
+        pointer(sourceTail,false,0,0);pointer(sourceTail,true,1,0);pointer(targetTail,true,0,0);
+        pointer(targetTail,false,0,1);pointer(targetTail,false,0,0);
+        require(gui.popupOpen() && !app.rollPitchLinkEditor_.draft,"Dragging to an existing tail must reuse the note");
+        click(textAt("16/13"));key(gui::Key::A,gui::ModCtrl);
+        gui::Input ratioInput;ratioInput.text="5/4";frame(ratioInput);frame();
+        click(textAt(localized("Apply",language)));
+        require(notes[1].pitchLinkAnchor && notes[2].pitch.hz(440.)==480.,"Creating a chain did not select its anchor");
+        require(notes[2].pitchLinks.front().endpoints==PitchLinkEndpoints{true,true},"Tail-to-tail link lost its endpoints");
+        const auto linked=notes;
+        click(position(notes[0],5));click(position(notes[2],25));
+        click(textAt(localized("Apply",language)));
+        require(gui.popupOpen() && notes==linked,"A conflicting link changed the graph");
+        key(gui::Key::Escape);
+        const auto beforeDraft=app.document_;
+        const auto blank=position(Note{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,320.,{}}},2);
+        const auto blankSource=position(notes[2],app.beatWidth_-6);
+        const auto draftDashes=[&](double frequency) {
+            const auto at=position(Note{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,frequency,{}}},0);
+            const auto half=std::clamp(app.rollGridRect_.h/(app.highMidi_-app.lowMidi_)*.43f,3.5f,9.f);
+            int count=0;
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Fill && cmd.c0==gui.theme().accent && cmd.rect.w==4.f && cmd.rect.h==1.f &&
+                   cmd.rect.x>=at.x && cmd.rect.x<at.x+app.beatWidth_ &&
+                   std::abs(cmd.rect.y-(at.y-half))<.1f)++count;
+            return count;
+        };
+        click(blankSource);click(blank);
+        require(gui.popupOpen() && app.rollPitchLinkEditor_.draft && app.document_==beforeDraft &&
+                draftDashes(320.)>4,"Blank click must draw a dashed, uncommitted linked note");
+        click(textAt("3/2"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="5/4";frame(ratioInput);frame();
+        require(draftDashes(384.)>4 && draftDashes(320.)==0,"The dashed note did not follow the edited ratio");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-links-draft.png");
+        click(textAt(localized("Cancel",language)));
+        require(!gui.popupOpen() && app.document_==beforeDraft && draftDashes(384.)==0,"Cancel left a new note behind");
+        click(blankSource);click(blank);
+        click(textAt(localized("Apply",language)));
+        require(notes.size()==4 && notes.back().start==Beat(5) && notes.back().pitch.hz(440.)==320. &&
+                notes.back().pitchLinks.front().source=="c" && notes.back().pitchLinks.front().endpoints.sourceTail,
+                "Confirming did not create the linked note at the clicked beat");
+        const auto withDraftNote=app.document_;
+        const auto endpointFile=output/"pitch-link-endpoints.cwv";
+        saveProject(withDraftNote,endpointFile);
+        require(loadProject(endpointFile)==withDraftNote,"Saved links did not restore the chosen endpoints");
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==beforeDraft,"One undo must remove both the new note and its link");
+        key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        require(app.document_==withDraftNote,"Redo did not restore the new note and its link");
+        key(gui::Key::Z,gui::ModCtrl);
+        const auto linkDecorations=[&] {
+            std::pair<int,int> counts{};
+            const auto area=app.rollGridRect_.cutLeft(24.f).cutTop(12.f);
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands()) {
+                if(!area.contains({cmd.rect.cx(),cmd.rect.cy()}))continue;
+                if(cmd.type==gui::DrawCmd::Triangle)++counts.first;
+                if(cmd.type==gui::DrawCmd::Text) {
+                    const auto drawn=std::string_view(list->textData()).substr(cmd.offset,cmd.count);
+                    if(drawn.starts_with("↑ ") || drawn.starts_with("↓ "))++counts.second;
+                }
+            }
+            return counts;
+        };
+        const auto [triangles,labels]=linkDecorations();
+        require(triangles>=3 && labels==2,"Link mode did not draw its triangles and interval labels");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-links.png");
+        click(textAt(localized("Pitch Linking",language)));
+        const auto currentNotes=[&]() -> const std::vector<Note> & {return app.document_.patterns.front().notes;};
+        require(!app.rollPitchLinkMode_ && currentNotes()==linked,"Leaving link mode changed the graph or pitches");
+        require(linkDecorations()==std::pair{0,0},"Disabled link mode still draws triangles or interval labels");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-links-disabled.png");
+        const auto dragByBeat=[&](std::size_t index) {
+            const auto start=position(currentNotes().at(index),28);
+            const gui::Vec2 end{start.x+app.beatWidth_,start.y};
+            pointer(start,false,0,0);pointer(start,true,1,0);pointer(end,true,0,0);
+            pointer(end,false,0,1);pointer(end,false,0,0);
+        };
+        key(gui::Key::A,gui::ModCtrl);
+        require(app.noteSelection_.size()==3,"Ctrl+A did not select the linked notes");
+        dragByBeat(2);
+        require(currentNotes()[0].start==Beat(2) && currentNotes()[1].start==Beat(3) &&
+                currentNotes()[2].start==Beat(4),"Select-all drag only moved the grabbed linked note");
+        key(gui::Key::Z,gui::ModCtrl);
+        require(currentNotes()==linked,"One undo did not restore the full linked selection");
+        app.noteSelection_={"a","c"};
+        app.selected_="c";
+        frame();
+        dragByBeat(2);
+        require(currentNotes()[0].start==Beat(2) && currentNotes()[1].start==Beat(2) &&
+                currentNotes()[2].start==Beat(4),"Subset drag did not move all selected linked notes");
+        key(gui::Key::Z,gui::ModCtrl);
+        require(currentNotes()==linked,"Undo did not restore a linked subset drag");
+        app.noteSelection_={"b"};
+        app.selected_="b";
+        frame();
+        dragByBeat(1);
+        require(currentNotes().size()==3 && currentNotes()[0].start==Beat(2) &&
+                currentNotes()[1].start==Beat(3) && currentNotes()[2].start==Beat(4),
+                "Dragging the anchor with link mode off did not move the group");
+        const auto moved=currentNotes();
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_.patterns.front().notes==linked,"Undo did not restore the entire anchor move");
+        key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        require(app.document_.patterns.front().notes==moved,"Redo did not restore the entire anchor move");
+        key(gui::Key::Delete);
+        const auto &survivors=app.document_.patterns.front().notes;
+        require(survivors.size()==2 && survivors.front().pitch==linked.front().pitch &&
+                survivors.back().pitch==linked.back().pitch &&
+                survivors.back().pitchLinks==std::vector<PitchLink>{{"a",{{{15,8}},0.}}},
+                "Deleting the middle note did not preserve pitch and bridge its neighbors");
+        const auto file=output/"pitch-links.cwv";
+        saveProject(app.document_,file);
+        require(loadProject(file)==app.document_,"Reopened GUI project lost link state");
+        app.document_.patterns.front().notes.push_back(
+            Note{.id="independent",.start=Beat(6),.duration=Beat(2),.pitch=Pitch::relative(0.),.velocity=.45});
+        app.selected_="c";
+        app.noteSelection_={"c","independent"};
+        const auto beforeTranspose=app.document_;
+        app.showPanel("note-inspector",app.noteInspectorOpen_);
+        gui.bringToFront("note-inspector");
+        frame();frame();
+        const auto transposeNotes=[&]() -> const std::vector<Note> & {return app.document_.patterns.front().notes;};
+        click(textAt("100"));key(gui::Key::A,gui::ModCtrl);
+        gui::Input centsInput;centsInput.text="13.69";frame(centsInput);frame();
+        click(textAt(localized("↑ Up",language)));
+        require(std::abs(hzToCents(transposeNotes()[1].pitch.hz(440.),480.)-13.69)<1e-8 &&
+                std::abs(hzToCents(transposeNotes()[2].pitch.hz(440.),440.)-13.69)<1e-8,
+                "Note properties did not raise both selected notes by the entered cents");
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==beforeTranspose,"Undo did not restore the cents transposition");
+        click(textAt(localized("Pitch ratio",language)));
+        click(textAt(localized("↓ Down",language)));
+        const auto ratioEdit=app.document_;
+        require(transposeNotes()[0]==beforeTranspose.patterns.front().notes[0] &&
+                transposeNotes()[1].pitch.hz(440.)==320. &&
+                std::abs(transposeNotes()[2].pitch.hz(440.)-440.*2./3.)<1e-8 &&
+                transposeNotes()[2].pitch.binding==PitchBinding::RelativeToReference &&
+                transposeNotes()[2].start==Beat(6) && transposeNotes()[2].duration==Beat(2) &&
+                transposeNotes()[2].velocity==.45 &&
+                transposeNotes()[1].pitchLinks.front().interval.factors==std::vector<TuningRatio>{{5,4}},
+                "Ratio transpose did not preserve note timing, binding or the exact link");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"note-property-transpose.png");
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==beforeTranspose,"Undo did not restore the selection after ratio transpose");
+        key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        require(app.document_==ratioEdit,"Redo did not restore the ratio transpose");
+        click(textAt("3/2"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="0/1";frame(ratioInput);frame();
+        click(textAt(localized("↑ Up",language)));
+        require(app.document_==ratioEdit && !app.noteTransposeError_.empty(),"Invalid property ratio must keep the selection unchanged");
+        std::cout<<"PASS inset end grips, live ratio grid, tail-to-tail drag, dashed draft, cancel, saved endpoints, conflict, deletion, undo and redo\n";
+        std::cout<<"PASS reciprocal labels, select-all drag and linked subset drag\n";
+        std::cout<<"PASS note property cents and ratio transposition of an ordinary note and a linked branch\n";
         return 0;
     }
     static int checkPianoNoteTools(const std::filesystem::path &base,const std::filesystem::path &output,
@@ -15442,6 +16274,20 @@ struct UiTests {
                     checkKeyLabels();
                 }
                 require(app.document_==projectBeforeZoom,"31-EDO zoom modified the project");
+                auto &naturalRows=app.keyboardRowsFor(&*densePattern.pitchGrid,nullptr);
+                const auto greyFace=app.keyboardFaceColor(naturalRows.row(1));
+                const auto blackFace=app.keyboardFaceColor(naturalRows.row(2));
+                bool drewGreyShoulder=false;
+                for(const auto *list:gui.drawOrder()) {
+                    const auto &commands=list->commands();
+                    drewGreyShoulder|=std::ranges::adjacent_find(commands,[&](const auto &under,const auto &over) {
+                        return under.type==gui::DrawCmd::Fill && over.type==gui::DrawCmd::Fill &&
+                            under.c0==greyFace && over.c0==blackFace && under.rect.right()<pitchGrid.x &&
+                            under.rect.x==over.rect.x && under.rect.y==over.rect.y &&
+                            under.rect.h==over.rect.h && under.rect.w>over.rect.w;
+                    })!=commands.end();
+                }
+                require(drewGreyShoulder,"31-EDO natural keyboard did not paint the grey shoulder behind a black key");
                 shot("tuning-keyboard-31-zoom");
                 app.rollKeyboard_.pattern=KeyPattern::Groups;
                 app.rollRows_.clear();
@@ -16850,6 +17696,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
 #endif
     if (test == "note-control-lanes") return UiTests::checkNoteControls(base, output, language, light);
     if (test == "piano-note-tools") return UiTests::checkPianoNoteTools(base,output,language,light);
+    if (test == "pitch-linking") return UiTests::checkPitchLinking(base,output,language,light);
     if (test == "release-update" || test == "release-update-live") {
         using Status = ReleaseCheck::Status;
         if (test == "release-update-live") {
@@ -16869,10 +17716,15 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
             throw std::runtime_error("Release update comparison did not handle release metadata correctly");
         return 0;
     }
-    if (test == "score-pitch-collection") return UiTests::checkScorePitchCollection(base);
+    if (test == "score-pitch-collection") return UiTests::checkScorePitchCollection(base,output);
     if (test == "tuning-workshop") return UiTests::checkTuningWorkshop(base,output,language,light);
+    const bool diagramEditTest=test=="chord-diagram-resave-edits";
+    const bool diagramDeleteTest=test=="chord-diagram-delete-root";
+    const bool diagramTest=diagramEditTest || diagramDeleteTest || test=="chord-diagram-playthrough";
+    const auto diagramScenario=diagramDeleteTest?UiTests::DiagramScenario::DeleteRoot:
+        diagramEditTest?UiTests::DiagramScenario::EditNotes:UiTests::DiagramScenario::Resave;
 #ifndef _WIN32
-    if (test == "chord-diagram-playthrough") return UiTests::checkDiagramPlaythrough(base,output,fixture,language,light);
+    if(diagramTest)return UiTests::checkDiagramPlaythrough(base,output,fixture,language,light,diagramScenario);
 #endif
     if (test == "plugin-note-pan") return UiTests::checkPluginNotePan(base, output, fixture);
     if (test == "plugin-note-pan-reopen") return UiTests::checkPluginNotePan(base, output, fixture, true);
@@ -16892,7 +17744,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
         return UiTests::checkDeviceChannelModes(base,fixture,output,test.ends_with("-isolated"),
                                                 test.starts_with("plugin-channel-mode-batch"));
     if(test.starts_with("edit-playback") || test=="playlist-sf2-linear" || test=="pedal-automation" || test=="pedal-transport" || test=="midi-export" || test=="midi-realtime" || test=="midi-sysex" || test=="midi-sysex-recording" || test=="midi-cc" || test=="midi-mpe" || test=="midi-program" || test=="midi-events" ||
-       test=="chord-diagram-playthrough" || test=="arrangement-tools" || test=="delete-shortcuts" || test=="form-columns" || test=="browser-settings" || test=="responsive-panels" || test=="dialogs" ||
+       diagramTest || test=="arrangement-tools" || test=="delete-shortcuts" || test=="form-columns" || test=="browser-settings" || test=="responsive-panels" || test=="dialogs" ||
        test=="workflow-interactions" || test=="shortcut-focus" || test=="sf2-deadline-retry" || test.starts_with("future-cc-") || test.starts_with("sysex-note-update") || test=="tempo-sampler" || test.starts_with("tempo-sampler-device") || test=="smoke" ||
        test=="roll" || test.starts_with("performance") || test=="playlist" || test.starts_with("playlist-plugin-history") || test=="spectral-mask" || test=="audio-loop" || test=="audio-punch" || test=="audio-comp" || test.starts_with("transport") ||
        test=="sf2-control-history" || test=="sampler-control-history" || test.starts_with("plugin-program-preset") ||
@@ -16904,7 +17756,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
         // UI fixture. Give that combined call stack room on a test-only thread.
         using Task=std::packaged_task<int()>;
         Task task([&]{
-            if(test=="chord-diagram-playthrough")return UiTests::checkDiagramPlaythrough(base,output,fixture,language,light);
+            if(diagramTest)return UiTests::checkDiagramPlaythrough(base,output,fixture,language,light,diagramScenario);
             if(test=="pedal-transport")return UiTests::checkPedalTransport(base,output,fixture);
             return UiTests::run(base,output,language,light,test,fixture,texturePresent);
         });

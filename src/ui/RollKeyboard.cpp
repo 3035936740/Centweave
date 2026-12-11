@@ -6,6 +6,7 @@ namespace cw {
 namespace {
 constexpr const char *patterns[]{"Natural notes","Layered keyboard","5n + 7m layout","Uniform keyboard","Custom keyboard"};
 constexpr gui::Rgba grey(int level) {return gui::rgba(level,level,level);}
+gui::Rgba greyKey(const gui::Theme &theme) {return gui::mix(theme.keyWhite,theme.keyBlack,.48f);}
 }
 gui::Rgba AppShell::keyboardGridColor(const PitchRowDescriptor &row) {
     const auto &theme=g().theme();
@@ -25,8 +26,14 @@ gui::Rgba AppShell::keyboardFaceColor(const PitchRowDescriptor &row,bool shoulde
     }
     if(!shoulder && row.faceColor)return 0xff000000u|*row.faceColor;
     const auto base=shoulder || row.face==KeyFace::White?theme.keyWhite:
-        row.face==KeyFace::Black?theme.keyBlack:gui::mix(theme.keyWhite,theme.keyBlack,.48f);
+        row.face==KeyFace::Black?theme.keyBlack:greyKey(theme);
     return base;
+}
+void AppShell::drawKeyboardGreyShoulder(const PitchRowDescriptor &row,gui::Rect key,bool vertical) {
+    if(!row.greyShoulder)return;
+    const auto &shoulder=*row.greyShoulder;
+    const auto color=shoulder.color?0xff000000u|*shoulder.color:greyKey(g().theme());
+    g().dl().fill(vertical?key.takeTop(key.h*shoulder.width):key.takeLeft(key.w*shoulder.width),color);
 }
 void AppShell::storeKeyboardConfig() {
     rollRows_.clear();
@@ -216,6 +223,7 @@ void AppShell::keyboardConfigPanel() {
         std::optional<KeyboardRows> referenceRows;
         if(!tuningKeyboard)referenceRows.emplace(document_,referenceGrid,ScaleAppearance{},referenceLayout,referenceNotation,flatNames_);
         auto &rows=referenceRows?*referenceRows:keyboardRowsFor(base,marker);
+        const bool groupedKeys=rows.row(0).layer>=0;
         const auto &theme=g().theme();
         f->spacing(8);
         f->heading(L("Keyboard preview"));
@@ -232,6 +240,7 @@ void AppShell::keyboardConfigPanel() {
             g().dl().fill(key,keyboardGridColor(row));
             const auto face=keyboardFaceColor(row);
             const float bodyHeight=row.layer>=0?key.h-17:key.h;
+            drawKeyboardGreyShoulder(row,key.takeTop(bodyHeight),true);
             const auto body=key.takeTop(bodyHeight*row.width);
             g().dl().fill(body,0xff000000u|face);
             const auto ink=299*gui::red(face)+587*gui::green(face)+114*gui::blue(face)>=128000?
@@ -250,7 +259,7 @@ void AppShell::keyboardConfigPanel() {
             }
         }
         if(rows.layoutWarning())f->warning(L(rows.layoutWarning()));
-        else if(tuningKeyboard && layoutSettings.pattern==KeyPattern::Groups)
+        else if(groupedKeys)
             f->dim(L("Background colors show key groups. Choose just-intonation Color Notation under Note notation."));
         f->spacing(10);
         if(custom) {
@@ -289,7 +298,7 @@ void AppShell::keyboardConfigPanel() {
                 edited=true;
             }
             edited|=f->slider(L("Grid brightness"),layer.brightness,0.f,1.f);
-            if(layoutSettings.pattern!=KeyPattern::Groups)
+            if(!groupedKeys && layoutSettings.pattern!=KeyPattern::Groups)
                 edited|=f->textField(L("Key face color"),layer.color,"#RRGGBB");
         }
         layoutSettings.tuning=layoutSettings.tuning || edited || draft;

@@ -5,7 +5,9 @@
 #include "core/ScaleAppearance.h"
 #include "core/MarkerScales.h"
 #include "core/TuningPresets.h"
+#include "gui/MenuAppearance.h"
 #include "ui/Form.h"
+#include "ui/TuningBuildControls.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -45,6 +47,15 @@ inline std::string tuningScaleLabel(const TuningScale &scale, int edo, Language 
     return bilingualLabel(scale.name, localized(scale.name.c_str(), language));
 }
 
+inline gui::Rect tuningMenuRow(gui::Gui &g, float height, int depth) {
+    auto row = g.menuRow(height);
+    if (!depth) return row;
+    row = row.cutLeft(12.f * depth);
+    g.dl().fill(row, g.theme().panelInset);
+    g.dl().vline(row.x + 3, row.y, row.bottom(), g.theme().borderLight);
+    return row.cutLeft(13);
+}
+
 inline const MarkerScale *markerScaleFamilyOptions(Form &form, Language language, const MarkerScale *selected,
                                                   std::optional<MarkerScaleFamily> &expandedFamily) {
     using Family=MarkerScaleFamily;
@@ -57,7 +68,6 @@ inline const MarkerScale *markerScaleFamilyOptions(Form &form, Language language
         {Family::Extended,"Symmetric / extended scales"}
     };
     auto &g = form.gui();
-    const auto &theme = g.theme();
     const auto visibleFamily = expandedFamily;
     g.menuSeparator();
     g.menuLabel(localized("Scale families", language));
@@ -74,12 +84,10 @@ inline const MarkerScale *markerScaleFamilyOptions(Form &form, Language language
         if(!expanded)continue;
         for(const auto &mode : markerScales()) {
             if(mode.family != family)continue;
-            const auto row = g.menuRow(22).cutLeft(12);
-            g.dl().fill(row, theme.panelInset);
-            g.dl().vline(row.x + 3, row.y, row.bottom(), theme.borderLight);
+            const auto row = tuningMenuRow(g, 22, 1);
             const auto label = bilingualLabel(mode.name, markerScaleName(mode, language == Language::Chinese));
             const bool current = &mode == selected;
-            if(g.selectable(label, row.cutLeft(13), current, form.enabled(),
+            if(g.selectable(label, row, current, form.enabled(),
                             current ? gui::Icon::Check : gui::Icon::None)) {
                 choice = &mode;
                 g.closePopup();
@@ -90,7 +98,7 @@ inline const MarkerScale *markerScaleFamilyOptions(Form &form, Language language
 }
 
 inline const TuningPreset *historicalTuningPresetOptions(Form &form, Language language,
-        std::optional<HistoricalTuningGroup> &expandedGroup, const TuningPreset *selected) {
+        std::optional<HistoricalTuningGroup> &expandedGroup, const TuningPreset *selected, int depth = 0) {
     using Group=HistoricalTuningGroup;
     const auto &presets=tuningPresets();
     constexpr std::pair<Group,const char *> groups[]{
@@ -105,17 +113,10 @@ inline const TuningPreset *historicalTuningPresetOptions(Form &form, Language la
                 std::ranges::count_if(presets,[&](const auto &preset) {return inGroup(preset,group);})>1;
     };
     auto &g=form.gui();
-    const auto &theme=g.theme();
     const TuningPreset *choice=nullptr;
     const auto render=[&](const TuningPreset &preset, bool nested) {
         const auto label=bilingualLabel(preset.name,localized(preset.name.c_str(),language));
-        auto row=g.menuRow(22);
-        if(nested) {
-            row=row.cutLeft(12);
-            g.dl().fill(row,theme.panelInset);
-            g.dl().vline(row.x+3,row.y,row.bottom(),theme.borderLight);
-            row=row.cutLeft(13);
-        }
+        const auto row=tuningMenuRow(g,22,depth+(nested?1:0));
         const bool current=selected==&preset;
         if(g.selectable(label,row,current,form.enabled(),current ? gui::Icon::Check : gui::Icon::None)) {
             choice=&preset;
@@ -130,7 +131,7 @@ inline const TuningPreset *historicalTuningPresetOptions(Form &form, Language la
     for(const auto &[group,name]:groups) {
         if(!isGrouped(group))continue;
         const bool expanded=visibleGroup==group;
-        if(g.selectable(localized(name,language),g.menuRow(24),expanded,form.enabled(),
+        if(g.selectable(localized(name,language),tuningMenuRow(g,24,depth),expanded,form.enabled(),
                         expanded ? gui::Icon::ChevronDown : gui::Icon::ChevronRight)) {
             if(expanded)expandedGroup.reset();
             else expandedGroup=group;
@@ -146,41 +147,61 @@ inline const TuningPreset *historicalTuningPresetOptions(Form &form, Language la
 
 // Used inside either scale combo. The caller owns the grid being edited.
 inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language language,
-                                std::optional<HistoricalTuningGroup> &expandedGroup, bool highlight = true) {
+                                bool &showMore, std::optional<HistoricalTuningGroup> &expandedGroup,
+                                ScaleBuildDraft &builder, bool highlight) {
     auto &g = form.gui();
     const auto label = [language](const char *name) {return bilingualLabel(name, localized(name, language));};
-    bool changed = false;
-    if(form.option(label("Equal temperament"), highlight && tuning.mode == "edo")) {
+    const auto groupRow=g.menuRow(24);
+    if(g.selectable(localized("More",language),groupRow,showMore,form.enabled(),
+                    showMore ? gui::Icon::ChevronDown : gui::Icon::ChevronRight)) {
+        showMore = !showMore;
+        if(showMore)g.openPopup("fixed-octave-scale-notice");
+        g.requestRedraw();
+    }
+    if(!showMore)return false;
+    fixedOctaveScaleNotice(g,groupRow,language);
+    if(g.selectable(localized(builder.open ? "Hide scale builder" : "Build scale...",language),
+                    tuningMenuRow(g,22,1),false,form.enabled())) {
+        builder.open=!builder.open;
+        g.closePopup();
+        g.requestRedraw();
+        return false;
+    }
+    if(g.selectable(label("Equal temperament"),tuningMenuRow(g,22,1),highlight && tuning.mode=="edo",form.enabled())) {
         useTuningScale(tuning,TuningScale{});
-        changed = true;
+        g.closePopup();
+        return true;
     }
-    if(form.option(label("Just intonation (5-limit)"), highlight && sameScaleForm(tuning, justScale()))) {
-        useTuningScale(tuning, justScale());
-        changed = true;
+    const auto heading = [&](const char *name) {
+        gui::drawMenuLabel(g.dl(),g.font(),g.theme(),tuningMenuRow(g,gui::menuLabelHeight,1),localized(name,language));
+    };
+    heading("Just intonation");
+    if(g.selectable(label("Just intonation (5-limit)"),tuningMenuRow(g,22,1),
+                    highlight && sameScaleForm(tuning,justScale()),form.enabled())) {
+        useTuningScale(tuning,justScale());
+        g.closePopup();
+        return true;
     }
-    g.menuSeparator();
-    g.menuLabel(localized("Just intonation",language));
     for(const auto &preset:tuningPresets()) {
         if(preset.family!="Just intonation")continue;
-        const auto row=g.menuRow(22);
-        if(g.selectable(label(preset.name.c_str()),row,highlight && sameScaleForm(tuning,preset.scale))) {
+        const auto row=tuningMenuRow(g,22,1);
+        if(g.selectable(label(preset.name.c_str()),row,highlight && sameScaleForm(tuning,preset.scale),form.enabled())) {
             useTuningScale(tuning,preset.scale);
             g.closePopup();
-            changed=true;
+            return true;
         }
         if(g.hoverable(row))g.tooltip(localized(preset.description.c_str(),language));
     }
-    g.menuSeparator();
-    g.menuLabel(localized("Historical temperaments",language));
+    heading("Historical temperaments");
     const auto &presets=tuningPresets();
     const auto selected=std::ranges::find_if(presets,[&](const TuningPreset &preset) {
         return highlight && preset.family=="Historical temperaments" && sameScaleForm(tuning,preset.scale);
     });
-    if(const auto *preset=historicalTuningPresetOptions(form,language,expandedGroup,selected==presets.end()?nullptr:&*selected)) {
+    if(const auto *preset=historicalTuningPresetOptions(form,language,expandedGroup,selected==presets.end()?nullptr:&*selected,1)) {
         useTuningScale(tuning,preset->scale);
-        changed=true;
+        return true;
     }
-    return changed;
+    return false;
 }
 
 struct MaqamChoice {

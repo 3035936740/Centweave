@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/BeatMath.h"
+#include "core/PitchLinks.h"
 #include <algorithm>
 #include <unordered_map>
 namespace cw {
@@ -18,7 +19,7 @@ inline std::vector<std::string> pasteNotes(Pattern &pattern,const std::vector<No
     }
     auto copies=source;std::vector<std::string> ids;
     const bool hasLinks = std::ranges::any_of(source, [](const Note &note) {
-        return note.slide.has_value() || !note.diagramParent.empty();
+        return note.slide.has_value() || !note.diagramParent.empty() || !note.pitchLinks.empty() || note.pitchLinkAnchor;
     });
     std::unordered_map<std::string_view, std::size_t> linkedIds;
     if (hasLinks) linkedIds.reserve(source.size());
@@ -29,6 +30,10 @@ inline std::vector<std::string> pasteNotes(Pattern &pattern,const std::vector<No
         note.id=newId();note.channelId=channel;ids.push_back(note.id);
     }
     for (auto &note : copies) {
+        if(!note.pitchLinks.empty())remapPitchLinks(note,[&](std::string_view sourceId) {
+            const auto from=linkedIds.find(sourceId);
+            return from==linkedIds.end()?std::string{}:ids[from->second];
+        });
         if (note.slide) {
             const auto target=linkedIds.find(note.slide->target);
             note.slide->target=target==linkedIds.end()?std::string{}:ids[target->second];
@@ -36,10 +41,11 @@ inline std::vector<std::string> pasteNotes(Pattern &pattern,const std::vector<No
         if(!note.diagramParent.empty()) {
             const auto parent=linkedIds.find(note.diagramParent);
             note.diagramParent=parent==linkedIds.end()?std::string{}:ids[parent->second];
-            if(note.diagramParent.empty())note.diagramInterval.reset();
+            if(note.diagramParent.empty()){note.diagramInterval.reset();note.diagramRatio.clear();}
         }
     }
     auto candidate=pattern;candidate.notes.insert(candidate.notes.end(),copies.begin(),copies.end());
+    if(hasPitchLinks(candidate))selectPitchLinkAnchors(candidate);
     pattern=std::move(candidate);return ids;
 }
 }

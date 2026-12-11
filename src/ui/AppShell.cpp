@@ -209,6 +209,8 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
         else if(preference=="black-note-labels=off")showBlackNoteLabels_=false;
         else if(preference=="white-note-labels=on")showWhiteNoteLabels_=true;
         else if(preference=="white-note-labels=off")showWhiteNoteLabels_=false;
+        else if(preference=="pitch-link-label-arrows=on")rollPitchLinkLabelArrows_=true;
+        else if(preference=="pitch-link-label-arrows=off")rollPitchLinkLabelArrows_=false;
         else if(preference.starts_with("roll-notation=")) {
             const auto value = std::string_view(preference).substr(std::string_view("roll-notation=").size());
             const auto option = std::ranges::find(rollNotationOptions_, value, &RollNotationOption::preference);
@@ -279,6 +281,7 @@ void AppShell::savePreferences() {
          << "keep-note-positions=" << (keepNotePositionsOnReferenceEdit_ ? "on" : "off") << "\n"
          << "black-note-labels=" << (showBlackNoteLabels_ ? "on" : "off") << "\n"
          << "white-note-labels=" << (showWhiteNoteLabels_ ? "on" : "off") << "\n"
+         << "pitch-link-label-arrows=" << (rollPitchLinkLabelArrows_ ? "on" : "off") << "\n"
          << "roll-notation=" << notation->preference << "\n"
          << "show-preset-names=" << (showPresetNames_ ? "on" : "off") << "\n"
          << "playlist-picker-width=" << playlistPickerWidth_.preferred << "\n"
@@ -1624,7 +1627,18 @@ void AppShell::pollLiveBaseTempo() {
         }
     } catch(const std::exception &error) {status_=L(error.what());}
 }
+static void reconcileEditedPitchLinks(const Document &before,Document &after) {
+    for(auto &pattern:after.patterns) {
+        const auto old=std::ranges::find(before.patterns,pattern.id,&Pattern::id);
+        if(old!=before.patterns.end())reconcilePitchLinks(pattern,*old,after.referenceHz);
+    }
+}
+
 void AppShell::changed(const Document &before) {
+    try {reconcileEditedPitchLinks(before,document_);}
+    catch(const std::exception &error) {
+        document_=before;status_=error.what();g().requestRedraw();return;
+    }
     syncAudioClipArrangement(before);
     followLinkedAutomation(before,document_);
     midiInputHistory_.prune(before,document_);
@@ -1647,6 +1661,10 @@ void AppShell::changed(const Document &before) {
 }
 void AppShell::changed(Document &&before, bool keepKeyboardAudition){
     if(playing_ || paused_ || rollPreview_ || pluginTake_){changed(static_cast<const Document &>(before));return;}
+    try {reconcileEditedPitchLinks(before,document_);}
+    catch(const std::exception &error) {
+        document_=std::move(before);status_=error.what();g().requestRedraw();return;
+    }
     syncAudioClipArrangement(before);
     followLinkedAutomation(before,document_);
     midiInputHistory_.prune(before,document_);

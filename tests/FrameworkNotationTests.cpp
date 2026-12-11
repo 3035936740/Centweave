@@ -34,8 +34,61 @@ void checkKeyboardRows() {
         if(n==17) {
             const auto has=[](const auto &r,std::string_view name){return std::ranges::find(r.aliases,name)!=r.aliases.end();};
             require(has(rows.row(1),"D♭4") && has(rows.row(2),"C♯4"),"17edo Db/C# order");
+            KeyboardRows gRoot(doc,grid,{},layout,PitchNotation::Kud,true,67);
+            int black=0;
+            for(int i=0;i<n;++i) {
+                const auto &row=rows.row(i);
+                require(row.faceColor==gRoot.row(i-10).faceColor,"17-EDO key shading must follow the natural notes");
+                if(row.face!=KeyFace::Black)continue;
+                const auto shade=black++%2==0?0u:0x3d3d3du;
+                require(row.faceColor==shade && row.width==layout.layers[int(KeyFace::Black)].width,
+                        "17-EDO natural black keys need two clearly distinct shades on aligned keys");
+            }
+            require(black==10,"17-EDO natural keyboard must contain ten black keys");
         }
         if(n==24)require(rows.row(1).spelling.arrows!=0,"24edo arrows");
+    }
+    {
+        constexpr std::array natural19{0,3,6,8,11,14,17};
+        constexpr std::array natural31{0,5,10,13,18,23,28};
+        constexpr std::array black31{2,3,7,8,15,16,20,21,25,26};
+        const auto contains=[](const auto &values,const auto &value) {
+            return std::ranges::find(values,value)!=values.end();
+        };
+        for(bool flats:{false,true}) {
+            KeyboardRows nineteen(doc,{TuningScale{},19},{},layout,PitchNotation::Kud,flats);
+            for(int i=0;i<19;++i) {
+                const auto face=contains(natural19,i)?KeyFace::White:KeyFace::Black;
+                require(nineteen.row(i).face==face,"19-EDO natural keyboard must have seven white and twelve black keys");
+                if(face==KeyFace::Black) {
+                    const auto shade=contains(natural19,i-1)?0u:0x3d3d3du;
+                    require(nineteen.row(i).faceColor==shade && nineteen.row(i-19).faceColor==shade &&
+                            nineteen.row(i).width==layout.layers[int(KeyFace::Black)].width,
+                            "19-EDO natural black keys must have distinct shades and aligned ends");
+                }
+            }
+            require(contains(nineteen.row(1).aliases,"C♯4") &&
+                    contains(nineteen.row(2).aliases,"D♭4") &&
+                    contains(nineteen.row(7).aliases,"E♯4") &&
+                    contains(nineteen.row(7).aliases,"F♭4"),
+                    "19-EDO natural keyboard must split C sharp/D flat and share E sharp/F flat");
+            KeyboardRows thirtyOne(doc,{TuningScale{},31},{},layout,PitchNotation::Kud,flats);
+            KeyboardRows degreeNames(doc,{TuningScale{},31},{},layout,PitchNotation::Degree,flats);
+            for(int i=0;i<31;++i) {
+                const auto face=contains(natural31,i)?KeyFace::White:
+                    contains(black31,i)?KeyFace::Black:KeyFace::Grey;
+                const auto &row=thirtyOne.row(i);
+                require(row.face==face && row.face==thirtyOne.row(i-31).face &&
+                        row.face==degreeNames.row(i).face && row.width==layout.layers[int(face)].width,
+                        "31-EDO natural keyboard must keep three distinct layers across periods and spelling modes");
+                require(row.greyShoulder.has_value()==(face==KeyFace::Black) &&
+                        (!row.greyShoulder || row.greyShoulder->width==layout.layers[int(KeyFace::Grey)].width),
+                        "31-EDO natural black keys must reach the end of the grey layer");
+            }
+            KeyboardRows gRoot(doc,{TuningScale{},31},{},layout,PitchNotation::Kud,flats,67);
+            for(int i=0;i<31;++i)
+                require(gRoot.row(i).face==thirtyOne.row(i+18).face,"31-EDO key layers must rotate with the tonic");
+        }
     }
     for(int edo=1;edo<=4;++edo) {
         KeyboardRows keys(doc,{TuningScale{},edo},{},layout,PitchNotation::Automatic,false);
@@ -74,14 +127,83 @@ void checkKeyboardRows() {
         if(white)require(shades.front()==255,"White groups must start at pure white");
         if(black)require(shades[white]==0,"Black groups must start at pure black");
         if(edo==12)require(keys.row(0).layer==0 && keys.row(1).layer==1 && keys.row(5).layer==0,"12-EDO key pattern");
+        if(edo==17)require(shades==std::vector{255,0,61},"17-EDO group contrast");
         if(edo==19)require(shades==std::vector{255,242,0},"19-EDO group contrast");
         if(edo==31)require(counts==std::vector{7,7,7,5,5},"31-EDO key groups must be 7+7+7+5+5");
-        if(edo==24)require(shades==std::vector{255,242,0,13},"24-EDO group contrast");
+        if(edo==24)require(shades==std::vector{255,219,0,61} && keys.row(2).width>keys.row(3).width,
+                           "24-EDO grouped keyboard must keep distinct black key widths and shades");
         if(edo==36) {
             require(shades==std::vector{255,242,229,0,13,26},"36-EDO group contrast");
             require(keys.row(-1).layer==2 && keys.row(0).layer==0 && keys.row(1).layer==1,
                     "36-EDO keyboard must center its groups on 12-EDO pitches");
         }
+    }
+    {
+        KeyboardRows keys(doc,{TuningScale{},24},{},layout,PitchNotation::Automatic,false);
+        KeyboardRows gRoot(doc,{TuningScale{},24},{},layout,PitchNotation::Automatic,false,67);
+        std::array<int,4> counts{};
+        for(int i=0;i<24;++i) {
+            const auto &row=keys.row(i);
+            require(row.layer>=0 && row.layer<int(counts.size()),"24-EDO natural keyboard is missing a group");
+            constexpr std::array shades{255,219,0,61};
+            require(row.groupShade==shades[row.layer],"24-EDO natural keyboard groups need distinct shades");
+            ++counts[row.layer];
+            require(gRoot.row(i).layer==keys.row(i+14).layer,"24-EDO natural keyboard groups must rotate with the tonic");
+            require(row.layer<2?(row.face==KeyFace::White && row.width==1.f):
+                                (row.face==KeyFace::Black && row.width==layout.layers[int(KeyFace::Black)].width),
+                    "24-EDO natural keyboard must align both white groups and both black groups");
+        }
+        require(counts==std::array{7,7,5,5},"24-EDO natural keyboard must use the 7+7+5+5 layout");
+    }
+    {
+        KeyboardRows keys(doc,{TuningScale{},29},{},layout,PitchNotation::Automatic,false);
+        std::array<int,5> counts{};
+        constexpr std::array shades{255,219,0,41,82};
+        for(int i=0;i<29;++i) {
+            const auto &row=keys.row(i);
+            require(row.layer>=0 && row.layer<int(counts.size()),"29-EDO natural keyboard is missing a group");
+            ++counts[row.layer];
+            const auto face=row.layer<2?KeyFace::White:KeyFace::Black;
+            require(row.face==face && row.width==layout.layers[int(face)].width &&
+                    row.groupShade==shades[row.layer],"29-EDO natural keyboard needs aligned keys and distinct shades");
+        }
+        require(counts==std::array{7,7,5,5,5},"29-EDO natural keyboard must use the 7+7+5+5+5 layout");
+    }
+    for(int edo:{36,41}) {
+        KeyboardRows keys(doc,{TuningScale{},edo},{},layout,PitchNotation::Automatic,false);
+        KeyboardRows gRoot(doc,{TuningScale{},edo},{},layout,PitchNotation::Automatic,true,67);
+        const auto shades=edo==36?std::vector{255,229,204,0,26,51}:std::vector{255,229,204,0,33,66,99};
+        std::vector<int> counts(shades.size());
+        for(int i=0;i<edo;++i) {
+            const auto &row=keys.row(i);
+            require(row.layer>=0 && row.layer<int(counts.size()),"Natural keyboard is missing a stacked group");
+            ++counts[row.layer];
+            const auto face=row.layer<3?KeyFace::White:KeyFace::Black;
+            require(row.face==face && row.width==layout.layers[int(face)].width &&
+                    row.groupShade==shades[row.layer],"Stacked keyboard needs aligned keys and distinct shades");
+            require(row.greyShoulder.has_value()==(face==KeyFace::Black) &&
+                    (!row.greyShoulder || row.greyShoulder->width==layout.layers[int(KeyFace::Grey)].width),
+                    "Stacked black keys must share the same grey shoulder");
+            require(gRoot.row(i).layer==keys.row(i+(edo==36?21:24)).layer,"Stacked groups must follow the tonic");
+        }
+        require(counts==(edo==36?std::vector{7,7,7,5,5,5}:std::vector{7,7,7,5,5,5,5}),
+                "Wrong pitch count in stacked natural keyboard groups");
+    }
+    for(auto [edo,white,black]:{std::array{43,4,3},std::array{48,4,4},std::array{72,6,6}}) {
+        KeyboardRows keys(doc,{TuningScale{},edo},{},layout,PitchNotation::Automatic,false);
+        std::vector<int> counts(white+black),shades(white+black);
+        for(int i=0;i<edo;++i) {
+            const auto &row=keys.row(i);
+            require(row.layer>=0 && row.layer<white+black,"Missing general stacked key group");
+            ++counts[row.layer];
+            shades[row.layer]=row.groupShade;
+            const auto face=row.layer<white?KeyFace::White:KeyFace::Black;
+            require(row.face==face && row.width==layout.layers[int(face)].width &&
+                    row.greyShoulder.has_value()==(face==KeyFace::Black),"Stacked keys lost aligned faces or grey shoulders");
+        }
+        for(int i=0;i<white+black;++i)require(counts[i]==(i<white?7:5),"Wrong general stacked key group size");
+        for(int i=1;i<white;++i)require(shades[i-1]>shades[i],"White shades must stay distinct");
+        for(int i=white+1;i<white+black;++i)require(shades[i-1]<shades[i],"Black shades must stay distinct");
     }
     KeyboardRows noGroups(doc,{TuningScale{},13},{},groupedLayout,PitchNotation::Automatic,false);
     require(noGroups.layoutWarning() && noGroups.row(0).layer==-1,"Out-of-range fifth must use natural keys");

@@ -21,6 +21,8 @@ struct PitchRowDescriptor {
     std::string name;
     KeyFace face=KeyFace::White;
     float width=1.f;
+    struct GreyShoulder {float width;std::optional<std::uint32_t> color;};
+    std::optional<GreyShoulder> greyShoulder;
     std::optional<std::uint32_t> background,faceColor;
     float brightness=.5f;
     bool groupBoundary=false,periodBoundary=false,markedDegree=false;
@@ -69,6 +71,7 @@ private:
     std::unique_ptr<RowNotationEngine> backend_,ratioBackend_;
     const char *warning_=nullptr,*layoutWarning_=nullptr;
     struct KeyGroup {KeyFace face;int shade;float widthFactor;};
+    std::vector<KeyFace> naturalFaces_;
     std::vector<int> degreeGroups_;
     std::vector<KeyGroup> groups_;
     std::vector<float> layeredProgress_;

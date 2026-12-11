@@ -7,6 +7,7 @@
 namespace cw {
 namespace {
 constexpr double matchTolerance=.001; // Cent tables exported by Scala programs may be rounded.
+constexpr double blackKeyShadeStep=.24;
 int wrap(int n,int p){return (n%p+p)%p;}
 bool equalDivision(const AppearancePitchGrid &layout,double period) {
     if(layout.mapped() || std::abs(layout.positions().back()-period)>matchTolerance)return false;
@@ -138,11 +139,36 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
     if(activeReferenceEdo_ && supportsRatioNotation(pitch.scale) &&
        (resolved_==PitchNotation::Color || (appearance.frameworkBackground && appearance.backgroundEnabled)))
         ratioBackend_=std::make_unique<FrameworkRowEngine>(pitch.scale,0,reference_,flats,tonic);
-    if(layout.pattern==KeyPattern::Groups || layout.pattern==KeyPattern::Layered) {
-        // Diatonic and chromatic semitone sizes in EDO steps.
-        // https://en.xen.wiki/w/Diatonic_range
-        const int white=val?3*octaveEdo_-5*val->fifth():-1;
-        const int black=val?int(val->sharpness()):-1;
+    // Diatonic and chromatic semitone sizes in EDO steps.
+    // https://en.xen.wiki/w/Diatonic_range
+    const int white=val?3*octaveEdo_-5*val->fifth():-1;
+    const int black=val?int(val->sharpness()):-1;
+    const bool stackedNatural=layout.pattern==KeyPattern::Natural && octaveEdo_>=36 && white>0 && black>0;
+    const bool naturalGroups=stackedNatural || (layout.pattern==KeyPattern::Natural && val &&
+        ((octaveEdo_==17 && val->fifth()==10) || (octaveEdo_==24 && val->fifth()==14) ||
+         (octaveEdo_==29 && val->fifth()==17)));
+    const bool natural31=layout.pattern==KeyPattern::Natural && octaveEdo_==31 && val && val->fifth()==18;
+    int groupStart=0;
+    if(naturalGroups || natural31) {
+        if(natural31)naturalFaces_.resize(size_,KeyFace::Black);
+        for(int degree=0;degree<size_;++degree) {
+            PitchRowDescriptor row;
+            row.index=degree;
+            row.frequency=grid.rowFrequency(degree);
+            backend_->spell(row,false);
+            if(!row.spelling.natural)continue;
+            if(natural31) {
+                // Half-sharps and half-flats sit one step from a natural.
+                naturalFaces_[wrap(degree-1,size_)]=KeyFace::Grey;
+                naturalFaces_[degree]=KeyFace::White;
+                naturalFaces_[wrap(degree+1,size_)]=KeyFace::Grey;
+            } else if(row.spelling.nominal=='C') {
+                groupStart=degree;
+                break;
+            }
+        }
+    }
+    if(naturalGroups || layout.pattern==KeyPattern::Groups || layout.pattern==KeyPattern::Layered) {
         if(layout.pattern==KeyPattern::Groups && octaveEdo_>72) {
             layoutWarning_="Five- and seven-note groups support up to 72 EDO. Using natural keys.";
         } else if(white<0 || black<0) {
@@ -151,11 +177,16 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
         } else {
             const auto addGroups=[&](int count,KeyFace face) {
                 const auto span=std::max(1,count-1);
-                const double shadeStep=layout.pattern==KeyPattern::Layered && octaveEdo_==36?.10:.05;
+                const bool isWhite=face==KeyFace::White;
+                double shadeStep=.05;
+                if(octaveEdo_==24)shadeStep=isWhite?.14:blackKeyShadeStep;
+                else if(octaveEdo_==29)shadeStep=isWhite?.14:.16;
+                else if(stackedNatural)shadeStep=isWhite || octaveEdo_==36?.10:.13;
+                else if(octaveEdo_==17 && !isWhite)shadeStep=blackKeyShadeStep;
+                else if(octaveEdo_==36 && layout.pattern==KeyPattern::Layered)shadeStep=.10;
                 const auto fade=std::min(shadeStep,.49/span);
                 for(int i=0;i<count;++i) {
                     const int shade=int(std::lround(255.*fade*i));
-                    const bool isWhite=face==KeyFace::White;
                     const float width=isWhite?1.f:count==1?.85f:std::lerp(1.f,.85f,float(i)/span);
                     groups_.push_back({face,isWhite?255-shade:shade,width});
                 }
@@ -171,7 +202,7 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
             // semitone and assign nearby layers in +1, -1, +2, -2 order.
             const int center=white==black?(white-1)/2:0;
             degreeGroups_.resize(size_);
-            int degree=-center;
+            int degree=groupStart-center;
             const auto addBlock=[&](int count,int firstGroup) {
                 for(int i=0;i<count;++i) {
                     const int step=i-center;
@@ -283,12 +314,14 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     }
     const int group=degreeGroups_.empty()?-1:degreeGroups_[r.degree];
     const bool layered=layout_.pattern==KeyPattern::Layered;
+    const bool shadeOnly=group>=0 && layout_.pattern==KeyPattern::Natural && octaveEdo_==17;
     const bool layeredWhite=layered && group>=0 && groups_[group].face==KeyFace::White;
     r.face=natural || layeredWhite?KeyFace::White:KeyFace::Black;
-    if(layout_.pattern==KeyPattern::Uniform){r.face=KeyFace::White;r.background.reset();r.markedDegree=false;}
+    if(!naturalFaces_.empty())r.face=naturalFaces_[r.degree];
+    else if(layout_.pattern==KeyPattern::Uniform){r.face=KeyFace::White;r.background.reset();r.markedDegree=false;}
     else if(layered && r.face!=KeyFace::White)
         r.face=octaveEdo_==12 || hasArrows?KeyFace::Black:KeyFace::Grey;
-    else if(layout_.pattern==KeyPattern::Groups && group>=0) {
+    else if(group>=0 && !layered && !shadeOnly) {
         r.layer=group;
         r.groupShade=groups_[group].shade;
         r.face=groups_[group].face;
@@ -305,10 +338,29 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     const auto &style=layout_.layers[int(r.face)];
     const auto [minWidth,maxWidth]=keyboardLayerWidthRange(layout_.pattern,r.face);
     r.width=custom?custom->width:std::clamp(style.width,minWidth,maxWidth);
-    if(r.layer>=0)r.width=r.face==KeyFace::White?1.f:r.width*groups_[r.layer].widthFactor;
+    if(r.layer>=0 && r.face==KeyFace::White)r.width=1.f;
+    else if(r.layer>=0 && layout_.pattern==KeyPattern::Groups)r.width*=groups_[r.layer].widthFactor;
     r.brightness=style.brightness;r.faceColor=appearanceColor(style.color);
+    if(layout_.pattern==KeyPattern::Natural && octaveEdo_==19 && sharpSteps()==1 &&
+       r.face==KeyFace::Black && !r.faceColor) {
+        PitchRowDescriptor previous;
+        previous.index=index-1;
+        previous.frequency=grid.rowFrequency(previous.index);
+        backend_->spell(previous,false);
+        const auto shade=previous.spelling.natural?0u:std::uint32_t(std::lround(255.*blackKeyShadeStep));
+        r.faceColor=shade*0x010101u;
+    }
+    const bool stackedGroups=layout_.pattern==KeyPattern::Natural && r.layer>=0 && octaveEdo_>=36;
+    if((!naturalFaces_.empty() || stackedGroups) && r.face==KeyFace::Black) {
+        const auto &greyStyle=layout_.layers[int(KeyFace::Grey)];
+        const auto [greyMin,greyMax]=keyboardLayerWidthRange(layout_.pattern,KeyFace::Grey);
+        const float greyWidth=std::clamp(greyStyle.width,greyMin,greyMax);
+        if(greyWidth>r.width)
+            r.greyShoulder=PitchRowDescriptor::GreyShoulder{greyWidth,appearanceColor(greyStyle.color)};
+    }
     if(layered && r.face==KeyFace::White)r.width=1.f;
-    if(layered && group>=0 && !r.faceColor && (r.face!=KeyFace::White || layeredWhite))
+    if(group>=0 && !r.faceColor && ((shadeOnly && r.face==KeyFace::Black) ||
+                                  (layered && (r.face!=KeyFace::White || layeredWhite))))
         r.faceColor=std::uint32_t(groups_[group].shade)*0x010101u;
     if(!layeredProgress_.empty() && r.face!=KeyFace::White) {
         const float depth=layeredProgress_[r.degree];
