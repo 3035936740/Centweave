@@ -540,7 +540,7 @@ struct UiTests {
         auto &app=*owner;
         app.configureUi(language,light,false);
         app.document_=Document{};
-        require(app.rollNotation_==PitchNotation::Automatic && app.rollKeyboard_.tuning &&
+        require(app.rollNotation_==PitchNotation::Automatic && !app.rollKeyboard_.tuning &&
                 app.rollKeyboard_.pattern==KeyPattern::Natural,"Incorrect default keyboard preset");
         double time=0.;
         float frameHeight=900.f;
@@ -1161,7 +1161,8 @@ struct UiTests {
         findText(l("Keys per period"));
         click(findText(l("Save keyboard layout...")));
         click(findText(l("Restore defaults")));
-        require(app.rollKeyboard_.tuning && app.rollNotation_==PitchNotation::Automatic,"Keyboard defaults did not restore tuning layout and automatic notation");
+        require(!app.rollKeyboard_.tuning && app.rollNotation_==PitchNotation::Automatic,
+                "Keyboard defaults did not restore the 12-EDO reference layout and automatic notation");
         click(findText(l("Load keyboard layout...")));
         require(app.rollKeyboard_.tuning && app.rollKeyboard_.keys.at(2).name=="custom{oct}" &&
                 app.rollKeyboard_.keys.at(2).background=="#665544","Keyboard layout file did not restore the edited key");

@@ -331,7 +331,7 @@ void AppShell::keyboardConfigPanel() {
         const auto footer=f->row(26);
         const auto files=footer.w>=resetWidth+loadWidth+saveWidth+16?footer:f->row(26);
         if(g().button(reset,footer.takeLeft(resetWidth))) {
-            rollKeyboard_=KeyboardLayout{.tuning=true};
+            rollKeyboard_=KeyboardLayout{};
             setRollNotation(RollNotation::Automatic);
             keyboardDegree_=keyboardLayer_=keyboardConfigPage_=0;
             storeKeyboardConfig();

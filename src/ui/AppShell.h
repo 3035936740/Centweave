@@ -768,7 +768,7 @@ class AppShell {
     Document velocityBefore_;
     std::string status_ = "Ready. Draw between the keys.", selected_;
     using RollNotation = PitchNotation;
-    KeyboardLayout rollKeyboard_{.tuning=true};
+    KeyboardLayout rollKeyboard_{};
     std::unordered_map<std::string,std::unique_ptr<KeyboardRows>> rollRows_;
     bool keyboardConfigOpen_=false;
     int keyboardDegree_=0,keyboardLayer_=0,keyboardConfigPage_=0;
