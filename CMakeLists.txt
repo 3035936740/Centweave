@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.26)
 project(Centweave VERSION 1.0.0 LANGUAGES C CXX)
-set(CW_APP_VERSION "${PROJECT_VERSION}a")
+set(CW_APP_VERSION "${PROJECT_VERSION}b")
 include(cmake/DetectMsvcPrefix.cmake)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

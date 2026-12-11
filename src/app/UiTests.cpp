@@ -17708,9 +17708,9 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
             return 0;
         }
         const auto check = [](std::string_view releases) { return compareReleaseVersions(releases,CW_APP_VERSION).status; };
-        if (check(R"([{"tag_name":"release","name":"1.0.0a","draft":false}])") != Status::Current ||
+        if (check(R"([{"tag_name":"release","name":"1.0.0b","draft":false}])") != Status::Current ||
             check(R"([{"tag_name":"v1.0.0","name":"Stable"}])") != Status::Available ||
-            check(R"([{"tag_name":"v1.0.0-alpha.1","prerelease":true}])") != Status::Available ||
+            check(R"([{"tag_name":"v1.0.1-alpha.1","prerelease":true}])") != Status::Available ||
             check(R"([{"tag_name":"v1.10.0","draft":true},{"tag_name":"v0.99.99"}])") != Status::Current ||
             check(R"([{"tag_name":"release","name":"Nightly"}])") != Status::UnknownVersion ||
             check("[]") != Status::NoRelease || check("{}") != Status::Failed)
