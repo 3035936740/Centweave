@@ -23,6 +23,9 @@ struct RestartStateCapture {
 // Control owner, on distinct suspended sources. Collects all submitted replies.
 void captureRestartingPluginStates(std::span<RestartStateCapture>);
 std::string captureSuspendedProjectPluginState(IInstrument &); // Audio callbacks must be suspended.
+void closeLegacyEditorBeforeAudioStops(IInstrument &);
+void discardStoppedRemoteAudio(IInstrument &) noexcept;
+void settleStoppedRemoteAudio(IInstrument &);
 // Explicit factory until editor/automation transport and DAW recovery are integrated.
 std::unique_ptr<IInstrument> makeRemotePlugin(const std::filesystem::path &executable,const std::filesystem::path &plugin,double rate,int index,const std::string &state={},std::uint32_t bridgeFrames=512,PluginWorkerAudioClient::Standby *standby=nullptr,
                                               PluginRenderStandby *renderStandby=nullptr);

@@ -14,6 +14,27 @@ struct ScaleBuilderSpec {
     std::span<const ScaleBuilderField> fields;
 };
 
+namespace regular {
+enum Field { PresetId, Fifth, FifthsUp, FifthsDown, Third, ThirdsUp, ThirdsDown, FieldCount };
+
+struct Preset {
+    std::string_view id, name, commas;
+    int rank, primeLimit;
+    double commaFraction, fifthCents, thirdCents;
+    std::string_view fifthsUp, fifthsDown, thirdsUp, thirdsDown;
+};
+
+struct Tuning {
+    double fifthCents, thirdCents;
+    std::optional<double> seventhCents;
+};
+
+std::span<const Preset> presets();
+const Preset *findPreset(std::string_view id);
+std::vector<std::string> defaultInputs(const Preset &preset);
+Tuning tuning(const Preset &preset, std::span<const std::string> values);
+} // namespace regular
+
 std::span<const ScaleBuilderSpec> scaleBuilderSpecs();
-PatternPitchGrid buildScale(std::size_t method, std::span<const std::string> values);
+PatternPitchGrid buildScale(std::size_t method, std::span<const std::string> values,double referenceHz=440.);
 } // namespace cw

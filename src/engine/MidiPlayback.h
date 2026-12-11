@@ -12,6 +12,9 @@ std::vector<MidiClipNote> midiClipNotes(const Clip &,const Pattern &,const Playb
     std::vector<ClipNote> *killed=nullptr,bool physicalPrefix=false);
 std::uint64_t midiRuntimeId(const Clip &,const ClipNote &);
 void compileMidiPlayback(const Document &,RenderPlan &,double,const PlaybackCancellation &,const std::set<std::string> &independent={});
+void applyPedalPlaybackFallback(RenderPlan &,const std::array<std::uint32_t,3> &unsupported,
+                                const PlaybackCancellation &cancel={});
+void checkPedalPlaybackCapabilities(std::array<std::uint32_t,3> &,const IInstrument &,std::size_t rack);
 struct MidiChase {
     std::vector<PlaybackEvent> notes;
     std::vector<RenderPlan::MidiSnapshot> contexts;

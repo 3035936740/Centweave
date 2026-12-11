@@ -52,7 +52,7 @@ static void testTuningInference() {
     check(!infer(),"An adaptive performance was assigned a fixed scale");
     midi.tracks[0].tuningText.clear();
     for (const auto &p : tuningPresets()) {
-        if (p.family!="Historical temperaments" || p.name=="12-EDO") continue;
+        if (!p.midiInference) continue;
         auto c=scaleCents(p.scale);c.pop_back();populate(std::move(c));
         const auto g=infer();
         check(g && g->scale.intervals==p.scale.intervals,"Historical temperament was projected onto the wrong grid");
@@ -67,6 +67,31 @@ static void testTuningInference() {
 }
 int main(int argc,char **argv) try {
     testTuningInference();
+    using Group=HistoricalTuningGroup;
+    const auto historical=[&](const char *name,Group group) {
+        const auto &presets=tuningPresets();
+        const auto preset=std::ranges::find(presets,std::string(name),&TuningPreset::name);
+        check(preset!=presets.end() && preset->historicalGroup==group,"Historical preset missing from its group");
+        auto cents=scaleCents(preset->scale);
+        check(cents.size()==13 && cents.front()==0 && cents.back()==1200. &&
+              std::ranges::is_sorted(cents),"Historical preset did not produce a chromatic octave");
+        return cents;
+    };
+    const auto vallotti=historical("Vallotti (modern circulating)",Group::Well);
+    const auto young=historical("Young II",Group::Well);
+    check(std::abs(vallotti[1]-94.135)<.001 && std::abs(vallotti[5]-501.955)<.001 &&
+          std::abs(young[1]-90.225)<.001 && std::abs(young[5]-498.045)<.001,
+          "Young and Vallotti must have different C-root chromatic grids");
+    const auto kirnberger=historical("Kirnberger III",Group::Well);
+    check(std::abs(kirnberger[4]-1200.*std::log2(5./4))<1e-8,"Kirnberger III must have a pure C-E");
+    const auto salinas=historical("Salinas (third-comma meantone, Eb-G#)",Group::Renaissance);
+    check(std::abs(salinas[3]-1200.*std::log2(6./5))<1e-8,"Salinas must have a pure C-Eb");
+    const auto fifth=historical("Fifth-comma meantone (Eb-G#)",Group::Meantone);
+    const auto sixth=historical("Sixth-comma meantone (Eb-G#)",Group::Meantone);
+    check(std::abs(fifth[7]-697.6537)<.0001 && std::abs(sixth[7]-698.3706)<.0001,
+          "Meantone generator differs from the reference");
+    historical("Werckmeister IV",Group::Baroque);
+    historical("Kellner (Bach-inspired, 1975)",Group::Baroque);
     check(argc>=2,"Output directory required");
     const auto root=std::filesystem::path(argv[1]);
     std::filesystem::create_directories(root);

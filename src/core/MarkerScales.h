@@ -110,14 +110,14 @@ inline const char *markerScaleName(const MarkerScale &scale, bool chinese) noexc
 }
 
 inline PatternPitchGrid markerScaleGrid(const MarkerScale &mode, int rootClass,
-                                        double rootOffsetCents = 0, const TuningPreset *temperament = nullptr) {
+                                        double rootOffsetCents = 0, const TuningPreset *temperament = nullptr, int rootOctave = 4) {
     if (rootClass < 0 || rootClass > 11 || !std::isfinite(rootOffsetCents) ||
         std::abs(rootOffsetCents) > 100 || !(mode.pitchClasses & 1u) || mode.pitchClasses > 0xfff)
         throw std::invalid_argument("Invalid marker scale");
     TuningScale scale;
     scale.mode = "scala";
     scale.name = mode.name;
-    scale.rootCents = (rootClass - 9) * 100. + rootOffsetCents;
+    scale.rootCents = (rootClass - 9) * 100. + (rootOctave-4)*1200. + rootOffsetCents;
     for (unsigned semitone = 1; semitone < 12; ++semitone)
         if (mode.pitchClasses & (1u << semitone))
             scale.intervals.push_back(temperament ? temperament->scale.intervals[semitone - 1]
@@ -130,7 +130,8 @@ inline PatternPitchGrid markerTemperamentGrid(const Marker &marker) {
     PatternPitchGrid grid;
     if (const auto *temperament = findMarkerTemperament(marker.scaleTemperament))
         grid.scale = temperament->scale;
-    grid.scale.rootCents = (marker.scaleRoot - 9) * 100. + marker.scaleRootOffsetCents;
+    grid.scale.rootCents = marker.scaleGrid ? marker.scaleGrid->scale.rootCents :
+        (marker.scaleRoot - 9) * 100. + (marker.scaleRootOctave-4)*1200. + marker.scaleRootOffsetCents;
     return grid;
 }
 

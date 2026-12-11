@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/Model.h"
+#include "core/PedalAutomation.h"
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -45,9 +46,12 @@ inline double patternPlaybackLength(const Document &document, const Pattern &pat
     return std::min(1000000., std::ceil(end / bar - 1e-9) * bar);
 }
 
-inline void isolatePatternPlaybackSettings(Document &document, std::string_view patternId) {
+inline void isolatePatternPlaybackSettings(Document &document, std::string_view patternId,
+                                           bool playRackPedals = false) {
     document.tempo.clear();
-    document.automation.clear();
+    std::erase_if(document.automation,[&](const AutomationLane &lane) {
+        return !playRackPedals || !pedalAutomationTarget(lane.parameter);
+    });
     document.automationClipOrder.clear();
     document.tempoAutomationRow.reset();
     document.arrangementTracks.clear();

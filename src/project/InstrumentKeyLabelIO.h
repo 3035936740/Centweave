@@ -4,6 +4,10 @@
 #include <filesystem>
 
 namespace cw {
-std::map<int, InstrumentKeyLabel> loadInstrumentKeyLabels(const std::filesystem::path &);
-void saveInstrumentKeyLabels(const std::map<int, InstrumentKeyLabel> &, const std::filesystem::path &);
+struct InstrumentKeyLabels {
+    std::map<int, InstrumentKeyLabel> midi;
+    TunedKeyLabels tuned;
+};
+InstrumentKeyLabels loadInstrumentKeyLabels(const std::filesystem::path &);
+void saveInstrumentKeyLabels(const InstrumentKeyLabels &, const std::filesystem::path &);
 }

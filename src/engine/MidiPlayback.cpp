@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/MidiPlayback.h"
+#include "core/PedalAutomation.h"
 #include "core/ClipSourceWindow.h"
 #include "engine/PluginProgramSchedule.h"
 #include "engine/MidiProgramTimeline.h"
@@ -13,6 +14,8 @@
 #include <numeric>
 namespace cw {
 namespace {
+constexpr std::uint64_t rackPedalContext=tempoAuditionScope(31)-1;
+
 bool noteEndsAt(const Note &note,const Beat &target) {
     const auto &start=note.start;
     const auto &duration=note.duration;
@@ -49,7 +52,7 @@ std::uint64_t midiClipContext(const std::string &clip,unsigned cycle) {
     std::uint64_t hash=14695981039346656037ull;
     for(unsigned char c:clip){hash^=c;hash*=1099511628211ull;}
     for(unsigned i=0;i<4;++i){hash^=(cycle>>(8*i))&255;hash*=1099511628211ull;}
-    return hash && hash<tempoAuditionScope(31)?hash:1;
+    return hash && hash<rackPedalContext?hash:1;
 }
 std::uint64_t midiRuntimeId(const Clip &clip,const ClipNote &occurrence){
     std::uint64_t hash=14695981039346656037ull;
@@ -167,6 +170,142 @@ std::vector<MidiClipNote> midiClipNotes(const Clip &clip,const Pattern &pattern,
     }
     return result;
 }
+namespace {
+void compilePedalAutomation(const Document &document,RenderPlan &plan,double rate,const PlaybackCancellation &cancel) {
+    using Frame=std::uint64_t;
+    auto frame=[&](double beat){return Frame(std::llround(plan.tempo.secondsAt(beat)*rate));};
+    struct Curve {unsigned controller;std::vector<std::pair<Frame,unsigned>> values;};
+    std::vector<std::vector<Curve>> curves(document.channels.size());
+    std::size_t valueCount=0;
+    for(const auto &lane:document.automation) {
+        const auto *pedal=pedalAutomationTarget(lane.parameter);
+        if(!pedal || !lane.enabled || lane.outsideArrangement || lane.points.empty())continue;
+        const auto rack=std::ranges::find(document.channels,lane.channelId,&Channel::id);
+        if(rack==document.channels.end())continue;
+        Curve curve{pedal->controller,{}};
+        const auto append=[&](double beat,double normalized) {
+            const auto at=frame(beat);
+            const auto value=unsigned(std::lround(std::clamp(normalized,0.,1.)*127));
+            if(!curve.values.empty() && curve.values.back().first==at)curve.values.back().second=value;
+            else if(curve.values.empty() || curve.values.back().second!=value) {
+                if(++valueCount>1000000)throw std::runtime_error("Pedal automation event limit exceeded");
+                curve.values.emplace_back(at,value);
+            }
+        };
+        for(std::size_t i=0;i<lane.points.size();++i) {
+            cancel.check();
+            const auto &point=lane.points[i];
+            const double start=point.at.value();
+            append(start,point.value);
+            if(i+1==lane.points.size())break;
+            const auto &next=lane.points[i+1];
+            const auto shape=point.shape==AutomationShape::Inherit?
+                (lane.step?AutomationShape::Hold:AutomationShape::Linear):point.shape;
+            if(shape==AutomationShape::Hold || point.value==next.value)continue;
+            // Use the same shape as the editor, emitting only changes in the
+            // seven-bit value. Bound the work even on very long arrangements.
+            constexpr int subdivisions=256;
+            for(int step=1;step<subdivisions;++step) {
+                const double fraction=double(step)/subdivisions;
+                append(std::lerp(start,next.at.value(),fraction),
+                    std::lerp(point.value,next.value,automationShapeFraction(shape,fraction)));
+            }
+        }
+        curves[std::size_t(rack-document.channels.begin())].push_back(std::move(curve));
+    }
+    if(std::ranges::all_of(curves,[](const auto &rack){return rack.empty();}))return;
+
+    using Key=std::tuple<std::size_t,std::uint64_t,unsigned>;
+    struct Scope {std::size_t begin=SIZE_MAX,end=SIZE_MAX;};
+    std::map<Key,Scope> scopes;
+    const bool wire=plan.pluginSysEx && plan.pluginSysEx->wireExport;
+    std::vector<bool> scoped(document.channels.size(),wire);
+    for(std::size_t i=0;i<plan.midiEvents.size();++i) {
+        cancel.check();
+        const auto &e=plan.midiEvents[i];
+        if(curves[e.channel].empty() || (e.kind!=1 && e.kind!=2))continue;
+        scoped[e.channel]=true;
+        auto &scope=scopes[{e.channel,e.address.context,e.address.channel}];
+        (e.kind==1?scope.begin:scope.end)=i;
+    }
+    // Unscoped rack notes share one pedal state through every clip and gap.
+    // Keep independent source/program scopes where the existing MIDI plan has them.
+    std::vector<bool> hasScope(document.channels.size());
+    for(auto &e:plan.events) {
+        cancel.check();
+        if(curves[e.channel].empty() || !e.on || e.pitch || e.expression || e.velocity<=0)continue;
+        e.midi.context=scoped[e.channel]?e.playback.scope:rackPedalContext;
+        scopes.try_emplace(Key{e.channel,e.midi.context,e.midi.channel});
+        hasScope[e.channel]=true;
+    }
+    for(std::size_t channel=0;channel<curves.size();++channel)
+        if(!curves[channel].empty() && !scoped[channel] && !hasScope[channel])
+            scopes.try_emplace(Key{channel,rackPedalContext,0});
+    std::map<std::uint64_t,std::pair<Frame,Frame>> windows;
+    if(std::ranges::find(scoped,true)!=scoped.end())for(const auto &clip:document.clips) {
+        if(clip.muted)continue;
+        const auto count=clipCycleCount(clip);
+        const double length=clip.length.value(),period=clip.repeat?clip.loopLength.value():length;
+        for(unsigned cycle=0;cycle<count;++cycle) {
+            cancel.check();
+            const double start=clip.start.value()+cycle*period;
+            windows.emplace(midiClipContext(clip.id,cycle),std::pair{frame(start),
+                frame(start+std::min(period,length-cycle*period))});
+        }
+    }
+    const auto push=[&](RenderPlan::MidiEvent message) {
+        message.pedalAutomation=true;
+        if(plan.midiEvents.size()>=1000000)throw std::runtime_error("Playback MIDI controller event limit exceeded");
+        plan.midiEvents.push_back(message);
+    };
+    const auto after=[](const Curve &curve,Frame at) {
+        return std::upper_bound(curve.values.begin(),curve.values.end(),at,
+            [](Frame position,const auto &point){return position<point.first;});
+    };
+    for(const auto &[key,scope]:scopes) {
+        cancel.check();
+        const auto [rack,context,midiChannel]=key;
+        const auto window=windows.find(context);
+        if(scoped[rack] && window==windows.end())continue;
+        const auto begin=window==windows.end()?0:window->second.first;
+        auto end=window==windows.end()?plan.length+1:window->second.second;
+        if(end<=begin)continue;
+        const auto originalEnd=end;
+        for(const auto &curve:curves[rack]) {
+            if(curve.controller==67)continue;
+            const auto boundary=after(curve,originalEnd-1);
+            const auto held=boundary==curve.values.begin()?curve.values.front().second:std::prev(boundary)->second;
+            if(held<64)continue;
+            const auto release=std::find_if(boundary,curve.values.end(),[](const auto &point){return point.second<64;});
+            end=std::max(end,release==curve.values.end()?plan.length+1:release->first+1);
+        }
+        const MidiControlAddress address{context,midiChannel};
+        if(scope.begin==SIZE_MAX) {
+            RenderPlan::MidiInitial initial;
+            initial.channel=rack;
+            initial.midiChannel=midiChannel;
+            const auto index=unsigned(plan.midiInitial.size());
+            plan.midiInitial.push_back(std::move(initial));
+            push({begin,rack,address,1,0,index});
+        } else plan.midiEvents[scope.begin].frame=begin;
+        if(scope.end==SIZE_MAX)push({end,rack,address,2});
+        else plan.midiEvents[scope.end].frame=end;
+
+        for(const auto &curve:curves[rack]) {
+            auto next=after(curve,begin);
+            auto value=next==curve.values.begin()?curve.values.front().second:std::prev(next)->second;
+            push({begin,rack,address,0,curve.controller,value});
+            for(;next!=curve.values.end() && next->first<end;++next) {
+                cancel.check();
+                if(next->second==value)continue;
+                value=next->second;
+                push({next->first,rack,address,0,curve.controller,value});
+            }
+        }
+    }
+}
+}
+
 void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,const PlaybackCancellation &cancel,const std::set<std::string> &independent) {
     auto frame=[&](double beat){return std::uint64_t(std::llround(plan.tempo.secondsAt(beat)*rate));};
     auto programChannels=pluginProgramChannels(document,cancel);programChannels.insert(independent.begin(),independent.end());
@@ -321,6 +460,7 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
             }
         }
     }
+    compilePedalAutomation(document,plan,rate,cancel);
     std::stable_sort(plan.midiEvents.begin(),plan.midiEvents.end(),[](const auto &a,const auto &b){
         const auto order=[](unsigned kind){return kind==2?0:kind==1?1:2;};
         return a.frame<b.frame || (a.frame==b.frame && order(a.kind)<order(b.kind));
@@ -383,6 +523,178 @@ bool dispatchMidiPlayback(IInstrument &instrument,const RenderPlan &plan,const R
     if(e.messageKind==MidiControlKind::ProgramChange && e.pluginProgramReceiver && instrument.usesPreparedProgramReceivers())return instrument.selectMidiProgramReceiver(e.address,e.pluginProgramReceiver,e.controller);
     return e.messageKind==MidiControlKind::ProgramChange?instrument.programChange(e.address,e.controller):instrument.controlChangeAt(e.address,e.controller,e.value,std::int64_t(e.frame));
 }
+void checkPedalPlaybackCapabilities(std::array<std::uint32_t,3> &unsupported,const IInstrument &instrument,std::size_t rack) {
+    for(std::size_t pedal=0;pedal<pianoPedals.size();++pedal)
+        if(!instrument.supportsMidiController(pianoPedals[pedal].controller))
+            unsupported[pedal]|=std::uint32_t(1)<<rack;
+}
+
+void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,3> &unsupported,
+                                const PlaybackCancellation &cancel) {
+    if(std::ranges::all_of(unsupported,[](auto mask){return mask==0;}))return;
+    std::uint32_t gates=0,soft=0;
+    for(const auto &message:plan.midiEvents) {
+        if(message.kind || !message.pedalAutomation)continue;
+        const auto rack=std::uint32_t(1)<<message.channel;
+        if(message.controller==64)gates|=rack&unsupported[0];
+        if(message.controller==66)gates|=rack&unsupported[1];
+        if(message.controller==67)soft|=rack&unsupported[2];
+    }
+    if(!(gates|soft))return;
+
+    const auto emulate=[&](const RenderPlan::MidiEvent &e) {
+        const auto mask=e.controller==67?soft:gates;
+        return e.kind==0 && e.pedalAutomation && (mask&(std::uint32_t(1)<<e.channel));
+    };
+    struct Held {std::size_t release=SIZE_MAX;bool captured=false;};
+    struct Pedals {
+        bool sustain=false,sostenuto=false;
+        unsigned soft=0;
+        std::map<std::uint64_t,Held> notes;
+    };
+    std::map<Key,Pedals> groups;
+    std::unordered_map<std::uint64_t,Pedals *> owner;
+    bool timingChanged=false;
+    const auto release=[&](Pedals &pedal,std::uint64_t at,bool closing) {
+        for(auto it=pedal.notes.begin();it!=pedal.notes.end();) {
+            auto &voice=it->second;
+            if(voice.release!=SIZE_MAX && (closing || (!pedal.sustain && !(pedal.sostenuto && voice.captured)))) {
+                auto &off=plan.events[voice.release];
+                timingChanged|=off.frame!=at;
+                off.frame=at;
+                owner.erase(it->first);
+                it=pedal.notes.erase(it);
+            } else ++it;
+        }
+    };
+    std::vector<bool> keep(plan.midiEvents.size(),true);
+    std::set<Key> remaining,synthetic;
+    for(std::size_t i=0;i<plan.midiEvents.size();++i) {
+        const auto &e=plan.midiEvents[i];
+        const auto id=key(e.channel,e.address);
+        if(emulate(e))keep[i]=false;
+        else if(e.pedalAutomation && (e.kind==1 || e.kind==2))synthetic.insert(id);
+        else remaining.insert(id);
+    }
+    std::size_t ni=0,mi=0;
+    while(ni<plan.events.size() || mi<plan.midiEvents.size()) {
+        cancel.check();
+        if(mi<plan.midiEvents.size() && (ni==plan.events.size() || plan.midiEvents[mi].frame<=plan.events[ni].frame)) {
+            const auto &e=plan.midiEvents[mi++];
+            const auto id=key(e.channel,e.address);
+            if(e.kind==2) {
+                if(const auto group=groups.find(id);group!=groups.end()) {
+                    auto &pedal=group->second;
+                    release(pedal,e.frame,true);
+                    for(const auto &[voice,unused]:pedal.notes)owner.erase(voice);
+                    groups.erase(group);
+                }
+                continue;
+            }
+            if(!emulate(e))continue;
+            auto &pedal=groups[id];
+            if(e.controller==67) {
+                pedal.soft=e.value;
+                auto &curve=plan.automation[e.channel][2];
+                const double frame=double(e.frame);
+                const double gain=1.-.25*double(e.value)/127.;
+                // The patch may ignore strike velocity. Smoothly attenuate
+                // the rack output while this fallback pedal is down.
+                const double current=curve.valueAt(frame,1.);
+                while(!curve.points.empty() && curve.points.back().frame>=frame)curve.points.pop_back();
+                curve.points.push_back({frame,current,0,AutomationShape::Linear});
+                curve.points.push_back({frame+64,gain,0,AutomationShape::Hold});
+                continue;
+            }
+            const bool down=e.value>=64;
+            if(e.controller==64) {
+                if(pedal.sustain==down)continue;
+                pedal.sustain=down;
+            } else {
+                if(pedal.sostenuto==down)continue;
+                pedal.sostenuto=down;
+                for(auto &[unused,voice]:pedal.notes)voice.captured=down && voice.release==SIZE_MAX;
+            }
+            if(!down)release(pedal,e.frame,false);
+        } else {
+            const auto index=ni++;
+            auto &e=plan.events[index];
+            if(e.pitch || e.expression || !((gates|soft)&(std::uint32_t(1)<<e.channel)))continue;
+            if(e.on) {
+                if(e.velocity<=0)continue;
+                const auto id=key(e.channel,e.midi);
+                auto &pedal=groups[id];
+                // A receiver without CC67 still gets a softer subsequent strike.
+                e.velocity*=1.-.25*double(pedal.soft)/127.;
+                if(gates&(std::uint32_t(1)<<e.channel)) {
+                    pedal.notes.try_emplace(e.id);
+                    owner.emplace(e.id,&pedal);
+                }
+            } else if(const auto found=owner.find(e.id);found!=owner.end()) {
+                auto &pedal=*found->second;
+                auto note=pedal.notes.find(e.id);
+                if(pedal.sustain || (pedal.sostenuto && note->second.captured))note->second.release=index;
+                else {pedal.notes.erase(note);owner.erase(found);}
+            }
+        }
+    }
+    for(auto &[unused,pedal]:groups)release(pedal,plan.length,true);
+    for(std::size_t i=0;i<plan.midiEvents.size();++i) {
+        const auto &e=plan.midiEvents[i];
+        if(e.pedalAutomation && (e.kind==1 || e.kind==2) && !remaining.contains(key(e.channel,e.address)))
+            keep[i]=false;
+    }
+    for(auto &e:plan.events) {
+        const auto id=key(e.channel,e.midi);
+        if(synthetic.contains(id) && !remaining.contains(id))e.midi.context=UINT64_MAX;
+    }
+
+    // Preserve references used by private plugin receivers on other tracks.
+    std::vector<std::size_t> midiIndices(plan.midiEvents.size(),SIZE_MAX),noteIndices;
+    std::size_t next=0;
+    for(std::size_t i=0;i<keep.size();++i)if(keep[i]) {
+        midiIndices[i]=next;
+        if(next!=i)plan.midiEvents[next]=std::move(plan.midiEvents[i]);
+        ++next;
+    }
+    plan.midiEvents.resize(next);
+    if(timingChanged) {
+        noteIndices.resize(plan.events.size());
+        std::vector<std::size_t> order(plan.events.size());
+        std::iota(order.begin(),order.end(),0);
+        const auto priority=[](const PlaybackEvent &e){return e.expression?3:e.pitch?2:e.on?1:0;};
+        std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){
+            const auto &x=plan.events[a],&y=plan.events[b];
+            return std::pair{x.frame,priority(x)}<std::pair{y.frame,priority(y)};
+        });
+        std::vector<PlaybackEvent> sorted;
+        sorted.reserve(order.size());
+        for(const auto index:order) {
+            noteIndices[index]=sorted.size();
+            sorted.push_back(std::move(plan.events[index]));
+        }
+        plan.events=std::move(sorted);
+    }
+    bool dispatchTimingChanged=false;
+    for(auto &ref:plan.pluginDispatch) {
+        if(ref.sysEx)continue;
+        if(ref.midi)ref.index=midiIndices[ref.index];
+        else if(timingChanged) {
+            ref.index=noteIndices[ref.index];
+            dispatchTimingChanged|=ref.frame!=plan.events[ref.index].frame;
+            ref.frame=plan.events[ref.index].frame;
+        }
+    }
+    std::erase_if(plan.pluginDispatch,[](const auto &ref){return ref.index==SIZE_MAX;});
+    if(dispatchTimingChanged)
+        std::stable_sort(plan.pluginDispatch.begin(),plan.pluginDispatch.end(),
+                         [](const auto &a,const auto &b){return a.frame<b.frame;});
+    plan.loopEvent=std::ranges::lower_bound(plan.events,plan.loopStart,{},&PlaybackEvent::frame)-plan.events.begin();
+    auto loop=chaseMidiPlayback(plan,plan.loopStart,false);
+    plan.loopHeld=std::move(loop.notes);
+    plan.loopMidi=std::move(loop.contexts);
+}
+
 static void prepareMidiPlaybackImpl(RenderPlan &plan,const std::vector<std::unique_ptr<IInstrument>> &instruments,
     std::uint32_t prevalidated){
     auto owned=[&](std::size_t channel){return channel<32 && (prevalidated&(std::uint32_t(1)<<channel));};
@@ -395,6 +707,10 @@ static void prepareMidiPlaybackImpl(RenderPlan &plan,const std::vector<std::uniq
         else if(!owned(preparation.count))throw std::runtime_error("MIDI playback source missing");
         ++preparation.count;
     }
+    std::array<std::uint32_t,3> unsupported{};
+    for(std::size_t rack=0;rack<instruments.size();++rack)
+        if(!owned(rack) && instruments[rack])checkPedalPlaybackCapabilities(unsupported,*instruments[rack],rack);
+    applyPedalPlaybackFallback(plan,unsupported);
     auto require=[](bool ok){if(!ok)throw std::runtime_error("Instrument does not support this MIDI controller or controller state restoration");};
     // Baseline receivers may also own released pre-trim voices that are absent
     // from the visible note list. Never silently fall back to a fresh Note On.
@@ -408,7 +724,13 @@ static void prepareMidiPlaybackImpl(RenderPlan &plan,const std::vector<std::uniq
         if(!source || !source->supportsPlaybackMasterExpression(e.address,e.kind==5))throw std::runtime_error("Instrument cannot preserve independent manager expression; original events are retained");
     }
     for(const auto &e:plan.midiEvents)if(e.kind==0 && !owned(e.channel))require(e.messageKind==MidiControlKind::ProgramChange?instruments[e.channel]->supportsMidiProgramChange():instruments[e.channel]->supportsMidiController(e.controller));
-    for(auto &initial:plan.midiInitial){if(owned(initial.channel) || initial.lazyControlScope)continue;auto &instrument=*instruments[initial.channel];const MidiControlAddress scratch{UINT64_MAX,initial.midiChannel};
+    std::vector<bool> usedInitial(plan.midiInitial.size());
+    for(const auto &e:plan.midiEvents)if(e.kind==1)usedInitial[e.value]=true;
+    for(std::size_t index=0;index<plan.midiInitial.size();++index) {
+        auto &initial=plan.midiInitial[index];
+        if(!usedInitial[index] || owned(initial.channel) || initial.lazyControlScope)continue;
+        auto &instrument=*instruments[initial.channel];
+        const MidiControlAddress scratch{UINT64_MAX,initial.midiChannel};
         require(instrument.beginMidiControls(scratch));
         for(const auto &message:initial.prefix){const bool program=message.kind==MidiControlKind::ProgramChange;require(program?instrument.supportsMidiProgramChange():instrument.supportsMidiController(message.controller));require(program?instrument.programChange(scratch,message.controller):instrument.controlChange(scratch,message.controller,message.value));}
         initial.state=instrument.midiControlState(scratch);require(!initial.state.empty());instrument.endMidiControls(scratch);

@@ -5,6 +5,7 @@
 #include "core/EqAutomationTarget.h"
 #include "analysis/ChordNotation.h"
 #include "core/Sf2ToneSettings.h"
+#include "core/KeyboardLayout.h"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -82,6 +83,8 @@ struct Note {
     std::vector<NoteExpressionPoint> volumeCurve;
     double pan = 0; // -1 left, 0 original stereo balance, +1 right.
     std::optional<NoteSlide> slide;
+    std::string diagramParent; // Note ID for explicitly linked chord-diagram tones.
+    std::optional<int> diagramInterval; // Signed Nafchanaphata dimension on the edge to that parent.
     bool operator==(const Note &) const = default;
 };
 struct SampleProcessing {
@@ -129,6 +132,11 @@ struct InstrumentKeyLabel {
     bool hidePitchName = false;
     bool operator==(const InstrumentKeyLabel &) const = default;
 };
+using TunedKeyLabels = std::map<std::int64_t, InstrumentKeyLabel>;
+// One millionth of a cent relative to the project's reference A.
+inline constexpr std::int64_t maxTunedKeyLabelPitch = 50000LL * 1000000;
+std::int64_t tunedKeyLabelPitch(double hz, double referenceHz);
+bool validInstrumentKeyLabel(const InstrumentKeyLabel &label) noexcept;
 struct Channel {
     static constexpr auto defaultPianoName = "FM Electric Piano";
     static constexpr auto defaultPianoAsset = "resources/soundfonts/FM-Electric-Piano.sf2";
@@ -152,6 +160,7 @@ struct Channel {
     static constexpr int firstRollKey = 12, lastRollKey = 143;
     static constexpr std::size_t maxKeyLabelBytes = 256;
     std::map<int, InstrumentKeyLabel> keyLabels;
+    TunedKeyLabels tunedKeyLabels;
     static bool validKeyLabel(std::string_view label) noexcept;
     bool operator==(const Channel &) const = default;
 };
@@ -188,6 +197,9 @@ struct TuningScale {
     double rootCents = -900; // C4 relative to the project A4 reference.
     std::optional<KeyboardMapping> keyboardMapping;
     bool equalRows = false;
+    // Editing a prime limit is reversible, including after reopening an imported scale.
+    std::vector<std::string> originalRatioIntervals;
+    int selectedPrimeLimit = 0;
     bool operator==(const TuningScale &) const = default;
 };
 struct PatternPitchGrid {
@@ -209,6 +221,9 @@ struct ScaleAppearance {
     bool frameworkBackground = false, frameworkDegrees = false, frameworkNotes = false;
     std::map<int, ScaleDegreeAppearance> degrees;
     bool backgroundEnabled = true, degreesEnabled = true, noteColorsEnabled = true;
+    static constexpr int firstOctave = 0, lastOctave = 10;
+    std::map<int, std::string> octaveLabels;
+    std::string wart;
     bool operator==(const ScaleAppearance &) const = default;
 };
 struct ScaleBuildSource {
@@ -236,6 +251,11 @@ struct Marker {
     ScaleAppearance appearance;
     std::optional<ScaleBuildSource> scaleBuildSource;
     bool equalRows = false;
+    int scaleRootOctave = 4;
+    MarkerKeyboardMode keyboardMode=MarkerKeyboardMode::Automatic;
+    std::optional<KeyboardLayout> keyboardLayout;
+    PitchNotation keyboardNotation=PitchNotation::Automatic;
+    int keyboardReferenceEdo=0;
     bool arrangementGlobal() const noexcept { return patternId.empty() && channelId.empty(); }
     bool operator==(const Marker &) const = default;
 };
@@ -310,6 +330,7 @@ struct Pattern {
     bool arrangementOnly = false;
     std::optional<std::uint32_t> clipColor; // RGB, empty inherits the arrangement track.
     std::optional<AudioClipSettings> audioClip;
+    std::optional<PatternPitchGrid> keyboardFallback;
     bool operator==(const Pattern &) const = default;
 };
 struct Clip {
@@ -539,6 +560,7 @@ inline bool usesMidiTuning(const Document &document, const Pattern &pattern) {
 inline const PatternPitchGrid *patternTuningGrid(const Document &document, const Pattern &pattern) {
     if (pattern.pitchGrid) return &*pattern.pitchGrid;
     if (usesMidiTuning(document,pattern) && pattern.midiTuning->grid) return &*pattern.midiTuning->grid;
+    if (pattern.keyboardFallback && usesDefaultPitchSnapTuning(document)) return &*pattern.keyboardFallback;
     return nullptr;
 }
 inline std::span<const TempoPoint> playbackTempoPoints(const Document &document) noexcept {
@@ -586,6 +608,10 @@ class TuningSnapGrid {
 public:
     explicit TuningSnapGrid(const Document &, const PatternPitchGrid * = nullptr);
     double nearest(double hz) const;
+    // Row indices are relative to the tonic. KBM rows index sorted playable frequencies.
+    int rowIndex(double hz) const;
+    double rowFrequency(int index) const;
+    int rowCount(int edo) const {return degrees_.empty()?edo:int(degrees_.size());}
     // Frequency bounds of the nearest row, halfway to its neighbors in cents.
     std::pair<double,double> rowBounds(double hz) const;
     double equalRowLog2(double logHz) const;

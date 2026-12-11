@@ -17,18 +17,27 @@ inline std::vector<std::string> pasteNotes(Pattern &pattern,const std::vector<No
         if(combineBeat(note.start,first,-1).numerator<0) first=note.start;
     }
     auto copies=source;std::vector<std::string> ids;
-    const bool hasSlides = std::ranges::any_of(source, [](const Note &note) {return note.slide.has_value();});
-    std::unordered_map<std::string_view, std::size_t> slideIds;
-    if (hasSlides) slideIds.reserve(source.size());
+    const bool hasLinks = std::ranges::any_of(source, [](const Note &note) {
+        return note.slide.has_value() || !note.diagramParent.empty();
+    });
+    std::unordered_map<std::string_view, std::size_t> linkedIds;
+    if (hasLinks) linkedIds.reserve(source.size());
     for(auto &note:copies) {
         note.start=combineBeat(at,combineBeat(note.start,first,-1),1);
         if(combineBeat(note.start,note.duration,1).value()>1000000) throw std::invalid_argument("Invalid note paste position");
-        if (hasSlides) slideIds.emplace(source[ids.size()].id, ids.size());
+        if (hasLinks) linkedIds.emplace(source[ids.size()].id, ids.size());
         note.id=newId();note.channelId=channel;ids.push_back(note.id);
     }
-    for (auto &note : copies) if (note.slide) {
-        const auto target = slideIds.find(note.slide->target);
-        note.slide->target = target == slideIds.end() ? std::string{} : ids[target->second];
+    for (auto &note : copies) {
+        if (note.slide) {
+            const auto target=linkedIds.find(note.slide->target);
+            note.slide->target=target==linkedIds.end()?std::string{}:ids[target->second];
+        }
+        if(!note.diagramParent.empty()) {
+            const auto parent=linkedIds.find(note.diagramParent);
+            note.diagramParent=parent==linkedIds.end()?std::string{}:ids[parent->second];
+            if(note.diagramParent.empty())note.diagramInterval.reset();
+        }
     }
     auto candidate=pattern;candidate.notes.insert(candidate.notes.end(),copies.begin(),copies.end());
     pattern=std::move(candidate);return ids;

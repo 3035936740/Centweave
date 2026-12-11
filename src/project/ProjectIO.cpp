@@ -3,9 +3,12 @@
 #include "core/EffectAutomationTarget.h"
 #include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
+#include "core/PedalAutomation.h"
 #include "project/ProjectIO.h"
 #include "core/ScaleAppearance.h"
+#include "core/TuningRatio.h"
 #include "project/InstrumentKeyLabelIO.h"
+#include "core/KeyboardRows.h"
 #include "core/PatternEdit.h"
 #include <unordered_map>
 #include "project/MidiSysExCodec.h"
@@ -28,20 +31,39 @@ json scaleAppearanceData(const ScaleAppearance &a) {
     for (const auto &[id, style] : a.degrees)
         rows.push_back({{"id",id},{"degreeName",style.degreeName},{"noteName",style.noteName},
                         {"background",style.background},{"noteColor",style.noteColor}});
-    return {{"frameworkBackground",a.frameworkBackground},{"frameworkDegrees",a.frameworkDegrees},
-            {"frameworkNotes",a.frameworkNotes},{"degrees",std::move(rows)},
-            {"backgroundEnabled",a.backgroundEnabled},{"degreesEnabled",a.degreesEnabled},
-            {"noteColorsEnabled",a.noteColorsEnabled}};
+    json data = {{"frameworkBackground",a.frameworkBackground},{"frameworkDegrees",a.frameworkDegrees},
+                 {"frameworkNotes",a.frameworkNotes},{"degrees",std::move(rows)},
+                 {"backgroundEnabled",a.backgroundEnabled},{"degreesEnabled",a.degreesEnabled},
+                 {"noteColorsEnabled",a.noteColorsEnabled}};
+    if (!a.octaveLabels.empty()) data["octaveLabels"] = a.octaveLabels;
+    if (!a.wart.empty() || a.frameworkDegrees || a.frameworkNotes || a.frameworkBackground) data["wart"] = a.wart;
+    return data;
 }
 
-ScaleAppearance readScaleAppearance(const json &data) {
+ScaleAppearance readScaleAppearance(const json &data, const PatternPitchGrid *grid) {
     ScaleAppearance result;
+    result.wart=data.value("wart",std::string{});
     result.frameworkBackground=data.value("frameworkBackground",false);
     result.frameworkDegrees=data.value("frameworkDegrees",false);
     result.frameworkNotes=data.value("frameworkNotes",false);
+    if (!data.contains("wart") && grid && (result.frameworkDegrees || result.frameworkNotes || result.frameworkBackground)) {
+        // Older projects always spelled 13 and 18 EDO using the narrower fifth.
+        const auto naming=frameworkAppearanceGrid(*grid);
+        if (naming && naming->scale.mode=="edo" && (naming->edo==13 || naming->edo==18))
+            result.wart=std::to_string(naming->edo)+"b";
+    }
     result.backgroundEnabled=data.value("backgroundEnabled",true);
     result.degreesEnabled=data.value("degreesEnabled",true);
     result.noteColorsEnabled=data.value("noteColorsEnabled",true);
+    if (const auto labels = data.find("octaveLabels"); labels != data.end()) {
+        if (!labels->is_array() || labels->size() > ScaleAppearance::lastOctave - ScaleAppearance::firstOctave + 1)
+            throw std::invalid_argument("Invalid scale appearance preset.");
+        for (const auto &row : *labels)
+            if (!row.is_array() || row.size() != 2 || !row[0].is_number_integer() ||
+                row[0] < ScaleAppearance::firstOctave || row[0] > ScaleAppearance::lastOctave || !row[1].is_string() ||
+                !result.octaveLabels.emplace(row[0].get<int>(), row[1].get<std::string>()).second)
+                throw std::invalid_argument("Invalid scale appearance preset.");
+    }
     const auto &rows=data.at("degrees");
     if (!rows.is_array() || rows.size()>maxTuningDegrees) throw std::invalid_argument("Invalid scale appearance preset.");
     for (const auto &row : rows) {
@@ -82,19 +104,21 @@ ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,cons
     const auto positions=data.at("positions").get<std::vector<double>>();
     if (!std::ranges::equal(positions,layout.positions(),[](double a,double b){return std::abs(a-b)<.001;}))
         throw std::invalid_argument("This preset uses a different pitch grid.");
-    auto appearance=readScaleAppearance(data.at("appearance"));
+    auto appearance=readScaleAppearance(data.at("appearance"),&grid);
     validateScaleAppearance(appearance,grid);
     return appearance;
 }
 namespace {
 constexpr auto keyLabelFileKind = "centweave.instrument-key-labels";
-constexpr int keyLabelFileVersion = 2;
-constexpr std::streamoff keyLabelFileLimit = 128 * 1024;
+constexpr int hiddenKeyLabelFileVersion = 2;
+constexpr int keyLabelFileVersion = 3;
+constexpr std::streamoff keyLabelFileLimit = 8 * 1024 * 1024;
 
 bool hidesPitchName(const std::map<int, InstrumentKeyLabel> &labels) {
     return std::ranges::any_of(labels, [](const auto &entry) { return entry.second.hidePitchName; });
 }
-json keyLabelsJson(const std::map<int, InstrumentKeyLabel> &labels) {
+template<class Key>
+json keyLabelsJson(const std::map<Key, InstrumentKeyLabel> &labels) {
     auto result = json::array();
     for (const auto &[key, label] : labels) {
         auto entry = json::array({key, label.name});
@@ -104,19 +128,20 @@ json keyLabelsJson(const std::map<int, InstrumentKeyLabel> &labels) {
     return result;
 }
 
-std::map<int, InstrumentKeyLabel> parseKeyLabels(const json &saved, bool allowHidden) {
-    if (!saved.is_array() || saved.size() > std::size_t(Channel::lastRollKey - Channel::firstRollKey + 1))
+template<class Key>
+std::map<Key, InstrumentKeyLabel> parseKeyLabels(const json &saved,bool allowHidden,Key minKey,Key maxKey) {
+    if (!saved.is_array() || saved.size() > std::uint64_t(maxKey-minKey)+1)
         throw std::runtime_error("Invalid instrument key labels.");
-    std::map<int, InstrumentKeyLabel> labels;
+    std::map<Key, InstrumentKeyLabel> labels;
     for (const auto &entry : saved) {
         if (!entry.is_array() || (entry.size() != 2 && !(allowHidden && entry.size() == 3 && entry[2].is_boolean())) ||
             !entry[0].is_number_integer() ||
-            entry[0] < Channel::firstRollKey || entry[0] > Channel::lastRollKey || !entry[1].is_string())
+            entry[0] < minKey || entry[0] > maxKey || !entry[1].is_string())
             throw std::runtime_error("Invalid instrument key label.");
         const auto &label = entry[1].get_ref<const std::string &>();
         const bool hidden = entry.size() == 3 && entry[2].get<bool>();
-        const bool valid = label.empty() ? hidden : Channel::validKeyLabel(label);
-        if (!valid || !labels.emplace(entry[0].get<int>(), InstrumentKeyLabel{label, hidden}).second)
+        const InstrumentKeyLabel value{label,hidden};
+        if (!validInstrumentKeyLabel(value) || !labels.emplace(entry[0].get<Key>(),value).second)
             throw std::runtime_error("Invalid instrument key label.");
     }
     return labels;
@@ -134,7 +159,7 @@ void replaceSavedFile(const std::filesystem::path &temporary, const std::filesys
 }
 }
 
-std::map<int, InstrumentKeyLabel> loadInstrumentKeyLabels(const std::filesystem::path &path) {
+InstrumentKeyLabels loadInstrumentKeyLabels(const std::filesystem::path &path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
     if (size <= 0 || size > keyLabelFileLimit) throw std::runtime_error("Cannot read the key label file.");
@@ -146,17 +171,25 @@ std::map<int, InstrumentKeyLabel> loadInstrumentKeyLabels(const std::filesystem:
         const auto &version = saved.at("formatVersion");
         if (saved.at("kind") != keyLabelFileKind || !version.is_number_integer() || version < 1 || version > keyLabelFileVersion)
             throw std::runtime_error("Unsupported key label file.");
-        return parseKeyLabels(saved.at("labels"), version == keyLabelFileVersion);
+        InstrumentKeyLabels result;
+        result.midi=parseKeyLabels(saved.at("labels"),version>=hiddenKeyLabelFileVersion,Channel::firstRollKey,Channel::lastRollKey);
+        if(version==keyLabelFileVersion)
+            result.tuned=parseKeyLabels(saved.at("tunedLabels"),true,-maxTunedKeyLabelPitch,maxTunedKeyLabelPitch);
+        return result;
     } catch (const json::exception &) {
         throw std::runtime_error("Invalid key label file.");
     }
 }
 
-void saveInstrumentKeyLabels(const std::map<int, InstrumentKeyLabel> &labels, const std::filesystem::path &path) {
-    const auto entries = keyLabelsJson(labels);
-    parseKeyLabels(entries, true);
-    const auto text = json{{"kind", keyLabelFileKind}, {"formatVersion", hidesPitchName(labels) ? keyLabelFileVersion : 1},
-                           {"labels", entries}}.dump(2) + "\n";
+void saveInstrumentKeyLabels(const InstrumentKeyLabels &labels, const std::filesystem::path &path) {
+    const auto entries=keyLabelsJson(labels.midi);
+    parseKeyLabels(entries,true,Channel::firstRollKey,Channel::lastRollKey);
+    const auto tuned=keyLabelsJson(labels.tuned);
+    parseKeyLabels(tuned,true,-maxTunedKeyLabelPitch,maxTunedKeyLabelPitch);
+    const int version=!labels.tuned.empty()?keyLabelFileVersion:hidesPitchName(labels.midi)?hiddenKeyLabelFileVersion:1;
+    json saved{{"kind",keyLabelFileKind},{"formatVersion",version},{"labels",entries}};
+    if(!labels.tuned.empty())saved["tunedLabels"]=tuned;
+    const auto text=saved.dump(2)+"\n";
     auto temporary = path;
     temporary += "." + newId() + ".tmp";
     constexpr auto error = "Cannot save the key label file.";
@@ -216,6 +249,10 @@ static json scaleJson(const TuningScale &scale) {
     json result = {{"mode", scale.mode}, {"name", scale.name}, {"intervals", scale.intervals},
                    {"rootCents", scale.rootCents}};
     if (scale.equalRows)result["equalRows"]=true;
+    if (scale.selectedPrimeLimit) {
+        result["primeLimit"]=scale.selectedPrimeLimit;
+        result["originalRatioIntervals"]=scale.originalRatioIntervals;
+    }
     if (scale.keyboardMapping) {
         const auto &m = *scale.keyboardMapping;
         json degrees = json::array();
@@ -232,6 +269,14 @@ static TuningScale readScale(const json &scale, bool allowKeyboardMapping) {
     TuningScale result{scale.at("mode"), scale.at("name"), scale.at("intervals").get<std::vector<std::string>>(),
                        scale.at("rootCents")};
     result.equalRows=scale.value("equalRows",false);
+    if (scale.contains("primeLimit")) {
+        result.selectedPrimeLimit=scale.at("primeLimit").get<int>();
+        const auto &original=scale.at("originalRatioIntervals");
+        if (!isTuningPrime(result.selectedPrimeLimit) || result.selectedPrimeLimit>maxRatioPresetPrime ||
+            !original.is_array() || original.empty() || original.size()>maxTuningDegrees)
+            throw std::runtime_error("Invalid saved prime limit");
+        result.originalRatioIntervals=original.get<std::vector<std::string>>();
+    }
     if (allowKeyboardMapping && scale.contains("keyboardMapping")) {
         const auto &v = scale.at("keyboardMapping");
         for (auto field : {"size", "firstKey", "lastKey", "middleKey", "referenceKey", "formalOctave"})
@@ -302,11 +347,27 @@ static constexpr int chordAnnotationProjectVersion=80;
 static constexpr int midiTuningProjectVersion=81;
 static constexpr int indexedMeasuredChordProjectVersion=82;
 static constexpr int noteSlideProjectVersion=83;
-static constexpr int newestProjectVersion=noteSlideProjectVersion;
+static constexpr int tunedKeyLabelsProjectVersion=84;
+static constexpr int keyboardFallbackProjectVersion=85;
+static constexpr int markerKeyboardProjectVersion=86;
+static constexpr int markerKeyboardReferenceProjectVersion=87;
+static constexpr int pedalAutomationProjectVersion=88;
+static constexpr int newestProjectVersion=pedalAutomationProjectVersion;
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if(std::ranges::any_of(d.automation,[](const AutomationLane &lane){return pedalAutomationTarget(lane.parameter)!=nullptr;}))
+        return pedalAutomationProjectVersion;
+    if(std::ranges::any_of(d.markers,[](const Marker &marker){return marker.keyboardReferenceEdo!=0;}))
+        return markerKeyboardReferenceProjectVersion;
+    if(std::ranges::any_of(d.markers,[](const Marker &marker) {
+        return marker.keyboardMode!=MarkerKeyboardMode::Automatic || marker.keyboardLayout.has_value();
+    }))return markerKeyboardProjectVersion;
+    if(std::ranges::any_of(d.patterns,[](const Pattern &pattern){return pattern.keyboardFallback.has_value();}))
+        return keyboardFallbackProjectVersion;
+    if(std::ranges::any_of(d.channels,[](const Channel &channel){return !channel.tunedKeyLabels.empty();}))
+        return tunedKeyLabelsProjectVersion;
     for (const auto &pattern : d.patterns)
         if (std::ranges::any_of(pattern.notes, [](const Note &note) {return note.slide.has_value();}))
             return noteSlideProjectVersion;
@@ -583,6 +644,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                                    {"resamplingQuality", c.sampler.resamplingQuality},{"tempoSync",c.sampler.tempoSync},{"sourceBpm",c.sampler.sourceBpm},{"tempoVoices",c.sampler.tempoVoices}}}});
         if(!c.rackGroup.empty())j["channels"].back()["rackGroup"]=c.rackGroup;
         if (!c.keyLabels.empty()) j["channels"].back()["keyLabels"] = keyLabelsJson(c.keyLabels);
+        if (!c.tunedKeyLabels.empty()) j["channels"].back()["tunedKeyLabels"] = keyLabelsJson(c.tunedKeyLabels);
         if(c.arrangementColor)j["channels"].back()["arrangementColor"] = c.arrangementColor;
         if(c.sampler.playbackRate!=1.)j["channels"].back()["sampler"]["playbackRate"]=c.sampler.playbackRate;
         const auto &processing=c.sampler.processing;
@@ -615,6 +677,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             jp["pitchGrid"] = {{"scale", scaleJson(p.pitchGrid->scale)}, {"edo", p.pitchGrid->edo}};
             if(p.pitchGrid->allowMarkerSnap)jp["pitchGrid"]["allowMarkerSnap"]=true;
         }
+        if(p.keyboardFallback)jp["keyboardEdo"]=p.keyboardFallback->edo;
         if (p.midiTuning) {
             const auto &grid = p.midiTuning->grid;
             jp["midiTuning"] = grid ? json{{"scale",scaleJson(grid->scale)},{"edo",grid->edo}} : json(nullptr);
@@ -670,6 +733,10 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             if(n.pan != 0.)jp["notes"].back()["pan"]=n.pan;
             if(n.muted)jp["notes"].back()["muted"]=true;
             if (n.slide) jp["notes"].back()["slide"]={{"target",n.slide->target},{"shape",unsigned(n.slide->shape)}};
+            if(!n.diagramParent.empty()) {
+                jp["notes"].back()["diagramParent"]=n.diagramParent;
+                if(n.diagramInterval)jp["notes"].back()["diagramInterval"]=*n.diagramInterval;
+            }
             if(n.midiChannel)jp["notes"].back()["midiChannel"]=n.midiChannel;
             if(n.mpeMember)jp["notes"].back()["mpeMember"]=true;
             if(n.sampleOffsetSeconds)jp["notes"].back()["sampleOffsetSeconds"]=n.sampleOffsetSeconds;
@@ -714,6 +781,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             saved["scaleId"] = m.scaleId;
             saved["scaleRoot"] = m.scaleRoot;
             saved["scaleRootOffsetCents"] = m.scaleRootOffsetCents;
+            if(m.scaleRootOctave!=4)saved["scaleRootOctave"]=m.scaleRootOctave;
             saved["scaleFold"] = m.scaleFold;
             if(m.scaleSnap)saved["scaleSnap"]=true;
             saved["scaleGrid"] = {{"scale", scaleJson(m.scaleGrid->scale)}, {"edo", m.scaleGrid->edo}};
@@ -721,6 +789,12 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             if (!m.scaleTemperament.empty()) saved["scaleTemperament"] = m.scaleTemperament;
             if (hasScaleAppearance(m.appearance)) saved["scaleAppearance"] = scaleAppearanceData(m.appearance);
             if (m.equalRows)saved["equalRows"]=true;
+            if(m.keyboardMode!=MarkerKeyboardMode::Automatic)saved["keyboardMode"]=int(m.keyboardMode);
+            if(m.keyboardLayout) {
+                saved["keyboardLayout"]=keyboardLayoutData(*m.keyboardLayout);
+                saved["keyboardNotation"]=int(m.keyboardNotation);
+                if(m.keyboardReferenceEdo)saved["keyboardReferenceEdo"]=m.keyboardReferenceEdo;
+            }
             if (const auto &source=m.scaleBuildSource)
                 saved["scaleBuildSource"]={{"method",source->method},{"preset",source->preset},
                     {"inputs",source->inputs},{"usePresetRoot",source->usePresetRoot}};
@@ -900,6 +974,8 @@ Document parseProjectData(json j) {
                 if(version < automationToolsProjectVersion && target->parameter >= BuiltinEffectParameter::CompressorEnabled)
                     throw std::runtime_error("Compressor and delay automation requires project format 64");
             }
+            if(version<pedalAutomationProjectVersion && pedalAutomationTarget(lane.parameter))
+                throw std::runtime_error("Pedal automation requires project format 88");
             if(version<16 && eqAutomationTarget(lane.parameter))throw std::runtime_error("EQ automation requires project format 16");
             if(version<14 && pluginAutomationId(lane.parameter))throw std::runtime_error("Plugin automation requires project format 14");
             if (version < 13 && lane.channelId.empty())
@@ -936,7 +1012,11 @@ Document parseProjectData(json j) {
         if (const auto saved = x.find("keyLabels"); saved != x.end()) {
             if (version < instrumentKeyLabelsProjectVersion)
                 throw std::runtime_error("Invalid instrument key labels.");
-            d.channels.back().keyLabels = parseKeyLabels(*saved, version >= hiddenKeyPitchNameProjectVersion);
+            d.channels.back().keyLabels = parseKeyLabels(*saved,version>=hiddenKeyPitchNameProjectVersion,Channel::firstRollKey,Channel::lastRollKey);
+        }
+        if(const auto saved=x.find("tunedKeyLabels");saved!=x.end()) {
+            if(version<tunedKeyLabelsProjectVersion)throw std::runtime_error("Invalid instrument key labels.");
+            d.channels.back().tunedKeyLabels=parseKeyLabels(*saved,true,-maxTunedKeyLabelPitch,maxTunedKeyLabelPitch);
         }
         d.channels.back().pluginState = x.value("pluginState", std::string{});
         if(x.contains("sf2Tone")) {
@@ -1042,6 +1122,11 @@ Document parseProjectData(json j) {
                 throw std::runtime_error("Audio clip channel requires project format 70");
             p.audioClip=AudioClipSettings{audio.value("group",std::string{}),audio.at("icon").get<int>(),
                 audio.value("cutSelf",false),audio.value("channelId",std::string{})};
+        }
+        if(const auto edo=x.find("keyboardEdo");edo!=x.end()) {
+            if(version<keyboardFallbackProjectVersion || !edo->is_number_integer() || *edo<1 || *edo>maxTuningDegrees)
+                throw std::runtime_error("Invalid keyboard fallback tuning");
+            p.keyboardFallback=PatternPitchGrid{TuningScale{},edo->get<int>()};
         }
         if (const auto tuning=x.find("midiTuning"); tuning!=x.end()) {
             if (version<midiTuningProjectVersion) throw std::runtime_error("MIDI tuning estimate requires project format 81");
@@ -1149,6 +1234,14 @@ Document parseProjectData(json j) {
                 if(!muted.is_boolean())throw std::runtime_error("Invalid note mute state");
                 p.notes.back().muted=muted.get<bool>();
             }
+            p.notes.back().diagramParent=y.value("diagramParent",std::string{});
+            if(p.notes.back().diagramParent.size()>256)
+                throw std::runtime_error("Invalid chord diagram parent");
+            if(const auto interval=y.find("diagramInterval");interval!=y.end()) {
+                if(p.notes.back().diagramParent.empty() || !interval->is_number_integer() ||
+                   *interval < -7 || *interval > 7)throw std::runtime_error("Invalid chord diagram interval");
+                p.notes.back().diagramInterval=interval->get<int>();
+            }
             p.notes.back().midiChannel=y.value("midiChannel",0u);
             if(y.contains("mpeMember")){
                 const auto &member=y.at("mpeMember");
@@ -1243,7 +1336,7 @@ Document parseProjectData(json j) {
         if (version < markerProjectVersion) {
             if (m.type == "scale" || !std::has_single_bit(unsigned(m.denominator)) ||
                 x.contains("patternId") || x.contains("channelId") || x.contains("scaleId") ||
-                x.contains("scaleRoot") || x.contains("scaleRootOffsetCents") ||
+                x.contains("scaleRoot") || x.contains("scaleRootOffsetCents") || x.contains("scaleRootOctave") ||
                 x.contains("scaleFold") || x.contains("scaleGrid") || x.contains("scaleSpelling") ||
                 x.contains("scaleAppearance") || x.contains("scaleBuildSource") || x.value("equalRows",false))
                 throw std::runtime_error("Scoped, scale and fractional meter markers require project format 52");
@@ -1253,15 +1346,41 @@ Document parseProjectData(json j) {
             m.scaleId = x.value("scaleId", std::string{});
             if (x.contains("scaleRoot")) m.scaleRoot = metric("scaleRoot", 0, 11);
             m.scaleRootOffsetCents = x.value("scaleRootOffsetCents", 0.);
+            m.scaleRootOctave = x.value("scaleRootOctave", 4);
             m.scaleFold = x.value("scaleFold", false);
             if (x.contains("scaleGrid")) m.scaleGrid = readPitchGrid(x.at("scaleGrid"), true);
-            if (x.contains("scaleAppearance")) m.appearance = readScaleAppearance(x.at("scaleAppearance"));
+            if (x.contains("scaleAppearance"))
+                m.appearance = readScaleAppearance(x.at("scaleAppearance"),m.scaleGrid ? &*m.scaleGrid : nullptr);
             m.equalRows=x.value("equalRows",false);
             if (const auto source=x.find("scaleBuildSource");source!=x.end())
                 m.scaleBuildSource=ScaleBuildSource{source->at("method").get<std::string>(),
                     source->at("preset").get<std::string>(),source->at("inputs").get<std::vector<std::string>>(),
                     source->value("usePresetRoot",false)};
             m.scaleSpelling = x.value("scaleSpelling", std::string{});
+            if (!x.contains("scaleRootOctave") && m.type == "scale" && m.scaleId != "custom" && m.scaleGrid) {
+                const double root = m.scaleGrid->scale.rootCents;
+                const double octave = (root - (m.scaleRoot - 9) * 100. - m.scaleRootOffsetCents) / 1200.;
+                if (std::isfinite(octave) && std::abs(octave - std::round(octave)) < 1e-6)
+                    m.scaleRootOctave = 4 + static_cast<int>(std::clamp(std::round(octave), -100., 100.));
+            }
+        }
+        if(x.contains("keyboardMode") || x.contains("keyboardLayout") || x.contains("keyboardNotation")) {
+            if(version<markerKeyboardProjectVersion || m.type!="scale")
+                throw std::runtime_error("Invalid marker keyboard settings.");
+            const auto mode=x.value("keyboardMode",0);
+            const auto notation=x.value("keyboardNotation",int(PitchNotation::Automatic));
+            if(mode<0 || mode>int(MarkerKeyboardMode::Custom) || notation<0 || notation>int(PitchNotation::Degree))
+                throw std::runtime_error("Invalid marker keyboard settings.");
+            m.keyboardMode=MarkerKeyboardMode(mode);
+            m.keyboardNotation=PitchNotation(notation);
+            if(x.contains("keyboardLayout"))m.keyboardLayout=parseKeyboardLayoutData(x.at("keyboardLayout"));
+            if(m.keyboardMode==MarkerKeyboardMode::Custom && !m.keyboardLayout)
+                throw std::runtime_error("Invalid marker keyboard settings.");
+        }
+        if(x.contains("keyboardReferenceEdo")) {
+            if(version<markerKeyboardReferenceProjectVersion || m.type!="scale")
+                throw std::runtime_error("Invalid marker keyboard reference EDO.");
+            m.keyboardReferenceEdo=x.at("keyboardReferenceEdo").get<int>();
         }
         d.markers.push_back(std::move(m));
     }

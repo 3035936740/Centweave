@@ -227,7 +227,7 @@ MidiTuningEstimate inferMidiTuning(const Document &doc,std::span<const Pattern> 
         std::optional<PatternPitchGrid> only;
         bool ambiguous=false;
         for (const auto &p : tuningPresets()) {
-            if (p.family!="Historical temperaments" || p.name=="12-EDO") continue;
+            if (!p.midiInference) continue;
             if (auto grid=matchScale(pcs,p.scale)) {
                 if (only) {ambiguous=true;break;}
                 only=std::move(grid);

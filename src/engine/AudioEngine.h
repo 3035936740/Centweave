@@ -111,6 +111,7 @@ struct RenderPlan {
         std::uint64_t sourceIndex=UINT64_MAX;
         double masterCents=0,masterValue=0;
         bool lazyControlScope=false;
+        bool pedalAutomation=false;
         bool operator==(const MidiEvent &) const=default;
     };
     struct MidiInitial {std::size_t channel=0;std::vector<MidiControlCommand> prefix;std::vector<std::uint8_t> state;unsigned midiChannel=0;double prefixKillBeat=-1;bool lazyControlScope=false;bool operator==(const MidiInitial &)const=default;};
@@ -145,7 +146,7 @@ struct RenderPlan {
     struct PluginDispatch {std::uint64_t frame=0;std::size_t index=0;bool midi=false,captureOrdered=false,sysEx=false;};
     std::vector<PluginDispatch> pluginDispatch;
     std::shared_ptr<const CompiledPluginSysEx> pluginSysEx;
-    std::array<std::array<CompiledAutomation, 2>, 32> automation;
+    std::array<std::array<CompiledAutomation, 3>, 32> automation; // Gain, pan, host soft pedal.
     CompiledAutomation masterAutomation;
     std::array<std::array<CompiledAutomation,2>,33> mixerAutomation;
     struct PluginCurve {std::size_t channel;std::uint32_t parameter;CompiledAutomation curve;std::size_t bus=SIZE_MAX,slot=SIZE_MAX;std::uint32_t latencyOffset=0;bool isEffect() const {return bus!=SIZE_MAX;}bool operator==(const PluginCurve &)const=default;};
@@ -182,7 +183,12 @@ public: const char *what() const noexcept override {return "Playback compilation
 struct PlaybackCancellation {
     const std::atomic<std::uint64_t> *revision=nullptr;
     std::uint64_t expected=0;
-    void check() const {if(revision && revision->load(std::memory_order_acquire)!=expected)throw PlaybackCompileCancelled{};}
+    const std::atomic<bool> *cancelled=nullptr;
+    void check() const {
+        if((cancelled && cancelled->load(std::memory_order_relaxed)) ||
+           (revision && revision->load(std::memory_order_acquire)!=expected))
+            throw PlaybackCompileCancelled{};
+    }
 };
 struct PlaybackBindings {
     struct Plugin {std::size_t channel,bus,slot;std::uint32_t parameter,latency;};
@@ -257,6 +263,7 @@ struct PlaybackCompileContext {
     const Sf2LoopPlan *retiredSf2Plan(std::uint64_t revision) const noexcept;
     std::shared_ptr<const RenderPlan> retiredSf2LoopPlan(std::uint64_t iteration,
         std::shared_ptr<const std::vector<Channel>> *sources=nullptr) const noexcept;
+    std::array<std::uint32_t,3> pedalPlaybackFallback{};
 };
 class Sf2PreparedRestore;
 // Optional control/audio handshake for loop previews. Claim and cancel race
@@ -951,7 +958,7 @@ class AudioEngine {
     void beginCountIn(int bars,int numerator,int denominator); // Device stopped.
     std::uint64_t countInRemaining() const {return countInRemaining_.load(std::memory_order_relaxed);}
     bool queuePlaybackUpdate(const Document &before, const Document &after,bool loopBoundary=false);
-    PlaybackCompileContext playbackCompileContext() const {PlaybackCompileContext result{sampleRate_,playbackGeneration_.load(std::memory_order_relaxed),playbackBindings_,sourceRoot_,sourceOverride_,offline_,position(),overrideKind_,overrideAsset_,sourceLatencyBudget_,sourceWorkerExecutable_};result.bridgeFrames=sourceBridgeFrames_;result.primaryHistory=primaryHistory_;result.programMask=programSourceMask();result.sourcePreviewControlMask=sourcePreviewControlMask_.load(std::memory_order_acquire);result.untrackedAuditionMask=untrackedAuditionMask_.load(std::memory_order_acquire);result.midi=playbackMidi_;result.renderCursor=renderCursor_;result.retiredSf2LoopPlans=retiredSf2LoopPlans_;for(std::size_t i=0;i<instruments_.size();++i)if(auto *source=renderInstrument(i)){result.sourceOutputs[i]=source->outputBusInfo();if(result.sourceOutputs[i].empty() && source->outputBusCount()==1)result.sourceOutputs[i].push_back({0,"Main",2,true,false});}for(std::size_t bus=0;bus<effects_.size();++bus)for(std::size_t slot=0;slot<effects_[bus].size();++slot)if(effects_[bus][slot])result.effectInputs[bus][slot]=effects_[bus][slot]->inputBusInfo();return result;} // GUI owner.
+    PlaybackCompileContext playbackCompileContext() const; // GUI owner.
     std::optional<PlaybackCursorSnapshot> playbackCursorSnapshot() const noexcept {return renderCursor_->read();}
     PlaybackQueueResult queueCompiledPlayback(std::unique_ptr<PlaybackPlanUpdate> &,std::uint64_t generation); // GUI owner; never compiles.
     bool hasUnappliedPlaybackUpdate(bool sourcesOnly=false) const noexcept {const auto *p=pendingPlan_.load(std::memory_order_acquire);return p && (!sourcesOnly || p->sourceMask!=0);}
@@ -987,7 +994,8 @@ class AudioEngine {
         auditionFadeIn_.store(std::uint64_t(fadeInSeconds * sampleRate_), std::memory_order_relaxed);
         auditionFadeOut_.store(std::uint64_t(fadeOutSeconds * sampleRate_), std::memory_order_relaxed);
     }
-    void setInputOnly(bool enabled) noexcept {inputOnly_.store(enabled,std::memory_order_relaxed);}
+    void beginPausedInputMonitoring(); // Control owner, with the device stopped.
+    void resumePausedPlayback(unsigned openingFrames);
     void beginPostroll() noexcept; // Audio owner: release held notes, suppress future events, retain DSP/PDC.
     void stopProcessing(); // Audio thread, no concurrent process.
     // Attach or detach with the device stopped. Samples are valid only for capture().

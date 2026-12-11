@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include "core/EffectAutomationTarget.h"
 #include "core/PluginAutomationTarget.h"
+#include "core/PedalAutomation.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -82,6 +83,7 @@ std::string AppShell::automationLabel(const AutomationLane &lane) const {
         return busName(effect->bus) + " / " + L("Effect automation") + " " + std::to_string(effect->slot + 1) + " / " + lane.parameter;
     const auto channel = std::ranges::find(document_.channels, lane.channelId, &Channel::id);
     const auto owner = channel == document_.channels.end() ? std::string(L("Master")) : channel->name;
+    if(const auto *pedal=pedalAutomationTarget(lane.parameter))return owner+" / "+L(pedal->label);
     const auto parameter = pluginAutomationId(lane.parameter) ? lane.parameter : L(lane.parameter == "pan" ? "Pan" : "Volume dB");
     return owner + " / " + parameter;
 }
@@ -338,11 +340,12 @@ void AppShell::ensureAutomation(std::string owner, std::string key, double value
     auto before = document_;
     if(lane==document_.automation.end()){
         const auto builtin = builtinEffectTarget(key);
-        const bool step = builtin && builtinEffectControl(builtin->parameter).toggle;
+        const auto *pedal=pedalAutomationTarget(key);
+        const bool step = pedal?pedal->controller!=64:builtin && builtinEffectControl(builtin->parameter).toggle;
         document_.automation.push_back({newId(),std::move(owner),std::move(key),true,step,{}});
         lane=std::prev(document_.automation.end());
         lane->name=std::move(name);
-        linkAutomationToPattern(*lane);
+        if(!pedal)linkAutomationToPattern(*lane);
     }
     auto [start,end]=automationRange();
     if(!lane->anchorPatternId.empty()){
@@ -687,6 +690,7 @@ void AppShell::automationPanel(gui::Rect area) {
     const auto eq = eqAutomationTarget(parameter);
     const auto builtin = builtinEffectTarget(parameter);
     const bool plugin = pluginAutomationId(parameter).has_value();
+    const auto *pedal=pedalAutomationTarget(parameter);
     const bool reference = parameter == Document::referenceAutomationKey;
     const bool panCurve = fader ? fader->pan : parameter == "pan";
     const bool mixerGain=(fader && !fader->pan) || (channelId.empty() && parameter=="gainDb");
@@ -776,7 +780,9 @@ void AppShell::automationPanel(gui::Rect area) {
     }
     double staticValue = .5, minimum = 0, maximum = 1;
     const char *unit = L("Normalized value");
-    if (reference) {
+    if (pedal) {
+        staticValue=0;
+    } else if (reference) {
         staticValue = document_.referenceHz;
         minimum = Document::minAutomatedReferenceHz;
         maximum = Document::maxAutomatedReferenceHz;
@@ -905,7 +911,9 @@ void AppShell::automationPanel(gui::Rect area) {
     for (int i = 0; i <= 4; ++i) {
         const float yy = plot.y + plot.h * float(i) / 4;
         char label[32];
-        std::snprintf(label, sizeof(label), (plugin || panCurve || (eq && eq->parameter == EqParameter::Q)) ? "%.2f" : "%.0f", maximum - (maximum - minimum) * i / 4);
+        const double tickValue=maximum-(maximum-minimum)*i/4;
+        if(pedal)std::snprintf(label,sizeof(label),"%.0f%%",tickValue*100);
+        else std::snprintf(label,sizeof(label),(plugin || panCurve || (eq && eq->parameter==EqParameter::Q))?"%.2f":"%.0f",tickValue);
         dl.textIn(g().font(), {canvas.x + header - 46, yy - 7, 40, 14}, label, t.textDim, t.smallFont, gui::Align::Right);
         dl.hline(plot.x, plot.right(), std::floor(yy), t.lcdGhost);
     }

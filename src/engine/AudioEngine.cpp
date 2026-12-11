@@ -31,6 +31,7 @@
 #include <chrono>
 #include <exception>
 #include "core/PluginAutomationTarget.h"
+#include "core/PedalAutomation.h"
 #include "core/Paths.h"
 #include "instruments/raster/RasterInstrument.h"
 #include "instruments/sampler/SamplerInstrument.h"
@@ -336,6 +337,10 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
         if (&lane == referenceCurve) continue;
         if (!lane.enabled || lane.outsideArrangement)
             continue;
+        if(pedalAutomationTarget(lane.parameter)) {
+            if(!lane.points.empty())p.length=std::max(p.length,frame(lane.points.back().at.value()));
+            continue;
+        }
         auto channel = std::find_if(d.channels.begin(), d.channels.end(),
                                     [&](auto &c) { return c.id == lane.channelId; }) -
                        d.channels.begin();
@@ -1209,6 +1214,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &d
     update->requiresUnchangedPrefix=true;
     update->plan=compilePlayback(document,context.rate,cancel);
     auto &plan=update->plan;
+    applyPedalPlaybackFallback(plan,context.pedalPlaybackFallback,cancel);
     attachGlobalAutomationReceivers(document,plan,context.programMask,cancel);
     std::uint32_t independent=0;
     for(const auto &receiver:plan.pluginProgramReceivers)independent|=std::uint32_t(1)<<receiver.channel;
@@ -1238,6 +1244,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &d
         if(rewarp && !tempoCursor)return {};
         linearRewarp=rewarp && !tempoCursor->loop;
         priorScore=compilePlayback(*previousTempo,context.rate,cancel);
+        applyPedalPlaybackFallback(priorScore,context.pedalPlaybackFallback,cancel);
         attachGlobalAutomationReceivers(*previousTempo,priorScore,context.programMask,cancel);
         const auto oldReplay=update->linearProgramReplacement?
             compileProgramClipReplayPlan(*previousTempo,priorScore,context.rate,cancel):ProgramClipReplayPlan{};
@@ -1454,7 +1461,14 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         clipDeadline=std::min(clipDeadline,edge?edge-1:0);
     }
     if(clipDeadline!=UINT64_MAX && (!context.midi || context.frame>=clipDeadline))return {};
-    auto compileCurrent=[&](const Document &document,std::uint32_t retained){auto plan=compilePlayback(document,context.rate,cancel);attachGlobalAutomationReceivers(document,plan,retained,cancel);return plan;};
+    auto compileCurrent=[&](const Document &document,std::uint32_t retained){
+        auto plan=compilePlayback(document,context.rate,cancel);
+        auto unsupported=context.pedalPlaybackFallback;
+        for(auto &mask:unsupported)mask&=~retained;
+        applyPedalPlaybackFallback(plan,unsupported,cancel);
+        attachGlobalAutomationReceivers(document,plan,retained,cancel);
+        return plan;
+    };
     const bool linearClipEdit=linearProgramReplacement && before.clips!=after.clips;
     const auto tempoSampler=[](const Channel &source){
         return source.kind=="sampler" && source.sampler.tempoSync;
@@ -3012,6 +3026,28 @@ static bool reuseStoppedMidiCheckpoints(const RenderPlan &previous,RenderPlan &n
     next.loopMidi=previous.loopMidi;
     next.loopHeld=chaseMidiPlayback(next,next.loopStart,false).notes;
     return true;
+}
+PlaybackCompileContext AudioEngine::playbackCompileContext() const {
+    PlaybackCompileContext result{sampleRate_,playbackGeneration_.load(std::memory_order_relaxed),playbackBindings_,
+        sourceRoot_,sourceOverride_,offline_,position(),overrideKind_,overrideAsset_,sourceLatencyBudget_,sourceWorkerExecutable_};
+    result.bridgeFrames=sourceBridgeFrames_;
+    result.primaryHistory=primaryHistory_;
+    result.programMask=programSourceMask();
+    result.sourcePreviewControlMask=sourcePreviewControlMask_.load(std::memory_order_acquire);
+    result.untrackedAuditionMask=untrackedAuditionMask_.load(std::memory_order_acquire);
+    result.midi=playbackMidi_;
+    result.renderCursor=renderCursor_;
+    result.retiredSf2LoopPlans=retiredSf2LoopPlans_;
+    for(std::size_t i=0;i<instruments_.size();++i)if(auto *source=renderInstrument(i)) {
+        result.sourceOutputs[i]=source->outputBusInfo();
+        if(result.sourceOutputs[i].empty() && source->outputBusCount()==1)
+            result.sourceOutputs[i].push_back({0,"Main",2,true,false});
+        if(!(result.programMask&(std::uint32_t(1)<<i)))
+            checkPedalPlaybackCapabilities(result.pedalPlaybackFallback,*source,i);
+    }
+    for(std::size_t bus=0;bus<effects_.size();++bus)for(std::size_t slot=0;slot<effects_[bus].size();++slot)
+        if(effects_[bus][slot])result.effectInputs[bus][slot]=effects_[bus][slot]->inputBusInfo();
+    return result;
 }
 bool AudioEngine::refreshStoppedPlayback(const Document &before,const Document &after){
     if(!playbackBindings_ || position_ || renderedFrames_ || playbackUpdatePending() ||
@@ -5660,6 +5696,24 @@ std::uint64_t AudioEngine::directVst3ShadowFrames() const noexcept {
 std::uint64_t AudioEngine::directVst3ShadowFrames(std::size_t channel) const noexcept {
     return channel<directVst3ShadowFrames_.size()?directVst3ShadowFrames_[channel].load(std::memory_order_relaxed):0;
 }
+void AudioEngine::beginPausedInputMonitoring() {
+    const auto pausedFrame=position_;
+    // The monitor keeps processing while the timeline is frozen. Retire the
+    // old voices and buffered output before that callback resumes.
+    reset();
+    position_=capturePosition_=pausedFrame;
+    displayedPosition_.store(pausedFrame,std::memory_order_relaxed);
+    publishRenderCursor(0,false);
+    inputOnly_.store(true,std::memory_order_relaxed);
+}
+void AudioEngine::resumePausedPlayback(unsigned openingFrames) {
+    if(!inputOnly_.load(std::memory_order_relaxed))return;
+    seek(position_,openingFrames);
+    // The input-only callback used a different clock. Settle the old
+    // packets and deliver the chased notes while the device is still stopped.
+    for(auto &instrument:instruments_)settleStoppedRemoteAudio(*instrument);
+    for(auto &chain:effects_)for(auto &effect:chain)if(effect)settleStoppedRemoteAudio(*effect);
+}
 void AudioEngine::reset() {
     processingTracks_.store(0,std::memory_order_relaxed);
     for(auto &peak:channelPeaks_)peak.store(0,std::memory_order_relaxed);
@@ -5722,7 +5776,9 @@ void AudioEngine::reset() {
     for (auto &effect : busEffects_)effect.reset();
     for (auto &instrument : instruments_){
         instrument->silence();instrument->clearMidiControls();
+        discardStoppedRemoteAudio(*instrument);
     }
+    for(auto &chain:effects_)for(auto &effect:chain)if(effect)discardStoppedRemoteAudio(*effect);
     sf2ReplayFrame_=0;sf2ReplayOrigin_=Sf2ReplayOrigin::Linear;historyReplayMask_=sf2NoteReplayMask_=0;
     for(std::size_t i=0;i<instruments_.size();++i){
         if(supportsSourceReplay(instruments_[i].get()))historyReplayMask_|=std::uint32_t(1)<<i;
@@ -6227,7 +6283,11 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             const auto fixedGains=stereoGain(stripMuted?0.f:stripGain,stripPan);
             const auto channelRoute=strip.route.load(std::memory_order_relaxed);
             const auto &curves=plan_.automation[channel];
-            const bool automated=timeline && (!curves[0].points.empty() || !curves[1].points.empty());
+            const auto hasCurve=[](const auto &set) {
+                return std::ranges::any_of(set,[](const auto &curve){return !curve.points.empty();});
+            };
+            const bool automated=timeline && (hasCurve(curves) ||
+                (outgoingTempo && hasCurve(outgoingTempo->automation[channel])));
             const auto gainAt=[&](int i){
                 if(!automated)return fixedGains;
                 const auto rendered=renderedFrames_+unsigned(i);
@@ -6239,7 +6299,8 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 const auto gain=audioCurves[0].points.empty()?stripGain:
                     float(std::pow(10.,audioCurves[0].valueAt(musicalFrame,0)/20));
                 const auto pan=audioCurves[1].points.empty()?stripPan:float(audioCurves[1].valueAt(musicalFrame,0));
-                return stereoGain(stripMuted?0.f:gain,pan>1?stripPan:pan);
+                const auto soft=float(audioCurves[2].valueAt(musicalFrame,1.));
+                return stereoGain(stripMuted?0.f:gain*soft,pan>1?stripPan:pan);
             };
             const auto destinationFor=[channelRoute](int route){return route==followChannelMixer?channelRoute:route;};
             const auto audible=[&](int target){return target>=0 && std::size_t(target)<busCount_ && !(target==0 && busSolo);};

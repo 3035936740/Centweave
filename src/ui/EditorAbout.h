@@ -24,6 +24,8 @@ inline void editorAbout(gui::Gui &g, gui::Rect anchor, bool roll, Language langu
     if (roll) {
         paragraph("Scale markers set the pitch grid from that point for the pattern or current instrument. Use pitch snap or fold to scale while editing.",
                   "音阶标记从指定位置起设置模式或当前乐器的音高网格，编辑时可开启音高吸附或折叠到音阶。");
+        paragraph("The 5n + 7m layout distinguishes key groups with grayscale keys and grid rows. Just-intonation Color Notation is controlled by the note notation setting.",
+                  "五音组与七音组布局用灰阶琴键和网格区分键组。纯律色彩记谱由音符标记选项控制。");
         paragraph("Choose a pattern and instrument. Click to draw a note, drag it to move, or drag its right edge to change its length. Enable Slide mode and click a note's slide handle to connect it. Edit velocity and other note controls in the lower lane.",
                   "先选模式和乐器。点击画音符，拖动可移动，拖动右缘可调整时值。打开滑音模式后点击滑音手柄建立连接。下方控制区可编辑力度等音符参数。");
     } else {
@@ -45,6 +47,7 @@ inline void editorAbout(gui::Gui &g, gui::Rect anchor, bool roll, Language langu
     paragraph("Shift+Left/Right Nudge in time · Page Up/Down Zoom time · Home/End Start/end · Z Zoom to selection · Ctrl+Enter Set selection range",
               "Shift+左/右 沿时间微移 · Page Up/Down 缩放时间 · Home/End 跳到首尾 · Z 缩放到选区 · Ctrl+Enter 设置选区范围");
     if (roll) {
+        paragraph("Double-click the ruler to clear the loop range.", "在标尺任意位置双击左键可清除循环范围。");
         paragraph("Up/Down Transpose · Shift+Up/Down Move by tuning step · Ctrl+Up/Down Move by octave · Y Audition selection",
                   "上/下 移调 · Shift+上/下 按律制音级移动 · Ctrl+上/下 移动八度 · Y 试听选中音符");
         paragraph("Ctrl+Q Quick quantize · Shift+Q Quantize starts · Alt+Q Quantizer · Ctrl+L Quick legato · Alt+L Articulate · Ctrl+U Quick chop · Alt+U Chop · Ctrl+G Glue",

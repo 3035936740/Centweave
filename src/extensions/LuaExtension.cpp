@@ -5,6 +5,7 @@
 #include "ui/ThemePack.h"
 #include <lauxlib.h>
 #include <lualib.h>
+#include <SDL3/SDL_misc.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -28,7 +29,9 @@ gui::Icon iconArg(lua_State *L, int at) {
     const auto name = stringArg(L, at, 32);
     static constexpr std::pair<std::string_view, Icon> icons[] = {
         {"none", Icon::None}, {"tuning", Icon::Tuning}, {"tempo", Icon::Tempo}, {"piano-roll", Icon::PianoRoll},
-        {"wave", Icon::Wave}, {"spectrum", Icon::Spectrum}, {"midi", Icon::Midi}, {"gear", Icon::Gear}
+        {"wave", Icon::Wave}, {"spectrum", Icon::Spectrum}, {"midi", Icon::Midi}, {"gear", Icon::Gear},
+        {"play",Icon::Play},{"trash",Icon::Trash},{"copy",Icon::Duplicate},{"mute",Icon::Mute},
+        {"up",Icon::ChevronUp},{"down",Icon::ChevronDown}
     };
     for (const auto &[key, icon] : icons) if (key == name) return icon;
     throw std::runtime_error("Unknown workspace extension icon.");
@@ -119,7 +122,8 @@ Json value(lua_State *L, int at) {
 }
 enum Op {
     On, RegisterCommand, RegisterPanel, RegisterSurface, RegisterLayout, Run, Show, Action, Context, NewId, Asset, Emit, Array, Module,
-    ReadProject, PatchProject, SelectedNotes, Retune, Localize, ReadState, WriteState, Meter,
+    ReadProject, PatchProject, SelectedNotes, Retune, Localize, ReadState, WriteState, Meter, DecodeJson, SnapRoll,
+    Popup, OpenPopup, ClosePopup, Polyline, Triangle, Ring, IconButton, Hint, WebLink,
     Label, Button, Checkbox, Slider, Number, TextField, Fill, Stroke, Gradient, Line, Image, Region, Mouse, ThemeColor, Redraw
 };
 struct Function { const char *name; Op op; };
@@ -230,7 +234,7 @@ int LuaExtension::initialize(lua_State *L) {
         lua_newtable(L);
         bind({{"on",On},{"command",RegisterCommand},{"panel",RegisterPanel},{"surface",RegisterSurface},{"layout",RegisterLayout},{"run",Run},{"show",Show},
               {"action",Action},{"context",Context},{"new_id",NewId},{"asset",Asset},{"emit",Emit},{"array",Array},{"meter",Meter},
-              {"localize",Localize}});
+              {"localize",Localize},{"json_decode",DecodeJson},{"roll_snap",SnapRoll}});
         lua_pushinteger(L, 1); lua_setfield(L, -2, "api_version");
         pushString(L, vm.id); lua_setfield(L, -2, "id");
         lua_pushlightuserdata(L, &nullToken); lua_setfield(L, -2, "null");
@@ -239,7 +243,9 @@ int LuaExtension::initialize(lua_State *L) {
         lua_newtable(L); bind({{"read",ReadState},{"write",WriteState}}); lua_setfield(L, -2, "storage");
         lua_newtable(L); bind({{"label",Label},{"button",Button},{"checkbox",Checkbox},{"slider",Slider},{"number",Number},
             {"text_field",TextField},{"fill",Fill},{"stroke",Stroke},{"gradient",Gradient},{"line",Line},{"image",Image},{"region",Region},
-            {"mouse",Mouse},{"color",ThemeColor},{"redraw",Redraw}}); lua_setfield(L, -2, "ui");
+            {"mouse",Mouse},{"color",ThemeColor},{"redraw",Redraw},{"popup",Popup},{"open_popup",OpenPopup},
+            {"close_popup",ClosePopup},{"polyline",Polyline},{"triangle",Triangle},{"ring",Ring},
+            {"icon_button",IconButton},{"hint",Hint},{"web_link",WebLink}}); lua_setfield(L, -2, "ui");
         lua_setglobal(L, "cwv");
         auto source = readAsset(vm.directory_, vm.entry_, 2 * 1024 * 1024);
         if (luaL_loadbufferx(L, source.data(), source.size(), ("@" + vm.id + "/" + vm.entry_).c_str(), "t") != LUA_OK)
@@ -255,7 +261,8 @@ int LuaExtension::callLua(lua_State *L) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, vm.callback_);
         if (vm.gui_) {
             lua_pushnumber(L, vm.rect_.w); lua_pushnumber(L, vm.rect_.h); pushString(L, vm.surface_);
-            lua_call(L, 3, 0);
+            if(vm.data_) pushJson(L,*vm.data_); else lua_pushnil(L);
+            lua_call(L, 4, 0);
         } else {
             if (vm.data_ && !vm.data_->is_null()) pushJson(L, *vm.data_); else lua_pushnil(L);
             lua_call(L, 1, 0);
@@ -311,6 +318,14 @@ int LuaExtension::api(lua_State *L, int op) {
         }
         if (lua_isnil(L, -1)) { lua_pop(L, 1); lua_pushboolean(L, 1); }
         lua_pushvalue(L, -1); lua_setfield(L, cache, name.c_str());
+        return 1;
+    }
+    if (op == DecodeJson) {
+        const auto json = Json::parse(stringArg(L, 1, 2 * 1024 * 1024), [](int depth, Json::parse_event_t, Json &) {
+            if (depth > 64) throw std::runtime_error("JSON is nested too deeply.");
+            return true;
+        });
+        pushJson(L, json);
         return 1;
     }
     if (op == Array) {
@@ -387,8 +402,12 @@ int LuaExtension::api(lua_State *L, int op) {
         manager_.event("extension." + id + "." + name, value(L, 2)); return 0;
     }
     if (op == Context) { pushJson(L, host.context()); return 1; }
-    if (op == Localize) { pushString(L, host.localize(stringArg(L, 1))); return 1; }
+    if (op == Localize) { pushString(L, manager_.localized(id, stringArg(L, 1))); return 1; }
     if (op == NewId) { pushString(L, newId()); return 1; }
+    if (op == SnapRoll) {
+        lua_pushnumber(L,host.snapRoll(number(L,1),lua_isnoneornil(L,2)?std::nullopt:std::optional(number(L,2))));
+        return 1;
+    }
     if (op == Meter) { lua_pushnumber(L, host.meter(int(luaL_checkinteger(L, 1)))); return 1; }
     if (op == ReadProject || op == PatchProject || op == SelectedNotes || op == Retune) {
         if (++projectCalls_ > 8) throw std::runtime_error("Read a project snapshot once per operation.");
@@ -426,6 +445,49 @@ int LuaExtension::api(lua_State *L, int op) {
     };
     auto color = [&](int at) { return gui::Rgba(luaL_checkinteger(L, at)); };
     switch (op) {
+    case OpenPopup: g.openPopup(stringArg(L,1)); return 0;
+    case ClosePopup: g.closePopup(); return 0;
+    case Hint: g.hint(stringArg(L,1)); return 0;
+    case WebLink: {
+        const auto url=stringArg(L,2,2048);
+        if(!url.starts_with("https://") || url.find_first_of(" \r\n\t")!=url.npos)
+            throw std::runtime_error("Expected an HTTPS link.");
+        if(g.button(stringArg(L,1),rect(3),gui::ButtonStyle::Flat) && !SDL_OpenURL(url.c_str()))g.setClipboard(url);
+        return 0;
+    }
+    case Popup: {
+        const auto key=stringArg(L,1);
+        const auto anchor=rect(2);
+        const float w=coordinate(L,6),h=coordinate(L,7);
+        luaL_checktype(L,9,LUA_TFUNCTION);
+        if(g.beginPopup(key,anchor,w,h,lua_toboolean(L,8)?gui::Side::Cursor:gui::Side::Below)) {
+            const auto original=rect_;
+            rect_=g.popupContent();
+            lua_pushvalue(L,9);
+            lua_pushnumber(L,rect_.w);lua_pushnumber(L,rect_.h);
+            const auto status=lua_pcall(L,2,0,0);
+            rect_=original;g.endPopup();
+            if(status!=LUA_OK)return lua_error(L);
+        }
+        return 0;
+    }
+    case Polyline: {
+        luaL_checktype(L,1,LUA_TTABLE);
+        const auto n=lua_rawlen(L,1);
+        if(n<4 || n%2 || n>2048) throw std::runtime_error("Invalid polyline");
+        std::vector<gui::Vec2> points;
+        for(std::size_t i=1;i<=n;i+=2){
+            lua_rawgeti(L,1,i);lua_rawgeti(L,1,i+1);
+            points.push_back({rect_.x+coordinate(L,-2),rect_.y+coordinate(L,-1)});lua_pop(L,2);
+        }
+        g.dl().polyline(points.data(),points.size(),color(2),coordinate(L,3));return 0;
+    }
+    case Triangle:
+        g.dl().triangle({rect_.x+coordinate(L,1),rect_.y+coordinate(L,2)},
+                        {rect_.x+coordinate(L,3),rect_.y+coordinate(L,4)},
+                        {rect_.x+coordinate(L,5),rect_.y+coordinate(L,6)},color(7));return 0;
+    case Ring: g.dl().ring({rect_.x+coordinate(L,1),rect_.y+coordinate(L,2)},coordinate(L,3),color(4),coordinate(L,5));return 0;
+    case IconButton: lua_pushboolean(L,g.iconButton(stringArg(L,1),iconArg(L,2),rect(3),lua_toboolean(L,7),stringArg(L,8)));return 1;
     case Label: {
         auto align = gui::Align::Left;
         if (!lua_isnoneornil(L, 8)) {
@@ -465,14 +527,19 @@ int LuaExtension::api(lua_State *L, int op) {
         else {
             const double step = lua_isnoneornil(L, 9) ? 1 : number(L, 9);
             if (step <= 0) throw std::runtime_error("Expected a positive step.");
-            changed = g.number(stringArg(L, 1), rect(2), v, lo, hi, step);
+            const int decimals=lua_isnoneornil(L,10)?2:int(std::clamp<lua_Integer>(luaL_checkinteger(L,10),0,9));
+            const auto format="%."+std::to_string(decimals)+"f";
+            changed = g.number(stringArg(L, 1), rect(2), v, lo, hi, step,format.c_str());
         }
         lua_pushnumber(L, v); lua_pushboolean(L, changed); return 2;
     }
     case TextField: {
         auto text = stringArg(L, 6, 65536);
-        bool changed = g.textField(stringArg(L, 1), rect(2), text);
-        pushString(L, text); lua_pushboolean(L, changed); return 2;
+        const auto key = stringArg(L, 1);
+        if (lua_toboolean(L, 7)) g.focusSelectAll(g.id(key));
+        const bool enter = g.focused() == g.id(key) && g.keyDownAny(gui::Key::Enter);
+        bool changed = g.textField(key, rect(2), text);
+        pushString(L, text); lua_pushboolean(L, changed); lua_pushboolean(L, enter); return 3;
     }
     case Fill: case Stroke: {
         const auto box = rect(1);
@@ -487,7 +554,7 @@ int LuaExtension::api(lua_State *L, int op) {
     }
     case Gradient: g.dl().gradient(rect(1), color(5), color(6)); return 0;
     case Line: g.dl().line({rect_.x + coordinate(L, 1), rect_.y + coordinate(L, 2)},
-                           {rect_.x + coordinate(L, 3), rect_.y + coordinate(L, 4)}, color(5)); return 0;
+                       {rect_.x + coordinate(L, 3), rect_.y + coordinate(L, 4)}, color(5),lua_isnoneornil(L,6)?1.f:coordinate(L,6)); return 0;
     case Image: {
         auto file = stringArg(L, 1);
         auto &texture = images_[file];
@@ -510,7 +577,7 @@ int LuaExtension::api(lua_State *L, int op) {
             {"text",&gui::Theme::text},{"dim",&gui::Theme::textDim},{"accent",&gui::Theme::accent},{"panel",&gui::Theme::panel},
             {"field",&gui::Theme::field},{"border",&gui::Theme::border},{"note",&gui::Theme::note},{"playhead",&gui::Theme::playhead},
             {"grid",&gui::Theme::gridBg},{"selection",&gui::Theme::selection},{"meter",&gui::Theme::meterLow},
-            {"bright",&gui::Theme::textBright},{"red",&gui::Theme::red}};
+            {"bright",&gui::Theme::textBright},{"red",&gui::Theme::red},{"ruler",&gui::Theme::rulerText}};
         for (auto [name, member] : roles) if (key == name) { lua_pushinteger(L, t.*member); return 1; }
         throw std::runtime_error("Unknown theme color.");
     }

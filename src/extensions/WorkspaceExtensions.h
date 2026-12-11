@@ -17,9 +17,11 @@ struct Host {
     std::function<Json()> selectedNotes;
     std::function<void(const Json &)> retune;
     std::function<std::string(std::string_view)> localize;
+    std::function<std::string()> locale;
     std::function<Json()> context;
     std::function<void(std::string_view, const Json &)> action;
     std::function<double(int)> meter;
+    std::function<double(double, std::optional<double>)> snapRoll;
 };
 enum class ExtensionStatus { Disabled, Loading, Active, Waiting, Failed, Crashed, Suspended };
 struct ExtensionInfo {
@@ -47,6 +49,9 @@ public:
     std::vector<std::pair<std::string, std::string>> removedOfficial() const;
     void restoreOfficial(const std::string &id);
     bool active() const { return !order_.empty(); }
+    std::string localized(std::string_view owner, std::string_view key) const;
+    bool hasRollEditor(std::string_view owner) const;
+    bool drawRollSurface(std::string_view owner, std::string_view surface, gui::Gui &, gui::Rect, const Json &);
     bool listens(std::string_view event) const;
     void event(std::string_view name, Json data = nullptr);
     bool drawSurface(gui::Gui &, std::string_view name, gui::Rect area, bool replace);

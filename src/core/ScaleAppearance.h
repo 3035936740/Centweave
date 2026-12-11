@@ -1,6 +1,8 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/FrameworkNotation.h"
+#include "core/TuningRatio.h"
+#include "core/WartNotation.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -9,6 +11,64 @@
 #include <stdexcept>
 
 namespace cw {
+inline std::string customScaleNoteName(std::string_view name, std::string_view octave) {
+    constexpr std::string_view placeholder = "{oct}";
+    auto token = name.find(placeholder);
+    if (token == std::string_view::npos) {
+        if (name.empty() || (name.back() >= '0' && name.back() <= '9')) return std::string(name);
+        std::string result(name);
+        result += octave;
+        return result;
+    }
+
+    std::string result;
+    bool insertedOctave = false;
+    std::size_t start = 0;
+    while (token != std::string_view::npos) {
+        auto prefix = token;
+        while (prefix > start && name[prefix - 1] == '\\') --prefix;
+        result.append(name.substr(start, prefix - start));
+        const auto slashes = token - prefix;
+        start = token + placeholder.size();
+        if (slashes == 1) {
+            result.append(name.substr(prefix, start - prefix));
+        } else {
+            result.append(slashes / 2, '\\');
+            if (slashes == 0 || slashes % 2 == 1) {
+                result += octave;
+                insertedOctave = true;
+            }
+        }
+        token = name.find(placeholder, start);
+    }
+    result.append(name.substr(start));
+    if (!insertedOctave) result += octave;
+    return result;
+}
+
+inline std::string scaleOctaveLabel(const ScaleAppearance &appearance, int octave) {
+    const auto found = appearance.octaveLabels.find(octave);
+    return found == appearance.octaveLabels.end() ? std::to_string(octave) : found->second;
+}
+
+inline std::optional<std::string> replacePitchOctaveLabel(const ScaleAppearance &appearance, std::string_view pitchName) {
+    if (appearance.octaveLabels.empty()) return {};
+    const auto suffix = std::min(pitchName.find(" +"), pitchName.find(" -"));
+    const auto end = std::min(suffix, pitchName.size());
+    auto start = end;
+    while (start > 0 && pitchName[start - 1] >= '0' && pitchName[start - 1] <= '9') --start;
+    if (start == end) return {};
+    if (start > 0 && pitchName[start - 1] == '-') --start;
+    int octave = 0;
+    const auto [_, error] = std::from_chars(pitchName.data() + start, pitchName.data() + end, octave);
+    if (error != std::errc{}) return {};
+    const auto found = appearance.octaveLabels.find(octave);
+    if (found == appearance.octaveLabels.end()) return {};
+    std::string result(pitchName);
+    result.replace(start, end - start, found->second);
+    return result;
+}
+
 inline std::optional<std::uint32_t> appearanceColor(std::string_view value) {
     if (value.size() != 7 || value.front() != '#') return {};
     std::uint32_t rgb = 0;
@@ -19,7 +79,8 @@ inline std::optional<std::uint32_t> appearanceColor(std::string_view value) {
 
 inline bool hasScaleAppearance(const ScaleAppearance &a) {
     return a.frameworkBackground || a.frameworkDegrees || a.frameworkNotes || !a.degrees.empty() ||
-        !a.backgroundEnabled || !a.degreesEnabled || !a.noteColorsEnabled;
+        !a.backgroundEnabled || !a.degreesEnabled || !a.noteColorsEnabled || !a.octaveLabels.empty() ||
+        !a.wart.empty();
 }
 
 class AppearancePitchGrid {
@@ -89,6 +150,19 @@ inline std::optional<PatternPitchGrid> frameworkAppearanceGrid(const PatternPitc
         return {};
     }
     static const std::array<PatternPitchGrid,2> just{{{chromaticColorJustScale(),31},{chromaticJustFifths(),53}}};
+    if (supportsRatioNotation(grid.scale)) {
+        for (const auto &candidate : just) {
+            if (grid.scale.intervals.size()!=candidate.scale.intervals.size()) continue;
+            if (std::ranges::equal(grid.scale.intervals,candidate.scale.intervals,[](const auto &x,const auto &y) {
+                return parseTuningRatio(x)==parseTuningRatio(y);
+            })) {
+                auto result=candidate;
+                result.scale.rootCents=grid.scale.rootCents;
+                return result;
+            }
+        }
+        return grid;
+    }
     const AppearancePitchGrid layout(grid,440.);
     PatternPitchGrid equal;
     equal.edo=layout.size();
@@ -106,10 +180,18 @@ inline std::optional<PatternPitchGrid> frameworkAppearanceGrid(const PatternPitc
 
 inline void validateScaleAppearance(const ScaleAppearance &appearance, const PatternPitchGrid &grid) {
     if (!hasScaleAppearance(appearance)) return;
+    if (!appearance.wart.empty()) {
+        const auto naming=frameworkAppearanceGrid(grid);
+        if (!naming || naming->scale.mode!="edo" || !edoNotationVal(naming->edo,appearance.wart))
+            throw std::invalid_argument("Enter a wart for this EDO with the same octave mapping.");
+    }
     if ((appearance.frameworkBackground || appearance.frameworkDegrees || appearance.frameworkNotes) &&
         !frameworkAppearanceGrid(grid))
         throw std::invalid_argument("The notation preset is unavailable for this tuning.");
     const AppearancePitchGrid layout(grid,440.);
+    for (const auto &[octave, label] : appearance.octaveLabels)
+        if (octave < ScaleAppearance::firstOctave || octave > ScaleAppearance::lastOctave || label.empty() || label.size() > 64)
+            throw std::invalid_argument("Octave labels must contain 1 to 64 UTF-8 bytes.");
     for (const auto &[id, style] : appearance.degrees)
         if (!layout.contains(id) || style.degreeName.size()>128 || style.noteName.size()>128 ||
             (!style.background.empty() && !appearanceColor(style.background)) ||

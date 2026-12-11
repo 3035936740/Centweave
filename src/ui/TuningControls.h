@@ -23,6 +23,23 @@ inline void useTuningScale(TuningScale &target, TuningScale scale) {
     target = std::move(scale);
 }
 
+inline bool tuningPrimeLimitField(Form &form,TuningScale &scale,Language language) {
+    const auto preset=editableRatioLimit(scale);
+    if(!preset)return false;
+    int limit=preset->selected;
+    const int minimum=tuningRatioLimit(*parseTuningPeriod(preset->base.intervals.back()));
+    const auto &primes=tuningPrimes();
+    const std::span<const int> allowed(std::ranges::lower_bound(primes,minimum),primes.end());
+    if (!form.integer(localized("Prime limit",language),limit,minimum,maxRatioPresetPrime,preset->original,allowed) ||
+        limit==preset->selected) return false;
+    try {useTuningScale(scale,ratioPresetAtLimit(*preset,limit));}
+    catch (const std::invalid_argument &error) {
+        form.warning(localized(error.what(),language));
+        return false;
+    }
+    return true;
+}
+
 inline std::string tuningScaleLabel(const TuningScale &scale, int edo, Language language) {
     if(scale.mode == "edo")return std::to_string(edo) + " EDO";
     return bilingualLabel(scale.name, localized(scale.name.c_str(), language));
@@ -72,34 +89,96 @@ inline const MarkerScale *markerScaleFamilyOptions(Form &form, Language language
     return choice;
 }
 
+inline const TuningPreset *historicalTuningPresetOptions(Form &form, Language language,
+        std::optional<HistoricalTuningGroup> &expandedGroup, const TuningPreset *selected) {
+    using Group=HistoricalTuningGroup;
+    const auto &presets=tuningPresets();
+    constexpr std::pair<Group,const char *> groups[]{
+        {Group::Well,"Well Temperament"},
+        {Group::Meantone,"Meantone Temperaments"}
+    };
+    const auto inGroup=[](const TuningPreset &preset, Group group) {
+        return preset.family=="Historical temperaments" && preset.historicalGroup==group;
+    };
+    const auto isGrouped=[&](Group group) {
+        return std::ranges::any_of(groups,[&](const auto &entry) {return entry.first==group;}) &&
+                std::ranges::count_if(presets,[&](const auto &preset) {return inGroup(preset,group);})>1;
+    };
+    auto &g=form.gui();
+    const auto &theme=g.theme();
+    const TuningPreset *choice=nullptr;
+    const auto render=[&](const TuningPreset &preset, bool nested) {
+        const auto label=bilingualLabel(preset.name,localized(preset.name.c_str(),language));
+        auto row=g.menuRow(22);
+        if(nested) {
+            row=row.cutLeft(12);
+            g.dl().fill(row,theme.panelInset);
+            g.dl().vline(row.x+3,row.y,row.bottom(),theme.borderLight);
+            row=row.cutLeft(13);
+        }
+        const bool current=selected==&preset;
+        if(g.selectable(label,row,current,form.enabled(),current ? gui::Icon::Check : gui::Icon::None)) {
+            choice=&preset;
+            g.closePopup();
+        }
+        if(g.hoverable(row))g.tooltip(localized(preset.description.c_str(),language));
+    };
+    for(const auto &preset:presets) {
+        if(preset.family=="Historical temperaments" && !isGrouped(preset.historicalGroup))render(preset,false);
+    }
+    const auto visibleGroup=expandedGroup;
+    for(const auto &[group,name]:groups) {
+        if(!isGrouped(group))continue;
+        const bool expanded=visibleGroup==group;
+        if(g.selectable(localized(name,language),g.menuRow(24),expanded,form.enabled(),
+                        expanded ? gui::Icon::ChevronDown : gui::Icon::ChevronRight)) {
+            if(expanded)expandedGroup.reset();
+            else expandedGroup=group;
+            g.requestRedraw();
+        }
+        if(expanded) {
+            for(const auto &preset:presets)
+                if(inGroup(preset,group))render(preset,true);
+        }
+    }
+    return choice;
+}
+
 // Used inside either scale combo. The caller owns the grid being edited.
-inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language language, bool highlight = true) {
+inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language language,
+                                std::optional<HistoricalTuningGroup> &expandedGroup, bool highlight = true) {
     auto &g = form.gui();
     const auto label = [language](const char *name) {return bilingualLabel(name, localized(name, language));};
     bool changed = false;
     if(form.option(label("Equal temperament"), highlight && tuning.mode == "edo")) {
-        tuning.mode = "edo";
-        tuning.keyboardMapping.reset();
+        useTuningScale(tuning,TuningScale{});
         changed = true;
     }
     if(form.option(label("Just intonation (5-limit)"), highlight && sameScaleForm(tuning, justScale()))) {
         useTuningScale(tuning, justScale());
         changed = true;
     }
-    for(const char *family : {"Just intonation", "Historical temperaments"}) {
-        g.menuSeparator();
-        g.menuLabel(localized(family, language));
-        for(const auto &preset : tuningPresets()) {
-            if(preset.family != family)continue;
-            gui::Gui::Scope scope(g, preset.name);
-            const auto row = g.menuRow(22);
-            if(g.selectable(label(preset.name.c_str()), row, highlight && sameScaleForm(tuning, preset.scale))) {
-                useTuningScale(tuning, preset.scale);
-                g.closePopup();
-                changed = true;
-            }
-            if(g.hoverable(row))g.tooltip(localized(preset.description.c_str(), language));
+    g.menuSeparator();
+    g.menuLabel(localized("Just intonation",language));
+    for(const auto &preset:tuningPresets()) {
+        if(preset.family!="Just intonation")continue;
+        const auto row=g.menuRow(22);
+        if(g.selectable(label(preset.name.c_str()),row,highlight && sameScaleForm(tuning,preset.scale))) {
+            useTuningScale(tuning,preset.scale);
+            g.closePopup();
+            changed=true;
         }
+        if(g.hoverable(row))g.tooltip(localized(preset.description.c_str(),language));
+    }
+    g.menuSeparator();
+    g.menuLabel(localized("Historical temperaments",language));
+    const auto &presets=tuningPresets();
+    const auto selected=std::ranges::find_if(presets,[&](const TuningPreset &preset) {
+        return highlight && preset.family=="Historical temperaments" && sameScaleForm(tuning,preset.scale);
+    });
+    if(const auto *preset=historicalTuningPresetOptions(form,language,expandedGroup,selected==presets.end()?nullptr:&*selected)) {
+        useTuningScale(tuning,preset->scale);
+        changed=true;
     }
     return changed;
 }

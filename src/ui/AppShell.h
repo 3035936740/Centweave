@@ -15,6 +15,7 @@
 #include "core/Localization.h"
 #include "core/LanguagePack.h"
 #include "core/Model.h"
+#include "core/KeyboardRows.h"
 #include "core/NoteTimeIndex.h"
 #include "core/NotePreviewIndex.h"
 #include "ui/NotePreviewGeometry.h"
@@ -41,6 +42,7 @@
 #include "ui/ScorePreview.h"
 #include "platform/ReleaseCheck.h"
 #include "ui/ThemePack.h"
+#include "ui/ViewportNavigation.h"
 #include <array>
 #include <filesystem>
 #include <deque>
@@ -55,6 +57,7 @@ namespace extensions { class WorkspaceExtensions; }
 struct ImportedMidi;
 struct SampleFileInfo;
 enum class MarkerScaleFamily;
+enum class HistoricalTuningGroup;
 // Application controller and FL-style workspace. Logic methods are shared by all
 // panels; panels draw with the software interface toolkit in src/gui.
 class AppShell {
@@ -125,6 +128,9 @@ class AppShell {
     std::string insertScannedPlugin(const PluginImport &);
     void pollPluginEditor(InitialGraphPlugin initial = {});
     std::map<std::string, IInstrument *> openingPluginEditors_;
+    std::map<std::string, IInstrument *> patternPluginEditors_;
+    IInstrument *patternPluginEditor(const std::string &id);
+    void capturePatternPluginEditors();
     void pollOpeningPluginEditors();
     float mixerSplitGrab_ = 0;
     bool previewCulling_ = true; // Diagnostic comparison with the uncropped preview.
@@ -197,9 +203,13 @@ class AppShell {
         bool customNumerator = false, customDenominator = false;
         float scaleFormHeight = 350.f, scaleFormScroll = 0, scaleDegreeScroll = 0;
         std::optional<MarkerScaleFamily> expandedScaleFamily;
+        std::optional<HistoricalTuningGroup> expandedHistoricalGroup;
         ScaleBuildDraft scaleBuilder;
         int appearanceDegree=0;
         std::optional<PatternPitchGrid> appearanceGrid;
+        bool octaveLabelsOpen = false;
+        bool keyboardEditorOpen=false;
+        float keyboardEditorScroll=0.f,keyboardEditorContent=0.f;
     };
     std::optional<RulerMarkerTarget> rulerMarkerMenuTarget_;
     std::optional<MarkerDraft> markerDraft_;
@@ -308,6 +318,7 @@ class AppShell {
     void savePreferences();
     void setRollCrossTrackNotes(bool visible);
     void setFlatNames(bool);
+    void setEnharmonicPreference(int);
     void setShowNoteLabels(bool black, bool visible);
     const std::vector<std::string> &pitchClassChoices() const;
     enum class SettingsSection {General, Midi, Audio, Theme, Locations, Extensions, About};
@@ -635,7 +646,7 @@ class AppShell {
     void drawProjectAudioLoad();
     bool keepStoppedAudioAfterEdit(const Document &before) const;
     std::filesystem::path pluginWorkerExecutable(bool force=false) const;
-    bool openPluginEditor(IInstrument *);
+    bool openPluginEditor(IInstrument *, bool legacyVst2 = false);
     void handlePluginFailure();
     void reloadPlugins();
     bool pluginFailure_=false,nativeMidiFailure_=false;
@@ -691,6 +702,8 @@ class AppShell {
         bool hidePitchName = false;
         bool focus = true;
         double openedAt = 0.;
+        std::optional<std::int64_t> tunedPitch;
+        std::string pitchName;
     };
     std::optional<RollKeyLabelDraft> rollKeyLabelDraft_;
     struct RollKeyLabelFeedback {
@@ -699,6 +712,8 @@ class AppShell {
         bool awaitingRelease = true;
         double frameTime = 0.;
         float level = 0.f;
+        std::optional<std::int64_t> tunedPitch;
+        std::string pitchName;
     };
     std::optional<RollKeyLabelFeedback> rollKeyLabelFeedback_;
     void rollKeyLabelPanel();
@@ -747,16 +762,38 @@ class AppShell {
     void pollLiveBaseTempo();
     Document velocityBefore_;
     std::string status_ = "Ready. Draw between the keys.", selected_;
-    enum class RollNotation { TwelveTone, Frequency };
+    using RollNotation = PitchNotation;
+    KeyboardLayout rollKeyboard_{.tuning=true};
+    std::unordered_map<std::string,std::unique_ptr<KeyboardRows>> rollRows_;
+    bool keyboardConfigOpen_=false;
+    int keyboardDegree_=0,keyboardLayer_=0,keyboardConfigPage_=0;
+    double keyboardEditBeat_=0.;
+    void keyboardConfigMenu();
+    void keyboardConfigPanel();
+    void storeKeyboardConfig();
+    KeyboardRows &keyboardRowsFor(const PatternPitchGrid *base,const Marker *marker);
+    std::vector<Marker> rollKeyboardMarkers(const Pattern &,std::string_view channel);
+    const PatternPitchGrid *rollKeyboardBase(const Pattern &) const;
+    bool tuningKeyboardFor(const PatternPitchGrid *base,const Marker *marker);
+    bool tunedNoteNotation(bool tuningKeyboard) const;
+    gui::Rgba keyboardGridColor(const PitchRowDescriptor &);
+    gui::Rgba keyboardFaceColor(const PitchRowDescriptor &,bool shoulder=false);
     struct RollNotationOption { RollNotation mode; std::string_view preference; const char *label; };
     static constexpr RollNotationOption rollNotationOptions_[]{
         {RollNotation::TwelveTone, "12-tone", "Default"},
+        {RollNotation::Automatic, "automatic", "Automatic"},
+        {RollNotation::Kud, "ups-downs", "Ups and Downs Notation"},
+        {RollNotation::Lambda, "lambda", "Lambda Ups and Downs Notation"},
+        {RollNotation::Reference, "reference-cents", "12-EDO reference + cents"},
+        {RollNotation::Color, "color", "Color Notation"},
+        {RollNotation::Degree, "degree", "Scale degree"},
         {RollNotation::Frequency, "hz", "Frequency notation (Hz)"},
     };
-    RollNotation rollNotation_ = RollNotation::TwelveTone;
+    RollNotation rollNotation_ = RollNotation::Automatic;
     void setRollNotation(RollNotation mode);
     bool frequencyView() const { return rollNotation_ == RollNotation::Frequency; }
-    void toggleFrequencyView() { setRollNotation(frequencyView() ? RollNotation::TwelveTone : RollNotation::Frequency); }
+    RollNotation previousRollNotation_=RollNotation::Automatic;
+    void toggleFrequencyView() { setRollNotation(frequencyView() ? previousRollNotation_ : RollNotation::Frequency); }
     bool playing_ = false, loop_ = false, dragging_ = false,
          resizing_ = false;
     struct RollNotePlacement {
@@ -771,7 +808,7 @@ class AppShell {
     std::unordered_map<std::string,std::size_t> rollCloneSources_;
     Beat dragStart_, dragDuration_;
     double dragHz_ = 440, dragPitchRatio_ = 1, dragPitchAnchorRatio_ = 1;
-    bool rollPitchLocked_ = false, rollIgnoreInitialShift_ = false;
+    bool rollPitchLocked_ = false;
     float dragX_ = 0, dragY_ = 0, dragPitchViewOffset_ = 0;
     float rollDragScrollVelocity_ = 0;
     float rollDragTimeScrollVelocity_ = 0;
@@ -781,6 +818,7 @@ class AppShell {
     double rollDragScrollTime_ = 0;
     float lowMidi_ = 59.5f, highMidi_ = 76.5f, beatWidth_ = 100, firstBeat_ = 0;
     float playlistBeatWidth_ = 36, playlistFirstBeat_ = 0, playlistRowHeight_ = 46;
+    EditorViewportNavigation playlistNavigation_, rollNavigation_;
     static constexpr float playlistMinBeatWidth = 4, playlistMaxBeatWidth = 360;
     unsigned rollNoteColor_ = 0;
     enum class RollTool {Draw, Paint, Delete, Select, Slice, Mute};
@@ -888,7 +926,8 @@ class AppShell {
     bool documentUnsaved_ = true;
     bool hasUnsavedChanges() const {return documentUnsaved_ || pluginStateUnsaved_;}
     void refreshSaveState() {documentUnsaved_ = !savedDocument_ || !(document_ == *savedDocument_);}
-    enum class ProjectAction {None, Close, New, Demo, Open};
+    enum class ProjectAction {None, Close, New, Demo, Open, Import};
+    std::unique_ptr<Document> pendingImportedProject_;
     enum class SaveChoice {Save, Discard, Cancel};
     ProjectAction pendingProjectAction_ = ProjectAction::None;
     std::filesystem::path pendingProjectPath_;
@@ -899,7 +938,7 @@ class AppShell {
     void projectGuardPanel();
     void saveTo(const std::filesystem::path &);
     void capturePluginStates();
-    void ensurePluginPreview(InitialGraphPlugin initial = {});
+    void ensurePluginPreview(InitialGraphPlugin initial = {}, bool startDevice = true);
     void applyPluginProgram(unsigned midiChannel,unsigned program,std::optional<std::array<unsigned,2>> bank = {});
     bool canSelectPluginProgramDuringPlayback() const;
     void applyPluginMpeOutput(MpeOutputConfig);
@@ -984,7 +1023,7 @@ class AppShell {
     void finishPluginAutomationTake(bool keep);
     void capturePluginAutomation(std::size_t channel, PluginEditKind kind, std::uint32_t id, double value=0);
     std::unique_ptr<PluginAutomationTake> pluginTake_;
-    std::unique_ptr<LoopPlaybackPreview> pluginLoopPreview_,playlistLoopPreview_;
+    std::unique_ptr<LoopPlaybackPreview> pluginLoopPreview_,playlistLoopPreview_,patternLoopEdit_;
     void clearPlaylistLoopPreviewStopped();
     std::shared_ptr<const Document> pluginLoopBaseline_;
     std::optional<double> pluginLoopPreviewEnd_;
@@ -1014,6 +1053,16 @@ class AppShell {
     bool patternTransport_ = false;
     void roll();
     void rollEditor(gui::Rect area);
+    void seekRollPlayback(double localBeat, double songBeat);
+    void rollNavigationShortcuts(float gridWidth);
+    void rollSelectionShortcuts(double pointerBeat, double cursorBeat);
+    bool rollEditorActive() const;
+    std::string rollEditorId_;
+    std::optional<RollTimeRange> editorSongRange(const Pattern &) const;
+    std::optional<RollTimeRange> rollEditorLoopDraft_;
+    double rollEditorAuditionUntil_=0.;
+    void extensionRollEditor(gui::Rect);
+    void extensionRollAction(std::string_view,const nlohmann::json &);
     void convertRollNoteTuning();
     void finishRollNoteDrag();
     void syncRollArrangement(const Document &before);
@@ -1031,6 +1080,7 @@ class AppShell {
     bool tuningOpen_ = false, scaleEditorOpen_ = false, scaleRootOpen_ = false;
     bool tuningPatternScope_ = false;
     std::optional<MarkerScaleFamily> tuningExpandedScaleFamily_;
+    std::optional<HistoricalTuningGroup> tuningExpandedHistoricalGroup_;
     int scaleRootClass_=0,scaleRootOctave_=4;
     double scaleRootOffset_=0;
     float tuningScroll_ = 0;
@@ -1488,7 +1538,7 @@ class AppShell {
     void beginMidiImport(const std::filesystem::path &, std::optional<std::size_t>, bool fromRoll = false);
     void midiImportPanel();
     void applyMidiImport(const MidiImportDraft &);
-    gui::Rect rollInstrumentDropRect_, rollDropRect_{}, playlistDropRect_{};
+    gui::Rect rollInstrumentDropRect_, rollDropRect_{}, rollGridRect_{}, playlistDropRect_{};
     const std::string *channelSettingsDropId(gui::Id layer) const;
     int eqDragBand_ = -1, eqDragBus_ = -1;
 

@@ -1,0 +1,78 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#pragma once
+#include "core/ScaleAppearance.h"
+#include <filesystem>
+#include <memory>
+#include <unordered_map>
+#include <nlohmann/json_fwd.hpp>
+
+namespace cw {
+std::pair<float,float> keyboardLayerWidthRange(KeyPattern pattern,KeyFace face);
+nlohmann::json keyboardLayoutData(const KeyboardLayout &);
+KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &);
+void writeKeyboardLayout(const std::filesystem::path &,const KeyboardLayout &);
+KeyboardLayout readKeyboardLayout(const std::filesystem::path &);
+
+struct PitchRowDescriptor {
+    int index=0,degree=0,period=0,layer=-1,groupShade=-1;
+    double frequency=0.,cents=0.,lower=0.,upper=0.;
+    FrameworkPitchLabel spelling;
+    std::vector<std::string> aliases;
+    std::string name;
+    KeyFace face=KeyFace::White;
+    float width=1.f;
+    std::optional<std::uint32_t> background,faceColor;
+    float brightness=.5f;
+    bool groupBoundary=false,periodBoundary=false,markedDegree=false;
+};
+// Notation backends only spell pitches. Key layout, hit testing and note storage
+// remain independent. A caller can supply another backend for its tuning.
+class RowNotationEngine {
+public:
+    virtual ~RowNotationEngine()=default;
+    virtual void spell(PitchRowDescriptor &,bool includeAliases) const=0;
+    virtual int sharpSteps() const {return 0;}
+};
+class KeyboardRows {
+public:
+    KeyboardRows(const Document &,const PatternPitchGrid &,const ScaleAppearance &,const KeyboardLayout &,
+                 PitchNotation,bool flats,std::optional<int> tonic={},const PatternPitchGrid *marked=nullptr,
+                 std::unique_ptr<RowNotationEngine> backend={},int referenceEdo=0);
+    bool matches(const PatternPitchGrid &,const ScaleAppearance &,const KeyboardLayout &,double,PitchNotation,bool,std::optional<int>,
+                 const PatternPitchGrid *marked=nullptr,int referenceEdo=0) const;
+    const PitchRowDescriptor &row(int index);
+    const PitchRowDescriptor &at(double hz) {return row(grid.rowIndex(hz));}
+    std::string label(double hz);
+    PitchNotation resolved() const {return resolved_;}
+    int count() const {return size_;}
+    int compatibleReferenceEdo() const;
+    int activeReferenceEdo() const {return activeReferenceEdo_;}
+    int automaticKeyboardEdo() const {
+        return octaveEdo_>=1 && octaveEdo_<=72 && !names_.mapped()?octaveEdo_:0;
+    }
+    int sharpSteps() const;
+    const char *warning() const {return warning_;}
+    const char *layoutWarning() const {return layoutWarning_;}
+    TuningSnapGrid grid;
+private:
+    PatternPitchGrid pitch_;
+    ScaleAppearance appearance_;
+    AppearancePitchGrid names_;
+    std::optional<PatternPitchGrid> markedPitch_;
+    std::optional<AppearancePitchGrid> markedNames_;
+    KeyboardLayout layout_;
+    PitchNotation request_,resolved_;
+    double reference_;
+    bool flats_;
+    std::optional<int> tonic_;
+    int size_,octaveEdo_=0,referenceEdo_,activeReferenceEdo_=0;
+    std::unique_ptr<RowNotationEngine> backend_,ratioBackend_;
+    const char *warning_=nullptr,*layoutWarning_=nullptr;
+    struct KeyGroup {KeyFace face;int shade;float widthFactor;};
+    std::vector<int> degreeGroups_;
+    std::vector<KeyGroup> groups_;
+    std::vector<float> layeredProgress_;
+    std::unordered_map<int,PitchRowDescriptor> rows_;
+    PitchRowDescriptor makeRow(int index) const;
+};
+}

@@ -15,7 +15,22 @@ manifest = Path(sys.argv[1])
 expected = json.loads(manifest.read_text(encoding="utf-8"))
 midi = mido.MidiFile(manifest.parent / expected["midi"])
 assert midi.type == 1 and midi.ticks_per_beat == 960
-assert len(midi.tracks) == expected["ports"] + 1
+rack_midi = mido.MidiFile(manifest.parent / expected["rackMidi"])
+assert rack_midi.type == 1 and len(rack_midi.tracks) == 4
+assert [track.name for track in rack_midi.tracks[1:]] == ["Brass", "Strings", "Piano"]
+for index, track in enumerate(rack_midi.tracks[1:]):
+    notes = [message for message in track if message.type == "note_on" and message.velocity]
+    assert [note.note for note in notes] == [60 + index]
+pedal_file = mido.MidiFile(manifest.parent / expected["pedalMidi"])
+pedal_events = set()
+for track in pedal_file.tracks[1:]:
+    tick = 0
+    for message in track:
+        tick += message.time
+        if message.type == "control_change" and message.control in (64, 66, 67):
+            pedal_events.add((tick, message.control, message.value))
+assert {(480, 64, 127), (720, 66, 127), (2880, 66, 0), (3360, 64, 0)} <= pedal_events
+assert any(cc == 67 and 0 < value < 127 for _, cc, value in pedal_events)
 references = {}
 for event in expected["events"]:
     references.setdefault(event["id"], []).append(event)
@@ -24,6 +39,7 @@ observed = {}
 maximum_error = 0.0
 devices = set()
 ports = set()
+address_owners = {}
 
 def compare_frequency(actual, target):
     global maximum_error
@@ -31,7 +47,7 @@ def compare_frequency(actual, target):
     maximum_error = max(maximum_error, error)
     assert error <= expected["maximumPitchErrorCents"] + 1e-8, (actual, target, error)
 
-for track in midi.tracks[1:]:
+for track_index, track in enumerate(midi.tracks[1:]):
     port = None
     tick = 0
     active = {}
@@ -48,14 +64,13 @@ for track in midi.tracks[1:]:
             if message.type == "midi_port":
                 assert port is None
                 port = message.port
-                assert port not in ports
                 ports.add(port)
             if message.type == "device_name":
-                assert message.name not in devices
                 devices.add(message.name)
             continue
         assert port is not None and message.channel != 9
         channel = message.channel
+        assert address_owners.setdefault((port, channel), track_index) == track_index
         s = state[channel]
         if message.type == "control_change":
             cc, value = message.control, message.value
@@ -86,6 +101,7 @@ for track in midi.tracks[1:]:
             assert candidates
             note_id = min(candidates, key=lambda key: abs(math.log2(hz / references[key][0]["hz"])))
             reference = references[note_id][0]
+            assert track.name == reference["rack"]
             compare_frequency(hz, reference["hz"])
             assert s["bank_msb"] * 128 + s["bank_lsb"] == reference["bank"]
             assert s["program"] == reference["preset"]

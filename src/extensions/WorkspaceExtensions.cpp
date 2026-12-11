@@ -30,9 +30,14 @@ void WorkspaceExtensions::reload() {
     slots_.clear();
     removedOfficial_.clear();
     fs::create_directories(directory_);
+    std::optional<std::set<std::string>> shipped;
+    if (!bundled_.empty() && fs::is_regular_file(bundled_ / "bundled.json"))
+        shipped = Json::parse(readAsset(bundled_, "bundled.json", 64 * 1024)).get<std::set<std::string>>();
     const auto scan = [&](const fs::path &source, bool bundled) {
         for (const auto &entry : fs::directory_iterator(source)) {
             const auto id = pathToUtf8(entry.path().filename());
+            // An in-place upgrade can leave directories from a previous release.
+            if (bundled && shipped && !shipped->contains(id)) continue;
             if (!validId(id) || !fs::is_directory(entry.symlink_status()) || slots_.contains(id)) continue;
             auto slot = readSlot(entry.path(), id, bundled);
             if (bundled && fs::exists(state_ / id / "official-removed"))
@@ -249,6 +254,32 @@ bool WorkspaceExtensions::invoke(Slot &slot, std::string_view phase, std::string
     crash(slot, phase, callback, slot.vm->error);
     return false;
 }
+bool WorkspaceExtensions::hasRollEditor(std::string_view owner) const {
+    const auto found=slots_.find(owner);
+    return found!=slots_.end() && found->second.enabled && found->second.vm &&
+        std::ranges::any_of(found->second.vm->surfaces,[](const auto &s){return s.replace && s.name=="roll.editor.canvas";});
+}
+bool WorkspaceExtensions::drawRollSurface(std::string_view owner,std::string_view name,gui::Gui &ui,gui::Rect area,const Json &state) {
+    const auto found=slots_.find(owner);
+    if(found==slots_.end() || !found->second.enabled || !found->second.vm)return false;
+    for(const auto &s:found->second.vm->surfaces)if(s.replace && s.name==name)
+        return invoke(found->second,"surface",name,s.callback,&state,&ui,area);
+    return false;
+}
+std::string WorkspaceExtensions::localized(std::string_view owner, std::string_view key) const {
+    const auto found = slots_.find(owner);
+    if (found != slots_.end() && host_.locale) {
+        const auto &translations = found->second.manifest.translations;
+        const auto locale = host_.locale();
+        auto lang = translations.find(locale);
+        if (lang == translations.end()) lang = translations.find(locale.substr(0,locale.find_first_of("-_")));
+        if (lang != translations.end()) {
+            const auto label = lang->second.find(key);
+            if (label != lang->second.end()) return label->second;
+        }
+    }
+    return host_.localize ? host_.localize(key) : std::string(key);
+}
 bool WorkspaceExtensions::listens(std::string_view name) const {
     return std::ranges::any_of(order_, [&](auto slot) { return slot->enabled && slot->vm->listeners.contains(name); });
 }
@@ -289,7 +320,7 @@ void WorkspaceExtensions::drawMenu(gui::Gui &gui, std::string_view key) {
         for (const auto &command : vm.commands) if (command.menu == key) {
             if (first) { gui.menuSeparator(); first = false; }
             gui::Gui::Scope item(gui, command.id);
-            if (gui.menuItem(slot->bundled ? host_.localize(command.title) : command.title, {}, false, true, command.icon) &&
+            if (gui.menuItem(localized(vm.id, command.title), {}, false, true, command.icon) &&
                 calls_.size() < 1024)
                 queueCommand(vm, command.id);
         }
@@ -326,7 +357,7 @@ void WorkspaceExtensions::drawPanels(gui::Gui &gui) {
                 panel.placed = true;
             }
             if (std::exchange(panel.raise, false)) gui.bringToFront(key);
-            if (gui.beginWindow(key, slot->bundled ? host_.localize(panel.title) : panel.title,
+            if (gui.beginWindow(key, localized(vm.id, panel.title),
                                 panel.rect, &panel.open, gui::WindowNone, panel.icon))
                 invoke(*slot, "panel", key, panel.callback, nullptr, &gui, gui.windowContent());
             gui.endWindow();

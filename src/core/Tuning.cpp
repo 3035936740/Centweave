@@ -311,6 +311,23 @@ double TuningSnapGrid::nearest(double hz) const {
     return std::exp2(rootLog2_ + (base + nearest) / 1200.);
 }
 
+int TuningSnapGrid::rowIndex(double hz) const {
+    const double center=nearest(hz);
+    if(period_==0.)return int(std::lower_bound(degrees_.begin(),degrees_.end(),center)-degrees_.begin());
+    const double cents=(std::log2(center)-rootLog2_)*1200.;
+    if(degrees_.empty())return int(std::llround(cents/period_));
+    // equalRowLog2 already interpolates through the period seam and non-uniform rows.
+    return int(std::llround((equalRowLog2(std::log2(center))-rootLog2_)*1200./period_*degrees_.size()));
+}
+double TuningSnapGrid::rowFrequency(int index) const {
+    if(period_==0.)return degrees_.at(std::size_t(index));
+    double cents=index*period_;
+    if(!degrees_.empty()) {
+        const auto repeat=floorDivide(index,int(degrees_.size()));
+        cents=repeat*period_+degrees_[std::size_t(index-repeat*int(degrees_.size()))];
+    }
+    return std::exp2(rootLog2_+cents/1200.);
+}
 double tuningSnap(double hz, const Document &d, const PatternPitchGrid *overrideGrid) {
     return TuningSnapGrid(d, overrideGrid).nearest(hz);
 }

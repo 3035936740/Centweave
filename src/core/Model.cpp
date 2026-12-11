@@ -2,6 +2,7 @@
 #include "core/RasterSettings.h"
 #include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
+#include "core/PedalAutomation.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
 #include "core/ScaleAppearance.h"
@@ -76,6 +77,13 @@ const char *pitchClassName(int pitchClass,bool flats) noexcept {
     static constexpr const char *sharp[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
     static constexpr const char *flat[] = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"};
     return (flats ? flat : sharp)[(pitchClass % 12 + 12) % 12];
+}
+
+std::int64_t tunedKeyLabelPitch(double hz,double referenceHz) {
+    return std::llround(hzToCents(hz,referenceHz)*1000000.);
+}
+bool validInstrumentKeyLabel(const InstrumentKeyLabel &label) noexcept {
+    return label.name.empty()?label.hidePitchName:Channel::validKeyLabel(label.name);
 }
 
 PitchLabel describePitch(double hz, double reference, bool flats) {
@@ -322,10 +330,12 @@ void validate(const Document &d) {
         channels.insert(c.id);
         if(c.arrangementColor > Channel::arrangementColorCount)throw std::runtime_error("Invalid track color");
         for (const auto &[key, label] : c.keyLabels) {
-            const bool valid = label.name.empty() ? label.hidePitchName : Channel::validKeyLabel(label.name);
-            if (key < Channel::firstRollKey || key > Channel::lastRollKey || !valid)
+            if (key < Channel::firstRollKey || key > Channel::lastRollKey || !validInstrumentKeyLabel(label))
                 throw std::invalid_argument("Invalid instrument key label.");
         }
+        for (const auto &[pitch,label]:c.tunedKeyLabels)
+            if(pitch < -maxTunedKeyLabelPitch || pitch > maxTunedKeyLabelPitch || !validInstrumentKeyLabel(label))
+                throw std::invalid_argument("Invalid instrument key label.");
         validateSf2Tone(c.sf2Tone);
         if(c.kind!="sf2" && c.sf2Tone!=Sf2ToneSettings{})throw std::runtime_error("SoundFont controls require an SF2 track");
         validateSampler(c.sampler);
@@ -385,6 +395,9 @@ void validate(const Document &d) {
                 throw std::invalid_argument("Invalid pattern pitch grid");
             validateTuningScale(grid.scale);
         }
+        if(p.keyboardFallback && (p.keyboardFallback->edo<1 || p.keyboardFallback->edo>maxTuningDegrees ||
+                                  p.keyboardFallback->scale!=TuningScale{}))
+            throw std::invalid_argument("Invalid keyboard fallback tuning");
         if(p.pluginInputStates.size()>32)throw std::invalid_argument("Plugin input state count exceeds limit");
         std::unordered_set<std::string> initialChannels;
         for(const auto &s:p.pluginInputStates){
@@ -549,13 +562,14 @@ void validate(const Document &d) {
             throw std::invalid_argument("Invalid linked automation");
         id(lane.id);
         const bool plugin=pluginAutomationId(lane.parameter).has_value();
+        const auto *pedal=pedalAutomationTarget(lane.parameter);
         const auto eq=eqAutomationTarget(lane.parameter);
         const auto builtin=builtinEffectTarget(lane.parameter);
         const auto fader = mixerFaderTarget(lane.parameter);
         const bool reference = lane.parameter == Document::referenceAutomationKey;
         if ((reference && !lane.channelId.empty()) || (!lane.channelId.empty() && !channels.contains(lane.channelId) && !(plugin && effectIds.contains(lane.channelId))) ||
             (lane.channelId.empty() && lane.parameter != "gainDb" && !eq && !fader && !reference && !builtin) ||
-            (lane.parameter != "gainDb" && lane.parameter != "pan" && !plugin && !eq && !fader && !reference && !builtin) ||
+            (lane.parameter != "gainDb" && lane.parameter != "pan" && !plugin && !eq && !fader && !reference && !builtin && !pedal) ||
             !targets.insert(lane.channelId + ":" + lane.parameter).second ||
             lane.points.size() > 10000)
             throw std::invalid_argument("Invalid automation target");
@@ -576,7 +590,7 @@ void validate(const Document &d) {
                 !std::isfinite(point.value) || point.shape > AutomationShape::Wave ||
                 (reference ? point.value < Document::minAutomatedReferenceHz || point.value > Document::maxAutomatedReferenceHz :
                  builtin ? !validBuiltinEffectValue(builtin->parameter,point.value) :
-                 eq ? !validEqAutomationValue(eq->parameter,point.value) : plugin ? point.value<0 || point.value>1 : (lane.parameter == "gainDb" || (fader && !fader->pan)) ? point.value < -60 || point.value > 12 : std::abs(point.value) > 1))
+                 eq ? !validEqAutomationValue(eq->parameter,point.value) : plugin || pedal ? point.value<0 || point.value>1 : (lane.parameter == "gainDb" || (fader && !fader->pan)) ? point.value < -60 || point.value > 12 : std::abs(point.value) > 1))
                 throw std::invalid_argument("Invalid automation point");
             previous = at;
         }
@@ -591,7 +605,7 @@ void validate(const Document &d) {
             throw std::invalid_argument("Invalid marker");
         if (m.type == "scale") {
             if (m.scaleId.empty() || m.scaleId.size() > 256 || !m.scaleGrid ||
-                m.scaleRoot < 0 || m.scaleRoot > 11 ||
+                m.scaleRoot < 0 || m.scaleRoot > 11 || m.scaleRootOctave < -96 || m.scaleRootOctave > 104 ||
                 !std::isfinite(m.scaleRootOffsetCents) || std::abs(m.scaleRootOffsetCents) > 100 ||
                 m.scaleSpelling.size() > 1024*1024 || (!m.scaleSpelling.empty() && m.scaleId != "custom") ||
                 m.scaleGrid->edo < 1 || m.scaleGrid->edo > maxTuningDegrees ||
@@ -602,6 +616,19 @@ void validate(const Document &d) {
                 throw std::invalid_argument("Invalid marker temperament");
             validateTuningScale(m.scaleGrid->scale);
             validateScaleAppearance(m.appearance,*m.scaleGrid);
+            if(m.keyboardReferenceEdo && (m.keyboardReferenceEdo<5 || m.keyboardReferenceEdo>72 || !m.keyboardLayout))
+                throw std::invalid_argument("Invalid marker keyboard reference EDO");
+            if(m.keyboardMode==MarkerKeyboardMode::Custom && !m.keyboardLayout)
+                throw std::invalid_argument("Custom marker keyboard requires a layout");
+            if(const auto &layout=m.keyboardLayout) {
+                const auto validColor=[](const std::string &color){return color.empty() || appearanceColor(color).has_value();};
+                if(layout->keys.empty() || layout->keys.size()>maxTuningDegrees ||
+                   std::ranges::any_of(layout->layers,[&](const auto &l){return !validColor(l.color);}) ||
+                   std::ranges::any_of(layout->keys,[&](const auto &key){
+                       return !validColor(key.background) || key.name.size()>256 ||
+                           key.name.find_first_of("\r\n")!=key.name.npos;
+                   }))throw std::invalid_argument("Invalid marker keyboard layout");
+            }
             if (const auto &source=m.scaleBuildSource) {
                 if (m.scaleId!="tuning" || source->method.empty()==source->preset.empty() ||
                     source->method.size()>128 || source->preset.size()>256 || source->inputs.size()>32 ||
@@ -609,9 +636,10 @@ void validate(const Document &d) {
                     std::ranges::any_of(source->inputs,[](const auto &text){return text.size()>1024*1024;}))
                     throw std::invalid_argument("Invalid scale builder source");
             }
-        } else if (!m.scaleId.empty() || m.scaleRoot != 0 || m.scaleRootOffsetCents != 0 ||
+        } else if (!m.scaleId.empty() || m.scaleRoot != 0 || m.scaleRootOctave != 4 || m.scaleRootOffsetCents != 0 ||
                    m.scaleFold || m.scaleSnap || m.scaleGrid || !m.scaleSpelling.empty() || !m.scaleTemperament.empty() ||
-                   hasScaleAppearance(m.appearance) || m.scaleBuildSource || m.equalRows) {
+                   hasScaleAppearance(m.appearance) || m.scaleBuildSource || m.equalRows ||
+                   m.keyboardMode!=MarkerKeyboardMode::Automatic || m.keyboardLayout || m.keyboardReferenceEdo) {
             throw std::invalid_argument("Scale settings require a scale marker");
         }
     }
@@ -803,10 +831,31 @@ std::vector<std::size_t> noteSlideDestinations(const Pattern &pattern, bool audi
     return next;
 }
 
+std::vector<NoteSlideEntry> noteSlideEntries(const Pattern &pattern,std::span<const std::size_t> next) {
+    if(next.empty())return {};
+    const auto &notes=pattern.notes;
+    const auto none=notes.size();
+    std::vector<NoteSlideEntry> entries(none);
+    std::vector<bool> incoming(none);
+    for(auto target:next)if(target!=none)incoming[target]=true;
+    for(std::size_t root=0;root<none;++root) {
+        if(incoming[root])continue;
+        for(auto i=root;next[i]!=none;i=next[i]) {
+            const auto &source=notes[i];
+            const auto target=next[i];
+            const auto elapsed=noteSlideStart(source,notes[target])-source.start.value();
+            entries[target]={noteExpressionCurveAt(source.volumeCurve,elapsed,entries[i].volume),
+                             notePitchCurveAt(source,elapsed,entries[i].bend)};
+        }
+    }
+    return entries;
+}
+
 void bakeNoteSlides(Pattern &pattern, double referenceHz) {
     auto &notes = pattern.notes;
     const auto next = noteSlideDestinations(pattern, true);
     if (next.empty()) return;
+    const auto entries=noteSlideEntries(pattern,next);
     const auto none = notes.size();
     std::vector<bool> incoming(none);
     for (const auto target : next) if (target != none) incoming[target] = true;
@@ -846,7 +895,7 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
             const auto *target = next[i] == none ? nullptr : &notes[next[i]];
             end = target ? noteSlideStart(note, *target) : start + note.duration.value();
             const double baseOffset = 1200. * std::log2(note.pitch.hz(referenceHz) / baseHz);
-            const auto centsAt = [&](double elapsed) {return baseOffset + authoredNotePitchOffset(note, elapsed);};
+            const auto centsAt = [&](double elapsed) {return baseOffset+authoredNotePitchOffset(note,elapsed,entries[i].bend);};
             const auto holdsAt = [&](double elapsed) {
                 const auto point = std::ranges::upper_bound(note.pitchCurve, elapsed, {}, [](const auto &p) {return p.at.value();});
                 return point != note.pitchCurve.begin() && std::prev(point)->stepToNext;
@@ -855,14 +904,14 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
             const auto length = end - start;
             if (volumeFits) {
                 const auto &points = note.volumeCurve;
-                appendVolume(start, noteExpressionCurveAt(points, 0., 1.),
+                appendVolume(start, noteExpressionCurveAt(points,0.,entries[i].volume),
                              !points.empty() && points.front().at == Beat{} && points.front().stepToNext);
                 for (const auto &point : points) {
                     const auto at = point.at.value();
                     if (at >= length) break;
                     if (at > 0.) appendVolume(start + at, point.value, point.stepToNext);
                 }
-                appendVolume(end, noteExpressionCurveAt(points, length, 1.), false);
+                appendVolume(end,noteExpressionCurveAt(points,length,entries[i].volume),false);
             }
             bool glideKnot = note.glideCents != 0 && note.glideBeats < length;
             for (const auto &point : note.pitchCurve) {
@@ -882,7 +931,8 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
             const auto shape = note.slide->shape;
             const auto from = centsAt(length);
             const auto arrival = target->start.value();
-            const auto to = 1200. * std::log2(target->pitch.hz(referenceHz) / baseHz) + authoredNotePitchOffset(*target, 0.);
+            const auto to=1200.*std::log2(target->pitch.hz(referenceHz)/baseHz)+
+                authoredNotePitchOffset(*target,0.,entries[next[i]].bend);
             const bool stepped = !continuousAutomationShape(shape);
             const int steps = shape == AutomationShape::Hold || shape == AutomationShape::Linear ? 1 : 48;
             for (int point = 0; point <= steps && viable; ++point) {

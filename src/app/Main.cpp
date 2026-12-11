@@ -883,7 +883,8 @@ int runApp(int argc, char **argv) {
                 if(i + 1 >= argc)throw std::runtime_error("Missing UI option value");
                 if (std::strcmp(argv[i], "--language") == 0) language = std::strcmp(argv[++i], "zh") == 0 ? cw::Language::Chinese : cw::Language::English;
                 else if (std::strcmp(argv[i], "--theme") == 0) light = std::strcmp(argv[++i], "light") == 0;
-                else if (std::strcmp(argv[i], "--plugin-fixture") == 0) fixture = cw::pathFromUtf8(argv[++i]);
+                else if (std::strcmp(argv[i], "--fixture") == 0 || std::strcmp(argv[i], "--plugin-fixture") == 0)
+                    fixture = cw::pathFromUtf8(argv[++i]);
                 else throw std::runtime_error("Unknown UI option");
             }
             return test ? cw::runUiTest(base, cw::pathFromUtf8(argv[outputIndex]), language, light, argv[2],fixture,texturePresent)

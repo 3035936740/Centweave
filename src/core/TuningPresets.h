@@ -2,13 +2,94 @@
 #pragma once
 #include "core/Model.h"
 #include "core/FrameworkNotation.h"
+#include "core/TuningRatio.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <iomanip>
 #include <locale>
 #include <sstream>
 namespace cw {
-struct TuningPreset { std::string family, name, description; TuningScale scale; };
+enum class HistoricalTuningGroup { None, Well, Meantone, Pythagorean, Renaissance, Baroque };
+struct TuningPreset {
+    std::string family, name, description;
+    TuningScale scale;
+    HistoricalTuningGroup historicalGroup = HistoricalTuningGroup::None;
+    bool midiInference = false; // Preserve the established automatic MIDI candidates.
+};
+
+struct RatioPresetLimit {
+    TuningScale base;
+    int original, selected;
+};
+inline std::optional<int> scaleRatioLimit(const std::vector<std::string> &intervals) {
+    if (intervals.empty() || intervals.size()>maxTuningDegrees) return {};
+    int largest=2;
+    for (std::size_t i=0;i<intervals.size();++i) {
+        const auto ratio=i+1==intervals.size()?parseTuningPeriod(intervals[i]):parseTuningRatio(intervals[i]);
+        if (!ratio) return {};
+        largest=std::max(largest,tuningRatioLimit(*ratio));
+        if (largest>maxRatioPresetPrime) return {};
+    }
+    return largest;
+}
+
+inline TuningScale ratioPresetAtLimit(const RatioPresetLimit &preset,int limit) {
+    auto scale=preset.base;
+    const auto period=parseTuningPeriod(scale.intervals.back()).value();
+    if (!isTuningPrime(limit) || limit>maxRatioPresetPrime || limit<tuningRatioLimit(period))
+        throw std::invalid_argument("Enter a prime number from 2 to 8191.");
+    if (limit==preset.original) return scale;
+    scale.originalRatioIntervals=scale.intervals;
+    scale.selectedPrimeLimit=limit;
+    std::vector<TuningRatio> ratios;
+    for (std::size_t i=0;i+1<scale.intervals.size();++i) {
+        const auto ratio=parseTuningRatio(scale.intervals[i]).value();
+        if (tuningRatioLimit(ratio)<=limit) ratios.push_back(ratio);
+    }
+    for (int prime : tuningPrimes()) {
+        if (prime>limit) break;
+        if (prime<=preset.original) continue;
+        std::uint64_t octave=1;
+        while (octave*2<=std::uint64_t(prime)) octave*=2;
+        for (auto ratio : {TuningRatio{std::uint64_t(prime),octave},TuningRatio{2*octave,std::uint64_t(prime)}})
+            if (ratio.value()<period.value()) ratios.push_back(ratio);
+    }
+    std::ranges::stable_sort(ratios,{},&TuningRatio::value);
+    ratios.erase(std::unique(ratios.begin(),ratios.end()),ratios.end());
+    if (ratios.size()>=maxTuningDegrees) throw std::invalid_argument("Scale must contain 1 to 8192 intervals");
+    scale.intervals.clear();
+    for (const auto &[n,d] : ratios) scale.intervals.push_back(std::to_string(n)+"/"+std::to_string(d));
+    scale.intervals.push_back(scale.originalRatioIntervals.back());
+    return scale;
+}
+
+inline std::optional<RatioPresetLimit> editableRatioLimit(const TuningScale &scale) {
+    if ((scale.mode!="just" && scale.mode!="scala") || scale.keyboardMapping || scale.intervals.empty()) return {};
+    auto base=scale;
+    if (scale.selectedPrimeLimit) {
+        base.intervals=std::move(base.originalRatioIntervals);
+        base.originalRatioIntervals.clear();
+        base.selectedPrimeLimit=0;
+    } else if (scale.name.ends_with("-limit)")) {
+        // Older releases identified adjustments of the three factory scales by suffix.
+        static const std::array factory{justScale(),chromaticColorJustScale(),chromaticJustFifths()};
+        for (const auto &original : factory) {
+            if (!scale.name.starts_with(original.name+" (")) continue;
+            auto suffix=std::string_view(scale.name).substr(original.name.size()+2);
+            if (suffix.size()<=7) continue;
+            suffix.remove_suffix(7);
+            int selected=0;
+            const auto [end,err]=std::from_chars(suffix.data(),suffix.data()+suffix.size(),selected);
+            if (err!=std::errc{} || end!=suffix.data()+suffix.size() || selected>maxRatioPresetPrime || !isTuningPrime(selected)) continue;
+            RatioPresetLimit legacy{original,*scaleRatioLimit(original.intervals),selected};
+            if (ratioPresetAtLimit(legacy,selected).intervals==scale.intervals) return legacy;
+        }
+    }
+    const auto original=scaleRatioLimit(base.intervals);
+    if (!original) return {};
+    return RatioPresetLimit{std::move(base),*original,scale.selectedPrimeLimit ? scale.selectedPrimeLimit : *original};
+}
 
 inline bool sameScaleForm(const TuningScale &scale, const TuningScale &form) {
     return scale.mode == form.mode && scale.name == form.name && scale.intervals == form.intervals;
@@ -19,29 +100,86 @@ inline const std::vector<TuningPreset> &tuningPresets() {
         std::vector<TuningPreset> result;
         auto colorJi = chromaticColorJustScale();
         auto fifthsJi = chromaticJustFifths();
+        auto ascendingFifths = ascendingPythagoreanScale();
+        result.push_back({"Just intonation", ascendingFifths.name,
+            "Twelve ascending 3/2 fifths, with the last pitch one Pythagorean comma above the starting pitch class.",std::move(ascendingFifths)});
+        const auto addRatios=[&](std::string name,const char *source,std::vector<std::string> intervals) {
+            result.push_back({"Just intonation",name,source,{"just",name,std::move(intervals)}});
+        };
+        addRatios("Wagogo pentatonic (manual example)","Alt-tuner, section 5.1.",
+            {"9/8","5/4","3/2","7/4","2/1"});
+        addRatios("17-tone JI (table 5.10.3)","JI ratios from the JI row of table 5.10.3.",
+            {"28/27","12/11","8/7","7/6","11/9","9/7","4/3","11/8","16/11","3/2","14/9","13/8",
+             "12/7","7/4","11/6","27/14","2/1"});
+        addRatios("19-tone JI (figure 5.4.6)","Alt-tuner, figure 5.4.6.",
+            {"28/27","16/15","9/8","7/6","6/5","5/4","21/16","4/3","7/5","64/45","3/2",
+             "14/9","8/5","5/3","7/4","9/5","15/8","63/32","2/1"});
+        addRatios("22-tone JI (figure 5.5.8)","Alt-tuner, figure 5.5.8.",
+            {"28/27","16/15","10/9","9/8","7/6","6/5","5/4","9/7","4/3","27/20","7/5","40/27",
+             "3/2","14/9","8/5","5/3","12/7","7/4","9/5","15/8","27/14","2/1"});
+        auto centered41=justFifths41();
+        result.push_back({"Just intonation",centered41.name,"Centered pure-fifth chain derived from section 5.11.",std::move(centered41)});
         result.push_back({"Just intonation", colorJi.name, "Exact color ratios from the 31-tone framework in Alt-Tuner.", std::move(colorJi)});
         result.push_back({"Just intonation", fifthsJi.name, "An octave of 53 pitches from an extended chain of pure fifths.", std::move(fifthsJi)});
-        auto add=[&](std::string family,std::string name,std::vector<double> cents,std::string description) {
+        auto add=[&](std::string family,std::string name,std::vector<double> cents,std::string description,
+                     HistoricalTuningGroup group=HistoricalTuningGroup::None,bool midiInference=false) {
             TuningScale scale;scale.mode="scala";scale.name=name;
             for(auto c:cents) { std::ostringstream text;text.imbue(std::locale::classic());text<<std::fixed<<std::setprecision(15)<<c;scale.intervals.push_back(text.str()); }
-            result.push_back({family,name,description,std::move(scale)});
+            result.push_back({family,name,description,std::move(scale),group,midiInference});
         };
         std::vector<double> equal;for(int i=1;i<=12;++i) equal.push_back(i*100.);
         add("Historical temperaments","12-EDO",equal,"Twelve equal divisions of the octave.");
         TuningScale py;py.mode="scala";py.name="Pythagorean (Eb-G# fifth chain)";
         py.intervals={"2187/2048","9/8","32/27","81/64","4/3","729/512","3/2","6561/4096","27/16","16/9","243/128","2/1"};
-        result.push_back({"Historical temperaments",py.name,"Pure fifth chain Eb to G#; enharmonic pitches differ.",py});
+        using Group=HistoricalTuningGroup;
+        result.push_back({"Historical temperaments",py.name,"Pure fifth chain Eb to G#; enharmonic pitches differ.",py,Group::Pythagorean,true});
         const double fifth=1200*std::log2(1.5),syntonic=1200*std::log2(81./80),pyth=12*fifth-8400;
-        std::array<double,12> quarter{};
-        for(int k=-3;k<=8;++k) {auto c=std::fmod(k*(fifth-syntonic/4),1200.);if(c<0)c+=1200;quarter[(k*7%12+12)%12]=c;}
-        std::vector<double> values(quarter.begin()+1,quarter.end());values.push_back(1200);
-        add("Historical temperaments","Quarter-comma meantone (Eb-G#)",values,"Eleven fifths narrowed by 1/4 syntonic comma; wolf G#-Eb.");
-        for(int type=0;type<2;++type) {
-            std::array<double,12> notes{};double c=0;
-            for(int k=1;k<12;++k) {int previous=k-1;bool tempered=type==0?(previous==0||previous==1||previous==2||previous==5):(previous<5||previous==11);c+=fifth-(tempered?pyth/(type==0?4:6):0);notes[k*7%12]=std::fmod(c,1200.);}
-            values.assign(notes.begin()+1,notes.end());values.push_back(1200);
-            add("Historical temperaments",type==0?"Werckmeister III":"Vallotti (modern circulating)",values,type==0?"C-G, G-D, D-A, B-F# narrowed by 1/4 Pythagorean comma.":"F-C-G-D-A-E-B fifths narrowed by 1/6 Pythagorean comma.");
-        }
+        const auto chromatic=[&](const std::array<double,12> &notes,const char *name,const char *description,Group group,bool midiInference) {
+            std::vector<double> cents(notes.begin()+1,notes.end());
+            cents.push_back(1200.);
+            add("Historical temperaments",name,std::move(cents),description,group,midiInference);
+        };
+        const auto meantone=[&](int divisor,const char *name,const char *description,Group group,bool midiInference=false){
+            std::array<double,12> notes{};
+            for(int k=-3;k<=8;++k) {
+                auto c=std::fmod(k*(fifth-syntonic/divisor),1200.);
+                if(c<0)c+=1200.;
+                notes[(k*7%12+12)%12]=c;
+            }
+            chromatic(notes,name,description,group,midiInference);
+        };
+        meantone(4,"Quarter-comma meantone (Eb-G#)","Eleven fifths narrowed by 1/4 syntonic comma; wolf G#-Eb.",Group::Meantone,true);
+        meantone(5,"Fifth-comma meantone (Eb-G#)","Eleven fifths narrowed by 1/5 syntonic comma. The wolf is G#-Eb.",Group::Meantone);
+        meantone(6,"Sixth-comma meantone (Eb-G#)","Eleven fifths narrowed by 1/6 syntonic comma. The wolf is G#-Eb.",Group::Meantone);
+        meantone(3,"Salinas (third-comma meantone, Eb-G#)","Salinas's 1577 meantone with pure minor thirds on the regular fifth chain.",Group::Renaissance);
+
+        // Fifths ordered from C, then G, D, A, E, B, F#, C#, G#, Eb, Bb and F.
+        const auto circulating=[&](const char *name,const char *description,Group group,
+                                    std::array<double,12> adjustments,bool midiInference=false) {
+            std::array<double,12> notes{};
+            double c=0.;
+            for(int k=1;k<12;++k) {
+                c+=fifth-adjustments[k-1];
+                notes[k*7%12]=std::fmod(c,1200.);
+            }
+            chromatic(notes,name,description,group,midiInference);
+        };
+        // Xen Wiki: Well temperament, Kirnberger III and Vallotti. Young's
+        // original uses the same six narrow fifths starting at C instead of F.
+        const double quarter=pyth/4.,sixth=pyth/6.,quarterSyntonic=syntonic/4.;
+        circulating("Werckmeister III","C-G, G-D, D-A, B-F# narrowed by 1/4 Pythagorean comma.",
+                    Group::Well,{quarter,quarter,quarter,0,0,quarter},true);
+        circulating("Kirnberger III","C-G-D-A-E narrows by 1/4 syntonic comma per fifth. F#-Db narrows by a schisma.",
+                    Group::Well,{quarterSyntonic,quarterSyntonic,quarterSyntonic,quarterSyntonic,0,0,pyth-syntonic});
+        circulating("Vallotti (modern circulating)","F-C-G-D-A-E-B fifths narrowed by 1/6 Pythagorean comma.",
+                    Group::Well,{sixth,sixth,sixth,sixth,sixth,0,0,0,0,0,0,sixth},true);
+        circulating("Young II","C-G-D-A-E-B-F# narrows by 1/6 Pythagorean comma per fifth. The other six fifths are pure.",
+                    Group::Well,{sixth,sixth,sixth,sixth,sixth,sixth});
+        const double third=pyth/3.,fifthComma=pyth/5.;
+        circulating("Werckmeister IV","Five fifths narrow and two widen by 1/3 Pythagorean comma.",
+                    Group::Baroque,{third,0,third,0,third,0,third,0,-third,-third,third});
+        circulating("Kellner (Bach-inspired, 1975)","Kellner's modern reconstruction narrows C-G-D-A-E and B-F# by 1/5 Pythagorean comma per fifth.",
+                    Group::Baroque,{fifthComma,fifthComma,fifthComma,fifthComma,0,fifthComma});
         const std::string fragment="24-EDO notation approximation; fragment repeated at the octave for editing, not a complete maqam.";
         add("Arabic Jins","Jins Rast (24-EDO)",{200,350,500,700,1200},fragment);
         add("Arabic Jins","Jins Bayati (24-EDO)",{150,300,500,1200},fragment);

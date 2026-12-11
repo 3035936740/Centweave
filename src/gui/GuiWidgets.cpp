@@ -363,13 +363,28 @@ bool Gui::fader(std::string_view key, Rect r, double &value, double lo, double h
 bool Gui::number(std::string_view key, Rect r, double &value, double lo, double hi, double step, const char *fmt, bool enabled, std::string_view suffix, ControlMenu menu) {
     if (!placeControl(key, r)) return false;
     const Id nid = id(key);
+    const auto choices=menu.allowedValues;
+    const auto nearestChoice=[choices](double v) {
+        const auto right=std::lower_bound(choices.begin(),choices.end(),v);
+        if (right==choices.begin()) return 0;
+        if (right==choices.end() || v-*(right-1)<=*right-v) return int(right-choices.begin())-1;
+        return int(right-choices.begin());
+    };
+    const auto moved=[&](double start,double units) -> double {
+        if (choices.empty()) return std::clamp(start+units,lo,hi);
+        const int index=std::clamp(nearestChoice(start)+int(std::lround(units)),0,int(choices.size())-1);
+        return choices[index];
+    };
     auto editing = typedNumbers_.find(nid);
     if(editing != typedNumbers_.end()) {
         bool changed = false;
         if(editText(nid, r, editing->second, false, true, {}, true)) {
             char *end = nullptr;
             const double parsed = std::strtod(editing->second.c_str(), &end);
-            if(end != editing->second.c_str() && std::isfinite(parsed)) {value = std::clamp(parsed, lo, hi);changed = true;}
+            if(end != editing->second.c_str() && std::isfinite(parsed)) {
+                value=choices.empty()?std::clamp(parsed,lo,hi):choices[nearestChoice(parsed)];
+                changed=true;
+            }
         }
         if(focused_ != nid)typedNumbers_.erase(nid);
         return changed;
@@ -386,10 +401,13 @@ bool Gui::number(std::string_view key, Rect r, double &value, double lo, double 
     if(isActive(nid) && p.held && enabled) {
         const double pixels = double(dragStartMouse_.y - input_.mouse.y);
         const double units = std::trunc(pixels / 4) * step * (shift() ? .1 : 1);
-        value = std::clamp(dragStartValue_ + units, lo, hi);
+        value = moved(dragStartValue_,units);
         setCursor(Cursor::ResizeV);
     }
-    if(p.hovered && enabled && wheel().y != 0 && !ctrl()) {value = std::clamp(value + (wheel().y > 0 ? step : -step) * (shift() ? .1 : 1), lo, hi);consumeWheel();}
+    if(p.hovered && enabled && wheel().y != 0 && !ctrl()) {
+        value=moved(value,(wheel().y>0 ? step : -step)*(shift() && choices.empty() ? .1 : 1));
+        consumeWheel();
+    }
     const auto &t = theme_;
     if ((menu.defaultValue || menu.createAutomation) &&
         controlResetMenu(nid, r, enabled && menu.defaultValue.has_value(), menu.createAutomation))

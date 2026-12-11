@@ -230,9 +230,9 @@ void AppShell::basicSettingsPanel() {
 }
 
 void AppShell::drawGeneralSettings(Form &form) {
-    int spelling=flatNames_ ? 1 : 0;
-    if(form.combo(L("Note name spelling"),spelling,{L("Sharps (C#)"),L("Flats (Db)")},0))
-        setFlatNames(spelling==1);
+    int spelling=rollKeyboard_.bothNames?2:int(flatNames_);
+    if(form.combo(L("Note name spelling"),spelling,{L("Sharps (C#)"),L("Flats (Db)"),L("Show enharmonic names")},0))
+        setEnharmonicPreference(spelling);
     bool blackLabels=showBlackNoteLabels_, whiteLabels=showWhiteNoteLabels_;
     if(form.checkbox(L("Black key note labels"),blackLabels,true))setShowNoteLabels(true,blackLabels);
     if(form.checkbox(L("White key note labels"),whiteLabels,true))setShowNoteLabels(false,whiteLabels);
@@ -326,8 +326,6 @@ void AppShell::startExport(const std::filesystem::path &path) {
         if (extension.empty()) output += pathFromUtf8(spec.defaultExtension);
         else if (std::ranges::find(spec.extensions, extension) == spec.extensions.end())
             throw std::invalid_argument("The filename extension must match the selected export format.");
-        if (std::filesystem::exists(output)) throw std::runtime_error("Output exists; choose a new filename");
-
         const bool midi = format == ExportFormat::Midi;
         if (!midi) capturePluginStates();
         auto snapshot = document_;
@@ -335,19 +333,11 @@ void AppShell::startExport(const std::filesystem::path &path) {
         const auto tail = static_cast<ExportTail>(exportTailIndex_);
         const bool lossy = format == ExportFormat::Ogg || format == ExportFormat::Mp3 || format == ExportFormat::M4a;
         ExportOptions options;
+        std::string patternId;
         if (scope == ExportScope::Pattern) {
-            const auto &pattern = document_.patterns[activeUserPatternIndex()];
+            const auto &pattern = snapshot.patterns[activeUserPatternIndex()];
             if (!patternHasEvents(pattern)) throw std::invalid_argument("The current pattern is empty.");
-            const auto length = Beat::fromDouble(patternPlaybackLength(snapshot, pattern));
-            const auto id = pattern.id;
-            std::erase_if(snapshot.patterns, [&](const Pattern &entry) { return entry.id != id; });
-            isolatePatternPlaybackSettings(snapshot, id);
-            for (auto &marker : snapshot.markers) {
-                marker.patternId.clear();
-                marker.channelId.clear();
-            }
-            snapshot.clips = {Clip{.id=newId(), .patternId=id, .length=length}};
-            snapshot.audioComps.clear();
+            patternId = pattern.id;
         } else if (scope == ExportScope::Range) {
             if (midi || !snapshot.loopRange) throw std::invalid_argument("Select a loop range in the Playlist first.");
             options.fromBeat = snapshot.loopStart.value();
@@ -381,8 +371,21 @@ void AppShell::startExport(const std::filesystem::path &path) {
         exportCancel_ = false;
         exportProgress_ = 0;
         const auto root = base_;
-        exportFuture_ = std::async(std::launch::async, [this, snapshot = std::move(snapshot), root, output, options] {
+        exportFuture_ = std::async(std::launch::async,
+            [this, snapshot = std::move(snapshot), root, output, options, patternId = std::move(patternId)]() mutable {
             try {
+                if(!patternId.empty()) {
+                    const auto pattern=std::ranges::find(snapshot.patterns,patternId,&Pattern::id);
+                    const auto length=Beat::fromDouble(patternPlaybackLength(snapshot,*pattern));
+                    std::erase_if(snapshot.patterns,[&](const Pattern &entry){return entry.id!=patternId;});
+                    isolatePatternPlaybackSettings(snapshot,patternId);
+                    for(auto &marker:snapshot.markers) {
+                        marker.patternId.clear();
+                        marker.channelId.clear();
+                    }
+                    snapshot.clips={Clip{.id=newId(),.patternId=patternId,.length=length}};
+                    snapshot.audioComps.clear();
+                }
                 const bool limitReached = exportProject(snapshot, root, output, &exportCancel_, options);
                 return std::string(limitReached ? "Export completed; tail reached 120s limit and may be truncated." : "Export completed.");
             } catch(const std::exception &e) {
@@ -453,13 +456,13 @@ void AppShell::exportPanel() {
     auto f = dialog("export", L("Export"), exportSettingsOpen_, 568);
     if (f && exportRenderActive_) {
         f->valueRow(L("Output file"), pathToUtf8(exportOutput_.filename()));
-        if (exportMidiActive_) f->text(L(exportCancel_ ? "Cancelling export..." : "Writing MIDI..."));
-        else {
-            const float progress = exportProgress_.load(std::memory_order_relaxed);
-            const auto text = std::string(L(exportCancel_ ? "Cancelling export..." :
-                progress >= .92f ? "Encoding audio..." : progress >= .87f ? "Applying mastering..." : "Rendering audio..."));
-            f->progress(progress, text);
-        }
+        const float progress = exportProgress_.load(std::memory_order_relaxed);
+        const auto phase=exportCancel_.load()?"Cancelling export...":exportMidiActive_
+            ?(progress>=.92f?"Writing MIDI...":progress>=.28f?"Encoding MIDI tracks...":"Preparing MIDI...")
+            :(progress>=.92f?"Encoding audio...":progress>=.87f?"Applying mastering...":"Rendering audio...");
+        auto text=std::string(L(phase));
+        if(exportMidiActive_)text+="  "+std::to_string(int(progress*100))+"%";
+        f->progress(progress,text);
         f->pushDisabled(exportCancel_.load());
         if (f->button(L("Cancel export"), gui::ButtonStyle::Danger)) exportCancel_ = true;
         f->popDisabled();
@@ -706,9 +709,15 @@ void AppShell::drawAboutSettings(Form &form) {
     if(!licenseTexts_.empty()) {
         std::vector<std::string> names;
         for(const auto &license : licenseTexts_)names.push_back(license.first);
-        if(form.combo(L("License"),licenseIndex_,names))licenseScroll_=0;
+        constexpr float licenseWidthLimit=640.f;
+        const auto field=form.row(22);
+        const auto width=std::min(field.w,licenseWidthLimit);
+        const auto label=L("License");
+        g().label(field.takeLeft(form.labelWidth()-8),label);
+        const auto combo=field.takeLeft(width).cutLeft(form.labelWidth());
+        if(g().combo(label,combo,licenseIndex_,std::span<const std::string>(names)))licenseScroll_=0;
         licenseIndex_=std::clamp(licenseIndex_,0,int(licenseTexts_.size())-1);
-        const auto box=form.row(260);
+        const auto box=form.row(260).takeLeft(width);
         g().inset(box);
         const auto &text=licenseTexts_[std::size_t(licenseIndex_)].second;
         const auto h=g().wrappedHeight(box.w-26,text,g().theme().smallFont);

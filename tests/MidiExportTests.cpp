@@ -2,6 +2,8 @@
 #include "project/Export.h"
 #include "project/ProjectIO.h"
 #include "engine/AudioEngine.h"
+#include "engine/MidiPlayback.h"
+#include "core/PedalAutomation.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <iostream>
@@ -12,7 +14,8 @@ void check(bool value,const char *message){if(!value)throw std::runtime_error(me
 int main(int argc,char **argv){try{
     check(argc==2,"Output directory required");const auto root=std::filesystem::path(argv[1]);std::filesystem::create_directories(root);
     auto d=demoDocument();d.channels.resize(1);d.patterns.resize(1);d.clips.resize(1);d.patterns[0].notes.clear();
-    auto second=d.channels[0];second.id=newId();second.bank=129;second.preset=48;d.channels.push_back(second);d.clips[0].channelId.clear();d.clips[0].length=Beat(8);
+    d.channels[0].name="Brass";
+    auto second=d.channels[0];second.id=newId();second.name="Strings";second.bank=129;second.preset=48;d.channels.push_back(second);d.clips[0].channelId.clear();d.clips[0].length=Beat(8);
     d.tempo={{newId(),Beat(0),120,true},{newId(),Beat(4),150,false}};
     for(int batch=0;batch<2;++batch)for(int i=0;i<96;++i){
         Note n{newId(),Beat(batch*4),Beat(4),{PitchBinding::AbsoluteHz,220*std::exp2((batch*12+i*.07)/12),{}},.5,d.channels[i%2].id};
@@ -24,17 +27,28 @@ int main(int argc,char **argv){try{
     // Zero velocity means silence, not a quiet velocity-1 MIDI note.
     auto silent=d.patterns[0].notes.front();silent.id=newId();silent.velocity=0;d.patterns[0].notes.push_back(silent);
     const auto original=d;const auto run=std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    const auto midi=root/(run+"-polyphony.mid");MidiExportReport report;exportMidi(d,midi,&report);
+    const auto midi=root/(run+"-polyphony.mid");MidiExportReport report;
+    std::atomic<float> progress{};
+    exportMidi(d,midi,&report,nullptr,false,&progress);
+    check(progress.load()==1.f,"Successful MIDI export did not complete its progress");
+    auto rack=d;
+    auto piano=rack.channels[0];piano.id=newId();piano.name="Piano";rack.channels.push_back(piano);
+    auto &rackNotes=rack.patterns[0].notes;
+    rackNotes.clear();
+    for(int i=0;i<3;++i)
+        rackNotes.push_back({newId(),Beat(i*2),Beat(1),{PitchBinding::AbsoluteHz,standardHz(60+i),{}},.7,rack.channels[i].id});
+    const auto rackMidi=run+"-rack-tracks.mid";
+    exportMidi(rack,root/rackMidi);
     check(d==original,"Export modified document");check(report.completed && report.ports==7 && report.peakVoices==96 && report.notes==192,"Multi-port voice report wrong");
     check(report.maximumPitchErrorCents<.8,"Adaptive pitch encoding error too large");
-    nlohmann::json expected={{"midi",midi.filename().string()},{"capacityMidi",run+"-full-capacity.mid"},{"ports",report.ports},{"maximumPitchErrorCents",report.maximumPitchErrorCents},{"events",nlohmann::json::array()}};
+    nlohmann::json expected={{"midi",midi.filename().string()},{"rackMidi",rackMidi},{"capacityMidi",run+"-full-capacity.mid"},{"ports",report.ports},{"maximumPitchErrorCents",report.maximumPitchErrorCents},{"events",nlohmann::json::array()}};
     const auto plan=compilePlayback(d,48000);std::unordered_set<std::uint64_t> silentIds;
     for(const auto &e:plan.events)if(e.on && !e.pitch && !e.expression && e.velocity<=0)silentIds.insert(e.id);
     for(const auto &e:plan.events){
         if(silentIds.contains(e.id))continue;
         const auto tick=std::llround(plan.tempo.beatAt(double(e.frame)/48000)*960);
         std::string kind=e.expression?(e.expression==1?"pressure":"brightness"):e.pitch?"pitch":e.on?"on":"off";
-        expected["events"].push_back({{"tick",tick},{"id",std::to_string(e.id)},{"kind",kind},{"hz",e.hz},{"value",e.expressionValue},{"bank",d.channels[e.channel].bank},{"preset",d.channels[e.channel].preset}});
+        expected["events"].push_back({{"tick",tick},{"id",std::to_string(e.id)},{"kind",kind},{"hz",e.hz},{"value",e.expressionValue},{"bank",d.channels[e.channel].bank},{"preset",d.channels[e.channel].preset},{"rack",d.channels[e.channel].name}});
     }
     const auto manifest=root/"expected.json";{std::ofstream out(manifest);out<<expected.dump(2);}
     // File bytes are stable across repeated exports; IDs and temporary names are not serialized.
@@ -170,6 +184,77 @@ int main(int argc,char **argv){try{
     const auto unsafe=root/(run+"-unsafe-mode.mid");rejected=false;
     try{exportMidi(modes,unsafe);}catch(const std::runtime_error &e){rejected=std::string(e.what()).find("compatible pitch")!=std::string::npos;}
     check(rejected && !std::filesystem::exists(unsafe),"Incompatible source-channel pitch was silently exported");
+    auto pedals=demoDocument();
+    pedals.patterns[0].notes.resize(1);
+    auto &first=pedals.patterns[0].notes.front();
+    first.start=Beat(0);first.duration=Beat(1);
+    pedals.clips[0].length=Beat(2);
+    auto secondClip=pedals.clips[0];
+    secondClip.id=newId();secondClip.start=Beat(2);
+    pedals.clips.push_back(secondClip);
+    const auto lane=[&](std::size_t index,bool step,std::initializer_list<AutomationPoint> points) {
+        return AutomationLane{newId(),pedals.channels[0].id,std::string(pianoPedals[index].key),true,step,points};
+    };
+    pedals.automation={
+        lane(0,true,{{newId(),Beat(0),0},{newId(),Beat(1,2),1},{newId(),Beat(7,2),0}}),
+        lane(1,true,{{newId(),Beat(0),0},{newId(),Beat(3,4),1},{newId(),Beat(3),0}}),
+        lane(2,false,{{newId(),Beat(0),0},{newId(),Beat(4),1}}),
+    };
+    const auto pedalProject=root/(run+"-pedals.cwv");
+    saveProject(pedals,pedalProject);
+    check(loadProject(pedalProject)==pedals,"Pedal curves did not survive the project round trip");
+    const auto pedalPlan=compilePlayback(pedals,48000);
+    const auto at=[&](double beat){return std::uint64_t(std::llround(pedalPlan.tempo.secondsAt(beat)*48000));};
+    check(std::ranges::count(pedalPlan.midiEvents,1u,&RenderPlan::MidiEvent::kind)==1,
+          "Arrangement pedals did not keep a common rack context across clip boundaries");
+    const auto chased=chaseMidiPlayback(pedalPlan,at(2.25),true);
+    check(chased.notes.size()==2 && std::ranges::any_of(chased.notes,[](const PlaybackEvent &event){
+        return event.midiReleased && event.midiSostenuto;
+    }),"Seek past the clip seam lost the released, pedal-held note");
+    check(chaseMidiPlayback(pedalPlan,at(3.5),true).notes.empty(),"Releasing both pedals left notes held");
+    check(std::ranges::any_of(pedalPlan.midiEvents,[](const RenderPlan::MidiEvent &event){
+        return event.kind==0 && event.controller==67 && event.value==64;
+    }),"Soft pedal curve lost its intermediate MIDI value");
+    auto sostenutoOnly=pedals;
+    sostenutoOnly.automation[0].enabled=false;
+    sostenutoOnly.automation[1].points.back().at=Beat(7,2);
+    const auto sost=compilePlayback(sostenutoOnly,48000);
+    const auto sostHeld=chaseMidiPlayback(sost,at(3.25),true).notes;
+    check(sostHeld.size()==1 && sostHeld.front().midiSostenuto && sostHeld.front().frame==0,
+          "Sostenuto captured a note played after the pedal went down");
+    for(const auto kind:{"sampler","raster","additive","clap","vst2","vst3","sf2"}) {
+        auto rack=pedals;
+        auto &channel=rack.channels[0];
+        channel.kind=kind;
+        if(channel.kind=="additive"){channel.asset.clear();channel.bank=0;channel.preset=0;}
+        const auto plan=compilePlayback(rack,48000);
+        for(const auto &pedal:pianoPedals)
+            check(std::ranges::any_of(plan.midiEvents,[&](const auto &event){
+                return event.pedalAutomation && event.kind==0 && event.controller==pedal.controller;
+            }),"Pedal curve was ignored for a rack instrument");
+    }
+    auto fallback=pedalPlan;
+    applyPedalPlaybackFallback(fallback,{1,1,1});
+    check(fallback.midiEvents.empty(),"Fallback sent unsupported MIDI controllers");
+    const auto held=chaseMidiPlayback(fallback,at(3.25),true).notes;
+    check(held.size()==2 && chaseMidiPlayback(fallback,at(3.5),true).notes.empty(),
+          "Fallback sustain did not extend both note gates until release");
+    check(std::ranges::any_of(held,[&](const auto &note){
+        return note.frame==at(2) && note.velocity<first.velocity && note.velocity>first.velocity*.8;
+    }),"Fallback soft pedal did not reduce the next strike velocity");
+    auto captured=sost;
+    applyPedalPlaybackFallback(captured,{1,1,1});
+    const auto selective=chaseMidiPlayback(captured,at(3.25),true).notes;
+    check(selective.size()==1 && selective.front().frame==0,
+          "Fallback sostenuto did not distinguish already held keys from later notes");
+    auto partial=pedalPlan;
+    applyPedalPlaybackFallback(partial,{0,0,1});
+    check(std::ranges::none_of(partial.midiEvents,[](const auto &event){return event.kind==0 && event.controller==67;}) &&
+          chaseMidiPlayback(partial,at(3.25),true).notes.size()==2,
+          "Fallback soft pedal disrupted native hold pedals");
+    const auto pedalMidi=run+"-pedals.mid";
+    exportMidi(pedals,root/pedalMidi);
+    expected["pedalMidi"]=pedalMidi;
     {std::ofstream out(manifest);out<<expected.dump(2);}
     std::cout<<"PASS adaptive MIDI: 96 simultaneous voices / 7 ports, independent ranges, expressions, reset, deterministic bytes, silent notes, cancellation and MIDI-edge pitches\n"<<manifest.string()<<'\n';return 0;
 }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}

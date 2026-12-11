@@ -2,6 +2,7 @@
 #pragma once
 #include <filesystem>
 #include <memory>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,6 +11,7 @@ namespace cw::extensions {
 struct Manifest {
     std::string id, name, version, entry;
     std::vector<std::string> dependencies;
+    std::map<std::string, std::map<std::string, std::string, std::less<>>, std::less<>> translations;
 };
 bool validId(std::string_view id);
 Manifest readManifest(const std::filesystem::path &directory);

@@ -33,7 +33,8 @@ void AppShell::tuningPanel() {
                 if (usesMidiTuning(document_,pattern)) {
                     f->dim(std::string(L("Detected MIDI tuning"))+"  "+
                         (detected ? chordTuningName(detected->scale,detected->edo) : L("Measured pitches (unresolved tuning)")));
-                } else f->dim(L("This pattern uses the project pitch grid."));
+                } else if(detected && pattern.keyboardFallback)f->dim(L("This pattern uses the keyboard fallback tuning."));
+                else f->dim(L("This pattern uses the project pitch grid."));
                 if(f->button(L("Create pattern pitch grid"))) {
                     auto scale = document_.tuning.mode == "edo" ? TuningScale{} : document_.tuning;
                     scale.rootCents = document_.tuning.rootCents;
@@ -64,18 +65,23 @@ void AppShell::tuningPanel() {
         const float scalePopupWidth = language_ == Language::Chinese ? 460.f : 0.f;
         f->heading(L("Tuning system"));
         const bool defaultTuning = usesDefaultPitchSnapTuning(document_, editingPattern ? &*pattern.pitchGrid : nullptr);
-        const std::string defaultLabel = L("Default (follow markers, else 12-EDO)");
+        const std::string defaultLabel = L("Default");
         const auto current = defaultTuning ? defaultLabel : tuningScaleLabel(tuning, edo, language_);
         if(f->beginCombo(L("Scale"), current, scalePopupWidth)) {
             if(f->option(defaultLabel, defaultTuning)) {
+                if(editingPattern) {
+                    f->endCombo();
+                    endDialog("tuning", f);
+                    pattern.pitchGrid.reset();
+                    return;
+                }
                 const bool equalRows=tuning.equalRows;
                 tuning = TuningScale{};
                 tuning.equalRows=equalRows;
                 edo = 12;
-                if(editingPattern)pattern.pitchGrid->allowMarkerSnap = true;
-                else document_.explicitPitchSnapTuning = false;
+                document_.explicitPitchSnapTuning = false;
             }
-            if(tuningPresetOptions(*f, tuning, language_, !defaultTuning)) {
+            if(tuningPresetOptions(*f, tuning, language_, tuningExpandedHistoricalGroup_, !defaultTuning)) {
                 if(editingPattern)pattern.pitchGrid->allowMarkerSnap = false;
                 else document_.explicitPitchSnapTuning = true;
             }
@@ -90,17 +96,26 @@ void AppShell::tuningPanel() {
             tuningScroll_=0;
         }
         if(tuning.mode == "edo")edoDivisionsField(*f,edo,language_);
+        if(tuningPrimeLimitField(*f,tuning,language_)){
+            if(editingPattern)pattern.pitchGrid->allowMarkerSnap=false;
+            else document_.explicitPitchSnapTuning=true;
+            tuningScroll_=0;
+        }
         const auto maqam = tuningMaqamChoice(tuning);
         if(maqam)tuningMaqamField(*f, tuning, *maqam, language_, scalePopupWidth);
         {
             const int semitone = int(std::floor(tuning.rootCents / 100. + .5));
             const int previousClass = ((semitone + 9) % 12 + 12) % 12;
             int rootClass = previousClass;
+            const int previousOctave = 4 + (semitone+9-previousClass)/12;
+            int octave = previousOctave;
             double offset = tuning.rootCents - semitone * 100.;
             f->pushDisabled(bool(tuning.keyboardMapping));
-            if(f->combo(L("Root note"), rootClass, pitchClassChoices()))tuning.rootCents += (rootClass - previousClass) * 100.;
-            if(f->number(L("Root offset cents"), offset, -50., 49.9999, .1, "%+.4f", "cent"))
-                tuning.rootCents = (semitone + rootClass - previousClass) * 100. + offset;
+            const bool rootChanged=f->combo(L("Starting note"),rootClass,pitchClassChoices());
+            const bool octaveChanged=f->integer(L("Starting octave"),octave,-1,10,4);
+            const bool offsetChanged=f->number(L("Root offset cents"),offset,-50.,49.9999,.1,"%+.4f","cent");
+            if(rootChanged || octaveChanged || offsetChanged)
+                tuning.rootCents=(rootClass-9)*100.+(octave-4)*1200.+offset;
             f->popDisabled();
             const auto &modes=markerScales();
             const auto namedMode=tuning.mode=="scala" ? std::ranges::find_if(modes,[&](const MarkerScale &mode) {
@@ -113,8 +128,7 @@ void AppShell::tuningPanel() {
             if(f->beginCombo(L("Scale / mode"), selectedMode ? markerModeLabel(*selectedMode) : allDegrees,
                              language_==Language::Chinese?460.f:400.f)) {
                 if(f->option(allDegrees, !selectedMode) && selectedMode) {
-                    tuning.mode = "edo";
-                    tuning.keyboardMapping.reset();
+                    useTuningScale(tuning,TuningScale{});
                 }
                 if(f->option(bilingualLabel("Custom scale", L("Custom scale")),false))openScaleEditor();
                 if(f->option(bilingualLabel("Load custom scale...", L("Load custom scale...")),false))

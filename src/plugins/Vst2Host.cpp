@@ -62,6 +62,8 @@ class LegacyInstrument final : public IInstrument {
     bool scopedMidi_=false;
     bool perChannelPitch_=false;
     bool serumMpe_=false;
+    bool serumHasNoteHistory_=false,discardSerumRelease_=false;
+    int serumQuietFrames_=0;
     bool pianoteqPitch_=false;
     MpeOutputConfig pitchZone_{false,15,2,true};
     double bendDown_=2.,bendUp_=2.;
@@ -291,7 +293,7 @@ public:
         if(index!=0)throw std::runtime_error("VST2 module only exposes one plugin");
         auto entry=reinterpret_cast<MainProc>(module_.symbol("VSTPluginMain"));
         if(!entry)entry=reinterpret_cast<MainProc>(module_.symbol("main"));
-        if(!entry)throw std::runtime_error("VST2 entry point unavailable");
+        if(!entry)throw std::runtime_error("This module does not export a VST2 entry point (VSTPluginMain or main).");
         time_.sampleRate=rate_;time_.tempo=120;time_.timeSigNumerator=4;time_.timeSigDenominator=4;
         struct Reset {LegacyInstrument *old;~Reset(){constructing()=old;}} reset{constructing()};
         constructing()=this;
@@ -474,6 +476,10 @@ public:
             sharedPitch_.noteOn(channel,*note);
             voices_.emplace(id,Voice{channel,unsigned(note->key),pitch,unsigned(note->bend)});
         }
+        if(serumMpe_){
+            serumHasNoteHistory_=true;
+            discardSerumRelease_=false;
+        }
         return true;
     }
     bool isNoteHeld(std::uint64_t id) const override{return voices_.contains(id);}
@@ -502,10 +508,27 @@ public:
         }else ++it;
     }
     void silence() override{
-        voices_.clear();events_.numEvents=0;
+        events_.numEvents=0;
+        // Legacy instruments may ignore All Notes Off. Release tracked keys
+        // on their original channels, including individually allocated MPE voices.
+        unsigned active=activeMembers()|pedalMembers_.reserved;
+        for(unsigned channel=0;channel<16;++channel)
+            if(active&(1u<<channel))queue(0xb0|channel,64);
+        for(const auto &[id,voice]:voices_){
+            if(availableEvents()<=48)break; // Reserve the channel-wide panic and bend reset.
+            queue(0x80|voice.channel,voice.key);
+        }
+        voices_.clear();
         sharedPitch_.reset();pedalMembers_={};controllerSelector_={};masterCents_=0.;
         pianoteqWideBend_.reset();pianoteqWideChannels_=0;
         for(unsigned c=0;c<16;++c){queue(0xb0|c,120);queue(0xb0|c,123);queueWheel(c,8192);}
+    }
+    void silenceAfterTransportStop(){
+        if(std::exchange(serumHasNoteHistory_,false)){
+            discardSerumRelease_=true;
+            serumQuietFrames_=0;
+        }
+        silence();
     }
     std::size_t logicalVoices() const override{return voices_.size();}
     bool sendMidiCCBatch(std::span<const MidiCCMessage> messages) override{
@@ -524,7 +547,6 @@ public:
         return true;
     }
     bool sendMidiCC(MidiCCMessage message) override{return sendMidiCCBatch({&message,1});}
-    bool supportsMidiController(unsigned cc) const override{return cc<128;}
     MidiCCCapabilities midiCCCapabilities() const override{
         MidiCCCapabilities result;for(auto &channel:result.channels)channel.fill(UINT64_MAX);return result;
     }
@@ -554,6 +576,19 @@ public:
         if(events_.numEvents)call(effProcessEvents,0,0,&events_);
         auto process=effect_->processReplacing?effect_->processReplacing:effect_->process;
         process(effect_,inputPointers_.data(),outputPointers_.data(),frames);
+        if(discardSerumRelease_){
+            // Serum 1.301 responds to Note Off but still renders the old
+            // release after All Sound Off. Let its envelopes advance while
+            // suppressing that release until silence or a fresh Note On.
+            bool silent=true;
+            for(int port=0;port<outputs_;++port){
+                silent &= std::all_of(output_[port].data(),output_[port].data()+frames,
+                    [](float sample){return std::abs(sample)<=1e-6f;});
+                std::fill_n(output_[port].data(),frames,0.f);
+            }
+            serumQuietFrames_=silent?serumQuietFrames_+frames:0;
+            discardSerumRelease_=serumQuietFrames_<blockSize;
+        }
         events_.numEvents=0;source_.fill(nullptr);
         for(int p=0;p<outputs_;p+=2)
             for(int i=0;i<frames;++i){
@@ -625,6 +660,10 @@ public:
 #endif
     }
 };
+}
+void silencePluginAfterTransportStop(IInstrument &plugin){
+    if(auto *vst2=dynamic_cast<LegacyInstrument *>(&plugin))vst2->silenceAfterTransportStop();
+    else plugin.silence();
 }
 std::unique_ptr<IInstrument> makeVst2(const std::filesystem::path &path,double rate,int index){
     return std::make_unique<LegacyInstrument>(path,rate,index);

@@ -406,6 +406,20 @@ std::optional<std::size_t> AppShell::reusableKeyboardChannel(double rate,std::ui
 void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2,
                                       std::span<InitialGraphPlugin> sources,std::unique_ptr<IInstrument> midiSeed) {
     if (document_.channels.empty()) throw std::runtime_error(L("No instrument track"));
+    const auto &source = document_.channels[channelIndex_];
+    // The stopped song graph already owns this plugin. Starting its preview
+    // stream avoids constructing a third instance just to play one note.
+    if (!playing_ && !paused_ && !enginePreviewing_ && !auditioning_ && !rollPreview_ &&
+        !projectAudioLoad_ && !addedAudioPending_ && !pluginFailure_ &&
+        !midiInput_ && !inputSession_ && !hasPluginInputHistory(source) && device_ &&
+        isPluginKind(source.kind) && preparedDocument_ &&
+        AudioEngine::sameStoppedPlaybackGraph(*preparedDocument_,document_) &&
+        engine_.playbackTimingMatches(device_->sampleRate(),device_->pluginBridgeFrames()) &&
+        engine_.sourceMatches(channelIndex_,source) && engine_.instrument(channelIndex_)) {
+        engine_.setAuditionOnly(true);
+        device_->start();
+        enginePreviewing_ = true;
+    }
     keyboardMain_ = playing_ || (enginePreviewing_ && !paused_);
     keyboardChannel_ = keyboardMain_ ? channelIndex_ : 0;
     if(rollPreview_){
@@ -415,7 +429,6 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
     if (!keyboardMain_) {
         if (!auditionDevice_ && !headlessAudio_)
             auditionDevice_ = std::make_unique<MiniaudioBackend>(auditionEngine_, audioSettings_);
-        const auto &source=document_.channels[channelIndex_];
         if(auditioning_ && auditionChannel_==source.id){keyboardChannel_=auditionChannelIndex_;return;}
         // A project preload leaves pending driver events for the first MIDI tick.
         detachMidiAudio(sources.empty());

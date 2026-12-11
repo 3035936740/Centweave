@@ -496,9 +496,10 @@ class Vst3Instrument final : public IInstrument {
         ParamID id;int32 steps,unit,flags;double defaultValue;
         int32 index;
         bool operator==(const ParameterShape &other)const{
-            // An enumeration reorder is not a mode or capability change.
+            // Order and defaults are presentation data. The automation
+            // contract comes from IDs, step counts, units and capabilities.
             return id==other.id && steps==other.steps && unit==other.unit &&
-                flags==other.flags && defaultValue==other.defaultValue;
+                flags==other.flags;
         }
     };
     std::vector<ParameterShape> parameterShapes_; // Metadata owner only, never read on audio.

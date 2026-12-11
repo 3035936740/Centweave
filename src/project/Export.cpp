@@ -35,15 +35,47 @@ static void varlen(Bytes &b, std::uint32_t n) {
     while (count)
         b.push_back(tmp[--count]);
 }
-static void commitMidiFile(const Bytes &file,const std::filesystem::path &path,const std::atomic<bool> *cancel){
-    auto cancelled=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");};cancelled();
+static void commitMidiFile(const Bytes &timing,const std::vector<Bytes> &tracks,const std::filesystem::path &path,
+                           const std::atomic<bool> *cancel,std::atomic<float> *progress) {
+    auto cancelled=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");};
+    cancelled();
     auto temp=path;temp+=L".tmp";
     if(std::filesystem::exists(temp))throw std::runtime_error("Temporary MIDI output exists; choose a new filename");
     struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code error;std::filesystem::remove(path,error);}} cleanup{temp};
-    std::ofstream stream(temp,std::ios::binary);stream.write(reinterpret_cast<const char *>(file.data()),file.size());stream.close();
-    if(!stream)throw std::runtime_error("MIDI write failed");cancelled();
+    std::ofstream stream(temp,std::ios::binary);
+    if(!stream)throw std::runtime_error("MIDI write failed");
+    std::uint64_t total=14+8+timing.size(),written=0;
+    for(const auto &track:tracks)total+=8+track.size();
+    const auto write=[&](const Bytes &bytes) {
+        constexpr std::size_t chunkSize=256*1024;
+        for(std::size_t offset=0;offset<bytes.size();) {
+            cancelled();
+            const auto size=std::min(chunkSize,bytes.size()-offset);
+            stream.write(reinterpret_cast<const char *>(bytes.data()+offset),size);
+            if(!stream)throw std::runtime_error("MIDI write failed");
+            offset+=size;
+            written+=size;
+            advanceMidiExport(progress,.92f+.07f*float(double(written)/double(total)));
+        }
+    };
+    Bytes header{'M','T','h','d'};
+    number(header,6,4);number(header,1,2);number(header,std::uint32_t(tracks.size()+1),2);number(header,960,2);
+    write(header);
+    const auto writeTrack=[&](const Bytes &track) {
+        if(track.size()>UINT32_MAX)throw std::runtime_error("MIDI track exceeds chunk capacity");
+        Bytes chunk{'M','T','r','k'};
+        number(chunk,std::uint32_t(track.size()),4);
+        write(chunk);
+        write(track);
+    };
+    writeTrack(timing);
+    for(const auto &track:tracks)writeTrack(track);
+    stream.close();
+    if(!stream)throw std::runtime_error("MIDI write failed");
+    cancelled();
     if(std::filesystem::exists(path))throw std::runtime_error("Output exists; choose a new filename");
     std::filesystem::rename(temp,path);
+    advanceMidiExport(progress,1.f);
 }
 // Retain the legacy merge when capture provenance is incomplete, and splice the
 // engine's prepared-plugin subsequences into their existing same-frame positions.
@@ -115,8 +147,9 @@ static std::vector<RenderPlan::PluginDispatch> midiExportDispatch(const RenderPl
     return result;
 }
 static void exportMidiOnce(const Document &original,const std::filesystem::path &path,MidiExportReport *report,
-    const std::atomic<bool> *cancel,std::set<std::string> *requiredPreRoll=nullptr){
+    const std::atomic<bool> *cancel,std::atomic<float> *progress,std::set<std::string> *requiredPreRoll=nullptr){
     if(report)*report={};
+    advanceMidiExport(progress,.04f);
     auto cancelled=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");};
     cancelled();
     validate(original);
@@ -125,7 +158,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     if(std::any_of(d.patterns.begin(),d.patterns.end(),[](const auto &p){return !p.pluginInputStates.empty();})){
         bool originsOmitted=false;
         const auto projected=projectInitialHistoryToMidi(d,&originsOmitted);
-        exportMidiOnce(projected,path,report,cancel,requiredPreRoll);
+        exportMidiOnce(projected,path,report,cancel,progress,requiredPreRoll);
         if(report)report->nativePresetsOmitted|=originsOmitted;
         return;
     }
@@ -153,7 +186,13 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     if (std::filesystem::exists(path))
         throw std::runtime_error("Output exists; choose a new filename");
     constexpr double sr = 48000;
-    auto plan = sourceWire?compileMidiWirePlayback(d,sr):compilePlayback(d, sr);
+    advanceMidiExport(progress,.12f);
+    const PlaybackCancellation compileCancel{.cancelled=cancel};
+    auto plan=[&] {
+        try {return sourceWire?compileMidiWirePlayback(d,sr,compileCancel):compilePlayback(d,sr,compileCancel);}
+        catch(const PlaybackCompileCancelled &) {throw std::runtime_error("MIDI export cancelled");}
+    }();
+    advanceMidiExport(progress,.28f);
     applyMidiPhysicalReleaseSchedule(plan,d,cancel);
     cancelled();
     auto checkedTick=[](double beat){
@@ -186,6 +225,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
             if(endTick-startTick>1000000 || meta.size()+endTick-startTick>1000000)throw std::runtime_error("MIDI tempo ramp exceeds event capacity");
             // SMF has step tempo only. Per-tick integral averages preserve elapsed time at tick boundaries.
             for(auto t=startTick;t<endTick;++t){
+                if((t&1023u)==0)cancelled();
                 const double a=double(t)/960,b=double(t+1)/960;
                 const double seconds=plan.tempo.secondsAt(b)-plan.tempo.secondsAt(a);
                 addTempo(a,60*(b-a)/seconds);
@@ -218,18 +258,17 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         prior = e.tick;
     }
     timing.insert(timing.end(), {0, 0xff, 0x2f, 0});
+    advanceMidiExport(progress,.36f);
     if(sourceWire){
         MidiExportReport result;std::vector<Bytes> tracks;
-        try{tracks=compileMidiWireTracks(d,plan,result,cancel,requiredPreRoll);}
+        try{tracks=compileMidiWireTracks(d,plan,result,cancel,requiredPreRoll,progress);}
         catch(...){if(report)report->preRoll=std::move(result.preRoll);throw;}
         if(requiredPreRoll && !requiredPreRoll->empty()){
             if(report)report->preRoll=std::move(result.preRoll);
             return;
         }
-        Bytes file{'M','T','h','d'};number(file,6,4);number(file,1,2);number(file,std::uint32_t(tracks.size()+1),2);number(file,960,2);
-        auto add=[&](const Bytes &track){if(track.size()>UINT32_MAX)throw std::runtime_error("MIDI track exceeds chunk capacity");
-            file.insert(file.end(),{'M','T','r','k'});number(file,std::uint32_t(track.size()),4);file.insert(file.end(),track.begin(),track.end());};
-        add(timing);for(const auto &track:tracks){cancelled();add(track);}commitMidiFile(file,path,cancel);
+        advanceMidiExport(progress,.92f);
+        commitMidiFile(timing,tracks,path,cancel,progress);
         result.completed=true;if(report)*report=result;return;
     }
     // Match source-wire export: channel mute/solo suppresses MIDI as well as
@@ -253,16 +292,15 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         if(extent>127)throw std::runtime_error("MIDI note trajectory exceeds a 0-127 key with +/-127-semitone bend; original project preserved");
         p.range=std::max(1,int(std::ceil(extent)));
     }
-    struct Port {Bytes data;std::uint32_t prior=0;std::array<bool,16> occupied{},dirty{};};
+    // A (port, channel) owns its rack track for the entire file. Sharing a
+    // port between tracks is safe because bank, bend and CC state never cross tracks.
+    using MidiLane=std::pair<std::size_t,int>;
+    struct Port {std::array<std::size_t,16> rack{};std::array<bool,16> dirty{};};
+    struct Track {Bytes data;std::uint32_t prior=0;};
     std::vector<Port> ports;
-    auto addPort=[&]{
-        if(ports.size()>=256)throw std::runtime_error("MIDI export exceeds 256 ports / 3840 simultaneous voices and controller lanes");
-        const auto index=ports.size();ports.emplace_back();auto &p=ports.back();p.occupied[9]=true;
-        const auto name=std::string("Centweave MIDI Port ")+std::to_string(index+1);
-        for(unsigned char type:{0x03,0x09}){p.data.insert(p.data.end(),{0,0xff,type});varlen(p.data,std::uint32_t(name.size()));p.data.insert(p.data.end(),name.begin(),name.end());}
-        p.data.insert(p.data.end(),{0,0xff,0x21,1,static_cast<unsigned char>(index)});
-    };
-    addPort();
+    std::map<std::pair<std::size_t,std::size_t>,Track> tracks;
+    std::vector<std::vector<MidiLane>> freeLanes(d.channels.size());
+    std::size_t freshLane=0;
     using Address=std::tuple<std::size_t,std::uint64_t,unsigned>;
     auto address=[](std::size_t channel,MidiControlAddress source){return Address{channel,source.context,source.channel};};
     struct Voice {std::size_t port;int channel,key,range;Address source{};bool down=true,sostenuto=false;double hz=440,pressure=-1,brightness=-1;};
@@ -273,8 +311,23 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     MidiExportReport result;result.notes=profiles.size();
     std::uint32_t time=0;std::size_t controlWrites=0;
     auto write=[&](std::size_t port,Bytes message){
-        auto &p=ports[port];if(time<p.prior)throw std::runtime_error("MIDI event time moved backwards");
-        varlen(p.data,time-p.prior);p.data.insert(p.data.end(),message.begin(),message.end());p.prior=time;
+        const auto rack=ports[port].rack[message.front()&15u];
+        auto [entry,inserted]=tracks.try_emplace({rack,port});
+        auto &track=entry->second;
+        if(inserted) {
+            const auto text=[&](unsigned char type,const std::string &name) {
+                track.data.insert(track.data.end(),{0,0xff,type});
+                varlen(track.data,std::uint32_t(name.size()));
+                track.data.insert(track.data.end(),name.begin(),name.end());
+            };
+            text(0x03,d.channels[rack].name);
+            text(0x09,"Centweave MIDI Port "+std::to_string(port+1));
+            track.data.insert(track.data.end(),{0,0xff,0x21,1,static_cast<unsigned char>(port)});
+        }
+        if(time<track.prior)throw std::runtime_error("MIDI event time moved backwards");
+        varlen(track.data,time-track.prior);
+        track.data.insert(track.data.end(),message.begin(),message.end());
+        track.prior=time;
     };
     auto cc=[&](std::size_t port,int channel,unsigned controller,unsigned value){
         // State chase can expand a small source into many private voice messages.
@@ -300,10 +353,23 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         if(++controlWrites>8000000)throw std::runtime_error("MIDI program state expansion exceeds export capacity");
         write(port,{static_cast<unsigned char>(0xc0|channel),static_cast<unsigned char>(data1)});ports[port].dirty[channel]=true;
     };
-    auto allocate=[&]{
-        std::size_t port=0;int channel=0;
-        for(;;){if(port==ports.size())addPort();channel=0;while(channel<16 && ports[port].occupied[channel])++channel;if(channel<16)break;++port;}
-        ports[port].occupied[channel]=true;return std::pair{port,channel};
+    auto allocate=[&](std::size_t rack) {
+        auto &free=freeLanes[rack];
+        if(!free.empty()) {
+            const auto lane=free.back();free.pop_back();
+            return lane;
+        }
+        if(freshLane>=256u*15)
+            throw std::runtime_error("MIDI export exceeds 256 ports / 3840 private rack MIDI lanes");
+        const auto port=freshLane/15;
+        const int slot=int(freshLane++%15);
+        const int channel=slot+(slot>=9);
+        if(port==ports.size())ports.emplace_back();
+        ports[port].rack[channel]=rack;
+        return MidiLane{port,channel};
+    };
+    auto release=[&](std::size_t port,int channel) {
+        freeLanes[ports[port].rack[channel]].emplace_back(port,channel);
     };
     auto reset=[&](std::size_t port,int channel){
         // CC121 alone leaves bank/volume/pan and RPN fine/coarse tuning on many receivers.
@@ -353,8 +419,11 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         const auto release=midiReleaseMessage(releaseMessages,event);
         write(v.port,{static_cast<unsigned char>((release.zeroVelocityNoteOn?0x90:0x80)|v.channel),static_cast<unsigned char>(v.key),static_cast<unsigned char>(release.velocity)});v.down=false;
     }};
-    auto freeVoice=[&](auto it){ports[it->second.port].occupied[it->second.channel]=false;return voices.erase(it);};
-    for(const auto &ref:midiExportDispatch(plan,cancel)){
+    auto freeVoice=[&](auto it){release(it->second.port,it->second.channel);return voices.erase(it);};
+    const auto dispatch=midiExportDispatch(plan,cancel);
+    for(std::size_t i=0;i<dispatch.size();++i){
+        if((i&1023u)==0)advanceMidiExport(progress,.45f+.43f*float(i)/float(dispatch.size()));
+        const auto &ref=dispatch[i];
         if(!audible(ref.midi?plan.midiEvents[ref.index].channel:plan.events[ref.index].channel))continue;
         cancelled();time=tick(ref.frame);
         // Context lifecycle stays fixed; complete captured note/CC groups use
@@ -362,7 +431,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         if(ref.midi){
             const auto &e=plan.midiEvents[ref.index];if(e.kind==3)continue;const auto source=address(e.channel,e.address);
             if(e.kind==1){
-                const auto [port,channel]=allocate();reset(port,channel);program(port,channel,e.channel);
+                const auto [port,channel]=allocate(e.channel);reset(port,channel);program(port,channel,e.channel);
                 auto [where,inserted]=controls.emplace(source,Controllers{port,channel});if(!inserted)throw std::runtime_error("Duplicate MIDI controller context");
                 for(const auto &m:plan.midiInitial[e.value].prefix){channelMessage(port,channel,m.controller,m.value,m.kind);stateChange(where->second,m.controller,m.value,m.kind);}
                 continue;
@@ -371,7 +440,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
             if(e.kind==2){
                 for(auto it=voices.begin();it!=voices.end();)if(it->second.source==source){auto &v=it->second;off(v);cc(v.port,v.channel,64,0);cc(v.port,v.channel,66,0);it=freeVoice(it);}else ++it;
                 cc(state.port,state.channel,64,0);cc(state.port,state.channel,66,0);cc(state.port,state.channel,123,0);
-                ports[state.port].occupied[state.channel]=false;controls.erase(found);continue;
+                release(state.port,state.channel);controls.erase(found);continue;
             }
             if(e.kind==4 || e.kind==5){
                 const bool brightness=e.kind==5;
@@ -424,7 +493,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         }else if(e.pitch){if(auto found=voices.find(e.id);found!=voices.end()){found->second.hz=e.hz;bend(found->second);}}
         else if(e.on){
             if(e.velocity<=0)continue;
-            const auto [port,channel]=allocate();const auto &profile=profiles.at(e.id);
+            const auto [port,channel]=allocate(e.channel);const auto &profile=profiles.at(e.id);
             Voice voice{port,channel,profile.key,profile.range,address(e.channel,e.midi),true,false,e.hz,e.pressure,e.brightness};
             const auto state=controls.find(voice.source);const auto *initial=state==controls.end()?nullptr:&state->second;
             if(initial || ports[port].dirty[channel])reset(port,channel);
@@ -452,11 +521,15 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     }
     if(!voices.empty() || !controls.empty())throw std::runtime_error("MIDI export contains unterminated notes or controller contexts");
     result.ports=ports.size();
-    Bytes file{'M','T','h','d'};number(file,6,4);number(file,1,2);number(file,std::uint32_t(ports.size()+1),2);number(file,960,2);
-    auto addTrack=[&](const Bytes &track){if(track.size()>UINT32_MAX)throw std::runtime_error("MIDI track exceeds chunk capacity");file.insert(file.end(),{'M','T','r','k'});number(file,std::uint32_t(track.size()),4);file.insert(file.end(),track.begin(),track.end());};
-    addTrack(timing);for(auto &port:ports){port.data.insert(port.data.end(),{0,0xff,0x2f,0});addTrack(port.data);}
-    cancelled();
-    commitMidiFile(file,path,cancel);
+    std::vector<Bytes> encoded;
+    encoded.reserve(tracks.size());
+    for(auto &[key,track]:tracks) {
+        cancelled();
+        track.data.insert(track.data.end(),{0,0xff,0x2f,0});
+        encoded.push_back(std::move(track.data));
+    }
+    advanceMidiExport(progress,.92f);
+    commitMidiFile(timing,encoded,path,cancel,progress);
     result.completed=true;if(report)*report=result;
 }
 // Expand only the Clips whose held onsets require source history. Each
@@ -535,15 +608,18 @@ static Document projectMidiPreRoll(const Document &original,const std::set<std::
     return result;
 }
 void exportMidi(const Document &original,const std::filesystem::path &path,MidiExportReport *report,
-                const std::atomic<bool> *cancel,bool audiblePreRoll){
-    if(auto projected=projectClipPlayback(original)){exportMidi(*projected,path,report,cancel,audiblePreRoll);return;}
-    if(!audiblePreRoll){exportMidiOnce(original,path,report,cancel);return;}
+                const std::atomic<bool> *cancel,bool audiblePreRoll,std::atomic<float> *progress){
+    if(report)*report={};
+    if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");
+    advanceMidiExport(progress,.02f);
+    if(auto projected=projectClipPlayback(original)){exportMidi(*projected,path,report,cancel,audiblePreRoll,progress);return;}
+    if(!audiblePreRoll){exportMidiOnce(original,path,report,cancel,progress);return;}
     std::set<std::string> expanded;
-    exportMidiOnce(original,path,report,cancel,&expanded);
+    exportMidiOnce(original,path,report,cancel,progress,&expanded);
     if(expanded.empty())return;
     double lead=0;
     const auto projected=projectMidiPreRoll(original,expanded,lead,cancel);
-    exportMidiOnce(projected,path,report,cancel);
+    exportMidiOnce(projected,path,report,cancel,progress);
     if(report){report->expandedPreRollClips=expanded.size();report->preRollLeadBeats=lead;}
 }
 bool exportProject(const Document &d, const std::filesystem::path &root,
@@ -557,8 +633,7 @@ bool exportProject(const Document &d, const std::filesystem::path &root,
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
     if (extension == ".mid" || extension == ".midi") {
-        exportMidi(d, out, options.midiReport, cancel, options.audibleMidiPreRoll);
-        progress(1);
+        exportMidi(d, out, options.midiReport, cancel, options.audibleMidiPreRoll, options.progress);
         return false;
     }
     const bool flac = extension == ".flac", wavFile = extension == ".wav";

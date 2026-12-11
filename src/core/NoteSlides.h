@@ -16,14 +16,21 @@ inline double noteSlideStart(const Note &source, const Note &target) {
     return std::max(source.start.value(), arrival - std::min(.25, source.duration.value()));
 }
 
-inline double authoredNotePitchOffset(const Note &note, double elapsed) {
-    return notePitchCurveAt(note, elapsed) +
-        note.glideCents * std::clamp(elapsed / note.glideBeats, 0., 1.);
+inline double authoredNotePitchOffset(const Note &note, double elapsed,double initialBend=0.) {
+    return notePitchCurveAt(note,elapsed,initialBend)+
+        (note.glideBeats>0?note.glideCents*std::clamp(elapsed/note.glideBeats,0.,1.):0.);
 }
 
 // Entries are note indices. The pattern's note count denotes an unlinked note.
 // An empty vector denotes a pattern without any slide links.
 std::vector<std::size_t> noteSlideDestinations(const Pattern &, bool audibleOnly);
+struct NoteSlideEntry {
+    double volume=1.;
+    double bend=0.;
+};
+// Each note without an authored start value continues the preceding note's
+// control state at departure; standalone notes keep their usual defaults.
+std::vector<NoteSlideEntry> noteSlideEntries(const Pattern &,std::span<const std::size_t> destinations);
 
 // The editable notes remain separate. Playback uses one voice per chain, from
 // its first onset through the last node's release.

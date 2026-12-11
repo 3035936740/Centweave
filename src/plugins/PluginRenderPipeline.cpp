@@ -63,7 +63,7 @@ struct PluginRenderPipeline::Impl {
     std::vector<std::array<float,512>> last;
     std::vector<unsigned char> ready;
     std::array<float,512> result{},bus{};
-    std::uint64_t clock=0;unsigned lastFrames=0,lastRenderPrefix=0;
+    std::uint64_t clock=0,discardOutputBefore=0;unsigned lastFrames=0,lastRenderPrefix=0;
     bool restartAudioExhausted=false;
     std::atomic<bool> restartReplySeen{false};
     std::atomic<std::uint64_t> restartTransportCut{UINT64_MAX};
@@ -396,11 +396,16 @@ bool PluginRenderPipeline::drainAndReset(std::uint32_t timeoutMs){
     if(!waitForDrain(timeoutMs))return false;
     p.consumed.store(p.completed.load(std::memory_order_acquire),std::memory_order_release);
     try{p.client.stopRemoteProcessing();}catch(...){p.failure=Failure::WorkerFailure;p.captureFailure();throw;}
-    p.clock=0;p.restartAudioExhausted=false;p.restartReplySeen.store(false,std::memory_order_release);
+    p.clock=p.discardOutputBefore=0;p.restartAudioExhausted=false;p.restartReplySeen.store(false,std::memory_order_release);
     p.restartTransportCut.store(UINT64_MAX,std::memory_order_release);
     p.restartWorkerIdle.store(false,std::memory_order_release);
     std::fill(p.ready.begin(),p.ready.end(),0);for(auto &page:p.ring)std::fill(page.begin(),page.end(),0);for(auto &page:p.last)page.fill(0);
     return true;
+}
+void PluginRenderPipeline::discardStoppedOutput() noexcept {
+    auto &p=*impl_;
+    p.discardOutputBefore=p.clock+p.latency;
+    p.lastFrames=0;
 }
 bool PluginRenderPipeline::process(const worker::Wire &request,float *stereo,std::uint64_t loopOffset){
     return processImpl(request,stereo,0,{},false,loopOffset);
@@ -464,6 +469,9 @@ bool PluginRenderPipeline::processImpl(const worker::Wire &request,float *stereo
         auto copyPage=[&](std::size_t page,float *output){
             auto *first=p.ring[page].data()+slot*2;
             std::copy_n(first,count*2,output+offset*2);
+            const auto start=p.clock+offset;
+            if(start<p.discardOutputBefore)
+                std::fill_n(output+offset*2,2*std::min<std::uint64_t>(count,p.discardOutputBefore-start),0.f);
             if(p.restartAudioExhausted || restarting)
                 for(unsigned i=0;i<count;++i)if(offset+i>=p.lastRenderPrefix || p.ready[slot+i]!=1){
                     output[2*(offset+i)]=0.f;output[2*(offset+i)+1]=0.f;

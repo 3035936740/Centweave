@@ -108,9 +108,9 @@ Sf2Instrument::Sf2Instrument(const std::filesystem::path &path, double sampleRat
         settings_ = nullptr;
         throw std::runtime_error("Cannot create FluidSynth");
     }
-    int sf = fluid_synth_sfload(synth_, pathToUtf8(path).c_str(), 0);
+    const int sf = loadSf2Asset(synth_,settings_,assetIdentity_);
     if (sf < 0) {
-        delete_fluid_synth(synth_);
+        deleteSf2Synth(synth_);
         delete_fluid_settings(settings_);
         synth_ = nullptr;
         settings_ = nullptr;
@@ -134,7 +134,7 @@ Sf2Instrument::Sf2Instrument(const std::filesystem::path &path, double sampleRat
     restoreControlBytes_.resize(128*retargetScratch_.size());
     restoreShadowStride_=cw_fluid_prepared_shadow_size();restoreShadowScratch_.resize(128*restoreShadowStride_);
     restoreGateEdits_.resize(128);restoreTailEdits_.resize(128);restoreTailBytes_.resize(128*retargetScratch_.size());
-    } catch(...) {delete_fluid_synth(synth_);delete_fluid_settings(settings_);synth_=nullptr;settings_=nullptr;throw;}
+    } catch(...) {deleteSf2Synth(synth_);delete_fluid_settings(settings_);synth_=nullptr;settings_=nullptr;throw;}
 }
 void Sf2Instrument::applyTone(int channel,int baseline) noexcept {
     constexpr std::array generators{GEN_VOLENVATTACK,GEN_VOLENVDECAY,GEN_VOLENVSUSTAIN,GEN_VOLENVRELEASE,
@@ -150,7 +150,7 @@ void Sf2Instrument::applyTone(int channel,int baseline) noexcept {
 }
 Sf2Instrument::~Sf2Instrument() {
     if (synth_)
-        delete_fluid_synth(synth_);
+        deleteSf2Synth(synth_);
     if (settings_)
         delete_fluid_settings(settings_);
 }

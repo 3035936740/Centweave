@@ -683,6 +683,7 @@ bool Gui::beginModal(std::string_view key, std::string_view title, float w, floa
     h = std::min(h, std::max(1.f, height_ - 16));
     auto &rect = l.modalRect;
     if(opening)rect = {std::round((width_ - w) * .5f), std::round((height_ - h) * .5f), w, h};
+    if(h > rect.h)rect.y = std::min(rect.y, std::max(0.f, height_ - h));
     rect.w = w;
     rect.h = h;
     const Rect handle{rect.x, rect.y, std::max(0.f, rect.w - (open ? 24.f : 0.f)), titleHeight};

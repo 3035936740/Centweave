@@ -1728,6 +1728,9 @@ void AppShell::playlistEditor(Rect area, bool front) {
         automationClipDrag_.reset();
         automationKeyboardFocus_ = false;
     }
+    const auto navigationRow = area.takeTop(editorNavigationSize);
+    const auto verticalBar = area.cutTop(editorNavigationSize).takeRight(editorNavigationSize);
+    area = area.cutTop(editorNavigationSize).cutRight(editorNavigationSize);
     const float header = 126, ruler = 42;
     const Rect rulerRect{area.x + header, area.y, area.w - header, ruler};
     const Rect headers{area.x, area.y + ruler, header, area.h - ruler};
@@ -1770,6 +1773,37 @@ void AppShell::playlistEditor(Rect area, bool front) {
         playlistBeatWidth_ = std::clamp(width, playlistMinBeatWidth, playlistMaxBeatWidth);
         playlistFirstBeat_ = float(std::max(0., anchor - offset / playlistBeatWidth_));
     };
+    const auto scrollHint = L("Drag the center to scroll or the edges to zoom.");
+    const auto cornerHint = L("Drag horizontally or vertically to zoom that axis.");
+    const ViewportRange timeView{playlistFirstBeat_, grid.w / playlistBeatWidth_};
+    const ViewportRange trackView{trackOffset_, grid.h / playlistRowHeight_};
+    const double minTimeSpan = grid.w / playlistMaxBeatWidth, maxTimeSpan = grid.w / playlistMinBeatWidth;
+    const double minTrackSpan = grid.h / playlistMaxRowHeight, maxTrackSpan = grid.h / playlistMinRowHeight;
+    const auto applyTimeViewport = [&](ViewportRange range) {
+        playlistFirstBeat_ = float(std::clamp(range.start, 0., std::max(0., 1000000. - range.size)));
+        playlistBeatWidth_ = float(grid.w / range.size);
+    };
+    const auto setTrackViewport = [&](ViewportRange range, float maxStart) {
+        trackOffset_ = float(std::clamp(range.start, 0., double(maxStart)));
+        playlistRowHeight_ = float(grid.h / range.size);
+    };
+    std::optional<ViewportRange> cornerTrackChange;
+    if (!grid.empty()) {
+        double end = playbackCursorLimit();
+        if (!document_.tempo.empty()) end = std::max(end, document_.tempo.back().at.value());
+        for (const auto &lane : document_.automation)
+            if (!lane.points.empty()) end = std::max(end, lane.points.back().at.value());
+        for (const auto &marker : document_.markers) end = std::max(end, marker.at.value());
+        if (const auto range = playlistNavigation_.horizontal.draw(g(), "playlist-viewport-time",
+                navigationRow.cutLeft(header).cutRight(editorNavigationSize), timeView,
+                timelineScrollbarExtent(end, timeView), minTimeSpan, maxTimeSpan, false, scrollHint))
+            applyTimeViewport(*range);
+        if (const auto update = playlistNavigation_.corner.draw(g(), navigationRow.takeRight(editorNavigationSize),
+                timeView, trackView, cornerHint)) {
+            if (update->vertical) cornerTrackChange = update->zoom(minTrackSpan, maxTrackSpan);
+            else applyTimeViewport(update->zoom(minTimeSpan, maxTimeSpan));
+        }
+    }
     using ViewDrag = EditorViewDrag::Kind;
     const auto panDt=std::clamp(float(g().time()-playlistDragScrollTime_),0.f,.05f);
     if(!canFollow || g().pressed(0) || g().pressed(1) || g().pressed(2) || g().wheel().x || g().wheel().y) {
@@ -1875,7 +1909,8 @@ void AppShell::playlistEditor(Rect area, bool front) {
     if (zoomFollowing) {
         zoomTime(playlistBeatWidth_, cursor, playlistScrollAnchor_ * grid.w);
         g().requestRedraw(1. / 60);
-    } else if (playing_ && !rulerInteracting && !playlistViewDrag_ && playlistPanSpeed_.x == 0.f && playlistPanSpeed_.y == 0.f &&
+    } else if (playing_ && !rulerInteracting && !playlistViewDrag_ && !playlistNavigation_.horizontalActive() &&
+               playlistPanSpeed_.x == 0.f && playlistPanSpeed_.y == 0.f &&
                !arrowPan.x && !arrowPan.y && !playlistEraseSweep_ && !followClip && !playlistOwnsClipDrop_ &&
                (!automationVisible_ || (automationGraphView_.panSpeed.x == 0.f && automationGraphView_.arrowSpeed.x == 0.f)))
         followPlaybackCursor(playlistFirstBeat_, grid, playlistBeatWidth_, cursor, playlistScrollAnchor_);
@@ -1899,10 +1934,8 @@ void AppShell::playlistEditor(Rect area, bool front) {
     struct AutomationPart {const AutomationLane *lane; int row;};
     std::vector<AutomationPart> automationParts;
     const auto automationRows=arrangementAutomationRows(document_);
-    double automationEnd = 0;
     const auto addAutomationPart = [&](const AutomationLane *lane, std::optional<int> row) {
         if(!row)return;
-        automationEnd = std::max(automationEnd,lane ? lane->points.back().at.value() : document_.tempo.back().at.value());
         automationParts.push_back({lane,*row});
         contentRows=std::max(contentRows,*row+1);
     };
@@ -1916,6 +1949,13 @@ void AppShell::playlistEditor(Rect area, bool front) {
     // Leave one view of empty tracks available beyond the last populated row.
     const float lastScrollableTrack=float(std::min(Clip::maxRow,
         std::max(0,contentRows-1)+std::max(1,int(std::ceil(grid.h/playlistRowHeight_)))));
+    if (!grid.empty()) {
+        if (const auto range = playlistNavigation_.vertical.draw(g(), "playlist-viewport-tracks",
+                {verticalBar.x, grid.y, verticalBar.w, grid.h}, trackView,
+                lastScrollableTrack + trackView.size, minTrackSpan, maxTrackSpan, true, scrollHint))
+            setTrackViewport(*range, lastScrollableTrack);
+        if (cornerTrackChange) setTrackViewport(*cornerTrackChange, lastScrollableTrack);
+    }
     if(panY!=0) {
         const float desired=trackOffset_-panY/playlistRowHeight_;
         trackOffset_=std::clamp(desired,0.f,lastScrollableTrack);
@@ -3320,17 +3360,6 @@ void AppShell::playlistEditor(Rect area, bool front) {
     if (over && g().wheel().x != 0) {
         playlistFirstBeat_ = std::max(0.f, playlistFirstBeat_ + g().wheel().x * 80 / playlistBeatWidth_);
         g().consumeWheel();
-    }
-    // Horizontal scrollbar across the arrangement.
-    {
-        double end = 32;
-        for (const auto &clip : document_.clips)
-            end = std::max(end, clip.start.value() + clip.length.value() + 16);
-        end = std::max(end,16 + automationEnd);
-        const float view = grid.w / playlistBeatWidth_;
-        float offset = playlistFirstBeat_;
-        g().scrollbar("playlist-scroll", {grid.x, grid.bottom() - 9, grid.w, 9}, offset, float(std::max(end, double(offset + view))), view, false);
-        playlistFirstBeat_ = std::max(0.f, offset);
     }
 }
 } // namespace cw

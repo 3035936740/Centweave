@@ -30,6 +30,9 @@ public:
     ~PluginRenderPipeline();
     // Constructor thread only, after external audio suspension. May wait; preserves queued events.
     bool drainAndReset(std::uint32_t timeoutMs=5000);
+    // The device is stopped. Keep DSP and queued MIDI, but discard PCM
+    // rendered for the preceding transport position.
+    void discardStoppedOutput() noexcept;
     // Same suspended owner contract. Retain output already due after resume.
     bool drainForSnapshot(std::uint32_t timeoutMs=5000);
     // Audio owner has stopped submitting. Wait for RPCs only; it may still

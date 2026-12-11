@@ -245,7 +245,7 @@ struct PluginWorkerAudioClient::Impl {
             try{waitForInsertReply();}catch(...){failed=true;throw;}
         }else{
             HANDLE waits[]{process.value,response.value};const auto result=waitControlHandles(waits,2,timeoutMs);
-            if(result!=WAIT_OBJECT_0+1){failed=true;resultFrames=0;reason=result==WAIT_OBJECT_0?Failure::ProcessExit:(result==WAIT_TIMEOUT?Failure::Timeout:Failure::TransportError);edits.markOverflow();gestureCount=0;throw std::runtime_error("Worker control exited or timed out");}
+            if(result!=WAIT_OBJECT_0+1){failed=true;resultFrames=0;reason=result==WAIT_OBJECT_0?Failure::ProcessExit:(result==WAIT_TIMEOUT?Failure::Timeout:Failure::TransportError);edits.markOverflow();gestureCount=0;throw std::runtime_error("Worker control exited or timed out (command "+std::to_string(view.value->command)+")");}
         }
         MemoryBarrier();if(!receiveFeedback()){failed=true;reason=Failure::TransportError;resultFrames=0;edits.markOverflow();throw std::runtime_error("Invalid worker feedback");}
         if(view.value->status!=1)edits.markOverflow();require(view.value->status==1,view.value->error.data());
@@ -512,6 +512,10 @@ void PluginWorkerAudioClient::finishStartup(const std::wstring &extension,const 
         if(extension==L".clap" && p.programMetadataInvalid.load(std::memory_order_acquire))
             (void)refreshStoppedMetadata();
     }
+    // A restored VST3 controller can notify after its state is applied.
+    // Settle supported metadata changes before publishing the new receiver.
+    if(extension==L".vst3" && !initialState.empty() && p.programMetadataInvalid.load(std::memory_order_acquire))
+        (void)refreshStoppedMetadata();
     p.startup.restoreMs=milliseconds(Impl::Clock::now()-metadataReady);
     p.preparing=false;
     p.startup.clientMs=milliseconds(Impl::Clock::now()-replied);
@@ -855,6 +859,34 @@ bool PluginWorkerAudioClient::showEditor(){
     return p.view.value->editorOpened!=0;
 }
 void PluginWorkerAudioClient::hideEditor(){cancelEditorOpen();impl_->control(18);}
+bool PluginWorkerAudioClient::closeEditorWhileRendering(){
+    auto &p=*impl_;
+    if(std::this_thread::get_id()!=p.owner || p.failed.load())return false;
+    struct EditorWindow {DWORD process; HWND window=nullptr;};
+    EditorWindow editor{GetProcessId(p.process.value)};
+    EnumWindows([](HWND window,LPARAM data)->BOOL {
+        auto &editor=*reinterpret_cast<EditorWindow *>(data);
+        DWORD process=0;
+        GetWindowThreadProcessId(window,&process);
+        wchar_t name[48]{};
+        if(process==editor.process && IsWindowVisible(window) &&
+           GetClassNameW(window,name,48) && std::wstring_view(name)==L"CentweavePluginEditor"){
+            editor.window=window;return FALSE;
+        }
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&editor));
+    if(!editor.window)return true;
+    // Send the same native close message as the window's title bar. This
+    // goes through the plug-in window's capture, focus and hide lifecycle.
+    if(!PostMessageW(editor.window,WM_CLOSE,0,0))return false;
+    const auto deadline=GetTickCount64()+2000;
+    while(IsWindowVisible(editor.window)){
+        if(GetTickCount64()>=deadline || WaitForSingleObject(p.process.value,1)!=WAIT_TIMEOUT)return false;
+        MSG message{};
+        PeekMessageW(&message,nullptr,0,0,PM_NOREMOVE|PM_QS_SENDMESSAGE);
+    }
+    return true;
+}
 void PluginWorkerAudioClient::setEditorAppearance(const PluginEditorAppearance &appearance) noexcept {
     auto &p = *impl_;
     auto &wire = *p.view.value;
@@ -1102,7 +1134,7 @@ int runPluginWorker(const std::filesystem::path &name){
     std::string savedState,pendingState;std::uint32_t expectedStateBytes=0;bool uploading=false,stateFault=false;std::vector<std::uint32_t> parameterIds;
     bool restartPending=false,restartReported=false,deferredRestartReported=false;
     bool rendered=false,initialStateUsed=false,initialStateRestore=false;
-    bool stoppedMetadataNeedsPublication=false;
+    bool stoppedMetadataNeedsPublication=false,legacyVst2=false;
     static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
     std::vector<PluginParameter> presentationPending;std::size_t presentationAt=0;
     std::vector<PluginParameter> displaySamples;std::size_t displaySampleAt=0;
@@ -1275,7 +1307,8 @@ int runPluginWorker(const std::filesystem::path &name){
                     if(event.type==6 || event.type==7)require(std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker expression value");
                     if(event.type==worker::notePanEvent)
                         require(std::isfinite(event.hz) && event.hz>=0 && event.hz<=1 && event.velocity==0,"Invalid worker note pan");
-                    require(event.type==9 || (event.type==8?event.serial!=0:(event.type==10?event.serial<16:event.serial==0)),"Invalid worker parameter serial");
+                    if(event.type==4)require(event.serial<=worker::stoppedTransportPanic,"Invalid worker transport reset");
+                    else require(event.type==9 || (event.type==8?event.serial!=0:(event.type==10?event.serial<16:event.serial==0)),"Invalid worker parameter serial");
                     if(event.type==1 || event.type==10)require(std::isfinite(event.velocity) && event.velocity>=0 && event.velocity<=1,"Invalid worker velocity");
                 }
                 require(wire.clockFrame>=-1 && std::isfinite(wire.clockRate) && (wire.clockFrame<0 || (wire.clockRate==wire.rate && wire.clockFrames && wire.clockFrame<=INT64_MAX-wire.clockFrames)),"Invalid worker UI clock");
@@ -1330,7 +1363,10 @@ int runPluginWorker(const std::filesystem::path &name){
                             }
                             else if(event.type==15 || event.type==16)require(plugin->setMpeMasterExpression(event.hz,event.type==16),"Worker MPE manager expression rejected");
                             else if(event.type==14)require(plugin->setMpeMasterPitch(event.hz),"Worker MPE master pitch rejected");
-                            else if(event.type==4)plugin->silence();
+                            else if(event.type==4){
+                                if(event.serial==worker::stoppedTransportPanic)silencePluginAfterTransportStop(*plugin);
+                                else plugin->silence();
+                            }
                             else if(event.type==6 || event.type==7){
                                 const bool accepted=event.type==6?plugin->setPressure(event.id,event.hz)
                                                                  :plugin->setBrightness(event.id,event.hz);
@@ -1451,6 +1487,18 @@ int runPluginWorker(const std::filesystem::path &name){
     struct Join {std::thread &thread;std::atomic<bool> &finish;HANDLE signal;~Join(){finish=true;SetEvent(signal);thread.join();}} join{audio,finish,audioRequest.value};
     auto process=[&](std::function<void()> task){job=std::move(task);failure=nullptr;MemoryBarrier();SetEvent(audioRequest.value);require(WaitForSingleObject(audioDone.value,INFINITE)==WAIT_OBJECT_0,"Worker audio wait failed");MemoryBarrier();if(failure)std::rethrow_exception(failure);};
     auto stop=[&]{if(plugin)process([&]{plugin->stopProcessing();});};
+    const auto dispatchOwnerMessages=[] {
+        MSG message{};
+        for(unsigned count=0;count<64 && PeekMessageW(&message,nullptr,0,0,PM_REMOVE);++count){
+            if(message.message==WM_QUIT){
+                PostQuitMessage(static_cast<int>(message.wParam));
+                return false;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        return true;
+    };
     auto beginStateRestore=[&]{
         require(wire.initialState<=1 && (!wire.initialState || (!rendered && !initialStateUsed)),"Initial layout restore requires unpublished instance");
         initialStateRestore=wire.initialState!=0;
@@ -1505,7 +1553,7 @@ int runPluginWorker(const std::filesystem::path &name){
         if(event==WAIT_OBJECT_0){stop();return 0;}
         if(waitCount==3 && event==WAIT_OBJECT_0+2){serviceEditorRequest();continue;}
         if(event==WAIT_OBJECT_0+waitCount || event==WAIT_TIMEOUT){
-            MSG message{};for(unsigned count=0;count<64 && PeekMessageW(&message,nullptr,0,0,PM_REMOVE);++count){if(message.message==WM_QUIT){stop();return 0;}TranslateMessage(&message);DispatchMessageW(&message);}
+            if(!dispatchOwnerMessages()){stop();return 0;}
             tickPlugin();continue;
         }
         require(event==WAIT_OBJECT_0+1,"Worker request wait failed");MemoryBarrier();
@@ -1530,6 +1578,7 @@ int runPluginWorker(const std::filesystem::path &name){
                     initialStateUsed=true;
                 }
                 const auto pluginPath=pathFromUtf8(wire.path.data());
+                legacyVst2=pluginFileKind(pluginPath)=="vst2";
                 using Clock=std::chrono::steady_clock;
                 const auto startPlugin=Clock::now();
                 plugin=makePlugin(pluginPath,wire.rate,int(wire.index),initial);
@@ -1566,15 +1615,34 @@ int runPluginWorker(const std::filesystem::path &name){
                 require(!uploading,"Worker state upload in progress");
                 require(bool(plugin),"Worker not prepared");
                 require(std::isfinite(wire.parameterValue) && wire.parameterValue>=0 && wire.parameterValue<=1,"Invalid worker parameter value");
-                const auto parameters=plugin->parameters();bool found=false;
-                for(const auto &parameter:parameters)if(parameter.id==wire.parameterId){found=true;break;}
-                require(found,"Unknown worker parameter ID");
-                const auto accepted=plugin->applyProjectParameter(wire.parameterId,wire.parameterValue);
+                const auto parameters=plugin->parameters();
+                const auto before=std::ranges::find(parameters,wire.parameterId,&PluginParameter::id);
+                require(before!=parameters.end(),"Unknown worker parameter ID");
+                const auto requested=wire.parameterValue;
+                const auto accepted=plugin->applyProjectParameter(wire.parameterId,requested);
                 require(accepted.has_value(),"Worker plugin rejected parameter edit");
                 wire.parameterValue=*accepted;
+                if(legacyVst2 && std::abs(*accepted-before->value)<1e-6 &&
+                   std::abs(requested-before->value)>1e-5){
+                    // Some legacy editors commit setParameter on their Windows
+                    // owner queue. Give delayed timer messages time to arrive.
+                    const auto deadline=GetTickCount64()+50;
+                    for(;;){
+                        require(dispatchOwnerMessages(),"Worker editor owner exited");
+                        const auto updated=plugin->parameters();
+                        const auto applied=std::ranges::find(updated,wire.parameterId,&PluginParameter::id);
+                        require(applied!=updated.end(),"Worker parameter disappeared after edit");
+                        wire.parameterValue=applied->value;
+                        const auto now=GetTickCount64();
+                        if(std::abs(applied->value-before->value)>=1e-6 || now>=deadline)break;
+                        if(MsgWaitForMultipleObjectsEx(0,nullptr,DWORD(deadline-now),QS_ALLINPUT,
+                                                       MWMO_INPUTAVAILABLE)==WAIT_FAILED)break;
+                    }
+                }
                 displaySamples.clear();displaySampleAt=0;
             }else if(wire.command==7){
                 require(plugin && !uploading && !stateFault && wire.restartSnapshot<=worker::activatedLatencySnapshot,"Worker state capture unavailable");stop();
+                if(legacyVst2)require(dispatchOwnerMessages(),"Worker editor owner exited");
                 savedState=wire.restartSnapshot?capturePluginRestartState(*plugin,wire.restartSnapshot==worker::activatedLatencySnapshot):capturePluginState(*plugin);
                 wire.announcedRestartLatency=wire.restartSnapshot?plugin->announcedRestartLatency().value_or(UINT32_MAX):UINT32_MAX;
                 require(!savedState.empty() && savedState.size()<=128u*1024*1024,"Invalid worker state response size");

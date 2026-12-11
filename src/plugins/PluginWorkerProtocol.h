@@ -33,6 +33,7 @@ inline constexpr std::size_t maxOutputBuses=32;
 // 13 SysEx (payload offset in low 32 id bits, byte count in high 32 bits),
 // 14 additive MPE zone master pitch (cents in hz, id/velocity/serial zero).
 // 15/16 manager pressure/brightness (normalized value in hz, id/velocity/serial zero).
+inline constexpr std::uint64_t stoppedTransportPanic=1;
 struct NoteEvent {std::uint64_t id=0;std::uint32_t type=0,offset=0;double hz=440,velocity=.8;std::uint64_t serial=0;};
 struct Parameter {std::uint32_t id=0;double value=0,defaultValue=-1;std::array<char,256> name{};std::uint32_t automation=0;}; // Bits 0-3: automatable, program selector, hidden, read-only.
 struct ParameterPresentation {

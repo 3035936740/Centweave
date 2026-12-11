@@ -3,6 +3,7 @@
 #include "core/MarkerScales.h"
 #include "gui/Gui.h"
 #include <algorithm>
+#include <functional>
 #include <string_view>
 namespace cw {
 // Choose the occurrence shown in the roll. The selected Playlist clip wins;
@@ -37,7 +38,8 @@ inline RollArrangementWindow rollArrangementWindow(const Clip *clip, double curs
 }
 
 inline std::vector<Marker> rollMarkers(const Document &document, std::string_view pattern,
-                                        std::string_view channel, std::string_view selectedClip, double cursor, bool pitchSnapOnly = false) {
+                                        std::string_view channel, std::string_view selectedClip, double cursor, bool pitchSnapOnly = false,
+                                        const std::function<bool(const Marker &)> &acceptPitchGrid = {}) {
     const auto *chosen=rollArrangementClip(document,pattern,channel,selectedClip,cursor);
     const auto [origin,local,limit]=rollArrangementWindow(chosen,cursor);
     std::vector<Marker> global,result;
@@ -51,7 +53,9 @@ inline std::vector<Marker> rollMarkers(const Document &document, std::string_vie
         if (!pitchSnapOnly) {
             target.push_back(mark);
         } else if (auto grid = markerPitchSnapGrid(mark)) {
-            target.emplace_back(mark).scaleGrid = std::move(grid);
+            Marker candidate=mark;
+            candidate.scaleGrid=std::move(grid);
+            if(!acceptPitchGrid || acceptPitchGrid(candidate))target.push_back(std::move(candidate));
         }
     }
     std::stable_sort(global.begin(),global.end(),[](const Marker &a,const Marker &b){
@@ -99,7 +103,6 @@ inline std::vector<Marker> rollMarkers(const Document &document, std::string_vie
 inline std::vector<Marker> rollPitchSnapMarkers(const Document &document, const Pattern &pattern,
                                                  std::string_view channel, std::string_view selectedClip,
                                                  double cursor) {
-    if (!usesDefaultPitchSnapTuning(document, pattern.pitchGrid ? &*pattern.pitchGrid : nullptr)) return {};
     return rollMarkers(document, pattern.id, channel, selectedClip, cursor, true);
 }
 

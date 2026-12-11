@@ -13,6 +13,8 @@
 #include "core/ScaleAppearance.h"
 #include "core/PatternEdit.h"
 #include "ui/AppShell.h"
+#include "extensions/WorkspaceExtensions.h"
+#include "core/EffectAutomationTarget.h"
 #include "ui/EditorAbout.h"
 #include "ui/DragEdgeScroll.h"
 #include "ui/AutomationCurveDrawing.h"
@@ -20,13 +22,13 @@
 #include "core/ChannelSolo.h"
 #include "core/Paths.h"
 #include "instruments/BuiltinFactory.h"
-#include "project/InstrumentKeyLabelIO.h"
 #include "ui/PunchRangeView.h"
 #include "ui/PitchLabelCache.h"
 #include "ui/ArrangementTrackColor.h"
 #include "ui/RollMarkerTimeline.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <set>
@@ -43,6 +45,31 @@ namespace {
 constexpr float rollMinBeatWidth = 6, rollMaxBeatWidth = 800;
 constexpr float rollMinPitchSpan = 3, rollMaxPitchSpan = 262, rollDefaultPitchSpan = 17;
 constexpr float rollLowestKey = Channel::firstRollKey, rollHighestKey = Channel::lastRollKey;
+const MarkerScale *selectiveScaleFamily(const Marker *marker) {
+    const auto *family=marker?findMarkerScale(marker->scaleId):nullptr;
+    return family && std::popcount(family->pitchClasses)<12?family:nullptr;
+}
+std::optional<std::int64_t> tunedKeyIdentity(double hz,double referenceHz,int midi) {
+    const auto pitch=tunedKeyLabelPitch(hz,referenceHz);
+    if(midi>=Channel::firstRollKey && midi<=Channel::lastRollKey && pitch==(midi-69)*100000000LL)
+        return {};
+    return pitch;
+}
+const InstrumentKeyLabel *instrumentKeyLabel(const Channel &channel,int key,std::optional<std::int64_t> tuned={}) {
+    if(tuned) {
+        const auto label=channel.tunedKeyLabels.find(*tuned);
+        return label==channel.tunedKeyLabels.end()?nullptr:&label->second;
+    }
+    const auto label=channel.keyLabels.find(key);
+    return label==channel.keyLabels.end()?nullptr:&label->second;
+}
+std::string parallelReferenceName(const PitchLabel &pitch,double hz,double referenceHz,bool flats) {
+    const auto alternate=describePitch(hz,referenceHz,!flats);
+    if(alternate.name==pitch.name)return pitch.name;
+    const auto suffix=pitch.name.find(' ');
+    return pitch.name.substr(0,suffix)+" / "+alternate.name.substr(0,alternate.name.find(' '))+
+        (suffix==std::string::npos?std::string{}:pitch.name.substr(suffix));
+}
 float rollMinimumPitchSpan(const Document &document,const PatternPitchGrid *grid,std::span<const Marker> markers) {
     double spacing=minimumTuningStepCents(grid?grid->scale:document.tuning,grid?grid->edo:document.edo);
     for (const auto &marker:markers) {
@@ -70,7 +97,7 @@ AppearanceVisual appearanceVisual(const Marker &marker,double reference,bool fla
     const auto &style=marker.appearance;
     if (const auto naming=(style.frameworkBackground || style.frameworkNotes || style.frameworkDegrees)?frameworkAppearanceGrid(pitch):std::nullopt) {
         const auto tonic=int(std::lround(69.+(pitch.scale.rootCents-marker.scaleRootOffsetCents)/100.));
-        visual.notation.emplace(naming->scale,naming->scale.mode=="edo"?naming->edo:0,reference,flats,tonic);
+        visual.notation.emplace(naming->scale,naming->scale.mode=="edo"?naming->edo:0,reference,flats,tonic,style.wart);
     }
     return visual;
 }
@@ -80,6 +107,7 @@ std::optional<FrameworkPitchLabel> appearanceLabel(const Marker &marker,const Ap
     FrameworkPitchLabel label;
     if (appearance.frameworkNotes && visual.notation) label=visual.notation->label(hz);
     else if (appearance.frameworkDegrees && visual.notation) label.name=visual.notation->label(hz).name;
+    if (auto named = replacePitchOctaveLabel(appearance, label.name)) label.name = std::move(*named);
     if (!appearance.degrees.empty()) {
         if (const auto match=visual.layout.match(hz)) {
             const auto style=appearance.degrees.find(match->id);
@@ -87,12 +115,9 @@ std::optional<FrameworkPitchLabel> appearanceLabel(const Marker &marker,const Ap
                 const auto &custom=style->second;
                 const auto &name=custom.noteName.empty()?custom.degreeName:custom.noteName;
                 if (!name.empty()) {
-                    label.name=name;
-                    if (name.back()<'0' || name.back()>'9') {
-                        const double degreeMidi=69.+(hzToCents(hz,reference)-match->offset)/100.;
-                        const int octave=int(std::floor(std::round(degreeMidi)/12.))-1;
-                        label.name+=" "+std::to_string(octave);
-                    }
+                    const double degreeMidi=69.+(hzToCents(hz,reference)-match->offset)/100.;
+                    const int octave=int(std::floor(std::round(degreeMidi)/12.))-1;
+                    label.name = customScaleNoteName(name, scaleOctaveLabel(appearance, octave));
                     if (std::abs(match->offset) >= .005) {
                         char offset[48];
                         std::snprintf(offset,sizeof(offset)," %+.2f cent",match->offset);
@@ -270,6 +295,13 @@ void AppShell::playCurrentPattern() {
     }
     const double end = patternPlaybackLength(document_, pattern);
     const bool hasCursor = patternPlaybackCursor_ && patternPlaybackCursor_->patternId == pattern.id;
+    if(rollEditorActive() && rollWin_.open && g().isWindowFront("roll")) {
+        const auto range=rollTimeRange_ && rollTimeRange_->patternId==pattern.id?rollTimeRange_:editorSongRange(pattern);
+        if(range) {
+            playRollRange(*range,true,nullptr,hasCursor?patternPlaybackCursor_->beat:range->start);
+            return;
+        }
+    }
     if (hasCursor && patternPlaybackCursor_->beat >= end) patternPlaybackCursor_->beat = 0.;
     playRollRange({pattern.id, 0., end, true}, true, nullptr,
                   hasCursor ? patternPlaybackCursor_->beat : 0.);
@@ -300,7 +332,8 @@ void AppShell::playRollRange(const RollTimeRange &range, bool repeat, const std:
     if(length.value()<=0)return;
     preview.patterns={std::move(part)};
     if (range.wholePattern) {
-        isolatePatternPlaybackSettings(preview, range.patternId);
+        // Rack pedals run against the pattern's local beat clock in PAT.
+        isolatePatternPlaybackSettings(preview, range.patternId, true);
     } else {
         preview.markers = rollMarkers(document_, range.patternId, document_.channels[channelIndex_].id,
                                      clipSelection_, playbackBeat());
@@ -345,8 +378,15 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
                 const auto before=std::ranges::find(preparedRollPlugins_->project->channels,entry.id,&Channel::id);
                 const auto after=std::ranges::find(preview.channels,entry.id,&Channel::id);
                 if(before!=preparedRollPlugins_->project->channels.end() && after!=preview.channels.end() &&
-                   sameInstrumentSource(*before,*after))
+                   sameInstrumentSource(*before,*after)) {
                     preloaded.push_back(std::move(entry));
+                } else if (const auto oldEffect=effectLocation(*preparedRollPlugins_->project,entry.id)) {
+                    const auto nextEffect=effectLocation(preview,entry.id);
+                    if(nextEffect &&
+                       preparedRollPlugins_->project->mixer[oldEffect->bus].effects[oldEffect->slot] ==
+                           preview.mixer[nextEffect->bus].effects[nextEffect->slot])
+                        preloaded.push_back(std::move(entry));
+                }
             }
             preparedRollPlugins_.reset();
         }
@@ -359,7 +399,10 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
     auditionGraph_=AuditionGraph{std::make_shared<const Document>(std::move(preview)),base_,worker,
         auditionEngine_.playbackGeneration(),true};
     auditionEngine_.setMetronome(metronome_ && range.wholePattern);
-    if(auditionDevice_)auditionDevice_->start();
+    if(auditionDevice_){
+        auditionDevice_->holdPlayback(false);
+        auditionDevice_->start();
+    }
     rollPreview_=range;
     auditioning_=true;
     status_=range.wholePattern ? "Playing the current pattern." :
@@ -553,7 +596,8 @@ void AppShell::roll() {
     const Rect menuButton{strip.right() - 6 - h, strip.y+4, h, h};
     const Rect paletteButton{menuButton.x - (compact ? 8.f : 36.f), menuButton.y + (compact ? 32.f : 0.f), 32, h};
     const Rect moreButton{menuButton.x-(compact?62.f:94.f),menuButton.y,54,h};
-    editorAbout(g(),{moreButton.x-h-4,menuButton.y,h,h},true,language_);
+    const Rect aboutButton{moreButton.x-h-4,menuButton.y,h,h};
+    editorAbout(g(),aboutButton,true,language_);
     pianoToolsMenu(moreButton);
     if(g().beginCombo("note-color", paletteButton, {}, 230, true, L("Color for new notes"))) {
         const auto ids = effectiveNoteSelection();
@@ -593,7 +637,6 @@ void AppShell::roll() {
     g().dl().roundFill(swatch, 2, noteColor(rollNoteColor_, t));
     g().dl().roundStroke(swatch, 2, t.border);
     if(g().iconButton("view", Icon::Menu, menuButton, g().isPopupOpen("roll-view"), L("View and selection")))g().togglePopup("roll-view");
-    bool loadKeyLabels = false, saveKeyLabels = false;
     if(g().beginPopup("roll-view", menuButton, 290, 0, gui::Side::Below)) {
         if(g().beginMenu(L("Note operations"),true,340)){
             for(const auto &action:actions)if(g().menuItem(L(action.id==4?"Repeat selection":action.hint),{},false,action.enabled,action.icon))invokeAction(action.id);
@@ -627,15 +670,9 @@ void AppShell::roll() {
         g().menuLabel(L("View"));
         if(g().menuItem(L("Black key note labels"), {}, showBlackNoteLabels_))setShowNoteLabels(true,!showBlackNoteLabels_);
         if(g().menuItem(L("White key note labels"), {}, showWhiteNoteLabels_))setShowNoteLabels(false,!showWhiteNoteLabels_);
-        if(g().menuItem(L("Use flats"), {}, flatNames_))setFlatNames(!flatNames_);
         if(g().menuItem(L("Harmonics"), {}, harmonics_))harmonics_ = !harmonics_;
-        if(g().beginMenu(L("Note notation"), true, 270)) {
-            for (const auto &option : rollNotationOptions_)
-                if (g().menuItem(L(option.label), {}, rollNotation_ == option.mode)) setRollNotation(option.mode);
-            g().endMenu();
-        }
-        loadKeyLabels = g().menuItem(L("Load key labels..."), {}, false, true, Icon::FolderOpen);
-        saveKeyLabels = g().menuItem(L("Save key labels..."), {}, false, !channel.keyLabels.empty(), Icon::Save);
+        keyboardConfigMenu();
+        if (extensions_) extensions_->drawMenu(g(), "roll.editors");
         {
             const Rect row = g().menuRow(26);
             g().label({row.x + 26, row.y, 120, row.h}, L("Root Hz"), t.menuText);
@@ -686,31 +723,20 @@ void AppShell::roll() {
         g().menuLabel(L("Right-click a key to edit its instrument label."));
         g().endPopup();
     }
-    if(!compact && moreButton.x-78.f>x) {
+    const float positionWidth=72.f;
+    const float positionLeft=aboutButton.x-positionWidth-6.f;
+    if(!compact && positionLeft>x) {
         const auto meter = meterAt(document_, seekBeat_);
         char info[64];
         std::snprintf(info, sizeof(info), "%d/%d  |  %.2f", meter.numerator, meter.denominator, seekBeat_);
-        g().label({moreButton.x-78.f,y,72.f,h},info,t.textDim,t.smallFont,gui::Align::Right);
+        g().label({positionLeft,y,positionWidth,h},info,t.textDim,t.smallFont,gui::Align::Right);
     }
-    rollEditor(content.cutTop(toolbarHeight));
+    if(rollEditorActive())extensionRollEditor(content.cutTop(toolbarHeight));
+    else {
+        if(rollEditorAuditionUntil_>0.) {keyboardOff();rollEditorAuditionUntil_=0.;}
+        rollEditor(content.cutTop(toolbarHeight));
+    }
     g().endWindow();
-    if (loadKeyLabels) {
-        requestFile(FileDialogKind::InstrumentKeyLabelsOpen, [this, channelId = channel.id](const auto &path) {
-            auto labels = loadInstrumentKeyLabels(path);
-            const auto target = std::ranges::find(document_.channels, channelId, &Channel::id);
-            if (target == document_.channels.end() || labels == target->keyLabels) return;
-            const auto before = document_;
-            target->keyLabels = std::move(labels);
-            changed(before);
-            g().requestRedraw();
-        });
-    }
-    if (saveKeyLabels) {
-        requestFile(FileDialogKind::InstrumentKeyLabelsSave, [this, labels = channel.keyLabels](const auto &path) {
-            saveInstrumentKeyLabels(labels, path);
-            status_ = "Key labels saved.";
-        });
-    }
     if (convertTuning) convertRollNoteTuning();
 }
 
@@ -756,7 +782,8 @@ void AppShell::convertRollNoteTuning() {
             for (auto state = snapshots.rbegin(); state != snapshots.rend(); ++state) {
                 const auto source = std::ranges::find(state->markers, target.id, &Marker::id);
                 if (source == state->markers.end() || source->scaleId != target.scaleId ||
-                    source->scaleRoot != target.scaleRoot || source->scaleRootOffsetCents != target.scaleRootOffsetCents ||
+                    source->scaleRoot != target.scaleRoot || source->scaleRootOctave != target.scaleRootOctave ||
+                    source->scaleRootOffsetCents != target.scaleRootOffsetCents ||
                     state->referenceHz != reference)
                     return {};
                 if (source->scaleTemperament == target.scaleTemperament) continue;
@@ -765,7 +792,7 @@ void AppShell::convertRollNoteTuning() {
                 return FamilyChange{
                     rollPitchSnapMarkers(*state, *oldPattern, channelId, clipSelection_, cursor),
                     chromaticDegrees(*source), chromaticDegrees(target), family->pitchClasses,
-                    (target.scaleRoot - 9) * 100. + target.scaleRootOffsetCents};
+                    markerTemperamentGrid(target).scale.rootCents};
             }
             return {};
         };
@@ -841,14 +868,15 @@ void AppShell::rollKeyLabelPanel() {
     };
     const float applyWidth = std::max(88.f, textWidth(applyLabel) + 18);
     const float cancelWidth = std::max(78.f, textWidth(cancelLabel) + 18);
-    const bool hasLabel = channel->keyLabels.contains(draft.key);
+    const bool hasLabel=draft.tunedPitch?channel->tunedKeyLabels.contains(*draft.tunedPitch):channel->keyLabels.contains(draft.key);
     const float clearWidth = hasLabel ? std::max(124.f, textWidth(clearLabel) + 18) : 0.f;
     const float footerGap = 6;
     const float dialogWidth = std::max(420.f, textWidth(hideLabel) + 24 + applyWidth + cancelWidth +
         clearWidth + (hasLabel ? 3 : 2) * footerGap + 26);
     if (g().beginModal("roll-key-label", L("Instrument key label"), dialogWidth, 150, &open, .76f * shade)) {
         const auto content = g().windowContent().shrink(12);
-        const auto pitch = std::string(pitchClassName(draft.key, flatNames_)) + std::to_string(draft.key / 12 - 1);
+        const auto pitch=draft.pitchName.empty()?std::string(pitchClassName(draft.key,flatNames_))+
+            std::to_string(draft.key/12-1):draft.pitchName;
         g().label(content.takeTop(20), channel->name + " / " + pitch);
         constexpr float labelColumnWidth = 78;
         const auto controls = content.cutLeft(labelColumnWidth);
@@ -874,8 +902,12 @@ void AppShell::rollKeyLabelPanel() {
     g().endModal();
     if (apply || clear) {
         const auto before = document_;
-        if (clear || (draft.label.empty() && !draft.hidePitchName)) channel->keyLabels.erase(draft.key);
-        else channel->keyLabels.insert_or_assign(draft.key, InstrumentKeyLabel{std::move(draft.label), draft.hidePitchName});
+        const auto assign=[&](auto &labels,auto key) {
+            if(clear || (draft.label.empty() && !draft.hidePitchName))labels.erase(key);
+            else labels.insert_or_assign(key,InstrumentKeyLabel{std::move(draft.label),draft.hidePitchName});
+        };
+        if(draft.tunedPitch)assign(channel->tunedKeyLabels,*draft.tunedPitch);
+        else assign(channel->keyLabels,draft.key);
         changed(before);
     }
     if (!open || apply || clear) {
@@ -885,6 +917,9 @@ void AppShell::rollKeyLabelPanel() {
 }
 
 void AppShell::rollEditor(Rect area) {
+    const auto navigationRow = area.takeTop(editorNavigationSize);
+    const auto verticalBar = area.cutTop(editorNavigationSize).takeRight(editorNavigationSize);
+    area = area.cutTop(editorNavigationSize).cutRight(editorNavigationSize);
     const auto &t = g().theme();
     auto &pattern = document_.patterns[patternIndex_];
     auto &notes = pattern.notes;
@@ -898,9 +933,27 @@ void AppShell::rollEditor(Rect area) {
     const auto &keyLabels = channel.keyLabels;
     const auto marks=rollMarkers(document_,pattern.id,channelId,clipSelection_,playbackBeat());
     const std::span<const Marker> meterMarks{marks};
-    const auto snapMarkers = document_.pitchSnap ?
-        rollPitchSnapMarkers(document_, pattern, channelId, clipSelection_, playbackBeat()) : std::vector<Marker>{};
+    const auto snapMarkers=rollPitchSnapMarkers(document_,pattern,channelId,clipSelection_,playbackBeat());
     const auto snapMarkerAt = [&](double beat) {return rollPitchSnapMarkerAt(snapMarkers, beat);};
+    const auto keyboardMarkers=rollKeyboardMarkers(pattern,channelId);
+    const auto keyboardMarkerAt=[&](double beat){return rollPitchSnapMarkerAt(keyboardMarkers,beat);};
+    const auto *keyboardBase=rollKeyboardBase(pattern);
+    const bool tunedBase=tuningKeyboardFor(keyboardBase,nullptr);
+    const auto tunedAt=[&](double beat){return tunedBase || keyboardMarkerAt(beat)!=nullptr;};
+    const bool hasTunedRows=tunedBase || !keyboardMarkers.empty();
+    const bool hasReferenceRows=!tunedBase;
+    std::unordered_map<const Marker *,KeyboardRows *> frameRows;
+    if(rollRows_.size()>keyboardMarkers.size()+1)
+        std::erase_if(rollRows_,[&](const auto &item){
+            return !item.first.empty() && std::ranges::find(keyboardMarkers,item.first,&Marker::id)==keyboardMarkers.end();
+        });
+    const auto rowsAt=[&](double beat) -> KeyboardRows & {
+        const auto *marker=keyboardMarkerAt(beat);
+        if(auto found=frameRows.find(marker);found!=frameRows.end())return *found->second;
+        auto &model=keyboardRowsFor(keyboardBase,marker);
+        frameRows.emplace(marker,&model);
+        return model;
+    };
     const auto snapGridAt = [&](double beat) -> const PatternPitchGrid * {
         const auto *marker = snapMarkerAt(beat);
         return marker ? &*marker->scaleGrid : pitchGrid;
@@ -927,15 +980,29 @@ void AppShell::rollEditor(Rect area) {
         return nullptr;
     };
     const auto axisAt=[&](double beat) -> const TuningSnapGrid * {
+        if(const auto *marker=keyboardMarkerAt(beat))
+            return marker->equalRows?&rowsAt(beat).grid:nullptr;
         if (const auto *axis=markerAxisAt(beat))return axis;
         return baseAxis?&*baseAxis:nullptr;
     };
-    std::unordered_map<const Marker *,AppearanceVisual> appearances;
-    for (const auto *marker : scaleChanges)
-        if (hasScaleAppearance(marker->appearance))
-            appearances.emplace(marker,appearanceVisual(*marker,document_.referenceHz,flatNames_));
+    struct CachedAppearance {Marker source;double reference;bool flats;AppearanceVisual visual;};
+    static thread_local std::unordered_map<std::string,CachedAppearance> appearanceCache;
+    std::unordered_map<const Marker *,const AppearanceVisual *> appearances;
+    for(const auto *marker:scaleChanges) {
+        if(!hasScaleAppearance(marker->appearance))continue;
+        auto it=appearanceCache.find(marker->id);
+        if(it==appearanceCache.end() || it->second.source!=*marker ||
+           it->second.reference!=document_.referenceHz || it->second.flats!=flatNames_)
+            it=appearanceCache.insert_or_assign(marker->id,CachedAppearance{*marker,document_.referenceHz,flatNames_,
+                appearanceVisual(*marker,document_.referenceHz,flatNames_)}).first;
+        appearances.emplace(marker,&it->second.visual);
+    }
+    if(appearanceCache.size()>appearances.size())
+        std::erase_if(appearanceCache,[&](const auto &item){
+            return std::ranges::none_of(appearances,[&](const auto &entry){return entry.first->id==item.first;});
+        });
     const std::string_view lanes[]{L("Velocity"), L("Volume"), L("Pitch bend"), L("Pan")};
-    float automaticKeyboard = 70;
+    float automaticKeyboard=hasTunedRows || (rollKeyboard_.bothNames && !frequencyView())?112.f:70.f;
     for (auto label : lanes) automaticKeyboard = std::max(automaticKeyboard, std::ceil(g().font().measure(label, t.fontSize)) + 34.f);
     const float ruler = 40;
     const float maximumLaneHeight = std::max(0.f, area.h - ruler - 52.f);
@@ -961,6 +1028,7 @@ void AppShell::rollEditor(Rect area) {
     const Rect lane{grid.x, grid.bottom() + 4, grid.w, laneH};
     const bool overEditor = g().hoverable(Rect{area.x, grid.y, area.w, grid.h + 4 + laneH}) || g().hoverable(rulerRect);
     rollDropRect_ = area;
+    rollGridRect_ = grid;
     std::string midiFile;
     if(g().dropTarget(area, "midi-file", &midiFile))beginMidiImport(pathFromUtf8(midiFile), channelIndex_, true);
     if(assetDropTarget(grid,channelIndex_))return;
@@ -979,6 +1047,40 @@ void AppShell::rollEditor(Rect area) {
         lowMidi_ = rollPitchStart(float(anchor - (1 - fraction) * span), span);
         highMidi_ = lowMidi_ + span;
     };
+    if (!grid.empty()) {
+        const auto scrollHint = L("Drag the center to scroll or the edges to zoom.");
+        const auto cornerHint = L("Drag horizontally or vertically to zoom that axis.");
+        const double top = rollHighestKey + .5;
+        const ViewportRange timeView{firstBeat_, width / beatWidth_};
+        const ViewportRange pitchView{top - highMidi_, highMidi_ - lowMidi_};
+        const auto applyTime = [&](ViewportRange range) {
+            firstBeat_ = float(std::clamp(range.start, 0., std::max(0., 1000000. - range.size)));
+            beatWidth_ = float(width / range.size);
+        };
+        const auto applyPitch = [&](ViewportRange range) {
+            const float span = float(range.size);
+            lowMidi_ = rollPitchStart(float(top - range.start - range.size), span);
+            highMidi_ = lowMidi_ + span;
+        };
+        double end = 16.;
+        for (const auto &note : notes)
+            if (note.channelId == channelId) end = std::max(end, note.start.value() + note.duration.value());
+        for (const auto &marker : marks) end = std::max(end, marker.at.value());
+        if (const auto range = rollNavigation_.horizontal.draw(g(), "roll-viewport-time",
+                navigationRow.cutLeft(keyboard).cutRight(editorNavigationSize), timeView,
+                timelineScrollbarExtent(end, timeView), width / rollMaxBeatWidth, width / rollMinBeatWidth,
+                false, scrollHint))
+            applyTime(*range);
+        if (const auto range = rollNavigation_.vertical.draw(g(), "roll-viewport-pitch",
+                {verticalBar.x, grid.y, verticalBar.w, grid.h}, pitchView, rollHighestKey - rollLowestKey + 1,
+                minPitchSpan, rollMaxPitchSpan, true, scrollHint))
+            applyPitch(*range);
+        if (const auto update = rollNavigation_.corner.draw(g(), navigationRow.takeRight(editorNavigationSize),
+                timeView, pitchView, cornerHint)) {
+            if (update->vertical) applyPitch(update->zoom(minPitchSpan, rollMaxPitchSpan));
+            else applyTime(update->zoom(width / rollMaxBeatWidth, width / rollMinBeatWidth));
+        }
+    }
     // Capture the axis where the drag starts and keep it through mouse release.
     using ViewDrag = EditorViewDrag::Kind;
     const auto panDt=std::clamp(float(g().time()-rollDragScrollTime_),0.f,.05f);
@@ -1049,8 +1151,7 @@ void AppShell::rollEditor(Rect area) {
     const float pitchMouseY = std::clamp(mouse.y, grid.y, grid.bottom());
     const float timeMouseX = std::clamp(mouse.x, grid.x, grid.right());
     const auto gridId=g().id("roll-grid");
-    const bool noteMove=dragging_ && !resizing_ && !painting_ && !rollPitchLocked_ &&
-        (!g().shift() || rollIgnoreInitialShift_);
+    const bool noteMove=dragging_ && !resizing_ && !painting_ && !rollPitchLocked_ && !g().shift();
     const bool draftHere=rollPlacement_ && rollPlacement_->pattern==pattern.id &&
         rollPlacement_->note.channelId==channelId;
     const bool draftMove=draftHere && !rollPlacement_->sizing && !g().shift();
@@ -1154,6 +1255,7 @@ void AppShell::rollEditor(Rect area) {
         zoomTime(beatWidth_, cursorBeat, rollScrollAnchor_ * width);
         g().requestRedraw(1. / 60);
     } else if (running && !rulerInteracting && !timeDrag && !rollVelocityStroke_ && !rollViewDrag_ &&
+               !rollNavigation_.horizontalActive() &&
                rollPanSpeed_.x == 0.f && rollPanSpeed_.y == 0.f && !arrowPan.x && !arrowPan.y)
         followPlaybackCursor(firstBeat_, grid, beatWidth_, cursorBeat, rollScrollAnchor_);
 
@@ -1177,13 +1279,34 @@ void AppShell::rollEditor(Rect area) {
         return pitchAt(referenceLog+(midi-69)/12,axis);
     };
     const auto freqAt=[&](float py){return frequencyAt(py,baseAxis?&*baseAxis:nullptr);};
+    if(!running && (g().down(0) || g().pressed(1)) && (g().hoverable(grid) || g().hoverable(rulerRect)))
+        keyboardEditBeat_=firstBeat_+(mouse.x-grid.x)/beatWidth_;
+    const double keyBeat=running?cursorBeat:std::clamp(keyboardEditBeat_,double(firstBeat_),double(firstBeat_+width/beatWidth_));
+    const bool tuningKeys=tunedAt(keyBeat);
+    auto *keyRows=tuningKeys || (rollNotation_!=RollNotation::TwelveTone &&
+        rollNotation_!=RollNotation::Automatic && !frequencyView())?&rowsAt(keyBeat):nullptr;
+    const auto *keyAxis=axisAt(keyBeat);
     auto keyForHz = [&](double hz) {return int(std::round(69 + 12 * std::log2(hz / document_.referenceHz)));};
-    auto keyAt = [&](float py) {return keyForHz(freqAt(py));};
+    const double lowestPitch=document_.referenceHz*std::exp2((rollLowestKey-69.)/12.);
+    const double highestPitch=document_.referenceHz*std::exp2((rollHighestKey-69.)/12.);
+    auto keyAt = [&](float py) {return std::clamp(keyForHz(freqAt(py)),int(rollLowestKey),int(rollHighestKey));};
     std::set<int> soundingKeys;
+    std::set<int> soundingRows;
     if (midiTarget_ == channelId)
         for (std::size_t key = 0; key < midiPressedChannels_.size(); ++key)
             if (midiPressedChannels_[key]) soundingKeys.insert(int(key));
     if (keyboardId_ && activeKey_ >= 0) soundingKeys.insert(activeKey_);
+    if(tuningKeys) {
+        if(midiTarget_==channelId)
+            for(std::size_t k=0;k<midiPressedChannels_.size();++k) {
+                if(!midiPressedChannels_[k])continue;
+                const auto hz=document_.tuning.keyboardMapping?mappedKeyHz(document_.tuning,int(k)):
+                    std::optional{standardHz(double(k))*document_.referenceHz/440.};
+                if(hz)for(unsigned ch=0;ch<16;++ch)if(midiPressedChannels_[k]&(1u<<ch))
+                    soundingRows.insert(keyRows->grid.rowIndex(*hz*std::exp2(midiPerformance_.currentPitchBendCents(ch)/1200.)));
+            }
+        if(keyboardId_)soundingRows.insert(keyRows->grid.rowIndex(keyboardHz_));
+    }
 
     if (running) {
         const auto &score = previewHere && auditionGraph_ ? *auditionGraph_->score : renderedTimeline();
@@ -1213,6 +1336,7 @@ void AppShell::rollEditor(Rect area) {
                     if (!clip.includesChannel(note.channelId) || (clip.channelId.empty() && note.channelId != channelId) ||
                         note.muted || note.velocity <= 0. || beat >= note.start.value() + note.duration.value()) continue;
                     soundingKeys.insert(keyForHz(note.pitch.hz(score.referenceHz)));
+                    if(tuningKeys)soundingRows.insert(keyRows->grid.rowIndex(note.pitch.hz(score.referenceHz)));
                 }
             }
         }
@@ -1222,35 +1346,54 @@ void AppShell::rollEditor(Rect area) {
     if (rollKeyLabelFeedback_ && (rollKeyLabelFeedback_->channelId != channelId || g().focusLost()))
         rollKeyLabelFeedback_.reset();
     if (keyButton.hovered && !rollKeyLabelDraft_) {
+        int key=keyAt(mouse.y);
+        std::optional<std::int64_t> tuned;
+        std::string pitchName;
+        bool playable=true;
+        if(tuningKeys) {
+            const double hz=frequencyAt(mouse.y,keyAxis);
+            const auto &row=keyRows->at(hz);
+            playable=hz>=row.lower && hz<=row.upper;
+            if(playable) {
+                key=keyForHz(row.frequency);
+                tuned=tunedKeyIdentity(row.frequency,document_.referenceHz,key);
+                pitchName=row.name+"  ·  "+describePitch(row.frequency,document_.referenceHz,flatNames_).frequency;
+            }
+        }
         g().hint(L("Right-click a key to edit its instrument label."));
-        const int key = keyAt(mouse.y);
-        if (keyButton.rightClicked && !g().down(2) && !g().modalOpen() && key >= Channel::firstRollKey && key <= Channel::lastRollKey) {
-            rollKeyLabelFeedback_ = RollKeyLabelFeedback{channelId, key, true, time, .2f};
-        } else if (!g().down(1) && !(rollKeyLabelFeedback_ && rollKeyLabelFeedback_->awaitingRelease)) {
-            const auto label = keyLabels.find(key);
-            if (label != keyLabels.end()) g().tooltip(label->second.name);
+        if(playable && keyButton.rightClicked && !g().down(2) && !g().modalOpen()) {
+            rollKeyLabelFeedback_=RollKeyLabelFeedback{channelId,key,true,time,.2f,tuned,pitchName};
+        } else if(playable && !g().down(1) && !(rollKeyLabelFeedback_ && rollKeyLabelFeedback_->awaitingRelease)) {
+            const auto *label=instrumentKeyLabel(channel,key,tuned);
+            if(label && !label->name.empty())
+                g().tooltip(pitchName.empty() || label->hidePitchName?label->name:label->name+"\n"+pitchName);
+            else if(!pitchName.empty() && !(label && label->hidePitchName))g().tooltip(pitchName);
         }
     }
     int rightKey = -1;
+    std::optional<std::int64_t> rightTunedKey;
     float rightKeyGlow = 0.f;
     if (rollKeyLabelFeedback_) {
         auto &feedback = *rollKeyLabelFeedback_;
         if (feedback.awaitingRelease && (g().released(1) || !g().down(1) || g().down(2) || g().modalOpen())) {
             feedback.awaitingRelease = false;
             if (g().released(1) && keyButton.hovered && !g().down(2) && !g().modalOpen()) {
-                const auto label = keyLabels.find(feedback.key);
-                const auto entry = label == keyLabels.end() ? InstrumentKeyLabel{} : label->second;
-                rollKeyLabelDraft_ = RollKeyLabelDraft{channelId, feedback.key, entry.name, entry.hidePitchName, true, time};
+                const auto *label=instrumentKeyLabel(channel,feedback.key,feedback.tunedPitch);
+                const auto entry=label?*label:InstrumentKeyLabel{};
+                rollKeyLabelDraft_=RollKeyLabelDraft{channelId,feedback.key,entry.name,entry.hidePitchName,true,time,
+                    feedback.tunedPitch,feedback.pitchName};
             }
         }
         const bool active = feedback.awaitingRelease ||
-            (rollKeyLabelDraft_ && rollKeyLabelDraft_->channelId == channelId && rollKeyLabelDraft_->key == feedback.key);
+            (rollKeyLabelDraft_ && rollKeyLabelDraft_->channelId == channelId && rollKeyLabelDraft_->key == feedback.key &&
+             rollKeyLabelDraft_->tunedPitch==feedback.tunedPitch);
         const auto dt = float(std::clamp(time - feedback.frameTime, 0., .05));
         feedback.frameTime = time;
         feedback.level = std::clamp(feedback.level + dt * (active ? 1.f / .085f : -1.f / .16f), 0.f, 1.f);
         if (feedback.level != (active ? 1.f : 0.f)) g().requestRedraw(1. / 60);
         if (active || feedback.level > 0.f) {
             rightKey = feedback.key;
+            rightTunedKey=feedback.tunedPitch;
             rightKeyGlow = feedback.level * feedback.level * (3.f - 2.f * feedback.level);
         } else rollKeyLabelFeedback_.reset();
     }
@@ -1274,25 +1417,131 @@ void AppShell::rollEditor(Rect area) {
         return std::clamp(snapped,0.,end);
     };
     auto snapHz = [&](double hz,double beat) {
-        return document_.pitchSnap && !g().alt() ? snapToPitchGrid(hz, snapMarkerAt(beat)) : hz;
+        const double target=document_.pitchSnap && !g().alt() ? snapToPitchGrid(hz, snapMarkerAt(beat)) : hz;
+        return std::clamp(target,lowestPitch,highestPitch);
     };
     // ----- background rows and keyboard
     dl.fill(area, t.gridBg);
     dl.pushClip({area.x, grid.y, area.w, grid.h});
     const auto editBlack = gui::darken(t.blue, .25f);
     std::vector<std::pair<float, Rgba>> basePitchLines;
-    for(int key = int(std::floor(lowMidi_)); key <= int(std::ceil(highMidi_)); ++key) {
+    const auto drawTuningRows=[&](double beat,Rect region,bool keyboardFace) {
+        auto &model=rowsAt(beat);
+        const auto *axis=axisAt(beat);
+        const auto *family=selectiveScaleFamily(keyboardMarkerAt(beat));
+        // Snap and fold can reduce the active keyboard to only the marked
+        // degrees. An all-over tint adds no pitch information in that view.
+        const bool highlightFamily=family && model.count()>std::popcount(family->pitchClasses);
+        const int first=model.grid.rowIndex(frequencyAt(region.bottom(),axis));
+        const int last=model.grid.rowIndex(frequencyAt(region.y,axis));
+        const int stride=std::max(1,int(std::ceil((last-first+1)/std::max(1.f,region.h))));
+        struct KeyLabel {
+            Rect box;
+            std::string name;
+            Rgba ink;
+            int size;
+            bool compact;
+        };
+        std::array<std::vector<KeyLabel>,4> labels;
+        auto &font=g().font();
+        const int compactFont=std::min(t.smallFont,9);
+        const float compactLine=float(font.lineHeight(compactFont));
+        dl.pushClip(region);
+        for(int index=first;index<=last;index+=stride) {
+            const auto &row=model.row(index);
+            const float rowBottom=std::floor(projectY(row.lower,axis));
+            const int upper=std::min(last,index+stride-1);
+            const double upperHz=upper==index?row.upper:model.grid.rowBounds(model.grid.rowFrequency(upper)).second;
+            const float rowTop=std::floor(projectY(upperHz,axis));
+            const float bottom=std::min(region.bottom(),rowBottom);
+            const float top=std::max(region.y,rowTop);
+            const float h=bottom-top;
+            if(h<=0)continue;
+            Rect cell{region.x,top,region.w,h};
+            if(keyboardFace) {
+                dl.fill(cell,keyboardFaceColor(row,true));
+                cell.w*=row.width;
+                const auto face=keyboardFaceColor(row);
+                const InstrumentKeyLabel *label=nullptr;
+                bool flashing=false;
+                if(rightKey>=0 || !keyLabels.empty() || !channel.tunedKeyLabels.empty()) {
+                    const int midi=keyForHz(row.frequency);
+                    const auto tuned=tunedKeyIdentity(row.frequency,document_.referenceHz,midi);
+                    label=instrumentKeyLabel(channel,midi,tuned);
+                    flashing=rightKey==midi && rightTunedKey==tuned;
+                }
+                dl.fill(cell,soundingRows.contains(index)?t.keyWhiteDown:
+                    flashing?gui::mix(face,t.blue,rightKeyGlow*.7f):face);
+                const bool marked=label && !label->name.empty();
+                const auto brightness=299*gui::red(face)+587*gui::green(face)+114*gui::blue(face);
+                const auto ink=brightness>=128000?t.keyBlack:t.keyWhite;
+                if(marked && h>=5)dl.fill({cell.x+2,top+2,2,h-4},withAlpha(ink,.55f));
+                const bool showPitch=!(label && label->hidePitchName) &&
+                    (row.face==KeyFace::White?showWhiteNoteLabels_:showBlackNoteLabels_);
+                const int priority=row.periodBoundary?0:row.groupBoundary?1:row.spelling.natural || marked?2:3;
+                const bool compact=stride>1 || rowBottom-rowTop<compactLine+1;
+                if((showPitch || marked) && (!compact || priority<3)) {
+                    int size=compact?compactFont:t.smallFont;
+                    while(size>compactFont && font.lineHeight(size)+1>h)--size;
+                    const float line=float(font.lineHeight(size));
+                    const float above=float(font.ascent(size)-font.centerBaseline(size));
+                    const float center=(rowTop+rowBottom)*.5f;
+                    // Keep the label inside a visible key at high zoom. Compact
+                    // labels may cross a key seam, but never the viewport edge.
+                    if(compact || h>=line+1) {
+                        const float labelTop=compact?std::floor(center)-above:
+                            std::floor(std::clamp(center-above,top,bottom-line-1));
+                        const float labelBottom=labelTop+line;
+                        if(labelTop>=region.y && labelBottom<region.bottom()) {
+                            const auto pitchName=!compact && h>=24?row.name+" ["+std::to_string(row.degree)+"]":row.name;
+                            const auto name=marked?(showPitch?label->name+" · "+pitchName:label->name):pitchName;
+                            const float labelWidth=compact?std::min(region.w,font.measure(name,size)+8):cell.w;
+                            labels[std::size_t(priority)].push_back({{cell.x,labelTop,labelWidth,line},name,
+                                compact?t.textBright:ink,size,compact});
+                        }
+                    }
+                }
+            } else {
+                dl.fill(cell,keyboardGridColor(row));
+                if(row.background)dl.fill(cell,withAlpha(0xff000000u|*row.background,.18f));
+                else if(row.markedDegree && highlightFamily)dl.fill(cell,withAlpha(t.accent,.12f));
+            }
+            if(h>=3 || row.periodBoundary || row.groupBoundary)
+                dl.hline(region.x,region.right(),bottom,row.periodBoundary?t.gridOctave:row.groupBoundary?t.gridTuning:t.gridStep);
+        }
+        if(keyboardFace) {
+            std::map<float,float> occupied;
+            for(const auto &group:labels)for(const auto &label:group) {
+                const auto &box=label.box;
+                const auto next=occupied.lower_bound(box.y);
+                if((next!=occupied.end() && next->first<box.bottom()+1) ||
+                   (next!=occupied.begin() && std::prev(next)->second+1>box.y))continue;
+                occupied.emplace(box.y,box.bottom());
+                if(label.compact)dl.fill(box,withAlpha(t.panelDark,.8f));
+                const auto text=font.ellipsize(label.name,label.size,std::max(0.f,box.w-5));
+                dl.pushClip(box);
+                dl.text(font,box.x+3,box.y,text,label.ink,label.size);
+                dl.popClip();
+            }
+        }
+        dl.popClip();
+    };
+    if(tuningKeys)drawTuningRows(keyBeat,keys,true);
+    if(hasReferenceRows || !tuningKeys)for(int key = int(std::floor(lowMidi_)); key <= int(std::ceil(highMidi_)); ++key) {
         const float bottom = yOf(document_.referenceHz * std::exp2((key - 69 - .5) / 12.0));
         const float top = yOf(document_.referenceHz * std::exp2((key - 69 + .5) / 12.0));
         const bool black = blackKey(key);
         const int pc = ((key % 12) + 12) % 12;
-        dl.fill({grid.x, top, width, bottom - top}, black ? t.gridRowBlack : t.gridRowWhite);
-        if (!customPitchCells) basePitchLines.emplace_back(std::floor(bottom), pc == 0 ? t.gridOctave : t.gridStep);
+        if(hasReferenceRows) {
+            dl.fill({grid.x,top,width,bottom-top},black?t.gridRowBlack:t.gridRowWhite);
+            if(!customPitchCells)basePitchLines.emplace_back(std::floor(bottom),pc==0?t.gridOctave:t.gridStep);
+        }
+        if(tuningKeys)continue;
         // Keyboard: white keys full width, black keys shortened, FL style.
         const bool down = soundingKeys.contains(key);
         const float keyHeight = bottom - top;
         const float blackWidth = keys.w * .62f;
-        const float glow = rightKey == key ? rightKeyGlow : 0.f;
+        const float glow = rightKey == key && !rightTunedKey ? rightKeyGlow : 0.f;
         if(black) {
             dl.fill({keys.x, top, keys.w, keyHeight}, t.keyWhite);
             const auto face = down ? t.keyBlackDown : t.keyBlack;
@@ -1308,10 +1557,14 @@ void AppShell::rollEditor(Rect area) {
         const bool showPitch = keyHeight > (blackKeyName ? 11 : 8) && showPitchLabel(key) &&
                                !(marked && mark->second.hidePitchName);
         const int fontSize = int(std::clamp(keyHeight - 2, 8.f, float(t.smallFont)));
-        char pitch[32]{};
+        std::string pitch;
         if (showPitch) {
-            if (frequencyView()) std::snprintf(pitch, sizeof(pitch), "%.1f", document_.referenceHz * std::exp2((key - 69) / 12.0));
-            else std::snprintf(pitch, sizeof(pitch), "%s%d", pitchClassName(pc, flatNames_), (key - pc) / 12 - 1);
+            const double hz=standardHz(key)*document_.referenceHz/440.;
+            if(frequencyView()) {char buffer[32];std::snprintf(buffer,sizeof(buffer),"%.1f",hz);pitch=buffer;}
+            else if(keyRows)pitch=keyRows->label(hz);
+            else if(rollKeyboard_.bothNames)pitch=parallelReferenceName(
+                describePitch(hz,document_.referenceHz,flatNames_),hz,document_.referenceHz,flatNames_);
+            else pitch=std::string(pitchClassName(pc,flatNames_))+std::to_string((key-pc)/12-1);
         }
         if (marked && !mark->second.name.empty()) {
             const auto ink = black ? t.keyWhite : t.keyBlack;
@@ -1342,7 +1595,7 @@ void AppShell::rollEditor(Rect area) {
     const auto minHz=freqAt(grid.bottom())/pitchPadding,maxHz=freqAt(grid.y)*pitchPadding;
     std::vector<double> pitchDegrees;
     std::vector<float> pitchBoundaries;
-    if(document_.pitchSnap || baseAxis) pitchDegrees=tuningGrid(document_,minHz,maxHz,pitchGrid);
+    if(hasReferenceRows && (document_.pitchSnap || baseAxis)) pitchDegrees=tuningGrid(document_,minHz,maxHz,pitchGrid);
     if(customPitchCells){
         pitchBoundaries.reserve(pitchDegrees.size());
         for(std::size_t i=pitchDegrees.size();i>1;--i){
@@ -1355,7 +1608,7 @@ void AppShell::rollEditor(Rect area) {
     const double endBeat = firstBeat_ + width / beatWidth_;
     struct MarkerPitchCells {TuningSnapGrid tuning;std::vector<float> boundaries;};
     std::optional<TuningSnapGrid> baseDisplayTuning;
-    if (document_.pitchSnap || baseAxis) baseDisplayTuning.emplace(document_,pitchGrid);
+    if(hasReferenceRows && (document_.pitchSnap || baseAxis))baseDisplayTuning.emplace(document_,pitchGrid);
     const auto makePitchCells = [&](const PatternPitchGrid &pitch,const TuningSnapGrid *axis) {
         MarkerPitchCells cells{TuningSnapGrid(document_,&pitch),{}};
         const auto degrees=tuningGrid(document_,frequencyAt(grid.bottom(),axis)/pitchPadding,
@@ -1402,8 +1655,19 @@ void AppShell::rollEditor(Rect area) {
     };
     const double firstScaleBeat = scaleChanges.empty() ? endBeat :
         std::min(endBeat, scaleChanges.front()->at.value());
-    if (firstScaleBeat > firstBeat_) drawBasePitchLines(grid.x, xOf(firstScaleBeat));
-    for(std::size_t i=0;i<scaleChanges.size();++i){
+    if(hasTunedRows) {
+        double from=firstBeat_;
+        for(const auto &marker:keyboardMarkers) {
+            const double boundary=marker.at.value();
+            if(boundary<=from || boundary>=endBeat)continue;
+            if(tunedAt(from))drawTuningRows(from,{xOf(from),grid.y,xOf(boundary)-xOf(from),height},false);
+            from=boundary;
+        }
+        if(tunedAt(from))drawTuningRows(from,{xOf(from),grid.y,grid.right()-xOf(from),height},false);
+    }
+    if(hasReferenceRows && !tunedAt(firstBeat_) && firstScaleBeat>firstBeat_)
+        drawBasePitchLines(grid.x,xOf(firstScaleBeat));
+    if(hasReferenceRows)for(std::size_t i=0;i<scaleChanges.size();++i){
         const auto *marker=scaleChanges[i];
         const double start=std::max(double(firstBeat_),marker->at.value());
         const double end=std::min(endBeat,i+1<scaleChanges.size()?scaleChanges[i+1]->at.value():endBeat);
@@ -1411,17 +1675,16 @@ void AppShell::rollEditor(Rect area) {
         const auto *axis=axisAt(start);
         const auto degrees=tuningGrid(document_,frequencyAt(grid.bottom(),axis)/pitchPadding,
                                      frequencyAt(grid.y,axis)*pitchPadding,&*marker->scaleGrid);
-        const float left=xOf(start),right=xOf(end);
-        const Rect region{left, grid.y, right - left, grid.h};
-        dl.fill(region, withAlpha(t.panelDark, .28f));
+        const bool highlightFamily=selectiveScaleFamily(marker) && !marker->scaleFold;
         const auto drawHighlights = [&](double from, double to, const Marker *snapMarker) {
+            if(tunedAt(from))return;
             const float x = xOf(from);
             const float edgeX = xOf(to);
             const float w = edgeX - x;
             const auto background = [&](double hz) -> std::optional<Rgba> {
                 if (!marker->appearance.backgroundEnabled) return {};
                 if (const auto found=appearances.find(marker);found!=appearances.end()) {
-                    const auto &visual=found->second;
+                    const auto &visual=*found->second;
                     if (!marker->appearance.degrees.empty()) {
                         if (const auto match=visual.layout.match(hz)) {
                             const auto style=marker->appearance.degrees.find(match->id);
@@ -1434,7 +1697,8 @@ void AppShell::rollEditor(Rect area) {
                         if (const auto rgb=visual.notation->label(hz).rgb)
                             return withAlpha(0xff000000u|*rgb,.15f);
                 }
-                return withAlpha(t.accent,.12f);
+                if(highlightFamily)return withAlpha(t.accent,.12f);
+                return {};
             };
             const auto *cells = displayRows(snapMarker,axis);
             const auto equal=markerAxes.find(marker);
@@ -1549,10 +1813,15 @@ void AppShell::rollEditor(Rect area) {
         rangeHere = false;
         g().requestRedraw();
     };
-    // The triangle straddles the ruler edge. Reserve its full hit box before the grid accepts note edits.
-    const auto rangeHandle = g().behavior(g().id("roll-range-cursor"), rangeCursorHit, canClearRange);
-    const bool rangeHandleDoubleClick = rangeHandle.doubleClicked;
-    if (rangeHandleDoubleClick) clearRollRange();
+    // Take the second click anywhere in the ruler before the seek or marker
+    // widgets see it. The triangle also extends into the note grid.
+    const bool rulerDoubleClick=g().doubleClicked() && rulerRect.contains(g().leftPressPosition());
+    dl.popClip();
+    const auto rangeHandle=g().behavior(g().id("roll-range-cursor"),
+        rulerDoubleClick?rulerRect:rangeCursorHit.intersect(grid),canClearRange);
+    dl.pushClip(grid);
+    const bool rangeClearedByDoubleClick=rangeHandle.doubleClicked;
+    if (rangeClearedByDoubleClick) clearRollRange();
     if (rangeHandle.hovered) g().hint(L("Double-click to clear the audition range."));
     if(rangeHere){
         const float start=xOf(rollTimeRange_->start),end=xOf(rollTimeRange_->end);
@@ -1560,7 +1829,7 @@ void AppShell::rollEditor(Rect area) {
         dl.vline(start,grid.y,grid.bottom(),withAlpha(t.playhead,.7f));
         dl.vline(end,grid.y,grid.bottom(),withAlpha(t.playhead,.7f));
     }
-    const auto press = g().behavior(gridId, grid, !zoomDragging && !rangeHandleDoubleClick);
+    const auto press = g().behavior(gridId, grid, !zoomDragging && !rangeClearedByDoubleClick);
     const bool inside = press.hovered;
     const bool tool = !g().ctrl();
     const bool rightShiftAtPress=(g().leftPressMods() & gui::ModRightShift)!=0;
@@ -1621,14 +1890,25 @@ void AppShell::rollEditor(Rect area) {
     float nearest = std::numeric_limits<float>::infinity();
     float nearestGhost = nearest;
     static thread_local PitchLabelCache labels;
-    const auto frameworkLabel = [&](const Note &note, double hz) -> std::optional<FrameworkPitchLabel> {
-        if (appearances.empty() || note.channelId != channelId) return {};
+    const auto appearanceMarker = [&](const Note &note) -> const Marker * {
+        if (appearances.empty() || note.channelId != channelId) return nullptr;
         const auto next=std::ranges::upper_bound(scaleChanges,note.start.value()+1e-8,{},[](const Marker *m){return m->at.value();});
-        if (next==scaleChanges.begin()) return {};
-        const auto *marker=*std::prev(next);
-        const auto found=appearances.find(marker);
-        if (found==appearances.end()) return {};
-            return appearanceLabel(*marker,found->second,hz,document_.referenceHz);
+        return next == scaleChanges.begin() ? nullptr : *std::prev(next);
+    };
+    const auto frameworkLabel = [&](const Note &note, double hz) -> std::optional<FrameworkPitchLabel> {
+        const auto *marker = appearanceMarker(note);
+        const auto found = appearances.find(marker);
+        auto label=found==appearances.end()?std::optional<FrameworkPitchLabel>{}:
+            appearanceLabel(*marker,*found->second,hz,document_.referenceHz);
+        if(rollNotation_==RollNotation::Color && note.channelId==channelId &&
+           (!marker || marker->appearance.noteColorsEnabled) && !(label && label->rgb)) {
+            auto &rows=rowsAt(note.start.value());
+            if(rows.resolved()==RollNotation::Color) {
+                const auto &row=rows.at(hz);
+                if(std::abs(hzToCents(hz,row.frequency))<.005)return row.spelling;
+            }
+        }
+        return label;
     };
     const auto displayNoteColor = [&](const Note &note, Rgba fallback) {
         if (note.noteColor) return noteColor(note.noteColor, t);
@@ -1637,17 +1917,32 @@ void AppShell::rollEditor(Rect area) {
         return fallback;
     };
     std::string customNoteLabel;
+    const auto noteChannel=[&](const Note &note) -> const Channel * {
+        if(note.channelId==channelId)return &channel;
+        const auto found=std::ranges::find(document_.channels,note.channelId,&Channel::id);
+        return found==document_.channels.end()?nullptr:&*found;
+    };
     const auto noteLabelAt = [&](const Note &note, double hz, const FrameworkPitchLabel *framework = nullptr) -> std::string_view {
+        const bool noteTuned=tunedAt(note.start.value());
+        if(tunedNoteNotation(noteTuned) || (noteTuned && frequencyView())) {
+            auto &model=rowsAt(note.start.value());
+            const auto &row=model.at(hz);
+            if(noteTuned && !frequencyView())if(const auto *source=noteChannel(note);
+                source && (!source->tunedKeyLabels.empty() || !source->keyLabels.empty())) {
+                const int midi=keyForHz(row.frequency);
+                if(const auto *mark=instrumentKeyLabel(*source,midi,tunedKeyIdentity(row.frequency,document_.referenceHz,midi));
+                    mark && mark->hidePitchName)
+                    return mark->name.empty()?labels.get(hz,document_.referenceHz,flatNames_).frequency:mark->name;
+            }
+            if(!(row.face==KeyFace::White?showWhiteNoteLabels_:showBlackNoteLabels_))return {};
+            customNoteLabel=model.label(hz);
+            return customNoteLabel;
+        }
         const auto key = keyForHz(hz);
         if (!showPitchLabel(key)) return {};
         if (frequencyView()) return labels.get(hz, document_.referenceHz, flatNames_).frequency;
         if (framework && !framework->name.empty()) return framework->name;
-        const auto *source = &channel;
-        if (note.channelId != channelId) {
-            const auto found = std::ranges::find(document_.channels, note.channelId, &Channel::id);
-            source = found == document_.channels.end() ? nullptr : &*found;
-        }
-        if (source) {
+        if (const auto *source=noteChannel(note)) {
             const auto mark = source->keyLabels.find(key);
             if (mark != source->keyLabels.end() && mark->second.hidePitchName) {
                 const auto &name = mark->second.name;
@@ -1662,6 +1957,15 @@ void AppShell::rollEditor(Rect area) {
             }
         }
         const auto &label = labels.get(hz, document_.referenceHz, flatNames_);
+        if (const auto *marker = appearanceMarker(note))
+            if (auto named = replacePitchOctaveLabel(marker->appearance, label.name)) {
+                customNoteLabel = std::move(*named);
+                return customNoteLabel;
+            }
+        if(rollKeyboard_.bothNames) {
+            customNoteLabel=parallelReferenceName(label,hz,document_.referenceHz,flatNames_);
+            return customNoteLabel;
+        }
         return label.name;
     };
     const gui::Vec2 erasePoint{
@@ -1692,6 +1996,9 @@ void AppShell::rollEditor(Rect area) {
     const bool showSlides = !pattern.audioClip && std::ranges::any_of(notes, [&](const Note &n) {
         return n.channelId == channelId && n.slide && !n.slide->target.empty();
     });
+    const auto slideDestinations=showSlides?noteSlideDestinations(pattern,false):std::vector<std::size_t>{};
+    const auto slideEntries=noteSlideEntries(pattern,slideDestinations);
+    const auto slideEntry=[&](std::size_t index) {return slideEntries.empty()?NoteSlideEntry{}:slideEntries[index];};
     std::unordered_map<std::string_view, const Note *> slideNotes;
     std::unordered_set<std::string_view> linkedSlideSources;
     std::unordered_set<std::string_view> occupiedSlideTargets;
@@ -1717,10 +2024,13 @@ void AppShell::rollEditor(Rect area) {
         if(right < grid.x || left > grid.right())return;
         const double noteHz = n.pitch.hz(document_.referenceHz);
         const auto *localAxis=markerAxisAt(n.start.value());
-        const auto *axis=localAxis?localAxis:baseAxis?&*baseAxis:nullptr;
+        const auto *axis=axisAt(n.start.value());
         const float py = projectY(noteHz,axis);
         const auto *marker = snapMarkerAt(n.start.value());
-        const auto *cells = displayRows(marker,axis);
+        const bool noteTuned=tunedAt(n.start.value());
+        const auto *keyboardMarker=keyboardMarkerAt(n.start.value());
+        const bool keyboardSetsNoteRows=noteTuned && (!marker || (keyboardMarker && keyboardMarker->id==marker->id));
+        const auto *cells=keyboardSetsNoteRows?nullptr:displayRows(marker,axis);
         const bool ghost = n.channelId != channelId;
         const bool outsidePitchGrid = document_.pitchSnap &&
             std::abs(hzToCents(noteHz, snapToPitchGrid(noteHz, marker))) >= pitchTolerance;
@@ -1733,9 +2043,14 @@ void AppShell::rollEditor(Rect area) {
                 rowHz = document_.referenceHz * std::exp2((natural - 69) / 12.);
             }
         }
-        const auto *rows=localAxis?localAxis:cells?&cells->tuning:baseDisplayTuning?&*baseDisplayTuning:nullptr;
-        const auto [top, bottom] = rows ? pitchCell(rowHz,*rows,axis) :
+        const auto *rows=keyboardSetsNoteRows?&rowsAt(n.start.value()).grid:localAxis?localAxis:cells?&cells->tuning:baseDisplayTuning?&*baseDisplayTuning:nullptr;
+        auto [top, bottom] = rows ? pitchCell(rowHz,*rows,axis) :
             std::pair{py - noteHalf, py + noteHalf};
+        if(keyboardSetsNoteRows) {
+            const auto &row=rowsAt(n.start.value()).at(noteHz);
+            const double offset=noteHz/row.frequency;
+            top=projectY(row.upper*offset,axis);bottom=projectY(row.lower*offset,axis);
+        }
         const bool outside = bottom < grid.y || top > grid.bottom();
         if(outside && (draft || ghost || !selectionBox))return;
         const bool roomForBorder=std::floor(bottom)-std::floor(top)>=3.f;
@@ -1907,8 +2222,8 @@ void AppShell::rollEditor(Rect area) {
     const bool atResizeHandle = hit >= 0 && hitPoint.x >= resizeHandle(hitNoteBody).x;
     // A short note's outgoing triangle may overlap the incoming dot's hit area.
     const bool atSlideTriangle = atSlideHandle && !linkedSlideSources.contains(notes[std::size_t(hit)].id);
-    const auto slideY = [&](const Note &note, double elapsed) {
-        const auto hz = note.pitch.hz(document_.referenceHz) * std::exp2(authoredNotePitchOffset(note, elapsed) / 1200.);
+    const auto slideY = [&](const Note &note,double elapsed,double initialBend) {
+        const auto hz=note.pitch.hz(document_.referenceHz)*std::exp2(authoredNotePitchOffset(note,elapsed,initialBend)/1200.);
         return yAt(hz,note.start.value());
     };
     const bool pickSlideCurve = rollSlideMode_ && g().pressed(1) && grid.contains(mouse);
@@ -1923,8 +2238,11 @@ void AppShell::rollEditor(Rect area) {
     };
     const auto drawSlide = [&](Note &from, const Note &to, bool preview) {
         const auto start = noteSlideStart(from, to);
-        const gui::Vec2 a{xOf(start), slideY(from, start - from.start.value())};
-        const gui::Vec2 b{xOf(to.start.value()), slideY(to, 0.)};
+        const auto elapsed=start-from.start.value();
+        const auto fromBend=slideEntry(std::size_t(&from-notes.data())).bend;
+        const auto toBend=preview?notePitchCurveAt(from,elapsed,fromBend):slideEntry(std::size_t(&to-notes.data())).bend;
+        const gui::Vec2 a{xOf(start),slideY(from,elapsed,fromBend)};
+        const gui::Vec2 b{xOf(to.start.value()),slideY(to,0.,toBend)};
         if (a.x > grid.right() || b.x < grid.x) return;
         const auto color = gui::withAlpha(t.accent, preview ? .72f : from.muted || to.muted ? .38f : .95f);
         visitAutomationSegment(a, b, from.slide->shape, [&](gui::Vec2 first, gui::Vec2 last) {
@@ -1974,7 +2292,7 @@ void AppShell::rollEditor(Rect area) {
         const auto end = xOf(pendingSlide->start.value() + duration);
         if (slideTarget) drawSlide(*pendingSlide, *slideTarget, true);
         else if (mouse.x > end)
-            drawAutomationSegment(dl, grid, {end, slideY(*pendingSlide, duration)}, mouse,
+            drawAutomationSegment(dl,grid,{end,slideY(*pendingSlide,duration,slideEntry(std::size_t(pendingSlide-notes.data())).bend)},mouse,
                                   pendingSlide->slide->shape, gui::withAlpha(t.accent, .55f));
     }
     if(slicing && startSlice && hit>=0)rollSlice_->clickedNote=notes[std::size_t(hit)].id;
@@ -1983,15 +2301,6 @@ void AppShell::rollEditor(Rect area) {
         g().setCursor(gui::Cursor::Crosshair);
     }
     // ----- playhead and selection box
-    const auto seekRoll = [&](double localBeat, double songBeat) {
-        if (recordingOwnsTimeline()) return;
-        if (!pattern.arrangementOnly) patternPlaybackCursor_ = PatternPlaybackCursor{pattern.id, localBeat};
-        if (patternCursorHere) {
-            if (rollPreview_) stop();
-        } else {
-            setPlaybackCursor(songBeat);
-        }
-    };
     const float cursorX=xOf(cursorBeat);
     const float anchorX = xOf(rangeHere && !(previewHere && rollPreview_->wholePattern) ? rollTimeRange_->start
         : patternCursorHere ? patternAnchor
@@ -2018,7 +2327,22 @@ void AppShell::rollEditor(Rect area) {
     const Rect keyHeader{area.x,area.y,keyboard,ruler};
     dl.fill(keyHeader,t.panelDark);
     std::array<std::string,3> heldKeys;
-    for (const int key : soundingKeys) {
+    if(tuningKeys) {
+        const auto *marker=keyboardMarkerAt(keyBeat);
+        const auto &current=marker?marker->scaleGrid->scale:keyboardBase?keyboardBase->scale:scale;
+        const auto tuningName=current.mode=="edo"?std::to_string(keyRows->count())+" EDO":current.name;
+        const auto tuningHeader=navigationRow.takeLeft(keyboard);
+        dl.fill(tuningHeader,t.panelDark);
+        g().label(tuningHeader.cutLeft(3).cutRight(3),tuningName,t.accent,t.smallFont);
+        if(!tuningName.empty() && g().hoverable(tuningHeader))g().tooltip(tuningName);
+        for(int i:soundingRows) {
+            const auto &row=keyRows->row(i);
+            const auto below=projectY(row.lower,keyAxis),above=projectY(row.upper,keyAxis);
+            auto &names=heldKeys[below<=keys.y?0:above>=keys.bottom()?2:1];
+            if(!names.empty())names+=' ';
+            names+=row.name;
+        }
+    } else for (const int key : soundingKeys) {
         const double pitch=double(key);
         auto &names=heldKeys[pitch-.5>=highMidi_?0:pitch+.5<=lowMidi_?2:1];
         if(!names.empty())names+=' ';
@@ -2051,14 +2375,20 @@ void AppShell::rollEditor(Rect area) {
     const auto [markerHit, markerCaptured]=rulerMarkers(rulerRect,marks,true,firstBeat_,beatWidth_,snapBeat);
     dl.triangle({anchorX - 6, rulerRect.bottom() - 10}, {anchorX + 6, rulerRect.bottom() - 10}, {anchorX, rulerRect.bottom() - 2}, t.playhead);
     dl.popClip();
+    if(keyRows && (keyRows->warning() || (tuningKeys && keyRows->layoutWarning()))) {
+        std::string message;
+        if(keyRows->warning())message=std::string(L(keyRows->warning()))+" "+L("Showing scale degrees.");
+        if(tuningKeys && keyRows->layoutWarning())message+=" "+std::string(L(keyRows->layoutWarning()));
+        const Rect warning{grid.x+4,grid.y+2,std::min(grid.w-4,g().font().measure(message,t.smallFont)+12),18};
+        dl.fill(warning,t.panelDark);
+        dl.textIn(g().font(),warning.cutLeft(4),message,t.yellow,t.smallFont);
+        if(g().hoverable(warning))g().tooltip(message);
+    }
     {
         const auto press = g().behavior(g().id("roll-ruler"), rulerRect,
-                                        !markerCaptured && !zoomDragging && !rangeHandleDoubleClick);
+                                        !markerCaptured && !zoomDragging && !rangeClearedByDoubleClick);
         const double at=std::clamp(snapBeat(firstBeat_+(mouse.x-grid.x)/beatWidth_),0.,1000000.);
         bool markerClick=false;
-        const bool onLoopCursor = rangeHere && (std::abs(mouse.x - anchorX) <= 7 || std::abs(mouse.x - cursorX) <= 7);
-        const bool clearOnDoubleClick = press.doubleClicked && canClearRange && onLoopCursor;
-        if (clearOnDoubleClick) clearRollRange();
         if(press.hovered)g().hint(L(markerHit.empty()?"Shift+drag selects a loop range. Middle-drag zooms time.":"Drag the marker to move it. Right-click to edit it."));
         if(!recordingOwnsTimeline() && press.hovered && (g().pressed(1) || (press.pressed && rangeModifier))){
             rollRangeButton_=g().pressed(1)?1:0;
@@ -2082,11 +2412,11 @@ void AppShell::rollEditor(Rect area) {
                 }
                 rollRangeButton_=-1;
             }
-        }else if(press.pressed && !rangeModifier && !clearOnDoubleClick && !recordingOwnsTimeline()) {
+        }else if(press.pressed && !rangeModifier && !recordingOwnsTimeline()) {
             g().setActive(rulerSeekId);
             const auto x=std::clamp(g().leftPressPosition().x,grid.x,grid.right());
             const auto start=std::clamp(snapBeat(firstBeat_+(x-grid.x)/beatWidth_),0.,1000000.);
-            try {seekRoll(start,std::max(0.,start-toSource));} catch(const std::exception &e) {status_ = e.what();}
+            try {seekRollPlayback(start,std::max(0.,start-toSource));} catch(const std::exception &e) {status_ = e.what();}
         }
         const auto cursorDrag = g().behavior(rulerSeekId, rulerRect, false);
         if (draggingCursor && cursorDrag.held && (cursorScrolled || g().mouseDelta().x != 0)) {
@@ -2094,7 +2424,7 @@ void AppShell::rollEditor(Rect area) {
             const double localBeat = std::clamp(snapBeat(firstBeat_ + (dragX - grid.x) / beatWidth_), 0., cursorLimit);
             const double songBeat = std::max(0., localBeat - toSource);
             if (patternCursorHere ? localBeat != patternAnchor : songBeat != playbackAnchor_.value_or(seekBeat_)) {
-                try {seekRoll(localBeat, songBeat);} catch(const std::exception &e) {status_ = e.what();}
+                try {seekRollPlayback(localBeat, songBeat);} catch(const std::exception &e) {status_ = e.what();}
             }
         }
         rulerMarkerMenu(rulerRect,Beat::fromDouble(markerClick?rollRangeAnchor_:at),true,markerHit,markerClick);
@@ -2117,8 +2447,8 @@ void AppShell::rollEditor(Rect area) {
     const auto &kind = document_.channels[channelIndex_].kind;
     const bool panSupported = canEditNotePan(channelIndex_);
     const bool curveSupported = !volumeLane || kind == "sf2" || kind == "sampler" || kind == "additive" || kind == "raster";
-    auto curveValue = [&](const Note &note, double beat) {
-        return volumeLane ? noteExpressionCurveAt(note.volumeCurve, beat, 1.) : notePitchCurveAt(note, beat);
+    auto curveValue = [&](const Note &note,double beat,NoteSlideEntry entry) {
+        return volumeLane?noteExpressionCurveAt(note.volumeCurve,beat,entry.volume):notePitchCurveAt(note,beat,entry.bend);
     };
     auto normalized = [&](double value) {
         return volumeLane ? value : std::clamp(.5 + value / (2 * pitchRange), 0., 1.);
@@ -2133,7 +2463,6 @@ void AppShell::rollEditor(Rect area) {
         return noteSelection_.empty()?note.id==selected_:noteSelection_.contains(note.id);
     };
     const auto noSlide = notes.size();
-    const auto slideDestinations = showSlides ? noteSlideDestinations(pattern, false) : std::vector<std::size_t>{};
     std::vector<std::size_t> slideHeads(slideDestinations.size(), noSlide);
     std::vector<std::pair<std::size_t, double>> slideSpans;
     std::unordered_set<std::size_t> selectedSlideHeads;
@@ -2229,9 +2558,10 @@ void AppShell::rollEditor(Rect area) {
             const double start = note.start.value(), length = curveLength(index);
             const double localBeat = firstBeat_ + (double(mouse.x) - grid.x) / beatWidth_ - start;
             const Rgba color = displayNoteColor(note, t.accent);
+            const auto entry=slideEntry(index);
             const auto point=[&](double at,double value){return gui::Vec2{xOf(start+at),lane.bottom()-5-float(normalized(value))*(lane.h-10)};};
             if (localBeat >= 0 && localBeat <= length) {
-                const float levelY = point(localBeat, curveValue(note, localBeat)).y;
+                const float levelY=point(localBeat,curveValue(note,localBeat,entry)).y;
                 if (volumeLane && hasLaneSelection && slideHead(index) == noSlide) hitVolumeTail(index, levelY);
                 const double distance = std::abs(levelY - mouse.y);
                 if (distance < closestCurve || (distance == closestCurve && note.id == selected_)) {
@@ -2239,7 +2569,7 @@ void AppShell::rollEditor(Rect area) {
                     curveHit = index;
                 }
             }
-            auto from=point(0,curveValue(note, 0));
+            auto from=point(0,curveValue(note,0.,entry));
             if (selected)
                 dl.fill({xOf(start),lane.y,xOf(start+length)-xOf(start),lane.h},withAlpha(color,.12f));
             bool step=false;
@@ -2260,7 +2590,7 @@ void AppShell::rollEditor(Rect area) {
                 }
                 return true;
             });
-            const auto end=point(length,curveValue(note, length));
+            const auto end=point(length,curveValue(note,length,entry));
             if(step){const gui::Vec2 corner{end.x,from.y};dl.line(from,corner,color,2);dl.line(corner,end,color,2);}
             else dl.line(from,end,color,2);
         }
@@ -2274,7 +2604,8 @@ void AppShell::rollEditor(Rect area) {
             const float left = xOf(start), right = xOf(end);
             if (right < lane.x || left > lane.right()) continue;
             anyCurve = true;
-            const double from = normalized(curveValue(note, length)), to = normalized(curveValue(notes[target], 0.));
+            const double from=normalized(curveValue(note,length,slideEntry(index)));
+            const double to=normalized(curveValue(notes[target],0.,slideEntry(target)));
             const auto displayY = [&](double value) { return lane.bottom() - 5 - float(value) * (lane.h - 10); };
             const auto color = displayNoteColor(note, t.accent);
             const auto shape = volumeLane ? AutomationShape::Linear : note.slide->shape;
@@ -2374,7 +2705,7 @@ void AppShell::rollEditor(Rect area) {
         double value = curveLane ? fractionAt(mouse.y) : velocityAt(mouse.y);
         if (levelSweep) {
             const auto &note = notes[*sweepHit];
-            value = curveLane ? normalized(knotHit ? knotHit->value : curveValue(note, beat - note.start.value()))
+            value = curveLane ? normalized(knotHit?knotHit->value:curveValue(note,beat-note.start.value(),slideEntry(*sweepHit)))
                               : levelOf(note);
         }
         rollVelocityRamp_ = RollVelocityRamp{pattern.id, channelId, beat, value, {}, levelSweep ? 0 : 1, rollControlLane_};
@@ -2422,6 +2753,7 @@ void AppShell::rollEditor(Rect area) {
                     const auto high = Beat::fromDouble(std::clamp(last - start, 0., length));
                     if (low == high) continue;
                     const auto &prior = original[index];
+                    const auto entry=slideEntry(index);
                     visitNoteCurve(note, curveType, [&](auto &curve) {
                         std::erase_if(curve, [&](const auto &point) {return point.at.value() >= low.value() && point.at.value() <= high.value();});
                         return true;
@@ -2430,10 +2762,10 @@ void AppShell::rollEditor(Rect area) {
                     const auto before = Beat::fromDouble(std::max(0., low.value() - guardDistance));
                     const auto after = Beat::fromDouble(std::min(length, high.value() + guardDistance));
                     const bool inserted =
-                        (before == low || insertNoteCurvePoint(note, curveType, before, curveValue(prior, before.value()))) &&
+                        (before == low || insertNoteCurvePoint(note, curveType, before, curveValue(prior,before.value(),entry))) &&
                         insertNoteCurvePoint(note, curveType, low, curveLevel(at(start + low.value()))) &&
                         insertNoteCurvePoint(note, curveType, high, curveLevel(at(start + high.value()))) &&
-                        (after == high || insertNoteCurvePoint(note, curveType, after, curveValue(prior, after.value())));
+                        (after == high || insertNoteCurvePoint(note, curveType, after, curveValue(prior,after.value(),entry)));
                     if (!inserted) {
                         if (volumeLane) note.volumeCurve = prior.volumeCurve;
                         else note.pitchCurve = prior.pitchCurve;
@@ -2566,7 +2898,7 @@ void AppShell::rollEditor(Rect area) {
                 volumeLane && canEditCurve &&
                 (g().down(0) || laneButton.released)) {
                 const auto &original = before->notes[drag.index];
-                const double initial = curveValue(original, 0.);
+                const double initial=curveValue(original,0.,slideEntry(drag.index));
                 const float levelY = velocityY(initial) - 1.f;
                 const float pressY = g().pressPosition().y;
                 const float anchor = std::abs(pressY - levelY) <= 6.f ? pressY : levelY;
@@ -2617,7 +2949,12 @@ void AppShell::rollEditor(Rect area) {
     }
 
     // Keyboard audition.
-    if(keyButton.pressed)auditionKey(keyAt(mouse.y));
+    if(tuningKeys && (keyButton.pressed || keyButton.held)) {
+        const double hz=frequencyAt(mouse.y,keyAxis);
+        const auto &row=keyRows->at(hz);
+        if(hz>=row.lower && hz<=row.upper)auditionNote(row.frequency);
+        else if(keyboardId_)keyboardOff();
+    } else if(keyButton.pressed)auditionKey(keyAt(mouse.y));
     else if(keyButton.held && activeKey_ >= 0 && keyAt(mouse.y) != activeKey_)auditionKey(keyAt(mouse.y));
     if(keyboardId_ && typingPianoKey_ == Key::None && !keyButton.held && !g().down(0) && !rollRightAudition_)keyboardOff();
 
@@ -2918,6 +3255,8 @@ void AppShell::rollEditor(Rect area) {
         copy.midiCaptureId.clear();
         copy.midiKeyRelease.reset();
         copy.slide.reset();
+        copy.diagramParent.clear();
+        copy.diagramInterval.reset();
         return copy;
     };
     const auto setDrawnPitch=[&](Note &note,double hz) {
@@ -3018,15 +3357,24 @@ void AppShell::rollEditor(Rect area) {
             for(const auto original:copies) {
                 auto copy=detachedCopy(notes[original]);
                 copy.slide = notes[original].slide;
+                copy.diagramParent=notes[original].diagramParent;
+                copy.diagramInterval=notes[original].diagramInterval;
                 ids.emplace(notes[original].id, copy.id);
                 rollCloneSources_.emplace(copy.id,original);
                 noteSelection_.insert(copy.id);
                 if(original==grabbed)hit=int(notes.size());
                 notes.push_back(std::move(copy));
             }
-            for (auto i = firstCopy; i < notes.size(); ++i) if (auto &slide = notes[i].slide) {
-                const auto target = ids.find(slide->target);
-                slide->target = target == ids.end() ? std::string{} : target->second;
+            for (auto i = firstCopy; i < notes.size(); ++i) {
+                if(auto &slide=notes[i].slide) {
+                    const auto target=ids.find(slide->target);
+                    slide->target=target==ids.end()?std::string{}:target->second;
+                }
+                if(!notes[i].diagramParent.empty()) {
+                    const auto parent=ids.find(notes[i].diagramParent);
+                    notes[i].diagramParent=parent==ids.end()?std::string{}:parent->second;
+                    if(notes[i].diagramParent.empty())notes[i].diagramInterval.reset();
+                }
             }
         }
         if(hit < 0) {
@@ -3046,7 +3394,6 @@ void AppShell::rollEditor(Rect area) {
         dragHz_ = n.pitch.hz(document_.referenceHz);
         dragPitchRatio_ = dragPitchAnchorRatio_ = 1;
         rollPitchLocked_ = false;
-        rollIgnoreInitialShift_ = shiftAtPress;
         dragX_ = mouse.x;
         dragY_ = pitchMouseY;
         dragPitchViewOffset_=0;
@@ -3058,8 +3405,7 @@ void AppShell::rollEditor(Rect area) {
         g().requestRedraw();
         if(!n.muted)auditionNote(dragHz_);
     }
-    if (!g().shift()) rollIgnoreInitialShift_ = false;
-    const bool lockPitch = dragging_ && !resizing_ && !painting_ && g().shift() && !rollIgnoreInitialShift_;
+    const bool lockPitch = dragging_ && !resizing_ && !painting_ && g().shift();
     if (dragging_ && rollPitchLocked_ && !lockPitch) {
         dragY_ = pitchMouseY;
         dragPitchViewOffset_=0;
@@ -3105,7 +3451,15 @@ void AppShell::rollEditor(Rect area) {
                              destination) / dragHz_
                     : dragPitchAnchorRatio_;
             }
-            const double ratio=dragPitchRatio_;
+            double minRatio=0.,maxRatio=std::numeric_limits<double>::infinity();
+            for(const auto &[id,source]:sources){
+                const double hz=source->pitch.hz(document_.referenceHz);
+                // Keep chord intervals during a group drag. Existing pitches
+                // outside the range may move inward from their original position.
+                minRatio=std::max(minRatio,std::min(1.,lowestPitch/hz));
+                maxRatio=std::min(maxRatio,std::max(1.,highestPitch/hz));
+            }
+            const double ratio=std::clamp(dragPitchRatio_,minRatio,maxRatio);
             for(auto &note : notes) {
                 if(note.channelId != channelId || !noteSelection_.contains(note.id))continue;
                 const auto found = sources.find(note.id);
@@ -3118,13 +3472,17 @@ void AppShell::rollEditor(Rect area) {
                 else {
                     note.start = Beat::fromDouble(std::max(0., start + moved));
                     if(ratio!=1.) {
-                        note.pitch.value = note.pitch.binding == PitchBinding::AbsoluteHz ? hz * ratio : std::log2(hz * ratio / document_.referenceHz);
+                        const double target=verticalMove && !lockPitch
+                            ? snapHz(hz*ratio,note.start.value())
+                            : hz*ratio;
+                        note.pitch.value = note.pitch.binding == PitchBinding::AbsoluteHz ? target : std::log2(target / document_.referenceHz);
                         note.pitch.exactRatio.reset();
                     } else if(source)note.pitch = source->pitch;
                     else note.pitch.value = note.pitch.binding == PitchBinding::AbsoluteHz ? hz : std::log2(hz / document_.referenceHz);
                 }
             }
-            if(!resizing_ && !selectedNote()->muted)auditionNote(dragHz_*ratio);
+            if(!resizing_ && !selectedNote()->muted)
+                auditionNote(selectedNote()->pitch.hz(document_.referenceHz));
         }
     }
     if(dragging_ && !g().down(0))finishRollNoteDrag();
@@ -3142,7 +3500,7 @@ void AppShell::rollEditor(Rect area) {
             } else if (curveLane) {
                 const auto time = laneButton.hovered && knotHit && knotHit->note == *target ? knotHit->at
                     : Beat::fromDouble(std::clamp(laneBeat(mouse.x) - note.start.value(), 0., note.duration.value()));
-                const double value = curveLevel(std::clamp(normalized(curveValue(note, time.value())) + delta, 0., 1.));
+                const double value=curveLevel(std::clamp(normalized(curveValue(note,time.value(),slideEntry(*target)))+delta,0.,1.));
                 applyToCoincidentNotes(*target, [&](Note &member) {
                     if (time.value() <= member.duration.value()) insertNoteCurvePoint(member, curveType, time, value);
                 });
@@ -3234,12 +3592,6 @@ void AppShell::rollEditor(Rect area) {
         for(auto &note:notes)if(note.channelId==channelId && selection.contains(note.id))
             note.muted=muteSelected;
     }
-    const bool zoomIn=g().key(Key::PageUp);
-    if(zoomIn || g().key(Key::PageDown)){
-        const auto center=firstBeat_+width*.5f/beatWidth_;
-        beatWidth_=std::clamp(beatWidth_*(zoomIn?1.25f:.8f),rollMinBeatWidth,rollMaxBeatWidth);
-        firstBeat_=std::max(0.f,center-width*.5f/beatWidth_);
-    }
     if(g().key(Key::D, gui::ModCtrl, false))duplicateSelectedNotes();
     const int timeDirection = int(g().key(Key::Right, gui::ModShift)) - int(g().key(Key::Left, gui::ModShift));
     int direction = 0;
@@ -3281,7 +3633,8 @@ void AppShell::rollEditor(Rect area) {
                     ++count;
                 }
             }
-            if(tuningStep && document_.pitchSnap && !g().alt()){
+            if(direction && cents==100 && document_.pitchSnap && !g().alt() &&
+               (tuningStep || !snapMarkers.empty() || !usesDefaultPitchSnapTuning(document_,pitchGrid))){
                 auto adjacent=[&](double hz, double beat) {
                     const auto *grid = snapGridAt(beat);
                     const auto &activeScale=grid?grid->scale:document_.tuning;
@@ -3304,7 +3657,8 @@ void AppShell::rollEditor(Rect area) {
                 };
                 for(auto &note:target.notes)if(note.channelId==channelId && selection.contains(note.id)){
                     const auto hz=note.pitch.hz(document_.referenceHz);
-                    const auto destination=adjacent(hz,note.start.value());
+                    const auto destination=std::clamp(adjacent(hz,note.start.value()),
+                        std::min(hz,lowestPitch),std::max(hz,highestPitch));
                     if(hz==destination)continue;
                     note.pitch.value=note.pitch.binding==PitchBinding::AbsoluteHz?destination:std::log2(destination/document_.referenceHz);
                     note.pitch.exactRatio.reset();
@@ -3315,18 +3669,47 @@ void AppShell::rollEditor(Rect area) {
             if(count)document_.patterns[patternIndex_] = std::move(target);
         } catch(const std::exception &e) {status_ = e.what();}
     }
+    rollNavigationShortcuts(width);
+    pianoToolsShortcuts();
+    rollSelectionShortcuts(snapBeat(firstBeat_ + (mouse.x - grid.x) / beatWidth_),cursorBeat);
+}
+
+void AppShell::seekRollPlayback(double localBeat,double songBeat) {
+    if(recordingOwnsTimeline())return;
+    const auto &pattern=document_.patterns[patternIndex_];
+    if(!pattern.arrangementOnly)patternPlaybackCursor_=PatternPlaybackCursor{pattern.id,localBeat};
+    if(patternTransport_ && !pattern.arrangementOnly) {
+        if(rollPreview_)stop();
+    } else {
+        setPlaybackCursor(songBeat);
+    }
+}
+
+void AppShell::rollNavigationShortcuts(float gridWidth) {
+    const auto &pattern=document_.patterns[patternIndex_];
+    const bool patternCursorHere=patternTransport_ && !pattern.arrangementOnly;
+    const bool zoomIn=g().key(Key::PageUp);
+    if(zoomIn || g().key(Key::PageDown)){
+        const auto center=firstBeat_+gridWidth*.5f/beatWidth_;
+        beatWidth_=std::clamp(beatWidth_*(zoomIn?1.25f:.8f),rollMinBeatWidth,rollMaxBeatWidth);
+        firstBeat_=std::max(0.f,center-gridWidth*.5f/beatWidth_);
+    }
     if(g().key(Key::Home, gui::ModNone, false)) {
-        try {seekRoll(0., 0.);firstBeat_ = 0;} catch(const std::exception &e) {status_ = e.what();}
+        try {seekRollPlayback(0., 0.);firstBeat_ = 0;} catch(const std::exception &e) {status_ = e.what();}
     }
     if(g().key(Key::End, gui::ModNone, false)) {
         double end = 8;
         for(const auto &clip : document_.clips)end = std::max(end, clip.start.value() + clip.length.value());
         stop();
         if (patternCursorHere) end = patternPlaybackLength(document_, pattern);
-        seekRoll(end, end);
-        firstBeat_ = float(std::max(0., end - width / beatWidth_ * .8));
+        seekRollPlayback(end, end);
+        firstBeat_ = float(std::max(0., end - gridWidth / beatWidth_ * .8));
     }
-    pianoToolsShortcuts();
+}
+
+void AppShell::rollSelectionShortcuts(double pointerBeat,double cursorBeat) {
+    auto &notes=document_.patterns[patternIndex_].notes;
+    const auto &channelId=document_.channels[channelIndex_].id;
     if(g().key(Key::A, gui::ModCtrl, false)) {
         noteSelection_.clear();
         for(const auto &note : notes)
@@ -3360,7 +3743,7 @@ void AppShell::rollEditor(Rect area) {
     if((paste || pasteAtCursor) && !noteClipboard_.empty()) {
         try {
             auto next = document_;
-            const auto at = pasteAtCursor ? std::max(0.,cursorBeat) : snapBeat(firstBeat_ + (mouse.x - grid.x) / beatWidth_);
+            const auto at = pasteAtCursor ? std::max(0.,cursorBeat) : pointerBeat;
             const auto ids = pasteNotes(next.patterns[patternIndex_], noteClipboard_, channelId, Beat::fromDouble(at));
             validate(next);
             if(!ids.empty()) {
@@ -3374,7 +3757,7 @@ void AppShell::rollEditor(Rect area) {
     // The browser is part of the workspace layer, so hovering it does not
     // change which floating window is frontmost.
     const bool overBrowser=browserVisible_ && !g().layerHovered() &&
-        Rect{0,workspace_.y,browserWidth_,workspace_.h}.contains(mouse);
+        Rect{0,workspace_.y,browserWidth_,workspace_.h}.contains(g().mouse());
     const bool canDelete = !overBrowser && !recordingOwnsTimeline() && !exportFuture_.valid();
     const bool deleteKey = canDelete && g().key(Key::Delete, gui::ModNone, false);
     if (deleteKey || (canDelete && g().key(Key::Backspace))) {
@@ -3440,16 +3823,25 @@ void AppShell::inspector(Form &f) {
     g().dl().roundFill(pitchCard, 5, t.panelAlt);
     g().dl().roundStroke(pitchCard, 5, t.border);
     auto pitch = describePitch(hz, document_.referenceHz, flatNames_);
-    if (!frequencyView()) {
-        const auto &pattern=document_.patterns[patternIndex_];
-        const auto markers=rollMarkers(document_,pattern.id,n->channelId,clipSelection_,playbackBeat());
-        const auto active=std::find_if(markers.rbegin(),markers.rend(),[&](const Marker &marker) {
+    const auto &pattern=document_.patterns[patternIndex_];
+    const auto markers=rollKeyboardMarkers(pattern,n->channelId);
+    const auto *keyboardMarker=rollPitchSnapMarkerAt(markers,n->start.value());
+    const auto *baseGrid=rollKeyboardBase(pattern);
+    if(tunedNoteNotation(tuningKeyboardFor(baseGrid,keyboardMarker))) {
+        auto &rows=keyboardRowsFor(baseGrid,keyboardMarker);
+        pitch.name=rows.label(hz);
+    } else if (!frequencyView()) {
+        if(rollKeyboard_.bothNames)pitch.name=parallelReferenceName(pitch,hz,document_.referenceHz,flatNames_);
+        const auto appearanceMarkers=rollMarkers(document_,pattern.id,n->channelId,clipSelection_,playbackBeat());
+        const auto active=std::find_if(appearanceMarkers.rbegin(),appearanceMarkers.rend(),[&](const Marker &marker) {
             return marker.type=="scale" && marker.scaleGrid && marker.at.value()<=n->start.value()+1e-8;
         });
-        if (active!=markers.rend() && hasScaleAppearance(active->appearance)) {
+        if (active!=appearanceMarkers.rend() && hasScaleAppearance(active->appearance)) {
             const auto visual=appearanceVisual(*active,document_.referenceHz,flatNames_);
             if (const auto label=appearanceLabel(*active,visual,hz,document_.referenceHz);label && !label->name.empty())
                 pitch.name=label->name;
+            else if (auto named = replacePitchOctaveLabel(active->appearance, pitch.name))
+                pitch.name=std::move(*named);
         }
     }
     const Rect pitchText = pitchCard.shrink(12, 4);

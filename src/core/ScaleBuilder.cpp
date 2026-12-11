@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/ScaleBuilder.h"
+#include "core/JustScaleGenerator.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -45,6 +46,21 @@ constexpr Field sv3Fields[]={{"Step word (L, M, s)","LsMLsMs"},{"Large step size
 constexpr Field fokkerFields[]={{"Scale size","7"},
     {"MOS factors (large count:large size:small size:brightness)","4:2:1:0 5:2:1:0"},{"Equave","2/1"}};
 
+constexpr Field regularFields[]={{"Regular temperament preset","quarter-comma"},
+    {"Fifth generator (cents)",""},{"Ascending fifths","8"},{"Descending fifths","3"},
+    {"Third generator (cents)",""},{"Ascending thirds","0"},{"Descending thirds","0"}};
+static_assert(std::size(regularFields)==regular::FieldCount);
+
+// Meantone fractions use the syntonic comma. The 7-limit POTE sizes come
+// from xenharmonic-devs/temperaments 0.5.3: fromCommas(..., "2.3.5.7").tune(ratio).
+constexpr regular::Preset regularPresets[]{
+    {"quarter-comma","1/4-comma Meantone","81/80",2,5,1./4.,0.,0.,"8","3","0","0"},
+    {"third-comma","1/3-comma Meantone","81/80",2,5,1./3.,0.,0.,"8","3","0","0"},
+    {"two-sevenths-comma","2/7-comma Meantone","81/80",2,5,2./7.,0.,0.,"8","3","0","0"},
+    {"septimal-meantone","Septimal meantone","81/80, 126/125",2,7,0.,696.494895383293,0.,"10","3","0","0"},
+    {"marvel","Marvel","225/224",3,7,0.,700.407487483167,383.637647719012,"2","1","2","1"}
+};
+
 constexpr ScaleBuilderSpec specs[]{
     {"Equal temperament",equalFields},{"Rank-2 temperament",rankFields},
     {"Harmonic series segment",seriesFields},{"Subharmonic series segment",seriesFields},
@@ -53,8 +69,9 @@ constexpr ScaleBuilderSpec specs[]{
     {"Euler-Fokker genus",eulerFields},{"Parallelotope / Lattice",latticeFields},
     {"Generator sequence",sequenceFields},{"Concordance shell",shellFields},
     {"Strict Variety 3",sv3Fields},{"Fokker block",fokkerFields},
+    {"Regular temperament",regularFields},{"Custom JI generator",ji::fields},
 };
-enum Method {Equal,Rank,Harmonics,Subharmonics,Chord,Steps,Cps,Mos,Historical,Euler,Lattice,Sequence,Shell,Sv3,Fokker};
+enum Method {Equal,Rank,Harmonics,Subharmonics,Chord,Steps,Cps,Mos,Historical,Euler,Lattice,Sequence,Shell,Sv3,Fokker,Regular};
 
 [[noreturn]] void invalid(const char *message) {throw std::invalid_argument(message);}
 void checkSize(std::size_t size) {
@@ -399,6 +416,21 @@ std::vector<Interval> concordance(int low,int high,int divisions,double toleranc
     return result;
 }
 
+std::vector<Interval> regularScale(std::span<const std::string> values) {
+    const auto *preset=regular::findPreset(values[regular::PresetId]);
+    if(!preset)invalid("Unknown regular temperament preset.");
+    const auto tuning=regular::tuning(*preset,values);
+    const auto octave=ratio(2,1);
+    const auto fifth=cents(tuning.fifthCents);
+    // Reuse the C++ counterparts of Scale Workshop's rank2 and parallelotope.
+    if(preset->rank==2)
+        return ranked(fifth,integer(values[regular::FifthsUp],0,degreeLimit),
+                      integer(values[regular::FifthsDown],0,degreeLimit),octave,1);
+    return lattice({fifth,cents(tuning.thirdCents)},
+                   {values[regular::FifthsUp],values[regular::ThirdsUp]},
+                   {values[regular::FifthsDown],values[regular::ThirdsDown]},octave);
+}
+
 std::vector<Interval> generate(Method method,std::span<const std::string> value) {
     switch(method){
     case Equal:{
@@ -416,6 +448,7 @@ std::vector<Interval> generate(Method method,std::span<const std::string> value)
         notes.push_back(period);
         return notes;
     }
+    case Regular:return regularScale(value);
     case Rank:return ranked(checkedInterval(value[0]),integer(value[1],0,degreeLimit),integer(value[2],0,degreeLimit),
                             equave(value[3]),integer(value[4],1,degreeLimit));
     case Harmonics:
@@ -538,17 +571,58 @@ std::vector<Interval> generate(Method method,std::span<const std::string> value)
 }
 } // namespace
 
+namespace regular {
+std::span<const Preset> presets() {return regularPresets;}
+
+const Preset *findPreset(std::string_view id) {
+    const auto choices=presets();
+    const auto found=std::ranges::find(choices,id,&Preset::id);
+    return found==choices.end()?nullptr:&*found;
+}
+
+std::vector<std::string> defaultInputs(const Preset &preset) {
+    return {std::string(preset.id),{},std::string(preset.fifthsUp),std::string(preset.fifthsDown),
+            {},std::string(preset.thirdsUp),std::string(preset.thirdsDown)};
+}
+
+Tuning tuning(const Preset &preset,std::span<const std::string> values) {
+    if(values.size()!=FieldCount)invalid("Invalid scale builder parameters.");
+    constexpr double octave=1200.;
+    const auto octaveReduce=[](double cents) {
+        const double reduced=std::fmod(cents,octave);
+        return reduced<0.?reduced+octave:reduced;
+    };
+    const auto generator=[&](Field field,double fallback) {
+        if(trim(values[field]).empty())return fallback;
+        const double cents=parseNumber<double>(values[field]);
+        if(cents<=0. || cents>=octave)invalid("Generator size must be between 0 and 1200 cents.");
+        return cents;
+    };
+    const double defaultFifth=preset.commaFraction==0.?preset.fifthCents:
+        ratio(3,2).cents-preset.commaFraction*ratio(81,80).cents;
+    const double fifth=generator(Fifth,defaultFifth);
+    const double third=preset.rank==3?generator(Third,preset.thirdCents):octaveReduce(4*fifth);
+    // The 7/4 image is ten fifths in septimal meantone. In Marvel it
+    // is two mapped major sevenths (fifth + third), minus one octave.
+    std::optional<double> seventh;
+    if(preset.primeLimit>=7)seventh=octaveReduce(preset.rank==3?2*(fifth+third):10*fifth);
+    return {fifth,third,seventh};
+}
+} // namespace regular
+
 std::span<const ScaleBuilderSpec> scaleBuilderSpecs() {return specs;}
 
-PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> values) {
+PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> values,double referenceHz) {
     if(method>=std::size(specs) || values.size()!=specs[method].fields.size())invalid("Invalid scale builder parameters.");
     for(const auto &value:values)if(value.size()>65536)invalid("Scale builder input is too large.");
+    if(specs[method].name=="Custom JI generator")return generateJustScale(values,referenceHz);
     const auto notes=generate(Method(method),values);
     if(notes.empty())invalid("No scale degrees were generated.");
 
     PatternPitchGrid result;
     const auto &spec=specs[method];
-    result.scale.name=std::string(spec.name);
+    result.scale.name=method==Regular?std::string(regular::findPreset(values[regular::PresetId])->name)
+                                     :std::string(spec.name);
     if(method==Equal && std::abs(notes.back().cents-1200.)<=epsilon && trim(values[2]).empty()){
         result.edo=int(notes.size());
         result.scale.name=std::to_string(result.edo)+"-EDO";

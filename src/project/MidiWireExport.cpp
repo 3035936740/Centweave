@@ -42,8 +42,8 @@ struct Profile {double low=0,high=0;unsigned key=0;};
 double pitch(double hz){if(!std::isfinite(hz) || hz<=0)throw std::runtime_error("Invalid MIDI export frequency");return 69+12*std::log2(hz/440);}
 }
 std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,MidiExportReport &report,
-    const std::atomic<bool> *cancel,std::set<std::string> *requiredPreRoll){
-    if(auto projected=projectClipPlayback(d))return compileMidiWireTracks(*projected,p,report,cancel,requiredPreRoll);
+    const std::atomic<bool> *cancel,std::set<std::string> *requiredPreRoll,std::atomic<float> *progress){
+    if(auto projected=projectClipPlayback(d))return compileMidiWireTracks(*projected,p,report,cancel,requiredPreRoll,progress);
     if(!p.pluginSysEx || !p.pluginSysEx->wireExport || !p.pluginSysEx->document || *p.pluginSysEx->document!=d)
         throw std::runtime_error("MIDI source export plan mismatch");
     auto check=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");};check();
@@ -61,7 +61,7 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
         if(ports.size()>=256)throw std::runtime_error("Source-preserving MIDI export exceeds 256 isolated ports");
         const auto origin=origins.find(e.address.context);if(origin==origins.end())throw std::runtime_error("MIDI source Clip context missing");
         const auto index=ports.size();destinations.emplace(scope,index);ports.emplace_back();auto &port=ports.back();port.clip=origin->second.first;port.cycle=origin->second.second;
-        const auto name="Centweave source port "+std::to_string(index+1)+": "+d.channels[e.channel].name;
+        const auto &name=d.channels[e.channel].name;
         port.bytes.insert(port.bytes.end(),{0,0xff,0x03});vlq(port.bytes,std::uint32_t(name.size()));port.bytes.insert(port.bytes.end(),name.begin(),name.end());
         port.bytes.insert(port.bytes.end(),{0,0xff,0x21,1,static_cast<unsigned char>(index)});
     }
@@ -216,7 +216,9 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
     };
     report.notes=profiles.size();
     std::uint64_t preparedFrame=UINT64_MAX;
-    for(std::size_t dispatch=0;dispatch<p.pluginDispatch.size();++dispatch){const auto &ref=p.pluginDispatch[dispatch];check();time=tick(ref.frame);
+    for(std::size_t dispatch=0;dispatch<p.pluginDispatch.size();++dispatch){
+        if((dispatch&1023u)==0)advanceMidiExport(progress,.45f+.43f*float(dispatch)/float(p.pluginDispatch.size()));
+        const auto &ref=p.pluginDispatch[dispatch];check();time=tick(ref.frame);
         if(preparedFrame!=ref.frame){preparedFrame=ref.frame;sameFramePitch.clear();sameFrameExpression.clear();
             for(auto i=dispatch;i<p.pluginDispatch.size() && p.pluginDispatch[i].frame==ref.frame;++i){const auto &r=p.pluginDispatch[i];if(r.midi || r.sysEx)continue;const auto &e=p.events.at(r.index);
                 if(e.pitch)sameFramePitch[e.id]=e.hz;

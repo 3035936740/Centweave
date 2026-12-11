@@ -78,6 +78,7 @@ class RemoteInstrument final:public IInstrument {
     std::atomic<bool> error_{false},feedbackLost_{false};
     bool failed_=false,offline_=false,processedAudio_=false;
     bool legacyVst2_=false;
+    bool legacySerumEditor_=false;
     bool preparing_=false,replayAhead_=false;std::stop_token preparationCancel_;
     enum class Failure {None,Processing,Events,Exit,Timeout,Transport,Plugin,Deadline,Block,Drain};
     std::atomic<Failure> failure_{Failure::None};
@@ -189,7 +190,9 @@ public:
                      std::uint32_t bridgeFrames,const std::string &state,PluginWorkerAudioClient::Standby *standby,
                      PluginRenderStandby *renderStandby)
         :client_(exe,plugin,rate,index,5000,state,standby),pipeline_(client_,bridgeFrames,renderStandby),rate_(rate),
-         legacyVst2_(pluginFileKind(plugin)=="vst2"){
+         legacyVst2_(pluginFileKind(plugin)=="vst2"),
+         legacySerumEditor_(pluginWorkerExecutableFor(exe,plugin).filename()=="CentweaveVST2-x86.exe" &&
+                            plugin.stem()=="Serum"){
         adoptMidiMap();
         for(std::size_t bus=0;bus<=client_.outputBusInfo().size();++bus)
             offlineDelays_[bus].prepare(pipeline_.latencyFrames());
@@ -253,6 +256,18 @@ public:
     void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {client_.setEditorAppearance(appearance);}
     PluginPresetAction takePresetMenuRequest() noexcept override{return client_.takePresetMenuRequest();}
     void hideEditor() override{control();client_.hideEditor();}
+    void closeLegacyEditorBeforeStopping(){
+        if(!legacySerumEditor_ || !editorEventProcessing_.load(std::memory_order_acquire))return;
+        if(!client_.closeEditorWhileRendering())
+            throw std::runtime_error("Serum editor could not close before stopping audio.");
+        // This build queues its control changes behind the editor close.
+        // Give the still-running DSP time to finish them before quiescing it.
+        const auto last=pipeline_.completedJobs();
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(300);
+        while(pipeline_.completedJobs()-last<48 && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        editorEventProcessing_.store(false,std::memory_order_release);
+    }
     void deferEditorParameter(std::uint32_t id) override{control();client_.deferEditorParameter(id);}
     bool popPluginEdit(PluginEditEvent &event) override{if(!client_.popPluginEdit(event))return false;if(event.kind==PluginEditKind::Value)rememberProjectEdit(event.parameter,event.value);return true;}
     bool takePluginEditOverflow() override{const bool lost=feedbackLost_.exchange(false);return client_.takePluginEditOverflow() || lost;}
@@ -795,6 +810,13 @@ public:
     }
     // Audio-thread lifecycle hook is intentionally nonblocking; owner-thread controls drain later.
     void stopProcessing() override{}
+    void settleStoppedAudio() {control();}
+    void discardStoppedAudio() noexcept {
+        pipeline_.discardStoppedOutput();
+        if(legacyVst2_ && request_->eventCount && request_->events[0].type==4)
+            request_->events[0].serial=worker::stoppedTransportPanic;
+        if(offline_)for(auto &delay:offlineDelays_)delay.reset();
+    }
     unsigned restartRenderPrefix() const noexcept override {
         return failed_?0:offline_?offlineRestartPrefix_:pipeline_.lastRenderPrefix();
     }
@@ -914,6 +936,15 @@ private:
 std::string captureRestartingPluginState(IInstrument &source,bool preserveBridge,bool activateLatency){
     if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))return remote->captureRestartState(preserveBridge,activateLatency);
     return capturePluginRestartState(source,activateLatency);
+}
+void closeLegacyEditorBeforeAudioStops(IInstrument &source){
+    if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))remote->closeLegacyEditorBeforeStopping();
+}
+void discardStoppedRemoteAudio(IInstrument &source) noexcept {
+    if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))remote->discardStoppedAudio();
+}
+void settleStoppedRemoteAudio(IInstrument &source) {
+    if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))remote->settleStoppedAudio();
 }
 void captureRestartingPluginStates(std::span<RestartStateCapture> captures){
     std::vector<RemoteInstrument *> pending(captures.size());

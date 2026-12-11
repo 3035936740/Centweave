@@ -8,6 +8,7 @@
 #include "core/Paths.h"
 #include "core/InstrumentNames.h"
 #include "core/EffectAutomationTarget.h"
+#include "instruments/BuiltinFactory.h"
 #include <utility>
 #include "ui/AppShell.h"
 #include <algorithm>
@@ -407,7 +408,10 @@ void AppShell::pollPluginImports() {
             auto id = insertScannedPlugin(request);
             if (!id.empty()) {
                 pendingPluginEditorId_ = id;
-                if(device_ && addedAudioPending_)addedAudioPlugin_ = {std::move(id), std::move(source)};
+                if (device_ && !playing_ && (addedAudioPending_ || request.destination == PluginDestination::Replacement)) {
+                    addedAudioPending_ = true;
+                    addedAudioPlugin_ = {std::move(id), std::move(source)};
+                }
                 else pollPluginEditor({std::move(id), std::move(source)});
             }
         }
@@ -417,6 +421,48 @@ void AppShell::pollPluginImports() {
     pluginImports_.pop_front();
 }
 
+IInstrument *AppShell::patternPluginEditor(const std::string &id) {
+    if(!rollPreview_ || !auditionGraph_ || !auditionGraph_->range ||
+       auditionGraph_->generation!=auditionEngine_.playbackGeneration())return nullptr;
+    const auto &channels=auditionGraph_->score->channels;
+    const auto source=std::ranges::find(channels,id,&Channel::id);
+    return source==channels.end()?nullptr:auditionEngine_.instrument(std::size_t(source-channels.begin()));
+}
+
+void AppShell::capturePatternPluginEditors() {
+    if(patternPluginEditors_.empty() || !auditionGraph_)return;
+    // Some native editors update DSP immediately without a host edit/dirty
+    // notification. Save the actual PAT receiver whenever its editor was used.
+    auto before=auditionGraph_->score;
+    auto next=std::make_shared<Document>(*before);
+    std::vector<std::pair<Channel *,std::string>> states;
+    for(const auto &[id,editor]:patternPluginEditors_){
+        if(patternPluginEditor(id)!=editor)continue;
+        auto original=std::ranges::find(next->channels,id,&Channel::id);
+        auto project=std::ranges::find(document_.channels,id,&Channel::id);
+        if(original==next->channels.end() || project==document_.channels.end() ||
+           !sameInstrumentSource(*original,*project))continue;
+        PluginEditEvent event;
+        while(editor->popPluginEdit(event)){}
+        auto state=captureSuspendedProjectPluginState(*editor);
+        if(state!=project->pluginState) {
+            original->pluginState=state;
+            states.emplace_back(&*project,std::move(state));
+        }
+    }
+    if(auditionEngine_.observePluginRestartRequests())
+        throw std::runtime_error("Plugin ports or latency are being rebuilt. Retry saving after the restart.");
+    if(states.empty())return;
+    for(auto &[channel,state]:states){
+        midiInputHistory_.eraseTrack(channel->id);
+        channel->pluginState=std::move(state);
+    }
+    auditionGraph_->score=std::move(next);
+    preparedDocument_.reset();
+    preparedRollPlugins_.reset();
+    pluginStateUnsaved_=true;
+}
+
 void AppShell::pollOpeningPluginEditors() {
     for (auto it = openingPluginEditors_.begin(); it != openingPluginEditors_.end();) {
         const auto &id = it->first;
@@ -424,6 +470,7 @@ void AppShell::pollOpeningPluginEditors() {
         IInstrument *current = nullptr;
         if (channel != document_.channels.end()) current = engine_.instrument(std::size_t(channel - document_.channels.begin()));
         else if (const auto effect = effectLocation(document_, id)) current = engine_.effect(effect->bus, effect->slot);
+        if(current!=it->second && patternPluginEditor(id)==it->second)current=it->second;
         // A track deletion or graph replacement may have retired the receiver while its editor was opening.
         if (current && current == it->second) {
             const auto reply = current->pollEditorOpen();
@@ -460,14 +507,32 @@ void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
             }
             throw std::runtime_error(L("Stop playback before opening the replacement plugin."));
         }
-        ensurePluginPreview(std::move(initial));
-        auto *plugin = isInstrument ? engine_.instrument(index) : engine_.effect(effect->bus, effect->slot);
+        const bool legacyVst2 = isInstrument ? channel->kind=="vst2" :
+            pluginFileKind(pathFromUtf8(document_.mixer[effect->bus].effects[effect->slot].asset))=="vst2";
+        // Do not start idle audio before opening a legacy editor. During
+        // playback, use the worker's independent GUI request instead.
+        const bool quiesceEditor = legacyVst2 && !playing_ && !auditioning_ && !inputRunning_;
+        auto *patternEditor=isInstrument && auditioning_?patternPluginEditor(id):nullptr;
+        if(patternEditor){
+            patternPluginEditors_[id]=patternEditor;
+        }else if(auditioning_ && !playing_ && !enginePreviewing_){
+            // PAT and roll audition use a separate graph. Preparing the
+            // project editor must not stop that graph's audio device.
+            const auto rate=device_?device_->sampleRate():48000.;
+            const auto bridge=device_?device_->pluginBridgeFrames():512u;
+            if(initial.source)prepareMainAudio(rate,bridge,std::move(initial));
+            else prepareStoppedMainAudio(rate,bridge);
+        }else ensurePluginPreview(std::move(initial),!quiesceEditor);
+        auto *plugin = patternEditor?patternEditor:
+            isInstrument ? engine_.instrument(index) : engine_.effect(effect->bus, effect->slot);
         if (plugin) plugin->setEditorAppearance(nativeEditorAppearance({isInstrument ? PresetTarget::Kind::Channel :
                                                                         PresetTarget::Kind::PluginEffect, id}));
-        const auto reply = plugin ? plugin->requestEditorOpen() : PluginEditorOpenResult::Failed;
+        const auto reply = !plugin ? PluginEditorOpenResult::Failed : quiesceEditor ?
+            PluginEditorOpenResult::Unsupported : plugin->requestEditorOpen();
         if (reply == PluginEditorOpenResult::Pending) openingPluginEditors_[id] = plugin;
         else if (reply == PluginEditorOpenResult::Failed ||
-                 (reply == PluginEditorOpenResult::Unsupported && !openPluginEditor(plugin)))
+                 (reply == PluginEditorOpenResult::Unsupported &&
+                  !(patternEditor?plugin->showEditor():openPluginEditor(plugin,quiesceEditor))))
             throw std::runtime_error(editorOpenFailure(plugin, language_));
     } catch (const std::exception &e) {
         status_ = L(e.what());

@@ -48,5 +48,5 @@ bool exportProject(const Document &, const std::filesystem::path &assets,
                    const std::filesystem::path &output, const std::atomic<bool> *cancel = nullptr,
                    ExportOptions options = {});
 void exportMidi(const Document &, const std::filesystem::path &output, MidiExportReport *report=nullptr,
-                const std::atomic<bool> *cancel=nullptr, bool audiblePreRoll=false);
+                const std::atomic<bool> *cancel=nullptr, bool audiblePreRoll=false, std::atomic<float> *progress=nullptr);
 } // namespace cw

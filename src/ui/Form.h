@@ -43,7 +43,8 @@ class Form {
     bool smallButton(std::string_view label);
     bool checkbox(std::string_view label, bool &value, std::optional<bool> defaultValue = {});
     bool number(std::string_view label, double &value, double lo, double hi, double step, const char *format = "%.3f", std::string_view suffix = {}, std::optional<double> defaultValue = {});
-    bool integer(std::string_view label, int &value, int lo, int hi, std::optional<int> defaultValue = {});
+    bool integer(std::string_view label, int &value, int lo, int hi, std::optional<int> defaultValue = {},
+                 std::span<const int> allowedValues = {});
     bool slider(std::string_view label, double &value, double lo, double hi, const char *format = "%.2f", std::optional<double> defaultValue = {});
     bool slider(std::string_view label, float &value, float lo, float hi, const char *format = "%.2f", std::optional<double> defaultValue = {});
     bool combo(std::string_view label, int &index, const std::vector<std::string> &items, std::optional<int> defaultIndex = {});

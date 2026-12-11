@@ -1,5 +1,12 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/FrameworkNotation.h"
+#include "core/KeyboardRows.h"
+#include "core/JustScaleGenerator.h"
+#include "core/TuningRatio.h"
+#include "core/CustomMarkerScale.h"
+#include "core/TuningPresets.h"
+#include "core/ScaleAppearance.h"
+#include "project/ProjectIO.h"
 #include <array>
 #include <iostream>
 
@@ -7,18 +14,410 @@ namespace {
 void require(bool passed, const char *message) {
     if (!passed) throw std::runtime_error(message);
 }
+void checkKeyboardRows() {
+    using namespace cw;
+    Document doc;
+    KeyboardLayout layout;
+    for(int n:{12,13,14,17,19,22,24,31,53,72,118}) {
+        PatternPitchGrid grid{TuningScale{},n};
+        KeyboardRows rows(doc,grid,{},layout,PitchNotation::Automatic,false);
+        require(rows.count()==n && rows.resolved()==(n<=72?PitchNotation::Kud:PitchNotation::Degree),
+                "EDO notation capability");
+        for(int i=-n;i<=2*n;++i) {
+            const auto &r=rows.row(i);
+            require(rows.at(r.frequency).index==i && r.lower<r.frequency && r.frequency<r.upper &&
+                    std::abs(hzToCents(rows.row(i+1).lower,r.upper))<1e-7,"EDO row seam");
+        }
+        if(n==13)require(rows.sharpSteps()==-3,"13b sharpness");
+        if(n==14)require(rows.sharpSteps()==0,"14edo collapsed sharp");
+        if(n==19)require(rows.sharpSteps()==1,"19edo sharpness");
+        if(n==17) {
+            const auto has=[](const auto &r,std::string_view name){return std::ranges::find(r.aliases,name)!=r.aliases.end();};
+            require(has(rows.row(1),"D♭4") && has(rows.row(2),"C♯4"),"17edo Db/C# order");
+        }
+        if(n==24)require(rows.row(1).spelling.arrows!=0,"24edo arrows");
+    }
+    for(int edo=1;edo<=4;++edo) {
+        KeyboardRows keys(doc,{TuningScale{},edo},{},layout,PitchNotation::Automatic,false);
+        require(keys.automaticKeyboardEdo()==edo && keys.resolved()==PitchNotation::Degree,
+                "Small EDOs must keep their keyboard with degree labels");
+        require(keys.row(0).face==KeyFace::White,"The tonic must be a natural in small EDOs");
+        if(edo==4)require(keys.row(1).face==KeyFace::Black && keys.row(2).face==KeyFace::White &&
+                          keys.row(3).face==KeyFace::Black,"4-EDO keys did not follow the accidental mapping");
+    }
+    auto groupedLayout=layout;
+    groupedLayout.pattern=KeyPattern::Groups;
+    struct GroupCase {int edo,white,black;const char *wart="";};
+    constexpr GroupCase cases[]{
+        {5,0,1}, {7,1,0}, {12,1,1}, {17,1,2}, {19,2,1}, {24,2,2},
+        {29,2,3}, {31,3,2}, {36,3,3}, {41,3,4}, {43,4,3}, {48,4,4},
+        {51,3,6}, {56,3,7}, {56,8,0,"56b"}, {58,4,6}, {72,6,6}
+    };
+    for(auto [edo,white,black,wart]:cases) {
+        ScaleAppearance appearance;
+        appearance.wart=wart;
+        KeyboardRows keys(doc,{TuningScale{},edo},appearance,groupedLayout,PitchNotation::Degree,false);
+        require(!keys.layoutWarning(),"Val in the diatonic range rejected");
+        std::vector<int> counts(white+black),shades(white+black);
+        for(int i=0;i<edo;++i) {
+            const auto &row=keys.row(i);
+            require(row.layer>=0 && row.layer<white+black,"Missing key group");
+            require(keys.row(i-edo).layer==row.layer,"Key group changed across an octave");
+            ++counts[row.layer];
+            shades[row.layer]=row.groupShade;
+            if(row.layer<white)
+                require(row.face==KeyFace::White && row.width==1.f,"Seven-key group lost its full-width white keys");
+            else require(row.face==KeyFace::Black && row.width<1.f,"Five-key group lost its black keys");
+        }
+        for(int i=0;i<white+black;++i)
+            require(counts[i]==(i<white?7:5),"Wrong number of pitches per Val-derived group");
+        if(white)require(shades.front()==255,"White groups must start at pure white");
+        if(black)require(shades[white]==0,"Black groups must start at pure black");
+        if(edo==12)require(keys.row(0).layer==0 && keys.row(1).layer==1 && keys.row(5).layer==0,"12-EDO key pattern");
+        if(edo==19)require(shades==std::vector{255,242,0},"19-EDO group contrast");
+        if(edo==31)require(counts==std::vector{7,7,7,5,5},"31-EDO key groups must be 7+7+7+5+5");
+        if(edo==24)require(shades==std::vector{255,242,0,13},"24-EDO group contrast");
+        if(edo==36) {
+            require(shades==std::vector{255,242,229,0,13,26},"36-EDO group contrast");
+            require(keys.row(-1).layer==2 && keys.row(0).layer==0 && keys.row(1).layer==1,
+                    "36-EDO keyboard must center its groups on 12-EDO pitches");
+        }
+    }
+    KeyboardRows noGroups(doc,{TuningScale{},13},{},groupedLayout,PitchNotation::Automatic,false);
+    require(noGroups.layoutWarning() && noGroups.row(0).layer==-1,"Out-of-range fifth must use natural keys");
+    KeyboardRows aboveLimit(doc,{TuningScale{},73},{},groupedLayout,PitchNotation::Degree,false);
+    require(aboveLimit.layoutWarning() && aboveLimit.row(0).layer==-1,"Grouping must stop at 72 EDO");
+    {
+        auto layered=layout;
+        layered.pattern=KeyPattern::Layered;
+        layered.layers[0].width=.2f;
+        layered.layers[1].width=1.f;
+        layered.layers[2].width=1.f;
+        KeyboardRows keys(doc,{TuningScale{},72},{},layered,PitchNotation::Kud,true);
+        for(int step=6;step<9;++step) {
+            const auto &a=keys.row(step),&b=keys.row(step+1);
+            require(a.width<b.width && a.faceColor && b.faceColor && *a.faceColor<*b.faceColor,
+                    "72-EDO dark keys should keep distinct, near-black shades and graded widths");
+        }
+        require(keys.row(12).face==KeyFace::White && keys.row(12).width>keys.row(9).width,
+                "Natural keys should keep their full white-key silhouette");
+        KeyboardRows thirtySix(doc,{TuningScale{},36},{},layered,PitchNotation::Kud,false);
+        require(thirtySix.row(0).faceColor==0xffffffu && thirtySix.row(1).faceColor==0xe5e5e5u &&
+                thirtySix.row(-1).faceColor==0xccccccu && thirtySix.row(3).faceColor==0u &&
+                thirtySix.row(4).faceColor==0x1a1a1au && thirtySix.row(2).faceColor==0x333333u,
+                "36-EDO layered contrast must use ten-percent shade steps");
+        require(keys.row(0).faceColor==0xffffffu && keys.row(-2).faceColor==0xccccccu &&
+                keys.row(3).faceColor==0xbfbfbfu && keys.row(6).faceColor==0u && keys.row(9).faceColor==0x404040u,
+                "72-EDO layered contrast must use five-percent shade steps");
+        KeyboardRows nineteen(doc,{TuningScale{},19},{},layered,PitchNotation::Kud,true);
+        for(int step:{0,1,3,4}) {
+            const auto &row=nineteen.row(step);
+            require(row.face==KeyFace::White && row.width==1.f,"19-EDO layered white rows must fill the keyboard");
+        }
+        require(nineteen.row(1).faceColor==0xf2f2f2u && nineteen.row(2).face!=KeyFace::White &&
+                nineteen.row(2).width<1.f,"19-EDO layered keyboard lost its white shade or short black key");
+    }
+    const auto jiPreset=std::ranges::find(tuningPresets(),"19-tone JI (figure 5.4.6)",&TuningPreset::name);
+    require(jiPreset!=tuningPresets().end(),"Missing 19-tone JI preset");
+    const PatternPitchGrid ji19{jiPreset->scale,19};
+    KeyboardRows jiNative(doc,ji19,{},groupedLayout,PitchNotation::Automatic,false);
+    KeyboardRows projected(doc,ji19,{},groupedLayout,PitchNotation::Kud,false,{},nullptr,nullptr,19);
+    KeyboardRows reference(doc,{TuningScale{},19},{},groupedLayout,PitchNotation::Kud,false);
+    require(projected.activeReferenceEdo()==19 && projected.resolved()==PitchNotation::Kud,
+            "19-tone JI did not adopt the 19-EDO keyboard");
+    for(int step=-19;step<38;++step) {
+        const auto &row=projected.row(step);
+        const auto &original=jiNative.row(step);
+        require(row.name==reference.row(step).name && row.layer==reference.row(step).layer,
+                "19-EDO reference used nearest pitches instead of matching degrees");
+        require(row.frequency==original.frequency && row.lower==original.lower && row.upper==original.upper &&
+                row.spelling.frequency==row.frequency && projected.at(row.frequency).index==step,
+                "Keyboard projection changed the JI pitch grid");
+    }
+    require(projected.row(1).frequency!=reference.row(1).frequency,"Reference fixture must contain unequal pitches");
+    KeyboardRows projectedColor(doc,ji19,{},groupedLayout,PitchNotation::Color,false,{},nullptr,nullptr,19);
+    KeyboardRows nativeColor(doc,ji19,{},groupedLayout,PitchNotation::Color,false);
+    require(projectedColor.row(2).name==nativeColor.row(2).name &&
+            projectedColor.row(2).layer==reference.row(2).layer,"Reference keyboard lost JI Color Notation");
+    for(int n:{9,13,18}) {
+        TuningScale scale{"scala","EDT",{}};
+        for(int i=1;i<n;++i)scale.intervals.push_back(std::to_string(1200.*std::log2(3.)*i/n));
+        scale.intervals.push_back("3/1");
+        PatternPitchGrid tuning{scale,n};
+        KeyboardRows rows(doc,tuning,{},layout,PitchNotation::Automatic,false);
+        require(rows.resolved()==PitchNotation::Lambda && rows.row(0).name=="C@0" && rows.row(n).name=="C@1" &&
+                rows.row(-n).name=="C@-1" && std::abs(rows.row(n).frequency/rows.row(0).frequency-3.)<1e-10,
+                "Lambda tritave recognition, frequency or signed period");
+        std::string natural;
+        for(int i=0;i<n;++i)if(rows.row(i).spelling.natural)natural+=rows.row(i).spelling.nominal;
+        require(natural=="CDEFGHJAB" && rows.sharpSteps()==int(n==13),"Lambda natural degrees");
+        if(n==13)require(rows.row(1).name=="C♯@0" && rows.row(2).name=="D@0","13-EDT sharp and natural");
+        if(n==18)require(rows.row(1).name=="^C@0" && rows.row(2).name=="D@0","18-EDT arrows");
+        KeyboardRows explicitKud(doc,tuning,{},layout,PitchNotation::Kud,false);
+        require(explicitKud.warning() && explicitKud.resolved()==PitchNotation::Degree,"Explicit KUD fallback");
+        tuning.scale.intervals[0]="13.37";
+        KeyboardRows irregular(doc,tuning,{},layout,PitchNotation::Lambda,false);
+        require(irregular.warning() && irregular.resolved()==PitchNotation::Degree,"Unequal Scala tritave misidentified");
+    }
+    PatternPitchGrid just{chromaticColorJustScale(),31};
+    ScaleAppearance patent;
+    patent.wart="13";
+    KeyboardRows wide(doc,{TuningScale{},13},patent,layout,PitchNotation::Kud,false);
+    require(wide.sharpSteps()==4,"Explicit patent fifth for 13edo");
+    KeyboardRows five(doc,{TuningScale{},5},{},layout,PitchNotation::Kud,true);
+    require(five.row(0).aliases.size()>1 && five.row(0).spelling.natural,"Coincident natural spellings");
+    TuningScale mappedScale{"scala","Mapped",{"30.0","2/1"}};
+    mappedScale.keyboardMapping=KeyboardMapping{.size=2,.firstKey=60,.lastKey=61,.middleKey=60,.referenceKey=60,
+        .referenceHz=standardHz(60),.formalOctave=2,.degrees={0,1}};
+    KeyboardRows mapped(doc,{mappedScale,12},{},layout,PitchNotation::Automatic,false);
+    require(mapped.count()==2 && mapped.resolved()==PitchNotation::Degree && mapped.at(1.).index==0 &&
+            mapped.at(10000.).index==1 && std::abs(hzToCents(mapped.row(1).frequency,mapped.row(0).frequency)-30.)<1e-7,
+            "Finite mapped key bounds or Hz");
+    ScaleAppearance authored;
+    authored.degrees[1].noteName="Named";
+    PatternPitchGrid named{TuningScale{"scala","Diatonic",{"200.0","400.0","500.0","700.0","900.0","1100.0","2/1"}},12};
+    KeyboardRows parent(doc,PatternPitchGrid{},authored,layout,PitchNotation::Automatic,false,{},&named);
+    require(parent.row(2).name=="Named4" && parent.row(1).name!="Named4" &&
+            parent.row(2).markedDegree && !parent.row(1).markedDegree,"Appearance used a chromatic index for a diatonic degree");
+    class TestBackend final : public RowNotationEngine {
+    public:
+        void spell(PitchRowDescriptor &r,bool) const override {
+            r.spelling.name="test"+std::to_string(r.degree);r.spelling.natural=true;r.spelling.frequency=r.frequency;
+        }
+    };
+    KeyboardRows injected(doc,PatternPitchGrid{}, {},layout,PitchNotation::Kud,false,{},nullptr,std::make_unique<TestBackend>());
+    require(injected.row(1).name=="test1" && injected.row(1).face==KeyFace::White,"Custom C++ notation provider");
+    const auto original=just;
+    KeyboardRows ratio(doc,just,{},layout,PitchNotation::Color,false);
+    require(!ratio.warning() && ratio.row(0).name=="wC4" && ratio.row(0).spelling.rgb.has_value(),"Ratio color notation");
+    const double off=ratio.row(0).frequency*std::exp2(3.25/1200.);
+    require(ratio.label(off).ends_with("+3.25 cent") && just==original,"Off-grid pitch labeling");
+    layout.pattern=KeyPattern::Custom;layout.tuning=true;
+    layout.keys[0]={KeyFace::Grey,.64f,"Do{oct}","#123456",true,false};
+    KeyboardRows custom(doc,PatternPitchGrid{}, {},layout,PitchNotation::Kud,false);
+    const auto &key=custom.row(0);
+    require(key.name=="Do4" && key.face==KeyFace::Grey && key.width==.64f && key.background==0x123456 &&
+            key.groupBoundary && key.periodBoundary,"Custom keyboard style or pitch identity");
+    KeyboardRows mismatch(doc,just,{},layout,PitchNotation::Automatic,false);
+    require(mismatch.layoutWarning() && !mismatch.warning(),"Mismatched custom key count");
+    const auto path=std::filesystem::temp_directory_path()/(newId()+"-keyboard.json");
+    writeKeyboardLayout(path,layout);
+    require(readKeyboardLayout(path)==layout,"Keyboard layout preset round trip");
+    std::filesystem::remove(path);
+}
+void checkJustGenerator() {
+    using namespace cw;
+    std::vector<std::string> input;
+    for(const auto &field:ji::fields)input.emplace_back(field.initial);
+    const auto defaults=input;
+    const auto build=[&]{return buildScale(scaleBuilderSpecs().size()-1,input,432.).scale;};
+    const auto rejected=[&] {
+        try { (void)build(); } catch(const std::invalid_argument &) {return true;}
+        return false;
+    };
+    for(auto mode:jiModes) {
+        input=defaults;
+        input[ji::Mode]=mode;
+        const auto scale=build();
+        require(scale.mode=="just" && scale.intervals.size()==(mode=="Free JI"?7:13),
+                "JI generator default scale size");
+        double previous=1.;
+        for(const auto &s:scale.intervals) {
+            const auto r=parseTuningRatio(s);
+            require(r && r->value()>previous && std::gcd(r->numerator,r->denominator)==1,"JI ratio order");
+            previous=r->value();
+            if(mode=="Prime Limit JI")require(tuningRatioLimit(*r)<=5,"Automatic 5-limit failed");
+            if(mode=="Custom Subgroup JI")for(auto n:{r->numerator,r->denominator}) {
+                for(unsigned p:{2u,3u,7u})while(n%p==0)n/=p;
+                require(n==1,"Generator escaped the chosen subgroup");
+            }
+        }
+    }
+    input=defaults;
+    input[ji::Mode]="Free JI";
+    input[ji::Frequency]="256";
+    input[ji::Period]="3/1";
+    input[ji::Ratios]="3/2, 1/1 10/8 5/4 3/1";
+    auto free=build();
+    require(free.intervals==std::vector<std::string>{"5/4","3/2","3/1"} &&
+            std::abs(432.*std::exp2(free.rootCents/1200.)-256.)<1e-9,"Free tritave or explicit Hz failed");
+    input[ji::Limit]="3";
+    require(rejected(),"Free JI ignored an explicit prime limit");
+    input=defaults;
+    input[ji::Mode]="Detempering";
+    input[ji::Size]="3";input[ji::Val]="<3 5 7]";input[ji::Deviation]="200";input[ji::Required]="5/4 3/2";
+    const std::vector<std::string> triad{"5/4","3/2","2/1"};
+    require(build().intervals==triad,"Explicit val did not reproduce the required preimages");
+    input[ji::Val]="<3 5 8]";
+    require(rejected(),"Detempering admitted two required intervals mapped to the same degree");
+    input[ji::Mode]="NEJI";
+    require(build().intervals==triad,"NEJI unexpectedly constrained its grid by a val");
+    input[ji::Required]="";input[ji::Denominator]="12";
+    require(build().intervals==std::vector<std::string>{"5/4","19/12","2/1"},"Scale Workshop harmonic rounding");
+    input[ji::Period]="7/5";
+    require(rejected(),"Harmonic denominator accepted an incompatible period");
+    input=defaults;input[ji::Mode]="Ringer Scale";input[ji::Size]="5";
+    require(build().intervals==std::vector<std::string>{"9/8","5/4","3/2","7/4","2/1"},
+            "Five-tone ringer lost its low odd harmonics");
+    input=defaults;input[ji::Mode]="Detempering";input[ji::Val]="13b";input[ji::Required]="";
+    input[ji::Deviation]="120";input[ji::Limit]="5";
+    const auto scale=build();
+    const auto mapInteger=[](std::uint64_t n) {
+        int result=0;
+        for(auto [prime,steps]:{std::pair{2,13},std::pair{3,20},std::pair{5,30}})
+            while(n%prime==0){n/=prime;result+=steps;}
+        require(n==1,"Unexpected prime in 13b test");
+        return result;
+    };
+    for(int k=1;k<=13;++k) {
+        const auto r=*parseTuningRatio(scale.intervals[k-1]);
+        require(mapInteger(r.numerator)-mapInteger(r.denominator)==k,"13b selected a wrong preimage");
+    }
+    input=defaults;input[ji::Mode]="Detempering";input[ji::Period]="3/1";
+    input[ji::Size]="2";input[ji::Val]="<1 2]";input[ji::Required]="3/2";input[ji::Deviation]="300";
+    require(build().intervals==std::vector<std::string>{"3/2","3/1"},"Non-octave val or period reduction failed");
+    input=defaults;input[ji::Mode]="NEJI";input[ji::Size]="7";input[ji::Bound]="64";
+    input[ji::Required]="";input[ji::Complexity]="0";input[ji::Deviation]="60";input[ji::PairWeight]="25";
+    const auto objective=[](const TuningScale &scale) {
+        std::vector<TuningRatio> notes{{1,1}};
+        double score=0.;
+        for(std::size_t i=0;i+1<scale.intervals.size();++i){
+            const auto r=*parseTuningRatio(scale.intervals[i]);
+            const double error=std::abs(1200.*std::log2(r.value())-1200.*(i+1)/7);
+            require(error<=60.,"Optimized JI exceeded the grid tolerance");
+            score+=error;
+            for(const auto &previous:notes){
+                auto n=r.numerator*previous.denominator, d=r.denominator*previous.numerator;
+                const auto g=std::gcd(n,d);
+                score+=25.*std::log2(double((n/g)*(d/g)));
+            }
+            notes.push_back(r);
+        }
+        return score;
+    };
+    const double initial=objective(build());
+    input[ji::Mode]="Optimized JI";
+    require(objective(build())<initial,"Pairwise weights failed to improve the seven-degree fixture");
+}
 }
 
 int main() try {
     using namespace cw;
+    checkJustGenerator();
+    checkKeyboardRows();
     constexpr double reference = 440.;
     const auto tonic = standardHz(60);
     const auto hzAtCents = [&](double cents) { return tonic * std::exp2(cents / 1200.); };
     const auto equalHz = [&](int step, int edo) { return tonic * std::exp2(double(step) / edo); };
+    require(customScaleNoteName("ab", "5") == "ab5" &&
+            customScaleNoteName("a{oct}b", "5") == "a5b" &&
+            customScaleNoteName(R"(a\{oct}b)", "5") == R"(a\{oct}b5)" &&
+            customScaleNoteName(R"(a\\{oct}b)", "5") == R"(a\b5)" &&
+            customScaleNoteName(R"(a\\\{oct}b)", "5") == R"(a\5b)" &&
+            customScaleNoteName(R"(a\b{oct}:{oct})", "-1") == R"(a\b-1:-1)" &&
+            customScaleNoteName("Dbv4", "5") == "Dbv4",
+            "Custom scale names did not place or escape octave placeholders");
     const TuningScale equal;
+    const auto chain = ascendingPythagoreanScale();
+    require(chain.intervals.size() == 13 && chain.intervals.back() == "2/1" &&
+            std::ranges::find(chain.intervals, "531441/524288") != chain.intervals.end(),
+            "The open fifth chain must retain the B-sharp and the true octave");
+    const auto chainCents = scaleCents(chain);
+    require(chain.rootCents == -900. && std::abs(chainCents[1] - 23.46001038) < 1e-6,
+            "The open fifth chain must start at C4 and retain the Pythagorean comma");
+    require(customMarkerScaleGrid({"Custom", "C D G", 0, 0., 0}).scale.rootCents == -5700. &&
+            customMarkerScaleGrid({"Custom", "A B E", 9, 11.57, 4}).scale.rootCents == 11.57,
+            "A custom scale must use the chosen octave and offset");
+    for (const auto &[original, limit] : std::array{
+             std::pair{justScale(), 5}, std::pair{chromaticColorJustScale(), 13},
+             std::pair{chromaticJustFifths(), 3}, std::pair{chain,3}}) {
+        const auto preset = editableRatioLimit(original);
+        require(preset && preset->selected == limit && ratioPresetAtLimit(*preset, limit) == original,
+                "The default prime limit changed the original preset");
+        const auto lower = ratioPresetAtLimit(*preset, 2);
+        require(lower.intervals == std::vector<std::string>{"2/1"} &&
+                editableRatioLimit(lower)->selected == 2, "A reduced prime limit did not round-trip");
+        const auto higher = ratioPresetAtLimit(*preset, 17);
+        require(std::ranges::find(higher.intervals, "17/16") != higher.intervals.end() &&
+                std::ranges::find(higher.intervals, "32/17") != higher.intervals.end() &&
+                std::ranges::all_of(original.intervals, [&](const auto &interval) {
+                    return std::ranges::find(higher.intervals, interval) != higher.intervals.end();
+                }), "Increasing the prime limit must keep the preset and add the new ratios");
+    }
+    const auto customRatios=customMarkerScaleGrid({"My ratios","1/1, 10/8 17/16 3/2 19/16",0,0.,4});
+    require(customRatios.scale.intervals==std::vector<std::string>{"17/16","19/16","5/4","3/2","2/1"} &&
+            editableRatioLimit(customRatios.scale)->original==19,"Custom JI input lost exact reduced ratios");
+    const FrameworkNotation customLabels(customRatios.scale,0,reference,true);
+    require(customLabels.label(tonic*17/16).name=="17oD♭4" && customLabels.label(tonic*19/16).name=="19oE♭4" &&
+            customLabels.label(tonic*5/4).name=="yE4","High-prime custom colors lost their prime or letter");
+    Document limitsDocument;
+    limitsDocument.tuning=ratioPresetAtLimit(*editableRatioLimit(customRatios.scale),5);
+    const auto savedLimit=parseProjectData(projectData(limitsDocument,true)).tuning;
+    const auto restored=editableRatioLimit(savedLimit);
+    require(restored && restored->selected==5 && savedLimit.intervals==std::vector<std::string>{"5/4","3/2","2/1"} &&
+            ratioPresetAtLimit(*restored,19)==customRatios.scale,"Reopening an edited limit lost the original notes");
+    const auto customScala=parseScala("Tritave\n2\n5/4\n3/1\n");
+    const FrameworkNotation tritave(customScala,0,reference,true);
+    require(editableRatioLimit(customScala)->original==5 && supportsRatioNotation(customScala) &&
+            tritave.label(tonic*3).name=="wG5" && tritave.label(tonic*3*5/4).name=="yB5",
+            "Non-octave ratio notation lost the repeating interval");
+    for (const auto &[name,count] : std::array{
+        std::pair{"Wagogo pentatonic (manual example)",5},std::pair{"17-tone JI (table 5.10.3)",17},
+        std::pair{"19-tone JI (figure 5.4.6)",19},std::pair{"22-tone JI (figure 5.5.8)",22},
+        std::pair{"41-tone just fifths (centered)",41}}) {
+        const auto &presets=tuningPresets();
+        const auto it=std::ranges::find(presets,name,&TuningPreset::name);
+        require(it!=presets.end() && int(it->scale.intervals.size())==count && supportsRatioNotation(it->scale),
+                "Missing JI example or incomplete ratio set");
+        const FrameworkNotation notation(it->scale,0,reference,true);
+        const auto pitches=scaleCents(it->scale);
+        require(std::ranges::is_sorted(pitches),"Unsorted JI example");
+        for (double cents:pitches) {
+            auto mark=notation.label(hzAtCents(cents));
+            require(mark.rgb && mark.name.find("cent")==mark.name.npos,"An exact JI degree lost its color marking");
+        }
+    }
+    Document rootedDocument;
+    Marker rootMarker;
+    rootMarker.id=newId();
+    rootMarker.type="scale";
+    rootMarker.scaleId="tuning";
+    rootMarker.scaleRoot=9;
+    rootMarker.scaleRootOffsetCents=11.57;
+    rootMarker.scaleRootOctave=0;
+    rootMarker.scaleGrid=PatternPitchGrid{chain,12};
+    rootMarker.scaleGrid->scale.rootCents=-4800.+11.57;
+    rootMarker.appearance.octaveLabels[5]="⑤";
+    require(replacePitchOctaveLabel(rootMarker.appearance, "C5 +12.00 cent") == "C⑤ +12.00 cent" &&
+            replacePitchOctaveLabel(rootMarker.appearance, "wC5") == "wC⑤" &&
+            !replacePitchOctaveLabel(rootMarker.appearance, "C-5") &&
+            !replacePitchOctaveLabel(rootMarker.appearance, "C4") &&
+            customScaleNoteName("a{oct}b", scaleOctaveLabel(rootMarker.appearance, 5)) == "a⑤b",
+            "A custom octave label must preserve spelling and cent offsets");
+    rootedDocument.markers.push_back(rootMarker);
+    const auto rootedData=projectData(rootedDocument,true);
+    require(parseProjectData(rootedData).markers.front()==rootMarker,
+            "A project round-trip lost its scale starting note, octave or offset");
+    auto oldRootedData=rootedData;
+    oldRootedData.at("markers").front().erase("scaleRootOctave");
+    require(parseProjectData(oldRootedData).markers.front()==rootMarker,
+            "An older project lost the octave implied by its saved scale grid");
     const FrameworkNotation flat22(equal, 22, reference, true), sharp22(equal, 22, reference, false);
     require(flat22.label(equalHz(2, 22)).name == "D♭^4", "22-EDO flat spelling differs from Figure 5.5.4");
     require(sharp22.label(equalHz(2, 22)).name == "C♯v4", "22-EDO sharp spelling differs from Figure 5.5.5");
+    require(flat22.edoStepName(1,"C")=="C^4" && flat22.edoStepName(1,"B#")=="B♯v3" &&
+            flat22.edoStepName(1,"Db")=="D♭4", "22-EDO enharmonic choices lost their pitch or octave");
+    const auto octaveNames=[](const FrameworkNotation &notation) {
+        std::string names;
+        for (int step=0; step<=22; ++step) {
+            if (step) names+=' ';
+            names+=notation.edoStepName(step);
+        }
+        return names;
+    };
+    require(octaveNames(flat22)=="C4 D♭4 D♭^4 Dv4 D4 E♭4 E♭^4 Ev4 E4 F4 G♭4 G♭^4 Gv4 G4 A♭4 A♭^4 Av4 A4 B♭4 B♭^4 Bv4 B4 C5" &&
+            octaveNames(sharp22)=="C4 C^4 C♯v4 C♯4 D4 D^4 D♯v4 D♯4 E4 F4 F^4 F♯v4 F♯4 G4 G^4 G♯v4 G♯4 A4 A^4 A♯v4 A♯4 B4 C5",
+            "The generated 22-EDO names differ from Figures 5.5.4 and 5.5.5");
     const FrameworkNotation equal24(equal, 24, reference, true);
     require(equal24.label(equalHz(1, 24)).name == "C^4", "24-EDO missed an up accidental");
     const auto edoOffset = equal24.label(hzAtCents(53.));
@@ -28,28 +427,83 @@ int main() try {
             equal24.label(hzAtCents(75.1)).name == equal24.label(equalHz(2, 24)).name + " -24.90 cent" &&
             equal24.label(hzAtCents(-25.)).name == equal24.label(equalHz(-1, 24)).name + " +25.00 cent",
             "Equal-division notation did not measure from the nearest step and prefer the lower step at a midpoint");
-    const auto checkPalette = [&](int edo, std::string_view palette) {
-        constexpr std::string_view keys = "wrgzyouhc td";
-        constexpr std::array colors{
-            0xf0eee9u, 0xee6d56u, 0x7cce50u, 0x6f94edu, 0xf1d549u, 0xb391e3u,
-            0xb391e3u, 0x78d5a0u, 0x57cbd9u, 0u, 0xf19857u, 0x60b8bau
-        };
-        require(palette.size() == std::size_t(edo),"A reference palette omitted a degree");
-        const FrameworkNotation notation(equal,edo,reference,true);
-        for (int step = 0; step <= edo; ++step) {
-            const auto color = colors.at(keys.find(palette[step % edo]));
-            require(notation.label(equalHz(step,edo)).rgb == color,
-                    "An equal-temperament degree differed from its reference palette");
-        }
+    const auto checkVal = [](std::string_view wart, std::vector<int> steps) {
+        const auto val = parseWart(wart);
+        require(val && val->steps == steps, "The wart mapped a prime to the wrong step");
     };
-    checkPalette(12,"wgwgywtwgyzy");
-    checkPalette(17,"wzurzorwouwzhrzor");
-    checkPalette(19,"wzgyrgyrwctwrgyzgyr");
-    checkPalette(22,"wzgywzgyrwgcywzgyrzgyr");
-    checkPalette(24,"woguyrgoyrwoyuwrghyzgoyu");
-    checkPalette(26,"woguyrzgyrzwotuwrzhyrzgoyu");
-    checkPalette(27,"wochyrzgoyrwoctuwzghyrzgdtu");
-    checkPalette(31,"wozguyrzgoyrzwoctuwrzghyrzgoyru");
+    checkVal("13", {13,21});
+    checkVal("13b", {13,20});
+    checkVal("13bb", {13,22});
+    checkVal("18", {18,29});
+    checkVal("18b", {18,28});
+    checkVal("17", {17,27});
+    checkVal("22", {22,35});
+    require(parseWart("13b")->sharpness()==-3 && parseWart("18b")->sharpness()==-2 &&
+            parseWart("22")->sharpness()==3 && parseWart("22")->fifth()==13,
+            "Sharpness must use seven fifths minus four octaves");
+    checkVal("17c", {17,27,40});
+    checkVal("17cc", {17,27,38});
+    checkVal("17ccc", {17,27,41});
+    checkVal("17ccbb", {17,28,38});
+    checkVal("17d", {17,27,39,47});
+    require(parseWart("17",3)->steps==std::vector<int>{17,27,39},"Requested prime basis was truncated");
+    require(!parseWart("") && !parseWart("13b!") && !parseWart("b") && !parseWart("-13") &&
+            !parseWart("9999999999999999") && !edoNotationVal(17,"13b") &&
+            !edoNotationVal(13,"b13") && !edoNotationVal(17,"17a"), "Invalid EDO wart accepted");
+
+    // Decode each generated label independently using the C-based natural notes' monzos.
+    const auto readStep = [](std::string_view name, int octaveSteps, int fifth) {
+        const auto letter = std::string_view("CDEFGAB").find(name.front());
+        const auto base = std::array{0, 2*fifth-octaveSteps, 4*fifth-2*octaveSteps,
+            octaveSteps-fifth, fifth, 3*fifth-octaveSteps, 5*fifth-2*octaveSteps};
+        int result = base.at(letter);
+        name.remove_prefix(1);
+        const int sharp = 7*fifth-4*octaveSteps;
+        while (!name.empty()) {
+            if (name.starts_with("♭")) {result-=sharp;name.remove_prefix(std::string_view("♭").size());}
+            else if (name.starts_with("♯")) {result+=sharp;name.remove_prefix(std::string_view("♯").size());}
+            else if (name.front()=='x') {result+=2*sharp;name.remove_prefix(1);}
+            else if (name.front()=='^') {++result;name.remove_prefix(1);}
+            else if (name.front()=='v') {--result;name.remove_prefix(1);}
+            else break;
+        }
+        require(!name.empty(), "Missing octave on EDO label");
+        return result+(std::stoi(std::string(name))-4)*octaveSteps;
+    };
+    for (int edo=5; edo<=72; ++edo) {
+        for (auto suffix : {"","b","bb","c"}) {
+            const auto wart=std::to_string(edo)+suffix;
+            const auto fifth=parseWart(wart)->fifth();
+            for (bool flats : {false,true}) {
+                const FrameworkNotation notation(equal,edo,reference,flats,60,wart);
+                for (int step=-1; step<=edo; ++step) {
+                    const auto mark=notation.label(equalHz(step,edo));
+                    require(!mark.rgb && readStep(mark.name,edo,fifth)==step,
+                            "An EDO label acquired a JI color or failed to map back to its step");
+                }
+            }
+        }
+    }
+    const FrameworkNotation n17(equal,17,reference,true), n17c(equal,17,reference,true,60,"17c");
+    for (int step=0; step<17; ++step)
+        require(n17.label(equalHz(step,17)).name==n17c.label(equalHz(step,17)).name,
+                "A prime-5 wart changed a 3-limit spelling");
+
+    auto wartDocument=rootedDocument;
+    auto &wartMarker=wartDocument.markers.front();
+    wartMarker.scaleGrid=PatternPitchGrid{equal,13};
+    wartMarker.scaleGrid->scale.rootCents=rootMarker.scaleGrid->scale.rootCents;
+    wartMarker.appearance.frameworkDegrees=true;
+    wartMarker.appearance.wart="13b";
+    require(parseProjectData(projectData(wartDocument,true)).markers==wartDocument.markers,
+            "The marker's wart did not survive project restore");
+    wartMarker.appearance.wart.clear();
+    auto oldWartData=projectData(wartDocument,true);
+    require(parseProjectData(oldWartData).markers==wartDocument.markers,
+            "An explicit patent mapping changed on reopening a project");
+    oldWartData.at("markers").front().at("scaleAppearance").erase("wart");
+    require(parseProjectData(oldWartData).markers.front().appearance.wart=="13b",
+            "An older narrow-fifth marker lost its spelling");
     const auto chromatic = chromaticColorJustScale();
     const FrameworkNotation color(chromatic, 0, reference, true);
     const auto third = color.label(tonic * 1.25);
@@ -123,11 +577,11 @@ int main() try {
         require(nearby.name == std::string(name) + " +1.00 cent" && !nearby.rgb,
                 "A detuned note did not retain its nearest 53-tone marking");
     };
-    checkFifthsMark(-8, "yF♭4");
-    checkFifthsMark(-14, "zC♭♭5");
-    checkFifthsMark(23, "1oD♯♯♯4");
-    checkFifthsMark(20, "3oF♯♯♯4");
-    checkFifthsMark(-24, "1uE♭♭♭♭5");
+    checkFifthsMark(-8, "wF♭4");
+    checkFifthsMark(-14, "wC♭♭5");
+    checkFifthsMark(23, "wD♯♯♯4");
+    checkFifthsMark(20, "wF♯♯♯4");
+    checkFifthsMark(-24, "wE♭♭♭♭5");
     checkFifthsMark(4, "wE4");
     const FrameworkNotation unsupported(equal, 96, reference, true);
     require(unsupported.label(equalHz(1, 96)).name.find("cent") != std::string::npos &&

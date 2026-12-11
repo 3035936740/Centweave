@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/Model.h"
+#include "core/TuningPresets.h"
 #include <algorithm>
 #include <charconv>
 #include <filesystem>
@@ -17,16 +18,40 @@ struct CustomMarkerScale {
     std::string name, notes;
     int rootClass = 0;
     double rootOffsetCents = 0;
+    int rootOctave = 4;
+    int primeLimit = 0;
 };
 
 inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
     if(preset.name.size() > 256 || preset.notes.size() > 1024*1024 || preset.rootClass < 0 || preset.rootClass > 11 ||
-       !std::isfinite(preset.rootOffsetCents) || std::abs(preset.rootOffsetCents) > 100)
+       preset.rootOctave < -96 || preset.rootOctave > 104 || !std::isfinite(preset.rootOffsetCents) || std::abs(preset.rootOffsetCents) > 100)
         throw std::invalid_argument("Invalid custom scale settings");
 
     std::string notes = preset.notes;
     std::replace(notes.begin(), notes.end(), ',', ' ');
     std::istringstream tokens(notes);
+    if (notes.find('/')!=std::string::npos) {
+        std::vector<TuningRatio> ratios;
+        for (std::string token;tokens>>token;) {
+            const auto ratio=parseTuningRatio(token);
+            if (!ratio || ratio->numerator<ratio->denominator || ratio->value()>2.)
+                throw std::invalid_argument("Enter ratios between 1/1 and 2/1.");
+            if (ratio->numerator!=ratio->denominator && *ratio!=TuningRatio{2,1}) ratios.push_back(*ratio);
+        }
+        std::ranges::sort(ratios,{},&TuningRatio::value);
+        ratios.erase(std::unique(ratios.begin(),ratios.end()),ratios.end());
+        if (ratios.size()>=maxTuningDegrees) throw std::invalid_argument("Scale must contain 1 to 8192 intervals");
+        TuningScale scale{"just",preset.name.empty()?"Custom scale":preset.name,{}};
+        scale.rootCents=(preset.rootClass-9)*100.+(preset.rootOctave-4)*1200.+preset.rootOffsetCents;
+        for (const auto &[n,d] : ratios) scale.intervals.push_back(std::to_string(n)+"/"+std::to_string(d));
+        scale.intervals.push_back("2/1");
+        if (preset.primeLimit) {
+            const auto original=editableRatioLimit(scale);
+            if (!original) throw std::invalid_argument("Enter a prime number from 2 to 8191.");
+            scale=ratioPresetAtLimit(*original,preset.primeLimit);
+        }
+        return {std::move(scale),12};
+    }
     std::vector<double> degrees;
     constexpr std::string_view letters = "CDEFGAB";
     constexpr int semitones[] = {0, 2, 4, 5, 7, 9, 11};
@@ -78,7 +103,7 @@ inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
     TuningScale scale;
     scale.mode = "scala";
     scale.name = preset.name.empty() ? "Custom scale" : preset.name;
-    scale.rootCents = (preset.rootClass - 9) * 100. + preset.rootOffsetCents + degrees.front();
+    scale.rootCents = (preset.rootClass - 9) * 100. + (preset.rootOctave-4)*1200. + preset.rootOffsetCents + degrees.front();
     for(auto it = std::next(degrees.begin()); it != degrees.end(); ++it) {
         std::ostringstream cents;
         cents.imbue(std::locale::classic());
@@ -92,7 +117,7 @@ inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
 inline CustomMarkerScale loadCustomMarkerScale(const std::filesystem::path &path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto size = file.tellg();
-    if(size <= 0 || size > 32768)throw std::runtime_error("Cannot read custom scale preset.");
+    if(size <= 0 || size > 8*1024*1024)throw std::runtime_error("Cannot read custom scale preset.");
     std::string data(static_cast<std::size_t>(size), '\0');
     file.seekg(0);
     if(!file.read(data.data(), std::streamsize(data.size())))throw std::runtime_error("Cannot read custom scale preset.");
@@ -101,9 +126,12 @@ inline CustomMarkerScale loadCustomMarkerScale(const std::filesystem::path &path
        !value.contains("version") || value.at("version") != 1 || !value.contains("name") ||
        !value.at("name").is_string() || !value.contains("notes") || !value.at("notes").is_string() ||
        !value.contains("root") || !value.at("root").is_number_integer() || value.at("root") < 0 || value.at("root") > 11 ||
-       !value.contains("rootOffsetCents") || !value.at("rootOffsetCents").is_number())
+       !value.contains("rootOffsetCents") || !value.at("rootOffsetCents").is_number() ||
+       (value.contains("rootOctave") && (!value.at("rootOctave").is_number_integer() ||
+           value.at("rootOctave") < -96 || value.at("rootOctave") > 104)))
         throw std::runtime_error("Cannot read custom scale preset.");
-    CustomMarkerScale preset{value.at("name"), value.at("notes"), value.at("root"), value.at("rootOffsetCents")};
+    CustomMarkerScale preset{value.at("name"), value.at("notes"), value.at("root"), value.at("rootOffsetCents"), value.value("rootOctave",4)};
+    preset.primeLimit=value.value("primeLimit",0);
     customMarkerScaleGrid(preset);
     return preset;
 }
@@ -113,9 +141,10 @@ inline void saveCustomMarkerScale(const std::filesystem::path &path, const Custo
     auto temporary = path;
     temporary += "." + newId() + ".tmp";
     try {
-        const nlohmann::json data{{"format", "centweave-scale"}, {"version", 1}, {"name", preset.name},
-                                  {"notes", preset.notes}, {"root", preset.rootClass}, {"rootOffsetCents", preset.rootOffsetCents}};
+        nlohmann::json data{{"format", "centweave-scale"}, {"version", 1}, {"name", preset.name},
+                                  {"notes", preset.notes}, {"root", preset.rootClass}, {"rootOffsetCents", preset.rootOffsetCents}, {"rootOctave",preset.rootOctave}};
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+        if (preset.primeLimit) data["primeLimit"]=preset.primeLimit;
         file << data.dump(2) << '\n';
         file.close();
         if(!file)throw std::runtime_error("Cannot write custom scale preset.");

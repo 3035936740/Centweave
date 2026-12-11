@@ -150,6 +150,7 @@ Manifest readManifest(const fs::path &root) {
         if (m.dependencies.size() > 64 || std::ranges::any_of(m.dependencies, [&](auto &id) { return !validId(id) || id == m.id; }))
             throw std::runtime_error("Invalid extension dependencies.");
     }
+    if (j.contains("translations")) j.at("translations").get_to(m.translations);
     (void)readAsset(root, m.entry, 2 * mib);
     return m;
 }

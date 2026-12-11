@@ -14,6 +14,7 @@
 #include "ui/ArrangementTrackColor.h"
 #include "core/ArrangementRows.h"
 #include "core/PatternEdit.h"
+#include "core/PedalAutomation.h"
 #include "ui/AppShell.h"
 #include "ui/RollMarkerTimeline.h"
 #include <algorithm>
@@ -589,6 +590,17 @@ void AppShell::channelRack() {
                 g().menuLabel(channel.name);
                 if(g().menuItem(L("Piano roll"), "F7", false, true, Icon::PianoRoll))openRoll = i;
                 if(g().menuItem(L("Channel settings..."), {}, false, true, Icon::Gear))openChannelSettings(i);
+                if(g().beginMenu(L("Pedal automation"), !busy, 224)) {
+                    for(const auto &pedal:pianoPedals) {
+                        if(!g().menuItem(L(pedal.label),{},false,true,Icon::Automation))continue;
+                        ensureAutomation(channel.id,std::string(pedal.key),0.);
+                        const auto lane=std::ranges::find_if(document_.automation,[&](const AutomationLane &entry){
+                            return entry.channelId==channel.id && entry.parameter==pedal.key;
+                        });
+                        openAutomationClip(&*lane);
+                    }
+                    g().endMenu();
+                }
                 if(g().menuItem(L("Rename"), {}, false, !busy, Icon::Pencil))
                     channelRenameDraft_ = ChannelRenameDraft{channel.id, channel.name};
                 if(g().menuItem(L("Clone"), {}, false,

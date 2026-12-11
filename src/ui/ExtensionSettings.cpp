@@ -4,6 +4,7 @@
 #include "extensions/WorkspaceExtensions.h"
 #include "platform/FileDialogs.h"
 #include "project/ProjectIO.h"
+#include "ui/RollMarkerTimeline.h"
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -23,8 +24,7 @@ void AppShell::initExtensions(bool suspended) {
         if (path.empty()) return snapshot;
         return Json(snapshot.at(Json::json_pointer(std::string(path))));
     };
-    host.patchProject = [this, checkEditable](const Json &operations) {
-        checkEditable();
+    const auto applyPatch = [](const Document &source, const Json &operations) {
         if (!operations.is_array() || operations.empty() || operations.size() > 256)
             throw std::runtime_error("Expected 1 to 256 project patch operations.");
         for (const auto &change : operations) {
@@ -34,9 +34,13 @@ void AppShell::initExtensions(bool suspended) {
                 !path.starts_with('/') || path == "/formatVersion" || path.starts_with("/formatVersion/"))
                 throw std::runtime_error("Invalid project patch operation or path.");
         }
-        auto data = projectData(document_, true);
+        auto data = projectData(source, true);
         data.patch_inplace(operations);
-        auto next = parseProjectData(std::move(data));
+        return parseProjectData(std::move(data));
+    };
+    host.patchProject = [this, checkEditable, applyPatch](const Json &operations) {
+        checkEditable();
+        auto next = applyPatch(document_, operations);
         if (next == document_) return;
         if (next.channels.size() > 32 && next.channels.size() > document_.channels.size())
             throw std::runtime_error("The workstation supports up to 32 live instrument channels.");
@@ -44,6 +48,7 @@ void AppShell::initExtensions(bool suspended) {
         reconcileDocumentEditors(before);
         changed(before);
     };
+    host.locale = [this] { return activeLocale_; };
     host.localize = [this](std::string_view key) { const std::string text(key); return std::string(L(text.c_str())); };
     host.selectedNotes = [this] {
         const auto &pattern = document_.patterns.at(patternIndex_);
@@ -110,15 +115,48 @@ void AppShell::initExtensions(bool suspended) {
                     {"channel_id", channelIndex_ < document_.channels.size() ? document_.channels[channelIndex_].id : ""},
                     {"selected_notes", std::move(selected)}, {"locale", activeLocale_}, {"theme", uiThemeChoice_}};
     };
-    host.action = [this, checkEditable](std::string_view name, const Json &argument) {
+    host.snapRoll = [this](double beat,std::optional<double> hz) {
+        const auto &pattern=document_.patterns.at(patternIndex_);
+        const auto &channel=document_.channels.at(channelIndex_).id;
+        const auto position=playbackBeat();
+        if(hz) {
+            if(!document_.pitchSnap || g().alt())return *hz;
+            const auto markers=rollPitchSnapMarkers(document_,pattern,channel,clipSelection_,position);
+            const auto *mark=rollPitchSnapMarkerAt(markers,beat);
+            return tuningSnap(*hz,document_,mark?&*mark->scaleGrid:patternTuningGrid(document_,pattern));
+        }
+        const auto *clip=rollArrangementClip(document_,pattern.id,channel,clipSelection_,position);
+        const auto timeline=rollArrangementWindow(clip,position);
+        const auto meter=meterAt(document_,beat+timeline.origin-timeline.local);
+        const auto step=timeGridStep(meter);
+        if(step<=0 || !document_.timeSnap || g().alt())return beat;
+        const double anchor=meter.barStart-timeline.origin+timeline.local;
+        return anchor+std::round((beat-anchor)/step)*step;
+    };
+    host.action = [this, checkEditable, applyPatch](std::string_view name, const Json &argument) {
+        if(name=="view.roll.editor") {
+            const auto id=argument.get<std::string>();
+            if(!extensions_->hasRollEditor(id))throw std::runtime_error("Unknown roll editor.");
+            keyboardOff();rollEditorAuditionUntil_=0;
+            rollEditorId_=rollEditorId_==id?std::string{}:id;
+            return;
+        }
         if (name == "view.settings") { openBasicSettings(SettingsSection::Extensions); return; }
         if (name == "view.playlist") { showPlaylist(); return; }
         if (name == "view.roll") { showPianoRoll(); return; }
         if (name == "view.rack") { showPanel("rack", rackWin_.open); return; }
         if (name == "view.mixer") { showPanel("mixer", mixerWin_.open); return; }
         checkEditable();
+        if(name.starts_with("roll.")) { extensionRollAction(name,argument);return; }
         const bool running = playing_ || (rollPreview_ && auditioning_);
-        if (name == "transport.play") { if (!running) toggleToolbarPlayback(); }
+        if (name == "project.import") {
+            if (pendingProjectAction_ != ProjectAction::None) throw std::runtime_error("Another project action is pending.");
+            auto imported = applyPatch(Document{}, argument);
+            if (imported.channels.empty() || imported.channels.size() > 32)
+                throw std::runtime_error("Expected 1 to 32 instrument channels.");
+            pendingImportedProject_ = std::make_unique<Document>(std::move(imported));
+            requestProjectAction(ProjectAction::Import);
+        } else if (name == "transport.play") { if (!running) toggleToolbarPlayback(); }
         else if (name == "transport.pause") { if (running) toggleToolbarPlayback(); }
         else if (name == "transport.stop") stopAtPlaybackAnchor();
         else if (name == "transport.mode") {

@@ -11,7 +11,7 @@ enum class FileDialogKind {
     InstrumentKeyLabelsOpen, InstrumentKeyLabelsSave, PresetOpen, PresetSave,
     ScaleAppearanceOpen, ScaleAppearanceSave,
     ExportWav, ExportFlac, ExportOgg, ExportMp3, ExportM4a, ExportMidi, WorkspaceExtension, AudioClip,
-    OpenScoreMidi, OpenScoreBackdrop, ExportScoreVideo
+    OpenScoreMidi, OpenScoreBackdrop, ExportScoreVideo, KeyboardLayoutOpen, KeyboardLayoutSave
 };
 struct FileDialogSpec {
     bool save = false, folder = false;

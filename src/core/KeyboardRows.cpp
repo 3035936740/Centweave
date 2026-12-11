@@ -1,0 +1,384 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/KeyboardRows.h"
+#include "project/ProjectIO.h"
+#include <nlohmann/json.hpp>
+#include <cstdio>
+
+namespace cw {
+namespace {
+constexpr double matchTolerance=.001; // Cent tables exported by Scala programs may be rounded.
+int wrap(int n,int p){return (n%p+p)%p;}
+bool equalDivision(const AppearancePitchGrid &layout,double period) {
+    if(layout.mapped() || std::abs(layout.positions().back()-period)>matchTolerance)return false;
+    for(int i=0;i<layout.size();++i)
+        if(std::abs(layout.positions()[i]-double(i)*period/layout.size())>matchTolerance)return false;
+    return true;
+}
+// The 5|3 Lambda mode and EDT examples are tabulated at
+// https://en.xen.wiki/w/Lambda_ups_and_downs_notation .
+constexpr std::string_view lambdaLetters="CDEFGHJAB";
+struct LambdaName {char nominal;int accidental,arrow,period;};
+std::vector<LambdaName> lambdaNames(int index,int size,int large,int small,bool flats) {
+    constexpr int largeStep[]{1,0,0,1,0,1,0,1,0};
+    const int degree=wrap(index,size),cycle=(index-degree)/size;
+    int natural=0;
+    std::vector<LambdaName> result;
+    for(int i=0;i<9;++i) {
+        for(int carry=-1;carry<=1;++carry) {
+            int delta=degree-natural-carry*size;
+            if(delta==0)result.push_back({lambdaLetters[i],0,0,cycle+carry});
+            else if(large!=small && std::abs(delta)==large-small)
+                result.push_back({lambdaLetters[i],delta>0?1:-1,0,cycle+carry});
+            else if(std::abs(delta)==1)
+                result.push_back({lambdaLetters[i],0,delta,cycle+carry});
+        }
+        natural+=largeStep[i]?large:small;
+    }
+    std::stable_sort(result.begin(),result.end(),[&](auto a,auto b){
+        const auto rank=[&](auto n){return std::pair{std::abs(n.accidental)+std::abs(n.arrow),
+                                                      flats?n.accidental+n.arrow:-n.accidental-n.arrow};};
+        return rank(a)<rank(b);
+    });
+    return result;
+}
+std::string lambdaText(LambdaName n) {
+    std::string s=n.arrow>0?"^":n.arrow<0?"v":"";
+    s+=n.nominal;
+    if(n.accidental)s+=n.accidental>0?"♯":"♭";
+    return s+"@"+std::to_string(n.period);
+}
+void addUnique(std::vector<std::string> &names,std::string text) {
+    if(std::ranges::find(names,text)==names.end())names.push_back(std::move(text));
+}
+std::string degreeName(int degree,int period) {return std::to_string(degree)+"@"+std::to_string(period);}
+
+class FrameworkRowEngine final : public RowNotationEngine {
+    FrameworkNotation primary_;
+    std::optional<FrameworkNotation> alternate_;
+    int referenceEdo_;
+    double referenceRoot_;
+public:
+    FrameworkRowEngine(const TuningScale &scale,int edo,double reference,bool flats,std::optional<int> tonic,
+                       std::string_view wart={},int referenceEdo=0)
+        : primary_(scale,edo,reference,flats,tonic,wart),referenceEdo_(referenceEdo),
+          referenceRoot_(reference*std::exp2(scale.rootCents/1200.)) {
+        if(edo)alternate_.emplace(scale,edo,reference,!flats,tonic,wart);
+    }
+    int sharpSteps() const override {return primary_.sharpSteps();}
+    void spell(PitchRowDescriptor &row,bool includeAliases) const override {
+        const double spellingHz=referenceEdo_?referenceRoot_*std::exp2(double(row.index)/referenceEdo_):row.frequency;
+        row.spelling=primary_.label(spellingHz);
+        row.spelling.frequency=row.frequency;
+        if(referenceEdo_)row.spelling.offsetCents=hzToCents(row.frequency,spellingHz);
+        if(!alternate_ || !includeAliases)return;
+        addUnique(row.aliases,row.spelling.name);
+        addUnique(row.aliases,alternate_->edoStepName(row.index));
+        for(char letter:std::string_view("CDEFGAB"))for(auto accidental:{"","#","b"}) {
+            const auto base=std::string(1,letter)+accidental;
+            const auto s=primary_.edoSpelling(row.index,base);
+            if(!s.micro && (!s.alteration || sharpSteps()!=0)) {
+                addUnique(row.aliases,primary_.edoStepName(row.index,base));
+                if(!s.alteration)row.spelling.natural=true;
+            }
+        }
+    }
+};
+
+class LambdaRowEngine final : public RowNotationEngine {
+    int size_,large_,small_;
+    bool flats_;
+public:
+    LambdaRowEngine(int size,bool flats) :size_(size),large_(size==9?1:2),small_(size==18?2:1),flats_(flats) {}
+    int sharpSteps() const override {return large_-small_;}
+    void spell(PitchRowDescriptor &row,bool includeAliases) const override {
+        const auto choices=lambdaNames(row.index,size_,large_,small_,flats_);
+        const auto n=choices.front();
+        row.spelling={lambdaText(n),{},n.nominal,n.period,n.accidental,n.arrow,!n.accidental && !n.arrow,row.frequency,0.};
+        if(includeAliases)for(auto choice:choices) {
+            if(row.spelling.natural && (choice.accidental || choice.arrow))continue;
+            addUnique(row.aliases,lambdaText(choice));
+        }
+    }
+};
+}
+
+std::pair<float,float> keyboardLayerWidthRange(KeyPattern pattern,KeyFace face) {
+    if(pattern!=KeyPattern::Layered)return {.1f,1.f};
+    // Non-overlapping ranges keep the three key lengths distinguishable
+    // even when a loaded preset gives them similar or reversed widths.
+    constexpr std::pair<float,float> widths[]{{.88f,1.f},{.62f,.77f},{.1f,.51f}};
+    return widths[int(face)];
+}
+
+KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,const ScaleAppearance &appearance,
+        const KeyboardLayout &layout,PitchNotation request,bool flats,std::optional<int> tonic,const PatternPitchGrid *marked,
+        std::unique_ptr<RowNotationEngine> backend,int referenceEdo)
+    :grid(doc,&pitch),pitch_(pitch),appearance_(appearance),names_(pitch,doc.referenceHz),layout_(layout),
+     request_(request),resolved_(request),reference_(doc.referenceHz),flats_(flats),tonic_(tonic),size_(grid.rowCount(pitch.edo)),referenceEdo_(referenceEdo) {
+    const bool uniformOctave=pitch.scale.mode=="edo" || equalDivision(names_,1200.);
+    if(referenceEdo_ && referenceEdo_==compatibleReferenceEdo())activeReferenceEdo_=referenceEdo_;
+    octaveEdo_=activeReferenceEdo_?activeReferenceEdo_:uniformOctave?size_:0;
+    const auto wart=appearance.wart.empty()?(size_==13?"13b":size_==18?"18b":""):appearance.wart;
+    const auto val=automaticKeyboardEdo()
+        ?edoNotationVal(octaveEdo_,wart):std::nullopt;
+    const bool kud=octaveEdo_>=5 && val.has_value();
+    const bool lambda=(size_==9 || size_==13 || size_==18) && equalDivision(names_,1200.*std::log2(3.));
+    if(request==PitchNotation::Automatic || request==PitchNotation::TwelveTone)
+        resolved_=kud?PitchNotation::Kud:lambda?PitchNotation::Lambda:PitchNotation::Degree;
+    if(resolved_==PitchNotation::Kud && !kud)warning_="Ups and Downs Notation is unavailable for this tuning.";
+    if(resolved_==PitchNotation::Lambda && !lambda)warning_="Lambda Ups and Downs Notation is unavailable for this tuning.";
+    if(resolved_==PitchNotation::Color && !supportsRatioNotation(pitch.scale))warning_="Color Notation is unavailable for this tuning.";
+    if(warning_)resolved_=PitchNotation::Degree;
+    if(marked){markedPitch_=*marked;markedNames_.emplace(*marked,reference_);}
+    if(backend)backend_=std::move(backend);
+    else if(val)backend_=std::make_unique<FrameworkRowEngine>(pitch.scale,size_,reference_,flats,tonic,wart,activeReferenceEdo_);
+    else if(lambda)backend_=std::make_unique<LambdaRowEngine>(size_,flats);
+    else if(resolved_==PitchNotation::Color || ((appearance.frameworkDegrees || appearance.frameworkNotes || appearance.frameworkBackground) && supportsRatioNotation(pitch.scale)))
+        backend_=std::make_unique<FrameworkRowEngine>(pitch.scale,0,reference_,flats,tonic);
+    if(activeReferenceEdo_ && supportsRatioNotation(pitch.scale) &&
+       (resolved_==PitchNotation::Color || (appearance.frameworkBackground && appearance.backgroundEnabled)))
+        ratioBackend_=std::make_unique<FrameworkRowEngine>(pitch.scale,0,reference_,flats,tonic);
+    if(layout.pattern==KeyPattern::Groups || layout.pattern==KeyPattern::Layered) {
+        // Diatonic and chromatic semitone sizes in EDO steps.
+        // https://en.xen.wiki/w/Diatonic_range
+        const int white=val?3*octaveEdo_-5*val->fifth():-1;
+        const int black=val?int(val->sharpness()):-1;
+        if(layout.pattern==KeyPattern::Groups && octaveEdo_>72) {
+            layoutWarning_="Five- and seven-note groups support up to 72 EDO. Using natural keys.";
+        } else if(white<0 || black<0) {
+            if(layout.pattern==KeyPattern::Groups)
+                layoutWarning_="This tuning's fifth does not support five- and seven-note groups. Using natural keys.";
+        } else {
+            const auto addGroups=[&](int count,KeyFace face) {
+                const auto span=std::max(1,count-1);
+                const double shadeStep=layout.pattern==KeyPattern::Layered && octaveEdo_==36?.10:.05;
+                const auto fade=std::min(shadeStep,.49/span);
+                for(int i=0;i<count;++i) {
+                    const int shade=int(std::lround(255.*fade*i));
+                    const bool isWhite=face==KeyFace::White;
+                    const float width=isWhite?1.f:count==1?.85f:std::lerp(1.f,.85f,float(i)/span);
+                    groups_.push_back({face,isWhite?255-shade:shade,width});
+                }
+            };
+            groups_.reserve(white+black);
+            addGroups(white,KeyFace::White);
+            addGroups(black,KeyFace::Black);
+
+            // C-D-E-F-G-A-B. Whole-tone gaps contain one white block and
+            // one black block; the two semitone gaps have only a white block.
+            constexpr bool wholeAfter[]{true,true,false,true,true,true,false};
+            // For exact 12-EDO supersets, keep the neutral shade on the
+            // semitone and assign nearby layers in +1, -1, +2, -2 order.
+            const int center=white==black?(white-1)/2:0;
+            degreeGroups_.resize(size_);
+            int degree=-center;
+            const auto addBlock=[&](int count,int firstGroup) {
+                for(int i=0;i<count;++i) {
+                    const int step=i-center;
+                    const int layer=white!=black?i:step>0?2*step-1:-2*step;
+                    degreeGroups_[wrap(degree++,size_)]=firstGroup+layer;
+                }
+            };
+            for(bool whole:wholeAfter) {
+                addBlock(white,0);
+                if(whole)addBlock(black,white);
+            }
+        }
+    }
+    if(layout.pattern==KeyPattern::Custom && int(layout.keys.size())!=size_)
+        layoutWarning_="Custom key count differs from this tuning. Using natural keys.";
+    if(layout.pattern==KeyPattern::Layered && octaveEdo_!=12 && backend_ && (kud || lambda)) {
+        struct Anchor {int index;float depth;};
+        std::vector<Anchor> anchors;
+        for(int index=0;index<size_;++index) {
+            PitchRowDescriptor pitch;
+            pitch.index=index;
+            pitch.frequency=grid.rowFrequency(index);
+            backend_->spell(pitch,true);
+            if(pitch.spelling.natural)anchors.push_back({index,1.f});
+            else if(pitch.spelling.alteration && !pitch.spelling.arrows)anchors.push_back({index,0.f});
+        }
+        if(!anchors.empty()) {
+            anchors.insert(anchors.begin(),{anchors.back().index-size_,anchors.back().depth});
+            anchors.push_back({anchors[1].index+size_,anchors[1].depth});
+            layeredProgress_.resize(size_);
+            auto right=std::next(anchors.begin());
+            for(int degree=0;degree<size_;++degree) {
+                while(right->index<=degree)++right;
+                const auto left=std::prev(right);
+                const float fraction=float(degree-left->index)/float(right->index-left->index);
+                layeredProgress_[degree]=left->depth==1.f && right->depth==1.f
+                    ?std::abs(1.f-2.f*fraction):std::lerp(left->depth,right->depth,fraction);
+            }
+        }
+    }
+}
+bool KeyboardRows::matches(const PatternPitchGrid &p,const ScaleAppearance &a,const KeyboardLayout &layout,double ref,PitchNotation mode,
+                           bool flats,std::optional<int> tonic,const PatternPitchGrid *marked,int referenceEdo) const {
+    return referenceEdo_==referenceEdo && reference_==ref && request_==mode && flats_==flats && tonic_==tonic && pitch_==p && appearance_==a && layout_==layout &&
+           (marked?markedPitch_ && *markedPitch_==*marked:!markedPitch_);
+}
+int KeyboardRows::compatibleReferenceEdo() const {
+    return !names_.mapped() && size_>=5 && size_<=72 && std::abs(names_.positions().back()-1200.)<=matchTolerance
+        ?size_:0;
+}
+
+int KeyboardRows::sharpSteps() const {
+    return backend_?backend_->sharpSteps():0;
+}
+PitchRowDescriptor KeyboardRows::makeRow(int index) const {
+    PitchRowDescriptor r;
+    r.index=index;r.degree=wrap(index,size_);r.period=(index-r.degree)/size_;
+    r.frequency=grid.rowFrequency(index);r.cents=hzToCents(r.frequency,reference_);
+    std::tie(r.lower,r.upper)=grid.rowBounds(r.frequency);
+    r.periodBoundary=r.degree==0;
+    const auto ref=describePitch(r.frequency,reference_,flats_);
+    if(backend_)backend_->spell(r,resolved_==PitchNotation::Kud || resolved_==PitchNotation::Lambda);
+    else {
+        r.spelling.period=r.period;r.spelling.frequency=r.frequency;
+        r.spelling.natural=true; // Unnamed scales provide no accidental layer.
+    }
+    const bool natural=r.spelling.natural;
+    const bool hasArrows=r.spelling.arrows!=0;
+    auto ratioColor=r.spelling.rgb;
+    if(ratioBackend_) {
+        PitchRowDescriptor ratioPitch;
+        ratioPitch.frequency=r.frequency;
+        ratioBackend_->spell(ratioPitch,false);
+        ratioColor=ratioPitch.spelling.rgb;
+        if(resolved_==PitchNotation::Color)r.spelling=std::move(ratioPitch.spelling);
+    }
+    switch(resolved_) {
+    case PitchNotation::Kud: case PitchNotation::Lambda: case PitchNotation::Color:r.name=r.spelling.name;break;
+    case PitchNotation::Frequency:r.name=ref.frequency;break;
+    case PitchNotation::Reference:r.name=ref.name;break;
+    default:r.name=degreeName(r.degree,r.period);break;
+    }
+    if(resolved_==PitchNotation::Kud || resolved_==PitchNotation::Color)
+        if(auto named=replacePitchOctaveLabel(appearance_,r.name))r.name=std::move(*named);
+    if(layout_.bothNames && r.aliases.size()>1) {
+        for(const auto &s:r.aliases)if(s!=r.spelling.name) {
+            const auto named=resolved_==PitchNotation::Kud?replacePitchOctaveLabel(appearance_,s):std::nullopt;
+            r.name+=" / "+named.value_or(s);
+        }
+    }
+    const bool octavePeriod=!names_.mapped() && std::abs(names_.positions().back()-1200.)<matchTolerance;
+    const int displayPeriod=octavePeriod || names_.mapped()?int(std::floor(std::round(69.+r.cents/100.)/12.))-1:r.period;
+    const auto match=(markedNames_?*markedNames_:names_).match(r.frequency);
+    if(match && std::abs(match->offset)<=matchTolerance) {
+        r.markedDegree=markedNames_.has_value() && appearance_.backgroundEnabled;
+        const auto it=appearance_.degrees.find(match->id);
+        if(it!=appearance_.degrees.end() && appearance_.degreesEnabled &&
+           (request_==PitchNotation::Automatic || request_==PitchNotation::TwelveTone)) {
+            const auto &name=it->second.noteName.empty()?it->second.degreeName:it->second.noteName;
+            if(!name.empty())r.name=customScaleNoteName(name,scaleOctaveLabel(appearance_,displayPeriod));
+        } else if(backend_ && !octaveEdo_ && resolved_==PitchNotation::Degree && !warning_ &&
+                  (request_==PitchNotation::Automatic || request_==PitchNotation::TwelveTone) &&
+                  (appearance_.frameworkDegrees || appearance_.frameworkNotes) && appearance_.degreesEnabled)
+            r.name=replacePitchOctaveLabel(appearance_,r.spelling.name).value_or(r.spelling.name);
+        if(it!=appearance_.degrees.end() && appearance_.backgroundEnabled)
+            r.background=appearanceColor(it->second.background);
+        if(!r.background && appearance_.frameworkBackground && appearance_.backgroundEnabled && backend_)
+            r.background=ratioColor;
+    }
+    const int group=degreeGroups_.empty()?-1:degreeGroups_[r.degree];
+    const bool layered=layout_.pattern==KeyPattern::Layered;
+    const bool layeredWhite=layered && group>=0 && groups_[group].face==KeyFace::White;
+    r.face=natural || layeredWhite?KeyFace::White:KeyFace::Black;
+    if(layout_.pattern==KeyPattern::Uniform){r.face=KeyFace::White;r.background.reset();r.markedDegree=false;}
+    else if(layered && r.face!=KeyFace::White)
+        r.face=octaveEdo_==12 || hasArrows?KeyFace::Black:KeyFace::Grey;
+    else if(layout_.pattern==KeyPattern::Groups && group>=0) {
+        r.layer=group;
+        r.groupShade=groups_[group].shade;
+        r.face=groups_[group].face;
+    }
+    const KeyboardKey *custom=nullptr;
+    if(layout_.pattern==KeyPattern::Custom && !layoutWarning_) {
+        custom=&layout_.keys[r.degree];r.face=custom->face;r.groupBoundary=custom->group;
+        r.periodBoundary=r.periodBoundary || custom->period;
+        if(!custom->name.empty() && !warning_) {
+            r.name=customScaleNoteName(custom->name,scaleOctaveLabel(appearance_,displayPeriod));
+        }
+        if(auto rgb=appearanceColor(custom->background))r.background=rgb;
+    }
+    const auto &style=layout_.layers[int(r.face)];
+    const auto [minWidth,maxWidth]=keyboardLayerWidthRange(layout_.pattern,r.face);
+    r.width=custom?custom->width:std::clamp(style.width,minWidth,maxWidth);
+    if(r.layer>=0)r.width=r.face==KeyFace::White?1.f:r.width*groups_[r.layer].widthFactor;
+    r.brightness=style.brightness;r.faceColor=appearanceColor(style.color);
+    if(layered && r.face==KeyFace::White)r.width=1.f;
+    if(layered && group>=0 && !r.faceColor && (r.face!=KeyFace::White || layeredWhite))
+        r.faceColor=std::uint32_t(groups_[group].shade)*0x010101u;
+    if(!layeredProgress_.empty() && r.face!=KeyFace::White) {
+        const float depth=layeredProgress_[r.degree];
+        const auto [greyMin,greyMax]=keyboardLayerWidthRange(KeyPattern::Layered,KeyFace::Grey);
+        const auto [blackMin,blackMax]=keyboardLayerWidthRange(KeyPattern::Layered,KeyFace::Black);
+        const float shortest=std::clamp(layout_.layers[int(KeyFace::Black)].width,blackMin,blackMax);
+        const float longest=std::clamp(layout_.layers[int(KeyFace::Grey)].width,greyMin,greyMax)+.08f;
+        r.width=std::lerp(shortest,longest,depth);
+        if(!r.faceColor) {
+            const auto shade=std::uint32_t(std::lround(std::lerp(203.f,41.f,depth)));
+            r.faceColor=shade*0x010101u;
+        }
+    }
+    return r;
+}
+const PitchRowDescriptor &KeyboardRows::row(int index) {
+    if(auto it=rows_.find(index);it!=rows_.end())return it->second;
+    if(rows_.size()>=32768)rows_.clear();
+    return rows_.emplace(index,makeRow(index)).first->second;
+}
+std::string KeyboardRows::label(double hz) {
+    if(resolved_==PitchNotation::Reference || resolved_==PitchNotation::Frequency) {
+        auto ref=describePitch(hz,reference_,flats_);
+        return resolved_==PitchNotation::Frequency?ref.frequency:ref.name;
+    }
+    const auto &r=at(hz);
+    const double offset=hzToCents(hz,r.frequency);
+    if(std::abs(offset)<.005)return r.name;
+    char suffix[48];std::snprintf(suffix,sizeof(suffix)," %+.2f cent",offset);
+    return r.name+suffix;
+}
+
+nlohmann::json keyboardLayoutData(const KeyboardLayout &layout) {
+    const auto validColor=[](const std::string &s){return s.empty() || appearanceColor(s).has_value();};
+    if(!std::ranges::all_of(layout.layers,[&](const auto &l){return validColor(l.color);}) ||
+       !std::ranges::all_of(layout.keys,[&](const auto &k){return validColor(k.background) && k.name.size()<=256;}))
+        throw std::invalid_argument("Invalid keyboard layout preset.");
+    auto layers=nlohmann::json::array(),keys=nlohmann::json::array();
+    for(const auto &l:layout.layers)layers.push_back({{"width",l.width},{"brightness",l.brightness},{"color",l.color}});
+    for(const auto &k:layout.keys)keys.push_back({{"style",int(k.face)},{"width",k.width},{"name",k.name},
+        {"background",k.background},{"group",k.group},{"period",k.period}});
+    return {{"tuning",layout.tuning},{"bothNames",layout.bothNames},{"pattern",int(layout.pattern)},
+            {"layers",std::move(layers)},{"keys",std::move(keys)}};
+}
+KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &j) {
+    const auto check=[](bool valid){if(!valid)throw std::invalid_argument("Invalid keyboard layout preset.");};
+    KeyboardLayout layout;
+    auto ordinal=[&](const auto &v,int max){check(v.is_number_integer() && v>=0 && v<=max);return v.template get<int>();};
+    auto fraction=[&](const auto &v,float min){check(v.is_number() && v>=min && v<=1.);return v.template get<float>();};
+    auto color=[&](const auto &v){auto s=v.template get<std::string>();check(s.empty() || bool(appearanceColor(s)));return s;};
+    layout.pattern=KeyPattern(ordinal(j.at("pattern"),int(KeyPattern::Custom)));
+    layout.tuning=j.at("tuning").get<bool>();layout.bothNames=j.at("bothNames").get<bool>();
+    const auto &layers=j.at("layers"),&keys=j.at("keys");
+    check(layers.is_array() && layers.size()==3 && keys.is_array() && !keys.empty() && keys.size()<=maxTuningDegrees);
+    for(int i=0;i<3;++i)layout.layers[i]={fraction(layers[i].at("width"),.1f),fraction(layers[i].at("brightness"),0.f),color(layers[i].at("color"))};
+    layout.keys.clear();
+    for(const auto &k:keys) {
+        auto name=k.at("name").get<std::string>();check(name.size()<=256 && name.find_first_of("\r\n")==name.npos);
+        layout.keys.push_back({KeyFace(ordinal(k.at("style"),2)),fraction(k.at("width"),.1f),name,
+             color(k.at("background")),k.at("group").get<bool>(),k.at("period").get<bool>()});
+    }
+    return layout;
+}
+void writeKeyboardLayout(const std::filesystem::path &path,const KeyboardLayout &layout) {
+    savePresetData({{"format","Centweave preset"},{"version",1},{"target","roll-keyboard"},
+                   {"project",keyboardLayoutData(layout)}},path);
+}
+KeyboardLayout readKeyboardLayout(const std::filesystem::path &path) {
+    const auto preset=loadPresetData(path);
+    if(preset.at("target")!="roll-keyboard")throw std::invalid_argument("Invalid keyboard layout preset.");
+    return parseKeyboardLayoutData(preset.at("project"));
+}
+} // namespace cw

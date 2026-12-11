@@ -74,6 +74,7 @@ struct ControlMenu {
     std::optional<double> defaultValue{};
     bool *createAutomation = nullptr;
     bool beginTyping = false;
+    std::span<const int> allowedValues{};
 };
 
 // Row/column helpers for explicit layouts.
