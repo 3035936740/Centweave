@@ -573,7 +573,7 @@ const char *localized(const char *english, const Language &language) {
         {"Cent interval", "音分音程"},
         {"↑ Up", "↑ 升高"},
         {"↓ Down", "↓ 降低"},
-        {"Enter a positive integer ratio of at least 1/1.", "请输入不小于 1/1 的正整数比。"},
+        {"Enter a positive frequency ratio.", "请输入大于 0 的频率比。"},
         {"Enter a finite, nonnegative cent value.", "请输入有限且非负的音分值。"},
         {"Unlink", "解除关联"},
         {"Click a note's slide handle to start connecting.", "点击音符右端的滑音把手开始连线。"},

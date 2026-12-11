@@ -261,7 +261,7 @@
     "Cent interval": "セント音程",
     "↑ Up": "↑ 上げる",
     "↓ Down": "↓ 下げる",
-    "Enter a positive integer ratio of at least 1/1.": "1/1 以上の正の整数比を入力してください。",
+    "Enter a positive frequency ratio.": "0 より大きい周波数比を入力してください。",
     "Enter a finite, nonnegative cent value.": "有限の非負のセント値を入力してください。",
     "Unlink": "リンク解除",
     "Click a note's slide handle to start connecting.": "音符右端のグライドハンドルをクリックして接続を開始。",

@@ -233,14 +233,17 @@ double pitchLinkedFrequency(double frequency,const PitchLinkInterval &interval) 
     return double(hz*std::exp2(static_cast<long double>(interval.cents)/1200.L));
 }
 TuningRatio nearestPitchLinkRatio(double cents) {
-    // One octave of the 2-, 3-, 5-, 7-, 11- and 13-limit choices shown in the reference.
+    // Octave-reduced choices. The 17- and 19-limit additions are from
+    // https://en.xen.wiki/w/Gallery_of_Just_Intervals .
     static constexpr TuningRatio ratios[]={
         {1,1},{2,1},
         {9,8},{4,3},{3,2},
         {10,9},{6,5},{5,4},{8,5},{5,3},{9,5},
         {8,7},{7,6},{9,7},{7,5},{10,7},{7,4},
         {12,11},{11,10},{11,9},{14,11},{11,8},{16,11},{11,7},{18,11},{20,11},{11,6},
-        {14,13},{13,12},{13,11},{16,13},{13,10},{18,13},{13,9},{20,13},{13,8},{22,13},{24,13},{13,7}
+        {14,13},{13,12},{13,11},{16,13},{13,10},{18,13},{13,9},{20,13},{13,8},{22,13},{24,13},{13,7},
+        {18,17},{17,16},{17,14},{24,17},{17,12},{27,17},{28,17},{17,10},{32,17},{17,9},
+        {20,19},{19,18},{19,16},{38,27},{27,19},{19,13},{19,12},{32,19},{19,11},{36,19},{19,10}
     };
     static const auto centsByRatio=[] {
         std::array<double,std::size(ratios)> values{};
@@ -248,6 +251,8 @@ TuningRatio nearestPitchLinkRatio(double cents) {
         return values;
     }();
     if(!std::isfinite(cents))throw std::invalid_argument("Invalid pitch link interval.");
+    // The largest seed numerator is 38. Below the clamped octave the
+    // greatest shift is 58, which leaves room for six numerator bits.
     constexpr auto maxOctaves=std::numeric_limits<std::uint64_t>::digits-5;
     const auto magnitude=std::min(std::abs(cents),1200.*maxOctaves);
     const auto octaves=static_cast<unsigned>(magnitude/1200.);
@@ -258,6 +263,28 @@ TuningRatio nearestPitchLinkRatio(double cents) {
     const auto common=std::gcd(ratio.numerator,ratio.denominator);
     ratio.numerator/=common;ratio.denominator/=common;
     if(cents<0.)std::swap(ratio.numerator,ratio.denominator);
+    return ratio;
+}
+std::optional<TuningRatio> parsePitchLinkRatio(std::string_view text,bool inverse) {
+    const auto first=text.find_first_not_of(" \t");
+    if(first==text.npos)return {};
+    text=text.substr(first,text.find_last_not_of(" \t")-first+1);
+    if(text.starts_with('+'))text.remove_prefix(1);
+    std::optional<TuningRatio> ratio;
+    const auto dot=text.find('.');
+    if(dot==text.npos)ratio=parseTuningRatio(text);
+    else {
+        auto fraction=text.substr(dot+1);
+        const auto last=fraction.find_last_not_of('0');
+        fraction=fraction.substr(0,last==fraction.npos?0:last+1);
+        if(fraction.size()>19)return {};
+        std::string rational(text.substr(0,dot));
+        rational+=fraction;
+        rational+="/1";
+        rational.append(fraction.size(),'0');
+        ratio=parseTuningRatio(rational);
+    }
+    if(ratio && inverse)std::swap(ratio->numerator,ratio->denominator);
     return ratio;
 }
 std::string pitchLinkLabel(const PitchLinkInterval &interval,bool arrows) {

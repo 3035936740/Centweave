@@ -4072,10 +4072,8 @@ void AppShell::inspector(Form &f) {
                     throw std::invalid_argument("Enter a finite, nonnegative cent value.");
                 if(lower)interval.cents=-interval.cents;
             } else {
-                auto ratio=parseTuningRatio(value);
-                if(!ratio || ratio->numerator<ratio->denominator)
-                    throw std::invalid_argument("Enter a positive integer ratio of at least 1/1.");
-                if(lower)std::swap(ratio->numerator,ratio->denominator);
+                const auto ratio=parsePitchLinkRatio(value,lower);
+                if(!ratio)throw std::invalid_argument("Enter a positive frequency ratio.");
                 interval.factors.push_back(*ratio);
             }
             std::vector<std::string_view> ids;

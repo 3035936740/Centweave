@@ -10,6 +10,7 @@ bool isPitchLinked(const Pattern &,std::string_view note);
 double pitchLinkCents(const PitchLinkInterval &);
 double pitchLinkedFrequency(double sourceHz,const PitchLinkInterval &);
 TuningRatio nearestPitchLinkRatio(double cents);
+std::optional<TuningRatio> parsePitchLinkRatio(std::string_view text,bool inverse);
 std::string pitchLinkLabel(const PitchLinkInterval &,bool arrows=true);
 void setPitchLink(Pattern &,std::string_view source,std::string_view target,
                   PitchLinkInterval,double referenceHz,PitchLinkEndpoints = {});

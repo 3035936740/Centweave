@@ -271,10 +271,8 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
     const auto intervalFromEditor=[&] {
         PitchLinkInterval interval;
         if(editor.kind==0) {
-            auto ratio=parseTuningRatio(editor.value);
-            if(!ratio || ratio->numerator<ratio->denominator)
-                throw std::invalid_argument(L("Enter a positive integer ratio of at least 1/1."));
-            if(editor.direction)std::swap(ratio->numerator,ratio->denominator);
+            const auto ratio=parsePitchLinkRatio(editor.value,editor.direction!=0);
+            if(!ratio)throw std::invalid_argument(L("Enter a positive frequency ratio."));
             interval.factors.push_back(*ratio);
             interval.downAtUnison=editor.direction && ratio->numerator==ratio->denominator;
         } else {

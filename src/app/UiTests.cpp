@@ -2183,7 +2183,8 @@ struct UiTests {
         require(gui.popupOpen() && app.rollPitchLinkEditor_.draft && app.document_==beforeDraft &&
                 draftDashes(320.)>4,"Blank click must draw a dashed, uncommitted linked note");
         click(textAt("3/2"));key(gui::Key::A,gui::ModCtrl);
-        ratioInput.text="5/4";frame(ratioInput);frame();
+        ratioInput.text="4/5";frame(ratioInput);frame();
+        click(textAt(localized("↑ Up",language)));
         require(draftDashes(384.)>4 && draftDashes(320.)==0,"The dashed note did not follow the edited ratio");
         renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
         gui::writePng(surface,output/"pitch-links-draft.png");
@@ -2286,7 +2287,9 @@ struct UiTests {
         key(gui::Key::Z,gui::ModCtrl);
         require(app.document_==beforeTranspose,"Undo did not restore the cents transposition");
         click(textAt(localized("Pitch ratio",language)));
-        click(textAt(localized("↓ Down",language)));
+        click(textAt("3/2"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="2/3";frame(ratioInput);frame();
+        click(textAt(localized("↑ Up",language)));
         const auto ratioEdit=app.document_;
         require(transposeNotes()[0]==beforeTranspose.patterns.front().notes[0] &&
                 transposeNotes()[1].pitch.hz(440.)==320. &&
@@ -2302,7 +2305,7 @@ struct UiTests {
         require(app.document_==beforeTranspose,"Undo did not restore the selection after ratio transpose");
         key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
         require(app.document_==ratioEdit,"Redo did not restore the ratio transpose");
-        click(textAt("3/2"));key(gui::Key::A,gui::ModCtrl);
+        click(textAt("2/3"));key(gui::Key::A,gui::ModCtrl);
         ratioInput.text="0/1";frame(ratioInput);frame();
         click(textAt(localized("↑ Up",language)));
         require(app.document_==ratioEdit && !app.noteTransposeError_.empty(),"Invalid property ratio must keep the selection unchanged");

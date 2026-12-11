@@ -29,6 +29,14 @@ void cents(Pattern &p,std::string_view source,std::string_view target,double amo
     setPitchLink(p,source,target,{{},amount},reference);
 }
 void ratioSnapping() {
+    require(parsePitchLinkRatio("2/3",false)==TuningRatio{2,3} &&
+            parsePitchLinkRatio("2/3",true)==TuningRatio{3,2},
+            "Sub-unison input did not multiply or divide as requested");
+    require(parsePitchLinkRatio(" 0.500 ",false)==TuningRatio{1,2} &&
+            parsePitchLinkRatio(".5",true)==TuningRatio{2,1},
+            "Decimal ratios must remain exact");
+    for(auto bad:{"0","0.0","1/0","-0.5","1.2/3","1..2"})
+        require(!parsePitchLinkRatio(bad,false),"Invalid positive ratio was accepted");
     constexpr TuningRatio cases[]={{2,1},{3,2},{5,4},{7,4},{11,8},{13,8}};
     for(const auto ratio:cases) {
         const double distance=1200.*std::log2(ratio.value())+3.;
@@ -38,6 +46,13 @@ void ratioSnapping() {
     }
     require(nearestPitchLinkRatio(30.)==TuningRatio{1,1},"A small gesture did not snap to unison");
     require(nearestPitchLinkRatio(1900.)==TuningRatio{3,1},"Ratio snapping lost an octave");
+    constexpr TuningRatio highPrimeCases[]={{17,8},{32,17},{19,16},{32,19},{18,17},{17,12},{19,18},{19,12}};
+    for(const auto ratio:highPrimeCases) {
+        const double distance=1200.*std::log2(ratio.value())+.5;
+        require(nearestPitchLinkRatio(distance)==ratio,"A 17- or 19-limit interval did not capture a nearby pitch");
+        require(nearestPitchLinkRatio(-distance)==TuningRatio{ratio.denominator,ratio.numerator},
+                "Descending high-prime snap did not invert the ratio");
+    }
 }
 void intervalLabelModes() {
     const PitchLinkInterval down{{{3,4}},0.};
