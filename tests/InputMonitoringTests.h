@@ -2,6 +2,9 @@
 #pragma once
 #include "engine/AudioInputBridge.h"
 #include "PlaybackCursorEngineTestAccess.h"
+#include <chrono>
+#include <limits>
+#include <thread>
 inline void inputMonitoringTests(const std::filesystem::path &sine,const std::filesystem::path &out,const std::filesystem::path &plugin){
     auto document=[&]{auto d=demoDocument();for(auto &p:d.patterns)p.notes.clear();d.channels[0].asset=pathToUtf8(sine);d.masterGain=1;return d;};
     test("Input monitor follows Mixer routing, gain, mute and solo; dry recording is unchanged",[&]{
@@ -22,6 +25,35 @@ inline void inputMonitoringTests(const std::filesystem::path &sine,const std::fi
         for(unsigned i=0;i<513*6;++i)near(sample.stereo[2*i],input[i%513],0,"Wet monitor altered dry WAV");
         engine.process(output.data(),513);check(engine.peak()==0,"Previous input leaked into regular render");
         rejects([&]{AudioInputBridge bad(engine,48000,3);});AudioInputBridge stereo(engine,48000,2);rejects([&]{stereo.attachRecorder(&recorder);});
+    });
+    test("Reattaching a recorder preserves dry stereo and silence across a non-power-of-two queue wrap",[&]{
+        auto d=document();AudioEngine engine;engine.prepare(d,std::filesystem::path(CW_SOURCE_DIR),48000);
+        engine.beginPausedInputMonitoring();AudioInputBridge bridge(engine,48000,2);
+        for(unsigned take=0;take<2;++take){
+            const auto wav=out/("duplex-wrap-"+newId()+".wav");
+            AudioRecorder recorder(wav,48000,2,19,7);bridge.attachRecorder(&recorder);
+            check(!bridge.recordingPosition() && bridge.recordingPhase()==RecordingPhase::Capturing,"Previous take leaked into restart");
+            std::array<float,14> block{},output{};
+            for(unsigned i=0;i<block.size();++i)block[i]=float(i+1+take)/32;
+            auto drain=[&]{
+                const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+                while(recorder.queuedFrames() && std::chrono::steady_clock::now()<until)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                check(!recorder.queuedFrames(),"Recording writer stalled on wrapped block");
+            };
+            bridge.process(block.data(),output.data(),5);drain();
+            std::vector<float> expected(block.begin(),block.begin()+10);
+            block[3]=std::numeric_limits<float>::infinity();block[4]=std::numeric_limits<float>::quiet_NaN();
+            bridge.process(block.data(),output.data(),7);drain();
+            check(recorder.peak()==block.back(),"Peak did not include the wrapped suffix");
+            block[3]=block[4]=0;
+            expected.insert(expected.end(),block.begin(),block.end());
+            bridge.process(nullptr,output.data(),7);expected.resize(38,0.f);
+            check(bridge.recordingPhase()==RecordingPhase::Complete && recorder.paddedInputFrames()==7 &&
+                  recorder.peak()==0 && !recorder.droppedFrames(),"Wrapped silence or frame accounting changed");
+            bridge.attachRecorder(nullptr);recorder.finish();
+            check(SampleAsset::load(wav).stereo==expected,"Wrapped stereo data or input padding changed");
+        }
     });
     test("Input monitoring passes through the selected Insert EQ",[&]{
         auto d=document();d.mixer[2].eqEnabled=true;d.mixer[2].eq[1].hz=1000;d.mixer[2].eq[1].gainDb=6;

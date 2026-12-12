@@ -17,6 +17,7 @@
 #include "core/RasterSettings.h"
 #include <bit>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <miniz.h>
 #include <nlohmann/json.hpp>
@@ -1574,15 +1575,19 @@ Document parseProjectData(json data) {
 Document parseEditedProjectData(json data,const Document &before) {
     return parseProjectDataImpl(std::move(data),&before);
 }
-static Document readProjectArchive(const std::filesystem::path &path) {
-    if (std::filesystem::file_size(path) > projectSizeLimit)
+static std::string readProjectDocument(const std::filesystem::path &path) {
+    const auto size = std::filesystem::file_size(path);
+    if (size > projectSizeLimit)
         throw std::runtime_error("Project archive exceeds 256 MiB limit");
     std::ifstream input(path, std::ios::binary);
     if (!input)
         throw std::runtime_error("Cannot open project");
-    std::vector<char> archive((std::istreambuf_iterator<char>(input)), {});
+    auto archive = std::make_unique_for_overwrite<char[]>(static_cast<size_t>(size));
+    if (!input.read(archive.get(), static_cast<std::streamsize>(size)) ||
+        input.peek() != std::char_traits<char>::eof() || input.bad())
+        throw std::runtime_error("Cannot open project");
     mz_zip_archive zip{};
-    if (!mz_zip_reader_init_mem(&zip, archive.data(), archive.size(), 0))
+    if (!mz_zip_reader_init_mem(&zip, archive.get(), static_cast<size_t>(size), 0))
         throw std::runtime_error("Invalid .cwv archive");
     struct End {
         mz_zip_archive *z;
@@ -1598,7 +1603,11 @@ static Document readProjectArchive(const std::filesystem::path &path) {
     std::string text(static_cast<size_t>(stat.m_uncomp_size), '\0');
     if (!mz_zip_reader_extract_to_mem(&zip, index, text.data(), text.size(), 0))
         throw std::runtime_error("Project CRC/decompression failed");
-    return parseProjectData(json::parse(text));
+    return text;
+}
+static Document readProjectArchive(const std::filesystem::path &path) {
+    // Release the ZIP reader and compressed bytes before constructing the JSON tree.
+    return parseProjectData(json::parse(readProjectDocument(path)));
 }
 static bool collectedPath(const std::filesystem::path &path) {
     return path.is_relative() && !path.empty() && *path.begin() == "project-assets";
@@ -1633,6 +1642,27 @@ Document loadProject(const std::filesystem::path &path) {
     for(auto &mask:d.spectralMasks){auto asset=pathFromUtf8(mask.asset);if(collectedPath(asset)){for(const auto &part:asset)if(part=="..")throw std::runtime_error("Invalid collected resource path");mask.asset=pathToUtf8(std::filesystem::absolute(path.parent_path()/asset).lexically_normal());}}
     return d;
 }
+static void writeProjectArchive(const Document &stored, const std::filesystem::path &temporary) {
+    const auto text = documentJson(stored);
+    if(text.size()>projectSizeLimit)throw std::runtime_error("Project document exceeds 256 MiB limit");
+    const std::string manifest=json{{"formatVersion",requiredProjectVersion(stored)},{"application","Centweave"},{"version","0.4.0"}}.dump();
+    mz_zip_archive zip{};
+    if (!mz_zip_writer_init_heap(&zip, 0, 0))
+        throw std::runtime_error("Cannot create project archive");
+    void *data = nullptr;
+    size_t size = 0;
+    const bool ok = mz_zip_writer_add_mem(&zip, "manifest.json", manifest.data(), manifest.size(), MZ_BEST_SPEED) &&
+                    mz_zip_writer_add_mem(&zip, "document.json", text.data(), text.size(), MZ_BEST_SPEED) &&
+                    mz_zip_writer_finalize_heap_archive(&zip, &data, &size);
+    mz_zip_writer_end(&zip);
+    const std::unique_ptr<void, decltype(&mz_free)> archive(data, &mz_free);
+    if (!ok) throw std::runtime_error("Project write failed; original preserved");
+    if (size > projectSizeLimit) throw std::runtime_error("Project archive exceeds 256 MiB limit");
+    std::ofstream output(temporary, std::ios::binary);
+    output.write(static_cast<const char *>(archive.get()), static_cast<std::streamsize>(size));
+    output.close();
+    if (!output) throw std::runtime_error("Project write failed; original preserved");
+}
 void saveProject(const Document &d, const std::filesystem::path &path) {
     auto stored = d;
     const auto root = std::filesystem::absolute(path.parent_path()).lexically_normal();
@@ -1646,32 +1676,9 @@ void saveProject(const Document &d, const std::filesystem::path &path) {
     }
     for(auto &comp:stored.audioComps)for(auto &take:comp.takes){const auto asset=pathFromUtf8(take.asset);if(asset.is_absolute()){const auto relative=asset.lexically_normal().lexically_relative(root);if(collectedPath(relative))take.asset=pathToUtf8(relative);}}
     for(auto &mask:stored.spectralMasks){const auto asset=pathFromUtf8(mask.asset);if(asset.is_absolute()){const auto relative=asset.lexically_normal().lexically_relative(root);if(collectedPath(relative))mask.asset=pathToUtf8(relative);}}
-    auto text = documentJson(stored);
-    if(text.size()>projectSizeLimit)throw std::runtime_error("Project document exceeds 256 MiB limit");
     auto temporary = path;
     temporary += ".tmp";
-    mz_zip_archive zip{};
-    if (!mz_zip_writer_init_heap(&zip, 0, 0))
-        throw std::runtime_error("Cannot create project archive");
-    const std::string manifest=json{{"formatVersion",requiredProjectVersion(stored)},{"application","Centweave"},{"version","0.4.0"}}.dump();
-    bool ok = mz_zip_writer_add_mem(&zip, "manifest.json", manifest.data(), manifest.size(),
-                                    MZ_BEST_SPEED) &&
-              mz_zip_writer_add_mem(&zip, "document.json", text.data(), text.size(), MZ_BEST_SPEED);
-    void *data = nullptr;
-    size_t size = 0;
-    if (ok)
-        ok = mz_zip_writer_finalize_heap_archive(&zip, &data, &size);
-    mz_zip_writer_end(&zip);
-    if(ok && size>projectSizeLimit){mz_free(data);throw std::runtime_error("Project archive exceeds 256 MiB limit");}
-    if (ok) {
-        std::ofstream output(temporary, std::ios::binary);
-        output.write(static_cast<const char *>(data), size);
-        output.flush();
-        ok = bool(output);
-    }
-    mz_free(data);
-    if (!ok)
-        throw std::runtime_error("Project write failed; original preserved");
+    writeProjectArchive(stored, temporary);
     auto verification = readProjectArchive(temporary);
     if (!(verification == stored))
         throw std::runtime_error("Project round-trip validation failed");

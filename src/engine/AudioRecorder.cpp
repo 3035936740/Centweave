@@ -45,6 +45,17 @@ struct AudioRecorder::Impl {
     bool finished = false;
     Impl(std::size_t cap, unsigned ch, unsigned sr, std::uint64_t max)
         : ring(cap * ch), capacity(cap), channels(ch), rate(sr), maximum(max) {}
+    // A published block fits in one ring. Split at most once so both owners
+    // can walk interleaved samples without a division for every frame.
+    template<class Visit>
+    void ringRuns(std::uint64_t start, std::uint64_t count, Visit visit) noexcept {
+        const auto offset = std::size_t(start % capacity) * channels;
+        const auto samples = std::size_t(count) * channels;
+        const auto first = std::min(samples, ring.size() - offset);
+        visit(ring.data() + offset, 0, first);
+        if (first < samples)
+            visit(ring.data(), first, samples - first);
+    }
     void drain() noexcept {
         auto *file = wav.get();
         std::array<float, 8192> buffer{};
@@ -63,9 +74,9 @@ struct AudioRecorder::Impl {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
-            for (std::uint64_t i = 0; i < count; ++i)
-                for (unsigned c = 0; c < channels; ++c)
-                    buffer[i * channels + c] = ring[((start + i) % capacity) * channels + c];
+            ringRuns(start, count, [&](const float *source, std::size_t offset, std::size_t samples) {
+                std::copy_n(source, samples, buffer.data() + offset);
+            });
             if (sf_writef_float(file, buffer.data(), sf_count_t(count)) != sf_count_t(count)) {
                 diskError.store(true);
                 accepting.store(false);
@@ -131,14 +142,19 @@ void AudioRecorder::push(const float *input, unsigned frames) noexcept {
         return;
     }
     float peak = 0;
-    for (std::uint64_t i = 0; i < count; ++i)
-        for (unsigned c = 0; c < s.channels; ++c) {
-            auto value = input ? input[i * s.channels + c] : 0.f;
+    s.ringRuns(start, count, [&](float *target, std::size_t offset, std::size_t samples) {
+        if (!input) {
+            std::fill_n(target, samples, 0.f);
+            return;
+        }
+        for (std::size_t i = 0; i < samples; ++i) {
+            auto value = input[offset + i];
             if (!std::isfinite(value))
                 value = 0;
-            s.ring[((start + i) % s.capacity) * s.channels + c] = value;
+            target[i] = value;
             peak = std::max(peak, std::abs(value));
         }
+    });
     s.peak.store(peak, std::memory_order_relaxed);
     const auto padded=Impl::paddedFrames(progress)+(input?0:count);
     s.captureProgress.store(((start+count)<<32)|padded,std::memory_order_release);

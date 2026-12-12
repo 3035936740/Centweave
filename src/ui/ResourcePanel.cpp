@@ -47,9 +47,8 @@ void AppShell::applyReadyResources(){
     stop();capturePluginStates();auto before=document_;
     applyResourceRelinks(document_,resourcePlans_);
     engine_.releasePrepared();auditionEngine_.releasePrepared();preparedDocument_.reset();pluginFailure_=false;
-    if(waveformCancel_)waveformCancel_->store(true);
-    waveform_.clear();waveformAsset_.clear();
-    const auto path=pathToUtf8(sf2Path());std::snprintf(sfPath_.data(),sfPath_.size(),"%s",path.c_str());
+    invalidateWaveforms();
+    sfPath_=pathToUtf8(sf2Path());
     changed(std::move(before));refreshResources();status_=L("Resource paths updated. Save the project to keep them.");
 }
 void AppShell::resourcePanel(){

@@ -1593,6 +1593,17 @@ int main(int argc, char **argv) {
     });
     test("Main-thread task pump transfers values errors and shutdown", [&] {
         MainThreadTasks tasks;const auto owner=std::this_thread::get_id();
+        auto checkIdle=[&]{
+            probe::Allocations trace;
+            std::size_t count=0;
+            {
+                probe::enter(&trace);
+                struct Leave {~Leave(){probe::leave();}} leave;
+                for(int i=0;i<32;++i)count+=tasks.pump();
+            }
+            check(!count && !trace.allocations && !trace.deallocations,"Idle task pump did work or allocated");
+        };
+        checkIdle();
         check(tasks.invoke([]{return 17;})==17,"Owner task failed");
         auto work=std::async(std::launch::async,[&]{return tasks.invoke([&]{check(std::this_thread::get_id()==owner,"Task ran on worker");return 42;});});
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
@@ -1600,6 +1611,7 @@ int main(int argc, char **argv) {
             tasks.pump();if(std::chrono::steady_clock::now()>deadline){tasks.close();throw std::runtime_error("Task pump timeout");}
         }
         check(work.get()==42,"Task result lost");
+        checkIdle();
         auto error=std::async(std::launch::async,[&]{try{tasks.invoke([]()->int{throw std::runtime_error("task failure");});}catch(const std::runtime_error &e){return std::string(e.what())=="task failure";}return false;});
         while(error.wait_for(std::chrono::milliseconds(1))!=std::future_status::ready){tasks.pump();if(std::chrono::steady_clock::now()>deadline){tasks.close();throw std::runtime_error("Error task timeout");}}
         check(error.get(),"Task exception lost");
@@ -1607,6 +1619,7 @@ int main(int argc, char **argv) {
         check(wrong.get(),"Wrong-thread pump accepted");
         auto stopped=std::async(std::launch::async,[&]{try{tasks.invoke([]{return 1;});}catch(const std::exception &){return true;}return false;});
         tasks.close();check(stopped.get(),"Closed task left worker blocked");
+        tasks.close();checkIdle();
         bool rejected=false;try{tasks.invoke([]{});}catch(const std::runtime_error &){rejected=true;}check(rejected,"Closed owner task accepted");
     });
     test("CLAP restart and latency notifications reach instrument and engine", [&] {
@@ -3124,6 +3137,15 @@ int main(int argc, char **argv) {
         {RecoveryWriter writer;last.bpm=141;writer.submit(last,path);}check(loadProject(path)==last,"Recovery destructor did not drain");
         const auto parent=out/"recovery-parent-file";{std::ofstream file(parent);file<<"not directory";}
         RecoveryWriter writer;writer.submit(last,parent/"bad.cwv");writer.flush();check(!writer.takeError().empty() && writer.takeError().empty(),"Recovery failure not reported once");writer.submit(last,path);writer.flush();check(writer.takeError().empty() && loadProject(path)==last,"Recovery writer did not recover after failure");
+        // Fail only the allocation that formats the diagnostic on the caller.
+        writer.submit(last,parent/"bad.cwv");writer.flush();
+        probe::Allocations fault;fault.failAt=0;
+        std::string diagnostic;
+        probe::enter(&fault);
+        try{diagnostic=writer.takeError();}catch(...){probe::leave();throw;}
+        probe::leave();
+        check(fault.allocations>0 && !diagnostic.empty() && writer.takeError().empty(),"Recovery diagnostic allocation failure lost or repeated the error");
+        writer.submit(last,path);writer.flush();check(writer.takeError().empty() && loadProject(path)==last,"Recovery failed after diagnostic allocation failure");
     });
     test("Sixteenth plugin output independently routes persists and disables", [&] {
         auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";

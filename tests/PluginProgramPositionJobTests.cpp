@@ -6,10 +6,12 @@
 #include "engine/PluginProgramPosition.h"
 #include "plugins/PluginHost.h"
 #include "core/Paths.h"
+#include "../tools/RealtimeAllocationTrace.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <new>
 #include <numbers>
 #include <thread>
 using namespace cw;
@@ -17,6 +19,69 @@ static void check(bool b,const char *m){if(!b)throw std::runtime_error(m);}
 using Job=PluginProgramPositionJob;
 static void finish(Job &job){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(15);
     while(job.status().phase==Job::Phase::Replaying){check(std::chrono::steady_clock::now()<until,"Position job did not finish within test deadline");job.pump();std::this_thread::sleep_for(std::chrono::milliseconds(1));}}
+static void verifyLaunchFailure(Job &job,auto start){
+    // All receivers are already constructed. Fail the control owner's first
+    // allocation for the new std::thread, without affecting DSP or callbacks.
+    probe::Allocations fault;
+    fault.failAt=0;
+    bool threw=false;
+    probe::enter(&fault);
+    try{start();}
+    catch(const std::bad_alloc &){threw=true;}
+    catch(...){probe::leave();throw;}
+    probe::leave();
+    check(threw && fault.allocations>0,"Replay thread allocation failure was not exercised");
+    job.pump();
+    const auto status=job.status();
+    check(status.phase==Job::Phase::Failed && !status.error.empty() && job.finished() &&
+          !job.take(status.generation) && !job.extend(1024),"Failed launch left a pending or claimable replay");
+}
+static void verifyReplayLifecycle(const std::shared_ptr<const RenderPlan> &plan,const Channel &channel){
+    auto deferred=[&](std::stop_token cancel){
+        return Job(plan,0,channel,{},48000,512,31,{},512,cancel,false,false,nullptr,{},std::nullopt,nullptr,
+                   false,false,{},std::nullopt,0,nullptr,UINT64_MAX,std::nullopt,true);
+    };
+    for(bool confirm:{false,true}){
+        std::stop_source stop;
+        auto job=deferred(stop.get_token());
+        check(job.status().phase==Job::Phase::AwaitingManualConfirmation && !job.finished(),"Replay started before confirmation");
+        stop.request_stop();
+        if(confirm)job.startWithConfirmedManualBefore(0);
+        else job.pump();
+        check(job.status().phase==Job::Phase::Cancelled && job.finished() && !job.take(31),
+              "Cancelled manual confirmation has no worker to finish it");
+    }
+    {
+        auto job=deferred({});
+        verifyLaunchFailure(job,[&]{job.startWithConfirmedManualBefore(0);});
+    }
+    for(bool resume:{false,true}){
+        Job job(plan,0,channel,{},48000,0,32);
+        finish(job);
+        check(job.status().phase==Job::Phase::Ready,"Replay launch failure baseline failed");
+        if(resume){
+            auto position=job.take(32);
+            auto *original=position.get();
+            verifyLaunchFailure(job,[&]{job.resume(position,512);});
+            check(position && position.get()==original,"Failed resume lost the caller's receiver");
+        }else verifyLaunchFailure(job,[&]{job.extend(512);});
+    }
+    Job initial(plan,0,channel,{},48000,0,33);
+    finish(initial);
+    Job parked(initial.take(33),512,34,false,nullptr,std::nullopt,UINT64_MAX,true);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(parked.status().frame<512){
+        check(parked.status().phase==Job::Phase::Replaying && std::chrono::steady_clock::now()<deadline,
+              "Private replay did not reach the confirmation boundary");
+        parked.pump();
+        std::this_thread::yield();
+    }
+    check(!parked.finished() && !parked.take(34),"Private checkpoint was published");
+    std::jthread cancel([&]{parked.cancel();});
+    finish(parked);
+    check(parked.finished() && parked.status().phase==Job::Phase::Cancelled && !parked.take(34),
+          "Cancellation did not release the parked replay");
+}
 static Document document(const std::filesystem::path &path){
     auto seed=makePlugin(path,48000,0,{});check(seed->sendMidiCC({2,7,127}),"Job seed CC failed");
     std::thread init([&]{std::array<float,2> out{};seed->render(out.data(),1);seed->stopProcessing();});init.join();
@@ -220,6 +285,8 @@ int main(int argc,char **argv){try{
     struct Module {HMODULE handle;~Module(){if(handle)FreeLibrary(handle);}} module{LoadLibraryW(fixture.c_str())};check(bool(module.handle),"Callback fixture load failed");
     const auto counter=reinterpret_cast<unsigned(*)(unsigned)>(GetProcAddress(module.handle,"cw_test_program_callbacks"));check(bool(counter),"Callback fixture counters missing");unsigned checked=0;
     auto d=document(fixture);const auto original=d;auto plan=std::make_shared<const RenderPlan>(compilePlayback(d,48000));
+    verifyReplayLifecycle(plan,d.channels[0]);
+    check(counter(3)==0,"Replay lifecycle tests left a native processing owner running");
     for(bool isolated:{false,true}){
         counter(3);const auto worker=isolated?std::filesystem::path(argv[1]):std::filesystem::path{};
         Job job(plan,0,d.channels[0],{},48000,3001,13,worker,1024);

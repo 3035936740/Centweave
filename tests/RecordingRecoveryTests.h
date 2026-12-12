@@ -39,6 +39,19 @@ inline void recordingRecoveryTests(const std::filesystem::path &out){
         for(auto &thread:threads)thread.join();std::unordered_set<std::string> unique;
         for(const auto &batch:ids)for(const auto &id:batch)check(unique.insert(id).second,"Worker/GUI ID collision");
     });
+    test("Cancelled recording scans and rejected origins leave an empty folder untouched",[&]{
+        const auto folder=out/("unused-recording-"+newId());
+        std::atomic<bool> cancel{true};
+        rejects([&]{scanRecordings(folder,&cancel);});
+        std::filesystem::create_directory(folder);
+        rejects([&]{scanRecordings(folder,&cancel);});
+        cancel.store(false);
+        check(scanRecordings(folder,&cancel).takes.empty(),"Empty recording folder reported a take");
+        RecordingOrigin origin;
+        origin.punch=RecordingPunchOrigin{}; // No project snapshot.
+        rejects([&]{AudioRecorder invalid(folder/"take.wav",48000,1,64,64,origin);});
+        check(std::filesystem::is_empty(folder),"Rejected recording left a lock or output file behind");
+    });
     test("Recorder checkpoints stay locked until finish and can be acknowledged",[&]{
         const auto folder=std::filesystem::absolute(out/("checkpoint-"+newId()));std::filesystem::create_directory(folder);const auto wav=folder/"take.wav";
         AudioRecorder recorder(wav,44100,1,20000,4096,RecordingOrigin{7.125,{}});std::array<float,2048> data{};std::fill(data.begin(),data.end(),.25f);recorder.push(data.data(),2048);

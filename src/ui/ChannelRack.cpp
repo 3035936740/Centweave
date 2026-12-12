@@ -1498,12 +1498,14 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
         }
         const auto *peaks = waveformAsset_ == channel.asset && !waveform_.empty() ? &waveform_ :
             (channel.asset.empty() ? nullptr : playlistWaveform(channel.asset));
-        if (peaks && !peaks->empty()) {
+        // Reserve the preview while decoding so controls below it stay under the cursor.
+        if (!channel.asset.empty() && (!peaks || !peaks->empty())) {
             const Rect box = f.row(64);
             g().dl().fill(box, t.lcd);
             g().dl().stroke(box, t.border);
-            const float step = box.w / float(peaks->size());
-            for (std::size_t i = 0; i < peaks->size(); ++i) {
+            const auto bins = peaks ? peaks->size() : 0;
+            const float step = bins ? box.w / float(bins) : 0.f;
+            for (std::size_t i = 0; i < bins; ++i) {
                 const float h = std::clamp((*peaks)[i], 0.f, 1.f) * (box.h - 6) * .5f;
                 g().dl().fill({box.x + float(i) * step, box.cy() - h, std::max(1.f, step - .5f), std::max(1.f, h * 2)}, t.lcdText);
             }

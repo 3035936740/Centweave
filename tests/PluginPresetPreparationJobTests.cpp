@@ -18,8 +18,42 @@ static Job::Status drive(Job &job){
 static void process(IInstrument &source,std::array<float,512> &output){
     std::exception_ptr failure;std::thread thread([&]{try{source.render(output.data(),256);source.stopProcessing();}catch(...){failure=std::current_exception();}});thread.join();if(failure)std::rethrow_exception(failure);check(!source.takeProcessingError(),"Prepared SDK processing failed");
 }
+static void verifyCanonicalReplay(const std::filesystem::path &path,const std::filesystem::path &worker){
+    // Program 1 switches the fixture from native notes to MIDI-MPE. The
+    // controller journal must start again on a fresh private receiver.
+    const std::array<PluginPresetControl,3> history{MidiProgramMessage{2,1},MidiCCMessage{2,7,47},MidiCCMessage{2,7,91}};
+    for(bool cancel:{false,true}){
+        std::stop_source external;
+        Job job(path,48000,0,{},history,18,worker,512,external.get_token(),Job::UnavailablePolicy::Fail,
+                Job::ReceiverMode::PreserveControls,true,2);
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        while(!job.status().metadataRefreshes){
+            check(job.status().phase==Job::Phase::Running && std::chrono::steady_clock::now()<deadline,
+                  "Dynamic CLAP receiver did not refresh its first Program");
+            job.pump();
+            std::this_thread::yield();
+        }
+        check(job.status().phase==Job::Phase::Running && job.status().completed<=1,
+              "Preparation advanced past the receiver replacement");
+        if(cancel){
+            std::jthread request([&]{external.request_stop();});
+            job.pump();
+            request.join();
+            check(drive(job).phase==Job::Phase::Cancelled && !job.takeReceiver(18),
+                  "External cancellation lost during canonical replay");
+        }else{
+            const auto status=drive(job);
+            check(status.phase==Job::Phase::Ready && status.metadataRefreshes>=3 &&
+                  job.acceptedHistory()==std::vector<std::uint8_t>({1,1,1}),
+                  "Canonical replay missed a Program refresh or controller");
+            auto result=job.takeReceiver(18);
+            check(result && !result->instrument->midiNoteChannelMask() && result->instrument->supportsLivePitch(),
+                  "Canonical replay lost the refreshed note mode");
+        }
+    }
+}
 int main(int argc,char **argv){try{
-    check(argc==6,"Application, CLAP, VST3, opaque VST3 and rescan VST3 required");unsigned cases=0;
+    check(argc==6 || argc==7,"Application, CLAP, VST3, opaque VST3, rescan VST3 and optional dynamic CLAP required");unsigned cases=0;
     for(unsigned kind=0;kind<3;++kind)for(bool isolated:{false,true}){
         const std::filesystem::path path=argv[kind+2],worker=isolated?std::filesystem::path(argv[1]):std::filesystem::path{};
         auto seed=makePlugin(path,48000,0,{});seed->setOfflineRender(true);const std::array<MidiCCMessage,2> controls{{{2,7,47},{11,7,81}}};
@@ -61,6 +95,14 @@ int main(int argc,char **argv){try{
         const PluginPresetControl program=MidiProgramMessage{2,1};
         {Job job(argv[2],48000,0,{}, {&program,1},14,worker);check(drive(job).phase==Job::Phase::Ready,"Ready cancellation baseline failed");job.cancel();check(!job.takeReceiver(14) && job.status().phase==Job::Phase::Cancelled,"Cancellation after readiness leaked a receiver");}
         {Job job(argv[2],48000,0,{}, {&program,1},15,worker);check(drive(job).phase==Job::Phase::Ready && !job.takeReceiver(16) && job.status().phase==Job::Phase::Cancelled,"Stale ready request was transferred");}
+        {
+            std::stop_source external;
+            Job empty(argv[2],48000,0,{}, {},17,worker,512,external.get_token());
+            external.request_stop();
+            check(drive(empty).phase==Job::Phase::Cancelled && !empty.takeReceiver(17),
+                  "Empty history did not wake from its initial checkpoint");
+        }
+        if(argc==7)verifyCanonicalReplay(argv[6],worker);
     }
     std::stop_source stop;stop.request_stop();bool cancelled=false;try{Job missing("not-loaded.clap",48000,0,{}, {},1,{},512,stop.get_token());}catch(const PluginPresetPreparationCancelled &){cancelled=true;}check(cancelled,"Pre-cancelled request loaded an SDK first");
     std::cout<<"PASS preset preparation job: "<<cases<<" native/isolated CLAP/VST3/opaque receivers, old audio continuity, owned history, wrong owner, one-shot transfer, staged dynamic-list normalization and rejection, running/ready cancellation and stale generations\n";return 0;

@@ -33,7 +33,7 @@ static void write(const std::filesystem::path &file){SF_INFO info{};info.channel
  for(unsigned i=0;i<48000*3;++i){const auto v=float((.05+.15*std::exp(-std::pow((double(i)/48000-.7)/.05,2)))*std::sin(2*std::numbers::pi*431.25*i/48000));audio[i*2]=v;audio[i*2+1]=-.6f*v;}
  const auto n=sf_writef_float(f,audio.data(),48000*3);const auto closed=sf_close(f);check(n==48000*3 && !closed,"Preparation fixture incomplete");}
 static void start(SamplerInstrument &sampler,const TempoOnset &key){
- const PlaybackVoiceIdentity identity{key.scope,0,key.origin,0,true};const auto age=double(key.at-key.origin)/48000;
+ const PlaybackVoiceIdentity identity{key.scope,key.cycle,key.origin,0,true};const auto age=double(key.at-key.origin)/48000;
  sampler.prepareTempoContext(key.id,identity,key.at,{age,key.hz*age,key.offset});check(sampler.noteOn(key.id,key.hz,.7),"Prepared onset rejected");
 }
 static double compare(SamplerInstrument &a,SamplerInstrument &b){std::array<float,274> x{},y{};double error=0;for(unsigned block=0;block<40;++block){a.render(x.data(),137);b.render(y.data(),137);for(unsigned i=0;i<x.size();++i)error=std::max(error,std::abs(double(x[i])-y[i]));}return error;}
@@ -85,7 +85,9 @@ static void checkPreparedPitchTransition(const std::filesystem::path &file,unsig
    reference->render(expected.data()+at*2,int(frames));
    at+=unsigned(frames);
   }
-  if(event.pitch)reference->setPitch(event.id,event.hz); // Original synchronous transition.
+  // Match the score's note-volume events while keeping pitch changes synchronous.
+  if(event.expression)dispatchExpression(*reference,event);
+  else if(event.pitch)reference->setPitch(event.id,event.hz); // Original synchronous transition.
   else if(event.on)check(restorePlaybackNote(*reference,event,event.frame,rate,0),"Reference Note On failed");
  }
  while(at<total){
@@ -374,6 +376,30 @@ int main(int argc,char **argv){try{
   check(actual->preparedTempoStarts()==2 && !actual->tempoPreparationMisses() &&
         compare(*actual,*reference)==0,"Partial preparation reuse changed the resulting PCM");
  }
+#ifndef CW_TEMPO_INVERSE_WORKER
+ {
+  auto loop=std::make_unique<SamplerInstrument>(file,48000,settings,true,SampleLoadMode::Automatic,&doc);
+  auto reference=std::make_unique<SamplerInstrument>(file,48000,settings,true,SampleLoadMode::Automatic,&doc);
+  loop->prepareTempoLoopEntrance(std::span(keys.data(),3));
+  // Both replacement seeds already exist. Cancel while copying the second
+  // one, after the first spare was prepared at its new index.
+  const std::array replacement{keys[1],keys[2]};
+  unsigned polls=0;bool cancelled=false;
+  try{loop->prepareTempoLoopEntrance(replacement,[&]{if(++polls==6)throw PlaybackCompileCancelled{};});}
+  catch(const PlaybackCompileCancelled &){cancelled=true;}
+  check(cancelled,"Loop preparation ignored cancellation during copy");
+  auto first=keys[0];first.cycle=1;
+  start(*loop,first);start(*reference,first);
+  check(loop->preparedTempoStarts()==1 && !loop->tempoPreparationMisses() && compare(*loop,*reference)<1e-6,
+        "Cancelled loop replacement lost the original entrance or changed its audio");
+  loop->silence();reference->silence();
+  loop->prepareTempoLoopEntrance(replacement);
+  auto next=keys[1];next.cycle=2;
+  start(*loop,next);start(*reference,next);
+  check(loop->preparedTempoStarts()==2 && !loop->tempoPreparationMisses() && compare(*loop,*reference)<1e-6,
+        "Retry after cancelled loop replacement did not prepare the new entrance");
+ }
+#endif
  // Exercise the same compiler/dispatcher bridge used by AudioEngine::prepare.
  auto bridge=std::make_unique<SamplerInstrument>(file,48000,settings,false,SampleLoadMode::Automatic,&doc);RenderPlan plan;
  for(unsigned i=0;i<keys.size();++i){const auto &k=keys[i];PlaybackEvent e{};e.frame=k.at;e.id=k.id;e.hz=k.hz;e.velocity=.7;e.on=true;e.elapsedSeconds=double(k.at-k.origin)/48000;e.sampleOffsetSeconds=k.offset;e.playback={k.scope,0,k.origin,0,true};plan.events.push_back(e);}

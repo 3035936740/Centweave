@@ -795,6 +795,13 @@ struct PluginProgramPositionJob::Impl {
         awaitingConfirmation.store(false,std::memory_order_release);
         awaitingConfirmation.notify_one();
     }
+    bool cancelledBeforeStart(){
+        if(phase!=Phase::AwaitingManualConfirmation || !stop.stop_requested())return false;
+        phase=Phase::Cancelled;
+        done.store(true,std::memory_order_release);
+        if(stale)error="Stale plugin program position request";
+        return true;
+    }
     bool traceTiming=false,notifyRestartOwner=false,keepVst3Processing=false;
     std::atomic<std::uint64_t> directRestartProbeFrame{UINT64_MAX};
     std::atomic<bool> replayRestartDetected{false};
@@ -1012,9 +1019,7 @@ PluginProgramPositionJob::PluginProgramPositionJob(std::unique_ptr<PreparedProgr
 void PluginProgramPositionJob::startReplay(){
     auto &s=*impl_;
     const auto cancel=s.stop.get_token();
-    s.done.store(false,std::memory_order_relaxed);
-    s.phase=Phase::Replaying;
-    s.processing=std::thread([state=&s,cancel]{auto &s=*state;auto &result=s.position;
+    auto replay=[state=&s,cancel]{auto &s=*state;auto &result=s.position;
         auto check=[&]{if(cancel.stop_requested())throw PluginPresetPreparationCancelled{};};
         if(s.traceTiming)s.timing.started=std::chrono::steady_clock::now();
         try{
@@ -1149,12 +1154,23 @@ void PluginProgramPositionJob::startReplay(){
         s.done.store(true,std::memory_order_release);
         // The owner can join and publish now. Polling alone can miss the first handoff frame.
         if(s.notifyRestartOwner)notifyPluginRestartOwner();
-    });
+    };
+    s.done.store(false,std::memory_order_relaxed);
+    s.phase=Phase::Replaying;
+    try { s.processing=std::thread(std::move(replay)); }
+    catch(...){
+        // A retry can fail after the preceding worker was joined. Leave no
+        // replay for pump() to wait on, and propagate the launch exception.
+        s.phase=Phase::Failed;
+        s.done.store(true,std::memory_order_release);
+        s.error="Could not start plugin program position replay";
+        throw;
+    }
 }
 void PluginProgramPositionJob::startWithConfirmedManualBefore(std::uint64_t frame){
     auto &s=*impl_;s.control();
     if(s.phase!=Phase::AwaitingManualConfirmation)throw std::logic_error("Position replay is already started");
-    if(s.stop.stop_requested()){s.phase=Phase::Cancelled;return;}
+    if(s.cancelledBeforeStart())return;
     s.confirmedManualBefore=frame;
     startReplay();
 }
@@ -1200,7 +1216,8 @@ bool PluginProgramPositionJob::resume(std::unique_ptr<PreparedProgramPosition> &
     s.directRestartProbeFrame=probeFrame.value_or(UINT64_MAX);
     s.position=std::move(position);
     s.target.store(frame,std::memory_order_release);
-    startReplay();
+    try { startReplay(); }
+    catch(...){position=std::move(s.position);throw;}
     return true;
 }
 PluginProgramPositionJob::~PluginProgramPositionJob(){
@@ -1224,7 +1241,8 @@ bool PluginProgramPositionJob::replayRestartDetected()const noexcept{
     return impl_->replayRestartDetected.load(std::memory_order_acquire);
 }
 void PluginProgramPositionJob::pump(){
-    auto &s=*impl_;s.control();if(s.phase!=Phase::Replaying)return;
+    auto &s=*impl_;s.control();
+    if(s.cancelledBeforeStart() || s.phase!=Phase::Replaying)return;
     auto tick=[&]{if(!s.error.empty())return;
         try{
             s.position->source_->mainThreadTick();

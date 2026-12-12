@@ -42,5 +42,33 @@
             require(!app.compReady_ && app.compError_.empty() && d.channels.size()==2 && d.channels[0].name==waiting.channels[0].name,"Comp worker did not apply its result or lost a later edit");require(d.channels[0].muted && d.channels[0].recordedTakes==original.channels[0].recordedTakes,"Comp changed original takes");
             const auto pcm=SampleAsset::load(pathFromUtf8(d.channels.back().asset));require(pcm.frames()==12000 && pcm.stereo[2000]==.25f && pcm.stereo[10000]==-.5f && pcm.stereo[22000]==.25f,"GUI comp rendered the wrong takes or timing");
             const auto saved=d;app.saveTo(output/"comp.cwv");require(loadProject(output/"comp.cwv")==saved,"GUI comp did not save and reopen");key(gui::Key::Z,gui::ModCtrl);require(d==waiting,"Comp apply was not one undo transaction");key(gui::Key::Z,gui::ModCtrl|gui::ModShift);require(d==saved,"Comp apply redo failed");
-            require(SampleAsset::load(source).stereo==raw,"Comp GUI modified original recording");shot("comp-applied");std::cout<<"PASS comp GUI: loop take entry, waveform, split, lane swipe, undo/redo, worker render/apply, source preservation and save/reopen\n";return 0;
+            require(SampleAsset::load(source).stereo==raw,"Comp GUI modified original recording");shot("comp-applied");
+            // Reopen the same recipe after the workers finish, before the next UI poll.
+            auto waitReady=[&](auto &job){
+                require(job.valid() && job.wait_for(std::chrono::seconds(15))==std::future_status::ready,"Worker did not finish");
+            };
+            if(app.playlistWaveformJob_.valid()){waitReady(app.playlistWaveformJob_);app.pollPlaylistWaveform();}
+            if(app.waveformFuture_.valid()){waitReady(app.waveformFuture_);app.pollWaveform();}
+            const auto asset=pathToUtf8(source);
+            app.playlistWaveforms_.erase(asset);
+            app.playlistWaveform(asset);
+            app.startWaveform(0);
+            app.compSelected_=d.audioComps.front().id;
+            app.loadCompWaveform(d.audioComps.front().takes.front());
+            app.startCompRender();
+            waitReady(app.playlistWaveformJob_);waitReady(app.waveformFuture_);
+            waitReady(app.compWaveFuture_);waitReady(app.compFuture_);
+            app.pendingProjectAction_=AppShell::ProjectAction::Open;
+            app.pendingProjectPath_=output/"comp.cwv";
+            app.completeProjectAction();
+            app.pollPlaylistWaveform();
+            app.pollWaveform();
+            require(app.playlistWaveforms_.empty() && app.waveform_.empty() && app.waveformAsset_.empty(),
+                    "Previous project's waveform survived reopen");
+            app.playlistWaveform(asset);waitReady(app.playlistWaveformJob_);app.pollPlaylistWaveform();
+            require(app.playlistWaveforms_.at(asset).size()==1024,"New project could not decode the same asset");
+            frame();
+            require(d==saved && !app.compReady_ && !app.compWave_ && app.compError_.empty() &&
+                    !app.compWaveFuture_.valid() && !app.compFuture_.valid(),"Stale comp result survived project replacement");
+            std::cout<<"PASS comp GUI: loop take entry, waveform, split, lane swipe, undo/redo, worker render/apply, source preservation and save/reopen\n";return 0;
         }

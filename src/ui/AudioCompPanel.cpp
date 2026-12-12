@@ -2,6 +2,7 @@
 #include "ui/AppShell.h"
 #include "core/AudioCompEdit.h"
 #include "core/Paths.h"
+#include "core/PatternEdit.h"
 #include "project/AudioComp.h"
 #include "instruments/sampler/SampleAsset.h"
 #include <cstdio>
@@ -20,19 +21,35 @@ void AppShell::loadCompWaveform(const CompTake &take){
 void AppShell::startCompRender(){
     if(recorder_ || midiTake_ || pluginTake_ || recordingFuture_.valid() || exportFuture_.valid() || compFuture_.valid())throw std::runtime_error("Finish the active operation before rendering a comp");
     const auto found=std::find_if(document_.audioComps.begin(),document_.audioComps.end(),[&](const auto &c){return c.id==compSelected_;});if(found==document_.audioComps.end())throw std::runtime_error("Select an audio comp");
-    const auto folder=storageDirectory(StorageLocation::Recordings);std::filesystem::create_directories(folder);const auto output=folder/("Comp-"+newId()+".wav");const auto recipe=*found;const auto base=base_;compCancel_=std::make_shared<std::atomic<bool>>(false);compProgress_=std::make_shared<std::atomic<float>>(0);auto cancel=compCancel_;auto progress=compProgress_;compError_.clear();
-    compFuture_=std::async(std::launch::async,[recipe,base,output,cancel,progress]{renderAudioComp(recipe,base,output,cancel.get(),progress.get());return CompJob{recipe,output};});
+    const auto folder=storageDirectory(StorageLocation::Recordings);std::filesystem::create_directories(folder);const auto output=folder/("Comp-"+newId()+".wav");const auto base=base_;compCancel_=std::make_shared<std::atomic<bool>>(false);compProgress_=std::make_shared<std::atomic<float>>(0);auto cancel=compCancel_;auto progress=compProgress_;compError_.clear();
+    compFuture_=std::async(std::launch::async,[recipe=*found,base,output,cancel,progress]() mutable {
+        renderAudioComp(recipe,base,output,cancel.get(),progress.get());
+        return CompJob{std::move(recipe),output};
+    });
 }
 void AppShell::applyReadyComp(){
     if(!compReady_)return;
     if(recorder_ || midiTake_ || pluginTake_ || recordingFuture_.valid() || exportFuture_.valid())throw std::runtime_error("Finish the active operation before applying a comp");
     const auto result=*compReady_;stop();auto next=applyAudioComp(document_,result.recipe,result.output);
-    if(next.patterns.size()>document_.patterns.size())next.patterns.back().arrangementOnly=true;
+    if(next.patterns.size()>document_.patterns.size()){
+        next.patterns.back().arrangementOnly=true;
+        bindAudioClipChannel(next.patterns.back(),result.recipe.channelId);
+    }
     const auto before=document_;document_=std::move(next);changed(before);channelIndex_=std::find_if(document_.channels.begin(),document_.channels.end(),[&](const auto &c){return c.id==result.recipe.channelId;})-document_.channels.begin();playlistVisible_=true;compReady_.reset();status_="Comp rendered and applied; original recordings retained.";
 }
 void AppShell::compPanel(){
-    if(compWaveFuture_.valid() && compWaveFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){try{compWave_=compWaveFuture_.get();}catch(const std::exception &e){compError_=L(e.what());}}
-    if(compFuture_.valid() && compFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){try{compReady_=compFuture_.get();if(!recorder_ && !midiTake_ && !pluginTake_ && !recordingFuture_.valid() && !exportFuture_.valid())applyReadyComp();else compError_=L("Comp is ready. Finish the active operation before applying it.");}catch(const std::exception &e){compError_=L(e.what());}}
+    if(compWaveFuture_.valid() && compWaveFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+        if(compWaveCancel_->load())compWaveFuture_={};
+        else try{compWave_=compWaveFuture_.get();}catch(const std::exception &e){compError_=L(e.what());}
+    }
+    if(compFuture_.valid() && compFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+        if(compCancel_->load())compFuture_={};
+        else try{
+            compReady_=compFuture_.get();
+            if(!recorder_ && !midiTake_ && !pluginTake_ && !recordingFuture_.valid() && !exportFuture_.valid())applyReadyComp();
+            else compError_=L("Comp is ready. Finish the active operation before applying it.");
+        }catch(const std::exception &e){compError_=L(e.what());}
+    }
     auto f=dialog("audio-comp",L("Take Comping"),compOpen_,880,740);if(f)compEditor(*f);endDialog("audio-comp",f);
 }
 void AppShell::compEditor(Form &f){

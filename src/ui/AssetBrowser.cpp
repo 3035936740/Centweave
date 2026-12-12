@@ -209,11 +209,10 @@ void AppShell::useAsset(const std::filesystem::path &file, std::optional<std::si
             appendSamplePart(next, index, 0, *sample);
             validate(next);
         }
-        playlistWaveforms_.erase(channel.asset);
+        invalidateWaveforms(channel.asset);
         document_ = std::move(next);
         channelIndex_ = index;
         selected_.clear();
-        waveform_.clear();
         sfPath_ = pathToUtf8(sf2Path());
         changed(before);
         if (placeAudio) {

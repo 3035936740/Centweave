@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "engine/PlaybackCompiler.h"
+#include "PlaybackCursorEngineTestAccess.h"
 #include "../tools/RealtimeAllocationTrace.h"
 inline void playbackCompilerTests(const std::filesystem::path &plugin){
     auto base=[] {auto d=demoDocument();d.channels[0].kind="raster";for(auto &p:d.patterns)p.notes.clear();return d;};
@@ -15,6 +16,34 @@ inline void playbackCompilerTests(const std::filesystem::path &plugin){
         check(result->update->plan.events==compilePlayback(*after,48000).events && result->update->safeUntil==144000,"Background plan differs from direct compiler");
         check(engine->queueCompiledPlayback(result->update,result->generation)==PlaybackQueueResult::Queued && !result->update,"Compiled plan ownership did not transfer");
         std::cout<<"  compiler thread differs from caller; future update "<<result->milliseconds<<" ms\n";
+    });
+    test("Releasing a playback graph frees bus buffers and invalidates compiled work",[&]{
+        auto document=base();
+        document.mixer[0].reverbEnabled=document.mixer[0].limiterEnabled=true;
+        auto before=std::make_shared<const Document>(document);
+        auto after=std::make_shared<Document>(document);
+        after->patterns[0].notes={{newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,431},.8}};
+        auto engine=std::make_unique<AudioEngine>();
+        engine->prepare(document,std::filesystem::path(CW_SOURCE_DIR),48000);
+        const auto latency=engine->latencyFrames();
+        check(latency && engine->hasPreparedReverb(0) && engine->hasPreparedLimiter(0),"Missing bus DSP fixture");
+        engine->reset();
+        check(engine->hasPreparedReverb(0) && engine->hasPreparedLimiter(0),"Ordinary reset discarded bus DSP");
+        PlaybackCompiler compiler;
+        auto result=wait(compiler,compiler.submit(before,after,engine->playbackCompileContext()));
+        check(result->update && result->error.empty(),"Failed to prepare update before releasing playback");
+        engine->releasePrepared();
+        check(!PlaybackCursorEngineTestAccess::hasBusStorage(*engine) && !engine->latencyFrames(),
+              "Released graph retained bus delay or spatial storage");
+        check(engine->queueCompiledPlayback(result->update,result->generation)==PlaybackQueueResult::Stale && result->update,
+              "Released graph accepted a pending playback update");
+        engine->reset();
+        check(!PlaybackCursorEngineTestAccess::hasBusStorage(*engine),"Stopped reset rebuilt released bus DSP");
+        engine->prepare(document,std::filesystem::path(CW_SOURCE_DIR),48000);
+        check(engine->hasPreparedReverb(0) && engine->hasPreparedLimiter(0) && engine->latencyFrames()==latency,
+              "Reopened graph failed to restore bus DSP and latency");
+        check(engine->queueCompiledPlayback(result->update,result->generation)==PlaybackQueueResult::Stale && result->update,
+              "Reopened graph adopted work from a released graph");
     });
     test("Allocation failure while submitting preserves the previous playback request",[&]{
         const auto before=std::make_shared<const Document>(base());

@@ -92,29 +92,39 @@ void SamplerInstrument::prepareTempoLoopEntrance(std::span<const TempoOnset> key
     const auto bendCapacity=tempoLoopEntranceBendCapacity();
     const auto capacity=tempoLoopEntranceCapacity()+bendCapacity;
     prepareTempoBatch(tempoLoopEntrance_,keys.first(std::min<std::size_t>(keys.size(),capacity)),cancelCheck,bendCapacity);
-    const auto &seeds=tempoLoopEntrance_.entries;
+#else
+    // The experimental inverse worker's in-flight tickets cannot be copied.
+    (void)keys;(void)cancelCheck;
+#endif
+}
+void SamplerInstrument::prepareTempoLoopCopies(std::span<const TempoOnsetBatch::Entry> seeds,
+    const std::function<void()> &cancelCheck,std::span<TempoOnsetBatch::Entry *const> reused){
+    // Keep the current seeds and their playable copies intact until the
+    // replacement is complete. Only consumed slots can lend their workspace.
+    decltype(tempoLoopReady_) replacements{};
     for(std::size_t i=0;i<seeds.size();++i){
         if(cancelCheck)cancelCheck();
-        const auto &seed=seeds[i];
-        auto &ready=tempoLoopReady_[i];
-        if(ready.available && ready.processor && ready.key==seed.key)continue;
+        const auto &seed=!reused.empty() && reused[i]?*reused[i]:seeds[i];
+        auto &current=tempoLoopReady_[i];
+        if(current.available && current.processor && current.key==seed.key)continue;
+        auto &ready=replacements[i];
+        ready.key=seed.key;
         ready.available=false;
+        if(!current.available)ready.processor=std::move(current.processor);
         if(!seed.processor->hasReusablePrimedOnset())continue;
         const auto &key=seed.key;
         const auto factor=*pitchStep(key.hz);
         try{
             if(!ready.processor)ready.processor=warped_[0]->onsetSiblingFactory()(factor);
             ready.available=ready.processor->reusePrimedOnset(*seed.processor,key.origin,key.at,key.offset,factor);
-            ready.key=key;
         }catch(const std::bad_alloc &){
             // The immutable seed remains usable when spare capacity is unavailable.
         }
     }
+    if(cancelCheck)cancelCheck();
+    for(std::size_t i=0;i<seeds.size();++i)
+        if(replacements[i].key.id)tempoLoopReady_[i]=std::move(replacements[i]);
     for(std::size_t i=seeds.size();i<tempoLoopReady_.size();++i)tempoLoopReady_[i]={};
-#else
-    // The experimental inverse worker's in-flight tickets cannot be copied.
-    (void)keys;(void)cancelCheck;
-#endif
 }
 void SamplerInstrument::prepareTempoBatch(TempoOnsetBatch &batch,std::span<const TempoOnset> keys,
     const std::function<void()> &cancelCheck,unsigned extraStarts) {
@@ -125,7 +135,10 @@ void SamplerInstrument::prepareTempoBatch(TempoOnsetBatch &batch,std::span<const
     const auto count=std::min<std::size_t>(keys.size(),capacity);
     bool reusable=batch.entries.size()==count;
     for(std::size_t i=0;reusable && i<count;++i)reusable=batch.entries[i].available && batch.entries[i].key==keys[i];
-    if(reusable)return;
+    if(reusable){
+        if(!playbackBatch)prepareTempoLoopCopies(batch.entries,cancelCheck);
+        return;
+    }
     constexpr auto maxTasks=32+maxExtraOpeningTempoStarts;
     struct Task {std::size_t entry,group;double factor;};
     std::array<Task,maxTasks> tasks;
@@ -240,11 +253,14 @@ void SamplerInstrument::prepareTempoBatch(TempoOnsetBatch &batch,std::span<const
     // cancellation checked again after the final expensive DSP operation.
     // An identical batch also leaves unrelated future refill requests intact.
     if(cancelCheck)cancelCheck();
-    if(reusedCount==prepared.size() && reusedCount==batch.entries.size())return;
+    if(reusedCount==prepared.size() && reusedCount==batch.entries.size()){
+        if(!playbackBatch)prepareTempoLoopCopies(batch.entries,cancelCheck);
+        return;
+    }
     if(playbackBatch){
         if(tempoRefill_)tempoRefill_->reset();
         if(tempoAuditionRefill_)tempoAuditionRefill_->reset();
-    }
+    }else prepareTempoLoopCopies(prepared,cancelCheck,reused);
     // Move reusable processors only once the replacement can be committed.
     for(std::size_t i=0;i<prepared.size();++i)
         if(reused[i])prepared[i].processor=std::move(reused[i]->processor);

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Paths.h"
+#include "core/PatternEdit.h"
 #include "core/InstrumentNames.h"
 #include "core/AudioLoopRecording.h"
 #include "core/AudioPunchRecording.h"
@@ -28,6 +29,7 @@ void AppShell::importLoopRecordedTake(const std::filesystem::path &wav,const Rec
     next.channels.push_back(std::move(channel));const auto index=next.channels.size()-1;
     selectRecordedAudioTake(next,index,next.channels.back().recordedTakes->selected);
     next.patterns.back().arrangementOnly = true;
+    bindAudioClipChannel(next.patterns.back(),next.channels[index].id);
     validate(next);
     stop();const auto before=document_;document_=std::move(next);channelIndex_=index;
     const auto &pattern=document_.channels[index].recordedTakes->patternId;
@@ -38,7 +40,10 @@ void AppShell::importPunchRecordedTake(const std::filesystem::path &wav,const Re
     const auto info=SampleAsset::inspect(wav);if(info.sampleRate!=rate)throw std::runtime_error("Punch recording sample rate does not match its checkpoint");
     const auto snapshot=loadProject(snapshotPath);
     auto next=addRecordedPunchTrack(document_,snapshot,origin,rate,info.frames,advance,boundaries,pathToUtf8(wav),pathToUtf8(wav.stem()));
-    for(std::size_t i = document_.patterns.size(); i < next.patterns.size(); ++i) next.patterns[i].arrangementOnly = true;
+    for(std::size_t i = document_.patterns.size(); i < next.patterns.size(); ++i) {
+        next.patterns[i].arrangementOnly = true;
+        bindAudioClipChannel(next.patterns[i],next.channels.back().id);
+    }
     stop();const auto before=document_;document_=std::move(next);channelIndex_=document_.channels.size()-1;patternIndex_=document_.patterns.size()-1;
     changed(before);playlistVisible_=true;
 }

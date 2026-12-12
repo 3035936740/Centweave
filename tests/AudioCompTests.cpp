@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <string_view>
 using namespace cw;
 void check(bool v,const char *text){if(!v)throw std::runtime_error(text);}
 template<class F>void rejects(F f){bool failed=false;try{f();}catch(const std::exception &){failed=true;}check(failed,"Invalid comp operation accepted");}
@@ -33,6 +34,10 @@ int main(int argc,char **argv){try{
  auto bad=saved;bad.audioComps[0].sections[0].end=1;rejects([&]{validate(bad);});auto changed=saved;changed.audioComps[0].fadeMs=10;rejects([&]{applyAudioComp(changed,c,output);});std::atomic<bool> cancel{true};const auto cancelled=root/"cancelled.wav";rejects([&]{renderAudioComp(c,root,cancelled,&cancel);});check(!std::filesystem::exists(cancelled),"Cancelled comp published audio");
  const auto mixed=root/"44100.wav";std::vector<float> tone(44100*2);for(unsigned i=0;i<44100;++i){tone[i*2]=float(.2*std::sin(2*std::numbers::pi*440*i/44100));tone[i*2+1]=float(.15*std::sin(2*std::numbers::pi*660*i/44100));}wave(mixed,44100,tone);auto resampled=original;resampled.frames=48000;resampled.fadeEdges=false;resampled.takes={{newId(),"Mixed rate",pathToUtf8(mixed),44100,0,44100,0}};resampled.sections={{newId(),resampled.takes[0].id,0,48000,0,1}};const auto mixedOutput=root/"mixed.wav";renderAudioComp(resampled,root,mixedOutput);const auto pcm=SampleAsset::load(mixedOutput);check(pcm.frames()==48000,"Resampling changed duration");for(unsigned ch=0;ch<2;++ch)check(std::abs(1200*std::log2(frequency(pcm.stereo,ch,48000)/(ch?660.:440.)))<.1,"Mixed-rate comp changed source pitch");
  const auto waveSource=root/"wave-range.wav";auto waveData=left;std::copy(right.begin(),right.end(),std::back_inserter(waveData));wave(waveSource,48000,waveData);const auto firstPeaks=SampleAsset::waveform(waveSource,37,nullptr,0,24000),secondPeaks=SampleAsset::waveform(waveSource,37,nullptr,24000,24000);for(const auto v:firstPeaks)check(v==.25f,"Take waveform included a different pass");for(const auto v:secondPeaks)check(v==.5f,"Take waveform range lost its source offset");rejects([&]{SampleAsset::waveform(waveSource,32,nullptr,47999,2);});
+ bool waveformCancelled=false;
+ try{SampleAsset::waveform(root/"removed-take.wav",37,&cancel);}
+ catch(const std::runtime_error &e){waveformCancelled=std::string_view(e.what())=="Waveform loading cancelled";}
+ check(waveformCancelled,"Cancelled waveform tried to open a removed take");
  auto rearranged=saved;auto duplicate=rearranged.clips.back();duplicate.id=newId();duplicate.start=Beat(4);rearranged.clips.push_back(duplicate);const auto clips=rearranged.clips;auto reapplied=applyAudioComp(rearranged,c,output);check(reapplied.clips==clips && reapplied.channels.size()==rearranged.channels.size(),"Re-render destroyed edited arrangement copies");
  auto automated=d;AutomationLane lane;lane.id=newId();lane.channelId=d.channels[0].id;lane.parameter="gainDb";lane.points={{newId(),Beat(0),-6},{newId(),Beat(1),-3}};automated.automation.push_back(lane);const auto withAutomation=applyAudioComp(automated,c,output);check(withAutomation.automation.size()==2 && withAutomation.automation.back().channelId==c.channelId && withAutomation.automation.back().points[0].value==-6 && withAutomation.automation.back().points[0].id!=lane.points[0].id,"Comp failed to retain source track automation independently");
  const auto huge=root/"huge.wav";wave(huge,48000,std::vector<float>(48000,std::numeric_limits<float>::max()));auto over=original;over.takes[0].asset=pathToUtf8(huge);over.sections[0].gain=4;const auto overflowOutput=root/"overflow.wav";rejects([&]{renderAudioComp(over,root,overflowOutput);});check(!std::filesystem::exists(overflowOutput),"Non-finite comp output was published");

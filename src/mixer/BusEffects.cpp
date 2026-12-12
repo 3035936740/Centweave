@@ -193,6 +193,13 @@ struct BusEffects::Spatial {
 };
 BusEffects::BusEffects()=default;
 BusEffects::~BusEffects()=default;
+void BusEffects::releasePrepared() noexcept {
+    spatial_.reset();
+    std::vector<float>().swap(delayBuffer_);
+    // A later stopped reset must not rebuild the discarded graph.
+    preparedAutomation_=0;
+    lastSettings_={};
+}
 void BusEffects::prepare(double sr,const MixerStrip &initial,std::uint32_t automation) {
     preparedAutomation_ = automation;
     clearBuiltinAutomation();

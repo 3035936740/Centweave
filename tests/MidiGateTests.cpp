@@ -104,8 +104,10 @@ int main(int argc,char **argv){try{
     }
     // Moving a sounding sampler note backwards reconstructs its integrated
     // sample phase and envelope; only this note receives a 64-sample crossfade.
-    for(unsigned quality:{0u,1u})for(unsigned rate:{44100u,48000u,96000u}){
-        auto before=song(sample,false,quality);before.patterns[0].notes[0].start=Beat(3,2);auto after=before;after.patterns[0].notes[0].start=Beat(0);
+    for(unsigned quality:{0u,1u})for(unsigned rate:{44100u,48000u,96000u})for(bool withVolume:{false,true}){
+        auto before=song(sample,false,quality);before.patterns[0].notes[0].start=Beat(3,2);
+        if(withVolume)before.patterns[0].notes[0].volumeCurve={{Beat{},.75,true},{Beat(1,8),.375,true}};
+        auto after=before;after.patterns[0].notes[0].start=Beat(0);
         auto oldOnly=before,newOnly=after,other=before;oldOnly.patterns[0].notes.resize(1);newOnly.patterns[0].notes.resize(1);other.patterns[0].notes.erase(other.patterns[0].notes.begin());
         auto engine=std::make_unique<AudioEngine>(),old=std::make_unique<AudioEngine>(),next=std::make_unique<AudioEngine>(),untouched=std::make_unique<AudioEngine>();
         for(auto [e,d]:{std::pair{engine.get(),&before},std::pair{old.get(),&oldOnly},std::pair{next.get(),&newOnly},std::pair{untouched.get(),&other}})e->prepare(*d,sample.parent_path(),rate,true);

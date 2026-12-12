@@ -42,19 +42,31 @@ bool canDecodeWithFfmpeg(const std::filesystem::path &path) {
     return extension == ".ogg" || extension == ".mp3";
 }
 
-std::shared_ptr<const DecodedSampleFile> decodeCompressedSample(const std::filesystem::path &input) {
+void checkWaveformCancelled(const std::atomic<bool> *cancel) {
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        throw std::runtime_error("Waveform loading cancelled");
+}
+
+std::shared_ptr<const DecodedSampleFile> decodeCompressedSample(const std::filesystem::path &input,
+                                                                const std::atomic<bool> *cancel) {
     struct Entry {
         std::filesystem::path source;
         std::uintmax_t size;
         std::filesystem::file_time_type modified;
         std::shared_ptr<const DecodedSampleFile> decoded;
     };
-    static std::mutex mutex;
+    static std::timed_mutex mutex;
     static std::deque<Entry> cache;
     const auto source = std::filesystem::canonical(input);
     const auto size = std::filesystem::file_size(source);
     const auto modified = std::filesystem::last_write_time(source);
-    const std::lock_guard lock(mutex);
+    // The cache lock also serializes decoders. A cancelled waveform must
+    // not wait for another source's entire decode before it can exit.
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (cancel) {
+        while (!lock.try_lock_for(std::chrono::milliseconds(20))) checkWaveformCancelled(cancel);
+        checkWaveformCancelled(cancel);
+    } else lock.lock();
     const auto cached = std::ranges::find_if(cache, [&](const Entry &entry) {
         return entry.source == source && entry.size == size && entry.modified == modified;
     });
@@ -73,10 +85,12 @@ std::shared_ptr<const DecodedSampleFile> decodeCompressedSample(const std::files
     if (!std::filesystem::create_directory(temp))
         throw std::runtime_error("Cannot create a temporary audio directory");
     decoded->directory = std::move(temp);
+    checkWaveformCancelled(cancel);
     const auto result = runProcess(ffmpeg, {"-nostdin", "-hide_banner", "-loglevel", "error",
         "-n", "-protocol_whitelist", "file", "-i", pathToUtf8(source), "-map", "0:a:0",
-        "-c:a", "pcm_f32le", "-rf64", "auto", pathToUtf8(decoded->directory / "audio.wav")}, 60000);
-    if (!result.started || result.exitCode != 0 || result.timedOut)
+        "-c:a", "pcm_f32le", "-rf64", "auto", pathToUtf8(decoded->directory / "audio.wav")}, 60000, cancel);
+    checkWaveformCancelled(cancel);
+    if (!result.started || result.exitCode != 0 || result.timedOut || result.cancelled)
         throw std::runtime_error("Cannot decode compressed audio with FFmpeg");
     cache.push_front({source, size, modified, decoded});
     if (cache.size() > 2) cache.pop_back();
@@ -88,11 +102,14 @@ SampleFileInfo sampleInfo(const SF_INFO &info){
     return {std::uint64_t(info.frames),info.samplerate,info.channels,info.seekable!=0};
 }
 }
-SampleFileReader::SampleFileReader(const std::filesystem::path &path){
+SampleFileReader::SampleFileReader(const std::filesystem::path &path):SampleFileReader(path,nullptr){}
+SampleFileReader::SampleFileReader(const std::filesystem::path &path,const std::atomic<bool> *waveformCancel){
     SF_INFO info{};
+    checkWaveformCancelled(waveformCancel);
     file_.reset(openSample(path, info));
+    checkWaveformCancelled(waveformCancel);
     if (!file_ && canDecodeWithFfmpeg(path)) {
-        decoded_ = decodeCompressedSample(path);
+        decoded_ = decodeCompressedSample(path,waveformCancel);
         file_.reset(openSample(decoded_->directory / "audio.wav", info));
     }
     if (!file_) throw std::runtime_error("Cannot open sample source audio");
@@ -134,7 +151,7 @@ std::vector<float> SampleAsset::waveform(const std::filesystem::path &path, std:
                                          const std::atomic<bool> *cancel, std::uint64_t firstFrame,
                                          std::uint64_t frameCount) {
     if (bins < 1 || bins > 4096) throw std::invalid_argument("Invalid waveform bin count");
-    SampleFileReader reader(path);
+    SampleFileReader reader(path,cancel);
     const auto &info = reader.info();
     if (firstFrame >= info.frames || (frameCount && frameCount > info.frames - firstFrame))
         throw std::invalid_argument("Invalid waveform source range");
@@ -144,8 +161,7 @@ std::vector<float> SampleAsset::waveform(const std::filesystem::path &path, std:
     std::vector<float> result(bins);
     std::uint64_t offset = 0;
     while (offset < frames) {
-        if (cancel && cancel->load(std::memory_order_relaxed))
-            throw std::runtime_error("Waveform loading cancelled");
+        checkWaveformCancelled(cancel);
         const auto count = std::size_t(std::min<std::uint64_t>(buffer.size() / 2, frames - offset));
         reader.read(std::span(buffer).first(count * 2));
         for (std::size_t i = 0; i < count; ++i) {
@@ -154,6 +170,7 @@ std::vector<float> SampleAsset::waveform(const std::filesystem::path &path, std:
         }
         offset += count;
     }
+    checkWaveformCancelled(cancel);
     return result;
 }
 SampleFileInfo SampleAsset::inspect(const std::filesystem::path &path) {

@@ -64,14 +64,17 @@ struct PlaybackCompiler::Impl {
                 const auto &before=*request->before;
                 const auto &after=*result->after;
                 const auto &context=request->context;
+                const PlaybackCancellation cancel{&revision,ticket};
+                cancel.check();
                 result->sourceChange=context.prepareLoopActivation ||
                     (!compatiblePlaybackDocuments(before,after) && compatiblePlaybackUpdate(before,after,context.allowNative));
+                cancel.check();
                 result->midiEventsOnly=!result->loopBoundary && !result->sourceChange &&
                                        onlyMidiEventsAndPluginRoutesChanged(before,after);
-                result->update=compilePlaybackChange(before,after,context,result->loopBoundary,{&revision,ticket});
-                if(result->update)prepareBuiltinSourceReplacement(*result->update,before,context,{&revision,ticket});
-                if(result->update)prepareAutomaticSf2Restore(*result->update,before,after,context,{&revision,ticket});
-                if(result->update)prepareLinearTempoOnsets(*result->update,after,context,{&revision,ticket});
+                result->update=compilePlaybackChange(before,after,context,result->loopBoundary,cancel);
+                if(result->update)prepareBuiltinSourceReplacement(*result->update,before,context,cancel);
+                if(result->update)prepareAutomaticSf2Restore(*result->update,before,after,context,cancel);
+                if(result->update)prepareLinearTempoOnsets(*result->update,after,context,cancel);
                 if(!result->update)result->error="Playback update requires a compatible source and routing graph.";
                 else result->error.clear();
             }catch(const PlaybackCompileCancelled &){cancelled.fetch_add(1,std::memory_order_relaxed);result.reset();}

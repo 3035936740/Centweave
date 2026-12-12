@@ -129,7 +129,6 @@ struct RecordingJournal::Impl {
         require(!std::filesystem::exists(journal),"Recording checkpoint already exists");
         require(std::isfinite(origin.beat) && origin.beat>=0 && origin.beat<=1000000 && (origin.snapshot.empty() || filenameOnly(origin.snapshot)),"Invalid recording origin");
         require(std::isfinite(origin.sourceOffsetSeconds) && origin.sourceOffsetSeconds>=0 && origin.sourceOffsetSeconds<=60 && origin.compensationFrames>=-std::int64_t(rate)*60 && origin.compensationFrames<=std::int64_t(rate)*60,"Invalid recording compensation");
-        lock=std::make_unique<TakeLock>(lockPath(journal),true);
         value={{"application","Centweave"},{"version",1},{"encoding","float32-le"},{"file",pathToUtf8(wav.filename())},{"rate",rate},{"channels",channels},{"maximum",maximum},{"beat",origin.beat},{"snapshot",origin.snapshot},{"acknowledged",false},{"closed",false}};
         if(origin.placementSpecified || origin.compensationFrames || origin.sourceOffsetSeconds || origin.loop){value["version"]=2;value["sourceOffsetSeconds"]=origin.sourceOffsetSeconds;value["compensationFrames"]=origin.compensationFrames;}
         require(!(origin.loop && origin.punch),"Loop recording and manual Punch are mutually exclusive");
@@ -144,6 +143,8 @@ struct RecordingJournal::Impl {
             value["version"]=4;value["sourceOffsetSeconds"]=origin.sourceOffsetSeconds;value["compensationFrames"]=origin.compensationFrames;
             value["punch"]={{"playbackStartFrame",origin.punch->playbackStartFrame}};value["punchBoundaries"]=Json::array();
         }
+        // Invalid loop or punch settings must not leave a lock file behind.
+        lock=std::make_unique<TakeLock>(lockPath(journal),true);
     }
 };
 RecordingJournal::RecordingJournal(const std::filesystem::path &p,unsigned rate,unsigned channels,std::uint64_t maximum,const RecordingOrigin &origin):impl_(std::make_unique<Impl>(p,rate,channels,maximum,origin)){}
@@ -213,6 +214,7 @@ RecordingTake readRecordingTake(const std::filesystem::path &path){
     require(!std::filesystem::is_symlink(std::filesystem::symlink_status(take.wav)),"Recording links are not supported");return take;
 }
 RecordingScan scanRecordings(const std::filesystem::path &folder,const std::atomic<bool> *cancel){
+    checkCancel(cancel);
     RecordingScan result;std::error_code ec;if(!std::filesystem::exists(folder,ec))return result;
     std::size_t visited=0;for(const auto &entry:std::filesystem::directory_iterator(folder)){
         checkCancel(cancel);if(++visited>100000 || result.takes.size()>=256){result.truncated=true;break;}
@@ -223,7 +225,9 @@ RecordingScan scanRecordings(const std::filesystem::path &folder,const std::atom
             if(!std::filesystem::is_regular_file(take.wav))take.error="Recording WAV is missing";
         }catch(const std::exception &e){take.error=e.what();}
         result.takes.push_back(std::move(take));
-    }return result;
+    }
+    checkCancel(cancel);
+    return result;
 }
 RecoveredRecording recoverRecording(const std::filesystem::path &journal,const std::filesystem::path &destination,const std::atomic<bool> *cancel){
     checkCancel(cancel);const auto absolute=std::filesystem::absolute(journal).lexically_normal();TakeLock lock(lockPath(absolute),true);const auto take=readRecordingTake(absolute);

@@ -6,6 +6,9 @@
 #include <memory>
 namespace cw {
 class BusEffects {
+    friend class AudioEngine;
+    friend struct PlaybackCursorEngineTestAccess;
+    void releasePrepared() noexcept;
     struct Spatial;
     std::unique_ptr<Spatial> spatial_;
     MixerStrip lastSettings_;

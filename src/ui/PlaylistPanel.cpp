@@ -226,13 +226,28 @@ void AppShell::selectImportedAudio() {
     trackOffset_ = std::clamp(trackOffset_, float(std::max(0, row - visibleRows + 1)), float(row));
     status_ = L("Audio clips imported.");
 }
+void AppShell::invalidateWaveforms(const std::string &asset) {
+    // A completed decode may still be waiting for its UI tick. Invalidate
+    // that result too, even if the next project uses the same file name.
+    if (asset.empty() || asset == playlistWaveformAsset_)
+        playlistWaveformCancel_.store(true);
+    if (asset.empty()) playlistWaveforms_.clear();
+    else playlistWaveforms_.erase(asset);
+    if (waveformCancel_ && (asset.empty() || asset == waveformJobAsset_))
+        waveformCancel_->store(true);
+    if (asset.empty() || asset == waveformAsset_) {
+        waveform_.clear();
+        waveformAsset_.clear();
+    }
+}
 void AppShell::pollPlaylistWaveform() {
     if (playlistWaveformJob_.valid() &&
         playlistWaveformJob_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         std::vector<float> peaks;
         try { peaks = playlistWaveformJob_.get(); }
         catch (const std::exception &) {}
-        playlistWaveforms_.insert_or_assign(std::move(playlistWaveformAsset_), std::move(peaks));
+        if (!playlistWaveformCancel_.load())
+            playlistWaveforms_.insert_or_assign(std::move(playlistWaveformAsset_), std::move(peaks));
     }
 }
 const std::vector<float> *AppShell::playlistWaveform(const std::string &asset) {
@@ -242,8 +257,10 @@ const std::vector<float> *AppShell::playlistWaveform(const std::string &asset) {
         playlistWaveformAsset_ = asset;
         auto path=pathFromUtf8(asset);
         if(path.is_relative())path=base_/path;
-        playlistWaveformJob_ = std::async(std::launch::async, [path = std::move(path)] {
-            return SampleAsset::waveform(path, 1024);
+        // Only one decode can own the flag. It is reset after get(), never while running.
+        playlistWaveformCancel_.store(false);
+        playlistWaveformJob_ = std::async(std::launch::async, [path = std::move(path), cancel = &playlistWaveformCancel_] {
+            return SampleAsset::waveform(path, 1024, cancel);
         });
     }
     return nullptr;
@@ -1320,8 +1337,7 @@ void AppShell::playlistAudioPicker(Rect view,bool editable) {
                         }
                         validate(next);
                         document_=std::move(next);
-                        playlistWaveforms_.erase(document_.channels[row].asset);
-                        waveform_.clear();
+                        invalidateWaveforms(document_.channels[row].asset);
                         if(channelIndex_==row)sfPath_=pathToUtf8(sf2Path());
                         changed(std::move(before));
                     }catch(const std::exception &error){status_=L(error.what());}

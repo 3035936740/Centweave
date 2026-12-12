@@ -1321,6 +1321,15 @@ static void runSamplerTests(const std::filesystem::path &root,bool auditionRepla
   for(const auto &key:fillers)check(sampler->cancelTempoOnset(key),"Cannot release cancellation blockers");
   for(unsigned i=0;i<16;++i){probe::enter(&trace);engine->processInputAt(nullptr,0,cancelled.data(),256,stamp(i*256));probe::leave();check(std::all_of(cancelled.begin(),cancelled.end(),[](float v){return v==0;}),"Stopped pending audition resurrected");std::this_thread::sleep_for(std::chrono::milliseconds(1));}
   check(sampler->preparedTempoStarts()==1 && !sampler->logicalVoices() && !trace.allocations && !trace.deallocations,"Pending cancellation transferred a stale voice or allocated");
+  engine->releasePrepared();
+  check(!engine->instrument(0) && !engine->tempoAuditionStatus(0),"Released sampler still advertised a Tempo audition");
+  const auto released=engine->playbackCursorSnapshot();
+  check(released && released->mode==PlaybackCursorMode::Unprepared && !released->channels &&
+        !released->replayMask && !released->noteReplayMask,"Released sampler still advertised replayable channels");
+  engine->releasePrepared();
+  engine->prepare(live,root,48000);
+  const auto fresh=engine->tempoAuditionStatus(0);
+  check(fresh && !fresh->waiting && !fresh->failed && !fresh->delayFrames,"Reopened sampler retained the old audition session");
  }
  for(bool midi:{false,true})for(bool heldBend:{false,true}){
   constexpr double rootHz=431.25;

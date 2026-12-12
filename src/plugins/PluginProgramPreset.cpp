@@ -59,7 +59,9 @@ PreparedPluginProgram describePreset(IInstrument &receiver,const std::vector<Plu
 }
 }
 struct PluginPresetPreparationJob::Impl {
-    enum class Stage {Run,Checkpoint,Exit};
+    // Idle can be rearmed after joining a trial receiver. Exit is permanent,
+    // including when the external stop callback races a replacement launch.
+    enum class Stage {Idle,Run,Checkpoint,Exit};
     const std::thread::id owner=std::this_thread::get_id();
     std::filesystem::path path,worker;std::string origin;double rate=48000;int index=0;std::uint32_t bridge=512;bool vst=false,replayCanonical=false;
     bool settledDirectVstLatency=false;
@@ -70,7 +72,7 @@ struct PluginPresetPreparationJob::Impl {
     ReceiverMode receiverMode=ReceiverMode::ReloadPreset;
     bool preparationOffline=true;
     std::optional<unsigned> projectMidiSource;bool allDialects=false;
-    std::stop_source stop;std::atomic<Stage> stage{Stage::Checkpoint};std::atomic<bool> done{false};
+    std::stop_source stop;std::atomic<Stage> stage{Stage::Idle};std::atomic<bool> done{true};
     std::atomic<std::size_t> progress{0};std::thread processing;std::exception_ptr failure;
     struct Relay {Impl *self;void operator()()const noexcept{self->requestCancel();}};
     std::optional<std::stop_callback<Relay>> relay;
@@ -122,7 +124,7 @@ struct PluginPresetPreparationJob::Impl {
         try{
             for(;;){
                 const auto command=stage.load(std::memory_order_acquire);
-                if(command==Stage::Exit || stop.stop_requested())break;
+                if(command==Stage::Idle || command==Stage::Exit || stop.stop_requested())break;
                 if(command!=Stage::Run){stage.wait(command,std::memory_order_acquire);continue;}
                 const auto n=progress.load(std::memory_order_relaxed);
                 bool available=true;
@@ -141,7 +143,21 @@ struct PluginPresetPreparationJob::Impl {
         }catch(...){failure=std::current_exception();try{receiver->stopProcessing();receiver->setPlaybackPreparation(false);}catch(...){}}
         done.store(true,std::memory_order_release);
     }
-    void joinCheckpoint(){stage.store(Stage::Exit,std::memory_order_release);stage.notify_all();if(processing.joinable())processing.join();}
+    void joinCheckpoint(){
+        if(!processing.joinable())return;
+        auto parked=Stage::Checkpoint;
+        stage.compare_exchange_strong(parked,Stage::Idle,std::memory_order_acq_rel);
+        stage.notify_one();
+        processing.join();
+    }
+    void startProcessing(){
+        auto idle=Stage::Idle;
+        if(!stage.compare_exchange_strong(idle,history.empty()?Stage::Checkpoint:Stage::Run,std::memory_order_acq_rel))
+            throw PluginPresetPreparationCancelled{};
+        done.store(false,std::memory_order_release);
+        try { processing=std::thread([this]{run();}); }
+        catch(...) { done.store(true,std::memory_order_release);throw; }
+    }
     void restartCanonical(){
         // This trial receiver has never been admitted to audio. Rebuild once
         // from the immutable origin and replay the exact journal in a stable
@@ -151,10 +167,7 @@ struct PluginPresetPreparationJob::Impl {
         // Keep the joined worker marked done until its replacement exists.
         // Otherwise a failed reload leaves pump() waiting for a nonexistent thread.
         receiver=create(origin,preparationOffline);
-        stage.store(history.empty()?Stage::Checkpoint:Stage::Run,std::memory_order_release);
-        done.store(false,std::memory_order_release);
-        try { processing=std::thread([this]{run();}); }
-        catch(...) { done.store(true,std::memory_order_release);throw; }
+        startProcessing();
     }
     void terminal(){
         if(processing.joinable())processing.join();
@@ -170,8 +183,7 @@ PluginPresetPreparationJob::PluginPresetPreparationJob(const std::filesystem::pa
     if(projectMidiSource && *projectMidiSource>15)throw std::invalid_argument("Invalid project MIDI source");
     s.projectMidiSource=projectMidiSource;s.allDialects=allDialects;s.origin=origin;s.path=path;s.rate=rate;s.index=index;s.worker=worker;s.bridge=bridge;s.generation=generation;s.history.assign(history.begin(),history.end());s.unavailable=unavailable;s.receiverMode=receiverMode;s.preparationOffline=preparationOffline;s.accepted.resize(history.size());s.receiver=s.create(origin,preparationOffline,standby);
     s.initialOutputs=s.receiver->outputBusInfo();
-    s.stage.store(history.empty()?Impl::Stage::Checkpoint:Impl::Stage::Run,std::memory_order_release);
-    s.processing=std::thread([state=&s]{state->run();});
+    s.startProcessing();
 }
 PluginPresetPreparationJob::~PluginPresetPreparationJob(){
     if(std::this_thread::get_id()!=impl_->owner)std::terminate();impl_->requestCancel();if(impl_->processing.joinable())impl_->processing.join();
@@ -193,15 +205,18 @@ void PluginPresetPreparationJob::pump(){
     if(s.pumping)return;s.pumping=true;struct FinishPump {bool &flag;~FinishPump(){flag=false;}} finishPump{s.pumping};
     if(s.phase==Phase::Consumed || s.phase==Phase::Failed || s.phase==Phase::Cancelled)return;
     if(s.phase==Phase::Ready){
-        if(s.stop.stop_requested()){s.phase=Phase::Cancelled;if(s.stale)s.error="Stale plugin preset preparation request";s.result.reset();s.receiver.reset();return;}
-        try{s.receiver->mainThreadTick();if(!s.worker.empty())(void)s.receiver->parameters();
+        try{
+            checkCancelled(s.stop.get_token());
+            s.receiver->mainThreadTick();if(!s.worker.empty())(void)s.receiver->parameters();
             const bool restart=s.receiver->takeRestartRequest(),tail=s.receiver->takeTailChange();
             if(restart || tail){
                 if(s.receiverMode==ReceiverMode::ReloadPreset || !s.refreshPreservedMetadata())throw std::runtime_error("Prepared plugin metadata changed before ownership transfer");
                 if(s.replayCanonical){s.restartCanonical();return;}
                 s.result=describePreset(*s.receiver,s.initialOutputs);
             }
+            checkCancelled(s.stop.get_token());
         }
+        catch(const PluginPresetPreparationCancelled &){s.requestCancel();s.terminal();s.result.reset();s.receiver.reset();}
         catch(const std::exception &e){s.phase=Phase::Failed;s.error=e.what();}
         catch(...){s.phase=Phase::Failed;s.error="Plugin control callback failed during preset preparation";}return;
     }
@@ -275,7 +290,8 @@ void PluginPresetPreparationJob::pump(){
             checkCancelled(s.stop.get_token());s.phase=Phase::Ready;return;
         }
         checkCancelled(s.stop.get_token());if(s.settlingMs(completed))return;
-        s.stage.store(Impl::Stage::Run,std::memory_order_release);s.stage.notify_one();
+        auto parked=Impl::Stage::Checkpoint;
+        if(s.stage.compare_exchange_strong(parked,Impl::Stage::Run,std::memory_order_acq_rel))s.stage.notify_one();
     }catch(const PluginPresetPreparationCancelled &){s.requestCancel();if(s.done.load(std::memory_order_acquire))s.terminal();}
     catch(const std::exception &e){s.error=e.what();s.requestCancel();if(s.done.load(std::memory_order_acquire))s.terminal();}
     catch(...){s.error="Plugin control callback failed during preset preparation";s.requestCancel();if(s.done.load(std::memory_order_acquire))s.terminal();}

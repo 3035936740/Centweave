@@ -10,6 +10,21 @@ int main(int argc,char **argv){try{
     const auto file=output/"valid.cwv";cw::Document document;cw::saveProject(document,file);
     if(cw::loadProject(file)!=document)throw std::runtime_error("Ordinary archive changed");
     std::ifstream input(file,std::ios::binary);std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(input)),{});
+    input.close();
+    const auto partial=output/"partial.cwv";
+    for(const auto size:{std::size_t{0},bytes.size()/2}){
+        {std::ofstream stream(partial,std::ios::binary);stream.write(reinterpret_cast<const char*>(bytes.data()),size);}
+        bool rejected=false;
+        try{cw::loadProject(partial);}catch(const std::runtime_error &){rejected=true;}
+        if(!rejected)throw std::runtime_error("Incomplete project was accepted");
+    }
+    // A directory at the temporary path makes the write fail before replacement.
+    const auto blocked=output/"blocked.cwv";
+    std::filesystem::copy_file(file,blocked,std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::create_directories(output/"blocked.cwv.tmp");
+    bool failed=false;
+    try{cw::saveProject(document,blocked);}catch(const std::runtime_error &){failed=true;}
+    if(!failed || cw::loadProject(blocked)!=document)throw std::runtime_error("Failed write lost original project");
     bool patched=false;
     for(std::size_t at=0;at+46<=bytes.size();++at){
         if(bytes[at]!=0x50 || bytes[at+1]!=0x4b || bytes[at+2]!=1 || bytes[at+3]!=2)continue;

@@ -1503,8 +1503,10 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         compileCurrent(after,context.programMask|changedAutomation);
     std::uint32_t firstProgramCreation=0;
     std::uint64_t firstNewControl=UINT64_MAX;
-    if(!loopBoundary && context.midi && !next.pluginProgramReceivers.empty() &&
-       !hasScheduledSysEx(after) && onlyMidiEventsAndPluginRoutesChanged(before,after)){
+    // Both paths inspect the same edits. Normalizing routes copies the score.
+    const bool midiEventsAndRoutesOnly=!loopBoundary && context.midi && !hasScheduledSysEx(after) &&
+        onlyMidiEventsAndPluginRoutesChanged(before,after);
+    if(midiEventsAndRoutesOnly && !next.pluginProgramReceivers.empty()){
         for(const auto &receiver:next.pluginProgramReceivers)
             firstProgramCreation|=(std::uint32_t(1)<<receiver.channel)&~context.programMask;
         if(firstProgramCreation){
@@ -1530,7 +1532,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         }
     }
     std::uint32_t mappedControlAtLoop=0;
-    if(!loopBoundary && context.midi && !hasScheduledSysEx(after) && onlyMidiEventsAndPluginRoutesChanged(before,after)){
+    if(!loopBoundary && midiEventsAndRoutesOnly){
         const auto clock=context.renderCursor?context.renderCursor->read():std::nullopt;
         if(clock && clock->loop){
             bool passedChange=false,compatible=true;
@@ -1874,6 +1876,9 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         for(std::size_t channel=0;channel<after.channels.size();++channel){
             const auto &a=before.channels[channel],&b=after.channels[channel];
             if(sameInstrumentSource(a,b))continue;
+            // A new receiver restores the incoming voices during the swap.
+            // A change in sampler gain is not an edit to a retained SF2 voice.
+            sf2HistoryMask&=~(std::uint32_t(1)<<channel);
             hasSourceSwap=true;
             allSwapsBuiltin&=isBuiltinInstrument(a) && isBuiltinInstrument(b);
         }
@@ -1971,7 +1976,10 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
                     continue;
                 }
             }
-            if(!loopBoundary && sameNativeSource && !(sf2HistoryMask&bit) && change>=context.frame){
+            // The future-only publication deadline is exclusive. At the cursor
+            // an ordinary sampler can restore its gates and controls in place.
+            const bool samplerAtCursor=source.kind=="sampler" && !standaloneTempo && change==context.frame;
+            if(!loopBoundary && sameNativeSource && !(sf2HistoryMask&bit) && !samplerAtCursor && change>=context.frame){
                 update->futureNativeControlMask|=bit;
                 update->safeUntil=std::min(update->safeUntil,change);
                 continue;
@@ -2339,7 +2347,11 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             const bool expressions=(!a || !b || (x.values[1]==y.values[1] && x.values[2]==y.values[2]));
             const bool reconstruct=(context.midi->reconstructMask&(std::uint32_t(1)<<channel)) || sf2Replay;
             forward=a && b && sameChannel && y.on.frame>x.on.frame;
-            if(gate && sameChannel && x.values[3].empty() && y.values[3].empty() && (expressions || sf2Replay) && (!b || forward || (velocity && (sameBasis || reconstruct)))){
+            // Ordinary sampler notes have a volume event even without a drawn curve.
+            // Their gate edits restore the current gain alongside pitch and pan.
+            const bool volumeSupported=after.channels[channel].kind=="sampler" ||
+                (x.values[3].empty() && y.values[3].empty());
+            if(gate && sameChannel && volumeSupported && (expressions || sf2Replay) && (!b || forward || (velocity && (sameBasis || reconstruct)))){
                 delta.midiGateEdit=true;update->hasMidiGateEdits=true;
                 if(forward && !reconstruct)update->safeUntil=std::min(update->safeUntil,y.on.frame);
             }
@@ -5815,15 +5827,22 @@ void AudioEngine::releasePrepared() {
     spareRestartStandby_.reset();
     reserveSecondRestartWorker_=false;
     restartStandbyPrimeTarget_=0;
+    // Ordinary reset preserves the prepared limiter and rebuilds the reverb.
+    // Drop their storage first when the whole graph is going away.
+    for(auto &bus:busEffects_)bus.releasePrepared();
     reset();
     pendingPluginRestarts_={};
+    // reset() cancelled the auditions while their borrowed samplers were alive.
+    tempoAudition_={};
     instruments_.clear();audioInstruments_.fill(nullptr);for(auto &routes:audioRoutes_)routes.clear();
+    historyReplayMask_=sf2NoteReplayMask_=0;
     liveProgramOrigins_.fill(std::nullopt);
     for(auto &ports:additionalOutputPorts_)ports.clear();
     for(auto &ports:audioAdditionalOutputPorts_)ports.clear();
     programSources_.reset();
     for(auto &chain:effects_)chain.clear();
     for(auto &chain:audioEffects_)chain.fill(nullptr);
+    for(auto &bus:effectAutomationReads_)for(auto &slot:bus)slot={};
     auxiliaryInputs_.reset();auxiliaryInputError_.store(false,std::memory_order_relaxed);
     preparedChannels_.clear();preparedEffects_.clear();effectBypasses_.reset();
     playbackBindings_.reset();setPlaybackMidi({});
@@ -5832,7 +5851,7 @@ void AudioEngine::releasePrepared() {
     for(auto &delay:limiterDelays_)delay=LatencyDelay{};
     inputDelay_=LatencyDelay{};primaryHistory_={};sourceRestartFades_={};
     plan_=RenderPlan{};pluginAutomationReads_.reset();streamingSources_=false;
-    busCount_=0;latency_=automationLatency_=0;endFrame_=0;
+    busCount_=0;latency_=automationLatency_=masterLimiterLatency_=sourceLatencyBudget_=0;endFrame_=0;
     automationError_.store(false);planRejected_.store(false);
     publishRenderCursor(0,false);
 }
@@ -7828,6 +7847,7 @@ NoteReadiness AudioEngine::prepareMidiVoiceBatch(const PlanUpdate &update) noexc
                 (update.sf2Restore->mask()&(std::uint32_t(1)<<channel)) && !inclusive;
             const auto pitchFrame=usePreparedPrefix && position_?position_-1:position_;
             e.hz=b.valueAt(0,pitchFrame,b.on.hz);
+            e.volume=b.valueAt(3,position_,1.);
             e.history=b.historyAt(position_,sampleRate_);
             if(pitchFrame!=position_){
                 const auto boundary=[&](const auto &voice,MidiVoiceEdit::Boundary &target){

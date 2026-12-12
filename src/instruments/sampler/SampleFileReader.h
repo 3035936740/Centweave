@@ -8,6 +8,8 @@ namespace cw {
 struct DecodedSampleFile;
 // Blocking decoder for audio preparation. Mono input expands to interleaved stereo.
 class SampleFileReader {
+    friend struct SampleAsset;
+    SampleFileReader(const std::filesystem::path &,const std::atomic<bool> *waveformCancel);
     std::shared_ptr<const DecodedSampleFile> decoded_;
     std::unique_ptr<SNDFILE,decltype(&sf_close)> file_{nullptr,&sf_close};
     SampleFileInfo info_;

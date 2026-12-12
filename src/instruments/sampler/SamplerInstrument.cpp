@@ -356,6 +356,7 @@ void SamplerInstrument::applyMidiVoiceEdits(std::span<const MidiVoiceEdit> edits
         if(!voice)continue;voice->playback=e.playback;voice->midi=e.address;const double previous=voice->lastGain;const bool resume=voice->stage==Stage::Release;
         if(resume)restoreEnvelope(*voice,e.history.seconds);if(e.pitch)if(const auto step=pitchStep(e.hz))voice->step=*step;
         if(e.velocityChanged || created)voice->velocity=e.velocity;
+        voice->noteVolume=e.volume;
         if(e.pan)voice->notePan=*e.pan;
         if(created || resume || e.velocityChanged){voice->editGainFrom=created?0:previous;voice->editGainRemaining=64;}
         const auto state=controller(e.address,false);if(state==controllers_.size()){controllerError_=true;continue;}voice->controller=state;voice->controllerGeneration=controllers_[state].generation;applyControls(*voice,controllers_[state].values);

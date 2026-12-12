@@ -96,6 +96,8 @@ class SamplerInstrument final : public IInstrument {
     // Keep one transferable processor per entrance alongside the immutable
     // seed. After the transfer, further entrances can still copy the seed.
     std::array<TempoOnsetBatch::Entry,maxTempoLoopEntranceStarts_+maxTempoLoopEntranceBends_> tempoLoopReady_{};
+    void prepareTempoLoopCopies(std::span<const TempoOnsetBatch::Entry>,const std::function<void()> &,
+                               std::span<TempoOnsetBatch::Entry *const> reused={});
     void prepareTempoBatch(TempoOnsetBatch &,std::span<const TempoOnset>,
                            const std::function<void()> &,unsigned extraStarts);
     bool takeTempoLoopEntrance(const TempoOnset &,std::unique_ptr<TempoStretchVoice> &,double pitchFactor) noexcept;

@@ -58,6 +58,7 @@ struct MidiVoiceEdit {
     };
     Boundary oldBoundary,newBoundary;
     std::optional<double> pan;
+    double volume=1.;
 };
 class IInstrument {
   public:

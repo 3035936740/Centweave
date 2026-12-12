@@ -5,6 +5,12 @@
 
 namespace cw {
 struct PlaybackCursorEngineTestAccess {
+    // Public bus queries hide the old slots once the active bus count is zero.
+    static bool hasBusStorage(const AudioEngine &engine){
+        for(const auto &bus:engine.busEffects_)
+            if(bus.spatial_ || bus.delayBuffer_.capacity())return true;
+        return false;
+    }
     // Exercise callback defenses with work already queued. The public pause
     // operation resets the engine, discarding the very work under test.
     static void setInputOnlyWithoutReset(AudioEngine &engine,bool enabled=true){

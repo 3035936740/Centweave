@@ -7806,6 +7806,10 @@ struct UiTests {
             auto &channel=app.document_.channels[0];channel.kind="sampler";channel.name=localized("Sampler",language);channel.asset=pathToUtf8(sample);channel.sampler.loop=true;channel.sampler.attack=channel.sampler.decay=0;channel.sampler.release=.02;
             app.loop_=false;app.seekBeat_=0;app.midiCountInBars_=0;const auto original=app.document_;
             auto send=[&](unsigned type,unsigned key,unsigned value=0){app.handleMidi((type|3)|(key<<8)|(value<<16));};
+            // CC11 recording is opt-in, independent of the live CC7 and pan controls.
+            app.midiExpressionInput_=true;
+            app.engine_.setMidiExpressionInput(true);
+            app.auditionEngine_.setMidiExpressionInput(true);
             app.startMidiRecording();send(176,7,0);send(144,69,100);std::vector<float> audio(24000);app.engine_.process(audio.data(),12000);
             require(std::all_of(audio.begin(),audio.end(),[](float v){return v==0;}),"Sampler live CC7 failed to mute");
             send(176,7,100);send(176,10,0);send(176,11,64);app.engine_.process(audio.data(),12000);

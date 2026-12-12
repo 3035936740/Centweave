@@ -1314,8 +1314,10 @@ class AppShell {
     static void appendSamplePart(Document &, std::size_t channel, double at, const SampleFileInfo &,
                                  double offsetSeconds = 0, bool recordedTake = false);
     void selectImportedAudio();
+    void invalidateWaveforms(const std::string &asset = {});
     void pollPlaylistWaveform();
     const std::vector<float> *playlistWaveform(const std::string &asset);
+    std::atomic<bool> playlistWaveformCancel_{false};
     std::future<std::vector<float>> playlistWaveformJob_;
     std::string playlistWaveformAsset_;
     std::unordered_map<std::string, std::vector<float>> playlistWaveforms_;

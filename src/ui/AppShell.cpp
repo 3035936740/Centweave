@@ -491,18 +491,20 @@ AppShell::~AppShell() {
     if(projectAudioLoad_)projectAudioLoad_->cancel->store(true,std::memory_order_release);
     cancelPluginImports();
     midiInputHistoryEnabled_=false;
+    // Let independent jobs wind down together before waiting for any one of them.
     if(compCancel_)compCancel_->store(true);if(compWaveCancel_)compWaveCancel_->store(true);
-    if(compFuture_.valid())compFuture_.wait();if(compWaveFuture_.valid())compWaveFuture_.wait();
     if(recordingRecoveryCancel_)recordingRecoveryCancel_->store(true);
-    if(recordingRecoveryFuture_.valid())recordingRecoveryFuture_.wait();
     if(waveformCancel_)waveformCancel_->store(true);
+    playlistWaveformCancel_.store(true);
+    if(resourceCancel_)resourceCancel_->store(true);
+    spectralCancel_.store(true);
+    exportCancel_ = true;
+    if(compFuture_.valid())compFuture_.wait();if(compWaveFuture_.valid())compWaveFuture_.wait();
+    if(recordingRecoveryFuture_.valid())recordingRecoveryFuture_.wait();
     if(waveformFuture_.valid())waveformFuture_.wait();
     if(playlistWaveformJob_.valid())playlistWaveformJob_.wait();
-    if(resourceCancel_)resourceCancel_->store(true);
     if(resourceFuture_.valid())resourceFuture_.wait();
-    spectralCancel_.store(true);
     midiInput_.reset();
-    exportCancel_ = true;
     if (exportFuture_.valid()) {
         while(exportFuture_.wait_for(std::chrono::milliseconds(1))!=std::future_status::ready)
             pluginMainTasks_.pump();
@@ -1270,6 +1272,11 @@ void AppShell::completeProjectAction() {
         engine_.releasePrepared();
         auditionEngine_.releasePrepared();
         openingPluginEditors_.clear();
+        invalidateWaveforms();
+        if(compCancel_)compCancel_->store(true);
+        if(compWaveCancel_)compWaveCancel_->store(true);
+        compReady_.reset();compWave_.reset();compError_.clear();
+        compDragging_=false;compDragTake_.clear();compSelected_.clear();
         midiInputHistory_.clear();if(!++midiInputProject_)midiInputProject_=1;document_ = std::move(next);pluginFailure_=false;
         if(action==ProjectAction::New)resetTimeGrid();
         if (g_) g().closeAllPopups();
@@ -1775,6 +1782,7 @@ bool AppShell::animating() const {
     return projectAudioLoad_ || addedAudioPending_ || playing_ || enginePreviewing_ || recorder_ || midiTake_ || auditioning_ || keyboardId_ || !pendingPluginEditorId_.empty() || !openingPluginEditors_.empty() || !pluginImports_.empty() ||
            exportFuture_.valid() || recordingFuture_.valid() || spectrumFuture_.valid() || spectralRenderFuture_.valid() ||
            resourceFuture_.valid() || waveformFuture_.valid() || playlistWaveformJob_.valid() || recordingRecoveryFuture_.valid() || latencyFuture_.valid() ||
+           compFuture_.valid() || compWaveFuture_.valid() ||
            latencyProbe_ || playbackCompileTicket_ || engine_.playbackUpdatePending() || inputRunning_;
 
 }
