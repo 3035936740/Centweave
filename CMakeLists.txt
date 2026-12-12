@@ -188,6 +188,11 @@ target_include_directories(centweave_core PUBLIC "${CMAKE_SOURCE_DIR}/reuse/love
 target_include_directories(centweave_core PRIVATE "${DEPS}/signalsmith-basics/include" "${DEPS}/signalsmith-dsp/include")
 target_link_libraries(centweave_core PUBLIC libfluidsynth sndfile miniz centweave_kissfft SampleRate::samplerate centweave_ebur128 Threads::Threads ${CW_PLATFORM_CORE_LIBS})
 target_compile_features(centweave_core PUBLIC cxx_std_20)
+if(MSVC)
+ # UI scenarios and offline engine fixtures can exceed the default 1 MiB
+ # main-thread stack. Reserve address space only, keeping the default commit.
+ target_link_options(centweave_core INTERFACE "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:/STACK:8388608>")
+endif()
 
 # Software-rendered widget toolkit (no Dear ImGui, no OpenGL).
 include(cmake/WorkspaceExtensions.cmake)
@@ -726,7 +731,7 @@ foreach(cw_playlist_language IN ITEMS en zh)
 endforeach()
 
 if(MSVC AND CW_ADDITIVE_ASAN)
- target_link_options(Centweave PRIVATE /STACK:8388608 /DEBUG /INCREMENTAL:NO)
+ target_link_options(Centweave PRIVATE /DEBUG /INCREMENTAL:NO)
  set_property(SOURCE src/app/UiTests.cpp src/ui/ChannelRack.cpp src/ui/Form.cpp src/gui/Gui.cpp src/gui/GuiWidgets.cpp src/instruments/additive/AdditiveInstrument.cpp src/instruments/sampler/SamplerInstrument.cpp src/instruments/sampler/SamplerTempo.cpp src/engine/TempoWarp.cpp src/engine/AudioEngine.cpp APPEND PROPERTY COMPILE_OPTIONS /fsanitize=address /Zi /D_DISABLE_VECTOR_ANNOTATION /D_DISABLE_STRING_ANNOTATION)
 endif()
 

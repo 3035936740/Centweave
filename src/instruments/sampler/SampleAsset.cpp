@@ -19,6 +19,7 @@ namespace cw {
 struct DecodedSampleFile {
     std::filesystem::path directory;
     ~DecodedSampleFile() {
+        if (directory.empty()) return;
         std::error_code error;
         std::filesystem::remove(directory / "audio.wav", error);
         std::filesystem::remove(directory, error);
@@ -66,15 +67,15 @@ std::shared_ptr<const DecodedSampleFile> decodeCompressedSample(const std::files
     const auto ffmpeg = findExecutable("ffmpeg");
     if (ffmpeg.empty()) throw std::runtime_error("OGG/MP3 import requires FFmpeg on PATH");
     auto decoded = std::make_shared<DecodedSampleFile>();
-    const auto temp = std::filesystem::temp_directory_path() /
+    auto temp = std::filesystem::temp_directory_path() /
         ("centweave-decode-" + std::to_string(currentProcessId()) + "-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directory(temp))
         throw std::runtime_error("Cannot create a temporary audio directory");
-    decoded->directory = temp;
+    decoded->directory = std::move(temp);
     const auto result = runProcess(ffmpeg, {"-nostdin", "-hide_banner", "-loglevel", "error",
         "-n", "-protocol_whitelist", "file", "-i", pathToUtf8(source), "-map", "0:a:0",
-        "-c:a", "pcm_f32le", "-rf64", "auto", pathToUtf8(temp / "audio.wav")}, 60000);
+        "-c:a", "pcm_f32le", "-rf64", "auto", pathToUtf8(decoded->directory / "audio.wav")}, 60000);
     if (!result.started || result.exitCode != 0 || result.timedOut)
         throw std::runtime_error("Cannot decode compressed audio with FFmpeg");
     cache.push_front({source, size, modified, decoded});

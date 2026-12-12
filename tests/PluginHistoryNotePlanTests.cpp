@@ -383,7 +383,8 @@ static void disabledHistory(const std::filesystem::path &app,const std::filesyst
     const auto old=compilePlayback(before,48000),next=compilePlayback(after,48000),oldFlat=compilePlayback(flatBefore,48000),nextFlat=compilePlayback(flatAfter,48000);const auto replay=compileProgramClipReplayPlan(after,next,48000);
     auto origins=[&]{std::vector<std::unique_ptr<IInstrument>> result;auto p=isolated?makeRemotePlugin(worker,plugin,48000,0,before.channels[0].pluginState,1024):makePlugin(plugin,48000,0,before.channels[0].pluginState);p->setOfflineRender(true);result.push_back(std::move(p));return result;};
     auto actualOrigins=origins(),oldOrigins=origins(),newOrigins=origins();
-    EngineProgramSources source(before,old,actualOrigins,root,48000,true,true,worker,1024),oldReference(flatBefore,oldFlat,oldOrigins,root,48000,true,true,worker,1024),newReference(flatAfter,nextFlat,newOrigins,root,48000,true,true,worker,1024);
+    std::atomic<std::uint64_t> loopMode{1};
+    EngineProgramSources source(before,old,actualOrigins,root,48000,true,loopMode,worker,1024),oldReference(flatBefore,oldFlat,oldOrigins,root,48000,true,loopMode,worker,1024),newReference(flatAfter,nextFlat,newOrigins,root,48000,true,loopMode,worker,1024);
     check(source.setAutomationRead(0,id,false),"Cannot disable project automation");source.seek(1500);oldReference.seek(1500);newReference.seek(1500);
     auto *identity=source.source(0);auto update=source.prepareLoopUpdate(replay.plan,replay.prefixFrames);check(bool(update),"Disabled read blocked the complete loop history");
     check(!source.setAutomationRead(0,id,true),"Read policy changed while preparing a captured history");
@@ -420,7 +421,7 @@ static void disabledHistory(const std::filesystem::path &app,const std::filesyst
     run(oldReference,1,false);run(newReference,6,true); // More than the three initially prepared positions.
     check(source.source(0)==identity && !trace.allocations && !trace.deallocations,"Disabled history allocated/freed audio storage or replaced its wrapper");
     check(source.setAutomationRead(0,id,true),"Read policy did not unlock after adoption");
-    source.seek(1500);auto enabledOrigins=origins();EngineProgramSources enabled(after,next,enabledOrigins,root,48000,true,true,worker,1024);enabled.seek(1500);run(enabled,1,false);
+    source.seek(1500);auto enabledOrigins=origins();EngineProgramSources enabled(after,next,enabledOrigins,root,48000,true,loopMode,worker,1024);enabled.seek(1500);run(enabled,1,false);
     std::cout<<"PASS disabled history "<<(clap?"CLAP":"VST3")<<(isolated?" isolated":" direct")<<": "<<compared<<" samples, flat-lane oracle, seek/initial and six-loop refill/read re-enable, buses, hotNewDelete=0\n";
 }
 
@@ -540,7 +541,8 @@ int main(int argc,char **argv){try{
         oldOrigins.push_back(origin(before.channels[0].pluginState));
         newOrigins.push_back(origin(after.channels[0].pluginState));
         auto replacement=replace?origin(after.channels[0].pluginState):nullptr;
-        EngineProgramSources source(before,old,origins,root,48000,true,true,worker,1024),oldReference(before,old,oldOrigins,root,48000,true,true,worker,1024),reference(after,next,newOrigins,root,48000,true,true,worker,1024);
+        std::atomic<std::uint64_t> loopMode{1};
+        EngineProgramSources source(before,old,origins,root,48000,true,loopMode,worker,1024),oldReference(before,old,oldOrigins,root,48000,true,loopMode,worker,1024),reference(after,next,newOrigins,root,48000,true,loopMode,worker,1024);
         auto *identity=source.source(0);
         check(identity && (replace || !source.prepareNoteUpdate(replay.plan,replay.prefixFrames)),"Changed full history was incorrectly accepted as a note-only patch");
         const auto automation=kind==0?0u:1002u;

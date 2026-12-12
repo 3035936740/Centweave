@@ -53,6 +53,11 @@ jobs:
           cmake --install build/windows-ninja --config Release --component CentweaveRuntime --prefix build/release-stage
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Test-Path -LiteralPath build/release-stage/Centweave.exe -PathType Leaf)) { throw 'Missing packaged executable' }
+          foreach ($file in @('resources/language-packs/ja.json', 'resources/fonts/CentweaveSansJP-Regular.ttf')) {
+            if (!(Test-Path -LiteralPath (Join-Path build/release-stage $file) -PathType Leaf)) {
+              throw "Missing packaged Japanese language resource: $file"
+            }
+          }
           New-Item -ItemType Directory -Path build/release-assets
           $archive = Join-Path build/release-assets $env:ARCHIVE
           python -m zipfile -c $archive (Get-ChildItem -LiteralPath build/release-stage -Force).FullName

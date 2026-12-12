@@ -352,9 +352,9 @@ std::uint32_t PluginRenderPipeline::latencyForDevice(std::uint32_t requested,std
 }
 bool PluginRenderPipeline::waitForDrain(std::uint32_t timeoutMs){
     auto &p=*impl_;
-    struct Capture {Impl &p;~Capture(){p.captureFailure();}} capture{p};
     if(std::this_thread::get_id()!=p.owner)throw std::runtime_error("Pipeline drain requires owner thread");
     if(timeoutMs<10 || timeoutMs>60000)throw std::runtime_error("Invalid pipeline drain timeout");
+    struct Capture {Impl &p;~Capture(){p.captureFailure();}} capture{p};
     p.lastFrames=0;if(p.failure!=Failure::None)return false;
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeoutMs);
     Impl::CompletionWait waiting(p);

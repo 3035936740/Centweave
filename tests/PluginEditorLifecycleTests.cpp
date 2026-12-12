@@ -10,6 +10,7 @@
 #include "project/ProjectIO.h"
 #include <nlohmann/json.hpp>
 #include <objbase.h>
+#include <shobjidl.h>
 #include <chrono>
 #include <thread>
 #include <fstream>
@@ -421,9 +422,22 @@ static int realEditors(const std::filesystem::path &path,const std::filesystem::
             });
             check(timer,"Cannot create owned native-dialog cancellation timer");
             struct DialogTimer{UINT_PTR timer;DialogProbe **active;~DialogTimer(){KillTimer(nullptr,timer);*active=nullptr;}}dialogTimer{timer,&activeDialog};
-            const auto selected=cw::nativeFileDialog(kind);
+            // The application now uses its own file browser. Exercise a real
+            // shell modal here without depending on the removed picker API.
+            HRESULT dialogResult;
+            {
+                cw::ModalPluginWindows modal;
+                Microsoft::WRL::ComPtr<IFileDialog> dialog;
+                const auto &clsid=kind==cw::FileDialogKind::ProjectSave?CLSID_FileSaveDialog:CLSID_FileOpenDialog;
+                check(SUCCEEDED(CoCreateInstance(clsid,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog))),"Cannot create shell dialog");
+                if(kind==cw::FileDialogKind::Folder){
+                    FILEOPENDIALOGOPTIONS options{};
+                    check(SUCCEEDED(dialog->GetOptions(&options)) && SUCCEEDED(dialog->SetOptions(options|FOS_PICKFOLDERS)),"Cannot configure folder picker");
+                }
+                dialogResult=dialog->Show(owner);
+            }
             check(dialogProbe.observed && dialogProbe.blocked && dialogProbe.cancelPosted,"Actual native dialog did not preserve plugin modal ownership");
-            check((!selected || selected->empty()) && !cw::pluginEditorModalBlocked() && IsWindowEnabled(modalParent),"Native dialog cancellation did not restore plugin state");
+            check(dialogResult==HRESULT_FROM_WIN32(ERROR_CANCELLED) && !cw::pluginEditorModalBlocked() && IsWindowEnabled(modalParent),"Native dialog cancellation did not restore plugin state");
             ++verifiedDialogs;
         }
         result["nativeDialogsCancelled"]=verifiedDialogs;

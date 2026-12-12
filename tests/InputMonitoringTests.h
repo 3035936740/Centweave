@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "engine/AudioInputBridge.h"
+#include "PlaybackCursorEngineTestAccess.h"
 inline void inputMonitoringTests(const std::filesystem::path &sine,const std::filesystem::path &out,const std::filesystem::path &plugin){
     auto document=[&]{auto d=demoDocument();for(auto &p:d.patterns)p.notes.clear();d.channels[0].asset=pathToUtf8(sine);d.masterGain=1;return d;};
     test("Input monitor follows Mixer routing, gain, mute and solo; dry recording is unchanged",[&]{
@@ -24,7 +25,7 @@ inline void inputMonitoringTests(const std::filesystem::path &sine,const std::fi
     });
     test("Input monitoring passes through the selected Insert EQ",[&]{
         auto d=document();d.mixer[2].eqEnabled=true;d.mixer[2].eq[1].hz=1000;d.mixer[2].eq[1].gainDb=6;
-        AudioEngine engine;engine.prepare(d,std::filesystem::path(CW_SOURCE_DIR),48000);engine.setInputOnly(true);engine.setInputMonitor(true,2,0);AudioInputBridge bridge(engine,48000,1);
+        AudioEngine engine;engine.prepare(d,std::filesystem::path(CW_SOURCE_DIR),48000);engine.beginPausedInputMonitoring();engine.setInputMonitor(true,2,0);AudioInputBridge bridge(engine,48000,1);
         std::vector<float> input(8192),output(input.size()*2);for(unsigned i=0;i<input.size();++i)input[i]=float(.1*std::sin(2*std::numbers::pi*1000*i/48000));
         bridge.process(input.data(),output.data(),unsigned(input.size()));double energy=0,dry=0;
         for(unsigned i=4096;i<input.size();++i){energy+=double(output[2*i])*output[2*i];dry+=double(input[i])*input[i];}
@@ -37,9 +38,9 @@ inline void inputMonitoringTests(const std::filesystem::path &sine,const std::fi
         std::vector<float> input(3026),output(input.size());for(unsigned i=0;i<1513;++i){input[2*i]=float(i%251)/4096;input[2*i+1]=-input[2*i]*.5f;}
         bridge.process(input.data(),output.data(),1513);
         for(unsigned i=0;i<input.size();++i)near(output[i],input[i],1e-7,"Input repeated/skipped at musical split");
-        auto position=engine.position();engine.setInputOnly(true);bridge.process(input.data(),output.data(),1513);check(engine.position()==position,"Paused input advanced transport");
+        auto position=engine.position();engine.beginPausedInputMonitoring();bridge.process(input.data(),output.data(),1513);check(engine.position()==position,"Paused input advanced transport");
         for(unsigned i=0;i<input.size();++i)near(output[i],input[i],1e-7,"Paused monitor lost input");
-        engine.setInputOnly(false);engine.setLoop(false);bridge.process(input.data(),output.data(),1513);check(engine.position()==position+1513,"Resume did not advance");
+        engine.resumePausedPlayback(256);engine.setLoop(false);bridge.process(input.data(),output.data(),1513);check(engine.position()==position+1513,"Resume did not advance");
         bridge.process(nullptr,output.data(),1513);check(bridge.missingFrames()==1513 && bridge.peak()==0,"Missing input diagnostics wrong");
         check(std::all_of(output.begin(),output.end(),[](float x){return x==0;}),"Missing input reused old samples");
         input[0]=std::numeric_limits<float>::quiet_NaN();input[1]=std::numeric_limits<float>::infinity();bridge.process(input.data(),output.data(),1513);
@@ -59,9 +60,9 @@ inline void inputMonitoringTests(const std::filesystem::path &sine,const std::fi
         CountIn click;click.prepare(48000,1,1000,1,64);const auto count=click.remaining();check(count>0 && count<1024,"Count-in fixture length");
         const auto wav=out/("preroll-dry-"+newId()+".wav");AudioRecorder recorder(wav,48000,1,2048,4096);AudioInputBridge bridge(engine,48000,1);bridge.attachRecorder(&recorder);
         std::vector<float> input(1024),output(2048);for(unsigned i=0;i<input.size();++i)input[i]=float(i)/8192;
-        engine.setInputOnly(true);bridge.attachRecorder(nullptr);bridge.process(input.data(),output.data(),17);
+        PlaybackCursorEngineTestAccess::setInputOnlyWithoutReset(engine);bridge.attachRecorder(nullptr);bridge.process(input.data(),output.data(),17);
         check(engine.countInRemaining()==count && engine.position()==0,"Paused monitoring consumed preroll");
-        engine.setInputOnly(false);bridge.attachRecorder(&recorder);
+        PlaybackCursorEngineTestAccess::setInputOnlyWithoutReset(engine,false);bridge.attachRecorder(&recorder);
         bridge.process(input.data(),output.data(),1024);bridge.attachRecorder(nullptr);recorder.finish();
         check(engine.position()==1024-count && engine.countInRemaining()==0,"Count-in transport split wrong");
         for(unsigned i=0;i<input.size();++i){const float expected=input[i]+(i<count?click.sample():0);near(output[2*i],expected,1e-7,"Preroll input offset or click wrong");}
@@ -72,7 +73,7 @@ inline void inputMonitoringTests(const std::filesystem::path &sine,const std::fi
         d.mixer[1].limiterEnabled=true;d.mixer[1].limiterLookaheadMs=2;
         d.mixer[0].limiterEnabled=true;d.mixer[0].limiterLookaheadMs=3;
         for(int route:{0,1,2}){
-            AudioEngine engine;engine.prepare(d,std::filesystem::path(CW_SOURCE_DIR),48000);engine.setInputOnly(true);engine.setInputMonitor(true,route,0);AudioInputBridge bridge(engine,48000,1);
+            AudioEngine engine;engine.prepare(d,std::filesystem::path(CW_SOURCE_DIR),48000);engine.beginPausedInputMonitoring();engine.setInputMonitor(true,route,0);AudioInputBridge bridge(engine,48000,1);
             const auto latency=engine.latencyFrames();check(latency==64+96+144,"Input fixture source/Mixer latency changed");
             std::vector<float> input(latency+200),output(input.size()*2);input[0]=.1f;bridge.process(input.data(),output.data(),unsigned(input.size()));
             for(unsigned i=0;i<input.size();++i)near(output[2*i],i==latency?.1:0,1e-6,"Input impulse/PDC mismatch");

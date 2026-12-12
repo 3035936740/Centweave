@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/AudioRecorder.h"
+#include "core/ExclusiveWav.h"
 #include "engine/RecordingPunchState.h"
 #include <algorithm>
 #include <array>
@@ -39,12 +40,13 @@ struct AudioRecorder::Impl {
 
     std::atomic<bool> accepting{true}, done{false}, diskError{false};
     std::atomic<float> peak{0};
-    SNDFILE *file = nullptr;
+    ExclusiveWav wav;
     std::thread worker;
     bool finished = false;
     Impl(std::size_t cap, unsigned ch, unsigned sr, std::uint64_t max)
         : ring(cap * ch), capacity(cap), channels(ch), rate(sr), maximum(max) {}
     void drain() noexcept {
+        auto *file = wav.get();
         std::array<float, 8192> buffer{};
         auto lastCheckpoint=std::chrono::steady_clock::now();std::uint64_t lastFrames=0;
         while (!done.load(std::memory_order_acquire) || read.load() < capturedFrames()) {
@@ -86,11 +88,10 @@ struct AudioRecorder::Impl {
         done.store(true, std::memory_order_release);
         if (worker.joinable())
             worker.join();
-        if (file) {
+        if (auto *file = wav.get()) {
             sf_command(file,SFC_UPDATE_HEADER_NOW,nullptr,0);sf_write_sync(file);
-            if (sf_close(file) != 0)
+            if (!wav.close())
                 diskError.store(true);
-            file = nullptr;
         }
         if(journal){try{checkpoint(read.load(),true,interruption);checkpointed.store(read.load(),std::memory_order_release);}catch(const std::exception &e){checkpointFailed(e.what());}catch(...){checkpointFailed("Unknown checkpoint error");}journal->releaseLock();}
         finished = true;
@@ -110,8 +111,9 @@ AudioRecorder::AudioRecorder(const std::filesystem::path &path, unsigned rate, u
     impl_ = std::make_unique<Impl>(queue, channels, rate, maximum);
     impl_->manualPunch=bool(origin.punch);
     impl_->journal=std::make_unique<RecordingJournal>(path,rate,channels,maximum,origin);
-    impl_->file=createRecordingWav(path,rate,channels);
-    sf_command(impl_->file,SFC_UPDATE_HEADER_NOW,nullptr,0);sf_write_sync(impl_->file);impl_->journal->initialise();
+    impl_->wav.open(path,rate,channels);
+    auto *file = impl_->wav.get();
+    sf_command(file,SFC_UPDATE_HEADER_NOW,nullptr,0);sf_write_sync(file);impl_->journal->initialise();
     auto *state = impl_.get();
     impl_->worker = std::thread([state] { state->drain(); });
 }

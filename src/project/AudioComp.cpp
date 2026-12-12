@@ -3,7 +3,7 @@
 #include "project/ProjectPublication.h"
 #include "core/AudioLoopRecording.h"
 #include "core/Paths.h"
-#include "engine/RecordingRecovery.h"
+#include "core/ExclusiveWav.h"
 #include "instruments/sampler/SampleAsset.h"
 #include "instruments/sampler/SincVoice.h"
 #include <algorithm>
@@ -38,8 +38,11 @@ void renderAudioComp(const AudioComp &c,const std::filesystem::path &base,const 
     validateAudioComp(c);cancelled(cancel);if(std::filesystem::exists(output))throw std::runtime_error("Output exists; choose a new filename");
     struct SourceStamp {std::uintmax_t bytes;std::filesystem::file_time_type time;};std::map<std::filesystem::path,SourceStamp> stamps;
     for(const auto &section:c.sections){auto path=pathFromUtf8(takeFor(c,section).asset);if(path.is_relative())path=base/path;if(!stamps.contains(path))stamps.emplace(path,SourceStamp{std::filesystem::file_size(path),std::filesystem::last_write_time(path)});}
-    auto temporary=output;temporary+=".comp-"+newId()+".wav";auto *file=createRecordingWav(temporary,c.rate,2);
-    struct Cleanup {SNDFILE *file;std::filesystem::path path;~Cleanup(){if(file)sf_close(file);std::error_code ec;std::filesystem::remove(path,ec);}} cleanup{file,temporary};
+    auto temporary=output;temporary+=".comp-"+newId()+".wav";
+    ExclusiveWav wav;
+    wav.open(temporary,c.rate,2);
+    struct Cleanup {ExclusiveWav &wav;const std::filesystem::path &path;~Cleanup(){wav.close();std::error_code ec;std::filesystem::remove(path,ec);}} cleanup{wav,temporary};
+    auto *file=wav.get();
     const auto seams=planCompSeams(c);std::vector<float> pending;std::uint64_t written=0;
     auto write=[&](const float *data,std::uint64_t count){for(std::uint64_t i=0;i<count;){cancelled(cancel);const auto n=std::min<std::uint64_t>(4096,count-i);for(std::uint64_t v=0;v<n*2;++v)if(!std::isfinite(data[i*2+v]))throw std::runtime_error("Non-finite comp output");if(sf_writef_float(file,data+i*2,sf_count_t(n))!=sf_count_t(n))throw std::runtime_error("Comp output write failed");written+=n;i+=n;if(progress)progress->store(float(double(written)/c.frames));}};
     const auto edge=std::uint64_t(std::llround(c.fadeMs*c.rate/1000));
@@ -52,7 +55,7 @@ void renderAudioComp(const AudioComp &c,const std::filesystem::path &base,const 
         const auto begin=pre*2,end=pre+length-post;if(end<begin)throw std::runtime_error("Comp fades exceed section length");write(pcm.data()+begin*2,end-begin);
         pending.assign(pcm.begin()+std::ptrdiff_t(end*2),pcm.end());
     }
-    if(written!=c.frames || !pending.empty())throw std::runtime_error("Comp output length mismatch");sf_write_sync(file);const auto closed=sf_close(file);cleanup.file=nullptr;if(closed)throw std::runtime_error("Comp output close failed");cancelled(cancel);
+    if(written!=c.frames || !pending.empty())throw std::runtime_error("Comp output length mismatch");sf_write_sync(file);if(!wav.close())throw std::runtime_error("Comp output close failed");cancelled(cancel);
     const auto info=SampleAsset::inspect(temporary);if(info.frames!=c.frames || info.sampleRate!=c.rate || info.channels!=2)throw std::runtime_error("Comp output validation failed");
     for(const auto &[path,stamp]:stamps)if(std::filesystem::file_size(path)!=stamp.bytes || std::filesystem::last_write_time(path)!=stamp.time)throw std::runtime_error("Comp source changed during rendering");
     detail::publishProjectCollection(temporary,output,cancel);if(progress)progress->store(1);

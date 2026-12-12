@@ -8,6 +8,7 @@
 #endif
 #endif
 #include "engine/RecordingRecovery.h"
+#include "core/ExclusiveWav.h"
 #include "core/Model.h"
 #include "core/Paths.h"
 #include <sndfile.h>
@@ -118,23 +119,6 @@ void validateRecordingLoop(const RecordingLoopOrigin &loop,unsigned rate){
             loop.frames>=2 && loop.frames<=33554432 && loop.firstFrame<=UINT64_MAX-loop.frames,"Invalid audio recording loop");
 }
 std::filesystem::path recordingJournalPath(const std::filesystem::path &wav){auto result=wav;result+=".cwr.json";return result;}
-SNDFILE *createRecordingWav(const std::filesystem::path &path,unsigned rate,unsigned channels){
-#ifdef _WIN32
-    const int fd=_wopen(path.c_str(),_O_RDWR|_O_CREAT|_O_EXCL|_O_BINARY|_O_NOINHERIT,_S_IREAD|_S_IWRITE);
-#else
-    const int fd=::open(path.c_str(),O_RDWR|O_CREAT|O_EXCL,0600);
-#endif
-    require(fd>=0,"Cannot exclusively create recording WAV");SF_INFO info{};info.samplerate=int(rate);info.channels=int(channels);info.format=SF_FORMAT_WAV|SF_FORMAT_FLOAT;
-    auto *file=sf_open_fd(fd,SFM_WRITE,&info,SF_TRUE);
-    if(!file){
-#ifdef _WIN32
-        _close(fd);
-#else
-        ::close(fd);
-#endif
-        std::error_code ec;std::filesystem::remove(path,ec);throw std::runtime_error("Cannot create recording WAV");
-    }return file;
-}
 void validateRecordingPunch(const RecordingPunchOrigin &p,unsigned rate){
     require(rate>=8000 && rate<=384000 && p.playbackStartFrame<=std::uint64_t(rate)*6000000,"Invalid manual Punch recording origin");
 }
@@ -248,8 +232,10 @@ RecoveredRecording recoverRecording(const std::filesystem::path &journal,const s
     const auto bytes=std::filesystem::file_size(take.wav);require(bytes>=take.dataOffset,"Recording data is missing");const auto frames=std::min(take.confirmed,(bytes-take.dataOffset)/(take.channels*4));require(frames>=2,"No checkpointed audio is available");
     std::ifstream input(take.wav,std::ios::binary);input.seekg(std::streamoff(take.dataOffset));require(bool(input),"Cannot read retained recording");
     auto temporary=target;temporary+=".recovering-"+newId();
-    auto *file=createRecordingWav(temporary,take.rate,take.channels);
-    struct Cleanup {SNDFILE *file;std::filesystem::path path;~Cleanup(){if(file)sf_close(file);std::error_code ec;std::filesystem::remove(path,ec);}} cleanup{file,temporary};
+    ExclusiveWav wav;
+    wav.open(temporary,take.rate,take.channels);
+    struct Cleanup {ExclusiveWav &wav;const std::filesystem::path &path;~Cleanup(){wav.close();std::error_code ec;std::filesystem::remove(path,ec);}} cleanup{wav,temporary};
+    auto *file=wav.get();
     static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559);
     std::array<unsigned char,32768> raw{};std::array<float,8192> audio{};
     for(std::uint64_t offset=0;offset<frames;){
@@ -258,7 +244,7 @@ RecoveredRecording recoverRecording(const std::filesystem::path &journal,const s
         for(std::size_t i=0;i<samples;++i){audio[i]=std::bit_cast<float>(little(raw.data()+i*4));require(std::isfinite(audio[i]),"Retained recording contains invalid samples");}
         require(sf_writef_float(file,audio.data(),sf_count_t(count))==sf_count_t(count),"Recovered WAV write failed");offset+=count;
     }
-    sf_write_sync(file);const auto closed=sf_close(file);cleanup.file=nullptr;require(closed==0,"Recovered WAV close failed");checkCancel(cancel);
+    sf_write_sync(file);require(wav.close(),"Recovered WAV close failed");checkCancel(cancel);
 #ifdef _WIN32
     require(MoveFileW(temporary.c_str(),target.c_str())!=0,"Cannot publish recovered WAV; output may already exist");
 #else

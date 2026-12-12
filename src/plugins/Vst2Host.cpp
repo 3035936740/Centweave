@@ -76,6 +76,7 @@ class LegacyInstrument final : public IInstrument {
     std::recursive_mutex sdk_;
     std::atomic<bool> dirty_=false;
     PluginEditEvents edits_;
+    std::atomic_flag writingEdit_=ATOMIC_FLAG_INIT;
     VstTimeInfo time_{};
     std::unordered_map<std::uint64_t,Voice> voices_;
     std::array<VstMidiEvent,VstEvents::MAX_EVENTS> midi_{};
@@ -92,6 +93,17 @@ class LegacyInstrument final : public IInstrument {
 
     intptr_t call(VstOpcodeToPlugin opcode,int index=0,intptr_t value=0,void *ptr=nullptr,float opt=0) {
         return effect_->dispatcher(effect_,opcode,index,value,ptr,opt);
+    }
+    void pushEdit(const PluginEditEvent &event) noexcept {
+        // Legacy plugins can report edits during both GUI dispatch and audio
+        // processing. Keep the queue's single writer contract without waiting
+        // on either SDK callback. Contention is reported like a full queue.
+        if(writingEdit_.test_and_set(std::memory_order_acquire)){
+            edits_.markOverflow();
+            return;
+        }
+        edits_.push(event);
+        writingEdit_.clear(std::memory_order_release);
     }
     static LegacyInstrument *&constructing() noexcept { static thread_local LegacyInstrument *instrument=nullptr; return instrument; }
     static intptr_t VSTCALLBACK host(AEffect *effect,VstOpcodeToHost opcode,int32 index,intptr_t value,void *ptr,float opt) {
@@ -117,13 +129,13 @@ class LegacyInstrument final : public IInstrument {
         case audioMasterAutomate:
             if(self && index>=0 && std::isfinite(opt) && opt>=0 && opt<=1){
                 self->dirty_.store(true,std::memory_order_release);
-                self->edits_.push({PluginEditKind::Value,std::uint32_t(index),opt});
+                self->pushEdit({PluginEditKind::Value,std::uint32_t(index),opt});
             }
             return 0;
         case audioMasterBeginEdit:
         case audioMasterEndEdit:
             if(!self || index<0)return 0;
-            self->edits_.push({opcode==audioMasterBeginEdit?PluginEditKind::Begin:PluginEditKind::End,
+            self->pushEdit({opcode==audioMasterBeginEdit?PluginEditKind::Begin:PluginEditKind::End,
                                std::uint32_t(index),0.});
             return 1;
 #ifdef _WIN32

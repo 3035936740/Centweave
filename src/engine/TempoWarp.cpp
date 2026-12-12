@@ -58,7 +58,9 @@ struct TempoInverseWorker::Impl {
         ScopedDspDenormals denormals;
         for(;;){
             signal.acquire();
-            pending.store(false,std::memory_order_release);
+            // Acquire submissions (including stop) coalesced into this wake.
+            // A plain store can erase the final notification before join().
+            pending.exchange(false,std::memory_order_acq_rel);
             if(stopping.load(std::memory_order_acquire))return;
             for(auto &slot:slots){
                 unsigned state=Queued;

@@ -98,7 +98,7 @@ void AppShell::spectrumPanel(){
     f->popDisabled();
     if(busy)f->text(L(spectralRenderFuture_.valid()?"Resynthesizing in background...":"Analyzing in background..."),t.accent);
     if(spectrumFuture_.valid()){f->sameLine();if(f->button(L("Cancel")))spectralCancel_.store(true);}
-    if(!spectrumError_.empty())f->text(spectrumError_,t.red);
+    if(!spectrumError_.empty())f->text(L(spectrumError_.c_str()),t.red);
     if(spectrumResult_){
         const auto &r=*spectrumResult_;
         const auto bins=r.averageDb.size();
@@ -239,7 +239,7 @@ void AppShell::spectrumPanel(){
             std::snprintf(text,sizeof(text),"%.6f Hz | %s | %s",group.hz,L(group.confirmed?"Harmonic support":"Isolated peak"),L(group.observedFundamental?"Fundamental observed":"Missing fundamental inferred"));
             f->text(text,group.confirmed?t.accent:t.textDim);
             std::string members;
-            for(const auto &partial:group.partials){char item[80];std::snprintf(item,sizeof(item),"%s%u: %.3f Hz (%+.2f cents)",members.empty()?"":"; ",partial.number,peaks.at(partial.peak).hz,partial.errorCents);members+=item;}
+            for(const auto &partial:group.partials){char item[80];std::snprintf(item,sizeof(item),L("%s%u: %.3f Hz (%+.2f cents)"),members.empty()?"":"; ",partial.number,peaks.at(partial.peak).hz,partial.errorCents);members+=item;}
             f->wrapped(members,t.textDim);
         }
         f->pushDisabled(busy || recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || families.groups.empty());

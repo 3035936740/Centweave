@@ -46,6 +46,8 @@
 #include "instruments/raster/RasterInstrument.h"
 #include "instruments/sampler/SamplerInstrument.h"
 #include "instruments/sf2/Sf2Instrument.h"
+#include "instruments/sf2/Sf2AssetIdentity.h"
+#include "../tools/RealtimeAllocationTrace.h"
 #include "mixer/BusEffects.h"
 #include "plugins/PluginHost.h"
 #include "plugins/Vst3StatePolicy.h"
@@ -635,6 +637,24 @@ int main(int argc, char **argv) {
         mz_zip_writer_finalize_archive(&zip);
         mz_zip_writer_end(&zip);
         rejects([&] { loadProject(path); });
+    });
+    test("SF2 identity pool reclaims expired banks of different lengths", [&] {
+        const auto path=out/("bank-"+newId()+".bin");
+        probe::Allocations trace;
+        for(unsigned size=1;size<=128;++size){
+            std::ofstream file(path,std::ios::binary|std::ios::trunc);
+            file<<std::string(size,'x');
+            file.close();
+            check(bool(file),"Cannot write identity fixture");
+            // Warm up streams and the hash tables before counting retained allocations.
+            if(size>8)probe::enter(&trace);
+            try { identifySf2Asset(path); }
+            catch(...){probe::leave();throw;}
+            probe::leave();
+        }
+        std::filesystem::remove(path);
+        check(trace.allocations.load()>0 && trace.allocations.load()<=trace.deallocations.load()+8,
+            "Expired identities still accumulate per file length");
     });
     test("calibrated SF2 pitch <=0.1 cent", [&] {
         for (double hz : {440., 442., 432., 431.123456, standardHz(64.5), 564.707394927678}) {

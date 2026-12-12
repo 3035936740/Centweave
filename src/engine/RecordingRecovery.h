@@ -41,7 +41,6 @@ struct RecordingTake {
     std::string error;
 };
 std::filesystem::path recordingJournalPath(const std::filesystem::path &wav);
-SNDFILE *createRecordingWav(const std::filesystem::path &,unsigned rate,unsigned channels);
 class RecordingJournal {
     struct Impl;
     std::unique_ptr<Impl> impl_;

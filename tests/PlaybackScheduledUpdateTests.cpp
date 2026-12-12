@@ -4,6 +4,7 @@
 #include "../tools/RealtimeAllocationTrace.h"
 #include <algorithm>
 #include <future>
+#include "PlaybackCursorEngineTestAccess.h"
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -86,7 +87,7 @@ int main(int argc,char **argv){try{
         auto before=song(file,true),after=before;after.patterns[0].notes[0].pitch.value=457;
         auto e=std::make_unique<AudioEngine>(),ref=std::make_unique<AudioEngine>();e->prepare(before,file.parent_path(),48000,true);ref->prepare(before,file.parent_path(),48000,true);warm(*e);warm(*ref);
         auto update=compile(*e,before,after);const auto anchor=*e->playbackCursorSnapshot();update->adoptionTime=PlaybackPlanUpdate::AdoptionTime{anchor,anchor.frame+17};queue(*e,update);
-        if(variant==0){e->setInputOnly(true);ref->setInputOnly(true);}if(variant==1){e->setAuditionOnly(true);ref->setAuditionOnly(true);}if(variant==2){e->setLoop(true);ref->setLoop(true);}
+        if(variant==0){PlaybackCursorEngineTestAccess::setInputOnlyWithoutReset(*e);PlaybackCursorEngineTestAccess::setInputOnlyWithoutReset(*ref);}if(variant==1){e->setAuditionOnly(true);ref->setAuditionOnly(true);}if(variant==2){e->setLoop(true);ref->setLoop(true);}
         std::vector<float>a(512),b(512);process(*e,a.data(),256);process(*ref,b.data(),256);equal(a,b);
         check(e->takePlanRejection(),"Ineligible mode retained scheduled result");e->mainThreadTick();check(!e->playbackUpdatePending(),"Rejected timed storage not reclaimed");++cases;
     }

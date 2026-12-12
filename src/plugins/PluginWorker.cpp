@@ -24,6 +24,7 @@ static_assert(cw::worker::Wire{}.parameters.size()==cw::pluginParameterCapacity)
 #include <algorithm>
 #include <bit>
 #include <cwctype>
+#include <utility>
 namespace cw {
 namespace {
 struct Handle {HANDLE value=nullptr;~Handle(){if(value)CloseHandle(value);}Handle(const Handle &)=delete;Handle(HANDLE h):value(h){}};
@@ -1430,7 +1431,12 @@ int runPluginWorker(const std::filesystem::path &name){
                             restartPending=true;muteForRestart(cursor);return;
                         }
                     }
-                    wire.gestureSnapshot=1;for(auto id:parameterIds)if(plugin->parameterGestureActive(id))wire.gestures[wire.gestureCount++]=id;
+                    for(auto id:parameterIds){
+                        if(!plugin->parameterGestureActive(id))continue;
+                        require(wire.gestureCount<wire.gestures.size(),"Worker gesture snapshot exceeds capacity");
+                        wire.gestures[wire.gestureCount++]=id;
+                    }
+                    wire.gestureSnapshot=1;
                     wire.activeNotes=static_cast<std::uint32_t>(plugin->logicalVoices());
                     require(!plugin->takeProcessingError(),"Worker plugin processing failed");
                     for(std::size_t i=0;i<wire.frames*2;++i)require(std::isfinite(wire.output[i]),"Worker nonfinite audio");
@@ -1562,6 +1568,9 @@ int runPluginWorker(const std::filesystem::path &name){
             // Controls run only after the parent drains audio. Synchronize controller
             // feedback here; an immediate parameter read/save cannot rely on the
             // next 16-ms GUI tick after the direct audio response.
+            // Only continuation reads need the previous snapshot. Ordinary
+            // commands also retire a snapshot whose caller abandoned the read.
+            if(wire.command!=8 && !savedState.empty())std::string{}.swap(savedState);
             if(wire.command!=2)tickPlugin();
             if(wire.command==standbyReadyCommand){
                 require(!plugin,"Worker standby is already prepared");
@@ -1643,9 +1652,10 @@ int runPluginWorker(const std::filesystem::path &name){
             }else if(wire.command==7){
                 require(plugin && !uploading && !stateFault && wire.restartSnapshot<=worker::activatedLatencySnapshot,"Worker state capture unavailable");stop();
                 if(legacyVst2)require(dispatchOwnerMessages(),"Worker editor owner exited");
-                savedState=wire.restartSnapshot?capturePluginRestartState(*plugin,wire.restartSnapshot==worker::activatedLatencySnapshot):capturePluginState(*plugin);
+                auto snapshot=wire.restartSnapshot?capturePluginRestartState(*plugin,wire.restartSnapshot==worker::activatedLatencySnapshot):capturePluginState(*plugin);
                 wire.announcedRestartLatency=wire.restartSnapshot?plugin->announcedRestartLatency().value_or(UINT32_MAX):UINT32_MAX;
-                require(!savedState.empty() && savedState.size()<=128u*1024*1024,"Invalid worker state response size");
+                require(!snapshot.empty() && snapshot.size()<=128u*1024*1024,"Invalid worker state response size");
+                savedState=std::move(snapshot);
                 wire.stateBytes=static_cast<std::uint32_t>(savedState.size());
                 wire.stateOffset=0;
                 wire.chunkBytes=std::min(wire.stateBytes,static_cast<std::uint32_t>(wire.stateChunk.size()));
@@ -1654,6 +1664,7 @@ int runPluginWorker(const std::filesystem::path &name){
                 require(!savedState.empty(),"Worker state snapshot unavailable");
                 require(wire.chunkBytes>0 && wire.chunkBytes<=wire.stateChunk.size() && wire.stateOffset<=savedState.size() && wire.chunkBytes<=savedState.size()-wire.stateOffset,"Invalid worker state read range");
                 std::memcpy(wire.stateChunk.data(),savedState.data()+wire.stateOffset,wire.chunkBytes);
+                if(wire.chunkBytes==savedState.size()-wire.stateOffset)std::string{}.swap(savedState);
             }else if(wire.command==9){
                 require(plugin && !uploading && wire.stateBytes>0 && wire.stateBytes<=128u*1024*1024,"Invalid worker state upload size");
                 beginStateRestore();
@@ -1669,7 +1680,10 @@ int runPluginWorker(const std::filesystem::path &name){
                     // The streamed path services owner callbacks between stop and commit.
                     tickPlugin();
                 }else require(plugin && uploading && pendingState.size()==expectedStateBytes,"Worker state upload incomplete");
-                try{restorePluginState(*plugin,pendingState);auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});
+                // The temporary owns the completed upload so even a failed
+                // SDK restore releases that storage before the next command.
+                const auto restoreState=std::exchange(pendingState,std::string{});
+                try{restorePluginState(*plugin,restoreState);auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});
                     const auto inputs=plugin->inputBusInfo();
                     if(initialStateRestore)require(buses.size()==plugin->outputBusCount() && inputs.size()==plugin->inputBusCount() && writeWorkerLayouts(wire,inputs,buses),"Invalid initial restored I/O layout");
                     else{require(plugin->outputBusCount()==wire.busCount && matchesWorkerOutputLayout(wire,buses),"Worker restored output layout changed");require(plugin->inputBusCount()==wire.inputBusCount && matchesWorkerInputLayout(wire,inputs),"Worker restored input layout changed");}
@@ -1677,8 +1691,8 @@ int runPluginWorker(const std::filesystem::path &name){
                 publishAudioConfigurations();
                 ++wire.portNameEpoch;
                 portNamesPending=!initialStateRestore;
-                pendingState.clear();uploading=false;stateFault=false;
-            }else if(wire.command==12){pendingState.clear();uploading=false;expectedStateBytes=0;}
+                uploading=false;expectedStateBytes=0;stateFault=false;
+            }else if(wire.command==12){std::string{}.swap(pendingState);uploading=false;expectedStateBytes=0;}
             else if(wire.command==17){require(bool(plugin) && !uploading && !stateFault,"Worker editor unavailable");
                 auto expected=EditorOpenState::CloseRequested;
                 editorState.compare_exchange_strong(expected,EditorOpenState::Idle,std::memory_order_acq_rel);
@@ -1739,7 +1753,7 @@ int runPluginWorker(const std::filesystem::path &name){
             }
             else if(wire.command==18){require(bool(plugin),"Worker editor unavailable");plugin->hideEditor();wire.editorOpened=0;}
             else if(wire.command==14){require(bool(plugin),"Worker not prepared");stop();}
-            else if(wire.command==3){stop();plugin.reset();savedState.clear();pendingState.clear();uploading=false;stateFault=false;restartPending=false;restartReported=false;deferredRestartReported=false;stoppedMetadataNeedsPublication=false;}
+            else if(wire.command==3){stop();plugin.reset();std::string{}.swap(pendingState);expectedStateBytes=0;uploading=false;stateFault=false;restartPending=false;restartReported=false;deferredRestartReported=false;stoppedMetadataNeedsPublication=false;}
 
             else if(wire.command==4){stop();plugin.reset();wire.status=1;MemoryBarrier();SetEvent(response.value);return 0;}
             else throw std::runtime_error("Unknown worker command");
@@ -1806,9 +1820,10 @@ void probePluginWorker(const std::filesystem::path &executable,const std::filesy
         std::string state(total,'\0');
         require(wire.stateOffset==0 && wire.chunkBytes==std::min<std::size_t>(total,wire.stateChunk.size()),"Worker did not return the first snapshot chunk");
         const std::string inlineState(wire.stateChunk.data(),wire.chunkBytes);
+        wire.stateOffset=total;wire.chunkBytes=1;bool bad=false;try{send(8);}catch(const std::exception &e){bad=std::string(e.what())=="Invalid worker state read range";}require(bad,"Worker state read overrun accepted");
         for(std::uint32_t offset=0;offset<total;){wire.stateOffset=offset;wire.chunkBytes=std::min<std::uint32_t>(17,total-offset);send(8);std::memcpy(state.data()+offset,wire.stateChunk.data(),wire.chunkBytes);offset+=wire.chunkBytes;}
         require(state.compare(0,inlineState.size(),inlineState)==0,"Inline state differs from chunked state");
-        wire.stateOffset=total;wire.chunkBytes=1;bool bad=false;try{send(8);}catch(const std::exception &e){bad=std::string(e.what())=="Invalid worker state read range";}require(bad,"Worker state read overrun accepted");
+        wire.stateOffset=0;wire.chunkBytes=1;bad=false;try{send(8);}catch(const std::exception &e){bad=std::string(e.what())=="Worker state snapshot unavailable";}require(bad,"Worker retained a completed snapshot");
         wire.parameterValue=0;send(6);send(2);send(2);send(5);require(wire.parameters[0].value==0,"Worker pre-restore value not changed");
         wire.stateBytes=total;send(9);bad=false;try{send(11);}catch(const std::exception &e){bad=std::string(e.what())=="Worker state upload incomplete";}require(bad,"Worker partial state committed");
         wire.stateOffset=1;wire.chunkBytes=1;bad=false;try{send(10);}catch(const std::exception &e){bad=std::string(e.what())=="Invalid worker state upload range";}require(bad,"Worker unordered state chunk accepted");

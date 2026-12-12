@@ -592,11 +592,16 @@ void Renderer::line(Vec2 a, Vec2 b, float width, Rgba c, const Rect &clip,
 }
 void Renderer::disc(Vec2 center, float radius, float width, Rgba c, const Rect &clip) {
     const float m = radius + std::max(width, 0.f) * .5f + 1;
-    const auto b = bounds({center.x - m, center.y - m, 2 * m, 2 * m}, clip);
+    const Rect box{center.x - m, center.y - m, 2 * m, 2 * m};
+    const auto b = bounds(box, clip);
     if(b.x0>=b.x1 || b.y0>=b.y1)return;
-    if(optimized_ && radius>0 && radius<=7 && std::isfinite(center.x) && std::isfinite(center.y)){
-        const int x0=int(std::floor(center.x-m)),y0=int(std::floor(center.y-m)),w=int(std::ceil(center.x+m))-x0,h=int(std::ceil(center.y+m))-y0;
-        if(w>0 && h>0 && w*h<=1024){
+    if(optimized_ && radius>0 && radius<=7 && m<=16 && std::isfinite(center.x) && std::isfinite(center.y)){
+        // Use the exact same float operations as bounds(). At a pixel boundary
+        // ceil(center + m) can be one less than ceil((center - m) + 2*m).
+        const int x0=int(std::floor(box.x)),y0=int(std::floor(box.y));
+        const int x1=int(std::ceil(box.right())),y1=int(std::ceil(box.bottom()));
+        const int w=x1-x0,h=y1-y0;
+        if(w>0 && h>0 && w*h<=1024 && b.x0>=x0 && b.y0>=y0 && b.x1<=x1 && b.y1<=y1){
             struct Key {float x,y,radius,width;Rgba color;bool operator==(const Key &) const=default;};
             struct Cached {Key key;std::vector<std::uint16_t> weights;};
             // Four ways retain colliding paints without increasing capacity.

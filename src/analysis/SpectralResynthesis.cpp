@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "analysis/SpectralResynthesis.h"
 #include "analysis/SpectralSource.h"
+#include "core/ExclusiveWav.h"
 #include "core/Model.h"
 #include <kiss_fftr.h>
 #include <sndfile.h>
@@ -10,13 +11,10 @@
 #include <memory>
 #include <numbers>
 #include <stdexcept>
-#include <fcntl.h>
 #ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <io.h>
-#include <sys/stat.h>
 #else
 #include <unistd.h>
 #endif
@@ -56,7 +54,7 @@ class SpectralWavWriter {
     const std::filesystem::path &path_;
     std::filesystem::path temporary_;
     bool created_=false;
-    std::unique_ptr<SNDFILE,decltype(&sf_close)> file_{nullptr,&sf_close};
+    ExclusiveWav file_;
     void removeTemporary(){
         if(created_){
             std::error_code ec;
@@ -67,28 +65,12 @@ public:
     SpectralWavWriter(const std::filesystem::path &path,int sampleRate):path_(path),temporary_(path){
         if(path.empty() || std::filesystem::exists(path))throw std::runtime_error("Output exists or is empty; choose a new WAV filename");
         temporary_+=L"."+std::filesystem::path(newId()).wstring()+L".tmp";
-#ifdef _WIN32
-        const int fd=_wopen(temporary_.c_str(),_O_WRONLY|_O_CREAT|_O_EXCL|_O_BINARY,_S_IREAD|_S_IWRITE);
-#else
-        const int fd=::open(temporary_.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
-#endif
-        if(fd<0)throw std::runtime_error("Cannot create spectral WAV temporary file");
+        file_.open(temporary_,sampleRate,2,"Cannot create spectral WAV temporary file",
+                   "Cannot open spectral WAV writer");
         created_=true;
-        SF_INFO info{};
-        info.samplerate=sampleRate;info.channels=2;info.format=SF_FORMAT_WAV|SF_FORMAT_FLOAT;
-        file_.reset(sf_open_fd(fd,SFM_WRITE,&info,SF_TRUE));
-        if(!file_){
-#ifdef _WIN32
-            _close(fd);
-#else
-            ::close(fd);
-#endif
-            removeTemporary();
-            throw std::runtime_error("Cannot open spectral WAV writer");
-        }
     }
     ~SpectralWavWriter(){
-        file_.reset();
+        file_.close();
         removeTemporary();
     }
     void write(std::span<const float> stereo){
@@ -97,7 +79,7 @@ public:
             throw std::runtime_error("Cannot complete spectral WAV write");
     }
     void publish(const std::atomic<bool> *cancel){
-        if(sf_close(file_.release())!=0)throw std::runtime_error("Cannot complete spectral WAV write");
+        if(!file_.close())throw std::runtime_error("Cannot complete spectral WAV write");
         checkCancelled(cancel);
 #ifdef _WIN32
         if(!MoveFileW(temporary_.c_str(),path_.c_str()))throw std::runtime_error("Cannot publish spectral WAV; destination may already exist");

@@ -1,7 +1,38 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "engine/RecordingRecovery.h"
+#include "core/ExclusiveWav.h"
 inline void recordingRecoveryTests(const std::filesystem::path &out){
+    test("Repeated WAV finalization releases the file descriptor on every path",[&]{
+        const auto file=out/("descriptor-"+newId()+".wav");
+        const auto nextDescriptor=[]{
+#ifdef _WIN32
+            int fd=_open("NUL",_O_RDONLY|_O_NOINHERIT);
+            check(fd>=0 && _close(fd)==0,"Cannot probe CRT descriptors");
+#else
+            int fd=::open("/dev/null",O_RDONLY);
+            check(fd>=0 && ::close(fd)==0,"Cannot probe descriptors");
+#endif
+            return fd;
+        };
+        const auto before=nextDescriptor();
+        for(int i=0;i<128;++i){
+            {
+                ExclusiveWav wav;
+                wav.open(file,48000,1);
+                const float sample=.25f;
+                check(sf_writef_float(wav.get(),&sample,1)==1,"Cannot write sample");
+                if(i%2)check(wav.close() && wav.close(),"Finalization or repeat close failed");
+            }
+            ExclusiveWav duplicate;
+            rejects([&]{duplicate.open(file,48000,1);});
+            check(std::filesystem::remove(file),"Existing recording was removed or locked");
+        }
+        ExclusiveWav invalid;
+        rejects([&]{invalid.open(file,48000,0);});
+        check(!std::filesystem::exists(file),"Invalid WAV creation left an output");
+        check(nextDescriptor()==before,"WAV descriptors leaked");
+    });
     test("Concurrent stable IDs remain unique for recording checkpoint workers",[]{
         std::array<std::vector<std::string>,4> ids;std::vector<std::jthread> threads;
         for(std::size_t i=0;i<ids.size();++i)threads.emplace_back([&,i]{for(unsigned n=0;n<1024;++n)ids[i].push_back(newId());});

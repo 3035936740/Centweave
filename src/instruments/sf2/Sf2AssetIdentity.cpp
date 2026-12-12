@@ -90,12 +90,19 @@ Sf2AssetIdentity identifySf2Asset(const std::filesystem::path &path){
     auto bytes=read(path);
     const std::lock_guard guard(mutex);
     std::erase_if(byPath,[](const auto &entry) {return entry.second.expired();});
+    // A replacement bank often has a new byte length. Sweeping just that
+    // length would retain old weak control blocks and buckets indefinitely.
+    for(auto it=pool.begin();it!=pool.end();){
+        std::erase_if(it->second,[](const auto &asset){return asset.expired();});
+        if(it->second.empty())it=pool.erase(it);
+        else ++it;
+    }
     auto &candidates=pool[bytes.size()];Sf2AssetIdentity match;
-    for(auto i=candidates.begin();i!=candidates.end();){
-        if(auto content=i->lock()){
-            if(!match && content->bytes==bytes)match=std::move(content);
-            ++i;
-        }else i=candidates.erase(i);
+    for(const auto &candidate:candidates){
+        if(auto content=candidate.lock();content && content->bytes==bytes){
+            match=std::move(content);
+            break;
+        }
     }
     if(match) {
         byPath[resolved]=match;

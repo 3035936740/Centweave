@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include "PlaybackCursorEngineTestAccess.h"
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -4647,7 +4648,7 @@ int main(int argc,char **argv){try{
         engine->mainThreadTick();
         check(engine->instrument(0)->processingSuspendedForRestart() &&
               engine->requestSourceQuiescence(0),"Monitoring fixture could not request source quiescence");
-        engine->setInputOnly(true);
+        PlaybackCursorEngineTestAccess::setInputOnlyWithoutReset(*engine);
         engine->process(pcm.data(),256);
         check(engine->sourceReadyForRestartCapture(0) && !engine->takePluginProcessingError(),
               "Input-only rendering blocked restart capture waiting for a skipped source");

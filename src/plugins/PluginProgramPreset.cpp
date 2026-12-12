@@ -112,6 +112,12 @@ struct PluginPresetPreparationJob::Impl {
         if(!vst && projectMidiSource && !allDialects && wasAutomatic!=automatic)replayCanonical=true;
         ++refreshes;return true;
     }
+    void checkpoint() noexcept {
+        // Cancellation can arrive while a command is in flight. Never
+        // overwrite its Exit notification and then park on Checkpoint.
+        auto running=Stage::Run;
+        stage.compare_exchange_strong(running,Stage::Checkpoint,std::memory_order_acq_rel);
+    }
     void run()noexcept{
         try{
             for(;;){
@@ -125,12 +131,12 @@ struct PluginPresetPreparationJob::Impl {
                     else if(const auto *cc=std::get_if<MidiCCMessage>(&history[n]))available=receiver->midiCCCapabilities().supports(cc->channel,cc->controller);
                     else if(const auto *parameter=std::get_if<PluginPresetParameter>(&history[n]))available=receiver->supportsParameterAutomation(parameter->id);
                 }
-                if(!available){progress.store(n+1,std::memory_order_release);stage.store(Stage::Checkpoint,std::memory_order_release);continue;}
-                if(settlingMs(n)){stage.store(Stage::Checkpoint,std::memory_order_release);continue;}
+                if(!available){progress.store(n+1,std::memory_order_release);checkpoint();continue;}
+                if(settlingMs(n)){checkpoint();continue;}
                 receiver->setPlaybackPreparation(true,stop.get_token());deliverPresetEvent(*receiver,history[n],stop.get_token());
                 receiver->stopProcessing();receiver->setPlaybackPreparation(false);
                 accepted[n]=1;
-                progress.store(n+1,std::memory_order_release);stage.store(Stage::Checkpoint,std::memory_order_release);
+                progress.store(n+1,std::memory_order_release);checkpoint();
             }
         }catch(...){failure=std::current_exception();try{receiver->stopProcessing();receiver->setPlaybackPreparation(false);}catch(...){}}
         done.store(true,std::memory_order_release);
@@ -141,9 +147,14 @@ struct PluginPresetPreparationJob::Impl {
         // from the immutable origin and replay the exact journal in a stable
         // private namespace; never repeat increment commands on the same DSP.
         joinCheckpoint();checkCancelled(stop.get_token());receiver.reset();allDialects=true;replayCanonical=false;
-        result.reset();phase=Phase::Running;failure={};std::fill(accepted.begin(),accepted.end(),0);progress.store(0);done.store(false);
-        receiver=create(origin,preparationOffline);stage.store(history.empty()?Stage::Checkpoint:Stage::Run,std::memory_order_release);
-        processing=std::thread([this]{run();});
+        result.reset();phase=Phase::Running;failure={};std::fill(accepted.begin(),accepted.end(),0);progress.store(0);
+        // Keep the joined worker marked done until its replacement exists.
+        // Otherwise a failed reload leaves pump() waiting for a nonexistent thread.
+        receiver=create(origin,preparationOffline);
+        stage.store(history.empty()?Stage::Checkpoint:Stage::Run,std::memory_order_release);
+        done.store(false,std::memory_order_release);
+        try { processing=std::thread([this]{run();}); }
+        catch(...) { done.store(true,std::memory_order_release);throw; }
     }
     void terminal(){
         if(processing.joinable())processing.join();
@@ -167,7 +178,12 @@ PluginPresetPreparationJob::~PluginPresetPreparationJob(){
 }
 void PluginPresetPreparationJob::cancel()noexcept{impl_->requestCancel();}
 PluginPresetPreparationJob::Status PluginPresetPreparationJob::status()const{
-    const auto &s=*impl_;s.control();const auto completed=s.progress.load(std::memory_order_acquire);return {s.phase,completed,s.history.size(),s.generation,s.refreshes,s.error,s.phase==Phase::Running?s.settlingMs(completed):0};
+    const auto &s=*impl_;s.control();
+    // Only inspect plugin capabilities while the processing thread is parked.
+    const bool parked=s.phase==Phase::Running && s.receiver &&
+        s.stage.load(std::memory_order_acquire)==Impl::Stage::Checkpoint;
+    const auto completed=s.progress.load(std::memory_order_acquire);
+    return {s.phase,completed,s.history.size(),s.generation,s.refreshes,s.error,parked?s.settlingMs(completed):0};
 }
 std::vector<std::uint8_t> PluginPresetPreparationJob::acceptedHistory()const{
     const auto &s=*impl_;s.control();if(s.phase!=Phase::Ready && s.phase!=Phase::Consumed)throw std::logic_error("Preset history result is not ready");return s.accepted;

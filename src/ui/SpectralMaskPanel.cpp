@@ -123,7 +123,7 @@ void AppShell::spectralMaskPanel(){
         if(spectralRenderedStale_ && !spectralRenderedPath_.empty())f->warning(L("Previous rendered audio; render again to apply edits."));
         f->dim(L("Masks are saved in the project. Source audio is referenced; Collect resources copies it."));
     }catch(const std::exception &e){spectrumError_=e.what();}
-    if(!spectrumError_.empty())f->warning(spectrumError_);
+    if(!spectrumError_.empty())f->warning(L(spectrumError_.c_str()));
     if(spectralMaskPixelsDirty_)g().requestRedraw(0);
     endDialog("spectral-mask",f,700);
 }

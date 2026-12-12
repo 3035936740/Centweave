@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "engine/PlaybackCompiler.h"
+#include "../tools/RealtimeAllocationTrace.h"
 inline void playbackCompilerTests(const std::filesystem::path &plugin){
     auto base=[] {auto d=demoDocument();d.channels[0].kind="raster";for(auto &p:d.patterns)p.notes.clear();return d;};
     auto wait=[](PlaybackCompiler &compiler,std::uint64_t ticket){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(8);
@@ -15,14 +16,34 @@ inline void playbackCompilerTests(const std::filesystem::path &plugin){
         check(engine->queueCompiledPlayback(result->update,result->generation)==PlaybackQueueResult::Queued && !result->update,"Compiled plan ownership did not transfer");
         std::cout<<"  compiler thread differs from caller; future update "<<result->milliseconds<<" ms\n";
     });
+    test("Allocation failure while submitting preserves the previous playback request",[&]{
+        const auto before=std::make_shared<const Document>(base());
+        auto after=std::make_shared<Document>(*before);
+        after->patterns[0].notes={{newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,431},.8}};
+        PlaybackCompileContext context{48000,17,std::make_shared<const PlaybackBindings>()};
+        PlaybackCompiler compiler;
+        const auto prior=compiler.submit(before,after,context);
+        probe::Allocations allocations;
+        allocations.failAt=0;
+        bool failed=false;
+        probe::enter(&allocations);
+        try{compiler.submit(before,before,std::move(context));}
+        catch(const std::bad_alloc &){failed=true;}
+        catch(...){probe::leave();throw;}
+        probe::leave();
+        check(failed,"Submitting a new request did not report allocation failure");
+        auto result=wait(compiler,prior);
+        check(result->error.empty() && result->update && result->after==after,
+              "Failed submission discarded the previous playback result");
+    });
     test("Latest playback request supersedes an in-flight 100000-note compilation and cancellation joins",[&]{
         const auto before=std::make_shared<const Document>(base());auto large=std::make_shared<Document>(*before);large->patterns[0].notes.reserve(100000);large->clips[0].length=Beat(100010);
         for(unsigned i=0;i<100000;++i)large->patterns[0].notes.push_back({"compile-note-"+std::to_string(i),Beat(i+1),Beat(1,4),Pitch{PitchBinding::AbsoluteHz,431},.5});
-        auto small=std::make_shared<Document>(*before);small->patterns[0].notes={{newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,442},.8}};
+        auto shortScore=std::make_shared<Document>(*before);shortScore->patterns[0].notes={{newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,442},.8}};
         PlaybackCompileContext context{48000,17,std::make_shared<const PlaybackBindings>()};PlaybackCompiler compiler;
         auto active=[&](PlaybackCompiler &worker,std::uint64_t ticket){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);while(worker.runningTicket()!=ticket){check(std::chrono::steady_clock::now()<until,"Large compilation never became active");std::this_thread::yield();}};
-        const auto first=compiler.submit(before,large,context);active(compiler,first);const auto latest=compiler.submit(before,small,context);
-        auto result=wait(compiler,latest);check(result->error.empty() && result->after==small && result->update->plan.events.size()==2 && compiler.cancelledJobs()>0,"In-flight request was not cancelled/coalesced");
+        const auto first=compiler.submit(before,large,context);active(compiler,first);const auto latest=compiler.submit(before,shortScore,context);
+        auto result=wait(compiler,latest);check(result->error.empty() && result->after==shortScore && result->update->plan.events.size()==2 && compiler.cancelledJobs()>0,"In-flight request was not cancelled/coalesced");
         const auto pending=compiler.submit(before,large,context);active(compiler,pending);compiler.cancel();const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);while(compiler.runningTicket()){check(std::chrono::steady_clock::now()<until,"Cancellation did not leave worker idle");std::this_thread::yield();}check(!compiler.take(),"Cancelled result remained available");
         const auto start=std::chrono::steady_clock::now();{PlaybackCompiler closing;const auto job=closing.submit(before,large,context);active(closing,job);}check(std::chrono::steady_clock::now()-start<std::chrono::seconds(5),"Compiler destruction failed to cancel/join");
     });

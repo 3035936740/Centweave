@@ -33,10 +33,9 @@ bool onlyMidiEventsAndPluginRoutesChanged(const Document &before,const Document 
 }
 struct PlaybackCompiler::Impl {
     struct Request {
-        std::uint64_t ticket;
-        std::shared_ptr<const Document> before,after;
+        std::shared_ptr<const Document> before;
         PlaybackCompileContext context;
-        bool loopBoundary;
+        std::unique_ptr<Result> result;
     };
     std::mutex mutex;
     std::condition_variable wake;
@@ -56,25 +55,36 @@ struct PlaybackCompiler::Impl {
             std::optional<Request> request;
             {std::unique_lock lock(mutex);wake.wait(lock,[&]{return stopping || pending.has_value();});
                 if(stopping)return;request=std::move(pending);pending.reset();}
-            running.store(request->ticket,std::memory_order_release);
-            auto result=std::make_unique<Result>();result->ticket=request->ticket;result->generation=request->context.generation;
-            result->loopBoundary=request->loopBoundary;result->sourceChange=request->context.prepareLoopActivation || (!compatiblePlaybackDocuments(*request->before,*request->after) && compatiblePlaybackUpdate(*request->before,*request->after,request->context.allowNative));result->after=request->after;result->compilerThread=std::this_thread::get_id();
+            auto result=std::move(request->result);
+            const auto ticket=result->ticket;
+            running.store(ticket,std::memory_order_release);
+            result->compilerThread=std::this_thread::get_id();
             const auto start=std::chrono::steady_clock::now();
             try{
-                result->midiEventsOnly=!request->loopBoundary && !result->sourceChange &&
-                                       onlyMidiEventsAndPluginRoutesChanged(*request->before,*request->after);
-                result->update=compilePlaybackChange(*request->before,*request->after,request->context,request->loopBoundary,{&revision,request->ticket});
-                if(result->update)prepareBuiltinSourceReplacement(*result->update,*request->before,request->context,{&revision,request->ticket});
-                if(result->update)prepareAutomaticSf2Restore(*result->update,*request->before,*request->after,request->context,{&revision,request->ticket});
-                if(result->update)prepareLinearTempoOnsets(*result->update,*request->after,request->context,{&revision,request->ticket});
+                const auto &before=*request->before;
+                const auto &after=*result->after;
+                const auto &context=request->context;
+                result->sourceChange=context.prepareLoopActivation ||
+                    (!compatiblePlaybackDocuments(before,after) && compatiblePlaybackUpdate(before,after,context.allowNative));
+                result->midiEventsOnly=!result->loopBoundary && !result->sourceChange &&
+                                       onlyMidiEventsAndPluginRoutesChanged(before,after);
+                result->update=compilePlaybackChange(before,after,context,result->loopBoundary,{&revision,ticket});
+                if(result->update)prepareBuiltinSourceReplacement(*result->update,before,context,{&revision,ticket});
+                if(result->update)prepareAutomaticSf2Restore(*result->update,before,after,context,{&revision,ticket});
+                if(result->update)prepareLinearTempoOnsets(*result->update,after,context,{&revision,ticket});
                 if(!result->update)result->error="Playback update requires a compatible source and routing graph.";
+                else result->error.clear();
             }catch(const PlaybackCompileCancelled &){cancelled.fetch_add(1,std::memory_order_relaxed);result.reset();}
-            catch(const SourceLoopWindowMiss &miss){result->retryMidi=true;result->retryAfterLoop=miss.cursor;}
-            catch(const PlaybackCompileStale &){result->retryMidi=true;}
-            catch(const std::exception &e){result->error=e.what();}
+            catch(const SourceLoopWindowMiss &miss){result->retryMidi=true;result->retryAfterLoop=miss.cursor;result->error.clear();}
+            catch(const PlaybackCompileStale &){result->retryMidi=true;result->error.clear();}
+            catch(const std::exception &e){
+                // Keep the preallocated diagnostic if copying e.what() fails.
+                try{if(*e.what())result->error=e.what();}catch(...){}
+            }
+            catch(...){/* Retain the default diagnostic for unknown exceptions. */}
             if(result)result->milliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             std::unique_ptr<Result> displaced;
-            {std::lock_guard lock(mutex);if(result && request->ticket==revision.load(std::memory_order_acquire)){displaced=std::move(ready);ready=std::move(result);}}
+            {std::lock_guard lock(mutex);if(result && ticket==revision.load(std::memory_order_acquire)){displaced=std::move(ready);ready=std::move(result);}}
             running.store(0,std::memory_order_release);
             // Large retired plans/snapshots are destroyed outside the mutex and off the audio thread.
         }
@@ -84,9 +94,17 @@ PlaybackCompiler::PlaybackCompiler():impl_(std::make_unique<Impl>()){}
 PlaybackCompiler::~PlaybackCompiler()=default;
 std::uint64_t PlaybackCompiler::submit(std::shared_ptr<const Document> before,std::shared_ptr<const Document> after,PlaybackCompileContext context,bool loopBoundary){
     if(!before || !after)throw std::invalid_argument("Missing playback document snapshot");
+    // Allocate on the caller before superseding a published or running request.
+    // The worker can report allocation failure using this result and diagnostic.
+    auto prepared=std::make_unique<Result>();
+    prepared->error="Playback preparation failed.";
+    prepared->generation=context.generation;
+    prepared->loopBoundary=loopBoundary;
+    prepared->after=std::move(after);
     auto &p=*impl_;const auto ticket=p.revision.fetch_add(1,std::memory_order_acq_rel)+1;
+    prepared->ticket=ticket;
     std::optional<Impl::Request> displaced;std::unique_ptr<Result> result;
-    {std::lock_guard lock(p.mutex);displaced=std::move(p.pending);p.pending=Impl::Request{ticket,std::move(before),std::move(after),std::move(context),loopBoundary};result=std::move(p.ready);}
+    {std::lock_guard lock(p.mutex);displaced=std::move(p.pending);p.pending=Impl::Request{std::move(before),std::move(context),std::move(prepared)};result=std::move(p.ready);}
     p.wake.notify_one();return ticket;
 }
 void PlaybackCompiler::cancel(){

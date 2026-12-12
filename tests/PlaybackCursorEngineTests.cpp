@@ -1,5 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
-#include "engine/AudioEngine.h"
+#include "PlaybackCursorEngineTestAccess.h"
 #include "engine/Sf2HistoryReplay.h"
 #include "instruments/sf2/Sf2Instrument.h"
 #include "core/Paths.h"
@@ -10,18 +10,6 @@
 #include <vector>
 using namespace cw;
 void check(bool v,const char *s){if(!v)throw std::runtime_error(s);}
-namespace cw {
-struct PlaybackCursorEngineTestAccess {
-    static void dispatchOneController(AudioEngine &engine){
-        check(engine.midiEvent_+1<engine.plan_.midiEvents.size() &&
-            engine.plan_.midiEvents[engine.midiEvent_].frame==engine.position_ &&
-            engine.plan_.midiEvents[engine.midiEvent_+1].frame==engine.position_ &&
-            engine.event_<engine.plan_.events.size() && engine.plan_.events[engine.event_].frame==engine.position_,
-            "Split boundary fixture needs two controllers and a pending note");
-        engine.dispatchMidiEvent(engine.plan_.midiEvents[engine.midiEvent_++]);
-    }
-};
-}
 Document song(const std::filesystem::path &file){
     Document d;d.channels[0].kind="sf2";d.channels[0].asset=pathToUtf8(file);
     auto raster=d.channels[0];raster.id=newId();raster.kind="raster";raster.asset.clear();d.channels.push_back(raster);
@@ -174,8 +162,8 @@ int main(int argc,char **argv){try{
     check(sought.epoch>previous.epoch && sought.frame==75 && !sought.accepting && sought.mode==PlaybackCursorMode::Stopped && sought.consumed,"Seek failed to retire epoch or consumed cursor");
     check(sought.replayFrame==75 && sought.replayOrigin==Sf2ReplayOrigin::Seek && sought.replayMask==1 && sought.noteReplayMask==1,"Seek SF2 replay origin lost");
     process(*engine,1);auto playing=snapshot(*engine);check(playing.epoch>sought.epoch && playing.frame==76 && playing.accepting,"Seek restart clock invalid");
-    engine->setInputOnly(true);process(*engine,64);auto input=snapshot(*engine);check(input.frame==playing.frame && !input.accepting && input.mode==PlaybackCursorMode::InputOnly && input.epoch>playing.epoch,"Input-only clock advanced music or retained epoch");
-    engine->setInputOnly(false);process(*engine,1);auto resumed=snapshot(*engine);check(resumed.epoch>input.epoch && resumed.accepting,"Input-only exit did not invalidate clock");
+    PlaybackCursorEngineTestAccess::setInputOnlyWithoutReset(*engine);process(*engine,64);auto input=snapshot(*engine);check(input.frame==playing.frame && !input.accepting && input.mode==PlaybackCursorMode::InputOnly && input.epoch>playing.epoch,"Input-only clock advanced music or retained epoch");
+    PlaybackCursorEngineTestAccess::setInputOnlyWithoutReset(*engine,false);process(*engine,1);auto resumed=snapshot(*engine);check(resumed.epoch>input.epoch && resumed.accepting,"Input-only exit did not invalidate clock");
     check(!resumed.replayMask && !resumed.noteReplayMask,"Input-only time retained a fabricated continuous SF2 history");
     engine->setAuditionOnly(true);process(*engine,32);auto audition=snapshot(*engine);check(!audition.accepting && audition.mode==PlaybackCursorMode::Audition && audition.frame==resumed.frame,"Audition published a playable timeline");
     engine->setAuditionOnly(false);process(*engine,1);

@@ -5,6 +5,22 @@
 using namespace cw::gui;
 int main(){try{
     unsigned cases=0;
+    // These coordinates round to 31 on one path and just above 31 on the
+    // other. A smaller cache reads past its last row under AddressSanitizer.
+    for(bool clipped:{false,true}){
+        DrawList list;
+        list.pushClip(clipped?Rect{28,28,4,4}:Rect{0,0,40,40});
+        list.circle({29.45f,29.45f},.55f,rgba(231,74,33));
+        list.ring({29.45f,29.45f},.3f,rgba(45,175,81),.5f);
+        Surface actual,expected;actual.resize(40,40);expected.resize(40,40);
+        Renderer fast(actual),reference(expected,false);
+        for(int pass=0;pass<2;++pass){
+            fast.clear(rgba(0,0,0));reference.clear(rgba(0,0,0));
+            fast.render(list,1);reference.render(list,1);
+            if(actual.pixels!=expected.pixels)throw std::runtime_error("Fractional disc cache crossed a pixel boundary");
+            ++cases;
+        }
+    }
     for(float scale:{.5f,1.f,1.25f,1.5f,2.f})for(float offset:{-4.25f,0.f,.125f,.75f,18.5f})for(int opacity:{83,117,255})for(float width:{3.f,7.25f,18.f,65.75f}){
         for(unsigned pass=0;pass<2;++pass){
             DrawList list;list.pushClip(pass?Rect{5.5f,3.5f,66.25f,41.25f}:Rect{-10,-10,110,85});
