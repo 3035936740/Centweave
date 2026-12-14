@@ -7,6 +7,7 @@
 #include "core/TuningPresets.h"
 #include "gui/MenuAppearance.h"
 #include "ui/Form.h"
+#include "ui/AppearanceColorField.h"
 #include "ui/TuningBuildControls.h"
 #include <algorithm>
 #include <cmath>
@@ -329,46 +330,8 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
                         appearance->frameworkNotes || appearance->frameworkDegrees?preset.name:
                         !tuning.periodic()?describePitch(hz,referenceHz).name:"",form.enabled());
             const auto color=[&](int column,const char *id,std::string &value,bool usePreset) {
-                const auto rgb=value.empty() && usePreset?preset.rgb:appearanceColor(value);
-                char hint[8]="#RRGGBB";
-                if (usePreset && preset.rgb)std::snprintf(hint,sizeof(hint),"#%06X",unsigned(*preset.rgb));
-                const auto cell=cellRect(column,y).shrink(0,2);
-                const auto swatch=cell.takeRight(14);
-                const auto popup=std::string(id)+"-palette";
-                const auto trigger=g.behavior(g.id(popup),swatch,form.enabled());
-                if (trigger.hovered) {
-                    g.setCursor(gui::Cursor::Hand);
-                    g.tooltip(localized("Color palette",language));
-                }
-                if (trigger.clicked)g.togglePopup(popup);
-                const auto chip=swatch.shrink(1,3);
-                g.dl().roundFill(chip,2,rgb?gui::Rgba{0xff000000u|*rgb}:t.panelInset);
-                g.dl().roundStroke(chip,2,trigger.hovered?t.accent:t.border);
-                g.textField(id,cell.cutRight(16),value,hint,form.enabled());
-                if (g.beginPopup(popup,swatch,224)) {
-                    g.menuLabel(localized("Color palette",language));
-                    for (int row=0;row<5;++row) {
-                        const auto palette=g.menuRow(24).shrink(4,2);
-                        const float w=palette.w/8;
-                        for (int col=0;col<8;++col) {
-                            const gui::Gui::Scope sampleScope(g,std::uint64_t(row*8+col));
-                            const Rect sample{palette.x+col*w,palette.y,w-3,palette.h};
-                            const auto color=row==4?gui::hsv(0.f,0.f,float(col)/7.f):
-                                gui::hsv(float(col)/8.f, row<2?.78f:.42f, row%2==0?.95f:.62f);
-                            const auto input=g.behavior(g.id("palette-sample"),sample);
-                            g.dl().roundFill(sample,2,color);
-                            g.dl().roundStroke(sample,2,input.hovered?t.textBright:t.border);
-                            if (input.clicked) {
-                                char hex[8];
-                                std::snprintf(hex,sizeof(hex),"#%06X",unsigned(color&0xffffffu));
-                                value=hex;
-                                g.closePopup();
-                            }
-                        }
-                    }
-                    if (g.menuItem(localized("Reset color",language),{},false,!value.empty()))value.clear();
-                    g.endPopup();
-                }
+                appearanceColorField(g,cellRect(column,y).shrink(0,2),id,value,language,form.enabled(),
+                                     usePreset?preset.rgb:std::nullopt);
             };
             color(3,"note-color",style.noteColor,appearance->frameworkNotes);
             color(4,"background-color",style.background,appearance->frameworkBackground);

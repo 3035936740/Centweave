@@ -12,12 +12,18 @@ namespace cw {
 RenderPlan compileMidiWirePlayback(const Document &,double,const PlaybackCancellation & = {});
 struct MidiExportReport;
 
-// Standard MIDI Files carry channel pitch wheels, never plugin-specific
+enum class MidiFileFormat { Compatible, Mts, Pitch79, MtsBulk };
+
+// The default file uses channel pitch wheels, never plugin-specific
 // calibration. Zero requests automatic range selection. Keep ordinary bends
 // compatible with players that ignore RPN 0 and assume two semitones.
 struct MidiBendRange {
     int fixedSemitones = 0;
+    MidiFileFormat format = MidiFileFormat::Compatible;
     void validate() const {
+        if (format!=MidiFileFormat::Compatible && format!=MidiFileFormat::Mts && format!=MidiFileFormat::Pitch79 &&
+            format!=MidiFileFormat::MtsBulk)
+            throw std::invalid_argument("Unknown MIDI file format");
         if (fixedSemitones<0 || fixedSemitones>127)
             throw std::invalid_argument("Invalid MIDI pitch bend range");
     }

@@ -2435,8 +2435,11 @@ struct UiTests {
         textAt("↓ 5/4");
         click(position(notes[1],25));
         require(gui.popupOpen() && !app.rollPitchLinkEditor_.draft,"An existing target should have no new-note preview");
+        textAt(localized("Arrow color",language));
+        click(textAt("#RRGGBB"));
+        gui::Input colorInput;colorInput.text="#12aB34";frame(colorInput);frame();
         click(textAt(localized("Apply",language)));
-        require(notes[1].pitchLinks.size()==1 && notes[1].pitchLinks[0].source=="a" &&
+        require(notes[1].pitchLinks.size()==1 && notes[1].pitchLinks[0].arrowColor==0x12ab34 && notes[1].pitchLinks[0].source=="a" &&
                 notes[1].pitch.hz(440.)==384.,"Link popup did not apply an exact 3/2");
         const auto toggleLinkArrows=[&] {
             const auto &area=app.rollDropRect_;
@@ -6688,7 +6691,7 @@ struct UiTests {
             require(std::filesystem::is_regular_file(path) && app.document_==original,"MIDI export UI changed project or lost output");
             require(app.status_.find(localized("Map MIDI ports separately in the receiving software.",language))!=std::string::npos,"Multi-port receiver warning missing");
             app.exportSettingsOpen_=true;frame();shot("midi-export-report");
-            require(!app.exportFixedMidiBend_ && app.exportMidiBendSemitones_==2,
+            require(app.exportMidiFormatIndex_==0 && !app.exportFixedMidiBend_ && app.exportMidiBendSemitones_==2,
                     "MIDI export did not default to automatic range with a two-semitone receiver preset");
             click(textPoint(localized("Match a fixed MIDI bend range",language)));frame();
             require(app.exportFixedMidiBend_,"Fixed MIDI receiver range could not be enabled");
@@ -6706,6 +6709,26 @@ struct UiTests {
             app.exportSettingsOpen_=true;frame();frame();
             click(textPoint(localized("Match a fixed MIDI bend range",language)));frame();
             require(!app.exportFixedMidiBend_,"Automatic MIDI bend range could not be restored");
+            for(int mode:{1,2}){
+                app.exportMidiFormatIndex_=mode;
+                path=output/newId();
+                app.fileChooser_=[&](FileDialogKind kind){
+                    const auto expected=mode==1?FileDialogKind::ExportMidi:FileDialogKind::ExportMidi2;
+                    return kind==expected?std::optional<std::filesystem::path>(path):std::nullopt;
+                };
+                frame();frame();
+                click(textPoint(localized("Choose output...",language)));
+                const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+                while(app.exportFuture_.valid() && std::chrono::steady_clock::now()<end){
+                    frame();std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                path+=mode==1?".mid":".midi2";
+                require(!app.exportFuture_.valid() && app.exportMidiReport_.completed &&
+                        std::filesystem::is_regular_file(path) && app.document_==original,"Alternate MIDI export or suffix failed");
+                app.exportSettingsOpen_=true;frame();
+            }
+            app.exportMidiFormatIndex_=0;
+            app.fileChooser_=[&](FileDialogKind kind){return kind==FileDialogKind::ExportMidi?std::optional<std::filesystem::path>(path):std::nullopt;};
             app.document_=demoDocument();
             auto &many=app.document_.patterns[0].notes;
             many.clear();

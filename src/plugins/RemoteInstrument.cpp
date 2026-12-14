@@ -390,9 +390,11 @@ public:
     bool usesGlobalPitchBendOnly() const override{return !failed_ && client_.usesGlobalPitchBendOnly();}
     bool usesSharedMidiPitchBend() const override{return !failed_ && client_.usesSharedMidiPitchBend();}
     const char *pitchSupport() const override{
+        if(pitchAdjustment_.mts)return "MIDI Tuning Standard (single-note tuning)";
         if(legacyVst2_)return supportsMpeMasterPitch()?
             "VST2 per-channel pitch bend":
             "VST2 shared pitch bend (±2 semitones). Simultaneous notes share a bend.";
+        if(pitchAdjustment_.pitch79)return "CLAP MIDI 2.0 Pitch 7.9";
         if(pitchAdjustment_.clapMidi2)return "CLAP MIDI 2.0 per-note pitch (plugin response requires verification)";
         if(pitchAdjustment_.mappedVst3)return "VST3 pitch bend per MIDI channel";
         if(supportsMpeMasterPitch())return "CLAP MPE: configured zone and bend range (plugin response requires verification)";

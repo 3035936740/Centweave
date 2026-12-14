@@ -6,6 +6,8 @@
 #include "core/MidiSysExProject.h"
 #include "core/ClipSourceWindow.h"
 #include "project/MidiWireExport.h"
+#include "project/MidiClipWriter.h"
+#include "core/MidiTuning.h"
 #include "project/MidiExportProgram.h"
 #include "project/MidiInitialProjection.h"
 #include "project/MidiReleaseMessages.h"
@@ -37,7 +39,7 @@ static void varlen(Bytes &b, std::uint32_t n) {
         b.push_back(tmp[--count]);
 }
 static void commitMidiFile(const Bytes &timing,const std::vector<Bytes> &tracks,const std::filesystem::path &path,
-                           const std::atomic<bool> *cancel,std::atomic<float> *progress) {
+                           const std::atomic<bool> *cancel,std::atomic<float> *progress,bool clip=false) {
     auto cancelled=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");};
     cancelled();
     auto temp=path;temp+=L".tmp";
@@ -59,18 +61,21 @@ static void commitMidiFile(const Bytes &timing,const std::vector<Bytes> &tracks,
             advanceMidiExport(progress,.92f+.07f*float(double(written)/double(total)));
         }
     };
-    Bytes header{'M','T','h','d'};
-    number(header,6,4);number(header,1,2);number(header,std::uint32_t(tracks.size()+1),2);number(header,960,2);
-    write(header);
-    const auto writeTrack=[&](const Bytes &track) {
-        if(track.size()>UINT32_MAX)throw std::runtime_error("MIDI track exceeds chunk capacity");
-        Bytes chunk{'M','T','r','k'};
-        number(chunk,std::uint32_t(track.size()),4);
-        write(chunk);
-        write(track);
-    };
-    writeTrack(timing);
-    for(const auto &track:tracks)writeTrack(track);
+    if(clip)write(timing);
+    else {
+        Bytes header{'M','T','h','d'};
+        number(header,6,4);number(header,1,2);number(header,std::uint32_t(tracks.size()+1),2);number(header,960,2);
+        write(header);
+        const auto writeTrack=[&](const Bytes &track) {
+            if(track.size()>UINT32_MAX)throw std::runtime_error("MIDI track exceeds chunk capacity");
+            Bytes chunk{'M','T','r','k'};
+            number(chunk,std::uint32_t(track.size()),4);
+            write(chunk);
+            write(track);
+        };
+        writeTrack(timing);
+        for(const auto &track:tracks)writeTrack(track);
+    }
     stream.close();
     if(!stream)throw std::runtime_error("MIDI write failed");
     cancelled();
@@ -185,6 +190,11 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         return false;
     };
     const bool sourceWire=hasScheduledSysEx(d) || hasScheduledChannelMode();
+    const bool clip=bendRange.format==MidiFileFormat::Pitch79;
+    const bool bulk=bendRange.format==MidiFileFormat::MtsBulk;
+    const bool tuningTable=bulk || bendRange.format==MidiFileFormat::Mts;
+    if(sourceWire && (clip || tuningTable))
+        throw std::runtime_error("Source SysEx or channel modes require MIDI 1.0 compatible export.");
     if (std::filesystem::exists(path))
         throw std::runtime_error("Output exists; choose a new filename");
     constexpr double sr = 48000;
@@ -254,7 +264,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     std::stable_sort(meta.begin(), meta.end(), [](auto &a, auto &b) { return a.tick < b.tick; });
     Bytes timing;
     std::uint32_t prior = 0;
-    for (auto &e : meta) {
+    if(!clip)for (auto &e : meta) {
         varlen(timing, e.tick - prior);
         timing.insert(timing.end(), e.data.begin(), e.data.end());
         prior = e.tick;
@@ -280,16 +290,28 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     auto audible=[&](std::size_t channel){const auto &c=d.channels.at(channel);return !channelMutedByMix(c.muted, c.solo, channelSolo);};
     // Look ahead over each runtime note's complete rendered pitch trajectory.
     // A fixed base key/range avoids retuning another voice or changing range mid-note.
-    struct Profile {double low=0,high=0;int key=0,range=2;};
+    struct Profile {double low=0,high=0,attack=0;int key=0,range=2;};
     std::unordered_map<std::uint64_t,Profile> profiles;
     auto midiPitch=[](double hz){if(!std::isfinite(hz) || hz<=0)throw std::runtime_error("Invalid MIDI export frequency");return 69+12*std::log2(hz/440);};
     for(const auto &e:plan.events)if(audible(e.channel) && e.on && !e.pitch && !e.expression && e.velocity>0){
-        const auto value=midiPitch(e.hz);if(!profiles.emplace(e.id,Profile{value,value}).second)throw std::runtime_error("Duplicate MIDI export voice identity");
+        const auto value=midiPitch(e.hz);if(!profiles.emplace(e.id,Profile{value,value,value}).second)throw std::runtime_error("Duplicate MIDI export voice identity");
     }
     for(const auto &e:plan.events)if(e.pitch){auto found=profiles.find(e.id);if(found==profiles.end())continue;auto &profile=found->second;const auto value=midiPitch(e.hz);profile.low=std::min(profile.low,value);profile.high=std::max(profile.high,value);}
     for(auto &[id,p]:profiles){
         (void)id;cancelled();p.key=int(std::lround(std::clamp((p.low+p.high)*.5,0.,127.)));
-        p.range=bendRange.forTrajectory(p.key,p.low,p.high);
+        if(clip || tuningTable){
+            if(!(p.low>=0 && p.high<128))
+                throw std::runtime_error("Absolute MIDI pitch must be in the range [0, 128).");
+            if(bulk && mts::pitchValue(p.low)!=mts::pitchValue(p.high))
+                throw std::runtime_error("Static MTS cannot play slides. Choose real-time MTS instead.");
+            p.key=std::min(127,int(std::round(p.attack)));
+            if(clip){
+                const auto start=*midi2::pitch79(p.attack)/512.;
+                const auto span=std::max(start-p.low,p.high-start);
+                if(span>127)throw std::runtime_error("MIDI 2.0 per-note bend exceeds 127 semitones.");
+                p.range=std::max(2,int(std::ceil(span)));
+            }
+        }else p.range=bendRange.forTrajectory(p.key,p.low,p.high);
     }
     // A (port, channel) owns its rack track for the entire file. Sharing a
     // port between tracks is safe because bank, bend and CC state never cross tracks.
@@ -302,15 +324,27 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     std::size_t freshLane=0;
     using Address=std::tuple<std::size_t,std::uint64_t,unsigned>;
     auto address=[](std::size_t channel,MidiControlAddress source){return Address{channel,source.context,source.channel};};
-    struct Voice {std::size_t port;int channel,key,range;Address source{};bool down=true,sostenuto=false;double hz=440,pressure=-1,brightness=-1;int lastWheel=-1;};
+    struct Voice {std::size_t port;int channel,key,range;Address source{};bool down=true,sostenuto=false;double hz=440,pressure=-1,brightness=-1;int lastWheel=-1;std::uint16_t attack79=0;};
     struct Controllers {std::size_t port;int channel;std::vector<MidiControlCommand> history;unsigned sustain=0,sostenuto=0,rpnMsb=127,rpnLsb=127,nrpnMsb=127,nrpnLsb=127,dataMsb=0,dataLsb=0;bool nrpn=false;int masterPressure=-1,masterBrightness=-1;};
     // Ordered maps make controller fan-out deterministic across builds and exports.
     std::map<std::uint64_t,Voice> voices;
     std::map<Address,Controllers> controls;
     MidiExportReport result;result.notes=profiles.size();
     std::uint32_t time=0;std::size_t controlWrites=0;
-    auto write=[&](std::size_t port,Bytes message){
-        const auto rack=ports[port].rack[message.front()&15u];
+    std::map<std::size_t,mts::Table> tables;
+    MidiClipWriter clipWriter;
+    if(clip)clipWriter.begin();
+    auto timingEvent=meta.begin();
+    const auto flushTiming=[&](std::uint32_t until){
+        while(timingEvent!=meta.end() && timingEvent->tick<=until){
+            clipWriter.timing(timingEvent->tick,timingEvent->data);
+            ++timingEvent;
+        }
+    };
+    auto write=[&](std::size_t port,Bytes message,int tuningChannel=-1){
+        if(clip){clipWriter.channel(time,port,message);return;}
+        // SysEx has no channel nibble. Keep it on the same SMF track as its attack.
+        const auto rack=ports[port].rack[tuningChannel<0 ? message.front()&15u : unsigned(tuningChannel)];
         auto [entry,inserted]=tracks.try_emplace({rack,port});
         auto &track=entry->second;
         if(inserted) {
@@ -383,7 +417,29 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         write(port,{static_cast<unsigned char>(0xc0|channel),static_cast<unsigned char>(selection.program)});
     };
     auto bend=[&](Voice &voice,bool force=false){
-        const auto target=midiPitch(voice.hz);const auto value=MidiBendRange::wheel(target-voice.key,voice.range);
+        const auto target=midiPitch(voice.hz);
+        if(tuningTable){
+            const auto value=mts::pitchValue(target);
+            if(!value)throw std::runtime_error("Invalid MTS pitch");
+            result.maximumPitchErrorCents=std::max(result.maximumPitchErrorCents,std::abs(*value/16384.-target)*100);
+            if(bulk || (!force && voice.lastWheel==int(*value)))return;
+            voice.lastWheel=int(*value);
+            const auto data=mts::tune(voice.key,*value);
+            Bytes message{0xf0,static_cast<unsigned char>(data.size()-1)};
+            message.insert(message.end(),data.begin()+1,data.end());
+            write(voice.port,std::move(message),voice.channel);
+            return;
+        }
+        if(clip){
+            const double attack=voice.attack79/512.;
+            const auto event=midi2::bend(voice.channel,voice.key,target-attack,voice.range);
+            if(!event)throw std::runtime_error("MIDI 2.0 per-note bend exceeds selected range.");
+            const auto actual=attack+(double(event->second)/2147483648.-1)*voice.range;
+            result.maximumPitchErrorCents=std::max(result.maximumPitchErrorCents,std::abs(actual-target)*100);
+            clipWriter.send(time,voice.port,*event);
+            return;
+        }
+        const auto value=MidiBendRange::wheel(target-voice.key,voice.range);
         result.maximumPitchErrorCents=std::max(result.maximumPitchErrorCents,std::abs((voice.key+(double(value)-8192)*voice.range/8192-target)*100));
         // Continuous curves are sampled every audio block. On a held MIDI
         // lane only the changes in the 14-bit value need to go on the wire.
@@ -392,7 +448,16 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         write(voice.port,{static_cast<unsigned char>(0xe0|voice.channel),static_cast<unsigned char>(value&127),static_cast<unsigned char>(value>>7)});
     };
     auto range=[&](const Voice &v,const Controllers *state){
-        for(auto pair:{std::pair{101,0},std::pair{100,0},std::pair{6,v.range},std::pair{38,0}})cc(v.port,v.channel,pair.first,pair.second);
+        if(clip){
+            clipWriter.send(time,v.port,midi2::sensitivity(v.channel,v.range));
+            return;
+        }
+        if(tuningTable){
+            // RPN 3 selects the program targeted by both MTS message forms.
+            cc(v.port,v.channel,101,0);cc(v.port,v.channel,100,3);cc(v.port,v.channel,6,0);
+        }else{
+            for(auto pair:{std::pair{101,0},std::pair{100,0},std::pair{6,v.range},std::pair{38,0}})cc(v.port,v.channel,pair.first,pair.second);
+        }
         // Host range negotiation also overwrites the shared Data Entry bytes. Restore
         // those with a null selector before restoring the user's RPN/NRPN selector;
         // otherwise a later LSB-only update would use our bend range as its MSB.
@@ -428,6 +493,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
         const auto &ref=dispatch[i];
         if(!audible(ref.midi?plan.midiEvents[ref.index].channel:plan.events[ref.index].channel))continue;
         cancelled();time=tick(ref.frame);
+        if(clip)flushTiming(time);
         // Context lifecycle stays fixed; complete captured note/CC groups use
         // their receipt order, and incomplete groups retain the legacy merge.
         if(ref.midi){
@@ -497,6 +563,19 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
             if(e.velocity<=0)continue;
             const auto [port,channel]=allocate(e.channel);const auto &profile=profiles.at(e.id);
             Voice voice{port,channel,profile.key,profile.range,address(e.channel,e.midi),true,false,e.hz,e.pressure,e.brightness};
+            if(bulk){
+                voice.key=tables[port].assign(profile.key,*mts::pitchValue(profile.attack));
+                if(voice.key<0)throw std::runtime_error("More than 128 pitches on one MTS port. Choose real-time MTS instead.");
+            }else if(tuningTable){
+                std::array<bool,128> used{};
+                for(const auto &entry:voices)if(entry.second.port==port)used[entry.second.key]=true;
+                voice.key=mts::availableKey(profile.key,used);
+                if(voice.key<0)throw std::runtime_error("MTS key table full");
+            }else if(clip){
+                voice.attack79=*midi2::pitch79(profile.attack);
+                result.maximumPitchErrorCents=std::max(result.maximumPitchErrorCents,std::abs(voice.attack79/512.-profile.attack)*100);
+                clipWriter.send(time,port,midi2::detachAndReset(channel,voice.key));
+            }
             const auto state=controls.find(voice.source);const auto *initial=state==controls.end()?nullptr:&state->second;
             if(initial || ports[port].dirty[channel])reset(port,channel);
             program(port,channel,e.channel);
@@ -508,11 +587,12 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
             writeExpression(port,channel,false,voiceExpression(voice,initial,false));
             if(e.brightness>=0 || !initial || initial->masterBrightness>=0)
                 writeExpression(port,channel,true,voiceExpression(voice,initial,true));
-            bend(voice);
+            if(!clip)bend(voice);
             // Cropped pedal-held notes carry the original capture/release flags. Each
             // private channel can restore its own latch without capturing later notes.
             if(initial && e.midiSostenuto && initial->sostenuto>=64)cc(port,channel,66,0);
-            write(port,{static_cast<unsigned char>(0x90|channel),static_cast<unsigned char>(voice.key),static_cast<unsigned char>(std::clamp(int(std::lround(e.velocity*127)),1,127))});
+            if(clip)clipWriter.send(time,port,midi2::note79(channel,voice.key,e.velocity,voice.attack79));
+            else write(port,{static_cast<unsigned char>(0x90|channel),static_cast<unsigned char>(voice.key),static_cast<unsigned char>(std::clamp(int(std::lround(e.velocity*127)),1,127))});
             if(initial && e.midiSostenuto && initial->sostenuto>=64){cc(port,channel,66,initial->sostenuto);voice.sostenuto=true;}
             if(e.midiReleased)off(voice);
             voices.emplace(e.id,voice);result.peakVoices=std::max(result.peakVoices,voices.size());
@@ -525,14 +605,26 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     if(!voices.empty() || !controls.empty())throw std::runtime_error("MIDI export contains unterminated notes or controller contexts");
     result.ports=ports.size();
     std::vector<Bytes> encoded;
-    encoded.reserve(tracks.size());
+    encoded.reserve(tracks.size()+tables.size());
+    // Dedicated setup tracks precede every performance track at tick zero.
+    for(const auto &[port,table]:tables){
+        const auto dump=table.dump();
+        Bytes setup{0,0xff,0x21,1,static_cast<unsigned char>(port),0,0xf0};
+        varlen(setup,std::uint32_t(dump.size()-1));
+        setup.insert(setup.end(),dump.begin()+1,dump.end());
+        setup.insert(setup.end(),{0,0xff,0x2f,0});
+        encoded.push_back(std::move(setup));
+    }
     for(auto &[key,track]:tracks) {
         cancelled();
         track.data.insert(track.data.end(),{0,0xff,0x2f,0});
         encoded.push_back(std::move(track.data));
     }
     advanceMidiExport(progress,.92f);
-    commitMidiFile(timing,encoded,path,cancel,progress);
+    if(clip){
+        flushTiming(UINT32_MAX);
+        commitMidiFile(clipWriter.finish(),{},path,cancel,progress,true);
+    }else commitMidiFile(timing,encoded,path,cancel,progress);
     result.completed=true;if(report)*report=result;
 }
 // Expand only the Clips whose held onsets require source history. Each
@@ -640,6 +732,10 @@ bool exportProject(const Document &d, const std::filesystem::path &root,
     auto extension = out.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
+    if (extension == ".midi2") {
+        exportMidiForReceiver(d,out,{0,MidiFileFormat::Pitch79},options.midiReport,cancel,options.audibleMidiPreRoll,options.progress);
+        return false;
+    }
     if (extension == ".mid" || extension == ".midi") {
         exportMidi(d, out, options.midiReport, cancel, options.audibleMidiPreRoll, options.progress);
         return false;

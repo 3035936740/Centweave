@@ -79,6 +79,7 @@ struct PitchLink {
     std::string source; // The containing note is the target.
     PitchLinkInterval interval;
     PitchLinkEndpoints endpoints;
+    std::optional<std::uint32_t> arrowColor; // RGB, empty follows the theme.
     bool operator==(const PitchLink &) const = default;
 };
 struct Note {

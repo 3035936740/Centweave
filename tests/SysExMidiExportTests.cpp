@@ -80,6 +80,107 @@ int main(int argc,char **argv){try{
         check(encode(pluginStateWithMpeOutput(plain,{false,15,48,true}),"mpe")==expected,"MPE zone leaked into SMF");
         check(encode(pluginStateWithPitchAdjustment(plain,{1,1,false,true}),"midi2")==expected,"MIDI 2.0 leaked into SMF");
     }
+    {
+        auto score=fixture();
+        auto &p=score.patterns.front();
+        for(const auto mode:{MidiFileFormat::Mts,MidiFileFormat::MtsBulk,MidiFileFormat::Pitch79}){
+            const auto unsupported=path("-opaque.mid");
+            bool rejected=false;
+            try{exportMidiForReceiver(score,unsupported,{0,mode});}catch(const std::runtime_error &){rejected=true;}
+            check(rejected && !std::filesystem::exists(unsupported),"Opaque source silently lost in alternate format");
+        }
+        p.midiSysEx.clear();
+        p.midiControls.clear();
+        p.notes[0].pitch.value=440*std::exp2(.25/12);
+        p.notes[1].pitch.value=440*std::exp2(-.25/12);
+        p.notes[0].pitchCurve={{Beat(),0},{Beat(1,2),150}};
+        const auto mtsFile=path("-tuning.mid");
+        MidiExportReport result;
+        exportMidiForReceiver(score,mtsFile,{0,MidiFileFormat::Mts},&result);
+        check(result.completed && result.maximumPitchErrorCents<.0031,"MTS pitch resolution");
+        std::map<unsigned,unsigned> tuning;
+        std::set<unsigned> attacks,assigned;
+        bool held=false;
+        for(const auto &e:read(mtsFile)){
+            check((e.status&240)!=224,"MTS double-applied a bend");
+            if(e.status==240){
+                const auto &b=e.data;
+                check(b.size()==11 && b[0]==127 && b[1]==127 && b[2]==8 && b[3]==2 &&
+                      !b[4] && b[5]==1 && b[10]==247,"Invalid real-time MTS SysEx");
+                const unsigned value=(b[7]<<14)|(b[8]<<7)|b[9];
+                tuning[b[6]]=value;
+                if(value==70*16384+12288)held=true;
+            }else if((e.status&240)==144 && e.data[1]){
+                check(e.tick==960 && tuning.contains(e.data[0]),"MTS tuning must precede attack");
+                attacks.insert(tuning.at(e.data[0]));assigned.insert(e.data[0]);
+            }
+        }
+        check(held && assigned.size()==2 && attacks==std::set<unsigned>{69*16384-4096,69*16384+4096},
+              "MTS key collision, attack or held pitch wrong");
+        const auto bulkFile=path("-bulk.mid");
+        bool staticRejected=false;
+        try{exportMidiForReceiver(score,bulkFile,{0,MidiFileFormat::MtsBulk});}
+        catch(const std::runtime_error &){staticRejected=true;}
+        check(staticRejected && !std::filesystem::exists(bulkFile),"Static table flattened a slide");
+        auto fixedScore=score;
+        fixedScore.patterns.front().notes.front().pitchCurve.clear();
+        exportMidiForReceiver(fixedScore,bulkFile,{0,MidiFileFormat::MtsBulk},&result);
+        std::set<unsigned> staticPitches;
+        unsigned dumps=0;
+        for(const auto &e:read(bulkFile)){
+            if(e.status==240){
+                ++dumps;
+                const auto &b=e.data;
+                check(e.tick==0 && b.size()==407 && b[0]==126 && b[1]==127 && b[2]==8 && b[3]==1 &&
+                      b[4]==0 && b.back()==247,"Invalid MTS bulk dump");
+                unsigned checksum=0;
+                for(unsigned i=0;i<406;++i)checksum^=b[i];
+                check(checksum==0,"MTS checksum incorrect");
+                for(unsigned k=21;k<405;k+=3){
+                    const unsigned pitch=(b[k]<<14)|(b[k+1]<<7)|b[k+2];
+                    if(pitch!=0x1fffff)staticPitches.insert(pitch);
+                }
+            }
+        }
+        check(dumps==1 && staticPitches==attacks,"Static MTS table lost pitches");
+        const auto clipFile=path("-pitch.midi2");
+        exportMidiForReceiver(score,clipFile,{0,MidiFileFormat::Pitch79},&result);
+        check(result.completed && result.maximumPitchErrorCents<=.098,"Clip pitch resolution");
+        std::ifstream input(clipFile,std::ios::binary);
+        const auto word=[&]{
+            unsigned n=0;
+            for(int i=0;i<4;++i){const int byte=input.get();check(byte>=0,"Truncated UMP");n=(n<<8)|byte;}
+            return n;
+        };
+        check(word()==0x534d4632 && word()==0x434c4950 && word()==0x00400000 && word()==0x003003c0,
+              "MIDI Clip header or 960 TPQ");
+        unsigned tick=0,off=0;
+        bool start=false,tempo=false,range=false;
+        attacks.clear();held=false;
+        for(;;){
+            const auto delta=word();check((delta>>20)==4,"Delta Clockstamp missing");
+            tick+=delta&0xfffff;
+            const auto first=word(),second=word();
+            if(first>>28==15 || first>>28==13){
+                check(word()==0 && word()==0,"UMP reserved fields");
+                if(first==0xf0210000)break;
+                if(first==0xf0200000 && tick==0)start=true;
+                if(first==0xd0100000 && second==unsigned(std::llround(60000000/score.bpm))*100)tempo=true;
+            }else{
+                check(start && tempo && first>>28==4,"Expected MIDI 2.0 after timing");
+                const auto status=(first>>20)&15;
+                if(status==9){
+                    check(tick==960 && (first&255)==3 && second>>16,"Missing Pitch 7.9");
+                    attacks.insert(second&65535);
+                }
+                if(status==8)++off;
+                if(status==2 && (first&65535)==7 && second==(2u<<25))range=true;
+                if(status==6 && second==0xe0000000 && range)held=true;
+            }
+        }
+        check(input.peek()==EOF && off==2 && held && attacks==std::set<unsigned>{69*512-128,69*512+128},
+              "Clip note attribute, bend offset, release or end incorrect");
+    }
     // Parse both SMF paths as a range-aware receiver and as a synth that
     // ignores RPN 0. A 50-cent offset must not turn into a semitone.
     for (bool wire : {false,true}) for (int fixed : {0,1,2,4,12,48}) {

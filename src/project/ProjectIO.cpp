@@ -817,6 +817,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                     links.push_back({{"source",link.source},{"target",n.id},{"factors",std::move(factors)},
                                      {"cents",std::abs(link.interval.cents)},{"down",link.interval.cents<0. ||
                                        (link.interval.factors.empty() && link.interval.downAtUnison)}});
+                    if(link.arrowColor)links.back()["arrowColor"]=*link.arrowColor;
                     if(link.endpoints.sourceTail)links.back()["sourceTail"]=true;
                     if(link.endpoints.targetTail)links.back()["targetTail"]=true;
                 }
@@ -1336,6 +1337,10 @@ static Document parseProjectDataImpl(json j,const Document *before) {
                            entry.at("target").get<std::string>()!=note.id)
                             throw std::runtime_error("Invalid pitch link interval");
                         PitchLink link{entry.at("source").get<std::string>(),{}};
+                        if(auto color=entry.find("arrowColor");color!=entry.end()){
+                            if(!color->is_number_unsigned() || *color>0xffffffu)throw std::runtime_error("Invalid pitch link color");
+                            link.arrowColor=color->get<std::uint32_t>();
+                        }
                         if(entry.contains("sourceTail") || entry.contains("targetTail")) {
                             if(version<pitchLinkEndpointsProjectVersion)
                                 throw std::runtime_error("Pitch link endpoints require project format 92");

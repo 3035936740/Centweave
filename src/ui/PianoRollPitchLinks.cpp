@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "ui/AppearanceColorField.h"
 #include "core/PitchLinks.h"
 #include <charconv>
 #include <cstdio>
@@ -112,7 +113,9 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
             }
             const bool editing=editorOpen && savedEditor.source==source->id && savedEditor.target==note.id;
             const bool selected=selected_==note.id || selected_==source->id;
-            const auto color=editing && !savedEditor.error.empty()?theme.red:hover || editing?theme.accent:normalInk;
+            const auto rgb=editing?appearanceColor(savedEditor.arrowColor):link.arrowColor;
+            const auto color=editing && !savedEditor.error.empty()?theme.red:
+                rgb?gui::Rgba{0xff000000u|*rgb}:hover || editing?theme.accent:normalInk;
             const auto ink=gui::withAlpha(color,hover || editing || selected?1.f:rollPitchLinkMode_?.84f:.58f);
             draw.line(a,bend,ink,hover || editing?2.5f:1.5f);
             draw.line(bend,b,ink,hover || editing?2.5f:1.5f);
@@ -212,6 +215,14 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
         } else {
             editor.direction=target.pitch.hz(document_.referenceHz)<source.pitch.hz(document_.referenceHz);
         }
+        if(edge && edge->arrowColor){
+            char hex[8];
+            std::snprintf(hex,sizeof(hex),"#%06X",unsigned(*edge->arrowColor));
+            editor.arrowColor=hex;
+        }
+        editor.initialValue=editor.value;
+        editor.initialKind=editor.kind;
+        editor.initialDirection=editor.direction;
         gesture={};
         gui.openPopup("pitch-link-editor");
     };
@@ -300,6 +311,14 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
     }
     editor.direction=gui.segmented("direction",choices.takeRight(choices.w*.48f),directions,editor.direction);
     gui.textField("interval",gui.menuRow(28).shrink(0,2),editor.value,editor.kind==0?"3/2":"1200");
+    const auto colorRow=gui.menuRow(28).shrink(0,2);
+    gui.label(colorRow.takeLeft(115),L("Arrow color"),theme.text);
+    appearanceColorField(gui,colorRow.cutLeft(115),"link-color",editor.arrowColor,language_);
+    const auto rgb=appearanceColor(editor.arrowColor);
+    const bool validColor=editor.arrowColor.empty() || rgb.has_value();
+    const bool styleOnly=old && editor.value==editor.initialValue && editor.kind==editor.initialKind &&
+        editor.direction==editor.initialDirection && editor.endpoints==old->endpoints;
+    if(!validColor)gui.label(gui.menuRow(22),L("Enter a color as #RRGGBB."),theme.red);
     if(editor.draft) {
         auto preview=*editor.draft;
         try {
@@ -309,7 +328,7 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
         const auto a=point(preview,false),b=point(preview,true);
         const float half=std::clamp(grid.h/std::max(1.f,highMidi_-lowMidi_)*.43f,3.5f,9.f);
         const gui::Rect box{a.x,a.y-half,std::max(3.f,b.x-a.x-1.f),half*2};
-        const auto ink=editor.error.empty()?theme.accent:theme.red;
+        const auto ink=!editor.error.empty()?theme.red:rgb?gui::Rgba{0xff000000u|*rgb}:theme.accent;
         draw.pushClip(grid);
         draw.line(grip(*source,editor.endpoints.sourceTail),grip(preview),gui::withAlpha(ink,.8f),1.5f);
         if(grid.overlaps(box))drawDraftOutline(draw,box,grid,ink);
@@ -334,9 +353,9 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
             editor.error=error.what();
             gui.requestRedraw();
         }
-    } else if(gui.button(L("Apply"),controls.takeRight(100),gui::ButtonStyle::Accent,!editor.value.empty())) {
+    } else if(gui.button(L("Apply"),controls.takeRight(100),gui::ButtonStyle::Accent,validColor && (styleOnly || !editor.value.empty()))) {
         try {
-            auto interval=intervalFromEditor();
+            auto interval=styleOnly?PitchLinkInterval{}:intervalFromEditor();
             auto before=document_;
             auto targetId=editor.target;
             if(editor.draft) {
@@ -346,7 +365,10 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
                 pattern.notes.push_back(std::move(note));
             }
             try {
-                setPitchLink(pattern,editor.source,targetId,std::move(interval),document_.referenceHz,editor.endpoints);
+                // Recoloring a composite or manually offset interval must not retune its notes.
+                if(!styleOnly)setPitchLink(pattern,editor.source,targetId,std::move(interval),document_.referenceHz,editor.endpoints);
+                auto &links=std::ranges::find(pattern.notes,targetId,&Note::id)->pitchLinks;
+                std::ranges::find(links,editor.source,&PitchLink::source)->arrowColor=rgb;
             } catch(...) {
                 if(editor.draft)pattern.notes.pop_back();
                 throw;

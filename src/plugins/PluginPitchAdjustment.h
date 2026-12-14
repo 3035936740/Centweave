@@ -2,6 +2,7 @@
 #pragma once
 #include "instruments/MpeOutput.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -19,12 +20,30 @@ struct PluginPitchAdjustment {
     // negotiated switch to MPE or MIDI 2.0, including after reopening.
     std::optional<MpeOutputConfig> originalMpe{};
     double centreLossCents=0;
+    bool pitch79=false, mts=false;
+    // Signed cents indexed by the voice's original key, even during glides.
+    // Unmeasured keys retain their original pitch.
+    std::array<double,128> keyCents{};
+    double keyOffset(unsigned key) const noexcept {
+        return key<keyCents.size() ? keyCents[key]/100. : 0.;
+    }
+    bool hasKeyTrim() const noexcept {
+        return std::ranges::any_of(keyCents,[](double c){return c!=0;});
+    }
+    // Verified on this channel's patch. Invert the adapter's normal bend
+    // order on MIDI routes, or prefer VST3 NoteOn tuning over expression.
+    bool reverseBendOrder=false,preferNoteTuning=false;
     bool operator==(const PluginPitchAdjustment &) const = default;
     bool valid() const noexcept {
+        if(!std::ranges::all_of(keyCents,[](double c){return std::abs(c)<=8;}))return false;
         const auto validGain=[](double gain) {return gain>=1./96 && gain<=96;};
         if (originalMpe && (!originalMpe->valid() || mappedVst3))return false;
         if (!(centreLossCents>=0 && centreLossCents<=2))return false;
-        if (clapMidi2)return !mappedVst3 && up==1 && down==1 && centreLossCents==0;
+        if (pitch79 && !clapMidi2)return false;
+        if ((reverseBendOrder || preferNoteTuning) && (mappedVst3 || mts || clapMidi2))return false;
+        if (reverseBendOrder && preferNoteTuning)return false;
+        if (mts && clapMidi2)return false;
+        if (clapMidi2 || mts)return !mappedVst3 && up==1 && down==1 && centreLossCents==0;
         return validGain(up) && validGain(down);
     }
     double offset(double semitones) const noexcept {

@@ -899,7 +899,8 @@ class AppShell {
         std::optional<gui::Vec2> press;
     } rollPitchLinkGesture_;
     struct PitchLinkEditor {
-        std::string source, target, value, error;
+        std::string source, target, value, error, arrowColor, initialValue;
+        int initialKind=0, initialDirection=0;
         int kind=0, direction=0;
         PitchLinkEndpoints endpoints;
         std::optional<Note> draft;
@@ -999,6 +1000,7 @@ class AppShell {
     void appendMasteringResult();
     double exportTailSeconds_ = 3;
     bool exportAudibleMidiPreRoll_ = false;
+    int exportMidiFormatIndex_ = 0;
     bool exportFixedMidiBend_ = false;
     int exportMidiBendSemitones_ = 2;
     double exportSilenceDb_ = -100, exportSilenceSeconds_ = .5;

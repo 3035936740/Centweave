@@ -641,7 +641,8 @@ void AppShell::pollOpeningPluginEditors() {
 }
 
 struct AppShell::PluginPitchSession {
-    bool open=false, more=false, rechecking=false;
+    bool open=false, more=false, rechecking=false, applied=false, measuringKeys=false;
+    std::filesystem::path keyWorker;
     int detailGroup=0;
     double reference=0;
     std::string name, error, preset;
@@ -822,6 +823,7 @@ void AppShell::startPitchTest(std::size_t index) {
         const auto &source=*session.pluginSnapshot;
         if (source.pluginState.empty()) throw std::runtime_error("Unable to capture the current plugin sound.");
         const auto worker=offlinePluginWorkerExecutable();
+        session.keyWorker=worker;
         // On platforms without plugin workers the isolated test copy must
         // be created, serviced and destroyed on the UI thread, as for export.
         if (worker.empty()) {
@@ -829,7 +831,7 @@ void AppShell::startPitchTest(std::size_t index) {
             session.direct->setOfflineRender(true);
         }
         session.work=std::async(std::launch::async,
-            [worker,path,index=source.preset,&state=source.pluginState,test=std::move(test),
+            [worker,path,root=storageDirectory(StorageLocation::PluginCache),index=source.preset,&state=source.pluginState,test=std::move(test),
              direct=session.direct.get(),&progress=session.progress,&calibration=session.calibration]() mutable {
                 if (progress.cancel.load()) throw pitchTest::Cancelled{};
                 std::unique_ptr<IInstrument> remote;
@@ -844,7 +846,16 @@ void AppShell::startPitchTest(std::size_t index) {
                 try {
                     if (remote) range=pitchTest::disabledBendRange(remote->parameters(),pluginFileKind(path));
                     pitchTest::run(*receiver,test,progress);
-                    if (test.summary.valid) calibration.current=pitchTest::probeResponse(*receiver,progress);
+                    if (test.summary.valid) {
+                        calibration.current=pitchTest::probeResponse(*receiver,progress);
+                        if(remote){
+                            calibration.orderSensitive=pitchTest::verifiedChords(test) &&
+                                !pitchTest::reverseCadences(*receiver,test,progress);
+                            try {calibration.controls=pitchTest::probeControls(*receiver,progress);}
+                            catch(const pitchTest::Cancelled &){throw;}
+                            catch(const std::exception &){/* Optional CC probes must not discard the pitch report. */}
+                        }
+                    }
                 } catch (...) {
                     receiver->stopProcessing();
                     throw;
@@ -852,7 +863,8 @@ void AppShell::startPitchTest(std::size_t index) {
                 receiver->stopProcessing();
                 remote.reset();
                 try {
-                    pitchTest::findPitchRepair(calibration,test,progress,worker,path,index,state,range);
+                    if(!calibration.previous.hasKeyTrim())
+                        pitchTest::findPitchRepair(calibration,test,progress,worker,path,index,state,range,root);
                 } catch (const pitchTest::Cancelled &) {throw;}
                   catch (const std::exception &) {
                       // The original reading remains valid if a fallback cannot be prepared.
@@ -879,19 +891,36 @@ std::string pitchTestCoverage(const pitchTest::Summary &s) {
 void AppShell::pluginPitchTestPanel() {
     if (!pluginPitchSession_) return;
     auto &session=*pluginPitchSession_;
-    bool rechecked=false;
+    bool rechecked=false,autoApply=false;
     if (session.work.valid() && session.work.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
         try {
             auto measured=session.work.get();
-            if (session.rechecking) {
+            if(session.measuringKeys){
+                if(session.progress.cancel.load())session.open=false;
+                else if(measured.summary.valid)session.calibration.comparison=std::move(measured);
+                else session.applyError=L("No reliable improvement. The original tuning was kept.");
+            } else if (session.rechecking) {
                 if (session.progress.cancel.load()) session.open=false;
-                else rechecked=true;
-            } else session.report=std::move(measured);
+                else {
+                    rechecked=true;
+                    session.calibration.comparison=std::move(measured);
+                }
+            } else {
+                session.report=std::move(measured);
+                // Only switch verified host routes. Editing the plugin's own
+                // parameter still requires the explicit range-change button.
+                const auto &cal=session.calibration;
+                autoApply=session.pluginSnapshot && !session.progress.cancel.load() &&
+                    cal.comparison && cal.repair!=pitchTest::Repair::Range &&
+                    pitchTest::verifiedChords(*cal.comparison);
+            }
         } catch (const pitchTest::Cancelled &) {
             if (session.error.empty()) session.open=false;
         } catch (const std::exception &e) {
             session.error=e.what();
         }
+        session.measuringKeys=false;
+        if(session.report)session.total=session.report->readings.size();
         session.rechecking=false;
         session.direct.reset();
     } else if (session.direct && !session.progress.cancel.load()) {
@@ -910,7 +939,7 @@ void AppShell::pluginPitchTestPanel() {
     }
     auto &ui=g();
     const auto &theme=ui.theme();
-    bool apply=false,reset=false;
+    bool apply=false,reset=false,measureKeys=false,clearKeys=false;
     auto form=dialog("pitch-test",L("Pitch accuracy test"),session.open,668);
     if (form) {
         const auto header=form->row(31);
@@ -936,7 +965,8 @@ void AppShell::pluginPitchTestPanel() {
         if (session.work.valid()) {
             const auto done=session.progress.completed.load(std::memory_order_relaxed);
             const bool cancelled=session.progress.cancel.load();
-            const auto stage=cancelled ? "Stopping test..." : session.rechecking ?
+            const auto stage=cancelled ? "Stopping test..." : session.measuringKeys ?
+                "Measuring and verifying individual keys..." : session.rechecking ?
                 "Rechecking the current sound..." : done==session.total && session.pluginSnapshot ?
                 "Checking bend response..." : done ? "Measuring plugin output..." : "Preparing the current sound...";
             const auto row=form->row(22);
@@ -946,15 +976,16 @@ void AppShell::pluginPitchTestPanel() {
             ui.dl().fill(bar,theme.field);
             if (done) ui.dl().fill(bar.takeLeft(bar.w*float(done)/float(session.total)),theme.accent);
             form->spacing(6);
-            form->wrapped(L(session.rechecking ?
+            form->wrapped(L(session.measuringKeys ? "C2 to C7 at 75% velocity. Only verified keys are corrected. Retest after changing the sound." : session.rechecking ?
                 "The plugin returned new sound data. Verifying the correction on a fresh copy before applying it." :
+                session.pluginSnapshot ? "The most accurate verified host route is selected automatically. Plugin parameter edits require confirmation." :
                 "Offline test of the current sound, without mixer effects. The test does not change the project."),theme.textDim);
             if (ui.button(L("Cancel"),form->row(25).takeRight(92),gui::ButtonStyle::Normal,!cancelled))
                 session.progress.cancel.store(true);
         } else if (!session.error.empty()) {
             form->warning(L(session.error.c_str()));
         } else if (session.report) {
-            const auto &report=*session.report;
+            const auto &report=session.applied ? *session.calibration.comparison : *session.report;
             const auto &stats=report.summary;
             const auto metric=[&](Rect tile,const char *label,std::string value,bool accent=false) {
                 ui.dl().fill(tile,theme.panelInset);
@@ -1007,6 +1038,11 @@ void AppShell::pluginPitchTestPanel() {
             if (session.pluginSnapshot) {
                 using Kind=pitchTest::ResponseKind;
                 using Repair=pitchTest::Repair;
+                if(const auto delta=pitchTest::maximumCadenceResponseError(report)){
+                    form->valueRow(L("JI shift error vs 12 EDO (maximum)"),pitchTestNumber(*delta)+" ¢");
+                    if(*delta<=3 && !pitchTest::verifiedChords(report))
+                        form->wrapped(L("The JI shifts follow the targets, but a sounding chord interval differs by over 3 cents. Check the patch tuning."),theme.yellow);
+                }
                 const auto responseText=[&](const pitchTest::BendResponse &response) {
                     return bendText(response.mean(0))+"   /   "+bendText(response.mean(1));
                 };
@@ -1016,7 +1052,14 @@ void AppShell::pluginPitchTestPanel() {
                 ui.label(row.shrink(6,0).takeRight(row.w*.58f),responseText(cal.current),
                          cal.current.matched()?theme.textBright:theme.yellow,theme.fontSize,gui::Align::Right);
                 if (cal.comparison) {
-                    const auto label=cal.repair==Repair::Range ? "Verified plugin range change" :
+                    if(cal.cacheVerified)ui.label(form->row(21),L("Cached calibration reverified for this sound"),theme.accent);
+                    const auto label=cal.repair==Repair::BendOrder ? "Verified bend event order" :
+                        cal.repair==Repair::NoteTuning ? "Verified VST3 note tuning route" :
+                        cal.repair==Repair::PerKey ? "Verified per-key compensation" :
+                        cal.repair==Repair::Mts ? "Verified MTS single-note tuning" :
+                        cal.repair==Repair::Pitch79 ? "Verified MIDI 2.0 Pitch 7.9" :
+                        cal.repair==Repair::None ? "Verified original route" :
+                        cal.repair==Repair::Range ? "Verified plugin range change" :
                         cal.repair==Repair::Centre ? "Verified wheel centre compensation" :
                         cal.repair==Repair::Vst2Channels ? "Verified VST2 channel bends" :
                         cal.repair==Repair::MidiMpe ? "Verified CLAP input change" :
@@ -1024,16 +1067,20 @@ void AppShell::pluginPitchTestPanel() {
                         cal.repair==Repair::MappedVst3 ? "Verified VST3 pitch wheel mapping" : "Verified bend scaling";
                     const auto result=form->row(23).shrink(6,0);
                     std::string verified=L(label);
+                    if(cal.repair==Repair::PerKey)verified+="   "+std::to_string(std::ranges::count_if(
+                        cal.proposed.keyCents,[](double c){return c!=0;}))+" / "+std::to_string(pitchTest::trimKeyCount);
                     if(cal.repair==Repair::Centre)verified+="   ±"+pitchTestNumber(cal.proposed.centreLossCents)+" ¢";
                     if(cal.repair==Repair::Scale)verified+="    ↑ ×"+pitchTestNumber(cal.proposed.up)+"   ↓ ×"+pitchTestNumber(cal.proposed.down);
                     ui.label(result.takeLeft(result.w*.53f),verified,theme.accent);
                     ui.label(result.takeRight(result.w*.47f),responseText(cal.verified),theme.textBright,theme.fontSize,gui::Align::Right);
                     const auto action=form->row(25);
                     const auto &after=cal.comparison->summary;
-                    const auto comparison="RMS   "+pitchTestNumber(stats.rms)+" ¢  →  "+pitchTestNumber(after.rms)+" ¢";
+                    const auto comparison="RMS   "+pitchTestNumber(session.report->summary.rms)+" ¢  →  "+pitchTestNumber(after.rms)+" ¢";
                     ui.label(action.cutRight(218).shrink(6,0),comparison+"      "+L("Resolved notes")+"   "+
-                             std::to_string(stats.valid)+" → "+pitchTestCoverage(after),theme.text);
-                    apply=ui.button(L("Apply verified correction"),action.takeRight(216),gui::ButtonStyle::Accent);
+                             std::to_string(session.report->summary.valid)+" → "+pitchTestCoverage(after),theme.text);
+                    if(session.applied)ui.label(action.takeRight(216),L(cal.repair==Repair::PerKey ?
+                        "Per-key compensation active" : "Selected automatically"),theme.accent);
+                    else apply=ui.button(L("Apply verified correction"),action.takeRight(216),gui::ButtonStyle::Accent);
                 } else if (!cal.current.matched() && stats.valid) {
                     const auto note=cal.current.kind==Kind::Inconclusive ?
                         "No stable response to calibrate. Try a steady, single-oscillator sound." :
@@ -1046,14 +1093,31 @@ void AppShell::pluginPitchTestPanel() {
                         "No verified compensation is available for this patch.";
                     form->wrapped(L(note),theme.yellow);
                 }
+                if(cal.orderSensitive && !session.applied)
+                    form->wrapped(L("Chord pitch was not verified in reverse attack order."),theme.yellow);
                 if (cal.repair==Repair::Range)
                     form->wrapped(L("Applying this changes the bend range in the plugin itself."),theme.textDim);
                 if (cal.repair==Repair::Vst2Channels)
                     form->wrapped(L("Uses MIDI channels 2–16 for up to 15 notes. Check that all channels play the same patch."),theme.textDim);
                 else if ((cal.shared || cal.collapsed) && !pitchTest::verifiedChords(cal.comparison ? *cal.comparison : report))
                     form->wrapped(L("Independent tuning failed on the JI chords. A single note can still bend correctly."),theme.yellow);
-                else if (cal.shared) form->wrapped(L("Simultaneous notes share the same pitch bend."),theme.textDim);
-                if (cal.previous!=PluginPitchAdjustment{}) {
+                else if (cal.shared && !session.applied) form->wrapped(L("Simultaneous notes share the same pitch bend."),theme.textDim);
+                const auto &active=session.applied ? cal.proposed : cal.previous;
+                if(active.hasKeyTrim()){
+                    const auto action=form->row(25);
+                    ui.label(action.cutRight(218),L("Per-key compensation active"),theme.accent);
+                    clearKeys=ui.button(L("Remove per-key compensation"),action.takeRight(216));
+                    form->wrapped(L("C2 to C7 at 75% velocity. Only verified keys are corrected. Retest after changing the sound."),theme.textDim);
+                }else if(!session.keyWorker.empty() && (session.applied ||
+                         (!cal.comparison && cal.current.matched() && !cal.shared))){
+                    const auto action=form->row(25);
+                    ui.label(action.cutRight(218),L("Per-key pitch compensation"),theme.textBright);
+                    measureKeys=ui.button(L("Measure individual keys"),action.takeRight(216));
+                    form->wrapped(L("C2 to C7 at 75% velocity. Only verified keys are corrected. Retest after changing the sound."),theme.textDim);
+                }
+                auto route=active;
+                route.keyCents={};
+                if(route!=PluginPitchAdjustment{}) {
                     const auto action=form->row(25);
                     ui.label(action.cutRight(218),L("Host pitch correction active"),theme.accent);
                     reset=ui.button(L("Reset host correction"),action.takeRight(216));
@@ -1073,6 +1137,14 @@ void AppShell::pluginPitchTestPanel() {
                                   "    ·    "+L("Largest deviation")+"  "+value(stats.worst),theme.textBright);
                 if (session.pluginSnapshot) {
                     form->wrapped(L("Tested on A4 and E4, relative to each key's measured pitch."),theme.textDim);
+                    const auto &controls=session.applied ? cal.verifiedControls : cal.controls;
+                    const auto db=[&](std::size_t i){
+                        const auto &delta=controls.change[i];
+                        return delta ? pitchTestNumber(*delta,true)+" dB" : std::string("—");
+                    };
+                    columns(form->row(21),std::array<std::string,5>{L("Level change"),L("Velocity"),"CC7","CC10 (R/L)","CC64"},true);
+                    columns(form->row(21),std::array<std::string,5>{"A4 / E4",db(0),db(1),db(2),db(3)});
+                    form->wrapped(L("Smaller response across two keys. CC64 measures release sound. A dash means inconclusive."),theme.textDim);
                     columns(form->row(21),std::array<std::string,5>{L("Bend response"),"+50 ¢","−50 ¢","+25 ¢","−25 ¢"},true);
                     for (std::size_t i=0;i<cal.current.probes.size();++i) {
                         const auto &v=cal.current.probes[i].cents;
@@ -1127,7 +1199,41 @@ void AppShell::pluginPitchTestPanel() {
         }
     }
     endDialog("pitch-test",form);
-    if (session.open && (apply || reset || rechecked)) {
+    if(session.open && measureKeys){
+        try {
+            const auto &source=session.pluginSnapshot.value();
+            const auto found=std::ranges::find(document_.channels,source.id,&Channel::id);
+            if(found==document_.channels.end())throw std::runtime_error("The test sound has changed. Try again.");
+            const auto path=sf2Path(std::size_t(found-document_.channels.begin()));
+            // A verified bend/transport repair can precede key calibration.
+            // Use its measured output as the baseline and retain its routing.
+            if(session.applied){
+                auto &cal=session.calibration;
+                session.report=std::move(*cal.comparison);
+                cal.comparison.reset();
+                cal.previous=cal.proposed;
+                cal.current=cal.verified;
+                cal.controls=cal.verifiedControls;
+                cal.orderSensitive=false;
+                cal.shared=false; // Rechecked on the isolated receiver below.
+                cal.collapsed=false;
+                cal.repair=pitchTest::Repair::None;
+                cal.proposal.clear();
+                session.applied=false;
+            }
+            session.applyError.clear();
+            session.progress.completed.store(0);
+            session.work=std::async(std::launch::async,
+                [path,&source,&session,root=storageDirectory(StorageLocation::PluginCache)]{
+                    return pitchTest::measureKeyTrim(session.calibration,*session.report,session.progress,
+                                                     session.keyWorker,path,source.preset,source.pluginState,root);
+                });
+            session.total+=3*pitchTest::trimKeyCount;
+            session.measuringKeys=true;
+            ui.requestRedraw();
+        }catch(const std::exception &e){session.applyError=L(e.what());}
+    }
+    if (session.open && (apply || autoApply || reset || clearKeys || rechecked)) {
         try {
             constexpr auto stale="The sound has changed. Test it again before applying.";
             const auto &source=session.pluginSnapshot.value();
@@ -1141,6 +1247,12 @@ void AppShell::pluginPitchTestPanel() {
             auto &current=document_.channels[index];
             const auto &calibration=session.calibration;
             auto state=reset ? pluginStateWithoutPitchAdjustment(source.pluginState) : calibration.proposal;
+            if(clearKeys){
+                auto route=pluginPitchAdjustment(source.pluginState);
+                route.keyCents={};
+                state=pluginStateWithPitchAdjustment(source.pluginState,route);
+                reset=true;
+            }
             if (state.empty()) throw std::runtime_error("Missing plugin snapshot");
             if (!sameInstrumentSource(current,source)) {
                 auto descriptor=source;
@@ -1165,10 +1277,12 @@ void AppShell::pluginPitchTestPanel() {
                             auto plugin=makeRemotePlugin(worker,path,pitchTest::sampleRate,preset,state);
                             plugin->setOfflineRender(true);
                             const auto response=pitchTest::probeResponse(*plugin,progress);
-                            if (pitchTest::centresPreserved(calibration.current,response))
+                            const bool perKey=calibration.repair==pitchTest::Repair::PerKey;
+                            if (perKey || pitchTest::centresPreserved(calibration.current,response))
                                 if (auto verified=pitchTest::verifyPitchRepair(*plugin,baseline,progress,
-                                                                             calibration.repair,response,true))
-                                    return std::move(*verified);
+                                                                             calibration.repair,response,true,0,&calibration.controls))
+                                    if(perKey || pitchTest::preferMeasuredRoute(baseline,*verified,calibration.current.matched() && !calibration.orderSensitive))
+                                        return std::move(*verified);
                             throw std::runtime_error("The sound has changed. Test it again before applying.");
                         });
                     session.rechecking=true;
@@ -1181,10 +1295,15 @@ void AppShell::pluginPitchTestPanel() {
             current.pluginState=std::move(state);
             changed(before);
             pluginStateUnsaved_=true;
-            session.open=false;
+            if(reset || calibration.repair==pitchTest::Repair::Range)session.open=false;
+            else {
+                session.applied=true;
+                session.pluginSnapshot=current;
+                session.applyError.clear();
+            }
             if (device_) beginProjectAudioLoad(true);
             else prepareStoppedMainAudio(pitchTest::sampleRate,512);
-            status_=L(reset ? "Host pitch correction cleared." : "Pitch correction applied to this channel.");
+            status_=L(clearKeys ? "Per-key compensation removed." : reset ? "Host pitch correction cleared." : "Pitch correction applied to this channel.");
         } catch (const std::exception &e) {
             session.applyError=L(e.what());
             status_=session.applyError;

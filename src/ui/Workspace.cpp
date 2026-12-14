@@ -340,7 +340,8 @@ void AppShell::startExport(const std::filesystem::path &path) {
     try {
         completedExport_.clear();
         const auto format = static_cast<ExportFormat>(exportFormatIndex_);
-        const auto spec = fileDialogSpec(exportFileKinds[exportFormatIndex_]);
+        const auto spec = fileDialogSpec(format==ExportFormat::Midi &&
+            exportMidiFormatIndex_==int(MidiFileFormat::Pitch79) ? FileDialogKind::ExportMidi2 : exportFileKinds[exportFormatIndex_]);
         auto extension = pathToUtf8(path.extension());
         std::ranges::transform(extension, extension.begin(), [](unsigned char letter) { return char(std::tolower(letter)); });
         auto output = path;
@@ -391,7 +392,8 @@ void AppShell::startExport(const std::filesystem::path &path) {
         exportCancel_ = false;
         exportProgress_ = 0;
         const auto root = base_;
-        const MidiBendRange bendRange{exportFixedMidiBend_ ? exportMidiBendSemitones_ : 0};
+        const auto mode=static_cast<MidiFileFormat>(exportMidiFormatIndex_);
+        const MidiBendRange bendRange{mode==MidiFileFormat::Compatible && exportFixedMidiBend_ ? exportMidiBendSemitones_ : 0,mode};
         exportFuture_ = std::async(std::launch::async,
             [this, snapshot = std::move(snapshot), root, output, options, midi, bendRange, patternId = std::move(patternId)]() mutable {
             try {
@@ -582,16 +584,29 @@ void AppShell::exportPanel() {
 
         if (midi) {
             f->heading(L("MIDI options"));
-            f->checkbox(L("Match a fixed MIDI bend range"),exportFixedMidiBend_);
-            if (exportFixedMidiBend_) {
-                f->integer(L("Bend range (± semitones)"),exportMidiBendSemitones_,1,127);
-                f->dim(L("Match the receiving instrument. Export stops if a bend cannot fit."));
-            } else {
-                f->dim(L("MIDI 1.0 uses ±2 semitones by default. Wider slides require a receiver that honors RPN 0."));
+            f->combo(L("MIDI version and tuning"),exportMidiFormatIndex_,{
+                L("MIDI 1.0 compatible · Pitch Bend (.mid)"),
+                L("MIDI 1.0 · MTS real-time (.mid)"), "MIDI 2.0 · Pitch 7.9 (.midi2)",
+                L("MIDI 1.0 · MTS bulk dump (.mid)")});
+            const auto mode=static_cast<MidiFileFormat>(exportMidiFormatIndex_);
+            if(mode==MidiFileFormat::Mts)
+                f->dim(L("Requires MTS real-time single-note tuning on program 0. This changes the receiver's tuning table."));
+            else if(mode==MidiFileFormat::MtsBulk)
+                f->dim(L("Static tuning only. Loads up to 128 pitches per port into tuning program 0. Use real-time MTS for slides."));
+            else if(mode==MidiFileFormat::Pitch79)
+                f->dim(L("Requires a MIDI Clip reader with Pitch 7.9 and per-note pitch bend support."));
+            else {
+                f->checkbox(L("Match a fixed MIDI bend range"),exportFixedMidiBend_);
+                if (exportFixedMidiBend_) {
+                    f->integer(L("Bend range (± semitones)"),exportMidiBendSemitones_,1,127);
+                    f->dim(L("Match the receiving instrument. Export stops if a bend cannot fit."));
+                } else {
+                    f->dim(L("MIDI 1.0 uses ±2 semitones by default. Wider slides require a receiver that honors RPN 0."));
+                }
+                f->checkbox(L("Include audible pre-roll in MIDI"), exportAudibleMidiPreRoll_);
+                if (exportAudibleMidiPreRoll_)
+                    f->dim(L("Includes trimmed notes and controls when needed. May add a lead-in before the arrangement."));
             }
-            f->checkbox(L("Include audible pre-roll in MIDI"), exportAudibleMidiPreRoll_);
-            if (exportAudibleMidiPreRoll_)
-                f->dim(L("Includes trimmed notes and controls when needed. May add a lead-in before the arrangement."));
             f->dim(L("MIDI may use multiple device ports for independent microtones; the receiver must preserve port routing."));
         } else {
             f->heading(L("Audio format"));
@@ -677,7 +692,8 @@ void AppShell::exportPanel() {
         f->spacing(4);
         f->pushDisabled(exportFuture_.valid() || recordingOwnsTimeline() || recordingOpen_ || emptyPattern || encoderMissing);
         if (f->button(L("Choose output..."), gui::ButtonStyle::Accent)) {
-            const auto kind = exportFileKinds[exportFormatIndex_];
+            const auto kind = midi && exportMidiFormatIndex_==int(MidiFileFormat::Pitch79)
+                ? FileDialogKind::ExportMidi2 : exportFileKinds[exportFormatIndex_];
             requestFile(kind, [this](const std::filesystem::path &path) { startExport(path); });
         }
         f->popDisabled();

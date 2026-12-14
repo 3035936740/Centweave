@@ -337,6 +337,8 @@ void projectAndPlayback(const std::filesystem::path &output,const std::filesyste
     auto &p=d.patterns.front();
     p.notes={note("a",256),note("b",384,Beat(1)),note("c",480,Beat(2))};
     link(p,"a","b",3,2);link(p,"b","c",5,4);
+    p.notes[1].pitchLinks.front().arrowColor=0x12ab34;
+    p.notes[2].pitchLinks.front().arrowColor=0;
     const auto saved=d;
     p.notes.erase(p.notes.begin()+1);
     reconcilePitchLinks(p,saved.patterns.front(),reference);

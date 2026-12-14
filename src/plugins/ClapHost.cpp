@@ -3,6 +3,7 @@
 #include "plugins/NativeEditor.h"
 #include "plugins/ClapMidiPitch.h"
 #include "plugins/ClapMidi2.h"
+#include "core/MidiTuning.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginPitchAdjustment.h"
 #include "plugins/SharedPitchParts.h"
@@ -424,6 +425,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         std::uint64_t id = 0;
         int noteId = 0, key = 0, channel = 0;
         double hz=0;
+        std::uint16_t attack79=0;
     };
     std::array<Voice, 128> voices_{};
     union Event {
@@ -578,16 +580,29 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     std::optional<int> mpeMemberBend(const Voice &voice,double hz,double masterCents) const noexcept {
         if(hz>=rate_/2)return {};
-        const double semitones=69+12*std::log2(hz/440)-voice.key+masterCents/100;
+        const double semitones=69+12*std::log2(hz/440)-voice.key+masterCents/100+pitchAdjustment_.keyOffset(voice.key);
         const double offset=pitchAdjustment_.offset(semitones);
         // A held MIDI note keeps its key and its last playable bend. At a
         // valid endpoint the centre compensation may run out of wheel travel.
         if(std::abs(offset)>mpeOutput_.bendSemitones+pitchAdjustment_.centreLossCents/100)return {};
         return std::clamp(int(std::lround(8192+offset*8192/mpeOutput_.bendSemitones)),0,16383);
     }
+    bool tuneKey(int key,double semitones) {
+        const auto pitch=mts::pitchValue(semitones);
+        if(!pitch)return false;
+        const auto data=mts::tune(key,*pitch);
+        const MidiSysExView message{data};
+        return sendMidiSysExBatch({&message,1});
+    }
+    static constexpr unsigned pitch79Range=48;
     bool pitchEvent(const Voice &v, double hz) {
+        if(pitchAdjustment_.mts)return hz<rate_/2 && tuneKey(v.key,69+12*std::log2(hz/440)+pitchAdjustment_.keyOffset(v.key));
+        if(pitchAdjustment_.pitch79){
+            const auto bend=clapMidi2::bend(v.channel,v.key,69+12*std::log2(hz/440)+pitchAdjustment_.keyOffset(v.key)-v.attack79/512.,pitch79Range);
+            return bend && midi2Event(*bend);
+        }
         if(midi2Notes_){
-            const auto pitch=clapMidi2::pitchValue(69+12*std::log2(hz/440));
+            const auto pitch=clapMidi2::pitchValue(69+12*std::log2(hz/440)+pitchAdjustment_.keyOffset(v.key));
             if(!pitch){processingError_.store(true);return false;}
             return midi2Event(clapMidi2::pitch(v.channel,v.key,*pitch));
         }
@@ -617,7 +632,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         e.expression.port_index = notePort_;
         e.expression.channel = std::int16_t(v.channel);
         e.expression.key = std::int16_t(v.key);
-        e.expression.value = pitchAdjustment_.offset(69 + 12 * std::log2(hz / 440) - v.key);
+        e.expression.value = pitchAdjustment_.offset(69 + 12 * std::log2(hz / 440) - v.key + pitchAdjustment_.keyOffset(v.key));
         if(add(e))return true;
         processingError_.store(true);return false;
     }
@@ -729,7 +744,8 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
                     (info.supported_dialects&CLAP_NOTE_DIALECT_MIDI_MPE);
                 const auto dialects=info.supported_dialects;
                 auto rank=(dialects&CLAP_NOTE_DIALECT_MIDI2)?Midi2Notes:NoNotes;
-                if(!pitchAdjustment_.clapMidi2){
+                if(pitchAdjustment_.mts)rank=(dialects&CLAP_NOTE_DIALECT_MIDI)?MidiNotes:NoNotes;
+                else if(!pitchAdjustment_.clapMidi2){
                     if(preferredMpe)rank=MpeNotes;
                     else if(dialects&CLAP_NOTE_DIALECT_CLAP)rank=NativeNotes;
                     else if(dialects&CLAP_NOTE_DIALECT_MIDI_MPE)rank=MpeNotes;
@@ -764,6 +780,8 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         }
         // Some instruments accept MIDI-MPE only after enabling it in their
         // editor. Use raw MIDI for that explicit override, after declared MPE.
+        if(pitchAdjustment_.mts && automaticNotePort_.rank!=MidiNotes)
+            throw std::runtime_error("CLAP MIDI input unavailable for MTS");
         if(pitchAdjustment_.clapMidi2 && automaticNotePort_.rank!=Midi2Notes)
             throw std::runtime_error("CLAP MIDI 2.0 input unavailable");
         if(!midiMpeNotePort_.rank)midiMpeNotePort_=manualMidiPort;
@@ -1320,7 +1338,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     std::optional<MpeOutputConfig> mpeOutputConfiguration() const override {return mpeOutput_;}
     bool configureMpeOutput(MpeOutputConfig config) override {
         if(currentThreadId()!=mainThread_ || stateRestoreFault_ || !config.valid() || logicalVoices() || eventCount_ || automationCount_)return false;
-        if(config.useMidiMpe && (pitchAdjustment_.clapMidi2 || !midiMpeNotePort_.rank ||
+        if(config.useMidiMpe && (pitchAdjustment_.clapMidi2 || pitchAdjustment_.mts || !midiMpeNotePort_.rank ||
            (dexed101_ && config.bendSemitones!=dexedMpeRange_)))return false;
         if(config!=mpeOutput_){
             if(processing_)return false;
@@ -1499,9 +1517,8 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         return startNote(id,hz,velocity,int(channel),true);
     }
     bool startMidi2Note(Voice &slot,std::uint64_t id,double hz,double semitones,double velocity,int channel) {
-        const auto pitch=clapMidi2::pitchValue(semitones);
-        if(!pitch || velocity<=0 || availableEvents()<3)return false;
-        // Rotate note numbers only on overlap. Real pitch comes from PNCC 3.
+        if(!clapMidi2::pitchValue(semitones) || velocity<=0 || availableEvents()<3)return false;
+        // Rotate note numbers only on overlap. Pitch is carried separately.
         // Detach before reuse so a release tail does not follow the new note.
         std::array<bool,128> used{};
         for(const auto &voice:voices_){
@@ -1510,10 +1527,19 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         }
         int key=std::min(int(std::round(semitones)),127);
         while(used[key])key=(key+1)%128; // slot is free, so at most 127 are occupied
-        const Voice next{id,0,key,channel,hz};
+        semitones+=pitchAdjustment_.keyOffset(key);
+        const auto pitch=clapMidi2::pitchValue(semitones);
+        if(!pitch || (pitchAdjustment_.pitch79 && !clapMidi2::pitch79(semitones)))return false;
+        Voice next{id,0,key,channel,hz};
         midi2Event(clapMidi2::detachAndReset(channel,key));
-        midi2Event(clapMidi2::pitch(channel,key,*pitch));
-        noteEvent(next,velocity,true);
+        if(pitchAdjustment_.pitch79){
+            next.attack79=*clapMidi2::pitch79(semitones);
+            midi2Event(clapMidi2::sensitivity(channel,pitch79Range));
+            midi2Event(clapMidi2::note79(channel,key,velocity,next.attack79));
+        }else{
+            midi2Event(clapMidi2::pitch(channel,key,*pitch));
+            noteEvent(next,velocity,true);
+        }
         slot=next;
         return true;
     }
@@ -1529,6 +1555,19 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         if (it == voices_.end())
             return false;
         const double semitones=69+12*std::log2(hz/440);
+        if(pitchAdjustment_.mts){
+            if(!midiNotes_ || !(semitones>=0 && semitones<128) || velocity<=0)return false;
+            std::array<bool,128> used{};
+            for(const auto &voice:voices_){
+                if(voice.id==id)return false;
+                if(voice.id)used[voice.key]=true;
+            }
+            const int key=mts::availableKey(std::min(int(std::round(semitones)),127),used);
+            const Voice next{id,0,key,requestedChannel,hz};
+            if(key<0 || !tuneKey(key,semitones+pitchAdjustment_.keyOffset(key)) || !noteEvent(next,velocity,true))return false;
+            *it=next;
+            return true;
+        }
         if(midi2Notes_)return startMidi2Note(*it,id,hz,semitones,velocity,requestedChannel);
         const double nearest=std::round(semitones);
         const bool sharedPitch=usesSharedMidiPitchBend();
@@ -1564,7 +1603,8 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             channel=int(*member);
         }
         *it = {id, nextId_++, key, channel,hz};
-        const bool pitchAfterNote=sixSines121_ || exakt140_ || defersMpeNoteOffForPedals();
+        const bool pitchAfterNote=(sixSines121_ || exakt140_ || defersMpeNoteOffForPedals()) !=
+                                  pitchAdjustment_.reverseBendOrder;
         if(!nativeNotes_ && mpeNotes_){
             configureMpeChannel(channel);
             if(!pitchAfterNote)pitchEvent(*it,hz);
@@ -1609,8 +1649,8 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     bool supportsPressure() const override{return nativeNotes_ || midi2Notes_ || (mpeNotes_ && !dexed101_);}
     bool isNoteHeld(std::uint64_t id) const override{return parts_.owner(id) || id && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id;});}
-    bool supportsLivePitch() const override{return nativeNotes_ || midi2Notes_ || mpeNotes_ || usesSharedMidiPitchBend();}
-    bool usesSharedMidiPitchBend() const override{return midiNotes_ && !globalPitchBendOnly_;}
+    bool supportsLivePitch() const override{return pitchAdjustment_.mts || nativeNotes_ || midi2Notes_ || mpeNotes_ || usesSharedMidiPitchBend();}
+    bool usesSharedMidiPitchBend() const override{return !pitchAdjustment_.mts && midiNotes_ && !globalPitchBendOnly_;}
     bool supportsMpeMasterPitch() const override{return mpeNotes_ && !nativeNotes_;}
     bool reservesMpeDamperMembers() const override{
         return (sixSines121_ || dsynth010_ || polyphone273_) && supportsMpeMasterPitch();
@@ -1764,8 +1804,10 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     std::size_t logicalVoices() const override {
         return parts_.held()+std::count_if(voices_.begin(), voices_.end(), [](auto &v) { return v.id != 0; });
     }
-    bool usesGlobalPitchBendOnly() const override{return globalPitchBendOnly_ && midiNotes_;}
+    bool usesGlobalPitchBendOnly() const override{return !pitchAdjustment_.mts && globalPitchBendOnly_ && midiNotes_;}
     const char *pitchSupport() const override {
+        if(pitchAdjustment_.mts)return "MIDI Tuning Standard (single-note tuning)";
+        if(pitchAdjustment_.pitch79)return "CLAP MIDI 2.0 Pitch 7.9";
         if(midi2Notes_)return "CLAP MIDI 2.0 per-note pitch (plugin response requires verification)";
         if(!parts_.empty())return "Shared tuning with four independent pitch parts";
         if(usesGlobalPitchBendOnly())return globalPitchBendOnlyStatus;

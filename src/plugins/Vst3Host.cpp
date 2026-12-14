@@ -6,6 +6,7 @@
 #include "platform/Process.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginPitchAdjustment.h"
+#include "core/MidiTuning.h"
 #include "plugins/SharedPitchParts.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/Vst3StatePolicy.h"
@@ -1428,13 +1429,20 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         for(auto &voice:voices_)if(voice.id==id){voice.owner=address;break;}return true;
     }
     bool noteOn(std::uint64_t id,double hz,double velocity) override {return noteOnMidiChannel(id,hz,velocity,0);}
+    bool tuneKey(int key,double pitch) {
+        const auto value=mts::pitchValue(pitch);
+        if(!value)return false;
+        const auto data=mts::tune(key,*value);
+        const MidiSysExView message{data};
+        return sendMidiSysExBatch({&message,1});
+    }
     bool noteOnMidiChannel(std::uint64_t id, double hz, double velocity,unsigned channel) override {
         if (commandFlushFault_.load(std::memory_order_acquire) || channel>=eventChannels_ || !id || !std::isfinite(velocity) || velocity<0 || velocity>1 || std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id;}) || !std::isfinite(hz) || hz <= 0 || hz >= rate_ / 2)
             return false;
         auto it = std::find_if(voices_.begin(), voices_.end(), [](auto &v) { return !v.id; });
         if (it == voices_.end())
             return false;
-        const double midi=69+12*std::log2(hz/440);
+        double midi=69+12*std::log2(hz/440);
         if(!std::isfinite(midi))
             return false;
         const double lower=std::floor(midi);
@@ -1443,8 +1451,14 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         const double nearest=midi-lower>.5+1e-9?lower+1:lower;
         if(nearest<0 || nearest>127)
             return false;
-        const int key=int(nearest);
-        if(!parts_.empty()){
+        int key=int(nearest);
+        if(pitchAdjustment_.mts){
+            if(events_.available()<2)return false;
+            std::array<bool,128> used{};
+            for(const auto &other:voices_)if(other.id)used[other.key]=true;
+            key=mts::availableKey(key,used);
+            if(key<0 || !tuneKey(key,midi+pitchAdjustment_.keyOffset(key)))return false;
+        }else if(!parts_.empty()){
             if(parts_.owner(id))return false;
             // The first block can latch only the last simultaneous attack.
             // Keep a separate part for additional attacks as well as bends.
@@ -1452,20 +1466,22 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
                std::ranges::any_of(voices_,[](const Voice &v){return v.id!=0;}))
                 if(auto *part=parts_.available())return part->noteOnMidiChannel(id,hz,velocity,channel);
         }
-        const double offset=pitchAdjustment_.offset(midi-key);
+        midi+=pitchAdjustment_.keyOffset(key);
+        const double offset=pitchAdjustment_.mts?0:pitchAdjustment_.offset(midi-key);
         const auto cents = float(offset * 100);
         const auto tuning = .5 + offset / 240;
         const auto &route = noteExpressions_[channel].tuning;
-        const bool expressionOnset = !pitchAdjustment_.mappedVst3 && tuning != .5 && noteExpressionMappingValid() &&
+        const bool expressionOnset = !pitchAdjustment_.mappedVst3 && !pitchAdjustment_.preferNoteTuning &&
+            tuning != .5 && noteExpressionMappingValid() &&
             route.type == kTuningTypeID && tuning >= route.minimum && tuning <= route.maximum;
         if(events_.available() < (expressionOnset ? 2u : 1u))return false;
 
         // Only explicit controller state outlives a note. Exclude its source
         // for this allocation without permanently consuming a wheel channel.
-        const bool bentOrigin=mappedNotePitch() && pitchMembers_[channel].value!=8192;
+        const bool bentOrigin=!pitchAdjustment_.mts && mappedNotePitch() && pitchMembers_[channel].value!=8192;
         // A centered attack can bend later. Reserve the wheel before Note On:
         // moving a sounding note to another channel would retrigger it.
-        auto member=mappedNotePitch() && !expressionOnset?
+        auto member=!pitchAdjustment_.mts && mappedNotePitch() && !expressionOnset?
             pitchWheelMember(midi-key,channel):std::optional<unsigned>{};
         unsigned fallback=channel;
         if(!member && bentOrigin){
@@ -1488,7 +1504,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         e.flags = Event::kIsLive;
         e.noteOn.channel = int16(output);
         e.noteOn.pitch = int16(key);
-        if(singleWheel_!=kNoParamId)pendingBend_=parts_.empty()?midi-key:0.;
+        if(!pitchAdjustment_.mts && singleWheel_!=kNoParamId)pendingBend_=parts_.empty()?midi-key:0.;
         e.noteOn.tuning = expressionOnset || member || singleWheel_!=kNoParamId?0:cents;
         e.noteOn.velocity = float(velocity);
         e.noteOn.noteId = voice.noteId;
@@ -1526,7 +1542,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     }
     bool isNoteHeld(std::uint64_t id) const override{return parts_.owner(id) || id && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id && !v.released;});}
     bool supportsLivePitch() const override {
-        return expression_ || singleWheel_!=kNoParamId || (mappedNotePitch() && midiMappingValid() &&
+        return pitchAdjustment_.mts || expression_ || singleWheel_!=kNoParamId || (mappedNotePitch() && midiMappingValid() &&
             std::ranges::any_of(pitchMembers_,[](const auto &member){return member.bend!=kNoParamId;}));
     }
     bool supportsPressure() const override { return pressure_; }
@@ -1555,10 +1571,18 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     }
     void setPitch(std::uint64_t id, double hz) override {
         if(auto *part=parts_.owner(id))return part->setPitch(id,hz);
+        if(pitchAdjustment_.mts){
+            if(id && hz>0 && hz<rate_/2)
+                for(const auto &voice:voices_)if(voice.id==id && !voice.released){
+                    if(!tuneKey(voice.key,69+12*std::log2(hz/440)+pitchAdjustment_.keyOffset(voice.key)))processingError_.store(true);
+                    break;
+                }
+            return;
+        }
         if(mappedNotePitch() && id && hz>0 && std::isfinite(hz)){
             for(const auto &voice:voices_)if(voice.id==id && voice.mappedPitch){
                 auto &member=pitchMembers_[voice.channel];
-                const auto wheel=mappedWheel(69+12*std::log2(hz/440)-voice.key);
+                const auto wheel=mappedWheel(69+12*std::log2(hz/440)-voice.key+pitchAdjustment_.keyOffset(voice.key));
                 // A release tail or a later explicit MIDI channel can share
                 // this wheel. Do not retune another voice as a side effect.
                 if(!wheel || member.value==*wheel || voice.released || member.tailUntil>pitchWheelClock_ ||
@@ -1572,7 +1596,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         if(singleWheel_!=kNoParamId && id && hz>0 && std::isfinite(hz)){
             if(!parts_.empty() && std::ranges::count_if(voices_,[](const Voice &v){return v.id!=0;})>1)return;
             for(const auto &voice:voices_)if(voice.id==id){
-                pendingBend_=69+12*std::log2(hz/440)-voice.key;
+                pendingBend_=69+12*std::log2(hz/440)-voice.key+pitchAdjustment_.keyOffset(voice.key);
                 return;
             }
         }
@@ -1582,7 +1606,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             if (v.id == id) {
                 const auto &route = noteExpressions_[v.channel].tuning;
                 if(route.type != kTuningTypeID || route.onsetOnly)return;
-                const auto semitones = pitchAdjustment_.offset(69 + 12 * std::log2(hz / 440) - v.key) - v.noteOnSemitones;
+                const auto semitones = pitchAdjustment_.offset(69 + 12 * std::log2(hz / 440) - v.key + pitchAdjustment_.keyOffset(v.key)) - v.noteOnSemitones;
                 Event e{};
                 e.type = Event::kNoteExpressionValueEvent;
                 e.noteExpressionValue = {kTuningTypeID, v.noteId,
@@ -2158,6 +2182,7 @@ public:
     }
     const char *pitchSupport() const override {
         if(!parts_.empty())return "Shared tuning with four independent pitch parts";
+        if(pitchAdjustment_.mts)return "MIDI Tuning Standard (single-note tuning)";
         if(rasterToneOldPitch_)return rasterToneLegacyPitchStatus;
         if(mappedNotePitch() && supportsLivePitch())return "VST3 pitch bend per MIDI channel";
         return expression_

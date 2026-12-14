@@ -162,6 +162,9 @@ struct TestPlugin {
 #endif
     };
     std::array<Voice, 128> voices;
+    std::array<double,128> mtsHz{};
+    std::array<double,4096> attackHz{};
+    std::array<unsigned,16> perNoteRange{};
     std::array<int,16> bend{},bendRange{},rpnMsb{},rpnLsb{};
 #if defined(CW_WORKER_MPE_SOURCE_TEST) || defined(CW_WORKER_DYNAMIC_MPE_SOURCE_TEST)
     std::array<double,16> channelVolume=[] {std::array<double,16> values{};values.fill(1);return values;}();
@@ -310,6 +313,17 @@ struct TestPlugin {
                 if(status==15 && (first&255)==3 && !value && voice==s.voices.end()){
                     pendingNote=id;
                     pendingHz=0;
+                }else if(status==2 && (first&65535)==7){
+                    s.perNoteRange[channel]=value>>25;
+                }else if(status==9 && (first&255)==3 && value>>16 && pendingNote==id &&
+                         s.perNoteRange[channel]==48){
+                    auto slot=std::find_if(s.voices.begin(),s.voices.end(),[](const auto &v){return v.id<0;});
+                    if(slot==s.voices.end())return CLAP_PROCESS_ERROR;
+                    s.attackHz[id]=440*std::exp2(((value&65535)/512.-69)/12);
+                    *slot={id,key,0,s.attackHz[id],(value>>16)/65535.};
+                    pendingNote=-1;
+                }else if(status==6 && voice!=s.voices.end() && s.attackHz[id]){
+                    voice->hz=s.attackHz[id]*std::exp2((value/2147483648.-1)*s.perNoteRange[channel]/12);
                 }else if(status==0 && (first&255)==3){
                     const auto hz=440*std::exp2((value/33554432.0-69)/12);
                     if(pendingNote==id)pendingHz=hz;
@@ -363,6 +377,17 @@ struct TestPlugin {
 #else
                 if(!mpe && !(renderPolicy&512) && h->type==CLAP_EVENT_MIDI)return CLAP_PROCESS_ERROR;
 #endif
+            }
+            if(renderPolicy==512 && h->type==CLAP_EVENT_MIDI_SYSEX){
+                const auto &sysex=*reinterpret_cast<const clap_event_midi_sysex_t *>(h);
+                const auto *b=sysex.buffer;
+                if(sysex.size!=12 || b[0]!=240 || b[1]!=127 || b[2]!=127 || b[3]!=8 || b[4]!=2 ||
+                   b[5] || b[6]!=1 || b[7]>=128 || b[11]!=247)return CLAP_PROCESS_ERROR;
+                const auto key=b[7];
+                s.mtsHz[key]=440*std::exp2((b[8]+b[9]/128.+b[10]/16384.-69)/12);
+                for(auto &v:s.voices)if(v.id>=0 && v.key==key)
+                    observedMpeHz[v.id>>8]=v.hz=s.mtsHz[key];
+                continue;
             }
             if (h->type == CLAP_EVENT_MIDI) {
                 auto *m = reinterpret_cast<const clap_event_midi_t *>(h);
@@ -438,6 +463,7 @@ struct TestPlugin {
                     const bool on=status==0x90 && m->data[2]!=0;
                     const int id=(channel<<8)|m->data[1];
                     if(on){for(auto &v:s.voices)if(v.id<0){v={id,m->data[1],0,440*std::exp2((m->data[1]-69+s.bend[channel]*s.bendRange[channel]/8192.)/12.),m->data[2]/127.};
+                        if(s.mtsHz[v.key])v.hz=s.mtsHz[v.key];
 #ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
                         v.sourceChannel=channel;
 #endif

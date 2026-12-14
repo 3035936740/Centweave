@@ -70,6 +70,7 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::ExportOgg: return {true, false, {".ogg"}, ".ogg"};
     case FileDialogKind::ExportMp3: return {true, false, {".mp3"}, ".mp3"};
     case FileDialogKind::ExportM4a: return {true, false, {".m4a"}, ".m4a"};
+    case FileDialogKind::ExportMidi2: return {true, false, {".midi2"}, ".midi2"};
     case FileDialogKind::ExportMidi: return {true, false, {".mid", ".midi"}, ".mid"};
     case FileDialogKind::OpenScoreMidi: return {false, false, {".mid", ".midi"}, {}};
     case FileDialogKind::OpenScoreBackdrop: return {false, false, {".png"}, {}};
@@ -132,6 +133,7 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::ExportOgg:
     case FileDialogKind::ExportMp3:
     case FileDialogKind::ExportM4a:
+    case FileDialogKind::ExportMidi2:
     case FileDialogKind::ExportMidi: return "Export";
     case FileDialogKind::OpenScoreMidi: return "Open MIDI...";
     case FileDialogKind::OpenScoreBackdrop: return "Choose background image...";
@@ -149,7 +151,7 @@ Icon entryIcon(const std::filesystem::directory_entry &entry) {
     if(ext == ".sf2")return Icon::SoundFont;
     if(ext == ".cwv")return Icon::Note;
     if(ext == ".scl" || ext == ".kbm" || ext == ".cws")return Icon::Tuning;
-    if(ext == ".mid")return Icon::Midi;
+    if(ext == ".mid" || ext == ".midi2")return Icon::Midi;
     return ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".m4a" || ext == ".wv" || ext == ".aif" || ext == ".aiff" ? Icon::AudioFile : Icon::File;
 }
 } // namespace
@@ -192,6 +194,7 @@ static std::filesystem::path directoryHistory(const std::filesystem::path &user,
     case FileDialogKind::ExportOgg: return user / "file-dialog-history" / "export-ogg";
     case FileDialogKind::ExportMp3: return user / "file-dialog-history" / "export-mp3";
     case FileDialogKind::ExportM4a: return user / "file-dialog-history" / "export-m4a";
+    case FileDialogKind::ExportMidi2:
     case FileDialogKind::ExportMidi: return user / "file-dialog-history" / "export-midi";
     case FileDialogKind::WorkspaceExtension: return user / "file-dialog-history" / "workspace-extension";
     case FileDialogKind::AudioClip: return user / "file-dialog-history" / "audio-clip";
@@ -470,7 +473,7 @@ void AppShell::fileDialogPanel() {
         std::error_code error;
         if(spec.folder && !std::filesystem::is_directory(*chosen, error)) {
             fileError_ = L("Folder not found");
-        } else if (fileRequest_->kind >= FileDialogKind::ExportWav && fileRequest_->kind <= FileDialogKind::ExportMidi &&
+        } else if (fileRequest_->kind >= FileDialogKind::ExportWav && fileRequest_->kind <= FileDialogKind::ExportMidi2 &&
                    std::filesystem::exists(*chosen, error)) {
             fileError_ = L("Output exists; choose a new filename");
         } else if(spec.save && std::filesystem::exists(*chosen, error)) {

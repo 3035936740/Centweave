@@ -65,6 +65,10 @@ Microtonal MIDI uses separate channels and pitch bend. The receiving host needs 
 
 With Magical 8bit Plug 2 and RasterTone VST3 0.1.23, Centweave uses separate MIDI channels for independently tuned notes. Keep Magical’s **Bend Range** above zero. For a CLAP instrument that accepts ordinary MIDI only, set the plugin’s up and down bend ranges to two semitones. Notes sharing that bend can sound together. For independent bends in a chord, use the instrument’s native per-note tuning or MIDI-MPE mode.
 
+### Plugin-specific handling
+
+[Plugin compatibility guide (Chinese)](docs/plugin-compatibility/README.md) covers measured pitch routing, controller checks, plugin versions, formats, platforms and CPU architectures.
+
 ### Preset sound library
 
 Choose **Add → Preset Sound Library** for the MIT MuseScore General bank (272 melodic presets and 37 percussion presets) or the CC0 FreePats Upright Piano KW. Select presets by name in the SoundFont channel settings. Expand **SoundFont tone controls** for envelope, vibrato, filter, reverb and chorus offsets. Settings are saved per track. The General bank adds about 206 MiB to the runtime, and the build fetches it from the pinned source if needed. See [third-party notices](THIRD_PARTY_NOTICES.md) for credits.

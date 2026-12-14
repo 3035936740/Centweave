@@ -1,16 +1,57 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "analysis/PluginPitchResponse.h"
+#include "app/PluginPitchCache.h"
 #include "core/PluginFormat.h"
 #include "plugins/PluginHost.h"
 #include "plugins/RemoteInstrument.h"
 
 namespace cw::pitchTest {
-enum class Repair { None, Scale, Centre, Range, Vst2Channels, MidiMpe, Midi2, MappedVst3 };
+enum class Repair { None, Scale, Centre, Range, Vst2Channels, MidiMpe, Midi2, Pitch79, Mts, MappedVst3, PerKey, BendOrder, NoteTuning };
+
+struct ControlResponse {
+    // Measured change in dB. A missing value means there was no valid pair.
+    std::array<std::optional<double>,4> change{};
+    bool preserves(const ControlResponse &before) const {
+        for(std::size_t i=0;i<change.size();++i){
+            const auto prior=before.change[i];
+            if(prior && std::abs(*prior)>=3 && (!change[i] || *prior * *change[i]<=0 ||
+                std::abs(*change[i])<1.5))return false;
+        }
+        return true;
+    }
+};
+
+inline ControlResponse probeControls(IInstrument &plugin,Progress &progress) {
+    Renderer audio(plugin,&progress.cancel);
+    ControlResponse response;
+    constexpr unsigned controls[]{0,7,10,64};
+    for(std::size_t i=0;i<response.change.size();++i){
+        const unsigned cc=controls[i];
+        std::optional<double> prior;
+        for(int key:probeKeys){
+            const double hz=standardHz(key);
+            auto a=audio.controlLevels(hz,cc?.75:.25,cc,cc==64 ? 0 : 24);
+            auto b=audio.controlLevels(hz,cc?.75:.95,cc,cc==10 ? 103 : 127);
+            if(!a || !b || std::max(a->left+a->right,b->left+b->right)<1e-6)break;
+            const auto db=[](double energy){return 10*std::log10(std::max(1e-10,energy));};
+            const auto level=[&](Renderer::Levels v){return cc==10 ? db(v.right)-db(v.left) : db(v.right+v.left);};
+            const auto delta=level(*b)-level(*a);
+            // Only report the weaker effect observed on both keys.
+            if(prior)response.change[i]=delta * *prior<=0 ? 0 :
+                (std::abs(delta)<std::abs(*prior) ? delta : *prior);
+            prior=delta;
+        }
+    }
+    return response;
+}
+
 struct Calibration {
     BendResponse current,verified;
+    ControlResponse controls,verifiedControls;
     Repair repair=Repair::None;
-    bool shared=false,collapsed=false;
+    bool cacheVerified=false;
+    bool shared=false,collapsed=false,orderSensitive=false;
     PluginPitchAdjustment previous,proposed;
     std::string proposal;
     std::optional<Test> comparison;
@@ -24,7 +65,7 @@ struct RangeEdit {
 // Only consider empty, writable, unambiguous bend range controls. Do not
 // touch ordinary tuning, modulation depth or a user's non-zero range.
 inline std::optional<RangeEdit> disabledBendRange(std::span<const PluginParameter> parameters,
-                                                  std::string_view kind) {
+                                                  std::string_view /*kind*/) {
     std::optional<RangeEdit> edit;
     for (const auto &p:parameters) {
         if (p.hidden || p.readOnly || p.programSelector)continue;
@@ -36,11 +77,9 @@ inline std::optional<RangeEdit> disabledBendRange(std::span<const PluginParamete
         if(name!="bendrange" && name!="pitchbendrange" && name!="pitchbendrangest" &&
            name!="pitchbendrange(semitones)")continue;
         if(edit || p.value!=0)return {};
-        // 2/12 for FAMISYNTH-II, 2/24 for Magical8bitPlug2. For other
-        // controls prefer their declared default. This is a trial value on
-        // an isolated receiver only, never a claim about its unit or range.
-        double v=kind=="vst3" && p.id==3 ? 2./12 : 2./24;
-        if(p.defaultValue && *p.defaultValue>0 && *p.defaultValue<=1)v=*p.defaultValue;
+        // Parameter numbers are local to a plugin. Start with its advertised
+        // default and verify alternative normalized values on disposable copies.
+        const double v=p.defaultValue && *p.defaultValue>0 && *p.defaultValue<=1 ? *p.defaultValue : 2./24;
         edit=RangeEdit{p.id,v};
     }
     return edit;
@@ -68,6 +107,26 @@ inline bool verifiedCadence(const Test &test,const Cadence &cadence) {
 
 inline bool verifiedChords(const Test &test) {
     return std::ranges::all_of(cadences,[&](const auto &c){return verifiedCadence(test,c);});
+}
+
+// Compare the same keys in the same voicing before and after retuning.
+// This measures the response to JI offsets independently of keyboard stretch.
+// Do not subtract these offsets from the displayed pitches or calibration score.
+inline std::optional<double> maximumCadenceResponseError(const Test &test) {
+    double worst=0;
+    for(const auto &cadence:cadences){
+        const auto equal=std::ranges::find(test.groups,cadence.equalGroup,&Group::name);
+        const auto just=std::ranges::find(test.groups,cadence.justGroup,&Group::name);
+        if(equal==test.groups.end() || just==test.groups.end() || equal->count!=12 || just->count!=12)return {};
+        for(std::size_t i=0;i<12;++i){
+            const auto &a=test.readings[equal->first+i],&b=test.readings[just->first+i];
+            if(a.status!=Reading::Status::Measured || b.status!=Reading::Status::Measured)return {};
+            const double error=std::abs(b.cents()-a.cents());
+            if(!std::isfinite(error))return {};
+            worst=std::max(worst,error);
+        }
+    }
+    return worst;
 }
 
 // A plugin can advertise per-note tuning and still apply the latest bend
@@ -120,10 +179,45 @@ inline bool preservesNotes(const Test &before,const Test &after) {
     return true;
 }
 
+// The last wheel can win on a shared receiver. Reversing attack order
+// must leave the relative pitches of each simultaneous chord intact.
+inline bool reverseCadences(IInstrument &plugin,const Test &test,Progress &progress) {
+    Renderer renderer(plugin,&progress.cancel);
+    for(const auto &c:cadences){
+        const auto group=std::ranges::find(test.groups,c.justGroup,&Group::name);
+        if(group==test.groups.end() || group->count!=12)return false;
+        for(std::size_t i=group->first;i<group->first+12;i+=3){
+            std::array<Reading,3> voices;
+            std::array<double,3> hz;
+            for(std::size_t j=0;j<3;++j)hz[j]=voices[j].targetHz=test.readings.at(i+j).targetHz;
+            const auto &sound=renderer.capture(hz,0,true,{},true);
+            measure(sound,voices,renderer.accepted);
+            for(const auto &v:voices)
+                if(v.status!=Reading::Status::Measured || !(std::abs(v.cents()-voices[0].cents())<=3))return false;
+        }
+    }
+    return true;
+}
+
+// Keep the three simultaneous cadence checks independent of the calibration
+// sweep. Compare absolute errors against the original project frequencies.
+inline bool verifiedKeyTrim(const Test &before,const Test &after) {
+    if(!verifiedChords(after) || before.readings.size()!=after.readings.size() ||
+       after.summary.valid<before.summary.valid || after.summary.rms+.05>=before.summary.rms ||
+       after.summary.p95>before.summary.p95+.1)return false;
+    for(std::size_t i=0;i<before.readings.size();++i){
+        const auto &a=before.readings[i], &b=after.readings[i];
+        if(a.status!=Reading::Status::Measured)continue;
+        if(b.status!=Reading::Status::Measured || std::abs(b.cents())>std::abs(a.cents())+1.5)return false;
+    }
+    return true;
+}
+
 // Use the same acceptance criteria when a changing native chunk requires
 // rechecking the current sound at Apply time.
 inline std::optional<Test> verifyPitchRepair(IInstrument &plugin,const Test &baseline,Progress &progress,
-                                             Repair repair,const BendResponse &measured,bool count=false) {
+                                             Repair repair,const BendResponse &measured,bool count=false,std::size_t completedBefore=0,
+                                             const ControlResponse *before=nullptr,ControlResponse *controls=nullptr) {
     if(!measured.matched())return {};
     if(repair==Repair::Centre && (!verifiesSmallBends(plugin,measured,progress) ||
        measured.centreLoss()!=0))return {};
@@ -133,28 +227,192 @@ inline std::optional<Test> verifyPitchRepair(IInstrument &plugin,const Test &bas
         note.measuredHz=0;
         note.modulated=false;
     }
-    run(plugin,compare,progress,count);
+    run(plugin,compare,progress,count,completedBefore);
+    if(!verifiedChords(compare) || !reverseCadences(plugin,compare,progress)){
+        plugin.stopProcessing();
+        return {};
+    }
+    if(before){
+        auto observed=probeControls(plugin,progress);
+        if(!observed.preserves(*before)){
+            plugin.stopProcessing();
+            return {};
+        }
+        if(controls)*controls=observed;
+    }
     plugin.stopProcessing();
+    if(repair==Repair::PerKey){
+        if(!verifiedKeyTrim(baseline,compare))return {};
+        return compare;
+    }
     if(!preservesNotes(baseline,compare))return {};
     if(repair==Repair::Centre && compare.summary.rms+.25>=baseline.summary.rms)return {};
-    if((repair==Repair::Vst2Channels || repair==Repair::MidiMpe || repair==Repair::Midi2 || repair==Repair::MappedVst3 ||
-        verifiedChords(baseline)) && !verifiedChords(compare))return {};
+
     return compare;
+}
+
+// Compare like-for-like measurements. Prefer a proven polyphonic route,
+// then lower RMS and tail errors. Preserve the current route on near ties.
+inline bool preferMeasuredRoute(const Test &before,const Test &after,bool matched) {
+    if(!after.summary.valid || !preservesNotes(before,after))return false;
+    const bool poly=verifiedChords(after);
+    if(!poly && verifiedChords(before))return false;
+    const auto score=[](const Summary &s) {
+        return .65*s.rms+.25*s.p95+.10*std::abs(s.worst);
+    };
+    const auto oldScore=score(before.summary),newScore=score(after.summary);
+    if(after.summary.rms>before.summary.rms+.01 || after.summary.p95>before.summary.p95+.1)return false;
+    if(!matched || (poly && !verifiedChords(before)))return newScore<=oldScore+.1;
+    return newScore+.1<oldScore;
+}
+
+inline constexpr int firstTrimKey=36,lastTrimKey=96;
+inline constexpr std::size_t trimKeyCount=lastTrimKey-firstTrimKey+1;
+
+inline double stableTrim(const Reading &a,const Reading &b) {
+    if(a.status!=Reading::Status::Measured || b.status!=Reading::Status::Measured ||
+       a.modulated || b.modulated || a.targetHz!=b.targetHz)return 0;
+    const auto x=a.cents(),y=b.cents();
+    // Ignore noisy, deliberately transposed or already centred keys.
+    if(!(std::abs(x)<=8 && std::abs(y)<=8 && std::abs(x-y)<=.6 && x*y>0))return 0;
+    return std::abs(x+y)<.2 ? 0 : -.5*(x+y);
+}
+
+// Encode only host settings with the same validation as project snapshots.
+inline std::string cacheRecord(Repair repair,const std::string &proposal) {
+    if(repair==Repair::Range || proposal.empty())return {};
+    auto empty=pluginStateWithPitchAdjustment("",{});
+    if(auto mpe=pluginMpeOutputState(proposal))empty=pluginStateWithMpeOutput(empty,*mpe);
+    return char('A'+int(repair))+pluginStateWithPitchAdjustment(empty,pluginPitchAdjustment(proposal));
+}
+
+inline std::optional<std::pair<Repair,std::string>> cachedProposal(const std::string &record,
+                                                                 const std::string &state,bool keys) {
+    if(record.empty() || record.front()<'A' || record.front()>'A'+int(Repair::NoteTuning))return {};
+    const auto repair=Repair(record.front()-'A');
+    if(repair==Repair::Range || keys!=(repair==Repair::PerKey))return {};
+    try {
+        const auto data=record.substr(1);
+        if(!pluginStateHasParameterSnapshot(data))return {};
+        auto trim=pluginPitchAdjustment(data);
+        if(trim.hasKeyTrim()!=keys)return {};
+        auto mpe=pluginMpeOutputState(data);
+        if(keys){
+            auto base=trim;
+            base.keyCents={};
+            if(base!=pluginPitchAdjustment(state) || mpe!=pluginMpeOutputState(state))return {};
+        }
+        auto candidate=mpe ? pluginStateWithMpeOutput(state,*mpe) : pluginStateWithoutMpeOutput(state);
+        return std::pair{repair,pluginStateWithPitchAdjustment(candidate,trim)};
+    }catch(const std::exception &){return {};}
+}
+
+inline Test measureKeyTrim(Calibration &cal,const Test &baseline,Progress &progress,
+                           const std::filesystem::path &worker,const std::filesystem::path &path,
+                           int preset,const std::string &state,const std::filesystem::path &root={}) {
+    cal.cacheVerified=false;
+    if(worker.empty() || cal.shared || !cal.current.matched() || cal.previous.hasKeyTrim())return {};
+    auto open=[&](const std::string &snapshot){
+        if(progress.cancel.load())throw Cancelled{};
+        auto plugin=makeRemotePlugin(worker,path,sampleRate,preset,snapshot);
+        plugin->setOfflineRender(true);
+        return plugin;
+    };
+    Test sweep;
+    sweep.beginGroup("12 EDO");
+    for(int key=firstTrimKey;key<=lastTrimKey;++key)
+        sweep.add(std::to_string(key),440*std::exp2((key-69)/12.));
+    const PitchCache cache(root,path,preset,state,baseline,true,progress);
+    if(auto hit=cachedProposal(cache.read(),state,true)){
+        try {
+            auto plugin=open(hit->second);
+            auto trim=pluginPitchAdjustment(hit->second);
+            if(!plugin->usesSharedMidiPitchBend() && !plugin->usesGlobalPitchBendOnly()){
+                auto tuned=sweep;
+                run(*plugin,tuned,progress);
+                bool good=true;
+                for(std::size_t i=0;i<trimKeyCount;++i){
+                    const auto c=trim.keyCents[firstTrimKey+i];
+                    const auto &r=tuned.readings[i];
+                    if(c && (r.status!=Reading::Status::Measured || r.modulated || !(std::abs(r.cents())<std::abs(c))))good=false;
+                }
+                if(good){
+                    const auto response=probeResponse(*plugin,progress);
+                    if(auto verified=verifyPitchRepair(*plugin,baseline,progress,Repair::PerKey,response,true,
+                            3*trimKeyCount,&cal.controls,&cal.verifiedControls)){
+                        cal.proposal=std::move(hit->second);
+                        cal.proposed=trim;
+                        cal.repair=Repair::PerKey;
+                        cal.verified=response;
+                        cal.cacheVerified=true;
+                        return std::move(*verified);
+                    }
+                }
+            }
+        }catch(const Cancelled &){throw;}
+         catch(const std::exception &){/* Fall through to full calibration. */}
+    }
+    auto repeat=sweep;
+    auto trim=cal.previous;
+    {
+        auto source=open(state);
+        cal.shared=source->usesSharedMidiPitchBend() || source->usesGlobalPitchBendOnly();
+        if(cal.shared)return {};
+        run(*source,sweep,progress);
+        // Reverse the second sweep to detect drift and history dependence.
+        std::ranges::reverse(repeat.readings);
+        run(*source,repeat,progress,true,trimKeyCount);
+        source->stopProcessing();
+    }
+    for(std::size_t i=0;i<trimKeyCount;++i)
+        trim.keyCents[firstTrimKey+i]=stableTrim(sweep.readings[i],repeat.readings[trimKeyCount-1-i]);
+    if(!trim.hasKeyTrim())return {};
+    // Confirm each proposed key through the actual adapter before testing
+    // the whole table on fresh chords. Do not extrapolate into other keys.
+    {
+        auto check=open(pluginStateWithPitchAdjustment(state,trim));
+        auto tuned=sweep;
+        run(*check,tuned,progress,true,2*trimKeyCount);
+        check->stopProcessing();
+        for(std::size_t i=0;i<trimKeyCount;++i){
+            auto &c=trim.keyCents[firstTrimKey+i];
+            const auto &r=tuned.readings[i];
+            if(r.status!=Reading::Status::Measured || r.modulated || !(std::abs(r.cents())<std::abs(c)))c=0;
+        }
+    }
+    if(!trim.hasKeyTrim())return {};
+    auto candidate=pluginStateWithPitchAdjustment(state,trim);
+    auto plugin=open(candidate);
+    const auto response=probeResponse(*plugin,progress);
+    auto verified=verifyPitchRepair(*plugin,baseline,progress,Repair::PerKey,response,true,3*trimKeyCount,&cal.controls,&cal.verifiedControls);
+    if(!verified)return {};
+    cal.proposal=std::move(candidate);
+    cal.proposed=trim;
+    cal.repair=Repair::PerKey;
+    cal.verified=response;
+    if(!progress.cancel.load())cache.write(cacheRecord(cal.repair,cal.proposal));
+    return std::move(*verified);
 }
 
 // Test copies use the same factories and project snapshots as offline export.
 // No active editor, live receiver, project note or MIDI exporter is mutated.
 inline void findPitchRepair(Calibration &result,const Test &baseline,Progress &progress,
                             const std::filesystem::path &worker,const std::filesystem::path &path,
-                            int index,const std::string &state,std::optional<RangeEdit> range) {
+                            int index,const std::string &state,std::optional<RangeEdit> range,
+                            const std::filesystem::path &root={}) {
     using Kind=ResponseKind;
     const auto kind=pluginFileKind(path);
     const auto response=result.current.kind;
     result.collapsed=collapsedChordBends(baseline);
     if(worker.empty() || response==Kind::Inconclusive)return;
-    const bool tryIndependent=result.collapsed || (result.shared && !verifiedChords(baseline));
+    const bool tryIndependent=result.collapsed || result.orderSensitive ||
+        (result.shared && (!verifiedChords(baseline) || !result.current.matched()));
     const double loss=result.current.centreLoss();
-    if(response==Kind::Matched && !tryIndependent && !loss)return;
+    const bool needsRepair=response!=Kind::Matched || tryIndependent || loss>0;
+    // Keep the established route if both attack orders and relative pitch
+    // shifts work. A piano's native stretch is handled by the optional sweep.
+    if(!needsRepair && verifiedChords(baseline) &&
+       (baseline.summary.p95<=.25 || maximumCadenceResponseError(baseline).value_or(1.)<.1))return;
     const auto trial=[&](Repair repair,std::string candidate) {
         try {
             // At most one measured refinement per route. A plugin can ignore
@@ -170,7 +428,8 @@ inline void findPitchRepair(Calibration &result,const Test &baseline,Progress &p
                 }
                 const auto measured=probeResponse(*plugin,progress);
                 if(!centresPreserved(result.current,measured))return false;
-                if(step==0 && repair!=Repair::Scale && repair!=Repair::Midi2 && measured.kind==Kind::Scaled) {
+                if(step==0 && repair!=Repair::Scale && repair!=Repair::Midi2 && repair!=Repair::Pitch79 &&
+                   repair!=Repair::Mts && measured.kind==Kind::Scaled) {
                     auto trim=pluginPitchAdjustment(candidate);
                     trim.up=measured.up;
                     trim.down=measured.down;
@@ -178,10 +437,14 @@ inline void findPitchRepair(Calibration &result,const Test &baseline,Progress &p
                     plugin->stopProcessing();
                     continue;
                 }
-                auto comparison=verifyPitchRepair(*plugin,baseline,progress,repair,measured);
-                if(!comparison)return false;
+                ControlResponse controls;
+                auto comparison=verifyPitchRepair(*plugin,baseline,progress,repair,measured,false,0,
+                                                  &result.controls,&controls);
+                if(!comparison || !preferMeasuredRoute(result.comparison ? *result.comparison : baseline,
+                                                        *comparison,result.comparison || (result.current.matched() && !result.orderSensitive)))return false;
                 result.proposed=pluginPitchAdjustment(candidate);
                 result.verified=measured;
+                result.verifiedControls=controls;
                 result.repair=repair;
                 result.proposal=std::move(candidate);
                 result.comparison=std::move(comparison);
@@ -194,43 +457,80 @@ inline void findPitchRepair(Calibration &result,const Test &baseline,Progress &p
         }
         return false;
     };
-    if(response==Kind::Matched && loss>0 && !result.previous.centreLossCents && !result.previous.clapMidi2) {
+    const PitchCache cache(root,path,index,state,baseline,false,progress);
+    if(auto hit=cachedProposal(cache.read(),state,false);hit && trial(hit->first,std::move(hit->second))){
+        result.cacheVerified=true;
+        return;
+    }
+    if(response==Kind::Matched && loss>0 && !result.previous.centreLossCents && !result.previous.clapMidi2 && !result.previous.mts) {
         auto trim=result.previous;
         trim.centreLossCents=loss;
         trial(Repair::Centre,pluginStateWithPitchAdjustment(state,trim));
     }
-    if(response==Kind::Matched && !tryIndependent)return;
     if(kind=="vst2" && result.shared && tryIndependent && !pluginMpeOutputState(state)) {
         PluginPitchAdjustment route;
         route.originalMpe=MpeOutputConfig{};
         const auto channels=pluginStateWithMpeOutput(state,{false,15,2,true});
-        if(trial(Repair::Vst2Channels,pluginStateWithPitchAdjustment(channels,route)))return;
+        if(!trial(Repair::Vst2Channels,pluginStateWithPitchAdjustment(channels,route))){
+            route.reverseBendOrder=true;
+            trial(Repair::Vst2Channels,pluginStateWithPitchAdjustment(channels,route));
+        }
     }
     if(response==Kind::Scaled) {
         auto trim=result.previous;
         trim.up*=result.current.up;
         trim.down*=result.current.down;
-        if(trim.valid() && trial(Repair::Scale,pluginStateWithPitchAdjustment(state,trim)) &&
-           (!tryIndependent || verifiedChords(*result.comparison)))return;
+        if(trim.valid())trial(Repair::Scale,pluginStateWithPitchAdjustment(state,trim));
     }
-    if(range && response==Kind::Unresponsive &&
-       trial(Repair::Range,pluginStateWithBendRange(state,range->id,range->target)))return;
+    if(needsRepair && !result.previous.mts && !result.previous.clapMidi2 && !result.previous.mappedVst3){
+        auto route=result.previous;
+        if(kind=="vst3"){
+            route.preferNoteTuning=!route.preferNoteTuning;
+            trial(Repair::NoteTuning,pluginStateWithPitchAdjustment(state,route));
+        }else if((kind=="vst2" || kind=="clap") && !result.shared){
+            route.reverseBendOrder=!route.reverseBendOrder;
+            trial(Repair::BendOrder,pluginStateWithPitchAdjustment(state,route));
+        }
+    }
+    if(range && response==Kind::Unresponsive && !result.comparison){
+        const std::array values{range->target,2./24,2./12,2./48};
+        for(auto it=values.begin();it!=values.end();++it){
+            if(std::find(values.begin(),it,*it)!=it)continue;
+            if(trial(Repair::Range,pluginStateWithBendRange(state,range->id,*it)))break;
+        }
+    }
+    const auto plain=pluginStateWithoutMpeOutput(state);
     if(kind=="clap") {
         auto config=pluginMpeOutputState(state).value_or(MpeOutputConfig{});
         PluginPitchAdjustment route;
         route.originalMpe=result.previous.originalMpe.value_or(config);
         config.useMidiMpe=!config.useMidiMpe;
         const auto alternate=pluginStateWithMpeOutput(state,config);
-        if(trial(Repair::MidiMpe,pluginStateWithPitchAdjustment(alternate,route)))return;
+        if(needsRepair && !trial(Repair::MidiMpe,pluginStateWithPitchAdjustment(alternate,route)) && config.useMidiMpe){
+            auto reordered=route;
+            reordered.reverseBendOrder=true;
+            trial(Repair::MidiMpe,pluginStateWithPitchAdjustment(alternate,reordered));
+        }
         // The receiver rejects this snapshot before processing any event
         // unless the selected input explicitly accepts the MIDI 2.0 dialect.
-        if(!result.previous.clapMidi2) {
-            const auto plain=pluginStateWithoutMpeOutput(state);
-            route.clapMidi2=true;
+        route.clapMidi2=true;
+        if(!result.previous.clapMidi2 || result.previous.pitch79)
             trial(Repair::Midi2,pluginStateWithPitchAdjustment(plain,route));
-        }
+        route.pitch79=true;
+        if(!result.previous.pitch79)
+            trial(Repair::Pitch79,pluginStateWithPitchAdjustment(plain,route));
     } else if(kind=="vst3" && !result.previous.mappedVst3) {
-        trial(Repair::MappedVst3,pluginStateWithPitchAdjustment(state,{1,1,true}));
+        trial(Repair::MappedVst3,pluginStateWithPitchAdjustment(plain,{1,1,true}));
     }
+    if(!result.previous.mts && (kind=="clap" || kind=="vst2" || kind=="vst3")){
+        PluginPitchAdjustment route;
+        route.mts=true;
+        route.originalMpe=result.previous.originalMpe ? result.previous.originalMpe : pluginMpeOutputState(state);
+        trial(Repair::Mts,pluginStateWithPitchAdjustment(plain,route));
+    }
+    // An old adjustment may itself be the reason the current patch is off.
+    if(result.previous!=PluginPitchAdjustment{})
+        trial(Repair::None,pluginStateWithoutPitchAdjustment(state));
+    if(result.comparison && !progress.cancel.load())cache.write(cacheRecord(result.repair,result.proposal));
 }
 } // namespace cw::pitchTest

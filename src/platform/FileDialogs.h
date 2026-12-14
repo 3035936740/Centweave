@@ -10,7 +10,7 @@ enum class FileDialogKind {
     AdditivePresetOpen, AdditivePresetSave, CustomScaleOpen, CustomScaleSave, ProjectOpen, ProjectSave, ExportFile, SpectralWav, SysExSave, Folder,
     InstrumentKeyLabelsOpen, InstrumentKeyLabelsSave, PresetOpen, PresetSave,
     ScaleAppearanceOpen, ScaleAppearanceSave,
-    ExportWav, ExportFlac, ExportOgg, ExportMp3, ExportM4a, ExportMidi, WorkspaceExtension, AudioClip,
+    ExportWav, ExportFlac, ExportOgg, ExportMp3, ExportM4a, ExportMidi, ExportMidi2, WorkspaceExtension, AudioClip,
     OpenScoreMidi, OpenScoreBackdrop, ExportScoreVideo, KeyboardLayoutOpen, KeyboardLayoutSave,
     ExtensionPresetOpen, ExtensionPresetSave
 };

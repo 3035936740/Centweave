@@ -2,6 +2,7 @@
 #include "plugins/PluginHost.h"
 #include "plugins/PluginPitchAdjustment.h"
 #include "plugins/ClapMidiPitch.h"
+#include "core/MidiTuning.h"
 #include "plugins/Vst2Mpe.h"
 #include "platform/Process.h"
 #include "VstDefinitions.h"
@@ -92,6 +93,20 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
     std::unordered_map<std::uint64_t,Voice> voices_;
     std::array<VstMidiEvent,VstEvents::MAX_EVENTS> midi_{};
     VstEvents events_{};
+    // VST reads both pointers during effProcessEvents, after noteOn returns.
+    std::array<VstMidiSysexEvent,VstEvents::MAX_EVENTS> tuningEvents_{};
+    std::array<mts::Message,VstEvents::MAX_EVENTS> tuningData_{};
+    bool tuneKey(unsigned key,double pitch) {
+        const auto value=mts::pitchValue(pitch);
+        if(!value || !availableEvents())return false;
+        auto &data=tuningData_[events_.numEvents];
+        data=mts::tune(key,*value);
+        auto &event=tuningEvents_[events_.numEvents];
+        event={};event.type=kVstSysExType;event.byteSize=sizeof(event);
+        event.dumpBytes=int(data.size());event.sysexDump=reinterpret_cast<const std::byte *>(data.data());
+        events_.events[events_.numEvents++]=&event;
+        return true;
+    }
     std::array<std::array<float,blockSize>,maxPorts> input_{},output_{};
     std::array<std::array<float,blockSize*2>,maxPorts/2> rendered_{};
     std::array<float *,maxPorts> inputPointers_{},outputPointers_{};
@@ -392,6 +407,7 @@ public:
     }
     ~LegacyInstrument() override {hideEditor();close();}
     const char *pitchSupport() const override {
+        if(pitchAdjustment_.mts)return "MIDI Tuning Standard (single-note tuning)";
         return perChannelPitch_?"VST2 pitch bend per MIDI channel"
                                :"VST2 shared MIDI pitch bend (±2 semitones)";
     }
@@ -464,6 +480,8 @@ public:
         return {data,data+size};
     }
     void loadState(const std::vector<std::uint8_t> &state) override{
+        if(pitchAdjustment_.clapMidi2 || (pitchAdjustment_.mts && perChannelPitch_ && !optionalChannelPitch_))
+            throw std::runtime_error("Incompatible VST2 tuning route");
         if(state.empty())return;
         std::lock_guard lock(sdk_);
         if(state.size()>maxChunk || !(effect_->flags & effFlagsProgramChunks))throw std::runtime_error("Invalid VST2 state");
@@ -493,7 +511,7 @@ public:
     }
     std::uint32_t midiNoteChannelMask() const override{return perChannelPitch_?0:0xffff;}
     bool supportsLivePitch() const override{return true;}
-    bool usesSharedMidiPitchBend() const override{return !perChannelPitch_;}
+    bool usesSharedMidiPitchBend() const override{return !pitchAdjustment_.mts && !perChannelPitch_;}
     bool supportsMpeMasterPitch() const override{return perChannelPitch_;}
     bool reservesMpeDamperMembers() const override{return perChannelPitch_;}
     bool reservesMpeSostenutoMembers() const override{return perChannelPitch_;}
@@ -502,6 +520,7 @@ public:
         return optionalChannelPitch_?std::optional(MpeOutputConfig{}):std::nullopt;
     }
     bool configureMpeOutput(MpeOutputConfig config) override {
+        if(pitchAdjustment_.mts && config.useMidiMpe)return false;
         if(optionalChannelPitch_){
             // This is channel allocation only. Do not send a zone setup or
             // assume a plugin responds to RPN. Measure its actual wheel gain.
@@ -532,15 +551,25 @@ public:
     bool noteOnMidiChannel(std::uint64_t id,double hz,double velocity,unsigned channel) override{
         if(!id || voices_.contains(id) || channel>=16 || !(hz>0 && hz<rate_/2.) ||
            !(velocity>0 && velocity<=1) || availableEvents()<2)return false;
-        const auto pitch=midiPitch(hz);
-        if(perChannelPitch_){
+        auto pitch=midiPitch(hz);
+        if(pitchAdjustment_.mts){
+            if(perChannelPitch_ || !mts::pitchValue(pitch))return false;
+            std::array<bool,128> used{};
+            for(const auto &entry:voices_)used[entry.second.key]=true;
+            const int key=mts::availableKey(std::min(int(std::round(pitch)),127),used);
+            if(key<0 || !tuneKey(key,pitch+pitchAdjustment_.keyOffset(key)))return false;
+            queue(0x90|channel,unsigned(key),unsigned(std::max(1l,std::lround(velocity*127))));
+            voices_.emplace(id,Voice{channel,unsigned(key),pitch,8192});
+        }else if(perChannelPitch_){
             const auto key=pitchZone_.keyForPitch(pitch);
             if(!key)return false;
             const auto member=pitchMembers_.acquire(pitchZone_,activeMembers()|pedalMembers_.reserved);
             if(!member)return false;
+            pitch+=pitchAdjustment_.keyOffset(*key);
             const auto wheel=channelWheel(pitch,unsigned(*key));
-            queueWheel(*member,wheel);
+            if(!pitchAdjustment_.reverseBendOrder)queueWheel(*member,wheel);
             queue(0x90|*member,unsigned(*key),unsigned(std::max(1l,std::lround(velocity*127))));
+            if(pitchAdjustment_.reverseBendOrder)queueWheel(*member,wheel);
             voices_.emplace(id,Voice{*member,unsigned(*key),pitch,wheel});
             if(serumMpe_)serumVelocity_.noteOn(*member,velocity);
         }else{
@@ -563,8 +592,10 @@ public:
         const auto it=voices_.find(id);
         if(it==voices_.end())return;
         auto &voice=it->second;
-        voice.pitch=midiPitch(hz);
-        if(pianoteqPitch_)return;
+        const auto pitch=midiPitch(hz)+(perChannelPitch_ || pitchAdjustment_.mts ? pitchAdjustment_.keyOffset(voice.key) : 0.);
+        if(pitchAdjustment_.mts && !tuneKey(voice.key,pitch))return;
+        voice.pitch=pitch;
+        if(pitchAdjustment_.mts || pianoteqPitch_)return;
         if(perChannelPitch_)retuneMember(voice);
         else if(const auto wheel=sharedPitch_.retune(voice.channel,voice.key,voice.pitch);
                 wheel && sharedPitch_.needsBend(voice.channel,*wheel) && queueWheel(voice.channel,unsigned(*wheel)))
@@ -573,7 +604,7 @@ public:
     void noteOff(std::uint64_t id) override{
         if(const auto it=voices_.find(id);it!=voices_.end() && queue(0x80|it->second.channel,it->second.key)){
             if(perChannelPitch_)pedalMembers_.release(it->second.channel);
-            else sharedPitch_.noteOff(it->second.channel,it->second.key);
+            else if(!pitchAdjustment_.mts)sharedPitch_.noteOff(it->second.channel,it->second.key);
             voices_.erase(it);
         }
     }

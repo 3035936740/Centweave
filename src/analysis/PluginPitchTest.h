@@ -67,6 +67,43 @@ class Renderer {
         capture_.sampleRate = sampleRate;
         capture_.stereo.resize(65536*2);
     }
+    // A/B measurements on a disposable receiver only. An accepted event
+    // alone says nothing about how the patch actually uses the controller.
+    struct Levels {double left=0,right=0;};
+    std::optional<Levels> controlLevels(double hz,double velocity,unsigned cc=0,unsigned value=0) {
+        instrument_.silence();
+        skip(16);
+        instrument_.setTransport(120,frame_/24000.,4,4,true,false,0,0);
+        const auto zone=instrument_.mpeOutputConfiguration();
+        const unsigned channel=zone ? zone->manager() : 0;
+        if(cc && !instrument_.sendMidiCC({channel,cc,value}))return {};
+        skip(1);
+        const auto id=id_++;
+        const auto restore=[&]{
+            if(cc)instrument_.sendMidiCC({channel,cc,cc==64 ? 0u : cc==10 ? 64u : 127u});
+            skip(2);
+        };
+        if(!instrument_.noteOn(id,hz,velocity)){
+            restore();
+            return {};
+        }
+        skip(settleBlocks_);
+        if(cc==64){
+            instrument_.noteOff(id);
+            skip(48);
+        }
+        Levels energy;
+        for(int i=0;i<36;++i){
+            block(scratch_.data());
+            for(std::size_t n=0;n<scratch_.size();n+=2){
+                energy.left+=double(scratch_[n])*scratch_[n];
+                energy.right+=double(scratch_[n+1])*scratch_[n+1];
+            }
+        }
+        if(cc!=64)instrument_.noteOff(id);
+        restore();
+        return energy;
+    }
     std::array<bool,3> accepted{};
     const SampleAsset &capture(std::span<const double> notes, unsigned inputChannel=0, bool reverse=false,
                                std::span<const double> held={}, bool resetBetween=false) {
@@ -235,7 +272,7 @@ inline Test makeTest(double referenceHz, const TuningScale &scale, int divisions
 // fundamental. Only accept an observed carrier flanked by two matching
 // mirror pairs. Neither the centre nor the spacing comes from the target.
 inline const SpectralPeak *modulationCentre(std::span<const SpectralPeak> peaks, const SpectralPeak &best,
-                                            double binHz) {
+                                            double binHz,double *sidebandCentre=nullptr) {
     const auto findPeak=[&](double hz,double tolerance) -> const SpectralPeak * {
         auto it=std::ranges::lower_bound(peaks,hz,{},&SpectralPeak::hz);
         if(it!=peaks.begin() && (it==peaks.end() || hz-(it-1)->hz < it->hz-hz))--it;
@@ -261,6 +298,7 @@ inline const SpectralPeak *modulationCentre(std::span<const SpectralPeak> peaks,
             if (&best!=&carrier && &best!=&left && &best!=right && &best!=outerLeft && &best!=outerRight) continue;
             if (centre && centre!=&carrier) return nullptr;
             centre=&carrier;
+            if(sidebandCentre)*sidebandCentre=midpoint;
         }
     }
     return centre;
@@ -300,9 +338,10 @@ inline std::optional<FramePitch> fundamental(const std::vector<SpectralPeak> &pe
     // fundamental. Never use a weaker neighbour just because it is in tune.
     for (const auto &peak : peaks) {
         if (&peak==best || peak.db<best->db-6 || std::abs(1200*std::log2(peak.hz/best->hz))>=110) continue;
-        const auto *centre=modulationCentre(peaks,*best,binHz);
+        double midpoint=0;
+        const auto *centre=modulationCentre(peaks,*best,binHz,&midpoint);
         if (!centre || (chord && std::abs(1200*std::log2(centre->hz/target))>140)) return {};
-        return FramePitch{centre->hz,true};
+        return FramePitch{chord ? midpoint : centre->hz,true};
     }
     return FramePitch{best->hz,false};
 }
@@ -351,13 +390,13 @@ inline void measure(const SampleAsset &audio, std::span<Reading> voices, std::ar
         auto &r=voices[i];
         if (!accepted[i]) {r.status=Reading::Status::Rejected;continue;}
         std::vector<double> estimates;
-        bool modulated=false;
+        std::size_t mirrored=0;
         for (std::size_t k=0;k<spectrum.framePeaks.size();++k) {
             const auto pitch=fundamental(spectrum.framePeaks[k],spectrum.frameHarmonics[k],r.targetHz,
                                          voices.size()>1,double(audio.sampleRate)/settings.fftSize);
             if (!pitch) continue;
             estimates.push_back(pitch->hz);
-            modulated|=pitch->modulated;
+            if(pitch->modulated)++mirrored;
         }
         if (estimates.empty()) continue;
         std::ranges::sort(estimates);
@@ -366,10 +405,26 @@ inline void measure(const SampleAsset &audio, std::span<Reading> voices, std::ar
             continue;
         }
         const auto coarse=estimates.size()==3 ? estimates[1] : std::sqrt(estimates[0]*estimates[1]);
-        const auto refined=refineFrequency(audio,coarse,settings);
+        auto refined=refineFrequency(audio,coarse,settings);
+        if(voices.size()>1){
+            // Growing vibrato can reverse carrier phase. Require both mirror
+            // pairs in multiple frames and a stable, independently fitted centre.
+            if(mirrored>=2 && mirrored==estimates.size() &&
+               estimates.back()-estimates.front()<=.3*audio.sampleRate/settings.fftSize){
+                refined=coarse;
+            }else if(!refined && !mirrored && estimates.size()==3){
+                // Resolve phase before a decaying piano partial beats through
+                // a null. Keep the original long-window frequency constraint.
+                auto shortWindow=settings;
+                shortWindow.fftSize=16384;
+                shortWindow.hop=4096;
+                const auto retry=refineFrequency(audio,coarse,shortWindow);
+                if(retry && std::abs(*retry-coarse)<=.5*audio.sampleRate/settings.fftSize)refined=retry;
+            }
+        }
         if (!refined) {r.status=Reading::Status::Unstable;continue;}
         r.measuredHz=*refined;
-        r.modulated=modulated;
+        r.modulated=mirrored!=0;
         r.status=Reading::Status::Measured;
     }
 }
@@ -377,7 +432,7 @@ struct Progress {
     std::atomic<bool> cancel{false};
     std::atomic<std::size_t> completed{0};
 };
-inline void run(IInstrument &instrument, Test &test, Progress &progress, bool count=true) {
+inline void run(IInstrument &instrument, Test &test, Progress &progress, bool count=true, std::size_t completedBefore=0) {
     Renderer renderer(instrument,&progress.cancel);
     for (const auto &attack : test.attacks) {
         if (progress.cancel.load()) throw Cancelled{};
@@ -394,7 +449,7 @@ inline void run(IInstrument &instrument, Test &test, Progress &progress, bool co
         } else {
             for (auto &voice:voices) voice.status=Reading::Status::OutOfRange;
         }
-        if(count) progress.completed.store(attack.first+attack.count,std::memory_order_relaxed);
+        if(count) progress.completed.store(completedBefore+attack.first+attack.count,std::memory_order_relaxed);
     }
     test.finish();
 }

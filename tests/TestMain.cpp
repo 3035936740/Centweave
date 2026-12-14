@@ -2981,6 +2981,51 @@ int main(int argc, char **argv) {
         render();
         near(hz(4),0,0,"MIDI 2.0 stuck note");
     });
+    test("CLAP MTS and Pitch 7.9 preserve independent attacks and held pitch", [&] {
+        const auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
+        auto seed=makeClap(path,48000,0);
+        auto module=GetModuleHandleW(path.c_str());
+        auto control=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(module,"cw_test_render"));
+        auto hz=reinterpret_cast<double (*)(unsigned)>(GetProcAddress(module,"cw_test_mpe"));
+        check(control && hz,"Missing CLAP observers");
+        struct Reset{unsigned (*f)(unsigned);~Reset(){f(0);}}reset{control};
+        for(bool mtsMode:{false,true}){
+            PluginPitchAdjustment route;
+            route.mts=mtsMode;route.pitch79=route.clapMidi2=!mtsMode;
+            const auto state=pluginStateWithPitchAdjustment(capturePluginState(*seed),route);
+            control(mtsMode?512:16777216);
+            auto plugin=makeClap(path,48000,0);
+            restorePluginState(*plugin,state);
+            check(pluginPitchAdjustment(capturePluginState(*plugin))==route,"Tuning route lost");
+            const auto render=[&]{
+                std::array<float,512> audio{};
+                plugin->render(audio.data(),256);
+                check(!plugin->takeProcessingError(),"Invalid tuning event");
+            };
+            check(plugin->noteOnMidiChannel(1,standardHz(69.25),.8,4) &&
+                  plugin->noteOnMidiChannel(2,standardHz(68.75),.8,4),"Overlap rejected");
+            render();
+            near(hz(4),standardHz(68.75),.00001,"Second attack mistuned");
+            plugin->setPitch(1,660);
+            plugin->setPitch(2,440*11./9);
+            render();
+            near(hz(4),440*11./9,.002,"Held pitch incorrect");
+            plugin->noteOff(2);render();
+            near(hz(4),660,.002,"Overlap retuned other note");
+            plugin->noteOff(1);render();
+            near(hz(4),0,0,"Stuck note");
+            pitchTest::Progress progress;
+            const auto measured=pitchTest::probeResponse(*plugin,progress);
+            check(measured.matched(),"Receiver did not play both onset and sustained pitch");
+            auto report=pitchTest::makeTest(440,TuningScale{},12);
+            pitchTest::run(*plugin,report,progress);
+            check(pitchTest::verifiedChords(report) && report.summary.rms<.2,
+                  "Rendered CLAP microtonal cadences failed verification");
+            std::cout<<(mtsMode?"MTS":"Pitch 7.9")<<" measured "<<report.summary.valid
+                     <<" RMS "<<report.summary.rms<<" cents"<<std::endl;
+            plugin->stopProcessing();
+        }
+    });
     test("Serum velocity follows the sounding chord without scaling modulated patches", [&] {
         SerumVelocityGain gain;
         auto level=[&](unsigned members,bool unmodulated,int frames=64){

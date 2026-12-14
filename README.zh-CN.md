@@ -65,6 +65,10 @@
 
 使用 Magical 8bit Plug 2 或 RasterTone VST3 0.1.23 时，Centweave 会把需要独立调音的音符分到不同 MIDI 通道。Magical 的 **Bend Range** 需大于零。如果 CLAP 音源只接收普通 MIDI，请把插件的向上和向下弯音范围都设为 2 个半音。偏移相同的音符可以合奏。和弦里需要不同弯音时，请使用音源的逐音调音或 MIDI-MPE 模式。
 
+### 专门插件处理
+
+[自动音准适配、控制器测试与插件兼容清单](docs/plugin-compatibility/README.md)列出了各插件的版本、格式、平台、CPU 架构和处理方式。
+
 ### 预设音色库
 
 从**添加 → 预设音色库**加载 MIT 授权的 MuseScore General（272 个旋律预设、37 个打击乐预设）或 CC0 授权的 FreePats Upright Piano KW。在 SoundFont 通道设置中可按名称选音色，展开**声音参数**可以调整包络、颤音、滤波、混响和合唱。参数按轨道保存。MuseScore General 约占 206 MiB，首次构建缺少文件时会从锁定来源获取。[作者与许可](THIRD_PARTY_NOTICES.md)

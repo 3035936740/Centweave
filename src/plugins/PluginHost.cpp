@@ -108,6 +108,15 @@ PluginPitchAdjustment snapshotPitchAdjustment(const nlohmann::json &saved) {
            !(value.originalMpe=MpeOutputConfig::unpack(route->get<std::uint32_t>())))
             throw std::runtime_error("Invalid original MPE output configuration");
     }
+    if(const auto keys=field->find("keyCents");keys!=field->end()){
+        if(!keys->is_array() || keys->size()!=value.keyCents.size())
+            throw std::runtime_error("Invalid per-key pitch table");
+        keys->get_to(value.keyCents);
+    }
+    value.reverseBendOrder=field->value("reverseBendOrder",false);
+    value.preferNoteTuning=field->value("preferNoteTuning",false);
+    value.pitch79=field->value("pitch79",false);
+    value.mts=field->value("mts",false);
     value.centreLossCents=field->value("centreLossCents",0.);
     if (!value.valid()) throw std::runtime_error("Invalid plugin pitch adjustment");
     return value;
@@ -118,6 +127,11 @@ void setSnapshotPitchAdjustment(nlohmann::json &saved,PluginPitchAdjustment valu
     else {
         auto &field=saved["pitchAdjustment"];
         field={{"up",value.up},{"down",value.down},{"mappedVst3",value.mappedVst3}};
+        if(value.hasKeyTrim())field["keyCents"]=value.keyCents;
+        if(value.reverseBendOrder)field["reverseBendOrder"]=true;
+        if(value.preferNoteTuning)field["preferNoteTuning"]=true;
+        if(value.mts)field["mts"]=true;
+        if(value.pitch79)field["pitch79"]=true;
         if(value.clapMidi2)field["clapMidi2"]=true;
         if(value.originalMpe)field["originalMpe"]=value.originalMpe->packed();
         if(value.centreLossCents)field["centreLossCents"]=value.centreLossCents;

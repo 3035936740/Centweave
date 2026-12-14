@@ -6,10 +6,62 @@
 #include "instruments/BuiltinFactory.h"
 
 static void pluginPitchTests() {
+    test("Pitch cache separates binaries patches and tuning targets", [] {
+        using namespace pitchTest;
+        const auto dir=std::filesystem::temp_directory_path()/("cw-cal-"+newId());
+        std::filesystem::create_directories(dir);
+        const auto path=dir/"synth.dll";
+        std::ofstream(path,std::ios::binary)<<"build1";
+        const auto time=std::filesystem::last_write_time(path);
+        const std::string state=R"(cwv-plugin-state:{"native":"abcdeffe","parameters":[{"id":7,"value":0.5}],"version":1})";
+        auto test=makeTest(440,TuningScale{},12);
+        Progress progress;
+        PluginPitchAdjustment trim;
+        trim.keyCents[69]=-.34;
+        auto proposal=pluginStateWithPitchAdjustment(state,trim);
+        auto record=cacheRecord(Repair::PerKey,proposal);
+        check(record.find("abcdeffe")==std::string::npos && record.find("\"id\":7")==std::string::npos,"Patch leaked into cache");
+        auto restored=cachedProposal(record,state,true);
+        check(restored && restored->second==proposal && !cachedProposal(record,state,false),"Key trim round trip");
+        check(cacheRecord(Repair::Range,proposal).empty(),"Plugin parameter edits must never be cached");
+        auto route=pluginStateWithMpeOutput(state,{false,15,2,true});
+        auto channels=cachedProposal(cacheRecord(Repair::Vst2Channels,route),state,false);
+        check(channels && channels->second==route,"Lost MPE settings");
+#ifdef _WIN32
+        const PitchCache entry(dir,path,0,state,test,true,progress);
+        entry.write(record);
+        auto lookup=[&](const std::string &patch,int slot=0,bool keys=true){
+            return PitchCache(dir,path,slot,patch,test,keys,progress).read();
+        };
+        check(lookup(state)==record,"Independent session failed to read exact match");
+        auto patch=state;
+        patch[patch.find("abcdeffe")]='1';
+        check(lookup(patch).empty(),"Reused a different native state");
+        patch=state;
+        patch[patch.find("0.5")+2]='6';
+        check(lookup(patch).empty() && lookup(state,1).empty() && lookup(state,0,false).empty(),"Wrong parameter, preset or purpose");
+        test.readings.front().targetHz+=.1;
+        check(lookup(state).empty(),"Reused a different tuning");
+        test=makeTest(440,TuningScale{},12);
+        std::ofstream(path,std::ios::binary)<<"build2";
+        std::filesystem::last_write_time(path,time);
+        check(lookup(state).empty(),"Different build with same file size and timestamp");
+        for(auto &file:std::filesystem::directory_iterator(dir/"pitch-v1"))
+            std::ofstream(file.path(),std::ios::app)<<"!";
+        check(entry.read().empty(),"Corrupt calibration accepted");
+        entry.write(record);
+        check(entry.read()==record,"Failed to replace corrupt cache");
+#endif
+        std::filesystem::remove_all(dir);
+    });
     test("MIDI 2.0 UMP pitch boundaries and control scaling", [] {
         using namespace clapMidi2;
         check(!pitchValue(NAN) && !pitchValue(INFINITY) && !pitchValue(-.1) && !pitchValue(128),"Invalid MIDI 2.0 pitch");
         check(pitchValue(0)==0u && pitchValue(127.999999999)==UINT32_MAX,"Pitch overflow at end of MIDI range");
+        check(!pitch79(-.1) && !pitch79(NAN) && !pitch79(128) && pitch79(127.9999)==65535,"Pitch 7.9 bounds");
+        const auto attack=note79(4,68,.5,*pitch79(69.5));
+        check(attack.first==0x40944403 && attack.second==0x80008b00,"Note On attribute 3 encoding");
+        check(!bend(0,64,49,48) && bend(0,64,-24,48)->second==0x40000000,"Relative 32-bit bend");
         const auto p=pitch(15,69,pitchValue(69.5).value());
         check(p.first==0x400f4503 && p.second==0x8b000000,"Wrong MIDI 2.0 PNCC #3 or 7.25 format");
         check(note(0,60,.5,true).second==0x80000000 && note(0,60,1,true).second==0xffff0000,"Velocity packing");
@@ -19,6 +71,27 @@ static void pluginPitchTests() {
         check(program(3,41).first==0x40c30000 && program(3,41).second==0x29000000,"Program encoding");
         check(!PluginPitchAdjustment{2,1,false,true}.valid() && !PluginPitchAdjustment{1,1,true,true}.valid(),
               "MIDI 2.0 mixed with a wheel correction");
+    });
+    test("Pitch transport selection ranks measured accuracy without sacrificing coverage", [] {
+        const auto measured=[](double delta){
+            auto t=pitchTest::makeTest(440,TuningScale{},12);
+            for(auto &r:t.readings){
+                r.status=pitchTest::Reading::Status::Measured;
+                const double midi=69+12*std::log2(r.targetHz/440.);
+                r.measuredHz=r.targetHz*std::exp2(std::abs(midi-std::round(midi))<1e-8 ? 0 : delta/1200);
+            }
+            t.finish();
+            return t;
+        };
+        const auto poor=measured(8),best=measured(.05),close=measured(.08),good=measured(1);
+        check(pitchTest::preferMeasuredRoute(poor,good,false) && pitchTest::preferMeasuredRoute(good,best,true),
+              "Stopped at first usable result");
+        check(!pitchTest::preferMeasuredRoute(best,good,true) && !pitchTest::preferMeasuredRoute(close,best,true),
+              "Changed route for noise or less accurate measurements");
+        auto missing=best;
+        missing.readings.front().status=pitchTest::Reading::Status::Missing;
+        missing.finish();
+        check(!pitchTest::preferMeasuredRoute(poor,missing,false),"Preferred a route with dropped measurements");
     });
     test("Independent tuning rejects missing or flattened JI chords", [] {
         auto source=pitchTest::makeTest(440,TuningScale{},12);
@@ -30,9 +103,18 @@ static void pluginPitchTests() {
         check(pitchTest::verifiedChords(source) && !pitchTest::collapsedChordBends(source),
               "A uniform patch offset was mistaken for a shared wheel");
         const auto &chords=*std::ranges::find(source.groups,"JI · I IV V I",&pitchTest::Group::name);
+        auto stretched=source;
+        for(auto &r:stretched.readings){
+            const double key=std::round(69+12*std::log2(r.targetHz/440));
+            r.measuredHz=r.targetHz*std::exp2((key-69)*.6/1200);
+        }
+        stretched.finish();
+        check(!pitchTest::verifiedChords(stretched) && pitchTest::maximumCadenceResponseError(stretched).value_or(10)<1.e-6,
+              "Keyboard stretch must remain visible without being mistaken for ignored JI shifts");
         auto missingFlat=source;
         missingFlat.readings.back().status=pitchTest::Reading::Status::Rejected;
         missingFlat.finish();
+        check(!pitchTest::maximumCadenceResponseError(missingFlat),"Incomplete comparison reported");
         check(!pitchTest::verifiedChords(missingFlat),"Missing Gb voice escaped calibration checks");
         auto flattened=source;
         for(std::size_t i=chords.first;i<chords.first+chords.count;++i){
@@ -41,6 +123,7 @@ static void pluginPitchTests() {
             note.measuredHz=standardHz(key+.18);
         }
         flattened.finish();
+        check(pitchTest::maximumCadenceResponseError(flattened).value_or(0)>13,"Flattened thirds missed");
         check(!pitchTest::verifiedChords(flattened) && pitchTest::collapsedChordBends(flattened),
               "12 EDO chord passed as independently tuned JI");
         auto missing=source;
@@ -56,6 +139,28 @@ static void pluginPitchTests() {
         const auto split=pluginStateWithPitchAdjustment(pluginStateWithMpeOutput(state,zone),route);
         check(pluginMpeOutputState(split)==zone && pluginPitchAdjustment(split)==route &&
               pluginStateWithoutPitchAdjustment(split)==state,"VST2 channel split or reset lost its route");
+    });
+    test("Measured controls guard plugin pitch route selection", [] {
+        pitchTest::ControlResponse baseline;
+        baseline.change={12.,8.,-20.,18.};
+        check(baseline.preserves(baseline),"Identical controls rejected");
+        for(std::size_t i=0;i<4;++i){
+            auto lost=baseline;
+            lost.change[i].reset();
+            check(!lost.preserves(baseline),"Missing controller accepted");
+            lost.change[i]=-*baseline.change[i];
+            check(!lost.preserves(baseline),"Reversed controller accepted");
+            lost.change[i]=.1;
+            check(!lost.preserves(baseline),"Lost controller accepted");
+        }
+        check(baseline.preserves({}),"Previously untested controls blocked");
+        std::vector<PluginParameter> params={{3,"Bend range",0.}};
+        const auto a=pitchTest::disabledBendRange(params,"vst3");
+        params.front().id=73;
+        const auto b=pitchTest::disabledBendRange(params,"vst2");
+        check(a && b && a->target==b->target,"Parameter ID inferred a range");
+        params.front().defaultValue=.35;
+        check(pitchTest::disabledBendRange(params,"clap")->target==.35,"Declared default ignored");
     });
     test("Bend range repair targets only an unambiguous inactive parameter", [] {
         std::vector<PluginParameter> parameters={{1,"Pitch",0.},{2,"Bend range",0.}};
@@ -164,8 +269,55 @@ static void pluginPitchTests() {
         check(bad.summary.rms<before.summary.rms && !pitchTest::preservesNotes(before,bad),
               "Lower RMS hid an incorrect quarter tone on a different key");
     });
+    test("Per-key pitch compensation rejects unstable keys and regressing chords", [] {
+        using namespace pitchTest;
+        Reading a{"A4",440,Reading::Status::Measured,440*std::exp2(2./1200)};
+        auto b=a;
+        check(std::abs(stableTrim(a,b)+2)<1e-8,"Wrong trim sign");
+        b.modulated=true;
+        check(stableTrim(a,b)==0,"Vibrato accepted");
+        b=a;b.measuredHz*=std::exp2(.8/1200);
+        check(stableTrim(a,b)==0,"Unstable key accepted");
+        b.status=Reading::Status::Missing;
+        check(stableTrim(a,b)==0,"Missing key accepted");
+        auto before=makeTest(440,TuningScale{},12);
+        for(auto &r:before.readings){
+            r.status=Reading::Status::Measured;
+            r.measuredHz=r.targetHz*std::exp2(3./1200);
+        }
+        before.finish();
+        auto corrected=before;
+        for(auto &r:corrected.readings)r.measuredHz=r.targetHz;
+        corrected.finish();
+        check(verifiedKeyTrim(before,corrected),"Verified improvement rejected");
+        corrected.readings.back().measuredHz*=std::exp2(4./1200);
+        corrected.finish();
+        check(!verifiedKeyTrim(before,corrected),"Lower RMS hid a mistuned chord");
+    });
     test("Pitch calibration preserves patch state and rejects invalid gains", [] {
         const std::string state=R"(cwv-plugin-state:{"audioConfiguration":12,"native":"ABCD","parameters":[{"id":13,"value":0.0}],"version":3})";
+        PluginPitchAdjustment eventRoute;
+        for(bool reverse:{false,true}){
+            eventRoute.reverseBendOrder=reverse;
+            eventRoute.preferNoteTuning=!reverse;
+            const auto adjusted=pluginStateWithPitchAdjustment(state,eventRoute);
+            check(pluginPitchAdjustment(adjusted)==eventRoute && pluginStateWithoutPitchAdjustment(adjusted)==state,
+                  "Attack route changed native patch");
+        }
+        eventRoute.mts=true;
+        rejects([&]{pluginStateWithPitchAdjustment(state,eventRoute);});
+        PluginPitchAdjustment table;
+        table.keyCents[60]=1.75;
+        table.keyCents[72]=-2;
+        const auto saved=pluginStateWithPitchAdjustment(state,table);
+        check(pluginPitchAdjustment(saved)==table && pluginStateWithoutPitchAdjustment(saved)==state,
+              "Key correction changed native patch");
+        check(table.keyOffset(60)==.0175 && table.keyOffset(72)==-.02 &&
+              table.keyOffset(59)==0 && table.keyOffset(128)==0,"Incorrect key lookup");
+        table.keyCents[45]=8.01;
+        rejects([&]{pluginStateWithPitchAdjustment(state,table);});
+        table.keyCents[45]=NAN;
+        rejects([&]{pluginStateWithPitchAdjustment(state,table);});
         const PluginPitchAdjustment correction{.5,2};
         const auto edited=pluginStateWithPitchAdjustment(state,correction);
         auto fresh=state;
@@ -207,6 +359,16 @@ static void pluginPitchTests() {
         route.clapMidi2=true;
         const auto ump=pluginStateWithPitchAdjustment(state,route);
         check(pluginStateWithoutPitchAdjustment(ump)==mpe,"Clearing MIDI 2.0 did not restore the original MPE zone");
+        route.pitch79=true;
+        const auto clip=pluginStateWithPitchAdjustment(state,route);
+        check(pluginPitchAdjustment(clip)==route && pluginStateWithoutPitchAdjustment(clip)==mpe,"Pitch 7.9 reset lost MPE");
+        route.mts=true;
+        rejects([&]{pluginStateWithPitchAdjustment(state,route);});
+        route.clapMidi2=false;
+        rejects([&]{pluginStateWithPitchAdjustment(state,route);});
+        route.pitch79=false;
+        const auto mts=pluginStateWithPitchAdjustment(state,route);
+        check(pluginPitchAdjustment(mts)==route && pluginStateWithoutPitchAdjustment(mts)==mpe,"MTS reset lost MPE");
         rejects([&]{pluginStateWithPitchAdjustment(state,{0,1});});
         rejects([&]{pluginStateWithPitchAdjustment(state,{1,NAN});});
         rejects([&]{pluginStateWithBendRange(state,12,.5);});
@@ -283,6 +445,26 @@ static void pluginPitchTests() {
         scale=TuningScale{};
         const auto sampled=pitchTest::makeTest(440.,scale,8192);
         check(sampled.groups.back().count==48 && sampled.readings.back().label=="#8191","Large grid sampling lost endpoints");
+    });
+    test("Chord measurement follows a moving vibrato envelope without inventing a middle pitch", [] {
+        SampleAsset audio;
+        audio.sampleRate=pitchTest::sampleRate;
+        audio.stereo.resize(65536*2);
+        const auto read=[&](bool unison){
+            for(std::size_t i=0;i<audio.frames();++i){
+                const auto t=2*std::numbers::pi*i/audio.sampleRate;
+                const auto tone=unison ? std::sin(682*t)+std::sin(698*t) :
+                    std::sin(690*t+(1.4+1.8*i/audio.frames())*std::sin(8*t));
+                audio.stereo[2*i]=audio.stereo[2*i+1]=float(.15*(tone+std::sin(552*t)+std::sin(828*t)));
+            }
+            std::array<pitchTest::Reading,3> notes{{{"root",552},{"third",688},{"fifth",828}}};
+            pitchTest::measure(audio,notes,{true,true,true});
+            return notes[1];
+        };
+        const auto v=read(false);
+        check(v.status==pitchTest::Reading::Status::Measured && v.modulated,"Modulated chord member missing");
+        near(v.measuredHz,690,.12,"Detector followed target or vibrato sideband");
+        check(read(true).status!=pitchTest::Reading::Status::Measured,"Unison mistaken for carrier");
     });
     test("Pitch test distinguishes a modulated carrier from detuned unison", [] {
         using Status=pitchTest::Reading::Status;

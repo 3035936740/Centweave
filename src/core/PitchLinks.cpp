@@ -326,7 +326,9 @@ void setPitchLink(Pattern &pattern,std::string_view source,std::string_view targ
     auto next=pattern;
     const auto to=Graph(next).id(target);
     auto &incoming=next.notes[to].pitchLinks;
-    std::erase_if(incoming,[&](const PitchLink &link){return link.source==source;});
+    const auto existing=std::ranges::find(incoming,source,&PitchLink::source);
+    const auto color=existing==incoming.end()?std::nullopt:existing->arrowColor;
+    if(existing!=incoming.end())incoming.erase(existing);
     const Graph graph(next);
     const auto from=graph.id(source);
     const Tree sourceTree(graph,from);
@@ -341,7 +343,7 @@ void setPitchLink(Pattern &pattern,std::string_view source,std::string_view targ
     // Linked notes carry an absolute base pitch for the existing playback engine.
     for(const auto node:sourceTree.nodes)if(next.notes[node].pitch.binding!=PitchBinding::AbsoluteHz)
         setHz(next.notes[node],next.notes[node].pitch.hz(reference));
-    incoming.push_back({std::string(source),std::move(interval),endpoints});
+    incoming.push_back({std::string(source),std::move(interval),endpoints,color});
     selectPitchLinkAnchors(next);
     // Keep note storage stable for editor references to the active pattern.
     for(std::size_t i=0;i<next.notes.size();++i)pattern.notes[i]=std::move(next.notes[i]);
