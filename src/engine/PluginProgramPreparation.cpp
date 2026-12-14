@@ -16,7 +16,7 @@
 #include <thread>
 namespace cw {
 bool retainsPluginProgramControls(std::string_view kind,const RenderPlan::PluginProgramHistory &history,bool hasProgram){
-    return kind=="clap" || bool(history.input) ||
+    return kind=="clap" || kind=="vst2" || bool(history.input) ||
         std::any_of(history.events.begin(),history.events.end(),[hasProgram](const auto &event){
             return event.kind==MidiControlKind::Controller && (hasProgram || pluginControllerNeedsHistory(event.controller));
         });
@@ -54,7 +54,7 @@ std::unique_ptr<IInstrument> prepareForwardPluginProgramInstrument(const RenderP
         const bool retainProgramMapping=retainControls && r.event!=SIZE_MAX &&
             !retainsPluginProgramControls(source.kind,history,false);
         if(r.globalNotes){
-            instrument=worker.empty()?makePlugin(job.plugin,rate,job.index,job.origin):makeRemotePlugin(worker,job.plugin,rate,job.index,job.origin,bridgeFrames,standby);
+            instrument=worker.empty()?makePlaybackPlugin(job.plugin,rate,job.index,job.origin,bridgeFrames):makeRemotePlugin(worker,job.plugin,rate,job.index,job.origin,bridgeFrames,standby);
             instrument->setOfflineRender(offline);
         }else if(retainControls){
             // A Program can change the live MIDI assignment without storing
@@ -104,7 +104,7 @@ std::unique_ptr<IInstrument> prepareForwardPluginProgramInstrument(const RenderP
                 });
                 if(!instrument){
                     check();
-                    auto restored=worker.empty()?makePlugin(job.plugin,rate,job.index,snapshot->state):
+                    auto restored=worker.empty()?makePlaybackPlugin(job.plugin,rate,job.index,snapshot->state,bridgeFrames):
                         makeRemotePlugin(worker,job.plugin,rate,job.index,snapshot->state,bridgeFrames,standby);
                     const auto programs=restored->midiProgramCapabilities();
                     if(programs.restorableProgramSnapshot && programs.counts==snapshot->programs.counts &&
@@ -134,7 +134,7 @@ std::unique_ptr<IInstrument> prepareForwardPluginProgramInstrument(const RenderP
             }
         }else{
             const auto prepared=cache?cache->get(job,cancel):std::make_shared<const PreparedPluginProgram>(job.prepare(cancel));check();
-            instrument=worker.empty()?makePlugin(job.plugin,rate,job.index,prepared->state):makeRemotePlugin(worker,job.plugin,rate,job.index,prepared->state,bridgeFrames,standby);
+            instrument=worker.empty()?makePlaybackPlugin(job.plugin,rate,job.index,prepared->state,bridgeFrames):makeRemotePlugin(worker,job.plugin,rate,job.index,prepared->state,bridgeFrames,standby);
             instrument->setOfflineRender(offline);
         }
         // Preserved receivers already use their final mode. Re-applying it can

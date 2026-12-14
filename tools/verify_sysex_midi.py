@@ -165,16 +165,23 @@ for case in ("croppedEarlyProgram", "croppedAnchoredProgram"):
     ]
 
 active, bend, changed = {}, 0, 0
+selector, sensitivity = [127, 127], [None, None]
 for tick, _, msg in events("glide"):
+    if msg.type == "control_change" and msg.channel == 2:
+        if msg.control in (101, 100):
+            selector[101 - msg.control] = msg.value
+        if msg.control in (6, 38) and selector == [0, 0]:
+            sensitivity[int(msg.control == 38)] = msg.value
     if msg.type == "note_on" and msg.velocity:
         assert msg.channel == 2
+        assert sensitivity == [2, 0], "A receiver ignoring RPN 0 would double a one-semitone wheel"
         active[msg.note] = msg.velocity
     if msg.type == "note_off":
         active.pop(msg.note, None)
     if msg.type == "pitchwheel" and active:
         assert msg.channel == 2
         bend = msg.pitch
-        cents = 100 * bend / 8192
+        cents = (100 * sensitivity[0] + sensitivity[1]) * bend / 8192
         expected_cents = 50 * min(1, max(0, (tick - 960) / 960))
         assert abs(cents - expected_cents) < 0.08, (tick, cents, expected_cents)
         assert set(active) <= {69, 81}

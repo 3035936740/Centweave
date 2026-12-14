@@ -526,12 +526,13 @@ int main(int argc,char **argv){try{
         check(initial.size()==1 && stable->supportsParameterAutomation(initial[0].id),"Metadata recovery baseline missing");
         for(unsigned fault=1;fault<=10;++fault){
             metadata(fault,0);bool rejected=false;
-            try{(void)stable->parameters();}catch(const std::exception &){rejected=true;}
-            check(rejected && stable->supportsParameterAutomation(initial[0].id),"Failed CLAP snapshot published partial metadata");
+            // Invalidate the cached catalog before exercising structural snapshot errors.
             if(fault<=7){
                 rejected=false;try{(void)stable->refreshStoppedMetadata();}catch(const std::exception &){rejected=true;}
                 check(rejected && stable->supportsParameterAutomation(initial[0].id),"Failed stopped rescan erased prepared automation metadata");
             }
+            rejected=false;try{(void)stable->parameters();}catch(const std::exception &){rejected=true;}
+            check(rejected && stable->supportsParameterAutomation(initial[0].id),"Failed CLAP snapshot published partial metadata");
             metadata(0,0);check(stable->refreshStoppedMetadata() && stable->parameters()[0].value==initial[0].value,"CLAP metadata retry did not recover");
         }
         stable->setParameter(initial[0].id,.25);(void)stable->saveState();
@@ -1001,13 +1002,11 @@ int main(int argc,char **argv){try{
               "A subsequent SDK resize lost the reachable DPI placement");
 
         for(const UINT dpi:{144u,192u,96u}){
-            RECT expected{0,0,width,height};
-            check(AdjustWindowRectExForDpi(&expected,GetWindowLongW(second,GWL_STYLE),FALSE,
-                  GetWindowLongW(second,GWL_EXSTYLE),dpi)!=FALSE,"Cannot compute expected DPI frame size");
+            const auto margins=cw::NativeEditorChrome::frameInsets(dpi,second);
             SIZE requested{1,1};
             trace.moves=trace.scaleCount=0;
             check(SendMessageW(second,WM_GETDPISCALEDSIZE,dpi,reinterpret_cast<LPARAM>(&requested))==TRUE &&
-                  requested.cx==expected.right-expected.left && requested.cy==expected.bottom-expected.top &&
+                  requested.cx==width+margins.left+margins.right && requested.cy==height+margins.top+margins.bottom &&
                   trace.moves==0 && trace.scaleCount==0,
                   "DPI size negotiation did not preserve the SDK client dimensions");
         }

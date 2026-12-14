@@ -256,7 +256,15 @@ static void boundaryHistory(const std::filesystem::path &app,const std::filesyst
     // than kills) loop-end keys. Its independent old reference must use the
     // same tail policy. The fresh replay pool is compared to a fresh-loop
     // reference after the explicitly bounded first-handoff release tails.
-    if(topology==4 || firstDrain)oldReference.setMidiLoopRecording(true);
+    if(first || topology==4 || firstDrain)oldReference.setMidiLoopRecording(true);
+    // The ordinary reference has no program changes to trigger a pool.
+    // Capture its first cycle including the latency drain. Each prepared
+    // global receiver starts fresh, without the ordinary synth's old tails.
+    std::vector<float> globalCycle;
+    if(first && topology==4){
+        newReference.setMidiLoopRecording(true);
+        globalCycle.resize(2*cycleFrames);
+    }
     engine.setMidiLoopRecording(!structural);check(engine.supportsPluginLoopPublication(0),"Existing plugin pool not available for boundary publication");
     const auto identity=engine.renderInstrument(0);const auto latency=engine.latencyFrames();
     const auto *secondIdentity=crossTrack?engine.renderInstrument(1):nullptr;
@@ -295,6 +303,14 @@ static void boundaryHistory(const std::filesystem::path &app,const std::filesyst
             }else{
                 oldReference.process(oldPcm.data(),count);
                 if(!combinedTail || total>=loopEndFrame)newReference.process(newPcm.data(),count);
+                if(!globalCycle.empty())for(unsigned i=0;i<count*2;++i){
+                    const auto frame=total+i/2;
+                    if(frame<pendingFrames)continue;
+                    const auto local=frame-pendingFrames;
+                    auto &sample=globalCycle[2*(local%cycleFrames)+i%2];
+                    if(local<cycleFrames)sample=newPcm[i];
+                    else newPcm[i]=sample;
+                }
             }
             for(auto *source:{&engine,&oldReference,&newReference})
                 if((!dexed || source==&engine) && source->takePluginProcessingError())throw std::runtime_error(
@@ -367,9 +383,9 @@ static void boundaryHistory(const std::filesystem::path &app,const std::filesyst
                         secondWrapError=std::max(secondWrapError,std::abs(actual[i]-expected));
                     }
                 }
-                if(!realTail && recordingDrain && std::abs(actual[i]-expected)>3e-6)
-                    std::cerr<<"Recording tail mismatch at "<<frame<<" latency="<<latency<<" adopted="<<adoptedAt
-                             <<" old="<<oldPcm[i]<<" new="<<newPcm[i]<<"\n";
+                if(!realTail && std::abs(actual[i]-expected)>3e-6)
+                    std::cerr<<"History mismatch at "<<frame<<" latency="<<latency<<" adopted="<<adoptedAt
+                             <<" permitted="<<permitted<<" first="<<first<<" manual="<<manual<<" actual="<<actual[i]<<" expected="<<expected<<" old="<<oldPcm[i]<<" new="<<newPcm[i]<<"\n";
                 if(combinedTail)maximumError=std::max(maximumError,std::abs(actual[i]-expected));
                 if(!realTail)close(actual[i],expected,"History transition differs from independent old/new engines");
                 ++compared;
@@ -423,6 +439,7 @@ static void boundaryHistory(const std::filesystem::path &app,const std::filesyst
     try{
         while(!paused.load() && !done.load())std::this_thread::sleep_for(std::chrono::milliseconds(1));
         check(paused.load(),"Audio did not reach publication anchor");
+        if(first && manual)check(oldReference.setParameterAutomationRead(0,clap?0:1002,false),"Old reference did not hold parameter Read");
         if(manual==2){const std::array<std::pair<std::uint32_t,double>,1> values{{{clap?0u:1002u,.23}}};check(engine.previewTimelineParameters(0,values),"Cannot queue ordinary Write batch before first pool");}
         else if(manual)check(engine.previewTimelineRead(0,clap?0:1002,false) && engine.previewTimelineParameter(0,clap?0:1002,.23,true),"Cannot queue held manual value before pool preparation");
         const auto context=engine.playbackCompileContext();
@@ -748,7 +765,14 @@ static void manualLoop(const std::filesystem::path &app,const std::filesystem::p
             const unsigned restore=noLane?8000+((release-8000)/7900+1)*7900:release;
             const bool stable=shortTouch || total<200 || (total>=200+latency+128 && total<release) || total>=restore+latency+128;
             const bool expectedHeld=shortTouch?(total>=8000 && total<15900):(total>=200 && total<release);
-            if(stable)for(unsigned i=0;i<count*2;++i){close(actual[i],expectedHeld?heldPcm[i]:originalPcm[i],"Loop/refill lost held value, read suppression or release");++compared;}
+            if(stable)for(unsigned i=0;i<count*2;++i){
+                const auto expected=expectedHeld?heldPcm[i]:originalPcm[i];
+                if(std::abs(actual[i]-expected)>3e-6)
+                    std::cerr<<"Manual loop mismatch at "<<total+i/2<<" mode="<<mode<<" clap="<<clap<<" isolated="<<isolated
+                             <<" held="<<heldPcm[i]<<" original="<<originalPcm[i]<<" latency="<<latency<<'\n';
+                close(actual[i],expected,"Loop/refill lost held value, read suppression or release");
+                ++compared;
+            }
             total+=count;std::this_thread::sleep_for(std::chrono::milliseconds(3));
         }engine.stopProcessing();heldReference.stopProcessing();originalReference.stopProcessing();
     }catch(...){failure=std::current_exception();engine.stopProcessing();heldReference.stopProcessing();originalReference.stopProcessing();}done=true;});
@@ -792,7 +816,7 @@ static void manualParameters(const std::filesystem::path &app,const std::filesys
             for(unsigned f=0;f<count;++f){const int t=int(at+f)-int(latency);double gain=t<300?.5:.75;
                 if(t>=200 && t<600)gain=.23;if(t>=1000 && t<1400)gain=.41;if(t>=1400 && t<1800)gain=.62;if(t==2200)gain=.19;
                 double value=0;if(t>=0){if(clap)value=.02*gain*std::sin(2*std::numbers::pi*440*t/48000.+std::numbers::pi);else value=.11*gain+(t>=100?.1*gain+.003:0);}
-                for(unsigned c=0;c<2;++c){const auto expected=ordinary?full[2*f+c]*gain/(t<=0?.5:1):value*(clap?(c?.75:1.5):.75);if(std::abs(out[2*f+c]-expected)>3e-6)std::cerr<<"manual clap="<<clap<<" isolated="<<isolated<<" output="<<at+f<<" source="<<t<<" latency="<<latency<<'\n';close(out[2*f+c],expected,"Touch/Write monitoring did not match manual/curve audio");++compared;}}
+                for(unsigned c=0;c<2;++c){const auto expected=ordinary?full[2*f+c]*gain/(t<=0?.5:1):value*Note::velocityPlaybackGain*(clap?(c?.75:1.5):.75);if(std::abs(out[2*f+c]-expected)>3e-6)std::cerr<<"manual clap="<<clap<<" isolated="<<isolated<<" output="<<at+f<<" source="<<t<<" latency="<<latency<<'\n';close(out[2*f+c],expected,"Touch/Write monitoring did not match manual/curve audio");++compared;}}
             at+=count;if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));
         }engine.stopProcessing();if(unit)unit->stopProcessing();
     }catch(...){error=std::current_exception();engine.stopProcessing();if(unit)unit->stopProcessing();}});audio.join();if(error)std::rethrow_exception(error);
@@ -1381,7 +1405,7 @@ int main(int argc,char **argv){try{
                 if(at==muteAt){auto mix=d;mix.mixer[2].muted=true;engine.updateMix(mix);}
                 engine.process(out.data(),count);check(!engine.takePluginProcessingError(),"Default program engine processing failed");
                 for(unsigned f=0;f<count;++f)for(unsigned c=0;c<2;++c){const double scale=at+f<muteAt?(kind?.75:c?.75:1.5):1;
-                    close(out[2*f+c],wave(int(at+f)-int(latency),kind==0,mixed)*scale,"Default engine program audio or independent mixer routing changed");++samples;}
+                    close(out[2*f+c],wave(int(at+f)-int(latency),kind==0,mixed)*scale*Note::velocityPlaybackGain,"Default engine program audio or independent mixer routing changed");++samples;}
                 at+=count;if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(3));
             }engine.stopProcessing();
         }catch(...){error=std::current_exception();engine.stopProcessing();}});audio.join();if(error)std::rethrow_exception(error);
@@ -1389,11 +1413,11 @@ int main(int argc,char **argv){try{
         engine.updateMix(d);engine.seek(0);check(engine.setParameterAutomationRead(0,kind?1002:0,false),"Program source read toggle failed");
         std::thread held([&]{try{std::array<float,512> out{};unsigned at=0;while(at<512+latency){const auto count=std::min(73u,512+latency-at);engine.process(out.data(),count);
             for(unsigned f=0;f<count;++f){const int t=int(at+f)-int(latency);double value=0;if(t>=0){const double g=t<300?.5:.75;value=kind?(wave(t,false,mixed)-(t>=100?.003:0))/g+(t>=100?.003:0):-wave(t,true,mixed)/g;}
-                for(unsigned c=0;c<2;++c)close(out[2*f+c],value*(kind?.75:c?.75:1.5),"Disabled program automation still updated playback");}at+=count;if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(3));}engine.stopProcessing();
+                for(unsigned c=0;c<2;++c)close(out[2*f+c],value*Note::velocityPlaybackGain*(kind?.75:c?.75:1.5),"Disabled program automation still updated playback");}at+=count;if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(3));}engine.stopProcessing();
         }catch(...){error=std::current_exception();engine.stopProcessing();}});held.join();if(error)std::rethrow_exception(error);
         check(engine.setParameterAutomationRead(0,kind?1002:0,true),"Program source read restore failed");engine.seek(150);std::thread seek([&]{try{std::array<float,512> out{};
             for(unsigned at=0;at<512;){const auto count=std::min(73u,512-at);engine.process(out.data(),count);check(!engine.takePluginProcessingError(),"Program engine seek failed");
-                for(unsigned f=0;f<count;++f)for(unsigned c=0;c<2;++c){close(out[2*f+c],wave(int(150+at+f)-int(latency),kind==0,mixed)*(kind?.75:c?.75:1.5),"Program engine seek retriggered or lost history");++samples;}at+=count;if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
+                for(unsigned f=0;f<count;++f)for(unsigned c=0;c<2;++c){close(out[2*f+c],wave(int(150+at+f)-int(latency),kind==0,mixed)*Note::velocityPlaybackGain*(kind?.75:c?.75:1.5),"Program engine seek retriggered or lost history");++samples;}at+=count;if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
             engine.stopProcessing();}catch(...){error=std::current_exception();engine.stopProcessing();}});seek.join();if(error)std::rethrow_exception(error);
         auto roundtrip=d;engine.captureStates(roundtrip);check(roundtrip==original,"Seek changed the project preset");
         if(!offline){
@@ -1407,7 +1431,7 @@ int main(int argc,char **argv){try{
                     for(unsigned f=0;f<count;++f){const int t=int(at+f)-int(latency);double live=0;
                         if(kind==0 && t>=0 && t<264)live=.02*(t<200?1:(264-t)/64.)*std::sin(2*std::numbers::pi*431*t/48000.);
                         if(kind && t>=0 && t<328)live=.1+(t<200?.01:0);
-                        for(unsigned c=0;c<2;++c){const auto expected=(wave(t,kind==0,mixed)+live)*(kind?.75:c?.75:1.5);
+                        for(unsigned c=0;c<2;++c){const auto expected=(wave(t,kind==0,mixed)+live)*Note::velocityPlaybackGain*(kind?.75:c?.75:1.5);
                             if(std::abs(out[2*f+c]-expected)>3e-6)std::cerr<<"preview kind="<<kind<<" isolated="<<isolated<<" frame="<<at+f<<" source="<<t<<" latency="<<latency<<" channel="<<c<<'\n';
                             close(out[2*f+c],expected,"Live preview disturbed program notes, buses or release tails");++samples;}}
                     at+=count;if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));
@@ -1461,7 +1485,7 @@ int main(int argc,char **argv){try{
                             : 0.;
                         if(frame==100 && elapsed+f>=8000)++cycles;
                         for(unsigned c=0;c<2;++c){
-                            const auto expected=(wave(delayedFrame,kind==0,mixed)+drainTone)*(kind?.5:c?.875:1.75);
+                            const auto expected=(wave(delayedFrame,kind==0,mixed)+drainTone)*Note::velocityPlaybackGain*(kind?.5:c?.875:1.75);
                             if(std::abs(out[2*f+c]-expected)>3e-6)
                                 std::cerr<<"loop handoff kind="<<kind<<" isolated="<<isolated<<" callbackStart="<<at
                                          <<" frame="<<frame<<" delayedFrame="<<delayedFrame<<" latency="<<loopLatency<<" channel="<<c<<'\n';
@@ -1498,7 +1522,7 @@ int main(int argc,char **argv){try{
                         const auto frame=loopFrame(int(at+f));
                         if(at+f>=8000 && frame>=1000)continue;
                         const auto delayedFrame=loopFrame(int(at+f)-int(latency));
-                        for(unsigned c=0;c<2;++c){close(out[2*f+c],wave(delayedFrame,kind==0)*(kind?.5:c?.875:1.75),"Native overdub changed private plugin PCM");++samples;}
+                        for(unsigned c=0;c<2;++c){close(out[2*f+c],wave(delayedFrame,kind==0)*Note::velocityPlaybackGain*(kind?.5:c?.875:1.75),"Native overdub changed private plugin PCM");++samples;}
                     }
                     at+=count;
                     std::this_thread::sleep_for(std::chrono::milliseconds(3));
@@ -1514,7 +1538,7 @@ int main(int argc,char **argv){try{
             const auto path=root/("program-range-"+std::to_string(kind)+(isolated?"-isolated":"-native")+".wav");std::filesystem::remove(path);
             check(!exportWav(d,root,path,48000,nullptr,0,WavEncoding::Float32,false,-96,.25,nullptr,worker,150./24000,800./24000),"Fixed program WAV range unexpectedly reported tail truncation");
             SF_INFO info{};auto *file=sf_wchar_open(path.c_str(),SFM_READ,&info);check(file && info.frames==650,"Program WAV range length changed");std::vector<float> pcm(std::size_t(info.frames)*2);check(sf_readf_float(file,pcm.data(),info.frames)==info.frames,"Program WAV read failed");sf_close(file);
-            for(unsigned f=0;f<650;++f)for(unsigned c=0;c<2;++c){close(pcm[2*f+c],wave(150+int(f),kind==0,mixed)*(kind?.75:c?.75:1.5),"Program WAV differed from target musical audio");++samples;}
+            for(unsigned f=0;f<650;++f)for(unsigned c=0;c<2;++c){close(pcm[2*f+c],wave(150+int(f),kind==0,mixed)*Note::velocityPlaybackGain*(kind?.75:c?.75:1.5),"Program WAV differed from target musical audio");++samples;}
         }
     }
     std::cout<<"PASS default program engine: "<<samples<<" independently calibrated interleaved samples, "<<cycles<<" loop handoffs; CLAP/VST3 native/isolated realtime/offline, source preset preservation, mixer buses, seek and WAV range\n";return 0;

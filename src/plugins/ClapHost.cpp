@@ -2,7 +2,10 @@
 #include "core/Paths.h"
 #include "plugins/NativeEditor.h"
 #include "plugins/ClapMidiPitch.h"
+#include "plugins/ClapMidi2.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginPitchAdjustment.h"
+#include "plugins/SharedPitchParts.h"
 #include "platform/Process.h"
 #ifdef __APPLE__
 #include "platform/macos/PluginBundle.h"
@@ -137,7 +140,9 @@ bool isObtuseGlobalBendV011(const std::filesystem::path &module,std::string_view
 }
 #endif
 }
-class ClapInstrument final : public IInstrument {
+class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
+    SharedPitchParts<ClapInstrument> parts_;
+    bool sharedTuning_=false;
     std::uint64_t mainThread_ = currentThreadId();
     inline static thread_local const ClapInstrument *audioThreadOwner_ = nullptr;
     struct AudioThreadScope {
@@ -353,6 +358,8 @@ class ClapInstrument final : public IInstrument {
         if(kind==PluginEditKind::Value){
             if(value<found->info.min_value || value>found->info.max_value)return false;
             value=(value-found->info.min_value)/(found->info.max_value-found->info.min_value);stateDirty_.store(true);
+            if(audioThreadOwner_==this && !(header->flags&CLAP_EVENT_DONT_RECORD))
+                for(auto &part:parts_)part->setAutomationParameter(id,value);
         }else{
             if(found->info.flags&CLAP_PARAM_IS_READONLY)return false;
             const bool begin=kind==PluginEditKind::Begin;
@@ -400,7 +407,7 @@ class ClapInstrument final : public IInstrument {
     bool stateResetPending_ = false;
     bool renderStarted_ = false;
     bool activated_ = false, processing_ = false, guiCreated_ = false,
-         nativeNotes_ = false, midiNotes_ = false, mpeNotes_ = false, mpeZoneConfigured_ = false;
+         nativeNotes_ = false, midiNotes_ = false, midi2Notes_ = false, mpeNotes_ = false, mpeZoneConfigured_ = false;
     double rate_ = 48000;
     std::optional<unsigned> projectMidiSource_;
     bool privateAllDialects_=false;
@@ -425,6 +432,7 @@ class ClapInstrument final : public IInstrument {
         clap_event_note_expression_t expression;
         clap_event_param_value_t param;
         clap_event_midi_t midi;
+        clap_event_midi2_t midi2;
         clap_event_midi_sysex_t sysex;
     };
     // Two zone RPNs, manager sensitivity and bend, pressure/brightness,
@@ -488,7 +496,23 @@ class ClapInstrument final : public IInstrument {
             status^=15;
         return static_cast<std::uint8_t>(status);
     }
+    bool midi2Event(clapMidi2::Message message) {
+        Event event{};
+        event.midi2.header={sizeof(clap_event_midi2_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_MIDI2,0};
+        event.midi2.port_index=std::uint16_t(notePort_);
+        event.midi2.data[0]=message.first;
+        event.midi2.data[1]=message.second;
+        event.midi2.data[2]=event.midi2.data[3]=0;
+        if(add(event))return true;
+        processingError_.store(true);
+        return false;
+    }
     bool midiEvent(int status,int a,int b) {
+        if((status&0xf0)==0xe0 && usesSharedMidiPitchBend()){
+            const int bend=pitchAdjustment_.wheel(a|(b<<7));
+            a=bend&127;
+            b=bend>>7;
+        }
         Event e{};e.midi.header={sizeof(clap_event_midi_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_MIDI,0};
         e.midi.port_index=static_cast<std::uint16_t>(notePort_);e.midi.data[0]=midiStatus(status);e.midi.data[1]=std::uint8_t(a);e.midi.data[2]=std::uint8_t(b);
         if(add(e))return true;
@@ -533,6 +557,7 @@ class ClapInstrument final : public IInstrument {
         midiEvent(0xb0|channel,74,64);
     }
     bool noteEvent(const Voice &v, double velocity, bool on) {
+        if(midi2Notes_)return midi2Event(clapMidi2::note(v.channel,v.key,velocity,on));
         Event e{};
         if (!nativeNotes_ && (midiNotes_ || mpeNotes_)) {
             e.midi.header = {sizeof(clap_event_midi_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0};
@@ -553,12 +578,19 @@ class ClapInstrument final : public IInstrument {
     }
     std::optional<int> mpeMemberBend(const Voice &voice,double hz,double masterCents) const noexcept {
         if(hz>=rate_/2)return {};
-        const double offset=69+12*std::log2(hz/440)-voice.key+masterCents/100;
-        // A held MIDI note keeps its key and its last playable bend.
-        if(std::abs(offset)>mpeOutput_.bendSemitones)return {};
+        const double semitones=69+12*std::log2(hz/440)-voice.key+masterCents/100;
+        const double offset=pitchAdjustment_.offset(semitones);
+        // A held MIDI note keeps its key and its last playable bend. At a
+        // valid endpoint the centre compensation may run out of wheel travel.
+        if(std::abs(offset)>mpeOutput_.bendSemitones+pitchAdjustment_.centreLossCents/100)return {};
         return std::clamp(int(std::lround(8192+offset*8192/mpeOutput_.bendSemitones)),0,16383);
     }
     bool pitchEvent(const Voice &v, double hz) {
+        if(midi2Notes_){
+            const auto pitch=clapMidi2::pitchValue(69+12*std::log2(hz/440));
+            if(!pitch){processingError_.store(true);return false;}
+            return midi2Event(clapMidi2::pitch(v.channel,v.key,*pitch));
+        }
         if (!nativeNotes_) {
             if(usesSharedMidiPitchBend()){
                 if(hz>=rate_/2)return false;
@@ -574,7 +606,7 @@ class ClapInstrument final : public IInstrument {
             const bool deferred=defersMpeNoteOffForPedals();
             const auto bend=mpeMemberBend(v,hz,deferred?mpeMasterPitchCents_:0);
             if(!bend)return false;
-            if(!deferred && !availableEvents())return false;
+            if(!deferred && !availableEvents()){processingError_.store(true);return false;}
             return midiEvent(0xe0|v.channel,*bend&127,*bend>>7);
         }
         Event e{};
@@ -585,7 +617,7 @@ class ClapInstrument final : public IInstrument {
         e.expression.port_index = notePort_;
         e.expression.channel = std::int16_t(v.channel);
         e.expression.key = std::int16_t(v.key);
-        e.expression.value = 69 + 12 * std::log2(hz / 440) - v.key;
+        e.expression.value = pitchAdjustment_.offset(69 + 12 * std::log2(hz / 440) - v.key);
         if(add(e))return true;
         processingError_.store(true);return false;
     }
@@ -625,8 +657,11 @@ class ClapInstrument final : public IInstrument {
         outputParameters_.swap(outputs);automatable_.swap(automatable);
         displayCatalog_.swap(catalog);displayCatalogRevision_=revision;
     }
+    // Keep the established order for existing ports. Use MIDI 2.0 by
+    // default only for receivers with no other playable input.
+    enum NotePortRank { NoNotes, Midi2Notes, MidiNotes, MpeNotes, NativeNotes };
     struct NotePortChoice {
-        int rank=0;
+        NotePortRank rank=NoNotes;
         std::int16_t port=0;
         std::uint32_t supportedDialects=0;
         clap_id id=CLAP_INVALID_ID;
@@ -636,11 +671,12 @@ class ClapInstrument final : public IInstrument {
     NotePortChoice automaticNotePort_,midiMpeNotePort_;
     void selectNotePort(const NotePortChoice &choice)noexcept{
         notePort_=choice.port;
-        nativeNotes_=choice.rank==3;
+        nativeNotes_=choice.rank==NativeNotes;
+        midi2Notes_=choice.rank==Midi2Notes;
         // The verified Obtuse release reads MIDI note messages on its MPE port,
         // but sends every channel's bend to the same synth-wide pitch control.
-        mpeNotes_=choice.rank==2 && !globalPitchBendOnly_;
-        midiNotes_=choice.rank==1 || (choice.rank==2 && globalPitchBendOnly_);
+        mpeNotes_=choice.rank==MpeNotes && !globalPitchBendOnly_;
+        midiNotes_=choice.rank==MidiNotes || (choice.rank==MpeNotes && globalPitchBendOnly_);
         acceptsMidiCC_=(choice.supportedDialects&(CLAP_NOTE_DIALECT_MIDI|CLAP_NOTE_DIALECT_MIDI_MPE))!=0;
         mpeZoneConfigured_=false;
     }
@@ -691,13 +727,19 @@ class ClapInstrument final : public IInstrument {
                 const bool preferredMpe=!globalPitchBendOnly_ &&
                     info.preferred_dialect==CLAP_NOTE_DIALECT_MIDI_MPE &&
                     (info.supported_dialects&CLAP_NOTE_DIALECT_MIDI_MPE);
-                const int rank=preferredMpe?2:(info.supported_dialects&CLAP_NOTE_DIALECT_CLAP)?3:
-                    (info.supported_dialects&CLAP_NOTE_DIALECT_MIDI_MPE)?2:(info.supported_dialects&CLAP_NOTE_DIALECT_MIDI)?1:0;
+                const auto dialects=info.supported_dialects;
+                auto rank=(dialects&CLAP_NOTE_DIALECT_MIDI2)?Midi2Notes:NoNotes;
+                if(!pitchAdjustment_.clapMidi2){
+                    if(preferredMpe)rank=MpeNotes;
+                    else if(dialects&CLAP_NOTE_DIALECT_CLAP)rank=NativeNotes;
+                    else if(dialects&CLAP_NOTE_DIALECT_MIDI_MPE)rank=MpeNotes;
+                    else if(dialects&CLAP_NOTE_DIALECT_MIDI)rank=MidiNotes;
+                }
                 const auto port=static_cast<std::int16_t>(index);
                 const NotePortChoice candidate{rank,port,info.supported_dialects,info.id};
                 if(rank>automaticNotePort_.rank)automaticNotePort_=candidate;
                 if(info.id==previousAutomaticId)previousAutomatic=candidate;
-                auto midiCandidate=candidate;midiCandidate.rank=2;
+                auto midiCandidate=candidate;midiCandidate.rank=MpeNotes;
                 if(info.supported_dialects&CLAP_NOTE_DIALECT_MIDI_MPE){
                     if(!midiMpeNotePort_.rank)midiMpeNotePort_=midiCandidate;
                     if(info.id==previousMpeId)previousMpe=midiCandidate;
@@ -722,14 +764,17 @@ class ClapInstrument final : public IInstrument {
         }
         // Some instruments accept MIDI-MPE only after enabling it in their
         // editor. Use raw MIDI for that explicit override, after declared MPE.
+        if(pitchAdjustment_.clapMidi2 && automaticNotePort_.rank!=Midi2Notes)
+            throw std::runtime_error("CLAP MIDI 2.0 input unavailable");
         if(!midiMpeNotePort_.rank)midiMpeNotePort_=manualMidiPort;
         if(mpeOutput_.useMidiMpe && (!midiMpeNotePort_.rank || (dexed101_ && mpeOutput_.bendSemitones!=dexedMpeRange_)))
             throw std::runtime_error("CLAP no longer supports the selected MIDI-MPE output configuration");
         const auto &selected=mpeOutput_.useMidiMpe?midiMpeNotePort_:automaticNotePort_;
         selectNotePort(selected);
         if(scan && selected.rank){
-            const std::uint32_t dialect=selected.rank==3?CLAP_NOTE_DIALECT_CLAP:
-                selected.rank==2?CLAP_NOTE_DIALECT_MIDI_MPE:CLAP_NOTE_DIALECT_MIDI;
+            const std::uint32_t dialect=selected.rank==NativeNotes?CLAP_NOTE_DIALECT_CLAP:
+                selected.rank==MpeNotes?CLAP_NOTE_DIALECT_MIDI_MPE:
+                selected.rank==Midi2Notes?CLAP_NOTE_DIALECT_MIDI2:CLAP_NOTE_DIALECT_MIDI;
             scan->selectedInput=ClapNotePortScan::SelectedInput{std::uint32_t(selected.port),selected.id,dialect};
         }
     }
@@ -886,6 +931,10 @@ class ClapInstrument final : public IInstrument {
             const auto *desc = factory->get_plugin_descriptor(factory, index);
             if(!desc || !desc->id)throw std::runtime_error("CLAP descriptor unavailable");
             const std::string_view pluginId=desc->id;
+            // This version accepts CLAP tuning events, but the last event
+            // retunes the whole oscillator bank even across MIDI channels.
+            sharedTuning_=pluginId=="com.chiptunesynth.osc" && desc->version &&
+                          std::string_view(desc->version)=="0.2.0";
             if(scan){
                 scan->descriptorId=pluginId;
                 scan->descriptorVersion=desc->version?desc->version:"";
@@ -1002,7 +1051,7 @@ class ClapInstrument final : public IInstrument {
                 };
                 if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &hostAudioPorts;
                 static const clap_host_note_ports_t hostNotePorts{
-                    [](const clap_host_t *) -> std::uint32_t {return CLAP_NOTE_DIALECT_CLAP|CLAP_NOTE_DIALECT_MIDI|CLAP_NOTE_DIALECT_MIDI_MPE;},
+                    [](const clap_host_t *) -> std::uint32_t {return CLAP_NOTE_DIALECT_CLAP|CLAP_NOTE_DIALECT_MIDI|CLAP_NOTE_DIALECT_MIDI_MPE|CLAP_NOTE_DIALECT_MIDI2;},
                     [](const clap_host_t *h,std::uint32_t flags){
                         auto &self=*static_cast<ClapInstrument *>(h->host_data);
                         if(flags&CLAP_NOTE_PORTS_RESCAN_ALL){
@@ -1103,10 +1152,15 @@ class ClapInstrument final : public IInstrument {
             throw;
         }
     }
+    void preparePitchParts(const std::filesystem::path &path,double rate,int index) {
+        if(sharedTuning_ && nativeNotes_ && outputs_.size()==1 && inputs_.empty())
+            parts_.prepare([&]{return std::make_unique<ClapInstrument>(path,rate,index);});
+    }
     ~ClapInstrument() override {
         cleanup();
     }
     void stopProcessing() override {
+        for(auto &part:parts_)part->stopProcessing();
         if(processing_){
             AudioThreadScope scope(this);
             plugin_->stop_processing(plugin_);
@@ -1121,6 +1175,7 @@ class ClapInstrument final : public IInstrument {
             dexedRestoreFeedbackEndFrame_=steady_+std::int64_t(std::ceil(rate_*.050));
     }
     void setOfflineRender(bool offline) override {
+        for(auto &part:parts_)part->setOfflineRender(offline);
         auto *render = static_cast<const clap_plugin_render_t *>(plugin_->get_extension(plugin_, CLAP_EXT_RENDER));
         if (!render) {offlineRender_=offline;return;}
         if (offline == offlineRender_) return;
@@ -1213,6 +1268,11 @@ class ClapInstrument final : public IInstrument {
     MidiCCCapabilities midiCCCapabilities() const override {
         MidiCCCapabilities result;
         if(acceptsMidiCC_)for(auto &channel:result.channels)channel.fill(UINT64_MAX);
+        else if(midi2Notes_){
+            for(unsigned channel=0;channel<result.channels.size();++channel)
+                for(unsigned cc=0;cc<128;++cc)
+                    if(clapMidi2::supportsControl(cc))result.enable(channel,cc);
+        }
         else if(nativeNotes_)for(unsigned channel=0;channel<result.channels.size();++channel){
             result.enable(channel,120);
             result.enable(channel,123);
@@ -1244,7 +1304,7 @@ class ClapInstrument final : public IInstrument {
     }
     MidiProgramCapabilities midiProgramCapabilities() const override {
         MidiProgramCapabilities result;
-        if(acceptsMidiCC_){
+        if(acceptsMidiCC_ || midi2Notes_){
             result.counts.fill(128);
             result.stopTransportOnRetirement=stopTransportOnProgramRetirement_;
             // This Dexed build ignores Program Change briefly after restoring
@@ -1260,7 +1320,8 @@ class ClapInstrument final : public IInstrument {
     std::optional<MpeOutputConfig> mpeOutputConfiguration() const override {return mpeOutput_;}
     bool configureMpeOutput(MpeOutputConfig config) override {
         if(currentThreadId()!=mainThread_ || stateRestoreFault_ || !config.valid() || logicalVoices() || eventCount_ || automationCount_)return false;
-        if(config.useMidiMpe && (!midiMpeNotePort_.rank || (dexed101_ && config.bendSemitones!=dexedMpeRange_)))return false;
+        if(config.useMidiMpe && (pitchAdjustment_.clapMidi2 || !midiMpeNotePort_.rank ||
+           (dexed101_ && config.bendSemitones!=dexedMpeRange_)))return false;
         if(config!=mpeOutput_){
             if(processing_)return false;
             silence();mpeOutput_=config;userSelector_={};
@@ -1270,14 +1331,17 @@ class ClapInstrument final : public IInstrument {
     }
     bool sendMidiProgramBatch(std::span<const MidiProgramMessage> messages) override {
         if(messages.empty())return true;
-        if(!acceptsMidiCC_ || messages.size()>maxMidiCCBatch)return false;
+        if((!acceptsMidiCC_ && !midi2Notes_) || messages.size()>maxMidiCCBatch)return false;
         for(const auto &message:messages)if(!message.valid())return false;
         const bool scoped=projectMidiSource_ && (privateAllDialects_ || (mpeNotes_ && !nativeNotes_));
         const auto forwarded=std::size_t(std::count_if(messages.begin(),messages.end(),[&](const auto &m){return !scoped || m.channel==*projectMidiSource_;}));
         if(forwarded>availableEvents())return false;
         if(forwarded && needsMpeZoneSetup())configureMpeZone();
-        for(const auto &message:messages)if(!scoped || message.channel==*projectMidiSource_)
-            midiEvent(0xc0|int(scoped?(mpeNotes_ && !nativeNotes_?mpeOutput_.manager():0):message.channel),int(message.program),0);
+        for(const auto &message:messages)if(!scoped || message.channel==*projectMidiSource_){
+            const auto channel=scoped?(mpeNotes_ && !nativeNotes_?mpeOutput_.manager():0):message.channel;
+            if(midi2Notes_)midi2Event(clapMidi2::program(channel,message.program));
+            else midiEvent(0xc0|int(channel),int(message.program),0);
+        }
         return true;
     }
     bool sendMidiCC(MidiCCMessage message) override {return sendMidiCCBatch({&message,1});}
@@ -1326,6 +1390,7 @@ class ClapInstrument final : public IInstrument {
         const auto nativeSoundOff=[this](unsigned controller){return nativeNotes_ && controller==120;};
         for(const auto &message:messages)
             if(!message.validForPlayback() || (!acceptsMidiCC_ &&
+               !(midi2Notes_ && clapMidi2::supportsControl(message.controller)) &&
                !nativeAllNotesOff(message.controller) && !nativeSoundOff(message.controller)))return false;
         if(defersMpeNoteOffForPedals())return sendDexedMpeControls(messages);
         const bool rawMpe=mpeNotes_ && !nativeNotes_;
@@ -1354,7 +1419,7 @@ class ClapInstrument final : public IInstrument {
                 const auto channel=scoped?manager:message.channel;
                 plan.forward[i]=true;
                 if(nativeSoundOff(message.controller))++plan.eventCount;
-                if(acceptsMidiCC_ && !nativeAllNotesOff(message.controller))++plan.eventCount;
+                if((acceptsMidiCC_ || midi2Notes_) && !nativeAllNotesOff(message.controller))++plan.eventCount;
                 if(usesSharedMidiPitchBend() && message.controller==121)++plan.eventCount;
                 if(channel==manager)plan.selector.observe(message.controller,message.value);
                 if(message.controller==120 || message.controller>=123){
@@ -1404,7 +1469,9 @@ class ClapInstrument final : public IInstrument {
                 if(reset&MpeDamperMembers::sostenutoUp)midiEvent(0xb0|int(channel),66,0);
             }
             // Mixed ports may also have MIDI-side sound or older wrappers.
-            if(acceptsMidiCC_ && !nativeAllNotesOff(message.controller))
+            if(midi2Notes_ && clapMidi2::supportsControl(message.controller))
+                midi2Event(clapMidi2::control(channel,message.controller,message.value));
+            else if(acceptsMidiCC_ && !nativeAllNotesOff(message.controller))
                 midiEvent(0xb0|int(channel),int(message.controller),int(message.value));
             if(usesSharedMidiPitchBend()){
                 midiPitch_.control(channel,message.controller,message.value);
@@ -1425,24 +1492,44 @@ class ClapInstrument final : public IInstrument {
         userSelector_=plan.selector;
         return true;
     }
-    std::uint32_t midiNoteChannelMask() const override {return nativeNotes_ || midiNotes_?0xffffu:0;}
+    std::uint32_t midiNoteChannelMask() const override {return nativeNotes_ || midiNotes_ || midi2Notes_?0xffffu:0;}
     bool noteOn(std::uint64_t id,double hz,double velocity) override {return startNote(id,hz,velocity,0,false);}
     bool noteOnMidiChannel(std::uint64_t id,double hz,double velocity,unsigned channel) override {
         if(channel>15 || (!nativeNotes_ && mpeNotes_))return false; // MPE member allocation has a separate contract.
         return startNote(id,hz,velocity,int(channel),true);
     }
+    bool startMidi2Note(Voice &slot,std::uint64_t id,double hz,double semitones,double velocity,int channel) {
+        const auto pitch=clapMidi2::pitchValue(semitones);
+        if(!pitch || velocity<=0 || availableEvents()<3)return false;
+        // Rotate note numbers only on overlap. Real pitch comes from PNCC 3.
+        // Detach before reuse so a release tail does not follow the new note.
+        std::array<bool,128> used{};
+        for(const auto &voice:voices_){
+            if(voice.id==id)return false;
+            if(voice.id && voice.channel==channel)used[voice.key]=true;
+        }
+        int key=std::min(int(std::round(semitones)),127);
+        while(used[key])key=(key+1)%128; // slot is free, so at most 127 are occupied
+        const Voice next{id,0,key,channel,hz};
+        midi2Event(clapMidi2::detachAndReset(channel,key));
+        midi2Event(clapMidi2::pitch(channel,key,*pitch));
+        noteEvent(next,velocity,true);
+        slot=next;
+        return true;
+    }
     bool startNote(std::uint64_t id, double hz, double velocity,int requestedChannel,bool explicitChannel) {
-        if(projectMidiSource_ && privateAllDialects_ && (nativeNotes_ || midiNotes_)){
+        if(projectMidiSource_ && privateAllDialects_ && (nativeNotes_ || midiNotes_ || midi2Notes_)){
             if(explicitChannel && requestedChannel!=int(*projectMidiSource_))return false;
             requestedChannel=0;
         }
-        if ((!nativeNotes_ && !midiNotes_ && !mpeNotes_) || !id || !std::isfinite(velocity) || velocity < 0 || velocity > 1 || !std::isfinite(hz) || hz <= 0 || hz >= rate_ / 2 ||
-            availableEvents() < (mpeNotes_ && !nativeNotes_ ? mpeNoteOnAdmission : usesSharedMidiPitchBend() ? 2u : 4u))
+        if ((!nativeNotes_ && !midiNotes_ && !mpeNotes_ && !midi2Notes_) || !id || !std::isfinite(velocity) || velocity < 0 || velocity > 1 || !std::isfinite(hz) || hz <= 0 || hz >= rate_ / 2 ||
+            availableEvents() < (mpeNotes_ && !nativeNotes_ ? mpeNoteOnAdmission : usesSharedMidiPitchBend() ? 2u : midi2Notes_ ? 3u : 4u))
             return false;
         auto it = std::find_if(voices_.begin(), voices_.end(), [](auto &v) { return !v.id; });
         if (it == voices_.end())
             return false;
         const double semitones=69+12*std::log2(hz/440);
+        if(midi2Notes_)return startMidi2Note(*it,id,hz,semitones,velocity,requestedChannel);
         const double nearest=std::round(semitones);
         const bool sharedPitch=usesSharedMidiPitchBend();
         const auto sharedNote=sharedPitch?midiPitch_.note(unsigned(requestedChannel),semitones,velocity):std::nullopt;
@@ -1457,6 +1544,16 @@ class ClapInstrument final : public IInstrument {
             if (std::any_of(voices_.begin(), voices_.end(), [&](const auto &v){return v.id && v.key == key && v.channel==requestedChannel;})) return false;
         }
         if(std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id;}))return false;
+        if(!parts_.empty()){
+            if(parts_.owner(id))return false;
+            if(std::abs(semitones-key)>1e-9 ||
+               std::ranges::any_of(voices_,[](const Voice &v){return v.id!=0;})){
+                if(auto *part=parts_.available())
+                    return part->startNote(id,hz,velocity,requestedChannel,explicitChannel);
+                // Never bend the unison bank when all independent parts are busy.
+                hz=440*std::exp2((key-69)/12.);
+            }
+        }
         int channel=requestedChannel;
         if(!explicitChannel && !nativeNotes_ && mpeNotes_){
             if(velocity<=0)return false;
@@ -1485,6 +1582,7 @@ class ClapInstrument final : public IInstrument {
         return true;
     }
     void noteOff(std::uint64_t id) override {
+        if(auto *part=parts_.owner(id))return part->noteOff(id);
         if(!id)return;
         for (auto &v : voices_)
             if (v.id == id) {
@@ -1499,6 +1597,8 @@ class ClapInstrument final : public IInstrument {
             }
     }
     void setPitch(std::uint64_t id, double hz) override {
+        if(auto *part=parts_.owner(id))return part->setPitch(id,hz);
+        if(!parts_.empty() && std::ranges::count_if(voices_,[](const Voice &v){return v.id!=0;})>1)return;
         if (!id || hz <= 0 || !std::isfinite(hz))
             return;
         for (auto &v : voices_)
@@ -1507,9 +1607,9 @@ class ClapInstrument final : public IInstrument {
                 return;
             }
     }
-    bool supportsPressure() const override{return nativeNotes_ || (mpeNotes_ && !dexed101_);}
-    bool isNoteHeld(std::uint64_t id) const override{return id && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id;});}
-    bool supportsLivePitch() const override{return nativeNotes_ || mpeNotes_ || usesSharedMidiPitchBend();}
+    bool supportsPressure() const override{return nativeNotes_ || midi2Notes_ || (mpeNotes_ && !dexed101_);}
+    bool isNoteHeld(std::uint64_t id) const override{return parts_.owner(id) || id && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id;});}
+    bool supportsLivePitch() const override{return nativeNotes_ || midi2Notes_ || mpeNotes_ || usesSharedMidiPitchBend();}
     bool usesSharedMidiPitchBend() const override{return midiNotes_ && !globalPitchBendOnly_;}
     bool supportsMpeMasterPitch() const override{return mpeNotes_ && !nativeNotes_;}
     bool reservesMpeDamperMembers() const override{
@@ -1564,6 +1664,7 @@ class ClapInstrument final : public IInstrument {
     bool supportsBrightness() const override{return nativeNotes_ || (mpeNotes_ && !dexed101_);}
     bool supportsNotePan() const override {return nativeNotes_;}
     void setNotePan(std::uint64_t id, double pan) override {
+        if(auto *part=parts_.owner(id))return part->setNotePan(id,pan);
         if (!nativeNotes_ || !id) return;
         for (const auto &voice : voices_) if (voice.id == id) {
             Event event{};
@@ -1580,8 +1681,10 @@ class ClapInstrument final : public IInstrument {
         }
     }
     bool setPressure(std::uint64_t id,double value) override {
+        if(auto *part=parts_.owner(id))return part->setPressure(id,value);
         if(!supportsPressure() || !id || !std::isfinite(value) || value<0 || value>1)return false;
         for(const auto &voice:voices_)if(voice.id==id){
+            if(midi2Notes_)return midi2Event(clapMidi2::pressure(voice.channel,voice.key,value));
             Event event{};
             if(nativeNotes_){
                 event.expression.header={sizeof(clap_event_note_expression_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_NOTE_EXPRESSION,0};
@@ -1600,6 +1703,7 @@ class ClapInstrument final : public IInstrument {
         return false;
     }
     bool setBrightness(std::uint64_t id,double value) override {
+        if(auto *part=parts_.owner(id))return part->setBrightness(id,value);
         if(!supportsBrightness() || !id || !std::isfinite(value) || value<0 || value>1)return false;
         for(const auto &voice:voices_)if(voice.id==id){
             Event event{};
@@ -1620,9 +1724,11 @@ class ClapInstrument final : public IInstrument {
         return false;
     }
     void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override {
+        for(auto &part:parts_)part->releaseAllNotes(throughId);
         for (const auto &voice : voices_) if (voice.id && voice.id<=throughId) noteOff(voice.id);
     }
     void silence() override {
+        parts_.silence();
         renderedOutputFrames_=0;
         clear();
         voices_ = {};
@@ -1656,10 +1762,12 @@ class ClapInstrument final : public IInstrument {
         return preparedLatency_.load(std::memory_order_acquire);
     }
     std::size_t logicalVoices() const override {
-        return std::count_if(voices_.begin(), voices_.end(), [](auto &v) { return v.id != 0; });
+        return parts_.held()+std::count_if(voices_.begin(), voices_.end(), [](auto &v) { return v.id != 0; });
     }
     bool usesGlobalPitchBendOnly() const override{return globalPitchBendOnly_ && midiNotes_;}
     const char *pitchSupport() const override {
+        if(midi2Notes_)return "CLAP MIDI 2.0 per-note pitch (plugin response requires verification)";
+        if(!parts_.empty())return "Shared tuning with four independent pitch parts";
         if(usesGlobalPitchBendOnly())return globalPitchBendOnlyStatus;
         if(usesSharedMidiPitchBend())return sharedMidiPitchStatus;
         return nativeNotes_ ? "CLAP per-note expression (plugin response requires verification)"
@@ -1845,7 +1953,23 @@ class ClapInstrument final : public IInstrument {
             const auto until=DexedDumpClock::now()+std::chrono::milliseconds(250);
             dexedDumpFeedbackUntil_.store(until.time_since_epoch().count(),std::memory_order_release);
         }
+        for(auto &part:parts_){
+            part->transport_=transport_;
+            for(unsigned i=0;i<eventCount_;++i){
+                auto event=events_[i];
+                if(event.header.type==CLAP_EVENT_PARAM_VALUE){
+                    // GUI edits have their own per-instance queue. Do not
+                    // copy a parameter cookie into another plugin instance.
+                    if(!(event.header.flags&CLAP_EVENT_DONT_RECORD))continue;
+                    event.param.cookie=nullptr;
+                }
+                else if(event.header.type!=CLAP_EVENT_MIDI)continue;
+                if(!part->add(event))processingError_.store(true);
+            }
+        }
         if (plugin_->process(plugin_, &process) != CLAP_PROCESS_ERROR) {
+            if(!parts_.empty() && !parts_.mix(outputs_[0].data32,outputs_[0].channel_count,frames))
+                processingError_.store(true);
             renderedOutputFrames_=frames;
             completedAudio_=true;
             for (auto &buffer : outputs_)
@@ -1874,6 +1998,7 @@ class ClapInstrument final : public IInstrument {
     bool popPluginEdit(PluginEditEvent &event) override {return edits_.pop(event);}
     bool takePluginEditOverflow() override {return edits_.takeOverflow();}
     void mainThreadTick() override {
+        for(auto &part:parts_)part->mainThreadTick();
         if(const auto closed=guiDestroyed_.exchange(0);currentGuiRequest(closed) && guiCreated_)destroyGui();
         if(const auto hints=guiHints_.exchange(0);currentGuiRequest(hints) && guiCreated_ && !guiFloating_)editor_.setUserResizable(canUserResizeGui(),canMaximizeGui());
         if(pendingGuiScale_ && guiCreated_ && pendingGuiScaleGeneration_==guiGeneration_.load(std::memory_order_acquire)){
@@ -1984,29 +2109,37 @@ class ClapInstrument final : public IInstrument {
         return false;
     }
     void setParameter(std::uint32_t id, double value) override {
+        applyProjectParameter(id,value);
+    }
+    std::optional<double> applyProjectParameter(std::uint32_t id,double value) override {
         if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter edit requires owner thread");
-        if (!params_ || !std::isfinite(value))
-            return;
+        if(!params_ || !std::isfinite(value))return {};
         const auto count=parameterCount();
         for(std::uint32_t i=0;i<count;++i){
             const auto info=parameterInfo(i);
-            if(info.id==id){
-                auto write = paramWrite_.load(), next = (write + 1) % 128;
-                if (next == paramRead_.load(std::memory_order_acquire))
-                    return;
-                parameterQueue_[write] = {id,
-                                          info.min_value + std::clamp(value, 0., 1.) *
-                                                               (info.max_value - info.min_value),
-                                          bool(info.flags & CLAP_PARAM_REQUIRES_PROCESS)};
-                paramWrite_.store(next, std::memory_order_release);
-                return;
-            }
+            if(info.id!=id)continue;
+            if(info.max_value==info.min_value || (info.flags&CLAP_PARAM_IS_READONLY))return {};
+            const auto write=paramWrite_.load(),next=(write+1)%128;
+            if(next==paramRead_.load(std::memory_order_acquire))return {};
+            // Match the automation path. A discrete selector must report the
+            // accepted step, including when restoring a pending slider edit.
+            const auto range=info.max_value-info.min_value;
+            auto plain=info.min_value+std::clamp(value,0.,1.)*range;
+            if(info.flags&CLAP_PARAM_IS_STEPPED)
+                plain=std::clamp(std::round(plain),info.min_value,info.max_value);
+            const auto accepted=(plain-info.min_value)/range;
+            parameterQueue_[write]={id,plain,bool(info.flags&CLAP_PARAM_REQUIRES_PROCESS)};
+            for(auto &part:parts_)part->setParameter(id,accepted);
+            paramWrite_.store(next,std::memory_order_release);
+            return accepted;
         }
+        return {};
     }
     // Caller must suspend audio processing before state capture (as AudioEngine/UI do).
     void flushBeforeSave() {
         auto read = paramRead_.load(std::memory_order_relaxed);
         const auto write = paramWrite_.load(std::memory_order_acquire);
+        for(auto &part:parts_)part->flushBeforeSave();
         if (read == write && !flushRequested_.load()) return;
         if (!params_ || !params_->flush) throw std::runtime_error("CLAP pending parameters cannot be flushed before save");
         std::array<clap_event_param_value_t,128> values{};
@@ -2062,9 +2195,17 @@ class ClapInstrument final : public IInstrument {
         return bytes;
     }
     void loadState(const std::vector<std::uint8_t> &bytes) override {
+        for(auto &part:parts_){
+            part->pitchAdjustment_=pitchAdjustment_;
+            part->loadState(bytes);
+        }
         restoreState(bytes,audioConfiguration_);
     }
     void loadStateWithAudioConfiguration(const std::vector<std::uint8_t> &bytes,std::uint32_t configuration) override {
+        for(auto &part:parts_){
+            part->pitchAdjustment_=pitchAdjustment_;
+            part->loadStateWithAudioConfiguration(bytes,configuration);
+        }
         restoreState(bytes,configuration);
     }
     void restoreState(const std::vector<std::uint8_t> &bytes,std::optional<std::uint32_t> configuration) {
@@ -2254,9 +2395,13 @@ bool canRenderDeferredClapRestart(const IInstrument &source) noexcept {
     return clap && clap->canRenderDeferredRestart();
 }
 std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &path, double rate, int index) {
-    return std::make_unique<ClapInstrument>(path, rate, index);
+    auto host=std::make_unique<ClapInstrument>(path,rate,index);
+    host->preparePitchParts(path,rate,index);
+    return host;
 }
 std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &path,double rate,int index,ClapNotePortScan &scan) {
-    return std::make_unique<ClapInstrument>(path,rate,index,&scan);
+    auto host=std::make_unique<ClapInstrument>(path,rate,index,&scan);
+    host->preparePitchParts(path,rate,index);
+    return host;
 }
 } // namespace cw

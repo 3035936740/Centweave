@@ -107,7 +107,7 @@ void selectionTransposition() {
     frequency(p.notes[3],440.);
     constexpr std::string_view anchor[]={"b"};
     transposePitchSelection(p,anchor,{{},1200.},reference);
-    frequency(p.notes[0],512.);frequency(p.notes[1],768.);frequency(p.notes[2],960.);
+    frequency(p.notes[0],256.);frequency(p.notes[1],768.);frequency(p.notes[2],480.);
     frequency(p.notes[3],440.);
     validatePitchLinks(p,reference);
     const auto beforeFailure=p;
@@ -143,6 +143,57 @@ void selectionMovement() {
         require(p.notes[i].pitch==original.notes[i].pitch && p.notes[i].pitchLinks==original.notes[i].pitchLinks,
                 "Moving a selection horizontally retuned a note or changed its link");
 }
+void reconcilePitchEdits() {
+    Pattern chain;
+    chain.notes = {note("a", 256), note("b", 384), note("c", 480)};
+    link(chain, "a", "b", 3, 2);
+    link(chain, "b", "c", 5, 4);
+
+    auto edited = chain;
+    edited.notes[0].pitch.value = 512.;
+    edited.notes[2].duration = Beat(3, 2);
+    reconcilePitchLinks(edited, chain, reference);
+    auto dragged = chain;
+    require(movePitchLinkedNote(dragged, chain, "a", {}, 2., reference), "Branch drag failed");
+    dragged.notes[2].duration = Beat(3, 2);
+    require(edited == dragged, "A pitch edit did not follow the drag or lost a duration edit");
+
+    auto multiple = chain;
+    multiple.notes[0].pitch.value = 512.;
+    multiple.notes[2].pitch.value = 960.;
+    reconcilePitchLinks(multiple, chain, reference);
+    frequency(multiple.notes[0], 512.);
+    frequency(multiple.notes[1], 384.);
+    frequency(multiple.notes[2], 960.);
+    validatePitchLinks(multiple, reference);
+
+    auto relinked = chain;
+    relinked.notes[0].pitch.value = 288.;
+    relinked.notes[1].pitchLinks.front().interval = {{{4, 3}}, 0.};
+    const auto expected = relinked;
+    reconcilePitchLinks(relinked, chain, reference);
+    require(relinked == expected, "A simultaneous link edit lost its exact ratio");
+    validatePitchLinks(relinked, reference);
+}
+void replaceLinkedAnchor() {
+    Pattern before;
+    before.notes = {note("a", 256), note("b", 384), note("c", 480),
+                    note("d", 320), note("e", 640)};
+    link(before, "a", "b", 3, 2);
+    link(before, "b", "c", 5, 4);
+    link(before, "d", "e", 2, 1);
+
+    auto edited = before;
+    edited.notes[1] = note("replacement", 384);
+    reconcilePitchLinks(edited, before, reference);
+    require(!isPitchLinked(edited, "replacement") && !isPitchLinked(edited, "b"),
+            "A replacement note inherited the deleted anchor's links");
+    require(edited.notes[2].pitchLinks == std::vector<PitchLink>{{"a", {{{15, 8}}, 0.}}},
+            "Replacing the anchor lost the exact interval between surviving notes");
+    require(edited.notes[3] == before.notes[3] && edited.notes[4] == before.notes[4],
+            "Replacing an anchor affected an independent group");
+    validatePitchLinks(edited, reference);
+}
 void deletionAndMovement() {
     Pattern p;
     p.notes={note("a",256,Beat(1,3)),note("b",310,Beat(1)),note("c",440,Beat(7,3))};
@@ -150,13 +201,29 @@ void deletionAndMovement() {
     require(p.notes[1].pitchLinkAnchor,"Middle note did not become anchor");
     const auto chain=p;
     require(movePitchLinkedNote(p,chain,"b",Beat(-2),1.,reference),"Anchor drag was ignored");
-    require(p.notes[0].start==Beat{} && p.notes[1].start==Beat(2,3) && p.notes[2].start==Beat(2),
-            "Anchor drag did not clamp the whole group");
+    require(p.notes[0].start==Beat(1,3) && p.notes[1].start==Beat{} && p.notes[2].start==Beat(7,3),
+            "Dragging the middle note moved unselected neighbors");
     for(std::size_t i=0;i<p.notes.size();++i)
         require(p.notes[i].pitch==chain.notes[i].pitch && p.notes[i].duration==chain.notes[i].duration &&
                 p.notes[i].velocity==chain.notes[i].velocity,"Anchor time drag changed note properties");
     require(movePitchLinkedNote(p,chain,"b",Beat{},1.5,reference),"Anchor transpose was ignored");
-    frequency(p.notes[0],384.);frequency(p.notes[1],576.);frequency(p.notes[2],720.);
+    frequency(p.notes[0],256.);frequency(p.notes[1],576.);frequency(p.notes[2],480.);
+    validatePitchLinks(p,reference);
+    p=chain;
+    const std::string_view pair[]{"a","b"};
+    movePitchLinkedSelection(p,chain,pair,Beat(1),std::exp2(200.62/1200.),reference);
+    require(p.notes[2].start==chain.notes[2].start && p.notes[2].pitch==chain.notes[2].pitch &&
+            p.notes[1].pitchLinks==chain.notes[1].pitchLinks,"Selecting the middle note pulled in a neighbor");
+    validatePitchLinks(p,reference);
+    p=chain;
+    movePitchLinkedNote(p,chain,"b",Beat{},std::exp2(200.62/1200.),reference);
+    const auto displaced=p;
+    require(!restoreLinkedPitch(p,"a","b",reference) && p==displaced,"A source accepted pitch restore");
+    require(restoreLinkedPitch(p,"b","a",reference),"Could not restore incoming 3/2");
+    frequency(p.notes[1],384.);
+    require(p.notes[1].pitchLinks==chain.notes[1].pitchLinks && p.notes[0]==chain.notes[0] &&
+            p.notes[2]==chain.notes[2],"Restore changed another note or kept the cent offset");
+    validatePitchLinks(p,reference);
     require(movePitchLinkedNote(p,chain,"c",Beat(1,2),1.01,reference),"Branch drag was ignored");
     require(p.notes[0]==chain.notes[0] && p.notes[1]==chain.notes[1] &&
             p.notes[2].start==Beat(17,6),"An ordinary note moved its anchor");
@@ -226,6 +293,43 @@ void closure() {
     validatePitchLinks(p,reference);
     cents(p,"a","e",pitchLinkCents({{{81,16}},0.}));
     validatePitchLinks(p,reference);
+}
+void copiedNoteReferences(const std::filesystem::path &output) {
+    Document d;
+    auto &p=d.patterns.front();
+    p.notes={note("root",220),note("child",330,Beat(1)),note("leaf",440,Beat(2))};
+    p.notes[1].diagramParent="root";
+    p.notes[1].diagramRatio="3/2";
+    p.notes[1].muted=true;
+    p.notes[2].diagramParent="child";
+    p.notes[2].diagramInterval=2;
+    auto clone=p;
+    renewPatternIds(clone);
+    require(clone.notes[1].diagramParent==clone.notes[0].id && clone.notes[2].diagramParent==clone.notes[1].id,
+            "Pattern clone retained original diagram parents");
+
+    p.notes[0].slide=NoteSlide{"leaf"};
+    const auto before=p;
+    const auto ids=duplicateNotes(p,{"root","child","leaf"},"piano");
+    require(ids.size()==3 && p.notes[3].slide && p.notes[3].slide->target==ids[2],
+            "Repeated slide targets original note");
+    require(p.notes[4].diagramParent==ids[0] && p.notes[4].diagramRatio=="3/2" && p.notes[4].muted &&
+            p.notes[5].diagramParent==ids[1] && p.notes[5].diagramInterval==2,
+            "Repeated nested diagram lost its internal links");
+    require(std::equal(before.notes.begin(),before.notes.end(),p.notes.begin()),"Repeat changed original notes");
+    duplicateNotes(p,{"root"},"piano");
+    require(p.notes.back().slide && p.notes.back().slide->target.empty(),"Partial repeat kept an external slide");
+    for(const auto id:{"child","leaf"}) {
+        duplicateNotes(p,{id},"piano");
+        const auto &copy=p.notes.back();
+        require(copy.diagramParent.empty() && !copy.diagramInterval && copy.diagramRatio.empty(),
+                "Partial repeat kept an external diagram edge");
+    }
+    d.patterns.push_back(std::move(clone));
+    std::filesystem::create_directories(output);
+    const auto path=output/"copied-notes.cwv";
+    saveProject(d,path);
+    require(loadProject(path)==d,"Project round trip changed copied notes");
 }
 void projectAndPlayback(const std::filesystem::path &output,const std::filesystem::path &sine) {
     Document d;
@@ -301,8 +405,11 @@ int main(int argc,char **argv) {
         ratiosAndCents();
         selectionTransposition();
         selectionMovement();
+        reconcilePitchEdits();
+        replaceLinkedAnchor();
         deletionAndMovement();
         closure();
+        copiedNoteReferences(argv[1]);
         projectAndPlayback(argv[1],argv[2]);
         return 0;
     } catch(const std::exception &error) {

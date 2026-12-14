@@ -117,7 +117,8 @@ class AppShell {
         std::size_t bus = 0;
     };
     std::deque<PluginImport> pluginImports_;
-    std::future<std::unique_ptr<PluginWorkerAudioClient::Standby>> pluginImportTask_;
+    struct PreparedProjectPlugin;
+    std::future<std::unique_ptr<PreparedProjectPlugin>> pluginImportTask_;
     std::shared_ptr<std::atomic<bool>> pluginImportCancel_;
     double pluginImportRate_ = 0;
     bool pluginImportIsolated_ = false;
@@ -129,6 +130,16 @@ class AppShell {
     void pollPluginEditor(InitialGraphPlugin initial = {});
     std::map<std::string, IInstrument *> openingPluginEditors_;
     std::map<std::string, IInstrument *> patternPluginEditors_;
+    // Identity tokens only. Always look up the current receiver before reading state.
+    std::unordered_set<IInstrument *> pendingPatternSync_;
+    std::uint32_t patternSourceMask_ = 0;
+    bool usingProjectSource(std::size_t i) const { return i<32 && (patternSourceMask_ & (std::uint32_t(1)<<i)); }
+    bool canSharePatternSource(std::size_t i, const Channel &source);
+    void adoptPatternPluginEditors(bool keepEditor);
+    void finishPatternPluginEditors(bool commit, bool keepEditor);
+    void returnPatternSources() noexcept;
+    bool syncPatternPluginStates(Document &preview, std::uint32_t shared);
+    void updatePatternPluginSnapshot(Document &preview) const;
     IInstrument *patternPluginEditor(const std::string &id);
     void capturePatternPluginEditors();
     void pollOpeningPluginEditors();
@@ -204,7 +215,7 @@ class AppShell {
         float scaleFormHeight = 350.f, scaleFormScroll = 0, scaleDegreeScroll = 0;
         std::optional<MarkerScaleFamily> expandedScaleFamily;
         std::optional<HistoricalTuningGroup> expandedHistoricalGroup;
-        bool showMorePresets = false;
+        bool presetNoticeShown = false;
         ScaleBuildDraft scaleBuilder;
         int appearanceDegree=0;
         std::optional<PatternPitchGrid> appearanceGrid;
@@ -227,6 +238,10 @@ class AppShell {
         std::string asset, assetDraft;
         int additivePartial = 0, rasterTable = 0;
         bool sf2ToneExpanded = false;
+        int generalPage = 0, generalFamily = -1, generalPreviewKey = -1;
+        float generalScroll = 0, generalLicenseScroll = 0;
+        std::string generalSearch;
+        std::uint64_t generalPreviewId = 0;
         std::filesystem::path sf2CatalogPath;
         std::filesystem::file_time_type sf2CatalogTime{};
         std::vector<Sf2PresetEntry> sf2Catalog;
@@ -236,6 +251,7 @@ class AppShell {
         bool selectBank = false;
     };
     std::map<std::string, ChannelSettingsWindow> channelSettingsWindows_;
+    std::string channelSettingsBeforeLoad_;
     std::vector<std::string> rackChannelSelection_;
     static std::string channelSettingsKey(std::string_view id);
     std::string channelSettingsKey() const;
@@ -261,7 +277,11 @@ class AppShell {
     void runPresetAction(PresetTarget, PresetAction, bool reopenEditor = false);
     PluginEditorAppearance nativeEditorAppearance(const PresetTarget &) const;
     void pollNativePresetMenu();
+    void loadSf2Catalog(std::size_t, ChannelSettingsWindow &);
     void sf2PresetControls(Form &, Channel &, ChannelSettingsWindow &);
+    void generalInstrumentMenu(bool enabled);
+    void generalInstrumentPanel(Form &, bool busy, std::size_t, ChannelSettingsWindow &);
+    void generalPreview(Form &, bool busy, std::size_t, ChannelSettingsWindow &);
     void rackChannelBatchMenu(gui::Rect row, bool editable, std::vector<std::string> &cloneTracks);
     void selectChannel(std::size_t index, bool useReusablePattern = true);
     bool noteInspectorOpen_ = false;
@@ -277,6 +297,12 @@ class AppShell {
     std::string midiEventSelected_,midiEventError_,midiEventDraftPattern_;
     std::optional<MidiControlEvent> midiEventDraft_;
     void tuningPanel();
+    void clearGridSettings(const std::string &patternId);
+    std::optional<PatternPitchGrid> tuningBuildControls(Form &, ScaleBuildDraft &, const PatternPitchGrid &,
+        ScaleAppearance &, std::optional<ScaleBuildSource> &, bool forMarker);
+    enum class AppearanceTarget { Marker, MarkerBuilder, TuningBuilder };
+    void scaleAppearanceFields(Form &, const PatternPitchGrid &, ScaleAppearance &, float &scroll,
+                               bool &octaves, AppearanceTarget, double rootOffset);
     void exportPanel();
     void meterPanel();
     std::string toolbarMessage() const;
@@ -325,6 +351,7 @@ class AppShell {
     void setFlatNames(bool);
     void setEnharmonicPreference(int);
     void setShowNoteLabels(bool black, bool visible);
+    void noteLabelMenuItems();
     const std::vector<std::string> &pitchClassChoices() const;
     enum class SettingsSection {General, Midi, Audio, Theme, Locations, Extensions, About};
     std::unique_ptr<extensions::WorkspaceExtensions> extensions_;
@@ -456,7 +483,7 @@ class AppShell {
     std::optional<MidiStampedMessage> midiPendingShort_;
     std::optional<MidiSysExMessage> midiPendingSysEx_;
     void detachMidiAudio(bool drain=true,MidiDrain mode=MidiDrain::Immediate);
-    void refreshMidiAudio();
+    void refreshMidiAudio(bool startingMain=false);
     AudioEngine *midiAudioEngine_=nullptr;
     std::array<double,128> midiAudioKeys_{};
     std::array<std::uint16_t,128> midiPressedChannels_{};
@@ -466,6 +493,8 @@ class AppShell {
     bool midiRouteChanging_=false;
     void releaseMidiNotes(bool resetControllers=false);
     bool hasPluginInputHistory(const Channel &);
+    void resetKeyboardAudio(AudioEngine &,std::size_t);
+    void resumeVisiblePluginEditor();
     void primeMidiControls(AudioEngine &,std::size_t,std::unique_ptr<IInstrument> prepared = {}); // Device must be stopped.
     void prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2 = {},
                                  std::span<InitialGraphPlugin> sources = {},std::unique_ptr<IInstrument> midiSeed = {});
@@ -474,7 +503,7 @@ class AppShell {
     void pollKeyboardSf2();
     bool keyboardNeedsSf2() const;
     bool keyboardSf2Ready();
-    void sendKeyboardNote();
+    void sendKeyboardNote(double velocity = .8);
     std::unique_ptr<MidiInputPort> midiInput_;
     MidiPerformance midiPerformance_;
     std::vector<MidiDevice> midiDevices_;
@@ -496,6 +525,7 @@ class AppShell {
     std::future<MidiLoopbackTiming> midiLoopbackFuture_;
     std::optional<MidiLoopbackTiming> midiLoopbackTiming_;
 #endif
+    bool foldMidiInitialBend_ = true;
     bool midiMain_ = false, midiOutputFailed_ = false, midiExpressionInput_ = false;
     std::size_t midiChannel_ = 0;
     double midiLastHz_ = 0;
@@ -624,12 +654,13 @@ class AppShell {
         std::future<std::unique_ptr<IInstrument>> builtin;
         std::future<PreparedProjectPlugin> isolated;
         std::future<std::vector<PreparedProjectPlugin>> keyboard;
-        std::future<std::vector<PreparedProjectPlugin>> rollPlugins;
+        enum class Stage { Sources, Graph, Origins, Midi, Keyboard };
+        Stage stage=Stage::Sources;
         std::shared_ptr<std::atomic<bool>> cancel=std::make_shared<std::atomic<bool>>(false);
         InitialGraphPlugin midiSeed;
         std::filesystem::path worker;
-        double rate,rollRate=0.;
-        std::uint32_t bridge,rollBridge=0;
+        double rate;
+        std::uint32_t bridge;
         bool presented=false, addition=false;
         InitialGraphPlugin initial;
     };
@@ -642,6 +673,16 @@ class AppShell {
         std::uint32_t bridge;
     };
     std::optional<PreparedRollPlugins> preparedRollPlugins_;
+    struct PatternWarmup {
+        PreparedRollPlugins result;
+        std::shared_ptr<std::atomic<bool>> cancel;
+        std::future<std::vector<PreparedProjectPlugin>> task;
+    };
+    std::deque<PatternWarmup> patternWarmups_;
+    void startPatternWarmup(const ProjectAudioLoad &);
+    void pollPatternWarmups();
+    bool patternWarmupPending() const;
+    bool canRetainOnInsert(const ProjectAudioLoad &) const;
     bool addedAudioPending_ = false;
     InitialGraphPlugin addedAudioPlugin_;
     void queueAddedAudio(const Document &before);
@@ -651,6 +692,7 @@ class AppShell {
     void drawProjectAudioLoad();
     bool keepStoppedAudioAfterEdit(const Document &before) const;
     std::filesystem::path pluginWorkerExecutable(bool force=false) const;
+    std::filesystem::path offlinePluginWorkerExecutable() const;
     bool openPluginEditor(IInstrument *, bool legacyVst2 = false);
     void handlePluginFailure();
     void reloadPlugins();
@@ -731,6 +773,9 @@ class AppShell {
         Beat at;
         std::vector<std::size_t> selectedThrough;
         bool appliedBatch = false;
+        struct PitchPoint {std::size_t note, point; double cents;};
+        std::vector<PitchPoint> pitchPoints;
+        double pressBeat = 0;
     };
     std::optional<RollCurveDrag> rollCurveDrag_;
     struct RollVelocityStroke {
@@ -753,6 +798,14 @@ class AppShell {
     std::unordered_set<std::string> rollSelectionBase_;
     struct RollTimeRange {std::string patternId;double start=0,end=0;bool wholePattern=false;};
     std::optional<RollTimeRange> rollTimeRange_, rollPreview_;
+    struct PendingPatternStart {
+        RollTimeRange range;
+        bool repeat;
+        std::optional<std::unordered_set<std::string>> selection;
+        std::optional<double> startBeat;
+        std::string channel;
+    };
+    std::optional<PendingPatternStart> pendingPatternStart_;
     struct PatternPlaybackCursor { std::string patternId; double beat; };
     std::optional<PatternPlaybackCursor> patternPlaybackCursor_;
     double rollRangeAnchor_ = 0;
@@ -839,6 +892,7 @@ class AppShell {
     bool rollSlideMode_ = false;
     bool rollPitchLinkMode_ = false;
     bool rollPitchLinkLabelArrows_ = false;
+    bool rollDegreeNumbers_ = false;
     struct PitchLinkGesture {
         std::string source;
         bool tail=false, dragging=false;
@@ -854,6 +908,7 @@ class AppShell {
     double paintNext_ = 0;
     Document eraseBefore_;
     double harmonicRoot_ = 110, seekBeat_ = 0, lastNoteLength_ = 1;
+    double lastNoteVelocity_ = .75;
     enum class TimeGridMode { Fraction, Beat, Bar };
     TimeGridMode timeGridMode_ = TimeGridMode::Fraction;
     static constexpr int defaultSnapDivision = 4;
@@ -883,6 +938,12 @@ class AppShell {
     void collectResources();
     void openExportSettings();
     void startExport(const std::filesystem::path &path);
+    bool audioExportActive() const noexcept { return exportRenderActive_ && !exportMidiActive_; }
+    void checkPluginCapture();
+    void stopForAudioExport();
+    Document audioExportSnapshot();
+    void audioExportModal();
+    void pluginPitchWarning(Form &form);
     void pollExport();
     MainThreadTasks pluginMainTasks_;
     std::future<std::string> exportFuture_;
@@ -938,6 +999,8 @@ class AppShell {
     void appendMasteringResult();
     double exportTailSeconds_ = 3;
     bool exportAudibleMidiPreRoll_ = false;
+    bool exportFixedMidiBend_ = false;
+    int exportMidiBendSemitones_ = 2;
     double exportSilenceDb_ = -100, exportSilenceSeconds_ = .5;
     bool exportSettingsOpen_ = false;
     bool pluginStateUnsaved_ = false;
@@ -1010,6 +1073,13 @@ class AppShell {
     void addPluginFromPath(const std::filesystem::path &);
     void preserveRetiredSourceStates();
     void pluginPanel(Form &form);
+    struct PluginPitchSession;
+    std::shared_ptr<PluginPitchSession> pluginPitchSession_;
+    bool pitchTestReady(std::size_t channel);
+    bool pitchTestButton(Form &form, std::size_t channel);
+    void startPitchTest(std::size_t channel);
+    void cancelRunningPitchTest();
+    void pluginPitchTestPanel();
     void startPluginAutomationTake(std::size_t effectBus=SIZE_MAX,std::size_t effectSlot=SIZE_MAX);
     void captureEffectAutomation(std::size_t bus,std::size_t slot,PluginEditKind kind,std::uint32_t id,double value=0);
     void setTakeParameterRead(std::uint32_t id,bool enabled);
@@ -1019,7 +1089,13 @@ class AppShell {
     std::size_t eqTakeBus_=SIZE_MAX;
     std::array<double,maxEqBands * 3> eqTakeValues_{};
     std::size_t pluginTakeBus_=SIZE_MAX,pluginTakeSlot_=SIZE_MAX;
-    void pluginAutomationTick();
+    struct PendingPluginEdit {
+        PluginEditEvent event;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    std::optional<PendingPluginEdit> pendingPluginEdit_;
+    bool deferPluginEdit(const PluginEditEvent &event,bool canWait);
+    void pluginAutomationTick(bool finalizing=false);
     struct EffectTweak {
         std::string id;
         std::uint32_t parameter;
@@ -1060,7 +1136,7 @@ class AppShell {
     bool rollPitchCache_=true; // Benchmark can disable for same-build comparison.
     bool flatNames_ = false;
     void restoreHistory(bool redo, std::size_t steps=1);
-    enum class StopReason { Normal, PluginRestart };
+    enum class StopReason { Normal, PlaybackTransition, PluginRestart };
     void stop(std::uint64_t *stoppedFrame=nullptr, StopReason reason=StopReason::Normal,
               std::vector<ProgramRestartEdits> *restartEdits=nullptr, bool keepPreparedMidi=false);
     void play(int countInBars=0,std::span<const ProgramRestartEdits> restartEdits={});
@@ -1113,7 +1189,7 @@ class AppShell {
     bool tuningPatternScope_ = false;
     std::optional<MarkerScaleFamily> tuningExpandedScaleFamily_;
     std::optional<HistoricalTuningGroup> tuningExpandedHistoricalGroup_;
-    bool tuningShowMorePresets_ = false;
+    bool tuningPresetNoticeShown_ = false;
     int scaleRootClass_=0,scaleRootOctave_=4;
     double scaleRootOffset_=0;
     float tuningScroll_ = 0;
@@ -1424,14 +1500,23 @@ class AppShell {
     void recycleBrowserAsset(const AssetEntry &);
     void useAsset(const std::filesystem::path &, std::optional<std::size_t>,bool channelOnly=false);
     bool assetDropTarget(gui::Rect r, std::optional<std::size_t>); // Consumed: caller must stop using old document references.
-    void previewAsset(const std::filesystem::path &,bool fullLength=false);
-    void keyboardOn(double);
+    // A file preview must never replace the running PAT or MIDI audition graph.
+    struct AssetPreview {
+        AudioEngine engine;
+        std::unique_ptr<MiniaudioBackend> device; // Stop callbacks before destroying the engine.
+        std::filesystem::path file;
+    };
+    std::unique_ptr<AssetPreview> assetPreview_;
+    void previewAsset(const std::filesystem::path &);
+    void stopAssetPreview(bool completed=false);
+    void pollAssetPreview();
+    void keyboardOn(double hz, double velocity = .8);
     void keyboardOff();
     bool typingPianoAvailable();
     void typingPianoKeyboard();
     bool typingPiano_ = false;
     gui::Key typingPianoKey_ = gui::Key::None;
-    std::filesystem::path browserDirectory_, selectedAsset_, browserPreviewAsset_;
+    std::filesystem::path browserDirectory_, selectedAsset_;
     enum class BrowserTab {Files,History,Favorites};
     BrowserTab browserTab_=BrowserTab::Files;
     std::array<float,3> browserScroll_{};
@@ -1524,7 +1609,6 @@ class AppShell {
     void scorePreviewPanel();
     void scoreChordAbout(Form &);
     void scoreChordDetails(Form &, bool activeFrame);
-    void scorePreviewExportPanel();
     void refreshScorePreview(bool currentProject = false, std::filesystem::path midi = {},
                              std::optional<std::filesystem::path> replacement = {});
     void pollScorePreviewLoad();
@@ -1589,6 +1673,16 @@ class AppShell {
     bool builtinEffectsOpen_=false;
     void builtinEffectsPanel();
     void builtinEqPanel(Form &form, std::size_t bus, bool editable);
+    bool oscilloscopeOpen_=false;
+    void oscilloscopePanel();
+    struct ScopeDisplay {
+        OutputAudioTap::Stereo samples{}, pending{};
+        unsigned frames=0;
+        double rate=0, frequency=130.812783;
+        int channel=0;
+        bool pattern=false, preview=false, capturing=false, frozen=false, overlay=true, autoGain=true;
+    };
+    std::unique_ptr<ScopeDisplay> scopeDisplay_;
     bool spectrumOpen_=false;
     double spectralLowerHz_=0,spectralUpperHz_=20000,spectralGainDb_=0;
     std::atomic<bool> spectralCancel_{false};

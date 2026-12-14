@@ -2,10 +2,13 @@
 // Workspace chrome: menu bar, transport toolbar, hint/status bars, floating
 // window layout, shared dialog frame and project/export flows.
 #include "ui/AppShell.h"
+#include "ui/MuseScoreGeneral.h"
 #include "core/Paths.h"
 #include "core/PatternEdit.h"
+#include "core/PluginFormat.h"
 #include "platform/Process.h"
 #include "project/Export.h"
+#include "project/MidiWireExport.h"
 #include "project/ProjectIO.h"
 #include "project/PartStretch.h"
 #include <SDL3/SDL_misc.h>
@@ -147,7 +150,18 @@ std::optional<Form> AppShell::dialog(const char *key, const char *title, bool &o
     const Rect content = g().windowContent();
     auto &scroll = dialogScroll_[key];
     const float contentHeight = dialogContent_[key];
-    const auto origin = g().beginScroll("body", content, contentHeight, scroll);
+    // Let the sound browser and license pane take the wheel before the dialog.
+    constexpr std::string_view prefix="channel-settings/";
+    const std::string_view panel=key;
+    bool nested=false;
+    if (panel.starts_with(prefix) && g().wheel().y!=0 && contentHeight>content.h+.5f) {
+        const auto channel=std::ranges::find(document_.channels,panel.substr(prefix.size()),&Channel::id);
+        if (channel!=document_.channels.end() && general::matches(*channel,base_)) {
+            const auto page=channelSettingsWindows_.at(channel->id).generalPage;
+            nested=page==0 || page==3;
+        }
+    }
+    const auto origin = g().beginScroll("body", content, contentHeight, scroll,0,nullptr,!nested);
     const float bar = contentHeight > content.h + .5f ? 10.f : 0.f;
     return Form(g(), {origin.x + 12, origin.y + 10, content.w - 24 - bar, 100000});
 }
@@ -156,7 +170,7 @@ void AppShell::endDialog(const char *key, std::optional<Form> &form, float heigh
         const float used = form->used() + 18;
         auto &stored = dialogContent_[key];
         if(std::abs(stored - used) > .5f) {stored = used;g().requestRedraw(0);}
-        g().endScroll();
+        g().endScroll(std::string_view(key).starts_with("channel-settings/"));
         if(height <= 0) {
             auto &rect = dialogRects_[key];
             rect.h = std::min(used + 24, std::max(120.f, g().height() - 40));
@@ -218,6 +232,12 @@ void AppShell::basicSettingsPanel() {
         const auto origin=g().beginScroll("body",view,height,dialogScroll_[page.key],0,nullptr,!nestedLicense);
         const auto scrollbar=height>view.h+.5f ? 10.f : 0.f;
         Form form(g(),{origin.x+12,origin.y+10,view.w-24-scrollbar,nestedLicense ? view.h-18 : 100000.f});
+        if(page.section==SettingsSection::Midi){
+            form.heading(L("Import MIDI"));
+            if(form.checkbox(L("Apply initial pitch bend to note pitch"),foldMidiInitialBend_,true))savePreferences();
+            form.wrapped(L("Later bends are relative to the initial pitch. Turn off to keep all bends in the pitch curve."),g().theme().textDim);
+            form.separator();
+        }
         (this->*page.draw)(form);
         const auto used=form.used()+18;
         if(std::abs(height-used)>.5f) {
@@ -236,6 +256,7 @@ void AppShell::drawGeneralSettings(Form &form) {
     bool blackLabels=showBlackNoteLabels_, whiteLabels=showWhiteNoteLabels_;
     if(form.checkbox(L("Black key note labels"),blackLabels,true))setShowNoteLabels(true,blackLabels);
     if(form.checkbox(L("White key note labels"),whiteLabels,true))setShowNoteLabels(false,whiteLabels);
+    if(form.checkbox(L("Show degree numbers"),rollDegreeNumbers_,false))savePreferences();
     drawLanguageSettings(form);
     form.heading(L("Arrangement"));
     if(form.checkbox(L("Place new patterns in the arrangement"),autoPlaceNewPatterns_,true))
@@ -315,7 +336,7 @@ void AppShell::openExportSettings() {
 }
 
 void AppShell::startExport(const std::filesystem::path &path) {
-    if (exportFuture_.valid() || recordingOwnsTimeline() || recordingOpen_) return;
+    if (exportFuture_.valid() || recordingOwnsTimeline() || recordingOpen_ || projectAudioLoad_) return;
     try {
         completedExport_.clear();
         const auto format = static_cast<ExportFormat>(exportFormatIndex_);
@@ -327,22 +348,21 @@ void AppShell::startExport(const std::filesystem::path &path) {
         else if (std::ranges::find(spec.extensions, extension) == spec.extensions.end())
             throw std::invalid_argument("The filename extension must match the selected export format.");
         const bool midi = format == ExportFormat::Midi;
-        if (!midi) capturePluginStates();
-        auto snapshot = document_;
         const auto scope = static_cast<ExportScope>(exportScopeIndex_);
         const auto tail = static_cast<ExportTail>(exportTailIndex_);
         const bool lossy = format == ExportFormat::Ogg || format == ExportFormat::Mp3 || format == ExportFormat::M4a;
         ExportOptions options;
         std::string patternId;
         if (scope == ExportScope::Pattern) {
-            const auto &pattern = snapshot.patterns[activeUserPatternIndex()];
+            const auto &pattern = document_.patterns[activeUserPatternIndex()];
             if (!patternHasEvents(pattern)) throw std::invalid_argument("The current pattern is empty.");
             patternId = pattern.id;
         } else if (scope == ExportScope::Range) {
-            if (midi || !snapshot.loopRange) throw std::invalid_argument("Select a loop range in the Playlist first.");
-            options.fromBeat = snapshot.loopStart.value();
-            options.toBeat = snapshot.loopEnd.value();
+            if (midi || !document_.loopRange) throw std::invalid_argument("Select a loop range in the Playlist first.");
+            options.fromBeat = document_.loopStart.value();
+            options.toBeat = document_.loopEnd.value();
         }
+        auto snapshot = midi ? document_ : audioExportSnapshot();
         options.sampleRate = exportRates[lossy ? exportLossyRateIndex_ : exportRateIndex_];
         options.audioChannels = exportAudioChannelIndex_ == 0 ? 2u : 1u;
         options.tailSeconds = tail == ExportTail::Trim ? 0. : exportTailSeconds_;
@@ -358,7 +378,7 @@ void AppShell::startExport(const std::filesystem::path &path) {
         options.masterEffects = exportMasterEffects_;
         options.insertEffects = exportInsertEffects_;
         options.mainThreadTasks = &pluginMainTasks_;
-        if (!midi) options.workerExecutable = pluginWorkerExecutable();
+        if (!midi) options.workerExecutable = offlinePluginWorkerExecutable();
         options.mastering = exportMastering_;
         options.masteringReport = &exportMasteringReport_;
         options.midiReport = &exportMidiReport_;
@@ -371,20 +391,27 @@ void AppShell::startExport(const std::filesystem::path &path) {
         exportCancel_ = false;
         exportProgress_ = 0;
         const auto root = base_;
+        const MidiBendRange bendRange{exportFixedMidiBend_ ? exportMidiBendSemitones_ : 0};
         exportFuture_ = std::async(std::launch::async,
-            [this, snapshot = std::move(snapshot), root, output, options, patternId = std::move(patternId)]() mutable {
+            [this, snapshot = std::move(snapshot), root, output, options, midi, bendRange, patternId = std::move(patternId)]() mutable {
             try {
                 if(!patternId.empty()) {
                     const auto pattern=std::ranges::find(snapshot.patterns,patternId,&Pattern::id);
                     const auto length=Beat::fromDouble(patternPlaybackLength(snapshot,*pattern));
                     std::erase_if(snapshot.patterns,[&](const Pattern &entry){return entry.id!=patternId;});
-                    isolatePatternPlaybackSettings(snapshot,patternId);
+                    // Match whole-pattern playback. MIDI retains its separate event export policy.
+                    isolatePatternPlaybackSettings(snapshot,patternId,!midi);
                     for(auto &marker:snapshot.markers) {
                         marker.patternId.clear();
                         marker.channelId.clear();
                     }
                     snapshot.clips={Clip{.id=newId(),.patternId=patternId,.length=length}};
                     snapshot.audioComps.clear();
+                }
+                if (midi) {
+                    exportMidiForReceiver(snapshot,output,bendRange,options.midiReport,&exportCancel_,
+                                          options.audibleMidiPreRoll,options.progress);
+                    return std::string("Export completed.");
                 }
                 const bool limitReached = exportProject(snapshot, root, output, &exportCancel_, options);
                 return std::string(limitReached ? "Export completed; tail reached 120s limit and may be truncated." : "Export completed.");
@@ -394,7 +421,7 @@ void AppShell::startExport(const std::filesystem::path &path) {
         });
         exportRenderActive_ = true;
         exportMidiActive_ = midi;
-        status_ = midi ? "Writing MIDI..." : "Exporting in background...";
+        status_ = midi ? "Writing MIDI..." : "Rendering audio...";
     } catch(const std::exception &e) {
         exportMessage_ = status_ = e.what();
     }
@@ -412,7 +439,6 @@ void AppShell::pollExport() {
         if(document_!=*job.snapshot){status_=std::string(L("Project changed; stretched audio retained:"))+" "+pathToUtf8(job.output);return;}
         try{
             auto result=applyStretchedPart(document_,job.clipId,job.beats,job.output);
-            result.patterns.back().arrangementOnly = true;
             stop();keyboardOff();const auto before=document_;document_=std::move(result);
             clipSelection_=document_.clips.back().id;selectChannel(document_.channels.size()-1);partStretchRatio_=1;
             changed(before);status_="Stretched audio part added; original part muted.";
@@ -452,16 +478,75 @@ void AppShell::startPartStretch(const std::string &id,double beats){
         status_="Stretching audio in background...";
     }catch(const std::exception &e){partStretchJob_.reset();status_=e.what();}
 }
+void AppShell::pluginPitchWarning(Form &form) {
+    if (std::ranges::any_of(document_.channels, [](const Channel &channel) { return isPluginKind(channel.kind); }))
+        form.warning(L("Some plugins may play microtones out of tune. Check per-note tuning and bend range, run Pitch accuracy test in Channel settings, then compare playback with the exported file."));
+}
+void AppShell::audioExportModal() {
+    if (!audioExportActive()) return;
+    auto &ui = g();
+    ui.deferInputToModal("audio-export");
+    if (ui.beginModal("audio-export", L(scorePreviewExporting_ ? "Exporting MP4..." : "Export audio"), 472, 164)) {
+        const auto &theme = ui.theme();
+        const auto body = ui.windowContent().shrink(18, 16);
+        const auto rendered = exportProgress_.load(std::memory_order_relaxed);
+        float progress = rendered;
+        const char *stage = "Rendering audio...";
+        if (scorePreviewExporting_) {
+            progress = std::max(rendered, scorePreviewAudioProgressShare * scorePreviewAudioExportProgress_.load(std::memory_order_relaxed));
+            if (rendered >= .97f) stage = "Finishing MP4...";
+            else if (rendered > 0.f) stage = "Encoding video...";
+        } else if (rendered >= .92f) stage = "Encoding audio...";
+        else if (rendered >= .87f) stage = "Applying mastering...";
+        const bool cancelling = exportCancel_.load(std::memory_order_relaxed);
+        std::string details;
+        if (scorePreviewExporting_) {
+            details = "MP4   ·   H.264 / AAC";
+        } else {
+            const auto scope = static_cast<ExportScope>(exportScopeIndex_);
+            const auto format = static_cast<ExportFormat>(exportFormatIndex_);
+            const bool lossless = format == ExportFormat::Wav || format == ExportFormat::Flac;
+            const int rate = exportRates[lossless ? exportRateIndex_ : exportLossyRateIndex_];
+            char rateText[24];
+            std::snprintf(rateText, sizeof(rateText), "%g kHz", rate / 1000.);
+            details = L(scope == ExportScope::Pattern ? "Current pattern" :
+                        scope == ExportScope::Range ? "Playlist loop range" : "Entire arrangement");
+            details += "   ·   ";
+            details += exportFormatNames[exportFormatIndex_];
+            details += std::string("   ·   ") + rateText + "   ·   " + L(exportAudioChannelIndex_ == 0 ? "Stereo" : "Mono");
+        }
+
+        const auto color = cancelling ? theme.textDim : theme.accent;
+        const auto header = body.takeTop(42);
+        const auto tile = header.takeLeft(42);
+        ui.dl().fill(tile, theme.panelInset);
+        ui.icon(tile.shrink(8), scorePreviewExporting_ ? gui::Icon::Export : gui::Icon::Wave, color);
+        const auto title = header.cutLeft(54).cutRight(80);
+        ui.label(title.takeTop(22), pathToUtf8(exportOutput_.filename()), theme.textBright, 16);
+        ui.label(title.takeBottom(17), details, theme.textDim, theme.smallFont);
+        ui.label(header.takeRight(76), std::to_string(int(progress * 100.f)) + "%", color, 24, gui::Align::Right);
+
+        const auto bar = body.cutTop(56).takeTop(7);
+        ui.dl().fill(bar, theme.field);
+        const float filled = std::round(bar.w * std::clamp(progress, 0.f, 1.f));
+        if (filled > 0) ui.dl().fill(bar.takeLeft(filled), color);
+        const auto footer = body.takeBottom(28);
+        ui.label(footer.cutRight(132), L(cancelling ? "Cancelling export..." : stage), theme.text);
+        if (ui.button(L("Cancel export"), footer.takeRight(116), gui::ButtonStyle::Normal, !cancelling))
+            exportCancel_ = true;
+    }
+    ui.endModal();
+    ui.requestRedraw(.1);
+}
 void AppShell::exportPanel() {
+    if (audioExportActive()) return;
     auto f = dialog("export", L("Export"), exportSettingsOpen_, 568);
     if (f && exportRenderActive_) {
         f->valueRow(L("Output file"), pathToUtf8(exportOutput_.filename()));
         const float progress = exportProgress_.load(std::memory_order_relaxed);
-        const auto phase=exportCancel_.load()?"Cancelling export...":exportMidiActive_
-            ?(progress>=.92f?"Writing MIDI...":progress>=.28f?"Encoding MIDI tracks...":"Preparing MIDI...")
-            :(progress>=.92f?"Encoding audio...":progress>=.87f?"Applying mastering...":"Rendering audio...");
-        auto text=std::string(L(phase));
-        if(exportMidiActive_)text+="  "+std::to_string(int(progress*100))+"%";
+        const auto phase=exportCancel_.load()?"Cancelling export...":
+            progress>=.92f?"Writing MIDI...":progress>=.28f?"Encoding MIDI tracks...":"Preparing MIDI...";
+        auto text=std::string(L(phase))+"  "+std::to_string(int(progress*100))+"%";
         f->progress(progress,text);
         f->pushDisabled(exportCancel_.load());
         if (f->button(L("Cancel export"), gui::ButtonStyle::Danger)) exportCancel_ = true;
@@ -497,6 +582,13 @@ void AppShell::exportPanel() {
 
         if (midi) {
             f->heading(L("MIDI options"));
+            f->checkbox(L("Match a fixed MIDI bend range"),exportFixedMidiBend_);
+            if (exportFixedMidiBend_) {
+                f->integer(L("Bend range (± semitones)"),exportMidiBendSemitones_,1,127);
+                f->dim(L("Match the receiving instrument. Export stops if a bend cannot fit."));
+            } else {
+                f->dim(L("MIDI 1.0 uses ±2 semitones by default. Wider slides require a receiver that honors RPN 0."));
+            }
             f->checkbox(L("Include audible pre-roll in MIDI"), exportAudibleMidiPreRoll_);
             if (exportAudibleMidiPreRoll_)
                 f->dim(L("Includes trimmed notes and controls when needed. May add a lead-in before the arrangement."));
@@ -576,6 +668,7 @@ void AppShell::exportPanel() {
             }
         }
         if (!exportMessage_.empty()) f->wrapped(L(exportMessage_.c_str()), g().theme().textDim);
+        if (!midi) pluginPitchWarning(*f);
         if (emptyPattern) f->warning(L("The current pattern is empty."));
         const bool needsEncoder = !midi && format != ExportFormat::Wav;
         if (needsEncoder && !exportEncoderAvailable_) exportEncoderAvailable_ = !findExecutable("ffmpeg").empty();
@@ -609,6 +702,24 @@ float AppShell::timeGridWidth() const {
 void AppShell::timeGridControl(Rect box) {
     constexpr int divisions[]={2,3,4,8,12,16,24,32,48,64};
     const bool custom=snapNumerator_!=1 || std::ranges::find(divisions,snapDivision_)==std::end(divisions);
+    if(g().wheel().y && !g().popupOpen() && !g().anyActive() && g().hoverable(box)){
+        const bool previous=g().wheel().y>0;
+        int index=timeGridMode_==TimeGridMode::Beat ? 0 : 1;
+        if(timeGridMode_==TimeGridMode::Fraction){
+            index=2;
+            for(const int division:divisions){
+                const auto denominator=std::int64_t(division)*snapNumerator_;
+                if(previous ? denominator>=snapDivision_ : denominator>snapDivision_)break;
+                ++index;
+            }
+            if(!previous)--index;
+        }
+        index=std::clamp(index+(previous?-1:1),0,1+int(std::size(divisions)));
+        timeGridMode_=index==0 ? TimeGridMode::Beat : index==1 ? TimeGridMode::Bar : TimeGridMode::Fraction;
+        if(index>=2){snapNumerator_=1;snapDivision_=divisions[index-2];}
+        g().consumeWheel();
+        g().requestRedraw();
+    }
     if(g().beginCombo("grid",box,timeGridLabel(),128,true,L("Time grid"))){
         if(g().menuItem(L("Beat grid"),{},timeGridMode_==TimeGridMode::Beat)){
             timeGridMode_=TimeGridMode::Beat;
@@ -700,6 +811,10 @@ void AppShell::drawAboutSettings(Form &form) {
                    true,centweaveLicense))
         openProjectLink(g(),centweaveLicense);
     form.dim(L("Beyond the Twelve Notes."));
+    form.heading(L("Microtonal playback and export"));
+    form.wrapped(L("Some instrument plugins round pitches to semitones or share a pitch bend across a chord. The bend range and the preset can also affect tuning. Centweave cannot guarantee that every plugin will reproduce the requested pitches during playback or export."));
+    form.wrapped(L("To check a plugin or SoundFont, stop playback and run Pitch accuracy test in Channel settings. It measures the selected sound before mixing, including deviations from 12 EDO."));
+    form.separator();
     form.text(L("Copyright (c) 2026 BingAlpha"));
     form.wrapped(L("Centweave original application code is licensed under MIT. Third-party components retain their own licenses."));
     form.wrapped(L("Thanks to BioHazard for MusicBoxDesigner, providing design references and reusable technical resources."));
@@ -802,6 +917,7 @@ void AppShell::menuBar(Rect r) {
             document_.mixer.push_back(MixerStrip{});
             changed(before);
         }
+        generalInstrumentMenu(!full);
         g().endPopup();
     }
     if(top("patterns", L("PATTERNS"))) {
@@ -827,8 +943,7 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Tempo map"), {}, tempoOpen_)) {tempoEditBeat_=playbackBeat();tempoEdit_=TempoMap(document_).bpmAt(tempoEditBeat_);togglePanel("tempo",tempoOpen_);}
         g().menuSeparator();
         if(g().menuItem(L("Frequency view"), {}, frequencyView()))toggleFrequencyView();
-        if(g().menuItem(L("Black key note labels"), {}, showBlackNoteLabels_))setShowNoteLabels(true,!showBlackNoteLabels_);
-        if(g().menuItem(L("White key note labels"), {}, showWhiteNoteLabels_))setShowNoteLabels(false,!showWhiteNoteLabels_);
+        noteLabelMenuItems();
         if(g().menuItem(L("Use flats"), {}, flatNames_))setFlatNames(!flatNames_);
         if(g().menuItem(L("Harmonics"), {}, harmonics_))harmonics_ = !harmonics_;
         g().endPopup();
@@ -860,7 +975,9 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Input monitoring..."), {}, false, true, Icon::Headphones))showPanel("input-monitor",inputPanelOpen_);
         if(g().menuItem(L("Latency calibration"), {}, false, !recorder_, Icon::Tempo))showPanel("latency",latencyPanelOpen_);
         g().menuSeparator();
-        if(g().menuItem(L("Tuning scale"), {}, false, true, Icon::Tuning))showPanel("tuning",tuningOpen_);
+        if(g().menuItem(L("Tuning"), {}, false, true, Icon::Tuning))showPanel("tuning",tuningOpen_);
+        if(g().menuItem(L("Oscilloscope"), {}, oscilloscopeOpen_, true, Icon::Wave))
+            showPanel("oscilloscope",oscilloscopeOpen_);
         if(g().menuItem(L("Spectrum analysis"), {}, false, true, Icon::Spectrum)) {
             showPanel("spectrum",spectrumOpen_);
             if(!document_.channels.empty() && document_.channels[channelIndex_].kind == "sampler")spectrumPath_ = sf2Path();
@@ -1021,7 +1138,8 @@ void AppShell::toolbar(Rect r) {
     }
     if(!compact)x += hintBox.w + 10;
     // Transport.
-    const float tb = h;
+    const float tb = r.w < 850 ? 28.f : h;
+    const float transportY = y + (h - tb) * .5f;
     const bool modeEditable = !recordingOpen_ && !recordingOwnsTimeline() &&
         !exportFuture_.valid() && !latencyProbe_;
     const float modeWidth = std::max(42.f, std::ceil(g().font().measure("SONG", t.smallFont)) + 16.f);
@@ -1049,18 +1167,18 @@ void AppShell::toolbar(Rect r) {
     x = modeSwitch.right() + 6;
     const bool recording=recorder_ || midiTake_;
     const bool transportPlaying=playing_ || (rollPreview_ && auditioning_);
-    if(g().iconButton("play",recording?Icon::Stop:transportPlaying?Icon::Pause:Icon::Play,{x,y,tb,tb},
+    if(g().iconButton("play",recording?Icon::Stop:transportPlaying?Icon::Pause:Icon::Play,{x,transportY,tb,tb},
                       transportPlaying,L(recording?"Stop":transportPlaying?"Pause":"Play"),!recordingOpen_ || recording,t.green)){
         try {toggleToolbarPlayback();} catch(const std::exception &e) {status_ = e.what();}
         g().requestRedraw();
     }
     x += tb + 2;
-    if(g().iconButton("stop", Icon::Stop, {x, y, tb, tb}, false, L("Stop"))) {
+    if(g().iconButton("stop", Icon::Stop, {x, transportY, tb, tb}, false, L("Stop"))) {
         stopAtPlaybackAnchor();
         g().requestRedraw();
     }
     x += tb + 2;
-    if(g().iconButton("record", Icon::Record, {x, y, tb, tb}, recording, L("Record audio"), true, t.red)) {
+    if(g().iconButton("record", Icon::Record, {x, transportY, tb, tb}, recording, L("Record audio"), true, t.red)) {
         if(recorder_)finishRecording();
         else openRecording();
     }
@@ -1308,7 +1426,7 @@ void AppShell::toolbar(Rect r) {
         g().meter(meter, peak, peak, false);
         std::string device = device_ ? printf1("%.0f Hz", device_->sampleRate()) + " / " + std::to_string(device_->period()) : std::string(L("No audio device"));
         g().label({right - 140, auxiliaryY + 18, 140, 14}, device, t.textDim, 10, gui::Align::Right);
-        std::string tuning = document_.tuning.mode == "edo" ? std::to_string(document_.edo) + " EDO" : document_.tuning.name;
+        std::string tuning = document_.tuning.mode == "edo" ? equalDivisionName(document_.tuning,document_.edo) : document_.tuning.name;
         g().label({right - 140, auxiliaryY + 30, 140, 14}, tuning, t.textDim, 10, gui::Align::Right);
         right -= 150;
     }

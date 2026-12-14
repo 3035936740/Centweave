@@ -211,7 +211,7 @@ void AppShell::pollPlaybackCompilation(){
         }
         return;
     }
-    const bool tempoEdit=preparedDocument_ && onlyTempoMapChanged(*preparedDocument_,*playbackReady_->after);
+    const bool tempoEdit=preparedDocument_ && playbackReady_->after && onlyTempoMapChanged(*preparedDocument_,*playbackReady_->after);
     const auto deferTempo=[&]{
         playbackReady_.reset();
         playbackCompileTicket_=0;
@@ -225,7 +225,7 @@ void AppShell::pollPlaybackCompilation(){
         }
         if(tempoEdit){deferTempo();return;}
         if(playbackReady_->sourceChange || (playbackReady_->update && playbackReady_->update->hasGuardedNativeUpdate())){
-            if(loopRangeActivation_ && loopRangeActivation_->targets(*playbackReady_->after))clearLoopRangeActivation();
+            if(loopRangeActivation_ && playbackReady_->after && loopRangeActivation_->targets(*playbackReady_->after))clearLoopRangeActivation();
             playbackCompileError_=playbackReady_->error;playbackReady_.reset();playbackCompileTicket_=0;
             status_="Source update failed. Original sound continues; edits retained.";return;
         }

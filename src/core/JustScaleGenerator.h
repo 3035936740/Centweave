@@ -10,13 +10,14 @@ inline constexpr std::array<std::string_view,9> jiModes{
     "Pythagorean","Harmonic Series","Ringer Scale","Optimized JI"};
 namespace ji {
 enum Field { Mode, Size, Limit, Frequency, Period, Ratios, Subgroup, Val, Complexity, Deviation,
-             Required, PairWeight, Down, Partial, Bound, Denominator };
+             Required, PairWeight, Down, Partial, Bound, Denominator, Structure };
 inline constexpr ScaleBuilderField fields[]{
     {"Generation mode","NEJI"},{"Scale size","13"},{"Prime limit","Auto"},{"Base frequency (Hz)",""},
     {"Period","2/1"},{"Frequency ratios","1/1 9/8 5/4 4/3 3/2 5/3 15/8 2/1"},
     {"Allowed primes","2 3 7"},{"Val / wart",""},{"Complexity weight","3"},{"Maximum grid deviation","40"},
     {"Required intervals","3/2 4/3"},{"Pairwise weight","1"},{"Generators down","0"},
-    {"Lowest partial","8"},{"Ratio search bound","128"},{"Harmonic denominator","0"}};
+    {"Lowest partial","8"},{"Ratio search bound","128"},{"Harmonic denominator","0"},
+    {"Structure","aperiodic"}};
 }
 JiMode jiMode(std::string_view name);
 PatternPitchGrid generateJustScale(std::span<const std::string> values,double referenceHz);

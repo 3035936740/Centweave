@@ -26,8 +26,12 @@ struct ImportedMidi {
         struct PitchPoint {Tick at; double cents;};
         std::vector<PitchPoint> pitch;
         unsigned port=0;
+        std::uint64_t offOrder=0;
+        unsigned releaseVelocity=0;
+        bool zeroVelocityNoteOn=false;
+        std::vector<NoteExpressionPoint> pressure;
     };
-    struct Control {Tick at; unsigned channel, number, value; bool program;};
+    struct Control {Tick at; unsigned channel, number, value; bool program; unsigned port=0; std::uint64_t order=0;};
     struct Bend {Tick at; unsigned channel; double cents; std::uint64_t order = 0;};
     struct Track {
         std::string name;
@@ -147,32 +151,85 @@ inline void readTrack(Reader reader, ImportedMidi &midi, ImportedMidi::Track &tr
         const unsigned kind = status >> 4, channel = status & 15;
         const unsigned second = kind == 0xc || kind == 0xd ? 0 : reader.byte();
         if(first >= 128 || second >= 128)throw std::runtime_error("Invalid MIDI channel data.");
-        if(kind == 9 && second)active[channel * 128 + first].push_back({tick, second,eventCount,port});
+        if(kind == 9 && second)active[(port * 16 + channel) * 128 + first].push_back({tick, second,eventCount,port});
         else if(kind == 8 || kind == 9) {
-            const auto found = active.find(channel * 128 + first);
+            const auto found = active.find((port * 16 + channel) * 128 + first);
             if(found == active.end())continue;
             const auto on = found->second.front();
             found->second.pop_front();
             if(found->second.empty())active.erase(found);
             if (tick == on.at) continue; // A completed zero-length note has no sounding interval.
             track.notes.push_back({on.at, tick, channel, first, on.velocity,on.order});
-            track.notes.back().port=on.port;
+            auto &note=track.notes.back();
+            note.port=on.port;
+            note.offOrder=eventCount;
+            note.releaseVelocity=second;
+            note.zeroVelocityNoteOn=kind==9;
         } else if(kind == 0xb || kind == 0xc) {
-            track.controls.push_back({tick, channel, first, second, kind == 0xc});
+            track.controls.push_back({tick, channel, first, second, kind == 0xc,port,eventCount});
             if(kind == 0xb)pitchEvents.push_back({tick,trackIndex,eventCount,kind,channel,first,second,port});
-        } else if(kind == 0xe) {
+        } else if(kind == 0xe || kind == 0xa || kind == 0xd) {
             pitchEvents.push_back({tick,trackIndex,eventCount,kind,channel,first,second,port});
         }
     }
     for(const auto &[key, onsets] : active) for(const auto &on : onsets) {
-        track.notes.push_back({on.at, std::max(tick, on.at + 1), key / 128, key % 128, on.velocity,on.order});
+        track.notes.push_back({on.at, std::max(tick, on.at + 1), (key / 128) % 16, key % 128, on.velocity,on.order});
         track.notes.back().port=on.port;
+    }
+}
+
+// Channel pressure persists until changed. Poly pressure belongs only to
+// keys already down. When both address a voice, the latest event wins.
+inline void resolvePressure(ImportedMidi &midi,const std::vector<PitchEvent> &events){
+    using Position=std::pair<ImportedMidi::Tick,std::uint64_t>;
+    struct Point {Position position;unsigned value;};
+    using Lane=std::vector<Point>;
+    std::map<unsigned,Lane> channels,keys;
+    for(const auto &e:events){
+        const auto address=e.port*16+e.channel;
+        if(e.kind==0xa)keys[address*128+e.first].push_back({{e.at,e.order},e.second});
+        else if(e.kind==0xd || (e.kind==0xb && e.first==121))
+            channels[address].push_back({{e.at,e.order},e.kind==0xd?e.first:0});
+    }
+    if(channels.empty() && keys.empty())return;
+    const Lane empty;
+    const auto find=[&](const auto &lanes,unsigned address)->const Lane &{
+        const auto it=lanes.find(address);
+        return it==lanes.end()?empty:it->second;
+    };
+    std::size_t count=0;
+    for(auto &track:midi.tracks)for(auto &note:track.notes){
+        const auto address=note.port*16+note.channel;
+        const auto &channel=find(channels,address);
+        const auto &key=find(keys,address*128+note.key);
+        const Position start{note.start,note.order};
+        auto c=std::ranges::upper_bound(channel,start,{},&Point::position);
+        auto k=std::ranges::upper_bound(key,start,{},&Point::position);
+        auto add=[&](ImportedMidi::Tick tick,unsigned value){
+            if(++count>1000000)throw std::runtime_error("MIDI pressure curves exceed import capacity.");
+            auto &curve=note.pressure;
+            const Beat at(std::int64_t(tick-note.start),midi.division);
+            if(!curve.empty() && curve.back().at==at)curve.back().value=value/127.;
+            else {
+                if(curve.empty() && tick>note.start)curve.push_back({Beat{},0,true});
+                if(curve.size()>=4096)throw std::runtime_error("MIDI pressure curves exceed import capacity.");
+                curve.push_back({at,value/127.,true});
+            }
+        };
+        if(c!=channel.begin() && std::prev(c)->value)add(note.start,std::prev(c)->value);
+        while(c!=channel.end() || k!=key.end()){
+            const auto &next=k==key.end() || (c!=channel.end() && c->position<k->position)?*c++:*k++;
+            if(next.position.first>=note.end)break;
+            add(next.position.first,next.value);
+        }
     }
 }
 
 inline void resolvePitch(ImportedMidi &midi, std::vector<PitchEvent> events) {
     using Position = std::pair<ImportedMidi::Tick,std::uint64_t>;
     std::ranges::stable_sort(events,{},[](const auto &e){return Position{e.at,e.order};});
+    if(std::ranges::any_of(events,[](const auto &e){return e.kind==0xa || e.kind==0xd;}))
+        resolvePressure(midi,events);
     struct State {
         unsigned rpnMsb=127,rpnLsb=127,semitones=2,cents=0,value=8192;
         double offset=0;
@@ -181,6 +238,7 @@ inline void resolvePitch(ImportedMidi &midi, std::vector<PitchEvent> events) {
     std::map<Address,State> states;
     std::map<Address,std::vector<ImportedMidi::Bend>> lanes;
     for (const auto &e : events) {
+        if(e.kind!=0xe && e.kind!=0xb)continue;
         const Address address{e.port,e.channel};
         auto &s = states[address];
         if (e.kind == 0xe) s.value=e.first | (e.second << 7);
@@ -220,22 +278,124 @@ inline void resolvePitch(ImportedMidi &midi, std::vector<PitchEvent> events) {
 } // namespace midi_import
 
 // Materialize the sounding onset and preserve subsequent channel bends as per-note steps.
-inline Note importedMidiNote(const ImportedMidi::Note &source, unsigned division, const std::string &channel) {
+inline Note importedMidiNote(const ImportedMidi::Note &source, unsigned division, const std::string &channel,
+                             bool foldInitialBend=true) {
     Note note;
     note.id=newId();
     note.channelId=channel;
     note.start=Beat(std::int64_t(source.start),division);
     note.duration=Beat(std::int64_t(source.end-source.start),division);
-    note.pitch=Pitch::relative((int(source.key)-69)*100.+source.cents);
+    // resolvePitch stores the bend before Note On in cents and subsequent
+    // changes relative to it. A later event at the same tick wins at time zero.
+    const bool atStart=!source.pitch.empty() && source.pitch.front().at==0;
+    const double initial=source.cents+(atStart?source.pitch.front().cents:0.);
+    const double base=foldInitialBend?initial:0.;
+    note.pitch=Pitch::relative((int(source.key)-69)*100.+base);
     note.velocity=source.velocity/127.;
+    note.pressureCurve=source.pressure;
     note.midiChannel=source.channel;
-    if (!source.pitch.empty()) {
-        if (source.pitch.front().at) note.pitchCurve.push_back({Beat{},0.,true});
-        for (const auto &point : source.pitch)
-            note.pitchCurve.push_back({Beat(std::int64_t(point.at),division),point.cents,true});
-    }
+    if(!atStart && (!source.pitch.empty() || initial!=base))
+        note.pitchCurve.push_back({Beat{},initial-base,true});
+    for(const auto &point:source.pitch)
+        note.pitchCurve.push_back({Beat(std::int64_t(point.at),division),source.cents+point.cents-base,true});
     return note;
 }
+
+namespace midi_import {
+// A format-1 file can put the program, pedals and mix on another track.
+// Keep musical tracks separate, but share the state of each port/channel.
+struct Lane {
+    std::size_t track;
+    unsigned port,channel;
+    std::vector<const ImportedMidi::Note *> notes;
+    std::vector<const ImportedMidi::Control *> controls;
+};
+inline std::vector<Lane> lanes(const ImportedMidi &midi,int selectedTrack,
+                               const std::array<bool,16> &enabled,bool combineTracks,bool programs){
+    using Key=std::pair<std::size_t,unsigned>;
+    std::map<Key,Lane> result;
+    std::map<unsigned,std::vector<Lane *>> destinations;
+    const auto get=[&](std::size_t i,unsigned port,unsigned channel)->Lane &{
+        const auto address=port*16+channel;
+        auto [it,added]=result.try_emplace(Key{combineTracks?0:i,address},Lane{i,port,channel});
+        if(added)destinations[address].push_back(&it->second);
+        return it->second;
+    };
+    const auto selected=[&](std::size_t i){return !selectedTrack || std::size_t(selectedTrack)==i+1;};
+    for(std::size_t i=0;i<midi.tracks.size();++i)if(selected(i))
+        for(const auto &n:midi.tracks[i].notes)if(enabled[n.channel])get(i,n.port,n.channel).notes.push_back(&n);
+    std::size_t count=0;
+    for(std::size_t i=0;i<midi.tracks.size();++i)for(const auto &c:midi.tracks[i].controls){
+        if(!enabled[c.channel] || (!programs && (c.program || c.number==0 || c.number==32)))continue;
+        auto &targets=destinations[c.port*16+c.channel];
+        if(targets.empty()){
+            if(!selected(i))continue;
+            get(i,c.port,c.channel);
+        }
+        if(!selected(i) && targets.front()->notes.empty())continue;
+        for(auto *target:targets){
+            if(++count>65536)throw std::runtime_error("MIDI controller event limit exceeded");
+            target->controls.push_back(&c);
+        }
+    }
+    std::vector<Lane> ordered;
+    for(auto &[key,lane]:result)ordered.push_back(std::move(lane));
+    return ordered;
+}
+
+// Pattern capture orders are unique even when a controller was fanned out
+// to several instruments. Reserve a disjoint range per independent lane.
+inline std::uint64_t lastOrder(const Pattern &pattern){
+    std::uint64_t last=0;
+    for(const auto &n:pattern.notes){
+        last=std::max({last,n.midiOrder,n.midiOffOrder});
+        if(n.midiKeyRelease)last=std::max(last,n.midiKeyRelease->order);
+    }
+    for(const auto &c:pattern.midiControls)last=std::max(last,c.order);
+    for(const auto &e:pattern.midiSysEx)last=std::max(last,e.order);
+    return last;
+}
+inline void appendLane(Pattern &pattern,const Lane &lane,unsigned division,const std::string &target,
+                       unsigned channel,std::uint64_t &last,bool foldInitialBend=true){
+    if(pattern.midiCaptureId.empty())pattern.midiCaptureId=newId();
+    std::vector<std::uint64_t> orders;
+    for(const auto *n:lane.notes){
+        orders.push_back(n->order);
+        if(n->offOrder)orders.push_back(n->offOrder);
+    }
+    for(const auto *c:lane.controls)orders.push_back(c->order);
+    if(last+orders.size()>1000000)throw std::runtime_error("MIDI file has too many events.");
+    std::ranges::sort(orders);
+    const auto order=[&](std::uint64_t original){
+        return last+1+std::uint64_t(std::ranges::lower_bound(orders,original)-orders.begin());
+    };
+    for(const auto *source:lane.notes){
+        auto note=importedMidiNote(*source,division,target,foldInitialBend);
+        note.midiChannel=channel;
+        note.midiCaptureId=pattern.midiCaptureId;
+        note.midiOrder=order(source->order);
+        note.midiOrderAt=note.start;
+        if(source->offOrder){
+            const Beat end(std::int64_t(source->end),division);
+            note.midiOffOrder=order(source->offOrder);
+            note.midiOffOrderAt=end;
+            note.midiKeyRelease=NoteKeyRelease{end,note.start,note.midiOffOrder,
+                source->releaseVelocity,source->zeroVelocityNoteOn,end};
+        }
+        pattern.notes.push_back(std::move(note));
+    }
+    for(const auto *c:lane.controls){
+        const Beat at(std::int64_t(c->at),division);
+        pattern.midiControls.push_back({newId(),at,target,channel,c->number,c->value,false,
+            c->program?MidiControlKind::ProgramChange:MidiControlKind::Controller,order(c->order),at});
+    }
+    last+=orders.size();
+}
+inline void sortEvents(Pattern &part){
+    std::ranges::stable_sort(part.notes,{},[](const Note &n){return std::pair{n.start.value(),n.midiOrder};});
+    std::ranges::stable_sort(part.midiControls,{},[](const MidiControlEvent &c){return c.at.value();});
+}
+} // namespace midi_import
 
 inline ImportedMidi readMidiFile(const std::filesystem::path &path) {
     using namespace midi_import;

@@ -47,16 +47,24 @@ inline const std::vector<int> &tuningPrimes() {
     }();
     return primes;
 }
+// Factor only within the same prime table used by JI generation. A missing
+// prime is an unsupported basis, not a zero exponent or an approximate pitch.
+template<class Visit>
+bool visitTuningFactors(std::uint64_t n,Visit visit) {
+    if (!n) return false;
+    for (int prime:tuningPrimes()) {
+        if (std::uint64_t(prime)*prime>n) break;
+        if (n%prime) continue;
+        int exponent=0;
+        do {++exponent;n/=prime;} while (n%prime==0);
+        if (!visit(prime,exponent)) return false;
+    }
+    return n==1 || (n<=maxRatioPresetPrime && visit(int(n),1));
+}
 inline int tuningRatioLimit(TuningRatio ratio) {
     int largest=2;
-    for (auto n : {ratio.numerator,ratio.denominator}) {
-        for (int prime : tuningPrimes()) {
-            if (std::uint64_t(prime)*prime>n) break;
-            while (n%prime==0) {largest=std::max(largest,prime);n/=prime;}
-        }
-        if (n>maxRatioPresetPrime) return maxRatioPresetPrime+1;
-        largest=std::max(largest,int(n));
-    }
-    return largest;
+    const auto track=[&](int prime,int){largest=std::max(largest,prime);return true;};
+    return visitTuningFactors(ratio.numerator,track) && visitTuningFactors(ratio.denominator,track)
+        ? largest : maxRatioPresetPrime+1;
 }
 }

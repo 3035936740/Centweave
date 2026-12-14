@@ -16,6 +16,8 @@ void AppShell::pollSystemAudioOutput() {
 
     try {
         const auto loopPreview=auditioning_ && auditionEngine_.loopEnabled()?rollPreview_:std::nullopt;
+        if(assetPreview_ && assetPreview_->device && assetPreview_->device->systemDefaultOutputChanged())
+            stopAssetPreview();
         if(device_ && device_->systemDefaultOutputChanged()) {
             const bool resumeSong=playing_, resumePreview=enginePreviewing_, wasPaused=paused_;
             const bool duplex=device_->duplex();
@@ -57,11 +59,15 @@ void AppShell::pollSystemAudioOutput() {
                 try {next->start();}
                 catch(...) {auditionDevice_->start();throw;}
             } else if(!stopped || !sameTiming) {
-                if(midiAudioEngine_==&auditionEngine_)detachMidiAudio();
-                if(!keyboardMain_)keyboardOff();
-                auditioning_=false;
-                auditionChannel_.clear();
-                rollPreview_.reset();
+                if(!stopped)auditionDevice_.reset(); // Join before returning a borrowed source.
+                if(patternSourceMask_)stop();
+                else{
+                    if(midiAudioEngine_==&auditionEngine_)detachMidiAudio();
+                    if(!keyboardMain_)keyboardOff();
+                    auditioning_=false;
+                    auditionChannel_.clear();
+                    rollPreview_.reset();
+                }
             }
             auditionDevice_=std::move(next);
         }
@@ -77,6 +83,14 @@ std::filesystem::path AppShell::pluginWorkerExecutable(bool force) const {
     auto path=currentExecutable();
     if(path.empty())throw std::runtime_error("Plugin worker executable unavailable");
     return path;
+}
+std::filesystem::path AppShell::offlinePluginWorkerExecutable() const {
+#ifdef _WIN32
+    // Fresh workers keep export instances independent of in-process playback.
+    return pluginWorkerExecutable(true);
+#else
+    return pluginWorkerExecutable();
+#endif
 }
 void AppShell::loadAudioSettings() {
     std::ifstream file(user_ / "audio-settings.txt");

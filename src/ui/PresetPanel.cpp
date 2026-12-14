@@ -152,8 +152,9 @@ void AppShell::runPresetAction(PresetTarget target, PresetAction action, bool re
                     const auto module = base_ / pathFromUtf8(asset);
                     const auto rate = device_ ? device_->sampleRate() : 48000.;
                     const auto worker = pluginWorkerExecutable();
-                    return worker.empty() ? makePlugin(module, rate, index, state) :
-                        makeRemotePlugin(worker, module, rate, index, state, device_ ? device_->pluginBridgeFrames() : 512);
+                    const auto bridge = device_ ? device_->pluginBridgeFrames() : 512;
+                    return worker.empty() ? makePlaybackPlugin(module, rate, index, state, bridge) :
+                        makeRemotePlugin(worker, module, rate, index, state, bridge);
                 };
                 if (target.kind == Kind::Channel) {
                     const auto it = std::ranges::find(draft.channels, target.id, &Channel::id);

@@ -227,6 +227,14 @@ static void presentationUpdates(const char *host,const char *path){
         check(!source->takeProcessingError() && std::any_of(sounding.begin(),sounding.end(),[](float value){return std::abs(value)>.1f;}),"Critical title guard did not start audible DSP");
         source->setParameter(trigger,trigger==2014?.25:.75);
         const bool restart=source->takeRestartRequest(),programsInvalid=source->midiProgramCapabilities()==MidiProgramCapabilities{},controlsInvalid=source->midiCCCapabilities()==MidiCCCapabilities{},mapInvalid=!source->midiParameterMap();
+        if(trigger==2012){
+            // A default change affects the reset UI, not existing automation.
+            const auto parameters=source->parameters();
+            check(!restart && !programsInvalid && !controlsInvalid && !mapInvalid &&
+                  std::ranges::any_of(parameters,[](const auto &p){return p.id==1000 && p.defaultValue==.5;}),
+                  "Parameter default change did not preserve live metadata");
+            continue;
+        }
         if(!restart || !programsInvalid || !controlsInvalid || !mapInvalid)std::cerr<<"TITLE_GUARD isolated="<<isolated<<" trigger="<<trigger<<" restart="<<restart<<" programsInvalid="<<programsInvalid<<" controlsInvalid="<<controlsInvalid<<" mapInvalid="<<mapInvalid<<'\n';
         check(restart && programsInvalid && controlsInvalid && mapInvalid,"Critical/reentrant title change bypassed metadata barrier");
         // Offline isolation retains already rendered PCM in its configured

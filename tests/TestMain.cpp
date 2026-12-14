@@ -1,4 +1,7 @@
 #include "analysis/Spectrum.h"
+#include "analysis/Oscilloscope.h"
+#include "app/PluginPitchProbe.h"
+#include "plugins/Vst3ModulePath.h"
 #include "analysis/SpectralResynthesis.h"
 #include "core/MidiRecordingClock.h"
 #include "core/NoteCurveEdit.h"
@@ -50,6 +53,7 @@
 #include "../tools/RealtimeAllocationTrace.h"
 #include "mixer/BusEffects.h"
 #include "plugins/PluginHost.h"
+#include "plugins/Vst2Mpe.h"
 #include "plugins/Vst3StatePolicy.h"
 #include "plugins/Vst3ProcessingPolicy.h"
 #include "project/Export.h"
@@ -67,6 +71,8 @@
 #include <thread>
 #include <unordered_set>
 using namespace cw;
+// Instrument voices reach the mix at +12.04 dB. Raw audio clips bypass this gain.
+static_assert(Note::velocityPlaybackGain==4.);
 static int failures = 0;
 static std::string selectedCase;
 static unsigned selectedMatches=0;
@@ -133,6 +139,7 @@ double spectral(const std::vector<float> &a, double hz, int first = 12000, int c
 #include "NativeSourceSwapTests.h"
 #include "IsolatedLiveControlsTests.h"
 #include "CallbackTimingTests.h"
+#include "PluginPitchTestCases.h"
 int main(int argc, char **argv) {
     if (argc < 3)
         return 2;
@@ -195,7 +202,9 @@ int main(int argc, char **argv) {
         check(d.clips.size()==before.clips.size()-1 && d.automation.size()==1 && d.automation.front().channelId=="keep","Dangling reference");
         check(d.mixer==before.mixer,"Shared Mixer changed");history.commit(before,d);
         check(history.undo(d) && d==before,"Track undo lost state");check(history.redo(d),"Track redo failed");
-        const auto after=d;check(!removeInstrumentChannel(d,"keep") && d==after,"Last track invariant changed");
+        check(removeInstrumentChannel(d,"keep") && d.channels.empty(),"Last track was not removed");
+        validate(d);
+        const auto after=d;check(!removeInstrumentChannel(d,"keep") && d==after,"Missing track deletion changed the document");
     });
     test("MIDI pressure and brightness preserve member and key identity", [] {
         MidiPerformance performance;std::vector<MidiAction> notes;std::vector<MidiExpression> expressions;
@@ -505,7 +514,10 @@ int main(int argc, char **argv) {
         BusEffects effect;effect.prepare(48000,settings);std::vector<float> response(48000*4*2);response[0]=1;effect.reverb(response.data(),48000*4);double early=0,late=0,stereo=0;
         for(unsigned i=0;i<48000*4;++i){const auto l=response[2*i],r=response[2*i+1];check(std::isfinite(l) && std::isfinite(r),"Non-finite reverb output");if(i<1920)near(l,0,1e-8,"Wet signal preceded pre-delay");if(i>=1920 && i<24000)early+=double(l)*l+double(r)*r;if(i>=144000)late+=double(l)*l+double(r)*r;stereo+=std::abs(l-r);}
         check(early>1e-5 && late<early*1e-6 && stereo>1e-4,"Reverb missing stereo decay");effect.reset();std::vector<float> silence(48000*2);effect.reverb(silence.data(),48000);for(auto value:silence)near(value,0,1e-8,"Reverb reset leaked old tail");
-        settings.reverbMix=0;effect.update(settings);silence[0]=.3f;silence[1]=-.2f;auto dry=silence;effect.reverb(silence.data(),48000);check(silence==dry,"Reverb zero wet changed dry signal");
+        settings.reverbMix=0;effect.update(settings);
+        // Wet mix changes ramp over 64 samples. Verify the dry signal after the ramp.
+        effect.reverb(silence.data(),64);
+        silence[0]=.3f;silence[1]=-.2f;auto dry=silence;effect.reverb(silence.data(),48000);check(silence==dry,"Reverb zero wet changed dry signal");
     });
     test("Built-in limiter routes align and Master ceiling includes fader gain", [&] {
         SampleAsset impulse;impulse.sampleRate=48000;impulse.stereo.resize(9600);impulse.stereo[0]=impulse.stereo[1]=1;const auto file=out/("fx-impulse-"+newId()+".wav");saveSpectralWav(impulse,file);
@@ -670,7 +682,7 @@ int main(int argc, char **argv) {
     });
     test("EDO snapping and grid share the fractional tonic", [&] {
         auto d = demoDocument();
-        check(!d.pitchSnap && d.timeSnap, "New projects must start with free pitch and time snap");
+        check(d.pitchSnap && d.timeSnap, "New projects must start with pitch and time snap");
         d.edo = 31;
         for(double offset : {0., 17.375, -23.625}) {
             d.tuning.rootCents = -900 + offset;
@@ -1004,7 +1016,7 @@ int main(int argc, char **argv) {
         check(left > 0 && right > 0, "Multi source pan");
         d.channels[1].solo = true;
         auto plan = compilePlayback(d, 48000);
-        check(plan.events.size() == 14, "Muted voices remain scheduled for live unmute");
+        check(std::ranges::count_if(plan.events,[](const auto &e){return !e.pitch && !e.expression;})==14, "Muted voices remain scheduled for live unmute");
         engine.prepare(d, out, 48000);
         engine.process(audio.data(), 1000);
         for (int i = 0; i < 1000; ++i)
@@ -1012,8 +1024,13 @@ int main(int argc, char **argv) {
         d.channels[1].muted = true;
         engine.updateMix(d);
         engine.process(audio.data(), 1000);
+        check(std::ranges::any_of(audio, [](float value){return value!=0;}), "Solo should override mute");
+        d.channels[0].muted = true;
+        d.channels[1].solo = false;
+        engine.updateMix(d);
+        engine.process(audio.data(), 1000);
         for (auto x : audio)
-            near(x, 0, 0, "Mute overrides solo");
+            near(x, 0, 0, "Mute restored on leaving solo");
     });
     test("version one migration preserves notes", [&] {
         auto d = demoDocument();
@@ -1034,6 +1051,27 @@ int main(int argc, char **argv) {
         check(loadProject(path) == d, "Legacy document migration");
     });
 
+    test("SoundFont import and audition can open a bank without preset 0:0", [&] {
+        std::ifstream input(sine,std::ios::binary);
+        std::string data((std::istreambuf_iterator<char>(input)),{});
+        const auto table=data.find("phdr");
+        check(table!=std::string::npos && data.size()-table>=84,"Missing fixture preset header");
+        data[table+8+20]=7;
+        data[table+8+22]=1;
+        const auto file=out/"nonzero-bank.sf2";
+        std::ofstream(file,std::ios::binary).write(data.data(),data.size());
+        Document d;
+        assignAsset(d,file,0);
+        const auto &c=d.channels.front();
+        check(c.bank==1 && c.preset==7,"Imported a nonexistent SoundFont preset");
+        Sf2Instrument synth(file,48000,c.bank,c.preset);
+        check(synth.noteOn(1,440,.75),"Nonzero SoundFont preset rejected note");
+        near(frequency(sound(synth)),440,1,"Imported SoundFont preset did not play");
+        const std::array files{file,sine};
+        appendAssets(d,files);
+        check(d.channels[1].bank==1 && d.channels[1].preset==7 &&
+              d.channels[2].bank==0 && d.channels[2].preset==0,"Batch import mixed up presets");
+    });
     test("asset browse replacement and track independence", [&] {
         auto d = demoDocument(), original = d;
         auto notes = d.patterns;
@@ -1058,6 +1096,39 @@ int main(int argc, char **argv) {
         check(d == before, "Failed replacement modified document");
         saveProject(d, out / "tracks.cwv");
         check(loadProject(out / "tracks.cwv") == d, "Track state loss");
+    });
+    test("Output scope retains channel identity and compares fractional cycles", [&] {
+        auto tap = std::make_unique<OutputAudioTap>();
+        auto snapshot = std::make_unique<OutputAudioTap::Stereo>();
+        unsigned valid = 0;
+        check(!tap->read(*snapshot, &valid), "Inactive scope has no samples");
+        constexpr double root = 523.2511306011972;
+        for (double rate : {44100., 48000., 192000.}) {
+            tap->select(0, MixerTapPoint::Eq);
+            check(!tap->read(*snapshot), "Scope reused the previous transport's samples");
+            std::array<float, 512> block{};
+            for (int offset = 0; offset < 70000; offset += 256) {
+                for (int i = 0; i < 256; ++i) {
+                    const double t = 2 * std::numbers::pi * root * (offset + i) / rate;
+                    block[2*i] = float((std::sin(t) + std::sin(t*1.25) + std::sin(t*1.5)) / 3);
+                    block[2*i+1] = float((std::sin(t) + std::sin(t*std::exp2(4./12)) + std::sin(t*std::exp2(7./12))) / 3);
+                }
+                tap->write(tap->source(), block.data(), 256);
+                if (!offset) {
+                    check(tap->read(*snapshot, &valid) && valid == 256, "Scope counted startup padding as audio");
+                    check(!OscilloscopeTrace(block, rate, root/4, 1).ready(), "Too little data for two cycles");
+                }
+            }
+            check(tap->read(*snapshot, &valid) && valid == OutputAudioTap::frames, "Scope ring did not wrap");
+            const OscilloscopeTrace just(*snapshot, rate, root/4, 1), equal(*snapshot, rate, root/4, 2);
+            check(just.ready() && just.peak > .5 && just.errorPercent < .2, "4:5:6 cycles should line up");
+            check(equal.ready() && equal.errorPercent > 8, "12-EDO cycles were incorrectly aligned");
+            tap->select(33, MixerTapPoint::Eq);
+            check(!tap->read(*snapshot), "Disabled scope retained an active source");
+        }
+        snapshot->fill(0);
+        const OscilloscopeTrace silence(*snapshot, 48000, root/4, 0);
+        check(silence.ready() && silence.peak == 0 && silence.errorPercent == 0, "Invalid silent trace");
     });
     test("live insert mixer routing meters and mute solo", [&] {
         auto d = demoDocument();
@@ -1194,16 +1265,19 @@ int main(int argc, char **argv) {
         engine.processInputAt(nullptr,0,samples.data(),256,epoch+6000000);
         check(engine.latePreviewEvents()==1,"Late event not reported");
         for(float x:samples)near(x,0,0,"Late NoteOff not executed immediately");
-        // Fill persistent pending storage over multiple callbacks, not merely the producer ring.
-        for(unsigned i=0;i<255;++i)check(engine.previewNote(id+2+i,0,440,.1,true,0,UINT64_MAX),"First pending batch rejected");
-        engine.processInputAt(nullptr,0,samples.data(),256,epoch+12000000);
-        check(engine.previewNote(id+300,0,440,.1,true,0,UINT64_MAX),"Pending overflow enqueue rejected");
-        engine.processInputAt(nullptr,0,samples.data(),256,epoch+18000000);
+        // The distant event above occupies one of the 512 slots. Fill persistent pending storage over multiple callbacks, not merely the producer ring.
+        for(unsigned batch=0;batch<4;++batch) {
+            for(unsigned i=0;i<(batch==3 ? 127u : 128u);++i)check(engine.previewNote(id+2+128*batch+i,0,440,.1,true,0,UINT64_MAX),"Pending batch rejected");
+            engine.processInputAt(nullptr,0,samples.data(),256,epoch+12000000+batch*6000000);
+        }
+        check(engine.droppedPreviewEvents()==0,"Pending queue overflowed before capacity");
+        check(engine.previewNote(id+600,0,440,.1,true,0,UINT64_MAX),"Pending overflow enqueue rejected");
+        engine.processInputAt(nullptr,0,samples.data(),256,epoch+36000000);
         check(engine.droppedPreviewEvents()==1,"Pending overflow not reported");
         for(float x:samples)near(x,0,0,"Pending overflow did not panic");
-        engine.previewNote(id,0,431,1,true);engine.processInputAt(nullptr,0,samples.data(),256,epoch+24000000);
+        engine.previewNote(id,0,431,1,true);engine.processInputAt(nullptr,0,samples.data(),256,epoch+42000000);
         check(std::any_of(samples.begin(),samples.end(),[](float x){return std::abs(x)>.01f;}),"Queue did not recover after pending panic");
-        engine.seek(0);engine.setAuditionOnly(true);engine.processInputAt(nullptr,0,samples.data(),256,epoch+30000000);
+        engine.seek(0);engine.setAuditionOnly(true);engine.processInputAt(nullptr,0,samples.data(),256,epoch+48000000);
         for(float x:samples)near(x,0,0,"Seek retained scheduled preview notes");
     });
     test("MIDI input lead converts the hardware period to engine sample units", [&] {
@@ -1346,6 +1420,30 @@ int main(int argc, char **argv) {
         saveProject(d, out / "glide.cwv");
         check(loadProject(out / "glide.cwv") == d, "Glide roundtrip");
     });
+    test("SF2 playback and WAV keep calibrated pitch at every export sample rate", [&] {
+        Document d;
+        d.channels[0].asset = pathToUtf8(sine);
+        d.clips[0].length = Beat(2);
+        constexpr double target = 448.5;
+        d.patterns[0].notes = {{newId(), Beat{}, Beat(2), {PitchBinding::AbsoluteHz, target, {}}, .7, "piano"}};
+        d.masterGain = .2;
+        // A shared fallback to 44.1 kHz can make both paths match at the wrong pitch.
+        for (int rate : {44100, 48000, 88200, 96000, 176400, 192000}) {
+            const auto path = out / ("sf2-rate-" + newId() + ".wav");
+            exportWav(d, sine, path, rate, nullptr, 0);
+            const auto audio = SampleAsset::load(path);
+            check(audio.sampleRate == rate && audio.frames() == std::size_t(rate), "Wrong SF2 WAV duration or rate");
+            const double actual = frequency(audio.stereo, rate / 8, rate * 7 / 8, rate);
+            std::cout << "  SF2 " << rate << " Hz: " << actual << " Hz\n";
+            check(std::abs(hzToCents(actual, target)) < .1, "SF2 export pitch error exceeds 0.1 cent");
+            auto engine = std::make_unique<AudioEngine>();
+            engine->prepare(d, sine, rate, false);
+            std::vector<float> live(audio.stereo.size());
+            for (int pos = 0; pos < rate; pos += 137)
+                engine->process(live.data() + 2 * pos, std::min(137, rate - pos));
+            check(live == audio.stereo, "SF2 high-rate playback differs from WAV");
+        }
+    });
     test("SF2 per-note live pitch and RasterTone migrated DSP", [&] {
         Sf2Instrument synth(sine, 48000);
         synth.noteOn(1, 440, .8);
@@ -1403,7 +1501,7 @@ int main(int argc, char **argv) {
         BusEffects fx;fx.prepare(48000);MixerStrip strip;strip.eqEnabled=true;fx.update(strip);
         check(fx.setEqAutomation(1,EqParameter::Frequency,1000) && fx.setEqAutomation(1,EqParameter::GainDb,6) && fx.setEqAutomation(1,EqParameter::Q,.707),"EQ automation controls rejected");
         for(const auto parameter:{EqParameter::Frequency,EqParameter::GainDb,EqParameter::Q}){
-            check(!fx.setEqAutomation(3,parameter,1) && !fx.setEqAutomation(1,parameter,NAN) && !fx.setEqAutomation(1,parameter,INFINITY),"Unsafe EQ automation accepted");
+            check(!fx.setEqAutomation(maxEqBands,parameter,1) && !fx.setEqAutomation(1,parameter,NAN) && !fx.setEqAutomation(1,parameter,INFINITY),"Unsafe EQ automation accepted");
         }
         check(!fx.setEqAutomation(1,EqParameter::Frequency,19) && !fx.setEqAutomation(1,EqParameter::Frequency,20001) && !fx.setEqAutomation(1,EqParameter::GainDb,25) && !fx.setEqAutomation(1,EqParameter::Q,0) && !fx.setEqAutomation(1,static_cast<EqParameter>(99),0),"Invalid EQ automation range accepted");
         std::vector<float> audio(96000);
@@ -1535,7 +1633,7 @@ int main(int argc, char **argv) {
             invalid=d;invalid.automation[0].channelId=d.channels[0].id;refused=false;try{validate(invalid);}catch(...){refused=true;}check(refused,"EQ curve accepted instrument target");
             d.automation[0].enabled=false;a.prepare(d,out,48000);a.process(aa.data(),48000);near(peak(12000,20000)/peak(36000,44000),1,.005,"Disabled EQ curve left automated value");
         }
-        for(const auto key:{"eq:00:1:db","eq:33:1:hz","eq:0:3:q","eq:0:1:unknown","eq:0:1:q:extra"})check(!eqAutomationTarget(key),"Invalid EQ key accepted");
+        for(const auto key:{"eq:00:1:db","eq:33:1:hz","eq:0:7:q","eq:0:1:unknown","eq:0:1:q:extra"})check(!eqAutomationTarget(key),"Invalid EQ key accepted");
     });
     test("EQ live gestures independently suspend and resume curve reads", [&] {
         Document d;d.channels[0].kind="sampler";d.channels[0].asset=pathToUtf8(wav);d.channels[0].sampler.loop=true;
@@ -1549,7 +1647,7 @@ int main(int argc, char **argv) {
         check(engine.setEqAutomationRead(target,false) && engine.setEqLiveParameter(target,-6),"EQ gesture controls rejected");engine.process(audio.data(),24000);const auto manual=peak();near(automated/manual,std::pow(10.,12./20),.02,"EQ active gesture overwritten by curve");
         check(engine.setEqAutomationRead({0,1,EqParameter::GainDb},false),"Independent EQ target rejected");
         check(engine.setEqAutomationRead(target,true),"EQ read resume rejected");engine.process(audio.data(),24000);near(peak(),automated,.001,"EQ release failed to restore curve");
-        check(!engine.setEqAutomationRead({33,1,EqParameter::GainDb},false) && !engine.setEqAutomationRead({1,3,EqParameter::GainDb},false) && !engine.setEqAutomationRead({1,1,static_cast<EqParameter>(99)},false),"Invalid EQ read target accepted");
+        check(!engine.setEqAutomationRead({33,1,EqParameter::GainDb},false) && !engine.setEqAutomationRead({1,maxEqBands,EqParameter::GainDb},false) && !engine.setEqAutomationRead({1,1,static_cast<EqParameter>(99)},false),"Invalid EQ read target accepted");
         check(!engine.setEqLiveParameter(target,NAN) && !engine.setEqLiveParameter(target,25),"Unsafe live EQ write accepted");
         engine.prepare(d,out,48000);engine.process(audio.data(),24000);near(peak(),automated,.001,"EQ read state not reset on prepare");check(engine.eqInputLatencyFrames(0)==engine.latencyFrames(),"Master EQ recording latency differs from graph");
     });
@@ -1622,6 +1720,29 @@ int main(int argc, char **argv) {
         tasks.close();checkIdle();
         bool rejected=false;try{tasks.invoke([]{});}catch(const std::runtime_error &){rejected=true;}check(rejected,"Closed owner task accepted");
     });
+    test("Plug-in note mix preserves independent chord pan and shared volume", [&] {
+        Document d;
+        auto &track=d.channels.front();
+        track.kind="clap";
+        track.asset="CentweaveTestSynth.clap";
+        auto &notes=d.patterns.front().notes;
+        notes={{newId(),Beat{},Beat(2),Pitch{PitchBinding::AbsoluteHz,440.},.7,track.id}};
+        notes.front().pan=-.5;
+        notes.front().volumeCurve={{Beat{},.4},{Beat(1),.8}};
+        auto solo=compilePlayback(d,48000);
+        check((solo.sharedNotePanMask&1) && solo.events.front().pan==0.,"CLAP pan applied twice");
+        near(solo.automation[0][4].valueAt(0,0),-.5,1e-6,"Shared pan");
+        near(solo.automation[0][3].valueAt(0,1),.4,1e-6,"Initial note volume");
+        near(solo.automation[0][3].valueAt(24000,1),.8,1e-6,"Later volume point");
+        notes.push_back({newId(),Beat{},Beat(1),Pitch{PitchBinding::AbsoluteHz,660.},.7,track.id});
+        notes.back().pan=.75;
+        auto chord=compilePlayback(d,48000);
+        check(!(chord.sharedNotePanMask&1) && chord.events[0].pan==-.5 && chord.events[1].pan==.75,
+              "Overlapping voices lost native pan");
+        near(chord.automation[0][3].valueAt(0,1),.7,1e-6,"Overlapping volume");
+        near(chord.automation[0][4].valueAt(0,0),.125,1e-6,"Mixed bus balance");
+        near(chord.automation[0][4].valueAt(24000,0),-.5,1e-6,"Released note retained pan");
+    });
     test("CLAP restart and latency notifications reach instrument and engine", [&] {
         auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
         auto plugin=makeClap(path,48000,0);
@@ -1669,7 +1790,7 @@ int main(int argc, char **argv) {
         check(control!=nullptr,"Render fixture missing");
         struct Reset {unsigned (*control)(unsigned);~Reset(){control(0);}} reset{control};
         check(control(0)==0,"Initial mode not realtime");plugin->setOfflineRender(true);check(control(0)==1,"Offline mode not delivered");
-        control(1);bool rejected=false;try{plugin->setOfflineRender(true);}catch(const std::exception &){rejected=true;}check(rejected,"Hard realtime plugin accepted offline");
+        plugin->setOfflineRender(false);control(1);bool rejected=false;try{plugin->setOfflineRender(true);}catch(const std::exception &){rejected=true;}check(rejected,"Hard realtime plugin accepted offline");
         control(2);rejected=false;try{plugin->setOfflineRender(true);}catch(const std::exception &){rejected=true;}check(rejected,"Rejected mode ignored");control(0);
         auto d=demoDocument();d.mixer[0].effects.push_back({newId(),pathToUtf8(path),{},0,true});
         AudioEngine engine;engine.prepare(d,std::filesystem::path(CW_SOURCE_DIR),48000,true);
@@ -1855,18 +1976,18 @@ int main(int argc, char **argv) {
         Vst3PlugFrame frame;frame.view=&view;frame.editor=&editor;
         ViewRect next{0,0,500,300};
         check(frame.resizeView(&view,&next)==kResultOk && view.calls==1 && view.ordered,"Resize did not synchronize client before callback");
-        check(frame.resizeView(&view,&next)==kResultOk && view.calls==1,"Unchanged size repeated callback");
+        check(frame.resizeView(&view,&next)==kResultOk && view.calls==2 && view.ordered,"Resize did not acknowledge an already published size");
         view.reject=true;ViewRect rejected{0,0,700,400};
         check(frame.resizeView(&view,&rejected)==kResultFalse,"Plugin resize refusal swallowed");
         RECT client{};GetClientRect(view.window,&client);
-        check(client.right==500 && client.bottom==300 && view.size.getWidth()==500 && view.calls==3 && view.ordered,"Failed resize not rolled back");
+        check(client.right==500 && client.bottom==300 && view.size.getWidth()==500 && view.calls==4 && view.ordered,"Failed resize not rolled back");
         check(frame.resizeView(&other,&next)==kInvalidArgument && frame.resizeView(&view,nullptr)==kInvalidArgument,"Invalid resize target accepted");
         tresult wrongThread=kResultOk;std::thread worker([&]{wrongThread=frame.resizeView(&view,&next);});worker.join();
-        check(wrongThread==kInvalidArgument && view.calls==3,"Worker thread resized native editor");
+        check(wrongThread==kInvalidArgument && view.calls==4,"Worker thread resized native editor");
         frame.bindUserResize();
         check((GetWindowLongW(view.window,GWL_STYLE)&WS_THICKFRAME)!=0,"Resizable plugin lacks sizing border");
-        RECT border{0,0,0,0};AdjustWindowRectEx(&border,GetWindowLongW(view.window,GWL_STYLE),FALSE,GetWindowLongW(view.window,GWL_EXSTYLE));
-        const int bw=border.right-border.left,bh=border.bottom-border.top;
+        const auto border=NativeEditorChrome::frameInsets(GetDpiForWindow(view.window),view.window);
+        const int bw=border.right+border.left,bh=border.bottom+border.top;
         RECT proposed{100,100,100+200+bw,100+100+bh};
         check(SendMessageW(view.window,WM_SIZING,WMSZ_BOTTOMRIGHT,reinterpret_cast<LPARAM>(&proposed))==TRUE,"Sizing constraint not handled");
         check(proposed.right-proposed.left-bw==400 && proposed.bottom-proposed.top-bh==250,"Plugin minimum dimensions ignored");
@@ -2057,6 +2178,41 @@ int main(int argc, char **argv) {
         try{validate(bad);}catch(...){refused=true;}check(refused,"Negative normalized curve accepted");
         for(const char *target:{"plugin:","plugin:-1","plugin:01","plugin:4294967295","plugin:0x","plugin:4294967296"})check(!pluginAutomationId(target),"Malformed parameter target accepted");
         bad=d;bad.channels[0].kind="sf2";refused=false;try{validate(bad);}catch(...){refused=true;}check(refused,"SF2 accepted plugin automation target");
+    });
+    test("Stopped mix and curve edits update audio without replacing the plug-in", [&] {
+        const auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
+        auto d=demoDocument();
+        d.channels[0].kind="clap";
+        d.channels[0].asset=pathToUtf8(path);
+        d.automation={{newId(),d.channels[0].id,"plugin:0",true,false,{{newId(),Beat{},0},{newId(),Beat(1),0}}}};
+        AudioEngine engine;
+        engine.prepare(d,path,48000);
+        auto *source=engine.instrument(0);
+        std::vector<float> block(8192);
+        auto render=[&]{
+            engine.process(block.data(),4096);
+            return std::ranges::any_of(block,[](float value){return std::abs(value)>.001f;});
+        };
+        check(!render(),"Initial plug-in curve was not silent");
+        auto next=d;
+        for(auto &point:next.automation.front().points)point.value=1.;
+        next.channels.front().gain=.7;
+        next.mixer[1].pan=-1.;
+        engine.reset();
+        check(engine.refreshStoppedPlayback(d,next) && source==engine.instrument(0),"Curve edit replaced plug-in");
+        check(render(),"Old zero automation persisted after replay");
+        for(std::size_t i=1;i<block.size();i+=2)near(block[i],0.,1e-6,"Mixer pan not applied on replay");
+        auto muted=next;
+        muted.masterGain=0.;
+        engine.reset();
+        check(engine.refreshStoppedPlayback(next,muted) && source==engine.instrument(0),"Fader edit replaced plug-in");
+        check(!render(),"Master gain edit not applied on replay");
+        auto changed=muted;
+        changed.automation.front().parameter="plugin:1";
+        check(!AudioEngine::sameStoppedPlaybackGraph(muted,changed),"Different parameter reused stale binding");
+        changed=muted;
+        changed.channels.front().asset="other.clap";
+        check(!AudioEngine::sameStoppedPlaybackGraph(muted,changed),"Changed instrument reused old graph");
     });
     test("CLAP plugin automation controls actual audio and rejects unavailable parameters", [&] {
         const auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
@@ -2760,7 +2916,7 @@ int main(int argc, char **argv) {
         auto plugin=makeClap(path,48000,0);
         auto notify=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(GetModuleHandleW(path.c_str()),"cw_test_note_rescan"));
         check(notify,"Host note ports fixture missing");
-        const auto expected=CLAP_NOTE_DIALECT_CLAP|CLAP_NOTE_DIALECT_MIDI|CLAP_NOTE_DIALECT_MIDI_MPE;
+        const auto expected=CLAP_NOTE_DIALECT_CLAP|CLAP_NOTE_DIALECT_MIDI|CLAP_NOTE_DIALECT_MIDI_MPE|CLAP_NOTE_DIALECT_MIDI2;
         check(notify(0)==expected,"Host note dialect capabilities missing or overstated");
         notify(CLAP_NOTE_PORTS_RESCAN_NAMES);check(!plugin->takeRestartRequest(),"Name-only rescan interrupted playback");
         notify(CLAP_NOTE_PORTS_RESCAN_ALL);check(plugin->takeRestartRequest(),"Active full rescan was silently ignored");
@@ -2780,6 +2936,87 @@ int main(int argc, char **argv) {
             plugin->noteOff(1);plugin->render(audio.data(),256);check(!plugin->takeProcessingError(),"Off sent to wrong port");
             plugin->silence();plugin->render(audio.data(),256);check(!plugin->takeProcessingError(),"Panic sent to wrong port");
         }
+    });
+    test("CLAP MIDI 2.0 pitch uses negotiated input and independent note numbers", [&] {
+        const auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
+        auto seed=makeClap(path,48000,0);
+        auto module=GetModuleHandleW(path.c_str());
+        auto control=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(module,"cw_test_render"));
+        auto hz=reinterpret_cast<double (*)(unsigned)>(GetProcAddress(module,"cw_test_mpe"));
+        auto pressure=reinterpret_cast<double (*)(unsigned)>(GetProcAddress(module,"cw_test_pressure"));
+        auto pedal=reinterpret_cast<double (*)(unsigned)>(GetProcAddress(module,"cw_test_brightness"));
+        check(control && hz && pressure && pedal,"Missing CLAP event observers");
+        struct Reset{unsigned (*f)(unsigned);~Reset(){f(0);}}reset{control};
+        const PluginPitchAdjustment midi2{1,1,false,true};
+        const auto state=pluginStateWithPitchAdjustment(capturePluginState(*seed),midi2);
+        rejects([&]{auto unsupported=makeClap(path,48000,0);restorePluginState(*unsupported,state);});
+        control(16777216); // MIDI 2.0 on port 0, native on port 1
+        auto plugin=makeClap(path,48000,0);
+        check(std::string_view(plugin->pitchSupport()).find("CLAP per-note")!=std::string_view::npos,"Existing port changed");
+        restorePluginState(*plugin,state);
+        check(pluginPitchAdjustment(capturePluginState(*plugin))==midi2,"MIDI 2.0 routing was lost");
+        check(!plugin->configureMpeOutput({false,15,48,true}),"MPE also enabled for fixed MIDI 2.0 routing");
+        auto render=[&]{
+            std::array<float,512> audio{};
+            plugin->render(audio.data(),256);
+            check(!plugin->takeProcessingError(),"Receiver rejected MIDI 2.0 port, encoding or ordering");
+        };
+        check(!plugin->noteOn(1,standardHz(-.1),.8) && !plugin->noteOn(1,standardHz(128),.8),"Invalid UMP pitch was clipped");
+        check(plugin->noteOnMidiChannel(1,440,.8,4) && plugin->noteOnMidiChannel(2,441,.8,4),"Overlapping A notes rejected");
+        check(!plugin->noteOn(2,442,.9),"Duplicate note ID accepted");
+        render();
+        near(hz(4),441,.00001,"Overlapping voice not independent");
+        plugin->setPitch(1,440*1.5);
+        plugin->setPitch(2,440*11./9);
+        check(plugin->setPressure(2,.25),"MIDI 2.0 poly pressure rejected");
+        check(plugin->sendMidiCC({4,64,127}) && !plugin->sendMidiCC({4,101,0}),"Invalid MIDI 2.0 controller scope");
+        render();
+        near(hz(4),440*11./9,.00001,"Held pitch quantized or channel lost");
+        near(pressure(4),.25,1e-8,"Poly pressure not delivered");
+        near(pedal(4),1,1e-8,"Pedal not delivered");
+        plugin->noteOff(2);
+        render();
+        near(hz(4),660,.00001,"Overlapping voice bent or released its neighbour");
+        plugin->noteOff(1);
+        render();
+        near(hz(4),0,0,"MIDI 2.0 stuck note");
+    });
+    test("Serum velocity follows the sounding chord without scaling modulated patches", [&] {
+        SerumVelocityGain gain;
+        auto level=[&](unsigned members,bool unmodulated,int frames=64){
+            std::array<float,64> left,right;
+            left.fill(1.f);right.fill(1.f);
+            float *outputs[]={left.data(),right.data()};
+            gain.update(members,unmodulated);
+            gain.apply(outputs,2,frames);
+            check(left==right,"Velocity changed stereo balance");
+            return left[frames-1];
+        };
+        gain.noteOn(1,.075);
+        near(level(2,true,1),.1,1e-6,"Soft attack started at full gain");
+        gain.noteOn(2,.375);
+        near(level(6,true),.3,1e-6,"Chord ignored the held member");
+        near(level(4,false,32),.4,1e-6,"Release gain changed abruptly");
+        near(level(0,false,32),.5,1e-6,"Tail lost its level across blocks");
+        gain.noteOn(1,.75);
+        near(level(2,true),1.,1e-6,"Default note changed level");
+        gain.noteOn(2,.1);
+        near(level(4,false),1.,1e-6,"Doubled patch modulation");
+        gain={};
+        gain.noteOn(3,1.);
+        near(level(8,true,1),1./.75,1e-6,"Restart retained the old ramp");
+    });
+    test("VST2 member rotation avoids same-sample bend resets and held notes", [&] {
+        Vst2MpeMembers members;
+        MpeOutputConfig zone{false,3,48,true};
+        check(members.acquire(zone,0)==1 && members.acquire(zone,0)==2,"Reused the just-released voice");
+        check(members.acquire(zone,1u<<3)==1,"Reused a pedal-held channel");
+        check(!members.acquire(zone,0b1110),"Stole a held voice");
+        check(members.acquire(zone,0b1100)==1,"Failed to reuse the only free member");
+        members={};
+        check(members.acquire(zone,0)==1,"Reset did not restart member allocation");
+        zone.members=1;
+        check(members.acquire(zone,0)==1 && !members.acquire(zone,2),"Single member zone escaped its bounds");
     });
     test("CLAP MPE isolates same-key microtones and pitch slides", [&] {
         auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
@@ -2833,6 +3070,33 @@ int main(int argc, char **argv) {
         verify(true);d.tempo[0].bpm=240;d.tempo[1].bpm=120;engine.prepare(d,out,48000);verify(false);
         d.tempo[0].linearToNext=false;engine.prepare(d,out,48000);engine.process(audio.data(),256);near(query(1),0,0,"Step tempo incorrectly has ramp increment");
     });
+    test("Export trims partial-block latency without shifting CLAP transport", [&] {
+        const auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
+        Document d;
+        d.channels[0].kind="clap";
+        d.channels[0].asset=pathToUtf8(path);
+        d.patterns[0].notes={{newId(),Beat{},Beat(4),Pitch{},.5,d.channels[0].id}};
+        d.mixer[0].limiterEnabled=true;
+        AudioEngine live;
+        live.prepare(d,out,48000);
+        const auto query=reinterpret_cast<double (*)(unsigned)>(GetProcAddress(GetModuleHandleW(path.c_str()),"cw_test_transport"));
+        check(query && live.latencyFrames()%256!=0,"Partial-block latency fixture missing");
+        // Stop within a held note so no Note Off splits the last processing block.
+        constexpr unsigned frames=1000;
+        std::array<float,512> block{};
+        for(unsigned left=frames+live.latencyFrames();left;){
+            const auto count=std::min(left,256u);
+            live.process(block.data(),count);
+            left-=count;
+        }
+        const auto beat=query(2),size=query(3);
+        live.stopProcessing();
+        const auto file=out/("latency-blocks-"+newId()+".wav");
+        exportWav(d,out,file,48000,nullptr,0,WavEncoding::Float32,false,-96,.25,nullptr,{},0,frames/24000.);
+        check(SampleAsset::load(file).frames()==frames,"Latency trim changed the export length");
+        near(query(3),size,0,"Latency trim changed the last plugin block length");
+        near(query(2),beat,1.e-9,"Latency trim shifted the plugin transport position");
+    });
     test("CLAP output buses are individually readable without reprocessing", [&] {
         auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
         auto seed=makeClap(path,48000,0);auto control=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(GetModuleHandleW(path.c_str()),"cw_test_render"));check(control!=nullptr,"Bus fixture missing");
@@ -2853,7 +3117,7 @@ int main(int argc, char **argv) {
         Document d;d.masterGain=1;d.channels[0].kind="clap";d.channels[0].asset=pathToUtf8(path);d.channels[0].pluginOutputRoutes={1,2};
         d.mixer[1].muted=true;d.patterns[0].notes={{newId(),Beat{},Beat(2),Pitch{},1,d.channels[0].id}};d.clips[0].length=Beat(2);
         AudioEngine engine;engine.prepare(d,out,48000);std::vector<float> audio(48000*2);engine.process(audio.data(),48000);
-        near(audio[4000],.125,1e-7,"Aux bus left route lost");near(audio[4001],-.25,1e-7,"Aux bus right route lost");
+        near(audio[4000],.125*Note::velocityPlaybackGain,1e-7,"Aux bus left route lost");near(audio[4001],-.25*Note::velocityPlaybackGain,1e-7,"Aux bus right route lost");
         saveProject(d,out/"multiout.cwv");check(loadProject(out/"multiout.cwv")==d,"Output routing persistence lost");
         const auto rendered=out/"multiout.wav";std::filesystem::remove(rendered);exportWav(d,out,rendered,48000,nullptr,0);auto asset=SampleAsset::load(rendered);
         for(std::size_t n=0;n<audio.size();++n)near(asset.stereo[n],audio[n],1e-6,"Multi-output WAV differs");
@@ -2894,7 +3158,7 @@ int main(int argc, char **argv) {
         auto seed=makeClap(path,48000,0);auto control=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(GetModuleHandleW(path.c_str()),"cw_test_render"));
         struct Reset{unsigned (*f)(unsigned);~Reset(){f(0);}}reset{control};control(262144);
         Document d;d.masterGain=1;d.channels[0].kind="clap";d.channels[0].asset=pathToUtf8(path);d.channels[0].pluginOutputRoutes={2,1};d.channels[0].pluginOutputIds={101,100};d.mixer[1].muted=true;
-        AudioEngine engine;engine.prepare(d,out,48000);std::array<float,512> audio{};engine.process(audio.data(),256);near(audio[0],.125,1e-7,"Stable auxiliary ID lost route");near(audio[1],-.25,1e-7,"Stable stereo route lost");
+        AudioEngine engine;engine.prepare(d,out,48000);std::array<float,512> audio{};engine.process(audio.data(),256);near(audio[0],.125*Note::velocityPlaybackGain,1e-7,"Stable auxiliary ID lost route");near(audio[1],-.25*Note::velocityPlaybackGain,1e-7,"Stable stereo route lost");
         saveProject(d,out/"stable-output.cwv");check(loadProject(out/"stable-output.cwv")==d,"Stable route persistence lost");
         control(0);engine.prepare(d,out,48000);engine.process(audio.data(),256);check(std::all_of(audio.begin(),audio.end(),[](float v){return v==0;}),"Missing output reassigned to different port");
         d.channels[0].pluginOutputIds={999,998};control(262144);engine.prepare(d,out,48000);engine.process(audio.data(),256);check(std::all_of(audio.begin(),audio.end(),[](float v){return v==0;}),"New ports inherited unknown routes");
@@ -3117,12 +3381,12 @@ int main(int argc, char **argv) {
         struct Reset{unsigned (*f)(unsigned);~Reset(){f(0);}}reset{control};control(262144|2097152);
         Document d;d.masterGain=1;d.channels[0].kind="clap";d.channels[0].asset=pathToUtf8(path);d.channels[0].pluginOutputIds={100,101,102};d.channels[0].pluginOutputRoutes={-1,2,1};d.mixer[1].muted=true;
         AudioEngine engine;engine.prepare(d,out,48000);std::array<float,512> before{},after{};engine.process(before.data(),256);
-        near(before[0],.125,1e-7,"Initial aux route incorrect");near(before[1],-.25,1e-7,"Initial stereo route incorrect");
+        near(before[0],.125*Note::velocityPlaybackGain,1e-7,"Initial aux route incorrect");near(before[1],-.25*Note::velocityPlaybackGain,1e-7,"Initial stereo route incorrect");
         control(262144|2097152|1048576);
         auto rescan=reinterpret_cast<bool (*)(unsigned,bool)>(GetProcAddress(module,"cw_test_audio_rescan"));check(rescan(32,true) && engine.takePluginRestartRequest(),"Reorder notification lost");
         engine.prepare(d,out,48000);const auto info=engine.instrument(0)->outputBusInfo();check(info.size()==3 && info[0].id==100 && info[1].id==102 && info[2].id==101,"Fixture did not reorder auxiliary ports");
         engine.process(after.data(),256);for(std::size_t n=0;n<after.size();++n)near(after[n],before[n],1e-7,"Reordered output routed by index");
-        auto legacy=d;legacy.channels[0].pluginOutputIds.clear();engine.prepare(legacy,out,48000);engine.process(after.data(),256);near(after[0],.3,1e-7,"Fixture swap did not change index signal");near(after[1],.4,1e-7,"Fixture index stereo unchanged");
+        auto legacy=d;legacy.channels[0].pluginOutputIds.clear();engine.prepare(legacy,out,48000);engine.process(after.data(),256);near(after[0],.3*Note::velocityPlaybackGain,1e-7,"Fixture swap did not change index signal");near(after[1],.4*Note::velocityPlaybackGain,1e-7,"Fixture index stereo unchanged");
         saveProject(d,out/"reordered-ports.cwv");engine.prepare(loadProject(out/"reordered-ports.cwv"),out,48000);engine.process(after.data(),256);for(std::size_t n=0;n<after.size();++n)near(after[n],before[n],1e-7,"Reopened reordered route differs");
     });
     test("Owned history snapshots preserve undo redo and no-op semantics", [&] {
@@ -3152,7 +3416,7 @@ int main(int argc, char **argv) {
         auto seed=makeClap(path,48000,0);auto control=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(GetModuleHandleW(path.c_str()),"cw_test_render"));struct Reset{unsigned (*f)(unsigned);~Reset(){f(0);}}reset{control};control(4194304);
         Document d;d.masterGain=1;d.channels[0].kind="clap";d.channels[0].asset=pathToUtf8(path);d.channels[0].pluginOutputRoutes.assign(16,-1);d.channels[0].pluginOutputRoutes[15]=2;
         for(unsigned id=100;id<116;++id)d.channels[0].pluginOutputIds.push_back(id);
-        AudioEngine engine;engine.prepare(d,out,48000);std::array<float,512> audio{};engine.process(audio.data(),256);near(audio[0],.15,1e-7,"Output 16 not routed");near(audio[1],-.3,1e-7,"Output 16 stereo lost");
+        AudioEngine engine;engine.prepare(d,out,48000);std::array<float,512> audio{};engine.process(audio.data(),256);near(audio[0],.15*Note::velocityPlaybackGain,1e-7,"Output 16 not routed");near(audio[1],-.3*Note::velocityPlaybackGain,1e-7,"Output 16 stereo lost");
         saveProject(d,out/"sixteen-outputs.cwv");check(loadProject(out/"sixteen-outputs.cwv")==d,"Expanded route save lost");
         d.mixer[2].muted=true;engine.prepare(d,out,48000);engine.process(audio.data(),256);check(std::all_of(audio.begin(),audio.end(),[](float value){return value==0;}),"Output 16 bypassed mute");
         d.channels[0].pluginOutputRoutes.assign(33,-1);d.channels[0].pluginOutputIds.clear();rejects([&]{validate(d);});
@@ -3255,6 +3519,23 @@ int main(int argc, char **argv) {
         check(!plugin->takeTailChange(),"Spurious initial tail change");
         for(int i=0;i<100;++i)plugin->render(block.data(),256);
         check(plugin->tailFrames()==336000 && plugin->takeTailChange() && !plugin->takeTailChange(),"Dynamic tail notification/value not consumed once");
+        const auto verifyPlaybackTail=[&](const Document &score,std::uint64_t tail){
+            auto live=std::make_unique<AudioEngine>();
+            live->prepare(score,out,48000,false);
+            live->setLoop(false);
+            const auto deadline=end+tail+live->latencyFrames();
+            for(std::uint64_t rendered=0;rendered<deadline+512;rendered+=256){
+                live->process(block.data(),256);
+                live->mainThreadTick();
+                if(rendered==48128)live->updateMix(score);
+                if(rendered+256<=deadline)check(!live->finished(),"Playback stopped at the initial five-second CLAP tail");
+            }
+            check(live->finished(),"Playback continued past the refreshed finite CLAP tail");
+        };
+        verifyPlaybackTail(d,336000);
+        auto wet=d;
+        wet.mixer[0].effects.push_back({newId(),pathToUtf8(path),{},0,true});
+        verifyPlaybackTail(wet,2*336000);
         const auto dynamic=out/"dynamic-clap-tail.wav";std::filesystem::remove(dynamic);
         check(!exportWav(d,out,dynamic,48000,nullptr,0,WavEncoding::Float32,true),"Dynamic finite tail hit cap");
         SF_INFO changed{};file=sf_open(dynamic.string().c_str(),SFM_READ,&changed);
@@ -3394,7 +3675,7 @@ int main(int argc, char **argv) {
         AudioEngine a,b;a.prepare(d,out,48000);b.prepare(d,out,48000);check(a.latencyFrames()==128,"Multi-output chain latency wrong");
         std::array<float,4096> x{},y{};a.process(x.data(),2048);
         for(int at=0;at<2048;at+=37)b.process(y.data()+2*at,std::min(37,2048-at));
-        for(int n=0;n<2048;++n){const double expected=n<128?0:.1375*std::sin(2*std::numbers::pi*440*(n-128)/48000);
+        for(int n=0;n<2048;++n){const double expected=n<128?0:.1375*Note::velocityPlaybackGain*std::sin(2*std::numbers::pi*440*(n-128)/48000);
             near(x[2*n],expected,1e-6,"Output paths not latency aligned");near(x[2*n+1],expected,1e-6,"Output PDC stereo mismatch");near(x[2*n],y[2*n],1e-6,"Output PDC depends on callback size");}
         d.channels[0].pluginOutputRoutes={0,2};a.prepare(d,out,48000);a.process(y.data(),2048);
         for(std::size_t n=0;n<x.size();++n)near(x[n],y[n],1e-6,"Direct Master output bypassed PDC");
@@ -3549,6 +3830,88 @@ int main(int argc, char **argv) {
         check(peak>1e-5 && error<=1e-6,"Real VST3 background audio differs");
         check(calls<=7,"Short VST3 export still dispatches per audio block");
     });
+    test("Mapped VST3 wheels can bend held voices independently after centered attacks", [&] {
+        const std::filesystem::path installed="C:/Program Files/Common Files/VST3";
+        for(const auto &path:{installed/"RasterTone.vst3",installed/"Magical8bitPlug2/Magical8bitPlug2.vst3"}){
+            if(!std::filesystem::exists(path)){std::cout<<"SKIP held pitch probe: "<<path<<'\n';continue;}
+            auto plugin=makePlugin(path,48000,0,{});
+            plugin->setOfflineRender(true);
+            // Playing on each source in turn must not exhaust the wheel pool.
+            std::array<float,512> scratch{};
+            for(unsigned ch=1;ch<16;++ch){
+                check(plugin->noteOnMidiChannel(ch,330,.6,ch),"VST3 source note rejected");
+                plugin->render(scratch.data(),256);
+                check(plugin->sendMidiCC({ch,64,127}),"VST3 sustain rejected");
+                plugin->noteOff(ch);
+                plugin->render(scratch.data(),256);
+                check(plugin->sendMidiCC({ch,64,0}),"VST3 sustain release rejected");
+                plugin->render(scratch.data(),256);
+            }
+            plugin->silence();
+            for(int i=0;i<250;++i)plugin->render(scratch.data(),256);
+            // Imported tracks may use any MIDI source channel, not just channel 1.
+            const auto report=probePluginPitch(*plugin,3);
+            check(report.at("observedResponse")=="independent","VST3 tuning lost on MIDI channel 4");
+            std::ofstream(out/(path.stem().string()+"-held.json"))<<report.dump(2);
+            check(report.at("heldResponse")=="independent","Held VST3 voices did not follow opposite bends");
+            check(!plugin->logicalVoices(),"Held pitch probe retained notes after release");
+        }
+    });
+    pluginPitchTests();
+    test("Real plugin chords keep independent tuning in either attack order", [&] {
+        const std::filesystem::path installed="C:/Program Files/Common Files/VST3";
+        for(const auto &path:{
+            std::filesystem::path(CW_SOURCE_DIR)/"bin/resources/preset-plugins/windows-x64/ChiptuneSynth.clap",
+            installed/"FAMISYNTH-II/into VST3 folder/FAMISYNTH-II/FAMISYNTH-II.vst3",
+            installed/"Magical8bitPlug2/Magical8bitPlug2.dll"}){
+            if(!std::filesystem::exists(path)){std::cout<<"SKIP chord probe: "<<path<<'\n';continue;}
+            auto plugin=makePlugin(path,48000,0,{});
+            plugin->setOfflineRender(true);
+            const auto report=probePluginPitch(*plugin);
+            std::ofstream(out/(path.stem().string()+"-chords.json"))<<report.dump(2);
+            check(report.at("observedResponse")=="independent","Chord tuning changed with attack order");
+            const auto &cases=report.at("measurements");
+            for(int i=0;i<4;++i)for(int j=0;j<3;++j){
+                const auto &et=cases.at(i+5).at("voices").at(j);
+                const auto &ji=cases.at(i+9).at("voices").at(j);
+                const double measured=ji.at("measuredCents").get<double>()-et.at("measuredCents").get<double>();
+                near(measured,ji.at("targetCents").get<double>(),path.extension()==".vst3"?1.6:.25,
+                     "JI chord offset differs from the 12-EDO reference");
+            }
+            check(!plugin->logicalVoices(),"Tuning parts retained held notes after release");
+        }
+    });
+    test("VST3 performance bends stay out of export snapshots", [&] {
+        const auto path=std::filesystem::path(L"C:/Program Files/Common Files/VST3/FAMISYNTH-II/into VST3 folder/FAMISYNTH-II/FAMISYNTH-II.vst3");
+        if(!std::filesystem::exists(path)){std::cout<<"SKIP FAMISYNTH-II wheel snapshot: installed module unavailable\n";return;}
+        auto plugin=makePlugin(path,48000,0,{});
+        // In this version parameter 3 is the preset's range, 10129 its MIDI pitch wheel.
+        const auto savedValue=[&](unsigned id){
+            constexpr std::string_view prefix="cwv-plugin-state:";
+            const auto state=captureSuspendedProjectPluginState(*plugin);
+            check(state.starts_with(prefix),"Missing VST3 project snapshot");
+            const auto saved=nlohmann::json::parse(state.substr(prefix.size()));
+            for(const auto &p:saved.at("parameters"))
+                if(p.at("id")==id)return p.at("value").get<double>();
+            throw std::runtime_error("Missing FAMISYNTH-II pitch parameter");
+        };
+        const auto initialWheel=savedValue(10129);
+        const auto range=plugin->applyProjectParameter(3,2./12);
+        check(range.has_value(),"VST3 bend range edit rejected");
+        plugin->flushRestoredParameterEdits();
+        std::array<float,512> audio{};
+        check(plugin->noteOn(1,440,.75),"VST3 snapshot probe rejected");
+        plugin->render(audio.data(),256);
+        plugin->setPitch(1,440*std::exp2(-50./1200));
+        plugin->render(audio.data(),256);
+        plugin->noteOff(1);
+        plugin->render(audio.data(),256);
+        plugin->stopProcessing();
+        plugin->mainThreadTick();
+        check(!plugin->takeProcessingError(),"VST3 wheel snapshot processing failed");
+        near(savedValue(3),*range,1e-6,"Export lost the authored bend range");
+        near(savedValue(10129),initialWheel,1e-6,"Export captured a performance pitch wheel as part of the preset");
+    });
     test("Real FAMISYNTH-II processing lifecycle and restored audio", [&] {
         const auto path=std::filesystem::path(L"C:/Program Files/Common Files/VST3/FAMISYNTH-II/into VST3 folder/FAMISYNTH-II/FAMISYNTH-II.vst3");
         if(!std::filesystem::exists(path)){std::cout<<"SKIP FAMISYNTH-II lifecycle: installed module unavailable\n";return;}
@@ -3574,6 +3937,20 @@ int main(int argc, char **argv) {
         plugin->loadState(saved);verifyAudio("state restore then stop/resume");
         std::ofstream(out/"famisynth-processing-lifecycle.json")<<nlohmann::json({{"plugin",pathToUtf8(path)},{"sampleRate",48000},{"framesPerStage",16384},{"stages",stages}}).dump(2);
     });
+#ifdef _WIN32
+    test("VST3 bundle lookup ignores directories and accepts mixed-case extensions", [&] {
+        const auto bundle=out/(newId()+".vst3");
+        const auto folder=bundle/"Contents/x86_64-win";
+        std::filesystem::create_directories(folder/"a.vst3");
+        rejects([&]{vst3ModuleBinary(bundle);});
+        const auto module=folder/"different.VsT3";
+        std::ofstream(module).put('x');
+        check(vst3ModuleBinary(bundle)==module,"Mixed-case VST3 module missing");
+        const auto named=folder/bundle.filename();
+        std::ofstream(named).put('y');
+        check(vst3ModuleBinary(bundle)==named,"Named module not preferred");
+    });
+#endif
     test("VST3 local RasterTone module audio and state", [&] {
         auto path = std::filesystem::path(
             L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
@@ -3705,7 +4082,7 @@ int main(int argc, char **argv) {
         auto sample = SampleAsset::load(wav);
         double error = 0;
         for (int i = 0; i < 256; ++i) {
-            double expected = i < 64 ? 0 : sample.stereo[2 * (i - 64)] * 1.5;
+            double expected = i < 64 ? 0 : sample.stereo[2 * (i - 64)] * 1.5 * Note::velocityPlaybackGain;
             error = std::max(error, std::abs(audio[2 * i] - expected));
         }
         check(error < 1e-6, "Parallel inserts not latency aligned");
@@ -3782,10 +4159,10 @@ int main(int argc, char **argv) {
         engine.prepare(d, out, 48000);
         std::vector<float> audio(96000 * 2);
         engine.process(audio.data(), 96000);
-        near(audio[24000], .25 * std::pow(10., -6. / 20), 1e-7, "Fade gain at sample 12000");
-        near(audio[24001], .125 * std::pow(10., -6. / 20), 1e-7, "Pan at sample 12000");
+        near(audio[24000], Note::velocityPlaybackGain * .25 * std::pow(10., -6. / 20), 1e-7, "Fade gain at sample 12000");
+        near(audio[24001], Note::velocityPlaybackGain * .125 * std::pow(10., -6. / 20), 1e-7, "Pan at sample 12000");
         near(audio[96000], 0, 0, "Right pan left output");
-        near(audio[96001], .25 * std::pow(10., -24. / 20), 1e-7, "End fade right output");
+        near(audio[96001], Note::velocityPlaybackGain * .25 * std::pow(10., -24. / 20), 1e-7, "End fade right output");
         engine.prepare(d, out, 48000);
         engine.seek(12000);
         std::array<float, 512> block{};
@@ -3805,7 +4182,7 @@ int main(int argc, char **argv) {
         engine.setLoop(true);
         std::vector<float> loop(48008 * 2);
         engine.process(loop.data(), 48008);
-        near(loop[96000], .25, 1e-7, "Loop failed to reset fade");
+        near(loop[96000], Note::velocityPlaybackGain * .25, 1e-7, "Loop failed to reset fade");
         near(loop[96001], 0, 0, "Loop failed to reset pan");
         d.loopRange = false;
         auto rendered = out / "automation-render.wav";
@@ -3841,19 +4218,19 @@ int main(int argc, char **argv) {
         validate(d);auto curve=compilePlayback(d,48000).masterAutomation;
         near(curve.valueAt(12000,9),-6,1e-12,"Master dB interpolation");
         AudioEngine engine;engine.prepare(d,out,48000);std::vector<float> audio(96000*2);engine.process(audio.data(),96000);
-        near(audio[24000],.25*std::pow(10.,-6./20),1e-7,"Master fade did not replace static gain");
-        near(audio[96000],.25*std::pow(10.,-24./20),1e-7,"Master endpoint hold");
+        near(audio[24000],Note::velocityPlaybackGain*.25*std::pow(10.,-6./20),1e-7,"Master fade did not replace static gain");
+        near(audio[96000],Note::velocityPlaybackGain*.25*std::pow(10.,-24./20),1e-7,"Master endpoint hold");
         engine.prepare(d,out,48000);engine.seek(12000);std::array<float,512> block{};engine.process(block.data(),256);
         near(block[0],audio[24000],1e-7,"Master seek");
         d.mixer[0].muted=true;engine.prepare(d,out,48000);engine.process(block.data(),256);for(auto v:block) near(v,0,0,"Master automation overrode mute");d.mixer[0].muted=false;
-        d.loopRange=true;d.loopEnd=Beat(2);engine.prepare(d,out,48000);engine.setLoop(true);std::vector<float> loop(48008*2);engine.process(loop.data(),48008);near(loop[96000],.25,1e-7,"Master loop reset");d.loopRange=false;
+        d.loopRange=true;d.loopEnd=Beat(2);engine.prepare(d,out,48000);engine.setLoop(true);std::vector<float> loop(48008*2);engine.process(loop.data(),48008);near(loop[96000],Note::velocityPlaybackGain*.25,1e-7,"Master loop reset");d.loopRange=false;
         auto rendered=out/"master-render.wav";std::filesystem::remove(rendered);exportWav(d,out,rendered);auto exported=SampleAsset::load(rendered);
         double error=0;for(size_t i=0;i<audio.size();++i) error=std::max(error,double(std::abs(audio[i]-exported.stereo[i])));check(error<1e-6,"Master offline mismatch");
         engine.prepare(d,out,48000);std::vector<float> partitioned(audio.size());for(int at=0;at<96000;){int n=std::min(137,96000-at);engine.process(partitioned.data()+at*2,n);at+=n;}
         for(size_t i=0;i<audio.size();++i) near(partitioned[i],audio[i],1e-7,"Master block dependency");
         saveProject(d,out/"master-automation.cwv");check(loadProject(out/"master-automation.cwv")==d,"Master project roundtrip");
         d.automation[0].step=true;curve=compilePlayback(d,48000).masterAutomation;near(curve.valueAt(12000,9),0,0,"Master step curve");
-        d.automation[0].enabled=false;engine.prepare(d,out,48000);engine.process(block.data(),256);near(block[0],.125,1e-7,"Master disabled fallback");
+        d.automation[0].enabled=false;engine.prepare(d,out,48000);engine.process(block.data(),256);near(block[0],.125*Note::velocityPlaybackGain,1e-7,"Master disabled fallback");
         d.automation[0].enabled=true;d.automation[0].step=false;
         auto pluginPath=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
         d.mixer[0].effects.push_back({newId(),pathToUtf8(pluginPath),{},0,true});
@@ -3926,14 +4303,14 @@ int main(int argc, char **argv) {
         double error = 0;
         for (int i = 0; i < 48000; ++i) {
             int source = 6000 + i % 12000;
-            error = std::max(error, double(std::abs(audio[2 * i] - sample.stereo[2 * source])));
+            error = std::max(error, double(std::abs(audio[2 * i] - Note::velocityPlaybackGain * sample.stereo[2 * source])));
         }
         check(error < 1e-6, "Cropped sample restarted at zero or repeat phase wrong");
         engine.prepare(d, out, 48000);
         engine.seek(18000);
         std::array<float, 512> block{};
         engine.process(block.data(), 256);
-        near(block[0], sample.stereo[24000], 1e-6,
+        near(block[0], Note::velocityPlaybackGain * sample.stereo[24000], 1e-6,
              "Seeking cropped repeated part lost source offset");
         auto rendered = out / "repeated-part.wav";
         std::filesystem::remove(rendered);
@@ -4012,7 +4389,7 @@ int main(int argc, char **argv) {
         engine.prepare(d, out, 48000);
         std::vector<float> audio(288000 * 2);
         engine.process(audio.data(), 288000);
-        near(audio[288000], .25 * std::pow(10., -15. / 20), 1e-7,
+        near(audio[288000], Note::velocityPlaybackGain * .25 * std::pow(10., -15. / 20), 1e-7,
              "Tempo-aware audible fade at beat five");
         engine.prepare(d, out, 48000);
         engine.seek(144000);
@@ -4062,7 +4439,7 @@ int main(int argc, char **argv) {
         for(std::uint64_t at=0;at<plan.length;){const auto n=int(std::min<std::uint64_t>(37,plan.length-at));b.process(y.data()+2*at,n);at+=n;}
         for(std::size_t n=0;n<x.size();++n)near(x[n],y[n],1e-6,"Ramp audio depends on block size");
         const auto at=std::uint64_t(std::llround(plan.tempo.secondsAt(2)*48000));
-        near(x[2*at],.25*std::pow(10.,-3*plan.tempo.beatAt(double(at)/48000)/20),1e-6,"Ramp audible automation incorrect");
+        near(x[2*at],Note::velocityPlaybackGain*.25*std::pow(10.,-3*plan.tempo.beatAt(double(at)/48000)/20),1e-6,"Ramp audible automation incorrect");
         b.prepare(d,out,48000);b.seek(at);std::array<float,512> block{};b.process(block.data(),256);near(block[0],x[2*at],1e-6,"Ramp seek audible mismatch");
         const auto wavPath=out/"linear-tempo-audio.wav";std::filesystem::remove(wavPath);exportWav(d,out,wavPath,48000,nullptr,0);
         const auto asset=SampleAsset::load(wavPath);check(asset.stereo.size()==x.size(),"Ramp WAV duration incorrect");
@@ -4525,8 +4902,10 @@ int main(int argc, char **argv) {
         check(performance.voices()==1,"All notes off ignored sustain");
         performance.dispatch({176,121,0},sink);
         check(performance.voices()==0,"Reset controllers failed");
-        for(unsigned key=0;key<40;++key) performance.dispatch({144,key,100},sink);
-        check(performance.voices()==32,"MIDI voice cap failed");
+        for(unsigned key=0;key<128;++key) performance.dispatch({144,key,100},sink);
+        const auto rejected=performance.rejectedNoteOns();
+        performance.dispatch({145,0,100},sink);
+        check(performance.voices()==128 && performance.rejectedNoteOns()==rejected+1,"MIDI voice cap failed");
         performance.dispatch({176,120,0},sink);
         check(performance.voices()==0,"All sound off failed");
         performance.dispatch({145,62,100},sink); performance.panic(sink);
@@ -4672,7 +5051,12 @@ int main(int argc, char **argv) {
         check(!std::filesystem::exists(invalid),"Invalid encoding created output");
     });
     test("Historical and world tuning presets validate and preserve notes through save", [&] {
-        check(tuningPresets().size()==37,"Preset catalogue count changed");
+        // 8 just, 12 historical, 16 Arabic, 10 Thaat and 6 Makam presets.
+        check(tuningPresets().size()==52,"Preset catalogue count changed");
+        std::vector<std::string> names;
+        for (const auto &preset:tuningPresets()) names.push_back(preset.name);
+        std::ranges::sort(names);
+        check(std::adjacent_find(names.begin(),names.end())==names.end(),"Duplicate tuning preset");
         for(auto &preset:tuningPresets()) {
             auto values=scaleCents(preset.scale);
             check(values.front()==0 && std::abs(values.back()-1200)<1e-10,"Preset period incorrect");

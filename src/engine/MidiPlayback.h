@@ -15,6 +15,24 @@ void compileMidiPlayback(const Document &,RenderPlan &,double,const PlaybackCanc
 void applyPedalPlaybackFallback(RenderPlan &,const std::array<std::uint32_t,3> &unsupported,
                                 const PlaybackCancellation &cancel={});
 void checkPedalPlaybackCapabilities(std::array<std::uint32_t,3> &,const IInstrument &,std::size_t rack);
+// At frame zero there is no earlier history. Emit the chased state in the
+// same note-on order as a straight render, since synth voice allocation can
+// depend on it. Later seeks keep their existing held-note traversal.
+template<class Held, class Visit>
+void consumeChasedNotes(const RenderPlan &plan,std::uint64_t frame,Held &held,Visit visit) {
+    if(frame==0) {
+        for(const auto &event:plan.events) {
+            if(event.frame!=0 || held.empty())break;
+            if(!event.on || event.pitch || event.expression)continue;
+            if(auto it=held.find(event.id);it!=held.end()) {
+                visit(it->second);
+                held.erase(it);
+            }
+        }
+        return;
+    }
+    for(const auto &[id,note]:held)visit(note);
+}
 struct MidiChase {
     std::vector<PlaybackEvent> notes;
     std::vector<RenderPlan::MidiSnapshot> contexts;

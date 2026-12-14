@@ -19,7 +19,7 @@ static std::vector<float> render(AudioEngine &e,unsigned frames){std::vector<flo
  check(!allocations.allocations && !allocations.deallocations,"Action CC processing allocated or reclaimed heap storage");check(!e.takePluginProcessingError(),"Action CC audio processing failed");return audio;}
 // MIDI source 11 contributes a constant .22 while source 2 receives commands.
 // Every checkpoint also verifies that these commands leave source 11 sounding.
-static void at(const std::vector<float> &audio,unsigned frame,double expected){expected+=.22;for(unsigned i=frame*2;i<(frame+128)*2;++i)if(std::abs(audio.at(i)-expected)>1e-7){std::cerr<<"sample="<<i<<" actual="<<audio[i]<<" expected="<<expected<<'\n';throw std::runtime_error("Action CC history audio changed");}}
+static void at(const std::vector<float> &audio,unsigned frame,double expected){expected=(expected+.22)*Note::velocityPlaybackGain;for(unsigned i=frame*2;i<(frame+128)*2;++i)if(std::abs(audio.at(i)-expected)>1e-7){std::cerr<<"sample="<<i<<" actual="<<audio[i]<<" expected="<<expected<<'\n';throw std::runtime_error("Action CC history audio changed");}}
 int main(int argc,char **argv){try{
  check(argc==4 || argc==5,"Usage: action-cc plugin output host [isolated]");const auto plugin=std::filesystem::absolute(pathFromUtf8(argv[1]));const auto out=std::filesystem::absolute(pathFromUtf8(argv[2]));const auto worker=argc==5?std::filesystem::absolute(pathFromUtf8(argv[3])):std::filesystem::path{};std::filesystem::create_directories(out);
  // Multiple action controllers at one sample must retain multiplicity and

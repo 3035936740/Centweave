@@ -232,11 +232,24 @@ void copyBuiltinEffects(const MixerStrip &source,MixerStrip &destination){
     destination.limiterReleaseMs=source.limiterReleaseMs;
     destination.limiterDriveDb=source.limiterDriveDb;
 }
-static void validateTuningScale(const TuningScale &scale) {
+static void validateBuildSource(const std::optional<ScaleBuildSource> &source) {
+    if (source && (source->method.empty()==source->preset.empty() ||
+        source->method.size()>128 || source->preset.size()>256 || source->inputs.size()>32 ||
+        (!source->preset.empty() && !source->inputs.empty()) ||
+        std::ranges::any_of(source->inputs,[](const auto &text){return text.size()>1024*1024;})))
+        throw std::invalid_argument("Invalid scale builder source");
+}
+static void validateTuningScale(const TuningScale &scale,double referenceHz) {
     if (!std::isfinite(scale.rootCents) || std::abs(scale.rootCents) > 120000)
         throw std::runtime_error("Invalid tuning root");
-    if (scale.mode != "edo")
-        scaleCents(scale);
+    if (scale.periodic()?(!scale.pitchIds.empty() || scale.partialIds):
+        (scale.mode=="edo" || scale.keyboardMapping || scale.selectedPrimeLimit))
+        throw std::invalid_argument("Invalid non-repeating pitch identities.");
+    if (scale.mode!="edo" && !scale.equalPeriod.empty())
+        throw std::invalid_argument("Unexpected equal period for a fixed scale");
+    const auto period=scale.mode=="edo"?scalePeriod(scale).cents:scaleCents(scale).back();
+    if (!scale.keyboardMapping && !std::isfinite(referenceHz*std::exp2((scale.rootCents+period)/1200.)))
+        throw std::invalid_argument("Period exceeds the numeric range.");
     if (scale.keyboardMapping) {
         if (scale.mode == "edo")
             throw std::runtime_error("Keyboard mapping requires a ratio scale");
@@ -248,11 +261,13 @@ void validate(const Document &d) {
     if (d.loopStart.value() < 0 || d.loopEnd.value() <= d.loopStart.value() ||
         d.loopEnd.value() > 1000000)
         throw std::invalid_argument("Invalid loop range");
-    validateTuningScale(d.tuning);
+    validateTuningScale(d.tuning,d.referenceHz);
+    validateBuildSource(d.scaleBuildSource);
     if (!std::isfinite(d.bpm) || d.bpm < Document::minBpm || d.bpm > Document::maxBpm || !std::isfinite(d.referenceHz) ||
         d.referenceHz < 1 || d.referenceHz > 100000 || !std::isfinite(d.masterGain) ||
         d.masterGain < 0 || d.masterGain > MixerStrip::maxGain || d.edo < 1 || d.edo > maxTuningDegrees)
         throw std::invalid_argument("Invalid project settings");
+    if (hasScaleAppearance(d.appearance.get())) validateScaleAppearance(d.appearance.get(),{d.tuning,d.edo});
     if (d.channels.size() > 128 || d.patterns.empty())
         throw std::invalid_argument("Unsupported channel or pattern count");
     if (d.chordAnnotations.size() > 65536) throw std::invalid_argument("Too many chord annotations");
@@ -394,7 +409,12 @@ void validate(const Document &d) {
             if (grid.edo < 1 || grid.edo > maxTuningDegrees || grid.scale.intervals.size() > maxTuningDegrees ||
                 (stored != &p.pitchGrid && grid.scale.keyboardMapping))
                 throw std::invalid_argument("Invalid pattern pitch grid");
-            validateTuningScale(grid.scale);
+            validateTuningScale(grid.scale,d.referenceHz);
+        }
+        if (p.scaleBuildSource || hasScaleAppearance(p.appearance.get())) {
+            if (!p.pitchGrid) throw std::invalid_argument("Pattern scale settings require a pitch grid.");
+            validateBuildSource(p.scaleBuildSource);
+            validateScaleAppearance(p.appearance.get(),*p.pitchGrid);
         }
         if(p.keyboardFallback && (p.keyboardFallback->edo<1 || p.keyboardFallback->edo>maxTuningDegrees ||
                                   p.keyboardFallback->scale!=TuningScale{}))
@@ -622,7 +642,7 @@ void validate(const Document &d) {
             if (!m.scaleTemperament.empty() &&
                 (!findMarkerScale(m.scaleId) || !findMarkerTemperament(m.scaleTemperament)))
                 throw std::invalid_argument("Invalid marker temperament");
-            validateTuningScale(m.scaleGrid->scale);
+            validateTuningScale(m.scaleGrid->scale,d.referenceHz);
             validateScaleAppearance(m.appearance,*m.scaleGrid);
             if(m.keyboardReferenceEdo && (m.keyboardReferenceEdo<5 || m.keyboardReferenceEdo>72 || !m.keyboardLayout))
                 throw std::invalid_argument("Invalid marker keyboard reference EDO");
@@ -637,13 +657,9 @@ void validate(const Document &d) {
                            key.name.find_first_of("\r\n")!=key.name.npos;
                    }))throw std::invalid_argument("Invalid marker keyboard layout");
             }
-            if (const auto &source=m.scaleBuildSource) {
-                if (m.scaleId!="tuning" || source->method.empty()==source->preset.empty() ||
-                    source->method.size()>128 || source->preset.size()>256 || source->inputs.size()>32 ||
-                    (!source->preset.empty() && !source->inputs.empty()) ||
-                    std::ranges::any_of(source->inputs,[](const auto &text){return text.size()>1024*1024;}))
-                    throw std::invalid_argument("Invalid scale builder source");
-            }
+            if (m.scaleBuildSource && m.scaleId!="tuning")
+                throw std::invalid_argument("Invalid scale builder source");
+            validateBuildSource(m.scaleBuildSource);
         } else if (!m.scaleId.empty() || m.scaleRoot != 0 || m.scaleRootOctave != 4 || m.scaleRootOffsetCents != 0 ||
                    m.scaleFold || m.scaleSnap || m.scaleGrid || !m.scaleSpelling.empty() || !m.scaleTemperament.empty() ||
                    hasScaleAppearance(m.appearance) || m.scaleBuildSource || m.equalRows ||

@@ -84,7 +84,7 @@ inline bool hasScaleAppearance(const ScaleAppearance &a) {
 }
 
 class AppearancePitchGrid {
-    bool mapped_;
+    bool mapped_, bounded_;
     double root_;
     std::vector<double> positions_;
     std::vector<int> keys_;
@@ -94,15 +94,17 @@ class AppearancePitchGrid {
     }
 public:
     AppearancePitchGrid(const PatternPitchGrid &grid, double reference)
-        : mapped_(bool(grid.scale.keyboardMapping)), root_(grid.scale.rootCents/1200.+std::log2(reference)) {
-        if (mapped_) {
+        : mapped_(grid.scale.keyboardMapping || !grid.scale.periodic()), bounded_(!grid.scale.periodic()), root_(grid.scale.rootCents/1200.+std::log2(reference)) {
+        if (bounded_) {
+            positions_=scaleCents(grid.scale);
+            keys_=grid.scale.pitchIds;
+            for (auto &c:positions_) c+=grid.scale.rootCents+1200.*std::log2(reference/440.);
+        } else if (mapped_) {
             for (const auto &[key, hz] : mappedKeyFrequencies(grid.scale)) {
                 keys_.push_back(key);
                 positions_.push_back(1200.*std::log2(hz/440.));
             }
-        } else if (grid.scale.mode == "edo") {
-            for (int i=0; i<=grid.edo; ++i) positions_.push_back(1200.*i/grid.edo);
-        } else positions_=scaleCents(grid.scale);
+        } else positions_=scaleCents(grid.scale,grid.edo);
         for (int i=0; i<size(); ++i)
             lookup_.emplace_back(mapped_?positions_[i]:wrap(positions_[i],positions_.back()),id(i));
         std::ranges::sort(lookup_);
@@ -126,6 +128,11 @@ public:
         if (lookup_.empty() || !std::isfinite(hz) || !(hz>0)) return {};
         const double period=mapped_?0.:positions_.back();
         const double offset=mapped_?1200.*std::log2(hz/440.):wrap(1200.*(std::log2(hz)-root_),period);
+        if (bounded_ && lookup_.size()>1) {
+            const auto &first=lookup_.front(), &last=lookup_.back();
+            if (offset<first.first-(lookup_[1].first-first.first)/2. ||
+                offset>last.first+(last.first-lookup_[lookup_.size()-2].first)/2.) return {};
+        }
         const auto upper=std::lower_bound(lookup_.begin(),lookup_.end(),offset,
                                          [](const auto &entry,double value){return entry.first<value;});
         const auto lower=upper==lookup_.begin()?std::prev(lookup_.end()):std::prev(upper);
@@ -145,8 +152,12 @@ inline bool sameAppearanceLayout(const AppearancePitchGrid &a,const AppearancePi
 
 inline std::optional<PatternPitchGrid> frameworkAppearanceGrid(const PatternPitchGrid &grid) {
     if (grid.scale.keyboardMapping) return {};
+    if (!grid.scale.periodic()) {
+        if (supportsRatioNotation(grid.scale)) return grid;
+        return {};
+    }
     if (grid.scale.mode=="edo") {
-        if (grid.edo>=5 && grid.edo<=72) return grid;
+        if (grid.scale.equalPeriod.empty() && grid.edo>=5 && grid.edo<=72) return grid;
         return {};
     }
     static const std::array<PatternPitchGrid,2> just{{{chromaticColorJustScale(),31},{chromaticJustFifths(),53}}};

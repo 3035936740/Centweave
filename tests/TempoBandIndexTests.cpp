@@ -68,10 +68,12 @@ int main(){try{
   const unsigned quantum=quanta[(cases/2)%quanta.size()];const bool ramp=(cases/2)%2 && ratio>=.5 && ratio<=2;
   double before,after;
   auto old=render<cw_stretch_reference::stretch::SignalsmithStretch<float>>(rate,ratio,pitch,split,quantum,ramp,before);
-  auto now=render<signalsmith::stretch::SignalsmithStretch<float>>(rate,ratio,pitch,split,quantum,ramp,after);
+  // As in TempoResetTests, isolate floor indexing from the SIMD phase approximation.
+  auto now=render<signalsmith::stretch::SignalsmithStretch<float,void,false>>(rate,ratio,pitch,split,quantum,ramp,after);
   double error=0,energy=0;
   for(unsigned i=0;i<old.size();++i){check(std::isfinite(old[i]) && std::isfinite(now[i]),"Nonfinite reference or optimized output");error=std::max(error,std::abs(double(old[i])-now[i]));energy+=double(now[i])*now[i];}
-  check(energy>1e-6,"Silent differential fixture");check(error==0,"Index optimization changed PCM");
+  check(energy>1e-6,"Silent differential fixture");
+  check(error==0,"Index optimization changed PCM");
   maxError=std::max(maxError,error);beforeTotal+=before;afterTotal+=after;++cases;
   std::cout<<"TEMPO_INDEX rate="<<rate<<" ratio="<<ratio<<" pitch="<<pitch<<" split="<<split<<" quantum="<<quantum<<" ramp="<<ramp<<" pcmError="<<error<<std::endl;
  }

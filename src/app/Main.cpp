@@ -12,6 +12,7 @@
 #include "app/WindowFileDrops.h"
 #include "app/WindowTextInput.h"
 #include "app/PluginRestartWake.h"
+#include "app/PluginPitchProbe.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/PluginWorker.h"
@@ -639,6 +640,8 @@ int runApp(int argc, char **argv) {
                 report["stateAudioMatchScope"]="32768 frames, initial saved state, identical input/note; differences may include plugin randomness";
                 if(missingParameter)throw std::runtime_error("Restored parameter missing");
                 if(error>1e-5)throw std::runtime_error("State parameter roundtrip differs");
+                if(std::any_of(argv,argv+argc,[](const char *arg){return std::strcmp(arg,"--pitch-chords")==0;}))
+                    report["pitchProbe"]=cw::probePluginPitch(*restored);
                 report["ok"]=true;
             }catch(const std::exception &e){report["error"]=e.what();}
             std::ofstream file(cw::pathFromUtf8(argv[3]));if(!file)throw std::runtime_error("Cannot write plugin probe report");file<<report.dump(2);

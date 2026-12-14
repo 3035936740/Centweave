@@ -231,8 +231,41 @@ if(test=="plugin-loop-parameter-clock" || test=="plugin-loop-parameter-clock-iso
     require(app.pluginTakeEventFrame(event,true)==grouped,"Grouped VST3 edits changed position after callback publication");
     event.kind=PluginEditKind::GroupEnd;require(app.pluginTakeEventFrame(event,true)==grouped,"VST3 group end lost the captured origin");
     event.kind=PluginEditKind::Value;require(app.pluginTakeEventFrame(event,true)<0,"Ended VST3 group reused a stale cached clock");
-    event.group=0;clockJitter=0;
-    advance(16900-256);const auto before=app.pluginAutomationBeat();app.capturePluginAutomation(0,PluginEditKind::Begin,gainId);app.capturePluginAutomation(0,PluginEditKind::Value,gainId,.3);
+    if(vst){
+        // A 128-frame synthetic callback covers 2.667 ms. The next one arrives
+        // 1 ms late, making the event at +3 ms resolvable only on the next poll.
+        event.kind=PluginEditKind::GroupBegin;event.group=74;event.timestampNs=lastNs+3000000;
+        event.projectFrame=app.pluginTakeEventFrame(event,true);
+        require(event.projectFrame==MidiRecordingClock::awaitingCallback && app.deferPluginEdit(event,true),
+                "Pending VST3 group was rejected before the next callback");
+        const auto waitEnd=app.pendingPluginEdit_->deadline;
+        app.pluginTakeOutput_=true;
+        app.pluginAutomationTick();
+        require(app.pendingPluginEdit_ && app.pendingPluginEdit_->deadline==waitEnd && !app.pluginTake_->failed(),
+                "Polling renewed or lost the pending VST3 gesture");
+        clockJitter+=1000000;advance(256);
+        app.pluginAutomationTick();
+        app.pluginTakeOutput_=false;
+        event.kind=PluginEditKind::GroupEnd;
+        const auto resolved=app.engine_.midiEventFrameAt(event.timestampNs,true);
+        require(resolved>=0 && !app.pendingPluginEdit_ && !app.pluginTake_->failed() &&
+                app.pluginTakeEventFrame(event,true)==resolved,"Delayed VST3 group lost its original timestamp");
+
+        event.group=0;event.kind=PluginEditKind::Begin;event.timestampNs=lastNs+6000000;
+        event.projectFrame=app.pluginTakeEventFrame(event,true);
+        require(app.deferPluginEdit(event,true),"Missing pending clock before deadline check");
+        app.pendingPluginEdit_->deadline={};
+        require(!app.deferPluginEdit(event,true) && !app.pendingPluginEdit_,"Expired wait was extended");
+        require(app.deferPluginEdit(event,true) && !app.deferPluginEdit(event,false) && !app.pendingPluginEdit_,
+                "Final drain retained an unresolved VST3 event");
+        clockJitter+=12000000;advance(256);
+        event.projectFrame=app.pluginTakeEventFrame(event,true);
+        require(event.projectFrame==MidiRecordingClock::callbackGap && !app.deferPluginEdit(event,true),
+                "A confirmed callback gap was treated as a pending VST3 timestamp");
+    }
+    event.group=0;
+    if(!vst)clockJitter=0;
+    advance(16900-256-(vst?512:0));const auto before=app.pluginAutomationBeat();app.capturePluginAutomation(0,PluginEditKind::Begin,gainId);app.capturePluginAutomation(0,PluginEditKind::Value,gainId,.3);
     advance(500);const auto after=app.pluginAutomationBeat();require(after>before && std::abs(after-oracle.beatAtFrame(rendered))<1e-9,"Capture clock moved backward at loop boundary");
     app.capturePluginAutomation(0,PluginEditKind::Value,gainId,.8);app.capturePluginAutomation(0,PluginEditKind::End,gainId);require(!app.pluginTake_->failed(),"AppShell rejected continuous cross-boundary gesture");
     const auto completed=app.pluginTake_->completedEndAtFrame(rendered);require(completed.has_value(),"AppShell has no completed parameter pass");
@@ -274,6 +307,15 @@ if(test=="plugin-loop-native-parameter" || test=="plugin-loop-native-parameter-i
 #ifndef _WIN32
     throw std::runtime_error("Native fixture window input requires Win32");
 #else
+    // Concurrent test processes use the same fixture title, including in worker processes.
+    const auto owner=CreateWindowExW(0,L"STATIC",L"Centweave loop test owner",WS_OVERLAPPEDWINDOW,
+                                    0,0,640,480,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    require(owner!=nullptr,"Cannot create native loop test owner");
+    struct LoopEditorOwner {
+        HWND window,previous;
+        ~LoopEditorOwner(){setApplicationWindowOwner(previous);DestroyWindow(window);}
+    } ownerScope{owner,applicationWindowOwner()};
+    setApplicationWindowOwner(owner);
     const bool isolated=test.ends_with("-isolated"),vst=fixture.extension()==".vst3",shortLoop=test.find("-short-")!=std::string_view::npos;app.stop();
     const auto path=std::filesystem::absolute(fixture),worker=isolated?currentExecutable():std::filesystem::path{};
     const auto bridge=PluginRenderPipeline::latencyForDevice(512,512,48000,48000);
@@ -317,23 +359,40 @@ if(test=="plugin-loop-native-parameter" || test=="plugin-loop-native-parameter-i
         auto arm=[&]{if(effectTest)app.startPluginAutomationTake(0,0);else app.startPluginAutomationTake();};
         if(effectTest)app.engine_.rememberEffectManualParameter(0,0,gainId,.83);
         require(editor->showEditor(),"Cannot open native gesture fixture editor");
-        HWND gestureWindow=nullptr;
+        struct FixtureWindow {HWND owner,child;};
+        FixtureWindow fixtureWindow{owner,nullptr};
         EnumWindows(+[](HWND root,LPARAM context)->BOOL{
-            EnumChildWindows(root,+[](HWND child,LPARAM value)->BOOL{wchar_t title[96]{};GetWindowTextW(child,title,96);if(!std::wcscmp(title,L"Centweave native gesture fixture"))*reinterpret_cast<HWND *>(value)=child;return TRUE;},context);return TRUE;
-        },reinterpret_cast<LPARAM>(&gestureWindow));
+            auto &window=*reinterpret_cast<FixtureWindow *>(context);
+            if(GetWindow(root,GW_OWNER)!=window.owner)return TRUE;
+            EnumChildWindows(root,+[](HWND child,LPARAM value)->BOOL{
+                wchar_t title[96]{};
+                GetWindowTextW(child,title,96);
+                if(std::wcscmp(title,L"Centweave native gesture fixture"))return TRUE;
+                reinterpret_cast<FixtureWindow *>(value)->child=child;
+                return FALSE;
+            },context);
+            return window.child==nullptr;
+        },reinterpret_cast<LPARAM>(&fixtureWindow));
+        const auto gestureWindow=fixtureWindow.child;
         require(gestureWindow && IsWindow(gestureWindow),"Native fixture view did not create its input window");
         auto gesture=[&](unsigned action,double value=0){const unsigned x=action==1?50:action==2?100+unsigned(std::lround(value*100)):250;require(PostMessageW(gestureWindow,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,20))!=0,"Cannot post native fixture gesture");require(PostMessageW(gestureWindow,WM_LBUTTONUP,0,MAKELPARAM(x,20))!=0,"Cannot release native fixture input");};
-        std::atomic<bool> stopAudio=false,audioFailed=false,compare=false;std::atomic<double> expectedGain{.75};std::atomic<std::uint64_t> frames{0},compared{0},latestNs{0};std::exception_ptr failure;double maxError=0;
+        std::atomic<bool> stopAudio=false,audioFailed=false,compare=false;std::atomic<double> expectedGain{.75};std::atomic<std::uint64_t> frames{0},compared{0};std::exception_ptr failure;double maxError=0;
         std::thread audio([&]{try{
             std::array<float,1024> actual{};auto next=std::chrono::steady_clock::now();
+            // As in MiniaudioBackend, scheduler jitter must not retrospectively
+            // move a gesture when the next callback publishes its timestamp.
+            DevicePreviewClock previewClock;
+            constexpr auto stall=std::chrono::milliseconds(50);
             while(!stopAudio.load(std::memory_order_acquire)){
                 const auto now=std::chrono::steady_clock::now();const auto ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
-                latestNs.store(ns,std::memory_order_release);
-                app.engine_.processInputAt(nullptr,0,actual.data(),512,ns);
+                const auto block=previewClock.next(ns,512,48000,std::chrono::duration_cast<std::chrono::nanoseconds>(stall).count());
+                app.engine_.processInputAt(nullptr,0,actual.data(),512,ns,block);
                 if(app.engine_.takePluginProcessingError())throw std::runtime_error(std::string("Native loop engine: ")+app.engine_.processingErrorReason());
                 if(compare.load(std::memory_order_acquire)){const auto gain=expectedGain.load(std::memory_order_relaxed);for(unsigned i=0;i<1024;++i){const auto frame=frames.load(std::memory_order_relaxed)+i/2;const auto reference=frame<firstLoopFrames?frame:firstLoopFrames+(frame-firstLoopFrames)%loopFrames;const auto lo=lowAudio[reference*2+i%2],hi=highAudio[reference*2+i%2];const auto error=std::abs(double(actual[i])-(lo+(hi-lo)*gain));maxError=std::max(maxError,error);if(error>=4e-6){std::cerr<<"LOOP_NATIVE_MISMATCH vst="<<vst<<" isolated="<<isolated<<" write="<<mode<<" frames="<<frames.load()<<" sample="<<i<<" gain="<<gain<<" actual="<<actual[i]<<" low="<<lo<<" high="<<hi<<" error="<<error<<std::endl;throw std::runtime_error("Loop native manual/preview audio differs from independent held-note reference");}}compared.fetch_add(1024,std::memory_order_relaxed);}
                 frames.fetch_add(512,std::memory_order_release);
-                next+=std::chrono::nanoseconds(10666667);if(next<std::chrono::steady_clock::now())next=std::chrono::steady_clock::now();std::this_thread::sleep_until(next);
+                if(now>next+stall)next=now;
+                next+=std::chrono::nanoseconds(10666667);
+                std::this_thread::sleep_until(next);
             }
         }catch(...){failure=std::current_exception();audioFailed.store(true,std::memory_order_release);}
             app.engine_.stopProcessing();
@@ -348,7 +407,19 @@ if(test=="plugin-loop-native-parameter" || test=="plugin-loop-native-parameter-i
         auto until=[&](auto predicate,const char *message){const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(30);while(!predicate()){pump();require(std::chrono::steady_clock::now()<end,message);std::this_thread::sleep_for(std::chrono::milliseconds(1));}pump();};
         auto advance=[&](unsigned count){const auto target=frames.load()+count;until([&]{return frames.load()>=target;},"Continuous native loop audio did not advance");};
         auto steady=[&](double gain,unsigned count){compare.store(false,std::memory_order_release);advance(app.engine_.latencyFrames()+2048);expectedGain.store(gain,std::memory_order_relaxed);compare.store(true,std::memory_order_release);advance(count);compare.store(false,std::memory_order_release);};
-        auto fresh=[&]{const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(30);for(;;){pump();const auto now=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());const auto stamp=latestNs.load(std::memory_order_acquire);if(stamp && now>=stamp && now-stamp<3000000ull && app.engine_.midiEventFrameAt(now,true)>=0)return;require(std::chrono::steady_clock::now()<end,"Native loop callback timestamp never became fresh");std::this_thread::sleep_for(std::chrono::milliseconds(1));}};
+        auto fresh=[&]{
+            const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+            for(;;){
+                pump();
+                const auto now=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                PluginEventClock::Snapshot latest{};
+                if(app.engine_.latestMidiCallback(latest) && latest.ns && now>=latest.ns &&
+                   now-latest.ns<3000000ull && app.engine_.midiEventFrameAt(now,true)>=0)return;
+                require(std::chrono::steady_clock::now()<end,"Native loop callback timestamp never became fresh");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
         try{
             advance(4096);arm();require(app.pluginTake_ && app.pluginTakeOutput_ && app.pluginTake_->looping(),"Cannot arm native editor looping take");advance(1024);
             until([&]{return app.engine_.position()>=firstLoopFrames-5000 && app.engine_.position()<firstLoopFrames-2000;},"Cannot position native Begin before loop end");fresh();
@@ -397,13 +468,50 @@ if(test=="plugin-native-parameter" || test=="plugin-native-parameter-isolated"){
         auto low=baseline,high=baseline;for(auto &point:low.automation[0].points)point.value=0;for(auto &point:high.automation[0].points)point.value=1;
         auto lowEngine=std::make_unique<AudioEngine>(),highEngine=std::make_unique<AudioEngine>();lowEngine->prepare(low,base,48000,false,worker,512);highEngine->prepare(high,base,48000,false,worker,512);
         std::array<float,2048> actual{},lowPcm{},highPcm{};unsigned compared=0;double error=0;
-        auto advance=[&](unsigned frames,double gain){for(unsigned at=0;at<frames;){const auto count=std::min(256u,frames-at);app.engine_.mainThreadTick();lowEngine->mainThreadTick();highEngine->mainThreadTick();lowEngine->process(lowPcm.data(),count);highEngine->process(highPcm.data(),count);app.engine_.process(actual.data(),count);if(app.engine_.takePluginProcessingError())throw std::runtime_error(std::string("Native monitored engine: ")+app.engine_.processingErrorReason());if(lowEngine->takePluginProcessingError())throw std::runtime_error(std::string("Native low reference: ")+lowEngine->processingErrorReason());if(highEngine->takePluginProcessingError())throw std::runtime_error(std::string("Native high reference: ")+highEngine->processingErrorReason());if(at>=1024)for(unsigned j=0;j<count*2;++j){error=std::max(error,std::abs(double(actual[j])-(lowPcm[j]+(highPcm[j]-lowPcm[j])*gain)));++compared;}at+=count;if(isolated && at<frames)std::this_thread::sleep_for(std::chrono::milliseconds(3));}if(error>=4e-6)std::cerr<<"NATIVE_PARAMETER mode="<<mode<<" gain="<<gain<<" position="<<app.engine_.position()<<" error="<<error<<" status="<<app.status_<<std::endl;require(error<4e-6,"Native gesture did not control independently prepared playback audio");};
+        // The two reference engines run sequentially on this test thread. Start the
+        // monitored block at the gesture, before their IPC can stall the test clock.
+        auto blockStart=[]{
+            return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        auto advance=[&](unsigned frames,double gain,std::uint64_t gestureNs=0){
+            for(unsigned at=0;at<frames;){
+                const auto count=std::min(256u,frames-at);
+                app.engine_.mainThreadTick();lowEngine->mainThreadTick();highEngine->mainThreadTick();
+                lowEngine->process(lowPcm.data(),count);highEngine->process(highPcm.data(),count);
+                if(!at && gestureNs)app.engine_.processInputAt(nullptr,0,actual.data(),count,gestureNs);
+                else app.engine_.process(actual.data(),count);
+                if(app.engine_.takePluginProcessingError())throw std::runtime_error(std::string("Native monitored engine: ")+app.engine_.processingErrorReason());
+                if(lowEngine->takePluginProcessingError())throw std::runtime_error(std::string("Native low reference: ")+lowEngine->processingErrorReason());
+                if(highEngine->takePluginProcessingError())throw std::runtime_error(std::string("Native high reference: ")+highEngine->processingErrorReason());
+                if(at>=1024)for(unsigned j=0;j<count*2;++j){error=std::max(error,std::abs(double(actual[j])-(lowPcm[j]+(highPcm[j]-lowPcm[j])*gain)));++compared;}
+                at+=count;if(isolated && at<frames)std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            }
+            if(error>=4e-6)std::cerr<<"NATIVE_PARAMETER mode="<<mode<<" gain="<<gain<<" position="<<app.engine_.position()<<" error="<<error<<" status="<<app.status_<<std::endl;
+            require(error<4e-6,"Native gesture did not control independently prepared playback audio");
+        };
         advance(2048,.5);app.startPluginAutomationTake();require(app.pluginTake_ && app.pluginTakeOutput_,"Cannot arm native gesture recording");require(app.pluginTakeParameters_.size()>128 && std::none_of(app.pluginTakeParameters_.begin(),app.pluginTakeParameters_.end(),[](auto id){return id>=3000;}),"Native arm omitted ordinary parameters or armed preset selectors");
         if(mode)advance(2048,1);
-        auto *editor=app.engine_.instrument(0);editor->setParameter(2007,0);editor->setParameter(2008,.37);advance(256,.5);app.pluginAutomationTick();
-        if(app.pluginTake_->failed())throw std::runtime_error(app.status_);
+        auto *editor=app.engine_.instrument(0);
+        auto renderGesture=[&](double gain,auto send){
+            const auto begin=blockStart();
+            send();
+            const auto end=blockStart();
+            // Simulate the 48 kHz callbacks which a real device would deliver
+            // during the synchronous SDK round trip. Never bridge the separate
+            // no-callback interval in the expired-event test below.
+            for(std::uint64_t block=0;;++block){
+                const auto ns=begin+block*256*1000000000ull/48000;
+                if(ns>end)break;
+                advance(256,gain,ns);
+            }
+            app.pluginAutomationTick();
+            if(app.pluginTake_->failed())throw std::runtime_error(app.status_);
+        };
+        renderGesture(.5,[&]{editor->setParameter(2007,0);editor->setParameter(2008,.37);});
         require(!app.pluginTake_->readsParameter(1002),"SDK Begin did not acquire Touch/Write parameter");advance(4096,.37);
-        editor->setParameter(2009,0);advance(256,.37);app.pluginAutomationTick();if(app.pluginTake_->failed())throw std::runtime_error(app.status_);advance(2048,mode?.37:.75);
+        renderGesture(.37,[&]{editor->setParameter(2009,0);});
+        advance(2048,mode?.37:.75);
         app.finishPluginAutomationTake(true);require(!app.pluginTake_ && app.document_.automation!=baseline.automation,"Native take was not committed");advance(2048,.75);
         const auto saved=app.document_;const auto file=output/(mode?"native-write.cwv":"native-touch.cwv");saveProject(saved,file);require(loadProject(file)==saved,"Native take did not roundtrip");require(app.history_.undo(app.document_) && app.document_.automation==baseline.automation,"Native take Undo failed");require(app.history_.redo(app.document_) && app.document_==saved,"Native take Redo failed");
         advance(256,.75);app.startPluginAutomationTake();std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -451,7 +559,171 @@ if(test=="plugin-timeline-parameter" || test=="plugin-timeline-parameter-isolate
         require(app.history_.undo(app.document_) && app.document_.automation==baseline.automation,"Host timeline take Undo failed");require(app.history_.redo(app.document_) && app.document_==saved,"Host timeline take Redo failed");
         reference->stopProcessing();app.engine_.stopProcessing();app.playing_=app.enginePreviewing_=false;
         std::cout<<"UI_TIMELINE_PARAMETER isolated="<<isolated<<" mode="<<mode<<" compared="<<compared<<" maxError="<<error<<" actualSlider=1 writeInitial=1 release=1 keepUndoRedoSave=1 language="<<(language==Language::Chinese?"zh":"en")<<'\n';
-    }return 0;
+    }
+    if(native && isolated){
+        // Start with two different, already-warm workers. Changing the project
+        // editor must be audible on the first PAT start, even after a save.
+        app.stop();
+        auto plain=baseline;
+        plain.patterns.front().midiControls.clear();
+        plain.automation.clear();
+        app.document_=plain;
+        app.headlessAudio_=true;
+        app.prepareMainAudio(48000,512);
+        auto *owner=app.engine_.instrument(0);
+        const auto playPattern=[&]{
+            app.playRollRange({plain.patterns.front().id,0.,2.,true},true);
+            require(app.auditioning_ && app.rollPreview_,"PAT did not start");
+            std::array<float,512> audio{};
+            double power=0.;
+            auto &transport=app.auditionEngine_;
+            for(int block=0;block<32;++block){
+                transport.mainThreadTick();
+                transport.process(audio.data(),256);
+                require(!transport.takePluginProcessingError(),"PAT source failed");
+                if(block>7)for(float sample:audio)power+=sample*sample;
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+            transport.stopProcessing();
+            return power;
+        };
+        const auto initialPower=playPattern();
+        auto *standby=app.auditionEngine_.instrument(0);
+        require(initialPower>0 && standby!=owner,"PAT needs a separate warm receiver for this regression");
+        app.stop();
+        owner->setParameter(0,.25);
+        app.pluginAutomationTick();
+        const auto editedPower=playPattern();
+        require(app.auditionEngine_.instrument(0)==owner && editedPower<initialPower*.2 && editedPower>initialPower*.02,
+                "PAT ignored the edited project gain or recreated the editor");
+        const auto wav=output/("edited-pattern-"+newId()+".wav");
+        app.exportScopeIndex_=int(AppShell::ExportScope::Pattern);
+        app.exportTailIndex_=int(AppShell::ExportTail::Trim);
+        const auto draft=app.document_;
+        app.startExport(wav);
+        const auto stopped=[&]{
+            return !app.playing_ && !app.paused_ && !app.enginePreviewing_ && !app.auditioning_ &&
+                !app.rollPreview_ && !app.keyboardId_ && !app.patternSourceMask_ &&
+                app.engine_.instrument(0)==owner && app.auditionEngine_.instrument(0)==standby;
+        };
+        require(app.audioExportActive() && stopped(),"Export did not park PAT and return its live receiver");
+        app.toggleTransport();
+        app.toggleToolbarPlayback();
+        app.keyboardOn(440.,.75);
+        require(stopped(),"Playback or click audition restarted during export");
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+        while(app.exportFuture_.valid() && std::chrono::steady_clock::now()<deadline){
+            app.tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        require(!app.audioExportActive() && stopped() && app.completedExport_==wav &&
+                std::filesystem::is_regular_file(wav) && draft==app.document_,
+                "Export failed or rewrote the live document and receivers");
+        const auto warmPower=playPattern();
+        require(app.auditionEngine_.instrument(0)==owner && app.engine_.instrument(0)==standby &&
+                warmPower<initialPower*.2 && warmPower>initialPower*.02,
+                "First PAT after export lost its gain or reloaded the plugin");
+        const auto saved=output/"pattern-source.cwv";
+        app.saveTo(saved);
+        require(app.auditionEngine_.instrument(0)==owner,"Saving PAT left the project source parked");
+        app.stop();
+        require(app.engine_.instrument(0)==owner && app.auditionEngine_.instrument(0)==standby,
+                "PAT did not return the original project source");
+        auto reopened=makePlugin(std::filesystem::absolute(fixture),48000,0,loadProject(saved).channels[0].pluginState);
+        require(std::abs(reopened->parameters()[0].value-.25)<1e-5,"Saved the inactive PAT preset");
+        const auto replayPower=playPattern();
+        require(app.auditionEngine_.instrument(0)==owner && replayPower<initialPower*.2 && replayPower>initialPower*.02,
+                "Saved PAT replay used the wrong receiver");
+        app.stop();
+        require(app.engine_.instrument(0)==owner && app.auditionEngine_.instrument(0)==standby,
+                "Saving during PAT needlessly replaced a warm receiver");
+        app.document_=plain;
+        app.prepareMainAudio(48000,512);
+        playPattern();
+        auto *edited=app.patternPluginEditor(n.channelId);
+        require(edited!=nullptr,"Missing PAT editor");
+        app.patternPluginEditors_[n.channelId]=edited;
+        edited->setParameter(0,.5);
+        app.saveTo(saved);
+        require(app.auditionEngine_.instrument(0)==edited && app.preparedDocument_,
+                "Saving a first edit in PAT discarded its warm receiver");
+        reopened=makePlugin(std::filesystem::absolute(fixture),48000,0,loadProject(saved).channels[0].pluginState);
+        require(std::abs(reopened->parameters()[0].value-.5)<1e-5,"PAT edit lost on save");
+        app.stopAtPlaybackAnchor();
+        require(app.engine_.instrument(0)==edited && app.preparedDocument_,
+                "Editing the PAT receiver forced a reload on the next keyboard click");
+        auto &channel=app.document_.channels.front();
+        const auto worker=app.pluginWorkerExecutable();
+        InitialGraphPlugin fresh{channel.id,makeRemotePlugin(worker,std::filesystem::absolute(fixture),48000,0,channel.pluginState)};
+        auto changedRoute=channel;
+        changedRoute.pluginOutputRoutes.push_back(1);
+        require(!app.engine_.keepStoppedSourceForInsert(0,changedRoute,fresh,app.base_,worker) &&
+                app.engine_.instrument(0)==edited,"Retained an incompatible output layout");
+        require(app.engine_.keepStoppedSourceForInsert(0,channel,fresh,app.base_,worker) &&
+                fresh.source.get()==edited,"Adding another plugin replaced the existing editor");
+        app.prepareMainAudio(48000,512,std::move(fresh));
+        require(app.engine_.instrument(0)==edited,"Preparing the insert lost the retained source");
+        {
+            auto next=app.document_;
+            next.channels.front()=changedRoute;
+            require(!app.engine_.retainedInsertSource(next,channel.id,app.base_,worker),
+                    "Retained an old instrument after changing its outputs");
+            next=app.document_;
+            require(app.engine_.retainedInsertSource(next,channel.id,app.base_,worker)==edited,
+                    "Unchanged channel required a duplicate preload");
+            std::array<InitialGraphPlugin,1> reuse{{{channel.id,{}}}};
+            auto broken=channel;
+            broken.id=newId();
+            broken.asset="missing-insert-regression.clap";
+            next.channels.push_back(broken);
+            bool failed=false;
+            try{app.engine_.prepare(next,app.base_,48000,false,worker,512,false,directVst3PlaybackProtectionFrames,true,{},{},reuse);}catch(const std::exception &){failed=true;}
+            require(failed && app.engine_.instrument(0)==edited,"Failed insert retired the old receiver");
+            app.prepareMainAudio(48000,512,{},reuse);
+            require(app.engine_.instrument(0)==edited,"Insert constructed a second copy of the existing instrument");
+        }
+        app.prepareMainAudio(44100,512);
+        require(!app.engine_.canExchangeStoppedSource(app.auditionEngine_,0),"Borrowed across sample rates");
+        auto *differentRate=app.engine_.instrument(0);
+        differentRate->setParameter(0,.25);
+        app.pluginAutomationTick();
+        const auto fallbackPower=playPattern();
+        require(app.auditionEngine_.instrument(0)!=differentRate && !app.patternSourceMask_ &&
+                fallbackPower<initialPower*.2 && fallbackPower>initialPower*.02,
+                "PAT did not copy the new preset into its independent receiver");
+        app.stop();
+
+        // Hold the spare receiver without stalling the GUI. A second Space
+        // cancels the pending start; the next request must fire exactly once.
+        std::promise<std::vector<AppShell::PreparedProjectPlugin>> pending;
+        auto cancelled=std::make_shared<std::atomic<bool>>(false);
+        app.patternWarmups_.push_back({{std::make_shared<const Document>(app.document_),{},worker,48000,512},
+                                        cancelled,pending.get_future()});
+        const AppShell::RollTimeRange whole{app.document_.patterns.front().id,0.,2.,true};
+        app.playRollRange(whole,true);
+        app.pollPatternWarmups();
+        require(app.pendingPatternStart_ && !app.rollPreview_,"PAT blocked or raced the background receiver");
+        app.toggleTransport();
+        require(!app.pendingPatternStart_ && !app.rollPreview_,"Second Space failed to cancel pending PAT");
+        app.playRollRange(whole,true);
+        const auto selectedPattern=app.patternIndex_;
+        app.patternIndex_=app.document_.patterns.size();
+        pending.set_value({});
+        app.pollPatternWarmups();
+        require(!app.pendingPatternStart_ && !app.rollPreview_,"Stale PAT started after leaving its pattern");
+        app.patternIndex_=selectedPattern;
+
+        pending=std::promise<std::vector<AppShell::PreparedProjectPlugin>>{};
+        app.patternWarmups_.push_back({{std::make_shared<const Document>(app.document_),{},worker,48000,512},
+                                        cancelled,pending.get_future()});
+        app.playRollRange(whole,true);
+        pending.set_value({});
+        app.pollPatternWarmups();
+        require(app.rollPreview_ && app.auditioning_ && !app.pendingPatternStart_ &&
+                app.patternWarmups_.empty(),"Pending PAT did not start when ready");
+        app.stop();
+    }
+    return 0;
 }
 if(test=="plugin-loop-history" || test=="plugin-loop-history-isolated" || test=="plugin-loop-first" || test=="plugin-loop-first-isolated"){
     const bool first=test=="plugin-loop-first" || test=="plugin-loop-first-isolated";
@@ -580,7 +852,15 @@ if(test=="plugin-loop-history" || test=="plugin-loop-history-isolated" || test==
     auto reference=std::make_unique<AudioEngine>();reference->setLoop(true);reference->prepare(*staged,base,48000,false,isolated?currentExecutable():std::filesystem::path{},512);reference->seek(app.engine_.position());reference->primePluginInputContinuation(0,app.engine_.capturePluginInputContinuation(0));
     std::vector<float> wanted(512);double maxDifference=0,expectedPeak=0;
     const unsigned referenceFrames=vst3Expression?26624u:4096u;
-    for(unsigned at=0;at<referenceFrames;at+=256){advance(256,false);reference->mainThreadTick();reference->process(wanted.data(),256);require(!reference->takePluginProcessingError(),"Independent two-pass reference failed");if(at>=2048)for(unsigned i=0;i<512;++i){maxDifference=std::max(maxDifference,std::abs(double(audio[i])-wanted[i]));expectedPeak=std::max(expectedPeak,std::abs(double(wanted[i])));}}
+    for(unsigned at=0;at<referenceFrames;at+=256){
+        advance(256,false);reference->mainThreadTick();reference->process(wanted.data(),256);
+        if(reference->takePluginProcessingError())
+            throw std::runtime_error(std::string("Independent two-pass reference failed: ")+reference->processingErrorReason());
+        if(at>=2048)for(unsigned i=0;i<512;++i){
+            maxDifference=std::max(maxDifference,std::abs(double(audio[i])-wanted[i]));
+            expectedPeak=std::max(expectedPeak,std::abs(double(wanted[i])));
+        }
+    }
     reference->stopProcessing();std::cout<<"Two-pass reference maxDifference="<<maxDifference<<" peak="<<expectedPeak<<std::endl;require(maxDifference<=3e-6 && expectedPeak>.0001,"Two passes did not preserve independent CC/Program sound histories");
     reference.reset();
     if(perNoteExpression){
@@ -697,7 +977,9 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
     const bool isolated=test=="plugin-input-parameter-isolated";require(fixture.extension()==".clap","CLAP voice fixture required");
     app.document_=Document{};app.document_.patterns[0].notes.clear();app.document_.masterGain=1;app.document_.channels[0].kind="clap";app.document_.channels[0].asset=pathToUtf8(std::filesystem::absolute(fixture));
     app.isolatePlugins_=app.isolatePluginsDraft_=isolated;app.channelIndex_=0;
+    require(!app.pitchTestReady(0),"Pitch test accepted an unloaded instrument");
     app.engine_.prepare(app.document_,base,48000,true,isolated?currentExecutable():std::filesystem::path{});app.engine_.setAuditionOnly(true);app.preparedDocument_=std::make_shared<const Document>(app.document_);app.enginePreviewing_=true;
+    require(app.pitchTestReady(0),"Pitch test did not recognize the prepared instrument");
     app.midiControlInput_.consume({178,7,127});
     app.engine_.primePluginInputDeviceHistory(0,pluginInputDeviceHistory(app.midiControlInput_),app.midiControlInput_.generation());
     std::array<double,128> keys{};keys[69]=431;app.engine_.configureMidiInput(0,keys,MidiPerformance{},0);
@@ -713,7 +995,7 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
     if(!(value>.1 && value<.4))std::cerr<<"SLIDER value="<<value<<" x="<<mouse.mouse.x<<" y="<<mouse.mouse.y<<" status="<<app.status_<<std::endl;
     require(value>.1 && value<.4,"Actual plugin slider did not change parameter");
     const auto latency=app.engine_.latencyFrames();double maximum=0;
-    for(unsigned at=0;at<2048;++at){const auto source=std::int64_t(at)-latency;const auto expected=source<0?0:.02*(source>=512?value:1)*std::sin(2*3.14159265358979323846*431*source/48000.);maximum=std::max(maximum,std::abs(double(samples[at*2])-expected));}
+    for(unsigned at=0;at<2048;++at){const auto source=std::int64_t(at)-latency;const auto expected=source<0?0:Note::velocityPlaybackGain*.02*(source>=512?value:1)*std::sin(2*3.14159265358979323846*431*source/48000.);maximum=std::max(maximum,std::abs(double(samples[at*2])-expected));}
     require(maximum<4e-6,"Slider changed its display without changing the private receiver waveform");
     panelFrame();surface.resize(int(width),int(height));rasterizer.render(surface,gui.drawOrder(),1,gui.theme().desktop);gui::writePng(surface,output/"plugin-input-parameter.png");
     // Start immediately after another host edit, before its scheduled callback.
@@ -740,7 +1022,7 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
     require(reopened==app.document_,"Host parameter take changed during save/reopen");
     auto replay=std::make_unique<AudioEngine>();replay->prepare(reopened,base,48000,true,isolated?currentExecutable():std::filesystem::path{});
     double peak=0;for(unsigned at=0;at<4096;at+=256){replay->mainThreadTick();replay->process(samples.data(),256);if(at>=2048)for(unsigned i=0;i<512;++i)peak=std::max(peak,std::abs(double(samples[i])));if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
-    require(std::abs(peak-.02*.37)<2e-5 && !replay->takePluginProcessingError(),"Reopened take did not replay the captured host gain");
+    require(std::abs(peak-Note::velocityPlaybackGain*.02*.37)<2e-5 && !replay->takePluginProcessingError(),"Reopened take did not replay the captured host gain");
     replay->stopProcessing();
     // Idle keyboard/MIDI audition has a different engine and channel index.
     // A pending edit there must cross Play's reset into the recording engine.
@@ -760,7 +1042,7 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
     require(idleReopened==app.document_ && idleReopened.patterns.back().pluginInputStates.size()==1,"Idle host parameter take failed save/reopen");
     replay=std::make_unique<AudioEngine>();replay->prepare(idleReopened,base,48000,true,isolated?currentExecutable():std::filesystem::path{});
     peak=0;for(unsigned at=0;at<4096;at+=256){replay->mainThreadTick();replay->process(samples.data(),256);if(at>=2048)for(unsigned i=0;i<512;++i)peak=std::max(peak,std::abs(double(samples[i])));if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
-    require(std::abs(peak-.02*.19)<2e-5 && !replay->takePluginProcessingError(),"Idle host parameter take replay changed gain");replay->stopProcessing();
+    require(std::abs(peak-Note::velocityPlaybackGain*.02*.19)<2e-5 && !replay->takePluginProcessingError(),"Idle host parameter take replay changed gain");replay->stopProcessing();
     auto second=app.document_.channels[0];second.id=newId();second.name="Independent input B";app.document_.channels.push_back(second);
     app.refreshMidiAudio();require(app.forwardPluginInputParameter(0,gainId,.23),"Track A cache parameter setup failed");
     app.selectChannel(1);app.refreshMidiAudio();require(app.channelIndex_==1 && app.midiInputHistory_.size()==1,"Switching tracks did not retain the previous plugin history");
@@ -771,10 +1053,10 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
         ++listenIndex;if(std::abs(heard-expected)>=2e-5)std::cerr<<"TRACK_LISTEN index="<<listenIndex<<" track="<<app.channelIndex_<<" heard="<<heard<<" expected="<<expected<<" cohort="<<app.midiControlInput_.generation()<<" status="<<app.status_<<" midiError="<<app.midiError_<<'\n';
         require(std::abs(heard-expected)<2e-5 && !app.auditionEngine_.takePluginProcessingError(),"Track cache restored another track's gain or controller state");
     };
-    app.selectChannel(0);app.refreshMidiAudio();listen(.02*.23);
-    require(app.forwardPluginInputParameter(0,gainId,.29),"Pre-stop track parameter setup failed");app.stop();app.refreshMidiAudio();listen(.02*.29);
+    app.selectChannel(0);app.refreshMidiAudio();listen(Note::velocityPlaybackGain*.02*.23);
+    require(app.forwardPluginInputParameter(0,gainId,.29),"Pre-stop track parameter setup failed");app.stop();app.refreshMidiAudio();listen(Note::velocityPlaybackGain*.02*.29);
     require(app.forwardPluginInputParameter(1,gainId,.47),"Inactive track parameter forwarding failed");
-    app.selectChannel(1);app.refreshMidiAudio();listen(.02*(96./127)*.47);
+    app.selectChannel(1);app.refreshMidiAudio();listen(Note::velocityPlaybackGain*.02*(96./127)*.47);
     const auto originalAsset=app.document_.channels[1].asset;app.document_.channels[1].asset+=".replacement";
     require(!app.forwardPluginInputParameter(1,gainId,.2),"An outgoing source edited the replacement input session");app.document_.channels[1].asset=originalAsset;
     require(app.midiInputHistory_.size()==2 && app.midiInputHistory_.hits()>=2,"Track histories were not reused independently");
@@ -788,18 +1070,18 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
     require(changingTakeRejected && app.midiInput_.get()==recordingInput && app.midiControlInput_.generation()==recordingCohort,"Changing input during a take discarded recording device ownership");
     require(restoredB.controls.size()==4 && std::get<MidiCCMessage>(restoredB.controls[0]).value==96 && std::get<PluginPresetParameter>(restoredB.controls[1]).value==.61 && std::get<PluginPresetParameter>(restoredB.controls[2]).value==.47 && std::get<PluginPresetParameter>(restoredB.controls[3]).value==.53,"Cached track B history lost an inactive/pause edit or did not enter recording exactly once");
     app.handleMidi(146|(69<<8)|(127<<16));double recordedPeak=0;for(unsigned at=0;at<4096;at+=256){app.engine_.mainThreadTick();app.engine_.process(samples.data(),256);if(at>=2048)for(unsigned i=0;i<512;++i)recordedPeak=std::max(recordedPeak,std::abs(double(samples[i])));if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
-    require(std::abs(recordedPeak-.02*(96./127)*.53)<2e-5,"Pause recovery changed the recorded track gain");
+    require(std::abs(recordedPeak-Note::velocityPlaybackGain*.02*(96./127)*.53)<2e-5,"Pause recovery changed the recorded track gain");
     app.handleMidi(130|(69<<8));app.engine_.process(samples.data(),256);app.finishMidiRecording(true);
     const auto &bTake=app.document_.patterns.back();require(bTake.notes.size()==1 && bTake.notes[0].channelId==second.id && bTake.pluginInputStates.size()==1 && bTake.pluginInputStates[0].channelId==second.id && bTake.midiControls.empty(),"Cached recording was assigned to the wrong track or duplicated its prefix");
     const auto cacheFile=output/"plugin-input-track-cache.cwv";app.saveTo(cacheFile);require(loadProject(cacheFile)==app.document_,"Cached track recording failed save/reopen");
     app.stop();app.refreshMidiAudio();require(app.forwardPluginInputParameter(1,gainId,.57),"Pre-reconnect pending host edit failed");
     const auto oldCohort=app.midiControlInput_.generation();app.replaceMidiInput(MidiInputPort::createLoopback(),"Replacement device");
     require(app.midiControlInput_.generation()!=oldCohort && app.midiControlInput_.history().empty() && app.midiInputHistory_.size()==2,"Device replacement kept old observations or cleared track histories");
-    app.selectChannel(0);app.refreshMidiAudio();listen(.02*.29);
-    app.selectChannel(1);app.refreshMidiAudio();listen(.02*(96./127)*.57);
-    app.handleMidi(178|(7<<8)|(80<<16));listen(.02*(80./127)*.57);
-    app.replaceMidiInput(nullptr);require(!app.midiInput_ && app.midiConnectedName_.empty(),"Disconnect retained the old device");listen(.02*(80./127)*.57);
-    app.replaceMidiInput(MidiInputPort::createLoopback(),"Reconnected device");listen(.02*(80./127)*.57);
+    app.selectChannel(0);app.refreshMidiAudio();listen(Note::velocityPlaybackGain*.02*.29);
+    app.selectChannel(1);app.refreshMidiAudio();listen(Note::velocityPlaybackGain*.02*(96./127)*.57);
+    app.handleMidi(178|(7<<8)|(80<<16));listen(Note::velocityPlaybackGain*.02*(80./127)*.57);
+    app.replaceMidiInput(nullptr);require(!app.midiInput_ && app.midiConnectedName_.empty(),"Disconnect retained the old device");listen(Note::velocityPlaybackGain*.02*(80./127)*.57);
+    app.replaceMidiInput(MidiInputPort::createLoopback(),"Reconnected device");listen(Note::velocityPlaybackGain*.02*(80./127)*.57);
     const auto connected=app.auditionEngine_.capturePluginInputContinuation(0,true);
     require(connected.inheritedControls==connected.controls.size() && connected.controls.size()==6 && connected.rejectedDeviceControls.empty(),"Repeated reconnect lost ordered host edits or duplicated inherited controls");
     // Isolate the newly monitored input from the earlier takes at the same seek position.
@@ -807,20 +1089,20 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
     app.startMidiRecording();app.refreshMidiAudio();const auto reconnectInitial=app.engine_.capturePluginInputContinuation(1);
     require(savePluginInputState(app.document_.channels[1],reconnectInitial)==savePluginInputState(app.document_.channels[1],connected) && reconnectInitial.inheritedControls==connected.inheritedControls,"Recording discarded the inherited reconnect prefix");
     app.handleMidi(146|(69<<8)|(127<<16));double reconnectPeak=0;for(unsigned at=0;at<4096;at+=256){app.engine_.mainThreadTick();app.engine_.process(samples.data(),256);if(at>=2048)for(unsigned i=0;i<512;++i)reconnectPeak=std::max(reconnectPeak,std::abs(double(samples[i])));if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
-    if(std::abs(reconnectPeak-.02*(80./127)*.57)>=2e-5)std::cerr<<"RECONNECT_RECORD heard="<<reconnectPeak<<" expected="<<.02*(80./127)*.57<<'\n';
-    require(std::abs(reconnectPeak-.02*(80./127)*.57)<2e-5,"Recorded reconnect input used the default sound instead of inherited gain");
+    if(std::abs(reconnectPeak-Note::velocityPlaybackGain*.02*(80./127)*.57)>=2e-5)std::cerr<<"RECONNECT_RECORD heard="<<reconnectPeak<<" expected="<<Note::velocityPlaybackGain*.02*(80./127)*.57<<'\n';
+    require(std::abs(reconnectPeak-Note::velocityPlaybackGain*.02*(80./127)*.57)<2e-5,"Recorded reconnect input used the default sound instead of inherited gain");
     app.handleMidi(130|(69<<8));app.engine_.process(samples.data(),256);app.finishMidiRecording(true);
     const auto reconnectFile=output/"plugin-input-reconnect.cwv";app.saveTo(reconnectFile);const auto reconnectProject=loadProject(reconnectFile);
     require(reconnectProject==app.document_ && reconnectProject.patterns.back().pluginInputStates[0].controls.size()==6,"Reconnect recording failed save/reopen or duplicated old receipts");
-    std::cout<<"UI_DEVICE_RECONNECT isolated="<<isolated<<" tracks=2 disconnected=1 rerecorded=1 peak="<<reconnectPeak<<" expected="<<.02*(80./127)*.57<<'\n';
-    app.stop();app.refreshMidiAudio();app.handleMidi(178|(64<<8)|(127<<16));listen(.02*(80./127)*.57);
+    std::cout<<"UI_DEVICE_RECONNECT isolated="<<isolated<<" tracks=2 disconnected=1 rerecorded=1 peak="<<reconnectPeak<<" expected="<<Note::velocityPlaybackGain*.02*(80./127)*.57<<'\n';
+    app.stop();app.refreshMidiAudio();app.handleMidi(178|(64<<8)|(127<<16));listen(Note::velocityPlaybackGain*.02*(80./127)*.57);
     app.handleMidi(130|(69<<8));app.auditionEngine_.process(samples.data(),256);
     const auto panicCohort=app.midiControlInput_.generation();app.releaseMidiNotes(true);
     double afterPanicPeak=0;for(unsigned at=0;at<2048;at+=256){app.auditionEngine_.mainThreadTick();app.auditionEngine_.process(samples.data(),256);if(at>=1024)for(unsigned i=0;i<512;++i)afterPanicPeak=std::max(afterPanicPeak,std::abs(double(samples[i])));if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
     require(afterPanicPeak<1e-7 && !app.midiPerformance_.voices() && app.midiInputHistory_.size()==2 && app.midiControlInput_.generation()==panicCohort,"Panic left a held note, erased another track or changed physical device generation");
-    app.refreshMidiAudio();listen(.02*(100./127)*.57);
-    app.selectChannel(0);app.refreshMidiAudio();listen(.02*(100./127)*.29);
-    app.selectChannel(1);app.refreshMidiAudio();listen(.02*(100./127)*.57);
+    app.refreshMidiAudio();listen(Note::velocityPlaybackGain*.02*(100./127)*.57);
+    app.selectChannel(0);app.refreshMidiAudio();listen(Note::velocityPlaybackGain*.02*(100./127)*.29);
+    app.selectChannel(1);app.refreshMidiAudio();listen(Note::velocityPlaybackGain*.02*(100./127)*.57);
     for(auto &clip:app.document_.clips)clip.muted=true; // Isolate the new Panic take from prior takes.
     app.startMidiRecording();app.refreshMidiAudio();app.handleMidi(146|(69<<8)|(127<<16));
     for(unsigned at=0;at<4096;at+=256){app.engine_.mainThreadTick();app.engine_.process(samples.data(),256);if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
@@ -831,22 +1113,28 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
     replay=std::make_unique<AudioEngine>();replay->prepare(panicProject,base,48000,true,isolated?currentExecutable():std::filesystem::path{});
     replay->seek(std::uint64_t(TempoMap(panicProject).secondsAt(panicProject.clips.back().start.value())*48000));double panicReplayPeak=0;
     for(unsigned at=0;at<4096;at+=256){replay->mainThreadTick();replay->process(samples.data(),256);for(unsigned i=0;i<512;++i)panicReplayPeak=std::max(panicReplayPeak,std::abs(double(samples[i])));if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
-    require(std::abs(panicReplayPeak-.02*(100./127)*.57)<2e-5 && !replay->takePluginProcessingError(),"Panic recording reopened with different host gain or controller volume");replay->stopProcessing();
-    std::cout<<"UI_DEVICE_PANIC isolated="<<isolated<<" tracks=2 heldReleased=1 recordedResets=112 peak="<<panicReplayPeak<<" expected="<<.02*(100./127)*.57<<'\n';
+    require(std::abs(panicReplayPeak-Note::velocityPlaybackGain*.02*(100./127)*.57)<2e-5 && !replay->takePluginProcessingError(),"Panic recording reopened with different host gain or controller volume");replay->stopProcessing();
+    std::cout<<"UI_DEVICE_PANIC isolated="<<isolated<<" tracks=2 heldReleased=1 recordedResets=112 peak="<<panicReplayPeak<<" expected="<<Note::velocityPlaybackGain*.02*(100./127)*.57<<'\n';
     const auto previousProject=app.midiInputProject_;app.pendingProjectAction_=AppShell::ProjectAction::New;app.completeProjectAction();
     require(app.midiInputProject_!=previousProject && app.midiInputHistory_.size()==0 && pluginInputDeviceHistory(app.midiControlInput_,app.midiInputOwner(app.document_.channels[0].id)).empty(),"New project reused cached input or controls from an old track with the same ID");
     // Pure note editing must not require a connected physical/loopback MIDI port.
     app.midiInput_.reset();app.document_.channels[0].kind="clap";app.document_.channels[0].asset=pathToUtf8(std::filesystem::absolute(fixture));app.document_.patterns[0].notes.clear();app.document_.masterGain=1;
     const auto virtualPhrase=[&](bool main,double gain){
-        if(main)app.ensurePluginPreview();else app.prepareKeyboardAudition();
+        if(main)app.ensurePluginPreview();
+        else {
+            app.prepareKeyboardAudition();
+            // No device is attached, so prime the input session for this
+            // synthetic CC7 just as attaching a MIDI source would do.
+            app.primeMidiControls(app.auditionEngine_,app.keyboardChannel_);
+        }
         app.handleMidi(176|(7<<8)|(127<<16));app.keyboardOn(431);
         if(main)require(app.engine_.instrument(0)->setLiveParameter(gainId,gain),"Ordinary virtual-keyboard editor parameter failed");
         require(app.forwardPluginInputParameter(0,gainId,gain),"Virtual-keyboard parameter forwarding failed");
         auto &target=main?app.engine_:app.auditionEngine_;double heard=0;
         for(unsigned at=0;at<4096;at+=256){target.mainThreadTick();target.process(samples.data(),256);if(at>=2048)for(unsigned i=0;i<512;++i)heard=std::max(heard,std::abs(double(samples[i])));if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}
         // keyboardOn uses velocity .8; the calibrated source amplitude is .02.
-        if(std::abs(heard-.016*gain)>=2e-5)std::cerr<<"VIRTUAL_PARAMETER main="<<main<<" isolated="<<isolated<<" actual="<<heard<<" expected="<<.016*gain<<'\n';
-        require(std::abs(heard-.016*gain)<2e-5 && !target.takePluginProcessingError(),"Virtual keyboard ignored its host parameter without a MIDI input port");
+        if(std::abs(heard-Note::velocityPlaybackGain*.016*gain)>=2e-5)std::cerr<<"VIRTUAL_PARAMETER main="<<main<<" isolated="<<isolated<<" actual="<<heard<<" expected="<<Note::velocityPlaybackGain*.016*gain<<'\n';
+        require(std::abs(heard-Note::velocityPlaybackGain*.016*gain)<2e-5 && !target.takePluginProcessingError(),"Virtual keyboard ignored its host parameter without a MIDI input port");
         std::cout<<"VIRTUAL_INPUT main="<<main<<" isolated="<<isolated<<" gain="<<gain<<" peak="<<heard<<" connected=0\n";app.keyboardOff();app.stop();
     };
     virtualPhrase(false,.41);virtualPhrase(true,.32);

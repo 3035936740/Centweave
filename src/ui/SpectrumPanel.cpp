@@ -1,11 +1,141 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "analysis/Oscilloscope.h"
 #include "platform/FileDialogs.h"
 #include "core/Paths.h"
 #include <cstdio>
 #include <algorithm>
 #include <cmath>
 namespace cw {
+void AppShell::oscilloscopePanel() {
+    if (!oscilloscopeOpen_ && !scopeDisplay_) return;
+    auto form = dialog("oscilloscope", L("Oscilloscope"), oscilloscopeOpen_, 720, 438);
+    const bool pattern = rollPreview_.has_value() || (!playing_ && patternTransport_);
+    const bool preview = !playing_ && !rollPreview_ && !assetPreview_ && (enginePreviewing_ || auditioning_);
+    const bool useAudition = preview ? !enginePreviewing_ : pattern;
+    auto *source = useAudition ? auditionDevice_.get() : device_.get();
+    if (oscilloscopeOpen_ && !scopeDisplay_) scopeDisplay_ = std::make_unique<ScopeDisplay>();
+    if (!oscilloscopeOpen_) scopeDisplay_.reset();
+    const bool running = preview || (pattern ? (rollPreview_ && auditioning_) : playing_);
+    const bool capture = scopeDisplay_ && running && !scopeDisplay_->frozen;
+    // A piano-roll click can use the SONG receiver even with PAT selected.
+    // Start a fresh tap epoch when two sources share the same audio device.
+    if (scopeDisplay_ && !scopeDisplay_->frozen) {
+        auto &view = *scopeDisplay_;
+        if (view.pattern != pattern || view.preview != preview || (capture && !view.capturing)) {
+            view.frames = 0;
+            view.pattern = pattern;
+            view.preview = preview;
+            if (source) source->outputTap().select(33, MixerTapPoint::Eq);
+        }
+    }
+    if (scopeDisplay_) scopeDisplay_->capturing = capture;
+    if (auditionDevice_) auditionDevice_->outputTap().select(capture && useAudition ? 0 : 33, MixerTapPoint::Eq);
+    if (device_) device_->outputTap().select(capture && !useAudition ? 0 : 33, MixerTapPoint::Eq);
+    if (!form || !scopeDisplay_) {
+        endDialog("oscilloscope", form, 438);
+        return;
+    }
+    auto &view = *scopeDisplay_;
+    if (capture && source) {
+        unsigned count = 0;
+        if (source->outputTap().read(view.pending, &count)) {
+            view.frames = count;
+            view.rate = source->sampleRate();
+            std::copy_n(view.pending.end() - 2 * count, 2 * count, view.samples.begin());
+        }
+        g().requestRedraw(1. / 30.);
+    }
+
+    const auto &theme = g().theme();
+    auto &draw = g().dl();
+    auto header = form->row(24);
+    const auto freeze = header.takeRight(88);
+    header = header.cutRight(96);
+    if (g().button(view.frozen ? L("Unfreeze") : L("Freeze"), freeze,
+                   view.frozen ? gui::ButtonStyle::Accent : gui::ButtonStyle::Normal, view.frames > 0))
+        view.frozen = !view.frozen;
+    const float group = std::min(198.f, header.w * .62f);
+    const char *channels[] = {"L + R", "L", "R"};
+    for (int i = 0; i < 3; ++i) {
+        const auto button = header.cutLeft(header.w - group + i * group / 3).takeLeft(group / 3 - 1);
+        if (g().button(channels[i], button, view.channel == i ? gui::ButtonStyle::Accent : gui::ButtonStyle::Normal))
+            view.channel = i;
+    }
+    char text[160];
+    const auto mode = view.preview ? L("Preview") : view.pattern ? "PAT" : "SONG";
+    if (view.frames) std::snprintf(text, sizeof(text), "%s   /   %.0f Hz", mode, view.rate);
+    else std::snprintf(text, sizeof(text), "%s", mode);
+    std::string caption = text;
+    if (view.frames && !capture && !view.frozen) caption += std::string("   /   ") + L("Hold");
+    g().label(header.cutRight(group + 6), caption, theme.textBright);
+
+    auto settings = form->row(24);
+    const float half = (settings.w - 8) * .5f;
+    auto frequency = settings.takeLeft(half);
+    auto time = settings.takeRight(half);
+    const float unit = std::min(28.f, half * .25f);
+    g().label(frequency.takeRight(unit), "Hz", theme.textDim, theme.smallFont, gui::Align::Center);
+    g().label(time.takeRight(unit), "ms", theme.textDim, theme.smallFont, gui::Align::Center);
+    g().number("scope-frequency", frequency.cutRight(unit), view.frequency, 20, 10000, 1, "%.4f");
+    double ms = 1000 / view.frequency;
+    if (g().number("scope-time", time.cutRight(unit), ms, .1, 50, .1, "%.5f")) view.frequency = 1000 / ms;
+
+    const auto *note = selectedNote();
+    const double noteHz = note ? note->pitch.hz(document_.referenceHz) : 0;
+    const auto options = form->row(23);
+    const bool narrow = options.w < 460;
+    const auto reference = narrow ? options : options.takeRight(174);
+    if (g().button(L("Selected note / 4"), reference, gui::ButtonStyle::Normal, noteHz >= 80 && noteHz <= 40000))
+        view.frequency = noteHz / 4;
+    const auto toggles = narrow ? form->row(23) : options.cutRight(182);
+    g().checkbox(L("Overlay next cycle"), toggles.takeLeft(toggles.w * .59f), view.overlay);
+    g().checkbox(L("Auto gain"), toggles.takeRight(toggles.w * .41f), view.autoGain);
+
+    const OscilloscopeTrace trace(std::span<const float>(view.samples.data(), 2 * view.frames),
+                                  view.rate, view.frequency, view.channel);
+    const auto plot = form->row(std::max(148.f, g().windowContent().h - (narrow ? 238.f : 208.f)));
+    const auto background = gui::rgba(17, 24, 32);
+    const auto mainColor = gui::rgba(91, 229, 201);
+    const auto nextColor = gui::rgba(255, 184, 96);
+    draw.fill(plot, background);
+    draw.pushClip(plot);
+    for (int i = 1; i < 10; ++i)
+        draw.vline(plot.x + plot.w * i / 10, plot.y, plot.bottom(), gui::rgba(42, 54, 65));
+    for (int i = 1; i < 8; ++i)
+        draw.hline(plot.x, plot.right(), plot.y + plot.h * i / 8, i == 4 ? gui::rgba(85, 105, 119) : gui::rgba(42, 54, 65));
+    const bool signal = trace.ready() && trace.peak > 1.e-7;
+    if (signal) {
+        const double gain = view.autoGain ? .9 / trace.peak : 1.;
+        const int width = std::max(2, int(plot.w));
+        std::vector<gui::Vec2> points(width + 1);
+        for (int cycle = view.overlay ? 1 : 0; cycle >= 0; --cycle) {
+            for (int x = 0; x <= width; ++x) {
+                const double phase = double(x) / width;
+                const auto level = std::clamp(gain * trace.sample(cycle + phase), -1., 1.);
+                points[x] = {plot.x + float(phase) * plot.w, plot.cy() - float(level) * plot.h * .5f};
+            }
+            draw.polyline(points.data(), points.size(), cycle ? nextColor : mainColor, 1.6f);
+        }
+    } else {
+        g().label(plot, trace.ready() ? L("Silence") : L("Waiting for playback"), gui::rgba(196, 210, 220),
+                  theme.fontSize, gui::Align::Center);
+    }
+    draw.popClip();
+    draw.stroke(plot, theme.border);
+    const auto axis = form->row(16);
+    g().label(axis, "0 ms", theme.textDim, theme.smallFont);
+    std::snprintf(text, sizeof(text), "%.4f ms", 1000 / view.frequency);
+    g().label(axis, text, theme.textDim, theme.smallFont, gui::Align::Right);
+    if (signal) {
+        std::snprintf(text, sizeof(text), "%s  %.1f dBFS     %s  %.2f%%", L("Peak level"),
+                      20 * std::log10(trace.peak), L("Cycle error"), trace.errorPercent);
+        g().label(form->row(20), text, theme.textBright);
+    }
+    form->wrapped(L("For a 4:5:6 triad, select its root and use / 4. Green and orange show consecutive cycles. Effects and envelopes can change the waveform."), theme.textDim);
+    endDialog("oscilloscope", form, 438);
+}
+
 void AppShell::startSpectrumAnalysis(const std::string &maskId){
     if(spectrumFuture_.valid() || spectralRenderFuture_.valid())return;
     spectralMaskId_=maskId;spectralMaskWork_.reset();spectralMaskGesture_.reset();spectralMaskDragging_=spectralMaskSelecting_=false;spectralMaskHasSelection_=false;spectralMaskPixelsDirty_=true;
@@ -64,7 +194,7 @@ void AppShell::spectrumPanel(){
     using gui::Rect;
     using gui::Vec2;
     if(spectrumFuture_.valid() && spectrumFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){try{spectrumResult_=spectrumFuture_.get();spectrumSelection_.assign(spectrumResult_->peaks.size(),true);spectrogramSource_=nullptr;}catch(const std::exception &e){spectrumError_=e.what();}}
-    if(spectralRenderFuture_.valid() && spectralRenderFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){const bool preview=spectralMaskPreviewPending_;spectralMaskPreviewPending_=false;try{spectralRenderedPath_=spectralRenderFuture_.get();spectralRenderedStale_=spectralMaskRenderChanged_;if(preview && !spectralRenderedStale_)previewAsset(spectralRenderedPath_,true);}catch(const std::exception &e){spectrumError_=e.what();}}
+    if(spectralRenderFuture_.valid() && spectralRenderFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready){const bool preview=spectralMaskPreviewPending_;spectralMaskPreviewPending_=false;try{spectralRenderedPath_=spectralRenderFuture_.get();spectralRenderedStale_=spectralMaskRenderChanged_;if(preview && !spectralRenderedStale_)previewAsset(spectralRenderedPath_);}catch(const std::exception &e){spectrumError_=e.what();}}
     {
         auto regions=dialog("spectral-regions",L("Time-frequency regions"),spectralRegionOpen_,560);
         if(regions)spectralRegionPanel(*regions);
@@ -207,7 +337,7 @@ void AppShell::spectrumPanel(){
             if(spectralRenderedStale_)f->warning(L("Previous rendered audio; render again to apply edits."));
             f->wrapped(pathToUtf8(spectralRenderedPath_),t.textDim);
             f->pushDisabled(recorder_ || midiTake_ || pluginTake_ || exportFuture_.valid() || busy);
-            if(f->button(L("Preview resynthesis")))previewAsset(spectralRenderedPath_,true);
+            if(f->button(L("Preview resynthesis")))previewAsset(spectralRenderedPath_);
             f->sameLine();
             if(f->button(L("Import resynthesized audio")))try{importSpectralAudio();}catch(const std::exception &e){spectrumError_=e.what();}
             f->popDisabled();

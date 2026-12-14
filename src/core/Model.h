@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -212,6 +213,7 @@ struct KeyboardMapping {
     bool operator==(const KeyboardMapping &) const = default;
 };
 inline constexpr int maxTuningDegrees = 8192;
+enum class ScaleStructure { Periodic, Aperiodic, Finite };
 struct TuningScale {
     std::string mode = "edo", name = "12-EDO";
     // Imported interval tokens remain authoritative, preserving exact rational spelling.
@@ -222,8 +224,25 @@ struct TuningScale {
     // Editing a prime limit is reversible, including after reopening an imported scale.
     std::vector<std::string> originalRatioIntervals;
     int selectedPrimeLimit = 0;
+    // Equal divisions only. Empty keeps legacy 2/1. Fixed scales use intervals.back().
+    std::string equalPeriod;
+    // Non-repeating sets include both endpoints. IDs include the implicit unison.
+    ScaleStructure structure = ScaleStructure::Periodic;
+    std::vector<int> pitchIds;
+    bool partialIds = false;
+    bool periodic() const { return structure==ScaleStructure::Periodic; }
     bool operator==(const TuningScale &) const = default;
 };
+// The repeat interval is also the equave. Physical octaves remain 1200 cents.
+struct ScalePeriod {
+    std::string token; // Exact Scala ratio or a decimal cent value
+    double cents;
+};
+ScalePeriod parseScalePeriod(std::string_view input);
+ScalePeriod scalePeriod(const TuningScale &);
+TuningScale withScalePeriod(const TuningScale &, std::string_view input);
+std::string equalDivisionName(const TuningScale &, int divisions);
+std::vector<double> scaleCents(const TuningScale &, int divisions);
 struct PatternPitchGrid {
     TuningScale scale;
     int edo = 12;
@@ -247,6 +266,22 @@ struct ScaleAppearance {
     std::map<int, std::string> octaveLabels;
     std::string wart;
     bool operator==(const ScaleAppearance &) const = default;
+};
+// MSVC map moves may allocate. Keep document swap noexcept for mixer rollback
+// and share immutable appearance data between edit-history snapshots.
+class StoredScaleAppearance {
+    std::shared_ptr<const ScaleAppearance> data_;
+public:
+    const ScaleAppearance &get() const {
+        static const ScaleAppearance empty;
+        return data_?*data_:empty;
+    }
+    void set(ScaleAppearance value) {
+        data_=value==ScaleAppearance{}?nullptr:std::make_shared<const ScaleAppearance>(std::move(value));
+    }
+    bool operator==(const StoredScaleAppearance &other) const {
+        return data_==other.data_ || get()==other.get();
+    }
 };
 struct ScaleBuildSource {
     std::string method, preset;
@@ -353,6 +388,8 @@ struct Pattern {
     std::optional<std::uint32_t> clipColor; // RGB, empty inherits the arrangement track.
     std::optional<AudioClipSettings> audioClip;
     std::optional<PatternPitchGrid> keyboardFallback;
+    StoredScaleAppearance appearance;
+    std::optional<ScaleBuildSource> scaleBuildSource;
     bool operator==(const Pattern &) const = default;
 };
 struct Clip {
@@ -545,6 +582,8 @@ struct Document {
     std::vector<std::string> rackGroups;
     ChordAnnotations chordAnnotations;
     std::vector<std::pair<std::string,std::string>> extensionSettings; // Extension ID and canonical JSON, sorted by ID.
+    StoredScaleAppearance appearance;
+    std::optional<ScaleBuildSource> scaleBuildSource;
     bool operator==(const Document &) const = default;
 };
 // Convert clip edits to the scheduling representation only when a cut exists.
@@ -575,7 +614,7 @@ inline bool usesDefaultPitchSnapTuning(const Document &document, const PatternPi
     const int edo = grid ? grid->edo : document.edo;
     const bool permitsDefault = grid ? grid->allowMarkerSnap : !document.explicitPitchSnapTuning;
     return permitsDefault && edo == 12 && tuning.mode == "edo" &&
-        tuning.rootCents == -900. && !tuning.keyboardMapping;
+        tuning.equalPeriod.empty() && tuning.rootCents == -900. && !tuning.keyboardMapping;
 }
 inline bool usesMidiTuning(const Document &document, const Pattern &pattern) {
     return pattern.midiTuning && !pattern.pitchGrid && usesDefaultPitchSnapTuning(document);

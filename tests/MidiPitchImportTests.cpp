@@ -19,6 +19,109 @@ static std::vector<Note> notes(const ImportedMidi &midi) {
     });
     return out;
 }
+static ImportedMidi fileWithTracks(const std::filesystem::path &root,
+                                   const std::vector<std::vector<unsigned char>> &tracks) {
+    const auto path=root/("controls-"+newId()+".mid");
+    std::ofstream stream(path,std::ios::binary);
+    const unsigned char header[]{'M','T','h','d',0,0,0,6,0,static_cast<unsigned char>(tracks.size()>1),
+                                 0,static_cast<unsigned char>(tracks.size()),1,0xe0};
+    stream.write(reinterpret_cast<const char *>(header),sizeof(header));
+    for(const auto &track:tracks){
+        check(track.size()<256,"Test track too large");
+        stream.write("MTrk\0\0\0",7);
+        stream.put(char(track.size()));
+        stream.write(reinterpret_cast<const char *>(track.data()),track.size());
+    }
+    stream.close();
+    return readMidiFile(path);
+}
+
+static void testInitialBend(const std::filesystem::path &root){
+    // Note On between two wheel events at tick zero, then a bend and a reset.
+    const auto file=fileWithTracks(root,{{0,0xe0,0,96,0,0x90,63,100,0,0xe0,0,48,
+        120,0xe0,0,32,120,0xb0,121,0,120,0x80,63,0,0,0xff,0x2f,0}});
+    const auto &source=file.tracks[0].notes.front();
+    const auto folded=importedMidiNote(source,file.division,"piano");
+    const auto raw=importedMidiNote(source,file.division,"piano",false);
+    check(std::abs(folded.pitch.value*1200+650)<1.e-8 && raw.pitch.value*1200==-600,
+          "Same-tick bend did not use the last value at onset");
+    check(notePitchCurveAt(folded,0)==0 && notePitchCurveAt(folded,.25)==-50 &&
+          notePitchCurveAt(folded,.5)==50 && notePitchCurveAt(raw,0)==-50 &&
+          notePitchCurveAt(raw,.25)==-100 && notePitchCurveAt(raw,.5)==0,"Incorrect onset-relative curve");
+    for(double beat:{0.,.125,.25,.375,.5,.6})
+        check(std::abs((folded.pitch.value-raw.pitch.value)*1200+
+              notePitchCurveAt(folded,beat)-notePitchCurveAt(raw,beat))<1.e-8,"Folding changed playback");
+    auto fractional=source;
+    fractional.cents=0;
+    fractional.pitch={{0,-1.54},{120,-2.54}};
+    const auto example=importedMidiNote(fractional,file.division,"piano");
+    check(std::abs(example.pitch.value*1200+601.54)<1.e-8 && notePitchCurveAt(example,0)==0 &&
+          std::abs(notePitchCurveAt(example,.25)+1)<1.e-8,"Fractional bend was rounded");
+    const auto original=importedMidiNote(fractional,file.division,"piano",false);
+    check(original.pitch.value==raw.pitch.value && notePitchCurveAt(original,0)==-1.54 &&
+          notePitchCurveAt(original,.25)==-2.54,"Disabled folding changed the original D# curve");
+    fractional.pitch.erase(fractional.pitch.begin());
+    check(importedMidiNote(fractional,file.division,"piano").pitch.value==raw.pitch.value,
+          "A late bend moved the initial key");
+    fractional.cents=-1.54;
+    fractional.pitch.clear();
+    const auto held=importedMidiNote(fractional,file.division,"piano",false);
+    check(held.pitch.value==raw.pitch.value && notePitchCurveAt(held,0)==-1.54,
+          "Disabled folding lost a bend inherited from an earlier note");
+}
+
+static void testPortPairing(const std::filesystem::path &root){
+    const auto file=fileWithTracks(root,{{0,0x90,60,24,0,0xff,0x21,1,1,0,0x90,60,113,
+        120,0x80,60,77,0,0xff,0x21,1,0,120,0x90,60,0,0,0xff,0x2f,0}});
+    const auto &v=file.tracks[0].notes;
+    check(v.size()==2 && v[0].port==1 && v[0].velocity==113 && v[0].end==120 &&
+          v[1].port==0 && v[1].velocity==24 && v[1].end==240,"Note Off terminated the other MIDI port");
+}
+
+static void testControlImport(const std::filesystem::path &root){
+    std::array<bool,16> enabled{};
+    enabled[0]=true;
+    const auto file=fileWithTracks(root,{
+        {0,0xb0,0,0,0,32,5,0,7,72,0,10,96,0,11,88,0,64,127,0,66,127,0,67,127,
+         0,74,64,0,1,52,0,101,0,0,100,0,0,6,12,0,38,50,0,0xe0,0,96,
+         0,0xd0,32,60,0xa0,60,101,60,0xd0,64,60,0xb0,121,0,0,0xff,0x2f,0},
+        {0,0xc0,4,0,0x90,60,101,0,0xc0,5,0,0x90,67,80,0,0x91,69,20,
+         120,0x91,69,0,120,0x80,60,58,0,0x90,67,0,0,0xff,0x2f,0},
+        {0,0xff,0x21,1,1,0,0xb0,10,0,0,0x90,60,54,120,60,0,0,0xff,0x2f,0},
+        {0,0x90,64,100,120,64,0,0,0xff,0x2f,0}});
+    const auto lanes=midi_import::lanes(file,0,enabled,false,true);
+    check(lanes.size()==3 && lanes[0].notes.size()==2 && lanes[1].controls.size()==1 &&
+          lanes[2].controls.size()==lanes[0].controls.size(),"SMF track or port routing leaked");
+    const auto selected=midi_import::lanes(file,2,enabled,false,true);
+    check(selected.size()==1 && selected.front().controls.size()==lanes[0].controls.size(),
+          "Selecting the note track lost the shared controller track");
+    const auto merged=midi_import::lanes(file,0,enabled,true,false);
+    check(merged.size()==2 && merged.front().notes.size()==3 && merged.front().controls.size()==13,
+          "Target import doubled controllers or overwrote instrument selection");
+    Document d;
+    auto &part=d.patterns.front();
+    std::uint64_t order=0;
+    midi_import::appendLane(part,lanes[0],file.division,"piano",0,order);
+    midi_import::appendLane(part,lanes[1],file.division,"piano",1,order);
+    midi_import::sortEvents(part);
+    validate(d);
+    const auto &a=part.notes[0],&b=part.notes[1],&c=part.notes[2];
+    check(a.pitchCurve.size()==2 && std::abs(a.pitch.value*1200.+275)<1.e-8 &&
+          notePitchCurveAt(a,.375)==-625 && c.pitchCurve.empty(),"Fractional RPN, CC121 or port bend lost");
+    check(a.pressureCurve.size()==4 && b.pressureCurve.size()==3 && c.pressureCurve.empty() &&
+          a.pressureCurve[0].value==32./127 && a.pressureCurve[1].at==Beat(1,8) &&
+          a.pressureCurve[1].value==101./127 && b.pressureCurve[1].value==64./127 &&
+          a.pressureCurve.back().value==0 && a.pressureCurve.front().stepToNext,
+          "Channel or polyphonic pressure was lost or applied to the wrong key");
+    check(a.midiKeyRelease && a.midiKeyRelease->velocity==58 && !a.midiKeyRelease->zeroVelocityNoteOn &&
+          b.midiKeyRelease && b.midiKeyRelease->zeroVelocityNoteOn,"Physical release data missing");
+    const auto pc=std::ranges::find_if(part.midiControls,[](const auto &e){
+        return e.kind==MidiControlKind::ProgramChange && e.controller==5;
+    });
+    check(pc!=part.midiControls.end() && a.midiOrder<pc->order && pc->order<b.midiOrder &&
+          pc->orderAt==a.start && a.midiCaptureId==part.midiCaptureId,"Same-tick program and notes reordered");
+}
+
 static void testTuningInference() {
     Document score;
     Pattern part;
@@ -95,6 +198,9 @@ int main(int argc,char **argv) try {
     check(argc>=2,"Output directory required");
     const auto root=std::filesystem::path(argv[1]);
     std::filesystem::create_directories(root);
+    testInitialBend(root);
+    testPortPairing(root);
+    testControlImport(root);
     // Port 0's RPN range and bends are in a different track from its notes.
     // Port 1 reuses MIDI channel 1 with an independent bend state.
     const auto fixture=root/("pitch-import-"+newId()+".mid");

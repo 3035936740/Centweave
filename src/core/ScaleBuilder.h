@@ -36,5 +36,8 @@ Tuning tuning(const Preset &preset, std::span<const std::string> values);
 } // namespace regular
 
 std::span<const ScaleBuilderSpec> scaleBuilderSpecs();
+using ScaleAnalysis = std::vector<std::pair<std::string,std::string>>;
+ScaleAnalysis scaleBuildAnalysis(std::size_t method, std::span<const std::string> values,
+                                 const PatternPitchGrid &grid, std::string_view probe={});
 PatternPitchGrid buildScale(std::size_t method, std::span<const std::string> values,double referenceHz=440.);
 } // namespace cw

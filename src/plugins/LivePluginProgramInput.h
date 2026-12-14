@@ -38,11 +38,14 @@ public:
     bool physicalRelease(std::uint64_t id,std::uint64_t frame)noexcept;
     bool owns(std::uint64_t id)const noexcept;
     bool selected(unsigned channel)const noexcept;
+    bool canAuditionOnOrigin()const noexcept; // Processing owner only.
     void process(std::uint64_t frame)noexcept;
     std::optional<std::uint64_t> nextFrame()const noexcept;
     bool render(float *,int frames)noexcept;
     bool copyOutputBus(std::size_t,float *,int)const noexcept;
     void setTransport(double bpm,double beat,int numerator,int denominator,bool playing,bool loop,double start,double end,double increment,std::int64_t samplePosition)noexcept;
+    // Control owner after audio has detached. Never recycle a performance.
+    bool rewindUnused(std::uint64_t deviceSession, const std::string &origin);
     void cancel()noexcept; // Processing owner; scoped to this session, closes further requests.
     void stopProcessing(); // Processing owner, outside callback.
     bool failed()const noexcept;

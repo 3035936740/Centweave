@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/LivePluginProgramInput.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginInputContinuation.h"
 #include "../tools/RealtimeAllocationTrace.h"
 #include <chrono>
 #include <cmath>
@@ -9,6 +10,31 @@ using namespace cw;
 static void check(bool yes,const char *why){if(!yes)throw std::runtime_error(why);}
 int main(int argc,char **argv){try{
     check(argc==2,"CLAP fixture required");const auto path=std::filesystem::absolute(argv[1]);
+    {
+        LivePluginProgramInput idle({path,{},48000,0,{},512,0,true},makePlugin(path,48000,0,{}));
+        PluginInputContinuation initial;
+        initial.deviceSession=123;
+        idle.prime(initial,0);
+        check(idle.canAuditionOnOrigin(),"Unused MIDI input prevented a roll audition");
+        std::array<float,512> pcm{};
+        for(unsigned pass=0;pass<5;++pass){
+            idle.process(48000);
+            check(idle.render(pcm.data(),256),"Idle MIDI receiver stopped rendering");
+            idle.stopProcessing();
+            check(!idle.rewindUnused(1,{}) && !idle.rewindUnused(123,"changed"),"Reused another input session or preset");
+            check(idle.rewindUnused(123,{}),"An unused MIDI receiver was lost on transport reset");
+        }
+        check(idle.noteOn(101,0,440,.8,0),"First key at the new transport origin was rejected");
+        check(!idle.canAuditionOnOrigin(),"Roll audition bypassed an active MIDI performance");
+        idle.process(0);
+        check(idle.render(pcm.data(),256) && !idle.failed(),"Rewind retained the old MIDI clock");
+        idle.stopProcessing();
+        check(!idle.rewindUnused(123,{}),"A held key was recycled");
+        check(idle.noteOff(101,256),"Rewind lost the held key route");
+        idle.process(256);
+        check(!idle.rewindUnused(123,{}),"A release tail was recycled");
+        idle.cancel();
+    }
     {
         LivePluginProgramInput full({path,{},48000,0,{},512,0,true},makePlugin(path,48000,0,{}));
         check(full.program(11,0,0) && full.noteOn(501,11,445,1,0),"Healthy pending release setup failed");

@@ -35,8 +35,10 @@ bool hasChromaticDegrees(std::span<const double> degrees) {
 
 std::string chordTuningName(const TuningScale &scale, int divisions) {
     const auto equalName=[](int count) {return "Equal Temperament ("+std::to_string(count)+"-EDO)";};
-    if (scale.mode == "edo") return equalName(divisions);
+    if (scale.mode == "edo") return scale.equalPeriod.empty()?equalName(divisions):
+        "Equal Temperament ("+std::to_string(divisions)+" divisions of "+scale.equalPeriod+")";
     if (scale.mode == "measured") return scale.name;
+    if (!scale.periodic()) return scale.name;
     const auto degrees=scaleCents(scale);
     const auto count=degrees.size()-1;
     const double period=degrees.back();
@@ -55,11 +57,20 @@ ChordTuning::ChordTuning(const TuningScale &source, int count, double referenceH
     : scale(source), divisions(count), label(chordTuningName(source,count)), origin(source.rootCents) {
     if (source.mode=="measured") return;
     if (source.mode == "edo") {
-        edo = count;
-        chromatic = count == 12;
+        period = scalePeriod(source).cents;
+        if (octave(period)) {
+            edo = count;
+            chromatic = count == 12;
+        }
         return;
     }
     degrees_ = scaleCents(source);
+    if (!source.periodic()) {
+        period=0.;
+        for (std::size_t i=0;i<degrees_.size();++i)
+            ordered_.push_back({std::int64_t(i),origin+degrees_[i]});
+        return;
+    }
     period = degrees_.back();
     degrees_.pop_back();
     const auto size = std::int64_t(degrees_.size());
@@ -85,6 +96,7 @@ ChordTuning::ChordTuning(const TuningScale &source, int count, double referenceH
     std::ranges::stable_sort(ordered_, {}, &ChordGridPoint::cents);
 }
 double ChordTuning::at(std::int64_t index) const {
+    if (!scale.periodic()) return origin+degrees_.at(std::size_t(index));
     if (degrees_.empty()) return origin + index * period / divisions;
     const auto size = std::int64_t(degrees_.size());
     const auto degree = (index % size + size) % size;
@@ -97,7 +109,7 @@ std::optional<ChordGridPoint> ChordTuning::nearest(double cents) const {
         return ChordGridPoint{index, at(index)};
     }
     if (ordered_.empty()) return {};
-    const bool mapped = scale.keyboardMapping.has_value();
+    const bool mapped = !scale.periodic() || scale.keyboardMapping.has_value();
     const auto repeat = mapped ? 0 : std::int64_t(std::floor((cents-origin) / period));
     const double position = mapped ? cents : cents-origin-repeat*period;
     auto hi = std::ranges::lower_bound(ordered_, position, {}, &ChordGridPoint::cents);
@@ -121,7 +133,7 @@ std::optional<ChordGridPoint> voiceDegree(const ChordVoice &voice) {
     if (base && std::abs(voice.baseCents-base->cents) < .02) return base;
     const auto near = voice.tuning->nearest(voice.cents);
     // A KBM only declares the keys it maps. An independent pitch still has a frequency.
-    if (voice.tuning->scale.keyboardMapping && near && std::abs(near->cents-voice.cents) >= .02) return {};
+    if ((!voice.tuning->scale.periodic() || voice.tuning->scale.keyboardMapping) && near && std::abs(near->cents-voice.cents) >= .02) return {};
     return near;
 }
 std::string rootName(const ChordVoice &voice, bool flats, double &offset) {
@@ -578,7 +590,7 @@ MicroChordResult recognizeMicroChord(std::vector<ChordVoice> voices, bool flats,
         if (voice.tuning != common) common = nullptr;
         if (voice.tuning) {
             octaveEquivalent &= octave(voice.tuning->period);
-            if (voice.tuning->scale.keyboardMapping) {
+            if (!voice.tuning->scale.periodic() || voice.tuning->scale.keyboardMapping) {
                 auto local = voice;
                 local.cents -= local.globalCents;
                 result.missingMapping |= !voiceDegree(local).has_value();

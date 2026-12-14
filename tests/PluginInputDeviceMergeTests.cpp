@@ -124,10 +124,10 @@ int main(int argc,char **argv){try{
         engine.primePluginInputContinuation(0,merged);engine.configureMidiInput(0,keys,MidiPerformance{},0);advance(2048);check(engine.previewNote(400,0,431,1,true,2),"Merged receiver note rejected");
         std::vector<float> audio(4096);std::exception_ptr failure;std::thread render([&]{try{for(unsigned at=0;at<2048;at+=64){probe::enter(&trace);{struct Leave{~Leave(){probe::leave();}}leave;engine.processInputAt(nullptr,0,audio.data()+at*2,64,ns(172800128+at));}}engine.stopProcessing();}catch(...){failure=std::current_exception();}});render.join();if(failure)std::rethrow_exception(failure);
         const auto latency=engine.latencyFrames();double maximum=0;
-        for(unsigned at=latency+64;at<2048;++at){const double expected=clap?.02*(44./127)*.4*std::sin(2*3.14159265358979323846*(1-(44./127)*.4)+2*3.14159265358979323846*431*(at-latency)/48000.):.1*40/127.+.21*90/127.+.012*2/7.;for(unsigned ch=0;ch<2;++ch)maximum=std::max(maximum,std::abs(double(audio[at*2+ch])-expected));}
+        for(unsigned at=latency+64;at<2048;++at){const double expected=Note::velocityPlaybackGain*(clap?.02*(44./127)*.4*std::sin(2*3.14159265358979323846*(1-(44./127)*.4)+2*3.14159265358979323846*431*(at-latency)/48000.):.1*40/127.+.21*90/127.+.012*2/7.);for(unsigned ch=0;ch<2;++ch)maximum=std::max(maximum,std::abs(double(audio[at*2+ch])-expected));}
         if(maximum>=4e-6){std::cerr<<"MERGE_DETAIL kind="<<kind<<" isolated="<<isolated<<" error="<<maximum<<" latency="<<latency<<std::endl;
             if(clap){const auto plan=planPluginInputContinuation(merged).front();auto prepared=preparePluginProgramHistory(path,48000,0,merged.origin,pluginInputReceiverHistory(merged,plan),worker);auto inspect=makePlugin(path,48000,0,prepared.state);const auto bytes=inspect->saveState();std::array<double,33> values{};if(bytes.size()==sizeof(values)){std::memcpy(values.data(),bytes.data(),bytes.size());std::cerr<<"STATE volume="<<values[2]<<" gain="<<values[32]<<std::endl;}}
-            for(unsigned i=latency+64;i<latency+72;++i)std::cerr<<"SAMPLE frame="<<i<<" actual="<<audio[i*2]<<" expected="<<(.02*(44./127)*.4*std::sin(2*3.14159265358979323846*(1-(44./127)*.4)+2*3.14159265358979323846*431*(i-latency)/48000.))<<std::endl;
+            for(unsigned i=latency+64;i<latency+72;++i)std::cerr<<"SAMPLE frame="<<i<<" actual="<<audio[i*2]<<" expected="<<Note::velocityPlaybackGain*(.02*(44./127)*.4*std::sin(2*3.14159265358979323846*(1-(44./127)*.4)+2*3.14159265358979323846*431*(i-latency)/48000.))<<std::endl;
         }
         check(maximum<4e-6 && !engine.takeMidiInputFailure() && !engine.takePluginProcessingError() && !trace.allocations && !trace.deallocations,"Merged history changed independent waveform or replayed a cancelled queued packet");
         const auto round=engine.capturePluginInputContinuation(0);check(round.deviceSession==device.generation() && round.inputOrders==merged.inputOrders,"Runtime resume discarded merge provenance");auto saved=document;engine.captureStates(saved);check(saved==document,"Device suffix merge changed editable project state");
@@ -152,7 +152,7 @@ int main(int argc,char **argv){try{
         failure=nullptr;std::thread identifiedRender([&]{try{for(unsigned at=0;at<2048;at+=64){probe::enter(&trace);{struct Leave{~Leave(){probe::leave();}}leave;engine.processInputAt(nullptr,0,identifiedAudio.data()+at*2,64,ns(cursor+at));}}engine.stopProcessing();}catch(...){failure=std::current_exception();}});identifiedRender.join();if(failure)std::rethrow_exception(failure);
         double receiptError=0;for(unsigned at=latency+64;at<2048;++at){
             const double expected=clap?.02*(43./127)*.4*(1+4./127)*std::sin(2*3.14159265358979323846*(1-(43./127)*.4)+2*3.14159265358979323846*431*(at-latency)/48000.):.1*40/127.+.11*90/127.;
-            for(unsigned ch=0;ch<2;++ch)receiptError=std::max(receiptError,std::abs(double(identifiedAudio[at*2+ch])-expected));
+            for(unsigned ch=0;ch<2;++ch)receiptError=std::max(receiptError,std::abs(double(identifiedAudio[at*2+ch])-expected*Note::velocityPlaybackGain));
         }
         if(receiptError>=4e-6)std::cerr<<"RECEIPT_DETAIL kind="<<kind<<" isolated="<<isolated<<" error="<<receiptError<<'\n';
         check(receiptError<4e-6 && !engine.takeMidiInputFailure() && !engine.takePluginProcessingError() && !trace.allocations && !trace.deallocations,"Device receipt preparation or late merge changed the independent audio formula");
@@ -170,7 +170,7 @@ int main(int argc,char **argv){try{
         failure=nullptr;std::thread reconnectRender([&]{try{for(unsigned at=0;at<2048;at+=64){probe::enter(&trace);{struct Leave{~Leave(){probe::leave();}}leave;engine.processInputAt(nullptr,0,reconnectAudio.data()+at*2,64,ns(cursor+at));}}engine.stopProcessing();}catch(...){failure=std::current_exception();}});reconnectRender.join();if(failure)std::rethrow_exception(failure);
         double reconnectError=0;for(unsigned at=latency+64;at<2048;++at){
             const double expected=clap?.02*(44./127)*.4*(1+4./127)*std::sin(2*3.14159265358979323846*(1-(44./127)*.4)+2*3.14159265358979323846*431*(at-latency)/48000.):.1*40/127.+.11*92/127.;
-            for(unsigned ch=0;ch<2;++ch)reconnectError=std::max(reconnectError,std::abs(double(reconnectAudio[at*2+ch])-expected));
+            for(unsigned ch=0;ch<2;++ch)reconnectError=std::max(reconnectError,std::abs(double(reconnectAudio[at*2+ch])-expected*Note::velocityPlaybackGain));
         }
         if(reconnectError>=4e-6)std::cerr<<"RECONNECT_DETAIL kind="<<kind<<" isolated="<<isolated<<" error="<<reconnectError<<'\n';
         check(reconnectError<4e-6 && !engine.takeMidiInputFailure() && !engine.takePluginProcessingError() && !trace.allocations && !trace.deallocations,"Reconnecting lost private gain/Program state, reused a receipt or allocated in render");
@@ -188,7 +188,7 @@ int main(int argc,char **argv){try{
         failure=nullptr;std::thread panicRender([&]{try{for(unsigned at=0;at<2048;at+=64){probe::enter(&trace);{struct Leave{~Leave(){probe::leave();}}leave;engine.processInputAt(nullptr,0,panicAudio.data()+at*2,64,ns(cursor+at));}}engine.stopProcessing();}catch(...){failure=std::current_exception();}});panicRender.join();if(failure)std::rethrow_exception(failure);
         double panicError=0;for(unsigned at=latency+64;at<2048;++at){
             const double expected=clap?.02*(100./127)*.4*(1+4./127)*std::sin(2*3.14159265358979323846*(1-(100./127)*.4)+2*3.14159265358979323846*431*(at-latency)/48000.):.1*40/127.+.31*100/127.;
-            for(unsigned ch=0;ch<2;++ch)panicError=std::max(panicError,std::abs(double(panicAudio[at*2+ch])-expected));
+            for(unsigned ch=0;ch<2;++ch)panicError=std::max(panicError,std::abs(double(panicAudio[at*2+ch])-expected*Note::velocityPlaybackGain));
         }
         if(panicError>=4e-6)std::cerr<<"PANIC_DETAIL kind="<<kind<<" isolated="<<isolated<<" error="<<panicError<<'\n';
         check(panicError<4e-6 && !engine.takeMidiInputFailure() && !engine.takePluginProcessingError() && !trace.allocations && !trace.deallocations,"Panic reset lost private state, reapplied Programs or changed the independent waveform");

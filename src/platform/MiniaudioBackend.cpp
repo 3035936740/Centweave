@@ -20,6 +20,7 @@
 #include <stdexcept>
 namespace cw {
 struct MiniaudioBackend::Impl {
+    OutputAudioTap outputTap;
     ma_context context{};
     ma_device device{};
     bool initialized = false, contextInitialized = false;
@@ -182,6 +183,9 @@ struct MiniaudioBackend::Impl {
                 self.callbackLoadHundredths.store(unsigned((std::min)(load,99900.)),std::memory_order_relaxed);
             }
         }
+        // Independent of the mixer analyzer's selected insert. Tap the final stereo callback.
+        const auto tap = self.outputTap.source();
+        if (tap.bus == 0) self.outputTap.write(tap, static_cast<const float *>(output), frames);
         if(self.observer)self.observer->leave(static_cast<float *>(output),frames);
         if(self.timingEnabled){self.timing.record(frames,device->sampleRate,now()-start,self.previousStart && start>=self.previousStart?start-self.previousStart:0);self.previousStart=start;}
 #ifdef CW_WASAPI_PADDING_PROBE
@@ -511,6 +515,7 @@ bool MiniaudioBackend::stop() {
     const auto result=ma_device_stop(&impl_->device);
     return result==MA_SUCCESS && impl_->stopAcknowledged.load(std::memory_order_acquire);
 }
+OutputAudioTap &MiniaudioBackend::outputTap() noexcept { return impl_->outputTap; }
 double MiniaudioBackend::sampleRate() const {
     return impl_->device.sampleRate;
 }

@@ -2,6 +2,7 @@
 #pragma once
 #include <memory>
 #include "engine/RecordingWindow.h"
+#include "engine/MixerAudioTap.h"
 #include "engine/LatencyProfile.h"
 #include "engine/CallbackTiming.h"
 #include <optional>
@@ -69,6 +70,7 @@ class MiniaudioBackend {
     double callbackLoadPercent() const noexcept;
     bool stop(); // False if the handshake or device stop failed.
     double sampleRate() const;
+    OutputAudioTap &outputTap() noexcept;
     unsigned period() const;
     unsigned playbackServiceFrames() const; // Startup lookahead in engine frames, including WASAPI buffer fill.
     unsigned pluginBridgeFrames() const; // Prepared device timing, at engine sample rate.

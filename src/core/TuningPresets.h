@@ -65,7 +65,7 @@ inline TuningScale ratioPresetAtLimit(const RatioPresetLimit &preset,int limit) 
 }
 
 inline std::optional<RatioPresetLimit> editableRatioLimit(const TuningScale &scale) {
-    if ((scale.mode!="just" && scale.mode!="scala") || scale.keyboardMapping || scale.intervals.empty()) return {};
+    if ((scale.mode!="just" && scale.mode!="scala") || !scale.periodic() || scale.keyboardMapping || scale.intervals.empty()) return {};
     auto base=scale;
     if (scale.selectedPrimeLimit) {
         base.intervals=std::move(base.originalRatioIntervals);
@@ -242,7 +242,7 @@ inline const std::array<MaqamForms, 4> &maqamForms() {
 }
 
 inline int presetChromaticEdo(const TuningScale &scale) {
-    if (scale.mode != "scala" || scale.keyboardMapping) return 0;
+    if (scale.mode != "scala" || !scale.periodic() || scale.keyboardMapping) return 0;
     const auto &presets = tuningPresets();
     const auto preset = std::ranges::find_if(presets, [&](const TuningPreset &candidate) {
         return sameScaleForm(scale, candidate.scale);

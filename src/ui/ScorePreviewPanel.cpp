@@ -93,13 +93,14 @@ void AppShell::pollScorePreviewLoad() {
                 settings.soloInstruments.clear();
             }
             load.work = std::async(std::launch::async,
-                [input = std::move(input), midi = load.midi, keepMidi = !load.currentProject && bool(scorePreviewMidi_),
+                [input = std::move(input), midi = load.midi, foldInitialBend = foldMidiInitialBend_,
+                 keepMidi = !load.currentProject && bool(scorePreviewMidi_),
                  replacement = load.replacement, soundtrack = std::move(soundtrack),
                  position = load.position,
                  settings = std::move(settings), excluded = std::move(excluded), root = base_,
                  worker = pluginWorkerExecutable(true), deviceSettings = audioSettings_, headless = headlessAudio_]
                 () mutable -> ScorePreviewLoad::Result {
-                    if (!midi.empty()) input = std::make_shared<Document>(readScorePreviewMidi(midi));
+                    if (!midi.empty()) input = std::make_shared<Document>(readScorePreviewMidi(midi,foldInitialBend));
                     if (replacement) soundtrack = replacement->empty() ? nullptr :
                         std::make_shared<ScorePreviewSoundtrack>(*replacement);
                     auto scene = makeScorePreview(*input, excluded, settings, soundtrack);
@@ -195,7 +196,7 @@ void AppShell::pauseScorePreview() {
 void AppShell::startPreparedScorePreview() {
     if (!scorePreviewAudio_ || !scorePreviewOpen_ || recordingOwnsTimeline() || recordingOpen_ ||
         latencyProbe_ || projectAudioLoad_ || exportFuture_.valid()) return;
-    if (playing_ || enginePreviewing_ || auditioning_ || midiTake_ || recorder_) stop();
+    if (playing_ || enginePreviewing_ || auditioning_ || assetPreview_ || midiTake_ || recorder_) stop();
     auto &audio = *scorePreviewAudio_;
     updateScorePreviewOutput();
     if (audio.device) {
@@ -242,10 +243,8 @@ void AppShell::startScorePreviewExport(std::filesystem::path output) {
         pauseScorePreview();
         if (scorePreviewDuration() <= 0) return;
         std::optional<Document> project;
-        if (!scorePreviewMidi_) {
-            capturePluginStates();
-            project = document_;
-        }
+        if (scorePreviewMidi_) stopForAudioExport();
+        else project = audioExportSnapshot();
         const auto source = scorePreviewScene_;
         auto settings = scorePreviewSettings_;
         settings.keys = scoreKeyboardStyle(g().theme());
@@ -253,7 +252,7 @@ void AppShell::startScorePreviewExport(std::filesystem::path output) {
         settings.width &= ~1;
         settings.height &= ~1;
         ExportOptions options;
-        options.workerExecutable = pluginWorkerExecutable();
+        options.workerExecutable = offlinePluginWorkerExecutable();
         options.mainThreadTasks = &pluginMainTasks_;
         options.progress = &scorePreviewAudioExportProgress_;
         exportOutput_ = output;
@@ -332,32 +331,6 @@ std::optional<double> parseScoreTime(std::string_view text) {
     }
     return {};
 }
-}
-
-void AppShell::scorePreviewExportPanel() {
-    if (!scorePreviewExporting_) return;
-    auto &ui = g();
-    ui.deferInputToModal("score-preview-export");
-    if (ui.beginModal("score-preview-export", L("Exporting MP4..."), 432, 154)) {
-        const auto &theme = ui.theme();
-        const auto body = ui.windowContent().shrink(14, 10);
-        const auto videoProgress = exportProgress_.load(std::memory_order_relaxed);
-        const auto audioProgress = scorePreviewAudioExportProgress_.load(std::memory_order_relaxed);
-        const float progress = std::max(videoProgress, scorePreviewAudioProgressShare * audioProgress);
-        const bool cancelling = exportCancel_.load(std::memory_order_relaxed);
-        const auto stage = L(cancelling ? "Cancelling export..." :
-            videoProgress >= .97f ? "Finishing MP4..." :
-            videoProgress > 0.f ? "Encoding video..." : "Rendering audio...");
-        ui.label(body.takeTop(19), pathToUtf8(exportOutput_.filename()), theme.textDim, theme.smallFont);
-        ui.label(body.cutTop(23).takeTop(20), stage, theme.text, theme.fontSize);
-        ui.progress(body.cutTop(48).takeTop(18), progress, std::to_string(int(progress * 100.f)) + "%");
-        if (ui.button(L("Cancel export"), body.cutTop(79).takeTop(26).takeRight(126),
-                      ButtonStyle::Danger, !cancelling) ||
-            (!cancelling && ui.key(gui::Key::Escape, gui::ModNone, false)))
-            exportCancel_ = true;
-    }
-    ui.endModal();
-    ui.requestRedraw(.1);
 }
 
 void AppShell::scoreChordAbout(Form &form) {
@@ -1306,6 +1279,7 @@ void AppShell::scorePreviewPanel() {
         } else {
             form.pushDisabled(busy);
             form.heading(L("Video"));
+            if (!scorePreviewMidi_) pluginPitchWarning(form);
             constexpr std::array ratios{16./9., 4./3., 1., 3./4., 9./16.};
             constexpr std::array resolutions{480, 720, 1080};
             const int shortSide = std::min(look.width, look.height);

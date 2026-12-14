@@ -292,8 +292,42 @@ struct TestPlugin {
         auto *check = static_cast<const clap_host_thread_check_t *>(s.host->get_extension(s.host,CLAP_EXT_THREAD_CHECK));
         processThreadValid = check && check->is_audio_thread(s.host);
         if (!processThreadValid) return CLAP_PROCESS_ERROR;
+        int pendingNote=-1;
+        double pendingHz=0;
         for (std::uint32_t e = 0; e < data->in_events->size(data->in_events); ++e) {
             auto *h = data->in_events->get(data->in_events, e);
+            if(h->type==CLAP_EVENT_MIDI2){
+                // The first input of this two-port fixture receives UMP.
+                // Decode independently of the host and require detach, pitch,
+                // then note-on. A held pitch must address an existing note.
+                if(!(renderPolicy&16777216) || h->size!=sizeof(clap_event_midi2_t))return CLAP_PROCESS_ERROR;
+                const auto &event=*reinterpret_cast<const clap_event_midi2_t *>(h);
+                const auto first=event.data[0],value=event.data[1];
+                if(event.port_index || first>>24!=0x40 || event.data[2] || event.data[3])return CLAP_PROCESS_ERROR;
+                const int status=(first>>20)&15,channel=(first>>16)&15,key=(first>>8)&255;
+                const int id=(channel<<8)|key;
+                auto voice=std::find_if(s.voices.begin(),s.voices.end(),[&](const auto &v){return v.id==id;});
+                if(status==15 && (first&255)==3 && !value && voice==s.voices.end()){
+                    pendingNote=id;
+                    pendingHz=0;
+                }else if(status==0 && (first&255)==3){
+                    const auto hz=440*std::exp2((value/33554432.0-69)/12);
+                    if(pendingNote==id)pendingHz=hz;
+                    else if(voice!=s.voices.end())voice->hz=hz;
+                    else return CLAP_PROCESS_ERROR;
+                }else if(status==9 && !(first&255) && value>>16 && pendingNote==id && pendingHz>0){
+                    auto slot=std::find_if(s.voices.begin(),s.voices.end(),[](const auto &v){return v.id<0;});
+                    if(slot==s.voices.end())return CLAP_PROCESS_ERROR;
+                    *slot={id,key,0,pendingHz,(value>>16)/65535.};
+                    pendingNote=-1;
+                }else if(status==8 && voice!=s.voices.end())voice->id=-1;
+                else if(status==10 && voice!=s.voices.end())observedPressure[channel]=value/4294967295.;
+                else if(status==11 && key==64)observedBrightness[channel]=value/4294967295.;
+                else return CLAP_PROCESS_ERROR;
+                observedMpeHz={};
+                for(const auto &v:s.voices)if(v.id>=0)observedMpeHz[v.id>>8]=v.hz;
+                continue;
+            }
             if(renderPolicy&(16777216|67108864)){
                 const auto expectedPort=(renderPolicy&67108864)?(s.gain<.5?1:0):1;
                 if(h->type==CLAP_EVENT_MIDI && reinterpret_cast<const clap_event_midi_t *>(h)->port_index!=expectedPort)return CLAP_PROCESS_ERROR;
@@ -766,7 +800,8 @@ struct TestPlugin {
             [](const clap_plugin_t *,const char *){},
             [](const clap_plugin_t *p){auto &s=self(p);if(!s.guiWindow)return false;
 #ifdef CW_EDITOR_LIFECYCLE_TEST
-                if(editor_fixture::fault==4)return false;
+                // A visible child is a supported fallback even when show() returns false.
+                if(editor_fixture::fault==4){ShowWindow(s.guiWindow,SW_HIDE);return false;}
                 ShowWindow(s.guiWindow,SW_SHOW);return true;
 #else
                 ShowWindow(s.guiWindow,SW_SHOW);return SetTimer(s.guiWindow,1,50,nullptr)!=0;

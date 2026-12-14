@@ -87,7 +87,7 @@ void model(){
     std::cout<<"PASS mapped parameter state: sparse and dense aliases, identical resets, exact baselines, atomic rejection and 20000-event dry preparation\n";
 }
 std::vector<float> render(AudioEngine &engine,unsigned frames){std::vector<float> audio(frames*2);unsigned cursor=0,index=0;constexpr unsigned counts[]{1,73,256,97};while(cursor<frames){const auto count=std::min(counts[index++%4],frames-cursor);engine.process(audio.data()+cursor*2,count);cursor+=count;}check(!engine.takePluginProcessingError(),"Mapped CC engine failed");return audio;}
-void at(const std::vector<float> &audio,unsigned frame,double expected){for(unsigned i=frame;i<frame+128;++i){near(audio[i*2],expected);near(audio[i*2+1],expected);}}
+void at(const std::vector<float> &audio,unsigned frame,double expected){expected*=Note::velocityPlaybackGain;for(unsigned i=frame;i<frame+128;++i){near(audio[i*2],expected);near(audio[i*2+1],expected);}}
 void add(Document &d,double beat,unsigned channel,unsigned value){d.patterns[0].midiControls.push_back({newId(),Beat::fromDouble(beat),d.channels[0].id,channel,7,value,false});}
 }
 int main(int argc,char **argv){try{

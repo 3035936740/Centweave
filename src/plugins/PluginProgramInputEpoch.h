@@ -68,6 +68,8 @@ public:
     // Processing owner. Complete only once all queued/held keys are finished
     // and the host confirms its private pedal/gate state has been released.
     bool finish(std::uint64_t frame,bool controlsReleased)noexcept;
+    // Stopped processing owner only, for an untouched initial receiver.
+    bool rewindUnused() noexcept;
     bool catchUp(std::uint64_t frame,bool controlsReleased)noexcept;
     // Processing owner retirement callback, before another queue's ack.
     bool retireRouting(std::uint64_t receiverKey)noexcept;

@@ -185,7 +185,7 @@ static int inputExpressionCases(const std::filesystem::path &host,const std::fil
   auto quantized=[](double hz){const auto midi=69+12*std::log2(hz/440);const auto key=std::lround(midi);return 440*std::exp2((key-69+std::lround((midi-key)*8192/24)*24./8192)/12);};
   auto level=[](unsigned pressure,unsigned brightness,unsigned masterPressure,unsigned masterBrightness){return .1*(1+std::max(pressure,masterPressure)/127.+std::clamp((int(brightness)+int(masterBrightness)-64)/127.,0.,1.));};
   const double oldHz=quantized(431),newHz=quantized(445),thirdHz=quantized(567),foreignHz=quantized(660),foreignLevel=.1*(1+64./127);
-  auto verify=[&](const std::vector<float> &pcm,std::array<double,3> hz,std::array<double,3> expected){const auto actual=threeToneLevels(pcm,hz);for(unsigned i=0;i<3;++i){if(std::abs(actual[i]-expected[i])>=1e-6)std::cerr<<"EXPRESSION upper="<<upper<<" isolated="<<isolated<<" index="<<i<<" actual="<<actual[i]<<" expected="<<expected[i]<<"\n";check(std::abs(actual[i]-expected[i])<1e-6,"Input manager/member expression audio differs from independent oracle");}};
+  auto verify=[&](const std::vector<float> &pcm,std::array<double,3> hz,std::array<double,3> expected){for(auto &level:expected)level*=Note::velocityPlaybackGain;const auto actual=threeToneLevels(pcm,hz);for(unsigned i=0;i<3;++i){if(std::abs(actual[i]-expected[i])>=1e-6)std::cerr<<"EXPRESSION upper="<<upper<<" isolated="<<isolated<<" index="<<i<<" actual="<<actual[i]<<" expected="<<expected[i]<<"\n";check(std::abs(actual[i]-expected[i])<1e-6,"Input manager/member expression audio differs from independent oracle");}};
   send(144|member,69,127);send(208|member,32);send(176|member,74,25);send(144|foreign,72,127);
   verify(render(),{oldHz,newHz,foreignHz},{level(32,25,40,71),0,foreignLevel});
   send(176|manager,64,127);send(176|member,64,0);send(128|member,69);send(144|member,70,127);send(208|member,93);send(176|member,74,90);
@@ -716,7 +716,7 @@ static int zoneCases(const std::filesystem::path &host,const std::filesystem::pa
    for(std::size_t i=0;i<doc.patterns[0].midiControls.size();++i)doc.patterns[0].midiControls[i].order=i+1;
    const auto file=output/(std::to_string(isolated)+"-"+std::to_string(upper)+".cwv");saveProject(doc,file);check(loadProject(file)==doc,"Zone project save/reopen changed data");
    auto engine=std::make_unique<AudioEngine>();engine->prepare(loadProject(file),host.parent_path(),48000,true,isolated?host:std::filesystem::path{});std::vector<float> music(8192*2);for(unsigned at=0;at<8192;at+=256)engine->process(music.data()+at*2,256);
-   check(!engine->takePluginProcessingError() && std::abs(toneLevel(music,hz)-.1*(1+64./127)*64/127)<1e-6,"Project receiver playback lost zone or scoped CC");
+   check(!engine->takePluginProcessingError() && std::abs(toneLevel(music,hz)-Note::velocityPlaybackGain*.1*(1+64./127)*64/127)<1e-6,"Project receiver playback lost zone or scoped CC");
   }
   if(config!=MpeOutputConfig{}){auto old=create({});const auto legacy=capturePluginState(*old);restorePluginState(*source,legacy);check(source->mpeOutputConfiguration()==MpeOutputConfig{},"Legacy snapshot did not reset previous host MPE config");}
   ++cases;
@@ -894,7 +894,7 @@ static int projectExpressionCases(const std::filesystem::path &host,const std::f
   probe::Allocations trace;
   auto render=[&](AudioEngine &source,unsigned frames){std::vector<float> audio(frames*2);for(unsigned at=0;at<frames;at+=256){probe::enter(&trace);source.process(audio.data()+at*2,std::min(256u,frames-at));probe::leave();check(!source.takePluginProcessingError(),"Project expression SDK rendering failed");}return audio;};
   auto quantized=[native](double hz){if(native)return hz;const auto midi=69+12*std::log2(hz/440);const auto key=std::lround(midi);return 440*std::exp2((key-69+std::lround((midi-key)*8192/24)*24./8192)/12);};
-  auto expected=[](unsigned ownPressure,unsigned ownBrightness,unsigned pressure,unsigned brightness){return .1*(1+std::max(ownPressure,pressure)/127.+std::clamp((int(ownBrightness)+int(brightness)-64)/127.,0.,1.));};
+  auto expected=[](unsigned ownPressure,unsigned ownBrightness,unsigned pressure,unsigned brightness){return Note::velocityPlaybackGain*.1*(1+std::max(ownPressure,pressure)/127.+std::clamp((int(ownBrightness)+int(brightness)-64)/127.,0.,1.));};
   std::string phase="forward";
   auto verify=[&](std::span<const float> audio,unsigned pressure,unsigned brightness,bool both){const auto cents=combined?(pressure==32?100.:pressure==96?-100.:50.):0.;const auto factor=std::exp2(cents/1200);const auto levels=twoToneLevels(audio,quantized(431)*factor,quantized(445)*factor);const auto a=expected(25,25,pressure,brightness),b=both?expected(93,90,pressure,brightness):0;if(std::abs(levels[0]-a)>=1e-6 || std::abs(levels[1]-b)>=1e-6)std::cerr<<"PROJECT_EXPRESSION phase="<<phase<<" isolated="<<isolated<<" upper="<<upper<<" history="<<initialHistory<<" observed="<<levels[0]<<","<<levels[1]<<" expected="<<a<<","<<b<<"\n";check(std::abs(levels[0]-a)<1e-6 && std::abs(levels[1]-b)<1e-6,"Project manager expression lost old/new preset pedal tail or altered member values");};
   const auto audio=render(*engine,96000);verify(std::span(audio).subspan(3000*2,8192*2),32,64,false);verify(std::span(audio).subspan(26000*2,8192*2),96,100,true);verify(std::span(audio).subspan(61000*2,8192*2),127,0,lateBoth);for(float sample:std::span(audio).subspan(80000*2,8192*2))check(std::abs(sample)<1e-8,"Project expression pedal-up left stuck voices");
@@ -3244,7 +3244,7 @@ static int projectMpeRestart(const std::filesystem::path &host,const std::filesy
    const auto factor=std::exp2(cents/1200);
    const bool native=frame>=43000?nativeAfter:nativeBefore;
    const auto observed=twoToneLevels(std::span(pcm).subspan(2*frame,8192),(native?431:quantize(431))*factor,(native?445:quantize(445))*factor);
-   const std::array expected{tail?.1*(1+25./127+48./127)*volume/127.:0.,.1*(1+48./127)*volume/127.};
+   const std::array expected{tail?Note::velocityPlaybackGain*.1*(1+25./127+48./127)*volume/127.:0.,Note::velocityPlaybackGain*.1*(1+48./127)*volume/127.};
    std::cout<<"Timeline MPE isolated="<<isolated<<" upper="<<upper<<" frame="<<frame
             <<" observed="<<observed[0]<<','<<observed[1]<<" expected="<<expected[0]<<','<<expected[1]<<'\n';
    check(std::abs(observed[0]-expected[0])<1e-6 && std::abs(observed[1]-expected[1])<1e-6,

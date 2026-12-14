@@ -47,7 +47,7 @@ int main(int argc,char **argv){try{
         const auto worker=isolated?std::filesystem::path(argv[1]):std::filesystem::path{};auto d=document(std::filesystem::absolute(argv[2+kind]),kind==0,placement,trim,plain);const auto original=d;
         AudioEngine engine;engine.prepare(d,root,48000,offline,worker,1024);check(engine.renderInstrument(0)->usesPreparedProgramReceivers(),"Trim source was not independently prepared");const auto latency=engine.latencyFrames();
         std::exception_ptr error;
-        auto expected=[&](std::int64_t frame,unsigned channel,bool loop){const auto local=frame-placement;if(local<0)return 0.;return wave(int(local)+int(trim),kind==0,trim==220,plain)*(kind?(loop?.5:.75):(channel?(loop?.875:.75):(loop?1.75:1.5)));};
+        auto expected=[&](std::int64_t frame,unsigned channel,bool loop){const auto local=frame-placement;if(local<0)return 0.;return Note::velocityPlaybackGain*wave(int(local)+int(trim),kind==0,trim==220,plain)*(kind?(loop?.5:.75):(channel?(loop?.875:.75):(loop?1.75:1.5)));};
         auto render=[&](unsigned start,unsigned count){
             std::thread audio([&]{try{std::array<float,512> out{};for(unsigned at=0;at<count;){const auto n=std::min(127u,count-at);engine.process(out.data(),n);check(!engine.takePluginProcessingError(),"Trim source processing failed");
                 for(unsigned f=0;f<n;++f)for(unsigned c=0;c<2;++c){close(out[2*f+c],expected(std::int64_t(start+at+f)-latency,c,false),start?"seek":"linear",current,start+at+f,c);++samples;}

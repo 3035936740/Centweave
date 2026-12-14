@@ -54,6 +54,40 @@ double frequency(const std::vector<float> &data,int channel,int channels){
  const auto peak=std::max_element(spectrum.peaks.begin(),spectrum.peaks.end(),[](const auto &a,const auto &b){return a.db<b.db;});
  std::cout<<"crossingHz="<<crossingHz<<" spectralHz="<<peak->hz<<' ';return peak->hz;
 }
+void checkStretchedPlayback(const std::filesystem::path &root,const std::string &run,const std::filesystem::path &source){
+ using namespace cw;
+ Document d;
+ d.bpm=120;
+ auto &channel=d.channels.front();
+ channel.kind="sampler";channel.asset=std::filesystem::absolute(source).string();
+ channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;channel.sampler.sustain=1;
+ auto &pattern=d.patterns.front();
+ pattern.audioClip.emplace().channelId=channel.id;
+ pattern.arrangementOnly=true;
+ pattern.notes={{newId(),Beat{},Beat(4),Pitch{},1,channel.id}};
+ Clip clip;
+ clip.id=newId();clip.channelId=channel.id;clip.patternId=pattern.id;clip.row=4;clip.length=Beat(4);
+ clip.channelScoped=clip.audioSource=true;
+ d.clips={clip};
+ const auto render=[&](const Document &doc,const std::string &tag){
+  const auto path=root/(run+tag+".wav");
+  exportWav(doc,root,path,48000,nullptr,0,WavEncoding::Float32,false,-100,.5,nullptr,{},0.,4.);
+  return read(path,96000,2);
+ };
+ const auto original=render(d,"-before");
+ check(*std::max_element(original.begin(),original.end())>.01,"Audio part fixture is silent");
+ const auto dry=root/(run+"-unity.wav");
+ renderStretchedPart(d,clip.id,4,{},dry);
+ const auto applied=applyStretchedPart(d,clip.id,4,dry);
+ const auto after=render(applied,"-after");
+ check(after==original,"Unity stretch changed audio clip playback");
+ d.arrangementSoloRow=clip.row;
+ d.arrangementTracks.push_back({0,{.muted=true}});
+ const auto solo=root/(run+"-solo.wav");
+ renderStretchedPart(d,clip.id,4,{},solo);
+ check(read(solo,96000,2)==read(dry,96000,2),"Solo of the source row silenced the stretch render");
+ check(render(applyStretchedPart(d,clip.id,4,solo),"-solo-result")==original,"Solo muted the replacement clip");
+}
 void checkClipSlices(const std::filesystem::path &root){
  using namespace cw;
  Document original;
@@ -131,6 +165,7 @@ int main(int argc,char **argv){
   const auto source=root/"source.wav";write(source,input,2);
   // Repeated test runs use fresh names without deleting unrelated output files.
   const auto run=std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  checkStretchedPlayback(root,run,source);
   for(double ratio:{.25,.5,.75,1.,1.25,1.5,2.,4.}){
    const auto target=std::uint64_t(std::llround(frames*ratio));const auto path=root/(run+"-"+std::to_string(ratio)+".wav");
    cw::timeStretchFile(source,path,target);const auto data=read(path,target,2);
@@ -156,6 +191,8 @@ int main(int argc,char **argv){
   document.tempo={{cw::newId(),cw::Beat(6),120,true},{cw::newId(),cw::Beat(10),150,false}};
   document.mixer[1].eqEnabled=true;document.mixer[1].eq[0].gainDb=3;
   document.automation={{cw::newId(),channel.id,"gainDb",true,false,{{cw::newId(),cw::Beat(0),-6},{cw::newId(),cw::Beat(9),-3}}}};
+  document.automation.front().anchorPatternId=part.patternId;
+  document.automation.front().anchorClipId=part.id;
   const auto original=document;const auto clipId=part.id;const auto stretched=root/(run+"-part.wav");
   cw::renderStretchedPart(document,clipId,6,{},stretched);
   const cw::TempoMap tempo(document);const auto expected=std::uint64_t(std::llround(tempo.secondsAt(12)*48000)-std::llround(tempo.secondsAt(6)*48000));
@@ -164,6 +201,8 @@ int main(int argc,char **argv){
   check(applied.clips[0].muted && applied.clips.back().length==cw::Beat(6) && applied.clips.back().start==part.start,"Stretched part positioning failed");
   check(applied.channels.back().mixer==channel.mixer && applied.channels.back().gain==channel.gain && applied.channels.back().pan==channel.pan && applied.mixer==document.mixer,"Stretch lost routing or changed/doubled mixer processing");
   check(applied.automation.size()==2 && applied.automation.back().channelId==applied.channels.back().id && applied.automation.back().points[0].value==-6,"Stretch did not preserve gain automation");
+  check(applied.automation.back().anchorPatternId==applied.patterns.back().id &&
+        applied.automation.back().anchorClipId==applied.clips.back().id,"Stretched automation still follows the muted clip");
   check(applied.patterns[0]==document.patterns[0] && applied.markers==document.markers && applied.tempo==document.tempo,"Stretch mutated original notes or timeline");
   const auto saved=applied;cw::History history;history.commit(document,applied);check(history.undo(applied) && applied==original,"Stretch undo did not restore original");check(history.redo(applied) && applied==saved && std::filesystem::exists(stretched),"Stretch redo lost managed audio");
   const auto project=root/(run+"-part.cwv");cw::saveProject(applied,project);check(cw::loadProject(project)==applied,"Stretched part project roundtrip failed");

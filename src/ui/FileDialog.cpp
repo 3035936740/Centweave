@@ -18,7 +18,7 @@ using gui::Icon;
 using gui::Rect;
 FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     switch(kind) {
-    case FileDialogKind::AudioClip: return {false, false, {".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff"}, {}};
+    case FileDialogKind::AudioClip: return {false, false, {".wav", ".flac", ".ogg", ".mp3", ".m4a", ".wv", ".aif", ".aiff"}, {}};
     case FileDialogKind::AudioFile: {
         auto spec = fileDialogSpec(FileDialogKind::AudioClip);
         spec.extensions.push_back(".sf2");
@@ -150,7 +150,7 @@ Icon entryIcon(const std::filesystem::directory_entry &entry) {
     if(ext == ".cwv")return Icon::Note;
     if(ext == ".scl" || ext == ".kbm" || ext == ".cws")return Icon::Tuning;
     if(ext == ".mid")return Icon::Midi;
-    return ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".aif" || ext == ".aiff" ? Icon::AudioFile : Icon::File;
+    return ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".m4a" || ext == ".wv" || ext == ".aif" || ext == ".aiff" ? Icon::AudioFile : Icon::File;
 }
 } // namespace
 static std::filesystem::path directoryHistory(const std::filesystem::path &user, FileDialogKind kind) {
@@ -241,6 +241,29 @@ void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::fi
         }
         const auto home = homeDirectory(base_);
         fileDirectory_ = readDirectoryHistory(history);
+        // A previous choice wins. On first use, respect explicit file locations.
+        if(fileDirectory_.empty()) {
+            auto configured=[&](StorageLocation slot) {
+                if(!storagePaths_[std::size_t(slot)].empty())
+                    fileDirectory_=existingDialogDirectory(storageDirectory(slot));
+            };
+            switch(kind) {
+            case FileDialogKind::AudioFile:
+            case FileDialogKind::AudioClip:
+            case FileDialogKind::InstrumentFile:
+                configured(StorageLocation::Samples);break;
+            case FileDialogKind::ProjectSave:
+                configured(StorageLocation::Projects);break;
+            case FileDialogKind::ExportWav:
+            case FileDialogKind::ExportFlac:
+            case FileDialogKind::ExportOgg:
+            case FileDialogKind::ExportMp3:
+            case FileDialogKind::ExportM4a:
+            case FileDialogKind::ExportScoreVideo:
+                configured(StorageLocation::Exports);break;
+            default:break;
+            }
+        }
         if (fileDirectory_.empty()) fileDirectory_ = home;
         fileRequest_ = FileRequest{kind, std::move(done), std::move(shortcutDirectory), spec ? std::move(*spec) : fileDialogSpec(kind)};
         fileName_.clear();

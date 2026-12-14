@@ -2,7 +2,9 @@
 #include "plugins/RemoteInstrument.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginPitchAdjustment.h"
 #include "plugins/ClapMidiPitch.h"
+#include "plugins/Vst2Mpe.h"
 #include "plugins/PluginEventClock.h"
 #include "plugins/MidiParameterState.h"
 #include "plugins/OutputRouting.h"
@@ -28,7 +30,7 @@
 #include <unordered_map>
 namespace cw {
 namespace {
-class RemoteInstrument final:public IInstrument {
+class RemoteInstrument final:public IInstrument, public PluginPitchReceiver {
     PluginWorkerAudioClient client_;
     PluginRenderPipeline pipeline_;
     std::unique_ptr<worker::Wire> request_=std::make_unique<worker::Wire>();
@@ -38,6 +40,7 @@ class RemoteInstrument final:public IInstrument {
     std::array<int,512> standardMidiKeys_{};
     ClapMidiPitch midiPitch_;
     MpeDamperMembers mpeDamper_;
+    Vst2MpeMembers vst2Members_;
     MpeDeferredPedals deferredPedals_;
     MpeMidiSelector mpeSelector_;
     std::size_t pendingMpeEvents_=0;
@@ -193,6 +196,8 @@ public:
          legacyVst2_(pluginFileKind(plugin)=="vst2"),
          legacySerumEditor_(pluginWorkerExecutableFor(exe,plugin).filename()=="CentweaveVST2-x86.exe" &&
                             plugin.stem()=="Serum"){
+        // Keep the setting in host snapshots. Only the worker translates events.
+        pitchAdjustment_=pluginPitchAdjustment(state);
         adoptMidiMap();
         for(std::size_t bus=0;bus<=client_.outputBusInfo().size();++bus)
             offlineDelays_[bus].prepare(pipeline_.latencyFrames());
@@ -229,7 +234,10 @@ public:
         projectMidiSource_=channel;
         // CLAP exposes output-zone configuration even when using native notes.
         // VST3 accepts the base source hint without remapping its channels.
-        privateAllDialects_=allDialects && mpeOutputConfiguration().has_value();
+        // A legacy receiver offering an optional channel split still uses
+        // its original MIDI channel until that split is enabled.
+        privateAllDialects_=allDialects && mpeOutputConfiguration().has_value() &&
+                            (!legacyVst2_ || supportsMpeMasterPitch());
         return true;
     }
     std::optional<MpeOutputConfig> mpeOutputConfiguration() const override{return client_.mpeOutputConfiguration();}
@@ -239,10 +247,11 @@ public:
         if(!config.valid() || logicalVoices() || request_->eventCount)return false;
         const bool changed=client_.mpeOutputConfiguration()!=config;
         control();if(!client_.configureMpeOutput(config))return false;
-        if(changed){midiPitch_.reset();mpeDamper_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=0;}
+        if(changed){midiPitch_.reset();mpeDamper_={};vst2Members_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=0;}
         return true;
     }
     std::atomic<bool> editorEventProcessing_{false};
+    bool editorVisible() const noexcept{return requiresIdleEventProcessing() && client_.editorVisible();}
     bool requiresIdleEventProcessing() const noexcept override{return editorEventProcessing_.load(std::memory_order_acquire);}
     PluginEditorOpenResult requestEditorOpen() noexcept override{return client_.requestEditorOpen();}
     PluginEditorOpenResult pollEditorOpen() noexcept override{
@@ -384,6 +393,9 @@ public:
         if(legacyVst2_)return supportsMpeMasterPitch()?
             "VST2 per-channel pitch bend":
             "VST2 shared pitch bend (±2 semitones). Simultaneous notes share a bend.";
+        if(pitchAdjustment_.clapMidi2)return "CLAP MIDI 2.0 per-note pitch (plugin response requires verification)";
+        if(pitchAdjustment_.mappedVst3)return "VST3 pitch bend per MIDI channel";
+        if(supportsMpeMasterPitch())return "CLAP MPE: configured zone and bend range (plugin response requires verification)";
         if(client_.rasterToneNeedsPitchUpgrade())return rasterToneLegacyPitchStatus;
         return usesGlobalPitchBendOnly()?globalPitchBendOnlyStatus:usesSharedMidiPitchBend()?sharedMidiPitchStatus:
             "Remote plugin pitch events; actual capability depends on plugin";
@@ -404,8 +416,9 @@ public:
             const auto zone=mpeOutputConfiguration();
             if(!zone || velocity<=0 || !hasRawMpeRoom(mpeNoteOnAdmission))return false;
             const auto key=zone->keyForPitch(69+12*std::log2(hz/440)+deferredPedalMasterCents_/100);
-            const auto member=zone->freeMember(mpeDamper_.reserved|activeMpeMembers());
             if(!key)return false;
+            const auto occupied=mpeDamper_.reserved|activeMpeMembers();
+            const auto member=legacyVst2_?vst2Members_.acquire(*zone,occupied):zone->freeMember(occupied);
             if(!member)return false;
             mpeMembers_[free-notes_.begin()]=*member;
             standardMidiKeys_[free-notes_.begin()]=*key;
@@ -752,7 +765,7 @@ public:
         for(std::size_t i=0;i<notes_.size();++i)if(notes_[i] && notes_[i]<=throughId)releaseNote(i);
     }
     void silence() override{
-        notes_.fill(0);midiPitch_.reset();mpeDamper_={};deferredPedals_={};deferredPedalMasterCents_=0;clearPendingEvents();
+        notes_.fill(0);midiPitch_.reset();mpeDamper_={};vst2Members_={};deferredPedals_={};deferredPedalMasterCents_=0;clearPendingEvents();
         append({0,4,0,0,0});
     }
     std::size_t logicalVoices() const override{return std::count_if(notes_.begin(),notes_.end(),[](auto id){return id!=0;});}
@@ -813,7 +826,7 @@ public:
     void settleStoppedAudio() {control();}
     void discardStoppedAudio() noexcept {
         pipeline_.discardStoppedOutput();
-        if(legacyVst2_ && request_->eventCount && request_->events[0].type==4)
+        if(request_->eventCount && request_->events[0].type==4)
             request_->events[0].serial=worker::stoppedTransportPanic;
         if(offline_)for(auto &delay:offlineDelays_)delay.reset();
     }
@@ -857,9 +870,16 @@ public:
     std::vector<PluginParameter> parameters() override{control();return client_.parameters();}
     std::vector<PluginParameter> projectParameters() override{
         auto list=parameters();auto replace=[&](std::uint32_t id,double value){auto it=std::find_if(list.begin(),list.end(),[&](const auto &p){return p.id==id;});if(it==list.end())list.push_back({id,{},value});else it->value=value;};
-        if(mappedMidi_)midiControls_.projectBaseline([&](const auto &entry){replace(entry.id,entry.value);});for(const auto &entry:projectEdits_)replace(entry.id,entry.value);return list;
+        if(mappedMidi_)midiControls_.projectBaseline([&](const auto &entry){
+            const auto edit=std::ranges::find(projectEdits_,entry.id,&PluginParameter::id);
+            replace(entry.id,edit==projectEdits_.end()?entry.value:edit->value);
+        });
+        for(const auto &entry:client_.pendingParameterValues())replace(entry.id,entry.value);
+        return list;
     }
-    void setParameter(std::uint32_t id,double value) override {applyProjectParameter(id,value);}
+    void setParameter(std::uint32_t id,double value) override {
+        if(applyProjectParameter(id,value))guiDirty_.store(true);
+    }
     std::optional<double> applyProjectParameter(std::uint32_t id,double value) override{
         if(obsoleteMappedParameter(id))throw std::runtime_error("Remote MIDI parameter mapping requires stopped refresh");
         control();
@@ -872,28 +892,32 @@ public:
         if(!snapshot.starts_with(prefix))throw std::runtime_error("Remote snapshot format invalid");
         const auto json=nlohmann::json::parse(snapshot.substr(prefix.size()));return decodePluginState(json.at("native").get<std::string>());
     }
-    void loadState(const std::vector<std::uint8_t> &state) override{control(true);notes_.fill(0);midiPitch_.reset();mpeDamper_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=offlineRestartPrefix_=0;offlineRestartRemaining_.reset();client_.loadProjectState(encodePluginState(state));adoptMidiMap();}
+    void loadState(const std::vector<std::uint8_t> &state) override{control(true);notes_.fill(0);midiPitch_.reset();mpeDamper_={};vst2Members_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=offlineRestartPrefix_=0;offlineRestartRemaining_.reset();
+        const auto native=encodePluginState(state);
+        client_.loadProjectState(pitchAdjustment_==PluginPitchAdjustment{}?native:pluginStateWithPitchAdjustment(native,pitchAdjustment_));
+        adoptMidiMap();
+    }
     std::string captureSuspendedProjectState(){
         // Keep unsent events for the first resumed audio block. A dummy
         // render here would advance the plugin delay without the bridge.
         // Explicit UI edits are already stored in the project parameter
         // overlay and reapplied when the snapshot is restored.
         if(!pipeline_.drainForSnapshot()){fail();throw std::runtime_error("Remote plugin snapshot drain failed");}
-        return projectSnapshot(client_.saveProjectState(),false);
+        return projectSnapshot(client_.saveProjectState());
     }
     std::string captureRestartState(bool preserveBridge,bool activateLatency){
         // The worker snapshot pairs native state with the plugin's own project
         // parameters. Pending GUI mirrors can predate a plugin's restart edits.
         if(preserveBridge)waitForRestartState();
         else control();
-        return projectSnapshot(client_.saveProjectState(true,activateLatency),true);
+        return projectSnapshot(client_.saveProjectState(true,activateLatency));
     }
     void beginRestartStateCapture(){
         waitForRestartState();
         client_.beginProjectStateCapture(true);
     }
     std::string finishRestartStateCapture(){
-        return projectSnapshot(client_.finishProjectStateCapture(),true);
+        return projectSnapshot(client_.finishProjectStateCapture());
     }
 private:
     void waitForRestartState(){
@@ -902,18 +926,19 @@ private:
         if(!offline_ && !pipeline_.waitForRestartSnapshot())
             throw std::runtime_error("Remote restart snapshot drain failed");
     }
-    std::string projectSnapshot(std::string snapshot,bool restarting){
+    std::string projectSnapshot(std::string snapshot){
         const auto pending=client_.pendingParameterValues();
-        if(restarting && !mappedMidi_ && pending.empty())return snapshot;
+        if(!mappedMidi_ && pending.empty())return snapshot;
 
         // Mapped playback CC is translated by this host before sending it to
         // the worker. Only those performed IDs need the host project baseline.
         std::unordered_map<std::uint32_t,double> baseline;
         midiControls_.projectBaseline([&](const auto &entry){baseline.insert_or_assign(entry.id,entry.value);});
-        if(restarting && baseline.empty() && pending.empty())return snapshot;
+        // After acknowledgment, the worker knows the actual value (including
+        // stepped controls and delayed VST2 writes). Only performed MIDI needs
+        // an authoring override. The unacknowledged queue is handled below.
         for(const auto &entry:projectEdits_){
-            if(!restarting)baseline.insert_or_assign(entry.id,entry.value);
-            else if(auto found=baseline.find(entry.id);found!=baseline.end())found->second=entry.value;
+            if(auto found=baseline.find(entry.id);found!=baseline.end())found->second=entry.value;
         }
 
         if(baseline.empty() && pending.empty())return snapshot;
@@ -936,6 +961,10 @@ private:
 std::string captureRestartingPluginState(IInstrument &source,bool preserveBridge,bool activateLatency){
     if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))return remote->captureRestartState(preserveBridge,activateLatency);
     return capturePluginRestartState(source,activateLatency);
+}
+bool remoteEditorVisible(const IInstrument &source) noexcept{
+    const auto *remote=dynamic_cast<const RemoteInstrument *>(&source);
+    return remote && remote->editorVisible();
 }
 void closeLegacyEditorBeforeAudioStops(IInstrument &source){
     if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))remote->closeLegacyEditorBeforeStopping();
@@ -1663,7 +1692,7 @@ void probeRemoteExpressionState(const std::filesystem::path &exe,const std::file
     auto audible=[&]{std::array<float,512> audio{};double peak=0;
         for(int i=0;i<12;++i){remote->render(audio.data(),256);check(!remote->takeProcessingError(),"Restored expression processing failed");for(float x:audio)peak=std::max(peak,std::abs(double(x)));}
         check(peak>1e-5,"Restored expression instrument silent");};
-    check(!remote->supportsLivePitch() && !remote->supportsPressure() && !remote->supportsBrightness(),"Plain MIDI advertised per-note expression");
+    check(remote->supportsLivePitch() && remote->usesSharedMidiPitchBend() && !remote->supportsPressure() && !remote->supportsBrightness(),"Plain MIDI advertised per-note expression");
     check(remote->midiNoteChannelMask()==0xffffu,"Plain MIDI receiver lost explicit source channels");
     const auto plain=remote->saveState();
     check(remote->noteOn(1,440,.8) && !remote->setPressure(1,.5) && !remote->setBrightness(1,.5),"Plain MIDI expression not rejected locally");audible();
@@ -1673,7 +1702,7 @@ void probeRemoteExpressionState(const std::filesystem::path &exe,const std::file
     check(remote->midiNoteChannelMask()==0,"MPE receiver exposed direct-channel routing instead of member allocation");
     check(remote->noteOnWithMidi(2,440,.8,{0,2}) && remote->noteOnWithMidi(3,441,.8,{0,11}),"MPE same-key performance notes rejected");
     check(remote->setPressure(2,.25) && remote->setPressure(3,.75) && remote->setBrightness(2,.2) && remote->setBrightness(3,.8),"Restored MPE expressions rejected");audible();
-    remote->loadState(plain);silent();check(remote->logicalVoices()==0 && !remote->supportsLivePitch() && !remote->supportsPressure() && !remote->supportsBrightness(),"Restored plain MIDI metadata or voices stale");
+    remote->loadState(plain);silent();check(remote->logicalVoices()==0 && remote->supportsLivePitch() && remote->usesSharedMidiPitchBend() && !remote->supportsPressure() && !remote->supportsBrightness(),"Restored plain MIDI metadata or voices stale");
     check(remote->midiNoteChannelMask()==0xffffu,"Restored plain MIDI source channels stale");
     check(remote->noteOn(4,440,.8) && !remote->setPressure(4,.5) && !remote->setBrightness(4,.5),"Restored plain MIDI expression accepted");audible();
     remote->loadState(mpe);check(remote->supportsLivePitch() && remote->supportsPressure() && remote->supportsBrightness() && remote->logicalVoices()==0,"Repeated MPE restore failed");

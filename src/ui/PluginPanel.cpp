@@ -1,6 +1,8 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 // Plugin section of the channel settings: native editor, output routing,
 // automation takes and host-side parameter controls.
+#include "app/PluginPitchCalibration.h"
+#include "ui/RollMarkerTimeline.h"
 #include "plugins/OutputRouting.h"
 #include "plugins/PluginProgramPreset.h"
 #include "plugins/PluginHost.h"
@@ -9,6 +11,7 @@
 #include "core/InstrumentNames.h"
 #include "core/EffectAutomationTarget.h"
 #include "instruments/BuiltinFactory.h"
+#include "instruments/sf2/Sf2Instrument.h"
 #include <utility>
 #include "ui/AppShell.h"
 #include <algorithm>
@@ -19,6 +22,15 @@ using gui::Rect;
 namespace {
 constexpr std::string_view factoryPluginPlatform=CW_FACTORY_PLUGIN_PLATFORM;
 const auto factoryPluginDirectory=std::filesystem::path("resources/preset-plugins")/factoryPluginPlatform;
+// The 1.1.0 VSTs acknowledge the headless OSC selector without switching
+// the oscillator. Its saved state does switch it. Limit this to the known
+// three-position selector and an idle, manual edit, never live automation.
+bool deferredOscillatorChoice(const Channel &channel,const PluginParameter &p,double value) {
+    return p.name=="OSC Type" && ((channel.kind=="vst2" && p.id==2) ||
+           (channel.kind=="vst3" && p.id==110335)) &&
+           pathFromUtf8(channel.asset).stem()=="Magical8bitPlug2" &&
+           std::round(2*p.value)!=std::round(2*value);
+}
 std::string editorOpenFailure(const IInstrument *plugin, Language language) {
     std::string message=localized("The plugin could not open a native editor. Parameter controls are available below.",language);
     if(plugin){
@@ -44,7 +56,7 @@ void AppShell::applyPluginAudioConfiguration(std::uint32_t configuration){
     const auto rate=device_?device_->sampleRate():48000;
     const auto bridge=device_?device_->pluginBridgeFrames():512;
     const auto create=[&](const std::string &state){
-        return worker.empty()?makePlugin(path,rate,target.preset,state):
+        return worker.empty()?makePlaybackPlugin(path,rate,target.preset,state,bridge):
                               makeRemotePlugin(worker,path,rate,target.preset,state,bridge);
     };
     std::vector<PluginOutputBus> initialPorts;
@@ -103,7 +115,9 @@ void AppShell::applyPluginMpeOutput(MpeOutputConfig config){
     // Apply the requested binding after restoring the plugin's current ports.
     // The previous host binding may no longer be supported by this plugin.
     const auto state=pluginStateWithoutMpeOutput(target.pluginState);
-    auto candidate=worker.empty()?makePlugin(path,rate,target.preset,state):makeRemotePlugin(worker,path,rate,target.preset,state,device_?device_->pluginBridgeFrames():512);
+    const auto bridge=device_?device_->pluginBridgeFrames():512;
+    auto candidate=worker.empty()?makePlaybackPlugin(path,rate,target.preset,state,bridge):
+                                  makeRemotePlugin(worker,path,rate,target.preset,state,bridge);
     if(!candidate->configureMpeOutput(config))throw std::runtime_error("Plugin rejected MPE output configuration");
     target.pluginState=capturePluginState(*candidate);
     const auto before=document_;document_.channels[channelIndex_]=std::move(target);changed(before);preparedDocument_.reset();pluginStateUnsaved_=true;
@@ -381,11 +395,13 @@ void AppShell::pollPluginImports() {
             pluginImportCancel_ = std::make_shared<std::atomic<bool>>(false);
             pluginImportTask_ = std::async(std::launch::async,
                 [path=request.path, cache=storageDirectory(StorageLocation::PluginCache), worker=pluginWorkerExecutable(),
-                 preload, rate, cancel=pluginImportCancel_] () -> std::unique_ptr<PluginWorkerAudioClient::Standby> {
+                 preload, rate, cancel=pluginImportCancel_, instrument=request.destination!=PluginDestination::Effect]
+                () -> std::unique_ptr<PreparedProjectPlugin> {
                     if (!preload) { scanPluginIsolated(path, cache, cancel.get()); return {}; }
-                    auto standby = std::make_unique<PluginWorkerAudioClient::Standby>(worker);
-                    standby->loadForInsert(path, rate, *cancel);
-                    return standby;
+                    auto plugin = std::make_unique<PreparedProjectPlugin>();
+                    plugin->path=path;
+                    plugin->load(worker,rate,*cancel,instrument,false);
+                    return plugin;
                 });
         } catch (const std::exception &error) {
             pluginImports_.pop_front();
@@ -400,19 +416,20 @@ void AppShell::pollPluginImports() {
         if (!pluginImportCancel_->load()) {
             // Device or hosting preferences changed while the file was opening.
             if (pluginImportIsolated_ != isolatePlugins_ || (standby && rate != pluginImportRate_)) return;
-            std::unique_ptr<IInstrument> source;
+            InitialGraphPlugin initial;
             if (standby && preload) {
                 const auto bridge = device_ ? device_->pluginBridgeFrames() : 512u;
-                source = makeRemotePlugin(pluginWorkerExecutable(), request.path, rate, 0, {}, bridge, standby.get());
+                initial = standby->takePlayback(pluginWorkerExecutable(),rate,bridge);
             }
             auto id = insertScannedPlugin(request);
             if (!id.empty()) {
                 pendingPluginEditorId_ = id;
+                initial.id = std::move(id);
                 if (device_ && !playing_ && (addedAudioPending_ || request.destination == PluginDestination::Replacement)) {
                     addedAudioPending_ = true;
-                    addedAudioPlugin_ = {std::move(id), std::move(source)};
+                    addedAudioPlugin_ = std::move(initial);
                 }
-                else pollPluginEditor({std::move(id), std::move(source)});
+                else pollPluginEditor(std::move(initial));
             }
         }
     } catch (const std::exception &error) {
@@ -427,6 +444,135 @@ IInstrument *AppShell::patternPluginEditor(const std::string &id) {
     const auto &channels=auditionGraph_->score->channels;
     const auto source=std::ranges::find(channels,id,&Channel::id);
     return source==channels.end()?nullptr:auditionEngine_.instrument(std::size_t(source-channels.begin()));
+}
+
+bool AppShell::canSharePatternSource(std::size_t i,const Channel &source) {
+    return i<32 && preparedDocument_ && !inputSession_ && !midiInput_ && !pluginFailure_ &&
+        (!device_ || !device_->running()) && (!auditionDevice_ || !auditionDevice_->running()) &&
+        engine_.sourceMatches(i,source) && !hasPluginInputHistory(source) &&
+        engine_.canExchangeStoppedSource(auditionEngine_,i);
+}
+
+void AppShell::adoptPatternPluginEditors(bool keepEditor) {
+    // An editor opened for the first time in PAT can itself be the only
+    // receiver with the live preset, even if the first stop is for a save.
+    for(auto it=patternPluginEditors_.begin();it!=patternPluginEditors_.end();){
+        const auto &[id,editor]=*it;
+        if(patternPluginEditor(id)!=editor){it=patternPluginEditors_.erase(it);continue;}
+        const auto track=std::ranges::find(document_.channels,id,&Channel::id);
+        const auto i=std::size_t(track-document_.channels.begin());
+        if(track!=document_.channels.end() && !usingProjectSource(i) &&
+           !pendingPatternSync_.contains(engine_.instrument(i)) && auditionEngine_.sourceMatches(i,*track) &&
+           canSharePatternSource(i,*track)){
+            if(!keepEditor)editor->hideEditor();
+            pendingPatternSync_.insert(editor);
+            patternSourceMask_|=std::uint32_t(1)<<i;
+            pluginStateUnsaved_=true;
+            it=patternPluginEditors_.erase(it);
+        }else ++it;
+    }
+}
+
+void AppShell::finishPatternPluginEditors(bool commit,bool keepEditor) {
+    if(patternPluginEditors_.empty())return;
+    try{
+        if(commit)adoptPatternPluginEditors(keepEditor);
+        for(const auto &[id,editor]:patternPluginEditors_)
+            if(patternPluginEditor(id)==editor)editor->hideEditor();
+        if(commit)capturePatternPluginEditors();
+    }catch(const std::exception &error){status_=error.what();}
+    patternPluginEditors_.clear();
+}
+
+void AppShell::returnPatternSources() noexcept {
+    engine_.exchangeStoppedSources(auditionEngine_,std::exchange(patternSourceMask_,0u));
+}
+
+// With both devices stopped, snapshot only edits that PAT cannot play with
+// the same receiver (different layout, program, automation, insert or direct host).
+bool AppShell::syncPatternPluginStates(Document &preview, std::uint32_t shared) {
+    bool updated=false;
+    std::unordered_set<IInstrument *> watch;
+    if(preparedDocument_ && !pendingPatternSync_.empty()){
+        Document edited;
+        edited.channels.clear();
+        edited.mixer.clear();
+        edited.mixer.resize(document_.mixer.size());
+        bool changed=false;
+        for(std::size_t i=0;i<document_.channels.size();++i){
+            const auto &source=document_.channels[i];
+            if(!isPluginKind(source.kind) || !pendingPatternSync_.contains(engine_.instrument(i)) ||
+               !engine_.sourceMatches(i,source))continue;
+            // An open editor can change a wavetable without a parameter
+            // event. Keep watching it even if this PAT required a copy.
+            auto *plugin=engine_.instrument(i);
+            if(shared & (std::uint32_t(1)<<i)){
+                watch.insert(plugin);
+                continue;
+            }
+            if(plugin && remoteEditorVisible(*plugin))watch.insert(plugin);
+            edited.channels.push_back(source);
+            changed=true;
+        }
+        for(std::size_t bus=0;bus<document_.mixer.size() && bus<preparedDocument_->mixer.size();++bus){
+            const auto &slots=document_.mixer[bus].effects;
+            const auto &before=preparedDocument_->mixer[bus].effects;
+            for(std::size_t slot=0;slot<slots.size() && slot<before.size();++slot){
+                if(!pendingPatternSync_.contains(engine_.effect(bus,slot)) || slots[slot]!=before[slot])continue;
+                if(auto *plugin=engine_.effect(bus,slot);plugin && remoteEditorVisible(*plugin))watch.insert(plugin);
+                edited.mixer[bus].effects.push_back(slots[slot]);
+                changed=true;
+            }
+        }
+        if(changed){
+            // Reuse the save path's pending parameter and MIDI handling. Do not
+            // serialize unrelated plugins or mark uncompiled score edits as ready.
+            auto baseline=std::make_shared<Document>(*preparedDocument_);
+            engine_.captureStates(edited,false,nullptr,true);
+            for(const auto &source:edited.channels){
+                auto current=std::ranges::find(document_.channels,source.id,&Channel::id);
+                auto origin=std::ranges::find(baseline->channels,source.id,&Channel::id);
+                if(current==document_.channels.end() || origin==baseline->channels.end() ||
+                   current->pluginState==source.pluginState)continue;
+                midiInputHistory_.eraseTrack(source.id);
+                current->pluginState=origin->pluginState=source.pluginState;
+                updated=pluginStateUnsaved_=true;
+            }
+            for(std::size_t bus=0;bus<edited.mixer.size();++bus){
+                for(const auto &fx:edited.mixer[bus].effects){
+                    auto &slots=document_.mixer[bus].effects;
+                    auto current=std::ranges::find(slots,fx.id,&PluginSlot::id);
+                    if(current==slots.end() || current->state==fx.state)continue;
+                    baseline->mixer[bus].effects[current-slots.begin()].state=current->state=fx.state;
+                    updated=pluginStateUnsaved_=true;
+                }
+            }
+            preparedDocument_=std::move(baseline);
+            // A transport snapshot is not a score edit. The end-of-frame
+            // detector must not stop the PAT it has just started.
+            editCommitted_=true;
+        }
+    }
+    pendingPatternSync_=std::move(watch);
+    if(updated)updatePatternPluginSnapshot(preview);
+    return updated;
+}
+void AppShell::updatePatternPluginSnapshot(Document &preview) const {
+    // The roll range/tempo preview was constructed before stop(), which can
+    // also commit a native edit. Keep the preview's isolated score and pedals.
+    for(auto &source:preview.channels){
+        if(!isPluginKind(source.kind))continue;
+        const auto current=std::ranges::find(document_.channels,source.id,&Channel::id);
+        if(current!=document_.channels.end() && current->kind==source.kind &&
+           current->asset==source.asset && current->preset==source.preset)
+            source.pluginState=current->pluginState;
+    }
+    for(auto &bus:preview.mixer)for(auto &slot:bus.effects){
+        if(const auto ref=effectLocation(document_,slot.id)){
+            const auto &current=document_.mixer[ref->bus].effects[ref->slot];
+            if(current.asset==slot.asset && current.index==slot.index)slot.state=current.state;
+        }
+    }
 }
 
 void AppShell::capturePatternPluginEditors() {
@@ -461,9 +607,11 @@ void AppShell::capturePatternPluginEditors() {
     preparedDocument_.reset();
     preparedRollPlugins_.reset();
     pluginStateUnsaved_=true;
+    editCommitted_=true;
 }
 
 void AppShell::pollOpeningPluginEditors() {
+    if(openingPluginEditors_.empty())return;
     for (auto it = openingPluginEditors_.begin(); it != openingPluginEditors_.end();) {
         const auto &id = it->first;
         const auto channel = std::ranges::find(document_.channels, id, &Channel::id);
@@ -483,11 +631,40 @@ void AppShell::pollOpeningPluginEditors() {
         it = openingPluginEditors_.erase(it);
         if (g_) g().requestRedraw();
     }
+    // Legacy editors open in the worker with idle playback quiesced. A
+    // transport change while opening must never restart a stopped preview.
+    if(openingPluginEditors_.empty() && enginePreviewing_ && !playing_ && !auditioning_ &&
+       device_ && !device_->running()){
+        try{device_->start();}
+        catch(const std::exception &error){enginePreviewing_=false;status_=error.what();}
+    }
 }
+
+struct AppShell::PluginPitchSession {
+    bool open=false, more=false, rechecking=false;
+    int detailGroup=0;
+    double reference=0;
+    std::string name, error, preset;
+    std::optional<Channel> soundFont,pluginSnapshot;
+    pitchTest::Calibration calibration;
+    std::string applyError;
+    std::unique_ptr<IInstrument> direct;
+    std::size_t total=0;
+    pitchTest::Progress progress;
+    std::future<pitchTest::Test> work;
+    std::optional<pitchTest::Test> report;
+
+    ~PluginPitchSession() {
+        progress.cancel.store(true);
+        if (work.valid()) work.wait();
+    }
+};
 
 void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
     if (pendingPluginEditorId_.empty() || addedAudioPending_ || projectAudioLoad_ ||
         !g_ || g().modalOpen() || fileRequest_) return;
+    if (pluginPitchSession_ && pluginPitchSession_->rechecking &&
+        pluginPitchSession_->pluginSnapshot->id==pendingPluginEditorId_) cancelRunningPitchTest();
     const auto id = std::exchange(pendingPluginEditorId_, {});
     const auto channel = std::ranges::find(document_.channels, id, &Channel::id);
     const auto effect = effectLocation(document_, id);
@@ -514,7 +691,12 @@ void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
         const bool quiesceEditor = legacyVst2 && !playing_ && !auditioning_ && !inputRunning_;
         auto *patternEditor=isInstrument && auditioning_?patternPluginEditor(id):nullptr;
         if(patternEditor){
-            patternPluginEditors_[id]=patternEditor;
+            if(!usingProjectSource(index))patternPluginEditors_[id]=patternEditor;
+        }else if(isInstrument && midiInput_ && auditioning_ && !rollPreview_ &&
+                 !playing_ && !paused_ && !enginePreviewing_ && auditionChannel_==id){
+            // Move the idle MIDI route to the editor's real instrument. The
+            // separate keyboard audition graph cannot hear native GUI notes.
+            ensurePluginPreview(std::move(initial),!quiesceEditor);
         }else if(auditioning_ && !playing_ && !enginePreviewing_){
             // PAT and roll audition use a separate graph. Preparing the
             // project editor must not stop that graph's audio device.
@@ -527,19 +709,491 @@ void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
             isInstrument ? engine_.instrument(index) : engine_.effect(effect->bus, effect->slot);
         if (plugin) plugin->setEditorAppearance(nativeEditorAppearance({isInstrument ? PresetTarget::Kind::Channel :
                                                                         PresetTarget::Kind::PluginEffect, id}));
-        const auto reply = !plugin ? PluginEditorOpenResult::Failed : quiesceEditor ?
-            PluginEditorOpenResult::Unsupported : plugin->requestEditorOpen();
+        const auto reply = !plugin ? PluginEditorOpenResult::Failed : plugin->requestEditorOpen();
         if (reply == PluginEditorOpenResult::Pending) openingPluginEditors_[id] = plugin;
         else if (reply == PluginEditorOpenResult::Failed ||
                  (reply == PluginEditorOpenResult::Unsupported &&
                   !(patternEditor?plugin->showEditor():openPluginEditor(plugin,quiesceEditor))))
             throw std::runtime_error(editorOpenFailure(plugin, language_));
+        // A native preset/wavetable edit need not produce parameter events.
+        if (!patternEditor) pendingPatternSync_.insert(plugin);
     } catch (const std::exception &e) {
+        if(enginePreviewing_ && device_ && !device_->running())enginePreviewing_=false;
         status_ = L(e.what());
         if (isInstrument) pluginEditorIssue_ = status_;
     }
     g().requestRedraw();
 }
+bool AppShell::pitchTestReady(std::size_t index) {
+    if (index>=document_.channels.size() || playing_ || paused_ || rollPreview_ ||
+        recordingOwnsTimeline() || audioExportActive() || latencyProbe_ || projectAudioLoad_ ||
+        pendingProgramSelection_ || playbackCompileTicket_ || engine_.playbackUpdatePending() ||
+        (pluginPitchSession_ && pluginPitchSession_->work.valid())) return false;
+    const auto &channel=document_.channels[index];
+    if (channel.kind=="sf2") {
+        // SF2 sources are prepared lazily. An edited envelope or preset can
+        // already be committed even when the playback engine still has the old one.
+        const auto window=channelSettingsWindows_.find(channel.id);
+        if (window==channelSettingsWindows_.end()) return false;
+        const auto &settings=window->second;
+        if (settings.sf2CatalogPath!=sf2Path(index) ||
+            settings.assetDraft!=pathToUtf8(settings.sf2CatalogPath)) return false;
+        return std::ranges::any_of(settings.sf2Catalog,[&](const auto &p) {
+            return p.bank==channel.bank && p.program==channel.preset;
+        });
+    }
+    return isPluginKind(channel.kind) && !pluginFailure_ && pendingPluginEditorId_.empty() &&
+           openingPluginEditors_.empty() && engine_.sourceMatches(index,channel) &&
+           engine_.instrument(index) && !engine_.hasPreparedProgramSource(index);
+}
+bool AppShell::pitchTestButton(Form &f, std::size_t index) {
+    const bool ready=pitchTestReady(index);
+    f.pushDisabled(!ready);
+    const auto help=ready ? "Measure the current sound against 12 EDO, 24 EDO, 19 EDO, just intonation and the active scale." :
+        document_.channels[index].kind=="sf2" ? "Select a valid SoundFont preset and stop playback before testing." :
+        "Load the plugin and stop playback before testing.";
+    const bool clicked=f.button(L("Pitch accuracy test"),gui::ButtonStyle::Normal,0,L(help));
+    f.popDisabled();
+    if (clicked) startPitchTest(index);
+    return clicked;
+}
+void AppShell::cancelRunningPitchTest() {
+    if (pluginPitchSession_ && pluginPitchSession_->work.valid()) {
+        pluginPitchSession_->open=false;
+        pluginPitchSession_->progress.cancel.store(true);
+    }
+}
+void AppShell::startPitchTest(std::size_t index) {
+    if (!pitchTestReady(index)) return;
+    pluginPitchSession_=std::make_shared<PluginPitchSession>();
+    auto &session=*pluginPitchSession_;
+    session.name=document_.channels[index].name;
+    session.reference=document_.referenceHz;
+    dialogScroll_["pitch-test"]=0;
+    showPanel("pitch-test",session.open);
+    try {
+        checkPluginCapture();
+        const auto &pattern=document_.patterns[activeUserPatternIndex()];
+        const auto cursor=playbackBeat();
+        const auto id=document_.channels[index].id;
+        const auto markers=rollPitchSnapMarkers(document_,pattern,id,clipSelection_,cursor);
+        const auto *clip=rollArrangementClip(document_,pattern.id,id,clipSelection_,cursor);
+        const double beat=patternTransport_ ? (patternPlaybackCursor_ && patternPlaybackCursor_->patternId==pattern.id ?
+            patternPlaybackCursor_->beat : 0.) : rollArrangementWindow(clip,cursor).local;
+        const auto *marker=rollPitchSnapMarkerAt(markers,beat);
+        const auto *grid=marker ? &*marker->scaleGrid : patternTuningGrid(document_,pattern);
+        auto test=pitchTest::makeTest(session.reference,grid ? grid->scale : document_.tuning,grid ? grid->edo : document_.edo);
+        session.total=test.readings.size();
+        // Join keyboard/editor previews before reading the patch. A single
+        // snapshot defines the test, even if the user later edits the channel.
+        const bool editableAudition=auditionStateEditable();
+        stop();
+        const auto &channel=document_.channels.at(index);
+        if (channel.id!=id || !pitchTestReady(index)) throw std::runtime_error("The test sound has changed. Try again.");
+        const auto path=sf2Path(index);
+        if (channel.kind=="sf2") {
+            const auto &catalog=channelSettingsWindows_.at(id).sf2Catalog;
+            const auto preset=std::ranges::find_if(catalog,[&](const auto &p) {
+                return p.bank==channel.bank && p.program==channel.preset;
+            });
+            if (preset==catalog.end()) throw std::runtime_error("SoundFont bank/preset unavailable");
+            session.soundFont=channel;
+            session.preset=std::to_string(channel.bank)+":"+std::to_string(channel.preset)+"  "+preset->name;
+            Sf2AssetIdentity loaded;
+            if (engine_.sourceMatches(index,channel))
+                if (auto *sf=dynamic_cast<Sf2Instrument *>(engine_.instrument(index))) loaded=sf->soundFontIdentity();
+            session.work=std::async(std::launch::async,
+                [source=channel,base=base_,loaded=std::move(loaded),test=std::move(test),&progress=session.progress]() mutable {
+                    if (progress.cancel.load()) throw pitchTest::Cancelled{};
+                    // Use the exact playback factory, including all SF2 tone controls.
+                    auto receiver=makeBuiltinInstrument(source,base,pitchTest::sampleRate,true);
+                    if (loaded && dynamic_cast<Sf2Instrument &>(*receiver).soundFontIdentity()!=loaded)
+                        throw std::runtime_error("The loaded SoundFont differs from the file. Reload it before testing.");
+                    pitchTest::run(*receiver,test,progress);
+                    return std::move(test);
+                });
+            return;
+        }
+        Document snapshot;
+        snapshot.channels={channel};
+        engine_.captureExportStates(snapshot);
+        if (editableAudition) auditionEngine_.captureExportStates(snapshot);
+        session.pluginSnapshot=std::move(snapshot.channels.front());
+        const auto &source=*session.pluginSnapshot;
+        if (source.pluginState.empty()) throw std::runtime_error("Unable to capture the current plugin sound.");
+        const auto worker=offlinePluginWorkerExecutable();
+        // On platforms without plugin workers the isolated test copy must
+        // be created, serviced and destroyed on the UI thread, as for export.
+        if (worker.empty()) {
+            session.direct=makePlaybackPlugin(path,pitchTest::sampleRate,source.preset,source.pluginState,512);
+            session.direct->setOfflineRender(true);
+        }
+        session.work=std::async(std::launch::async,
+            [worker,path,index=source.preset,&state=source.pluginState,test=std::move(test),
+             direct=session.direct.get(),&progress=session.progress,&calibration=session.calibration]() mutable {
+                if (progress.cancel.load()) throw pitchTest::Cancelled{};
+                std::unique_ptr<IInstrument> remote;
+                if (!direct) {
+                    remote=makeRemotePlugin(worker,path,pitchTest::sampleRate,index,state);
+                    remote->setOfflineRender(true);
+                }
+                auto *receiver=direct ? direct : remote.get();
+                std::optional<pitchTest::RangeEdit> range;
+                calibration.previous=pluginPitchAdjustment(state);
+                calibration.shared=receiver->usesSharedMidiPitchBend() || receiver->usesGlobalPitchBendOnly();
+                try {
+                    if (remote) range=pitchTest::disabledBendRange(remote->parameters(),pluginFileKind(path));
+                    pitchTest::run(*receiver,test,progress);
+                    if (test.summary.valid) calibration.current=pitchTest::probeResponse(*receiver,progress);
+                } catch (...) {
+                    receiver->stopProcessing();
+                    throw;
+                }
+                receiver->stopProcessing();
+                remote.reset();
+                try {
+                    pitchTest::findPitchRepair(calibration,test,progress,worker,path,index,state,range);
+                } catch (const pitchTest::Cancelled &) {throw;}
+                  catch (const std::exception &) {
+                      // The original reading remains valid if a fallback cannot be prepared.
+                  }
+                return std::move(test);
+            });
+    } catch (const std::exception &e) {
+        session.direct.reset();
+        session.error=e.what();
+    }
+}
+namespace {
+std::string pitchTestNumber(double value, bool signedCents=false) {
+    char text[48];
+    if (std::abs(value)<.005) value=0;
+    std::snprintf(text,sizeof(text),signedCents && value!=0 ? "%+.2f" : "%.2f",value);
+    return text;
+}
+std::string pitchTestCoverage(const pitchTest::Summary &s) {
+    return std::to_string(s.valid)+" / "+std::to_string(s.total);
+}
+} // namespace
+
+void AppShell::pluginPitchTestPanel() {
+    if (!pluginPitchSession_) return;
+    auto &session=*pluginPitchSession_;
+    bool rechecked=false;
+    if (session.work.valid() && session.work.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+        try {
+            auto measured=session.work.get();
+            if (session.rechecking) {
+                if (session.progress.cancel.load()) session.open=false;
+                else rechecked=true;
+            } else session.report=std::move(measured);
+        } catch (const pitchTest::Cancelled &) {
+            if (session.error.empty()) session.open=false;
+        } catch (const std::exception &e) {
+            session.error=e.what();
+        }
+        session.rechecking=false;
+        session.direct.reset();
+    } else if (session.direct && !session.progress.cancel.load()) {
+        try { session.direct->mainThreadTick(); }
+        catch (const std::exception &e) {
+            session.error=e.what();
+            session.progress.cancel.store(true);
+        }
+    }
+    if (!session.open) {
+        if (session.work.valid()) {
+            session.progress.cancel.store(true);
+            g().requestRedraw(.1);
+        } else pluginPitchSession_.reset();
+        return;
+    }
+    auto &ui=g();
+    const auto &theme=ui.theme();
+    bool apply=false,reset=false;
+    auto form=dialog("pitch-test",L("Pitch accuracy test"),session.open,668);
+    if (form) {
+        const auto header=form->row(31);
+        ui.icon(header.takeLeft(26).shrink(3),gui::Icon::Tuning,theme.accent);
+        ui.label(header.cutLeft(32).cutRight(202),session.name,theme.textBright,16);
+        ui.label(header.takeRight(200),"A4  "+pitchTestNumber(session.reference)+" Hz   ·   48 kHz",theme.text,12,gui::Align::Right);
+        if (session.soundFont) {
+            const auto &source=*session.soundFont;
+            const auto file=pathToUtf8(pathFromUtf8(source.asset).filename());
+            form->wrapped("SF2   "+session.preset+"   ·   "+file,theme.textBright);
+            const auto &offset=source.sf2Tone.values;
+            const auto value=[&](std::size_t i) {
+                char text[32];
+                std::snprintf(text,sizeof(text),"%+.1f",offset[i]);
+                return std::string(text);
+            };
+            form->wrapped(std::string(L("Envelope offsets"))+"    A "+value(0)+" tc     D "+value(1)+
+                          " tc     S "+value(2)+" dB     R "+value(3)+" tc",theme.textDim);
+            const auto live=std::ranges::find(document_.channels,source.id,&Channel::id);
+            if (live==document_.channels.end() || !sameInstrumentSource(source,*live))
+                form->warning(L("SoundFont settings changed. These results use the settings shown above."));
+        }
+        if (session.work.valid()) {
+            const auto done=session.progress.completed.load(std::memory_order_relaxed);
+            const bool cancelled=session.progress.cancel.load();
+            const auto stage=cancelled ? "Stopping test..." : session.rechecking ?
+                "Rechecking the current sound..." : done==session.total && session.pluginSnapshot ?
+                "Checking bend response..." : done ? "Measuring plugin output..." : "Preparing the current sound...";
+            const auto row=form->row(22);
+            ui.label(row.cutRight(100),L(stage),theme.text);
+            ui.label(row.takeRight(96),std::to_string(done)+" / "+std::to_string(session.total),theme.accent,14,gui::Align::Right);
+            const auto bar=form->row(6);
+            ui.dl().fill(bar,theme.field);
+            if (done) ui.dl().fill(bar.takeLeft(bar.w*float(done)/float(session.total)),theme.accent);
+            form->spacing(6);
+            form->wrapped(L(session.rechecking ?
+                "The plugin returned new sound data. Verifying the correction on a fresh copy before applying it." :
+                "Offline test of the current sound, without mixer effects. The test does not change the project."),theme.textDim);
+            if (ui.button(L("Cancel"),form->row(25).takeRight(92),gui::ButtonStyle::Normal,!cancelled))
+                session.progress.cancel.store(true);
+        } else if (!session.error.empty()) {
+            form->warning(L(session.error.c_str()));
+        } else if (session.report) {
+            const auto &report=*session.report;
+            const auto &stats=report.summary;
+            const auto metric=[&](Rect tile,const char *label,std::string value,bool accent=false) {
+                ui.dl().fill(tile,theme.panelInset);
+                tile=tile.shrink(11,7);
+                ui.label(tile.takeTop(16),L(label),theme.textDim,theme.smallFont);
+                ui.label(tile.takeBottom(27),value,accent ? theme.accent : theme.textBright,accent ? 22 : 18);
+            };
+            const auto summary=form->row(60);
+            const float w=(summary.w-18)/4;
+            const auto value=[&](double cents,bool sign=true) {
+                return stats.valid ? pitchTestNumber(cents,sign)+" ¢" : std::string("—");
+            };
+            metric(summary.takeLeft(w),"Overall RMS",value(stats.rms,false),true);
+            metric(summary.cutLeft(w+6).takeLeft(w),"Lowest error",value(stats.minimum));
+            metric(summary.cutLeft(2*w+12).takeLeft(w),"Highest error",value(stats.maximum));
+            metric(summary.takeRight(w),"Resolved notes",pitchTestCoverage(stats));
+            if (!stats.valid) form->warning(L("No stable pitch detected. Try a sustained sound without vibrato, unison or delay."));
+            else if (stats.valid<stats.total) form->wrapped(L("Unresolved notes are excluded from all error statistics."),theme.yellow);
+            form->spacing(4);
+            const auto columns=[&](Rect row,std::span<const std::string> cells,bool heading=false) {
+                const float width=row.w*.17f;
+                for (std::size_t i=cells.size();i>1;--i) {
+                    ui.label(row.takeRight(width).shrink(6,0),cells[i-1],heading?theme.textDim:theme.text,
+                             heading ? theme.smallFont : theme.fontSize,gui::Align::Right);
+                    row=row.cutRight(width);
+                }
+                ui.label(row.shrink(6,0),cells[0],heading ? theme.textDim : theme.textBright);
+            };
+            columns(form->row(20),std::array<std::string,5>{L("Tuning"),L("Resolved notes"),"RMS (¢)",L("Min (¢)"),L("Max (¢)")},true);
+            std::vector<std::string> groups;
+            for (const auto &group : report.groups) {
+                const auto &s=group.summary;
+                groups.push_back(group.name=="Just intonation" ? std::string(L("Just intonation"))+" · 5-limit" :
+                                 group.name=="JI · I IV V I" ? std::string(L("Just intonation"))+" · C · I–IV–V–I" :
+                                 group.name=="12 EDO · I IV V I" ? "12 EDO · C · I–IV–V–I" :
+                                 group.name=="12 EDO · F#/Gb" ? "12 EDO · F#/Gb · I–IV–V–I" :
+                                 group.name=="JI · F#" || group.name=="JI · Gb" ?
+                                    std::string(L("Just intonation"))+" · "+(group.name=="JI · F#" ? "F#" : "Gb")+" · I–IV–V–I" : group.name);
+                const auto line=form->row(22);
+                if (groups.size()%2) ui.dl().fill(line,theme.panelInset);
+                columns(line,std::array<std::string,5>{groups.back(),pitchTestCoverage(s),
+                    s.valid?pitchTestNumber(s.rms):"—",s.valid?pitchTestNumber(s.minimum,true):"—",
+                    s.valid?pitchTestNumber(s.maximum,true):"—"});
+            }
+            form->wrapped(L("5-limit JI uses a 12-note scale with a 2/1 period. The chord tests use direct ratios without octave folding. F# = 45/32 and Gb = 64/45 relative to C. Non-octave scales are tested separately."),theme.textDim);
+            const auto &cal=session.calibration;
+            const auto bendText=[](std::optional<double> cents) {
+                return cents ? pitchTestNumber(*cents,true)+" ¢" : std::string("—");
+            };
+            if (session.pluginSnapshot) {
+                using Kind=pitchTest::ResponseKind;
+                using Repair=pitchTest::Repair;
+                const auto responseText=[&](const pitchTest::BendResponse &response) {
+                    return bendText(response.mean(0))+"   /   "+bendText(response.mean(1));
+                };
+                const auto row=form->row(25);
+                ui.dl().fill(row,theme.panelInset);
+                ui.label(row.shrink(6,0).takeLeft(row.w*.42f),std::string(L("Bend response"))+"    +50 / −50 ¢",theme.text);
+                ui.label(row.shrink(6,0).takeRight(row.w*.58f),responseText(cal.current),
+                         cal.current.matched()?theme.textBright:theme.yellow,theme.fontSize,gui::Align::Right);
+                if (cal.comparison) {
+                    const auto label=cal.repair==Repair::Range ? "Verified plugin range change" :
+                        cal.repair==Repair::Centre ? "Verified wheel centre compensation" :
+                        cal.repair==Repair::Vst2Channels ? "Verified VST2 channel bends" :
+                        cal.repair==Repair::MidiMpe ? "Verified CLAP input change" :
+                        cal.repair==Repair::Midi2 ? "Verified MIDI 2.0 per-note pitch" :
+                        cal.repair==Repair::MappedVst3 ? "Verified VST3 pitch wheel mapping" : "Verified bend scaling";
+                    const auto result=form->row(23).shrink(6,0);
+                    std::string verified=L(label);
+                    if(cal.repair==Repair::Centre)verified+="   ±"+pitchTestNumber(cal.proposed.centreLossCents)+" ¢";
+                    if(cal.repair==Repair::Scale)verified+="    ↑ ×"+pitchTestNumber(cal.proposed.up)+"   ↓ ×"+pitchTestNumber(cal.proposed.down);
+                    ui.label(result.takeLeft(result.w*.53f),verified,theme.accent);
+                    ui.label(result.takeRight(result.w*.47f),responseText(cal.verified),theme.textBright,theme.fontSize,gui::Align::Right);
+                    const auto action=form->row(25);
+                    const auto &after=cal.comparison->summary;
+                    const auto comparison="RMS   "+pitchTestNumber(stats.rms)+" ¢  →  "+pitchTestNumber(after.rms)+" ¢";
+                    ui.label(action.cutRight(218).shrink(6,0),comparison+"      "+L("Resolved notes")+"   "+
+                             std::to_string(stats.valid)+" → "+pitchTestCoverage(after),theme.text);
+                    apply=ui.button(L("Apply verified correction"),action.takeRight(216),gui::ButtonStyle::Accent);
+                } else if (!cal.current.matched() && stats.valid) {
+                    const auto note=cal.current.kind==Kind::Inconclusive ?
+                        "No stable response to calibrate. Try a steady, single-oscillator sound." :
+                        cal.current.kind==Kind::Unresponsive ?
+                        "No measurable bend. Check the patch's bend range or choose a different sound." :
+                        cal.current.kind==Kind::OnsetOnly ?
+                        "New notes tune correctly, but sustained bends do not follow the target." :
+                        cal.current.kind==Kind::Inconsistent ?
+                        "Bend response varies by key or amount. Automatic scaling is unsafe." :
+                        "No verified compensation is available for this patch.";
+                    form->wrapped(L(note),theme.yellow);
+                }
+                if (cal.repair==Repair::Range)
+                    form->wrapped(L("Applying this changes the bend range in the plugin itself."),theme.textDim);
+                if (cal.repair==Repair::Vst2Channels)
+                    form->wrapped(L("Uses MIDI channels 2–16 for up to 15 notes. Check that all channels play the same patch."),theme.textDim);
+                else if ((cal.shared || cal.collapsed) && !pitchTest::verifiedChords(cal.comparison ? *cal.comparison : report))
+                    form->wrapped(L("Independent tuning failed on the JI chords. A single note can still bend correctly."),theme.yellow);
+                else if (cal.shared) form->wrapped(L("Simultaneous notes share the same pitch bend."),theme.textDim);
+                if (cal.previous!=PluginPitchAdjustment{}) {
+                    const auto action=form->row(25);
+                    ui.label(action.cutRight(218),L("Host pitch correction active"),theme.accent);
+                    reset=ui.button(L("Reset host correction"),action.takeRight(216));
+                }
+                if (!session.applyError.empty()) form->warning(session.applyError);
+            }
+            form->separator();
+            form->wrapped(L("Negative means flat, positive means sharp. RMS gives larger deviations more weight."),theme.text);
+            if (std::ranges::any_of(report.readings,&pitchTest::Reading::modulated))
+                form->wrapped(L("* Estimated centre of a modulated sound. The instantaneous pitch varies."),theme.textDim);
+            form->wrapped(L("Measured at 75% velocity before mixing. Retest after changing the sound."),theme.textDim);
+            if (form->button(L(session.more ? "Hide details" : "More"))) session.more=!session.more;
+            if (session.more) {
+                form->spacing(5);
+                if (stats.valid)
+                    form->wrapped(std::string(L("All tunings"))+"    "+L("Closest to target")+"  "+value(stats.closest)+
+                                  "    ·    "+L("Largest deviation")+"  "+value(stats.worst),theme.textBright);
+                if (session.pluginSnapshot) {
+                    form->wrapped(L("Tested on A4 and E4, relative to each key's measured pitch."),theme.textDim);
+                    columns(form->row(21),std::array<std::string,5>{L("Bend response"),"+50 ¢","−50 ¢","+25 ¢","−25 ¢"},true);
+                    for (std::size_t i=0;i<cal.current.probes.size();++i) {
+                        const auto &v=cal.current.probes[i].cents;
+                        const std::string key=i==0 ? "A4   " : "E4   ";
+                        columns(form->row(21),std::array<std::string,5>{key+L("Sustained"),
+                            bendText(v[0]),bendText(v[1]),bendText(v[2]),bendText(v[3])});
+                        columns(form->row(21),std::array<std::string,5>{key+L("New attack"),"—","—",
+                            bendText(v[4]),bendText(v[5])});
+                    }
+                    form->separator();
+                }
+                form->combo(L("Test group"),session.detailGroup,groups);
+                const auto &group=report.groups.at(std::size_t(session.detailGroup));
+                const auto &s=group.summary;
+                if (s.valid) {
+                    const auto row=form->row(55);
+                    metric(row.takeLeft(w),"Mean shift",pitchTestNumber(s.bias,true)+" ¢");
+                    metric(row.cutLeft(w+6).takeLeft(w),"Mean absolute error",pitchTestNumber(s.meanAbsolute)+" ¢");
+                    metric(row.cutLeft(2*w+12).takeLeft(w),"95th percentile",pitchTestNumber(s.p95)+" ¢");
+                    metric(row.takeRight(w),"Largest deviation",pitchTestNumber(s.worst,true)+" ¢");
+                }
+                columns(form->row(21),std::array<std::string,4>{L("Note"),L("Target (Hz)"),L("Measured (Hz)"),L("Error (¢)")},true);
+                for (std::size_t i=0; i<group.count; ++i) {
+                    const auto &reading=report.readings[group.first+i];
+                    const auto line=form->row(21);
+                    if (i%2==0) ui.dl().fill(line,theme.panelInset);
+                    std::string state;
+                    using Status=pitchTest::Reading::Status;
+                    switch (reading.status) {
+                    case Status::Rejected: state=L("Rejected note"); break;
+                    case Status::Missing: state=L("Unresolved"); break;
+                    case Status::Unstable: state=L("Unstable pitch"); break;
+                    case Status::OutOfRange: state=L("Out of range"); break;
+                    case Status::Measured: break;
+                    }
+                    const auto target=reading.status==Status::OutOfRange ? "—" : pitchTestNumber(reading.targetHz);
+                    const auto label=reading.modulated ? reading.label+"  *" : reading.label;
+                    columns(line,std::array<std::string,4>{label,target,state.empty()?pitchTestNumber(reading.measuredHz):"—",
+                        state.empty()?pitchTestNumber(reading.cents(),true):state});
+                }
+                if (session.soundFont) {
+                    form->heading(L("SoundFont tone controls"));
+                    for (std::size_t i=0;i<sf2ToneControls.size();++i) {
+                        const auto row=form->row(20);
+                        if (i%2==0) ui.dl().fill(row,theme.panelInset);
+                        ui.label(row.cutRight(105).shrink(6,0),L(sf2ToneControls[i].label),theme.text);
+                        ui.label(row.takeRight(105).shrink(6,0),pitchTestNumber(session.soundFont->sf2Tone.values[i]),
+                                 theme.textBright,theme.fontSize,gui::Align::Right);
+                    }
+                }
+            }
+        }
+    }
+    endDialog("pitch-test",form);
+    if (session.open && (apply || reset || rechecked)) {
+        try {
+            constexpr auto stale="The sound has changed. Test it again before applying.";
+            const auto &source=session.pluginSnapshot.value();
+            const auto found=std::ranges::find(document_.channels,source.id,&Channel::id);
+            const auto index=std::size_t(found-document_.channels.begin());
+            if (!pitchTestReady(index)) throw std::runtime_error(stale);
+            stop();
+            capturePluginStates();
+            if (index>=document_.channels.size() || document_.channels[index].id!=source.id)
+                throw std::runtime_error(stale);
+            auto &current=document_.channels[index];
+            const auto &calibration=session.calibration;
+            auto state=reset ? pluginStateWithoutPitchAdjustment(source.pluginState) : calibration.proposal;
+            if (state.empty()) throw std::runtime_error("Missing plugin snapshot");
+            if (!sameInstrumentSource(current,source)) {
+                auto descriptor=source;
+                descriptor.pluginState=current.pluginState;
+                if (!sameInstrumentSource(current,descriptor)) throw std::runtime_error(stale);
+                auto fresh=pitchCandidateForPatch(source.pluginState,current.pluginState,state);
+                if (!fresh) throw std::runtime_error(stale);
+                state=std::move(*fresh);
+                // An opaque change can be an unreported wavetable edit. Check
+                // the actual sound again, keeping the editor closed during
+                // verification. Reset only removes the host's own correction.
+                if (!reset && !rechecked) {
+                    const auto worker=offlinePluginWorkerExecutable();
+                    if (worker.empty()) throw std::runtime_error(stale);
+                    engine_.instrument(index)->hideEditor();
+                    session.progress.completed.store(0);
+                    session.applyError.clear();
+                    session.work=std::async(std::launch::async,
+                        [worker,path=sf2Path(index),preset=current.preset,state=std::move(state),
+                         &progress=session.progress,&baseline=*session.report,&calibration]() {
+                            if (progress.cancel.load()) throw pitchTest::Cancelled{};
+                            auto plugin=makeRemotePlugin(worker,path,pitchTest::sampleRate,preset,state);
+                            plugin->setOfflineRender(true);
+                            const auto response=pitchTest::probeResponse(*plugin,progress);
+                            if (pitchTest::centresPreserved(calibration.current,response))
+                                if (auto verified=pitchTest::verifyPitchRepair(*plugin,baseline,progress,
+                                                                             calibration.repair,response,true))
+                                    return std::move(*verified);
+                            throw std::runtime_error("The sound has changed. Test it again before applying.");
+                        });
+                    session.rechecking=true;
+                    ui.requestRedraw();
+                    return;
+                }
+            }
+            const auto before=document_;
+            if (auto *outgoing=engine_.instrument(index)) outgoing->hideEditor();
+            current.pluginState=std::move(state);
+            changed(before);
+            pluginStateUnsaved_=true;
+            session.open=false;
+            if (device_) beginProjectAudioLoad(true);
+            else prepareStoppedMainAudio(pitchTest::sampleRate,512);
+            status_=L(reset ? "Host pitch correction cleared." : "Pitch correction applied to this channel.");
+        } catch (const std::exception &e) {
+            session.applyError=L(e.what());
+            status_=session.applyError;
+        }
+    }
+    if (!session.open) session.progress.cancel.store(true);
+    if (session.work.valid()) ui.requestRedraw(.08);
+}
+
 void AppShell::pluginPanel(Form &f) {
     const auto &channel = document_.channels[channelIndex_];
     auto &draft = channelSettingsState();
@@ -550,10 +1204,13 @@ void AppShell::pluginPanel(Form &f) {
         f.wrapped(L("Preparing replacement plugin; original sound continues."), t.textDim);
         return;
     }
-    auto *plugin = (playing_ || enginePreviewing_ || (isolatePlugins_ && preparedDocument_)) ? engine_.instrument(channelIndex_) : nullptr;
+    auto *plugin = usingProjectSource(channelIndex_)?auditionEngine_.instrument(channelIndex_):
+        (playing_ || enginePreviewing_ || (isolatePlugins_ && preparedDocument_)) ? engine_.instrument(channelIndex_) : nullptr;
     if(playing_ && plugin && engine_.renderInstrument(channelIndex_)!=plugin)
         f.wrapped(L("Project preset editor. Stop and prepare playback again to hear source edits."),t.textDim);
     if(f.button(L("Open plugin"), gui::ButtonStyle::Accent)) pendingPluginEditorId_ = channel.id;
+    f.sameLine();
+    if (pitchTestButton(f,channelIndex_)) return;
     if (pluginEditorIssueChannel_ == channel.id && !pluginEditorIssue_.empty())
         f.warning(pluginEditorIssue_);
     const bool busy = bool(pluginTake_) || bool(recorder_) || bool(midiTake_) || exportFuture_.valid();
@@ -713,6 +1370,9 @@ void AppShell::pluginPanel(Form &f) {
             f.wrapped(L(plugin->pitchSupport()),t.textDim);
         if(plugin->usesSharedMidiPitchBend())
             f.wrapped(L("A held note keeps its last playable pitch when its bend conflicts with another voice or exceeds the range."),t.textDim);
+        if (const auto *receiver=dynamic_cast<const PluginPitchReceiver *>(plugin);
+            receiver && receiver->pitchAdjustment()!=PluginPitchAdjustment{})
+            f.wrapped(L("Host correction active. Retest after changing presets or the bend range."),t.accent);
     }
     if(channel.kind=="clap"){
         try{
@@ -806,7 +1466,7 @@ void AppShell::pluginPanel(Form &f) {
     }
     // ----- parameters
     f.heading(L("Plugin parameters"));
-    const bool processing = playing_ || enginePreviewing_;
+    const bool processing = playing_ || enginePreviewing_ || usingProjectSource(channelIndex_);
     if(!processing)g().requestRedraw(.25);
     const auto interactingWithParameter=[&]{
         const auto valueId=g().id("value"),automationId=g().id("automate");
@@ -837,12 +1497,27 @@ void AppShell::pluginPanel(Form &f) {
         if(edited) {
             capturePluginAutomation(channelIndex_, PluginEditKind::Value, parameter.id, value);
             try {
-                if(processing) {
+                if(deferredOscillatorChoice(channel,parameter,value) && !playing_ && !auditioning_ &&
+                   !paused_ && !busy && !keyboardId_ && !midiInput_ && !inputSession_ && !latencyProbe_ &&
+                   !remoteEditorVisible(*plugin) && openingPluginEditors_.empty() &&
+                   !hasPluginInputHistory(channel) && !engine_.hasPreparedProgramSource(channelIndex_)){
+                    const bool resume=device_ && device_->running();
+                    if(resume && !device_->stop())throw std::runtime_error("Audio stop failed; check device connection.");
+                    try{
+                        plugin->setParameter(parameter.id,value);
+                        if(!plugin->logicalVoices()){
+                            const auto state=plugin->saveState();
+                            if(!state.empty())plugin->loadState(state);
+                        }
+                    }catch(...){if(resume)device_->start();throw;}
+                    if(resume)device_->start();
+                } else if(processing) {
                     if(!plugin->setLiveParameter(parameter.id, value)) {
                         status_ = "Plugin control queue full or parameter unavailable";
                         if(pluginTake_)pluginTake_->invalidate();
                     }
                 } else plugin->setParameter(parameter.id, value);
+                pendingPatternSync_.insert(plugin);
                 if(!forwardPluginInputParameter(channelIndex_,parameter.id,value)){
                     status_="Plugin control queue full or parameter unavailable";
                     if(pluginTake_)pluginTake_->invalidate();

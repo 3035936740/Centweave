@@ -23,7 +23,8 @@ struct Lane {
     int masterPressure=-1,masterBrightness=-1;
     unsigned rpnMsb=127,rpnLsb=127,nrpnMsb=127,nrpnLsb=127,dataMsb=0,dataLsb=0;bool nrpn=false;
 
-    int range=1,bend=8192;
+    int range=2,bend=8192;
+    bool bendKnown=false;
 };
 struct SourcePrefix {
     bool opaqueSysEx=false;
@@ -43,7 +44,12 @@ double pitch(double hz){if(!std::isfinite(hz) || hz<=0)throw std::runtime_error(
 }
 std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,MidiExportReport &report,
     const std::atomic<bool> *cancel,std::set<std::string> *requiredPreRoll,std::atomic<float> *progress){
-    if(auto projected=projectClipPlayback(d))return compileMidiWireTracks(*projected,p,report,cancel,requiredPreRoll,progress);
+    return compileMidiWireTracks(d,p,report,cancel,requiredPreRoll,progress,{});
+}
+std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,MidiExportReport &report,
+    const std::atomic<bool> *cancel,std::set<std::string> *requiredPreRoll,std::atomic<float> *progress,MidiBendRange bendRange){
+    bendRange.validate();
+    if(auto projected=projectClipPlayback(d))return compileMidiWireTracks(*projected,p,report,cancel,requiredPreRoll,progress,bendRange);
     if(!p.pluginSysEx || !p.pluginSysEx->wireExport || !p.pluginSysEx->document || *p.pluginSysEx->document!=d)
         throw std::runtime_error("MIDI source export plan mismatch");
     auto check=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");};check();
@@ -95,15 +101,16 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
         }
         if(!requiredPreRoll->empty())return {};
     }
+    if(bendRange.fixedSemitones)
+        for(auto &port:ports)for(auto &lane:port.lanes)lane.range=bendRange.fixedSemitones;
     std::map<std::uint64_t,Profile> profiles;
     for(const auto &e:p.events)if(e.on && !e.pitch && !e.expression && e.velocity>0){check();const auto v=pitch(e.hz);profiles.emplace(e.id,Profile{v,v});}
     for(const auto &e:p.events)if(e.pitch){check();if(auto i=profiles.find(e.id);i!=profiles.end()){const auto v=pitch(e.hz);i->second.low=std::min(i->second.low,v);i->second.high=std::max(i->second.high,v);}}
     for(auto &[id,profile]:profiles){(void)id;profile.key=unsigned(std::lround(std::clamp((profile.low+profile.high)*.5,0.,127.)));}
     for(const auto &e:p.events)if(e.on && !e.pitch && !e.expression && e.velocity>0){
-        const auto &profile=profiles.at(e.id);const auto extent=std::max(double(profile.key)-profile.low,(profile.high-profile.key)*8192/8191);
-        if(extent>127)throw std::runtime_error("MIDI note trajectory exceeds supported bend range");
+        const auto &profile=profiles.at(e.id);
         auto &lane=ports.at(destinations.at({e.channel,e.midi.context})).lanes.at(e.midi.channel);
-        lane.range=std::max(lane.range,std::max(1,int(std::ceil(extent))));
+        lane.range=std::max(lane.range,bendRange.forTrajectory(int(profile.key),profile.low,profile.high));
     }
     std::uint32_t time=0;std::size_t writes=0,encodedBytes=0;
     constexpr std::size_t maxWireBytes=128*1024*1024;
@@ -166,9 +173,24 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
         }
         writeExpression(port,channel,kind,value);
     };
+    const auto writeBend=[&](std::size_t port,unsigned channel){
+        auto &lane=ports[port].lanes[channel];
+        msg(port,{static_cast<unsigned char>(0xe0|channel),static_cast<unsigned char>(lane.bend&127),static_cast<unsigned char>(lane.bend>>7)});
+        lane.bendKnown=true;
+    };
+    const auto restoreActiveBend=[&](std::size_t port,unsigned channel){
+        // A reset, program change or recorded sensitivity change can invalidate
+        // the negotiated range during a held note, including a pedal tail.
+        for(const auto &[id,voice]:voices)if(voice.port==port && voice.channel==channel){
+            (void)id;
+            negotiate(port,channel);
+            writeBend(port,channel);
+            break;
+        }
+    };
     auto command=[&](std::size_t port,unsigned channel,unsigned controller,unsigned value,MidiControlKind kind){
         auto &l=ports[port].lanes.at(channel);
-        if(kind==MidiControlKind::ProgramChange){msg(port,{static_cast<unsigned char>(0xc0|channel),static_cast<unsigned char>(controller)});return;}
+        if(kind==MidiControlKind::ProgramChange){msg(port,{static_cast<unsigned char>(0xc0|channel),static_cast<unsigned char>(controller)});restoreActiveBend(port,channel);return;}
         // Preserve original source channels even for device/global channel modes.
         const bool latch=controller==66 && l.sostenuto<64 && value>=64;
         cc(port,channel,controller,controller==74?combined(value,l.masterBrightness,2):value);
@@ -176,7 +198,7 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
         if(controller==101){l.rpnMsb=value;l.nrpn=false;}if(controller==100){l.rpnLsb=value;l.nrpn=false;}
         if(controller==99){l.nrpnMsb=value;l.nrpn=true;}if(controller==98){l.nrpnLsb=value;l.nrpn=true;}
         if(controller==6)l.dataMsb=value;if(controller==38)l.dataLsb=value;
-        if(controller==121){const auto range=l.range;const bool pressure=l.masterPressure>=0,brightness=l.masterBrightness>=0;l=Lane{};l.range=range;if(pressure)l.masterPressure=0;if(brightness)l.masterBrightness=64;}
+        if(controller==121){const auto range=l.range,priorBend=l.bend;const bool pressure=l.masterPressure>=0,brightness=l.masterBrightness>=0;l=Lane{};l.range=range;l.bend=priorBend;if(pressure)l.masterPressure=0;if(brightness)l.masterBrightness=64;}
         for(auto i=voices.begin();i!=voices.end();){auto &v=i->second;if(v.port!=port || v.channel!=channel){++i;continue;}
             if(latch)v.latched=v.down;if((controller==66 && value<64) || controller==121)v.latched=false;
             if(controller==74){v.memberBrightness=value;v.brightness=l.brightness;}
@@ -185,6 +207,8 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
             if(controller==120 || controller>=123)off(v);
             if(controller==120 || (!v.down && l.sustain<64 && !(l.sostenuto>=64 && v.latched)))i=voices.erase(i);else ++i;
         }
+        if(controller==121 || ((controller==6 || controller==38 || controller==96 || controller==97) &&
+           !l.nrpn && l.rpnMsb==0 && l.rpnLsb==0))restoreActiveBend(port,channel);
         if(controller==121){
             if(l.masterPressure>=0)refreshExpression(port,channel,1);
             if(l.masterBrightness>=0)refreshExpression(port,channel,2);
@@ -205,14 +229,17 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
             cc(port,channel,66,0);i->second.armed=true;
         }
     };
-    auto setBend=[&](Voice &v,double hz){auto &lane=ports[v.port].lanes[v.channel];const auto target=pitch(hz);
-        const auto value=std::lround(8192+(target-v.key)*8192/lane.range);if(value<0 || value>16383)throw std::runtime_error("MIDI pitch cannot be represented by negotiated bend range");
+    auto setBend=[&](Voice &v,double hz,bool onset=false){auto &lane=ports[v.port].lanes[v.channel];const auto target=pitch(hz);
+        const auto value=MidiBendRange::wheel(target-v.key,lane.range);
         for(const auto &[id,other]:voices){
-            const auto change=sameFramePitch.find(id);const auto otherBend=change==sameFramePitch.end()?other.bend:std::lround(8192+(pitch(change->second)-other.key)*8192/lane.range);
+            const auto change=sameFramePitch.find(id);const auto otherBend=change==sameFramePitch.end()?other.bend:MidiBendRange::wheel(pitch(change->second)-other.key,lane.range);
             if(&other!=&v && other.port==v.port && other.channel==v.channel && otherBend!=value)
             throw std::runtime_error("Source-preserving MIDI export needs compatible pitch on overlapping notes of one source channel");}
-        v.bend=int(value);lane.bend=int(value);report.maximumPitchErrorCents=std::max(report.maximumPitchErrorCents,std::abs((v.key+(double(value)-8192)*lane.range/8192-target)*100));
-        msg(v.port,{static_cast<unsigned char>(0xe0|v.channel),static_cast<unsigned char>(value&127),static_cast<unsigned char>(value>>7)});
+        v.bend=value;
+        report.maximumPitchErrorCents=std::max(report.maximumPitchErrorCents,std::abs((v.key+(double(value)-8192)*lane.range/8192-target)*100));
+        if(!onset && lane.bendKnown && lane.bend==value)return;
+        lane.bend=value;
+        writeBend(v.port,v.channel);
     };
     report.notes=profiles.size();
     std::uint64_t preparedFrame=UINT64_MAX;
@@ -226,7 +253,13 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
             }
         }
         if(ref.sysEx){const auto &data=*p.pluginSysEx;const auto &event=data.timeline.events.at(ref.index);const auto &binding=data.bindings.at(event.context);
-            const auto port=destinations.at({binding.channel,binding.context});begin(port,binding.channel);write(port,data.timeline.sources.at(event.source).bytes);continue;}
+            const auto port=destinations.at({binding.channel,binding.context});
+            begin(port,binding.channel);
+            write(port,data.timeline.sources.at(event.source).bytes);
+            // An opaque message may have reset any of this port's wheels.
+            for(auto &lane:ports[port].lanes)lane.bendKnown=false;
+            continue;
+        }
         if(ref.midi){const auto &e=p.midiEvents.at(ref.index);const auto port=destinations.at({e.channel,e.address.context});begin(port,e.channel);
             if(e.kind==1 || e.kind==3)continue;
             if(e.kind==4 || e.kind==5){
@@ -245,7 +278,7 @@ std::vector<Bytes> compileMidiWireTracks(const Document &d,const RenderPlan &p,M
         const auto port=destinations.at({e.channel,e.midi.context});begin(port,e.channel);auto &lane=ports[port].lanes.at(e.midi.channel);const auto key=profiles.at(e.id).key;
         for(const auto &[id,v]:voices){(void)id;if(v.port==port && v.channel==e.midi.channel && v.key==key)throw std::runtime_error("Source-preserving MIDI export cannot independently stop overlapping copies of the same source key");}
         Voice v{port,e.midi.channel,key,lane.bend,true,false,lane.pressure,lane.brightness};
-        negotiate(port,v.channel);setBend(v,e.hz);
+        negotiate(port,v.channel);setBend(v,e.hz,true);
         // Curves have an explicit event at the onset sample, after the On refs.
         // Seed that member component now so a second simultaneous key does not
         // temporarily use a default and falsely conflict with the first key.

@@ -8,9 +8,10 @@
 namespace cw {
 enum class MixerTapPoint : unsigned {Eq, Compressor, Delay, Reverb};
 
-class MixerAudioTap {
+template<unsigned WindowFrames>
+class StereoAudioTap {
   public:
-    static constexpr unsigned frames = 4096;
+    static constexpr unsigned frames = WindowFrames;
     using Stereo = std::array<float, frames * 2>;
     struct Source {std::uint32_t ticket;unsigned bus;MixerTapPoint point;};
 
@@ -41,13 +42,14 @@ class MixerAudioTap {
         endPublished_.store(end_, std::memory_order_release);
         published_.store(writing_, std::memory_order_release);
     }
-    bool read(Stereo &out) const noexcept {
+    bool read(Stereo &out, unsigned *validFrames = nullptr) const noexcept {
         const auto ticket = request_.load(std::memory_order_acquire);
         if (!(ticket & 255) || published_.load(std::memory_order_acquire) != ticket) return false;
         const auto end = endPublished_.load(std::memory_order_acquire);
         const auto first = firstPublished_.load(std::memory_order_relaxed);
         if (end < first) return false;
         const auto count = std::min<std::uint64_t>(frames, end - first);
+        if (validFrames) *validFrames = unsigned(count);
         std::fill_n(out.begin(), (frames - count) * 2, 0.f);
         for (std::uint64_t i = 0; i < count; ++i) {
             const auto pos = ((end - count + i) % capacity) * 2;
@@ -67,4 +69,6 @@ class MixerAudioTap {
     std::uint32_t writing_ = 0;
     std::uint64_t first_ = 0, end_ = 0;
 };
+using MixerAudioTap = StereoAudioTap<4096>;
+using OutputAudioTap = StereoAudioTap<32768>;
 }

@@ -5,7 +5,7 @@ if(test=="responsive-toolbar"){
     for(const auto size:{gui::Vec2{800,500},gui::Vec2{960,640},gui::Vec2{1279,720},gui::Vec2{1280,720},gui::Vec2{1440,900},gui::Vec2{1920,1080},gui::Vec2{800,500}}){
         width=size.x;height=size.y;app.stop();frame();frame();
         for(const auto *panel:{&app.playlistWin_,&app.rackWin_,&app.mixerWin_,&app.rollWin_})require(panel->rect.x>=app.workspace_.x && panel->rect.y>=app.workspace_.y && panel->rect.right()<=app.workspace_.right() && panel->rect.bottom()<=app.workspace_.bottom(),"Reflowed main panel overlaps browser, toolbar or status bar");
-        app.projectPath_=pathToUtf8(output/"toolbar-long-project-name-that-must-not-cover-menu-actions.cwv");frame();
+        app.projectPath_=pathToUtf8(output/"toolbar-long-project-name-that-must-not-cover-menu-actions.cwv");app.savedDocument_=app.document_;frame();
         float menuRight=0;std::optional<gui::Rect> projectLabel;
         for(const auto *list:gui.drawOrder())for(const auto &c:list->commands())if(c.type==gui::DrawCmd::Text && c.rect.y<24){
             const auto text=std::string_view(list->textData()).substr(c.offset,c.count);

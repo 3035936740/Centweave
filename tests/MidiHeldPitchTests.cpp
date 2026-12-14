@@ -33,9 +33,9 @@ std::vector<float> oracle(const Document &before,const Document &after,const std
     while(cursor<frames){
         if(cursor==adoption){double hz=0;for(const auto &e:next.events)if(e.id==id && e.frame<=cursor && (e.on || e.pitch))hz=e.hz;check(hz>0,"Oracle pitch missing");instrument.setPitch(id,hz);plan=&next;event=std::lower_bound(plan->events.begin(),plan->events.end(),cursor,[](const auto &e,auto at){return e.frame<at;})-plan->events.begin();}
         while(midi<plan->midiEvents.size() && plan->midiEvents[midi].frame<=cursor)check(dispatchMidiPlayback(instrument,*plan,plan->midiEvents[midi++]),"Oracle controller failed");
-        while(event<plan->events.size() && plan->events[event].frame<=cursor){const auto &e=plan->events[event++];if(e.pitch)instrument.setPitch(e.id,e.hz);else if(e.expression){}else if(e.on){if(e.elapsedSeconds)instrument.seekNoteWithMidi(e.id,e.hz,e.velocity,e.historyAt(cursor,rate),e.midi);else instrument.noteOnWithMidi(e.id,e.hz,e.velocity,e.midi);}else instrument.noteOff(e.id);}
+        while(event<plan->events.size() && plan->events[event].frame<=cursor){const auto &e=plan->events[event++];if(e.pitch)instrument.setPitch(e.id,e.hz);else if(e.expression){if(e.expression==3)instrument.setNoteVolume(e.id,e.expressionValue);}else if(e.on){if(e.elapsedSeconds)instrument.seekNoteWithMidi(e.id,e.hz,e.velocity,e.historyAt(cursor,rate),e.midi);else instrument.noteOnWithMidi(e.id,e.hz,e.velocity,e.midi);}else instrument.noteOff(e.id);}
         auto count=std::min(256u,frames-cursor);if(cursor<adoption)count=std::min(count,adoption-cursor);if(event<plan->events.size())count=std::min<std::uint64_t>(count,plan->events[event].frame-cursor);if(midi<plan->midiEvents.size())count=std::min<std::uint64_t>(count,plan->midiEvents[midi].frame-cursor);check(count,"Oracle did not advance");instrument.render(pcm.data()+cursor*2,int(count));cursor+=count;
-    }return pcm;
+    }if(before.channels[0].kind!="sampler")for(auto &x:pcm)x*=Note::velocityPlaybackGain;return pcm;
 }
 }
 int main(int argc,char **argv){try{

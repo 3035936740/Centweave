@@ -4,6 +4,7 @@
 #include "instruments/sampler/SampleAsset.h"
 #include "project/Export.h"
 #include "project/ProjectIO.h"
+#include "project/MidiImport.h"
 #include "analysis/Spectrum.h"
 #include "core/Paths.h"
 #include <algorithm>
@@ -146,6 +147,75 @@ void checkPluginPitches(const std::filesystem::path &plugin,const std::filesyste
     check(playbackOk && auditionOk,"Plugin PCM did not preserve both target frequencies and their 50-cent interval");
 }
 }
+static void checkSmfAudio(const std::filesystem::path &sine,const std::filesystem::path &out){
+    // Format 1, 96 ticks/beat. The conductor has all CCs and bend data.
+    const auto path=out/("cross-track-"+newId()+".mid");
+    const std::vector<unsigned char> state{
+        0,0xb0,7,110,0,10,64,0,11,127,
+        0x81,0x40,0xb0,101,0,0,100,0,0,6,2,0,0xe0,0,80,
+        96,0xe0,0,64,0,0xb0,10,0,96,10,127,
+        96,7,0,96,7,110,0,11,0,96,11,127,0,10,64,0,64,127,
+        0x81,0x40,64,0,0,0xff,0x2f,0};
+    const std::vector<unsigned char> keys{
+        0,0x90,69,30,96,69,0,0,69,110,96,69,0,0,69,110,
+        0x84,0x40,0x80,69,51,0,0xff,0x2f,0};
+    std::ofstream file(path,std::ios::binary);
+    file.write("MThd\0\0\0\6\0\1\0\2\0\x60",14);
+    for(const auto *track:{&state,&keys}){
+        file.write("MTrk\0\0\0",7);
+        file.put(char(track->size()));
+        file.write(reinterpret_cast<const char *>(track->data()),track->size());
+    }
+    file.close();
+    const auto midi=readMidiFile(path);
+    std::array<bool,16> enabled{};
+    enabled[0]=true;
+    const auto lanes=midi_import::lanes(midi,0,enabled,false,true);
+    check(lanes.size()==1 && lanes.front().track==1,"Control-only track created a silent instrument");
+    Document score;
+    score.bpm=120;
+    score.clips[0].length=Beat(10);
+    score.channels[0].asset=pathToUtf8(std::filesystem::absolute(sine));
+    auto &part=score.patterns[0];
+    std::uint64_t order=0;
+    midi_import::appendLane(part,lanes.front(),midi.division,score.channels[0].id,0,order);
+    midi_import::sortEvents(part);
+    check(part.notes.size()==3 && part.notes[0].velocity==30./127 && part.notes[1].velocity==110./127,
+          "Running status or imported velocity changed");
+    const auto saved=out/("cross-track-"+newId()+".cwv");
+    saveProject(score,saved);
+    const auto reopened=loadProject(saved);
+    check(reopened.patterns==score.patterns,"SMF controls or release data changed after save");
+    auto vst2=reopened;
+    vst2.channels[0].kind="vst2";
+    vst2.channels[0].asset="test.dll";
+    check(!compilePlayback(vst2,48000).pluginProgramReceivers.empty(),
+          "VST2 CC playback requires a receiver with replayable history");
+    auto engine=std::make_unique<AudioEngine>();
+    engine->prepare(reopened,sine,48000,false);
+    engine->setLoop(false);
+    const auto audio=render(*engine,240000);
+    const auto level=[&](int beat,int channel=0){return rms(audio,beat*24000+7000,12000,channel);};
+    check(level(0)>1.e-6 && level(1)>2*level(0),"Imported SF2 velocities sound identical or silent");
+    check(tone(audio,440*std::exp2(50./1200),0,55000,12000)>10*tone(audio,440,0,55000,12000),
+          "Imported bend did not produce a 50-cent offset");
+    check(level(3)>50*level(3,1) && level(4,1)>50*level(4),"Cross-track CC10 missing");
+    // FluidSynth has a finite attenuation floor. Check at least 90 dB of
+    // attenuation relative to the same voice before each controller mute.
+    const auto floor=level(4,1)*std::pow(10.,-90./20);
+    check(level(5,1)<floor && level(6,1)<floor && level(7)>.001,"CC7 or CC11 mute/restore failed");
+    check(level(8)>.001 && level(9)<.001,"Cross-track CC64 hold or release failed");
+    const auto wav=out/("cross-track-"+newId()+".wav");
+    exportWav(reopened,sine,wav,48000,nullptr,0,WavEncoding::Float32);
+    const auto rendered=SampleAsset::load(wav);
+    const auto delay=std::size_t(engine->latencyFrames())*2;
+    check(rendered.stereo.size()==audio.size(),"Imported MIDI WAV duration changed");
+    double delta=0;
+    for(std::size_t i=0;i+delay<audio.size();++i)
+        delta=std::max(delta,std::abs(double(audio[i+delay])-rendered.stereo[i]));
+    std::cout<<"SMF velocity RMS "<<level(0)<<" / "<<level(1)<<", live vs WAV max "<<delta<<'\n';
+    check(delta<1e-6,"Imported MIDI playback differs from WAV");
+}
 int main(int argc,char **argv){try{
     if(argc>=2 && std::string_view(argv[1])=="--plugin-pitch"){
         check(argc==4 || argc==5,"Expected --plugin-pitch PLUGIN OUTPUT_DIRECTORY [WORKER_EXE]");
@@ -154,6 +224,7 @@ int main(int argc,char **argv){try{
         return 0;
     }
     check(argc==3,"Fixture and output directory required");const auto sine=std::filesystem::path(argv[1]),output=std::filesystem::path(argv[2]);std::filesystem::create_directories(output);
+    checkSmfAudio(sine,output);
     const MidiControlAddress a{101,0},b{101,1},other{102,0};
     {Sf2Instrument s(sine,48000);check(s.noteOnWithMidi(1,431,.8,a) && s.noteOnWithMidi(2,445,.8,b),"Note allocation failed");cc(s,a,7,0);auto out=audio(s);check(tone(out,445)>.005 && tone(out,431)<tone(out,445)*.03,"CC crossed original MIDI channels");cc(s,b,11,0);const auto silent=rms(audio(s),12000,24000);std::cout<<"Expression-zero RMS "<<silent<<" normal "<<rms(out,12000,24000)<<'\n';check(silent<rms(out,12000,24000)*std::pow(10.,-85./20),"Expression attenuation less than 85 dB");cc(s,b,121,0);pitch(audio(s),445);}
     {Sf2Instrument s(sine,48000);cc(s,a,10,0);check(s.noteOnWithMidi(1,431.123456,.8,a),"Pan note failed");auto out=audio(s);check(rms(out,12000,24000,0)>100*rms(out,12000,24000,1),"Pan left not applied before Note On");cc(s,a,10,127);out=audio(s);check(rms(out,12000,24000,1)>100*rms(out,12000,24000,0),"Pan right not applied to active voice");cc(s,a,10,64);cc(s,a,121,0);pitch(audio(s),431.123456);}

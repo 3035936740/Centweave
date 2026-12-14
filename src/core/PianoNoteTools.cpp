@@ -87,6 +87,13 @@ void applyPianoNoteTool(Pattern &pattern,const Document &document,std::string_vi
         if(marker!=pitchMarkers.begin() && std::prev(marker)->scaleGrid)grid=&*std::prev(marker)->scaleGrid;
         return grid;
     };
+    // Very short equaves can fit millions of degrees into the selection.
+    // The roll thins its display grid. Edit the full set by row index.
+    std::map<const PatternPitchGrid *,TuningSnapGrid> customGrids;
+    const auto customGrid=[&](const PatternPitchGrid *grid)->const TuningSnapGrid * {
+        if ((grid?grid->scale:document.tuning).equalPeriod.empty())return nullptr;
+        return &customGrids.try_emplace(grid,document,grid).first->second;
+    };
     std::mt19937 random(unsigned(std::max(0,s.seed)));
     std::uniform_real_distribution<double> unit(0.,1.);
     const auto signedRandom=[&]{return unit(random)*2.-1.;};
@@ -256,6 +263,14 @@ void applyPianoNoteTool(Pattern &pattern,const Document &document,std::string_vi
             auto target=std::clamp(hz(note)*ratio,lower,upper);
             if(s.snap){
                 const auto grid=noteGrid(note.start.value());
+                if(const auto *rows=customGrid(grid)){
+                    auto row=rows->rowIndex(target);
+                    const auto nearest=rows->rowFrequency(row);
+                    if(s.snap==2 && nearest<target*(1.-1e-12))++row;
+                    if(s.snap==3 && nearest>target*(1.+1e-12))--row;
+                    retune(note,rows->rowFrequency(row),reference);
+                    continue;
+                }
                 const auto [it,inserted]=grids.try_emplace(grid);
                 if(inserted)it->second=tuningGrid(document,lower,upper,grid);
                 const auto &pitches=it->second;
@@ -309,6 +324,13 @@ void applyPianoNoteTool(Pattern &pattern,const Document &document,std::string_vi
         const auto randomPitch=[&](double at){
             if(s.quantizePitch){
                 const auto grid=noteGrid(at);
+                if(const auto *rows=customGrid(grid)){
+                    int firstRow=rows->rowIndex(lowest),lastRow=rows->rowIndex(highest);
+                    if(rows->rowFrequency(firstRow)<lowest*(1.-1e-12))++firstRow;
+                    if(rows->rowFrequency(lastRow)>highest*(1.+1e-12))--lastRow;
+                    if(firstRow>lastRow)throw std::runtime_error("The selected range contains no pitches in the active tuning.");
+                    return rows->rowFrequency(std::uniform_int_distribution<int>(firstRow,lastRow)(random));
+                }
                 const auto [it,inserted]=grids.try_emplace(grid);
                 if(inserted)it->second=tuningGrid(document,lowest,highest,grid);
                 const auto &pitches=it->second;

@@ -47,6 +47,19 @@ struct Sf2ExpressionTestAccess {
         return {true,bound,row.active && !bound,found->releasing && found->noteOffSent,layers.value_or(0),volume};
     }
 
+    // A released voice can still be audible, but the public note setters
+    // intentionally address only held notes. Drive the reference tail directly.
+    static bool writeReleased(IInstrument &instrument,std::uint64_t id,unsigned type,int value){
+        auto &source=dynamic_cast<Sf2Instrument &>(instrument);
+        for(std::size_t i=0;i<source.slots_.size();++i){
+            const auto &slot=source.slots_[i];
+            if(slot.id==id && slot.noteOffSent && source.physicalNoteLayers(id,slot.age).value_or(0))
+                return (type==1?fluid_synth_channel_pressure(source.synth_,int(i),value)
+                               :fluid_synth_cc(source.synth_,int(i),74,value))==FLUID_OK;
+        }
+        return false;
+    }
+
     static std::array<unsigned,2> read(IInstrument &instrument,std::uint64_t id,std::uint64_t instance=0){
         auto &source=dynamic_cast<Sf2Instrument &>(instrument);std::size_t slot=source.slots_.size();
         for(std::size_t i=0;i<source.slots_.size();++i)if(source.slots_[i].id==id && (!instance || source.slots_[i].age==instance) && (slot==source.slots_.size() || source.slots_[i].age>source.slots_[slot].age))slot=i;

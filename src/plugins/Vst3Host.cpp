@@ -5,6 +5,8 @@
 #include "plugins/NativeEditor.h"
 #include "platform/Process.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginPitchAdjustment.h"
+#include "plugins/SharedPitchParts.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/Vst3StatePolicy.h"
 #include "plugins/Vst3ProcessingPolicy.h"
@@ -468,7 +470,12 @@ public:
     }
 };
 } // namespace
-class Vst3Instrument final : public IInstrument {
+class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
+    SharedPitchParts<Vst3Instrument> parts_;
+    bool sharedWheel_=false;
+    ParamID singleWheel_=kNoParamId;
+    double wheelRange_=2;
+    std::optional<double> pendingBend_;
     int32 processMode_ = kRealtime;
     std::atomic<bool> restart_{false}, stateDirty_{false};
     std::atomic<std::uint32_t> preparedLatency_{0};
@@ -611,7 +618,7 @@ class Vst3Instrument final : public IInstrument {
     unsigned eventChannels_=0;
     bool explicitModeRelease_=false,sixSines121_=false;
     bool noteExpressionSynthUnreportedTail_=false;
-    bool magical8bit110_=false,rasterToneMemberPitch_=false,rasterToneOldPitch_=false;
+    bool magical8bit110_=false,rasterToneMemberPitch_=false,rasterToneOldPitch_=false,pianoteq9_=false;
     struct PitchWheelMember {
         ParamID bend=kNoParamId;
         unsigned value=8192;
@@ -637,7 +644,13 @@ class Vst3Instrument final : public IInstrument {
     std::array<bool,16> pitchDamper_{},pitchSostenuto_{};
     std::array<std::uint64_t,16> pitchSostenutoCapture_{};
     std::uint32_t explicitPitchChannels_=0;
-    bool mappedNotePitch() const noexcept {return magical8bit110_ || rasterToneMemberPitch_;}
+    void rememberPitchController(unsigned channel,unsigned cc) noexcept {
+        // Pedals already have transient ownership below. Other controller
+        // values can persist after Note Off and must keep their channel.
+        if(mappedNotePitch() && channel && cc!=64 && cc!=66 && cc!=121)
+            explicitPitchChannels_|=1u<<channel;
+    }
+    bool mappedNotePitch() const noexcept {return magical8bit110_ || rasterToneMemberPitch_ || pianoteq9_ || pitchAdjustment_.mappedVst3;}
     bool foreignPitchMember(unsigned channel) const noexcept {
         return mappedNotePitch() && (pitchMembers_[channel].tailUntil>pitchWheelClock_ ||
             std::ranges::any_of(voices_,[channel](const auto &voice){
@@ -658,22 +671,44 @@ class Vst3Instrument final : public IInstrument {
         for(char c:text)id=id*31+unsigned(c);
         return id&0x7fffffffu;
     }
-    std::optional<unsigned> pitchWheelMember(double semitones) {
-        const auto range=rasterToneMemberPitch_?2u:magicalBendSemitones_.load(std::memory_order_relaxed);
-        if(!mappedNotePitch() || !range || std::abs(semitones)>range || !midiMappingValid())return {};
+    std::optional<unsigned> mappedWheel(double semitones) const {
+        semitones=pitchAdjustment_.offset(semitones);
+        const auto range=(rasterToneMemberPitch_ || pianoteq9_ || pitchAdjustment_.mappedVst3)?
+            2u:magicalBendSemitones_.load(std::memory_order_relaxed);
+        if(!mappedNotePitch() || !range || !std::isfinite(semitones) ||
+           std::abs(semitones)>range+1e-9 || !midiMappingValid())return {};
         // JUCE's MIDI wrapper converts normalized values back to 14-bit MIDI.
-        const auto bend=unsigned(std::clamp(std::lround(8192+8192*semitones/range),0l,16383l));
+        return unsigned(std::clamp(std::lround(8192+8192*semitones/range),0l,16383l));
+    }
+    bool sendMemberWheel(PitchWheelMember &member,unsigned bend) {
+        const MidiParameterValue parameter{member.bend,double(bend)/16383};
+        if(member.bend==kNoParamId || !enqueueMidiParameters({&parameter,1}))return false;
+        member.value=bend;
+        return true;
+    }
+    std::optional<unsigned> pitchWheelMember(double semitones,unsigned sourceChannel) {
+        const auto wheel=mappedWheel(semitones);
+        if(!wheel)return {};
+        const auto bend=*wheel;
+        std::optional<unsigned> matchingTail;
         for(unsigned channel=unsigned(pitchMembers_.size()-1);channel>0;--channel){
             auto &member=pitchMembers_[channel];
-            if(member.bend==kNoParamId || (explicitPitchChannels_&(1u<<channel)) ||
+            if(channel==sourceChannel || member.bend==kNoParamId || (explicitPitchChannels_&(1u<<channel)) ||
+               pitchDamper_[channel] || pitchSostenuto_[channel] ||
                (member.tailUntil>pitchWheelClock_ && member.value!=bend) ||
-               std::ranges::any_of(voices_,[channel](const auto &voice){return voice.id && voice.channel==int(channel);}))
+               std::ranges::any_of(voices_,[channel](const auto &voice){
+                   return voice.id && (voice.channel==int(channel) || voice.owner.channel==channel);
+               }))
                 continue;
-            const MidiParameterValue parameter{member.bend,double(bend)/16383};
-            if(!enqueueMidiParameters({&parameter,1}))return {};
-            member.value=bend;
+            // Prefer an idle wheel so a later change cannot bend an old tail.
+            if(member.tailUntil>pitchWheelClock_){
+                if(!matchingTail)matchingTail=channel;
+                continue;
+            }
+            if(!sendMemberWheel(member,bend))return {};
             return channel;
         }
+        if(matchingTail && sendMemberWheel(pitchMembers_[*matchingTail],bend))return matchingTail;
         return {};
     }
     void rememberMappedRelease(const Voice &voice) noexcept {
@@ -1070,13 +1105,23 @@ class Vst3Instrument final : public IInstrument {
             ids->erase(std::unique(ids->begin(),ids->end()),ids->end());
         }
         midiMappedIds_.swap(mappedIds);midiOrderedIds_.swap(orderedIds);
-        if(rasterToneMemberPitch_ || magicalBendRange_!=kNoParamId){
+        if(sharedWheel_){
+            const auto wheel=pitchBendAssignments()[0];
+            singleWheel_=wheel && std::binary_search(writable.begin(),writable.end(),*wheel) &&
+                std::binary_search(writable.begin(),writable.end(),3u)?*wheel:kNoParamId;
+            const double range=controller_->getParamNormalized(3);
+            if(range>=0 && range<=1)wheelRange_=std::round(range*12);
+        }
+        if(rasterToneMemberPitch_ || pianoteq9_ || magicalBendRange_!=kNoParamId || pitchAdjustment_.mappedVst3){
             auto assignments=pitchBendAssignments();
             for(unsigned channel=1;channel<assignments.size();++channel)
                 if(const auto id=assignments[channel];id && std::ranges::count(assignments,id)==1 &&
                    std::binary_search(writable.begin(),writable.end(),*id) &&
                    !std::binary_search(midiMappedIds_.begin(),midiMappedIds_.end(),*id))
                     pitchMembers_[channel].bend=*id;
+            if(pitchAdjustment_.mappedVst3 && (sharedWheel_ || magical8bit110_ || rasterToneMemberPitch_ ||
+                pianoteq9_ || std::ranges::none_of(pitchMembers_,[](const auto &m){return m.bend!=kNoParamId;})))
+                throw std::runtime_error("No independent VST3 pitch wheel mapping available");
         }
     }
     void cleanup() {
@@ -1186,10 +1231,16 @@ class Vst3Instrument final : public IInstrument {
                     dexed101_=vst3IsDexed101(detail.cid,bounded(detail.name),bounded(detail.vendor),bounded(detail.version));
                     sixSines121_=vst3IsSixSines121(detail.cid,bounded(detail.name),bounded(detail.vendor),bounded(detail.version));
                     const auto name=bounded(detail.name),version=bounded(detail.version),vendor=bounded(detail.vendor);
+                    // This wrapper ignores NoteOn tuning and maps one wheel
+                    // for the whole instrument. Verify the mapping after scan.
+                    sharedWheel_=name=="FAMISYNTH-II" && vendor=="mu-station" && version=="1.0.0.0";
                     const FUID magicalDspId(0xABCDEF01,0x9182FAEB,0x596D636B,0x73796E6A);
                     magical8bit110_=FUID::fromTUID(detail.cid)==magicalDspId &&
                         (name=="Magical8bitPlug2" || name=="Magical 8bit Plug 2") &&
                         (vendor=="YMCK" || vendor=="Ymck") && (version=="1.1.0" || version=="1.1.0.0");
+                    // Pianoteq 9 ignores NoteOn::tuning but exposes a separate
+                    // MIDI pitch wheel per channel (default range +/-2 semitones).
+                    pianoteq9_=name=="Pianoteq 9" && vendor=="Modartt";
                     const bool rasterTone=name=="RasterTone" && vendor=="RasterTone Private Project";
                     rasterToneMemberPitch_=rasterTone && (version=="0.1.23" || version=="0.1.23.0");
                     rasterToneOldPitch_=rasterTone && (version=="0.1.22" || version=="0.1.22.0");
@@ -1331,6 +1382,10 @@ class Vst3Instrument final : public IInstrument {
             throw;
         }
     }
+    void preparePitchParts(const std::filesystem::path &path,double rate,int index) {
+        if(singleWheel_!=kNoParamId && outputs_.size()==1 && inputs_.empty())
+            parts_.prepare([&]{return std::make_unique<Vst3Instrument>(path,rate,index);});
+    }
     ~Vst3Instrument() override {
         cleanup();
     }
@@ -1366,6 +1421,10 @@ class Vst3Instrument final : public IInstrument {
     }
     bool noteOnWithMidi(std::uint64_t id,double hz,double velocity,MidiControlAddress address) override {
         if(!midiControls_.available(address) || !noteOnMidiChannel(id,hz,velocity,address.channel))return false;
+        if(auto *part=parts_.owner(id)){
+            for(auto &voice:part->voices_)if(voice.id==id){voice.owner=address;break;}
+            return true;
+        }
         for(auto &voice:voices_)if(voice.id==id){voice.owner=address;break;}return true;
     }
     bool noteOn(std::uint64_t id,double hz,double velocity) override {return noteOnMidiChannel(id,hz,velocity,0);}
@@ -1385,17 +1444,29 @@ class Vst3Instrument final : public IInstrument {
         if(nearest<0 || nearest>127)
             return false;
         const int key=int(nearest);
-        const auto cents = float((midi - key) * 100);
-        const auto tuning = .5 + (midi - key) / 240;
+        if(!parts_.empty()){
+            if(parts_.owner(id))return false;
+            // The first block can latch only the last simultaneous attack.
+            // Keep a separate part for additional attacks as well as bends.
+            if(std::abs(midi-key)>1e-9 ||
+               std::ranges::any_of(voices_,[](const Voice &v){return v.id!=0;}))
+                if(auto *part=parts_.available())return part->noteOnMidiChannel(id,hz,velocity,channel);
+        }
+        const double offset=pitchAdjustment_.offset(midi-key);
+        const auto cents = float(offset * 100);
+        const auto tuning = .5 + offset / 240;
         const auto &route = noteExpressions_[channel].tuning;
-        const bool expressionOnset = tuning != .5 && noteExpressionMappingValid() &&
+        const bool expressionOnset = !pitchAdjustment_.mappedVst3 && tuning != .5 && noteExpressionMappingValid() &&
             route.type == kTuningTypeID && tuning >= route.minimum && tuning <= route.maximum;
         if(events_.available() < (expressionOnset ? 2u : 1u))return false;
 
-        if(mappedNotePitch() && channel)explicitPitchChannels_|=1u<<channel;
+        // Only explicit controller state outlives a note. Exclude its source
+        // for this allocation without permanently consuming a wheel channel.
         const bool bentOrigin=mappedNotePitch() && pitchMembers_[channel].value!=8192;
-        auto member=!expressionOnset && (rasterToneMemberPitch_ || !channel) && std::abs(midi-key)>1e-9?
-            pitchWheelMember(midi-key):std::optional<unsigned>{};
+        // A centered attack can bend later. Reserve the wheel before Note On:
+        // moving a sounding note to another channel would retrigger it.
+        auto member=mappedNotePitch() && !expressionOnset?
+            pitchWheelMember(midi-key,channel):std::optional<unsigned>{};
         unsigned fallback=channel;
         if(!member && bentOrigin){
             auto &origin=pitchMembers_[channel];
@@ -1404,7 +1475,7 @@ class Vst3Instrument final : public IInstrument {
             const MidiParameterValue center{origin.bend,8192./16383};
             if(free && origin.bend!=kNoParamId && enqueueMidiParameters({&center,1}))origin.value=8192;
             else{
-                member=pitchWheelMember(0);
+                member=pitchWheelMember(0,channel);
                 fallback=0;
             }
         }
@@ -1417,7 +1488,8 @@ class Vst3Instrument final : public IInstrument {
         e.flags = Event::kIsLive;
         e.noteOn.channel = int16(output);
         e.noteOn.pitch = int16(key);
-        e.noteOn.tuning = expressionOnset || member?0:cents;
+        if(singleWheel_!=kNoParamId)pendingBend_=parts_.empty()?midi-key:0.;
+        e.noteOn.tuning = expressionOnset || member || singleWheel_!=kNoParamId?0:cents;
         e.noteOn.velocity = float(velocity);
         e.noteOn.noteId = voice.noteId;
         const auto onset = events_.count;
@@ -1434,6 +1506,7 @@ class Vst3Instrument final : public IInstrument {
         *it=voice;++nextId_;return true;
     }
     void noteOff(std::uint64_t id) override {
+        if(auto *part=parts_.owner(id))return part->noteOff(id);
         if(!id)return;
         for (auto &v : voices_)
             if (v.id == id) {
@@ -1451,8 +1524,11 @@ class Vst3Instrument final : public IInstrument {
                 else processingError_.store(true);
             }
     }
-    bool isNoteHeld(std::uint64_t id) const override{return id && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id && !v.released;});}
-    bool supportsLivePitch() const override{return expression_;}
+    bool isNoteHeld(std::uint64_t id) const override{return parts_.owner(id) || id && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id && !v.released;});}
+    bool supportsLivePitch() const override {
+        return expression_ || singleWheel_!=kNoParamId || (mappedNotePitch() && midiMappingValid() &&
+            std::ranges::any_of(pitchMembers_,[](const auto &member){return member.bend!=kNoParamId;}));
+    }
     bool supportsPressure() const override { return pressure_; }
     bool supportsBrightness() const override { return brightness_; }
     bool supportsNotePan() const override {return notePan_ && noteExpressionMappingValid();}
@@ -1478,13 +1554,35 @@ class Vst3Instrument final : public IInstrument {
         return true;
     }
     void setPitch(std::uint64_t id, double hz) override {
+        if(auto *part=parts_.owner(id))return part->setPitch(id,hz);
+        if(mappedNotePitch() && id && hz>0 && std::isfinite(hz)){
+            for(const auto &voice:voices_)if(voice.id==id && voice.mappedPitch){
+                auto &member=pitchMembers_[voice.channel];
+                const auto wheel=mappedWheel(69+12*std::log2(hz/440)-voice.key);
+                // A release tail or a later explicit MIDI channel can share
+                // this wheel. Do not retune another voice as a side effect.
+                if(!wheel || member.value==*wheel || voice.released || member.tailUntil>pitchWheelClock_ ||
+                   std::ranges::any_of(voices_,[&](const auto &other){
+                       return other.id && other.id!=id && other.channel==voice.channel;
+                   }))return;
+                if(!sendMemberWheel(member,*wheel))processingError_.store(true);
+                return;
+            }
+        }
+        if(singleWheel_!=kNoParamId && id && hz>0 && std::isfinite(hz)){
+            if(!parts_.empty() && std::ranges::count_if(voices_,[](const Voice &v){return v.id!=0;})>1)return;
+            for(const auto &voice:voices_)if(voice.id==id){
+                pendingBend_=69+12*std::log2(hz/440)-voice.key;
+                return;
+            }
+        }
         if (!id || !expression_ || hz <= 0 || !std::isfinite(hz) || !noteExpressionMappingValid())
             return;
         for (auto &v : voices_)
             if (v.id == id) {
                 const auto &route = noteExpressions_[v.channel].tuning;
                 if(route.type != kTuningTypeID || route.onsetOnly)return;
-                const auto semitones = 69 + 12 * std::log2(hz / 440) - v.key - v.noteOnSemitones;
+                const auto semitones = pitchAdjustment_.offset(69 + 12 * std::log2(hz / 440) - v.key) - v.noteOnSemitones;
                 Event e{};
                 e.type = Event::kNoteExpressionValueEvent;
                 e.noteExpressionValue = {kTuningTypeID, v.noteId,
@@ -1493,9 +1591,12 @@ class Vst3Instrument final : public IInstrument {
             }
     }
     void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override {
+        for(auto &part:parts_)part->releaseAllNotes(throughId);
         for (const auto &voice : voices_) if (voice.id && voice.id<=throughId) noteOff(voice.id);
     }
     void silence() override {
+        parts_.silence();
+        pendingBend_.reset();
         lastPlaybackOutputEnd_.store(UINT64_MAX,std::memory_order_release);
         renderedOutputFrames_=0;
         // Match native CLAP and the isolated proxy: cancel pending performance,
@@ -1526,11 +1627,13 @@ class Vst3Instrument final : public IInstrument {
         position_ = 0;
     }
     void stopProcessing() override {
+        for(auto &part:parts_)part->stopProcessing();
         if(!processing_)return;
         if(!vst3ProcessingNotificationAccepted(processor_->setProcessing(false))){processingError_.store(true);return;}
         processing_=false;
     }
     void setOfflineRender(bool offline) override {
+        for(auto &part:parts_)part->setOfflineRender(offline);
         const int32 mode = offline ? kOffline : kRealtime;
         if (mode == processMode_) return;
         ActivationScope activationScope(activating_);
@@ -1598,7 +1701,7 @@ class Vst3Instrument final : public IInstrument {
         if(midiControls_.change(address,cc,value,[&](auto values){
             return foreignPitchMember(address.channel) || enqueueMidiParameters(values);
         })){
-            if(mappedNotePitch() && address.channel)explicitPitchChannels_|=1u<<address.channel;
+            rememberPitchController(address.channel,cc);
             updatePitchMemberPedal(address.channel,cc,value);
             return true;
         }
@@ -1711,7 +1814,7 @@ class Vst3Instrument final : public IInstrument {
         // resurrect a voice after the processor applies the sound-off parameter.
         forgetSoundOffVoices(killed,explicitRelease);
         if(mappedNotePitch())for(const auto &message:messages){
-            if(message.channel)explicitPitchChannels_|=1u<<message.channel;
+            rememberPitchController(message.channel,message.controller);
             updatePitchMemberPedal(message.channel,message.controller,message.value);
             if(message.controller==120 || message.controller>=123){
                 if(message.controller==120)updatePitchMemberPedal(message.channel,121,0);
@@ -1790,8 +1893,13 @@ class Vst3Instrument final : public IInstrument {
         for(int32 i=0;i<input.count;++i){
             const auto &submitted=input.values[i];
             if(!submitted.pointCount)continue;
-            if(mappedNotePitch() && !submitted.authoredSerial && std::ranges::any_of(pitchMembers_,
-                [&](const auto &member){return member.bend==submitted.id;}))continue;
+            // Note bends belong to the performance. Publishing the last wheel to
+            // the controller would also seed the next export with that bend.
+            if(!submitted.authoredSerial){
+                if(singleWheel_!=kNoParamId && submitted.id==singleWheel_)continue;
+                if(mappedNotePitch() && std::ranges::any_of(pitchMembers_,
+                    [&](const auto &member){return member.bend==submitted.id;}))continue;
+            }
             published|=feedback_.publish(submitted.id,submitted.value,submitted.authoredSerial);
             // Associate feedback only with a live edit submitted in this call.
             // Performance CC and automation have no authored serial.
@@ -1871,6 +1979,7 @@ class Vst3Instrument final : public IInstrument {
         return pending.drained;
     }
     void mainThreadTick() override {
+        for(auto &part:parts_)part->mainThreadTick();
         frame_.pumpScale();
         syncParameterFeedback();
         if(portNamesPending_.exchange(false,std::memory_order_acq_rel) &&
@@ -2045,16 +2154,19 @@ public:
         return preparedLatency_.load(std::memory_order_acquire);
     }
     std::size_t logicalVoices() const override {
-        return std::count_if(voices_.begin(), voices_.end(), [](auto &v) { return v.id != 0; });
+        return parts_.held()+std::count_if(voices_.begin(), voices_.end(), [](auto &v) { return v.id != 0; });
     }
     const char *pitchSupport() const override {
+        if(!parts_.empty())return "Shared tuning with four independent pitch parts";
         if(rasterToneOldPitch_)return rasterToneLegacyPitchStatus;
+        if(mappedNotePitch() && supportsLivePitch())return "VST3 pitch bend per MIDI channel";
         return expression_
                    ? "VST3 per-note tuning expression (plugin response requires verification)"
                    : "VST3 initial note tuning only; plugin accuracy unverified, glide unsupported";
     }
     void setTransport(double bpm, double beat, int n, int d, bool playing, bool loop, double a,
                       double b) override {
+        for(auto &part:parts_)part->setTransport(bpm,beat,n,d,playing,loop,a,b);
         bpm_ = bpm;
         beat_ = beat;
         numerator_ = n;
@@ -2174,6 +2286,28 @@ public:
             else processingError_.store(true);
         }
         automationParameters_.count=0;
+        if(singleWheel_!=kNoParamId){
+            // Resolve the wheel after this block's parameter changes. The
+            // instrument maps its Bend Range control to 0..12 semitones.
+            for(int32 i=0;i<parameters_.count;++i){
+                const auto &q=parameters_.values[i];
+                if(!q.pointCount)continue;
+                const double value=q.points[q.pointCount-1].value;
+                if(q.id==3)wheelRange_=std::round(value*12);
+                if(q.authoredSerial || q.id==singleWheel_)continue;
+                const MidiParameterValue change{q.id,value};
+                for(auto &part:parts_)if(!part->enqueueMidiParameters({&change,1}))processingError_.store(true);
+            }
+            for(auto &part:parts_)if(orderedMidiCount_ &&
+                !part->enqueueMidiParameters({orderedMidiParameters_.data(),orderedMidiCount_}))processingError_.store(true);
+            if(pendingBend_){
+                const double wheel=wheelRange_>0?std::clamp(.5+.5*pitchAdjustment_.offset(*pendingBend_)/wheelRange_,0.,1.):.5;
+                int32 index=0,point=0;
+                auto *queue=parameters_.addParameterData(singleWheel_,index);
+                if(!queue || queue->addPoint(0,wheel,point)!=kResultOk)processingError_.store(true);
+                pendingBend_.reset();
+            }
+        }
         outputParameters_.count = 0;outputParameters_.maximumOffset=frames-1;
         outputEvents_.count = 0;
         ProcessContext context{};
@@ -2278,6 +2412,8 @@ public:
                 }) - events_.values.begin());
         }
         if (processor_->process(data) == kResultOk) {
+            if(!parts_.empty() && !parts_.mix(outputs_[0].channelBuffers32,outputs_[0].numChannels,frames))
+                processingError_.store(true);
             if(mappedNotePitch())pitchWheelClock_+=unsigned(frames);
             firstUnsubmittedNoteId_=nextId_;
             if(dexed101_)dexedDspPhase_=(dexedDspPhase_+unsigned(frames))%64;
@@ -2374,18 +2510,24 @@ public:
         if (next == read_.load(std::memory_order_acquire)) return {};
         auto edit=std::find_if(projectEdits_.begin(),projectEdits_.begin()+projectEditCount_,[&](const auto &entry){return entry.id==id;});
         if(edit==projectEdits_.begin()+projectEditCount_ && projectEditCount_==projectEdits_.size())return {};
+        const auto previous=controller_->getParamNormalized(id);
         if(controller_->setParamNormalized(id,value)!=kResultOk) return {};
         if(edit==projectEdits_.begin()+projectEditCount_)++projectEditCount_;
         // Some controllers quantize even normalized values. Record the value
         // they accepted before render feedback can move the same parameter.
         const auto accepted=controller_->getParamNormalized(id);
-        *edit={id,std::isfinite(accepted) && accepted>=0 && accepted<=1?accepted:value,++nextProjectEditSerial_};
+        // A continuous parameter can still report its old value until the
+        // processor consumes the change. Keep the submitted value in that
+        // case; an explicit processor reply still wins in settleProjectEdits.
+        const bool unchanged=info.stepCount==0 && accepted==previous && value!=previous;
+        *edit={id,!unchanged && std::isfinite(accepted) && accepted>=0 && accepted<=1?accepted:value,++nextProjectEditSerial_};
         changes_[write] = {id,value,edit->serial};
         shadowEditRevision_.fetch_add(1,std::memory_order_release);
         write_.store(next, std::memory_order_release);
         stateDirty_.store(true);
         const auto result=edit->value;
         if(magical8bit110_)cacheMagicalParameter(id,result);
+        for(auto &part:parts_)if(!part->applyProjectParameter(id,value))processingError_.store(true);
         if(currentThreadId()==metadataThread_){
             if(auto *route=restartEditRoute_.load(std::memory_order_acquire)){
                 try{
@@ -2449,6 +2591,8 @@ public:
             if (!queue || queue->addPoint(0,changes_[cursor].value,point)!=kResultOk)
                 throw std::runtime_error("VST3 pending parameter batch unavailable");
             changes.values[index].authoredSerial=changes_[cursor].serial;
+            if(singleWheel_!=kNoParamId && changes_[cursor].id==3)
+                wheelRange_=std::round(changes_[cursor].value*12);
         }
         ProcessContext context{};
         context.sampleRate=rate_;context.tempo=bpm_;context.projectTimeMusic=beat_;
@@ -2502,6 +2646,7 @@ public:
     }
     std::vector<std::uint8_t> saveState() override {return saveNativeState(true);}
     void flushRestoredParameterEdits() override {
+        for(auto &part:parts_)part->flushRestoredParameterEdits();
         Vst3PreparationStep flush(&Vst3RestartPreparationTiming::parameterFlushMs);
         settleStateParameters(true);
     }
@@ -2559,6 +2704,11 @@ private:
     }
 public:
     void loadState(const std::vector<std::uint8_t> &bytes) override {
+        for(auto &part:parts_){
+            part->pitchAdjustment_=pitchAdjustment_;
+            part->loadState(bytes);
+        }
+        pendingBend_.reset();
         Vst3PreparationStep state(&Vst3RestartPreparationTiming::stateMs);
         stateRestoreFault_=true;
         midiMappingRevision_.fetch_add(1,std::memory_order_release);
@@ -2776,7 +2926,9 @@ bool directVst3ProcessedProjectEdit(const IInstrument &source,std::uint32_t para
     return vst3 && vst3->processedProjectEdit(parameter,serial);
 }
 std::unique_ptr<IInstrument> makeVst3(const std::filesystem::path &path, double sr, int index) {
-    return std::make_unique<Vst3Instrument>(path, sr, index);
+    auto host=std::make_unique<Vst3Instrument>(path,sr,index);
+    host->preparePitchParts(path,sr,index);
+    return host;
 }
 std::array<std::optional<std::uint32_t>,16> vst3PitchBendAssignments(const IInstrument &source) {
     if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))return vst3->pitchBendAssignments();

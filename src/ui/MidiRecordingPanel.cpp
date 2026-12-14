@@ -376,8 +376,9 @@ void AppShell::midiRecordingPanel() {
                 f.dim(L("New passes play after recording stops."));
             }
             else f.dim(L("Completed passes join playback at a later loop boundary. Held keys stay live; Keep merges the passes into one part."));
-            if (playbackCompileTicket_)
-                f.dim(L("Preparing playback update..."));
+            // Keep the loop editor under the pointer while background compilation finishes.
+            if (playbackCompileTicket_ || nextRecordingLoopEditor_)
+                f.dim(playbackCompileTicket_ ? L("Preparing playback update...") : " ");
         }
         f.dim(L("Pedals are recorded as note length; latency is not calibrated."));
         recordingLoopRangeControls(f);

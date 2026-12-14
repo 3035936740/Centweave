@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
-#include "ui/TuningBuildControls.h"
+#include "ui/AppShell.h"
+#include "ui/TuningControls.h"
 #include "core/ScaleBuilder.h"
 #include "core/JustScaleGenerator.h"
 #include "core/TuningRatio.h"
@@ -14,12 +15,12 @@
 namespace cw {
 namespace {
 bool regularFields(Form &form,std::vector<std::string> &values,
-                   std::span<const ScaleBuilderField> fields,Language language) {
+                   std::span<const ScaleBuilderField> fields,Language language,bool advanced) {
     const auto l=[&](const char *label){return localized(label,language);};
     auto &g=form.gui();
     const auto *preset=regular::findPreset(values[regular::PresetId]);
     bool changed=false;
-    if(form.beginCombo(l(fields[regular::PresetId].label.data()),
+    if(!advanced && form.beginCombo(l(fields[regular::PresetId].label.data()),
                        preset?l(preset->name.data()):l("Unknown regular temperament preset."))) {
         int rank=0;
         for(const auto &choice:regular::presets()) {
@@ -42,16 +43,21 @@ bool regularFields(Form &form,std::vector<std::string> &values,
     const auto field=[&](regular::Field index,std::string_view placeholder={}) {
         if(form.textField(l(fields[index].label.data()),values[index],placeholder))changed=true;
     };
-    char hint[32];
-    std::snprintf(hint,sizeof(hint),"%.6f",defaults.fifthCents);
-    field(regular::Fifth,hint);
-    field(regular::FifthsUp);
-    field(regular::FifthsDown);
-    if(preset->rank==3) {
-        std::snprintf(hint,sizeof(hint),"%.6f",defaults.thirdCents);
-        field(regular::Third,hint);
-        field(regular::ThirdsUp);
-        field(regular::ThirdsDown);
+    if(advanced) {
+        char hint[32];
+        std::snprintf(hint,sizeof(hint),"%.6f",defaults.fifthCents);
+        field(regular::Fifth,hint);
+        if(preset->rank==3) {
+            std::snprintf(hint,sizeof(hint),"%.6f",defaults.thirdCents);
+            field(regular::Third,hint);
+        }
+    } else {
+        field(regular::FifthsUp);
+        field(regular::FifthsDown);
+        if(preset->rank==3) {
+            field(regular::ThirdsUp);
+            field(regular::ThirdsDown);
+        }
     }
     return changed;
 }
@@ -71,7 +77,7 @@ void regularSummary(Form &form,std::span<const std::string> values,Language lang
     form.dim(mapping);
 }
 
-bool justGeneratorFields(Form &form,std::vector<std::string> &v,Language language,double rootHz) {
+bool justGeneratorFields(Form &form,std::vector<std::string> &v,Language language,double rootHz,bool advanced) {
     const auto l=[&](const char *s){return localized(s,language);};
     const auto label=[&](ji::Field field){return l(ji::fields[field].label.data());};
     bool changed=false;
@@ -98,37 +104,39 @@ bool justGeneratorFields(Form &form,std::vector<std::string> &v,Language languag
     for(auto name:jiModes)modes.emplace_back(l(name.data()));
     auto found=std::ranges::find(jiModes,v[ji::Mode]);
     int index=found==jiModes.end()?int(JiMode::Neji):int(found-jiModes.begin());
-    if(form.combo(label(ji::Mode),index,modes)) {
+    if(!advanced && form.combo(label(ji::Mode),index,modes)) {
         v[ji::Mode]=jiModes[index];changed=true;
     }
     const auto mode=JiMode(index);
     const bool grid=mode==JiMode::Neji || mode==JiMode::Detemper || mode==JiMode::Optimized;
-    if(mode!=JiMode::Free)
-        integer(ji::Size,1,grid || mode==JiMode::Ringer?256:mode==JiMode::Harmonics?1000:maxTuningDegrees);
-    if(mode!=JiMode::Harmonics && mode!=JiMode::Fifths && mode!=JiMode::Subgroup) {
-        auto &g=form.gui();
-        const auto row=form.row(22);
-        g.label(row.takeLeft(form.labelWidth()),label(ji::Limit),g.theme().text);
-        const auto area=row.cutLeft(form.labelWidth());
-        bool automatic=v[ji::Limit]=="Auto";
-        if(g.checkbox(l("Auto"),area.takeLeft(72),automatic,form.enabled())) {
-            v[ji::Limit]=automatic?"Auto":"5";changed=true;
-        }
-        if(!automatic) {
-            int limit=int(std::clamp(value(ji::Limit,5),2.,double(maxRatioPresetPrime)));
-            if(g.integer("ji-prime",area.cutLeft(76),limit,2,maxRatioPresetPrime,form.enabled(),{},
-                         {5,nullptr,false,tuningPrimes()})) {
-                v[ji::Limit]=std::to_string(limit);changed=true;
+    if (!advanced) {
+        if(mode!=JiMode::Free)
+            integer(ji::Size,1,grid || mode==JiMode::Ringer?256:mode==JiMode::Harmonics?1000:maxTuningDegrees);
+        if(mode!=JiMode::Harmonics && mode!=JiMode::Fifths && mode!=JiMode::Subgroup) {
+            auto &g=form.gui();
+            const auto row=form.row(22);
+            g.label(row.takeLeft(form.labelWidth()),label(ji::Limit),g.theme().text);
+            const auto area=row.cutLeft(form.labelWidth());
+            bool automatic=v[ji::Limit]=="Auto";
+            if(g.checkbox(l("Auto"),area.takeLeft(72),automatic,form.enabled())) {
+                v[ji::Limit]=automatic?"Auto":"5";changed=true;
+            }
+            if(!automatic) {
+                int limit=int(std::clamp(value(ji::Limit,5),2.,double(maxRatioPresetPrime)));
+                if(g.integer("ji-prime",area.cutLeft(76),limit,2,maxRatioPresetPrime,form.enabled(),{},
+                             {5,nullptr,false,tuningPrimes()})) {
+                    v[ji::Limit]=std::to_string(limit);changed=true;
+                }
             }
         }
+        if(mode==JiMode::Free)field(ji::Ratios);
+        if(mode==JiMode::Subgroup)field(ji::Subgroup);
+        if(mode==JiMode::Fifths)integer(ji::Down,0,int(std::clamp(value(ji::Size,13),1.,double(maxTuningDegrees)))-1);
+        if(mode==JiMode::Harmonics)integer(ji::Partial,1,1000000);
+        return changed;
     }
     char hz[40];std::snprintf(hz,sizeof(hz),"%.4f Hz",rootHz);
     field(ji::Frequency,hz);
-    if(mode!=JiMode::Harmonics && mode!=JiMode::Ringer)field(ji::Period);
-    if(mode==JiMode::Free)field(ji::Ratios);
-    if(mode==JiMode::Subgroup)field(ji::Subgroup);
-    if(mode==JiMode::Fifths)integer(ji::Down,0,int(std::clamp(value(ji::Size,13),1.,double(maxTuningDegrees)))-1);
-    if(mode==JiMode::Harmonics)integer(ji::Partial,1,1000000);
     if(mode==JiMode::Ringer || mode==JiMode::Detemper)field(ji::Val,l("Patent val"));
     if(mode==JiMode::Neji)integer(ji::Denominator,0,1000000);
     const bool fixed=mode==JiMode::Neji && value(ji::Denominator,0)>0;
@@ -170,7 +178,8 @@ void fixedOctaveScaleAbout(gui::Gui &g,Language language) {
         if(g.menuItem(l(name),{},false,true,gui::Icon::Link) && !SDL_OpenURL(url))g.setClipboard(url);
     };
     g.menuLabel(l("About the tuning system"));
-    paragraph("The piano roll repeats a fixed set of degrees using the selected scale period. The default is the octave (2/1). Other periods, such as the tritave (3/1), are supported.");
+    paragraph("The default period is one octave (2/1). Presets and imported scales keep their own periods.");
+    paragraph("To set a custom period, open Preset scales → Build scale → Advanced. If the method supports it, enter a ratio such as 3/1 or a value in cents under Period / Equave.");
     paragraph("In just intonation and other unequal tunings, each degree uses the frequency ratio chosen by the preset. The same note name can have other pitches in different harmonic contexts.");
     paragraph("In 5-limit just intonation, stacking four perfect fifths gives 81/16 (path A). Two octaves and a just major third give 5/1 (path B).");
     paragraph("The paths differ by 81/80, or about 21.506 cents. This interval is the syntonic comma.");
@@ -178,7 +187,15 @@ void fixedOctaveScaleAbout(gui::Gui &g,Language language) {
     paragraph("All presets are available for music creation.");
     g.menuSeparator();
     g.menuLabel(l("Theory references · Xenharmonic Wiki"));
-    link("Period","https://en.xen.wiki/w/Period");
+    gui::Row terms(g.menuRow(gui::menuItemHeight),0);
+    const float width=terms.area.w*.25f;
+    const auto term=[&](const char *name,const char *url) {
+        if(g.button(l(name),terms.next(width),gui::ButtonStyle::Flat) && !SDL_OpenURL(url))g.setClipboard(url);
+    };
+    term("Period","https://en.xen.wiki/w/Period");
+    term("Equave","https://en.xen.wiki/w/Equave");
+    term("Octave","https://en.xen.wiki/w/Octave");
+    term("Equal division","https://en.xen.wiki/w/Equal_division");
     link("Just intonation","https://en.xen.wiki/w/Just_intonation");
     link("Adaptive just intonation","https://en.xen.wiki/w/Adaptive_just_intonation");
     link("Gallery of 12-tone just intonation scales","https://en.xen.wiki/w/Gallery_of_12-tone_just_intonation_scales");
@@ -217,6 +234,9 @@ void tuningAbout(gui::Gui &g,gui::Rect anchor,Language language) {
         paragraph("For 5–72 EDO, Ups and Downs uses the wart's fifth. A bare EDO number selects the patent val. In prime order (2, 3, 5, ...), 17c maps to <17 27 40]. Subtract the first column from the second for the fifth.");
         paragraph("Use 13b or 18b for the narrower fifth in Part V. Each ^ raises the pitch by one EDO step and each v lowers it by one step.");
         link("Wart notation","https://en.xen.wiki/w/Val#Wart_notation");
+        link("Monzo","https://en.xen.wiki/w/Monzo");
+        link("Val","https://en.xen.wiki/w/Val");
+        link("Comma","https://en.xen.wiki/w/Comma");
         link("Ups and Downs","https://en.xen.wiki/w/Ups_and_downs_notation");
         g.endMenu();
     }
@@ -242,6 +262,7 @@ void tuningAbout(gui::Gui &g,gui::Rect anchor,Language language) {
         g.endMenu();
     }
     if(g.beginMenu(l("Regular temperament sources"),true,380)) {
+        link("Regular temperament","https://en.xen.wiki/w/Regular_temperament");
         paragraph("Stack fifths above and below 1/1, or use two generators for Marvel. The scale repeats at 2/1. Septimal meantone and Marvel use 7-limit POTE sizes generated by the temperaments library.");
         link("Scale Workshop scale design","https://github.com/xenharmonic-devs/scale-workshop/wiki/Scale-design");
         link("Temperaments library","https://github.com/xenharmonic-devs/temperaments");
@@ -286,9 +307,38 @@ void fixedOctaveScaleNotice(gui::Gui &g,gui::Rect anchor,Language language) {
     g.endPopup();
 }
 
-std::optional<PatternPitchGrid> tuningBuildControls(Form &form,ScaleBuildDraft &draft,Language language,
-                                                   double rootCents,double referenceHz,
-                                                   std::optional<ScaleBuildSource> *source) {
+namespace {
+bool advancedField(std::string_view name) {
+    return name=="Rotation" || name=="Generator direction" || name=="Structure" || name=="Number of periods" || name=="Degree indices (blank for all)" ||
+        name=="Subdivisions per step" || name=="Reverse intervals (0 or 1)" ||
+        name=="Keep original unison (0 or 1)" || name=="Brightness (generators up)" ||
+        name=="Comma fractions for well temperament (optional)" || name=="Tolerance in cents" ||
+        name=="Output exact harmonics (0 or 1)" || name=="Free alignment result (0 for rooted)" ||
+        name=="Exact L, M, s intervals (optional)";
+}
+void periodSummary(Form &form,const PatternPitchGrid &grid,Language language) {
+    if (!grid.scale.periodic()) {
+        form.valueRow(localized("Pitch count",language),std::to_string(grid.scale.pitchIds.size()));
+        return;
+    }
+    const auto period=scalePeriod(grid.scale);
+    char value[160];
+    if (period.token.find('/')!=std::string::npos)
+        std::snprintf(value,sizeof(value),"%s  =  %.6f ¢",period.token.c_str(),period.cents);
+    else
+        std::snprintf(value,sizeof(value),"%.10g ¢  ≈  %.12g / 1",period.cents,std::exp2(period.cents/1200.));
+    form.valueRow(localized("Repeat interval",language),value);
+    if (grid.scale.mode=="edo") {
+        std::snprintf(value,sizeof(value),"%.6f ¢",period.cents/grid.edo);
+        form.valueRow(localized("Step size",language),value);
+    }
+}
+}
+std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBuildDraft &draft,
+    const PatternPitchGrid &current,ScaleAppearance &appearance,std::optional<ScaleBuildSource> &source,bool forMarker) {
+    const auto language=language_;
+    const auto referenceHz=document_.referenceHz;
+    const auto rootCents=current.scale.rootCents;
     const auto l=[&](const char *label){return localized(label,language);};
     auto &g=form.gui();
     const auto buttonWidth=[&](std::string_view label){
@@ -304,16 +354,36 @@ std::optional<PatternPitchGrid> tuningBuildControls(Form &form,ScaleBuildDraft &
 
     const auto methods=scaleBuilderSpecs();
     const auto &presets=workshopPresets();
+    if (draft.initialize) {
+        const bool restoredMarker=forMarker && (draft.method!=0 || draft.preset!=0);
+        draft={};
+        draft.open=true;
+        if (source || restoredMarker || (current.scale.mode=="edo" &&
+            (!current.scale.equalPeriod.empty() || (forMarker && current.edo!=12))))
+            restoreScaleBuildControls(draft,current,source);
+        if (source && !source->method.empty() && draft.inputs.empty()) draft.useCurrent=true;
+        if (!source && (hasScaleAppearance(appearance) || !current.scale.periodic()) && !draft.method)draft.useCurrent=true;
+        if (draft.method==0 && source && !source->preset.empty() && current.scale.periodic())
+            draft.fixedPeriod=scalePeriod(current.scale).token;
+    }
+    const gui::Gui::Scope builderScope(g,"scale-builder");
     std::vector<std::string> choices{l("Load preset scale")};
-    for(const auto &method:methods)choices.emplace_back(l(std::string(method.name).c_str()));
+    for(const auto &method:methods)choices.emplace_back(l(method.name.data()));
+    bool needsBuild=false;
     if(form.combo(l("Scale source"),draft.method,choices)){
+        draft.useCurrent=false;
         draft.inputs.clear();
+        draft.intervalProbe.clear();
+        draft.fixedPeriod.clear();
         draft.preview.reset();
         draft.error.clear();
+        draft.advanced=false;
     }
-    bool needsBuild=false;
-    if(draft.method==0){
-        if(form.beginCombo(l("Scale preset"),presets[draft.preset].title,335)){
+    const auto *method=draft.method>0?&methods[draft.method-1]:nullptr;
+    const bool just=method && method->name=="Custom JI generator";
+    const bool regular=method && method->name=="Regular temperament";
+    if(draft.method==0) {
+        if(form.beginCombo(l("Scale preset"),draft.useCurrent?l("Current Centweave tuning"):presets[draft.preset].title,335)){
             std::string_view group;
             for(std::size_t i=0;i<presets.size();++i){
                 const auto &preset=presets[i];
@@ -322,55 +392,204 @@ std::optional<PatternPitchGrid> tuningBuildControls(Form &form,ScaleBuildDraft &
                     g.menuLabel(l(std::string(group).c_str()));
                 }
                 const gui::Gui::Scope scope(g,std::uint64_t(i));
-                if(form.option(preset.title,i==draft.preset))draft.preset=i;
+                if(form.option(preset.title,!draft.useCurrent && i==draft.preset)) {
+                    draft.preset=i;
+                    draft.useCurrent=false;
+                    draft.preview.reset();draft.error.clear();
+                    draft.fixedPeriod.clear();
+                    needsBuild=true;
+                }
             }
             form.endCombo();
         }
         const auto &preset=presets[draft.preset];
-        if(!preset.description.empty())form.dim(preset.description);
-    } else {
-        const auto &method=methods[std::size_t(draft.method-1)];
-        if(draft.inputs.empty()){
-            for(const auto &field:method.fields)draft.inputs.emplace_back(field.initial);
+        if(!draft.useCurrent && !preset.description.empty())form.dim(preset.description);
+    }
+    if (method && draft.inputs.empty()) {
+        for(const auto &field:method->fields)draft.inputs.emplace_back(field.initial);
+        needsBuild=true;
+    }
+    // Keep the original field order on disk, independent of the order on screen.
+    std::optional<std::size_t> periodIndex;
+    bool integerEquave=false;
+    if(method) for(std::size_t i=0;i<method->fields.size();++i) {
+        const auto label=method->fields[i].label;
+        if(label=="Period" || label=="Equave" || label=="Integer equave") {
+            periodIndex=i;
+            integerEquave=label=="Integer equave";
+        }
+    }
+    const auto choice=[&](const char *label,std::string &value,std::initializer_list<const char *> options) {
+        std::vector<std::string> names;
+        int selected=0;
+        for (auto option:options) {
+            if (value==option) selected=int(names.size());
+            names.emplace_back(l(option));
+        }
+        if (form.combo(l(label),selected,names)) {
+            value=options.begin()[selected];
             needsBuild=true;
         }
-        if(method.name=="Custom JI generator"){
-            if(justGeneratorFields(form,draft.inputs,language,referenceHz*std::exp2(rootCents/1200.)))needsBuild=true;
-        }else if(method.name=="Regular temperament") {
-            if(regularFields(form,draft.inputs,method.fields,language))needsBuild=true;
-        }else for(std::size_t i=0;i<method.fields.size();++i){
-            const gui::Gui::Scope scope(g,std::uint64_t(i));
-            if(form.textField(l(std::string(method.fields[i].label).c_str()),draft.inputs[i]))
+    };
+    const auto fields=[&](bool advanced) {
+        if(!method)return;
+        if(just) {
+            if(justGeneratorFields(form,draft.inputs,language,referenceHz*std::exp2(rootCents/1200.),advanced))
                 needsBuild=true;
+        } else if(regular) {
+            if(regularFields(form,draft.inputs,method->fields,language,advanced))needsBuild=true;
+        } else for(std::size_t i=0;i<method->fields.size();++i) {
+            const auto name=method->fields[i].label;
+            if(periodIndex==i || name=="Structure" || advancedField(name)!=advanced)continue;
+            if(name=="Generator direction") {
+                choice(name.data(),draft.inputs[i],{"ascending","descending"});
+                continue;
+            }
+            const gui::Gui::Scope scope(g,std::uint64_t(i));
+            if(form.textField(l(name.data()),draft.inputs[i])) needsBuild=true;
         }
-        if(!draft.preview && draft.error.empty())needsBuild=true;
-        if(needsBuild && method.name=="Custom JI generator" && g.down()) {
+    };
+    fields(false);
+    if(just && (draft.inputs[ji::Mode]==jiModes[int(JiMode::Ringer)] ||
+                draft.inputs[ji::Mode]==jiModes[int(JiMode::Harmonics)])) periodIndex.reset();
+    if(method && method->name=="Strict Variety 3" && !draft.inputs.back().empty())periodIndex.reset();
+    bool analyze=false;
+    if(form.selectable(l("Advanced"),false,draft.advanced?gui::Icon::ChevronDown:gui::Icon::ChevronRight)) {
+        draft.advanced=!draft.advanced;
+        analyze=draft.advanced;
+        g.requestRedraw();
+    }
+    if(draft.advanced) {
+        if (!method && form.checkbox(l("Edit current scale"),draft.useCurrent)) {
+            draft.fixedPeriod.clear();
             draft.preview.reset();
             draft.error.clear();
-            needsBuild=false;
+            needsBuild=true;
         }
-        if(needsBuild){
-            try{
-                draft.preview=buildScale(std::size_t(draft.method-1),draft.inputs,referenceHz);
-                draft.error.clear();
-            }catch(const std::exception &e){draft.preview.reset();draft.error=e.what();}
-        }
-        if(draft.preview && method.name=="Regular temperament")regularSummary(form,draft.inputs,language);
+        const bool structureField=method && method->fields.back().label=="Structure" &&
+            (!just || draft.inputs[ji::Mode]==jiModes[int(JiMode::Harmonics)]) &&
+            (method->name!="Concordance shell" || draft.inputs[5]=="1");
+        const bool currentSet=!method && draft.useCurrent && !current.scale.periodic();
+        if (structureField) {
+            if (just || method->name=="Harmonic series segment" || method->name=="Subharmonic series segment")
+                choice("Structure",draft.inputs.back(),{"aperiodic","periodic"});
+            else choice("Structure",draft.inputs.back(),{"finite","periodic"});
+        } else form.valueRow(l("Structure"),l(currentSet?
+            (current.scale.structure==ScaleStructure::Finite?"finite":"aperiodic"):"periodic"));
+        if(periodIndex || (!method && !currentSet)) {
+            auto &input=periodIndex?draft.inputs[*periodIndex]:draft.fixedPeriod;
+            if(!method && input.empty() && !draft.preview && draft.error.empty())
+                input=scalePeriod(draft.useCurrent?current.scale:presets[draft.preset].scale).token;
+            if(form.textField(l(integerEquave?"Integer equave":"Period / Equave"),input,
+                               integerEquave?"2":just?"2/1":"2/1, 11/9, 347.408 cents"))needsBuild=true;
+            if (structureField && draft.inputs.back()!="periodic")
+                form.dim(l("The last pitch is playable. Pitches do not repeat."));
+            else form.wrapped(l("The scale period also defines pitch class equivalence here. An octave is always 2/1 (1200 cents)."),
+                         g.theme().textDim);
+        } else if (currentSet || (structureField && draft.inputs.back()!="periodic"))
+            form.dim(l("The last pitch is playable. Pitches do not repeat."));
+        else form.dim(l("The construction determines the repeat interval."));
+        fields(true);
+        if (regular && form.textField(l("Analyze ratio"),draft.intervalProbe,"81/80")) analyze=true;
     }
-    if(!draft.error.empty())form.warning(l(draft.error.c_str()));
+    if(!draft.preview && draft.error.empty())needsBuild=true;
+    if(needsBuild && just && g.down()) {
+        draft.preview.reset();
+        draft.error.clear();
+        needsBuild=false;
+    }
+    if(needsBuild) {
+        try {
+            PatternPitchGrid grid;
+            if(method) {
+                auto inputs=draft.inputs;
+                if(periodIndex && !integerEquave && inputs[*periodIndex].find('\\')==std::string::npos) {
+                    auto &input=inputs[*periodIndex];
+                    const auto period=parseScalePeriod(input);
+                    if(just && !parseTuningRatio(period.token))
+                        throw std::invalid_argument("This generator requires an exact period ratio.");
+                    input=period.token;
+                }
+                grid=buildScale(std::size_t(draft.method-1),inputs,referenceHz);
+            } else {
+                grid=draft.useCurrent ? current : PatternPitchGrid{presets[draft.preset].scale,12};
+                if (grid.scale.periodic()) {
+                    const auto original=scalePeriod(grid.scale).token;
+                    if(!draft.advanced && draft.fixedPeriod.empty() && draft.error.empty())draft.fixedPeriod=original;
+                    if(draft.fixedPeriod!=original)grid.scale=withScalePeriod(grid.scale,draft.fixedPeriod);
+                }
+            }
+            if(!just || draft.inputs[ji::Frequency].empty())grid.scale.rootCents=rootCents;
+            if (!grid.scale.periodic()) {
+                const auto last=scaleCents(grid.scale).back();
+                if (!std::isfinite(referenceHz*std::exp2((grid.scale.rootCents+last)/1200.)))
+                    throw std::invalid_argument("Scale interval out of range");
+            } else if(!grid.scale.keyboardMapping && !std::isfinite(referenceHz*std::exp2(
+                    (grid.scale.rootCents+scalePeriod(grid.scale).cents)/1200.)))
+                throw std::invalid_argument("Period exceeds the numeric range.");
+            draft.preview=std::move(grid);
+            draft.error.clear();
+        } catch(const std::exception &e) {draft.preview.reset();draft.error=e.what();}
+    }
+    if (!draft.error.empty())form.warning(l(draft.error.c_str()));
+    bool valid=draft.preview.has_value();
+    if(draft.preview) {
+        auto &grid=*draft.preview;
+        if(!just || draft.inputs[ji::Frequency].empty())grid.scale.rootCents=rootCents;
+        if(draft.method==0 && !draft.useCurrent && draft.usePresetRoot)
+            grid.scale.rootCents=hzToCents(presets[draft.preset].baseFrequency,referenceHz);
+        if (!draft.appearanceGrid || *draft.appearanceGrid!=grid) {
+            const auto &previous=draft.appearanceGrid?*draft.appearanceGrid:current;
+            if(!draft.appearanceGrid)draft.appearance=appearance;
+            if(!sameAppearanceLayout(AppearancePitchGrid(previous,referenceHz),AppearancePitchGrid(grid,referenceHz))) {
+                if (previous.scale.keyboardMapping || grid.scale.keyboardMapping ||
+                    previous.scale.periodic()!=grid.scale.periodic() || previous.scale.partialIds!=grid.scale.partialIds)
+                    draft.appearance.degrees.clear();
+                else {
+                    const AppearancePitchGrid next(grid,referenceHz);
+                    std::erase_if(draft.appearance.degrees,[&](const auto &entry){return !next.contains(entry.first);});
+                }
+                const auto naming=frameworkAppearanceGrid(grid);
+                if(!naming)draft.appearance.frameworkBackground=draft.appearance.frameworkNotes=draft.appearance.frameworkDegrees=false;
+                if(!naming || naming->scale.mode!="edo" || !edoNotationVal(naming->edo,draft.appearance.wart))
+                    draft.appearance.wart.clear();
+            }
+            draft.appearanceGrid=grid;
+        }
+        if(draft.advanced) {
+            periodSummary(form,grid,language);
+            if(regular)regularSummary(form,draft.inputs,language);
+            if (method) {
+                if (needsBuild || analyze || draft.analysis.empty()) {
+                    try {
+                        draft.analysis=scaleBuildAnalysis(std::size_t(draft.method-1),draft.inputs,grid,draft.intervalProbe);
+                    } catch (const std::exception &e) {
+                        draft.analysis.clear();
+                        form.warning(l(e.what()));
+                    }
+                }
+                for (const auto &[label,value]:draft.analysis) form.valueRow(l(label.c_str()),value);
+            }
+            form.heading(l("Scale appearance and labels"));
+            scaleAppearanceFields(form,grid,draft.appearance,draft.degreeScroll,draft.octaveLabelsOpen,
+                forMarker?AppearanceTarget::MarkerBuilder:AppearanceTarget::TuningBuilder,0.);
+        }
+        try {validateScaleAppearance(draft.appearance,grid);}
+        catch(const std::exception &e){valid=false;form.warning(l(e.what()));}
+    }
     const auto actions=form.row(24);
     const auto useLabel=l("Use scale");
     const auto resetLabel=l("Reset to 12-EDO");
     const auto apply=actions.takeRight(buttonWidth(useLabel));
     const auto reset=actions.takeRight(apply.w+6+buttonWidth(resetLabel)).takeLeft(buttonWidth(resetLabel));
     const auto left=actions.cutRight(apply.w+6+reset.w+8);
-    if(draft.method==0){
+    if(draft.method==0 && !draft.useCurrent){
         if(left.w>0.f)g.checkbox(l("Use the preset's reference pitch"),left.shrink(0,1),draft.usePresetRoot,form.enabled());
     } else if(draft.preview){
         const auto &grid=*draft.preview;
-        const auto count=grid.scale.mode=="edo"?std::size_t(grid.edo):grid.scale.intervals.size();
-        const auto name=grid.scale.mode=="edo"?std::to_string(grid.edo)+" EDO":grid.scale.name;
-        const auto summary=std::string(l(name.c_str()))+" · "+std::to_string(count)+" "+l("Scale steps");
+        const auto count=grid.scale.mode=="edo"?std::size_t(grid.edo):grid.scale.intervals.size()+!grid.scale.periodic();
+        const auto name=grid.scale.mode=="edo"?equalDivisionName(grid.scale,grid.edo):grid.scale.name;
+        const auto summary=std::string(l(name.c_str()))+" · "+std::to_string(count)+" "+l(grid.scale.periodic()?"Scale steps":"Pitches");
         if(left.w>0.f){
             const auto caption=l("Scale preview");
             const float captionMin=g.font().measure(caption,g.fontSize())+12.f;
@@ -384,37 +603,44 @@ std::optional<PatternPitchGrid> tuningBuildControls(Form &form,ScaleBuildDraft &
             }
         }
     }
-    const bool use=g.button(useLabel,apply,gui::ButtonStyle::Normal,draft.method==0 || draft.preview.has_value());
+    const bool use=g.button(useLabel,apply,gui::ButtonStyle::Normal,form.enabled() && valid);
     const bool restore=g.button(resetLabel,reset,gui::ButtonStyle::Flat);
     form.separator();
     if(restore){
         draft={};
-        if(source)source->reset();
+        source.reset();appearance={};
         return PatternPitchGrid{TuningScale{.rootCents=rootCents},12};
     }
     if(!use)return {};
-    PatternPitchGrid result;
-    if(draft.method==0){
-        const auto &preset=presets[draft.preset];
-        result.scale=preset.scale;
-        result.scale.rootCents=draft.usePresetRoot?hzToCents(preset.baseFrequency,referenceHz):rootCents;
-    }else{
-        result=std::move(*draft.preview);
-        if(methods[std::size_t(draft.method-1)].name!="Custom JI generator" || draft.inputs[ji::Frequency].empty())
-            result.scale.rootCents=rootCents;
-    }
-    if(source) {
-        ScaleBuildSource saved;
-        if(draft.method==0) {
-            saved.preset=presets[draft.preset].title;
-            saved.usePresetRoot=draft.usePresetRoot;
-        } else {
-            saved.method=methods[std::size_t(draft.method-1)].name;
-            saved.inputs=draft.inputs;
-            draft.preview=result;
+    if(method && periodIndex && !integerEquave && draft.inputs[*periodIndex].find('\\')==std::string::npos) {
+        // A legacy source may be restored with a valid output and stale inputs.
+        // Validate before moving any of the draft or committing its appearance.
+        try {draft.inputs[*periodIndex]=parseScalePeriod(draft.inputs[*periodIndex]).token;}
+        catch(const std::invalid_argument &e) {
+            draft.error=e.what();
+            draft.preview.reset();
+            return {};
         }
-        *source=std::move(saved);
-        draft.open=false;
+    }
+    PatternPitchGrid result=std::move(*draft.preview);
+    appearance=std::move(draft.appearance);
+    // Editing the current grid's labels must preserve its recipe and marker identity.
+    if (!method && draft.useCurrent && result==current) {
+        draft={};
+        if (forMarker) return {};
+        return result;
+    }
+    source.reset();
+    if(draft.method==0 && !draft.useCurrent) {
+        const auto &preset=presets[draft.preset];
+        if(draft.usePresetRoot)result.scale.rootCents=hzToCents(preset.baseFrequency,referenceHz);
+        source=ScaleBuildSource{"",std::string(preset.title),{},draft.usePresetRoot};
+    } else if(method) {
+        source=ScaleBuildSource{std::string(method->name),{},draft.inputs,false};
+    }
+    if (forMarker) {
+        draft.open=draft.advanced=false;
+        draft.preview=result;
     } else draft={};
     return result;
 }
@@ -424,9 +650,19 @@ void restoreScaleBuildControls(ScaleBuildDraft &draft,const PatternPitchGrid &gr
     if (source && !source->method.empty()) {
         const auto methods=scaleBuilderSpecs();
         const auto method=std::ranges::find(methods,source->method,&ScaleBuilderSpec::name);
-        if (method==methods.end() || method->fields.size()!=source->inputs.size()) return;
+        if (method==methods.end() || source->inputs.size()>method->fields.size()) return;
         draft.method=int(method-methods.begin())+1;
         draft.inputs=source->inputs;
+        // Positional sources predate some optional trailing fields. Never
+        // shift an existing input, or reinterpret a Scala integer as cents.
+        for (std::size_t i=draft.inputs.size();i<method->fields.size();++i)
+            draft.inputs.emplace_back(method->fields[i].label=="Structure" && grid.scale.periodic()
+                ?"periodic":method->fields[i].initial);
+        for (std::size_t i=0;i<method->fields.size();++i) {
+            const auto name=method->fields[i].label;
+            if ((name=="Period" || name=="Equave") && !draft.inputs[i].empty() &&
+                draft.inputs[i].find_first_not_of("0123456789")==std::string::npos) draft.inputs[i]+="/1";
+        }
         if(method->name=="Custom JI generator" || method->name=="Regular temperament")draft.preview.reset();
         else draft.preview=grid;
         return;
@@ -434,19 +670,19 @@ void restoreScaleBuildControls(ScaleBuildDraft &draft,const PatternPitchGrid &gr
     const auto &presets=workshopPresets();
     const auto preset=std::ranges::find_if(presets,[&](const WorkshopPreset &choice) {
         return source?choice.title==source->preset:choice.title==grid.scale.name &&
-            choice.scale.intervals==grid.scale.intervals && !grid.scale.keyboardMapping;
+            choice.scale.intervals==grid.scale.intervals && grid.scale.periodic() && !grid.scale.keyboardMapping;
     });
     if (preset!=presets.end()) {
         draft.preset=std::size_t(preset-presets.begin());
         draft.usePresetRoot=source && source->usePresetRoot;
         return;
     }
-    if (source || grid.scale.keyboardMapping) return;
+    if (source || grid.scale.keyboardMapping || !grid.scale.periodic()) return;
     // Older projects kept the output name and intervals, but no generator inputs.
     const auto methods=scaleBuilderSpecs();
-    if (grid.scale.mode=="edo" && grid.scale.name==std::to_string(grid.edo)+"-EDO") {
+    if (grid.scale.mode=="edo") {
         draft.method=1;
-        draft.inputs={std::to_string(grid.edo),"2/1",""};
+        draft.inputs={std::to_string(grid.edo),scalePeriod(grid.scale).token,""};
         draft.preview=grid;
     } else if (const auto method=std::ranges::find(methods,grid.scale.name,&ScaleBuilderSpec::name);
                grid.scale.mode=="scala" && method!=methods.end()) {

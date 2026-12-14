@@ -261,7 +261,7 @@ ScoreChord pitchCollectionAt(const ScorePreviewScene &scene, const ScorePreviewL
             }
         } else if (look.pitchCollectionFormat == CollectionScaleDegree) {
             const auto point = tuning.nearest(pitch);
-            if (point && (!tuning.scale.keyboardMapping || std::abs(pitch-point->cents) < .02)) {
+            if (point && ((tuning.scale.periodic() && !tuning.scale.keyboardMapping) || std::abs(pitch-point->cents) < .02)) {
                 label = formatChordDegree(point->degree);
                 const double offset = pitch - point->cents;
                 if (std::abs(offset) >= .005) label += '(' + chordCents(offset,true) + ')';
@@ -401,8 +401,8 @@ ScoreChord scoreChordAt(const ScorePreviewScene &scene, const ScorePreviewLayers
 }
 
 bool supportsScoreChordTemperament(const TuningScale &scale, int edo) {
-    if (scale.keyboardMapping) return false;
-    if (scale.mode == "edo") return edo == 12;
+    if (!scale.periodic() || scale.keyboardMapping) return false;
+    if (scale.mode == "edo") return edo == 12 && scale.equalPeriod.empty();
     if (scale.mode == "just") return scale.intervals == markerJustTemperament().scale.intervals;
     const auto *preset = findHistoricalTemperament(scale.name);
     return preset && sameScaleForm(scale, preset->scale);
@@ -493,45 +493,41 @@ std::shared_ptr<const gui::Texture> readScorePreviewBackdrop(const std::filesyst
     }
 }
 
-Document readScorePreviewMidi(const std::filesystem::path &file) {
+Document readScorePreviewMidi(const std::filesystem::path &file,bool foldInitialBend) {
     const auto midi = readMidiFile(file);
     Document result;
     result.channels.clear();
     result.patterns.clear();
     result.clips.clear();
-    std::array<std::string, 16> channels;
-    const auto asBeat = [&](ImportedMidi::Tick tick) { return Beat(std::int64_t(tick), midi.division); };
-    const auto channelFor = [&](unsigned index) -> const std::string & {
-        auto &id = channels[index];
-        if (id.empty()) {
-            Channel channel;
-            id = channel.id = newId();
-            channel.name = "MIDI " + std::to_string(index + 1);
-            channel.asset = "resources/soundfonts/MuseScore_General.sf2";
-            channel.bank = index == 9 ? 128 : 0;
-            result.channels.push_back(std::move(channel));
-        }
-        return id;
-    };
-    for (std::size_t i = 0; i < midi.tracks.size(); ++i) {
-        const auto &track = midi.tracks[i];
-        if (track.notes.empty() && track.controls.empty() && track.bends.empty()) continue;
+    std::map<unsigned,std::string> channels;
+    std::array<bool,16> enabled;
+    enabled.fill(true);
+    const auto lanes=midi_import::lanes(midi,0,enabled,false,true);
+    for(std::size_t index=0;index<lanes.size();){
+        const auto i=lanes[index].track;
+        const auto &track=midi.tracks[i];
         Pattern part;
         part.id = newId();
         part.name = track.name.empty() ? "MIDI " + std::to_string(i + 1) : track.name;
-        double end = 0;
-        for (const auto &source : track.notes) {
-            auto note = importedMidiNote(source,midi.division,channelFor(source.channel));
-            end = std::max(end, asBeat(source.end).value());
-            part.notes.push_back(std::move(note));
+        std::uint64_t order=0;
+        ImportedMidi::Tick end=0;
+        while(index<lanes.size() && lanes[index].track==i){
+            const auto &lane=lanes[index++];
+            auto &id=channels[lane.port*16+lane.channel];
+            if(id.empty()){
+                Channel channel;
+                id=channel.id=newId();
+                channel.name="MIDI "+std::to_string(lane.channel+1);
+                channel.asset="resources/soundfonts/MuseScore_General.sf2";
+                channel.bank=lane.channel==9?128:0;
+                result.channels.push_back(std::move(channel));
+            }
+            midi_import::appendLane(part,lane,midi.division,id,lane.channel,order,foldInitialBend);
+            for(const auto *note:lane.notes)end=std::max(end,note->end);
+            for(const auto *control:lane.controls)end=std::max(end,control->at+1);
         }
-        for (const auto &source : track.controls) {
-            part.midiControls.push_back({newId(), asBeat(source.at), channelFor(source.channel),
-                source.channel, source.number, source.value, false,
-                source.program ? MidiControlKind::ProgramChange : MidiControlKind::Controller});
-            end = std::max(end, asBeat(source.at + 1).value());
-        }
-        result.clips.push_back(Clip{.id = newId(), .patternId = part.id, .length = Beat::fromDouble(end),
+        midi_import::sortEvents(part);
+        result.clips.push_back(Clip{.id = newId(), .patternId = part.id, .length = Beat(std::int64_t(end),midi.division),
                                    .row = std::min(Clip::maxRow, int(result.clips.size()))});
         result.patterns.push_back(std::move(part));
     }
@@ -539,12 +535,21 @@ Document readScorePreviewMidi(const std::filesystem::path &file) {
         throw std::runtime_error("The MIDI file contains no notes.");
     const auto tuning=inferMidiTuning(result,result.patterns,midi);
     for (auto &part : result.patterns) part.midiTuning=tuning;
+    for(const auto &[tick,meter]:midi.meters){
+        Marker marker;
+        marker.id=newId();
+        marker.type="meter";
+        marker.at=Beat(std::int64_t(tick),midi.division);
+        marker.numerator=meter.numerator;
+        marker.denominator=meter.denominator;
+        result.markers.push_back(std::move(marker));
+    }
     if (midi.tempo.contains(0)) result.bpm = midi.tempo.at(0);
     double previous = result.bpm;
     for (const auto &[tick, bpm] : midi.tempo) {
         if (!tick || bpm == previous) continue;
         if (result.tempo.empty()) result.tempo.push_back({newId(), Beat{}, result.bpm, false});
-        result.tempo.push_back({newId(), asBeat(tick), bpm, false});
+        result.tempo.push_back({newId(), Beat(std::int64_t(tick),midi.division), bpm, false});
         previous = bpm;
     }
     validate(result);

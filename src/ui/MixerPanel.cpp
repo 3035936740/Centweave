@@ -337,6 +337,7 @@ void AppShell::mixerPanel() {
         // Fader and meter.
         const float peak = std::max({(playing_ || enginePreviewing_) ? engine_.busPeak(i) : 0.f,
             auditioning_ ? auditionEngine_.busPeak(i) : 0.f,
+            assetPreview_ && i==0 ? assetPreview_->engine.busPeak(0) : 0.f,
             scorePreviewPlaying_ && scorePreviewAudio_ ? scorePreviewAudio_->engine.busPeak(i) : 0.f});
         g().meter({faderArea.right() - 10, faderArea.y + 9, 9, faderArea.h - 18}, peak, peak, true);
         double faderDb = gain > 0 ? std::max(-60., 20 * std::log10(gain)) : -60.;
@@ -563,6 +564,7 @@ void AppShell::mixerInsertPanel(Rect area) {
                             if (pluginTake_) pluginTake_->invalidate();
                         } else {
                             if (!processing) plugin->setParameter(parameter.id, value);
+                            pendingPatternSync_.insert(plugin);
                             if (!liveMixerEdit && !capturing) engine_.rememberEffectManualParameter(bus,slot,parameter.id,value);
                             rememberEffectTweak(bus,slot,parameter.id,value);
                         }

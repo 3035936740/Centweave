@@ -90,7 +90,9 @@ struct Receiver {
   plugin.init=[](const clap_plugin_t *){return true;};plugin.destroy=[](const clap_plugin_t *p){delete &self(p);};plugin.activate=[](const clap_plugin_t *p,double r,uint32_t,uint32_t){self(p).rate=r;return true;};plugin.deactivate=[](const clap_plugin_t *){};plugin.start_processing=[](const clap_plugin_t *){return true;};plugin.stop_processing=[](const clap_plugin_t *){};plugin.reset=[](const clap_plugin_t *p){auto &s=self(p);s.voices={};s.damper=s.sostenuto=false;s.valid=true;s.zones={};s.members=0;s.manager=0;s.nrpn={};s.nrpnCoarse=s.nrpnFine=0;s.pressure={};s.brightness={};s.brightnessReceived={};};plugin.on_main_thread=[](const clap_plugin_t *){};
   plugin.process=[](const clap_plugin_t *p,const clap_process_t *q)->clap_process_status{auto &s=self(p);
 #ifdef _WIN32
-   if(s.restartSignal &&
+   // The editable instance and timeline receiver share this one-shot signal.
+   // Only the receiver playing the test notes should request a port restart.
+   if(s.restartSignal && std::any_of(s.voices.begin(),s.voices.end(),[](const auto &v){return v.key>=0;}) &&
       (InterlockedCompareExchange(s.restartSignal,2,1)==1 ||
        InterlockedCompareExchange(s.restartSignal,4,3)==3))s.host->request_restart(s.host);
 #endif

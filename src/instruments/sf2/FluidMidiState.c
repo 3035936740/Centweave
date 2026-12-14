@@ -6,6 +6,7 @@
  * retarget entry point also updates existing synthesis voices and commits events.
  */
 #include "fluid_synth.h"
+#include "fluid_settings.h"
 #include "fluid_chan.h"
 #include "fluid_voice.h"
 #include "fluid_rvoice_event.h"
@@ -13,6 +14,28 @@
 #include "fluid_sfont.h"
 #include <string.h>
 #include <math.h>
+
+/* Called only on private settings before new_fluid_synth(). The pinned
+ * library registers a 96 kHz ceiling. The mixer sizes its delay lines from
+ * that ceiling during construction, so set the range before allocating DSP.
+ * Never retarget a running synth or change another instance's settings. */
+FLUIDSYNTH_API int cw_fluid_set_initial_sample_rate(fluid_settings_t *settings,double rate)
+{
+    const char *key = "synth.sample-rate";
+    double minimum, maximum, original, actual;
+    if(!settings || !isfinite(rate) || rate > 384000.0 ||
+       fluid_settings_getnum_range(settings,key,&minimum,&maximum) != FLUID_OK ||
+       rate < minimum) return FLUID_FAILED;
+    if(rate > maximum) {
+        if(fluid_settings_getnum_default(settings,key,&original) != FLUID_OK ||
+           fluid_settings_register_num(settings,key,original,minimum,rate,0) != FLUID_OK)
+            return FLUID_FAILED;
+    }
+    if(fluid_settings_setnum(settings,key,rate) != FLUID_OK ||
+       fluid_settings_getnum(settings,key,&actual) != FLUID_OK || actual != rate)
+        return FLUID_FAILED;
+    return FLUID_OK;
+}
 
 typedef struct {
     unsigned char cc[128],channel_pressure;

@@ -65,7 +65,7 @@ void defaultEngine(Document d,const std::filesystem::path &worker,const std::fil
     auto segment=[&](unsigned start,unsigned count){
         std::thread audio([&]{try{std::array<float,512> out{};unsigned at=0;while(at<count){const auto n=std::min(127u,count-at);
             probe::enter(&trace);engine.process(out.data(),n);probe::leave();check(!engine.takePluginProcessingError(),"Default SysEx engine failed");
-            for(unsigned f=0;f<n;++f)for(unsigned c=0;c<2;++c)check(std::abs(out[2*f+c]-expected(start+at+f,latency,48000,programs))<2e-6,"Default engine changed unified source audio or mixer gain");at+=n;}engine.stopProcessing();
+            for(unsigned f=0;f<n;++f)for(unsigned c=0;c<2;++c)check(std::abs(out[2*f+c]-Note::velocityPlaybackGain*expected(start+at+f,latency,48000,programs))<2e-6,"Default engine changed unified source audio or mixer gain");at+=n;}engine.stopProcessing();
         }catch(...){probe::leave();error=std::current_exception();engine.stopProcessing();}});audio.join();if(error)std::rethrow_exception(error);
     };
     segment(0,2048);engine.seek(31);segment(31,1024);
@@ -76,7 +76,7 @@ void defaultEngine(Document d,const std::filesystem::path &worker,const std::fil
     check(!exportWav(d,std::filesystem::current_path(),wav,48000,nullptr,0,WavEncoding::Float32,false,-96,.25,nullptr,worker),"Fixed SysEx WAV unexpectedly reached automatic tail cap");
     SF_INFO info{};auto *file=sf_open(wav.string().c_str(),SFM_READ,&info);check(file && info.frames==256 && info.channels==2,"SysEx WAV musical length changed");
     std::vector<float> pcm(512);const auto read=sf_readf_float(file,pcm.data(),256);sf_close(file);check(read==256,"Incomplete SysEx WAV");
-    for(unsigned f=0;f<256;++f)for(unsigned c=0;c<2;++c)check(std::abs(pcm[2*f+c]-expected(f,0,48000,programs))<2e-6,"WAV and default engine musical content disagree");
+    for(unsigned f=0;f<256;++f)for(unsigned c=0;c<2;++c)check(std::abs(pcm[2*f+c]-Note::velocityPlaybackGain*expected(f,0,48000,programs))<2e-6,"WAV and default engine musical content disagree");
     constexpr unsigned loopStart=128,loopEnd=4096,loopLength=loopEnd-loopStart;
     auto loop=d;loop.loopRange=true;loop.loopStart=Beat(loopStart,24000);loop.loopEnd=Beat(loopEnd,24000);engine.setLoop(true);engine.prepare(loop,std::filesystem::current_path(),48000,true,worker);
     const auto loopLatency=engine.latencyFrames();
@@ -91,7 +91,7 @@ void defaultEngine(Document d,const std::filesystem::path &worker,const std::fil
                 // outgoing receiver, not the pre-roll of the incoming one.
                 const auto inputFrame=absolute>=loopLatency?absolute-loopLatency:0;
                 const auto source=inputFrame<loopEnd?inputFrame:loopStart+(inputFrame-loopEnd)%loopLength;
-                const auto value=absolute<loopLatency?0.:expected(unsigned(source),0,48000,programs);
+                const auto value=absolute<loopLatency?0.:Note::velocityPlaybackGain*expected(unsigned(source),0,48000,programs);
                 if(absolute>=loopEnd && (absolute-loopEnd)%loopLength<loopLatency)++drained;
                 for(unsigned c=0;c<2;++c)if(std::abs(out[2*f+c]-value)>=2e-6){
                     std::cerr<<"SysEx loop frame="<<absolute<<" source="<<source<<" latency="<<loopLatency

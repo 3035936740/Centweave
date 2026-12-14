@@ -79,6 +79,7 @@ class PluginWorkerAudioClient {
     void setEditorAppearance(const PluginEditorAppearance &) noexcept;
     PluginPresetAction takePresetMenuRequest() noexcept;
     void hideEditor();
+    bool editorVisible() const noexcept; // UI owner only.
     bool closeEditorWhileRendering();
     void deferEditorParameter(std::uint32_t);
     bool popPluginEdit(PluginEditEvent &); // Main-thread consumer.

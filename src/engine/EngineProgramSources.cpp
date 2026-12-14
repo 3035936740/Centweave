@@ -683,7 +683,32 @@ public:
                 manualParameters_.swap(*patch.replacementParameters);
                 reads_.clear();
             }
-            std::swap(descriptor_,*patch.replacement);
+            // Moving an entire Channel constructs two map sentinels on MSVC.
+            // Exchange the existing storage without allocating in the audio callback.
+            auto &next=*patch.replacement;
+            using std::swap;
+            swap(descriptor_.id,next.id);
+            swap(descriptor_.name,next.name);
+            swap(descriptor_.kind,next.kind);
+            swap(descriptor_.asset,next.asset);
+            swap(descriptor_.bank,next.bank);
+            swap(descriptor_.preset,next.preset);
+            swap(descriptor_.mixer,next.mixer);
+            swap(descriptor_.gain,next.gain);
+            swap(descriptor_.pan,next.pan);
+            swap(descriptor_.muted,next.muted);
+            swap(descriptor_.sampler,next.sampler);
+            swap(descriptor_.pluginState,next.pluginState);
+            swap(descriptor_.solo,next.solo);
+            swap(descriptor_.pluginOutputRoutes,next.pluginOutputRoutes);
+            swap(descriptor_.pluginOutputIds,next.pluginOutputIds);
+            swap(descriptor_.recordedTakes,next.recordedTakes);
+            swap(descriptor_.vst3OutputIdentities,next.vst3OutputIdentities);
+            swap(descriptor_.arrangementColor,next.arrangementColor);
+            swap(descriptor_.sf2Tone,next.sf2Tone);
+            swap(descriptor_.rackGroup,next.rackGroup);
+            swap(descriptor_.keyLabels,next.keyLabels);
+            swap(descriptor_.tunedKeyLabels,next.tunedKeyLabels);
         }
         globalReplay_=std::any_of(plan_->pluginProgramReceivers.begin(),plan_->pluginProgramReceivers.end(),[&](const auto &r){return r.channel==channel_ && r.globalNotes;});
         for(unsigned i=0;i<slots_.size();++i){
@@ -4290,8 +4315,14 @@ bool EngineProgramSources::setManualParameter(std::size_t channel,std::uint32_t 
     auto *p=channel<32?impl_->mirrorViews[channel].load(std::memory_order_acquire):nullptr;return p && p->setManualParameter(id,value,hold);
 }
 bool EngineProgramSources::setManualRead(std::size_t channel,std::uint32_t id,bool enabled)noexcept{
-    if(auto *s=static_cast<TimelineSource *>(source(channel)))return s->setManualRead(id,enabled);
-    auto *p=channel<32?impl_->mirrorViews[channel].load(std::memory_order_acquire):nullptr;return p && p->setManualRead(id,enabled);
+    // The audio owner sees the active receiver's cached IDs, including after a handoff.
+    if(auto *s=static_cast<TimelineSource *>(source(channel))) {
+        if(id!=UINT32_MAX && !s->supportsManualParameter(id))return true;
+        return s->setManualRead(id,enabled);
+    }
+    auto *p=channel<32?impl_->mirrorViews[channel].load(std::memory_order_acquire):nullptr;
+    if(!p || (id!=UINT32_MAX && !p->supportsMirroredParameter(id)))return true;
+    return p->setManualRead(id,enabled);
 }
 void EngineProgramSources::postroll()noexcept{for(auto &view:impl_->published)if(auto *s=view.load(std::memory_order_acquire))try{s->postroll();}catch(...){s->abort();}}
 void EngineProgramSources::mainThreadTick(PluginWorkerAudioClient::Standby *standby,

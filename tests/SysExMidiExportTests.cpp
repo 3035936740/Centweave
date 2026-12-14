@@ -2,6 +2,7 @@
 #include "project/Export.h"
 #include "project/MidiWireExport.h"
 #include "engine/CompiledPluginSysEx.h"
+#include "plugins/PluginPitchAdjustment.h"
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -51,6 +52,164 @@ int main(int argc,char **argv){try{
             check(std::abs(1200*std::log2(actual/(channel==2?431:567)))<.02,"Decoded MIDI note frequency changed");tokens.push_back(channel==2?"note2":"note11");++notes;}
     }
     check(sysex==2 && notes==2 && tokens==std::vector<std::string>{"cc","a","note2","b","note11","program"},"Captured mixed same-tick order changed");
+    // A host-only calibration or per-note transport must not alter any
+    // byte of a MIDI 1.0 file, including the programming of the receiver.
+    for(bool wire:{false,true}){
+        auto score=fixture();
+        auto &source=score.channels.front();
+        source.kind="clap";
+        source.asset="export-without-loading.clap";
+        auto &pattern=score.patterns.front();
+        if(!wire)pattern.midiSysEx.clear();
+        pattern.notes.front().pitch.value=standardHz(69.5);
+        pattern.notes.back().pitch.value=440.*5/4;
+        const auto encode=[&](const std::string &state,const char *name){
+            source.pluginState=state;
+            const auto output=root/(run+(wire?"-wire-":"-private-")+name+".mid");
+            MidiExportReport result;
+            exportMidi(score,output,&result);
+            check(result.completed && result.sourceChannelsPreserved==wire,"Unexpected export path");
+            std::ifstream input(output,std::ios::binary);
+            std::vector<char> bytes{std::istreambuf_iterator<char>(input),{}};
+            check(bytes.size()>14 && !read(output).empty(),"Missing MIDI 1.0 data");
+            return bytes;
+        };
+        const auto plain=pluginStateWithPitchAdjustment("",{});
+        const auto expected=encode(plain,"baseline");
+        check(encode(pluginStateWithPitchAdjustment(plain,{.5,2}),"gain")==expected,"Plugin wheel trim leaked into SMF");
+        check(encode(pluginStateWithMpeOutput(plain,{false,15,48,true}),"mpe")==expected,"MPE zone leaked into SMF");
+        check(encode(pluginStateWithPitchAdjustment(plain,{1,1,false,true}),"midi2")==expected,"MIDI 2.0 leaked into SMF");
+    }
+    // Parse both SMF paths as a range-aware receiver and as a synth that
+    // ignores RPN 0. A 50-cent offset must not turn into a semitone.
+    for (bool wire : {false,true}) for (int fixed : {0,1,2,4,12,48}) {
+        auto score=fixture();
+        auto &pattern=score.patterns.front();
+        if (!wire) pattern.midiSysEx.clear();
+        pattern.midiControls.clear();
+        pattern.notes.front().pitch.value=440.*std::exp2(.5/12);
+        auto &reset=pattern.midiControls.emplace_back();
+        reset.id="reset";reset.at=Beat(3,2);reset.controller=121;
+        reset.channelId=pattern.notes.front().channelId;reset.midiChannel=2;
+        const auto output=root/(run+(wire?"-wire":"-private")+"-range-"+std::to_string(fixed)+".mid");
+        MidiExportReport result;
+        exportMidiForReceiver(score,output,{fixed},&result);
+        check(result.completed && result.sourceChannelsPreserved==wire,"Wrong MIDI export path");
+        struct State {int high=-1,low=-1,range=-1,wheel=-1;};
+        std::array<State,16> state{};
+        std::set<unsigned> active;
+        int firstKey=-1,firstLane=-1;
+        const int receiver=fixed?fixed:2;
+        for (const auto &e:read(output)) {
+            const auto lane=e.status&15;
+            auto &s=state[lane];
+            switch(e.status&0xf0) {
+            case 0xc0: s.range=-1;s.wheel=-1;break;
+            case 0xb0:
+                if (e.data[0]==101)s.high=e.data[1];
+                if (e.data[0]==100)s.low=e.data[1];
+                if (e.data[0]==6 && s.high==0 && s.low==0)s.range=e.data[1];
+                if (e.data[0]==121)s={};
+                break;
+            case 0xe0:
+                check(s.range==receiver,"Pitch wheel sent before RPN 0 or after an unhandled reset");
+                s.wheel=e.data[1]*128+e.data[0];
+                if (lane==firstLane && e.tick==1440) {
+                    const double value=firstKey+(s.wheel-8192)*receiver/8192.;
+                    check(std::abs(value-69.5)<=receiver/16384.,"Held MIDI pitch lost on reset");
+                }
+                break;
+            case 0x90:
+                check(s.range==receiver && s.wheel>=0,"Note On preceded the negotiated pitch");
+                check(active.insert(lane).second,"Simultaneous bends shared a MIDI channel");
+                if (firstKey<0) {
+                    firstKey=e.data[0];firstLane=lane;
+                    const double value=firstKey+(s.wheel-8192)*receiver/8192.;
+                    check(std::abs(value-69.5)<=receiver/16384.,"50 cents decoded incorrectly");
+                }
+                break;
+            }
+        }
+        check(active.size()==2 && state[firstLane].wheel>=0,"Missing notes or reset dropped the pitch wheel");
+    }
+    for (bool wire : {false,true}) {
+        auto score=fixture();
+        auto &pattern=score.patterns.front();
+        if(!wire)pattern.midiSysEx.clear();
+        pattern.notes.resize(1);
+        pattern.midiControls.clear();
+        auto &key=pattern.notes.front();
+        key.pitch.value=440;
+        key.pitchCurve={{Beat(),-200},{Beat(1,2),200}};
+        const auto output=path(wire?"-wire-full-wheel.mid":"-private-full-wheel.mid");
+        MidiExportReport result;
+        exportMidiForReceiver(score,output,{},&result);
+        bool bottom=false,top=false,negotiated=false;
+        struct Selector {int msb=-1,lsb=-1,range=-1;};
+        std::array<Selector,16> selectors{};
+        for(const auto &e:read(output)){
+            auto &s=selectors[e.status&15];
+            if((e.status&0xf0)==0xb0) {
+                // CC6 also restores the user's Data Entry byte after RPN Null.
+                switch(e.data[0]){
+                case 101:s.msb=e.data[1];break;
+                case 100:s.lsb=e.data[1];break;
+                case 98:case 99:s.msb=s.lsb=-1;break;
+                case 6:if(s.msb==0 && s.lsb==0)s.range=e.data[1];break;
+                }
+            }
+            if((e.status&0xf0)==0x90 && e.data[1]){
+                check(s.range==2 && e.data[0]==69,"Two-semitone sweep requires a non-default receiver range");
+                negotiated=true;
+            }
+            if((e.status&0xf0)==0xe0){
+                bottom|=e.data[0]==0 && e.data[1]==0;
+                top|=e.data[0]==127 && e.data[1]==127;
+            }
+        }
+        check(negotiated && top && bottom && result.sourceChannelsPreserved==wire &&
+              result.maximumPitchErrorCents>.024 && result.maximumPitchErrorCents<.025,
+              "Full MIDI 1.0 wheel sweep or one-LSB error report missing");
+    }
+    for(bool wire:{false,true}){
+        auto score=fixture();
+        auto &pattern=score.patterns.front();
+        pattern.notes.resize(1);
+        pattern.midiControls.clear();
+        if(wire){
+            auto &event=pattern.midiSysEx.back();
+            event.at=event.orderAt=Beat(13,8);
+        }else pattern.midiSysEx.clear();
+        auto &note=pattern.notes.front();
+        note.pitch.value=440;
+        note.pitchCurve={{Beat(),0},{Beat(1,4),50},{Beat(1),50}};
+        auto &reset=pattern.midiControls.emplace_back();
+        reset.id="reset";reset.at=Beat(3,2);reset.controller=121;
+        reset.channelId=note.channelId;reset.midiChannel=note.midiChannel;
+        const auto output=path(wire?"-wire-plateau.mid":"-private-plateau.mid");
+        exportMidi(score,output);
+        int held=0;
+        bool restored=false,afterSysEx=false;
+        for(const auto &e:read(output)){
+            if((e.status&0xf0)!=0xe0 || e.tick<=1202)continue;
+            check((e.data[0]|(e.data[1]<<7))==10240,"Held quarter-tone shifted");
+            ++held;
+            restored|=e.tick==1440;
+            afterSysEx|=e.tick>=1560 && e.tick<1570;
+        }
+        check(held==(wire?2:1) && restored && afterSysEx==wire,
+              "Redundant wheel on a plateau or missing bend after reset or SysEx");
+    }
+    {
+        auto score=fixture();
+        auto &note=score.patterns.front().notes.front();
+        note.pitchCurve={{Beat(),0},{Beat(1,2),900}};
+        const auto output=path("-range-insufficient.mid");
+        bool refused=false;
+        try { exportMidiForReceiver(score,output,{2}); }
+        catch (const std::runtime_error &e) { refused=std::string_view(e.what()).find("fixed MIDI bend range")!=std::string_view::npos; }
+        check(refused && !std::filesystem::exists(output),"Fixed range clipped or wrote an unplayable MIDI file");
+    }
     nlohmann::json fractionalReleases=nlohmann::json::array();
     for(const bool pedal:{false,true}){
         auto source=fixture();auto &pattern=source.patterns[0];

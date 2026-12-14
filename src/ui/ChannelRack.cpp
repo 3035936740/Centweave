@@ -1,6 +1,7 @@
 #include "core/AdditiveSettings.h"
 #include "core/AudioLoopRecording.h"
 #include "core/AssetLibrary.h"
+#include "core/Sf2Catalog.h"
 #include "core/InstrumentNames.h"
 #include "core/RasterSettings.h"
 #include "core/RasterPresets.h"
@@ -16,6 +17,8 @@
 #include "core/PatternEdit.h"
 #include "core/PedalAutomation.h"
 #include "ui/AppShell.h"
+#include "ui/MuseScoreGeneral.h"
+#include <SDL3/SDL_misc.h>
 #include "ui/RollMarkerTimeline.h"
 #include <algorithm>
 #include <cmath>
@@ -33,7 +36,9 @@ using gui::lighten;
 using gui::mix;
 using gui::withAlpha;
 namespace {
-constexpr auto factoryBank = "resources/soundfonts/MuseScore_General.sf2";
+float settingsWidth(const Channel &channel, const std::filesystem::path &root) {
+    return general::matches(channel,root) ? 686.f : channel.kind == "additive" ? 680.f : 470.f;
+}
 constexpr int rasterEditTonePreset = 120;
 constexpr int rasterFirstCustomTone = 15;
 void changeSampleSpeed(Document &document, std::size_t index, double speed) {
@@ -70,11 +75,6 @@ void changeSampleSpeed(Document &document, std::size_t index, double speed) {
     channel.sampler.playbackRate=speed;
     validate(document);
 }
-unsigned riffNumber(const char *bytes, unsigned count) {
-    unsigned value=0;
-    for(unsigned i=0;i<count;++i)value|=unsigned(static_cast<unsigned char>(bytes[i]))<<(8*i);
-    return value;
-}
 Icon kindIcon(const std::string &kind) {
     if(kind == "sf2")return Icon::SoundFont;
     if(kind == "raster" || kind == "additive")return Icon::Synth;
@@ -100,8 +100,8 @@ std::filesystem::path AppShell::factorySoundFontMenu(bool enabled, bool replacin
     };
     if(g().menuItem("FM Electric Piano · MIT",{},false,true,Icon::SoundFont))
         use(Channel::defaultPianoAsset,Channel::defaultPianoName);
-    if(g().menuItem("MuseScore General · MIT",{},false,true,Icon::SoundFont))
-        use(factoryBank,"MuseScore General");
+    if(replacing && g().menuItem("MuseScore General · MIT",{},false,true,Icon::SoundFont))
+        use(general::asset,"MuseScore General");
     if(g().menuItem("Release Cut VCSL · CC0",{},false,true,Icon::SoundFont))
         use("resources/soundfonts/Release_Cut_VCSL.sf2","Release Cut VCSL",std::pow(10.,3./20));
     if(g().menuItem("Upright Piano KW · CC0",{},false,true,Icon::SoundFont)) {
@@ -110,6 +110,12 @@ std::filesystem::path AppShell::factorySoundFontMenu(bool enabled, bool replacin
     }
     g().endMenu();
     return selected;
+}
+
+void AppShell::generalInstrumentMenu(bool enabled) {
+    g().menuSeparator();
+    if(g().menuItem("MuseScore General", "MIT", false, enabled, Icon::Keyboard))
+        addFactorySoundFont(general::asset,"MuseScore General");
 }
 
 void AppShell::addFactorySoundFont(const std::string &asset, const std::string &name, double gain) {
@@ -133,45 +139,24 @@ void AppShell::addFactorySoundFont(const std::string &asset, const std::string &
     openChannelSettings();
 }
 
-void AppShell::sf2PresetControls(Form &form, Channel &channel, ChannelSettingsWindow &window) {
-    const auto path=sf2Path(std::size_t(&channel - document_.channels.data()));
+void AppShell::loadSf2Catalog(std::size_t index, ChannelSettingsWindow &window) {
+    const auto path=sf2Path(index);
     std::error_code error;
     const auto modified=std::filesystem::last_write_time(path,error);
     if(path!=window.sf2CatalogPath || modified!=window.sf2CatalogTime) {
         window.sf2Catalog.clear();
+        window.generalPage = 0;
+        window.generalFamily = -1;
+        window.generalScroll = window.generalLicenseScroll = 0;
+        window.generalSearch.clear();
         window.sf2CatalogPath=path;
         window.sf2CatalogTime=modified;
-        std::ifstream stream(path,std::ios::binary|std::ios::ate);
-        const auto size=std::streamoff(stream.tellg());
-        stream.seekg(0);
-        char riff[12];
-        if(stream.read(riff,12) && std::string_view(riff,4)=="RIFF" && std::string_view(riff+8,4)=="sfbk" &&
-           std::streamoff(riffNumber(riff+4,4))+8==size) {
-            for(std::streamoff at=12;at+12<=size;) {
-                char chunk[12];
-                if(!stream.seekg(at).read(chunk,12))break;
-                const auto length=riffNumber(chunk+4,4);
-                if(length>size-at-8)break;
-                at+=8+std::streamoff(length)+(length%2);
-                if(length<12 || std::string_view(chunk,4)!="LIST" || std::string_view(chunk+8,4)!="pdta")continue;
-                char table[8];
-                if(!stream.read(table,8) || std::string_view(table,4)!="phdr")break;
-                const auto bytes=riffNumber(table+4,4);
-                if(bytes>length-12 || bytes%38 || bytes<76 || bytes/38>16385)break;
-                for(unsigned n=1;n<bytes/38;++n) {
-                    char entry[38];
-                    if(!stream.read(entry,38)){window.sf2Catalog.clear();break;}
-                    const auto program=riffNumber(entry+20,2),bank=riffNumber(entry+22,2);
-                    if(program>127 || bank>16383)continue;
-                    std::string name(entry,std::find(entry,entry+20,'\0'));
-                    for(auto &c:name)if(static_cast<unsigned char>(c)<32 || static_cast<unsigned char>(c)>126)c='?';
-                    window.sf2Catalog.push_back({int(bank),int(program),std::move(name)});
-                }
-                break;
-            }
-            std::ranges::sort(window.sf2Catalog,{},[](const auto &preset){return std::pair{preset.bank,preset.program};});
-        }
+        for(auto &preset:readSf2Catalog(path))
+            window.sf2Catalog.push_back({preset.bank,preset.program,std::move(preset.name)});
     }
+}
+
+void AppShell::sf2PresetControls(Form &form, Channel &channel, ChannelSettingsWindow &window) {
     if(window.sf2Catalog.empty()) {
         form.integer(L("Bank"),channel.bank,0,16383,0);
         form.integer(L("Preset"),channel.preset,0,127,0);
@@ -191,16 +176,232 @@ void AppShell::sf2PresetControls(Form &form, Channel &channel, ChannelSettingsWi
     }
 }
 
+void AppShell::generalInstrumentPanel(Form &f, bool busy, std::size_t index, ChannelSettingsWindow &window) {
+    auto &channel=document_.channels[index];
+    auto &ui=g();
+    auto &dl=ui.dl();
+    const auto &t=ui.theme();
+    const auto &catalog=window.sf2Catalog;
+    const auto active=[&](const Sf2PresetEntry &p){return p.bank==channel.bank && p.program==channel.preset;};
+    const auto selected=std::ranges::find_if(catalog,active);
+    const auto presetName=[&](const Sf2PresetEntry &p) {
+        // The piano roll also has a Brush tool.
+        return L(p.bank==128 && p.name=="Brush" ? "Brush kit" : p.name.c_str());
+    };
+    const auto family=general::family(channel.bank,channel.preset);
+    if(window.generalFamily<0)window.generalFamily=family;
+
+    const auto banner=f.row(62);
+    window.drop=banner.intersect(ui.clip());
+    dl.gradient(banner,t.toolbarTop,t.toolbarBottom);
+    gui::drawSkin(dl,banner,t,gui::SkinSurface::Toolbar);
+    dl.stroke(banner,t.border);
+    const auto display=banner.shrink(9,7);
+    const auto emblem=display.takeLeft(46);
+    ui.inset(emblem);
+    ui.icon(emblem.centered(32,32),isGmDrumKit(channel)?Icon::ChannelRack:Icon::Keyboard,t.accent);
+    const float testWidth=std::max(64.f,ui.font().measure(L("Pitch accuracy test"),ui.fontSize())+24.f);
+    const auto info=display.cutLeft(58).cutRight(testWidth+12);
+    const std::string program=std::to_string(channel.bank)+":"+std::to_string(channel.preset);
+    ui.label(info.takeTop(18),std::string(L(general::families[family]))+"   /   "+program,t.textDim,t.smallFont);
+    std::string title=L("Select SoundFont preset");
+    if(selected!=catalog.end()) {
+        title=presetName(*selected);
+        if(title!=selected->name)title+="  ·  "+selected->name;
+    }
+    ui.label(info.cutTop(18),title,t.textBright,t.titleFont+4);
+    Form tools(ui,display.takeRight(testWidth).centered(testWidth,24));
+    tools.pushDisabled(busy);
+    const bool testing=pitchTestButton(tools,index);
+    tools.popDisabled();
+
+    const std::string_view pages[]{L("Instruments"),L("Tone controls"),L("Channel"),L("About")};
+    window.generalPage=ui.segmented("general-page",f.row(26),pages,window.generalPage);
+    if(testing)return;
+    if(window.generalPage==3) {
+        f.heading("MuseScore General 0.2   ·   MIT");
+        f.wrapped(L("Free for commercial use. Include the MIT license, copyrights and credits when redistributing the SoundFont or a derivative."));
+        f.wrapped(L("MuseScore General 0.2 (MIT): S. Christian Collins, Frank Wen, Michael Cowgill, Ethan Winer and Michael Schorsch. Full sample credits in LICENSES."));
+        const auto link=[&](const char *label,const char *url) {
+            if(f.button(L(label),gui::ButtonStyle::Normal,0,url) && !SDL_OpenURL(url))ui.setClipboard(url);
+        };
+        link("MuseScore project","https://musescore.org/");
+        f.sameLine();
+        link("Source code","https://github.com/musescore/MuseScore");
+        f.sameLine();
+        link("SoundFont archive","https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/");
+        f.dim("LICENSES/MuseScore-General-Sample-Sources.csv");
+        const auto license=std::ranges::find_if(licenseTexts_,[](const auto &entry){
+            return entry.first.ends_with("MuseScore-General-MIT.md") || entry.first.ends_with("MuseScore_General_License.md");
+        });
+        if(license!=licenseTexts_.end()){
+            const auto box=f.row(242);
+            ui.inset(box);
+            const float width=box.w-30;
+            const auto height=ui.wrappedHeight(width,license->second,t.smallFont);
+            const auto origin=ui.beginScroll("general-license",box.shrink(1),height+16,window.generalLicenseScroll);
+            ui.textWrapped({origin.x+9,origin.y+8,width,0},license->second,t.fieldText,t.smallFont);
+            ui.endScroll();
+        }else f.warning("LICENSES/MuseScore-General-MIT.md");
+        return;
+    }
+    if(window.generalPage!=0)return;
+    if(catalog.empty()) {
+        f.warning(L("Bundled SoundFont missing. Rebuild or repair the installation."));
+        return;
+    }
+
+    const auto search=f.row(25);
+    ui.icon(search.takeLeft(22).centered(15,15),Icon::Search,t.textDim);
+    if(ui.textField("general-search",search.cutLeft(25).cutRight(112),window.generalSearch,L("Search all sounds..."))) {
+        window.generalFamily=0;
+        window.generalScroll=0;
+    }
+    if(ui.iconButton("clear-general-search",Icon::Close,search.takeRight(108).takeLeft(24),
+                     false,L("Clear"),!window.generalSearch.empty())) {
+        window.generalSearch.clear();
+        window.generalScroll=0;
+    }
+    const auto browser=f.row(252);
+    const auto groups=browser.takeLeft(std::min(246.f,browser.w*.4f));
+    const auto sounds=browser.cutLeft(groups.w+8);
+    ui.inset(groups);
+    ui.inset(sounds);
+    const auto cells=groups.shrink(4);
+    constexpr int rows=9;
+    static_assert(std::size(general::families)==2*rows);
+    for(int i=0;i<2*rows;++i) {
+        const float w=std::floor(cells.w/2);
+        const Rect cell{cells.x+(i%2)*w,cells.y+27*(i/2),w-1,26};
+        const bool chosen=window.generalFamily==i;
+        if(ui.button(L(general::families[i]),cell,chosen?gui::ButtonStyle::Accent:gui::ButtonStyle::Flat)) {
+            window.generalFamily=i;
+            window.generalSearch.clear();
+            window.generalScroll=0;
+        }
+    }
+    const auto contains=[&](std::string_view text) {
+        return std::ranges::search(text,window.generalSearch,[](unsigned char a,unsigned char b){
+            return std::tolower(a)==std::tolower(b);
+        }).begin()!=text.end();
+    };
+    std::vector<const Sf2PresetEntry *> results;
+    results.reserve(catalog.size());
+    for(const auto &p:catalog) {
+        const int group=general::family(p.bank,p.program);
+        if(window.generalFamily && window.generalFamily!=group)continue;
+        if(!window.generalSearch.empty() && !contains(p.name) && !contains(presetName(p)) &&
+           !contains(L(general::families[group])) && !contains(std::to_string(p.bank)+":"+std::to_string(p.program)))continue;
+        results.push_back(&p);
+    }
+    ui.label(search.takeRight(80),std::to_string(results.size())+" / "+std::to_string(catalog.size()),
+             t.textDim,t.smallFont,gui::Align::Right);
+    const auto view=sounds.shrink(2);
+    constexpr float step=27;
+    const float extent=step*float(results.size());
+    const auto origin=ui.beginScroll("general-sounds",view,extent,window.generalScroll);
+    if(results.empty())ui.label(view,L("No matching sounds"),t.textDim,t.fontSize,gui::Align::Center);
+    for(std::size_t i=0;i<results.size();++i) {
+        const auto &p=*results[i];
+        const Rect row{origin.x,origin.y+step*float(i),view.w-(extent>view.h?10.f:0.f),step};
+        if(!row.overlaps(view))continue;
+        gui::Gui::Scope scope(ui,std::uint64_t(p.bank)*128+p.program);
+        const auto press=ui.behavior(ui.id("program"),row,!busy);
+        if(press.clicked) {
+            channel.bank=p.bank;
+            channel.preset=p.program;
+        }
+        const bool on=active(p);
+        if(on || press.hovered || (i%2==1))
+            dl.fill(row,on?mix(t.field,t.accent,.24f):press.hovered?t.menuHover:mix(t.field,t.fieldText,.045f));
+        if(on)dl.fill(row.takeLeft(3),t.accent);
+        const auto code=std::to_string(p.bank)+":"+std::to_string(p.program);
+        ui.label(row.cutLeft(10).takeLeft(57),code,on?t.accent:t.textDim,t.smallFont);
+        const auto label=row.cutLeft(67).cutRight(9);
+        const std::string_view translated=presetName(p);
+        const bool bilingual=translated!=p.name && label.w>230;
+        ui.label(label.takeLeft(bilingual?label.w*.52f:label.w),translated,t.fieldText,t.fontSize);
+        if(bilingual)ui.label(label.takeRight(label.w*.46f),p.name,t.textDim,t.smallFont,gui::Align::Right);
+        if(press.hovered)ui.hint(p.name);
+    }
+    ui.endScroll();
+    generalPreview(f,busy,index,window);
+}
+
+void AppShell::generalPreview(Form &f, bool busy, std::size_t index, ChannelSettingsWindow &window) {
+    auto &ui=g();
+    auto &dl=ui.dl();
+    const auto &t=ui.theme();
+    const auto &channel=document_.channels[index];
+    const bool drums=isGmDrumKit(channel);
+    const auto heading=f.row(18);
+    ui.icon(heading.takeLeft(16),Icon::Headphones,t.accent);
+    ui.label(heading.cutLeft(22),L(drums?"Hold a pad to audition. Open the piano roll for the full kit.":"Hold a key to audition this sound."),t.textDim,t.smallFont);
+    const auto area=f.row(66);
+    ui.inset(area);
+    const auto body=area.shrink(3);
+    const auto press=ui.behavior(ui.id("general-keys"),body,!busy);
+    int hit=-1;
+    const auto keyName=[&](int key) {
+        return std::string(pitchClassName(key,flatNames_))+std::to_string(key/12-1);
+    };
+    const auto key=[&](Rect face,int midi,bool black) {
+        if(face.contains(ui.mouse()))hit=midi;
+        const bool held=window.generalPreviewKey==midi && window.generalPreviewId==keyboardId_;
+        const auto ink=held?t.textOnAccent:black?t.keyWhite:t.keyBlack;
+        dl.fill(face,held?t.accent:black?t.keyBlack:t.keyWhite);
+        dl.stroke(face,t.keyEdge);
+        if(midi%12==0)ui.label(face.takeBottom(18),keyName(midi),ink,t.smallFont,gui::Align::Center);
+    };
+    if(drums) {
+        // Common kit pieces first. Sparse marching kits need their own mapped keys.
+        std::array<int,12> pads{};
+        int count=0;
+        const auto add=[&](int midi) {
+            if(count<int(pads.size()) && *general::drum(channel.preset,midi) &&
+               std::find(pads.begin(),pads.begin()+count,midi)==pads.begin()+count)pads[count++]=midi;
+        };
+        for(int midi:{36,38,42,46,49,51,39,41,45,48,50,56})add(midi);
+        for(int midi=0;midi<128 && count<int(pads.size());++midi)add(midi);
+        for(int i=0;i<count;++i) {
+            const int midi=pads[i];
+            const float w=body.w/6.f;
+            const Rect pad{body.x+w*(i%6),body.y+30*(i/6),w-2,28};
+            if(pad.contains(ui.mouse()))hit=midi;
+            const bool held=window.generalPreviewKey==midi && window.generalPreviewId==keyboardId_;
+            dl.fill(pad,held?t.accent:t.panelAlt);
+            dl.stroke(pad,t.borderLight);
+            ui.label(pad.shrink(3,0),L(general::drum(channel.preset,midi)),held?t.textOnAccent:t.text,t.smallFont,gui::Align::Center);
+        }
+    }else {
+        constexpr int natural[]{0,2,4,5,7,9,11};
+        const float w=body.w/15;
+        for(int i=0;i<15;++i)
+            key({body.x+i*w,body.y,w+1,body.h},48+12*(i/7)+natural[i%7],false);
+        for(int i=0;i<14;++i)
+            if(i%7!=2 && i%7!=6)
+                key({body.x+(i+.69f)*w,body.y,.62f*w,body.h*.61f},49+12*(i/7)+natural[i%7],true);
+    }
+    if(press.hovered && hit>=0)ui.hint(keyName(hit));
+    if((press.held || press.pressed) && hit>=0 && hit!=window.generalPreviewKey) {
+        if(channelIndex_!=index)selectChannel(index);
+        keyboardOn(standardHz(hit)*(drums?1.:document_.referenceHz/440.));
+        window.generalPreviewId=keyboardId_;
+        window.generalPreviewKey=keyboardId_?hit:-1;
+    }
+}
+
 std::size_t AppShell::activeUserPatternIndex() {
-    const auto &active = document_.patterns[patternIndex_];
-    if (!active.arrangementOnly) {
-        rackPatternId_ = active.id;
+    // A newly selected document can have fewer patterns than the old one.
+    if (patternIndex_ < document_.patterns.size() && !document_.patterns[patternIndex_].arrangementOnly) {
+        rackPatternId_ = document_.patterns[patternIndex_].id;
         return patternIndex_;
     }
     auto pattern = std::ranges::find(document_.patterns, rackPatternId_, &Pattern::id);
     if (pattern == document_.patterns.end() || pattern->arrangementOnly)
         pattern = std::ranges::find(document_.patterns, false, &Pattern::arrangementOnly);
-    return pattern == document_.patterns.end() ? patternIndex_ : std::size_t(pattern - document_.patterns.begin());
+    if (pattern != document_.patterns.end()) return std::size_t(pattern - document_.patterns.begin());
+    return patternIndex_ < document_.patterns.size() ? patternIndex_ : 0;
 }
 
 void AppShell::selectChannel(std::size_t index, bool useReusablePattern) {
@@ -441,7 +642,9 @@ void AppShell::channelRack() {
             rackStepView_ = !rackStepView_;
     }
 
+    // The browser can add a channel after the frame initialized both hit-test arrays.
     trackDropRects_.resize(document_.channels.size());
+    rackMidiRows_.resize(document_.channels.size());
     // ----- rows
     const auto showChannel = [&](const Channel &channel) {return !rackFilter_ || channel.rackGroup == *rackFilter_;};
     const auto displayed = std::ranges::count_if(document_.channels, showChannel);
@@ -752,6 +955,7 @@ void AppShell::channelRack() {
         if(g().menuItem(L("Add additive synthesizer"), {}, false, true, Icon::Synth))addChannel("additive");
         g().menuSeparator();
         if(g().menuItem(L("Add plugin"), {}, false, true, Icon::Plugin))addPlugin();
+        generalInstrumentMenu(!busy && document_.channels.size()<32);
         g().endPopup();
     }
     g().endWindow();
@@ -995,7 +1199,7 @@ void AppShell::openChannelSettings(std::optional<std::size_t> channel) {
     const auto key = channelSettingsKey(instrument.id);
     auto &state = channelSettingsWindows_[instrument.id];
     if (g_ && !dialogRects_.contains(key)) {
-        const float width = std::min(g().width(), instrument.kind == "additive" ? 680.f : 470.f);
+        const float width = std::min(g().width(), settingsWidth(instrument,base_));
         auto &rect = dialogRect(key, width, 160);
         for (const auto &[id, existing] : channelSettingsWindows_) {
             if (id == instrument.id || !existing.open) continue;
@@ -1035,15 +1239,22 @@ void AppShell::channelSettingsPanel() {
     });
     for (auto &[id, state] : channelSettingsWindows_) {
         state.layer = 0;
+        if (state.generalPreviewId && (!state.open || !g().down(0) || g().focusLost())) {
+            if (keyboardId_ == state.generalPreviewId) keyboardOff();
+            state.generalPreviewId = 0;
+            state.generalPreviewKey = -1;
+        }
         if (!state.open) continue;
         const auto channel = std::ranges::find(document_.channels, id, &Channel::id);
         if (channel == document_.channels.end()) continue;
         const auto index = std::size_t(channel - document_.channels.begin());
         const PresetTarget preset{PresetTarget::Kind::Channel, id};
         std::string title = std::string(L("Channel settings")) + " - " + channel->name;
+        if(general::matches(*channel,base_))
+            title = channel->name=="MuseScore General" ? channel->name : "MuseScore General · "+channel->name;
         if (const auto name = presetName(preset); !name.empty()) title += " · " + name;
         const auto key = channelSettingsKey(id);
-        const float width = std::min(g().width(), channel->kind == "additive" ? 680.f : 470.f);
+        const float width = std::min(g().width(), settingsWidth(*channel,base_));
         auto &rect = dialogRect(key, width, 160);
         if (rect.w != width) {
             rect.x = std::clamp(rect.x, 0.f, std::max(0.f, g().width() - width));
@@ -1069,11 +1280,17 @@ void AppShell::channelSettingsPanel() {
 void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSettingsWindow &window) {
     auto &channel = document_.channels[index];
     const auto &t = g().theme();
+    const bool generalBank=general::matches(channel,base_);
+    if(channel.kind=="sf2")loadSf2Catalog(index,window);
+    if(generalBank) {
+        generalInstrumentPanel(f,busy,index,window);
+        if(window.generalPage==0 || window.generalPage==3)return;
+    }
     auto mixEdit = [&] {
         if(!mixBefore_)mixBefore_ = document_;
         mixEdited_ = true;
     };
-    {
+    if(!generalBank) {
         const Rect top = f.row(30);
         const Rect slot{top.right() - 174, top.y + 2, 174, 26};
         g().icon({top.x, top.y + 5, 20, 20}, kindIcon(channel.kind), t.accent);
@@ -1083,6 +1300,52 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
         g().label(slot, L("Drop audio or SF2 here"), busy ? t.textDim : t.accent,
                   t.smallFont, gui::Align::Center);
         window.drop = slot.intersect(g().clip());
+    }
+    auto drawTone = [&] {
+        constexpr const char *shortLabels[]{"Attack","Decay","Sustain","Release","LFO Delay","LFO Depth","LFO Rate",
+            "Cutoff","Resonance","Reverb","Chorus"};
+        constexpr const char *units[]{"tc","tc","dB","tc","tc","¢","¢","¢","dB","%","%"};
+        static_assert(std::size(shortLabels)==sf2ToneControls.size() && std::size(units)==sf2ToneControls.size());
+        auto card=[&](Rect panel,const char *title,std::size_t first,std::size_t count){
+            if(generalBank) {
+                g().dl().fill(panel,t.panelAlt);
+                gui::drawSkin(g().dl(),panel,t,gui::SkinSurface::Panel);
+                g().dl().stroke(panel,t.border);
+            } else {
+                g().dl().roundFill(panel,6,t.panelAlt);
+                g().dl().roundStroke(panel,6,t.border);
+            }
+            g().label(panel.shrink(12,0).takeTop(23),L(title),t.textBright,t.smallFont);
+            const auto body=panel.cutTop(23).shrink(5,0);
+            const float width=body.w/float(count);
+            for(std::size_t column=0;column<count;++column) {
+                const std::size_t i=first+column;
+                gui::Gui::Scope scope(g(),std::uint64_t(i));
+                const Rect cell{body.x+width*float(column),body.y,width,body.h};
+                const auto &control=sf2ToneControls[i];
+                auto &value=channel.sf2Tone.values[i];
+                g().knob("tone-knob",cell.takeTop(38).centered(34,34),value,control.min,control.max,0,
+                    L(control.label),control.min<0?gui::KnobStyle::Bipolar:gui::KnobStyle::Unipolar,"%.2f",f.enabled());
+                g().label(cell.cutTop(38).takeTop(17),L(shortLabels[i]),t.text,t.smallFont,gui::Align::Center);
+                g().number("tone-value",cell.cutTop(56).takeTop(20).centered(std::min(80.f,width-4),19),
+                    value,control.min,control.max,control.step,control.step<1?"%.1f":"%.0f",f.enabled(),units[i],{0});
+            }
+        };
+        card(f.row(108),"Envelope",0,4);
+        card(f.row(108),"Vibrato",4,3);
+        const auto pair=f.row(108);
+        const float half=(pair.w-8)/2;
+        card(pair.takeLeft(half),"Filter",7,2);
+        card(pair.takeRight(half),"Effects",9,2);
+        f.dim(L("Double-click a value to type, or a knob to reset."));
+        if(f.button(L("Reset SoundFont tone controls")))channel.sf2Tone={};
+    };
+    if(generalBank && window.generalPage==1) {
+        f.pushDisabled(busy);
+        drawTone();
+        f.popDisabled();
+        generalPreview(f,busy,index,window);
+        return;
     }
     const auto sourceName = channel.asset.empty() ? std::string(L(kindLabel(channel.kind))) :
         pathToUtf8(pathFromUtf8(channel.asset).stem());
@@ -1419,43 +1682,17 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
         }
         if(channel.kind=="sampler")channelAudioClipRollButton(f,channel,busy);
         f.dim(L("Drop WAV / SF2 on a channel button to replace its sound; notes are preserved."));
-        if(channel.kind == "sf2") {
+        if(channel.kind == "sf2" && !generalBank) {
             f.pushDisabled(busy);
             sf2PresetControls(f,channel,window);
-            if(channel.asset==factoryBank)f.dim("MuseScore General 0.2 · MIT");
             f.checkbox(L("SoundFont tone controls"),window.sf2ToneExpanded, false);
+            f.sameLine();
+            if(pitchTestButton(f,index)) {
+                f.popDisabled();
+                return;
+            }
             if(window.sf2ToneExpanded) {
-                constexpr const char *shortLabels[]{"Attack","Decay","Sustain","Release","LFO Delay","LFO Depth","LFO Rate",
-                    "Cutoff","Resonance","Reverb","Chorus"};
-                constexpr const char *units[]{"tc","tc","dB","tc","tc","¢","¢","¢","dB","%","%"};
-                static_assert(std::size(shortLabels)==sf2ToneControls.size() && std::size(units)==sf2ToneControls.size());
-                auto card=[&](Rect panel,const char *title,std::size_t first,std::size_t count){
-                    g().dl().roundFill(panel,6,t.panelAlt);
-                    g().dl().roundStroke(panel,6,t.border);
-                    g().label(panel.shrink(12,0).takeTop(23),L(title),t.textBright,t.smallFont);
-                    const auto body=panel.cutTop(23).shrink(5,0);
-                    const float width=body.w/float(count);
-                    for(std::size_t column=0;column<count;++column) {
-                        const std::size_t i=first+column;
-                        gui::Gui::Scope scope(g(),std::uint64_t(i));
-                        const Rect cell{body.x+width*float(column),body.y,width,body.h};
-                        const auto &control=sf2ToneControls[i];
-                        auto &value=channel.sf2Tone.values[i];
-                        g().knob("tone-knob",cell.takeTop(38).centered(34,34),value,control.min,control.max,0,
-                            L(control.label),control.min<0?gui::KnobStyle::Bipolar:gui::KnobStyle::Unipolar,"%.2f",f.enabled());
-                        g().label(cell.cutTop(38).takeTop(17),L(shortLabels[i]),t.text,t.smallFont,gui::Align::Center);
-                        g().number("tone-value",cell.cutTop(56).takeTop(20).centered(std::min(80.f,width-4),19),
-                            value,control.min,control.max,control.step,control.step<1?"%.1f":"%.0f",f.enabled(),units[i],{0});
-                    }
-                };
-                card(f.row(108),"Envelope",0,4);
-                card(f.row(108),"Vibrato",4,3);
-                const auto pair=f.row(108);
-                const float half=(pair.w-8)/2;
-                card(pair.takeLeft(half),"Filter",7,2);
-                card(pair.takeRight(half),"Effects",9,2);
-                f.dim(L("Double-click a value to type, or a knob to reset."));
-                if(f.button(L("Reset SoundFont tone controls")))channel.sf2Tone={};
+                drawTone();
             }
             f.popDisabled();
         }

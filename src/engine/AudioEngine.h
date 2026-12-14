@@ -146,7 +146,9 @@ struct RenderPlan {
     struct PluginDispatch {std::uint64_t frame=0;std::size_t index=0;bool midi=false,captureOrdered=false,sysEx=false;};
     std::vector<PluginDispatch> pluginDispatch;
     std::shared_ptr<const CompiledPluginSysEx> pluginSysEx;
-    std::array<std::array<CompiledAutomation, 3>, 32> automation; // Gain, pan, host soft pedal.
+    // Channel gain/pan, soft pedal and the plug-in output fallback for note volume/pan.
+    std::array<std::array<CompiledAutomation, 5>, 32> automation;
+    std::uint32_t sharedNotePanMask=0; // CLAP channels without simultaneous independent pans.
     CompiledAutomation masterAutomation;
     std::array<std::array<CompiledAutomation,2>,33> mixerAutomation;
     struct PluginCurve {std::size_t channel;std::uint32_t parameter;CompiledAutomation curve;std::size_t bus=SIZE_MAX,slot=SIZE_MAX;std::uint32_t latencyOffset=0;bool isEffect() const {return bus!=SIZE_MAX;}bool operator==(const PluginCurve &)const=default;};
@@ -508,6 +510,7 @@ struct InitialGraphPlugin {
     std::optional<std::string> inputOrigin;
 };
 class AudioEngine {
+    bool movableStoppedSource(std::size_t channel) const;
     std::vector<std::unique_ptr<IInstrument>> instruments_;
     std::unique_ptr<LivePluginProgramInput> livePrograms_;
     std::vector<LatencyDelay> liveProgramDelays_; // Audio-owned audition compensation after preparation.
@@ -523,6 +526,8 @@ class AudioEngine {
     std::shared_ptr<EngineProgramSources> programSources_; // Stable during playback; channel views are published inside the root.
     std::uint32_t programSourceMask()const noexcept;
     std::vector<Channel> preparedChannels_;
+    void captureStatesImpl(Document &, bool preserveRestartRoutes, const PluginRestartRequests *,
+                           bool requireStableGraph, std::uint32_t *changedLayouts, bool updatePrepared);
     auto audioSources() noexcept {return std::span(audioInstruments_.data(),instruments_.size());}
     std::array<std::vector<int>,32> audioRoutes_;
     std::array<std::vector<Vst3OutputIdentity>,32> additionalOutputPorts_,audioAdditionalOutputPorts_;
@@ -911,7 +916,7 @@ class AudioEngine {
     bool streamingSources_=false;
     std::string processingErrorReason_;
     void prefetchSources(unsigned callbackFrames);
-    std::uint64_t position_ = 0, endFrame_ = 0,loopOffset_=0;
+    std::uint64_t position_ = 0, preparedTailFrames_ = 0,loopOffset_=0;
     PlaybackAutomationClock automationClock_;
     std::atomic<std::uint64_t> capturePosition_{0};
     std::atomic<bool> midiLoopRecording_{false};
@@ -1020,7 +1025,19 @@ class AudioEngine {
     float peak() const {
         return peak_.load(std::memory_order_relaxed);
     }
+    // Like reset(), but retain an untouched MIDI receiver on the same stopped graph.
+    void resetForMidiReplay(std::size_t channel,std::uint64_t deviceSession,const std::string *cachedOrigin);
     void reset();
+    // Control owner, both devices stopped. The caller verifies which preset
+    // is authoritative and returns borrowed sources before a graph rebuild.
+    bool canExchangeStoppedSource(const AudioEngine &other, std::size_t channel) const;
+    // A matching id without a new receiver in projectSources requests reuse
+    // on the stopped control owner. prepare() rechecks before moving anything.
+    IInstrument *retainedInsertSource(const Document &,const std::string &id,
+        const std::filesystem::path &root,const std::filesystem::path &worker) const;
+    bool keepStoppedSourceForInsert(std::size_t channel, const Channel &, InitialGraphPlugin &,
+                                    const std::filesystem::path &root, const std::filesystem::path &worker);
+    void exchangeStoppedSources(AudioEngine &other, std::uint32_t mask) noexcept;
     static bool sameStoppedPlaybackGraph(const Document &,const Document &);
     bool playbackTimingMatches(double rate,std::uint32_t bridgeFrames) const noexcept {
         return sampleRate_==rate && sourceBridgeFrames_==bridgeFrames;
@@ -1034,6 +1051,8 @@ class AudioEngine {
     void updateMix(const Document &);
     void captureStates(Document &,bool preserveRestartRoutes=false,const PluginRestartRequests *requests=nullptr,
                        bool requireStableGraph=false,std::uint32_t *changedLayouts=nullptr);
+    // Both devices stopped. An offline snapshot must not re-key the live receivers.
+    void captureExportStates(Document &snapshot);
     void captureUnchangedStates(Document &,const Document &baseline);
     bool queueEffectReplacement(std::size_t bus,std::size_t slot,PluginSlot &replacement,
                                 PluginSlot *mirror=nullptr,bool requireConfigurationChange=false,
@@ -1114,6 +1133,7 @@ class AudioEngine {
         return bus < effects_.size() && slot < effects_[bus].size() ? effects_[bus][slot].get()
                                                                     : nullptr;
     }
+    static constexpr std::uint64_t keyboardPreviewBit=std::uint64_t{1}<<63;
     bool previewNote(std::uint64_t id, std::size_t channel, double hz, double velocity,
                      bool on,unsigned midiChannel=0,std::uint64_t timestampNs=0,bool mpeMember=false) noexcept;
     bool previewControlChange(std::size_t channel,unsigned midiChannel,unsigned controller,unsigned value,std::uint64_t timestampNs=0,std::uint64_t inputOrder=0) noexcept;

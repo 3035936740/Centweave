@@ -81,7 +81,7 @@ int main(int argc,char **argv){try{
         auto feedEngine=[&](unsigned count,bool compare){std::exception_ptr failure;std::thread audio([&]{try{std::array<float,128> actual{},background{},sound{};
             while(count){const auto n=std::min(count,64u);const auto at=stamp+std::uint64_t(std::llround(cursor*1e9/48000.));
                 {probe::enter(&trace);struct Leave{~Leave(){probe::leave();}}leave;engine.processInputAt(nullptr,0,actual.data(),n,at);}idle.processInputAt(nullptr,0,background.data(),n,at);oracle.process(cursor);oracle.render(sound.data(),n);
-                if(compare)for(unsigned i=0;i<n*2;++i)engineError=std::max(engineError,std::abs(double(actual[i])-double(background[i]+sound[i])));cursor+=n;count-=n;
+                if(compare)for(unsigned i=0;i<n*2;++i)engineError=std::max(engineError,std::abs(double(actual[i])-(background[i]+sound[i]*Note::velocityPlaybackGain)));cursor+=n;count-=n;
             }engine.stopProcessing();idle.stopProcessing();oracle.stopProcessing();}catch(...){failure=std::current_exception();}});audio.join();if(failure)std::rethrow_exception(failure);};
         feedEngine(2048,false);for(auto source:{2u,11u,3u})check(engine.previewNote(300+source,0,source==2?431:source==11?567:761.25,1,true,source) && oracle.noteOn(300+source,source,source==2?431:source==11?567:761.25,1,cursor),"Engine continuation routing rejected a note");feedEngine(1024,true);
         const auto epoch=engine.pluginInputParameterEpoch(0);check(epoch,"Continued engine did not reopen parameter input");

@@ -244,7 +244,8 @@ int main(int argc,char **argv){try{
    return out;
   };
   auto checkTones=[&](bool mpe,double amplitude,bool preview=false){
-   const auto measured=levels(render(8192),mpe,mpe);
+   amplitude*=Note::velocityPlaybackGain;
+        const auto measured=levels(render(8192),mpe,mpe);
    const std::array expected{amplitude*(1+(mpe?95./127:.75)),amplitude*(1-32./127),
                              preview?amplitude*(1+(mpe?32./127:.25)):0};
    for(unsigned i=0;i<expected.size();++i){
@@ -282,7 +283,7 @@ int main(int argc,char **argv){try{
   }
   // A new note must not inherit the expression of the voice that used the old slot.
   const auto later=levels(render(72000),false);
-  check(later[0]<1e-6 && later[1]<1e-6 && std::abs(later[2]-.15)<1e-6,
+  check(later[0]<1e-6 && later[1]<1e-6 && std::abs(later[2]-.15*Note::velocityPlaybackGain)<1e-6,
         "A released expression leaked into a fresh shared receiver note");
   engine->stopProcessing();
  }
@@ -319,7 +320,7 @@ int main(int argc,char **argv){try{
   cc(Beat{},38,37,9);cc(Beat(1,2),7,0,100);cc(Beat(1),7,127,101);
   for(unsigned i=0;i<3;++i){Note n{newId(),Beat{},Beat(2),Pitch{PitchBinding::AbsoluteHz,i==0?431.:i==1?445.:567.},1,i==2?foreign:instrument};n.midiChannel=i==2?11:2;n.midiCaptureId=p.midiCaptureId;n.midiOrder=i+10;p.notes.push_back(n);}
   auto render=[&](AudioEngine &e,unsigned frames){std::vector<float> out(frames*2);for(unsigned at=0;at<frames;){const auto n=std::min(127u,frames-at);probe::enter(&trace);e.process(out.data()+at*2,n);probe::leave();at+=n;}check(!e.takePluginProcessingError(),"Dynamic project plugin processing failed");return out;};
-  auto audioLevels=[&](std::span<const float> audio,unsigned start,const auto &expected){const auto actual=levels(audio.subspan(start*2,8192),true);for(unsigned k=0;k<3;++k){if(std::abs(actual[k]-expected[k])>1e-6)std::cerr<<"DYNAMIC_PROJECT tone="<<k<<" at="<<start<<" actual="<<actual[k]<<" expected="<<expected[k]<<'\n';check(std::abs(actual[k]-expected[k])<1e-6,"Dynamic project controller history differs");}};
+  auto audioLevels=[&](std::span<const float> audio,unsigned start,const auto &expected){const auto actual=levels(audio.subspan(start*2,8192),true);for(unsigned k=0;k<3;++k){if(std::abs(actual[k]-Note::velocityPlaybackGain*expected[k])>1e-6)std::cerr<<"DYNAMIC_PROJECT tone="<<k<<" at="<<start<<" actual="<<actual[k]<<" expected="<<Note::velocityPlaybackGain*expected[k]<<'\n';check(std::abs(actual[k]-Note::velocityPlaybackGain*expected[k])<1e-6,"Dynamic project controller history differs");}};
   const std::array<double,3> first{.05*64/127*scale,.05*64/127*scale,.15},muted{0,0,.15},last{.05*scale,.05*scale,.15};
   auto e=std::make_unique<AudioEngine>();e->prepare(d,plugin.parent_path(),48000,true,worker);const auto latency=e->latencyFrames();const auto audio=render(*e,50064);audioLevels(audio,3000,first);audioLevels(audio,16000,muted);audioLevels(audio,30000,last);
   e->seek(15000);audioLevels(render(*e,8192),1000,muted);e->seek(30000);audioLevels(render(*e,8192),1000,last);

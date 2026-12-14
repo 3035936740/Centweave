@@ -1,29 +1,13 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
-#include "core/PitchLinks.h"
+#include "core/NoteCopy.h"
 #include <algorithm>
 #include <unordered_map>
 namespace cw {
 // A copied part owns new editing identities; capture order/provenance stays intact.
 inline void renewPatternIds(Pattern &p){
     p.id=newId();
-    std::unordered_map<std::string, std::string> ids;
-    const bool remap = hasPitchLinks(p) ||
-        std::ranges::any_of(p.notes, [](const Note &note) {return note.slide.has_value();});
-    if (remap) ids.reserve(p.notes.size());
-    for (auto &note : p.notes) {
-        auto id = newId();
-        if (remap) ids.emplace(note.id, id);
-        note.id = std::move(id);
-    }
-    for (auto &note : p.notes) if (note.slide) {
-        const auto target = ids.find(note.slide->target);
-        note.slide->target = target == ids.end() ? std::string{} : target->second;
-    }
-    for(auto &note:p.notes)if(!note.pitchLinks.empty())remapPitchLinks(note,[&](std::string_view source) {
-        const auto found=ids.find(std::string(source));
-        return found==ids.end()?std::string{}:found->second;
-    });
+    renewNoteIds(p.notes);
     for(auto &e:p.masterPitch)e.id=newId();
     for(auto &e:p.masterExpression)e.id=newId();
     for(auto &e:p.midiControls)e.id=newId();

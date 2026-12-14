@@ -53,9 +53,17 @@ void addUnique(std::vector<std::string> &names,std::string text) {
 }
 std::string degreeName(int degree,int period) {return std::to_string(degree)+"@"+std::to_string(period);}
 
+bool usesArrowLayer(const FrameworkPitchLabel &spelling,int edo,bool flats) {
+    // Keep the original layered keyboard anchors (one preferred accidental),
+    // even when a different or repeated accidental replaces arrows in the label.
+    return spelling.arrows!=0 ||
+           (edo && spelling.alteration && spelling.alteration!=(flats?-1:1));
+}
+
 class FrameworkRowEngine final : public RowNotationEngine {
     FrameworkNotation primary_;
     std::optional<FrameworkNotation> alternate_;
+    int alternateOffset_=0;
     int referenceEdo_;
     double referenceRoot_;
 public:
@@ -63,7 +71,13 @@ public:
                        std::string_view wart={},int referenceEdo=0)
         : primary_(scale,edo,reference,flats,tonic,wart),referenceEdo_(referenceEdo),
           referenceRoot_(reference*std::exp2(scale.rootCents/1200.)) {
-        if(edo)alternate_.emplace(scale,edo,reference,!flats,tonic,wart);
+        if(edo) {
+            // Changing preference must not reinterpret the tonic (C# and Db
+            // can be different steps). Anchor both spellings to the same C.
+            const auto root=primary_.edoSpelling(0,"C");
+            alternate_.emplace(scale,edo,reference,!flats,12*(root.octave+1),wart);
+            alternateOffset_=root.micro;
+        }
     }
     int sharpSteps() const override {return primary_.sharpSteps();}
     void spell(PitchRowDescriptor &row,bool includeAliases) const override {
@@ -71,17 +85,31 @@ public:
         row.spelling=primary_.label(spellingHz);
         row.spelling.frequency=row.frequency;
         if(referenceEdo_)row.spelling.offsetCents=hzToCents(row.frequency,spellingHz);
-        if(!alternate_ || !includeAliases)return;
+        if(!includeAliases || !alternate_)return;
         addUnique(row.aliases,row.spelling.name);
-        addUnique(row.aliases,alternate_->edoStepName(row.index));
+        addUnique(row.aliases,alternate_->edoStepName(row.index+alternateOffset_));
+        std::string oppositeArrow;
         for(char letter:std::string_view("CDEFGAB"))for(auto accidental:{"","#","b"}) {
             const auto base=std::string(1,letter)+accidental;
             const auto s=primary_.edoSpelling(row.index,base);
-            if(!s.micro && (!s.alteration || sharpSteps()!=0)) {
+            if(s.alteration && !sharpSteps())continue;
+            if(!s.micro) {
                 addUnique(row.aliases,primary_.edoStepName(row.index,base));
                 if(!s.alteration)row.spelling.natural=true;
+            } else if(row.aliases.size()==1 && std::abs(s.micro)==1 && s.micro==-row.spelling.arrows) {
+                // At a midpoint prefer the other natural, then the other
+                // letter's accidental (24-EDO E^ / Fv and C^ / Dbv).
+                if(oppositeArrow.empty() || !s.alteration ||
+                   (oppositeArrow.size()>1 && letter!=row.spelling.nominal))
+                    oppositeArrow=base;
             }
         }
+        if(row.aliases.size()==1 && !oppositeArrow.empty())
+            addUnique(row.aliases,primary_.edoStepName(row.index,oppositeArrow));
+        // If both preferences give the same one-step accidental, keep its
+        // arrow equivalent as the second spelling (F# / F^, Gb / Gv).
+        if(std::abs(sharpSteps())==1 && row.aliases.size()==1 && std::abs(row.spelling.alteration)==1)
+            addUnique(row.aliases,primary_.edoStepName(row.index,std::string(1,row.spelling.nominal)));
     }
 };
 
@@ -116,7 +144,7 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
         std::unique_ptr<RowNotationEngine> backend,int referenceEdo)
     :grid(doc,&pitch),pitch_(pitch),appearance_(appearance),names_(pitch,doc.referenceHz),layout_(layout),
      request_(request),resolved_(request),reference_(doc.referenceHz),flats_(flats),tonic_(tonic),size_(grid.rowCount(pitch.edo)),referenceEdo_(referenceEdo) {
-    const bool uniformOctave=pitch.scale.mode=="edo" || equalDivision(names_,1200.);
+    const bool uniformOctave=equalDivision(names_,1200.);
     if(referenceEdo_ && referenceEdo_==compatibleReferenceEdo())activeReferenceEdo_=referenceEdo_;
     octaveEdo_=activeReferenceEdo_?activeReferenceEdo_:uniformOctave?size_:0;
     const auto wart=appearance.wart.empty()?(size_==13?"13b":size_==18?"18b":""):appearance.wart;
@@ -125,7 +153,8 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
     const bool kud=octaveEdo_>=5 && val.has_value();
     const bool lambda=(size_==9 || size_==13 || size_==18) && equalDivision(names_,1200.*std::log2(3.));
     if(request==PitchNotation::Automatic || request==PitchNotation::TwelveTone)
-        resolved_=kud?PitchNotation::Kud:lambda?PitchNotation::Lambda:PitchNotation::Degree;
+        resolved_=kud?PitchNotation::Kud:lambda?PitchNotation::Lambda:
+                  automaticKeyboardEdo()?PitchNotation::Degree:PitchNotation::Reference;
     if(resolved_==PitchNotation::Kud && !kud)warning_="Ups and Downs Notation is unavailable for this tuning.";
     if(resolved_==PitchNotation::Lambda && !lambda)warning_="Lambda Ups and Downs Notation is unavailable for this tuning.";
     if(resolved_==PitchNotation::Color && !supportsRatioNotation(pitch.scale))warning_="Color Notation is unavailable for this tuning.";
@@ -222,12 +251,13 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
         struct Anchor {int index;float depth;};
         std::vector<Anchor> anchors;
         for(int index=0;index<size_;++index) {
-            PitchRowDescriptor pitch;
-            pitch.index=index;
-            pitch.frequency=grid.rowFrequency(index);
-            backend_->spell(pitch,true);
-            if(pitch.spelling.natural)anchors.push_back({index,1.f});
-            else if(pitch.spelling.alteration && !pitch.spelling.arrows)anchors.push_back({index,0.f});
+            PitchRowDescriptor row;
+            row.index=index;
+            row.frequency=grid.rowFrequency(index);
+            backend_->spell(row,true);
+            if(row.spelling.natural)anchors.push_back({index,1.f});
+            else if(row.spelling.alteration && !usesArrowLayer(row.spelling,octaveEdo_,flats_))
+                anchors.push_back({index,0.f});
         }
         if(!anchors.empty()) {
             anchors.insert(anchors.begin(),{anchors.back().index-size_,anchors.back().depth});
@@ -259,18 +289,21 @@ int KeyboardRows::sharpSteps() const {
 }
 PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     PitchRowDescriptor r;
-    r.index=index;r.degree=wrap(index,size_);r.period=(index-r.degree)/size_;
+    r.index=index;r.degree=pitch_.scale.periodic()?wrap(index,size_):index;r.period=(index-r.degree)/size_;
     r.frequency=grid.rowFrequency(index);r.cents=hzToCents(r.frequency,reference_);
     std::tie(r.lower,r.upper)=grid.rowBounds(r.frequency);
-    r.periodBoundary=r.degree==0;
+    r.periodBoundary=pitch_.scale.periodic() && r.degree==0;
     const auto ref=describePitch(r.frequency,reference_,flats_);
     if(backend_)backend_->spell(r,resolved_==PitchNotation::Kud || resolved_==PitchNotation::Lambda);
     else {
         r.spelling.period=r.period;r.spelling.frequency=r.frequency;
         r.spelling.natural=true; // Unnamed scales provide no accidental layer.
     }
-    const bool natural=r.spelling.natural;
-    const bool hasArrows=r.spelling.arrows!=0;
+    // Non-octave scales keep their spelling, but have no piano black-key pattern.
+    const bool whitePeriod=layout_.pattern==KeyPattern::Natural && !names_.mapped() &&
+                           std::abs(names_.positions().back()-1200.)>matchTolerance;
+    const bool natural=whitePeriod || r.spelling.natural;
+    const bool arrowLayer=usesArrowLayer(r.spelling,octaveEdo_,flats_);
     auto ratioColor=r.spelling.rgb;
     if(ratioBackend_) {
         PitchRowDescriptor ratioPitch;
@@ -283,7 +316,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     case PitchNotation::Kud: case PitchNotation::Lambda: case PitchNotation::Color:r.name=r.spelling.name;break;
     case PitchNotation::Frequency:r.name=ref.frequency;break;
     case PitchNotation::Reference:r.name=ref.name;break;
-    default:r.name=degreeName(r.degree,r.period);break;
+    default:r.name=pitch_.scale.periodic()?degreeName(r.degree,r.period):ref.name;break;
     }
     if(resolved_==PitchNotation::Kud || resolved_==PitchNotation::Color)
         if(auto named=replacePitchOctaveLabel(appearance_,r.name))r.name=std::move(*named);
@@ -293,8 +326,8 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
             r.name+=" / "+named.value_or(s);
         }
     }
-    const bool octavePeriod=!names_.mapped() && std::abs(names_.positions().back()-1200.)<matchTolerance;
-    const int displayPeriod=octavePeriod || names_.mapped()?int(std::floor(std::round(69.+r.cents/100.)/12.))-1:r.period;
+    // {oct} denotes the physical octave, independently of the degree's repeat index.
+    const int octave=int(std::floor(std::round(69.+r.cents/100.)/12.))-1;
     const auto match=(markedNames_?*markedNames_:names_).match(r.frequency);
     if(match && std::abs(match->offset)<=matchTolerance) {
         r.markedDegree=markedNames_.has_value() && appearance_.backgroundEnabled;
@@ -302,8 +335,8 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
         if(it!=appearance_.degrees.end() && appearance_.degreesEnabled &&
            (request_==PitchNotation::Automatic || request_==PitchNotation::TwelveTone)) {
             const auto &name=it->second.noteName.empty()?it->second.degreeName:it->second.noteName;
-            if(!name.empty())r.name=customScaleNoteName(name,scaleOctaveLabel(appearance_,displayPeriod));
-        } else if(backend_ && !octaveEdo_ && resolved_==PitchNotation::Degree && !warning_ &&
+            if(!name.empty())r.name=customScaleNoteName(name,scaleOctaveLabel(appearance_,octave));
+        } else if(backend_ && !octaveEdo_ && resolved_==PitchNotation::Reference && !warning_ &&
                   (request_==PitchNotation::Automatic || request_==PitchNotation::TwelveTone) &&
                   (appearance_.frameworkDegrees || appearance_.frameworkNotes) && appearance_.degreesEnabled)
             r.name=replacePitchOctaveLabel(appearance_,r.spelling.name).value_or(r.spelling.name);
@@ -320,7 +353,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     if(!naturalFaces_.empty())r.face=naturalFaces_[r.degree];
     else if(layout_.pattern==KeyPattern::Uniform){r.face=KeyFace::White;r.background.reset();r.markedDegree=false;}
     else if(layered && r.face!=KeyFace::White)
-        r.face=octaveEdo_==12 || hasArrows?KeyFace::Black:KeyFace::Grey;
+        r.face=octaveEdo_==12 || arrowLayer?KeyFace::Black:KeyFace::Grey;
     else if(group>=0 && !layered && !shadeOnly) {
         r.layer=group;
         r.groupShade=groups_[group].shade;
@@ -331,7 +364,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
         custom=&layout_.keys[r.degree];r.face=custom->face;r.groupBoundary=custom->group;
         r.periodBoundary=r.periodBoundary || custom->period;
         if(!custom->name.empty() && !warning_) {
-            r.name=customScaleNoteName(custom->name,scaleOctaveLabel(appearance_,displayPeriod));
+            r.name=customScaleNoteName(custom->name,scaleOctaveLabel(appearance_,octave));
         }
         if(auto rgb=appearanceColor(custom->background))r.background=rgb;
     }
@@ -382,13 +415,16 @@ const PitchRowDescriptor &KeyboardRows::row(int index) {
     return rows_.emplace(index,makeRow(index)).first->second;
 }
 std::string KeyboardRows::label(double hz) {
-    if(resolved_==PitchNotation::Reference || resolved_==PitchNotation::Frequency) {
+    if(request_==PitchNotation::Reference || resolved_==PitchNotation::Frequency) {
         auto ref=describePitch(hz,reference_,flats_);
         return resolved_==PitchNotation::Frequency?ref.frequency:ref.name;
     }
     const auto &r=at(hz);
     const double offset=hzToCents(hz,r.frequency);
     if(std::abs(offset)<.005)return r.name;
+    // Recalculate the absolute offset for a free pitch. Named keys keep their relative offset.
+    if(resolved_==PitchNotation::Reference && r.name==describePitch(r.frequency,reference_,flats_).name)
+        return describePitch(hz,reference_,flats_).name;
     char suffix[48];std::snprintf(suffix,sizeof(suffix)," %+.2f cent",offset);
     return r.name+suffix;
 }

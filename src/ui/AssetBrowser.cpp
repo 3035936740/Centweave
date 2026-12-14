@@ -176,6 +176,7 @@ void AppShell::refreshBrowser() {
     }
 }
 void AppShell::openBrowserDirectory(const std::filesystem::path &directory){
+    if(assetPreview_ && sameBrowserPath(assetPreview_->file,selectedAsset_))stopAssetPreview();
     browserVisible_=true;
     browserTab_=BrowserTab::Files;
     browserDirectory_=directory;
@@ -196,6 +197,7 @@ void AppShell::useAsset(const std::filesystem::path &file, std::optional<std::si
         }
         std::optional<SampleFileInfo> sample;
         if (kind == "sampler") sample = SampleAsset::inspect(file);
+        stopAssetPreview();
         if (!replace || *replace >= document_.channels.size()) stop();
         auto before = document_;
         auto next = before;
@@ -231,51 +233,68 @@ bool AppShell::assetDropTarget(gui::Rect r, std::optional<std::size_t> replace) 
     useAsset(pathFromUtf8(payload), replace);
     return true;
 }
-void AppShell::previewAsset(const std::filesystem::path &file,bool fullLength) {
+void AppShell::stopAssetPreview(bool completed) {
+    if(!assetPreview_)return;
+    auto preview=std::move(assetPreview_);
+    if(preview->device && !preview->device->stop()) {
+        status_="Audio stop failed; check device connection.";
+        return;
+    }
+    if(status_=="Previewing sample; project notes unchanged.")
+        status_=(completed || playing_ || (rollPreview_ && auditioning_))?"Preview finished. Project notes unchanged.":"Stopped. Space plays from the selected position.";
+}
+void AppShell::pollAssetPreview() {
+    auto &engine=assetPreview_->engine;
+    engine.mainThreadTick();
+    if(engine.takePluginProcessingError()) {
+        const auto reason=engine.processingErrorReason();
+        stopAssetPreview();
+        status_=reason;
+    } else if(engine.finished())stopAssetPreview(true);
+}
+void AppShell::previewAsset(const std::filesystem::path &file) {
+    if(audioExportActive())return;
     if (latencyProbe_) {
         status_=L("Finish latency calibration first");
         return;
     }
     try {
-        if(midiAudioEngine_==&auditionEngine_)releaseMidiNotes();
         if (!device_ && !headlessAudio_)
             throw std::runtime_error("No audio device. WAV export is available.");
-        if (!auditionDevice_ && !headlessAudio_)
-            auditionDevice_ = std::make_unique<MiniaudioBackend>(auditionEngine_, audioSettings_);
-        if (auditionDevice_ && !auditionDevice_->stop()) {
-            auditionDevice_.reset();
+        // Reuse the device when browsing quickly. Its callback must be idle
+        // before the old sample and its streaming buffers are replaced.
+        if(!assetPreview_)assetPreview_=std::make_unique<AssetPreview>();
+        auto &audio=*assetPreview_;
+        if(audio.device && !audio.device->stop())
             throw std::runtime_error("Audio stop failed; check device connection.");
-        }
-        rollPreview_.reset();
-        auditionGraph_.reset();
         Document preview;
         assignAsset(preview, file, 0);
         preview.masterGain = document_.masterGain;
-        preview.mixer = document_.mixer;
+        // Monitor the original file without loading the project's insert plugins.
+        const auto &master=document_.mixer.front();
+        auto &monitor=preview.mixer.front();
+        monitor.gain=master.gain;
+        monitor.pan=master.pan;
+        monitor.muted=master.muted;
         preview.channels[0].mixer = 0;
-        preview.patterns[0].notes.push_back(
-            {newId(), Beat(0), Beat(1), Pitch{}, .8, preview.channels[0].id});
-        preview.clips[0].length = Beat(2);
-        if(fullLength){
-            const auto sample=SampleAsset::inspect(file);
-            const auto length=Beat::fromDouble(TempoMap(preview).beatAt(double(sample.frames)/sample.sampleRate));
-            preview.patterns[0].notes.back().duration=length;
-            preview.patterns[0].notes.back().velocity=1;
-            preview.clips[0].length=length;
-            auto &parameters=preview.channels[0].sampler;
-            parameters.attack=parameters.decay=parameters.release=0;parameters.sustain=1;
+        if(preview.channels[0].kind=="sampler") {
+            // Use exactly the import path: full duration, unity note gain and no ADSR.
+            preview.clips.clear();
+            appendSamplePart(preview,0,0,SampleAsset::inspect(file));
+        } else {
+            preview.patterns[0].notes.push_back(
+                {newId(), Beat(0), Beat(1), Pitch{}, .8, preview.channels[0].id});
+            preview.clips[0].length=Beat(2);
         }
-        auditionEngine_.prepare(preview, file,
-                                (auditionDevice_ ? auditionDevice_->sampleRate() : 48000), false, pluginWorkerExecutable(),auditionDevice_?auditionDevice_->pluginBridgeFrames():512);
-        auditionEngine_.setLoop(false);
-        if (auditionDevice_)
-            auditionDevice_->start();
-        auditioning_ = true;
-        auditionChannel_.clear();
-        browserPreviewAsset_=browserPath(file);
+        if(!audio.device && !headlessAudio_)
+            audio.device=std::make_unique<MiniaudioBackend>(audio.engine,audioSettings_);
+        audio.engine.prepare(preview,file,audio.device?audio.device->sampleRate():48000,false);
+        audio.engine.setLoop(false);
+        audio.file=browserPath(file);
+        if(audio.device)audio.device->start();
         status_ = "Previewing sample; project notes unchanged.";
     } catch (const std::exception &e) {
-        auditioning_=false;auditionChannel_.clear();
+        assetPreview_.reset();
         status_ = e.what();
     }
 }
@@ -362,13 +381,7 @@ void AppShell::recycleBrowserAsset(const AssetEntry &entry) {
     const auto affected=[&](const std::filesystem::path &candidate) {
         return sameBrowserPath(path,candidate) || (entry.directory && browserPathContains(path,candidate));
     };
-    if(affected(browserPreviewAsset_) && !rollPreview_ && auditionChannel_.empty()){
-        if(auditionDevice_ && !auditionDevice_->stop())
-            throw std::runtime_error("Audio stop failed; check device connection.");
-        auditionEngine_.releasePrepared();
-        auditioning_=false;
-        browserPreviewAsset_.clear();
-    }
+    if(assetPreview_ && affected(assetPreview_->file))stopAssetPreview();
     moveToRecycleBin(path);
     std::erase_if(browserFavorites_,[&](const auto &asset){return affected(asset.path);});
     for(auto &tag:browserTags_)std::erase_if(tag.assets,affected);
@@ -398,8 +411,13 @@ std::optional<std::size_t> AppShell::reusableKeyboardChannel(double rate,std::ui
            AudioEngine::sameStoppedPlaybackGraph(score,document_))return channelIndex_;
         return {};
     }
-    if(score.channels.front()==document_.channels[channelIndex_] &&
-       score.mixer==document_.mixer && score.masterGain==document_.masterGain)return 0;
+    const auto &source=document_.channels[channelIndex_];
+    if(score.channels.front().id!=source.id || !sameInstrumentSource(score.channels.front(),source))return {};
+    if(score.channels.front()==source && score.mixer==document_.mixer && score.masterGain==document_.masterGain)return 0;
+    Document preview;
+    preview.channels={source};
+    preview.mixer=document_.mixer;
+    if(AudioEngine::sameStoppedPlaybackGraph(score,preview))return 0;
     return {};
 }
 void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2,
@@ -410,11 +428,16 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
     // stream avoids constructing a third instance just to play one note.
     if (!playing_ && !paused_ && !enginePreviewing_ && !auditioning_ && !rollPreview_ &&
         !projectAudioLoad_ && !addedAudioPending_ && !pluginFailure_ &&
-        !midiInput_ && !inputSession_ && !hasPluginInputHistory(source) && device_ &&
-        isPluginKind(source.kind) && preparedDocument_ &&
+        !inputSession_ && device_ && isPluginKind(source.kind) && preparedDocument_ &&
+        // On a late MIDI connection, use the stopped song if no separate
+        // keyboard has been prepared and there is only one unambiguous preset.
+        (!midiInput_ || (!auditionGraph_ && sources.empty() && !midiSeed && document_.channels.size()==1 &&
+                         document_.automation.empty() && !engine_.hasPreparedProgramSources())) &&
+        ((midiInput_ && engine_.pluginInputPrimed(channelIndex_)) || !hasPluginInputHistory(source)) &&
         AudioEngine::sameStoppedPlaybackGraph(*preparedDocument_,document_) &&
         engine_.playbackTimingMatches(device_->sampleRate(),device_->pluginBridgeFrames()) &&
         engine_.sourceMatches(channelIndex_,source) && engine_.instrument(channelIndex_)) {
+        engine_.updateMix(document_);
         engine_.setAuditionOnly(true);
         device_->start();
         enginePreviewing_ = true;
@@ -442,7 +465,15 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
         const auto bridge=auditionDevice_?auditionDevice_->pluginBridgeFrames():512;
         const auto worker=pluginWorkerExecutable();
         if(const auto channel=reusableKeyboardChannel(rate,bridge,worker)){
-            auditionEngine_.reset();
+            resetKeyboardAudio(auditionEngine_,*channel);
+            if(auditionGraph_->range)auditionEngine_.updateMix(document_);
+            else{
+                Document preview;
+                preview.channels={source};
+                preview.mixer=document_.mixer;
+                preview.masterGain=document_.masterGain;
+                auditionEngine_.updateMix(preview);
+            }
             auditionGraph_->generation=auditionEngine_.playbackGeneration();
             keyboardChannel_=*channel;
         }else{
@@ -499,7 +530,7 @@ bool AppShell::keyboardSf2Ready() {
     return false;
 }
 
-void AppShell::sendKeyboardNote() {
+void AppShell::sendKeyboardNote(double velocity) {
     std::unique_ptr<IInstrument> preloaded;
     if (!keyboardSf2PendingChannel_.empty()) {
         keyboardSf2PendingChannel_.clear();
@@ -509,7 +540,7 @@ void AppShell::sendKeyboardNote() {
     }
     prepareKeyboardAudition(std::move(preloaded));
     if (!(keyboardMain_ ? engine_ : auditionEngine_)
-            .previewNote(keyboardId_, keyboardChannel_, keyboardHz_, .8, true))
+            .previewNote(keyboardId_, keyboardChannel_, keyboardHz_, velocity, true))
         throw std::runtime_error("Audition queue is full");
     status_ = "Keyboard audition; release to stop the note.";
 }
@@ -535,13 +566,14 @@ void AppShell::pollKeyboardSf2() {
     }
 }
 
-void AppShell::keyboardOn(double hz) {
-    if(latencyProbe_ || (rollPreview_ && !auditioning_))return;
+void AppShell::keyboardOn(double hz, double velocity) {
+    if(audioExportActive() || latencyProbe_ || (rollPreview_ && !auditioning_))return;
     try {
         keyboardOff();
+        if (velocity <= 0.) return;
         if (!device_ && !headlessAudio_)
             throw std::runtime_error("No audio device. WAV export is available.");
-        keyboardId_ = (std::uint64_t(1) << 63) | previewCounter_++;
+        keyboardId_ = AudioEngine::keyboardPreviewBit | previewCounter_++;
         keyboardHz_ = hz;
         if (keyboardNeedsSf2()) {
             if (!auditionDevice_ && !headlessAudio_)
@@ -552,7 +584,7 @@ void AppShell::keyboardOn(double hz) {
                 return;
             }
         }
-        sendKeyboardNote();
+        sendKeyboardNote(velocity);
     } catch (const std::exception &error) {
         keyboardSf2PendingChannel_.clear();
         keyboardId_ = 0;
@@ -911,7 +943,10 @@ void AppShell::browser(gui::Rect area) {
         body=body.cutTop(26);
     }
     gui::Row searchRow(body.takeTop(22),2);
-    if(g().iconButton("browser-preview",Icon::Headphones,searchRow.fromRight(22),autoPreview_,L("Preview on click")))autoPreview_=!autoPreview_;
+    if(g().iconButton("browser-preview",Icon::Headphones,searchRow.fromRight(22),autoPreview_,L("Preview on click"))) {
+        autoPreview_=!autoPreview_;
+        if(!autoPreview_)stopAssetPreview();
+    }
     g().textField("browser-search",searchRow.rest(),browserSearch_,L("Search files and folders"));
     body=body.cutTop(26);
     const bool stackedButtons=area.w<260;
@@ -1011,7 +1046,11 @@ void AppShell::browser(gui::Rect area) {
         gui::Row buttons(foot.next(stackedButtons?74.f:22.f), 4);
         const float w = (buttons.area.w - 8) / 3;
         gui::Column vertical(buttons.area,4);
-        if (g().button(L("Preview"),stackedButtons?vertical.next(22):buttons.next(w)))previewAsset(selectedAsset_);
+        const bool previewing=assetPreview_ && sameBrowserPath(assetPreview_->file,selectedAsset_);
+        if (g().button(previewing?L("Stop"):L("Preview"),stackedButtons?vertical.next(22):buttons.next(w))) {
+            if(previewing)stopAssetPreview();
+            else previewAsset(selectedAsset_);
+        }
         if (g().button(L("Replace channel"),stackedButtons?vertical.next(22):buttons.next(w),gui::ButtonStyle::Normal,
                        channelIndex_<document_.channels.size()))useAsset(selectedAsset_,channelIndex_);
         if (g().button(L("Add channel"),stackedButtons?vertical.next(22):buttons.next(w)))useAsset(selectedAsset_,{});

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginHost.h"
+#include "plugins/PluginPitchAdjustment.h"
 #include "plugins/PluginModuleSignature.h"
 #include "core/Model.h"
 #include "core/Paths.h"
@@ -96,6 +97,36 @@ std::optional<MpeOutputConfig> snapshotMpeOutput(const nlohmann::json &saved){
 nlohmann::json parsePluginSnapshot(const std::string &state){
     if(state.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
     return nlohmann::json::parse(std::string_view(state).substr(snapshotPrefix.size()));
+}
+PluginPitchAdjustment snapshotPitchAdjustment(const nlohmann::json &saved) {
+    const auto field=saved.find("pitchAdjustment");
+    if (field==saved.end()) return {};
+    PluginPitchAdjustment value{field->at("up").get<double>(),field->at("down").get<double>(),
+                                field->value("mappedVst3",false),field->value("clapMidi2",false)};
+    if(const auto route=field->find("originalMpe");route!=field->end()) {
+        if(!route->is_number_integer() || *route<0 || *route>UINT32_MAX ||
+           !(value.originalMpe=MpeOutputConfig::unpack(route->get<std::uint32_t>())))
+            throw std::runtime_error("Invalid original MPE output configuration");
+    }
+    value.centreLossCents=field->value("centreLossCents",0.);
+    if (!value.valid()) throw std::runtime_error("Invalid plugin pitch adjustment");
+    return value;
+}
+void setSnapshotPitchAdjustment(nlohmann::json &saved,PluginPitchAdjustment value) {
+    if (!value.valid()) throw std::runtime_error("Invalid plugin pitch adjustment");
+    if (value==PluginPitchAdjustment{}) saved.erase("pitchAdjustment");
+    else {
+        auto &field=saved["pitchAdjustment"];
+        field={{"up",value.up},{"down",value.down},{"mappedVst3",value.mappedVst3}};
+        if(value.clapMidi2)field["clapMidi2"]=true;
+        if(value.originalMpe)field["originalMpe"]=value.originalMpe->packed();
+        if(value.centreLossCents)field["centreLossCents"]=value.centreLossCents;
+    }
+}
+std::string encodeSnapshot(const nlohmann::json &saved) {
+    auto result=std::string(snapshotPrefix)+saved.dump();
+    if(result.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
+    return result;
 }
 class SnapshotParameterLookup {
     const std::vector<PluginParameter> &parameters_;
@@ -250,9 +281,9 @@ static std::string captureState(IInstrument &plugin,const std::vector<std::uint8
         auto &entry=saved["parameters"].emplace_back(nlohmann::json{{"id",parameter.id},{"value",parameter.value}});
         if(std::find(pending.begin(),pending.end(),parameter.id)!=pending.end())entry["pending"]=true;
     }
-    auto text="cwv-plugin-state:"+saved.dump();
-    if(text.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
-    return text;
+    if (const auto *receiver=dynamic_cast<const PluginPitchReceiver *>(&plugin))
+        setSnapshotPitchAdjustment(saved,receiver->pitchAdjustment());
+    return encodeSnapshot(saved);
 }
 std::string capturePluginState(IInstrument &plugin){return captureState(plugin,plugin.saveState(),false);}
 std::optional<std::string> captureStoppedDirectVst3ShadowState(IInstrument &plugin){
@@ -279,13 +310,69 @@ std::string capturePluginActualState(IInstrument &plugin,const std::vector<std::
 std::optional<MpeOutputConfig> pluginMpeOutputState(const std::string &state){
     return state.starts_with(snapshotPrefix)?snapshotMpeOutput(parsePluginSnapshot(state)):std::nullopt;
 }
+PluginPitchAdjustment pluginPitchAdjustment(const std::string &state) {
+    if (!state.starts_with(snapshotPrefix) || state.find("\"pitchAdjustment\"")==state.npos) return {};
+    return snapshotPitchAdjustment(parsePluginSnapshot(state));
+}
+std::string pluginStateWithPitchAdjustment(const std::string &state,PluginPitchAdjustment value) {
+    auto saved=state.starts_with(snapshotPrefix)?parsePluginSnapshot(state):
+        nlohmann::json{{"version",1},{"native",state},{"parameters",nlohmann::json::array()}};
+    setSnapshotPitchAdjustment(saved,value);
+    return encodeSnapshot(saved);
+}
+std::optional<std::string> pitchCandidateForPatch(const std::string &tested,const std::string &current,
+                                                  const std::string &proposal) {
+    if (!tested.starts_with(snapshotPrefix) || !current.starts_with(snapshotPrefix) ||
+        !proposal.starts_with(snapshotPrefix)) return {};
+    if (tested==current) return proposal;
+    // Some synths serialize different bytes on consecutive saves. Never
+    // install the test copy's native state over a more recent patch.
+    auto previous=parsePluginSnapshot(tested);
+    auto live=parsePluginSnapshot(current);
+    auto candidate=parsePluginSnapshot(proposal);
+    if (!live.at("native").is_string() || candidate.at("native")!=previous.at("native"))return {};
+    auto native=std::move(live.at("native"));
+    live.erase("native");
+    previous.erase("native");
+    if (previous!=live)return {};
+    candidate.at("native")=std::move(native);
+    return encodeSnapshot(candidate);
+}
+std::string pluginStateWithBendRange(const std::string &state,std::uint32_t parameter,double value) {
+    if (!state.starts_with(snapshotPrefix) || !(value>0 && value<=1))
+        throw std::runtime_error("Invalid pitch bend range edit");
+    auto saved=parsePluginSnapshot(state);
+    for (auto &entry:saved.at("parameters")) {
+        if (entry.at("id")!=parameter) continue;
+        entry["value"]=value;
+        entry["pending"]=true;
+        saved.erase("pitchAdjustment");
+        return encodeSnapshot(saved);
+    }
+    throw std::runtime_error("Pitch bend parameter unavailable");
+}
+std::string pluginStateWithMpeOutput(const std::string &state,MpeOutputConfig config) {
+    if (!state.starts_with(snapshotPrefix) || !config.valid()) throw std::runtime_error("Invalid MPE output configuration");
+    auto saved=parsePluginSnapshot(state);
+    if (snapshotVersion(saved)==1) saved["version"]=2;
+    saved["mpeOutput"]=config.packed();
+    saved.erase("pitchAdjustment");
+    return encodeSnapshot(saved);
+}
 std::string pluginStateWithoutMpeOutput(const std::string &state){
     if(!state.starts_with(snapshotPrefix))return state;
     auto saved=parsePluginSnapshot(state);
-    if(!snapshotMpeOutput(saved))return state;
+    if(!snapshotMpeOutput(saved) && !saved.contains("pitchAdjustment"))return state;
+    saved.erase("pitchAdjustment");
     saved.erase("mpeOutput");
     if(snapshotVersion(saved)==2)saved["version"]=1;
     return std::string(snapshotPrefix)+saved.dump();
+}
+std::string pluginStateWithoutPitchAdjustment(const std::string &state) {
+    const auto previous=pluginPitchAdjustment(state).originalMpe;
+    if(!previous)return pluginStateWithPitchAdjustment(state,{});
+    if(*previous==MpeOutputConfig{})return pluginStateWithoutMpeOutput(state);
+    return pluginStateWithMpeOutput(state,*previous);
 }
 std::string pluginStateWithAudioConfiguration(const std::string &state,std::uint32_t configuration){
     if(state.empty() || configuration==UINT32_MAX)
@@ -296,13 +383,17 @@ std::string pluginStateWithAudioConfiguration(const std::string &state,std::uint
     (void)snapshotAudioConfiguration(saved);
     saved["version"]=3;
     saved["audioConfiguration"]=configuration;
-    auto result=std::string(snapshotPrefix)+saved.dump();
-    if(result.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
-    return result;
+    return encodeSnapshot(saved);
 }
 bool pluginStateHasParameterSnapshot(std::string_view state) noexcept{return state.starts_with(snapshotPrefix);}
 void restorePluginState(IInstrument &plugin,const std::string &state) {
-    if(!pluginStateHasParameterSnapshot(state)){plugin.loadState(decodePluginState(state));return;}
+    auto *receiver=dynamic_cast<PluginPitchReceiver *>(&plugin);
+    if(!pluginStateHasParameterSnapshot(state)){
+        const auto native=decodePluginState(state);
+        if(receiver) receiver->pitchAdjustment_={};
+        plugin.loadState(native);
+        return;
+    }
     const auto saved=parsePluginSnapshot(state);
     const auto mpe=snapshotMpeOutput(saved);
     const auto configuration=snapshotAudioConfiguration(saved);
@@ -319,6 +410,9 @@ void restorePluginState(IInstrument &plugin,const std::string &state) {
         values.push_back({std::uint32_t(raw),value,pending!=entry.end() && pending->get<bool>()});
     }
     const auto native=decodePluginState(saved.at("native").get<std::string>());
+    const auto adjustment=snapshotPitchAdjustment(saved);
+    if (receiver) receiver->pitchAdjustment_=adjustment;
+    else if (adjustment!=PluginPitchAdjustment{}) throw std::runtime_error("Plugin cannot restore pitch adjustment");
     if(configuration)plugin.loadStateWithAudioConfiguration(native,*configuration);
     else plugin.loadState(native);
     const auto restored=plugin.parameters();
@@ -362,6 +456,10 @@ void restorePluginState(IInstrument &plugin,const std::string &state) {
 }
 std::unique_ptr<IInstrument> makePlugin(const std::filesystem::path &path, double sr, int index,
                                         const std::string &state) {
+    return makePlaybackPlugin(path,sr,index,state,512);
+}
+std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &path,double sr,int index,
+                                                const std::string &state,[[maybe_unused]] std::uint32_t bridgeFrames) {
     const auto kind=pluginFileKind(path);
 #ifdef CW_VST2_X86_WORKER
     if(kind!="vst2")throw std::runtime_error("This worker only loads 32-bit VST2 modules");
@@ -370,7 +468,7 @@ std::unique_ptr<IInstrument> makePlugin(const std::filesystem::path &path, doubl
 #ifdef _WIN32
     if(kind=="vst2"){
         const auto host=currentExecutable();
-        if(pluginWorkerExecutableFor(host,path)!=host)return makeRemotePlugin(host,path,sr,index,state);
+        if(pluginWorkerExecutableFor(host,path)!=host)return makeRemotePlugin(host,path,sr,index,state,bridgeFrames);
     }
 #endif
     auto instrument=kind=="vst2"?makeVst2(path,sr,index):kind=="clap"?makeClap(path,sr,index):makeVst3(path,sr,index);

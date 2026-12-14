@@ -5,6 +5,7 @@
 #include "instruments/sampler/SampleAsset.h"
 #include "core/Paths.h"
 #include "core/PatternClone.h"
+#include "core/PatternEdit.h"
 #include <algorithm>
 namespace cw {
 namespace {
@@ -38,8 +39,10 @@ void renderStretchedPart(const Document &d,const std::string &id,double beats,co
     auto render=d;render.channels={channel};auto &dry=render.channels[0];dry.gain=1;dry.pan=0;dry.muted=false;dry.solo=false;dry.mixer=0;
     const auto pattern=std::find_if(d.patterns.begin(),d.patterns.end(),[&](const auto &value){return value.id==p.patternId;});
     render.patterns={*pattern};
-    if(p.channelScoped)keepPatternChannel(render.patterns[0], channel.id);
-    else std::erase_if(render.patterns[0].notes,[&](const auto &n){return n.channelId!=channel.id;});
+    keepPatternChannel(render.patterns[0], channel.id);
+    // The temporary row is only a render destination. Do not bake the playlist's mute/solo mask.
+    render.arrangementTracks.clear();
+    render.arrangementSoloRow.reset();
     std::erase_if(render.markers,[](const auto &m){return !m.arrangementGlobal();});
     render.clips={p};render.clips[0].row=0;render.automation.clear();render.masterGain=1;render.mixer=std::vector<MixerStrip>(d.mixer.size());render.loopRange=false;
     exportWav(render,root,source,48000,cancel,0,WavEncoding::Float32,false,-100,.5,nullptr,{},p.start.value(),p.start.value()+p.length.value());
@@ -54,8 +57,20 @@ Document applyStretchedPart(const Document &d,const std::string &id,double beats
     channel.sampler.attack=channel.sampler.decay=channel.sampler.release=0;channel.sampler.sustain=1;channel.sampler.resamplingQuality=original.sampler.resamplingQuality;
     Pattern pattern;pattern.id=newId();pattern.name=channel.name;pattern.notes.push_back({newId(),Beat(0),Beat::fromDouble(beats),Pitch{},1,channel.id});
     Clip clip;clip.id=newId();clip.patternId=pattern.id;clip.start=source.start;clip.length=Beat::fromDouble(beats);clip.channelId=channel.id;clip.row=int(result.channels.size());
+    // The source is already rendered. Give the result the same playback semantics as imported audio.
+    pattern.arrangementOnly=true;
+    bindAudioClipChannel(pattern,channel.id);
+    clip.audioSource=true;
+    clip.channelScoped=true;
+    if(!arrangementRowAudible(d,clip.row) && arrangementRowAudible(d,source.row))clip.row=source.row;
     for(const auto &lane:d.automation)if(lane.channelId==original.id && (lane.parameter=="gainDb" || lane.parameter=="pan")){
-        auto copy=lane;copy.id=newId();copy.channelId=channel.id;for(auto &point:copy.points)point.id=newId();result.automation.push_back(std::move(copy));
+        auto copy=lane;copy.id=newId();copy.channelId=channel.id;
+        if(copy.anchorClipId==source.id) {
+            copy.anchorPatternId=pattern.id;
+            copy.anchorClipId=clip.id;
+        }
+        for(auto &point:copy.points)point.id=newId();
+        result.automation.push_back(std::move(copy));
     }
     result.channels.push_back(std::move(channel));result.patterns.push_back(std::move(pattern));result.clips.push_back(std::move(clip));validate(result);return result;
 }

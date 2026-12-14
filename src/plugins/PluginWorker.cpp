@@ -75,6 +75,11 @@ DWORD waitControlHandles(const HANDLE *handles,DWORD count,DWORD timeout){
 }
 }
 #ifndef CW_VST2_X86_WORKER
+namespace {
+// Cold plugin initialization can take longer than a control or render request
+// (e.g. Pianoteq 6). Use the state-restore budget for all startup paths.
+constexpr DWORD pluginStartupTimeoutMs=15000;
+}
 struct PluginWorkerAudioClient::Impl {
     using Clock=std::chrono::steady_clock;
     struct PreparedLoad {
@@ -88,7 +93,7 @@ struct PluginWorkerAudioClient::Impl {
     };
     std::optional<PreparedLoad> preparedLoad;
     const std::atomic<bool> *insertCancel=nullptr;
-    ULONGLONG insertDeadline=0;
+    ULONGLONG startupDeadline=0;
     std::uint64_t projectStateCaptureDeadline=0;
     ULONGLONG editorOpenDeadline=0; // GUI owner only.
     std::array<char,256> editorOpenError{};
@@ -245,6 +250,12 @@ struct PluginWorkerAudioClient::Impl {
         if(insertCancel){
             try{waitForInsertReply();}catch(...){failed=true;throw;}
         }else{
+            // A VST2 restore can run after the initial load reply. Both phases
+            // share one deadline, including chunked transfers of large presets.
+            if(preparing && startupDeadline){
+                const auto now=GetTickCount64();
+                timeoutMs=now<startupDeadline?DWORD(startupDeadline-now):0;
+            }
             HANDLE waits[]{process.value,response.value};const auto result=waitControlHandles(waits,2,timeoutMs);
             if(result!=WAIT_OBJECT_0+1){failed=true;resultFrames=0;reason=result==WAIT_OBJECT_0?Failure::ProcessExit:(result==WAIT_TIMEOUT?Failure::Timeout:Failure::TransportError);edits.markOverflow();gestureCount=0;throw std::runtime_error("Worker control exited or timed out (command "+std::to_string(view.value->command)+")");}
         }
@@ -335,7 +346,7 @@ void PluginWorkerAudioClient::Impl::waitForInsertReply(){
         if(insertCancel->load(std::memory_order_acquire))
             throw std::runtime_error("Plugin loading cancelled");
         const auto now=GetTickCount64();
-        const auto slice=now<insertDeadline ? DWORD(std::min<ULONGLONG>(25,insertDeadline-now)) : 0;
+        const auto slice=now<startupDeadline ? DWORD(std::min<ULONGLONG>(25,startupDeadline-now)) : 0;
         const auto result=WaitForMultipleObjects(2,waits,FALSE,slice);
         if(result==WAIT_OBJECT_0+1)return;
         if(result==WAIT_OBJECT_0)throwStartupExit(process.value);
@@ -366,7 +377,7 @@ void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &p
     p.preparedLoad.emplace(Impl::PreparedLoad{plugin,state,rate,index,requested});
     p.owner=std::this_thread::get_id();
     p.insertCancel=&cancel;
-    p.insertDeadline=GetTickCount64()+(state.empty() && !inputOrigin?5000:15000);
+    p.startupDeadline=GetTickCount64()+pluginStartupTimeoutMs;
     try{
         p.pending=true;
         const bool inlineState=p.sendLoad(plugin,rate,index,state,nullptr);
@@ -418,7 +429,7 @@ PluginWorkerAudioClient::Result PluginWorkerAudioClient::Standby::pollVst3Load()
     HANDLE waits[]{p.process.value,p.response.value};
     const auto reply=WaitForMultipleObjects(2,waits,FALSE,0);
     const auto now=Impl::Clock::now();
-    if(reply==WAIT_TIMEOUT && now-load.requested<std::chrono::seconds(5))return Result::Pending;
+    if(reply==WAIT_TIMEOUT && now-load.requested<std::chrono::milliseconds(pluginStartupTimeoutMs))return Result::Pending;
     if(reply==WAIT_OBJECT_0+1){
         MemoryBarrier();
         p.pending=false;
@@ -462,11 +473,12 @@ PluginWorkerAudioClient::PluginWorkerAudioClient(const std::filesystem::path &ex
     // CLAP may need a separate startup restart settled before state restore.
     // Small VST3 states fit in the startup request and need no upload RPCs.
     const auto requested=Impl::Clock::now();
+    if(!loaded)p.startupDeadline=GetTickCount64()+pluginStartupTimeoutMs;
     const bool inlineState=loaded || p.sendLoad(plugin,rate,index,initialState,applicationWindowOwner());
     if(!loaded){
         p.pending=true;
         HANDLE waits[]{p.process.value,p.response.value};
-        const auto result=WaitForMultipleObjects(2,waits,FALSE,5000);
+        const auto result=waitControlHandles(waits,2,pluginStartupTimeoutMs);
         if(result==WAIT_OBJECT_0)throwStartupExit(p.process.value);
         require(result==WAIT_OBJECT_0+1,"Worker client prepare wait failed or timed out");
         p.pending=false;
@@ -860,11 +872,10 @@ bool PluginWorkerAudioClient::showEditor(){
     return p.view.value->editorOpened!=0;
 }
 void PluginWorkerAudioClient::hideEditor(){cancelEditorOpen();impl_->control(18);}
-bool PluginWorkerAudioClient::closeEditorWhileRendering(){
-    auto &p=*impl_;
-    if(std::this_thread::get_id()!=p.owner || p.failed.load())return false;
+namespace {
+HWND visiblePluginEditor(DWORD worker) noexcept{
     struct EditorWindow {DWORD process; HWND window=nullptr;};
-    EditorWindow editor{GetProcessId(p.process.value)};
+    EditorWindow editor{worker};
     EnumWindows([](HWND window,LPARAM data)->BOOL {
         auto &editor=*reinterpret_cast<EditorWindow *>(data);
         DWORD process=0;
@@ -876,12 +887,24 @@ bool PluginWorkerAudioClient::closeEditorWhileRendering(){
         }
         return TRUE;
     },reinterpret_cast<LPARAM>(&editor));
-    if(!editor.window)return true;
+    return editor.window;
+}
+}
+bool PluginWorkerAudioClient::editorVisible() const noexcept{
+    const auto &p=*impl_;
+    return std::this_thread::get_id()==p.owner && !p.failed.load() &&
+        visiblePluginEditor(GetProcessId(p.process.value));
+}
+bool PluginWorkerAudioClient::closeEditorWhileRendering(){
+    auto &p=*impl_;
+    if(std::this_thread::get_id()!=p.owner || p.failed.load())return false;
+    const auto window=visiblePluginEditor(GetProcessId(p.process.value));
+    if(!window)return true;
     // Send the same native close message as the window's title bar. This
     // goes through the plug-in window's capture, focus and hide lifecycle.
-    if(!PostMessageW(editor.window,WM_CLOSE,0,0))return false;
+    if(!PostMessageW(window,WM_CLOSE,0,0))return false;
     const auto deadline=GetTickCount64()+2000;
-    while(IsWindowVisible(editor.window)){
+    while(IsWindowVisible(window)){
         if(GetTickCount64()>=deadline || WaitForSingleObject(p.process.value,1)!=WAIT_TIMEOUT)return false;
         MSG message{};
         PeekMessageW(&message,nullptr,0,0,PM_NOREMOVE|PM_QS_SENDMESSAGE);
@@ -1136,6 +1159,10 @@ int runPluginWorker(const std::filesystem::path &name){
     bool restartPending=false,restartReported=false,deferredRestartReported=false;
     bool rendered=false,initialStateUsed=false,initialStateRestore=false;
     bool stoppedMetadataNeedsPublication=false,legacyVst2=false;
+    bool pianoteq9=false;
+    // The GUI thread can start a note without any corresponding host event.
+    enum class PianoState { Fresh, Playing, Stopped };
+    std::atomic<PianoState> pianoState{PianoState::Fresh};
     static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
     std::vector<PluginParameter> presentationPending;std::size_t presentationAt=0;
     std::vector<PluginParameter> displaySamples;std::size_t displaySampleAt=0;
@@ -1355,6 +1382,7 @@ int runPluginWorker(const std::filesystem::path &name){
                     while(cursor<wire.frames){
                         while(index<wire.eventCount && wire.events[index].offset==cursor){
                             const auto &event=wire.events[index++];
+                            if(pianoteq9 && (event.type==1 || event.type==10))pianoState=PianoState::Playing;
                             if(event.type==1)require(plugin->noteOn(event.id,event.hz,event.velocity),"Worker note rejected");
                             else if(event.type==10)require(plugin->noteOnMidiChannel(event.id,event.hz,event.velocity,unsigned(event.serial)),"Worker channel note rejected");
                             else if(event.type==2)plugin->noteOff(event.id);
@@ -1365,7 +1393,14 @@ int runPluginWorker(const std::filesystem::path &name){
                             else if(event.type==15 || event.type==16)require(plugin->setMpeMasterExpression(event.hz,event.type==16),"Worker MPE manager expression rejected");
                             else if(event.type==14)require(plugin->setMpeMasterPitch(event.hz),"Worker MPE master pitch rejected");
                             else if(event.type==4){
-                                if(event.serial==worker::stoppedTransportPanic)silencePluginAfterTransportStop(*plugin);
+                                if(event.serial==worker::stoppedTransportPanic){
+                                    // Pianoteq 9 keeps old voices across All Notes Off. Reset
+                                    // its processing only on Stop, never on a loop wrap.
+                                    auto playing=PianoState::Playing;
+                                    if(pianoteq9 && pianoState.compare_exchange_strong(playing,PianoState::Stopped))
+                                        plugin->stopProcessing();
+                                    silencePluginAfterTransportStop(*plugin);
+                                }
                                 else plugin->silence();
                             }
                             else if(event.type==6 || event.type==7){
@@ -1424,6 +1459,13 @@ int runPluginWorker(const std::filesystem::path &name){
                         }
                         for(std::uint32_t bus=0;bus<wire.busCount;++bus){auto *out=wire.busAudio[bus].data()+cursor*2;require(plugin->copyOutputBus(bus,out,int(end-cursor)),"Worker output bus copy failed");for(std::uint32_t i=0;i<(end-cursor)*2;++i)require(std::isfinite(out[i]),"Worker nonfinite bus audio");}
 
+                        // Its release samples can still produce sound after a reset.
+                        // Keep rendering all buses so the editor and DSP remain live.
+                        if(pianoteq9 && pianoState==PianoState::Stopped){
+                            std::fill(wire.output.data()+cursor*2,wire.output.data()+end*2,0.f);
+                            for(std::uint32_t bus=0;bus<wire.busCount;++bus)
+                                std::fill(wire.busAudio[bus].data()+cursor*2,wire.busAudio[bus].data()+end*2,0.f);
+                        }
                         cursor=end;
                         wire.renderedFrames=cursor;
                         if(requestedRestart){
@@ -1493,13 +1535,17 @@ int runPluginWorker(const std::filesystem::path &name){
     struct Join {std::thread &thread;std::atomic<bool> &finish;HANDLE signal;~Join(){finish=true;SetEvent(signal);thread.join();}} join{audio,finish,audioRequest.value};
     auto process=[&](std::function<void()> task){job=std::move(task);failure=nullptr;MemoryBarrier();SetEvent(audioRequest.value);require(WaitForSingleObject(audioDone.value,INFINITE)==WAIT_OBJECT_0,"Worker audio wait failed");MemoryBarrier();if(failure)std::rethrow_exception(failure);};
     auto stop=[&]{if(plugin)process([&]{plugin->stopProcessing();});};
-    const auto dispatchOwnerMessages=[] {
+    const auto dispatchOwnerMessages=[&] {
         MSG message{};
         for(unsigned count=0;count<64 && PeekMessageW(&message,nullptr,0,0,PM_REMOVE);++count){
             if(message.message==WM_QUIT){
                 PostQuitMessage(static_cast<int>(message.wParam));
                 return false;
             }
+            // The plugin's on-screen keyboard bypasses host MIDI entirely.
+            if(pianoteq9 && message.hwnd && (message.message==WM_LBUTTONDOWN ||
+               message.message==WM_LBUTTONDBLCLK || message.message==WM_KEYDOWN))
+                pianoState=PianoState::Playing;
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -1588,6 +1634,8 @@ int runPluginWorker(const std::filesystem::path &name){
                 }
                 const auto pluginPath=pathFromUtf8(wire.path.data());
                 legacyVst2=pluginFileKind(pluginPath)=="vst2";
+                pianoteq9=_wcsicmp(pluginPath.stem().c_str(),L"Pianoteq 9")==0;
+                pianoState=PianoState::Fresh;
                 using Clock=std::chrono::steady_clock;
                 const auto startPlugin=Clock::now();
                 plugin=makePlugin(pluginPath,wire.rate,int(wire.index),initial);

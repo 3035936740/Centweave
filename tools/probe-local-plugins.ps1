@@ -7,6 +7,7 @@ param(
     [ValidateRange(5,300)][int]$TimeoutSeconds=30,
     [ValidateRange(0,127)][int]$NoteKey = 69,
     [switch]$SineInput,
+    [switch]$PitchChords,
     [Nullable[uint32]]$ParameterId,
     [ValidateRange(0.0,1.0)][double]$ParameterValue = 0.5,
     [string[]]$PluginPaths = @(
@@ -33,6 +34,7 @@ foreach($pluginPath in $PluginPaths){
     if($Isolated){$arguments+=' --isolated'}
     if($ProjectStateRoundTrip){$arguments+=' --project-state-roundtrip'}
     if($SineInput){$arguments+=' --sine-input'}
+    if($PitchChords){$arguments+=' --pitch-chords'}
     if($null -ne $ParameterId){$arguments+=' --parameter '+$ParameterId+' '+$ParameterValue.ToString([Globalization.CultureInfo]::InvariantCulture)}
     $stdout=Join-Path $ReportDirectory "plugin-$ordinal.stdout.log"
     $stderr=Join-Path $ReportDirectory "plugin-$ordinal.stderr.log"
@@ -57,7 +59,16 @@ foreach($pluginPath in $PluginPaths){
     $hash=if(!(Get-Item -LiteralPath $pluginPath).PSIsContainer){(Get-FileHash -LiteralPath $pluginPath -Algorithm SHA256).Hash}else{''}
     $entry=@{path=$pluginPath;status=$status;exitCode=$process.ExitCode;sha256=$hash;isolated=[bool]$Isolated;projectStateRoundTrip=[bool]$ProjectStateRoundTrip;noteKey=$NoteKey;executableSha256=(Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash;stdout=$stdout;stderr=$stderr}
     if(Test-Path -LiteralPath $report){$entry.report=Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json}
-    $process.Dispose();$results+=$entry
+    $process.Dispose()
+    if($PitchChords -and $entry.report.pitchProbe){
+        # Status records execution only. A successful run may reveal a shared wheel.
+        $entry.pitchResponse=$entry.report.pitchProbe.observedResponse
+        $entry.heldResponse=$entry.report.pitchProbe.heldResponse
+    }
+    $results+=$entry
 }
 $results | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'summary.json') -Encoding UTF8
-$results | ForEach-Object {"$($_.status): $($_.path)"}
+$results | ForEach-Object {
+    $response=if($_.pitchResponse){" [$($_.pitchResponse), held: $($_.heldResponse)]"}else{""}
+    "$($_.status)$response - $($_.path)"
+}

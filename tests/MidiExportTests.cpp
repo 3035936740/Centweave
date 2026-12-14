@@ -13,6 +13,17 @@ using namespace cw;
 void check(bool value,const char *message){if(!value)throw std::runtime_error(message);}
 int main(int argc,char **argv){try{
     check(argc==2,"Output directory required");const auto root=std::filesystem::path(argv[1]);std::filesystem::create_directories(root);
+    {
+        RenderPlan opening;
+        opening.events={{0,31,261.626,.75,true},{0,7,320.244,.75,true},{0,19,391.995,.75,true}};
+        auto volume=opening.events[1];
+        volume.on=false;volume.expression=3;volume.expressionValue=.4;
+        opening.events.push_back(volume);
+        check(chaseMidiPlayback(opening,0,false).notes.empty(),"Exclusive chase included opening notes");
+        const auto chord=chaseMidiPlayback(opening,0,true).notes;
+        check(chord.size()==3 && chord[0].id==31 && chord[1].id==7 && chord[2].id==19 &&
+              chord[1].volume==volume.expressionValue,"Opening chord chase changed render order or expression");
+    }
     auto d=demoDocument();d.channels.resize(1);d.patterns.resize(1);d.clips.resize(1);d.patterns[0].notes.clear();
     d.channels[0].name="Brass";
     auto second=d.channels[0];second.id=newId();second.name="Strings";second.bank=129;second.preset=48;d.channels.push_back(second);d.clips[0].channelId.clear();d.clips[0].length=Beat(8);
@@ -232,6 +243,43 @@ int main(int argc,char **argv){try{
             check(std::ranges::any_of(plan.midiEvents,[&](const auto &event){
                 return event.pedalAutomation && event.kind==0 && event.controller==pedal.controller;
             }),"Pedal curve was ignored for a rack instrument");
+    }
+    {
+        auto raw=pedals;
+        raw.channels[0].kind="vst2";
+        raw.automation.clear();
+        raw.clips.resize(1);
+        auto &controls=raw.patterns[0].midiControls;
+        for(const auto &pedal:pianoPedals){
+            controls={{newId(),Beat(1,2),raw.channels[0].id,0,pedal.controller,127},
+                      {newId(),Beat(3,2),raw.channels[0].id,0,pedal.controller,0}};
+            auto compiled=compilePlayback(raw,48000);
+            applyPedalPlaybackFallback(compiled,{1,1,1});
+            check(compiled.midiEvents.empty(),"VST2 retained unsupported pedal scope");
+            if(pedal.controller==67){
+                check(compiled.automation[0][2].valueAt(at(.75),1.)<.8,"Raw soft pedal missing");
+            }else{
+                check(chaseMidiPlayback(compiled,at(1.25),true).notes.size()==1 &&
+                      chaseMidiPlayback(compiled,at(1.75),true).notes.empty(),"Raw pedal gate or release missing");
+            }
+        }
+        controls={{newId(),Beat(1,2),raw.channels[0].id,0,67,127}};
+        auto openSoft=compilePlayback(raw,48000);
+        applyPedalPlaybackFallback(openSoft,{1,1,1});
+        check(openSoft.automation[0][2].valueAt(at(1.5),1.)<.8 &&
+              openSoft.automation[0][2].valueAt(at(2.25),1.)==1.,"VST2 soft pedal leaked beyond its clip");
+        auto overlap=raw;
+        overlap.clips.push_back(secondClip);
+        overlap.clips.back().start=Beat(1);
+        auto heldSoft=compilePlayback(overlap,48000);
+        applyPedalPlaybackFallback(heldSoft,{1,1,1});
+        check(heldSoft.automation[0][2].valueAt(at(2.25),1.)<.8 &&
+              heldSoft.automation[0][2].valueAt(at(3.25),1.)==1.,"Overlapping soft pedal scopes released incorrectly");
+        controls.push_back({newId(),Beat(7,4),raw.channels[0].id,0,11,80});
+        auto mixed=compilePlayback(raw,48000);
+        applyPedalPlaybackFallback(mixed,{1,1,1});
+        check(std::ranges::any_of(mixed.midiEvents,[](const auto &e){return !e.kind && e.controller==11;}),
+              "Pedal fallback swallowed unrelated controllers");
     }
     auto fallback=pedalPlan;
     applyPedalPlaybackFallback(fallback,{1,1,1});

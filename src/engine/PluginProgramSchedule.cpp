@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/PluginProgramSchedule.h"
 #include "core/ChannelSolo.h"
+#include "core/PedalAutomation.h"
 #include "core/ClipSourceWindow.h"
 #include "engine/MidiPlayback.h"
 #include "engine/PluginProgramDispatch.h"
@@ -48,13 +49,14 @@ std::set<std::string> pluginProgramChannels(const Document &document,const Playb
             cancel.check();if(!clip.includesChannel(event.channelId) || event.consumed)continue;
             const auto &id=clip.channelId.empty()?event.channelId:clip.channelId;
             const auto channel=std::find_if(document.channels.begin(),document.channels.end(),[&](const auto &c){return c.id==id;});
-            // CLAP raw MIDI controls need private DSP history even without a
-            // Program Change or a recorded initial-state snapshot. VST3 mapped
-            // passive parameters retain their lightweight state path; ordered
-            // pedal capture and increment/reset commands require independent replay.
-            if(channel!=document.channels.end() &&
-               ((event.kind==MidiControlKind::ProgramChange && (isPluginKind(channel->kind))) ||
-                (event.kind==MidiControlKind::Controller && (channel->kind=="clap" || (channel->kind=="vst3" && pluginControllerNeedsHistory(event.controller))))))result.insert(id);
+            if(channel==document.channels.end())continue;
+            // VST2, like raw MIDI CLAP, has no mapped parameter snapshot to
+            // restore after a seek. Keep the existing pedal-only gate path.
+            const bool rawVst2=channel->kind=="vst2" &&
+                std::ranges::find(pianoPedals,event.controller,&PedalAutomationTarget::controller)==pianoPedals.end();
+            if(event.kind==MidiControlKind::ProgramChange ? isPluginKind(channel->kind) :
+               (rawVst2 || channel->kind=="clap" || (channel->kind=="vst3" && pluginControllerNeedsHistory(event.controller))))
+                result.insert(id);
         }
         const auto sourceWindow=clipSourceWindow(clip);
         for(const auto &e:pattern->midiSysEx){cancel.check();if(!clip.includesChannel(e.channelId) || !beatDifferenceLess(beatDifference(e.at,clip.sourceOffset),sourceWindow))continue;

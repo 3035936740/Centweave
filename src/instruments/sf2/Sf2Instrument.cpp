@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <cmath>
 #include <fluidsynth.h>
+#include <mutex>
 #include <stdexcept>
 extern "C" {
+FLUIDSYNTH_API int cw_fluid_set_initial_sample_rate(fluid_settings_t *,double);
 FLUIDSYNTH_API size_t cw_fluid_midi_state_size(void);
 FLUIDSYNTH_API int cw_fluid_midi_state_valid(const void *,size_t);
 FLUIDSYNTH_API int cw_fluid_read_midi_state(fluid_synth_t *,int,void *,size_t);
@@ -91,7 +93,11 @@ Sf2Instrument::Sf2Instrument(const std::filesystem::path &path, double sampleRat
     settings_ = new_fluid_settings();
     if (!settings_)
         throw std::runtime_error("Cannot create FluidSynth settings");
-    fluid_settings_setnum(settings_, "synth.sample-rate", sampleRate);
+    if (cw_fluid_set_initial_sample_rate(settings_, sampleRate) != FLUID_OK) {
+        delete_fluid_settings(settings_);
+        settings_ = nullptr;
+        throw std::runtime_error("Cannot set SoundFont sample rate");
+    }
     fluid_settings_setint(settings_, "synth.midi-channels", 256);
     fluid_settings_setstr(settings_, "synth.midi-bank-select", "mma");
     fluid_settings_setint(settings_, "synth.polyphony", 512);
@@ -102,7 +108,16 @@ Sf2Instrument::Sf2Instrument(const std::filesystem::path &path, double sampleRat
     fluid_settings_setint(settings_, "synth.chorus.active", tone_.values[Sf2ToneSettings::chorus]>0);
     fluid_settings_setint(settings_, "synth.min-note-length", 0);
     fluid_settings_setnum(settings_, "synth.gain", .5);
-    synth_ = new_fluid_synth(settings_);
+    // The bundled FluidSynth marks global initialization as started before
+    // populating the default modulators. Only the first constructor must
+    // finish before concurrent project and audition instances can proceed.
+    static std::once_flag firstSynth;
+    bool first = false;
+    std::call_once(firstSynth, [&] {
+        first = true;
+        synth_ = new_fluid_synth(settings_);
+    });
+    if (!first) synth_ = new_fluid_synth(settings_);
     if (!synth_) {
         delete_fluid_settings(settings_);
         settings_ = nullptr;

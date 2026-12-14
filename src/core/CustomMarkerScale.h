@@ -20,6 +20,7 @@ struct CustomMarkerScale {
     double rootOffsetCents = 0;
     int rootOctave = 4;
     int primeLimit = 0;
+    std::string period;
 };
 
 inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
@@ -31,12 +32,17 @@ inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
     std::replace(notes.begin(), notes.end(), ',', ' ');
     std::istringstream tokens(notes);
     if (notes.find('/')!=std::string::npos) {
+        const auto period=parseScalePeriod(preset.period.empty()?"2/1":preset.period);
+        const auto boundary=parseTuningRatio(period.token);
         std::vector<TuningRatio> ratios;
         for (std::string token;tokens>>token;) {
             const auto ratio=parseTuningRatio(token);
-            if (!ratio || ratio->numerator<ratio->denominator || ratio->value()>2.)
-                throw std::invalid_argument("Enter ratios between 1/1 and 2/1.");
-            if (ratio->numerator!=ratio->denominator && *ratio!=TuningRatio{2,1}) ratios.push_back(*ratio);
+            if (!ratio || ratio->numerator<ratio->denominator)
+                throw std::invalid_argument("Degrees must increase strictly from 0 and stay below the period.");
+            if (ratio->numerator==ratio->denominator || ratio==boundary) continue;
+            if (1200.*std::log2(ratio->value())>=period.cents)
+                throw std::invalid_argument("Degrees must increase strictly from 0 and stay below the period.");
+            ratios.push_back(*ratio);
         }
         std::ranges::sort(ratios,{},&TuningRatio::value);
         ratios.erase(std::unique(ratios.begin(),ratios.end()),ratios.end());
@@ -44,7 +50,7 @@ inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
         TuningScale scale{"just",preset.name.empty()?"Custom scale":preset.name,{}};
         scale.rootCents=(preset.rootClass-9)*100.+(preset.rootOctave-4)*1200.+preset.rootOffsetCents;
         for (const auto &[n,d] : ratios) scale.intervals.push_back(std::to_string(n)+"/"+std::to_string(d));
-        scale.intervals.push_back("2/1");
+        scale.intervals.push_back(period.token);
         if (preset.primeLimit) {
             const auto original=editableRatioLimit(scale);
             if (!original) throw std::invalid_argument("Enter a prime number from 2 to 8191.");
@@ -111,6 +117,7 @@ inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
         scale.intervals.push_back(cents.str());
     }
     scale.intervals.push_back("1200.0");
+    if (!preset.period.empty()) scale=withScalePeriod(scale,preset.period);
     return {std::move(scale), 12};
 }
 
@@ -132,6 +139,7 @@ inline CustomMarkerScale loadCustomMarkerScale(const std::filesystem::path &path
         throw std::runtime_error("Cannot read custom scale preset.");
     CustomMarkerScale preset{value.at("name"), value.at("notes"), value.at("root"), value.at("rootOffsetCents"), value.value("rootOctave",4)};
     preset.primeLimit=value.value("primeLimit",0);
+    preset.period=value.value("period",std::string{});
     customMarkerScaleGrid(preset);
     return preset;
 }
@@ -145,6 +153,7 @@ inline void saveCustomMarkerScale(const std::filesystem::path &path, const Custo
                                   {"notes", preset.notes}, {"root", preset.rootClass}, {"rootOffsetCents", preset.rootOffsetCents}, {"rootOctave",preset.rootOctave}};
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         if (preset.primeLimit) data["primeLimit"]=preset.primeLimit;
+        if (!preset.period.empty()) data["period"]=preset.period;
         file << data.dump(2) << '\n';
         file.close();
         if(!file)throw std::runtime_error("Cannot write custom scale preset.");

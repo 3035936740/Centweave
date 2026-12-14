@@ -21,7 +21,7 @@ int main(int argc,char **argv){try{
  AudioEngine engine;engine.prepare(d,plugin.parent_path(),48000,false,worker);
  auto verify=[&](AudioEngine &target,double expected){std::array<float,512> audio{};for(unsigned block=0;block<48;++block){target.process(audio.data(),256);
   check(!target.takePluginProcessingError(),"Hard-realtime playback processing failed");
-  if(block>=32)for(float value:audio)check(std::abs(value-expected)<1e-7,"Hard-realtime CC/note audio changed");
+  if(block>=32)for(float value:audio)check(std::abs(value-Note::velocityPlaybackGain*expected)<1e-7,"Hard-realtime CC/note audio changed");
   if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(6));
  }};
  verify(engine,.11);engine.seek(24000);verify(engine,.11);engine.seek(0);verify(engine,.11);engine.stopProcessing();

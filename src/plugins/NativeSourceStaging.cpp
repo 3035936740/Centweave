@@ -30,7 +30,7 @@ void NativeSourceStaging::pump(){
             created=true;
             try{
                 auto path=pathFromUtf8(source->descriptor.asset);if(path.is_relative())path=source->root/path;
-                auto plugin=source->worker.empty()?makePlugin(path,source->rate,source->descriptor.preset,source->descriptor.pluginState):makeRemotePlugin(source->worker,path,source->rate,source->descriptor.preset,source->descriptor.pluginState,source->bridgeFrames);
+                auto plugin=source->worker.empty()?makePlaybackPlugin(path,source->rate,source->descriptor.preset,source->descriptor.pluginState,source->bridgeFrames):makeRemotePlugin(source->worker,path,source->rate,source->descriptor.preset,source->descriptor.pluginState,source->bridgeFrames);
                 if(source->offline)plugin->setOfflineRender(true);
                 source->latency=plugin->latencyFrames();source->outputs=plugin->outputBusInfo();
                 if(source->outputs.empty() && plugin->outputBusCount()==1)source->outputs.push_back({0,"Main",2,true,false});

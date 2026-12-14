@@ -55,7 +55,7 @@ int main(int argc,char **argv){try{
                 if(at==ready)check(preset->noteOnWithMidi(100,567,1,{0,2}),"Reference preset key failed");if(at==ready+10)preset->noteOff(100);
                 unsigned count=std::min(64u,frames.load()-at);if(at<ready)count=unsigned(std::min<std::uint64_t>(count,ready-at));else if(at<ready+10)count=unsigned(std::min<std::uint64_t>(count,ready+10-at));
                 baseline.processInputAt(nullptr,0,oracle.data()+at*2,count,ns(at));
-                if(at>=ready){preset->render(sound.data(),count);for(unsigned i=0;i<count*2;++i)oracle[at*2+i]+=sound[i];}at+=count;if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if(at>=ready){preset->render(sound.data(),count);for(unsigned i=0;i<count*2;++i)oracle[at*2+i]+=sound[i]*Note::velocityPlaybackGain;}at+=count;if(isolated && !offline)std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }baseline.stopProcessing();preset->stopProcessing();
         }catch(...){referenceFailure=std::current_exception();}});reference.join();if(referenceFailure)std::rethrow_exception(referenceFailure);
         double maximum=0;const auto latency=engine.latencyFrames();
@@ -64,7 +64,7 @@ int main(int argc,char **argv){try{
             else{if(old>=0)expected=.02*std::sin(2*std::numbers::pi*431*old/48000.);
                 if(old>=100 && old<264)expected+=.02*(old<200?1:(264-old)/64.)*std::sin(2*std::numbers::pi*449*(old-100)/48000.);
                 if(newAt>=0 && newAt<74)expected+=.138*(newAt<10?1:(74-newAt)/64.)*std::sin(2*std::numbers::pi*567*newAt/48000.);}
-            for(unsigned c=0;c<2;++c){if(!kind)check(std::abs(oracle[frame*2+c]-expected)<4e-6,"Independent CLAP oracle disagrees with waveform formula");const double error=std::abs(captured[frame*2+c]-oracle[frame*2+c]);maximum=std::max(maximum,error);if(error>4e-6){std::cerr<<"kind="<<kind<<" isolated="<<isolated<<" frame="<<frame<<" ready="<<ready<<" latency="<<latency<<" actual="<<captured[frame*2+c]<<" expected="<<oracle[frame*2+c]<<'\n';throw std::runtime_error("Bank input selected a wrong program/bank or changed held audio");}}
+            for(unsigned c=0;c<2;++c){if(!kind)check(std::abs(oracle[frame*2+c]-expected*Note::velocityPlaybackGain)<4e-6,"Independent CLAP oracle disagrees with waveform formula");const double error=std::abs(captured[frame*2+c]-oracle[frame*2+c]);maximum=std::max(maximum,error);if(error>4e-6){std::cerr<<"kind="<<kind<<" isolated="<<isolated<<" frame="<<frame<<" ready="<<ready<<" latency="<<latency<<" actual="<<captured[frame*2+c]<<" expected="<<oracle[frame*2+c]<<'\n';throw std::runtime_error("Bank input selected a wrong program/bank or changed held audio");}}
         }
         check(engine.liveProgramInputStatus()->delayFrames==0,"Default driver did not catch up between phrases");
         unsigned copies=0;while(driver.pop())++copies;check(copies==10,"Program input lost raw recording copies");

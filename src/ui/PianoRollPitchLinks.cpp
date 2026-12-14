@@ -133,12 +133,6 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
                 draw.text(gui.font(),caption.x+5,caption.y+2,label,theme.textBright,theme.smallFont);
             }
         }
-        if(rollPitchLinkMode_ && note.pitchLinkAnchor) {
-            const auto at=point(note,false);
-            const float x=at.x>grid.x+13.f?at.x-8.f:at.x+10.f;
-            const float y=x<at.x?at.y:at.y-10.f;
-            draw.triangle({x-4,y+4},{x+4,y+4},{x,y-4},theme.textBright);
-        }
     }
     const auto *pending=findNote(gesture.source);
     const auto *destination=portNote?portNote:hit;
@@ -290,7 +284,13 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
     const auto frequencyRow=gui.menuRow(21);
     const double sourceHz=source->pitch.hz(document_.referenceHz);
     double targetHz=target->pitch.hz(document_.referenceHz);
-    if(old)gui.label(gui.menuRow(20),pitchLinkLabel(old->interval,rollPitchLinkLabelArrows_),theme.accent);
+    bool restore=false;
+    if(old) {
+        const auto row=gui.menuRow(25);
+        gui.label(row,pitchLinkLabel(old->interval,rollPitchLinkLabelArrows_),theme.accent);
+        if(canRestoreLinkedPitch(*old))
+            restore=gui.button(L("Restore linked pitch"),row.takeRight(142).takeTop(22));
+    }
     const auto choices=gui.menuRow(28).shrink(0,2);
     const int kind=gui.segmented("kind",choices.takeLeft(choices.w*.48f),kinds,editor.kind);
     if(kind!=editor.kind) {
@@ -324,7 +324,17 @@ bool AppShell::editRollPitchLinks(Pattern &pattern,std::string_view channel,gui:
                         editor.error,theme.red,theme.smallFont);
     }
     const auto controls=gui.menuRow(29).shrink(0,2);
-    if(gui.button(L("Apply"),controls.takeRight(100),gui::ButtonStyle::Accent,!editor.value.empty())) {
+    if(restore) {
+        try {
+            auto before=document_;
+            restoreLinkedPitch(pattern,editor.target,editor.source,document_.referenceHz);
+            changed(std::move(before),true);
+            gui.closePopup();
+        } catch(const std::exception &error) {
+            editor.error=error.what();
+            gui.requestRedraw();
+        }
+    } else if(gui.button(L("Apply"),controls.takeRight(100),gui::ButtonStyle::Accent,!editor.value.empty())) {
         try {
             auto interval=intervalFromEditor();
             auto before=document_;

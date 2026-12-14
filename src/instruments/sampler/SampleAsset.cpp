@@ -6,6 +6,10 @@
 #include "core/Model.h"
 #include "platform/Process.h"
 #include <chrono>
+#include <charconv>
+#include <cstring>
+#include <fstream>
+#include <optional>
 #include <cctype>
 #include <cmath>
 #include <deque>
@@ -18,10 +22,13 @@
 namespace cw {
 struct DecodedSampleFile {
     std::filesystem::path directory;
+    std::optional<std::uint64_t> presentationFrames;
     ~DecodedSampleFile() {
         if (directory.empty()) return;
         std::error_code error;
         std::filesystem::remove(directory / "audio.wav", error);
+        std::filesystem::remove(directory / "stream.ogg", error);
+        std::filesystem::remove(directory / "stream.txt", error);
         std::filesystem::remove(directory, error);
     }
 };
@@ -35,11 +42,11 @@ SNDFILE *openSample(const std::filesystem::path &path, SF_INFO &info) {
 #endif
 }
 
-bool canDecodeWithFfmpeg(const std::filesystem::path &path) {
+std::string sampleExtension(const std::filesystem::path &path) {
     auto extension = pathToUtf8(path.extension());
     std::ranges::transform(extension, extension.begin(),
                            [](unsigned char c) { return char(std::tolower(c)); });
-    return extension == ".ogg" || extension == ".mp3";
+    return extension;
 }
 
 void checkWaveformCancelled(const std::atomic<bool> *cancel) {
@@ -47,7 +54,113 @@ void checkWaveformCancelled(const std::atomic<bool> *cancel) {
         throw std::runtime_error("Waveform loading cancelled");
 }
 
+// AAC decoders can return a full final packet beyond the MP4 edit list.
+// Only remove that padding when the audio stream uses an exact sample clock.
+std::optional<std::uint64_t> m4aFrameCount(const std::filesystem::path &source,
+                                            const std::filesystem::path &metadata,
+                                            const std::atomic<bool> *cancel) {
+    const auto probe=findExecutable("ffprobe");
+    if(probe.empty())return {};
+    const auto result=runProcess(probe,{"-v","error","-protocol_whitelist","file","-select_streams","a:0",
+        "-show_entries","stream=codec_name,sample_rate,time_base,start_pts,duration_ts",
+        "-of","default=noprint_wrappers=1","-o",pathToUtf8(metadata),pathToUtf8(source)},10000,cancel);
+    checkWaveformCancelled(cancel);
+    if(!result.started || result.exitCode || result.timedOut || result.cancelled)return {};
+    std::ifstream in(metadata);
+    std::string line,rate,clock;
+    bool aac=false,startsAtZero=false;
+    std::uint64_t frames=0;
+    while(std::getline(in,line)){
+        if(line=="codec_name=aac")aac=true;
+        if(line=="start_pts=0")startsAtZero=true;
+        if(line.starts_with("sample_rate="))rate=line.substr(12);
+        if(line.starts_with("time_base="))clock=line.substr(10);
+        if(line.starts_with("duration_ts=")){
+            const auto end=line.data()+line.size();
+            const auto parsed=std::from_chars(line.data()+12,end,frames);
+            if(parsed.ec!=std::errc{} || parsed.ptr!=end)return {};
+        }
+    }
+    if(!aac || !startsAtZero || rate.empty() || clock!="1/"+rate || frames<2)return {};
+    return frames;
+}
+
+// Some sample libraries store an Ogg Vorbis stream inside a RIFF/WAVE data
+// chunk. Only try this path after the regular WAV decoder declined the file.
+struct WavePayload {
+    std::streamoff offset;
+    std::uint32_t bytes;
+};
+std::uint32_t little32(const unsigned char *p) {
+    return p[0] | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+}
+std::optional<WavePayload> waveVorbis(const std::filesystem::path &path,const std::atomic<bool> *cancel) {
+    std::ifstream in(path,std::ios::binary | std::ios::ate);
+    const std::streamoff size=in.tellg();
+    if(size<12)return {};
+    in.seekg(0);
+    unsigned char header[12];
+    if(!in.read(reinterpret_cast<char *>(header),12) || std::memcmp(header,"RIFF",4) ||
+       std::memcmp(header+8,"WAVE",4))return {};
+    const auto end=std::streamoff(little32(header+4))+8;
+    if(end>size)return {};
+    bool vorbis=false;
+    for(std::streamoff pos=12;pos+8<=end;){
+        checkWaveformCancelled(cancel);
+        in.seekg(pos);
+        if(!in.read(reinterpret_cast<char *>(header),8))return {};
+        const auto length=little32(header+4);
+        pos+=8;
+        if(length>end-pos)return {};
+        if(!std::memcmp(header,"fmt ",4)){
+            if(length<16 || !in.read(reinterpret_cast<char *>(header),2))return {};
+            vorbis=header[0]==0x4f && header[1]==0x67;
+        }else if(!std::memcmp(header,"data",4) && vorbis){
+            return WavePayload{pos,length};
+        }
+        pos+=std::streamoff(length)+(length&1);
+    }
+    return {};
+}
+
+// A second logical stream can carry non-audio data. Copy only complete pages
+// of the first Vorbis stream, preserving their original CRC and granule positions.
+void extractWaveVorbis(const std::filesystem::path &path,WavePayload payload,
+                       const std::filesystem::path &output,const std::atomic<bool> *cancel) {
+    std::ifstream in(path,std::ios::binary);
+    in.seekg(payload.offset);
+    std::ofstream out(output,std::ios::binary);
+    std::optional<std::uint32_t> serial;
+    std::vector<unsigned char> page(27+255+255*255);
+    auto read=[&](std::size_t offset,std::size_t count){
+        if(count>payload.bytes || !in.read(reinterpret_cast<char *>(page.data()+offset),std::streamsize(count)))
+            throw std::runtime_error("Cannot open sample source audio");
+        payload.bytes-=std::uint32_t(count);
+    };
+    while(payload.bytes){
+        checkWaveformCancelled(cancel);
+        read(0,27);
+        if(std::memcmp(page.data(),"OggS",4) || page[4]!=0)break;
+        const auto header=27u+page[26];
+        read(27,page[26]);
+        unsigned bytes=0;
+        for(unsigned i=27;i<header;++i)bytes+=page[i];
+        read(header,bytes);
+        const auto id=little32(page.data()+14);
+        if(!serial && (page[5]&2) && bytes>=7 && !std::memcmp(page.data()+header,"\x01vorbis",7))serial=id;
+        if(!serial || id!=*serial)continue;
+        if(!out.write(reinterpret_cast<const char *>(page.data()),header+bytes))break;
+        if(page[5]&4){
+            out.close();
+            if(out)return;
+            break;
+        }
+    }
+    throw std::runtime_error("Cannot open sample source audio");
+}
+
 std::shared_ptr<const DecodedSampleFile> decodeCompressedSample(const std::filesystem::path &input,
+                                                                std::optional<WavePayload> payload,
                                                                 const std::atomic<bool> *cancel) {
     struct Entry {
         std::filesystem::path source;
@@ -77,7 +190,7 @@ std::shared_ptr<const DecodedSampleFile> decodeCompressedSample(const std::files
     }
 
     const auto ffmpeg = findExecutable("ffmpeg");
-    if (ffmpeg.empty()) throw std::runtime_error("OGG/MP3 import requires FFmpeg on PATH");
+    if (ffmpeg.empty()) throw std::runtime_error("Decoding this audio file requires FFmpeg on PATH");
     auto decoded = std::make_shared<DecodedSampleFile>();
     auto temp = std::filesystem::temp_directory_path() /
         ("centweave-decode-" + std::to_string(currentProcessId()) + "-" +
@@ -86,12 +199,19 @@ std::shared_ptr<const DecodedSampleFile> decodeCompressedSample(const std::files
         throw std::runtime_error("Cannot create a temporary audio directory");
     decoded->directory = std::move(temp);
     checkWaveformCancelled(cancel);
+    auto encoded=source;
+    if(payload){
+        encoded=decoded->directory / "stream.ogg";
+        extractWaveVorbis(source,*payload,encoded,cancel);
+    }
     const auto result = runProcess(ffmpeg, {"-nostdin", "-hide_banner", "-loglevel", "error",
-        "-n", "-protocol_whitelist", "file", "-i", pathToUtf8(source), "-map", "0:a:0",
+        "-n", "-protocol_whitelist", "file", "-i", pathToUtf8(encoded), "-map", "0:a:0",
         "-c:a", "pcm_f32le", "-rf64", "auto", pathToUtf8(decoded->directory / "audio.wav")}, 60000, cancel);
     checkWaveformCancelled(cancel);
     if (!result.started || result.exitCode != 0 || result.timedOut || result.cancelled)
         throw std::runtime_error("Cannot decode compressed audio with FFmpeg");
+    if(sampleExtension(input)==".m4a")
+        decoded->presentationFrames=m4aFrameCount(source,decoded->directory/"stream.txt",cancel);
     cache.push_front({source, size, modified, decoded});
     if (cache.size() > 2) cache.pop_back();
     return decoded;
@@ -108,12 +228,20 @@ SampleFileReader::SampleFileReader(const std::filesystem::path &path,const std::
     checkWaveformCancelled(waveformCancel);
     file_.reset(openSample(path, info));
     checkWaveformCancelled(waveformCancel);
-    if (!file_ && canDecodeWithFfmpeg(path)) {
-        decoded_ = decodeCompressedSample(path,waveformCancel);
+    if (!file_) {
+        const auto payload=waveVorbis(path,waveformCancel);
+        const auto ext=sampleExtension(path);
+        if(!payload && ext!=".ogg" && ext!=".mp3" && ext!=".flac" && ext!=".m4a" && ext!=".wv")
+            throw std::runtime_error("Cannot open sample source audio");
+        decoded_ = decodeCompressedSample(path,payload,waveformCancel);
         file_.reset(openSample(decoded_->directory / "audio.wav", info));
     }
     if (!file_) throw std::runtime_error("Cannot open sample source audio");
     info_=sampleInfo(info);
+    if(decoded_ && decoded_->presentationFrames){
+        const auto frames=*decoded_->presentationFrames;
+        if(frames<info_.frames && info_.frames-frames<1024)info_.frames=frames;
+    }
 }
 void SampleFileReader::read(std::span<float> stereo){
     const auto count=stereo.size()/2;

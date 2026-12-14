@@ -140,6 +140,18 @@ bool PluginProgramInputEpoch::finish(std::uint64_t frame,bool released)noexcept{
     if(!s.bank.retire(s.config.receiverKey) || !s.bank.retain(s.config.receiverKey,false)){abort(Error::InputFailed,frame);return false;}
     s.playback.store(Playback::Releasing,std::memory_order_release);return true;
 }
+bool PluginProgramInputEpoch::rewindUnused() noexcept{
+    auto &s=*impl_;
+    if(s.cancelled || s.retired || s.request.program || s.playback!=Playback::Playing ||
+       s.input->phase()!=DeferredProgramInput::Phase::Playing || s.input->queued() || s.input->held())return false;
+    // Reset the detached queue, not the already admitted DSP. Otherwise the
+    // first event after a transport restart would precede its old clock.
+    if(!s.input->discard() || !s.input->begin(s.request.ticket,s.request.address,0) ||
+       !s.input->ready(s.request.ticket,0))return false;
+    s.frame=s.request.frame=0;
+    s.publish();
+    return true;
+}
 bool PluginProgramInputEpoch::catchUp(std::uint64_t frame,bool released)noexcept{auto &s=*impl_;const bool result=s.input->catchUp(s.request.ticket,frame,released);s.publish();return result;}
 bool PluginProgramInputEpoch::retireRouting(std::uint64_t key)noexcept{
     auto &s=*impl_;if(key!=s.config.receiverKey)return false;

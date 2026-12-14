@@ -170,6 +170,10 @@
                 return 0;
             }
 #endif
+            // These takes deliberately contain CC11, which is opt-in for live input.
+            app.midiExpressionInput_=true;
+            app.engine_.setMidiExpressionInput(true);
+            app.auditionEngine_.setMidiExpressionInput(true);
             app.midiInput_=MidiInputPort::createLoopback();app.midiConnectedName_="SysEx recording loopback";app.midiPanelOpen_=true;
             shot("sysex-record-before");click(textPoint(localized("Include SysEx in MIDI take",language)));require(app.midiRecordSysEx_,"Actual SysEx capture checkbox did not enable");shot("sysex-record-enabled");
             const auto original=app.document_;

@@ -161,21 +161,11 @@ int naturalStep(int letter, int edo, int fifth) {
 
 std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats) {
     const int alteration = flats ? -1 : 1;
-    const int accidentalSteps = alteration * (7 * fifth - 4 * edo);
+    const int sharpSteps = 7 * fifth - 4 * edo;
     struct Anchor { int step, letter, alteration; };
-    std::vector<Anchor> anchors;
+    std::array<Anchor, 7> naturals;
     for (int letter = 0; letter < 7; ++letter)
-        anchors.push_back({naturalStep(letter, edo, fifth), letter, 0});
-    for (int letter = 0; letter < 7; ++letter) {
-        const int step = anchors[letter].step;
-        // Keep a sharp or flat beside its natural; spellings across another natural
-        // remain available when the caller requests that note explicitly.
-        const bool crossesNatural = std::any_of(anchors.begin(), anchors.begin() + 7, [&](const Anchor &a) {
-            const int distance = wrap(accidentalSteps < 0 ? step - a.step : a.step - step, edo);
-            return distance > 0 && distance < std::abs(accidentalSteps);
-        });
-        if (!crossesNatural) anchors.push_back({step + accidentalSteps, letter, alteration});
-    }
+        naturals[letter] = {naturalStep(letter, edo, fifth), letter, 0};
     std::vector<EdoSpelling> result(edo);
     int remaining = edo;
     const auto insert = [&](const Anchor &base, int arrows) {
@@ -185,13 +175,49 @@ std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats) {
         slot = {base.letter, base.alteration, arrows, -quotient(absoluteStep, edo)};
         --remaining;
     };
-    // First matching spelling wins: natural names, preferred accidentals, then
-    // the same anchors with one arrow, two arrows, and so on.
-    for (int distance = 0; remaining; ++distance) {
+    for (const auto &base : naturals) insert(base, 0);
+    // Sharp-1 and flat-1 need no arrows. Use the fewest accidentals and
+    // break ties by preference, including when a sharp lowers the pitch.
+    // https://en.xen.wiki/w/Ups_and_downs_notation
+    if (std::abs(sharpSteps) == 1) {
+        for (int distance = 1; remaining; ++distance)
+            for (int sign : {alteration, -alteration})
+                for (const auto &base : naturals)
+                    insert({base.step + sign * distance * sharpSteps, base.letter, sign * distance}, 0);
+        return result;
+    }
+
+    std::vector<Anchor> preferred;
+    const auto addAccidentals = [&](int sign) {
+        const int offset = sign * sharpSteps;
+        if (!offset) return;
+        for (const auto &base : naturals) {
+            // Do not jump over another natural to reach an accidental.
+            const bool crossesNatural = std::ranges::any_of(naturals, [&](const Anchor &a) {
+                const int distance = wrap(offset < 0 ? base.step - a.step : a.step - base.step, edo);
+                return distance > 0 && distance < std::abs(offset);
+            });
+            if (crossesNatural) continue;
+            const Anchor accidental{base.step + offset, base.letter, sign};
+            insert(accidental, 0);
+            if (sign == alteration) preferred.push_back(accidental);
+        }
+    };
+    const auto addArrows = [&](const auto &anchors, int distance) {
         for (const auto &base : anchors) {
             insert(base, distance);
-            if (distance) insert(base, -distance);
+            insert(base, -distance);
         }
+    };
+    // Preserve the one-arrow alternative to a non-preferred accidental
+    // (17-EDO C^ / Db), but prefer a plain Db to C#^ in 31-EDO.
+    addAccidentals(alteration);
+    addArrows(naturals, 1);
+    addAccidentals(-alteration);
+    addArrows(preferred, 1);
+    for (int distance = 2; remaining; ++distance) {
+        addArrows(naturals, distance);
+        addArrows(preferred, distance);
     }
     return result;
 }
@@ -233,7 +259,8 @@ FrameworkNotation::FrameworkNotation(const TuningScale &scale, int edo, double r
     : reference_(reference), tonicLog2_(std::log2(reference) + scale.rootCents / 1200.),
       tonicMidi_(tonicMidi.value_or(int(std::lround(69. + scale.rootCents / 100.)))),
       tonicLetter_(int(letters.find(pitchClassName(tonicMidi_, flats)[0]))), edo_(edo), flats_(flats) {
-    if (scale.keyboardMapping) { edo_ = 0; return; }
+    if (scale.keyboardMapping || (scale.mode=="edo" && !scale.equalPeriod.empty())) { edo_ = 0; return; }
+    if (!scale.periodic()) edo_=0;
     if (edo_) {
         const auto val = edoNotationVal(edo, wart);
         if (!val) throw std::invalid_argument("Enter a wart for this EDO with the same octave mapping.");
@@ -242,21 +269,26 @@ FrameworkNotation::FrameworkNotation(const TuningScale &scale, int edo, double r
         return;
     }
     if (scale.intervals.empty()) return;
-    const auto &period = scale.intervals.back();
-    const auto repeat=ratioDegree(parseTuningPeriod(period)==TuningRatio{2,1}?"2/1":period);
-    if (!repeat || repeat->cents<1.) return;
-    periodCents_=repeat->cents;
-    periodDiatonic_=repeat->diatonic;
-    periodSemitones_=repeat->semitones;
-    periodColors_=repeat->colors;
-    const bool usePresetPalette = std::ranges::equal(scale.intervals, colorRatios);
+    if (scale.periodic()) {
+        const auto &period = scale.intervals.back();
+        const auto repeat=ratioDegree(parseTuningPeriod(period)==TuningRatio{2,1}?"2/1":period);
+        if (!repeat || repeat->cents<1.) return;
+        periodCents_=repeat->cents;
+        periodDiatonic_=repeat->diatonic;
+        periodSemitones_=repeat->semitones;
+        periodColors_=repeat->colors;
+    } else {
+        if (!supportsRatioNotation(scale)) return;
+        periodCents_=0.; // Absolute offsets, including the final ratio.
+    }
+    const bool usePresetPalette = scale.periodic() && std::ranges::equal(scale.intervals, colorRatios);
     static const auto justFifths = chromaticJustFifths();
-    const bool useJustFifthsPalette = scale.intervals == justFifths.intervals;
+    const bool useJustFifthsPalette = scale.periodic() && scale.intervals == justFifths.intervals;
     degrees_.push_back({0., 0, 0, "w", white});
-    for (std::size_t i = 0; i + 1 < scale.intervals.size(); ++i) {
+    for (std::size_t i = 0; i + scale.periodic() < scale.intervals.size(); ++i) {
         auto degree = ratioDegree(scale.intervals[i]);
         if (!degree) continue;
-        const int periods=int(std::floor(degree->cents/periodCents_));
+        const int periods=scale.periodic()?int(std::floor(degree->cents/periodCents_)):0;
         addColors(degree->colors,periodColors_,-periods);
         auto [prefix,rgb]=ratioColor(degree->colors);
         if (usePresetPalette) rgb = colorScalePalette[i + 1];
@@ -297,14 +329,22 @@ FrameworkPitchLabel FrameworkNotation::label(double hz) const {
         label.arrows=s.micro;label.natural=!s.alteration && !s.micro;label.frequency=hz;label.offsetCents=offset;
         return label;
     } else if (!degrees_.empty()) {
-        int repetition = int(std::floor(nearTonic / periodCents_));
-        const auto interval = std::clamp(nearTonic - repetition * periodCents_,0.,periodCents_);
+        const bool repeating=periodCents_>0.;
+        if (!repeating && degrees_.size()>1) {
+            const auto last=degrees_.back().cents;
+            if (nearTonic<-.5*degrees_[1].cents ||
+                nearTonic>last+.5*(last-degrees_[degrees_.size()-2].cents))
+                return {describePitch(hz, reference_, flats_).name, {}};
+        }
+        int repetition = repeating?int(std::floor(nearTonic / periodCents_)):0;
+        const auto interval = repeating?std::clamp(nearTonic - repetition * periodCents_,0.,periodCents_)
+                                       :std::max(0.,nearTonic);
         const auto upper = std::ranges::upper_bound(degrees_, interval, {}, &Degree::cents);
         const auto lower = std::prev(upper); // The unison is always present.
         const auto upperCents = upper == degrees_.end() ? periodCents_ : upper->cents;
         auto nearest = lower;
-        auto offset = interval - lower->cents;
-        if (upperCents - interval + midpointTolerance < offset) {
+        auto offset = (repeating?interval:nearTonic) - lower->cents;
+        if ((repeating || upper!=degrees_.end()) && upperCents - interval + midpointTolerance < offset) {
             offset = interval - upperCents;
             if (upper == degrees_.end()) {
                 nearest = degrees_.begin();
@@ -333,9 +373,13 @@ FrameworkPitchLabel FrameworkNotation::label(double hz) const {
 
 bool supportsRatioNotation(const TuningScale &scale) {
     if (scale.mode=="edo" || scale.keyboardMapping || scale.intervals.empty()) return false;
-    const auto period=parseTuningPeriod(scale.intervals.back());
-    return period && 1200.*std::log2(period->value())>=1. && tuningRatioLimit(*period)<=maxRatioPresetPrime &&
-        std::all_of(scale.intervals.begin(),std::prev(scale.intervals.end()),[](const auto &interval) {
+    auto end=scale.intervals.end();
+    if (scale.periodic()) {
+        const auto period=parseTuningPeriod(*--end);
+        if (!period || 1200.*std::log2(period->value())<1. || tuningRatioLimit(*period)>maxRatioPresetPrime)
+            return false;
+    }
+    return std::all_of(scale.intervals.begin(),end,[](const auto &interval) {
             const auto ratio=parseTuningRatio(interval);
             return ratio && tuningRatioLimit(*ratio)<=maxRatioPresetPrime;
         });

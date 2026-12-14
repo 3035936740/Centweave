@@ -18,7 +18,8 @@ void queue(AudioEngine &e,const Document &before,const Document &after){const au
 void ack(AudioEngine &e){e.mainThreadTick();check(!e.takePlanRejection() && !e.playbackUpdatePending(),"Expression plan rejected or pending");}
 void compare(AudioEngine &e,AudioEngine &ref,unsigned frames){probe::Allocations a;equal(render(e,frames,&a),render(ref,frames));check(!a.allocations && !a.deallocations,"Expression callback allocated/deleted host C++ objects");ack(e);}
 void expect(AudioEngine &e,std::uint64_t note,unsigned type,unsigned value){const auto actual=Sf2ExpressionTestAccess::read(*e.instrument(0),note)[type-1];if(actual!=value){std::cerr<<"type="<<type<<" actual="<<actual<<" expected="<<value<<" position="<<e.position()<<std::endl;throw std::runtime_error("Native pressure/CC74 has wrong ownership or value");}}
-void authored(IInstrument &s,std::uint64_t note,unsigned type,double value){check(type==1?s.setPressure(note,value):s.setBrightness(note,value),"Reference authored expression failed");}
+void authored(IInstrument &s,std::uint64_t note,unsigned type,double value){const bool held=type==1?s.setPressure(note,value):s.setBrightness(note,value);
+    check(held || Sf2ExpressionTestAccess::writeReleased(s,note,type,int(std::lround(value*127))),"Reference authored expression failed");}
 void resetReference(AudioEngine &ref,std::uint64_t note,MidiControlAddress address,unsigned type,bool wins,double value=.8){check(ref.instrument(0)->controlChange(address,type==1?121:74,type==1?0:20),"Reference reset failed");if(wins)authored(*ref.instrument(0),note,type,value);}
 }
 int main(int argc,char **argv){try{

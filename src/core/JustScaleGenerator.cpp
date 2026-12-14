@@ -88,19 +88,12 @@ struct Basis {
     std::optional<std::int64_t> mapInteger(std::uint64_t value) const {
         if(unrestricted)return 0;
         std::int64_t total=0;
-        for(int p:tuningPrimes()) {
-            if(std::uint64_t(p)*p>value)break;
-            if(value%p)continue;
-            const auto mapped=column(p);
-            if(!mapped)return {};
-            do {total+=*mapped;value/=p;} while(value%p==0);
-        }
-        if(value>1) {
-            if(value>maxRatioPresetPrime)return {};
-            const auto mapped=column(int(value));
-            if(!mapped)return {};
-            total+=*mapped;
-        }
+        if (!visitTuningFactors(value,[&](int prime,int exponent) {
+            const auto mapped=column(prime);
+            if(!mapped)return false;
+            total+=std::int64_t(exponent)*(*mapped);
+            return true;
+        })) return {};
         return total;
     }
     std::optional<std::int64_t> map(TuningRatio r) const {
@@ -352,7 +345,7 @@ std::vector<TuningRatio> harmonicApproximation(Inputs in,int size,TuningRatio pe
 } // namespace
 
 PatternPitchGrid generateJustScale(Inputs in,double referenceHz) {
-    if(in.size()!=std::size(ji::fields))invalid("Invalid scale builder parameters.");
+    if(in.size()!=std::size(ji::fields) && in.size()!=ji::Structure)invalid("Invalid scale builder parameters.");
     const auto mode=jiMode(in[ji::Mode]);
     PatternPitchGrid grid;
     grid.scale.mode="just";
@@ -371,7 +364,7 @@ PatternPitchGrid generateJustScale(Inputs in,double referenceHz) {
         std::vector<std::string> args;
         if(series) {
             const int partial=number<int>(in[ji::Partial],1,1000000);
-            args={std::to_string(partial),std::to_string(partial+size),"1"};
+            args={std::to_string(partial),std::to_string(partial+size),"1",in.size()>ji::Structure?in[ji::Structure]:"periodic"};
         } else {
             const int down=number<int>(in[ji::Down],0,size-1);
             // The native exact ratio representation has finite numerator and denominator.
@@ -379,6 +372,11 @@ PatternPitchGrid generateJustScale(Inputs in,double referenceHz) {
             args={"3/2",std::to_string(size-1-down),std::to_string(down),token(period),"1"};
         }
         auto built=buildScale(method-specs.begin(),args);
+        if (series) {
+            grid.scale.structure=built.scale.structure;
+            grid.scale.partialIds=built.scale.partialIds;
+            grid.scale.pitchIds=std::move(built.scale.pitchIds);
+        }
         for(const auto &s:built.scale.intervals) {
             auto r=parseTuningRatio(s);
             if(!r)invalid("This JI scale exceeds the exact ratio range.");

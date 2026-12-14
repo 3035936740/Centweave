@@ -50,6 +50,7 @@ struct LivePluginProgramInput::Impl {
     std::vector<PluginPresetControl> history;std::vector<std::uint64_t> inputOrders;std::uint64_t deviceSession=0;bool collapsedDevicePrefix=false;std::vector<PluginInputDeviceControl> rejectedDeviceControls;std::size_t inheritedControls=0;
     std::atomic<bool> error{false};std::string reason;
     std::uint64_t serial=1,frame=0;std::atomic<bool> closed{false};
+    bool receivedInput=true; // Processing owner while the device is running.
     unsigned preparingProgram=capacity;std::size_t preparingHistoryIndex=SIZE_MAX; // Control owner.
     Impl(Epoch::Config c,std::unique_ptr<IInstrument> source,std::optional<std::uint32_t> fixedLatency):config(std::move(c)){
         if(!source)throw std::invalid_argument("Missing input budget source");controls=source->midiCCCapabilities();const auto available=source->midiProgramCapabilities();programs=std::any_of(available.counts.begin(),available.counts.end(),[](auto count){return count!=0;});
@@ -66,8 +67,9 @@ struct LivePluginProgramInput::Impl {
     }
     void control()const{if(std::this_thread::get_id()!=owner)throw std::logic_error("Live Program input requires its control owner");}
     void fail(const char *text){reason=text;error.store(true,std::memory_order_release);}
-    bool push(Control event)noexcept{if(closed || error.load(std::memory_order_acquire))return false;const auto w=write.load(std::memory_order_relaxed);const auto next=unsigned((w+1)%commands.size());if(next==read.load(std::memory_order_acquire)){error=true;return false;}commands[w]=event;write.store(next,std::memory_order_release);return true;}
+    bool push(Control event)noexcept{receivedInput=true;if(closed || error.load(std::memory_order_acquire))return false;const auto w=write.load(std::memory_order_relaxed);const auto next=unsigned((w+1)%commands.size());if(next==read.load(std::memory_order_acquire)){error=true;return false;}commands[w]=event;write.store(next,std::memory_order_release);return true;}
     bool append(unsigned index,const Input::Event &event)noexcept{
+        receivedInput=true;
         // A rejected request must not trap an earlier receiver's keys or pedals.
         const bool release=event.kind==Input::Kind::NoteOff || event.kind==Input::Kind::PhysicalRelease ||
             (event.kind==Input::Kind::Controller && isPedalRelease(event.controller,event.midiValue));
@@ -102,6 +104,7 @@ void continuationGates(std::array<bool,16> &damper,std::array<bool,16> &sostenut
 void LivePluginProgramInput::prime(const PluginInputContinuation &snapshot,std::uint64_t frame){
     auto &s=*impl_;s.control();if(s.serial!=1 || s.closed)throw std::logic_error("Input continuation requires a new session");
     auto plans=planPluginInputContinuation(snapshot); // Validate before changing this candidate.
+    s.receivedInput=!snapshot.pristine();
     s.masterPitch=snapshot.masterPitch;s.masterPressure=snapshot.masterPressure;s.masterBrightness=snapshot.masterBrightness;
     if(snapshot.pedals)s.performancePedals=*snapshot.pedals;
     if(s.sourceScoped){
@@ -336,6 +339,9 @@ bool LivePluginProgramInput::masterPitch(unsigned channel,double cents,std::uint
     if(okay)s.masterPitch[channel]=cents;else{s.error=true;cancel();}return okay;
 }
 bool LivePluginProgramInput::owns(std::uint64_t id)const noexcept{return id && impl_->claim(id);}
+bool LivePluginProgramInput::canAuditionOnOrigin()const noexcept{
+    return impl_->deviceSession && !impl_->receivedInput && accepting();
+}
 bool LivePluginProgramInput::selected(unsigned channel)const noexcept{return channel<16 && impl_->current[channel]!=capacity;}
 void LivePluginProgramInput::process(std::uint64_t frame)noexcept{
     auto &s=*impl_;s.frame=frame;std::uint64_t retired=0;
@@ -438,6 +444,26 @@ bool LivePluginProgramInput::copyOutputBus(std::size_t bus,float *out,int frames
 void LivePluginProgramInput::setTransport(double bpm,double beat,int numerator,int denominator,bool playing,bool loop,double start,double end,double increment,std::int64_t samplePosition)noexcept{
     try{for(auto &slot:impl_->slots)if(slot.audio)if(auto view=slot.audio->view()){view->instrument->setTransport(bpm,beat,numerator,denominator,playing,loop,start,end);view->instrument->setTempoIncrement(increment);view->instrument->setTransportSamplePosition(samplePosition);}}
     catch(...){impl_->error=true;}
+}
+bool LivePluginProgramInput::rewindUnused(std::uint64_t deviceSession,const std::string &origin){
+    auto &s=*impl_;s.control();
+    if(!accepting() || s.receivedInput || s.deviceSession!=deviceSession || s.config.origin!=origin ||
+       s.collapsedDevicePrefix || !s.history.empty() || !s.rejectedDeviceControls.empty() ||
+       s.preparingProgram!=capacity || s.read!=s.write || s.bank->receiverFailure() ||
+       s.performancePedals.channels)return false;
+    for(unsigned ch=0;ch<16;++ch){
+        if(s.masterPitch[ch]!=0 || s.masterPressure[ch] || s.masterBrightness[ch] ||
+           s.current[ch]==capacity || s.current[ch]!=s.admitted[ch])return false;
+    }
+    // The caller discards the whole bank if any slot cannot be rewound.
+    for(auto &slot:s.slots){
+        if(slot.state==Impl::Free)continue;
+        if(slot.state!=Impl::Published || !slot.selected || slot.cancelled || slot.count ||
+           !slot.audio || !slot.audio->rewindUnused())return false;
+        slot.frame=0;
+    }
+    s.frame=0;
+    return true;
 }
 void LivePluginProgramInput::cancel()noexcept{
     auto &s=*impl_;s.closed=true;

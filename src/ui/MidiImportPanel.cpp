@@ -103,9 +103,6 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
     const auto &midi = *draft.midi;
     const auto beat = [&](ImportedMidi::Tick tick) {return Beat(static_cast<std::int64_t>(tick), midi.division);};
     const bool targeted = !draft.channelId.empty();
-    const auto retainController = [&](const ImportedMidi::Control &control) {
-        return (!targeted && draft.source == 0) || (!control.program && control.number != 0 && control.number != 32);
-    };
     Pattern imported;
     if(targeted) {
         const auto pattern = std::ranges::find(next.patterns, draft.patternId, &Pattern::id);
@@ -128,55 +125,48 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
     const std::string bankAsset = draft.source == 0 ? "resources/soundfonts/MuseScore_General.sf2" : Channel{}.asset;
     if(!targeted && !std::filesystem::is_regular_file(base_ / pathFromUtf8(bankAsset)))
         throw std::runtime_error("Bundled SoundFont missing. Rebuild or repair the installation.");
-    bool hasEvents = false, hasNewNotes = false;
-    for(std::size_t trackIndex = 0; trackIndex < midi.tracks.size(); ++trackIndex) {
-        if(draft.track && std::size_t(draft.track) != trackIndex + 1)continue;
-        const auto &track = midi.tracks[trackIndex];
-        std::array<std::string,16> targets;
-        std::array<bool,16> used{};
-        for(const auto &note : track.notes)used[note.channel] = true;
-        for(const auto &control : track.controls)
-            if(retainController(control))used[control.channel] = true;
-        for(const auto &bend : track.bends)used[bend.channel] = true;
-        const auto count = std::ranges::count(used, true);
-        for(unsigned midiChannel = 0; midiChannel < targets.size(); ++midiChannel) {
-            if(!used[midiChannel] || !draft.channels[midiChannel])continue;
-            hasEvents = true;
-            if(targeted) {
-                targets[midiChannel] = draft.channelId;
-                continue;
+    const auto lanes=midi_import::lanes(midi,draft.track,draft.channels,targeted,!targeted && draft.source==0);
+    if(lanes.empty())throw std::runtime_error("The selected MIDI tracks and channels contain no notes or controllers.");
+    std::vector<unsigned> counts(midi.tracks.size());
+    std::array<bool,16> reserved{},assigned{};
+    for(const auto &lane:lanes){
+        ++counts[lane.track];
+        reserved[lane.channel]=true;
+    }
+    bool hasNewNotes=false;
+    auto order=midi_import::lastOrder(imported);
+    for(const auto &lane:lanes){
+        auto midiChannel=lane.channel;
+        auto target=draft.channelId;
+        if(targeted){
+            // One destination instrument has only sixteen controller states.
+            // Remap port collisions to unused slots without stealing a later channel.
+            if(assigned[midiChannel]){
+                const auto free=std::ranges::find(reserved,false);
+                if(free==reserved.end())throw std::runtime_error("Too many MIDI channels for one instrument.");
+                midiChannel=unsigned(free-reserved.begin());
+                reserved[midiChannel]=true;
             }
+            assigned[midiChannel]=true;
+        }else{
             if(next.channels.size() >= 32)throw std::runtime_error("MIDI import exceeds 32 instruments. Select fewer tracks or channels.");
             Channel channel;
             channel.id = newId();
-            channel.name = trackName(track, trackIndex);
-            if(count > 1)channel.name += " / " + std::to_string(midiChannel + 1);
+            channel.name = trackName(midi.tracks[lane.track],lane.track);
+            if(counts[lane.track]>1)channel.name += " / " + std::to_string(midiChannel + 1);
             channel.name = uniqueInstrumentName(next.channels, channel.name);
             channel.asset = bankAsset;
             channel.rackGroup = group;
             channel.bank = draft.source == 0 && midiChannel == 9 ? 128 : 0;
             channel.mixer = std::min(int(next.channels.size() + 1), int(next.mixer.size() - 1));
-            targets[midiChannel] = channel.id;
+            target = channel.id;
             next.channels.push_back(std::move(channel));
         }
-        for(const auto &source : track.notes) {
-            const auto &target = targets[source.channel];
-            if(target.empty())continue;
-            imported.notes.push_back(importedMidiNote(source,midi.division,target));
-            hasNewNotes = true;
-        }
-        for(const auto &source : track.controls) {
-            if(!retainController(source))continue;
-            const auto &target = targets[source.channel];
-            if(target.empty())continue;
-            imported.midiControls.push_back({newId(), beat(source.at), target, source.channel, source.number,
-                source.value, false, source.program ? MidiControlKind::ProgramChange : MidiControlKind::Controller});
-        }
+        midi_import::appendLane(imported,lane,midi.division,target,midiChannel,order,foldMidiInitialBend_);
+        hasNewNotes|=!lane.notes.empty();
     }
-    if(!hasEvents)throw std::runtime_error("The selected MIDI tracks and channels contain no notes or controllers.");
+    midi_import::sortEvents(imported);
     if (hasNewNotes) imported.midiTuning=inferMidiTuning(next,std::span(&imported,1),midi,draft.track);
-    std::ranges::stable_sort(imported.notes, {}, [](const Note &note) {return note.start.value();});
-    std::ranges::stable_sort(imported.midiControls, {}, [](const MidiControlEvent &event) {return event.at.value();});
     std::ranges::stable_sort(imported.masterPitch, {}, [](const Pattern::MasterPitchEvent &event) {return event.at.value();});
     if(!targeted && draft.tempo) {
         next.bpm = midi.tempo.contains(0) ? midi.tempo.at(0) : Document::defaultBpm;

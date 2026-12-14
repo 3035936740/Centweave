@@ -84,6 +84,7 @@ void saveScaleAppearancePreset(const std::filesystem::path &path,const PatternPi
     const AppearancePitchGrid layout(grid,440.);
     savePresetData({{"format","Centweave preset"},{"version",1},{"target","scale-appearance"},
                     {"project",{{"mapped",layout.mapped()},{"keys",layout.keys()},
+                                {"bounded",!grid.scale.periodic()},{"partialIds",grid.scale.partialIds},
                                 {"positions",layout.positions()},{"appearance",scaleAppearanceData(appearance)}}}},path);
 }
 
@@ -102,7 +103,8 @@ ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,cons
     if (preset.at("target")!="scale-appearance") throw std::invalid_argument("Invalid scale appearance preset.");
     const auto &data=preset.at("project");
     const AppearancePitchGrid layout(grid,440.);
-    if (data.at("mapped")!=layout.mapped() || data.at("keys")!=json(layout.keys()))
+    if (data.value("bounded",false)!=!grid.scale.periodic() || data.value("partialIds",false)!=grid.scale.partialIds ||
+        data.at("mapped")!=layout.mapped() || data.at("keys")!=json(layout.keys()))
         throw std::invalid_argument("This preset uses a different pitch grid.");
     const auto positions=data.at("positions").get<std::vector<double>>();
     if (!std::ranges::equal(positions,layout.positions(),[](double a,double b){return std::abs(a-b)<.001;}))
@@ -251,6 +253,12 @@ static Beat readBeat(const json &j) {
 static json scaleJson(const TuningScale &scale) {
     json result = {{"mode", scale.mode}, {"name", scale.name}, {"intervals", scale.intervals},
                    {"rootCents", scale.rootCents}};
+    if (scale.mode=="edo" && !scale.equalPeriod.empty())result["period"]=scale.equalPeriod;
+    if (!scale.periodic()) {
+        result["structure"]=scale.structure==ScaleStructure::Finite?"finite":"aperiodic";
+        result["pitchIds"]=scale.pitchIds;
+        if (scale.partialIds) result["partialIds"]=true;
+    }
     if (scale.equalRows)result["equalRows"]=true;
     if (scale.selectedPrimeLimit) {
         result["primeLimit"]=scale.selectedPrimeLimit;
@@ -272,6 +280,20 @@ static TuningScale readScale(const json &scale, bool allowKeyboardMapping) {
     TuningScale result{scale.at("mode"), scale.at("name"), scale.at("intervals").get<std::vector<std::string>>(),
                        scale.at("rootCents")};
     result.equalRows=scale.value("equalRows",false);
+    if (scale.contains("structure")) {
+        const auto &kind=scale.at("structure");
+        if (kind=="finite") result.structure=ScaleStructure::Finite;
+        else if (kind=="aperiodic") result.structure=ScaleStructure::Aperiodic;
+        else throw std::runtime_error("Invalid scale structure.");
+        const auto &ids=scale.at("pitchIds");
+        if (!ids.is_array() || ids.size()!=result.intervals.size()+1 || ids.size()>maxTuningDegrees)
+            throw std::runtime_error("Invalid non-repeating pitch identities.");
+        result.pitchIds=ids.get<std::vector<int>>();
+        result.partialIds=scale.value("partialIds",false);
+        (void)scaleCents(result);
+    }
+    if (result.mode=="edo" && scale.contains("period"))
+        result=withScalePeriod(result,scale.at("period").get<std::string>());
     if (scale.contains("primeLimit")) {
         result.selectedPrimeLimit=scale.at("primeLimit").get<int>();
         const auto &original=scale.at("originalRatioIntervals");
@@ -359,11 +381,37 @@ static constexpr int linkedNoteRatioProjectVersion=89;
 static constexpr int extensionSettingsProjectVersion=90;
 static constexpr int pitchLinkProjectVersion=91;
 static constexpr int pitchLinkEndpointsProjectVersion=92;
-static constexpr int newestProjectVersion=pitchLinkEndpointsProjectVersion;
+static constexpr int scaleSettingsProjectVersion=93;
+static constexpr int newestProjectVersion=scaleSettingsProjectVersion;
+static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
+                              const std::optional<ScaleBuildSource> &source) {
+    if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
+    if (source) owner["scaleBuildSource"]={{"method",source->method},{"preset",source->preset},
+        {"inputs",source->inputs},{"usePresetRoot",source->usePresetRoot}};
+}
+static void readScaleSettings(const json &owner,const PatternPitchGrid *grid,ScaleAppearance &appearance,
+                              std::optional<ScaleBuildSource> &source) {
+    if (owner.contains("scaleAppearance")) appearance=readScaleAppearance(owner.at("scaleAppearance"),grid);
+    if (const auto it=owner.find("scaleBuildSource");it!=owner.end())
+        source=ScaleBuildSource{it->at("method").get<std::string>(),it->at("preset").get<std::string>(),
+                                it->at("inputs").get<std::vector<std::string>>(),it->value("usePresetRoot",false)};
+}
+static bool requiresScaleSettingsVersion(const Document &d) {
+    const auto custom=[](const std::optional<PatternPitchGrid> &grid) {
+        return grid && (!grid->scale.periodic() || !grid->scale.equalPeriod.empty());
+    };
+    if (!d.tuning.periodic() || !d.tuning.equalPeriod.empty() || d.scaleBuildSource || hasScaleAppearance(d.appearance.get())) return true;
+    for (const auto &p:d.patterns)
+        if (p.scaleBuildSource || hasScaleAppearance(p.appearance.get()) || custom(p.pitchGrid) ||
+            (p.midiTuning && custom(p.midiTuning->grid))) return true;
+    return std::ranges::any_of(d.markers,[&](const Marker &m){return custom(m.scaleGrid);});
+}
 static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    // Older readers would silently replace custom equal divisions with EDO.
+    if(requiresScaleSettingsVersion(d))return scaleSettingsProjectVersion;
     for(const auto &pattern:d.patterns)
         for(const auto &note:pattern.notes)
             if(std::ranges::any_of(note.pitchLinks,[](const PitchLink &link) {
@@ -583,6 +631,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
     j["loopStart"] = beatJson(d.loopStart);
     j["loopEnd"] = beatJson(d.loopEnd);
     j["tuning"] = scaleJson(d.tuning);
+    saveScaleSettings(j["tuning"],d.appearance.get(),d.scaleBuildSource);
     j["mixer"] = json::array();
     for (auto &m : d.mixer) {
         json eq = json::array();
@@ -696,6 +745,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
         }
         if (p.pitchGrid) {
             jp["pitchGrid"] = {{"scale", scaleJson(p.pitchGrid->scale)}, {"edo", p.pitchGrid->edo}};
+            saveScaleSettings(jp["pitchGrid"],p.appearance.get(),p.scaleBuildSource);
             if(p.pitchGrid->allowMarkerSnap)jp["pitchGrid"]["allowMarkerSnap"]=true;
         }
         if(p.keyboardFallback)jp["keyboardEdo"]=p.keyboardFallback->edo;
@@ -826,7 +876,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             saved["scaleGrid"] = {{"scale", scaleJson(m.scaleGrid->scale)}, {"edo", m.scaleGrid->edo}};
             if (!m.scaleSpelling.empty()) saved["scaleSpelling"] = m.scaleSpelling;
             if (!m.scaleTemperament.empty()) saved["scaleTemperament"] = m.scaleTemperament;
-            if (hasScaleAppearance(m.appearance)) saved["scaleAppearance"] = scaleAppearanceData(m.appearance);
+            saveScaleSettings(saved,m.appearance,m.scaleBuildSource);
             if (m.equalRows)saved["equalRows"]=true;
             if(m.keyboardMode!=MarkerKeyboardMode::Automatic)saved["keyboardMode"]=int(m.keyboardMode);
             if(m.keyboardLayout) {
@@ -834,9 +884,6 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                 saved["keyboardNotation"]=int(m.keyboardNotation);
                 if(m.keyboardReferenceEdo)saved["keyboardReferenceEdo"]=m.keyboardReferenceEdo;
             }
-            if (const auto &source=m.scaleBuildSource)
-                saved["scaleBuildSource"]={{"method",source->method},{"preset",source->preset},
-                    {"inputs",source->inputs},{"usePresetRoot",source->usePresetRoot}};
         }
         j["markers"].push_back(std::move(saved));
     }
@@ -883,6 +930,12 @@ static Document parseProjectDataImpl(json j,const Document *before) {
     d.edo = j.at("edo");
     if (version >= 4)
         d.tuning = readScale(j.at("tuning"), version >= 12);
+    if (version>=scaleSettingsProjectVersion) {
+        const PatternPitchGrid grid{d.tuning,d.edo};
+        ScaleAppearance appearance;
+        readScaleSettings(j.at("tuning"),&grid,appearance,d.scaleBuildSource);
+        if (hasScaleAppearance(appearance)) d.appearance.set(std::move(appearance));
+    }
     d.loopRange = j.value("loopRange", false);
     if (j.contains("loopStart")) {
         d.loopStart = readBeat(j.at("loopStart"));
@@ -1186,6 +1239,11 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             if (version < 50)
                 throw std::runtime_error("Pattern pitch grids require project format 50");
             p.pitchGrid = readPitchGrid(x.at("pitchGrid"), true);
+            if (version>=scaleSettingsProjectVersion) {
+                ScaleAppearance appearance;
+                readScaleSettings(x.at("pitchGrid"),&*p.pitchGrid,appearance,p.scaleBuildSource);
+                if (hasScaleAppearance(appearance)) p.appearance.set(std::move(appearance));
+            }
             p.pitchGrid->allowMarkerSnap = readSnapFlag(x.at("pitchGrid"), "allowMarkerSnap");
         }
         if(x.contains("pluginInputStates")){
@@ -1445,13 +1503,9 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             m.scaleRootOctave = x.value("scaleRootOctave", 4);
             m.scaleFold = x.value("scaleFold", false);
             if (x.contains("scaleGrid")) m.scaleGrid = readPitchGrid(x.at("scaleGrid"), true);
-            if (x.contains("scaleAppearance"))
-                m.appearance = readScaleAppearance(x.at("scaleAppearance"),m.scaleGrid ? &*m.scaleGrid : nullptr);
+            if (x.contains("scaleAppearance") || x.contains("scaleBuildSource"))
+                readScaleSettings(x,m.scaleGrid ? &*m.scaleGrid : nullptr,m.appearance,m.scaleBuildSource);
             m.equalRows=x.value("equalRows",false);
-            if (const auto source=x.find("scaleBuildSource");source!=x.end())
-                m.scaleBuildSource=ScaleBuildSource{source->at("method").get<std::string>(),
-                    source->at("preset").get<std::string>(),source->at("inputs").get<std::vector<std::string>>(),
-                    source->value("usePresetRoot",false)};
             m.scaleSpelling = x.value("scaleSpelling", std::string{});
             if (!x.contains("scaleRootOctave") && m.type == "scale" && m.scaleId != "custom" && m.scaleGrid) {
                 const double root = m.scaleGrid->scale.rootCents;
@@ -1566,6 +1620,8 @@ static Document parseProjectDataImpl(json j,const Document *before) {
     }
     if(version<mixerBoostProjectVersion && usesMixerBoost(d))
         throw std::runtime_error("Mixer boost above +6.02 dB requires a newer project format");
+    if (version<scaleSettingsProjectVersion && requiresScaleSettingsVersion(d))
+        throw std::runtime_error("Custom equal divisions require project format 93");
     validate(d);
     return d;
 }

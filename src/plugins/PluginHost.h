@@ -53,6 +53,9 @@ void restoreInactiveDirectVst3RestartReceiver(IInstrument &,const std::string &,
 void restoreVst3RestartState(IInstrument &,const std::string &,Vst3RestartPreparationTiming &);
 void warmVst3ParameterFlushThread() noexcept;
 std::unique_ptr<IInstrument> makePlugin(const std::filesystem::path &,double sampleRate,int index,const std::string &state);
+// Automatic x86 bridging needs the same latency budget as explicit isolation.
+std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &,double sampleRate,int index,
+                                                const std::string &state,std::uint32_t bridgeFrames);
 std::string capturePluginState(IInstrument &);
 // Capture native state and pending edits after a plugin has closed its audio gate.
 std::string capturePluginRestartState(IInstrument &,bool activateLatency=false);

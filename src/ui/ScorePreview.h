@@ -163,7 +163,7 @@ std::vector<std::size_t> scorePreviewInstrumentOrder(const ScorePreviewScene &, 
 std::string scorePreviewInstrumentName(const ScorePreviewScene &, std::size_t pattern, std::size_t channel);
 void applyScorePreviewPreset(ScorePreviewSettings &);
 std::shared_ptr<const gui::Texture> readScorePreviewBackdrop(const std::filesystem::path &);
-Document readScorePreviewMidi(const std::filesystem::path &file);
+Document readScorePreviewMidi(const std::filesystem::path &file,bool foldInitialBend=true);
 std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document, const std::unordered_set<std::string> &excluded,
     const ScorePreviewSettings &, std::shared_ptr<const ScorePreviewSoundtrack> soundtrack = {});
 ScorePreviewLayers prepareScorePreviewLayers(const ScorePreviewScene &, const ScorePreviewSettings &);

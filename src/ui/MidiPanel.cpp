@@ -312,6 +312,23 @@ bool AppShell::hasPluginInputHistory(const Channel &source) {
     return !pluginInputDeviceHistory(midiControlInput_,midiInputOwner(source.id)).empty() ||
         bool(midiInputHistory_.get(source,base_,midiControlInput_.generation()));
 }
+void AppShell::resetKeyboardAudio(AudioEngine &engine,std::size_t channel){
+    if(midiInput_ && !midiHistoryQuarantined_ && channelIndex_<document_.channels.size()){
+        const auto &source=document_.channels[channelIndex_];
+        if(isPluginKind(source.kind) && engine.sourceMatches(channel,source) &&
+           pluginInputDeviceHistory(midiControlInput_,midiInputOwner(source.id)).empty()){
+            const auto generation=midiControlInput_.generation();
+            const auto saved=midiInputHistory_.get(source,base_,generation);
+            // Detaching invalidates the public input epoch, even when the
+            // receiver is untouched. Check the actual stopped bank instead.
+            if(!saved || saved->pristine()){
+                engine.resetForMidiReplay(channel,generation,saved?&saved->origin:nullptr);
+                return;
+            }
+        }
+    }
+    engine.reset();
+}
 void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel,std::unique_ptr<IInstrument> prepared) {
     if(midiHistoryQuarantined_ || channelIndex_ >= document_.channels.size())return;
     auto *instrument=engine.instrument(channel);if(!instrument)return;
@@ -372,13 +389,7 @@ bool AppShell::retainMidiInputHistory(MidiDrain mode){
         snapshot=engine->capturePluginInputContinuation(channel,true);
         // Opening a plugin editor can prime an input receiver without making
         // any performance changes. Do not restore it as a distinct live source.
-        const auto hasValue=[](const auto &values){
-            return std::any_of(values.begin(),values.end(),[](const auto &value){return bool(value);});
-        };
-        if(!snapshot.failed && !snapshot.collapsedDevicePrefix && snapshot.origin==source.pluginState &&
-           snapshot.controls.empty() && snapshot.rejectedDeviceControls.empty() &&
-           (!snapshot.pedals || !snapshot.pedals->channels) &&
-           !hasValue(snapshot.masterPitch) && !hasValue(snapshot.masterPressure) && !hasValue(snapshot.masterBrightness)){
+        if(snapshot.origin==source.pluginState && snapshot.pristine()){
             midiInputHistory_.eraseTrack(source.id);
             resume();return true;
         }
@@ -400,33 +411,42 @@ void AppShell::detachMidiAudio(bool drain,MidiDrain mode) {
     if(previous)previous->cancelMidiInput();
     ++midiAudioEpoch_;midiRouteChanging_=false;
 }
-void AppShell::refreshMidiAudio(){
+void AppShell::refreshMidiAudio(bool startingMain){
     if (document_.channels.empty()) return;
     if(!midiInput_ || midiRouteChanging_ || pluginFailure_ || latencyProbe_ || recordingOpen_ || rollPreview_ ||
        (midiTake_ && engine_.countInRemaining()))return;
     if(!midiAudioEngine_ && midiPerformance_.voices())return; // Finish a legacy fallback key before switching its ownership.
-    const bool main=playing_ || (enginePreviewing_ && !paused_);
+    // Space already detached the previous route. Attach the prepared bank
+    // before the first callback instead of stopping a just-started device.
+    if(startingMain && (midiAudioEngine_ || midiTake_ || recorder_ || inputSession_ ||
+       midiHistoryQuarantined_ || !engine_.pluginInputPrimed(channelIndex_)))return;
+    bool main=startingMain || playing_ || (enginePreviewing_ && !paused_);
     if(!main && auditioning_ && auditionChannel_.empty())return; // Browser preview remains audible until a key arrives.
     std::array<double,128> keys{};
     for(unsigned key=0;key<128;++key)keys[key]=document_.tuning.keyboardMapping?mappedKeyHz(document_.tuning,int(key)).value_or(0):standardHz(key)*document_.referenceHz/440;
-    auto &engine=main?engine_:auditionEngine_;auto channel=main?channelIndex_:auditionChannelIndex_;
+    auto channel=main?channelIndex_:auditionChannelIndex_;
     const auto &track=document_.channels[channelIndex_].id;
-    if(midiAudioEngine_==&engine && midiAudioTrack_==track && midiAudioChannel_==channel && midiAudioKeys_==keys && midiAudioGeneration_==engine.playbackGeneration())return;
-    releaseMidiNotes();
-    prepareKeyboardAudition();
-    channel=keyboardChannel_;
+    if(midiAudioEngine_==(main?&engine_:&auditionEngine_) && midiAudioTrack_==track &&
+       midiAudioChannel_==channel && midiAudioKeys_==keys && midiAudioGeneration_==midiAudioEngine_->playbackGeneration())return;
+    if(!startingMain){
+        releaseMidiNotes();
+        prepareKeyboardAudition();
+        main=keyboardMain_;
+        channel=keyboardChannel_;
+    }
+    auto &engine=main?engine_:auditionEngine_;
     auto *device=main?device_.get():auditionDevice_.get();
-    if(device && !device->stop())throw std::runtime_error("Audio stop failed; check device connection.");
+    if(!startingMain && device && !device->stop())throw std::runtime_error("Audio stop failed; check device connection.");
     try{
-        primeMidiControls(engine,channel);
+        if(!startingMain)primeMidiControls(engine,channel);
         const auto nativeRate=device?device->nativeSampleRate():48000;
         const auto lead=device?midiInputLeadFrames(device->period(),nativeRate,device->sampleRate()):256;
         engine.configureMidiInput(channel,keys,midiPerformance_,lead);
-    }catch(...){if(device)device->start();throw;}
+    }catch(...){if(!startingMain && device)device->start();throw;}
     midiAudioEngine_=&engine;midiAudioChannel_=channel;midiAudioTrack_=track;midiAudioKeys_=keys;midiAudioGeneration_=engine.playbackGeneration();
     midiTarget_=track;midiMain_=main;midiChannel_=channel;
     midiInput_->setAudioSink([](void *target,const MidiStampedMessage &m) noexcept {return static_cast<AudioEngine*>(target)->enqueueMidiInput(m);},&engine,midiAudioEpoch_);
-    if(device)device->start();
+    if(!startingMain && device)device->start();
 }
 void AppShell::releaseMidiNotes(bool resetControllers) {
     // Panic and release must finish even when a pending message has no
@@ -498,6 +518,7 @@ void AppShell::releaseMidiNotes(bool resetControllers) {
 }
 void AppShell::handleMidi(std::uint32_t packed,std::uint64_t timestampNs,bool audioRouted,std::uint64_t inputOrder,
                           bool capture,std::optional<std::int64_t> resolvedFrame) {
+    if(audioExportActive())return;
     auto message = decodeMidi(packed);
     if (message && extensions_ && extensions_->listens("midi.input"))
         extensions_->event("midi.input", {{"status", packed & 255}, {"data1", (packed >> 8) & 127},

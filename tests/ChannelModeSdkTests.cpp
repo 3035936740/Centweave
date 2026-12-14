@@ -464,9 +464,9 @@ static void persistentClapModes(const std::filesystem::path &module,const std::f
   double mean=0;
   const auto tones=levels(project,start,at,&mean);
   constexpr double oneMessage=((125*33*33+9*33+4)&16383)*.05/16384;
-  check(std::abs(tones[0]-first)<1e-6 && std::abs(tones[1]-second)<1e-6,
+  check(std::abs(tones[0]-first*Note::velocityPlaybackGain)<1e-6 && std::abs(tones[1]-second*Note::velocityPlaybackGain)<1e-6,
         "Mixed SysEx changed the anchored Omni, input controls, or Note On sequence");
-  check(std::abs(mean-oneMessage)<1e-6,"SysEx was lost or delivered to more than one receiver");
+  check(std::abs(mean-oneMessage*Note::velocityPlaybackGain)<1e-6,"SysEx was lost or delivered to more than one receiver");
  };
  verifyMixed(mixed,0,15000);
  verifyMixed(mixed,14400,15000);

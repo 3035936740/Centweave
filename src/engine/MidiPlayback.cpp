@@ -364,11 +364,20 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
         const MasterPitchTimeline masters(*pattern,clip);
         const MasterExpressionTimeline masterExpressions(*pattern,clip);
         std::map<Group,std::size_t> initial;
+        std::set<Group> pedalOnly;
         std::map<Group,std::pair<std::optional<double>,std::optional<double>>> prefixResets;
         for(const auto &[group,events]:groups){
             initial[group]=plan.midiInitial.size();RenderPlan::MidiInitial entry;entry.channel=group.first;entry.midiChannel=group.second;
             for(auto *e:events){cancel.check();if(beatDifference(e->at,clip.sourceOffset).whole<0){entry.prefix.push_back({e->controller,e->value,e->kind});if(e->kind==MidiControlKind::Controller){if(e->controller==120)entry.prefixKillBeat=e->at.value();if(e->controller==121)prefixResets[group].first=e->at.value();if(e->controller==74)prefixResets[group].second=e->at.value();}}}
             const auto &channel=document.channels[group.first];
+            // The VST2 bridge accepts live CCs but cannot checkpoint arbitrary
+            // controller state. Pedal-only clips can use the same gate/soft
+            // fallback as rack lanes. Never discard a program or trimmed prefix.
+            if(channel.kind=="vst2" && !programChannels.contains(channel.id) &&
+               entry.prefix.empty() && !events.empty() && std::ranges::all_of(events,[](const auto *event){
+                   return event->kind==MidiControlKind::Controller &&
+                          std::ranges::find(pianoPedals,event->controller,&PedalAutomationTarget::controller)!=pianoPedals.end();
+               }))pedalOnly.insert(group);
             // Passive mapped controls can start at their first event. An
             // independent receiver or a trimmed prefix still needs its history.
             entry.lazyControlScope=channel.kind=="vst3" && !programChannels.contains(channel.id) &&
@@ -388,6 +397,7 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
                 RenderPlan::MidiEvent begin{beginFrame,group.first,address,1,0,unsigned(initial[group])};
                 const auto &resets=prefixResets[group];if(resets.first)begin.pressureReset=std::llround(plan.tempo.secondsAt(start+*resets.first-source)*rate);if(resets.second)begin.brightnessReset=std::llround(plan.tempo.secondsAt(start+*resets.second-source)*rate);
                 begin.lazyControlScope=plan.midiInitial[begin.value].lazyControlScope;
+                begin.pedalAutomation=pedalOnly.contains(group);
                 if(!begin.lazyControlScope)plan.midiEvents.push_back(begin);
                 auto firstControl=UINT64_MAX;
                 for(auto *e:events){
@@ -397,6 +407,7 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
                     // end sample. Keep it inside its own context, never after
                     // that context's end event or in the next repeat's scope.
                     RenderPlan::MidiEvent compiled{std::clamp(frame(start+e->at.value()-source),beginFrame,endFrame-1),group.first,address,0,e->controller,e->value,e->kind};
+                    compiled.pedalAutomation=begin.pedalAutomation;
                     firstControl=std::min(firstControl,compiled.frame);
                     compiled.sourceBeat=e->at.value();compiled.sourceIndex=std::size_t(e-pattern->midiControls.data());
                     if(!pattern->midiCaptureId.empty() && e->order && e->orderAt==e->at)compiled.captureOrder=e->order;
@@ -455,6 +466,7 @@ void compileMidiPlayback(const Document &document,RenderPlan &plan,double rate,c
                 }
                 RenderPlan::MidiEvent end{endFrame,group.first,address,2};
                 end.lazyControlScope=begin.lazyControlScope;
+                end.pedalAutomation=begin.pedalAutomation;
                 plan.midiEvents.push_back(end);
                 if(plan.midiEvents.size()>1000000)throw std::runtime_error("Playback MIDI controller event limit exceeded");
             }
@@ -508,7 +520,8 @@ MidiChase chaseMidiPlayback(const RenderPlan &plan,std::uint64_t frame,bool incl
             }
         }
     }
-    MidiChase result;for(const auto &[unused,n]:held)result.notes.push_back(n);
+    MidiChase result;
+    consumeChasedNotes(plan,frame,held,[&](const PlaybackEvent &note){result.notes.push_back(note);});
     for(const auto &[id,p]:controls)result.contexts.push_back({std::get<0>(id),{std::get<1>(id),std::get<2>(id)},p.sostenuto,{},p.pressureReset,p.brightnessReset});
     return result;
 }
@@ -554,6 +567,22 @@ void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,
     };
     std::map<Key,Pedals> groups;
     std::unordered_map<std::uint64_t,Pedals *> owner;
+    // CC67 velocity belongs to a MIDI scope, but the fallback gain is shared
+    // by the rack. Closing one clip must not lift another clip's soft pedal.
+    const auto updateSoftGain=[&](const RenderPlan::MidiEvent &e) {
+        unsigned level=0;
+        for(auto it=groups.lower_bound(Key{e.channel,0,0});it!=groups.end() && std::get<0>(it->first)==e.channel;++it)
+            level=std::max(level,it->second.soft);
+        auto &curve=plan.automation[e.channel][2];
+        const double frame=double(e.frame);
+        const double gain=1.-.25*double(level)/127.;
+        // The patch may ignore strike velocity. Smoothly attenuate
+        // the rack output while this fallback pedal is down.
+        const double current=curve.valueAt(frame,1.);
+        while(!curve.points.empty() && curve.points.back().frame>=frame)curve.points.pop_back();
+        curve.points.push_back({frame,current,0,AutomationShape::Linear});
+        curve.points.push_back({frame+64,gain,0,AutomationShape::Hold});
+    };
     bool timingChanged=false;
     const auto release=[&](Pedals &pedal,std::uint64_t at,bool closing) {
         for(auto it=pedal.notes.begin();it!=pedal.notes.end();) {
@@ -587,7 +616,9 @@ void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,
                     auto &pedal=group->second;
                     release(pedal,e.frame,true);
                     for(const auto &[voice,unused]:pedal.notes)owner.erase(voice);
+                    const bool restoreSoft=pedal.soft!=0;
                     groups.erase(group);
+                    if(restoreSoft)updateSoftGain(e);
                 }
                 continue;
             }
@@ -595,15 +626,7 @@ void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,
             auto &pedal=groups[id];
             if(e.controller==67) {
                 pedal.soft=e.value;
-                auto &curve=plan.automation[e.channel][2];
-                const double frame=double(e.frame);
-                const double gain=1.-.25*double(e.value)/127.;
-                // The patch may ignore strike velocity. Smoothly attenuate
-                // the rack output while this fallback pedal is down.
-                const double current=curve.valueAt(frame,1.);
-                while(!curve.points.empty() && curve.points.back().frame>=frame)curve.points.pop_back();
-                curve.points.push_back({frame,current,0,AutomationShape::Linear});
-                curve.points.push_back({frame+64,gain,0,AutomationShape::Hold});
+                updateSoftGain(e);
                 continue;
             }
             const bool down=e.value>=64;

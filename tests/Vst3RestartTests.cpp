@@ -100,6 +100,7 @@ static void verifyProjectNoteExpression(const std::filesystem::path &plugin,
             return audio;
         };
         auto verify=[&](const std::vector<float> &audio,unsigned frame,double amplitude){
+            amplitude*=Note::velocityPlaybackGain;
             check(frame<audio.size()/2,"VST3 project expression sample outside capture");
             const double left=audio[2*frame],right=audio[2*frame+1];
             if(std::abs(left-amplitude)>1e-6 || std::abs(right-amplitude)>1e-6)
@@ -297,7 +298,7 @@ static void verifyTransportSamplePosition(const std::filesystem::path &plugin,
                     // Choose stable samples both before and after the loop
                     // transition, independent of delay reset/fade policy.
                     if(at<latency+128 || (at>=2400 && at<2400+latency+128))continue;
-                    const auto expected=float(double(sampleAt(at-latency))/65536.);
+                    const auto expected=float(double(sampleAt(at-latency))*(instrument?Note::velocityPlaybackGain:1)/65536.);
                     const auto observed=audio[2*i];
                     if(std::abs(observed-expected)>1e-6)
                         std::cerr<<"VST3 song time isolated="<<isolated<<" sourceKind="<<sourceKind
@@ -679,9 +680,9 @@ static void verifyPreparedOriginLatency(const std::filesystem::path &path,const 
             if(from<activeBudget)return;
             if(retimed)check(count>=64,"Editable source test must see the complete retiming crossfade");
             for(unsigned i=0;i<count;++i){
-                auto arrangement=float(double(from+i-activeBudget)/65536.);
+                auto arrangement=float(double(from+i-activeBudget)*Note::velocityPlaybackGain/65536.);
                 if(retimed && i<64){
-                    const auto outgoing=float(double(from+i-previousBudget)/65536.);
+                    const auto outgoing=float(double(from+i-previousBudget)*Note::velocityPlaybackGain/65536.);
                     arrangement=outgoing+(arrangement-outgoing)*(float(i+1)/64.f);
                     ++retimedFrames;
                 }
@@ -1447,7 +1448,7 @@ static void verifyPreparedLatencyBudget(const std::filesystem::path &plugin,cons
             check(!engine->takePluginRestartRequests(),"Native latency change forced an entire graph restart");
             if(shareGraphBudget && from>=4096)
                 for(unsigned i=0;i<frames;++i){
-                    const auto expected=float(double(from+i-budget)/65536.)+.125f;
+                    const auto expected=(Note::velocityPlaybackGain* (float(double(from+i-budget)/65536.)+.125f));
                     check(std::abs(pcm[2*i+1]-expected)<1e-6f,
                           "Parallel track shifted or dropped frames during restart");
                 }
@@ -1456,7 +1457,7 @@ static void verifyPreparedLatencyBudget(const std::filesystem::path &plugin,cons
         const auto verifyPcm=[&](std::uint64_t from,float rampOffset){
             for(unsigned i=0;i<frames;++i){
                 const auto ramp=float(double(from+i-budget)/65536.);
-                const auto left=ramp+rampOffset,right=ramp+(shareGraphBudget?.125f:rampOffset);
+                const auto left=(ramp+rampOffset)*Note::velocityPlaybackGain,right=(ramp+(shareGraphBudget?.125f:rampOffset))*Note::velocityPlaybackGain;
                 check(std::abs(pcm[2*i]-left)<1e-6f && std::abs(pcm[2*i+1]-right)<1e-6f,
                       "Replayed receiver has the wrong delay or lost its preroll");
             }
@@ -1498,7 +1499,7 @@ static void verifyPreparedLatencyBudget(const std::filesystem::path &plugin,cons
         for(unsigned remaining=budget+128;remaining>0;remaining-=std::min(remaining,frames))advance();
         if(deferredEdits){
             const auto verifyLevel=[&](float expected){
-                check(std::all_of(pcm.begin(),pcm.end(),[&](float value){return std::abs(value-expected)<1e-6f;}),
+                check(std::all_of(pcm.begin(),pcm.end(),[&](float value){return std::abs(value-expected*Note::velocityPlaybackGain)<1e-6f;}),
                       "Adopted receiver lost its latest gesture value or CC66 voice");
             };
             for(unsigned i=0;i<4;++i){advance();verifyLevel(.1275f);}
@@ -2214,7 +2215,7 @@ static void verifyMixerLatencyEditRelease(const std::filesystem::path &path){
     auto *effect=graph->effect(bus,0);
     const auto generation=graph->playbackGeneration();
     constexpr std::array monitor{.125f,.25f};
-    constexpr float parallelMain=.075f;
+    constexpr float parallelMain=.075f*Note::velocityPlaybackGain;
     constexpr std::array dry{parallelMain+monitor[0],parallelMain+monitor[1]};
     // Insert rendering sums all three SDK outputs. Each carries half of
     // the input, while their generated signal weights sum to 1.25.
@@ -2557,7 +2558,7 @@ static void verifyDirectRestartLateEdit(const std::filesystem::path &path){
     const auto edited=verifyDirectRestartOverlap(path,true);
     // The fixture mixes the main, half-level, and inverted quarter-level outputs.
     constexpr float summedPorts=1.f+.5f-.25f;
-    check(unchanged>.001f && std::abs((edited-unchanged)-summedPorts*.02f*.875f)<1e-6f,
+    check(unchanged>.001f && std::abs((edited-unchanged)-summedPorts*Note::velocityPlaybackGain*.02f*.875f)<1e-6f,
           "VST3 late edit was saved but did not reach replacement audio");
 }
 
@@ -3390,9 +3391,9 @@ static void verifyRestartHistoryGrowth(const std::filesystem::path &path,const s
                 ++retimed;
             }
             for(unsigned i=0;i<block;++i){
-                float expected=float(double(from+i-budget)/65536.);
+                float expected=float(double(from+i-budget)*Note::velocityPlaybackGain/65536.);
                 if(grew && i<64){
-                    const auto prior=float(double(from+i-oldBudget)/65536.);
+                    const auto prior=float(double(from+i-oldBudget)*Note::velocityPlaybackGain/65536.);
                     expected=prior+(expected-prior)*(float(i+1)/64.f);
                 }
                 if(std::abs(pcm[2*i+1]-expected)>=1e-6f)
@@ -3554,7 +3555,7 @@ static void verifyDirectRestartAtReadyBoundary(const std::filesystem::path &path
         tick();
         const auto outputStart=engine->position()-block;
         for(unsigned i=0;i<block;++i){
-            const auto expected=float(double(outputStart+i-latency)/65536.);
+            const auto expected=float(double(outputStart+i-latency)*Note::velocityPlaybackGain/65536.);
             check(std::abs(pcm[2*i]-expected)<1e-6f && std::abs(pcm[2*i+1]-expected)<1e-6f,
                   "VST3 after a Read edit lost sample alignment");
         }
@@ -3571,7 +3572,7 @@ static void verifyDirectRestartAtReadyBoundary(const std::filesystem::path &path
     check(engine->playbackCompileContext().midi==priorMidi,
           "The VST3 restart replaced a MIDI snapshot with no controllers on the restarting source");
     for(unsigned i=0;i<block;++i){
-        const auto expected=float(double(boundary+i-latency)/65536.);
+        const auto expected=float(double(boundary+i-latency)*Note::velocityPlaybackGain/65536.);
         check(std::abs(pcm[2*i]-expected)<1e-6f && std::abs(pcm[2*i+1]-expected)<1e-6f,
               "The first VST3 replacement block was not sample-aligned");
     }

@@ -61,14 +61,14 @@ std::int64_t AppShell::pluginTakeEventFrame(const PluginEditEvent &event,bool vs
             // refine jitter interpolation; resolve once for the whole group.
             if(event.kind==PluginEditKind::GroupBegin){
                 pluginTakeClockGroup_=event.group;pluginTakeClockStamp_=event.timestampNs;
-                pluginTakeClockFrame_=event.timestampNs?engine_.midiEventFrameAt(event.timestampNs,true):-1;
+                pluginTakeClockFrame_=event.timestampNs?engine_.midiEventFrameAt(event.timestampNs,true,vst3):-1;
             }
             if(pluginTakeClockGroup_!=event.group || pluginTakeClockStamp_!=event.timestampNs)return -1;
             const auto frame=pluginTakeClockFrame_;
             if(event.kind==PluginEditKind::GroupEnd){pluginTakeClockGroup_=pluginTakeClockStamp_=0;pluginTakeClockFrame_=-1;}
             return frame;
         }
-        return event.timestampNs?engine_.midiEventFrameAt(event.timestampNs,true):-1;
+        return event.timestampNs?engine_.midiEventFrameAt(event.timestampNs,true,vst3):-1;
     }
     if(event.projectFrame<0 && vst3 && event.timestampNs)return engine_.midiEventFrameAt(event.timestampNs);
     return event.projectFrame;
@@ -93,6 +93,7 @@ void AppShell::startPluginAutomationTake(std::size_t effectBus,std::size_t effec
     if(!plugin)throw std::runtime_error("Plugin unavailable");
     std::vector<std::pair<std::uint32_t,double>> parameters;
     for(const auto &parameter:plugin->parameterSnapshot())if(!parameter.hidden && !parameter.programSelector && plugin->supportsParameterAutomation(parameter.id))parameters.emplace_back(parameter.id,parameter.value);
+    pendingPluginEdit_.reset();
     pluginTakeClockGroup_=pluginTakeClockStamp_=0;pluginTakeClockFrame_=-1;
     pluginTakeOutput_=pluginRecordOutput_;
     pluginTakeStartFrame_=loop_?engine_.capturePosition():engine_.position();
@@ -226,10 +227,25 @@ void AppShell::rememberEffectTweak(std::size_t bus,std::size_t slot,std::uint32_
     }
     lastEffectTweak_=EffectTweak{id,parameter,value,timestamp};
 }
-void AppShell::pluginAutomationTick(){
+bool AppShell::deferPluginEdit(const PluginEditEvent &event,bool canWait){
+    if(canWait && event.projectFrame==MidiRecordingClock::awaitingCallback){
+        // As in the MIDI recorder, keep just the queue head on the GUI thread.
+        // Retry the original timestamp without extending the deadline on each poll.
+        const auto now=std::chrono::steady_clock::now();
+        if(!pendingPluginEdit_)pendingPluginEdit_=PendingPluginEdit{event,now+std::chrono::milliseconds(100)};
+        if(now<pendingPluginEdit_->deadline)return true;
+    }
+    pendingPluginEdit_.reset();
+    return false;
+}
+void AppShell::pluginAutomationTick(bool finalizing){
     auto drain=[&](IInstrument *plugin,bool recording,std::size_t channel=SIZE_MAX,std::size_t bus=SIZE_MAX,std::size_t slot=SIZE_MAX){
         if(!plugin)return;
         const bool overflow=plugin->takePluginEditOverflow();
+        if(plugin->takeStateDirty() || overflow){
+            pendingPatternSync_.insert(plugin);
+            pluginStateUnsaved_=true;
+        }
         if(overflow){
             if(channel<document_.channels.size()){
                 const auto &source=document_.channels[channel];midiInputHistory_.eraseTrack(source.id);
@@ -243,7 +259,13 @@ void AppShell::pluginAutomationTick(){
             if(recording){pluginTake_->invalidate();status_="Plugin event queue overflow; automation take rejected";}
         }
         PluginEditEvent event;
-        while(plugin->popPluginEdit(event)){
+        for(;;){
+            if(recording && pendingPluginEdit_){
+                event=pendingPluginEdit_->event;
+                if(pluginTake_->failed())pendingPluginEdit_.reset();
+            }else if(!plugin->popPluginEdit(event))break;
+            if(event.kind==PluginEditKind::Value || event.kind==PluginEditKind::DeferredValue)
+                pendingPatternSync_.insert(plugin);
             if(event.kind==PluginEditKind::DeferredValue){
                 const bool stopped=!playing_ && !enginePreviewing_ && !inputRunning_;
                 if(bus>=document_.mixer.size() || !engine_.queueEffectEditorParameter(bus,slot,event.parameter,event.value,stopped)){
@@ -272,10 +294,18 @@ void AppShell::pluginAutomationTick(){
                 const bool vst3=channel<document_.channels.size()?document_.channels[channel].kind=="vst3":
                     pluginTakeBus_<document_.mixer.size() && pluginTakeSlot_<document_.mixer[pluginTakeBus_].effects.size() && pathFromUtf8(document_.mixer[pluginTakeBus_].effects[pluginTakeSlot_].asset).extension()==".vst3";
                 event.projectFrame=pluginTakeEventFrame(event,vst3);
-                if(event.projectFrame<0){pluginTake_->invalidate();status_="Plugin event has no project clock";}
+                if(deferPluginEdit(event,vst3 && pluginTake_->looping() && !finalizing))break;
+                const bool traceTake=std::getenv("CENTWEAVE_TRACE_PLUGIN_TAKE")!=nullptr;
+                if(event.projectFrame<0){
+                    if(traceTake)std::cerr<<"PLUGIN_TAKE_CLOCK_REJECT kind="<<int(event.kind)
+                        <<" parameter="<<event.parameter<<" ns="<<event.timestampNs
+                        <<" group="<<event.group<<" frame="<<event.projectFrame
+                        <<" finalizing="<<finalizing<<'\n';
+                    pluginTake_->invalidate();status_="Plugin event has no project clock";
+                }
                 else if(std::uint64_t(event.projectFrame)>=pluginTakeStartFrame_){
                     const auto beat=pluginTakeBeatAt(std::uint64_t(event.projectFrame));
-                    if(std::getenv("CENTWEAVE_TRACE_PLUGIN_TAKE"))std::cerr<<"PLUGIN_TAKE kind="<<int(event.kind)<<" parameter="<<event.parameter<<" ns="<<event.timestampNs<<" eventFrame="<<event.projectFrame<<" beat="<<std::setprecision(15)<<beat<<" capture="<<engine_.capturePosition()<<" start="<<pluginTakeStartFrame_<<" value="<<event.value<<'\n';
+                    if(traceTake)std::cerr<<"PLUGIN_TAKE kind="<<int(event.kind)<<" parameter="<<event.parameter<<" ns="<<event.timestampNs<<" eventFrame="<<event.projectFrame<<" beat="<<std::setprecision(15)<<beat<<" capture="<<engine_.capturePosition()<<" start="<<pluginTakeStartFrame_<<" value="<<event.value<<'\n';
                     const bool wasTouching=pluginTake_->touchingParameter(event.parameter);
                     if(!pluginTake_->capture(event,beat)){
                         if(event.kind==PluginEditKind::Begin && wasTouching)status_="Duplicate plugin gesture begin; automation take rejected";
@@ -304,7 +334,8 @@ void AppShell::pluginAutomationTick(){
     };
     for(std::size_t channel=0;channel<document_.channels.size();++channel){
         const bool sameSource=engine_.pluginInputSourceMatches(channel,document_.channels[channel]);
-        drain(engine_.instrument(channel),sameSource && pluginTake_ && pluginTakeOutput_ && pluginTakeBus_==SIZE_MAX && channel==pluginTakeChannel_,sameSource?channel:SIZE_MAX);
+        auto *plugin=usingProjectSource(channel)?auditionEngine_.instrument(channel):engine_.instrument(channel);
+        drain(plugin,sameSource && pluginTake_ && pluginTakeOutput_ && pluginTakeBus_==SIZE_MAX && channel==pluginTakeChannel_,sameSource?channel:SIZE_MAX);
     }
     for(std::size_t bus=0;bus<document_.mixer.size();++bus)
         for(std::size_t slot=0;slot<document_.mixer[bus].effects.size();++slot)
@@ -312,7 +343,9 @@ void AppShell::pluginAutomationTick(){
 }
 void AppShell::finishPluginAutomationTake(bool keep){
     if(!pluginTake_)return;
-    pluginAutomationTick();
+    pluginAutomationTick(true);
+    // A removed or replaced source cannot drain the retained event.
+    if(pendingPluginEdit_){pendingPluginEdit_.reset();pluginTake_->invalidate();}
     const auto end=pluginAutomationBeat();
     if(eqTakeBus_==SIZE_MAX){if(pluginTakeBus_==SIZE_MAX)engine_.setNativeTouchReadGuard(pluginTakeChannel_,false);
         else engine_.setEffectNativeTouchReadGuard(pluginTakeBus_,pluginTakeSlot_,false);}

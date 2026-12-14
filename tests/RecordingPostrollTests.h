@@ -26,7 +26,8 @@ inline void recordingPostrollTests(const std::filesystem::path &out,const std::f
     test("Post-roll preserves pending limiter samples, suppresses future notes and captures delayed final sample",[&]{
         const auto source=out/("postroll-source-"+newId()+".wav");SF_INFO info{};info.samplerate=48000;info.channels=1;info.format=SF_FORMAT_WAV|SF_FORMAT_FLOAT;
         auto *file=sf_open(source.string().c_str(),SFM_WRITE,&info);check(file!=nullptr,"Post-roll source create");std::vector<float> pcm(4096,.1f);pcm[999]=.7f;check(sf_writef_float(file,pcm.data(),pcm.size())==sf_count_t(pcm.size()),"Post-roll source write");sf_close(file);
-        auto d=demoDocument();d.masterGain=1;d.channels[0].kind="sampler";d.channels[0].asset=pathToUtf8(std::filesystem::absolute(source));d.channels[0].sampler.attack=0;d.channels[0].sampler.release=0;d.channels[0].sampler.rootHz=440;
+        auto d=demoDocument();d.masterGain=1./Note::velocityPlaybackGain; // Keep the impulse below the limiter threshold.
+        d.channels[0].kind="sampler";d.channels[0].asset=pathToUtf8(std::filesystem::absolute(source));d.channels[0].sampler.attack=0;d.channels[0].sampler.release=0;d.channels[0].sampler.rootHz=440;
         d.patterns[0].notes={{"held",Beat(0),Beat::fromDouble(2000./24000),Pitch{PitchBinding::AbsoluteHz,440},1},{"future",Beat::fromDouble(1050./24000),Beat(1),Pitch{PitchBinding::AbsoluteHz,440},1}};
         d.mixer[0].limiterEnabled=true;d.mixer[0].limiterLookaheadMs=1;
         auto referenceDoc=d;referenceDoc.patterns[0].notes.resize(1);referenceDoc.patterns[0].notes[0].duration=Beat::fromDouble(1000./24000);

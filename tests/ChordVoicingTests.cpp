@@ -27,7 +27,8 @@ int main() try {
     const auto legacy=parseNativeChord("C[0,1,4,7]");
     check(legacy && formatNativeChord(*legacy)=="C[I₀, I₁, I₄, I₇]" &&
           parseNativeChord(formatNativeChord(*legacy))==legacy,"Legacy indices failed to canonicalize");
-    auto oldProject=projectData(demoDocument(),true);
+    // Use the on-disk schema. Full snapshots include fields unsupported by v80.
+    auto oldProject=projectData(demoDocument(),false);
     oldProject["formatVersion"]=80;
     oldProject["chordAnnotations"]["42"]={{"identity",""},{"rootVoice",std::uint64_t(0)},{"label","C[0,1,4,7]"}};
     const auto restored=parseProjectData(std::move(oldProject));
@@ -49,7 +50,7 @@ int main() try {
           parseNativeChord(formatNativeChord(*continuous))==continuous &&
           !parseNativeChord("C[I₀(0.00c), I₂(347.41c)]"),
           "Measured intervals lost their indices or were interpreted as scale degrees");
-    auto measuredProject=projectData(demoDocument(),true);
+    auto measuredProject=projectData(demoDocument(),false);
     measuredProject["formatVersion"]=80;
     measuredProject["chordAnnotations"]["42"]={{"identity",""},{"rootVoice",std::uint64_t(0)},{"label","C[0.00c, 347.41c]"},
         {"native",{{"root","C"},{"rootCents",0.},{"globalCents",0.},{"continuous",true},{"voices",{{0,0.},{0,347.41}}}}}};

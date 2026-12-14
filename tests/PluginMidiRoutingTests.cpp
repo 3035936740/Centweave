@@ -17,7 +17,7 @@ std::vector<float> render(AudioEngine &engine,unsigned frames){
     for(unsigned at=0;at<frames;){const auto count=std::min(blocks[block++%4],frames-at);engine.process(result.data()+at*2,count);at+=count;}
     check(!engine.takePluginProcessingError(),"Source-channel engine processing failed");return result;
 }
-void constant(const std::vector<float> &audio,unsigned first,unsigned count,double expected){for(unsigned f=first;f<first+count;++f){near(audio[f*2],expected);near(audio[f*2+1],expected);}}
+void constant(const std::vector<float> &audio,unsigned first,unsigned count,double expected){expected*=Note::velocityPlaybackGain;for(unsigned f=first;f<first+count;++f){near(audio[f*2],expected);near(audio[f*2+1],expected);}}
 }
 int main(int argc,char **argv){try{
     check(argc==5,"Usage: test app clap vst3 output");const std::filesystem::path app=argv[1],output=argv[4];std::filesystem::create_directories(output);

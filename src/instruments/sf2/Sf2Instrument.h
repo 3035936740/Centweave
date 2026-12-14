@@ -112,6 +112,7 @@ class Sf2Instrument final : public IInstrument {
     std::optional<unsigned> physicalNoteLayers(std::uint64_t id,std::uint64_t instance=0) const noexcept;
     bool silentReleasedNoteState(std::uint64_t id) const noexcept; // Bounded physical check; history proof belongs to the replay owner.
     // Constant-time check; all full-content comparisons happened during load.
+    Sf2AssetIdentity soundFontIdentity() const noexcept {return assetIdentity_;}
     bool sameSoundFontContent(const Sf2Instrument &other) const noexcept {
         return assetIdentity_ && assetIdentity_==other.assetIdentity_;
     }

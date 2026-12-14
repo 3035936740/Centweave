@@ -21,13 +21,13 @@ foreach($isolated in @($false,$true)){
     }
 }
 $defaultKeyReport=Join-Path $OutputDirectory 'default-key.json'
-& $Executable --probe-plugin $Fixture $defaultKeyReport --isolated --project-state-roundtrip
+& $Executable --probe-plugin $Fixture $defaultKeyReport --isolated --project-state-roundtrip | Out-Null
 if($LASTEXITCODE -ne 0){throw 'Flags without explicit note key must work'}
 $defaultKey=Get-Content -LiteralPath $defaultKeyReport -Raw -Encoding UTF8 | ConvertFrom-Json
 if(!$defaultKey.ok -or $defaultKey.noteKey -ne 69 -or !$defaultKey.latencyIncludesBridge){throw 'Invalid default-key isolated report'}
 if($MpeFixture){
     $scan=Join-Path $OutputDirectory 'clap-note-ports.json'
-    & $Executable --scan-plugin $MpeFixture $scan --clap-note-ports
+    & $Executable --scan-plugin $MpeFixture $scan --clap-note-ports | Out-Null
     if($LASTEXITCODE -ne 0){throw 'Isolated CLAP note port scan failed'}
     $result=Get-Content -LiteralPath $scan -Raw -Encoding UTF8 | ConvertFrom-Json
     if(!$result.ok -or $null -eq $result.pitchSupport -or $null -eq $result.parameters){throw 'Legacy plugin scan fields missing'}

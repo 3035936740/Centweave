@@ -1,11 +1,60 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
+#include "core/TuningRatio.h"
 #include <algorithm>
 #include <limits>
 #include <sstream>
 #include <iomanip>
 #include <locale>
 namespace cw {
+namespace {
+std::string_view trimmed(std::string_view s) {
+    constexpr auto space=" \t\n\r";
+    const auto first=s.find_first_not_of(space);
+    return first==s.npos ? std::string_view{} : s.substr(first,s.find_last_not_of(space)-first+1);
+}
+void checkPeriod(double cents) {
+    if (!std::isfinite(cents) || cents<=0.)
+        throw std::invalid_argument("Period must exceed 1/1 or 0 cents.");
+    // Engineering lower bound shared with the Scala grid, not a musical constraint.
+    if (cents<1.) throw std::invalid_argument("The pitch grid requires a period of at least 1 cent.");
+    if (!std::isfinite(std::exp2(cents/1200.)))
+        throw std::invalid_argument("Period exceeds the numeric range.");
+}
+}
+ScalePeriod parseScalePeriod(std::string_view input) {
+    input=trimmed(input);
+    double cents=0.;
+    std::string token;
+    if (const auto slash=input.find('/'); slash!=input.npos) {
+        token=std::string(trimmed(input.substr(0,slash)))+"/"+std::string(trimmed(input.substr(slash+1)));
+        const auto ratio=parseTuningRatio(token);
+        if (!ratio) throw std::invalid_argument("Enter a ratio of two positive 64-bit integers.");
+        if (ratio->numerator<=ratio->denominator)
+            throw std::invalid_argument("Period must exceed 1/1 or 0 cents.");
+        cents=1200.*std::log2(ratio->value());
+        checkPeriod(cents);
+    } else {
+        for (std::string_view suffix:{"cents","cent","c","¢"}) {
+            if (!input.ends_with(suffix)) continue;
+            input=trimmed(input.substr(0,input.size()-suffix.size()));
+            break;
+        }
+        if (input.starts_with('+')) input.remove_prefix(1);
+        if (input.empty()) throw std::invalid_argument("Enter a ratio or a finite cent value.");
+        const auto [end,error]=std::from_chars(input.data(),input.data()+input.size(),cents);
+        if (error!=std::errc{} || end!=input.data()+input.size() || !std::isfinite(cents))
+            throw std::invalid_argument("Enter a ratio or a finite cent value.");
+        checkPeriod(cents);
+        // A bare integer in Scala denotes a ratio, never cents.
+        char decimal[64];
+        const auto result=std::to_chars(decimal,decimal+sizeof(decimal),cents,std::chars_format::fixed);
+        if (result.ec!=std::errc{}) throw std::invalid_argument("Period exceeds the numeric range.");
+        token.assign(decimal,result.ptr);
+        if (token.find('.')==token.npos) token+=".0";
+    }
+    return {std::move(token),cents};
+}
 static double intervalCents(const std::string &token) {
     auto parse = [](const std::string &s) {
         std::size_t used = 0;
@@ -16,6 +65,9 @@ static double intervalCents(const std::string &token) {
     };
     auto slash = token.find('/');
     if (slash != std::string::npos) {
+        // Use the same conversion as the period editor, including for equal
+        // fractions written with different numerators and denominators.
+        if (const auto ratio=parseTuningRatio(token)) return 1200.*std::log2(ratio->value());
         if (token.find('/', slash + 1) != std::string::npos)
             throw std::runtime_error("Invalid scale ratio");
         auto n = parse(token.substr(0, slash)), d = parse(token.substr(slash + 1));
@@ -30,6 +82,54 @@ static double intervalCents(const std::string &token) {
         throw std::runtime_error("Invalid integer scale ratio");
     return 1200 * std::log2(value);
 }
+ScalePeriod scalePeriod(const TuningScale &scale) {
+    if (!scale.periodic()) throw std::invalid_argument("Non-repeating pitches have no period.");
+    if (scale.mode=="edo")
+        return scale.equalPeriod.empty()?ScalePeriod{"2/1",1200.}:parseScalePeriod(scale.equalPeriod);
+    if (scale.intervals.empty()) throw std::invalid_argument("Missing scale period.");
+    const auto &token=scale.intervals.back();
+    const auto cents=intervalCents(token);
+    checkPeriod(cents);
+    // Scala spells integer ratios as a bare integer. Keep the editor's bare
+    // numbers unambiguously in cents, including when a marker copies a scale.
+    return {token.find_first_of("./")==token.npos ? token+"/1" : token,cents};
+}
+TuningScale withScalePeriod(const TuningScale &source, std::string_view input) {
+    if (!source.periodic()) throw std::invalid_argument("Non-repeating pitches have no period.");
+    const auto period=parseScalePeriod(input);
+    auto scale=source;
+    if (scale.mode=="edo") {
+        scale.equalPeriod=period.cents==1200. ? std::string{} : period.token;
+        return scale;
+    }
+    auto degrees=scaleCents(scale);
+    degrees.back()=period.cents;
+    // Older Scala imports can contain unfolded fifth chains. Never wrap or
+    // reorder their degrees when applying an explicit replacement period.
+    for (std::size_t i=1;i<degrees.size();++i)
+        if (degrees[i]<=degrees[i-1])
+            throw std::invalid_argument("Degrees must increase strictly from 0 and stay below the period.");
+    scale.intervals.back()=period.token;
+    scale.originalRatioIntervals.clear();
+    scale.selectedPrimeLimit=0;
+    if (scale.keyboardMapping) (void)mappedKeyFrequencies(scale);
+    return scale;
+}
+std::string equalDivisionName(const TuningScale &scale,int divisions) {
+    const auto count=std::to_string(divisions);
+    if (scale.equalPeriod.empty()) return count+" EDO";
+    if (std::abs(scalePeriod(scale).cents-1200.*std::log2(3.))<1e-7) return count+" EDT";
+    return count+" ED "+scale.equalPeriod+(scale.equalPeriod.find('/')==std::string::npos?" ¢":"");
+}
+std::vector<double> scaleCents(const TuningScale &scale,int divisions) {
+    if (scale.mode!="edo") return scaleCents(scale);
+    if (divisions<1 || divisions>maxTuningDegrees) throw std::invalid_argument("Invalid EDO divisions");
+    const double period=scalePeriod(scale).cents;
+    std::vector<double> degrees(divisions+1);
+    for (int i=1;i<divisions;++i) degrees[i]=period*i/divisions;
+    degrees.back()=period;
+    return degrees;
+}
 std::vector<double> scaleCents(const TuningScale &scale) {
     if (scale.mode != "just" && scale.mode != "scala")
         throw std::runtime_error("Unknown ratio scale mode");
@@ -38,12 +138,21 @@ std::vector<double> scaleCents(const TuningScale &scale) {
     std::vector<double> values{0};
     for (auto &token : scale.intervals) {
         auto c = intervalCents(token);
-        if (!std::isfinite(c) || std::abs(c) > 120000)
+        if (!std::isfinite(c) || std::abs(c)>=1200.*std::numeric_limits<double>::max_exponent)
             throw std::runtime_error("Scale interval out of range");
         values.push_back(c);
     }
-    if (values.back() < 1 || values.back() > 120000)
-        throw std::runtime_error("Scale repeat interval must be positive (>=1 cent)");
+    if (scale.periodic()) checkPeriod(values.back());
+    else {
+        if (scale.keyboardMapping || scale.pitchIds.size()!=values.size())
+            throw std::invalid_argument("Invalid non-repeating pitch identities.");
+        auto ids=scale.pitchIds;
+        std::ranges::sort(ids);
+        if (std::adjacent_find(ids.begin(),ids.end())!=ids.end())
+            throw std::invalid_argument("Duplicate pitch identity.");
+        for (std::size_t i=1;i<values.size();++i)
+            if (!(values[i]>values[i-1])) throw std::invalid_argument("Pitches must increase strictly.");
+    }
     return values;
 }
 TuningScale parseScala(const std::string &text) {
@@ -87,13 +196,20 @@ std::string serializeScala(const Document &d) {
     return serializeScala(d.tuning, d.edo);
 }
 std::string serializeScala(const TuningScale &source, int edo) {
+    if (!source.periodic()) throw std::invalid_argument("Scala export requires a repeating scale.");
     auto scale=source;
     if(scale.mode=="edo") {
         if(edo<1 || edo>maxTuningDegrees) throw std::invalid_argument("Invalid EDO divisions");
-        scale.mode="scala";scale.name=std::to_string(edo)+"-EDO";scale.intervals.clear();
+        const auto degrees=scaleCents(source,edo);
+        scale.mode="scala";scale.intervals.clear();
+        scale.name=source.equalPeriod.empty()?std::to_string(edo)+"-EDO":equalDivisionName(source,edo);
         for(int i=1;i<=edo;++i) {
+            if (i==edo && !source.equalPeriod.empty()) {
+                scale.intervals.push_back(source.equalPeriod);
+                break;
+            }
             std::ostringstream token;token.imbue(std::locale::classic());
-            token<<std::fixed<<std::setprecision(17)<<1200.*i/edo;
+            token<<std::fixed<<std::setprecision(17)<<degrees[i];
             scale.intervals.push_back(token.str());
         }
     }
@@ -222,9 +338,17 @@ std::vector<std::pair<int, double>> mappedKeyFrequencies(const TuningScale &scal
     return result;
 }
 void importKeyboardMapping(Document &d, const std::string &text) {
-    if (d.tuning.mode == "edo")
+    if (!d.tuning.periodic()) throw std::invalid_argument("Non-repeating pitches have no period.");
+    if (d.tuning.mode == "edo" && d.tuning.equalPeriod.empty())
         throw std::runtime_error("Load a ratio scale before importing .kbm");
     auto scale = d.tuning;
+    if (scale.mode=="edo") {
+        // KBM addresses an explicit list of degrees. Materialize the same SCL
+        // as export so its formal octave never replaces the pitch period.
+        scale=parseScala(serializeScala(d));
+        scale.rootCents=d.tuning.rootCents;
+        scale.equalRows=d.tuning.equalRows;
+    }
     scale.keyboardMapping = parseKeyboardMapping(text);
     if (mappedKeyFrequencies(scale).empty())
         throw std::runtime_error("Keyboard mapping has no playable keys");
@@ -248,12 +372,18 @@ static std::vector<double> normalizedDegrees(const TuningScale &scale, double &p
     return values;
 }
 double minimumTuningStepCents(const TuningScale &scale,int edo) {
-    if (scale.mode=="edo") return 1200./edo;
+    if (scale.mode=="edo") {
+        if (edo<1 || edo>maxTuningDegrees) throw std::invalid_argument("EDO must be 1..8192");
+        return scalePeriod(scale).cents/edo;
+    }
     double minimum=std::numeric_limits<double>::infinity();
     const auto include=[&](double difference) {
         if (difference>1e-7)minimum=std::min(minimum,difference);
     };
-    if (scale.keyboardMapping) {
+    if (!scale.periodic()) {
+        const auto degrees=scaleCents(scale);
+        for (std::size_t i=1;i<degrees.size();++i) include(degrees[i]-degrees[i-1]);
+    } else if (scale.keyboardMapping) {
         std::vector<double> cents;
         for (const auto &[key,hz]:mappedKeyFrequencies(scale))cents.push_back(hzToCents(hz,440.));
         std::ranges::sort(cents);
@@ -269,6 +399,15 @@ double minimumTuningStepCents(const TuningScale &scale,int edo) {
 TuningSnapGrid::TuningSnapGrid(const Document &d, const PatternPitchGrid *overrideGrid) {
     const auto &scale = overrideGrid ? overrideGrid->scale : d.tuning;
     const int edo = overrideGrid ? overrideGrid->edo : d.edo;
+    if (!scale.periodic()) {
+        for (double c:scaleCents(scale)) {
+            const auto hz=d.referenceHz*std::exp2((scale.rootCents+c)/1200.);
+            if (!std::isfinite(hz) || !(hz>0.) || (!degrees_.empty() && hz<=degrees_.back()))
+                throw std::invalid_argument("Scale interval out of range");
+            degrees_.push_back(hz);
+        }
+        return;
+    }
     if (scale.keyboardMapping && scale.mode != "edo") {
         for (const auto &[key, hz] : mappedKeyFrequencies(scale)) degrees_.push_back(hz);
         if (degrees_.empty()) throw std::runtime_error("Keyboard mapping has no playable keys");
@@ -278,8 +417,7 @@ TuningSnapGrid::TuningSnapGrid(const Document &d, const PatternPitchGrid *overri
     }
     rootLog2_ = std::log2(d.referenceHz) + scale.rootCents / 1200.;
     if (scale.mode == "edo") {
-        if (edo < 1 || edo > maxTuningDegrees) throw std::invalid_argument("EDO must be 1..8192");
-        period_ = 1200. / edo;
+        period_ = minimumTuningStepCents(scale,edo);
     } else {
         degrees_ = normalizedDegrees(scale, period_);
     }
@@ -412,9 +550,21 @@ std::vector<double> tuningGrid(const Document &d, double low, double high,
     auto lo = hzToCents(low, d.referenceHz), hi = hzToCents(high, d.referenceHz);
     if (scale.mode == "edo") {
         const double root = scale.rootCents;
-        for (int k = int(std::floor((lo - root) * edo / 1200));
-             k <= int(std::ceil((hi - root) * edo / 1200)); ++k)
-            grid.push_back(d.referenceHz * std::exp2(root / 1200 + double(k) / edo));
+        const double step=minimumTuningStepCents(scale,edo);
+        const auto first=std::int64_t(std::floor((lo-root)/step));
+        const auto last=std::int64_t(std::ceil((hi-root)/step));
+        // The display list is bounded even for thousands of steps per cent.
+        // Anchor thinning to the tonic, so panning doesn't move grid lines.
+        const auto stride=scale.equalPeriod.empty()?1:std::max<std::int64_t>(1,(last-first+19999)/20000);
+        for (auto k=floorDivide(first,stride)*stride;k<=last;k+=stride) {
+            const auto hz=d.referenceHz*std::exp2((root+double(k)*step)/1200.);
+            if (hz>0. && std::isfinite(hz)) grid.push_back(hz);
+        }
+    } else if (!scale.periodic()) {
+        for (double c:scaleCents(scale)) {
+            const auto hz=d.referenceHz*std::exp2((scale.rootCents+c)/1200.);
+            if (hz>=low && hz<=high) grid.push_back(hz);
+        }
     } else if (scale.keyboardMapping) {
         for (auto [key, hz] : mappedKeyFrequencies(scale))
             if (hz >= low && hz <= high)

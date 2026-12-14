@@ -55,6 +55,37 @@
             double error=0,energy=0;for(unsigned k=0;k<8;++k){app.engine_.process(audio.data(),256);reference->process(expected.data(),256);for(unsigned i=0;i<512;++i){error=std::max(error,std::abs(double(audio[i])-expected[i]));energy+=double(expected[i])*expected[i];}}
             if(error>1e-6)std::cerr<<"Deadline retry PCM error="<<error<<" scenario="<<scenario<<'\n';require(error<=1e-6 && (scenario==1?energy<1e-12:energy>1e-12),"Deadline retry does not match continuous reference audio");
             const auto shotName="sf2-deadline-retry-"+std::to_string(scenario);shot(shotName.c_str());app.stop();const auto saveFile=output/(shotName+".cwv");app.saveTo(saveFile);const auto saved=app.document_;require(saved.patterns==desired.patterns && saved.clips==desired.clips && saved.channels[0]==desired.channels[0] && !saved.channels[1].pluginState.empty(),"Deadline save changed written music or lost the native plugin snapshot");require(loadProject(saveFile)==saved,"Deadline retry save/reopen differs");
+            if(scenario==6){
+                // Unlike a deferred live update, a note edit during stopped audition
+                // can keep the dirty receiver. Its new value must still reach Save.
+                app.channelIndex_=1;
+                // cw_test_dirty targets the most recently created host. Prepare
+                // the preview after the offline comparison engine above.
+                app.preparedDocument_.reset();
+                app.ensurePluginPreview();
+                auto *preview=app.engine_.instrument(1);
+                require(preview && app.enginePreviewing_,"Missing stopped CLAP preview");
+                preview->setParameter(0,.375);
+                app.engine_.process(audio.data(),256);
+                auto notifyDirty=reinterpret_cast<bool (*)()>(control.symbol("cw_test_dirty"));
+                require(notifyDirty && notifyDirty(),"Preview dirty notification failed");
+                frame();
+                require(app.pluginStateUnsaved_,"Preview was not marked dirty");
+                auto beforeStretch=d;
+                d.patterns[0].notes.front().duration=Beat(65);
+                app.changed(std::move(beforeStretch),true);
+                app.play();
+                require(app.playing_ && app.engine_.instrument(1)==preview &&
+                        d.channels[1].pluginState==saved.channels[1].pluginState && app.pluginStateUnsaved_,
+                        "Stretching a note captured or replaced the stopped preview");
+                app.stop();
+                const auto afterStretch=output/"stretched-preview.cwv";
+                app.saveTo(afterStretch);
+                auto restored=makePlugin(fixture,48000,0,loadProject(afterStretch).channels[1].pluginState);
+                const auto params=restored->parameters();
+                require(!params.empty() && std::abs(params.front().value-.375)<1e-12,
+                        "Saving after the stretch lost the preview parameter");
+            }
           }
           std::cout<<"PASS SF2 deadline UI: seven scenarios; actual concurrent CLAP render stall, publication during old callback, expired audio-owner rejection, automatic retry without stop, queued undo/redo/latest CC rebasing, bounded deferral and new-edit recovery, audio-confirmed document adoption, stop-before-GUI-ack correctness, deferred unsaved native state, continuous PCM and save/reopen\n";return 0;
         }

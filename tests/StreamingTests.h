@@ -83,7 +83,7 @@ inline void streamingTests(const std::filesystem::path &out){
         d.patterns[0].notes={{newId(),Beat{},Beat(1),Pitch{},1,channel.id}};d.clips[0].length=Beat(1);
         AudioEngine engine;engine.prepare(d,longFile,48000,false);check(engine.instrument(0)->usesStreaming(),"Engine did not select disk storage");
         std::vector<float> live(48000);engine.process(live.data(),24000);check(!engine.takePluginProcessingError(),"Long engine stream failed");
-        near(live[0],.5,1e-7,"Long engine crop left");near(live[1],-.25,1e-7,"Long engine crop right");
+        near(live[0],.5*Note::velocityPlaybackGain,1e-7,"Long engine crop left");near(live[1],-.25*Note::velocityPlaybackGain,1e-7,"Long engine crop right");
         const auto rendered=out/("long-stream-render-"+newId()+".wav");check(!exportWav(d,longFile,rendered,48000,nullptr,0),"Unexpected long WAV tail limit");const auto wav=SampleAsset::load(rendered);
         check(wav.stereo.size()>=live.size(),"Long export shortened note");for(std::size_t i=0;i<live.size();++i)near(wav.stereo[i],live[i],1e-6,"Long realtime/offline differs");
         const auto peaks=SampleAsset::waveform(longFile);check(peaks.size()==256 && peaks[0]==.5f && peaks.back()==.5f && std::count(peaks.begin(),peaks.end(),.5f)==3,"Long waveform buckets lost impulses");

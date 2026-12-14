@@ -12,7 +12,7 @@
 #include <chrono>
 namespace cw { namespace {
 void checkCancelled(std::stop_token stop){if(stop.stop_requested())throw PluginPresetPreparationCancelled{};}
-bool validateRequest(const std::filesystem::path &path,double rate,int index,std::span<const PluginPresetControl> history,std::stop_token stop){
+bool validateRequest(const std::filesystem::path &path,double rate,int index,std::span<const PluginPresetControl> history,std::stop_token stop,bool preserveControls){
     checkCancelled(stop);
     if(history.size()>4096 || !std::isfinite(rate) || rate<=0 || rate>768000 || index<0)throw std::runtime_error("Invalid plugin program request");
     std::size_t bytes=0;
@@ -21,7 +21,13 @@ bool validateRequest(const std::filesystem::path &path,double rate,int index,std
         if(const auto *sysex=std::get_if<PluginPresetSysEx>(&event)){if(sysex->bytes.size()>maxProjectSysExBytes-bytes)throw std::runtime_error("Plugin preset SysEx history exceeds byte capacity");bytes+=sysex->bytes.size();}
     }
     auto extension=path.extension().string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return char(std::tolower(c));});
-    if(extension!=".clap" && extension!=".vst3")throw std::runtime_error("Unsupported plugin program format");return extension==".vst3";
+    // Only replay raw CCs into a retained VST2 instance. This does not
+    // authorize native preset reloads, Program Change or SysEx histories.
+    if(preserveControls && extension==".dll" && std::ranges::all_of(history,[](const auto &e){
+        return std::holds_alternative<MidiCCMessage>(e);
+    }))return false;
+    if(extension!=".clap" && extension!=".vst3")throw std::runtime_error("Unsupported plugin program format");
+    return extension==".vst3";
 }
 void deliverPresetEvent(IInstrument &receiver,const PluginPresetControl &event,std::stop_token stop){
     checkCancelled(stop);
@@ -81,7 +87,7 @@ struct PluginPresetPreparationJob::Impl {
     void control()const{if(std::this_thread::get_id()!=owner)throw std::logic_error("Plugin preset preparation requires its control owner");}
     void requestCancel()noexcept{stop.request_stop();stage.store(Stage::Exit,std::memory_order_release);stage.notify_all();}
     std::unique_ptr<IInstrument> create(const std::string &state,bool offline,PluginWorkerAudioClient::Standby *standby=nullptr){
-        checkCancelled(stop.get_token());auto source=worker.empty()?makePlugin(path,rate,index,state):makeRemotePlugin(worker,path,rate,index,state,bridge,standby);
+        checkCancelled(stop.get_token());auto source=worker.empty()?makePlaybackPlugin(path,rate,index,state,bridge):makeRemotePlugin(worker,path,rate,index,state,bridge,standby);
         if(const auto mpe=pluginMpeOutputState(origin);mpe && !source->configureMpeOutput(*mpe))throw std::runtime_error("Preset receiver rejected MPE output configuration");
         if(offline)source->setOfflineRender(true);
         if(projectMidiSource && !source->configureProjectMidiSource(*projectMidiSource,allDialects))throw std::runtime_error("Plugin rejected project MIDI source binding");
@@ -179,7 +185,7 @@ struct PluginPresetPreparationJob::Impl {
     }
 };
 PluginPresetPreparationJob::PluginPresetPreparationJob(const std::filesystem::path &path,double rate,int index,const std::string &origin,std::span<const PluginPresetControl> history,std::uint64_t generation,const std::filesystem::path &worker,std::uint32_t bridge,std::stop_token external,UnavailablePolicy unavailable,ReceiverMode receiverMode,bool preparationOffline,std::optional<unsigned> projectMidiSource,bool allDialects,PluginWorkerAudioClient::Standby *standby):impl_(std::make_unique<Impl>()){
-    auto &s=*impl_;s.relay.emplace(external,Impl::Relay{&s});const auto stop=s.stop.get_token();s.vst=validateRequest(path,rate,index,history,stop);
+    auto &s=*impl_;s.relay.emplace(external,Impl::Relay{&s});const auto stop=s.stop.get_token();s.vst=validateRequest(path,rate,index,history,stop,receiverMode==ReceiverMode::PreserveControls);
     if(projectMidiSource && *projectMidiSource>15)throw std::invalid_argument("Invalid project MIDI source");
     s.projectMidiSource=projectMidiSource;s.allDialects=allDialects;s.origin=origin;s.path=path;s.rate=rate;s.index=index;s.worker=worker;s.bridge=bridge;s.generation=generation;s.history.assign(history.begin(),history.end());s.unavailable=unavailable;s.receiverMode=receiverMode;s.preparationOffline=preparationOffline;s.accepted.resize(history.size());s.receiver=s.create(origin,preparationOffline,standby);
     s.initialOutputs=s.receiver->outputBusInfo();

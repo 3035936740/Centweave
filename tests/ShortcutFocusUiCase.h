@@ -412,6 +412,12 @@
                 input.drops.push_back({wavePath, dropAt});
                 frame(input);frame();
             };
+            // The playlist accepts replacement drops only on a row bound to the instrument.
+            require(!app.document_.clips.empty(),"Missing playlist drop fixture");
+            app.document_.clips.front().channelId=app.document_.channels.at(app.channelIndex_).id;
+            app.document_.clips.front().row=0;
+            app.trackOffset_=0;
+            frame();frame();
             const auto beforeDrop = app.document_;
             const auto target = app.channelIndex_;
             key(gui::Key::N, gui::ModCtrl);
@@ -441,6 +447,7 @@
             std::filesystem::copy_file(wave,secondWave,std::filesystem::copy_options::overwrite_existing);
             const auto secondPath=pathToUtf8(secondWave);
             const auto missingPath=pathToUtf8(wave.parent_path()/"missing-drop-focus.wav");
+            app.snapDivision_=16; // A sixteenth note is one quarter of a beat in this fixture.
             const float dropOffset=app.playlistBeatWidth_*.36f;
             const gui::Vec2 batchAt{app.playlistDropRect_.x+dropOffset,dropAt.y};
             require(app.playlistDropRect_.contains(batchAt),"Batch drop fixture is outside Playlist");

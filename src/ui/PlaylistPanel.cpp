@@ -1250,7 +1250,7 @@ void AppShell::playlistAudioPicker(Rect view,bool editable) {
             const bool live=patternHasLiveAudioOutput(document_,pattern.id);
             auto path=pathFromUtf8(channel.asset);
             if(path.is_relative())path=base_/path;
-            if(g().menuItem(L("Preview"),{},false,true,Icon::Play))previewAsset(path,true);
+            if(g().menuItem(L("Preview"),{},false,true,Icon::Play))previewAsset(path);
             if(g().menuItem(L("Select in arrangement"),{},false,source.placement!=nullptr,Icon::Playlist)){
                 playlistAutomationSelection_.reset();
                 automationKeyboardFocus_=false;

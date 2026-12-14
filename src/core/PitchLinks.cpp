@@ -67,37 +67,18 @@ struct Tree {
 };
 
 struct SelectedPitchMovement {
-    std::vector<bool> time,pitch,affected;
+    std::vector<bool> selected;
     bool linked=false;
     SelectedPitchMovement(const Graph &graph,std::span<const std::string_view> selection)
-        :time(graph.neighbors.size()),pitch(graph.neighbors.size()),affected(graph.neighbors.size()) {
-        std::vector<std::size_t> selected;
-        selected.reserve(selection.size());
+        :selected(graph.neighbors.size()) {
+        // The serialized graph root is not part of the user's selection.
         for(const auto id:selection) {
             const auto node=graph.id(id);
-            time[node]=pitch[node]=true;
-            if(graph.neighbors[node].empty())affected[node]=true;
-            else selected.push_back(node);
-        }
-        if(selected.empty())return;
-        linked=true;
-        Tree tree(graph);
-        for(const auto note:selected) {
-            if(affected[note])continue;
-            tree.reset(graph,note);
-            const auto anchor=std::ranges::find_if(tree.nodes,[&](auto node) {
-                return graph.pattern.notes[node].pitchLinkAnchor;
-            });
-            if(anchor!=tree.nodes.end() && *anchor!=note)tree.reset(graph,*anchor);
-            const bool moveWholeGroup=time[tree.nodes.front()];
-            for(const auto node:tree.nodes) {
-                affected[node]=true;
-                if(moveWholeGroup)time[node]=true;
-                if(pitch[tree.parent[node]])pitch[node]=true;
-            }
+            selected[node]=true;
+            linked |= !graph.neighbors[node].empty();
         }
     }
-    bool crosses(const Edge &edge)const {return pitch[edge.source]!=pitch[edge.target];}
+    bool crosses(const Edge &edge)const {return selected[edge.source]!=selected[edge.target];}
 };
 
 void append(PitchLinkInterval &result,const PitchLinkInterval &interval,bool inverse) {
@@ -412,34 +393,15 @@ void validatePitchLinks(const Pattern &pattern,double reference) {
 void reconcilePitchLinks(Pattern &pattern,const Pattern &before,double reference) {
     if(!hasPitchLinks(pattern) && !hasPitchLinks(before))return;
     if(pattern.notes==before.notes)return;
-    if(pattern.notes.size()==before.notes.size()) {
-        std::optional<std::size_t> pitchEdit;
-        bool sameGraph=true;
-        for(std::size_t i=0;i<pattern.notes.size();++i) {
-            const auto &note=pattern.notes[i],&original=before.notes[i];
-            if(note.id!=original.id || note.pitchLinks!=original.pitchLinks ||
-               (pitchEdit && note.pitch!=original.pitch)) {sameGraph=false;break;}
-            if(note.pitch!=original.pitch)pitchEdit=i;
-        }
-        if(sameGraph && pitchEdit && isPitchLinked(before,pattern.notes[*pitchEdit].id)) {
-            // A pitch field or keyboard step follows the same branch rule as a drag.
-            auto shifted=before;
-            const auto &note=pattern.notes[*pitchEdit];
-            const double ratio=note.pitch.hz(reference)/before.notes[*pitchEdit].pitch.hz(reference);
-            movePitchLinkedNote(shifted,before,note.id,{},ratio,reference);
-            for(std::size_t i=0;i<pattern.notes.size();++i) {
-                pattern.notes[i].pitch=shifted.notes[i].pitch;
-                pattern.notes[i].pitchLinks=std::move(shifted.notes[i].pitchLinks);
-            }
-            return;
-        }
-    }
     std::unordered_map<std::string_view,std::size_t> remaining;
     for(std::size_t i=0;i<pattern.notes.size();++i)remaining.emplace(pattern.notes[i].id,i);
-    bool deletion=false;
-    for(const auto &note:before.notes)if(!remaining.contains(note.id)){deletion=true;break;}
-    for(auto &note:pattern.notes)
-        std::erase_if(note.pitchLinks,[&](const PitchLink &link){return !remaining.contains(link.source);});
+    // Replacing a note can remove an ID without changing the note count.
+    const auto missingId = [&remaining](std::string_view id) { return !remaining.contains(id); };
+    const bool deletion = std::ranges::any_of(before.notes, missingId, &Note::id);
+    for (auto &note : pattern.notes)
+        std::erase_if(note.pitchLinks, [&missingId](const PitchLink &link) {
+            return missingId(link.source);
+        });
     if(deletion && hasPitchLinks(before)) {
         const Graph old(before),current(pattern);
         Components connected(pattern.notes.size());
@@ -452,7 +414,7 @@ void reconcilePitchLinks(Pattern &pattern,const Pattern &before,double reference
             bool groupDeleted=false;
             for(const auto node:tree.nodes) {
                 visited[node]=true;
-                groupDeleted|=!remaining.contains(before.notes[node].id);
+                groupDeleted |= missingId(before.notes[node].id);
             }
             if(!groupDeleted)continue;
             for(const auto node:tree.nodes) {
@@ -467,18 +429,42 @@ void reconcilePitchLinks(Pattern &pattern,const Pattern &before,double reference
     }
     selectPitchLinkAnchors(pattern);
     const Graph graph(pattern);
-    std::vector<bool> resolved(pattern.notes.size());
+    // Property edits can change several pitches at once. Keep every edited
+    // pitch and record the residual on each affected edge, including cycles.
     for(const auto edge:graph.edges) {
-        if(resolved[edge.source] || matches(pattern,edge,reference))continue;
-        const Tree affected(graph,edge.source);
-        const auto anchor=*std::ranges::find_if(affected.nodes,[&](auto i){return pattern.notes[i].pitchLinkAnchor;});
-        const Tree solution(graph,anchor);
-        const double frequency=pattern.notes[anchor].pitch.hz(reference);
-        for(const auto node:solution.nodes) {
-            if(node!=anchor)setHz(pattern.notes[node],frequency*std::exp2(solution.cents[node]/1200.));
-            resolved[node]=true;
-        }
+        if(matches(pattern,edge,reference))continue;
+        const auto from=pattern.notes[edge.source].pitch.hz(reference);
+        const auto to=pattern.notes[edge.target].pitch.hz(reference);
+        if(!supportedFrequency(from) || !supportedFrequency(to))
+            throw std::invalid_argument("A linked pitch is outside the supported frequency range.");
+        auto &interval=pattern.notes[edge.target].pitchLinks[edge.index].interval;
+        interval.cents+=1200.*std::log2(to/from)-pitchLinkCents(interval);
+        interval.downAtUnison=false;
     }
+}
+
+bool restoreLinkedPitch(Pattern &pattern,std::string_view target,std::string_view source,double reference) {
+    const Graph graph(pattern);
+    const auto to=graph.id(target);
+    auto &incoming=pattern.notes[to].pitchLinks;
+    auto link=std::ranges::find(incoming,source,&PitchLink::source);
+    if(link==incoming.end() || !canRestoreLinkedPitch(*link))return false;
+    auto exact=link->interval;
+    exact.cents=0.;
+    const double hz=pitchLinkedFrequency(pattern.notes[graph.id(source)].pitch.hz(reference),exact);
+    if(!supportedFrequency(hz))
+        throw std::invalid_argument("A linked pitch is outside the supported frequency range.");
+    // Only the receiver moves. Compensate the other incident links so their
+    // opposite endpoints stay put even inside a closed graph.
+    const double delta=-link->interval.cents;
+    for(const auto arc:graph.neighbors[to]) {
+        const auto &edge=graph.edges[arc.edge];
+        auto &interval=pattern.notes[edge.target].pitchLinks[edge.index].interval;
+        interval.cents+=edge.target==to?delta:-delta;
+        interval.downAtUnison=false;
+    }
+    storeTransposedPitch(pattern.notes[to].pitch,hz,reference);
+    return true;
 }
 
 bool transposePitchSelection(Pattern &pattern,std::span<const std::string_view> selection,
@@ -491,7 +477,7 @@ bool transposePitchSelection(Pattern &pattern,std::span<const std::string_view> 
     const SelectedPitchMovement moved(graph,selection);
     auto next=pattern;
     for(std::size_t i=0;i<next.notes.size();++i) {
-        if(!moved.pitch[i])continue;
+        if(!moved.selected[i])continue;
         auto &pitch=next.notes[i].pitch;
         const double frequency=pitchLinkedFrequency(pitch.hz(reference),shift);
         if(!supportedFrequency(frequency))
@@ -501,7 +487,7 @@ bool transposePitchSelection(Pattern &pattern,std::span<const std::string_view> 
     for(const auto edge:graph.edges) {
         if(!moved.crosses(edge))continue;
         auto &link=next.notes[edge.target].pitchLinks[edge.index];
-        link.interval=shiftedInterval(link.interval,shift,moved.pitch[edge.source]);
+        link.interval=shiftedInterval(link.interval,shift,moved.selected[edge.source]);
     }
     pattern=std::move(next);
     return true;
@@ -513,21 +499,17 @@ bool movePitchLinkedSelection(Pattern &pattern,const Pattern &before,std::span<c
     const Graph graph(before);
     const SelectedPitchMovement moved(graph,selection);
     if(!moved.linked)return false;
-    // Moving one part of a cycle would require changing more than one authored constraint.
-    if(selection.size()==1 && ratio!=1. &&
-       std::ranges::count_if(graph.edges,[&](const Edge &edge){return moved.crosses(edge);})>1)
-        throw std::invalid_argument("Unlink one path before moving a note in a pitch link cycle.");
     if(!std::isfinite(ratio) || ratio<=0.)throw std::invalid_argument("Invalid linked pitch movement.");
     if(ratio!=1.) {
         double low=0.,high=std::numeric_limits<double>::infinity();
-        for(std::size_t i=0;i<before.notes.size();++i)if(moved.pitch[i]) {
+        for(std::size_t i=0;i<before.notes.size();++i)if(moved.selected[i]) {
             const double hz=before.notes[i].pitch.hz(reference);
             low=std::max(low,std::min(1.,minHz/hz));
             high=std::min(high,std::max(1.,maxHz/hz));
         }
         ratio=std::clamp(ratio,low,high);
     }
-    for(std::size_t i=0;i<before.notes.size();++i)if(moved.time[i]) {
+    for(std::size_t i=0;i<before.notes.size();++i)if(moved.selected[i]) {
         const auto &original=before.notes[i];
         if(delta.value() < -original.start.value())delta=combineBeat(Beat{},original.start,-1);
         const double maximum=std::max(0.,1000000.-original.start.value()-original.duration.value());
@@ -535,20 +517,20 @@ bool movePitchLinkedSelection(Pattern &pattern,const Pattern &before,std::span<c
             delta=Beat::fromDouble(std::floor(maximum*1000000.)/1000000.);
     }
     std::vector<std::pair<std::size_t,Beat>> positions;
-    for(std::size_t i=0;i<before.notes.size();++i)if(moved.time[i])
+    for(std::size_t i=0;i<before.notes.size();++i)if(moved.selected[i])
         positions.emplace_back(i,combineBeat(before.notes[i].start,delta,1));
-    for(std::size_t i=0;i<before.notes.size();++i)if(moved.affected[i]) {
+    for(std::size_t i=0;i<before.notes.size();++i)if(moved.selected[i]) {
         auto &note=pattern.notes[i];
         note.start=before.notes[i].start;
         note.pitch=before.notes[i].pitch;
-        if(moved.pitch[i] && ratio!=1.)storeTransposedPitch(note.pitch,note.pitch.hz(reference)*ratio,reference);
+        if(ratio!=1.)storeTransposedPitch(note.pitch,note.pitch.hz(reference)*ratio,reference);
     }
     for(const auto &[index,start]:positions)pattern.notes[index].start=start;
     const PitchLinkInterval shift{{},1200.*std::log2(ratio)};
-    for(const auto edge:graph.edges)if(moved.affected[edge.target]) {
+    for(const auto edge:graph.edges)if(moved.crosses(edge)) {
         const auto &original=before.notes[edge.target].pitchLinks[edge.index].interval;
-        pattern.notes[edge.target].pitchLinks[edge.index].interval=ratio==1. || !moved.crosses(edge)?original:
-            shiftedInterval(original,shift,moved.pitch[edge.source]);
+        pattern.notes[edge.target].pitchLinks[edge.index].interval=ratio==1.?original:
+            shiftedInterval(original,shift,moved.selected[edge.source]);
     }
     return true;
 }

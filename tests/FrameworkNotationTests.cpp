@@ -1,8 +1,12 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/FrameworkNotation.h"
+#include "analysis/MicrotonalChords.h"
+#include "core/ScaleBuilder.h"
+#include "core/WorkshopPresets.h"
 #include "core/KeyboardRows.h"
 #include "core/JustScaleGenerator.h"
 #include "core/TuningRatio.h"
+#include "core/TuningMonzo.h"
 #include "core/CustomMarkerScale.h"
 #include "core/TuningPresets.h"
 #include "core/ScaleAppearance.h"
@@ -14,6 +18,263 @@ namespace {
 void require(bool passed, const char *message) {
     if (!passed) throw std::runtime_error(message);
 }
+void checkScalePeriods() {
+    using namespace cw;
+    const auto close=[](double a,double b) {return std::abs(a-b)<1e-8;};
+    const auto rejects=[](auto fn) {
+        try {fn();} catch (const std::exception &) {return true;}
+        return false;
+    };
+    for (auto input:{"","1/1","1/2","0/1","3/0","-3/1","1.5/1","1/2/3","0","-1","NaN",
+                     "Infinity","inf cents","1e999","1e8 cents","18446744073709551616/1","0.9 c","12 cents!"})
+        require(rejects([&]{parseScalePeriod(input);}),"Invalid or unrepresentable period accepted");
+    require(parseScalePeriod("120001 cents").cents==120001. &&
+            parseScalePeriod(" 22 / 18 ").token=="22/18","Period size or exact fraction was lost");
+    Document doc;
+    const auto legacy=projectData(doc,true);
+    require(!legacy.at("tuning").contains("period") && usesDefaultPitchSnapTuning(parseProjectData(legacy)),
+            "Missing period should select the old octave grid");
+    const double tonic=standardHz(60);
+    const auto integerScala=parseScala("Tritave\n1\n3\n");
+    require(scalePeriod(integerScala).token=="3/1" && parseScalePeriod("3").cents==3.,
+            "An integer Scala equave was mistaken for cents");
+    for (int edo:{12,19,24}) {
+        doc.edo=edo;
+        doc.tuning=withScalePeriod(TuningScale{},"2/1");
+        require(doc.tuning==TuningScale{} && close(TuningSnapGrid(doc).rowFrequency(edo),2*tonic),
+                "Default EDO octave changed");
+    }
+    doc.edo=7;
+    const auto before=doc;
+    const double period=1200.*std::log2(11./9.);
+    for (auto input:{"3/1","11/9","7/3","5/4","347.408 cents","350"}) {
+        doc.tuning=withScalePeriod(doc.tuning,input);
+        const auto p=parseScalePeriod(input);
+        const auto exported=parseScala(serializeScala(doc));
+        require(exported.intervals.back()==p.token && close(scaleCents(exported).back(),p.cents) &&
+                close(scaleCents(exported)[1],p.cents/7.),"Scala export lost a period or step");
+        require(close(TuningSnapGrid(doc).rowFrequency(-7),tonic/std::exp2(p.cents/1200.)),
+                "Negative period indexing failed");
+    }
+    const auto syntonic=tuningMonzo({81,80});
+    const auto third=tuningMonzo({5,4});
+    const auto ditone=tuningMonzo({81,64});
+    const std::array basis{2,3,5};
+    const auto coords=monzoCoordinates(syntonic.value(),basis);
+    require(coords==std::vector<int>{-4,4,-1} && monzoRatio(*syntonic)==TuningRatio{81,80} &&
+            combineMonzos(*ditone,*third,true)==syntonic && combineMonzos(*syntonic,*third)==ditone &&
+            monzoRatio(*combineMonzos({},*syntonic,true))==TuningRatio{80,81},
+            "Rational composition, division or inversion changed the monzo");
+    require(mapMonzo(*coords,std::array{12,19,28})==0 && mapMonzo(*coords,std::array{53,84,123})==1 &&
+            !mapMonzo(*coords,std::array{12,19}) && !monzoCoordinates(*syntonic,std::array{2,3,7}) &&
+            !monzoRatio({{2,64}}) && !tuningMonzo({0,1}),
+            "A val mapped the wrong comma or silently ignored an unsupported prime");
+    for (int index:{1,6,7,8,10,11,13,14}) {
+        const auto &method=scaleBuilderSpecs()[index];
+        std::vector<std::string> input;
+        for(const auto &field:method.fields)
+            input.emplace_back(field.label=="Period" || field.label=="Equave"?"3/1":field.initial);
+        const auto grid=buildScale(index,input);
+        require(close(scalePeriod(grid.scale).cents,1200.*std::log2(3.)),
+                "A periodic generator reverted to an octave");
+    }
+    const auto repeated=buildScale(1,std::array<std::string,5>{"3/2","4","2","5/4","2"});
+    require(close(scalePeriod(repeated.scale).cents,2400.*std::log2(5./4.)),
+            "The repetition count was mistaken for the size of a period");
+    const auto built=buildScale(0,std::array<std::string,3>{"7","11/9",""});
+    doc.tuning=built.scale;
+    require(built.edo==7 && doc.tuning.equalPeriod=="11/9" && close(minimumTuningStepCents(doc.tuning,7),period/7.),
+            "Builder did not retain equal divisions of 11/9");
+    const auto degrees=scaleCents(doc.tuning,doc.edo);
+    require(degrees.size()==8 && close(degrees[1],period/7.) && close(degrees.back(),period),
+            "Boundary counted as an internal degree");
+    const auto seventh=tonic*11./9.;
+    const auto grid=tuningGrid(doc,tonic*.999,seventh*1.001);
+    require(std::ranges::any_of(grid,[&](double hz){return close(hz,seventh);}) &&
+            close(tuningSnap(seventh*1.001,doc),seventh),"Roll and snapping disagree at the period seam");
+    KeyboardRows rows(doc,built,{},KeyboardLayout{},PitchNotation::Automatic,false);
+    require(rows.resolved()==PitchNotation::Reference && rows.row(7).period==1 && rows.row(7).degree==0 &&
+            close(rows.row(7).frequency,seventh) && rows.row(7).name==describePitch(seventh,doc.referenceHz,false).name &&
+            !frameworkAppearanceGrid(built),
+            "Reference spelling changed the non-octave grid or its actual pitch");
+    const auto &catalog=workshopPresets();
+    const auto pelog=std::ranges::find(catalog,"Pelog",&WorkshopPreset::title);
+    require(pelog!=catalog.end(),"Missing Pelog preset");
+    PatternPitchGrid pelogGrid{pelog->scale,7};
+    pelogGrid.scale.rootCents=-900.;
+    KeyboardRows automatic(doc,pelogGrid,{},KeyboardLayout{},PitchNotation::Automatic,true);
+    KeyboardRows pelogDegrees(doc,pelogGrid,{},KeyboardLayout{},PitchNotation::Degree,true);
+    require(automatic.row(0).name=="C4" && automatic.row(1).name=="Db4 +20.00 cent" &&
+            automatic.row(2).name=="Eb4 -30.00 cent" && automatic.row(7).name=="C5 +15.00 cent" &&
+            automatic.label(automatic.row(14).frequency)=="C6 +30.00 cent" &&
+            pelogDegrees.row(1).name=="1@0" && automatic.row(1).frequency==pelogDegrees.row(1).frequency,
+            "Pelog lost its actual period, reference names or explicit degree notation");
+    const double freePitch=automatic.row(1).frequency*std::exp2(4.5/1200.);
+    require(automatic.label(freePitch)=="Db4 +24.50 cent","Reference pitch offsets must not be appended twice");
+    ScaleAppearance names;
+    names.degrees[0].noteName="Root{oct}";
+    KeyboardRows named(doc,built,names,KeyboardLayout{},PitchNotation::Automatic,false);
+    require(named.row(0).name=="Root4" && named.row(7).name=="Root4" && named.row(28).name=="Root5" &&
+            named.label(seventh)=="Root4",
+            "Physical octave labels changed with the period counter");
+    const ChordTuning analysis(doc.tuning,7,doc.referenceHz);
+    require(!analysis.edo && close(analysis.at(7),doc.tuning.rootCents+period) &&
+            analysis.nearest(doc.tuning.rootCents+period)->degree==7,"Analysis used octave steps");
+    const PatternPitchGrid tritave{withScalePeriod(TuningScale{},"3/1"),13};
+    KeyboardRows lambda(doc,tritave,{},KeyboardLayout{},PitchNotation::Automatic,false);
+    require(lambda.resolved()==PitchNotation::Lambda && close(lambda.row(13).frequency,tonic*3.),
+            "Equal tritave did not select Lambda notation");
+    auto fixed=parseScala("Fixed\n3\n9/8\n5/4\n2/1\n");
+    for (auto input:{"11/9","5/4"})
+        require(rejects([&]{withScalePeriod(fixed,input);}),"Outside or duplicate boundary accepted");
+    require(fixed.intervals.back()=="2/1" && withScalePeriod(fixed,"3/1").intervals==
+            std::vector<std::string>{"9/8","5/4","3/1"},"Fixed intervals were folded or stretched");
+    const auto custom=customMarkerScaleGrid({"Custom","1/1 3/2 2/1 5/2",0,0.,4,0,"3/1"});
+    require(custom.scale.intervals==std::vector<std::string>{"3/2","2/1","5/2","3/1"},
+            "An internal physical octave was dropped from the custom tritave");
+    fixed.keyboardMapping=parseKeyboardMapping("2\n60\n64\n60\n60\n440\n1\n0\n1\n");
+    fixed=withScalePeriod(fixed,"3/1");
+    require(fixed.keyboardMapping->formalOctave==1 && close(mappedKeyHz(fixed,62).value(),440.*9./8.),
+            "KBM formal octave must count scale steps");
+    auto midi=doc;
+    importKeyboardMapping(midi,"2\n60\n64\n60\n60\n440\n7\n0\n1\n");
+    require(midi.tuning.intervals.back()=="11/9" && close(mappedKeyHz(midi.tuning,62).value(),440.*11./9.) &&
+            close(tuningSnap(440.*11./9.,midi),440.*11./9.),"KBM replaced a custom period");
+    doc.patterns.front().pitchGrid=tritave;
+    doc.markers.push_back(Marker{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=built});
+    const auto saved=projectData(doc,false);
+    require(saved.at("formatVersion")==93 && projectData(before,false).at("formatVersion")<93,
+            "Only projects with custom equal periods should require format 93");
+    const auto reopened=parseProjectData(saved);
+    require(reopened.tuning==doc.tuning && reopened.patterns.front().pitchGrid==tritave &&
+            reopened.markers.front().scaleGrid==built && close(tuningSnap(tonic*3.,reopened,
+                patternTuningGrid(reopened,reopened.patterns.front())),tonic*3.),"Project period round trip failed");
+    auto decorated=doc;
+    ScaleAppearance style;
+    style.degrees[2]={"II","Custom{oct}","#102030","#708090"};
+    decorated.appearance.set(style);
+    decorated.scaleBuildSource=ScaleBuildSource{"Equal temperament","",{"7","11/9",""},false};
+    style.degrees[2].noteName="Pattern";
+    decorated.patterns.front().appearance.set(style);
+    decorated.patterns.front().scaleBuildSource=ScaleBuildSource{"Equal temperament","",{"13","3/1",""},false};
+    decorated.markers.front().appearance.degrees[0].noteName="Marker";
+    const auto roundTrip=parseProjectData(projectData(decorated,false));
+    require(roundTrip==decorated && roundTrip.appearance.get().degrees.at(2).noteName=="Custom{oct}" &&
+            roundTrip.patterns.front().appearance.get().degrees.at(2).noteName=="Pattern" &&
+            roundTrip.markers.front().appearance.degrees.at(0).noteName=="Marker" && !hasScaleAppearance(doc.appearance.get()),
+            "Project, pattern and marker styles or sources leaked across snapshots");
+    const auto &pattern=roundTrip.patterns.front();
+    KeyboardRows styled(roundTrip,*pattern.pitchGrid,pattern.appearance.get(),KeyboardLayout{},PitchNotation::Automatic,false);
+    require(styled.row(2).name.starts_with("Pattern") && styled.row(2).background==0x102030,
+            "The saved pattern appearance did not reach the keyboard");
+    auto invalid=saved;
+    invalid["tuning"]["period"]="1/2";
+    require(rejects([&]{parseProjectData(invalid);}),"Invalid saved period loaded");
+    History history;
+    history.commit(before,doc);
+    require(history.undo(doc) && doc==before && history.redo(doc) && doc.tuning==built.scale &&
+            doc.patterns.front().pitchGrid==tritave,"Period history did not round-trip");
+}
+void checkAdvancedScales() {
+    using namespace cw;
+    const auto defaults=[](std::size_t i) {
+        std::vector<std::string> inputs;
+        for (auto f:scaleBuilderSpecs()[i].fields) inputs.emplace_back(f.initial);
+        return inputs;
+    };
+    const auto rejected=[](auto action) {
+        try {action();} catch (const std::exception &) {return true;}
+        return false;
+    };
+    for (std::size_t i=0;i<scaleBuilderSpecs().size();++i) {
+        const auto v=defaults(i);
+        const auto grid=buildScale(i,v);
+        require(!scaleBuildAnalysis(i,v,grid).empty(),"A builder has no method-specific analysis");
+    }
+    const auto series=buildScale(2,defaults(2)),sub=buildScale(3,defaults(3));
+    require(series.scale.structure==ScaleStructure::Aperiodic && series.scale.pitchIds.front()==8 &&
+            series.scale.pitchIds.back()==16 && sub.scale.pitchIds.front()==16 && sub.scale.pitchIds.back()==8,
+            "Harmonic endpoints lost their partial identities");
+    const auto oldSeries=buildScale(2,std::array<std::string,3>{"8","16","1"});
+    require(oldSeries.scale.periodic() && scalePeriod(oldSeries.scale).token=="2/1" &&
+            oldSeries.scale.intervals==series.scale.intervals,"Legacy series changed");
+    Document doc;
+    doc.tuning=series.scale;
+    const double root=doc.referenceHz*std::exp2(series.scale.rootCents/1200.);
+    const auto hz=tuningGrid(doc,root*.25,root*8.);
+    require(hz.size()==9 && std::abs(hz.back()-root*2.)<1e-7 && tuningSnap(root*3.,doc)==hz.back() &&
+            tuningSnap(root*.5,doc)==hz.front(),"Harmonic series wrapped or dropped the last pitch");
+    const AppearancePitchGrid grid(series,doc.referenceHz);
+    require(grid.size()==9 && grid.match(root)->id==8 && grid.match(root*2.)->id==16 &&
+            !grid.match(root*4.) && !grid.match(root*.5),"Endpoint styles wrap at a fictitious period");
+    const FrameworkNotation notation(series.scale,0,doc.referenceHz,false);
+    require(frameworkAppearanceGrid(series) && notation.label(hz.back()).rgb &&
+            notation.label(hz.back()).name!=notation.label(root).name &&
+            !notation.label(root*4.).rgb && !notation.label(root*.5).rgb,
+            "Color notation must stop at non-repeating pitches");
+    const TuningSnapGrid snap(doc);
+    const auto bounds=snap.rowBounds(hz[7]);
+    require(std::abs(bounds.second-std::sqrt(hz[7]*hz[8]))<1e-7 &&
+            std::abs(bounds.first-std::sqrt(hz[6]*hz[7]))<1e-7,"Rows do not meet at actual pitch midpoints");
+    ScaleAppearance styles;
+    styles.degrees[16]={"","Last{oct}","#102030","#112233"};
+    doc.appearance.set(styles);
+    KeyboardRows rows(doc,series,styles,KeyboardLayout{},PitchNotation::Automatic,false);
+    require(rows.count()==9 && rows.row(8).name=="Last5" && rows.row(8).background==0x102030 &&
+            !rows.row(0).periodBoundary && !rows.row(0).background,"Independent final pitch reference or color lost");
+    const auto path=std::filesystem::temp_directory_path()/(newId()+"-appearance.json");
+    saveScaleAppearancePreset(path,series,styles);
+    require(loadScaleAppearancePreset(path,series)==styles && rejected([&]{loadScaleAppearancePreset(path,oldSeries);}),
+            "Non-repeating appearance preset identity lost");
+    std::filesystem::remove(path);
+    doc.patterns.front().pitchGrid=sub;
+    doc.patterns.front().appearance.set(styles);
+    doc.markers.push_back(Marker{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=series});
+    doc.markers.front().appearance=styles;
+    require(parseProjectData(projectData(doc,false))==doc,"Non-repeating project, pattern or marker lost metadata");
+    require(rejected([&]{scalePeriod(series.scale);}) && rejected([&]{serializeScala(doc);}) &&
+            rejected([&]{withScalePeriod(series.scale,"3/1");}),"Non-repeating input was treated as periodic");
+    auto bad=series.scale;
+    bad.pitchIds[1]=bad.pitchIds[0];
+    require(rejected([&]{scaleCents(bad);}),"Duplicate pitch IDs accepted");
+    const auto chord=buildScale(4,defaults(4));
+    auto extended=defaults(4);extended[0]="4:5:6:7:8";
+    const auto larger=buildScale(4,extended);
+    require(chord.scale.structure==ScaleStructure::Finite &&
+            chord.scale.pitchIds.back()==larger.scale.pitchIds.back(),"Inserting a chord tone changed an existing ID");
+    auto jiInput=defaults(16);jiInput[ji::Mode]="Harmonic Series";jiInput[ji::Size]="8";
+    require(buildScale(16,jiInput).scale.pitchIds==series.scale.pitchIds,"JI partial identity diverged");
+    auto mos=defaults(7);
+    const auto initial=buildScale(7,mos);
+    const auto boundsFor=[&] {
+        const auto result=scaleBuildAnalysis(7,mos,buildScale(7,mos));
+        for (const auto &[key,value]:result) if (key=="Farey bounds") return value;
+        return std::string{};
+    };
+    require(boundsFor().starts_with("1/2 < g < 3/5"),"Incorrect Farey parents for 5L 2s");
+    mos[6]="1";
+    require(buildScale(7,mos).scale.intervals!=initial.scale.intervals,"Rotation did not rotate the MOS");
+    mos[6]="0";mos[7]="descending";
+    require(boundsFor().starts_with("2/5 < g < 1/2"),"Descending MOS did not reflect its Farey parents");
+    auto shell=defaults(12);shell[5]="1";
+    const auto exact=buildScale(12,shell);
+    require(!exact.scale.periodic() && exact.scale.partialIds && exact.scale.pitchIds.front()==32 &&
+            exact.scale.pitchIds.back()>32,"Exact shell should retain its partial IDs");
+    require(buildScale(7,mos).scale.intervals!=initial.scale.intervals,"MOS direction did not affect the generator chain");
+    for (const auto &preset:regular::presets()) {
+        const auto v=regular::defaultInputs(preset);
+        const auto analysis=scaleBuildAnalysis(15,v,buildScale(15,v),"3/2");
+        int basis=0;
+        for (const auto &[key,result]:analysis) {
+            if (key=="Comma basis") {
+                ++basis;
+                require(result.ends_with(preset.rank==3?"(0, 0, 0)":"(0, 0)"),"A tempered comma is outside the kernel");
+            }
+        }
+        require(basis==(preset.primeLimit==7 && preset.rank==2?2:1) &&
+                analysis.back().second==(preset.rank==3?"(0, 1, 0)":"(0, 1)"),"Incorrect mapping rank or fifth");
+    }
+}
 void checkKeyboardRows() {
     using namespace cw;
     Document doc;
@@ -21,7 +282,7 @@ void checkKeyboardRows() {
     for(int n:{12,13,14,17,19,22,24,31,53,72,118}) {
         PatternPitchGrid grid{TuningScale{},n};
         KeyboardRows rows(doc,grid,{},layout,PitchNotation::Automatic,false);
-        require(rows.count()==n && rows.resolved()==(n<=72?PitchNotation::Kud:PitchNotation::Degree),
+        require(rows.count()==n && rows.resolved()==(n<=72?PitchNotation::Kud:PitchNotation::Reference),
                 "EDO notation capability");
         for(int i=-n;i<=2*n;++i) {
             const auto &r=rows.row(i);
@@ -56,9 +317,29 @@ void checkKeyboardRows() {
             return std::ranges::find(values,value)!=values.end();
         };
         for(bool flats:{false,true}) {
+            KeyboardRows seventeen(doc,{TuningScale{},17},{},layout,PitchNotation::Kud,flats);
+            require(seventeen.sharpSteps()==2 && seventeen.row(1).name==(flats?"D♭4":"C^4") &&
+                    seventeen.row(2).name==(flats?"Dv4":"C♯4") &&
+                    contains(seventeen.row(1).aliases,"C^4") && contains(seventeen.row(2).aliases,"Dv4"),
+                    "17-EDO must retain both spelling preferences with D flat below C sharp");
             KeyboardRows nineteen(doc,{TuningScale{},19},{},layout,PitchNotation::Kud,flats);
+            require(nineteen.row(9).name=="F♯4" && nineteen.row(10).name=="G♭4" &&
+                    nineteen.row(7).name==(flats?"F♭4":"E♯4") &&
+                    nineteen.row(18).name==(flats?"C♭5":"B♯4"),
+                    "19-EDO should prefer accidentals and respect spelling choices at shared steps");
+            auto parallel=layout;
+            parallel.bothNames=true;
+            KeyboardRows paired(doc,{TuningScale{},19},{},parallel,PitchNotation::Automatic,flats);
+            require(paired.row(9).name=="F♯4 / F^4" && paired.row(10).name=="G♭4 / Gv4" &&
+                    paired.row(7).name==(flats?"F♭4 / E♯4":"E♯4 / F♭4"),
+                    "19-EDO parallel labels should keep arrows second and preserve shared accidentals");
+            KeyboardRows raisedRoot(doc,{TuningScale{},19},{},parallel,PitchNotation::Kud,flats,61);
+            require(raisedRoot.row(0).name==(flats?"D♭4 / Dv4":"C♯4 / C^4"),
+                    "19-EDO aliases must not shift the tonic between C sharp and D flat");
             for(int i=0;i<19;++i) {
                 const auto face=contains(natural19,i)?KeyFace::White:KeyFace::Black;
+                require(nineteen.row(i).spelling.arrows==0 && paired.row(i).frequency==nineteen.row(i).frequency,
+                        "19-EDO primary spelling mixed in arrows or changed pitch");
                 require(nineteen.row(i).face==face,"19-EDO natural keyboard must have seven white and twelve black keys");
                 if(face==KeyFace::Black) {
                     const auto shade=contains(natural19,i-1)?0u:0x3d3d3du;
@@ -238,6 +519,10 @@ void checkKeyboardRows() {
         }
         require(nineteen.row(1).faceColor==0xf2f2f2u && nineteen.row(2).face!=KeyFace::White &&
                 nineteen.row(2).width<1.f,"19-EDO layered keyboard lost its white shade or short black key");
+        KeyboardRows sharp19(doc,{TuningScale{},19},{},layered,PitchNotation::Kud,false);
+        require(sharp19.row(2).face==KeyFace::Black && nineteen.row(2).face==KeyFace::Grey &&
+                sharp19.row(2).width>nineteen.row(2).width && sharp19.row(2).name==nineteen.row(2).name,
+                "19-EDO spelling must preserve the original key layers and widths");
     }
     const auto jiPreset=std::ranges::find(tuningPresets(),"19-tone JI (figure 5.4.6)",&TuningPreset::name);
     require(jiPreset!=tuningPresets().end(),"Missing 19-tone JI preset");
@@ -273,8 +558,16 @@ void checkKeyboardRows() {
         std::string natural;
         for(int i=0;i<n;++i)if(rows.row(i).spelling.natural)natural+=rows.row(i).spelling.nominal;
         require(natural=="CDEFGHJAB" && rows.sharpSteps()==int(n==13),"Lambda natural degrees");
+        for(int i=0;i<n;++i)
+            require(rows.row(i).face==KeyFace::White && rows.row(i).width==1.f,
+                    "Tritave accidentals must not split the natural keyboard into black and white keys");
         if(n==13)require(rows.row(1).name=="C♯@0" && rows.row(2).name=="D@0","13-EDT sharp and natural");
         if(n==18)require(rows.row(1).name=="^C@0" && rows.row(2).name=="D@0","18-EDT arrows");
+        auto pairedLayout=layout;
+        pairedLayout.bothNames=true;
+        KeyboardRows paired(doc,tuning,{},pairedLayout,PitchNotation::Lambda,true);
+        require(paired.row(1).name==(n==9?"D@0":n==13?"D♭@0 / C♯@0":"vD@0 / ^C@0"),
+                "Lambda aliases must use tritave accidentals and the selected preference");
         KeyboardRows explicitKud(doc,tuning,{},layout,PitchNotation::Kud,false);
         require(explicitKud.warning() && explicitKud.resolved()==PitchNotation::Degree,"Explicit KUD fallback");
         tuning.scale.intervals[0]="13.37";
@@ -292,7 +585,7 @@ void checkKeyboardRows() {
     mappedScale.keyboardMapping=KeyboardMapping{.size=2,.firstKey=60,.lastKey=61,.middleKey=60,.referenceKey=60,
         .referenceHz=standardHz(60),.formalOctave=2,.degrees={0,1}};
     KeyboardRows mapped(doc,{mappedScale,12},{},layout,PitchNotation::Automatic,false);
-    require(mapped.count()==2 && mapped.resolved()==PitchNotation::Degree && mapped.at(1.).index==0 &&
+    require(mapped.count()==2 && mapped.resolved()==PitchNotation::Reference && mapped.at(1.).index==0 &&
             mapped.at(10000.).index==1 && std::abs(hzToCents(mapped.row(1).frequency,mapped.row(0).frequency)-30.)<1e-7,
             "Finite mapped key bounds or Hz");
     ScaleAppearance authored;
@@ -425,6 +718,8 @@ void checkJustGenerator() {
 
 int main() try {
     using namespace cw;
+    checkScalePeriods();
+    checkAdvancedScales();
     checkJustGenerator();
     checkKeyboardRows();
     constexpr double reference = 440.;
@@ -584,6 +879,8 @@ int main() try {
         while (!name.empty()) {
             if (name.starts_with("♭")) {result-=sharp;name.remove_prefix(std::string_view("♭").size());}
             else if (name.starts_with("♯")) {result+=sharp;name.remove_prefix(std::string_view("♯").size());}
+            else if (name.front()=='b') {result-=sharp;name.remove_prefix(1);}
+            else if (name.front()=='#') {result+=sharp;name.remove_prefix(1);}
             else if (name.front()=='x') {result+=2*sharp;name.remove_prefix(1);}
             else if (name.front()=='^') {++result;name.remove_prefix(1);}
             else if (name.front()=='v') {--result;name.remove_prefix(1);}
@@ -605,6 +902,50 @@ int main() try {
                 }
             }
         }
+    }
+    // An alternate spelling may change the accidental, never the root of the grid.
+    KeyboardLayout parallel;
+    parallel.bothNames=true;
+    const Document keyboardDocument;
+    for(int edo=5;edo<=72;++edo) {
+        const int fifth=parseWart(std::to_string(edo)+(edo==13 || edo==18?"b":""))->fifth();
+        const int sharp=7*fifth-4*edo;
+        for(bool flats:{false,true})for(int root=60;root<72;++root) {
+            auto scale=equal;
+            scale.rootCents=(root-69)*100.;
+            KeyboardRows rows(keyboardDocument,{scale,edo},{},parallel,PitchNotation::Kud,flats,root);
+            const int offset=readStep(std::string(pitchClassName(root,flats))+"4",edo,fifth);
+            for(int i=-1;i<=edo;++i) {
+                const auto &row=rows.row(i);
+                require(std::abs(sharp)!=1 || !row.spelling.arrows,"One-step accidentals should not need arrows");
+                require(sharp || !row.spelling.alteration,"Zero-step accidentals must not appear");
+                require(!row.aliases.empty() && row.aliases.front()==row.spelling.name,"Missing primary spelling");
+                for(const auto &alias:row.aliases)if(readStep(alias,edo,fifth)!=offset+i)
+                    throw std::runtime_error(std::to_string(edo)+" EDO "+pitchClassName(root,flats)+
+                                             " step "+std::to_string(i)+" has a mismatched alias in "+row.name);
+            }
+        }
+    }
+    for(bool flats:{false,true}) {
+        const auto paired=[&](int edo) {
+            return KeyboardRows(keyboardDocument,{equal,edo},{},parallel,PitchNotation::Kud,flats);
+        };
+        auto sixteen=paired(16);
+        require(sixteen.row(5).spelling.name=="E♭4" && sixteen.row(6).spelling.name=="F♯4" &&
+                sixteen.row(-1).spelling.name=="C♯4","Flat-1 must lower a sharp and raise a flat");
+        require(paired(23).row(8).name==(flats?"E♭♭4 / Fx4":"Fx4 / E♭♭4"),
+                "23-EDO must keep both names at the E-F midpoint");
+        auto twentySix=paired(26);
+        require(twentySix.row(1).spelling.name=="C♯4" && twentySix.row(3).spelling.name=="D♭4" &&
+                twentySix.row(2).name==(flats?"D♭♭4 / Cx4":"Cx4 / D♭♭4"),
+                "26-EDO must prefer single accidentals and use both double accidentals at the midpoint");
+        auto twentyFour=paired(24);
+        require(twentyFour.row(1).name=="C^4 / D♭v4" && twentyFour.row(3).name=="Dv4 / C♯^4" &&
+                twentyFour.row(9).name=="E^4 / Fv4","24-EDO must retain equivalent one-arrow spellings");
+        auto thirtyOne=paired(31);
+        require(thirtyOne.row(1).name=="C^4 / C♯v4" && thirtyOne.row(2).spelling.name=="C♯4" &&
+                thirtyOne.row(3).spelling.name=="D♭4" && thirtyOne.row(4).name=="Dv4 / D♭^4",
+                "31-EDO should keep C sharp and D flat distinct between the arrow spellings");
     }
     const FrameworkNotation n17(equal,17,reference,true), n17c(equal,17,reference,true,60,"17c");
     for (int step=0; step<17; ++step)

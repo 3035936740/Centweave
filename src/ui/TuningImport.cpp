@@ -52,6 +52,16 @@ TuningScale AppShell::readTuningScale(const std::filesystem::path &path) {
     if(extension==".swi")return parseSonicWeaveInterchange(contents,name);
     return parseScala(contents);
 }
+void AppShell::clearGridSettings(const std::string &patternId) {
+    tuningBuilder_={};
+    if (patternId.empty()) {
+        document_.appearance={};
+        document_.scaleBuildSource.reset();
+    } else if (auto it=std::ranges::find(document_.patterns,patternId,&Pattern::id);it!=document_.patterns.end()) {
+        it->appearance={};
+        it->scaleBuildSource.reset();
+    }
+}
 void AppShell::importTuningFile(const std::filesystem::path &path, const std::string &patternId) {
     auto before = document_;
     if (tuningFileExtension(path)==".kbm") {
@@ -65,6 +75,7 @@ void AppShell::importTuningFile(const std::filesystem::path &path, const std::st
         scale.equalRows=target.equalRows;
         target = std::move(scale);
     }
+    clearGridSettings(patternId);
     changed(before);
     status_ = L("Tuning imported; existing notes unchanged.");
 }

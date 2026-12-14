@@ -52,6 +52,7 @@ bool PluginWorkerAudioClient::showEditor() {return false;}
 void PluginWorkerAudioClient::setEditorAppearance(const PluginEditorAppearance &) noexcept {}
 PluginPresetAction PluginWorkerAudioClient::takePresetMenuRequest() noexcept {return PluginPresetAction::None;}
 void PluginWorkerAudioClient::hideEditor() {}
+bool PluginWorkerAudioClient::editorVisible() const noexcept{return false;}
 bool PluginWorkerAudioClient::closeEditorWhileRendering(){return false;}
 void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t){unavailable();}
 bool PluginWorkerAudioClient::popPluginEdit(PluginEditEvent &) {return false;}

@@ -61,7 +61,7 @@ inline void liveNoteEditTests(const std::filesystem::path &out,const std::filesy
     test("Moving a held note between existing channels and muting it preserves its partner",[&]{
         auto d=base();auto other=d.channels[0];other.id="second";d.channels.push_back(other);d.clips[0].channelId.clear();
         auto a=std::make_unique<AudioEngine>(),b=std::make_unique<AudioEngine>();a->prepare(d,out,48000);b->prepare(d,out,48000);compare(*a,*b,12000);
-        auto moved=d;moved.patterns[0].notes[0].channelId=other.id;const auto id=idAt(d,440);b->instrument(0)->noteOff(id);b->instrument(1)->seekNote(id,440,.5,.25);
+        auto moved=d;moved.patterns[0].notes[0].channelId=other.id;const auto id=idAt(d,440);b->instrument(0)->noteOff(id);b->instrument(1)->seekNote(id,440,.5,.25);b->instrument(1)->setNoteVolume(id,Note::velocityPlaybackGain);
         check(a->queuePlaybackUpdate(d,moved),"Existing channel move rejected");compare(*a,*b,512);check(a->instrument(0)->logicalVoices()==1 && a->instrument(1)->logicalVoices()==1,"Moved note affected partner or old channel remained held");
         auto muted=moved;muted.clips[0].muted=true;check(a->queuePlaybackUpdate(moved,muted),"Clip mute rejected");render(*a,256);check(!a->instrument(0)->logicalVoices() && !a->instrument(1)->logicalVoices(),"Clip mute left held notes");
         auto restored=moved;check(a->queuePlaybackUpdate(muted,restored),"Clip restore rejected");render(*a,256);check(a->instrument(0)->logicalVoices()==1 && a->instrument(1)->logicalVoices()==1,"Clip restore did not seek both voices");

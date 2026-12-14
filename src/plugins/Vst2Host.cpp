@@ -1,6 +1,8 @@
 ﻿// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginHost.h"
+#include "plugins/PluginPitchAdjustment.h"
 #include "plugins/ClapMidiPitch.h"
+#include "plugins/Vst2Mpe.h"
 #include "platform/Process.h"
 #include "VstDefinitions.h"
 #ifdef _WIN32
@@ -50,7 +52,8 @@ std::vector<std::uint8_t> serumMpeState(std::span<const std::uint8_t> state,unsi
     return result;
 }
 
-class LegacyInstrument final : public IInstrument {
+class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
+    static constexpr int pianoteq9Id=0x50743971;
     struct Voice { unsigned channel,key; double pitch; unsigned wheel; };
     SharedLibrary module_;
     AEffect *effect_=nullptr;
@@ -60,10 +63,18 @@ class LegacyInstrument final : public IInstrument {
     bool editorOpened_=false;
     unsigned channel_=0;
     bool scopedMidi_=false;
-    bool perChannelPitch_=false;
+    bool perChannelPitch_=false,optionalChannelPitch_=false;
     bool serumMpe_=false;
+    bool magical8bit_=false;
+    std::atomic<unsigned> magicalRange_{2};
+    void cacheBendRange(int index,double value) noexcept {
+        if(magical8bit_ && index==13 && value>=0 && value<=1)
+            magicalRange_.store(unsigned(std::lround(value*24)),std::memory_order_relaxed);
+    }
     bool serumHasNoteHistory_=false,discardSerumRelease_=false;
     int serumQuietFrames_=0;
+    Vst2MpeMembers pitchMembers_;
+    SerumVelocityGain serumVelocity_;
     bool pianoteqPitch_=false;
     MpeOutputConfig pitchZone_{false,15,2,true};
     double bendDown_=2.,bendUp_=2.;
@@ -129,6 +140,7 @@ class LegacyInstrument final : public IInstrument {
         case audioMasterAutomate:
             if(self && index>=0 && std::isfinite(opt) && opt>=0 && opt<=1){
                 self->dirty_.store(true,std::memory_order_release);
+                self->cacheBendRange(index,opt);
                 self->pushEdit({PluginEditKind::Value,std::uint32_t(index),opt});
             }
             return 0;
@@ -165,11 +177,18 @@ class LegacyInstrument final : public IInstrument {
         return result;
     }
     unsigned channelWheel(double pitch,unsigned key) const noexcept {
-        const auto offset=pitch+masterCents_/100.-key;
-        const auto range=pianoteqPitch_?(offset<0?bendDown_:bendUp_):double(pitchZone_.bendSemitones);
+        const auto offset=pitchAdjustment_.offset(pitch+masterCents_/100.-key);
+        const double range=magical8bit_?magicalRange_.load(std::memory_order_relaxed):
+            pianoteqPitch_?(offset<0?bendDown_:bendUp_):double(pitchZone_.bendSemitones);
+        if(!range)return 8192;
         return unsigned(std::clamp(std::lround(8192.+8192.*std::clamp(offset/range,-1.,1.)),0l,16383l));
     }
-    bool queueWheel(unsigned channel,unsigned value) {return queue(0xe0|channel,value&127,value>>7);}
+    bool queueWheel(unsigned channel,unsigned value) {
+        // The shared bend allocator and worker proxy both use logical wheel
+        // values. Apply the measured scale only at the final MIDI boundary.
+        if(!perChannelPitch_)value=unsigned(pitchAdjustment_.wheel(int(value)));
+        return queue(0xe0|channel,value&127,value>>7);
+    }
     void retuneMember(Voice &voice) {
         const auto wheel=channelWheel(voice.pitch,voice.key);
         if(wheel!=voice.wheel && queueWheel(voice.channel,wheel))voice.wheel=wheel;
@@ -263,6 +282,14 @@ class LegacyInstrument final : public IInstrument {
         call(effSetChunk,0,static_cast<intptr_t>(configured.size()),configured.data());
         return true;
     }
+    bool serumUnmodulated() const {
+        // Public Mod 1 amt ... Mod16 amt in the supported 1.301 build.
+        // An active slot may already route velocity. Leave that patch alone.
+        if(!effect_->getParameter || effect_->numParams<=210)return false;
+        for(int index=180;index<=210;index+=2)
+            if(effect_->getParameter(effect_,index)!=.5f)return false;
+        return true;
+    }
     void readPianoteqBendRange() {
         if(!pianoteqPitch_)return;
         // Read the native mapping in cents using silent wheel messages. The
@@ -328,12 +355,22 @@ public:
                            effect_->numParams>2 && effect_->setParameter;
             char mpe[]="MPE";
             serumMpe_=effect_->uniqueID==0x58667358 && version==1301 && call(effCanDo,0,0,mpe)>0;
-            perChannelPitch_=pianoteqPitch_;
+            // Pianoteq 9.0.2 accepts independent MIDI wheels, but parameter 2
+            // is Main.Volume. Never use the v6 global pitch parameter here.
+            const bool pianoteq9=effect_->uniqueID==pianoteq9Id && version==0x9000200;
+            // This JUCE build has independent MIDI wheels, but does not
+            // advertise MPE. Its Bend Range control spans 0..24 semitones.
+            magical8bit_=effect_->uniqueID==0x73796e6a && version==0x10100 &&
+                         effect_->numParams==27 && effect_->getParameter;
+            perChannelPitch_=pianoteqPitch_ || pianoteq9 || magical8bit_;
             if(pianoteqPitch_)pitchZone_.bendSemitones=24;
             if(serumMpe_){
                 pitchZone_.bendSemitones=48;
                 perChannelPitch_=enableSerumMpe(saveState(),pitchZone_.bendSemitones);
             }
+            // Unknown instruments keep the original shared wheel. Only the
+            // isolated pitch check may propose assigning one channel per note.
+            optionalChannelPitch_=!perChannelPitch_ && !serumMpe_ && (effect_->flags&effFlagsIsSynth);
             voices_.reserve(256);
             for(int p=0;p<maxPorts;++p){inputPointers_[p]=input_[p].data();outputPointers_[p]=output_[p].data();}
 #ifdef _WIN32
@@ -350,6 +387,7 @@ public:
             stopProcessing();
             time_.samplePos=0.;
             readPianoteqBendRange();
+            if(magical8bit_)cacheBendRange(13,effect_->getParameter(effect_,13));
         }catch(...){close();throw;}
     }
     ~LegacyInstrument() override {hideEditor();close();}
@@ -384,7 +422,15 @@ public:
             const auto value=effect_->getParameter(effect_,int(i));name[255]=0;
             std::string text(name);
             if(text.empty() || std::ranges::any_of(text,[](unsigned char c){return c<32 || c>=127;}))text="Parameter "+std::to_string(i+1);
-            result.push_back({i,std::move(text),std::isfinite(value)?std::clamp(double(value),0.,1.):0.});
+            // Pianoteq 9.0.2 mirrors the last MIDI member wheels as parameters.
+            // Restoring them overwrites the first note's own bend on the first
+            // process call. Treat these receipts as meters, including when
+            // reading a project saved before they were excluded from snapshots.
+            const bool memberWheel=perChannelPitch_ && effect_->uniqueID==pianoteq9Id &&
+                text.starts_with("Root Unit.MIDI CC ") && text.ends_with("|129") &&
+                text!="Root Unit.MIDI CC 0|129";
+            result.push_back({i,std::move(text),std::isfinite(value)?std::clamp(double(value),0.,1.):0.,
+                              false,false,memberWheel});
         }
         return result;
     }
@@ -397,6 +443,7 @@ public:
            !std::isfinite(value))return {};
         effect_->setParameter(effect_,int(id),float(std::clamp(value,0.,1.)));
         const auto applied=effect_->getParameter(effect_,int(id));
+        cacheBendRange(int(id),applied);
         if(!std::isfinite(applied))return {};
         return std::clamp(double(applied),0.,1.);
     }
@@ -428,6 +475,7 @@ public:
         }
         silence();
         if(pianoteqPitch_)readPianoteqBendRange();
+        if(magical8bit_)cacheBendRange(13,effect_->getParameter(effect_,13));
     }
     void setOfflineRender(bool offline) override{offline_=offline;}
     void setTransport(double bpm,double beat,int numerator,int denominator,bool playing,bool looping,double start,double end) override{
@@ -450,13 +498,26 @@ public:
     bool reservesMpeDamperMembers() const override{return perChannelPitch_;}
     bool reservesMpeSostenutoMembers() const override{return perChannelPitch_;}
     std::optional<MpeOutputConfig> mpeOutputConfiguration() const override {
-        return perChannelPitch_?std::optional(pitchZone_):std::nullopt;
+        if(perChannelPitch_)return pitchZone_;
+        return optionalChannelPitch_?std::optional(MpeOutputConfig{}):std::nullopt;
     }
     bool configureMpeOutput(MpeOutputConfig config) override {
+        if(optionalChannelPitch_){
+            // This is channel allocation only. Do not send a zone setup or
+            // assume a plugin responds to RPN. Measure its actual wheel gain.
+            if(config!=MpeOutputConfig{} && (config!=MpeOutputConfig{false,15,2,true} ||
+               pitchAdjustment_.originalMpe!=MpeOutputConfig{}))return false;
+            if(config.useMidiMpe!=perChannelPitch_){
+                silence();
+                perChannelPitch_=config.useMidiMpe;
+                if(perChannelPitch_)pitchZone_=config;
+            }
+            return true;
+        }
         if(!perChannelPitch_ || !config.valid() || (serumMpe_ && config.upper))return false;
         if(serumMpe_ && config.bendSemitones!=pitchZone_.bendSemitones &&
            !enableSerumMpe(saveState(),config.bendSemitones))return false;
-        if(pianoteqPitch_)config.bendSemitones=pitchZone_.bendSemitones;
+        if(!serumMpe_)config.bendSemitones=pitchZone_.bendSemitones;
         config.useMidiMpe=true;
         if(config!=pitchZone_){silence();pitchZone_=config;}
         return true;
@@ -474,12 +535,14 @@ public:
         const auto pitch=midiPitch(hz);
         if(perChannelPitch_){
             const auto key=pitchZone_.keyForPitch(pitch);
-            const auto member=pitchZone_.freeMember(activeMembers()|pedalMembers_.reserved);
-            if(!key || !member)return false;
+            if(!key)return false;
+            const auto member=pitchMembers_.acquire(pitchZone_,activeMembers()|pedalMembers_.reserved);
+            if(!member)return false;
             const auto wheel=channelWheel(pitch,unsigned(*key));
             queueWheel(*member,wheel);
             queue(0x90|*member,unsigned(*key),unsigned(std::max(1l,std::lround(velocity*127))));
             voices_.emplace(id,Voice{*member,unsigned(*key),pitch,wheel});
+            if(serumMpe_)serumVelocity_.noteOn(*member,velocity);
         }else{
             const auto note=sharedPitch_.note(channel,pitch,velocity);
             if(!note)return false;
@@ -532,8 +595,16 @@ public:
         }
         voices_.clear();
         sharedPitch_.reset();pedalMembers_={};controllerSelector_={};masterCents_=0.;
-        pianoteqWideBend_.reset();pianoteqWideChannels_=0;
-        for(unsigned c=0;c<16;++c){queue(0xb0|c,120);queue(0xb0|c,123);queueWheel(c,8192);}
+        pianoteqWideBend_.reset();pianoteqWideChannels_=0;pitchMembers_={};serumVelocity_={};
+        // Pianoteq 9.0.2 latches the centred wheel after CC120 even when
+        // a different bend precedes Note On in the same block. Each member
+        // already receives its explicit wheel (including unison) at Note On.
+        const bool resetWheel=!(perChannelPitch_ && effect_->uniqueID==pianoteq9Id);
+        for(unsigned c=0;c<16;++c){
+            queue(0xb0|c,120);
+            queue(0xb0|c,123);
+            if(resetWheel)queueWheel(c,8192);
+        }
     }
     void silenceAfterTransportStop(){
         if(std::exchange(serumHasNoteHistory_,false)){
@@ -585,9 +656,13 @@ public:
         }
         for(int p=0;p<outputs_;++p)std::fill_n(output_[p].data(),frames,0.f);
         if(pianoteqPitch_)renderPianoteqBends();
+        if(serumMpe_ && perChannelPitch_ && events_.numEvents)
+            serumVelocity_.update(activeMembers()|pedalMembers_.reserved,
+                                  serumVelocity_.hasAttack() && serumUnmodulated());
         if(events_.numEvents)call(effProcessEvents,0,0,&events_);
         auto process=effect_->processReplacing?effect_->processReplacing:effect_->process;
         process(effect_,inputPointers_.data(),outputPointers_.data(),frames);
+        if(serumMpe_ && perChannelPitch_)serumVelocity_.apply(outputPointers_.data(),outputs_,frames);
         if(discardSerumRelease_){
             // Serum 1.301 responds to Note Off but still renders the old
             // release after All Sound Off. Let its envelopes advance while

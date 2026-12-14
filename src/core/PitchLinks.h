@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/Model.h"
+#include <cmath>
 #include <functional>
 #include <span>
 
@@ -16,6 +17,10 @@ void setPitchLink(Pattern &,std::string_view source,std::string_view target,
                   PitchLinkInterval,double referenceHz,PitchLinkEndpoints = {});
 void removePitchLink(Pattern &,std::string_view source,std::string_view target);
 void selectPitchLinkAnchors(Pattern &);
+inline bool canRestoreLinkedPitch(const PitchLink &link) {
+    return !link.interval.factors.empty() && std::abs(link.interval.cents)>0.00001;
+}
+bool restoreLinkedPitch(Pattern &,std::string_view target,std::string_view source,double referenceHz);
 void remapPitchLinks(Note &,const std::function<std::string(std::string_view)> &);
 void reconcilePitchLinks(Pattern &,const Pattern &before,double referenceHz);
 void validatePitchLinks(const Pattern &,double referenceHz);

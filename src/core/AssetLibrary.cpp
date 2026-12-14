@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/AssetLibrary.h"
+#include "core/Sf2Catalog.h"
+#include <fstream>
 #include "core/InstrumentNames.h"
 #include "core/Paths.h"
 #include <algorithm>
@@ -9,7 +11,7 @@ std::string assetKind(const std::filesystem::path &path) {
     auto ext = pathToUtf8(path.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
-    if (ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".aif" || ext == ".aiff")
+    if (ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".m4a" || ext == ".wv" || ext == ".aif" || ext == ".aiff")
         return "sampler";
     if (ext == ".sf2")
         return "sf2";
@@ -43,6 +45,48 @@ std::vector<AssetEntry> listAssets(const std::filesystem::path &root) {
     return entries;
 }
 namespace {
+unsigned riffNumber(const char *bytes, unsigned count) {
+    unsigned value=0;
+    for(unsigned i=0;i<count;++i)value|=unsigned(static_cast<unsigned char>(bytes[i]))<<(8*i);
+    return value;
+}
+}
+std::vector<Sf2CatalogEntry> readSf2Catalog(const std::filesystem::path &path) {
+    // Seek past sample data and read only the preset headers, excluding EOP.
+    std::vector<Sf2CatalogEntry> catalog;
+    std::ifstream stream(path,std::ios::binary|std::ios::ate);
+    const auto size=std::streamoff(stream.tellg());
+    stream.seekg(0);
+    char riff[12];
+    if(stream.read(riff,12) && std::string_view(riff,4)=="RIFF" && std::string_view(riff+8,4)=="sfbk" &&
+       std::streamoff(riffNumber(riff+4,4))+8==size) {
+        for(std::streamoff at=12;at+12<=size;) {
+            char chunk[12];
+            if(!stream.seekg(at).read(chunk,12))break;
+            const auto length=riffNumber(chunk+4,4);
+            if(length>size-at-8)break;
+            at+=8+std::streamoff(length)+(length%2);
+            if(length<12 || std::string_view(chunk,4)!="LIST" || std::string_view(chunk+8,4)!="pdta")continue;
+            char table[8];
+            if(!stream.read(table,8) || std::string_view(table,4)!="phdr")break;
+            const auto bytes=riffNumber(table+4,4);
+            if(bytes>length-12 || bytes%38 || bytes<76 || bytes/38>16385)break;
+            for(unsigned n=1;n<bytes/38;++n) {
+                char entry[38];
+                if(!stream.read(entry,38)){catalog.clear();break;}
+                const auto program=riffNumber(entry+20,2),bank=riffNumber(entry+22,2);
+                if(program>127 || bank>16383)continue;
+                std::string name(entry,std::find(entry,entry+20,'\0'));
+                for(auto &c:name)if(static_cast<unsigned char>(c)<32 || static_cast<unsigned char>(c)>126)c='?';
+                catalog.push_back({int(bank),int(program),std::move(name)});
+            }
+            break;
+        }
+        std::ranges::sort(catalog,{},[](const auto &preset){return std::pair{preset.bank,preset.program};});
+    }
+    return catalog;
+}
+namespace {
 std::size_t setAsset(Document &next, const std::filesystem::path &file,
                      std::optional<std::size_t> replace) {
     auto kind = assetKind(file);
@@ -74,6 +118,14 @@ std::size_t setAsset(Document &next, const std::filesystem::path &file,
     }
     channel.bank = 0;
     channel.preset = 0;
+    if(kind=="sf2"){
+        // Prefer 0:0 when present. Drum kits and partial banks may start elsewhere.
+        const auto catalog=readSf2Catalog(file);
+        if(!catalog.empty()){
+            channel.bank=catalog.front().bank;
+            channel.preset=catalog.front().program;
+        }
+    }
     channel.sampler.startSeconds = 0;
     channel.sampler.endSeconds = 0;
     return index;

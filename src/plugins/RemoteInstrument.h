@@ -23,6 +23,7 @@ struct RestartStateCapture {
 // Control owner, on distinct suspended sources. Collects all submitted replies.
 void captureRestartingPluginStates(std::span<RestartStateCapture>);
 std::string captureSuspendedProjectPluginState(IInstrument &); // Audio callbacks must be suspended.
+bool remoteEditorVisible(const IInstrument &) noexcept; // UI owner only.
 void closeLegacyEditorBeforeAudioStops(IInstrument &);
 void discardStoppedRemoteAudio(IInstrument &) noexcept;
 void settleStoppedRemoteAudio(IInstrument &);

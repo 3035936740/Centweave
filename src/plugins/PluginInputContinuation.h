@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "plugins/PluginProgramPreset.h"
+#include <algorithm>
 #include <string_view>
 namespace cw {
 struct PluginInputDeviceControl {std::uint64_t inputOrder=0;PluginPresetControl control;};
@@ -20,6 +21,14 @@ struct PluginInputContinuation {
     std::array<double,16> masterPitch{}; // Runtime performance state, not a native preset or composition control history.
     std::optional<PluginInputPedals> pedals;
     std::array<std::optional<double>,16> masterPressure{},masterBrightness{}; // Known runtime manager gestures only.
+    bool pristine()const noexcept{
+        const auto hasValue=[](const auto &values){
+            return std::ranges::any_of(values,[](const auto &value){return bool(value);});
+        };
+        return !failed && !collapsedDevicePrefix && controls.empty() &&
+            rejectedDeviceControls.empty() && (!pedals || !pedals->channels) &&
+            !hasValue(masterPitch) && !hasValue(masterPressure) && !hasValue(masterBrightness);
+    }
 };
 struct PluginInputReceiverPlan {
     std::uint16_t channels=0;

@@ -16,7 +16,7 @@
 
 namespace cw {
 inline bool edoDivisionsField(Form &form,int &edo,Language language) {
-    return form.integer(localized("Divisions per octave",language),edo,1,maxTuningDegrees,12);
+    return form.integer(localized("Divisions per period",language),edo,1,maxTuningDegrees,12);
 }
 
 inline void useTuningScale(TuningScale &target, TuningScale scale) {
@@ -43,7 +43,7 @@ inline bool tuningPrimeLimitField(Form &form,TuningScale &scale,Language languag
 }
 
 inline std::string tuningScaleLabel(const TuningScale &scale, int edo, Language language) {
-    if(scale.mode == "edo")return std::to_string(edo) + " EDO";
+    if(scale.mode == "edo")return equalDivisionName(scale,edo);
     return bilingualLabel(scale.name, localized(scale.name.c_str(), language));
 }
 
@@ -147,36 +147,29 @@ inline const TuningPreset *historicalTuningPresetOptions(Form &form, Language la
 
 // Used inside either scale combo. The caller owns the grid being edited.
 inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language language,
-                                bool &showMore, std::optional<HistoricalTuningGroup> &expandedGroup,
+                                bool &noticeShown, std::optional<HistoricalTuningGroup> &expandedGroup,
                                 ScaleBuildDraft &builder, bool highlight) {
     auto &g = form.gui();
+    highlight = highlight && !builder.open;
     const auto label = [language](const char *name) {return bilingualLabel(name, localized(name, language));};
-    const auto groupRow=g.menuRow(24);
-    if(g.selectable(localized("More",language),groupRow,showMore,form.enabled(),
-                    showMore ? gui::Icon::ChevronDown : gui::Icon::ChevronRight)) {
-        showMore = !showMore;
-        if(showMore)g.openPopup("fixed-octave-scale-notice");
-        g.requestRedraw();
+    if(!noticeShown) {
+        g.openPopup("fixed-octave-scale-notice");
+        noticeShown=true;
     }
-    if(!showMore)return false;
-    fixedOctaveScaleNotice(g,groupRow,language);
-    if(g.selectable(localized(builder.open ? "Hide scale builder" : "Build scale...",language),
-                    tuningMenuRow(g,22,1),false,form.enabled())) {
-        builder.open=!builder.open;
-        g.closePopup();
-        g.requestRedraw();
-        return false;
-    }
-    if(g.selectable(label("Equal temperament"),tuningMenuRow(g,22,1),highlight && tuning.mode=="edo",form.enabled())) {
+    auto anchor=g.popupContent();
+    anchor.x-=gui::menuPadding+2;
+    anchor.w+=2*(gui::menuPadding+2);
+    fixedOctaveScaleNotice(g,anchor,language);
+    if(g.selectable(label("Equal temperament"),g.menuRow(22),highlight && tuning.mode=="edo",form.enabled())) {
         useTuningScale(tuning,TuningScale{});
         g.closePopup();
         return true;
     }
     const auto heading = [&](const char *name) {
-        gui::drawMenuLabel(g.dl(),g.font(),g.theme(),tuningMenuRow(g,gui::menuLabelHeight,1),localized(name,language));
+        gui::drawMenuLabel(g.dl(),g.font(),g.theme(),g.menuRow(gui::menuLabelHeight),localized(name,language));
     };
     heading("Just intonation");
-    if(g.selectable(label("Just intonation (5-limit)"),tuningMenuRow(g,22,1),
+    if(g.selectable(label("Just intonation (5-limit)"),g.menuRow(22),
                     highlight && sameScaleForm(tuning,justScale()),form.enabled())) {
         useTuningScale(tuning,justScale());
         g.closePopup();
@@ -184,7 +177,7 @@ inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language langua
     }
     for(const auto &preset:tuningPresets()) {
         if(preset.family!="Just intonation")continue;
-        const auto row=tuningMenuRow(g,22,1);
+        const auto row=g.menuRow(22);
         if(g.selectable(label(preset.name.c_str()),row,highlight && sameScaleForm(tuning,preset.scale),form.enabled())) {
             useTuningScale(tuning,preset.scale);
             g.closePopup();
@@ -197,9 +190,21 @@ inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language langua
     const auto selected=std::ranges::find_if(presets,[&](const TuningPreset &preset) {
         return highlight && preset.family=="Historical temperaments" && sameScaleForm(tuning,preset.scale);
     });
-    if(const auto *preset=historicalTuningPresetOptions(form,language,expandedGroup,selected==presets.end()?nullptr:&*selected,1)) {
+    if(const auto *preset=historicalTuningPresetOptions(form,language,expandedGroup,selected==presets.end()?nullptr:&*selected,0)) {
         useTuningScale(tuning,preset->scale);
         return true;
+    }
+    g.menuSeparator();
+    if(g.selectable(localized(builder.open ? "Hide scale builder" : "Build scale...",language),
+                    g.menuRow(22),builder.open,form.enabled())) {
+        builder.open=!builder.open;
+        builder.initialize=builder.open;
+        builder.advanced=false;
+        builder.octaveLabelsOpen=false;
+        builder.appearanceGrid.reset();
+        builder.fixedPeriod.clear();
+        g.closePopup();
+        g.requestRedraw();
     }
     return false;
 }
@@ -250,8 +255,8 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
     const auto &t = g.theme();
     const bool equal = tuning.mode == "edo";
     const auto mapping=tuning.keyboardMapping?mappedKeyFrequencies(tuning):std::vector<std::pair<int,double>>{};
-    const auto degrees = equal ? std::vector<double>{} : scaleCents(tuning);
-    const auto count = tuning.keyboardMapping?mapping.size():equal?std::size_t(edo)+1:degrees.size();
+    const auto degrees = scaleCents(tuning,edo);
+    const auto count = tuning.keyboardMapping?mapping.size():degrees.size();
     const double root = referenceHz * std::exp2(tuning.rootCents / 1200.);
     const float rowH = appearance?editableDegreeRowHeight:20.f;
     const Rect box = form.row(std::min(height, rowH * float(count + 1) + 4));
@@ -261,12 +266,13 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
     const float width = list.w - (float(count) * rowH > list.h + .5f ? 10.f : 0.f);
     constexpr float plainColumns[] = {0, .14f, .47f, .72f, 1};
     constexpr float namedColumns[] = {0,.075f,.22f,.42f,.58f,.74f,.87f,1};
-    const auto *columns=appearance?namedColumns:plainColumns;
+    constexpr float boundedColumns[] = {0,.15f,.28f,.46f,.60f,.74f,.87f,1};
+    const auto *columns=appearance?(tuning.periodic()?namedColumns:boundedColumns):plainColumns;
     const auto cellRect = [&](int column, float y) {
         return Rect{list.x + columns[column] * width + 6, y,
             (columns[column + 1] - columns[column]) * width - 10, rowH};
     };
-    const char *headers[] = {tuning.keyboardMapping?"MIDI key":"Degree",
+    const char *headers[] = {tuning.keyboardMapping?"MIDI key":tuning.periodic()?"Degree":tuning.partialIds?"Partial ID":"Pitch ID",
                              tuning.keyboardMapping?"Pitch":"Ratio / cents", "Cents", "Hz"};
     g.dl().fill(head, t.panelDark);
     for(int c = 0; c < 4; ++c) {
@@ -279,25 +285,28 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
         };
         columnToggle(2,"Pitch name","Enable pitch names",appearance->degreesEnabled);
         columnToggle(3,"Note color","Enable scale note colors",appearance->noteColorsEnabled);
-        columnToggle(4,"Background color","Enable scale backgrounds",appearance->backgroundEnabled);
+        columnToggle(4,"Background","Enable scale backgrounds",appearance->backgroundEnabled);
     }
     const auto origin = g.beginScroll("degrees", list, float(count) * rowH, scroll);
     for(std::size_t i = std::size_t(scroll / rowH); i < count; ++i) {
         const float y = origin.y + float(i) * rowH;
         if(y >= list.bottom())break;
         if(i % 2)g.dl().fill({list.x, y, width, rowH}, t.hover);
-        const int degree=int(!tuning.keyboardMapping && i+1==count?0:i);
+        const bool boundary=tuning.periodic() && !tuning.keyboardMapping && i+1==count;
+        const int degree=tuning.periodic()?int(i):tuning.pitchIds.at(i);
         const auto *mapped=tuning.keyboardMapping?&mapping[i]:nullptr;
         const double cents=mapped?hzToCents(mapped->second,tuning.keyboardMapping->referenceHz):
-            equal?1200.*double(i)/edo:degrees[i];
+            degrees[i];
         char cell[64];
-        std::snprintf(cell, sizeof(cell), "%zu", mapped?std::size_t(mapped->first):i);
-        g.label(cellRect(0, y), cell, t.text, t.smallFont);
+        std::snprintf(cell, sizeof(cell), "%d", mapped?mapped->first:degree);
+        g.label(cellRect(0, y),boundary?localized("Period",language):cell,t.text,t.smallFont);
+        if (!tuning.periodic() && g.hoverable(cellRect(0,y)))g.tooltip(cell);
         const auto intervalCell = cellRect(1,y);
         if (mapped) {
             g.label(intervalCell,describePitch(mapped->second,referenceHz).name,t.text,t.smallFont);
-        } else if (i == 0 || !equal) {
-            std::string_view interval = i == 0 ? "1/1" : tuning.intervals[i - 1].c_str();
+        } else if (i == 0 || !equal || i+1==count) {
+            std::string_view interval = i == 0 ? "1/1" : !equal ? tuning.intervals[i - 1].c_str() :
+                tuning.equalPeriod.empty() ? "2/1" : tuning.equalPeriod.c_str();
             if (interval.find('.') != interval.npos && interval.find('/') == interval.npos) {
                 std::snprintf(cell,sizeof(cell),"%.2f",cents);
                 interval = cell;
@@ -309,17 +318,16 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
             g.label(intervalCell,"—",t.textDim,t.smallFont);
         }
         const double hz=mapped?mapped->second:root*std::exp2(cents/1200.);
-        if (appearance) {
+        if (appearance && !boundary) {
             const gui::Gui::Scope scope(g,std::uint64_t(i));
             const auto id=mapped?mapped->first:degree;
             auto &style=appearance->degrees[id];
             const auto preset=notation?notation->label(hz):FrameworkPitchLabel{};
-            auto name=style.noteName.empty()?style.degreeName:style.noteName;
-            if (g.textField("pitch-name",cellRect(2,y).shrink(0,2),name,
-                            appearance->frameworkNotes || appearance->frameworkDegrees?preset.name:"",form.enabled())) {
-                style.noteName=std::move(name);
-                style.degreeName.clear();
-            }
+            // Preserve the other label when an imported preset contains both.
+            auto &name=style.noteName.empty() && !style.degreeName.empty()?style.degreeName:style.noteName;
+            g.textField("pitch-name",cellRect(2,y).shrink(0,2),name,
+                        appearance->frameworkNotes || appearance->frameworkDegrees?preset.name:
+                        !tuning.periodic()?describePitch(hz,referenceHz).name:"",form.enabled());
             const auto color=[&](int column,const char *id,std::string &value,bool usePreset) {
                 const auto rgb=value.empty() && usePreset?preset.rgb:appearanceColor(value);
                 char hint[8]="#RRGGBB";
@@ -368,7 +376,7 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
         }
         std::snprintf(cell, sizeof(cell), "%.2f", cents);
         g.label(cellRect(appearance?5:2, y), cell, t.text, t.smallFont);
-        std::snprintf(cell,sizeof(cell),"%.4f",hz);
+        std::snprintf(cell,sizeof(cell),hz>1e7?"%.5g":"%.4f",hz);
         g.label(cellRect(appearance?6:3, y), cell, t.lcdText, t.smallFont);
     }
     g.endScroll();

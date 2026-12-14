@@ -82,7 +82,8 @@ static void timedProgramRemap(const std::filesystem::path &path,const std::files
     for(bool isolated:{false,true}){
         const auto worker=isolated?host:std::filesystem::path{};
         const auto sound=[&](const Document &project,unsigned seek,unsigned measure,double expected){
-            auto engine=std::make_unique<AudioEngine>();
+            expected*=Note::velocityPlaybackGain;
+        auto engine=std::make_unique<AudioEngine>();
             engine->setLoop(false);
             engine->prepare(project,root,48000,true,worker,512);
             if(seek)engine->seek(seek);
@@ -140,7 +141,7 @@ int main(int argc,char **argv){try{
         const auto worker=isolated?std::filesystem::absolute(argv[1]):std::filesystem::path{};
         AudioEngine engine;engine.prepare(d,root,48000,true,worker,512);check(engine.renderInstrument(0)!=engine.instrument(0),"Saved history played through editable source");const unsigned latency=engine.latencyFrames();
         probe::Allocations trace;
-        auto expected=[&](int frame){int t=frame-int(latency);if(t<0)return 0.;if(mode==1){if(t<50)return 0.;t+=50;}if(mode==2)t%=512;return wave(t,clap);};
+        auto expected=[&](int frame){int t=frame-int(latency);if(t<0)return 0.;if(mode==1){if(t<50)return 0.;t+=50;}if(mode==2)t%=512;return Note::velocityPlaybackGain*wave(t,clap);};
         auto render=[&](unsigned start,unsigned count){std::exception_ptr failure;std::thread audio([&]{try{std::array<float,254> output{};unsigned at=0;
             while(at<count){const auto n=std::min(127u,count-at);{probe::enter(&trace);struct Leave{~Leave(){probe::leave();}}leave;engine.process(output.data(),n);}check(!engine.takePluginProcessingError(),"Stored initial timeline processing failed");
                 for(unsigned f=0;f<n;++f)for(unsigned c=0;c<2;++c){const auto target=expected(int(start+at+f));const auto error=std::abs(double(output[2*f+c])-target);maximum=std::max(maximum,error);if(error>3e-6){std::cerr<<"DETAIL kind="<<kind<<" isolated="<<isolated<<" mode="<<mode<<" frame="<<start+at+f<<" latency="<<latency<<" actual="<<output[2*f+c]<<" expected="<<target<<'\n';throw std::runtime_error("Initial timeline golden mismatch");}++samples;}at+=n;

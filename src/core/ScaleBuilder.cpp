@@ -1,11 +1,13 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/ScaleBuilder.h"
 #include "core/JustScaleGenerator.h"
+#include "core/TuningMonzo.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <numeric>
 #include <set>
@@ -22,14 +24,15 @@ using Field=ScaleBuilderField;
 constexpr Field equalFields[]={{"Divisions","12"},{"Equave","2/1"},{"Degree indices (blank for all)",""}};
 constexpr Field rankFields[]={{"Generator interval","3/2"},{"Generators up","5"},{"Generators down","1"},
     {"Period","2/1"},{"Number of periods","1"}};
-constexpr Field seriesFields[]={{"Lowest partial","8"},{"Highest partial","16"},{"Subdivisions per step","1"}};
+constexpr Field seriesFields[]={{"Lowest partial","8"},{"Highest partial","16"},{"Subdivisions per step","1"},{"Structure","aperiodic"}};
 constexpr Field chordFields[]={{"Chord tones (colon or space separated)","4:5:6:8"},{"Subdivisions per step","1"},
-    {"Reverse intervals (0 or 1)","0"}};
-constexpr Field stepsFields[]={{"Step intervals","9/8 10/9 16/15 9/8 10/9 9/8 16/15"}};
+    {"Reverse intervals (0 or 1)","0"},{"Structure","finite"}};
+constexpr Field stepsFields[]={{"Step intervals","9/8 10/9 16/15 9/8 10/9 9/8 16/15"},{"Structure","periodic"}};
 constexpr Field cpsFields[]={{"Factors","1 3 5 7"},{"Factors per combination","2"},{"Equave","2/1"},
     {"Keep original unison (0 or 1)","0"}};
 constexpr Field mosFields[]={{"Number of large steps","5"},{"Number of small steps","2"},
-    {"Large step size","2"},{"Small step size","1"},{"Brightness (generators up)","5"},{"Equave","2/1"}};
+    {"Large step size","2"},{"Small step size","1"},{"Brightness (generators up)","5"},{"Equave","2/1"},
+    {"Rotation","0"},{"Generator direction","ascending"}};
 constexpr Field historicalFields[]={{"Pure generator","3/2"},{"Comma","81/80"},{"Comma fraction per generator","-1/4"},
     {"Generators up","8"},{"Generators down","3"},{"Period","2/1"},{"Comma fractions for well temperament (optional)",""}};
 constexpr Field eulerFields[]={{"Guide tone","45"},{"Root tone","1"},{"Integer equave","2"}};
@@ -39,7 +42,7 @@ constexpr Field sequenceFields[]={{"Generator intervals","8/7 7/6"},{"Scale size
     {"Number of periods","1"}};
 constexpr Field shellFields[]={{"Lowest partial","32"},{"Exclusive upper partial","128"},{"Divisions","22"},
     {"Tolerance in cents","3.5"},{"Equave","2/1"},{"Output exact harmonics (0 or 1)","0"},
-    {"Free alignment result (0 for rooted)","0"}};
+    {"Free alignment result (0 for rooted)","0"},{"Structure","finite"}};
 constexpr Field sv3Fields[]={{"Step word (L, M, s)","LsMLsMs"},{"Large step size","3"},
     {"Medium step size","2"},{"Small step size","1"},{"Equave","2/1"},
     {"Exact L, M, s intervals (optional)",""}};
@@ -164,8 +167,8 @@ Interval parseInterval(std::string_view text) {
     }
     if(slash!=text.npos)
         return ratio(parseNumber<std::uint64_t>(text.substr(0,slash)),parseNumber<std::uint64_t>(text.substr(slash+1)));
-    if(text.ends_with('c') || text.ends_with("cent")){
-        text.remove_suffix(text.ends_with('c')?1:4);
+    if(text.ends_with('c') || text.ends_with("cent") || text.ends_with("cents")){
+        text.remove_suffix(text.ends_with('c')?1:text.ends_with("cent")?4:5);
         return cents(parseNumber<double>(text));
     }
     if(text.find_first_of(".eE")!=text.npos)return cents(parseNumber<double>(text));
@@ -177,8 +180,10 @@ Interval checkedInterval(std::string_view text) {
     return value;
 }
 Interval equave(std::string_view text) {
-    const auto value=checkedInterval(text);
-    if(value.cents<1.)invalid("The equave must be at least one cent.");
+    const auto value=parseInterval(text);
+    if(!std::isfinite(value.cents) || !std::isfinite(std::exp2(value.cents/1200.)))
+        invalid("Period exceeds the numeric range.");
+    if(value.cents<1.)invalid("The pitch grid requires a period of at least 1 cent.");
     return value;
 }
 Interval reduce(Interval a,Interval period) {
@@ -258,6 +263,17 @@ std::string mosWord(int large,int small,int up) {
     for(int i=0;i<size/gcd;++i)rotations.push_back(word.substr(i)+word.substr(0,i));
     std::ranges::sort(rotations);
     return rotations[(size-gcd-up)/gcd];
+}
+std::string orientedMosWord(std::span<const std::string> values,int large,int small) {
+    const int n=large+small;
+    int up=integer(values[4],0,n-1);
+    if (values[7]=="descending") up=n-std::gcd(large,small)-up;
+    else if (values[7]!="ascending") invalid("Invalid generator direction.");
+    if (up<0) invalid("Invalid MOS brightness for this step pattern.");
+    auto word=mosWord(large,small,up);
+    const auto rotation=integer(values[6],-n,n);
+    std::rotate(word.begin(),word.begin()+(rotation+n)%n,word.end());
+    return word;
 }
 std::vector<Interval> normalizedSteps(std::vector<double> weights,Interval period) {
     double sum=std::accumulate(weights.begin(),weights.end(),0.);
@@ -468,7 +484,7 @@ std::vector<Interval> generate(Method method,std::span<const std::string> value)
         const auto large=integer(value[0],1,1000),small=integer(value[1],1,1000);
         const auto l=fraction(value[2]),s=fraction(value[3]);
         if(s>l)invalid("A MOS large step must not be smaller than its small step.");
-        return normalizedSteps(mosWeights(mosWord(large,small,integer(value[4],0,large+small-1)),l,s),equave(value[5]));
+        return normalizedSteps(mosWeights(orientedMosWord(value,large,small),l,s),equave(value[5]));
     }
     case Historical:{
         const auto pure=checkedInterval(value[0]),comma=checkedInterval(value[1]),period=equave(value[5]);
@@ -610,12 +626,215 @@ Tuning tuning(const Preset &preset,std::span<const std::string> values) {
 }
 } // namespace regular
 
+namespace {
+std::string analysisNumber(double value) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out<<std::setprecision(9)<<value;
+    return out.str();
+}
+
+// A bright generator contains x large and y small steps with x*s-y*L=1
+// in the primitive MOS. Its complement traverses the opposite direction.
+void analyzeMos(ScaleAnalysis &out,std::span<const std::string> v,double period) {
+    const int large=integer(v[0],1,1000),small=integer(v[1],1,1000);
+    const int repeats=std::gcd(large,small),a=large/repeats,b=small/repeats;
+    const double l=fraction(v[2]),s=fraction(v[3]);
+    out.emplace_back("MOS signature",std::to_string(large)+"L "+std::to_string(small)+"s   ·   "+
+        std::to_string(repeats)+" × "+analysisNumber(period/repeats)+" ¢");
+    if (!(s>0.) || !(l>=s)) invalid("Invalid step sizes.");
+    const double unit=period/(large*l+small*s);
+    out.emplace_back("Step sizes","L = "+analysisNumber(l*unit)+" ¢    s = "+analysisNumber(s*unit)+" ¢");
+    if (l==s) {
+        out.emplace_back("Distinct step sizes","1");
+        return;
+    }
+    int x=1;
+    while (x<a && (x*b-1)%a) ++x;
+    const int y=(x*b-1)/a;
+    const double bright=(x*l+y*s)/(a*l+b*s);
+    const double g=v[7]=="descending"?1.-bright:bright;
+    out.emplace_back("Generator interval",analysisNumber(g*period/repeats)+" ¢    ·    g = "+analysisNumber(g));
+    // Farey parents for this MOS, not the closest fractions of order a+b.
+    // x*b - y*a = 1 and their denominators sum to the primitive size.
+    // https://en.xen.wiki/w/Mathematics_of_MOS
+    const bool descending=v[7]=="descending";
+    const int lo=descending?a-x:y,ld=descending?a:b;
+    const int hi=descending?b-y:x,hd=descending?b:a;
+    out.emplace_back("Farey bounds",std::to_string(lo)+"/"+std::to_string(ld)+" < g < "+
+        std::to_string(hi)+"/"+std::to_string(hd)+"   (N = "+std::to_string(a+b)+")");
+    std::string cf="[0";
+    double rest=g;
+    for (int i=0;i<10 && rest>1e-9;++i) {
+        const double inv=1./rest;
+        const auto n=std::floor(inv+1e-9);
+        cf+=(i?", ":"; ")+analysisNumber(n);
+        rest=inv-n;
+    }
+    out.emplace_back("Continued fraction",cf+(rest>1e-9?", …]":"]"));
+}
+
+void analyzeMapping(ScaleAnalysis &out,const regular::Preset &preset,std::string_view probe) {
+    // Rows count octaves, fifths and (Marvel only) major thirds for each prime.
+    // https://en.xen.wiki/w/Marvel and https://en.xen.wiki/w/Septimal_meantone
+    using Row=std::array<int,4>;
+    constexpr std::array primes{2,3,5,7};
+    const bool marvel=preset.rank==3;
+    const std::array rows=marvel?std::array{Row{1,1,2,1},Row{0,1,0,2},Row{0,0,1,2}}
+                                :std::array{Row{1,1,0,-3},Row{0,1,4,10},Row{}};
+    const int width=preset.primeLimit==7?4:3;
+    out.emplace_back("Rank / prime basis",std::to_string(preset.rank)+(width==4?"   ·   2.3.5.7":"   ·   2.3.5"));
+    std::string mapping;
+    for (int i=0;i<preset.rank;++i) {
+        mapping+=i?"   <":"<";
+        for (int j=0;j<width;++j) mapping+=(j?" ":"")+std::to_string(rows[i][j]);
+        mapping+="]";
+    }
+    out.emplace_back("Generator mapping",mapping);
+    const auto image=[&](std::string_view token) -> std::string {
+        const auto r=parseTuningRatio(token);
+        if (!r) return {};
+        const auto m=tuningMonzo(*r);
+        if (!m) return {};
+        const auto coords=monzoCoordinates(*m,std::span(primes).first(width));
+        if (!coords) return {};
+        std::string result="(";
+        for (int i=0;i<preset.rank;++i) {
+            const auto n=mapMonzo(*coords,std::span(rows[i]).first(width));
+            if (!n) return {};
+            result+=(i?", ":"")+std::to_string(*n);
+        }
+        return result+")";
+    };
+    for (auto comma:tokens(preset.commas))
+        out.emplace_back("Comma basis",std::string(comma)+" → "+image(comma));
+    if (!trim(probe).empty()) {
+        auto mapped=image(trim(probe));
+        out.emplace_back("Interval image",mapped.empty()?"—":mapped);
+    }
+}
+}
+
+ScaleAnalysis scaleBuildAnalysis(std::size_t method,std::span<const std::string> v,
+                                 const PatternPitchGrid &grid,std::string_view probe) {
+    if (method>=std::size(specs) || v.size()!=specs[method].fields.size())
+        invalid("Invalid scale builder parameters.");
+    const auto &scale=grid.scale;
+    const auto pitches=scaleCents(scale,grid.edo);
+    const auto count=std::to_string(pitches.size()-int(scale.periodic()));
+    ScaleAnalysis out;
+    const auto range=[&](std::string key,double low,double high) {
+        out.emplace_back(std::move(key),analysisNumber(low)+" – "+analysisNumber(high)+" ¢");
+    };
+    if (method==std::size(specs)-1) {
+        int limit=1;
+        for (const auto &token:scale.intervals) {
+            const auto r=parseTuningRatio(token);
+            if (!r) {limit=0;break;}
+            const auto m=tuningMonzo(*r);
+            if (!m) {limit=0;break;}
+            if (!m->empty()) limit=std::max(limit,m->rbegin()->first);
+        }
+        out.emplace_back("Generated prime limit",limit?std::to_string(limit):"—");
+        return out;
+    }
+    switch (Method(method)) {
+    case Equal:
+        out.emplace_back("Selected degrees",count+" / "+v[0]);
+        if (scale.mode!="edo") out.emplace_back("Step size",analysisNumber(pitches.back()/parseNumber<int>(v[0]))+" ¢");
+        break;
+    case Rank:
+        out.emplace_back("Generator chain","−"+v[2]+" … +"+v[1]+"   ·   "+analysisNumber(checkedInterval(v[0]).cents)+" ¢");
+        break;
+    case Harmonics: case Subharmonics:
+        out.emplace_back("Partial range",method==Harmonics?v[0]+" → "+v[1]:v[1]+" → "+v[0]);
+        break;
+    case Chord: case Steps: {
+        double low=pitches[1],high=low;
+        for (std::size_t i=2;i<pitches.size();++i) {
+            const double distance=pitches[i]-pitches[i-1];
+            low=std::min(low,distance);high=std::max(high,distance);
+        }
+        range("Adjacent intervals",low,high);
+        break;
+    }
+    case Cps:
+        out.emplace_back("Distinct degrees","C("+std::to_string(tokens(v[0]).size())+", "+v[1]+") → "+count);
+        break;
+    case Mos: analyzeMos(out,v,pitches.back());break;
+    case Historical: {
+        const double pure=checkedInterval(v[0]).cents,comma=checkedInterval(v[1]).cents;
+        const auto distribution=tokens(v[6]);
+        const int n=integer(v[3],0,128)+integer(v[4],0,128);
+        double sum=0.,low=std::numeric_limits<double>::infinity(),high=-low;
+        for (int i=0;i<n;++i) {
+            const double offset=comma*(distribution.empty()?fraction(v[2]):fraction(distribution.at(i)));
+            sum+=offset;
+            low=std::min(low,pure+offset);high=std::max(high,pure+offset);
+        }
+        if(n)range("Tempered generators",low,high);
+        out.emplace_back("Total adjustment",analysisNumber(sum)+" ¢");
+        break;
+    }
+    case Euler:
+        out.emplace_back("Distinct degrees",v[0]+" / "+v[1]+" → "+count);
+        break;
+    case Lattice:
+        out.emplace_back("Dimensions",std::to_string(tokens(v[0]).size())+" → "+count);
+        break;
+    case Sequence:
+        out.emplace_back("Steps per period",std::to_string(integer(v[1],1,degreeLimit)/integer(v[3],1,degreeLimit)));
+        break;
+    case Shell:
+        out.emplace_back("Selected pitches",count+" / "+std::to_string(integer(v[1],1,1000020000)-integer(v[0],1,1000000000)));
+        break;
+    case Sv3:
+        out.emplace_back("Step counts",std::to_string(std::ranges::count(v[0],'L'))+"L "+
+            std::to_string(std::ranges::count(v[0],'M'))+"M "+std::to_string(std::ranges::count(v[0],'s'))+"s");
+        break;
+    case Fokker:
+        out.emplace_back("MOS factors",std::to_string(tokens(v[1]).size())+" → "+count);
+        break;
+    case Regular:
+        if (const auto *preset=regular::findPreset(v[regular::PresetId])) analyzeMapping(out,*preset,probe);
+        break;
+    }
+    return out;
+}
+
 std::span<const ScaleBuilderSpec> scaleBuilderSpecs() {return specs;}
 
 PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> values,double referenceHz) {
-    if(method>=std::size(specs) || values.size()!=specs[method].fields.size())invalid("Invalid scale builder parameters.");
+    if(method>=std::size(specs)) invalid("Invalid scale builder parameters.");
+    const auto fields=specs[method].fields;
+    // Old positional recipes had an implicit repeat at the final interval.
+    if ((method==Mos && values.size()==6) ||
+        (fields.back().label=="Structure" && values.size()+1==fields.size())) {
+        std::vector<std::string> migrated(values.begin(),values.end());
+        for (auto field:fields.subspan(values.size()))
+            migrated.emplace_back(field.label=="Structure"?"periodic":field.initial);
+        return buildScale(method,migrated,referenceHz);
+    }
+    if (values.size()!=fields.size()) invalid("Invalid scale builder parameters.");
     for(const auto &value:values)if(value.size()>65536)invalid("Scale builder input is too large.");
     if(specs[method].name=="Custom JI generator")return generateJustScale(values,referenceHz);
+    if(method==Equal && trim(values[2]).empty()){
+        PatternPitchGrid result;
+        result.edo=integer(values[0],1,degreeLimit);
+        // The builder also accepts Scala integers (3 means 3/1) and n\m
+        // expressions. Keep simple ratios exact, without building a degree list.
+        auto token=std::string(trim(values[1]));
+        if(token.find('\\')!=token.npos){
+            std::ostringstream text;
+            text.imbue(std::locale::classic());
+            text<<std::setprecision(std::numeric_limits<double>::max_digits10)<<equave(token).cents;
+            token=text.str();
+        }else if(token.find_first_not_of("0123456789")==token.npos)token+="/1";
+        result.scale=withScalePeriod(result.scale,token);
+        result.scale.name=result.scale.equalPeriod.empty()?std::to_string(result.edo)+"-EDO":
+            equalDivisionName(result.scale,result.edo);
+        return result;
+    }
     const auto notes=generate(Method(method),values);
     if(notes.empty())invalid("No scale degrees were generated.");
 
@@ -623,11 +842,6 @@ PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> valu
     const auto &spec=specs[method];
     result.scale.name=method==Regular?std::string(regular::findPreset(values[regular::PresetId])->name)
                                      :std::string(spec.name);
-    if(method==Equal && std::abs(notes.back().cents-1200.)<=epsilon && trim(values[2]).empty()){
-        result.edo=int(notes.size());
-        result.scale.name=std::to_string(result.edo)+"-EDO";
-        return result;
-    }
     result.scale.mode="scala";
     for(auto note:notes){
         if(note.numerator)result.scale.intervals.push_back(std::to_string(note.numerator)+"/"+std::to_string(note.denominator));
@@ -636,6 +850,32 @@ PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> valu
             text.imbue(std::locale::classic());
             text<<std::fixed<<std::setprecision(12)<<note.cents;
             result.scale.intervals.push_back(text.str());
+        }
+    }
+    if (fields.back().label=="Structure" && values.back()!="periodic" &&
+        (method!=Shell || integer(values[5],0,1)!=0)) {
+        auto &scale=result.scale;
+        if (values.back()=="finite") scale.structure=ScaleStructure::Finite;
+        else if (values.back()=="aperiodic") scale.structure=ScaleStructure::Aperiodic;
+        else invalid("Invalid scale structure.");
+        checkSize(notes.size()+1);
+        scale.partialIds=method==Harmonics || method==Subharmonics || method==Shell;
+        const int subdivisions=scale.partialIds && method!=Shell?parseNumber<int>(values[2]):1;
+        const int first=scale.partialIds?parseNumber<int>(values[method==Subharmonics?1:0]):0;
+        for (int i=0;i<=int(notes.size());++i) {
+            if (method==Shell) {
+                const auto interval=i?notes[i-1]:Interval{};
+                scale.pitchIds.push_back(int(first/interval.denominator*interval.numerator));
+            } else if (scale.partialIds && i%subdivisions==0) {
+                scale.pitchIds.push_back(first+(method==Harmonics?1:-1)*(i/subdivisions));
+            } else {
+                // Non-partials use the canonical interval, never the row number.
+                // Keep IDs distinct from partial numbers and reject collisions in scaleCents.
+                const std::string_view token=i?std::string_view(scale.intervals[i-1]):"1/1";
+                std::uint32_t hash=2166136261u;
+                for (unsigned char c:token) hash=(hash^c)*16777619u;
+                scale.pitchIds.push_back(-1-int(hash%2147483647u));
+            }
         }
     }
     (void)scaleCents(result.scale);

@@ -46,7 +46,9 @@ KeyboardRows &AppShell::keyboardRowsFor(const PatternPitchGrid *base,const Marke
     PatternPitchGrid project;
     if(!active){project={document_.tuning,document_.edo};active=&project;}
     static const ScaleAppearance empty;
-    const auto &appearance=marker?marker->appearance:empty;
+    const auto &pattern=document_.patterns[patternIndex_];
+    const auto &appearance=marker?marker->appearance:!base?document_.appearance.get():
+        pattern.pitchGrid && base==&*pattern.pitchGrid?pattern.appearance.get():empty;
     const PatternPitchGrid *marked=nullptr;
     if(marker) {
         const auto source=std::ranges::find(document_.markers,marker->id,&Marker::id);
@@ -64,7 +66,10 @@ KeyboardRows &AppShell::keyboardRowsFor(const PatternPitchGrid *base,const Marke
 }
 const PatternPitchGrid *AppShell::rollKeyboardBase(const Pattern &pattern) const {
     if(rollKeyboard_.tuning && pattern.keyboardFallback)return &*pattern.keyboardFallback;
-    return patternTuningGrid(document_,pattern);
+    const auto *grid=patternTuningGrid(document_,pattern);
+    // The stored fallback can still supply pitch snapping after switching back to reference keys.
+    if(pattern.keyboardFallback && grid==&*pattern.keyboardFallback)return nullptr;
+    return grid;
 }
 
 std::vector<Marker> AppShell::rollKeyboardMarkers(const Pattern &pattern,std::string_view channel) {
@@ -77,11 +82,16 @@ bool AppShell::tuningKeyboardFor(const PatternPitchGrid *base,const Marker *mark
         if(marker->keyboardMode!=MarkerKeyboardMode::Automatic)
             return marker->keyboardMode==MarkerKeyboardMode::Custom;
         const auto &grid=*marker->scaleGrid;
+        if(!grid.scale.periodic())return rollKeyboard_.tuning;
+        if(!grid.scale.keyboardMapping && std::abs(scalePeriod(grid.scale).cents-1200.)>1e-7)return true;
         if(grid.scale.mode=="edo")return grid.edo>=1 && grid.edo<=72 && !grid.scale.keyboardMapping;
         return grid.scale.intervals.size()<=72 && keyboardRowsFor(base,marker).automaticKeyboardEdo()!=0;
     }
     if(rollNotation_!=RollNotation::Automatic)return rollKeyboard_.tuning;
     if(usesDefaultPitchSnapTuning(document_,base))return false;
+    const auto &scale=base?base->scale:document_.tuning;
+    if(!scale.periodic())return rollKeyboard_.tuning;
+    if(!scale.keyboardMapping && std::abs(scalePeriod(scale).cents-1200.)>1e-7)return true;
     const int edo=keyboardRowsFor(base,nullptr).automaticKeyboardEdo();
     return edo!=0 && edo!=12;
 }
@@ -90,6 +100,16 @@ bool AppShell::tunedNoteNotation(bool tuningKeyboard) const {
     if(frequencyView())return false;
     if(rollNotation_==RollNotation::Automatic)return tuningKeyboard;
     return rollNotation_!=RollNotation::TwelveTone || tuningKeyboard;
+}
+
+void AppShell::noteLabelMenuItems() {
+    if(g().menuItem(L("Black key note labels"), {}, showBlackNoteLabels_))setShowNoteLabels(true,!showBlackNoteLabels_);
+    if(g().menuItem(L("White key note labels"), {}, showWhiteNoteLabels_))setShowNoteLabels(false,!showWhiteNoteLabels_);
+    if(g().menuItem(L("Show degree numbers"), {}, rollDegreeNumbers_)) {
+        rollDegreeNumbers_=!rollDegreeNumbers_;
+        savePreferences();
+        g().requestRedraw();
+    }
 }
 
 void AppShell::keyboardConfigMenu() {
@@ -181,7 +201,7 @@ void AppShell::keyboardConfigPanel() {
             auto &model=keyboardRowsFor(base,marker);
             const auto *grid=marker?&*marker->scaleGrid:base;
             const auto &scale=grid?grid->scale:document_.tuning;
-            const auto tuningName=scale.mode=="edo"?std::to_string(model.count())+" EDO":L(scale.name.c_str());
+            const auto tuningName=scale.mode=="edo"?equalDivisionName(scale,model.count()):L(scale.name.c_str());
             f->valueRow(L(marker?"Marker tuning":"Current tuning"),tuningName);
             const int available=marker?model.compatibleReferenceEdo():0;
             if(available) {
@@ -226,7 +246,12 @@ void AppShell::keyboardConfigPanel() {
         const bool groupedKeys=rows.row(0).layer>=0;
         const auto &theme=g().theme();
         f->spacing(8);
-        f->heading(L("Keyboard preview"));
+        if(tuningKeyboard && !draft) {
+            // The active marker can override the layout selected above.
+            const auto &scale=marker?marker->scaleGrid->scale:base?base->scale:document_.tuning;
+            const auto name=scale.mode=="edo"?equalDivisionName(scale,rows.count()):L(scale.name.c_str());
+            f->valueRow(L("Keyboard preview"),std::string(L("Tuning keyboard"))+" · "+name);
+        } else f->heading(L("Keyboard preview"));
         const auto tray=f->row(68);
         g().inset(tray);
         const auto strip=tray.shrink(5,5);
@@ -245,8 +270,15 @@ void AppShell::keyboardConfigPanel() {
             g().dl().fill(body,0xff000000u|face);
             const auto ink=299*gui::red(face)+587*gui::green(face)+114*gui::blue(face)>=128000?
                 0xff171922u:0xfff7f7f7u;
-            if(body.h>=15)
-                g().label(body.shrink(2,0),row.name,ink,theme.smallFont,gui::Align::Center);
+            const auto text=std::string_view(row.name);
+            const auto offset=text.find_last_of("+-");
+            if(rows.resolved()==PitchNotation::Reference && body.h>=34 && text.ends_with(" cent") &&
+               offset!=text.npos && offset>0 && text[offset-1]==' ' && g().font().measure(text,theme.smallFont)>body.w-4) {
+                const auto box=body.shrink(2,(body.h-34)*.5f);
+                g().label(box.takeTop(17),text.substr(0,offset-1),ink,theme.smallFont,gui::Align::Center);
+                g().label(box.takeBottom(17),text.substr(offset),ink,theme.smallFont,gui::Align::Center);
+            } else if(body.h>=15)
+                g().label(body.shrink(2,0),text,ink,theme.smallFont,gui::Align::Center);
             if(row.layer>=0)
                 g().label(key.takeBottom(17),std::string(1,char('A'+row.layer)),theme.textBright,
                           theme.smallFont,gui::Align::Center);
