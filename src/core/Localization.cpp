@@ -2447,7 +2447,7 @@ const char *localized(const char *english, const Language &language) {
         {"Export audio", "导出音频"},
         {"Rendering audio...", "正在渲染音频…"},
         {"Microtonal playback and export", "微分音播放与导出"},
-        {"Some instrument plugins round pitches to semitones or share a pitch bend across a chord. The bend range and the preset can also affect tuning. Centweave cannot guarantee that every plugin will reproduce the requested pitches during playback or export.", "部分乐器插件会将音高取整到半音，或让整个和弦共用一个弯音值。弯音范围和音色设置也会影响音准。Centweave 无法保证所有插件在播放和导出时都能准确还原目标音高。"},
+        {"Pitch accuracy varies by sound source, plugin and preset. Some plugins round notes to semitones or share one pitch bend across a chord. Where available, apply the correction suggested by the pitch test to reduce deviations. Even after calibration, some notes or chords may still be noticeably out of tune during playback or export.", "不同音源、插件和音色的音准可能有偏差。部分插件会把音高取整到半音，或让整个和弦共用一个弯音值。如果「音准测试」提供了修正方案，可以应用它来减小偏差。即使经过校准，也无法保证播放和导出时每个音符或和弦的误差都很小。"},
         {"Some plugins may play microtones out of tune. Check per-note tuning and bend range, run Pitch accuracy test in Channel settings, then compare playback with the exported file.", "部分插件可能无法准确还原微分音。请检查逐音调音和弯音范围，在通道设置中运行「音准测试」，并对比回放与导出文件的音准。"},
         {"Estimated file size", "预计文件大小"},
         {"The filename extension must match the selected export format.", "文件扩展名须与选中的导出格式一致。"},

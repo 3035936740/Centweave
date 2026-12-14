@@ -828,7 +828,7 @@ void AppShell::drawAboutSettings(Form &form) {
         openProjectLink(g(),centweaveLicense);
     form.dim(L("Beyond the Twelve Notes."));
     form.heading(L("Microtonal playback and export"));
-    form.wrapped(L("Some instrument plugins round pitches to semitones or share a pitch bend across a chord. The bend range and the preset can also affect tuning. Centweave cannot guarantee that every plugin will reproduce the requested pitches during playback or export."));
+    form.wrapped(L("Pitch accuracy varies by sound source, plugin and preset. Some plugins round notes to semitones or share one pitch bend across a chord. Where available, apply the correction suggested by the pitch test to reduce deviations. Even after calibration, some notes or chords may still be noticeably out of tune during playback or export."));
     form.wrapped(L("To check a plugin or SoundFont, stop playback and run Pitch accuracy test in Channel settings. It measures the selected sound before mixing, including deviations from 12 EDO."));
     form.separator();
     form.text(L("Copyright (c) 2026 BingAlpha"));

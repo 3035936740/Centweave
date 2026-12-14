@@ -1262,7 +1262,7 @@
     "Export audio": "オーディオの書き出し",
     "Rendering audio...": "オーディオをレンダリングしています…",
     "Microtonal playback and export": "微分音の再生と書き出し",
-    "Some instrument plugins round pitches to semitones or share a pitch bend across a chord. The bend range and the preset can also affect tuning. Centweave cannot guarantee that every plugin will reproduce the requested pitches during playback or export.": "音源プラグインによっては、音高が半音単位に丸められたり、和音全体に同じピッチベンドがかかったりします。ベンド幅や音色設定も音程に影響します。再生時や書き出し時に、すべてのプラグインで指定どおりの音高が得られるとは限りません。",
+    "Pitch accuracy varies by sound source, plugin and preset. Some plugins round notes to semitones or share one pitch bend across a chord. Where available, apply the correction suggested by the pitch test to reduce deviations. Even after calibration, some notes or chords may still be noticeably out of tune during playback or export.": "音源、プラグイン、音色によって音程にずれが生じることがあります。半音単位に丸めたり、和音全体でピッチベンドを共有したりするプラグインもあります。「音程精度テスト」で補正が提案された場合は、適用してずれを軽減できます。補正後も、再生時や書き出し時に音符や和音のずれが目立つ場合があります。",
     "Some plugins may play microtones out of tune. Check per-note tuning and bend range, run Pitch accuracy test in Channel settings, then compare playback with the exported file.": "微分音の音程がずれることがあります。ノート別の調律とベンド幅を確認し、チャンネル設定で音程を測定してから、再生音と書き出したファイルを聴き比べてください。",
     "Estimated file size": "推定ファイルサイズ",
     "The filename extension must match the selected export format.": "ファイルの拡張子を選択した出力形式に合わせてください。",

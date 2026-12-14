@@ -65,6 +65,8 @@ Microtonal MIDI uses separate channels and pitch bend. The receiving host needs 
 
 With Magical 8bit Plug 2 and RasterTone VST3 0.1.23, Centweave uses separate MIDI channels for independently tuned notes. Keep Magical’s **Bend Range** above zero. For a CLAP instrument that accepts ordinary MIDI only, set the plugin’s up and down bend ranges to two semitones. Notes sharing that bend can sound together. For independent bends in a chord, use the instrument’s native per-note tuning or MIDI-MPE mode.
 
+**Pitch accuracy.** Pitch accuracy varies by sound source, plugin and preset. Some plugins round notes to semitones or share one pitch bend across a chord. Where available, apply the correction suggested by the pitch test to reduce deviations. Even after calibration, some notes or chords may still be noticeably out of tune during playback or export. Stop playback and open **Channel settings → Pitch accuracy test** to measure the current plugin or SoundFont. Retest after changing presets or bend range, and compare the rendered audio with playback.
+
 ### Plugin-specific handling
 
 [Plugin compatibility guide (Chinese)](docs/plugin-compatibility/README.md) covers measured pitch routing, controller checks, plugin versions, formats, platforms and CPU architectures.
