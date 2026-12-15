@@ -5,6 +5,7 @@
 #include "platform/Process.h"
 #include <array>
 #include <charconv>
+#include <compare>
 #include <fstream>
 #include <utility>
 #include <iterator>
@@ -19,7 +20,15 @@
 
 namespace cw {
 namespace {
-using Version = std::array<unsigned, 5>;
+// A letter advances the release itself. Each release has its own preview stages.
+struct Version {
+    enum class Stage { Snapshot, Alpha, Beta, Rc, Stable };
+    std::array<unsigned,3> number{};
+    unsigned letter = 0;
+    Stage stage = Stage::Stable;
+    unsigned sequence = 0;
+    auto operator<=>(const Version &) const = default;
+};
 
 std::optional<Version> parseVersion(std::string_view text) {
     if (text.starts_with('v') || text.starts_with('V')) text.remove_prefix(1);
@@ -31,29 +40,42 @@ std::optional<Version> parseVersion(std::string_view text) {
         text.remove_prefix(std::size_t(end-text.data()));
         return true;
     };
-    Version parts{0,0,0,4,0};
-    for (std::size_t i = 0; i < 3; ++i) {
+    Version parts;
+    for (std::size_t i = 0; i < parts.number.size(); ++i) {
         if (i) {
             if (!text.starts_with('.')) return {};
             text.remove_prefix(1);
         }
-        if (!read(parts[i])) return {};
+        if (!read(parts.number[i])) return {};
     }
     if (text.empty()) return parts;
-    if (text.starts_with('-')) text.remove_prefix(1);
-    constexpr std::array<std::pair<std::string_view,unsigned>,6> kinds{{
-        {"alpha",0}, {"beta",1}, {"rc",3}, {"a",0}, {"b",1}, {"c",2}
-    }};
-    for (const auto &[name,stage] : kinds) {
-        if (!text.starts_with(name)) continue;
-        parts[3] = stage;
+    // Read complete names so alpha and beta cannot be mistaken for a and b.
+    const auto word = [&]() {
+        const auto count = text.find_first_not_of("abcdefghijklmnopqrstuvwxyz");
+        auto name = text.substr(0,count);
         text.remove_prefix(name.size());
+        return name;
+    };
+    auto name = word();
+    if (name.size() == 1) {
+        parts.letter = unsigned(name.front() - 'a') + 1;
         if (text.empty()) return parts;
-        if (text.starts_with('.')) text.remove_prefix(1);
-        if (read(parts[4]) && text.empty()) return parts;
-        break;
+        name = {};
     }
-    return {};
+    if (name.empty()) {
+        if (!text.starts_with('-')) return {};
+        text.remove_prefix(1);
+        name = word();
+    }
+    if (name == "snapshot") parts.stage = Version::Stage::Snapshot;
+    else if (name == "alpha") parts.stage = Version::Stage::Alpha;
+    else if (name == "beta") parts.stage = Version::Stage::Beta;
+    else if (name == "rc") parts.stage = Version::Stage::Rc;
+    else return {};
+    if (text.empty()) return parts;
+    if (text.starts_with('.')) text.remove_prefix(1);
+    if (!read(parts.sequence) || !text.empty()) return {};
+    return parts;
 }
 
 std::filesystem::path releaseCurl() {

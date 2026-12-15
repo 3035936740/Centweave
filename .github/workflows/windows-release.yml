@@ -25,7 +25,7 @@ jobs:
         run: |
           $config = Get-Content -LiteralPath CMakeLists.txt -Raw
           $base = [regex]::Match($config, 'project\(Centweave VERSION (\d+\.\d+\.\d+)').Groups[1].Value
-          $suffix = [regex]::Match($config, 'set\(CW_APP_VERSION "\$\{PROJECT_VERSION\}([a-z]*)"\)').Groups[1]
+          $suffix = [regex]::Match($config, 'set\(CW_APP_VERSION "\$\{PROJECT_VERSION\}([a-z]?(?:-(?:snapshot|alpha|beta|rc)(?:\.?[0-9]+)?)?)"\)').Groups[1]
           if (!$base -or !$suffix.Success) { throw 'Cannot read the Centweave version' }
           $version = $base + $suffix.Value
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
@@ -48,7 +48,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build --preset windows-release --target Centweave centweave_framework_notation_tests centweave_pitch_link_tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ctest --test-dir build/windows-ninja -C Release --output-on-failure --no-tests=error -R '^(framework_notation|pitch_link_data|gui_roll|gui_pitch_linking)$'
+          ctest --test-dir build/windows-ninja -C Release --output-on-failure --no-tests=error -R '^(framework_notation|pitch_link_data|gui_roll|gui_pitch_linking|gui_release-update)$'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --install build/windows-ninja --config Release --component CentweaveRuntime --prefix build/release-stage
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -86,7 +86,7 @@ jobs:
         with:
           name: centweave-windows-x64
           path: release-assets
-      - name: Create draft prerelease
+      - name: Create draft release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,6 +94,12 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $version = $tag.Substring(1)
           $notes = "docs/releases/$version.md"
-          $notesArgs = if (Test-Path -LiteralPath $notes -PathType Leaf) { @('--notes-file', $notes) } else { @('--generate-notes') }
-          gh release create $tag "release-assets/Centweave-$version-windows-x64.zip" release-assets/SHA256SUMS.txt --verify-tag --draft --prerelease --title "Centweave $version" @notesArgs
+          $releaseArgs = @('--draft', '--title', "Centweave $version")
+          if ($version.Contains('-')) { $releaseArgs += '--prerelease' }
+          if (Test-Path -LiteralPath $notes -PathType Leaf) {
+            $releaseArgs += @('--notes-file', $notes)
+          } else {
+            $releaseArgs += '--generate-notes'
+          }
+          gh release create $tag "release-assets/Centweave-$version-windows-x64.zip" release-assets/SHA256SUMS.txt --verify-tag @releaseArgs
           exit $LASTEXITCODE

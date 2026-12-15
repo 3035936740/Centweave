@@ -19576,13 +19576,39 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
             std::cout << "Installed: " << CW_APP_VERSION << ", GitHub: " << result.version << '\n';
             return 0;
         }
-        const auto check = [](std::string_view releases) { return compareReleaseVersions(releases,CW_APP_VERSION).status; };
-        if (compareReleaseVersions(R"([{"tag_name":"v1.0.0c"}])","1.0.0b").status != Status::Available ||
-            compareReleaseVersions(R"([{"tag_name":"v1.0.0d"}])","1.0.0c").status != Status::Available ||
-            check(R"([{"tag_name":"v1.0.0d"}])") != Status::Current ||
-            check(R"([{"tag_name":"v1.0.0c"}])") != Status::Current ||
-            check(R"([{"tag_name":"release","name":"1.0.0b","draft":false}])") != Status::Current ||
-            check(R"([{"tag_name":"v1.0.0","name":"Stable"}])") != Status::Available ||
+        const auto reported = [](const std::string &version) {
+            return R"([{"tag_name":"v)" + version + R"("}])";
+        };
+        const auto ordered = [&](const std::string &older,const std::string &newer) {
+            if (compareReleaseVersions(reported(newer),older).status != Status::Available ||
+                compareReleaseVersions(reported(older),newer).status != Status::Current ||
+                compareReleaseVersions(reported(newer),newer).status != Status::Current)
+                throw std::runtime_error("Incorrect release order: " + older + " < " + newer);
+        };
+        std::string previous;
+        for (int i=0;i<=26;++i) {
+            std::string mainVersion="1.0.0";
+            if (i) mainVersion+=char('a'+i-1);
+            for (const auto *suffix : {"-snapshot","-alpha","-beta","-rc",""}) {
+                const auto version=mainVersion+suffix;
+                if (!previous.empty()) ordered(previous,version);
+                previous=version;
+            }
+        }
+        ordered(previous,"1.0.1-snapshot");
+        ordered("1.0.0","1.0.0a");
+        ordered("1.0.0c","1.0.0d");
+        ordered("1.0.0d-beta","1.0.0d-rc.1");
+        ordered("1.0.0d-rc.2","1.0.0d-rc.10");
+        ordered("1.0.0d-rc.10","1.0.0d");
+        if (compareReleaseVersions(reported(CW_APP_VERSION),CW_APP_VERSION).status != Status::Current)
+            throw std::runtime_error("Cannot recognize the installed version");
+        const auto check = [](std::string_view releases) { return compareReleaseVersions(releases,"1.0.0d").status; };
+        if (check(R"([{"tag_name":"release","name":"1.0.0b","draft":false}])") != Status::Current ||
+            check(R"([{"tag_name":"v1.0.0","name":"Stable"}])") != Status::Current ||
+            check(R"([{"tag_name":"v1.0.0d-rc.1"}])") != Status::Current ||
+            check(R"([{"tag_name":"v1.0.0e-snapshot"}])") != Status::Available ||
+            check(R"([{"tag_name":"v1.0.0d-other"}])") != Status::UnknownVersion ||
             check(R"([{"tag_name":"v1.0.1-alpha.1","prerelease":true}])") != Status::Available ||
             check(R"([{"tag_name":"v1.10.0","draft":true},{"tag_name":"v0.99.99"}])") != Status::Current ||
             check(R"([{"tag_name":"release","name":"Nightly"}])") != Status::UnknownVersion ||
