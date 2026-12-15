@@ -1,0 +1,31 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include <commctrl.h>
+#include "Ids.h"
+ID_MAIN DIALOGEX 0, 0, 448, 375
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "Centweave Labs   /   独立音准检测   1.0.0c"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "单音音准检测", ID_TITLE, 12, 9, 132, 17
+    RTEXT "CENTWEAVE    /    PITCH CHECK", -1, 248, 11, 187, 12
+    LTEXT "校准后仍可能存在音高偏差。请用最终导出的持续单音复核，和弦与强泛音可能导致误判。", ID_WARNING, 12, 29, 424, 22
+    EDITTEXT ID_FILE, 12, 53, 344, 16, ES_AUTOHSCROLL
+    PUSHBUTTON "打开音频…", ID_OPEN, 361, 52, 75, 18
+    LTEXT "基准频率 Hz", -1, 12, 78, 76, 11
+    LTEXT "偏移 ¢", -1, 92, 78, 62, 11
+    LTEXT "起点 秒", -1, 158, 78, 56, 11
+    LTEXT "时长 秒", -1, 218, 78, 56, 11
+    LTEXT "声道", -1, 278, 78, 76, 11
+    EDITTEXT ID_HZ, 12, 91, 75, 16, ES_AUTOHSCROLL
+    EDITTEXT ID_OFFSET, 92, 91, 61, 16, ES_AUTOHSCROLL
+    EDITTEXT ID_START, 158, 91, 55, 16, ES_AUTOHSCROLL
+    EDITTEXT ID_DURATION, 218, 91, 55, 16, ES_AUTOHSCROLL
+    COMBOBOX ID_CHANNEL, 278, 91, 78, 67, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "检测选段", ID_RUN, 361, 90, 75, 18
+    LTEXT "", ID_STATUS, 12, 116, 424, 14
+    LTEXT "", ID_SUMMARY, 12, 132, 424, 15
+    CONTROL "", ID_PLOT, "Static", SS_OWNERDRAW, 12, 150, 424, 76
+    LTEXT "中线为目标音高，上方偏高，下方偏低。未识别的帧不计入统计。", -1, 12, 231, 424, 12
+    CONTROL "", ID_TABLE, "SysListView32", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 12, 247, 424, 116
+END

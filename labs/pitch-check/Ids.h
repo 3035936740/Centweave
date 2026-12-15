@@ -1,0 +1,15 @@
+#define ID_MAIN 100
+#define ID_FILE 101
+#define ID_OPEN 102
+#define ID_HZ 103
+#define ID_OFFSET 104
+#define ID_START 105
+#define ID_DURATION 106
+#define ID_CHANNEL 107
+#define ID_RUN 108
+#define ID_STATUS 109
+#define ID_SUMMARY 110
+#define ID_PLOT 111
+#define ID_TABLE 112
+#define ID_WARNING 113
+#define ID_TITLE 114

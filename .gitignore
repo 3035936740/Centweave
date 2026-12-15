@@ -1,6 +1,7 @@
 /bin/
 /build/
-/labs/
+/labs/*
+!/labs/pitch-check/
 /downloads/
 /resources/soundfonts/MuseScore_General.sf2
 /third_party/sources/
