@@ -3,11 +3,12 @@
 #include "core/NoteDuplicate.h"
 #include "core/PatternClone.h"
 #include "core/Paths.h"
-#include "core/PitchLinks.h"
+#include "core/PitchLinkSnap.h"
 #include "engine/AudioEngine.h"
 #include "instruments/sampler/SampleAsset.h"
 #include "project/ProjectIO.h"
 #include <iostream>
+#include <fstream>
 #include <nlohmann/json.hpp>
 
 using namespace cw;
@@ -27,6 +28,226 @@ void link(Pattern &p,std::string_view source,std::string_view target,std::uint64
 }
 void cents(Pattern &p,std::string_view source,std::string_view target,double amount) {
     setPitchLink(p,source,target,{{},amount},reference);
+}
+void snapOptions(const std::filesystem::path &output) {
+    for(auto text:{"100","100c","100cent","100cents","+100¢"})
+        require(parseLinkInput(text)==PitchLinkInterval{{},100.},"Cent unit parsing failed");
+    require(parseLinkInput("3")==PitchLinkInterval{{},3.} &&
+            parseLinkInput("23.46c")==PitchLinkInterval{{},23.46} &&
+            parseLinkInput("-23.46")==PitchLinkInterval{{},-23.46},"Implicit cents or decimal parsing failed");
+    for(auto text:{"","0/1","-2/3","1/-1","0/0","1/0","1.5/2","NaN","inf","Infinity","1e999",
+                   "1e9cent","1/2/3","18446744073709551616/1","--1","12Hz"})
+        require(!parseLinkInput(text),"Unsafe interval accepted");
+    const auto down=parseLinkInput("4/5").value();
+    require(directedLink(down,true)==down && directedLink(down,false)==parseLinkInput("5/4") &&
+            directedLink({{},-12.},false).cents==12.,"Direction applied twice");
+    const PitchLinkInterval product{{{5,4},{81,80}},-1.54};
+    require(directedLink(directedLink(product,true),false)==product,"Complex interval lost its factors");
+    require(parseLinkInput("9007199254740993/9007199254740992")->factors.front().numerator==9007199254740993ULL,
+            "Large integer ratio went through floating point");
+    auto past=[](double cents){return 440.*std::exp2(cents/1200.);};
+    auto cache=buildLinkSnap({});
+    for(auto text:{"81/80","64/63","225/224","126/125","128/125","9/4","27/8","19/11","3/1","2/1","1/2"}){
+        auto exact=parseLinkInput(text).value();
+        require(snapLink(cache,440.,pitchLinkedFrequency(440.,exact),nullptr,false).interval==exact,
+                "Missing exact compound ratio or comma");
+    }
+    LinkSnapSettings s;
+    s.only=true;
+    s.custom="5/4，4/5, 100cent,19/11,23.46c,10/8";
+    cache=buildLinkSnap(s);
+    require(cache.choices.size()==5 && snapLink(cache,440,352,nullptr,false).interval==down &&
+            snapLink(cache,440,past(25),nullptr,false).interval.cents==23.46,"Directed custom-only or deduplication failed");
+    std::filesystem::create_directories(output);
+    const auto file=output/"pitch-snap.json";
+    saveLinkSnap(file,s);
+    require(loadLinkSnap(file).settings==s,"Snap preset failed to round trip");
+    {
+        std::ofstream invalid(file);
+        invalid<<R"({"centweaveLinkSnap":99,"settings":{}})";
+    }
+    try{loadLinkSnap(file);throw std::runtime_error("Invalid preset version accepted");}
+    catch(const std::invalid_argument &){}
+    require(cache.settings==s,"Rejected preset changed active settings");
+    s.only=false;
+    require(buildLinkSnap(s).choices.size()>5,"Custom append dropped defaults");
+    s={};
+    s.ratios=false;s.subgroupEnabled=true;s.subgroup="2.5";s.minExponent="-2";s.maxExponent="2";s.height="5";
+    cache=buildLinkSnap(s);
+    require(snapLink(cache,440,550,nullptr,false).interval==parseLinkInput("5/4"),"Missing subgroup member");
+    for(auto &v:cache.choices) {
+        const auto r=v.interval.factors.front();
+        require(tenneyHeight(r)<=5 && r.numerator%3 && r.denominator%3 && r.numerator%8 && r.denominator%8,
+                "Prime basis, Monzo or complexity bound ignored");
+    }
+    s.subgroupEnabled=false;s.primeEnabled=true;s.prime="53";s.height="100";s.maxExponent="50";
+    try{buildLinkSnap(s);throw std::runtime_error("Unbounded generation accepted");}
+    catch(const std::invalid_argument &){}
+    s.primeEnabled=false;s.subgroupEnabled=true;s.subgroup="2.4";
+    try{buildLinkSnap(s);throw std::runtime_error("Composite subgroup basis accepted");}
+    catch(const std::invalid_argument &){}
+    s={};
+    s.ratios=false;s.cents=true;s.step="23.46c";s.distance="10";s.hysteresis="6";
+    cache=buildLinkSnap(s);
+    require(snapLink(cache,440,past(-48),nullptr,false).interval.cents==-46.92 &&
+            !snapLink(cache,440,past(11),nullptr,false).snapped,"Relative cent grid or radius failed");
+    s.step="0";
+    try{buildLinkSnap(s);throw std::runtime_error("Zero snap step accepted");}
+    catch(const std::invalid_argument &){}
+    s.step="23.46c";
+    s.distance="0";
+    cache=buildLinkSnap(s);
+    const PitchLinkInterval prior{{},0};
+    require(snapLink(cache,440,past(13),nullptr,false,&prior).interval.cents==0 &&
+            snapLink(cache,440,past(16),nullptr,false,&prior).interval.cents==23.46,"Switch hysteresis failed");
+    require(!snapLink(cache,440,past(23),nullptr,true).snapped,"Alt bypass failed");
+    s.off=true;
+    auto free=snapLink(buildLinkSnap(s),440,past(23),nullptr,false);
+    require(!free.snapped && std::abs(free.interval.cents-23.)<1e-8,"Off quantized the pitch");
+
+    s={};s.ratios=false;s.markers=true;
+    cache=buildLinkSnap(s);
+    auto missing=snapLink(cache,440,550,nullptr,false);
+    require(!missing.snapped && missing.missingMarker,"No marker was silently substituted");
+    Document doc;
+    doc.referenceHz=440.;
+    PatternPitchGrid grid;
+    grid.scale.rootCents=0.;
+    grid.edo=24;
+    LinkMarkerGrid edo(doc,grid);
+    require(std::abs(snapLink(cache,440,past(54),&edo,false).interval.cents-50.)<1e-8,"24-EDO marker missed");
+    grid.scale.mode="just";grid.scale.intervals={"5/4","3/1"};
+    LinkMarkerGrid tritave(doc,grid);
+    require(snapLink(cache,550,1321,&tritave,false).interval==parseLinkInput("12/5"),"Tritave lost exact ratio");
+    for(auto kind:{ScaleStructure::Aperiodic,ScaleStructure::Finite}){
+        grid.scale.structure=kind;grid.scale.pitchIds={1,2,3};
+        LinkMarkerGrid finite(doc,grid);
+        require(snapLink(cache,440,4000,&finite,false).interval==parseLinkInput("3/1"),
+                "Nonperiodic pitch set wrapped around");
+    }
+    s.ratios=true;s.cents=true;
+    require(snapLink(buildLinkSnap(s),440,880,&edo,false).interval==parseLinkInput("2/1"),
+            "Coincident marker, cents and ratio did not retain exact identity");
+}
+void generatedSpace(const std::filesystem::path &output) {
+    const auto has=[](const auto &items,TuningRatio r,unsigned sources,unsigned folded=0) {
+        return std::ranges::count_if(items,[&](const auto &c) {
+            return c.interval.factors.size()==1 && c.interval.factors.front()==r && c.interval.cents==0 &&
+                   (c.sources & sources)==sources && (c.foldedSources & folded)==folded;
+        })==1;
+    };
+    const auto invalid=[](const LinkSnapSettings &s) {
+        try{buildLinkSnap(s);throw std::runtime_error("Invalid generator settings accepted");}
+        catch(const std::invalid_argument &){}
+    };
+    LinkSnapSettings s;
+    s.ratios=false;
+    s.primeEnabled=true;
+    for(auto prime:{3,5,7,11,13,17,19,23}){
+        s.prime=std::to_string(prime);
+        const auto cache=buildLinkSnap(s);
+        require(has(cache.choices,{std::uint64_t(prime),1},LinkPrime),"Missing prime");
+        for(auto &item:cache.choices)
+            require(tuningRatioLimit(item.interval.factors.front())<=prime,"Prime outside the limit");
+    }
+    s.prime="8191";s.height="14";s.denominator="1";
+    require(has(buildLinkSnap(s).choices,{8191,1},LinkPrime),"High prime excluded by unnecessary search");
+    s.height="12";s.denominator.clear();
+    s.prime="9";invalid(s);
+    s.prime="5";s.minExponent="-1";s.maxExponent="+2";
+    require(buildLinkSnap(s).choices.size()==64,"Incomplete asymmetric 5-limit lattice");
+    s.minExponent="-12";s.maxExponent="12";
+    s.primeEnabled=false;s.oddEnabled=true;s.odd="5";s.reduction="octave";
+    auto cache=buildLinkSnap(s);
+    require(cache.choices.size()==7 && has(cache.choices,{6,5},LinkOdd),"Wrong 5-odd-limit diamond");
+    s.odd="9";cache=buildLinkSnap(s);
+    require(has(cache.choices,{9,8},LinkOdd) && has(cache.choices,{14,9},LinkOdd) &&
+            !has(cache.choices,{16,15},LinkOdd) && !has(cache.choices,{11,9},LinkOdd),"Odd parts were not tested");
+    s.odd="8";invalid(s);s.odd="9";
+    s.oddEnabled=false;s.subgroupEnabled=true;s.subgroup="2.3.7";s.reduction="none";
+    cache=buildLinkSnap(s);
+    require(has(cache.choices,{7,6},LinkSubgroup) && !has(cache.choices,{5,4},LinkSubgroup),"Noncontinuous basis ignored");
+    s.subgroupEnabled=false;s.powersEnabled=true;s.height="32";
+    cache=buildLinkSnap(s);
+    require(cache.choices.size()==25 && has(cache.choices,{531441,4096},LinkPowers) &&
+            has(cache.choices,{4096,531441},LinkPowers) && has(cache.choices,{1,1},LinkPowers),"Missing fifth powers");
+    s.generators={{"3/2","-2","+2","2"},{"5/4","0","2","1"},{"7/6","-1","1","2"}};
+    cache=buildLinkSnap(s);
+    require(cache.choices.size()==18 && has(cache.choices,{105,32},LinkPowers) &&
+            !has(cache.choices,{3,2},LinkPowers),"Independent axis ranges/strides lost");
+    require(linkMonzoText({3,2})=="[-1 1>" && linkMonzoText({5,4})=="[-2 0 1>","Incorrect preview monzo");
+    const auto file=output/"generators.json";
+    saveLinkSnap(file,s);
+    require(loadLinkSnap(file).settings==s,"Power axes changed on disk");
+    s.generators.front().step="0";invalid(s);
+    s.generators={{"3/2","-128","128","1"},{"5/4","-128","128","1"}};
+    invalid(s);
+    s.generators={{"3/2","-2","2","1"}};
+    s.minExponent="-1";s.maxExponent="1";
+    require(buildLinkSnap(s).choices.size()==3,"Monzo bounds did not filter power products");
+    s.minExponent="-12";s.maxExponent="12";
+    s.generators={{"3/2","100","100","1"},{"2/3","100","100","1"}};
+    require(has(buildLinkSnap(s).choices,{1,1},LinkPowers),"Intermediate power overflow before cancellation");
+    s.generators={{"3/2","-3","3","1"}};
+    s.numerator="4";s.denominator="4";
+    require(buildLinkSnap(s).choices.size()==3,"Numerator/denominator bounds ignored");
+    s.numerator.clear();s.denominator.clear();s.height="4";
+    require(buildLinkSnap(s).choices.size()==3,"Tenney height ignored");
+    s.height="32";s.range="700c";
+    require(buildLinkSnap(s).choices.size()==1,"Interval range ignored");
+    s.range.clear();s.reduction="octave";
+    cache=buildLinkSnap(s);
+    require(has(cache.choices,{9,8},LinkPowers,LinkPowers) && !has(cache.choices,{9,4},LinkPowers),
+            "Octave folding lost the exact power");
+    s.keepOriginal=true;
+    require(has(buildLinkSnap(s).choices,{9,4},LinkPowers),"Original compound ratio missing");
+    s.keepOriginal=false;s.reduction="period";
+    cache=buildLinkSnap(s);
+    TuningScale scale;
+    scale.equalPeriod="3/1";
+    selectLinkPeriod(cache,scale);
+    require(has(cache.choices,{9,4},LinkPowers) && has(cache.choices,{2,1},LinkPowers,LinkPowers) &&
+            snapLink(cache,440.,990.,nullptr,false).interval==parseLinkInput("9/4"),"Current period treated as octave");
+    scale.equalPeriod="700.0";
+    selectLinkPeriod(cache,scale);
+    require(std::ranges::any_of(cache.choices,[](auto &c){return c.interval.cents==-700 && c.cents<2.;}),
+            "Cent period lost the exact source ratio and offset");
+    scale.structure=ScaleStructure::Finite;
+    selectLinkPeriod(cache,scale);
+    require(cache.missingPeriod && cache.choices.empty(),"Invented a period for a finite grid");
+    s.reduction="none";s.primeEnabled=s.oddEnabled=s.subgroupEnabled=s.ratios=true;
+    s.custom="6/4, 3/2";s.cents=s.markers=true;s.step="50";
+    cache=buildLinkSnap(s);
+    constexpr unsigned all=LinkPrime|LinkOdd|LinkSubgroup|LinkPowers|LinkPreset|LinkCustom;
+    require(has(cache.choices,{3,2},all),"Exact deduplication lost origins");
+    Document doc;
+    PatternPitchGrid grid;grid.scale.rootCents=0;
+    LinkMarkerGrid marker(doc,grid);
+    auto preview=linkPreview(cache,440.,&marker);
+    require(has(preview,{2,1},LinkCentGrid|LinkScaleMarker|LinkPreset|LinkPrime),"Grid provenance missing in preview");
+    require((snapLink(cache,440.,880.,&marker,false).sources & (LinkCentGrid|LinkScaleMarker|LinkPreset))==
+            (LinkCentGrid|LinkScaleMarker|LinkPreset),"Grid provenance missing on drop");
+    require(std::ranges::count_if(preview,[](const auto &v){return std::abs(v.cents-100.)<1e-8;})==1,
+            "An EDO row and a coincident cent step should share one preview entry");
+    LinkSnapSettings history;
+    history.recentEnabled=true;
+    history.ratios=false;
+    const auto recentCache=buildLinkSnap(history);
+    const std::array<LinkCandidate,1> recent{{{1200.*std::log2(7./5.),*parseLinkInput("7/5"),LinkRecent}}};
+    require(has(linkPreview(recentCache,440.,nullptr,recent),{7,5},LinkRecent) &&
+            snapLink(recentCache,440.,600.,nullptr,false,nullptr,recent).interval==parseLinkInput("7/5"),
+            "Recent source preview and snap did not agree");
+    s.only=true;s.custom="1/1, 9007199254740993/9007199254740992";
+    require(buildLinkSnap(s).choices.size()==2,"Close but unequal rationals were merged");
+    {
+        std::ofstream legacy(file);
+        legacy<<R"({"centweaveLinkSnap":1,"settings":{"prompt":true,"off":false,"ratios":true,"cents":false,)"
+              <<R"("markers":false,"only":false,"generate":true,"custom":"","step":"50","distance":"0",)"
+              <<R"("hysteresis":"0","prime":"5","subgroup":"2.5","exponent":"3","height":"12"}})";
+    }
+    auto migrated=loadLinkSnap(file);
+    require(!migrated.settings.ratios && migrated.settings.subgroupEnabled && migrated.settings.minExponent=="-3" &&
+            has(migrated.choices,{5,4},LinkSubgroup) && !has(migrated.choices,{3,2},LinkSubgroup),"v1 snap migration failed");
 }
 void ratioSnapping() {
     require(parsePitchLinkRatio("2/3",false)==TuningRatio{2,3} &&
@@ -280,7 +501,8 @@ void closure() {
         link(p,"a","e",5,1);
         throw std::runtime_error("Syntonic comma conflict was accepted");
     } catch(const std::invalid_argument &error) {
-        require(std::string_view(error.what()).find("21.506")!=std::string_view::npos,
+        require(std::string_view(error.what()).find("21.506")!=std::string_view::npos &&
+                std::string_view(error.what()).find("81/80")!=std::string_view::npos,
                 "Conflict did not report the cent difference");
     }
     require(p==original,"Rejected path changed the sequence");
@@ -365,6 +587,11 @@ void projectAndPlayback(const std::filesystem::path &output,const std::filesyste
     saveProject(saved,path);
     const auto reopened=loadProject(path);
     require(reopened==saved,"Project round trip changed pitch links");
+    auto complex=saved;
+    const PitchLinkInterval mixed{{{5,4},{6,5},{9007199254740993ULL,9007199254740992ULL}},-1.54};
+    setPitchLink(complex.patterns.front(),"a","b",mixed,reference);
+    saveProject(complex,output/"mixed-link.cwv");
+    require(loadProject(output/"mixed-link.cwv")==complex,"Mixed link lost exact factors or signed cents on disk");
     const auto playback=compilePlayback(reopened,48000.);
     std::vector<double> frequencies;
     for(const auto &event:playback.events)if(event.on && !event.pitch)frequencies.push_back(event.hz);
@@ -402,6 +629,8 @@ void projectAndPlayback(const std::filesystem::path &output,const std::filesyste
 int main(int argc,char **argv) {
     try {
         require(argc==3,"Expected test output directory and calibrated SoundFont");
+        snapOptions(argv[1]);
+        generatedSpace(argv[1]);
         ratioSnapping();
         intervalLabelModes();
         ratiosAndCents();

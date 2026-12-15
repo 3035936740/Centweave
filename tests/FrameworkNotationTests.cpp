@@ -93,10 +93,45 @@ void checkScalePeriods() {
     require(std::ranges::any_of(grid,[&](double hz){return close(hz,seventh);}) &&
             close(tuningSnap(seventh*1.001,doc),seventh),"Roll and snapping disagree at the period seam");
     KeyboardRows rows(doc,built,{},KeyboardLayout{},PitchNotation::Automatic,false);
-    require(rows.resolved()==PitchNotation::Reference && rows.row(7).period==1 && rows.row(7).degree==0 &&
-            close(rows.row(7).frequency,seventh) && rows.row(7).name==describePitch(seventh,doc.referenceHz,false).name &&
-            !frameworkAppearanceGrid(built),
-            "Reference spelling changed the non-octave grid or its actual pitch");
+    require(rows.resolved()==PitchNotation::Degree && rows.row(7).period==1 && rows.row(7).degree==0 &&
+            close(rows.row(7).frequency,seventh) && rows.row(7).name=="0@1" && !frameworkAppearanceGrid(built),
+            "Degree fallback changed the non-octave grid or its actual pitch");
+    for(const auto &[count,token]:{std::pair{12,"3/1"},std::pair{17,"11/9"},std::pair{73,"2/1"}}) {
+        const PatternPitchGrid grid{withScalePeriod(TuningScale{},token),count};
+        for(auto mode:{PitchNotation::Automatic,PitchNotation::TwelveTone}) {
+            KeyboardRows keys(doc,grid,{},KeyboardLayout{},mode,false);
+            KeyboardRows reference(doc,grid,{},KeyboardLayout{},PitchNotation::Reference,false);
+            require(keys.resolved()==PitchNotation::Degree && !keys.warning() &&
+                    keys.row(-1).name==std::to_string(count-1)+"@-1" && keys.row(count).name=="0@1" &&
+                    keys.label(keys.row(1).frequency)=="1@0" && keys.row(1).frequency==reference.row(1).frequency &&
+                    reference.row(1).name==describePitch(keys.row(1).frequency,doc.referenceHz,false).name,
+                    "Unknown equal divisions need degree labels without changing explicit reference notation");
+        }
+    }
+    // Explicit periods must not inherit the tolerance used for rounded Scala degrees.
+    for(auto token:{"1199.9995 cents","1200.0005 cents"}) {
+        const auto scale=withScalePeriod(TuningScale{},token);
+        for(int n=5;n<=72;++n) {
+            const PatternPitchGrid pitch{scale,n};
+            KeyboardRows imported(doc,{parseScala(serializeScala(scale,n)),n},{},{},PitchNotation::Automatic,false);
+            require(imported.resolved()==PitchNotation::Degree && !imported.compatibleReferenceEdo(),
+                    "Scala round trip lost the explicit period near 1200 cents");
+            for(auto mode:{PitchNotation::Automatic,PitchNotation::TwelveTone,PitchNotation::Kud,
+                           PitchNotation::Frequency,PitchNotation::Degree,PitchNotation::Reference}) {
+                KeyboardRows keys(doc,pitch,{},KeyboardLayout{},mode,false,60,nullptr,{},n);
+                const bool explicitLabel=mode==PitchNotation::Reference || mode==PitchNotation::Frequency;
+                require(!keys.automaticKeyboardEdo() && !keys.compatibleReferenceEdo() && !keys.activeReferenceEdo() &&
+                        keys.resolved()==(explicitLabel?mode:PitchNotation::Degree) &&
+                        bool(keys.warning())==(mode==PitchNotation::Kud) && keys.row(1).face==KeyFace::White &&
+                        (explicitLabel || keys.row(-1).name==std::to_string(n-1)+"@-1") &&
+                        close(hzToCents(keys.row(n).frequency,keys.row(0).frequency),scalePeriod(scale).cents),
+                        "A custom period close to an octave acquired EDO notation or changed frequency");
+            }
+        }
+    }
+    const PatternPitchGrid rounded{{"scala","rounded",{"240.0001","479.9999","720.0","960.0","2/1"}},5};
+    require(KeyboardRows(doc,rounded,{},{},PitchNotation::Automatic,false).automaticKeyboardEdo()==5,
+            "Rounding an interior Scala degree should not disable an octave keyboard");
     const auto &catalog=workshopPresets();
     const auto pelog=std::ranges::find(catalog,"Pelog",&WorkshopPreset::title);
     require(pelog!=catalog.end(),"Missing Pelog preset");
@@ -279,17 +314,105 @@ void checkKeyboardRows() {
     using namespace cw;
     Document doc;
     KeyboardLayout layout;
-    for(int n:{12,13,14,17,19,22,24,31,53,72,118}) {
+    // The natural keyboard's staff names are independent of the patent val.
+    const auto checkStaff=[&](int edo,std::string_view sharps,std::string_view flats,int blackCount) {
+        for(bool preferFlats:{false,true}) {
+            auto paired=layout;
+            paired.bothNames=true;
+            const PatternPitchGrid grid{TuningScale{},edo};
+            KeyboardRows rows(doc,grid,{},layout,PitchNotation::Automatic,preferFlats);
+            KeyboardRows both(doc,grid,{},paired,PitchNotation::TwelveTone,preferFlats);
+            std::string names;
+            int black=0;
+            for(int i=0;i<edo;++i) {
+                const auto &key=rows.row(i);
+                const auto &other=both.row(i);
+                if(i)names+=' ';
+                names+=key.name;
+                const bool accidental=key.name.find("♯")!=key.name.npos || key.name.find("♭")!=key.name.npos;
+                black+=accidental;
+                require(key.face==(accidental?KeyFace::Black:KeyFace::White) && other.face==key.face &&
+                        key.width==layout.layers[int(key.face)].width && !key.spelling.arrows,
+                        "Staff keyboard faces must follow the written naturals");
+                require(other.aliases.size()==(accidental?2u:1u) && other.aliases.front()==key.name &&
+                        other.name==(accidental?key.name+" / "+other.aliases.back():key.name),
+                        "Staff keyboard primary and alternate spellings disagree");
+                const auto expected=standardHz(60)*std::exp2(double(i)/edo);
+                require(std::abs(hzToCents(key.frequency,expected))<1e-6 && rows.at(expected).index==i &&
+                        rows.label(expected)==key.name && rows.label(expected*std::exp2(3./1200.))==key.name+" +3.00 cent",
+                        "A staff spelling changed the original EDO pitch or cent offset");
+            }
+            require(names==(preferFlats?flats:sharps) && black==blackCount &&
+                    rows.row(-edo).name=="C3" && rows.row(edo).name=="C5",
+                    "Staff keyboard sequence differs from its reference");
+            ScaleAppearance manual;
+            manual.wart=edo==13?"13b":std::to_string(edo);
+            KeyboardRows explicitVal(doc,grid,manual,layout,PitchNotation::Automatic,preferFlats);
+            KeyboardRows kud(doc,grid,{},layout,PitchNotation::Kud,preferFlats);
+            for(int i=0;i<edo;++i)require(explicitVal.row(i).name==kud.row(i).name,
+                                         "A conventional layout overrode an explicit fifth mapping");
+        }
+    };
+    checkStaff(6,"C4 D4 E4 F♯4 G♯4 A♯4","C4 D4 E4 G♭4 A♭4 B♭4",3);
+    checkStaff(10,"C4 C♯4 D4 E4 E♯4 F4 G4 A4 A♯4 B4","C4 D♭4 D4 E4 F♭4 F4 G4 A4 B♭4 B4",3);
+    checkStaff(11,"C4 C♯4 D4 D♯4 E4 F4 F♯4 G4 A4 A♯4 B4","C4 D♭4 D4 E♭4 E4 F4 G♭4 G4 A4 B♭4 B4",4);
+    checkStaff(13,"C4 C♯4 D4 D♯4 E4 E♯4 F4 F♯4 G4 A4 A♯4 B4 B♯4",
+                  "C4 D♭4 D4 E♭4 E4 F♭4 F4 G♭4 G4 A4 B♭4 B4 C♭5",6);
+    {
+        KeyboardRows flat(doc,{TuningScale{},13},{},layout,PitchNotation::Automatic,true);
+        require(flat.row(-1).name=="C♭4" && flat.row(-1).spelling.period==4 &&
+                flat.row(-1).aliases.back()=="B♯3","Archaeotonic enharmonics must straddle the octave");
+        KeyboardRows subset(doc,{TuningScale{},8},{},layout,PitchNotation::Automatic,false);
+        KeyboardRows quarter(doc,{TuningScale{},24},{},layout,PitchNotation::Automatic,false);
+        for(int i=-8;i<=8;++i) {
+            const auto &key=subset.row(i);
+            const auto &source=quarter.row(i*3);
+            require(key.name==source.name && key.aliases==source.aliases &&
+                    std::abs(hzToCents(key.frequency,source.frequency))<1e-6,"8 EDO must follow every third 24-EDO spelling");
+        }
+    }
+    for(int n:{9,16,18,23}) {
+        const PatternPitchGrid grid{TuningScale{},n};
+        const int sharp=n==18?2:1;
+        KeyboardRows melodic(doc,grid,{},layout,PitchNotation::Automatic,false);
+        KeyboardRows flat(doc,grid,{},layout,PitchNotation::Automatic,true);
+        KeyboardRows harmonic(doc,grid,{},layout,PitchNotation::Kud,false);
+        require(melodic.sharpSteps()==sharp && harmonic.sharpSteps()==-sharp,
+                "Antidiatonic melodic and harmonic sharp directions");
+        const int e=n==9?2:n==23?6:4;
+        require(melodic.row(e+sharp).name=="E♯4" && flat.row(n-sharp).name=="C♭5",
+                "Melodic sharps must raise and flats must lower");
+        if(n==18)require(melodic.row(e+1).name=="E^4" && flat.row(n-1).name=="Cv5","18 EDO arrow steps");
+        if(n==23)require(melodic.row(e+2).name=="Ex4" && flat.row(e+2).name=="F♭♭4","23 EDO double accidentals");
+        for(int i=-n;i<=n;++i)require(melodic.row(i).frequency==harmonic.row(i).frequency &&
+            melodic.row(i).face==flat.row(i).face && melodic.row(i).face==harmonic.row(i).face,
+            "Changing antidiatonic spelling must leave pitches and key faces intact");
+    }
+    {
+        TuningScale shifted;
+        shifted.rootCents=-800.;
+        KeyboardRows whole(doc,{shifted,6},{},layout,PitchNotation::Automatic,false);
+        require(whole.row(-1).name=="B3" && whole.row(0).name=="C♯4" && whole.row(2).name=="F4" &&
+                whole.row(5).name=="B4" && whole.row(6).name=="C♯5","Wrong whole-tone transposition");
+        shifted.rootCents=-700.;
+        KeyboardRows mosh(doc,{shifted,10},{},layout,PitchNotation::Automatic,false);
+        KeyboardRows smitonic(doc,{shifted,11},{},layout,PitchNotation::Automatic,false);
+        require(mosh.row(0).name=="D4" && mosh.row(2).name=="E♯4" && mosh.row(8).name=="C5" &&
+                smitonic.row(0).name=="D4" && smitonic.row(6).name=="A4" && smitonic.row(9).name=="C5",
+                "D-rooted mosh and Smitonic spellings must cross C at the correct step");
+    }
+    for(int n:{6,10,11,12,13,14,17,19,22,24,31,53,72,118}) {
         PatternPitchGrid grid{TuningScale{},n};
         KeyboardRows rows(doc,grid,{},layout,PitchNotation::Automatic,false);
-        require(rows.count()==n && rows.resolved()==(n<=72?PitchNotation::Kud:PitchNotation::Reference),
+        require(rows.count()==n && rows.resolved()==(n<=72?PitchNotation::Kud:PitchNotation::Degree),
                 "EDO notation capability");
         for(int i=-n;i<=2*n;++i) {
             const auto &r=rows.row(i);
             require(rows.at(r.frequency).index==i && r.lower<r.frequency && r.frequency<r.upper &&
                     std::abs(hzToCents(rows.row(i+1).lower,r.upper))<1e-7,"EDO row seam");
         }
-        if(n==13)require(rows.sharpSteps()==-3,"13b sharpness");
+        if(n==13)require(rows.sharpSteps()==1 && KeyboardRows(doc,grid,{},layout,PitchNotation::Kud,false).sharpSteps()==-3,
+                         "Archaeotonic and explicit 13b sharpness");
         if(n==14)require(rows.sharpSteps()==0,"14edo collapsed sharp");
         if(n==19)require(rows.sharpSteps()==1,"19edo sharpness");
         if(n==17) {
@@ -907,16 +1030,29 @@ int main() try {
     KeyboardLayout parallel;
     parallel.bothNames=true;
     const Document keyboardDocument;
+    const auto oldLayout=keyboardLayoutData(parallel);
+    require(!oldLayout.contains("fifthChain") && !parseKeyboardLayoutData(oldLayout).fifthChain,
+            "Legacy keyboard layouts must default to melodic spelling");
+    auto fifthLayout=parallel;
+    fifthLayout.fifthChain=true;
+    require(parseKeyboardLayoutData(keyboardLayoutData(fifthLayout))==fifthLayout,"Fifth spelling layout round trip");
     for(int edo=5;edo<=72;++edo) {
+        const KeyboardRows automatic(keyboardDocument,{equal,edo},{},parallel,PitchNotation::Automatic,false);
+        require(automatic.automaticKeyboardEdo()==edo && automatic.resolved()==PitchNotation::Kud,
+                "A supported octave division lost its automatic keyboard or spelling");
         const int fifth=parseWart(std::to_string(edo)+(edo==13 || edo==18?"b":""))->fifth();
         const int sharp=7*fifth-4*edo;
         for(bool flats:{false,true})for(int root=60;root<72;++root) {
             auto scale=equal;
             scale.rootCents=(root-69)*100.;
             KeyboardRows rows(keyboardDocument,{scale,edo},{},parallel,PitchNotation::Kud,flats,root);
+            KeyboardRows selected(keyboardDocument,{scale,edo},{},fifthLayout,PitchNotation::Automatic,flats,root);
             const int offset=readStep(std::string(pitchClassName(root,flats))+"4",edo,fifth);
             for(int i=-1;i<=edo;++i) {
                 const auto &row=rows.row(i);
+                const auto &key=selected.row(i);
+                require(row.name==key.name && row.aliases==key.aliases && row.frequency==key.frequency && row.face==key.face,
+                        "Fifth-chain switch must follow the explicit spelling at every tonic");
                 require(std::abs(sharp)!=1 || !row.spelling.arrows,"One-step accidentals should not need arrows");
                 require(sharp || !row.spelling.alteration,"Zero-step accidentals must not appear");
                 require(!row.aliases.empty() && row.aliases.front()==row.spelling.name,"Missing primary spelling");
@@ -939,6 +1075,30 @@ int main() try {
         require(twentySix.row(1).spelling.name=="C♯4" && twentySix.row(3).spelling.name=="D♭4" &&
                 twentySix.row(2).name==(flats?"D♭♭4 / Cx4":"Cx4 / D♭♭4"),
                 "26-EDO must prefer single accidentals and use both double accidentals at the midpoint");
+        // At equidistant naturals keep the opposite multi-arrow name, including across C.
+        for(int edo:{20,28,30,48,53,58,63,68,72}) {
+            auto keys=paired(edo);
+            const int half=edo==30 || edo==72?3:2;
+            const auto up=std::string(half,'^'),down=std::string(half,'v');
+            const auto last=edo==20 || edo==30?"A":"B";
+            require(keys.row(edo-half).name=="C"+down+"5 / "+last+up+"4" &&
+                    keys.row(-half).name=="C"+down+"4 / "+last+up+"3",
+                    "Missing multi-arrow enharmonic across the octave");
+            if(edo>=48)require(keys.row(edo-parseWart(std::to_string(edo))->fifth()-half).name==
+                              "E"+up+"4 / F"+down+"4","Missing E/F midpoint");
+            else {
+                const std::string_view naturals=edo==28?"CDEFGAB":"CDEGA";
+                for(int i=0;i+1<int(naturals.size());++i)
+                    require(keys.row((2*i+1)*half).name==naturals[i]+up+"4 / "+naturals[i+1]+down+"4",
+                            "Missing midpoint between adjacent natural keys");
+            }
+        }
+        for(int edo:{55,62,69})
+            require(paired(edo).row(2).name=="C^^4 / C♯vv4","Missing midpoint between a natural and a sharp");
+        auto fiftyTwo=paired(52);
+        require(fiftyTwo.sharpSteps()==2 && fiftyTwo.row(1).spelling.name=="C^4" &&
+                fiftyTwo.row(2).spelling.name=="C♯4" && fiftyTwo.row(30).spelling.name=="G4",
+                "52 EDO uses the 30-step fifth and a one-step arrow for the other cycle");
         auto twentyFour=paired(24);
         require(twentyFour.row(1).name=="C^4 / D♭v4" && twentyFour.row(3).name=="Dv4 / C♯^4" &&
                 twentyFour.row(9).name=="E^4 / Fv4","24-EDO must retain equivalent one-arrow spellings");
@@ -958,6 +1118,17 @@ int main() try {
     wartMarker.scaleGrid->scale.rootCents=rootMarker.scaleGrid->scale.rootCents;
     wartMarker.appearance.frameworkDegrees=true;
     wartMarker.appearance.wart="13b";
+    {
+        auto keyed=wartDocument;
+        auto &marker=keyed.markers.front();
+        marker.keyboardMode=MarkerKeyboardMode::Custom;
+        marker.keyboardLayout=fifthLayout;
+        auto data=projectData(keyed,true);
+        require(parseProjectData(data).markers==keyed.markers,"Fifth-chain marker keyboard was not saved");
+        data.at("markers").front().at("keyboardLayout").erase("fifthChain");
+        require(!parseProjectData(data).markers.front().keyboardLayout.value().fifthChain,
+                "A legacy marker keyboard was not restored with melodic defaults");
+    }
     require(parseProjectData(projectData(wartDocument,true)).markers==wartDocument.markers,
             "The marker's wart did not survive project restore");
     wartMarker.appearance.wart.clear();

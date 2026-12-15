@@ -250,6 +250,10 @@ source bin instantaneous frequency while preserving prediction magnitude. The
 reset/floor differential reference shares this correction and is not unmodified
 upstream. This correction increases processing cost when transposing.
 
+## Centweave Accidentals Regular
+
+[Bravura 1.482](https://github.com/steinbergmedia/bravura/tree/37b194378b710cc40e406ab6c4b07608bb9548ae) is copyright © 2026 Steinberg Media Technologies GmbH, with Reserved Font Name "Bravura". Centweave Accidentals Regular contains nine of its glyphs, converted to TrueType outlines and resized for inline text by `tools/build_accidentals.py`. The renamed font remains under the [SIL Open Font License 1.1](LICENSES/Bravura-OFL.txt). Centweave application code remains under MIT.
+
 ## Centweave Sans JP Regular
 
 The optional Japanese language pack uses Centweave Sans JP Regular, a static 400-weight instance of Noto Sans JP. The modified font uses a new family name and remains under the SIL Open Font License 1.1. The upstream copyright and license are included in [NotoSansJP-OFL.txt](LICENSES/NotoSansJP-OFL.txt).

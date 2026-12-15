@@ -9,13 +9,18 @@ using namespace cw::gui;
 int main(int argc,char **argv){try{
     if(argc!=2)throw std::runtime_error("Font path required");
     Font font;font.load(argv[1]);ParallelRenderer parallel(4,0);
+    if(!font.hasPitchSymbols())throw std::runtime_error("Missing music font");
+    for(auto cp:{0xe260,0xe261,0xe262,0xe263,0xe264,0xe265,0xe266,0xee60,0xee61}) {
+        const auto &symbol=font.glyph(cp,13);
+        if(!symbol.w || !symbol.h || !(symbol.advance>0))throw std::runtime_error("Empty accidental");
+    }
     unsigned cases=0;
     for(int size:{8,13,27,64})for(float phase:{0.f,.25f,.5f,.75f})
     for(float width:{0.f,1.25f,8.f,29.5f})for(float scale:{.5f,1.f,1.5f,2.f})for(int opacity:{91,255}){
         DrawList list;
         list.pushClip({5.25f,0,width,82});
         list.text(font,-18+phase,2,"j\xc3\x81\xcc\x81 C#4 +32 cents Db5 -49.99 cent 431.000 Hz \xe9\x9f\xb3\xe7\xbb\x87",rgba(195,227,152,opacity),size);
-        list.text(font,8+phase,37,"jjf \xe4\xb8\xad\xe6\x96\x87 ABCDEFGHIJKLMNOPQRSTUVWXYZ",rgba(203,141,252,opacity),size,31.5f);
+        list.text(font,8+phase,37,"jjf \x43\xee\xb9\xa1\xee\x89\xa2\x34\x20\x44\xee\xb9\xa0\xee\x89\xa4\x35 \xe4\xb8\xad\xe6\x96\x87 ABCDEFGHIJKLMNOPQRSTUVWXYZ",rgba(203,141,252,opacity),size,31.5f);
         list.popClip();
         Surface reference,actual;reference.resize(int(110*scale),int(85*scale));actual.resize(reference.width,reference.height);
         Renderer oracle(reference,false);oracle.clear(rgba(29,47,67));oracle.render(list,scale);

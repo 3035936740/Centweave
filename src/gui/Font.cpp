@@ -27,9 +27,11 @@ struct Font::Impl {
         int ascent = 0, descent = 0, minimumX = 0;
         float scale(int size) const {return stbtt_ScaleForMappingEmToPixels(&info, float(size));}
     };
-    std::unique_ptr<Face> base, preferred;
+    std::unique_ptr<Face> base, preferred, pitchSymbols;
     const Face *metrics() const {return preferred ? preferred.get() : base.get();}
     const Face &forCodepoint(std::uint32_t cp, int &index) const {
+        if (pitchSymbols && ((cp>=0xe260 && cp<=0xe266) || cp==0xee60 || cp==0xee61) &&
+            (index=stbtt_FindGlyphIndex(&pitchSymbols->info,int(cp))))return *pitchSymbols;
         if (preferred && (index = stbtt_FindGlyphIndex(&preferred->info, int(cp)))) return *preferred;
         index = stbtt_FindGlyphIndex(&base->info, int(cp));
         return *base;
@@ -91,7 +93,22 @@ std::unique_ptr<Font::Impl::Face> Font::Impl::loadFace(const std::filesystem::pa
 }
 void Font::load(const std::filesystem::path &path) {
     if(impl_->rasterPins)throw std::runtime_error("Cannot replace font during raster pass");
-    impl_->base = Impl::loadFace(path, 0);
+    auto base=Impl::loadFace(path,0);
+    std::unique_ptr<Impl::Face> symbols;
+    // An older installation may have just the text font. Keep its ordinary note spelling.
+    const auto symbolPath=path.parent_path()/"CentweaveAccidentals-Regular.ttf";
+    std::error_code ec;
+    if(std::filesystem::is_regular_file(symbolPath,ec)) {
+        try {
+            symbols=Impl::loadFace(symbolPath,0);
+            for(int cp:{0xe260,0xe261,0xe262,0xe263,0xe264,0xe265,0xe266,0xee60,0xee61})
+                if(!stbtt_FindGlyphIndex(&symbols->info,cp)){symbols.reset();break;}
+        } catch(const std::runtime_error &) {
+            // Optional face. Do not prevent startup if the resource is damaged.
+        }
+    }
+    impl_->base=std::move(base);
+    impl_->pitchSymbols=std::move(symbols);
     impl_->preferred.reset();
     impl_->clearCache();
 }
@@ -102,6 +119,7 @@ void Font::setPreferredFace(const std::filesystem::path &path, int face) {
     impl_->clearCache();
 }
 bool Font::loaded() const {return bool(impl_->base);}
+bool Font::hasPitchSymbols() const {return bool(impl_->pitchSymbols);}
 std::string_view Font::sourcePath() const {return impl_->base ? std::string_view(impl_->base->path) : std::string_view{};}
 std::string_view Font::preferredPath() const {return impl_->preferred ? std::string_view(impl_->preferred->path) : std::string_view{};}
 int Font::preferredFaceIndex() const {return impl_->preferred ? impl_->preferred->index : 0;}
@@ -184,7 +202,8 @@ int Font::minimumRasterBearing(int size) const {
     const auto bearing = [size](const Impl::Face *face) {
         return face ? int(std::floor(face->minimumX * face->scale(size))) : 0;
     };
-    return std::min(bearing(impl_->base.get()), bearing(impl_->preferred.get()));
+    return std::min(bearing(impl_->pitchSymbols.get()),
+                    std::min(bearing(impl_->base.get()),bearing(impl_->preferred.get())));
 }
 std::size_t Font::fit(std::string_view s, int size, float width) {
     float pen = 0;

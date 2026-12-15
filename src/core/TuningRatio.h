@@ -29,6 +29,9 @@ inline std::optional<TuningRatio> parseTuningRatio(std::string_view token) {
     return TuningRatio{n/gcd,d/gcd};
 }
 
+inline double tenneyHeight(TuningRatio reduced) {
+    return std::log2(double(reduced.numerator))+std::log2(double(reduced.denominator));
+}
 inline constexpr int maxRatioPresetPrime=8191;
 inline std::optional<TuningRatio> parseTuningPeriod(std::string_view token) {
     if (token.starts_with("1200.") && token.find_first_not_of('0',5)==token.npos) return TuningRatio{2,1};

@@ -51,7 +51,9 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::AdditivePresetOpen: return {false, false, {".cwa"}, {}};
     case FileDialogKind::AdditivePresetSave: return {true, false, {".cwa"}, ".cwa"};
     case FileDialogKind::CustomScaleOpen: return {false, false, {".cws"}, {}};
+    case FileDialogKind::LinkSnapOpen:
     case FileDialogKind::KeyboardLayoutOpen: return {false,false,{".json"},{}};
+    case FileDialogKind::LinkSnapSave:
     case FileDialogKind::KeyboardLayoutSave: return {true,false,{".json"},".json"};
     case FileDialogKind::ExtensionPresetOpen: return {false,false,{".json"},{}};
     case FileDialogKind::ExtensionPresetSave: return {true,false,{".json"},".json"};
@@ -114,6 +116,8 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::AdditivePresetOpen: return "Import additive preset";
     case FileDialogKind::AdditivePresetSave: return "Export additive preset";
     case FileDialogKind::CustomScaleOpen: return "Load custom scale...";
+    case FileDialogKind::LinkSnapOpen: return "Import snap preset...";
+    case FileDialogKind::LinkSnapSave: return "Export snap preset...";
     case FileDialogKind::KeyboardLayoutOpen: return "Load keyboard layout...";
     case FileDialogKind::KeyboardLayoutSave: return "Save keyboard layout...";
     case FileDialogKind::ExtensionPresetOpen: return "Import";
@@ -159,6 +163,8 @@ static std::filesystem::path directoryHistory(const std::filesystem::path &user,
     switch (kind) {
     case FileDialogKind::ProjectOpen: return user / "last-project-open-directory";
     case FileDialogKind::OpenScoreMidi: return user / "last-midi-open-directory";
+    case FileDialogKind::LinkSnapOpen:
+    case FileDialogKind::LinkSnapSave: return user / "file-dialog-history" / "link-snap";
     case FileDialogKind::KeyboardLayoutSave:
     case FileDialogKind::KeyboardLayoutOpen: return user / "file-dialog-history" / "roll-keyboard";
     case FileDialogKind::AudioFile: return user / "file-dialog-history" / "audio-file";
@@ -272,6 +278,7 @@ void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::fi
         fileName_.clear();
         if(kind == FileDialogKind::ProjectSave && !projectPath_.empty())fileName_ = pathToUtf8(pathFromUtf8(projectPath_).filename());
         if(kind == FileDialogKind::ScaleAppearanceSave)fileName_ = "scale-appearance.json";
+        if(kind == FileDialogKind::LinkSnapSave)fileName_ = "pitch-link-snap.json";
         if(kind == FileDialogKind::KeyboardLayoutSave)fileName_ = "keyboard-layout.json";
         fileSelection_ = -1;
         fileScroll_ = 0;

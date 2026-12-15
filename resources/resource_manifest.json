@@ -272,6 +272,25 @@
       "generator": "tools/build_factory_themes.py",
       "sha256": "fc3fa15cbb63c0a67f2da39f46d4fca248fddd4b425eac0e515a36f7d9b4bf26",
       "size": 573441
+    },
+    {
+      "name": "Centweave Accidentals Regular (Bravura 1.482 subset)",
+      "file": "fonts/CentweaveAccidentals-Regular.ttf",
+      "format": "TTF",
+      "role": "Inline pitch accidentals",
+      "license": "OFL-1.1",
+      "licenseEvidence": [
+        "../LICENSES/Bravura-OFL.txt"
+      ],
+      "source": "https://github.com/steinbergmedia/bravura/tree/37b194378b710cc40e406ab6c4b07608bb9548ae",
+      "commit": "37b194378b710cc40e406ab6c4b07608bb9548ae",
+      "downloadUrl": "https://raw.githubusercontent.com/steinbergmedia/bravura/37b194378b710cc40e406ab6c4b07608bb9548ae/redist/otf/Bravura.otf",
+      "sourceSha256": "cdf0f893ee1fdb64b7f6713d71ee0dcfc349c0ac01429a8e451b01a9e79f5f3b",
+      "modified": true,
+      "modification": "Nine SMuFL glyphs converted to quadratic outlines, resized for inline labels and renamed.",
+      "generator": "tools/build_accidentals.py",
+      "sha256": "f5a7e4ec68f91ae1eebefa196893e26a45af8196d16ecc86620fb37ad29e63bb",
+      "size": 18248
     }
   ]
 }

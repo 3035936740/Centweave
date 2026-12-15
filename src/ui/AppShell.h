@@ -9,6 +9,7 @@
 #pragma once
 #include "ui/TuningBuildControls.h"
 #include "core/PianoNoteTools.h"
+#include "core/PitchLinkSnap.h"
 #include "core/AssetLibrary.h"
 #include "analysis/Spectrum.h"
 #include "analysis/SpectralResynthesis.h"
@@ -39,6 +40,7 @@
 #include "platform/MiniaudioBackend.h"
 #include "platform/MidiInputPort.h"
 #include "ui/Form.h"
+#include "ui/RollLinkSelection.h"
 #include "ui/ScorePreview.h"
 #include "platform/ReleaseCheck.h"
 #include "ui/ThemePack.h"
@@ -825,6 +827,8 @@ class AppShell {
     std::unordered_map<std::string,std::unique_ptr<KeyboardRows>> rollRows_;
     bool keyboardConfigOpen_=false;
     int keyboardDegree_=0,keyboardLayer_=0,keyboardConfigPage_=0;
+    int keyboardAboutEdo_=12;
+    std::optional<KeyboardRows> keyboardAboutRows_;
     double keyboardEditBeat_=0.;
     void keyboardConfigMenu();
     void keyboardConfigPanel();
@@ -889,14 +893,38 @@ class AppShell {
     };
     std::optional<RollSlice> rollSlice_;
     std::string rollSlideSource_, rollSlideMenuNote_;
+    RollLinkSelection rollLinks_;
     bool rollSlideMode_ = false;
     bool rollPitchLinkMode_ = false;
     bool rollPitchLinkLabelArrows_ = false;
     bool rollDegreeNumbers_ = false;
+    LinkSnapCache linkSnap_=buildLinkSnap({});
+    LinkSnapSettings linkDraft_;
+    bool linkAdvanced_=false;
+    struct LinkPreviewState {
+        std::optional<LinkSnapSettings> inputs;
+        std::optional<PatternPitchGrid> marker;
+        std::string period, error;
+        double hz=0;
+        std::vector<LinkCandidate> rows;
+        float scroll=0, formScroll=0, formHeight=0;
+        int selected=0;
+    } linkPreview_;
+    void linkGeneratorPanel(gui::Rect area);
+    std::string linkSettingsError_;
+    std::vector<LinkCandidate> recentLinks_;
+    std::vector<std::pair<std::string,std::string>> linkChoices_;
+    void linkSnapSettings(gui::Rect);
+    void rememberLink(const PitchLinkInterval &);
     struct PitchLinkGesture {
         std::string source;
         bool tail=false, dragging=false;
         std::optional<gui::Vec2> press;
+        // Shift reuses the displayed interval, including free (unsnapped) cents.
+        std::optional<PitchLinkInterval> previous;
+        bool previousSnapped=false;
+        std::string previousWarning;
+        std::optional<LinkMarkerGrid> marker;
     } rollPitchLinkGesture_;
     struct PitchLinkEditor {
         std::string source, target, value, error, arrowColor, initialValue;
@@ -904,6 +932,7 @@ class AppShell {
         int kind=0, direction=0;
         PitchLinkEndpoints endpoints;
         std::optional<Note> draft;
+        std::optional<PitchLinkInterval> original;
     } rollPitchLinkEditor_;
     bool painting_ = false, erasing_ = false;
     double paintNext_ = 0;
@@ -1150,11 +1179,21 @@ class AppShell {
     bool patternTransport_ = false;
     void roll();
     void rollEditor(gui::Rect area);
-    bool editRollPitchLinks(Pattern &,std::string_view channel,gui::Rect grid,
+    struct RollPitchRange {
+        double low, high;
+        bool contains(double hz) const;
+        void check(double hz) const;
+    };
+    RollPitchRange rollPitchRange(bool drums) const;
+    void restoreRollPitch(RollPitchRange range,Pattern &,const Note &target,const PitchLink &link);
+    std::string rollRevealPitch_;
+    bool editRollPitchLinks(RollPitchRange range,Pattern &,std::string_view channel,gui::Rect grid,
                             std::span<const std::size_t> visible,
                             const std::function<gui::Vec2(const Note &,bool tail)> &point,
                             const std::function<std::pair<Note,float>(gui::Vec2)> &draftAt,
-                            const Note *hit,bool left,bool right,bool editable,bool &handleHovered);
+                            std::span<const Marker> snapMarkers,const Note *hit,bool left,bool right,
+                            bool editable,bool followPointer,bool &handleHovered,
+                            std::optional<gui::Rect> linkBox,bool clickLink);
     void zoomRollTime(float beatWidth, double anchor, double offset);
     void zoomRollPitch(float span, double anchor, double fraction, float minPitchSpan);
     gui::Vec2 updateRollViewDrag(gui::Rect grid, bool overEditor, bool overKeys, bool overRuler,

@@ -42,9 +42,8 @@ TuningRatio readRatio(std::string_view text) {
 }
 std::string token(TuningRatio r) {return std::to_string(r.numerator)+"/"+std::to_string(r.denominator);}
 double cents(TuningRatio r) {return 1200.*std::log2(r.value());}
-double height(TuningRatio r) {return std::log2(double(r.numerator))+std::log2(double(r.denominator));}
 double between(TuningRatio a,TuningRatio b) {
-    return height(a)+height(b)-2.*(std::log2(double(std::gcd(a.numerator,b.numerator)))+
+    return tenneyHeight(a)+tenneyHeight(b)-2.*(std::log2(double(std::gcd(a.numerator,b.numerator)))+
                                     std::log2(double(std::gcd(a.denominator,b.denominator))));
 }
 // The existing pitch grid stores cents as doubles. Reject indistinguishable inputs before applying it.
@@ -150,7 +149,7 @@ std::vector<Candidate> candidates(int bound,TuningRatio period,const Basis &basi
                                   const std::vector<TuningRatio> &required) {
     std::vector<Candidate> pool;
     const auto add=[&](TuningRatio r,std::int64_t mapped,int partial=0) {
-        pool.push_back({r,cents(r),height(r),mapped,partial});
+        pool.push_back({r,cents(r),tenneyHeight(r),mapped,partial});
     };
     add(unison,0,1);
     if(ringer) {

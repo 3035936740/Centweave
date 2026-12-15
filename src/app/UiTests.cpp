@@ -13,6 +13,7 @@
 #include "core/JustScaleGenerator.h"
 #include "core/WorkshopPresets.h"
 #include "ui/RollMarkerTimeline.h"
+#include "ui/PitchSymbols.h"
 #include "core/NoteQuantize.h"
 #include "engine/MidiPlayback.h"
 #ifdef CW_TEMPO_INVERSE_WORKER
@@ -1236,7 +1237,9 @@ struct UiTests {
                 require(app.tuningKeyboardFor(nullptr,&keyboardMarker),"Automatic did not use the marked EDO keyboard");
             }
             keyboardMarker.scaleGrid=PatternPitchGrid{TuningScale{},73};
-            require(!app.tuningKeyboardFor(nullptr,&keyboardMarker),"Automatic keyboard must stop at 72 EDO");
+            require(app.tuningKeyboardFor(nullptr,&keyboardMarker) &&
+                    app.keyboardRowsFor(nullptr,&keyboardMarker).row(72).name=="72@0",
+                    "An unspelled 73-EDO marker needs its own degree rows");
             keyboardMarker.scaleGrid=PatternPitchGrid{TuningScale{},19};
             keyboardMarker.keyboardMode=MarkerKeyboardMode::Off;
             require(!app.tuningKeyboardFor(nullptr,&keyboardMarker),"Marker keyboard Off must force the reference");
@@ -1296,7 +1299,8 @@ struct UiTests {
             frame();frame();
             const auto preview=findText(l("Keyboard preview"));
             const auto layers=findText(l("Key layer"));
-            const auto keyName=app.keyboardRowsFor(app.rollKeyboardBase(pattern),nullptr).row(1).name;
+            const auto &previewRow=app.keyboardRowsFor(app.rollKeyboardBase(pattern),nullptr).row(1);
+            const auto keyName=displayPitch(gui.font(),previewRow,previewRow.name);
             bool hasPreviewKey=false;
             for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
                 if(cmd.type==gui::DrawCmd::Text && cmd.rect.cy()>preview.y && cmd.rect.cy()<layers.y &&
@@ -1305,6 +1309,44 @@ struct UiTests {
             require(std::abs(hzToCents(pattern.notes.front().pitch.hz(app.document_.referenceHz),expected))<.001,
                     "Opening keyboard configuration changed the drawn note pitch");
             shot("34-edo-preview-17-edo-snap.png");
+            click(findText(l("About")));
+            require(app.keyboardAboutEdo_==34,"Keyboard guide did not follow the effective keyboard");
+            findText("Xen Wiki · 34edo");
+            click(findText(l("Next EDO")));
+            require(app.keyboardAboutEdo_==35,"Keyboard guide did not advance");
+            click(findText(l("Previous EDO")));
+            for(int edo=5;edo<=72;++edo) {
+                app.keyboardAboutEdo_=edo;
+                frame();frame();
+                findText("Xen Wiki · "+std::to_string(edo)+"edo");
+                if(edo==52) {
+                    findText("30\\52    ·    692.308 ¢");
+                    findText("26 / 52    ·    "+std::string(l("Cycles"))+"  2");
+                    findText("2, 4, 13, 26 EDO");
+                    findText("7 × 30  −  4 × 52  =  2");
+                }
+                if(edo==13 || edo==19 || edo==52 || edo==72)shot(("keyboard-about-"+std::to_string(edo)+".png").c_str());
+            }
+            click(findText(l("Keyboard and notation")));
+            require(activeKeyboard()==34 && std::abs(hzToCents(pattern.notes.front().pitch.hz(app.document_.referenceHz),expected))<.001,
+                    "Browsing the keyboard guide modified the keyboard or the note");
+            pattern.keyboardFallback->edo=13;
+            const auto originalNotation=app.rollNotation_;
+            const auto currentSharp=[&] {return app.keyboardRowsFor(app.rollKeyboardBase(pattern),nullptr).sharpSteps();};
+            frame();frame();
+            require(!app.rollKeyboard_.fifthChain && currentSharp()==1,"Melodic spelling should be the default");
+            shot("keyboard-melodic-13.png");
+            click(findText(l("Fifth-chain notation")));
+            frame();
+            require(currentSharp()==-3 && readKeyboardLayout(output/"user-data"/"roll-keyboard.json").fifthChain &&
+                    app.rollNotation_==originalNotation && activeKeyboard()==13,"Fifth-chain switch changed the grid or was not saved");
+            shot("keyboard-fifths-13.png");
+            click(findText(l("Melodic notation")));
+            frame();
+            require(currentSharp()==1 && !readKeyboardLayout(output/"user-data"/"roll-keyboard.json").fifthChain &&
+                    std::abs(hzToCents(pattern.notes.front().pitch.hz(app.document_.referenceHz),expected))<.001,
+                    "Restoring melodic spelling changed tuning or failed to persist");
+            pattern.keyboardFallback->edo=34;
             app.keyboardConfigOpen_=false;
 
             // Pelog repeats at 1215 cents. Keep its snap grid behind the physical reference keys.
@@ -1389,6 +1431,22 @@ struct UiTests {
             require(std::abs(hzToCents(pattern.notes.front().pitch.hz(app.document_.referenceHz),standardHz(60))-120.)<.001,
                     "Switching Pelog keyboard layouts changed the note frequency");
             shot("pelog-automatic-roll.png");
+            for(const auto &[count,token]:{std::pair{12,"3/1"},std::pair{17,"11/9"},std::pair{73,"2/1"}}) {
+                mark.scaleGrid=PatternPitchGrid{withScalePeriod(TuningScale{},token),count};
+                mark.label=equalDivisionName(mark.scaleGrid->scale,count);
+                const auto &pitches=*mark.scaleGrid;
+                require(app.tuningKeyboardFor(&pitches,nullptr) &&
+                        app.keyboardRowsFor(&pitches,nullptr).row(1).name=="1@0",
+                        "Unspelled divisions need a degree keyboard at pattern scope");
+                app.highMidi_=count==12?78.f:62.f;
+                frame();frame();
+                require(findText("1@0").x<app.rollGridRect_.x,"Missing degree fallback on the marker keyboard");
+                app.keyboardConfigOpen_=true;
+                frame();frame();
+                const auto previewFile="degree-preview-"+std::to_string(count)+".png";
+                shot(previewFile.c_str());
+                app.keyboardConfigOpen_=false;
+            }
             app.flatNames_=previousFlats;
             app.beatWidth_=previousBeatWidth;
             app.rollWin_.open=false;
@@ -2276,17 +2334,33 @@ struct UiTests {
         frame();frame();
         findText("Centweave");
         auto &settings=app.dialogRects_.at("basic-settings");
-        settings={35,60,1230,720};
-        frame();frame();
-        const auto licenseText=findText(l("License"));
-        bool expandedLicense=false;
-        for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
-            if(cmd.type==gui::DrawCmd::Fill && cmd.rect.y>licenseText.y &&
-               cmd.rect.h>300.f && cmd.rect.w>=settings.w-36.f &&
-               cmd.rect.bottom()>settings.bottom()-24.f)
-                expandedLicense=true;
-        require(expandedLicense,"The license text area did not fill the available About window space");
+        const auto musicLicense=std::ranges::find_if(app.licenseTexts_,[](const auto &entry) {
+            return entry.first.ends_with("Bravura-OFL.txt");
+        });
+        require(musicLicense!=app.licenseTexts_.end() && musicLicense->second.find("Steinberg")!=std::string::npos &&
+                musicLicense->second.find("SIL OPEN FONT LICENSE")!=std::string::npos,
+                "The About window is missing the bundled music font license");
+        app.licenseIndex_=int(musicLicense-app.licenseTexts_.begin());
+        const auto checkLicenseBox=[&](float height) {
+            settings={35,60,1230,height};
+            frame();frame();
+            findText(musicLicense->first);
+            const auto label=findText(l("License"));
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Fill && cmd.rect.y>label.y && cmd.rect.y<label.y+25.f &&
+                   cmd.rect.w>=settings.w-36.f && cmd.rect.bottom()>settings.bottom()-24.f &&
+                   cmd.rect.bottom()<=settings.bottom())return cmd.rect.h;
+            throw std::runtime_error("The license text area did not fill the available About window space");
+        };
+        // The playback and export notes above the license wrap differently per language.
+        const float normalHeight=checkLicenseBox(720);
+        require(normalHeight>=120.f,"The license viewer lost its minimum height");
+        frameHeight=1080;
+        const float expandedHeight=checkLicenseBox(960);
+        require(expandedHeight>300.f && std::abs(expandedHeight-normalHeight-240.f)<2.f,
+                "The license text area did not expand with the About window");
         shot("about-wide-license.png");
+        frameHeight=900;
 
         app.basicSettingsOpen_=false;
         frame();frame();
@@ -2338,9 +2412,10 @@ struct UiTests {
         app.beatWidth_=112;
         app.rollKeyboard_.tuning=false;
         app.rollPitchLinkLabelArrows_=true;
+        app.linkSnap_=buildLinkSnap({});
         double time=0.;
-        const auto frame=[&](gui::Input input={}) {
-            gui.beginFrame(input,1440,900,time+=1./60.);
+        const auto frame=[&](gui::Input input={},float width=1440,float height=900) {
+            gui.beginFrame(input,width,height,time+=1./60.);
             app.draw(gui);
             gui.endFrame();
         };
@@ -2410,7 +2485,175 @@ struct UiTests {
                 require(head && tail,"Pitch link handles must be centered on the rendered note");
             }
         };
+        const auto doublePort=[&](gui::Vec2 at) {
+            click(at);
+            gui::Input in;
+            in.mouse=at;in.buttons[0]=true;in.presses[0]=1;in.clickCount[0]=2;
+            frame(in);pointer(at,false,0,1);frame();frame();
+        };
         checkGripCenters();
+        for(bool tail:{false,true}) {
+            const auto before=app.document_;
+            const auto body=noteBody(notes[0]);
+            doublePort({tail?body.right()-8.f:body.x+9.f,body.cy()});
+            const auto &editor=app.rollPitchLinkEditor_;
+            require(gui.popupOpen() && editor.draft && editor.source=="a" && editor.endpoints.sourceTail==tail &&
+                    editor.draft->start==Beat(tail?2:1) && editor.value=="3/2" && app.document_==before,
+                    "Double-clicking an unconnected handle must open an uncommitted pitch link");
+            textAt(localized("Arrow color",language));
+            click(textAt(localized("Cancel",language)));
+            require(!gui.popupOpen() && app.rollPitchLinkGesture_.source.empty() && app.document_==before,
+                    "Cancel left a link gesture or modified a note");
+        }
+        {
+            PatternPitchGrid marked;
+            marked.scale.mode="just";marked.scale.rootCents=1200.*std::log2(256./440.);
+            marked.scale.intervals={"7/5","3/1"};
+            app.document_.markers.push_back(Marker{.id="marker",.type="scale",.at=Beat(2),
+                .patternId=app.document_.patterns.front().id,.channelId="piano",.scaleGrid=marked,.scaleSnap=true});
+            app.linkSnap_=buildLinkSnap({.prompt=true,.ratios=false,.markers=true});
+            frame();frame();
+            const auto body=noteBody(notes[0]);
+            doublePort({body.right()-8.f,body.cy()});
+            require(gui.popupOpen() && app.rollPitchLinkEditor_.draft && app.rollPitchLinkEditor_.value=="7/5",
+                    "Unconnected tail ignored the marker at the draft onset");
+            click(textAt(localized("Cancel",language)));
+            click({body.x+9.f,body.cy()});
+            const auto dest=noteBody(notes[1]);
+            click({dest.x+25.f,dest.cy()});
+            require(gui.popupOpen() && app.rollPitchLinkEditor_.value=="7/5","Marker at target beat was ignored");
+            click(textAt(localized("Cancel",language)));
+            LinkSnapSettings byPeriod;
+            byPeriod.ratios=false;
+            byPeriod.reduction="period";
+            byPeriod.powersEnabled=true;
+            byPeriod.generators={{"3/2","2","2","1"}};
+            app.linkSnap_=buildLinkSnap(byPeriod);
+            for(bool tail:{true,false}){
+                doublePort({tail?body.right()-8.f:body.x+9.f,body.cy()});
+                require(gui.popupOpen() && app.rollPitchLinkEditor_.value==(tail?"9/4":"9/8"),
+                        "Generator snap should use the marker period at the destination even without marker snapping");
+                click(textAt(localized("Cancel",language)));
+            }
+            app.document_.markers.clear();
+            app.linkSnap_=buildLinkSnap({});
+            frame();frame();
+        }
+        // A link may be armed by a click or dragged continuously. Navigation
+        // must project both the interval readout and the real drop target.
+        for(const bool held:{true,false}) {
+            const auto before=app.document_;
+            const auto grid=app.rollGridRect_;
+            const auto source=position(notes[0],9);
+            if(held){
+                pointer(source,false,0,0);
+                pointer(source,true,1,0);
+                for(int i=0;i<12;++i)pointer(source,true,0,0);
+                require(grid.contains(textAt("↑ 1/1")) && app.firstBeat_==0 && app.lowMidi_==48,
+                        "Holding a grip must show a stable preview without moving the view");
+            }else click(source);
+            const gui::Vec2 corner{grid.right()+5,grid.y-8};
+            for(int i=0;i<16;++i)pointer(corner,held,0,0);
+            require(app.firstBeat_>0 && app.lowMidi_>48 && app.rollPitchLinkGesture_.source=="a",
+                    "Moving a pending link past the upper right must scroll both axes");
+            const auto caption=[&]{
+                const auto &previous=app.rollPitchLinkGesture_.previous;
+                require(previous.has_value(),"No pending interval after navigation");
+                require(grid.contains(textAt(pitchLinkLabel(*previous,true))),"Snap caption left the roll");
+            };
+            caption();
+            const auto wheel=[&](float x,float y,unsigned mods=0){
+                gui::Input in;
+                in.mouse={grid.cx(),grid.cy()};in.buttons[0]=held;
+                in.mods=mods;in.wheel={x,y};frame(in);
+                require(app.rollPitchLinkGesture_.source=="a","Wheel lost the link source");
+                caption();
+            };
+            const float beat=app.firstBeat_,pitch=app.lowMidi_;
+            wheel(0,1);
+            require(app.lowMidi_>pitch && app.firstBeat_==beat,"Link wheel did not scroll pitch");
+            wheel(0,-1,gui::ModShift);
+            require(app.firstBeat_>beat && app.lowMidi_==pitch+3.f,"Link Shift+wheel did not scroll time");
+            const float shifted=app.firstBeat_;
+            wheel(1,-1);
+            require(app.firstBeat_>shifted && app.lowMidi_<pitch+3.f,"Two-axis wheel lost a direction");
+            const float right=app.firstBeat_,top=app.lowMidi_;
+            const gui::Vec2 opposite{grid.x-8,grid.bottom()+8};
+            for(int i=0;i<16;++i)pointer(opposite,held,0,0);
+            require(app.firstBeat_<right && app.lowMidi_<top,"Pending link did not scroll left and down");
+            caption();
+            const float stoppedBeat=app.firstBeat_,stoppedPitch=app.lowMidi_;
+            if(held)pointer(opposite,false,0,1);
+            else key(gui::Key::Escape);
+            frame();frame();
+            require(app.document_==before && !gui.popupOpen() && app.rollPitchLinkGesture_.source.empty() &&
+                    app.firstBeat_==stoppedBeat && app.lowMidi_==stoppedPitch,
+                    "Cancel or release outside must stop scrolling and leave all notes intact");
+            app.firstBeat_=0;app.lowMidi_=48;app.highMidi_=84;
+            frame();frame();
+        }
+        {
+            const auto before=app.document_;
+            app.linkSnap_=buildLinkSnap({.prompt=true});
+            const auto source=position(notes[0],9);
+            pointer(source,false,0,0);pointer(source,true,1,0);
+            const auto grid=app.rollGridRect_;
+            gui::Input drag;
+            drag.mouse={grid.cx(),grid.cy()};drag.buttons[0]=true;drag.wheel.x=3;
+            frame(drag);
+            require(app.firstBeat_>notes[0].start.value()+notes[0].duration.value(),
+                    "Horizontal wheel did not move the held link origin off-screen");
+            const auto target=position(Note{.start=Beat(6),.pitch={PitchBinding::AbsoluteHz,320.,{}}},2);
+            pointer(target,true,0,0);
+            textAt("↑ 5/4");
+            pointer(target,false,0,1);pointer(target,false,0,0);
+            const auto &editor=app.rollPitchLinkEditor_;
+            require(gui.popupOpen() && editor.source=="a" && editor.value=="5/4" && editor.draft &&
+                    editor.draft->start==Beat(6) && app.document_==before,"Drop used stale coordinates after scrolling");
+            click(textAt(localized("Cancel",language)));
+            app.linkSnap_=buildLinkSnap({});
+            app.firstBeat_=0;
+            frame();frame();
+        }
+        std::cout<<"PASS pitch link click and hold previews, edge scroll, wheel, cancel and off-screen source\n";
+        // Shift locks the last displayed interval, even for an unsnapped pitch.
+        for(bool held:{true,false}) {
+            const auto before=app.document_;
+            app.linkSnap_=buildLinkSnap({.prompt=true,.off=!held});
+            const auto source=position(notes[0],9);
+            if(held)pointer(source,true,1,0);
+            else click(source);
+            const auto at=position(Note{.start=Beat(4),.pitch={PitchBinding::AbsoluteHz,320.,{}}},2);
+            pointer(at,held,0,0);
+            const auto interval=app.rollPitchLinkGesture_.previous;
+            require(interval && (held?interval->factors==std::vector<TuningRatio>{{5,4}}:interval->factors.empty()),
+                    "Missing ratio or free-cent preview before Shift");
+            gui::Input lock;
+            lock.mods=gui::ModShift;
+            lock.buttons[0]=held;
+            lock.mouse={at.x+app.beatWidth_,app.rollGridRect_.y-5};
+            const auto low=app.lowMidi_;
+            for(int i=0;i<8;++i)frame(lock);
+            require(app.lowMidi_==low && app.rollPitchLinkGesture_.previous==interval,
+                    "Shift allowed vertical edge scrolling or changed the interval");
+            const auto elsewhere=position(Note{.start=Beat(6),.pitch={PitchBinding::AbsoluteHz,512.,{}}},2);
+            pointer(elsewhere,held,0,0);
+            require(app.rollPitchLinkGesture_.previous!=interval,"Releasing Shift did not unlock pitch");
+            pointer(at,held,0,0);
+            lock.mouse=elsewhere;frame(lock);
+            if(held){lock.buttons[0]=false;lock.releases[0]=1;}
+            else {lock.buttons[0]=true;lock.presses[0]=1;}
+            frame(lock);
+            pointer(elsewhere,false,0,!held);frame();
+            const auto &lockedEditor=app.rollPitchLinkEditor_;
+            require(gui.popupOpen() && lockedEditor.draft && lockedEditor.draft->start==Beat(6) &&
+                    lockedEditor.original==interval && app.document_==before,
+                    "Shift drop must keep the previewed pitch and follow the new time");
+            click(textAt(localized("Cancel",language)));
+            app.linkSnap_=buildLinkSnap({});
+            frame();
+        }
+        std::cout<<"PASS Shift locks exact and free link previews across horizontal movement\n";
         const auto firstBody=noteBody(notes[0]);
         click({firstBody.x+5.f,firstBody.cy()});
         const Note guide{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,416.,{}}};
@@ -2434,6 +2677,9 @@ struct UiTests {
         pointer(position(below,2),false,0,0);
         textAt("↓ 5/4");
         click(position(notes[1],25));
+        require(!gui.popupOpen() && notes[1].pitchLinks.size()==1 && notes[1].pitch.hz(440.)==384.,
+                "Default link should apply directly");
+        doublePort(position(notes[1],9));
         require(gui.popupOpen() && !app.rollPitchLinkEditor_.draft,"An existing target should have no new-note preview");
         textAt(localized("Arrow color",language));
         click(textAt("#RRGGBB"));
@@ -2441,6 +2687,98 @@ struct UiTests {
         click(textAt(localized("Apply",language)));
         require(notes[1].pitchLinks.size()==1 && notes[1].pitchLinks[0].arrowColor==0x12ab34 && notes[1].pitchLinks[0].source=="a" &&
                 notes[1].pitch.hz(440.)==384.,"Link popup did not apply an exact 3/2");
+        const auto settingsButton=[&] {
+            auto at=textAt(localized("Pitch Linking",language));
+            at.x+=std::max(90.f,font.measure(localized("Pitch Linking",language),gui.theme().fontSize)+30.f)*.5f+8.f;
+            click(at);
+        };
+        settingsButton();
+        require(gui.popupOpen() && !app.linkAdvanced_ && !app.linkDraft_.prompt,"Snap settings should start collapsed");
+        click(textAt(localized("Open editor when linking",language)));
+        click(textAt(localized("Apply",language)));
+        require(app.linkSnap_.settings.prompt && !gui.popupOpen(),"Could not enable prompt on link");
+        require(loadLinkSnap(output/"user-data"/"pitch-link-snap.json").settings==app.linkSnap_.settings,"Settings did not persist");
+        settingsButton();
+        click(textAt(localized("Advanced",language)));
+        require(app.linkAdvanced_,"Advanced snap settings did not expand");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-link-settings.png");
+        click(textAt(localized("Common ratios",language)));
+        click(textAt(localized("Generator powers",language)));
+        require(!app.linkDraft_.ratios && app.linkDraft_.powersEnabled,"Rule checkboxes did not switch sources");
+        const auto previewHas=[&](TuningRatio ratio,unsigned sources) {
+            return std::ranges::any_of(app.linkPreview_.rows,[&](const LinkCandidate &c) {
+                return c.interval.factors.size()==1 && c.interval.factors.front()==ratio && (c.sources&sources)==sources;
+            });
+        };
+        require(previewHas({3,2},LinkPowers),"Missing generator preview");
+        app.linkDraft_.markers=true;
+        frame();frame();
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-link-one-generator.png");
+        click(textAt("9/4"));
+        require(app.linkPreview_.rows.at(app.linkPreview_.selected).interval.factors==std::vector<TuningRatio>{{9,4}},
+                "Picking a candidate did not update the interval details");
+        if(std::ranges::find(app.themePacks_,"skeuomorphism",&ThemePack::id)!=app.themePacks_.end()) {
+            const auto theme=app.uiThemeChoice_;
+            app.setUiTheme("skeuomorphism",false);
+            frame();frame();
+            renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(surface,output/"pitch-link-wood.png");
+            app.setUiTheme(theme,false);
+        }
+        app.linkDraft_.markers=false;
+        frame();frame();
+        click(textAt("3/2"));key(gui::Key::A,gui::ModCtrl);
+        gui::Input generatorInput;generatorInput.text="5/4";frame(generatorInput);frame();
+        require(previewHas({5,4},LinkPowers) && !previewHas({3,2},LinkPowers),"Preview did not follow generator text");
+        click(textAt(localized("Add generator",language)));
+        require(app.linkDraft_.generators.size()==2,"Could not add a second generator");
+        click(textAt(localized("Prime limit",language)));
+        click(textAt(localized("Odd limit",language)));
+        click(textAt(localized("Prime subgroup",language)));
+        require(previewHas({3,2},LinkPrime|LinkSubgroup|LinkOdd|LinkPowers),"Preview lost a rule origin");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-link-generators.png");
+        {
+            constexpr int width=960,height=600;
+            frame({},width,height);frame({},width,height);
+            const auto previewScroll=app.linkPreview_.scroll;
+            gui::Input scroll;
+            scroll.mouse={width*.25f,height*.5f};
+            scroll.wheel.y=-4;
+            frame(scroll,width,height);
+            require(app.linkPreview_.formScroll>0 && app.linkPreview_.scroll==previewScroll,
+                    "Scrolling the compact interval form moved the preview");
+            const auto formScroll=app.linkPreview_.formScroll;
+            scroll.mouse.x=width*.75f;
+            frame(scroll,width,height);
+            require(app.linkPreview_.formScroll==formScroll && app.linkPreview_.scroll>previewScroll,
+                    "Compact interval preview must scroll independently of the form");
+            gui::Surface compact;
+            compact.resize(width,height);
+            renderer.render(compact,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(compact,output/"pitch-link-compact.png");
+            frame();frame();
+        }
+        click(textAt(localized("Cancel",language)));
+        require(!app.linkSnap_.settings.powersEnabled && !gui.popupOpen(),"Cancel committed the generator draft");
+        settingsButton();
+        click(textAt(localized("Advanced",language)));
+        click(textAt(localized("Common ratios",language)));
+        click(textAt(localized("Recent intervals",language)));
+        require(previewHas({3,2},LinkRecent),"Missing independent recent interval source");
+        click(textAt(localized("Recent intervals",language)));
+        click(textAt(localized("Generator powers",language)));
+        app.linkDraft_.generators={{"7/5","1","1","1"}};
+        frame();frame();
+        click(textAt(localized("Apply",language)));
+        require(!gui.popupOpen() && loadLinkSnap(output/"user-data"/"pitch-link-snap.json").settings==app.linkSnap_.settings,
+                "Apply did not save generator settings");
+        doublePort({firstBody.right()-8.f,firstBody.cy()});
+        require(gui.popupOpen() && app.rollPitchLinkEditor_.value=="7/5","Applied generator did not control real snap");
+        click(textAt(localized("Cancel",language)));
+        app.linkSnap_=buildLinkSnap({.prompt=true});
         const auto toggleLinkArrows=[&] {
             const auto &area=app.rollDropRect_;
             const float toolbarCenter=area.w+editorNavigationSize<930.f?48.f:16.f;
@@ -2498,9 +2836,15 @@ struct UiTests {
         click(blankSource);click(blank);
         require(gui.popupOpen() && app.rollPitchLinkEditor_.draft && app.document_==beforeDraft &&
                 draftDashes(320.)>4,"Blank click must draw a dashed, uncommitted linked note");
-        click(textAt("3/2"));key(gui::Key::A,gui::ModCtrl);
+        click(textAt("2/3"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="-23.46cent";frame(ratioInput);frame();
+        require(app.rollPitchLinkEditor_.kind==1 && app.rollPitchLinkEditor_.direction==1,"Signed cents did not switch selectors");
+        key(gui::Key::A,gui::ModCtrl);
         ratioInput.text="4/5";frame(ratioInput);frame();
+        require(app.rollPitchLinkEditor_.kind==0 && draftDashes(384.)>4,"Reciprocal ratio did not switch selectors");
         click(textAt(localized("↑ Up",language)));
+        require(draftDashes(600.)>4,"Manual upward override did not invert the interval");
+        click(textAt(localized("↓ Down",language)));
         require(draftDashes(384.)>4 && draftDashes(320.)==0,"The dashed note did not follow the edited ratio");
         renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
         gui::writePng(surface,output/"pitch-links-draft.png");
@@ -2512,6 +2856,13 @@ struct UiTests {
                 notes.back().pitchLinks.front().source=="c" && notes.back().pitchLinks.front().endpoints.sourceTail,
                 "Confirming did not create the linked note at the clicked beat");
         const auto withDraftNote=app.document_;
+        doublePort(tailPosition(notes[2]));
+        require(gui.popupOpen() && app.linkChoices_.size()==2,"Missing shared endpoint chooser");
+        click(textAt("#2 → #3   ↑ 5/4"));
+        require(gui.popupOpen() && app.rollPitchLinkEditor_.source=="b" && app.rollPitchLinkEditor_.target=="c",
+                "Shared endpoint selected the wrong link");
+        click(textAt(localized("Cancel",language)));
+        require(app.document_==withDraftNote,"Endpoint chooser changed data on cancel");
         const auto endpointFile=output/"pitch-link-endpoints.cwv";
         saveProject(withDraftNote,endpointFile);
         require(loadProject(endpointFile)==withDraftNote,"Saved links did not restore the chosen endpoints");
@@ -2542,6 +2893,19 @@ struct UiTests {
             const auto original=part;
             movePitchLinkedNote(part,original,"b",Beat{},std::exp2(200.62/1200.),440.);
             const auto displaced=part;
+            auto &mixed=part.notes[1].pitchLinks.front().interval;
+            mixed.factors={{5,4},{6,5}};
+            const auto originalMixed=mixed;
+            frame();frame();
+            doublePort(position(part.notes[1],9));
+            require(gui.popupOpen() && app.rollPitchLinkEditor_.value==linkInput(originalMixed),"Lost original factors");
+            click(textAt("#12AB34"));key(gui::Key::A,gui::ModCtrl);
+            gui::Input newColor;newColor.text="#010203";frame(newColor);frame();
+            click(textAt(localized("Apply",language)));
+            require(part.notes[1].pitchLinks.front().interval==originalMixed &&
+                    part.notes[1].pitchLinks.front().arrowColor==0x010203 && part.notes[1].pitch==displaced.notes[1].pitch,
+                    "Arrow recoloring changed a complex link");
+            part=displaced;
             frame();frame();
             click(textAt(pitchLinkLabel(displaced.notes[1].pitchLinks.front().interval)));
             require(gui.popupOpen(),"Could not open a displaced link");
@@ -2659,6 +3023,228 @@ struct UiTests {
         ratioInput.text="0/1";frame(ratioInput);frame();
         click(textAt(localized("↑ Up",language)));
         require(app.document_==ratioEdit && !app.noteTransposeError_.empty(),"Invalid property ratio must keep the selection unchanged");
+        // A 12-EDT key at 9@-3 can go down a fourth, but not a fifth, above the C0 floor.
+        app.noteInspectorOpen_=false;
+        app.rollPitchLinkMode_=true;
+        app.rollNotation_=PitchNotation::Automatic;
+        app.rollPitchLinkLabelArrows_=false;
+        app.firstBeat_=0;
+        app.lowMidi_=11.5f;app.highMidi_=31.5f;
+        app.document_=Document{};
+        app.document_.tuning=withScalePeriod(TuningScale{},"3/1");
+        const double root=standardHz(60)*std::pow(3.,-2.25);
+        auto &edgePattern=app.document_.patterns.front();
+        edgePattern.notes={Note{.id="root",.start=Beat(1),.pitch={PitchBinding::AbsoluteHz,root,{}}},
+                           Note{.id="child",.start=Beat(2)}};
+        setPitchLink(edgePattern,"root","child",{{{4,3}}},440.,{true,false});
+        app.selected_="root";app.noteSelection_={"root"};
+        gui.bringToFront("roll");
+        frame();frame();
+        const auto openEdge=[&] {
+            const auto box=noteBody(currentNotes().front());
+            doublePort({box.right()-9,box.cy()});
+            require(gui.popupOpen() && app.rollPitchLinkEditor_.target=="child","Missing edge link editor");
+        };
+        openEdge();
+        click(textAt(localized("↓ Down",language)));
+        click(textAt(localized("Apply",language)));
+        require(!gui.popupOpen() && std::abs(currentNotes()[1].pitch.hz(440.)-root*.75)<1e-9,
+                "The last valid 12-EDT interval was rejected or clamped");
+        const auto nearFloor=app.document_;
+        openEdge();
+        app.rollPitchLinkEditor_.value="3/2";
+        frame();frame();
+        textAt(localized("Pitch outside the piano roll. Choose a smaller interval.",language));
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-link-lower-bound.png");
+        click(textAt(localized("Apply",language)));
+        require(gui.popupOpen() && app.document_==nearFloor,"Link escaped below the roll");
+        click(textAt(localized("Cancel",language)));
+        // The target stays in range, but its descending third would fall below C0.
+        auto &branch=app.document_.patterns.front();
+        branch.notes.push_back(Note{.id="leaf",.start=Beat(3)});
+        setPitchLink(branch,"child","leaf",{{{5,4}}},440.);
+        openEdge();
+        app.rollPitchLinkEditor_.value="2/1";
+        app.rollPitchLinkEditor_.direction=0;
+        frame();frame();
+        click(textAt(localized("Apply",language)));
+        require(!gui.popupOpen(),"A valid linked branch could not move up");
+        setPitchLink(app.document_.patterns.front(),"child","leaf",{{{4,5}}},440.);
+        const auto highBranch=app.document_;
+        openEdge();
+        app.rollPitchLinkEditor_.value="4/3";
+        app.rollPitchLinkEditor_.direction=1;
+        frame();frame();
+        click(textAt(localized("Apply",language)));
+        require(gui.popupOpen() && !app.rollPitchLinkEditor_.error.empty() && app.document_==highBranch,
+                "Link edit displaced a descendant below C0 or changed the original links");
+        click(textAt(localized("Cancel",language)));
+        app.document_=nearFloor;
+        app.showPanel("note-inspector",app.noteInspectorOpen_);
+        gui.bringToFront("note-inspector");
+        app.noteSelection_={"root","child"};app.selected_="root";
+        app.noteTransposeKind_=0;app.noteTransposeAmounts_[0]="100";
+        frame();frame();
+        click(textAt(localized("↓ Down",language)));
+        require(!app.noteTransposeError_.empty() && app.document_==nearFloor,
+                "Lowering a group partially moved notes across the roll floor");
+        app.noteSelection_={"child"};app.selected_="child";
+        app.noteTransposeKind_=1;app.noteTransposeAmounts_[1]="2/1";
+        app.lowMidi_=11.5f;app.highMidi_=20.f;
+        frame();frame();
+        click(textAt(localized("↑ Up",language)));
+        frame();
+        require(app.noteTransposeError_.empty() && app.highMidi_>24.2f &&
+                std::abs(currentNotes()[1].pitch.hz(440.)-root*1.5)<1e-9,
+                "A valid off-screen transposition needs to reveal the exact pitch");
+        app.noteTransposeAmounts_[1]="1024/1";
+        const auto raised=app.document_;
+        frame();
+        click(textAt(localized("↑ Up",language)));
+        require(!app.noteTransposeError_.empty() && app.document_==raised,
+                "A property ratio escaped above the roll");
+        // A narrow box crosses the middle of two lines but neither end note.
+        app.noteInspectorOpen_=false;
+        app.document_=Document{};
+        app.firstBeat_=0;
+        app.lowMidi_=48;
+        app.highMidi_=84;
+        app.beatWidth_=100;
+        app.noteSelection_.clear();
+        app.selected_.clear();
+        app.rollPitchLinkMode_=true;
+        app.rollSlideMode_=false;
+        auto &chain=app.document_.patterns.front();
+        for(int i=0;i<4;++i)
+            chain.notes.push_back(Note{.id=std::string(1,char('a'+i)),.start=Beat(1+2*i),.duration=Beat(1),
+                .pitch={PitchBinding::AbsoluteHz,standardHz(i%2?72:60),{}}});
+        setPitchLink(chain,"a","b",{{{2,1}}},440.);
+        setPitchLink(chain,"c","b",{{{2,1}}},440.);
+        setPitchLink(chain,"c","d",{{{2,1}}},440.);
+        for(int i=0;i<3;++i)chain.notes[i].slide=NoteSlide{chain.notes[i+1].id};
+        const auto connections=app.document_;
+        gui.bringToFront("roll");frame();frame();
+        const auto lowBody=noteBody(currentNotes()[0]);
+        const auto highBody=noteBody(currentNotes()[1]);
+        const float middle=(lowBody.cy()+highBody.cy())*.5f;
+        const gui::Vec2 boxStart{lowBody.x-10,middle-4},boxEnd{lowBody.x+4.3f*app.beatWidth_,middle+4};
+        const auto linkSelect=[&](gui::Vec2 from,gui::Vec2 to,unsigned mods=gui::ModCtrl) {
+            gui::Input input;
+            input.mods=mods;
+            input.mouse=from;input.buttons[0]=true;input.presses[0]=1;frame(input);
+            input.mouse=to;input.presses[0]=0;frame(input);
+            input.buttons[0]=false;input.releases[0]=1;frame(input);
+            frame();
+        };
+        const gui::Vec2 firstLine{(lowBody.x+highBody.x)*.5f+9,middle};
+        linkSelect({boxStart.x,highBody.y-6},{boxEnd.x,lowBody.bottom()+5});
+        require(app.rollLinks_.contains("a","b") && app.effectiveNoteSelection().empty() && !gui.popupOpen(),
+                "A box touching both notes and links must select only links");
+        linkSelect(boxStart,{firstLine.x+15,boxEnd.y});
+        require(app.rollLinks_.contains("a","b") && !app.rollLinks_.contains("c","b"),
+                "A small selection box should not include the next link");
+        linkSelect({firstLine.x+80,boxStart.y},boxEnd,gui::ModCtrl|gui::ModShift);
+        require(app.rollLinks_.contains("a","b") && app.rollLinks_.contains("c","b"),
+                "Shift did not extend the link selection");
+        linkSelect(boxStart,boxEnd);
+        require(app.rollLinks_.contains("a","b") && app.rollLinks_.contains("c","b") &&
+                !app.rollLinks_.contains("c","d") && app.effectiveNoteSelection().empty(),
+                "The box must select only the crossed pitch links, including a shared target");
+        linkSelect(firstLine,firstLine);
+        require(!app.rollLinks_.contains("a","b") && app.rollLinks_.contains("c","b") && !gui.popupOpen(),
+                "Ctrl-click did not toggle one shared pitch link");
+        linkSelect(firstLine,firstLine);
+        require(app.rollLinks_.contains("a","b") && app.rollLinks_.contains("c","b"),
+                "Ctrl-click did not add a second link");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-link-multi-select.png");
+        key(gui::Key::Delete);
+        require(currentNotes().size()==4 && currentNotes()[1].pitchLinks.empty() &&
+                currentNotes()[3].pitchLinks==connections.patterns.front().notes[3].pitchLinks,
+                "Unlinking removed a note or an unrelated edge");
+        for(int i=0;i<4;++i)require(currentNotes()[i].pitch==connections.patterns.front().notes[i].pitch &&
+                currentNotes()[i].slide==connections.patterns.front().notes[i].slide,"Unlinking retuned a note or removed a slide");
+        const auto unlinked=app.document_;
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==connections,"One undo must restore both pitch links");
+        key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        require(app.document_==unlinked,"Redo did not restore the batch unlink");
+        key(gui::Key::Z,gui::ModCtrl);
+        click(textAt(localized("Slide mode",language)));
+        const gui::Vec2 onSlide{(lowBody.x+app.beatWidth_+highBody.x)*.5f,middle};
+        const auto highlightCount=[&] {
+            int count=0;
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Line && cmd.c0==gui::mix(gui.theme().accent,gui.theme().textBright,.6f))++count;
+            return count;
+        };
+        pointer(onSlide,false,0,0);
+        require(highlightCount()>0,"A slide curve must highlight without pressing a mouse button");
+        pointer(boxStart,false,0,0);
+        require(!highlightCount(),"Slide highlight stuck after leaving the curve");
+        click(onSlide);
+        require(app.rollLinks_.contains("a","b") && app.document_==connections,"Clicking a slide created a note");
+        linkSelect(onSlide,onSlide);
+        require(app.rollLinks_.selected.empty(),"Ctrl-click did not deselect a slide");
+        app.rollTool_=AppShell::RollTool::Select;
+        linkSelect(boxEnd,boxStart,gui::ModNone);
+        require(app.rollLinks_.contains("a","b") && app.rollLinks_.contains("b","c") &&
+                !app.rollLinks_.contains("c","d") && app.effectiveNoteSelection().empty(),"Reverse box missed slide curves");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"slide-multi-select.png");
+        key(gui::Key::Delete);
+        auto slidesRemoved=connections;
+        slidesRemoved.patterns.front().notes[0].slide->target.clear();
+        slidesRemoved.patterns.front().notes[1].slide->target.clear();
+        require(app.document_==slidesRemoved,"Batch slide removal changed notes, pitch links or unrelated curves");
+        key(gui::Key::Delete);
+        require(app.document_==slidesRemoved,"A second Delete erased notes in slide mode");
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==connections,"Undo did not restore both slides");
+
+        const auto slideMenu=[&](gui::Vec2 where) {
+            gui::Input input;
+            input.mouse=where;frame(input);
+            input.buttons[1]=true;input.presses[1]=1;frame(input);
+            input.buttons[1]=false;input.presses[1]=0;input.releases[1]=1;frame(input);
+            frame();
+            require(gui.popupOpen(),"Right-click on a slide did not open its shape menu");
+        };
+        linkSelect(boxStart,boxEnd);
+        slideMenu(onSlide);
+        require(app.rollLinks_.contains("a","b") && app.rollLinks_.contains("b","c"),
+                "Right-click discarded the slide selection");
+        click(textAt(localized("Linear",language)));
+        auto linear=connections;
+        linear.patterns.front().notes[0].slide->shape=AutomationShape::Linear;
+        linear.patterns.front().notes[1].slide->shape=AutomationShape::Linear;
+        require(app.document_==linear,"Shape menu must change both selected slides and nothing else");
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==connections,"One undo must restore both slide shapes");
+        key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        require(app.document_==linear,"One redo must reapply both slide shapes");
+        linkSelect(boxStart,boxEnd);
+        const gui::Vec2 lastSlide{onSlide.x+4*app.beatWidth_,onSlide.y};
+        slideMenu(lastSlide);
+        click(textAt(localized("Hold",language)));
+        auto single=linear;
+        single.patterns.front().notes[2].slide->shape=AutomationShape::Hold;
+        require(app.document_==single,"Right-clicking an unselected slide changed the group");
+        key(gui::Key::Z,gui::ModCtrl);
+        linkSelect(boxStart,boxEnd);
+        linkSelect(lastSlide,lastSlide);
+        slideMenu(onSlide);
+        click(textAt(localized("Linear",language)));
+        linear.patterns.front().notes[2].slide->shape=AutomationShape::Linear;
+        require(app.document_==linear,"Mixed selection skipped slides when the clicked one already had this shape");
+        slideMenu(onSlide);
+        click(textAt(localized("Delete",language)));
+        for(auto &n:linear.patterns.front().notes)if(n.slide)n.slide->target.clear();
+        require(app.document_==linear && app.rollLinks_.selected.empty(),"Delete in the menu must unlink the group only");
+        std::cout<<"PASS slide menu batch shape, undo/redo, single edit, mixed shapes and group unlink\n";
+        std::cout<<"PASS pitch-link and slide box selection, curve hover and undoable batch unlink\n";
+        std::cout<<"PASS automatic 12-EDT degree labels, pitch link bounds and note property viewport tracking\n";
         std::cout<<"PASS inset end grips, live ratio grid, tail-to-tail drag, dashed draft, cancel, saved endpoints, conflict, deletion, undo and redo\n";
         std::cout<<"PASS reciprocal labels, select-all drag and linked subset drag\n";
         std::cout<<"PASS note property cents and ratio transposition of an ordinary note and a linked branch\n";
@@ -5042,16 +5628,16 @@ struct UiTests {
             }
             return {};
         };
-        require(rollTextPoint("C4 +50.00 cent") && rollTextPoint("C^4"),
+        require(rollTextPoint("C4 +50.00 cent") && rollTextPoint("C\uEE604"),
                 "Note notation did not follow the active scale marker with pitch snap disabled");
         auto &localAppearance=app.document_.markers.back().appearance;
         localAppearance.octaveLabels[4]="④";
         frame();
-        require(rollTextPoint("C^④") && rollTextPoint("C4 +50.00 cent"),
+        require(rollTextPoint("C\uEE60④") && rollTextPoint("C4 +50.00 cent"),
                 "A custom octave must follow its scale marker and apply to framework notation");
         localAppearance.frameworkNotes=false;
         frame();
-        require(rollTextPoint("C^④").has_value(),
+        require(rollTextPoint("C\uEE60④").has_value(),
                 "Automatic tuning keyboard notation must still apply with the appearance preset off");
         localAppearance.frameworkNotes=true;
         localAppearance.degrees[1]={"Dbv","Dbv4","#8452A0","#B286FF"};
@@ -17344,23 +17930,30 @@ struct UiTests {
                 app.rollKeyboardWidth_.preferred=166;
                 app.rollKeyboard_.bothNames=true;
                 app.rollNotation_=PitchNotation::Automatic;
-                for(int edo:{17,19,24,26,31}) {
+                require(gui.font().hasPitchSymbols() && pitchSymbols("C♯v4")=="C\uEE61\uE2624" &&
+                        pitchSymbols("D♭♭^4")=="D\uEE60\uE2644" && pitchSymbols("Fx5")=="F\uE2635" &&
+                        pitchSymbols("G^^4 +1.00 cent")=="G\uEE60\uEE604 +1.00 cent",
+                        "Inline accidentals must preserve the spelling, compound order and cent offset");
+                for(int edo:{6,8,9,10,11,13,14,16,17,18,19,23,24,26,31,41,72}) {
                     densePattern.pitchGrid=PatternPitchGrid{TuningScale{},edo};
-                    app.lowMidi_=59.5f;
+                    // Leave a complete C4 key visible even at 200 cents per row.
+                    app.lowMidi_=std::min(59.5f,60.f-12.f/edo);
                     app.highMidi_=app.lowMidi_+app.rollGridRect_.h/18.f*12.f/edo;
                     frame();
                     shot(("tuning-keyboard-"+std::to_string(edo)+"-names").c_str());
                     auto &namedRows=app.keyboardRowsFor(&*densePattern.pitchGrid,nullptr);
                     const float keyboardLeft=app.rollDropRect_.x;
                     const float keyboardWidth=app.rollGridRect_.x-keyboardLeft;
-                    for(int step:{0,1,2,3,4}) {
+                    const int visibleSteps=edo<=18?edo:5;
+                    for(int step=0;step<visibleSteps;++step) {
                         const auto &row=namedRows.row(step);
+                        const auto keyText=displayPitch(gui.font(),row,row.name);
                         const float edge=keyboardLeft+keyboardWidth*row.width;
                         bool aligned=false;
                         for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
                             if(cmd.type==gui::DrawCmd::Text && cmd.rect.x>=keyboardLeft && cmd.rect.x<app.rollGridRect_.x &&
-                               std::string_view(list->textData()).substr(cmd.offset,cmd.count)==row.name)
-                                aligned=cmd.p0==std::floor(edge-4.f-gui.font().measure(row.name,cmd.fontSize));
+                               std::string_view(list->textData()).substr(cmd.offset,cmd.count)==keyText)
+                                aligned=cmd.p0==std::floor(edge-4.f-gui.font().measure(keyText,cmd.fontSize));
                         require(aligned,"Enharmonic labels must align to the right edge of their own key face");
                     }
                     require(densePattern.notes==denseNotes,"Changing the displayed spellings modified the notes");
@@ -18985,6 +19578,8 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
         }
         const auto check = [](std::string_view releases) { return compareReleaseVersions(releases,CW_APP_VERSION).status; };
         if (compareReleaseVersions(R"([{"tag_name":"v1.0.0c"}])","1.0.0b").status != Status::Available ||
+            compareReleaseVersions(R"([{"tag_name":"v1.0.0d"}])","1.0.0c").status != Status::Available ||
+            check(R"([{"tag_name":"v1.0.0d"}])") != Status::Current ||
             check(R"([{"tag_name":"v1.0.0c"}])") != Status::Current ||
             check(R"([{"tag_name":"release","name":"1.0.0b","draft":false}])") != Status::Current ||
             check(R"([{"tag_name":"v1.0.0","name":"Stable"}])") != Status::Available ||

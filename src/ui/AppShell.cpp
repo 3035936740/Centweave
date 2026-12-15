@@ -191,6 +191,10 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
     std::string folder;
     std::getline(prefs, folder);
     std::getline(prefs, folder);
+    try {
+        const auto path=user_/"pitch-link-snap.json";
+        if(std::filesystem::exists(path))linkSnap_=loadLinkSnap(path);
+    }catch(const std::exception &e){linkSettingsError_=e.what();}
     const auto paneWidth = [](std::string_view text) {
         int width = 0;
         const auto end = text.data() + text.size();
@@ -1971,6 +1975,7 @@ void AppShell::restoreHistory(bool redo, std::size_t steps) {
     }
 }
 void AppShell::reconcileDocumentEditors(const Document &before) {
+    rollLinks_={};
     if(before.spectralMasks!=document_.spectralMasks){spectralMaskWork_.reset();spectralMaskGesture_.reset();spectralMaskDragging_=spectralMaskSelecting_=false;spectralMaskPixelsDirty_=true;spectralRenderedStale_=true;spectralMaskRenderChanged_=true;}
     reconcilePatternSelection(before);
     if (channelIndex_ < before.channels.size()) {
@@ -2541,6 +2546,7 @@ void AppShell::draw(gui::Gui &gui) {
         rollPlacement_.reset();
         keyboardOff();
         if(selecting_ && !noteSelection_.empty())selected_=*noteSelection_.begin();
+        if(selecting_)rollLinks_={};
         selecting_=false;
         rollSelectionBase_.clear();rollRangeButton_=-1;rollQuantizing_=false;
         rollViewDrag_.reset();

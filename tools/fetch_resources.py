@@ -27,6 +27,9 @@ if not (ROOT/'resources'/font['file']).exists():
  subprocess.run([sys.executable,str(ROOT/'tools/build_font.py')],cwd=ROOT,check=True)
 for resource in manifest['resources']:
  path=ROOT/'resources'/resource['file']
+ if not path.exists() and resource.get('generator')=='tools/build_accidentals.py':
+  download(resource['downloadUrl'],ROOT/'downloads/fonts/Bravura.otf',resource['sourceSha256'])
+  subprocess.run([sys.executable,str(ROOT/resource['generator'])],cwd=ROOT,check=True)
  if not path.exists() and resource.get('downloadUrl') and not resource.get('modified'):
   download(resource['downloadUrl'],path,resource['sha256'])
  if hashlib.sha256(path.read_bytes()).hexdigest()!=resource['sha256']:raise RuntimeError('Resource hash mismatch: '+resource['name'])

@@ -21,7 +21,7 @@ struct KeyboardLayer {
     bool operator==(const KeyboardLayer &) const = default;
 };
 struct KeyboardLayout {
-    bool tuning=false, bothNames=false;
+    bool tuning=false, bothNames=false, fifthChain=false;
     KeyPattern pattern=KeyPattern::Natural;
     std::array<KeyboardLayer,3> layers{{{1,.9f,{}},{.8f,.5f,{}},{.62f,.1f,{}}}};
     std::vector<KeyboardKey> keys=std::vector<KeyboardKey>(12);

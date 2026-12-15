@@ -1,5 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
-#include "core/PitchLinks.h"
+#include "core/PitchLinkSnap.h"
 #include "core/BeatMath.h"
 #include <array>
 #include <cstdio>
@@ -151,8 +151,25 @@ void checkClosure(const Graph &graph,const Tree &tree,const Edge &edge,const Pit
     }
     char detail[150];
     std::snprintf(detail,sizeof detail,"Pitch link conflict: existing path differs by %+.6f cents (%s).",
-                  error, std::abs(error)<=tolerance?"ratios are not exactly equal":"incompatible intervals");
-    throw std::invalid_argument(detail);
+                  -error, std::abs(error)<=tolerance?"ratios are not exactly equal":"incompatible intervals");
+    std::string message=detail;
+    std::vector<std::size_t> path;
+    for(auto node=edge.target;path.size()<16;node=tree.parent[node]) {
+        path.push_back(node);
+        if(tree.parent[node]==node)break;
+    }
+    if(path.back()==edge.source) {
+        message+=" ";
+        for(auto it=path.rbegin();it!=path.rend();++it) {
+            if(it!=path.rbegin())message+=" → ";
+            message+="#"+std::to_string(*it+1);
+        }
+        auto difference=between(graph,tree,edge.source,edge.target);
+        append(difference,interval,true);
+        if(!difference.cents && !difference.factors.empty() && difference.factors.size()<=4)
+            message+=" ("+linkInput(difference)+")";
+    }
+    throw std::invalid_argument(message);
 }
 bool supportedFrequency(double hz) {
     return std::isfinite(hz) && hz>=minHz && hz<=maxHz;
@@ -199,6 +216,11 @@ bool isPitchLinked(const Pattern &pattern,std::string_view id) {
             std::ranges::any_of(note.pitchLinks,[&](const PitchLink &link){return link.source==id;});
     });
 }
+PitchLinkInterval reducedLink(const PitchLinkInterval &interval) {
+    PitchLinkInterval reduced;
+    append(reduced,interval,false);
+    return reduced;
+}
 double pitchLinkCents(const PitchLinkInterval &interval) {
     long double cents=interval.cents;
     for(auto factor:interval.factors)
@@ -213,7 +235,7 @@ double pitchLinkedFrequency(double frequency,const PitchLinkInterval &interval) 
         hz=hz*factor.numerator/factor.denominator;
     return double(hz*std::exp2(static_cast<long double>(interval.cents)/1200.L));
 }
-TuningRatio nearestPitchLinkRatio(double cents) {
+std::span<const TuningRatio> pitchLinkSeeds() {
     // Octave-reduced choices. The 17- and 19-limit additions are from
     // https://en.xen.wiki/w/Gallery_of_Just_Intervals .
     static constexpr TuningRatio ratios[]={
@@ -226,8 +248,12 @@ TuningRatio nearestPitchLinkRatio(double cents) {
         {18,17},{17,16},{17,14},{24,17},{17,12},{27,17},{28,17},{17,10},{32,17},{17,9},
         {20,19},{19,18},{19,16},{38,27},{27,19},{19,13},{19,12},{32,19},{19,11},{36,19},{19,10}
     };
+    return ratios;
+}
+TuningRatio nearestPitchLinkRatio(double cents) {
+    static const auto ratios=pitchLinkSeeds();
     static const auto centsByRatio=[] {
-        std::array<double,std::size(ratios)> values{};
+        std::vector<double> values(ratios.size());
         for(std::size_t i=0;i<values.size();++i)values[i]=1200.*std::log2(ratios[i].value());
         return values;
     }();

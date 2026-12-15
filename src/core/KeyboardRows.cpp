@@ -9,6 +9,12 @@ namespace {
 constexpr double matchTolerance=.001; // Cent tables exported by Scala programs may be rounded.
 constexpr double blackKeyShadeStep=.24;
 int wrap(int n,int p){return (n%p+p)%p;}
+// Preserve an explicit equave. The Scala rounding allowance only applies to interior degrees.
+bool octavePeriod(const TuningScale &scale,const AppearancePitchGrid &layout) {
+    if(layout.mapped())return false;
+    if(scale.mode=="edo")return scale.equalPeriod.empty();
+    return std::abs(layout.positions().back()-1200.)<1e-7;
+}
 bool equalDivision(const AppearancePitchGrid &layout,double period) {
     if(layout.mapped() || std::abs(layout.positions().back()-period)>matchTolerance)return false;
     for(int i=0;i<layout.size();++i)
@@ -64,12 +70,12 @@ class FrameworkRowEngine final : public RowNotationEngine {
     FrameworkNotation primary_;
     std::optional<FrameworkNotation> alternate_;
     int alternateOffset_=0;
-    int referenceEdo_;
+    int referenceEdo_,stride_;
     double referenceRoot_;
 public:
     FrameworkRowEngine(const TuningScale &scale,int edo,double reference,bool flats,std::optional<int> tonic,
-                       std::string_view wart={},int referenceEdo=0)
-        : primary_(scale,edo,reference,flats,tonic,wart),referenceEdo_(referenceEdo),
+                       std::string_view wart={},int referenceEdo=0,int stride=1)
+        : primary_(scale,edo,reference,flats,tonic,wart),referenceEdo_(referenceEdo),stride_(stride),
           referenceRoot_(reference*std::exp2(scale.rootCents/1200.)) {
         if(edo) {
             // Changing preference must not reinterpret the tonic (C# and Db
@@ -86,30 +92,96 @@ public:
         row.spelling.frequency=row.frequency;
         if(referenceEdo_)row.spelling.offsetCents=hzToCents(row.frequency,spellingHz);
         if(!includeAliases || !alternate_)return;
+        // In the 24-EDO spelling of 8-EDO every key covers three staff steps.
+        const int step=row.index*stride_;
         addUnique(row.aliases,row.spelling.name);
-        addUnique(row.aliases,alternate_->edoStepName(row.index+alternateOffset_));
+        addUnique(row.aliases,alternate_->edoStepName(step+alternateOffset_));
         std::string oppositeArrow;
         for(char letter:std::string_view("CDEFGAB"))for(auto accidental:{"","#","b"}) {
             const auto base=std::string(1,letter)+accidental;
-            const auto s=primary_.edoSpelling(row.index,base);
+            const auto s=primary_.edoSpelling(step,base);
             if(s.alteration && !sharpSteps())continue;
             if(!s.micro) {
-                addUnique(row.aliases,primary_.edoStepName(row.index,base));
+                addUnique(row.aliases,primary_.edoStepName(step,base));
                 if(!s.alteration)row.spelling.natural=true;
-            } else if(row.aliases.size()==1 && std::abs(s.micro)==1 && s.micro==-row.spelling.arrows) {
-                // At a midpoint prefer the other natural, then the other
-                // letter's accidental (24-EDO E^ / Fv and C^ / Dbv).
-                if(oppositeArrow.empty() || !s.alteration ||
-                   (oppositeArrow.size()>1 && letter!=row.spelling.nominal))
+            } else if(row.aliases.size()==1 && s.micro==-row.spelling.arrows) {
+                // A midpoint may be several arrows away. Keep the first natural
+                // when two letters coincide, as in the primary spelling table.
+                if(oppositeArrow.empty() ||
+                   (oppositeArrow.size()>1 && (!s.alteration || letter!=row.spelling.nominal)))
                     oppositeArrow=base;
             }
         }
         if(row.aliases.size()==1 && !oppositeArrow.empty())
-            addUnique(row.aliases,primary_.edoStepName(row.index,oppositeArrow));
+            addUnique(row.aliases,primary_.edoStepName(step,oppositeArrow));
         // If both preferences give the same one-step accidental, keep its
         // arrow equivalent as the second spelling (F# / F^, Gb / Gv).
         if(std::abs(sharpSteps())==1 && row.aliases.size()==1 && std::abs(row.spelling.alteration)==1)
-            addUnique(row.aliases,primary_.edoStepName(row.index,std::string(1,row.spelling.nominal)));
+            addUnique(row.aliases,primary_.edoStepName(step,std::string(1,row.spelling.nominal)));
+    }
+};
+
+// Natural positions from C through the next C (B sharp / C flat may cross
+// the octave). Xen Wiki: 6edo, 10edo, 11edo, 13edo and the melodic columns
+// of 9edo, 16edo, 18edo and 23edo.
+class StaffRowEngine final : public RowNotationEngine {
+    static constexpr std::string_view letters="CDEFGABC";
+    using Staff=std::array<int,8>;
+    static constexpr Staff piano{0,2,4,5,7,9,11,12};
+    static Staff positions(KeyboardStaff staff,int edo,int fifth) {
+        switch(staff) {
+        case KeyboardStaff::WholeTone:return piano;
+        case KeyboardStaff::Mosh:return {0,2,3,5,6,7,9,10};
+        case KeyboardStaff::Smitonic:return {0,2,4,5,7,8,10,11};
+        case KeyboardStaff::Archaeotonic:return {0,2,4,6,8,9,11,13};
+        case KeyboardStaff::Melodic: {
+            // Antidiatonic naturals retain the fifth. Only the accidentals
+            // reverse direction compared with harmonic notation.
+            const int second=2*fifth-edo;
+            return {0,second,2*second,edo-fifth,fifth,fifth+second,fifth+2*second,edo};
+        }
+        default:throw std::logic_error("Expected a staff keyboard");
+        }
+    }
+    Staff naturals_;
+    int stride_,sharp_,tonicStep_,tonicOctave_;
+    bool flats_;
+public:
+    StaffRowEngine(KeyboardStaff staff,const WartVal &val,int tonicMidi,bool flats)
+        :naturals_(positions(staff,val.divisions,val.fifth())),stride_(staff==KeyboardStaff::WholeTone?2:1),
+         sharp_(staff==KeyboardStaff::Melodic?-int(val.sharpness()):1),flats_(flats) {
+        const int key=wrap(tonicMidi,12);
+        const auto letter=letters.find(pitchClassName(key,flats)[0]);
+        tonicStep_=naturals_[letter]+(key-piano[letter])*sharp_;
+        tonicOctave_=(tonicMidi-key)/12-1;
+    }
+    int sharpSteps() const override {return sharp_;} // In staff steps for subsets.
+    void spell(PitchRowDescriptor &row,bool includeAliases) const override {
+        const auto absolute=std::int64_t(row.index)*stride_+tonicStep_;
+        const int period=naturals_.back();
+        const int step=wrap(int(absolute%period),period);
+        const int octave=tonicOctave_+int((absolute-step)/period);
+        const auto upper=std::ranges::lower_bound(naturals_,step);
+        const auto i=std::size_t(upper-naturals_.begin());
+        const auto spelling=[&](std::size_t index) {
+            const int delta=step-naturals_[index];
+            const int accidental=delta/sharp_,arrow=delta%sharp_;
+            const int writtenOctave=octave+int(index==7);
+            std::string name(1,letters[index]);
+            if(accidental)name+=accidental==2?"x":accidental==-2?"♭♭":accidental>0?"♯":"♭";
+            if(arrow)name+=arrow>0?"^":"v";
+            name+=std::to_string(writtenOctave);
+            return FrameworkPitchLabel{std::move(name),{},letters[index],writtenOctave,
+                                       accidental,arrow,delta==0,row.frequency,0.};
+        };
+        const int down=*upper-step;
+        const int up=down?step-naturals_[i-1]:0;
+        const bool preferUpper=down<up || (down==up && flats_);
+        row.spelling=spelling(!down || preferUpper?i:i-1);
+        if(includeAliases) {
+            row.aliases.push_back(row.spelling.name);
+            if(down && up==down)row.aliases.push_back(spelling(preferUpper?i-1:i).name);
+        }
     }
 };
 
@@ -131,6 +203,22 @@ public:
 };
 }
 
+KeyboardStaff defaultKeyboardStaff(int edo) {
+    switch(edo) {
+    case 6:return KeyboardStaff::WholeTone;
+    case 8:return KeyboardStaff::QuarterToneSubset;
+    case 9:case 16:case 18:case 23:return KeyboardStaff::Melodic;
+    case 10:return KeyboardStaff::Mosh;
+    case 11:return KeyboardStaff::Smitonic;
+    case 13:return KeyboardStaff::Archaeotonic;
+    default:return KeyboardStaff::FifthChain;
+    }
+}
+
+std::string_view defaultKeyboardWart(int edo) {
+    return edo==13?"13b":edo==18?"18b":"";
+}
+
 std::pair<float,float> keyboardLayerWidthRange(KeyPattern pattern,KeyFace face) {
     if(pattern!=KeyPattern::Layered)return {.1f,1.f};
     // Non-overlapping ranges keep the three key lengths distinguishable
@@ -144,23 +232,34 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
         std::unique_ptr<RowNotationEngine> backend,int referenceEdo)
     :grid(doc,&pitch),pitch_(pitch),appearance_(appearance),names_(pitch,doc.referenceHz),layout_(layout),
      request_(request),resolved_(request),reference_(doc.referenceHz),flats_(flats),tonic_(tonic),size_(grid.rowCount(pitch.edo)),referenceEdo_(referenceEdo) {
-    const bool uniformOctave=equalDivision(names_,1200.);
+    const bool uniformOctave=octavePeriod(pitch.scale,names_) && equalDivision(names_,1200.);
     if(referenceEdo_ && referenceEdo_==compatibleReferenceEdo())activeReferenceEdo_=referenceEdo_;
     octaveEdo_=activeReferenceEdo_?activeReferenceEdo_:uniformOctave?size_:0;
-    const auto wart=appearance.wart.empty()?(size_==13?"13b":size_==18?"18b":""):appearance.wart;
-    const auto val=automaticKeyboardEdo()
+    const std::string_view wart=appearance.wart.empty()?defaultKeyboardWart(size_):appearance.wart;
+    // The spelling tables stop at 72 EDO. Larger equal divisions still have native rows.
+    const auto val=automaticKeyboardEdo() && octaveEdo_<=72
         ?edoNotationVal(octaveEdo_,wart):std::nullopt;
     const bool kud=octaveEdo_>=5 && val.has_value();
     const bool lambda=(size_==9 || size_==13 || size_==18) && equalDivision(names_,1200.*std::log2(3.));
-    if(request==PitchNotation::Automatic || request==PitchNotation::TwelveTone)
+    if(request==PitchNotation::Automatic || request==PitchNotation::TwelveTone) {
+        const bool equalSteps=automaticKeyboardEdo() ||
+            (!names_.mapped() && equalDivision(names_,names_.positions().back()));
         resolved_=kud?PitchNotation::Kud:lambda?PitchNotation::Lambda:
-                  automaticKeyboardEdo()?PitchNotation::Degree:PitchNotation::Reference;
+                  equalSteps?PitchNotation::Degree:PitchNotation::Reference;
+    }
     if(resolved_==PitchNotation::Kud && !kud)warning_="Ups and Downs Notation is unavailable for this tuning.";
     if(resolved_==PitchNotation::Lambda && !lambda)warning_="Lambda Ups and Downs Notation is unavailable for this tuning.";
     if(resolved_==PitchNotation::Color && !supportsRatioNotation(pitch.scale))warning_="Color Notation is unavailable for this tuning.";
     if(warning_)resolved_=PitchNotation::Degree;
     if(marked){markedPitch_=*marked;markedNames_.emplace(*marked,reference_);}
+    // Keep explicit Ups and Downs, wart mappings and named framework presets intact.
+    const auto staff=val && !layout.fifthChain && request!=PitchNotation::Kud && hasSpellingChoice()
+                     ?defaultKeyboardStaff(octaveEdo_):KeyboardStaff::FifthChain;
     if(backend)backend_=std::move(backend);
+    else if(staff==KeyboardStaff::QuarterToneSubset)
+        backend_=std::make_unique<FrameworkRowEngine>(pitch.scale,24,reference_,flats,tonic,"",0,3);
+    else if(staff!=KeyboardStaff::FifthChain)backend_=std::make_unique<StaffRowEngine>(staff,*val,
+        tonic.value_or(int(std::lround(69.+pitch.scale.rootCents/100.))),flats);
     else if(val)backend_=std::make_unique<FrameworkRowEngine>(pitch.scale,size_,reference_,flats,tonic,wart,activeReferenceEdo_);
     else if(lambda)backend_=std::make_unique<LambdaRowEngine>(size_,flats);
     else if(resolved_==PitchNotation::Color || ((appearance.frameworkDegrees || appearance.frameworkNotes || appearance.frameworkBackground) && supportsRatioNotation(pitch.scale)))
@@ -280,10 +379,13 @@ bool KeyboardRows::matches(const PatternPitchGrid &p,const ScaleAppearance &a,co
            (marked?markedPitch_ && *markedPitch_==*marked:!markedPitch_);
 }
 int KeyboardRows::compatibleReferenceEdo() const {
-    return !names_.mapped() && size_>=5 && size_<=72 && std::abs(names_.positions().back()-1200.)<=matchTolerance
-        ?size_:0;
+    return size_>=5 && size_<=72 && octavePeriod(pitch_.scale,names_)?size_:0;
 }
 
+bool KeyboardRows::hasSpellingChoice() const {
+    return !activeReferenceEdo_ && appearance_.wart.empty() && !appearance_.frameworkNotes && !appearance_.frameworkDegrees &&
+           defaultKeyboardStaff(automaticKeyboardEdo())!=KeyboardStaff::FifthChain;
+}
 int KeyboardRows::sharpSteps() const {
     return backend_?backend_->sharpSteps():0;
 }
@@ -301,7 +403,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     }
     // Non-octave scales keep their spelling, but have no piano black-key pattern.
     const bool whitePeriod=layout_.pattern==KeyPattern::Natural && !names_.mapped() &&
-                           std::abs(names_.positions().back()-1200.)>matchTolerance;
+                           !octavePeriod(pitch_.scale,names_);
     const bool natural=whitePeriod || r.spelling.natural;
     const bool arrowLayer=usesArrowLayer(r.spelling,octaveEdo_,flats_);
     auto ratioColor=r.spelling.rgb;
@@ -438,8 +540,10 @@ nlohmann::json keyboardLayoutData(const KeyboardLayout &layout) {
     for(const auto &l:layout.layers)layers.push_back({{"width",l.width},{"brightness",l.brightness},{"color",l.color}});
     for(const auto &k:layout.keys)keys.push_back({{"style",int(k.face)},{"width",k.width},{"name",k.name},
         {"background",k.background},{"group",k.group},{"period",k.period}});
-    return {{"tuning",layout.tuning},{"bothNames",layout.bothNames},{"pattern",int(layout.pattern)},
-            {"layers",std::move(layers)},{"keys",std::move(keys)}};
+    nlohmann::json data={{"tuning",layout.tuning},{"bothNames",layout.bothNames},{"pattern",int(layout.pattern)},
+                         {"layers",std::move(layers)},{"keys",std::move(keys)}};
+    if(layout.fifthChain)data["fifthChain"]=true;
+    return data;
 }
 KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &j) {
     const auto check=[](bool valid){if(!valid)throw std::invalid_argument("Invalid keyboard layout preset.");};
@@ -449,6 +553,7 @@ KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &j) {
     auto color=[&](const auto &v){auto s=v.template get<std::string>();check(s.empty() || bool(appearanceColor(s)));return s;};
     layout.pattern=KeyPattern(ordinal(j.at("pattern"),int(KeyPattern::Custom)));
     layout.tuning=j.at("tuning").get<bool>();layout.bothNames=j.at("bothNames").get<bool>();
+    layout.fifthChain=j.value("fifthChain",false);
     const auto &layers=j.at("layers"),&keys=j.at("keys");
     check(layers.is_array() && layers.size()==3 && keys.is_array() && !keys.empty() && keys.size()<=maxTuningDegrees);
     for(int i=0;i<3;++i)layout.layers[i]={fraction(layers[i].at("width"),.1f),fraction(layers[i].at("brightness"),0.f),color(layers[i].at("color"))};

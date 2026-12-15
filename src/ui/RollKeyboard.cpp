@@ -1,12 +1,145 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "ui/PitchSymbols.h"
 #include "ui/RollMarkerTimeline.h"
 #include "project/InstrumentKeyLabelIO.h"
+#include "core/WartNotation.h"
+#include <SDL3/SDL_misc.h>
+#include <cstdio>
+#include <numeric>
 namespace cw {
 namespace {
 constexpr const char *patterns[]{"Natural notes","Layered keyboard","5n + 7m layout","Uniform keyboard","Custom keyboard"};
 constexpr gui::Rgba grey(int level) {return gui::rgba(level,level,level);}
 gui::Rgba greyKey(const gui::Theme &theme) {return gui::mix(theme.keyWhite,theme.keyBlack,.48f);}
+
+// A read-only illustration of the default C keyboard. Its rows never enter
+// the piano-roll cache or the document's pitch grid.
+void keyboardGuide(Form &form,int &edo,std::optional<KeyboardRows> &preview,const Document &doc,const Language &language) {
+    const auto l=[&](const char *label){return localized(label,language);};
+    auto &ui=form.gui();
+    static const auto choices=[] {
+        std::vector<std::string> items;
+        for(int n=5;n<=72;++n)items.push_back(std::to_string(n)+" EDO");
+        return items;
+    }();
+    const auto nav=form.row(26);
+    const float width=std::max(94.f,std::max(ui.font().measure(l("Previous EDO"),ui.fontSize()),
+                                             ui.font().measure(l("Next EDO"),ui.fontSize()))+24);
+    if(ui.button(l("Previous EDO"),nav.takeLeft(width),gui::ButtonStyle::Normal,edo>5))--edo;
+    if(ui.button(l("Next EDO"),nav.takeRight(width),gui::ButtonStyle::Normal,edo<72))++edo;
+    int index=edo-5;
+    if(ui.combo("keyboard-guide-edo",nav.shrink(width+6,0),index,choices))edo=index+5;
+
+    const auto staff=defaultKeyboardStaff(edo);
+    const auto wart=defaultKeyboardWart(edo);
+    const auto val=edoNotationVal(edo,wart).value();
+    const int fifth=val.fifth();
+    const int white=3*edo-5*fifth,black=int(val.sharpness());
+    if(!preview || preview->count()!=edo)
+        preview.emplace(doc,PatternPitchGrid{TuningScale{},edo},ScaleAppearance{},KeyboardLayout{},PitchNotation::Automatic,false,60);
+    auto &rows=*preview;
+    std::array<int,3> count{};
+    std::string names;
+    for(int i=0;i<edo;++i) {
+        const auto &r=rows.row(i);
+        ++count[int(r.face)];
+        if(i)names+="  ";
+        const auto name=r.name.substr(0,r.name.find_first_of("0123456789-"));
+        names+=ui.font().hasPitchSymbols()?pitchSymbols(name):name;
+    }
+    const auto quantity=[&](KeyFace face,const char *name) {
+        return std::string(l(name))+" "+std::to_string(count[int(face)]);
+    };
+    char cents[32];
+    std::snprintf(cents,sizeof(cents),"%.3f ¢",1200./edo);
+    form.heading(l("Default keys from C4"));
+    std::string keys=quantity(KeyFace::White,"White")+"    "+quantity(KeyFace::Black,"Black");
+    if(count[int(KeyFace::Grey)])keys+="    "+quantity(KeyFace::Grey,"Grey");
+    form.valueRow(l("Step size"),std::string(cents)+"     ·     "+keys);
+    form.wrapped(names,ui.theme().textBright);
+    const bool stacked=rows.row(0).layer>=0 && edo!=17;
+    const char *description=nullptr;
+    switch(staff) {
+    case KeyboardStaff::WholeTone:description="Whole tones use every second key of 12 EDO. From C, the first three pitches use white keys and the other three use black keys.";break;
+    case KeyboardStaff::QuarterToneSubset:description="The 24 EDO subset takes every third step. A key spans 150 cents. A single arrow changes the spelling by 50 cents.";break;
+    case KeyboardStaff::Mosh:description="mosh has three large gaps and four small ones. C–D, E–F and A–B each have room for one black key.";break;
+    case KeyboardStaff::Smitonic:description="Smitonic keeps seven white keys. G and A are one step apart, so there is no black key between them.";break;
+    case KeyboardStaff::Archaeotonic:description="Archaeotonic has six two-step gaps and one single step from G to A. The last black key is B sharp or C flat in the next octave.";break;
+    case KeyboardStaff::Melodic:description="Melodic notation keeps the antidiatonic white keys. Sharps raise and flats lower. The harmonic fifth chain reverses those directions.";break;
+    case KeyboardStaff::FifthChain:
+        if(!white)description="The cycle of fifths reaches five distinct naturals. E and F coincide, as do B and C. The keyboard uses C, D, E, G and A.";
+        else if(!black)description="Seven equally spaced naturals anchor the keyboard. Arrows distinguish the intervening steps when present.";
+        else if(stacked)description="Centweave stacks groups of seven white and five black keys. Shades distinguish layers. Layer colors do not change pitch.";
+        else if(edo==31)description="One-step inflections are grey. The two black keys in each whole tone distinguish sharps from flats.";
+        else if(edo==17 || edo==19)description="Natural notes anchor white keys. Centweave shades adjacent black keys differently to distinguish pitches in the same gap.";
+        else description="The fifth chain places F, C, G, D, A, E and B. The natural keyboard uses those letters as white keys and fills the gaps with accidentals.";
+        break;
+    }
+    form.wrapped(l(description));
+    if(stacked)form.valueRow(l("Key groups"),"7 × "+std::to_string(white)+"  +  5 × "+std::to_string(black)+"  =  "+std::to_string(edo));
+
+    form.spacing(4);
+    form.heading(l("Accidentals"));
+    const bool subset=staff==KeyboardStaff::WholeTone || staff==KeyboardStaff::QuarterToneSubset;
+    const bool chain=staff==KeyboardStaff::FifthChain || staff==KeyboardStaff::Melodic;
+    if(subset)form.wrapped(l("One sharp or flat spans 100 cents on the parent staff. It need not land on another key in this subset."));
+    else {
+        const int sharp=rows.sharpSteps();
+        char signs[72];
+        if(sharp)std::snprintf(signs,sizeof(signs),"♯  +%d     ♭  -%d      (+%.3f ¢)",sharp,sharp,1200.*sharp/edo);
+        else std::snprintf(signs,sizeof(signs),"♯  0      ♭  0");
+        form.valueRow(l("Sharp size"),signs);
+        if(!chain)form.dim(l("The sharp raises one step and the flat lowers one. Two spellings between the same white keys name the same pitch."));
+    }
+    if(edo==14)form.dim(l("B up and C down in the next octave name the same key. Both spellings are one step from a natural."));
+    if(edo==17)form.dim(l("A whole tone spans three steps. Each accidental spans two, so D flat comes before C sharp."));
+    else if(edo==19)form.dim(l("A whole tone spans three steps. A sharp raises one and a flat lowers one, so C sharp and D flat occupy different keys."));
+
+    form.spacing(4);
+    form.heading(l("Fifth-chain notation"));
+    // Stepping by g modulo N partitions the pitch classes into gcd(N,g) cycles.
+    const int cycles=std::gcd(edo,fifth);
+    std::snprintf(cents,sizeof(cents),"%.3f ¢",1200.*fifth/edo);
+    form.valueRow(l("Fifth size"),std::to_string(fifth)+"\\"+std::to_string(edo)+"    ·    "+cents);
+    form.valueRow(l("One cycle covers"),std::to_string(edo/cycles)+" / "+std::to_string(edo)+"    ·    "+
+                  l("Cycles")+"  "+std::to_string(cycles));
+    std::string subsets;
+    for(int d=2;d<edo;++d)if(edo%d==0) {
+        if(!subsets.empty())subsets+=", ";
+        subsets+=std::to_string(d);
+    }
+    if(!subsets.empty())form.valueRow(l("EDO subsets"),subsets+" EDO");
+    form.wrapped(l(!black?"Seven fifths close exactly at four octaves. Sharps and flats have no effect in this spelling.":
+                          "In fifth-chain notation, a sharp spans seven fifths minus four octaves. A flat moves the other way."));
+    std::string formula="7 × "+std::to_string(fifth)+"  −  4 × "+std::to_string(edo)+"  =  "+std::to_string(black);
+    if(!wart.empty())formula+="    ("+std::string(wart)+")";
+    form.valueRow(l("Fifth chain"),formula);
+    if(staff==KeyboardStaff::Melodic)form.dim(l("Melodic notation reverses the sign of this result, so the sharp always raises the pitch."));
+    if(edo==52)form.dim(l("From C, the 30-step fifth reaches only even degrees. One arrow reaches the odd degrees. The alternative 31-step fifth (52b) reaches all 52 degrees and gives a nine-step sharp."));
+    else if(cycles>1)form.dim(l("One arrow moves one step to a neighboring cycle of fifths."));
+    else if(chain && rows.sharpSteps()>1 && edo!=17)form.dim(l("Each arrow moves one step. A sharp can therefore span several arrows."));
+    if(!wart.empty())form.dim(l("The default fifth chain uses a narrower fifth. The letter b in the mapping name selects the fifth, not a flat on the key."));
+    if(staff!=KeyboardStaff::FifthChain)form.dim(l("Choose Fifth-chain notation under Keyboard and notation for the alternative spelling."));
+    form.separator();
+    const auto link=[&](const std::string &label,const std::string &url) {
+        if(form.button(label,gui::ButtonStyle::Normal,0,url) && !SDL_OpenURL(url.c_str()))ui.setClipboard(url);
+    };
+    const auto page=std::to_string(edo)+"edo";
+    // Some divisions have their article under a hyphenated title.
+    constexpr int hyphenated[]{38,39,42,45,47,50,56,61,65,70};
+    const auto slug=std::ranges::binary_search(hyphenated,edo)?std::to_string(edo)+"-edo":page;
+    link("Xen Wiki · "+page,"https://en.xen.wiki/w/"+slug);
+    form.sameLine();
+    link("Sharpness","https://en.xen.wiki/w/Sharpness");
+    form.sameLine();
+    link("Ups and Downs","https://en.xen.wiki/w/Ups_and_downs_notation");
+    if(stacked) {
+        form.sameLine();
+        link("Diatonic range","https://en.xen.wiki/w/Diatonic_range");
+    }
+    form.dim(l("C4 is the reference here. All examples use the default spelling and do not alter project tuning."));
+}
 }
 gui::Rgba AppShell::keyboardGridColor(const PitchRowDescriptor &row) {
     const auto &theme=g().theme();
@@ -84,8 +217,8 @@ bool AppShell::tuningKeyboardFor(const PatternPitchGrid *base,const Marker *mark
         const auto &grid=*marker->scaleGrid;
         if(!grid.scale.periodic())return rollKeyboard_.tuning;
         if(!grid.scale.keyboardMapping && std::abs(scalePeriod(grid.scale).cents-1200.)>1e-7)return true;
-        if(grid.scale.mode=="edo")return grid.edo>=1 && grid.edo<=72 && !grid.scale.keyboardMapping;
-        return grid.scale.intervals.size()<=72 && keyboardRowsFor(base,marker).automaticKeyboardEdo()!=0;
+        if(grid.scale.mode=="edo")return grid.edo>=1 && !grid.scale.keyboardMapping;
+        return keyboardRowsFor(base,marker).automaticKeyboardEdo()!=0;
     }
     if(rollNotation_!=RollNotation::Automatic)return rollKeyboard_.tuning;
     if(usesDefaultPitchSnapTuning(document_,base))return false;
@@ -138,9 +271,22 @@ void AppShell::keyboardConfigPanel() {
     }();
     if(f) {
         if(!draft) {
-            const std::array<std::string_view,2> tabs{L("Keyboard and notation"),L("Instrument key label")};
-            const int tab=g().segmented("keyboard-config-tab",f->row(27),tabs,keyboardConfigPage_==2?1:0);
+            const std::array<std::string_view,3> tabs{L("Keyboard and notation"),L("Instrument key label"),L("About")};
+            const int tab=g().segmented("keyboard-config-tab",f->row(27),tabs,std::max(0,keyboardConfigPage_-1));
             f->spacing(8);
+            if(tab==2) {
+                if(keyboardConfigPage_!=3) {
+                    const auto &pattern=document_.patterns[patternIndex_];
+                    const auto markers=rollKeyboardMarkers(pattern,document_.channels[channelIndex_].id);
+                    const auto *marker=rollPitchSnapMarkerAt(markers,keyboardEditBeat_);
+                    const int edo=keyboardRowsFor(rollKeyboardBase(pattern),marker).automaticKeyboardEdo();
+                    keyboardAboutEdo_=edo>=5 && edo<=72?edo:12;
+                    keyboardConfigPage_=3;
+                }
+                keyboardGuide(*f,keyboardAboutEdo_,keyboardAboutRows_,document_,language_);
+                endDialog("roll-keyboard-config",f);
+                return;
+            }
             if(tab==1) {
                 keyboardConfigPage_=2;
                 const auto &channel=document_.channels[channelIndex_];
@@ -170,7 +316,7 @@ void AppShell::keyboardConfigPanel() {
                 endDialog("roll-keyboard-config",f);
                 return;
             }
-            if(keyboardConfigPage_==2)keyboardConfigPage_=0;
+            if(keyboardConfigPage_>=2)keyboardConfigPage_=0;
             int layout=rollKeyboard_.tuning?1:0;
             if(f->combo(L("Keyboard layout"),layout,{L("12-EDO reference keyboard"),L("Tuning keyboard")},0)) {
                 rollKeyboard_.tuning=layout==1;
@@ -226,6 +372,30 @@ void AppShell::keyboardConfigPanel() {
                 base=rollKeyboardBase(patternData);
             }
         }
+        // A spelling preference must not force a different pitch grid, or
+        // make non-EDO scales request Ups and Downs when switching markers.
+        const auto mode=draft?draft->value.keyboardNotation:rollNotation_;
+        if((mode==RollNotation::TwelveTone || mode==RollNotation::Automatic || mode==RollNotation::Kud) &&
+           (draft || !marker || marker->keyboardMode!=MarkerKeyboardMode::Custom) &&
+           (draft || tuningKeyboardFor(base,marker)) && keyboardRowsFor(base,marker).hasSpellingChoice()) {
+            const std::array<std::string_view,2> choices{L("Melodic notation"),L("Fifth-chain notation")};
+            const auto line=f->row(25);
+            g().label(line.takeLeft(f->labelWidth()-8),L("Spelling"));
+            const auto area=line.cutLeft(f->labelWidth());
+            const int prior=mode==RollNotation::Kud || layoutSettings.fifthChain?1:0;
+            const int next=g().segmented("keyboard-spelling",area,choices,prior);
+            if(g().hoverable(area))g().tooltip(L("The two systems spell these steps differently. A manually selected wart takes priority."));
+            if(next!=prior) {
+                layoutSettings.fifthChain=next==1;
+                if(draft)previewMarker->keyboardLayout=layoutSettings;
+                if(mode==RollNotation::Kud) {
+                    if(draft)draft->value.keyboardNotation=previewMarker->keyboardNotation=RollNotation::Automatic;
+                    else setRollNotation(RollNotation::Automatic);
+                }
+                if(!draft)storeKeyboardConfig();
+                else g().requestRedraw();
+            }
+        }
         std::vector<std::string> options;
         for(auto label:patterns)options.emplace_back(L(label));
         int pattern=int(layoutSettings.pattern);
@@ -255,7 +425,13 @@ void AppShell::keyboardConfigPanel() {
         const auto tray=f->row(68);
         g().inset(tray);
         const auto strip=tray.shrink(5,5);
-        const int shown=std::min(rows.count(),16);
+        int shown=std::min(rows.count(),16);
+        if(rows.resolved()==PitchNotation::Degree) {
+            // Leave room for the period suffix even on two- and three-digit degrees.
+            const auto label=std::to_string(rows.count()-1)+"@0";
+            const float keyWidth=g().font().measure(label,theme.smallFont)+10.f;
+            shown=std::clamp(int(strip.w/keyWidth),1,shown);
+        }
         const int first=std::clamp(keyboardDegree_-shown/2,0,rows.count()-shown);
         for(int i=0;i<shown;++i) {
             const int degree=i+first;
@@ -270,7 +446,7 @@ void AppShell::keyboardConfigPanel() {
             g().dl().fill(body,0xff000000u|face);
             const auto ink=299*gui::red(face)+587*gui::green(face)+114*gui::blue(face)>=128000?
                 0xff171922u:0xfff7f7f7u;
-            const auto text=std::string_view(row.name);
+            const auto text=displayPitch(g().font(),row,row.name);
             const auto offset=text.find_last_of("+-");
             if(rows.resolved()==PitchNotation::Reference && body.h>=34 && text.ends_with(" cent") &&
                offset!=text.npos && offset>0 && text[offset-1]==' ' && g().font().measure(text,theme.smallFont)>body.w-4) {
@@ -283,7 +459,7 @@ void AppShell::keyboardConfigPanel() {
                 g().label(key.takeBottom(17),std::string(1,char('A'+row.layer)),theme.textBright,
                           theme.smallFont,gui::Align::Center);
             if(custom && degree==keyboardDegree_)g().dl().stroke(key,theme.accent,2);
-            if(g().hoverable(key))g().tooltip(row.name+"  ·  "+L("Scale degree")+" "+std::to_string(degree));
+            if(g().hoverable(key))g().tooltip(text+"  ·  "+L("Scale degree")+" "+std::to_string(degree));
             if(custom && degree<int(layoutSettings.keys.size()) &&
                g().behavior(g().id("layout-preview-"+std::to_string(degree)),key).clicked) {
                 keyboardDegree_=degree;

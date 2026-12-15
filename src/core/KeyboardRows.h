@@ -13,6 +13,11 @@ KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &);
 void writeKeyboardLayout(const std::filesystem::path &,const KeyboardLayout &);
 KeyboardLayout readKeyboardLayout(const std::filesystem::path &);
 
+// Default staff only. Explicit warts and Ups and Downs retain the fifth chain.
+enum class KeyboardStaff { FifthChain, WholeTone, QuarterToneSubset, Mosh, Smitonic, Archaeotonic, Melodic };
+KeyboardStaff defaultKeyboardStaff(int edo);
+std::string_view defaultKeyboardWart(int edo);
+
 struct PitchRowDescriptor {
     int index=0,degree=0,period=0,layer=-1,groupShade=-1;
     double frequency=0.,cents=0.,lower=0.,upper=0.;
@@ -50,8 +55,9 @@ public:
     int compatibleReferenceEdo() const;
     int activeReferenceEdo() const {return activeReferenceEdo_;}
     int automaticKeyboardEdo() const {
-        return octaveEdo_>=1 && octaveEdo_<=72 && !names_.mapped()?octaveEdo_:0;
+        return names_.mapped()?0:octaveEdo_;
     }
+    bool hasSpellingChoice() const;
     int sharpSteps() const;
     const char *warning() const {return warning_;}
     const char *layoutWarning() const {return layoutWarning_;}

@@ -23,6 +23,7 @@ class Font {
     Font &operator=(const Font &) = delete;
     void load(const std::filesystem::path &path);
     bool loaded() const;
+    bool hasPitchSymbols() const;
     std::string_view sourcePath() const;
     std::string_view preferredPath() const;
     int preferredFaceIndex() const;
