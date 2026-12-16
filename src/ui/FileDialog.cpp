@@ -18,6 +18,7 @@ using gui::Icon;
 using gui::Rect;
 FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     switch(kind) {
+    case FileDialogKind::SoundFontFile: return {false, false, {".sf2"}, {}};
     case FileDialogKind::AudioClip: return {false, false, {".wav", ".flac", ".ogg", ".mp3", ".m4a", ".wv", ".aif", ".aiff"}, {}};
     case FileDialogKind::AudioFile: {
         auto spec = fileDialogSpec(FileDialogKind::AudioClip);
@@ -102,6 +103,7 @@ const char *dialogTitle(FileDialogKind kind) {
     switch(kind) {
     case FileDialogKind::AudioClip:
     case FileDialogKind::AudioFile: return "Choose audio file";
+    case FileDialogKind::SoundFontFile: return "Choose SF2 file";
     case FileDialogKind::PluginFile: return "Choose plugin";
     case FileDialogKind::InstrumentFile: return "Replace instrument...";
     case FileDialogKind::RasterSfx: return "Import RasterTone SFX";
@@ -167,6 +169,7 @@ static std::filesystem::path directoryHistory(const std::filesystem::path &user,
     case FileDialogKind::LinkSnapSave: return user / "file-dialog-history" / "link-snap";
     case FileDialogKind::KeyboardLayoutSave:
     case FileDialogKind::KeyboardLayoutOpen: return user / "file-dialog-history" / "roll-keyboard";
+    case FileDialogKind::SoundFontFile: return user / "file-dialog-history" / "sf2-file";
     case FileDialogKind::AudioFile: return user / "file-dialog-history" / "audio-file";
     case FileDialogKind::PluginFile: return user / "file-dialog-history" / "plugin-file";
     case FileDialogKind::InstrumentFile: return user / "file-dialog-history" / "instrument-file";
@@ -257,6 +260,7 @@ void AppShell::requestFile(FileDialogKind kind, std::function<void(const std::fi
                     fileDirectory_=existingDialogDirectory(storageDirectory(slot));
             };
             switch(kind) {
+            case FileDialogKind::SoundFontFile:
             case FileDialogKind::AudioFile:
             case FileDialogKind::AudioClip:
             case FileDialogKind::InstrumentFile:

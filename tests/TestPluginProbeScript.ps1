@@ -20,6 +20,23 @@ foreach($isolated in @($false,$true)){
         if($null -eq $result.exitCode -or !(Test-Path -LiteralPath $result.stdout) -or !(Test-Path -LiteralPath $result.stderr)){throw 'Missing exit code or diagnostic logs'}
     }
 }
+# The bundled effect publishes latency at startup and has no note input.
+# Rejecting a probe note must not discard its real audio in either host.
+if($env:PROCESSOR_ARCHITECTURE -eq 'AMD64'){
+    $effect=Join-Path $PSScriptRoot '../resources/preset-plugins/windows-x64/Oiko Wow.clap'
+    foreach($isolated in @($false,$true)){
+        $effectReport=Join-Path $OutputDirectory "effect-$isolated.json"
+        $options=@('--sine-input','--project-state-roundtrip')
+        if($isolated){$options+='--isolated'}
+        & $Executable --probe-plugin $effect $effectReport @options | Out-Null
+        if($LASTEXITCODE -ne 0){throw "CLAP effect probe failed (isolated=$isolated)"}
+        $effectResult=Get-Content -LiteralPath $effectReport -Raw -Encoding UTF8 | ConvertFrom-Json
+        if(!$effectResult.ok -or !$effectResult.audible -or $effectResult.noteAccepted -or $effectResult.restoredNoteAccepted -or
+           !$effectResult.stateParametersMatch -or !$effectResult.stateAudioMatches){
+            throw "Audio-only CLAP did not retain its input and state (isolated=$isolated)"
+        }
+    }
+}
 $defaultKeyReport=Join-Path $OutputDirectory 'default-key.json'
 & $Executable --probe-plugin $Fixture $defaultKeyReport --isolated --project-state-roundtrip | Out-Null
 if($LASTEXITCODE -ne 0){throw 'Flags without explicit note key must work'}

@@ -5,6 +5,8 @@
 #include "plugins/NativeEditor.h"
 #include "platform/Process.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginStopPolicy.h"
+#include "plugins/PluginLocalContext.h"
 #include "plugins/PluginPitchAdjustment.h"
 #include "core/MidiTuning.h"
 #include "plugins/SharedPitchParts.h"
@@ -474,6 +476,15 @@ public:
 class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     SharedPitchParts<Vst3Instrument> parts_;
     bool sharedWheel_=false;
+    std::optional<PluginTransportSound> transportSound_;
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+    std::optional<PluginLocalContext> renderContext_;
+    bool firstProcessPending_=true;
+    // A dormant latency-restart receiver has no active buses yet. Retain
+    // only its factory arguments until it actually replaces the instrument.
+    struct PendingPitchParts {std::filesystem::path path;int index;};
+    std::unique_ptr<PendingPitchParts> pendingPitchParts_;
+#endif
     ParamID singleWheel_=kNoParamId;
     double wheelRange_=2;
     std::optional<double> pendingBend_;
@@ -1164,6 +1175,10 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             processor_->release();
         if (component_)
             component_->release();
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        // Destroy any fiber-local plug-in data while the module is loaded.
+        renderContext_.reset();
+#endif
         module_.reset();
     }
 
@@ -1199,11 +1214,12 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             PClassInfo info{};
             bool found = false;
             int selectedFactoryClass=-1;
+            int audioIndex=0;
             for (int i = 0; i < factory->countClasses(); ++i) {
                 PClassInfo candidate{};
                 factory->getClassInfo(i, &candidate);
                 if (std::strcmp(candidate.category, "Audio Module Class") == 0) {
-                    if (index-- == 0) {
+                    if (audioIndex++ == index) {
                         info = candidate;
                         selectedFactoryClass=i;
                         found = true;
@@ -1336,6 +1352,10 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             };
             handler_.restart = [](void *owner,int32 flags) {return static_cast<Vst3Instrument *>(owner)->requestRestart(flags);};
             if(startup==Startup::AwaitRestartState){
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+                if(sharedWheel_ && !PluginLocalContext::workerOwner)
+                    pendingPitchParts_=std::make_unique<PendingPitchParts>(path,index);
+#endif
                 awaitingRestartState_=true;
                 return;
             }
@@ -1383,9 +1403,24 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             throw;
         }
     }
-    void preparePitchParts(const std::filesystem::path &path,double rate,int index) {
+    void preparePitchParts(const std::filesystem::path &path,int index,const std::string &restoredState={}) {
+        if(!sharedWheel_)return;
         if(singleWheel_!=kNoParamId && outputs_.size()==1 && inputs_.empty())
-            parts_.prepare([&]{return std::make_unique<Vst3Instrument>(path,rate,index);});
+            parts_.prepare([&]{
+                auto part=std::make_unique<Vst3Instrument>(path,rate_,index);
+                // Restarts have already restored the parent. Ordinary loads
+                // propagate the state to all parts later in loadState().
+                if(!restoredState.empty())restorePluginState(*part,restoredState);
+                return part;
+            });
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        // FAMISYNTH-II consumes the CRT random stream in process(). Match
+        // the worker: one continuous stream for the parent and all pitch parts.
+        if(!PluginLocalContext::workerOwner){
+            transportSound_.emplace();
+            renderContext_.emplace().prime();
+        }
+#endif
     }
     ~Vst3Instrument() override {
         cleanup();
@@ -1404,6 +1439,10 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         awaitingRestartState_=false;
         attachComponentHandler();
         restoreInitialState(state);
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        if(auto pending=std::move(pendingPitchParts_))
+            preparePitchParts(pending->path,pending->index,state);
+#endif
     }
     std::uint32_t midiNoteChannelMask() const override {return (1u<<eventChannels_)-1;}
     std::array<std::optional<std::uint32_t>,16> pitchBendAssignments() const {
@@ -1464,7 +1503,11 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             // Keep a separate part for additional attacks as well as bends.
             if(std::abs(midi-key)>1e-9 ||
                std::ranges::any_of(voices_,[](const Voice &v){return v.id!=0;}))
-                if(auto *part=parts_.available())return part->noteOnMidiChannel(id,hz,velocity,channel);
+                if(auto *part=parts_.available()){
+                    const auto accepted=part->noteOnMidiChannel(id,hz,velocity,channel);
+                    if(accepted && transportSound_)transportSound_->play();
+                    return accepted;
+                }
         }
         midi+=pitchAdjustment_.keyOffset(key);
         const double offset=pitchAdjustment_.mts?0:pitchAdjustment_.offset(midi-key);
@@ -1519,6 +1562,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             events_.addEvent(expression);
             events_.noteOnFallbackCents[onset] = cents;
         }
+        if(transportSound_)transportSound_->play();
         *it=voice;++nextId_;return true;
     }
     void noteOff(std::uint64_t id) override {
@@ -2052,6 +2096,13 @@ private:
         return true;
     }
 public:
+    void discardStoppedAudio() noexcept {
+        if(transportSound_)transportSound_->stopIfPlaying();
+    }
+    StoppedRelease stoppedRelease() const noexcept {
+        if(pianoteq9_)return StoppedRelease::ResetAndDiscard;
+        return (sharedWheel_ || rasterToneMemberPitch_)?StoppedRelease::Discard:StoppedRelease::Native;
+    }
     bool refreshStoppedMetadata(bool keepPorts) override {
         if(currentThreadId()!=metadataThread_ || !active_ || stateRestoreFault_ || commandFlushFault_.load(std::memory_order_acquire) || processing_ || logicalVoices() || events_.count)return false;
         // A CC-assignment restart or a failed mapping scan can pause the worker before the GUI command
@@ -2237,7 +2288,37 @@ public:
     void setEventProjectFrame(std::int64_t frame) override {eventProjectFrame_=frame;}
     void setTransportSamplePosition(std::optional<std::int64_t> frame) override {transportSamplePosition_=frame;}
     void setTransportLoopOffset(std::uint64_t offset) override {playbackLoopOffset_=offset;}
+    bool isDirectFamisynth() const noexcept {
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        // Only the verified direct FAMISYNTH-II parent owns this context.
+        return sharedWheel_ && renderContext_;
+#else
+        return false;
+#endif
+    }
+    bool canShareTransport() const noexcept {
+        return isDirectFamisynth() && currentThreadId()==metadataThread_ &&
+            inputs_.empty() && outputs_.size()==1 && active_ && !restart_.load() &&
+            !metadataReasons_.load(std::memory_order_acquire) && !stateRestoreFault_ && !commandFlushFault_.load();
+    }
+    bool needsDevicePrefill() const noexcept {
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        return isDirectFamisynth() && firstProcessPending_;
+#else
+        return false;
+#endif
+    }
     void render(float *out, int frames) override {
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        if(renderContext_){
+            renderContext_->run([&]{renderBlock(out,frames);});
+            if(completedAudio_)firstProcessPending_=false;
+            return;
+        }
+#endif
+        renderBlock(out,frames);
+    }
+    void renderBlock(float *out,int frames) {
         const auto loopOffset=std::exchange(playbackLoopOffset_,0);
         const auto projectFrame=std::exchange(eventProjectFrame_,std::int64_t(-1));
         const auto transportFrame=std::exchange(transportSamplePosition_,std::nullopt);
@@ -2439,6 +2520,9 @@ public:
         if (processor_->process(data) == kResultOk) {
             if(!parts_.empty() && !parts_.mix(outputs_[0].channelBuffers32,outputs_[0].numChannels,frames))
                 processingError_.store(true);
+            // Apply the gate after mixing the four tuned parts so dedicated
+            // bus output and the stereo sum agree on the first audible frame.
+            if(transportSound_ && transportSound_->stopped())clearAudioBuffers(frames);
             if(mappedNotePitch())pitchWheelClock_+=unsigned(frames);
             firstUnsubmittedNoteId_=nextId_;
             if(dexed101_)dexedDspPhase_=(dexedDspPhase_+unsigned(frames))%64;
@@ -2844,14 +2928,22 @@ public:
     void hideEditor() override{editor_.hide();}
     void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {editor_.setAppearance(appearance);}
     PluginPresetAction takePresetMenuRequest() noexcept override{return editor_.takePresetMenuRequest();}
-    bool showEditor() override {
+    void preparePlaybackEditor(){
+#ifdef _WIN32
+        // Constructing this JUCE view resets sustained notes in v1.1.0.
+        // A hidden, attached view can subsequently be shown without a reset.
+        if(magical8bit110_ && pluginEditorWindowOwner())openEditor(false);
+#endif
+    }
+    bool showEditor() override {return openEditor(true);}
+    bool openEditor([[maybe_unused]] bool visible) {
         if(processMode_==kOffline)return false;
         if (!controller_)
             return false;
         if (view_) {
             int width=0,height=0;
             if(editor_.clientSize(width,height)){
-                return editor_.show();
+                return !visible || editor_.show();
             }
             // The native parent was destroyed outside normal hide/reopen.
             // Detach the obsolete SDK view before constructing a new parent.
@@ -2875,6 +2967,7 @@ public:
            Steinberg::int64(rect.right)-rect.left>16384 || Steinberg::int64(rect.bottom)-rect.top>16384) {
             view_->release();view_=nullptr;return false;
         }
+        if(transportSound_)editor_.instrumentSound=&*transportSound_;
         auto window = editor_.create(rect.right - rect.left,
                                      rect.bottom - rect.top, false);
         frame_.view=view_;frame_.editor=&editor_;
@@ -2891,7 +2984,7 @@ public:
         }
         frame_.bindUserResize();
         frame_.updateScale(editor_.scale());
-        return editor_.show();
+        return !visible || editor_.show();
 #endif
     }
 };
@@ -2952,8 +3045,24 @@ bool directVst3ProcessedProjectEdit(const IInstrument &source,std::uint32_t para
 }
 std::unique_ptr<IInstrument> makeVst3(const std::filesystem::path &path, double sr, int index) {
     auto host=std::make_unique<Vst3Instrument>(path,sr,index);
-    host->preparePitchParts(path,sr,index);
+    host->preparePitchParts(path,index);
+    host->preparePlaybackEditor();
     return host;
+}
+void discardStoppedVst3Audio(IInstrument &source) noexcept {
+    if(auto *vst3=dynamic_cast<Vst3Instrument *>(&source))vst3->discardStoppedAudio();
+}
+bool canShareDirectVst3Transport(const IInstrument &source) noexcept {
+    const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source);
+    return vst3 && vst3->canShareTransport();
+}
+bool needsDirectVst3Prefill(const IInstrument &source) noexcept {
+    const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source);
+    return vst3 && vst3->needsDevicePrefill();
+}
+StoppedRelease vst3StoppedRelease(const IInstrument &source) noexcept {
+    if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))return vst3->stoppedRelease();
+    return StoppedRelease::Native;
 }
 std::array<std::optional<std::uint32_t>,16> vst3PitchBendAssignments(const IInstrument &source) {
     if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))return vst3->pitchBendAssignments();
@@ -2964,7 +3073,11 @@ std::unique_ptr<IInstrument> makeVst3ForLatencyRestart(const std::filesystem::pa
     Vst3RestartMeasurement measurement(timing);
     if(timing)++timing->constructionAttempts;
     try{
-        return std::make_unique<Vst3Instrument>(path,sr,index,state);
+        auto host=std::make_unique<Vst3Instrument>(path,sr,index,state);
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        if(!PluginLocalContext::workerOwner)host->preparePitchParts(path,index,state);
+#endif
+        return host;
     }catch(const std::runtime_error &){
         // Some plugins only accept state after an initial default activation.
         if(timing){++timing->constructionAttempts;++timing->compatibilityFallbacks;}

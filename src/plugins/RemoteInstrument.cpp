@@ -81,6 +81,7 @@ class RemoteInstrument final:public IInstrument, public PluginPitchReceiver {
     std::atomic<bool> error_{false},feedbackLost_{false};
     bool failed_=false,offline_=false,processedAudio_=false;
     bool legacyVst2_=false;
+    bool clap_=false;
     bool legacySerumEditor_=false;
     bool preparing_=false,replayAhead_=false;std::stop_token preparationCancel_;
     enum class Failure {None,Processing,Events,Exit,Timeout,Transport,Plugin,Deadline,Block,Drain};
@@ -193,7 +194,7 @@ public:
                      std::uint32_t bridgeFrames,const std::string &state,PluginWorkerAudioClient::Standby *standby,
                      PluginRenderStandby *renderStandby)
         :client_(exe,plugin,rate,index,5000,state,standby),pipeline_(client_,bridgeFrames,renderStandby),rate_(rate),
-         legacyVst2_(pluginFileKind(plugin)=="vst2"),
+         legacyVst2_(pluginFileKind(plugin)=="vst2"),clap_(pluginFileKind(plugin)=="clap"),
          legacySerumEditor_(pluginWorkerExecutableFor(exe,plugin).filename()=="CentweaveVST2-x86.exe" &&
                             plugin.stem()=="Serum"){
         // Keep the setting in host snapshots. Only the worker translates events.
@@ -411,6 +412,10 @@ public:
         return key;
     }
     bool noteOn(std::uint64_t id,double hz,double velocity) override{
+        // A CLAP effect with no supported note port can still process audio.
+        // Reject locally as ClapHost does. A rejected event sent to the
+        // worker would fail the entire block, including its audio input.
+        if(clap_ && !midiNoteChannelMask() && !supportsMpeMasterPitch())return false;
         if(failed_ || request_->eventCount==request_->events.size() || !id || !std::isfinite(hz) || hz<=0 || hz>=rate_/2 || !std::isfinite(velocity) || velocity<0 || velocity>1)return false;
         if(std::find(notes_.begin(),notes_.end(),id)!=notes_.end())return false;
         const auto free=std::find(notes_.begin(),notes_.end(),0);if(free==notes_.end())return false;
@@ -828,6 +833,11 @@ public:
     void settleStoppedAudio() {control();}
     void discardStoppedAudio() noexcept {
         pipeline_.discardStoppedOutput();
+        // CLAP inserts can hold modulated delay or feedback beyond their
+        // declared latency. Deliver reset on the worker's audio thread, just
+        // like an instrument panic, without displacing queued parameter edits.
+        if(clap_ && !offline_ && processedAudio_ && inputBusCount() && !request_->eventCount)
+            append({0,4,0,0,0});
         if(request_->eventCount && request_->events[0].type==4)
             request_->events[0].serial=worker::stoppedTransportPanic;
         if(offline_)for(auto &delay:offlineDelays_)delay.reset();

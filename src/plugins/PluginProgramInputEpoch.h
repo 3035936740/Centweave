@@ -3,6 +3,7 @@
 #include "plugins/PluginProgramPreset.h"
 #include "plugins/PluginProgramAdmissionQueue.h"
 #include "plugins/DeferredProgramInput.h"
+#include <future>
 namespace cw {
 // One request/epoch. Construct/start/pump/destroy on the bank's control owner;
 // publish to one processing owner before append/process/finish. Detach that
@@ -10,6 +11,20 @@ namespace cw {
 class PluginProgramInputEpoch {
 public:
     struct Config {std::filesystem::path plugin,worker;double rate=48000;int index=0;std::string origin;std::uint32_t bridgeFrames=512;std::uint64_t receiverKey=0;bool offline=false;std::optional<unsigned> projectMidiSource;};
+    // A spare is never audible until the control owner adopts the matching
+    // state. Its preparation time does not belong to the input event clock.
+    class Preload {
+        const Config config_;
+        std::atomic<bool> cancelled_{false};
+        std::future<std::unique_ptr<PluginWorkerAudioClient::Standby>> future_;
+    public:
+        explicit Preload(Config,std::unique_ptr<Preload> retired = {});
+        ~Preload();
+        void cancel() noexcept { cancelled_.store(true,std::memory_order_release); }
+        bool matches(const Config &) const;
+        bool ready() const;
+        std::unique_ptr<PluginWorkerAudioClient::Standby> take();
+    };
     struct Request {DeferredProgramInput::Ticket ticket;MidiControlAddress address;std::optional<unsigned> program;std::uint64_t frame=0;};
     enum class Preparation {Idle,Loading,Submitted,Active,Failed,Cancelled,LatencyRejected};
     enum class Playback {Waiting,Playing,Releasing,Finished,Failed,Cancelled,Retired};
@@ -40,7 +55,7 @@ public:
     PluginProgramInputEpoch &operator=(const PluginProgramInputEpoch &)=delete;
     // History ends at the requested Program, not at later input CC (those are
     // buffered separately). Baseline requests may supply pre-input history.
-    bool start(std::span<const PluginPresetControl>);
+    bool start(std::span<const PluginPresetControl>,std::unique_ptr<Preload> preload={});
     bool startPrepared(std::unique_ptr<IInstrument>);
     void pump(); // Control owner; SDK callbacks and envelope reclamation.
     void cancel()noexcept; // Atomic request only; no SDK/stop callbacks here.

@@ -8,6 +8,7 @@
 #include "plugins/MainThreadTasks.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/AudioEngine.h"
+#include "engine/PatternSourceSlot.h"
 #include <ranges>
 #include "mixer/LatencyLayout.h"
 #include "mixer/PluginBypass.h"
@@ -38,6 +39,7 @@
 #include "instruments/sampler/SamplerTempo.h"
 #include "instruments/sf2/Sf2Instrument.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginStopPolicy.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/MidiParameterState.h"
 #include "plugins/PluginInputContinuation.h"
@@ -3216,11 +3218,14 @@ static bool samePluginRoute(const Channel &a,const Channel &b) {
     return std::tie(a.id,a.kind,a.asset,a.bank,a.preset,a.pluginOutputRoutes,a.pluginOutputIds,a.vst3OutputIdentities)==
            std::tie(b.id,b.kind,b.asset,b.bank,b.preset,b.pluginOutputRoutes,b.pluginOutputIds,b.vst3OutputIdentities);
 }
-static bool interchangeableReceivers(const IInstrument &a,const IInstrument &b) {
-    // Registration priority is per worker, not part of the audio layout.
-    // Keep local SDK instances and their owner-thread resources in place.
-    return isolatedSchedulingFlags(a) && isolatedSchedulingFlags(b) &&
-        a.latencyFrames()==b.latencyFrames() && a.mpeOutputConfiguration()==b.mpeOutputConfiguration() &&
+static bool interchangeableReceivers(const IInstrument &a,const IInstrument &b,bool allowPatternSlot=false) {
+    // A local receiver can only trade places with an inert PAT layout.
+    // Never adopt a second SDK object or transfer it to another control owner.
+    const bool slot=allowPatternSlot && isPatternSourceSlot(&b);
+    if(slot){
+        if(!isolatedSchedulingFlags(a) && !canShareDirectVst3Transport(a))return false;
+    }else if(!isolatedSchedulingFlags(a) || !isolatedSchedulingFlags(b))return false;
+    return a.latencyFrames()==b.latencyFrames() && a.mpeOutputConfiguration()==b.mpeOutputConfiguration() &&
         a.outputBusCount()==b.outputBusCount() &&
         std::ranges::equal(a.outputBusInfo(),b.outputBusInfo(),[](const auto &x,const auto &y){
             return std::tie(x.id,x.name,x.channels,x.main,x.stableId)==std::tie(y.id,y.name,y.channels,y.main,y.stableId);
@@ -3234,7 +3239,7 @@ bool AudioEngine::canExchangeStoppedSource(const AudioEngine &other, std::size_t
         sourceWorkerExecutable_==other.sourceWorkerExecutable_ && sourceRoot_==other.sourceRoot_ &&
         isPluginKind(preparedChannels_[channel].kind) &&
         samePluginRoute(preparedChannels_[channel],other.preparedChannels_[channel]) &&
-        interchangeableReceivers(*instruments_[channel],*other.instruments_[channel]);
+        interchangeableReceivers(*instruments_[channel],*other.instruments_[channel],true);
 }
 IInstrument *AudioEngine::retainedInsertSource(const Document &d,const std::string &id,
         const std::filesystem::path &root,const std::filesystem::path &worker) const {
@@ -3243,7 +3248,9 @@ IInstrument *AudioEngine::retainedInsertSource(const Document &d,const std::stri
     for(std::size_t i=0;i<d.channels.size();++i){
         const auto &channel=d.channels[i];
         if(channel.id!=id)continue;
-        if(!isPluginKind(channel.kind) || !movableStoppedSource(i) ||
+        // An unchanged SoundFont is also independent of the score timeline.
+        // Samplers can hold a document-specific streaming plan and stay excluded.
+        if((!isPluginKind(channel.kind) && channel.kind!="sf2") || !movableStoppedSource(i) ||
            !sourceMatches(i,channel) || !samePluginRoute(preparedChannels_[i],channel) ||
            instruments_[i]->processingSuspendedForRestart())return nullptr;
         return instruments_[i].get();
@@ -3262,6 +3269,30 @@ IInstrument *AudioEngine::retainedInsertSource(const Document &d,const std::stri
         }
     }
     return nullptr;
+}
+bool AudioEngine::reuseStoppedPatternEffect(const Document &before,std::size_t bus,std::size_t slot,
+        const PluginSlot &next,const std::filesystem::path &root,const std::filesystem::path &worker) {
+    if(worker.empty() || !next.enabled || bus>=before.mixer.size() || slot>=before.mixer[bus].effects.size())
+        return false;
+    const auto &previous=before.mixer[bus].effects[slot];
+    if(previous.id!=next.id || previous.asset!=next.asset || previous.index!=next.index ||
+       previous.inputRoutes!=next.inputRoutes)return false;
+    auto *fx=retainedInsertSource(before,next.id,root,worker);
+    if(!fx || fx!=effect(bus,slot) || !isolatedSchedulingFlags(*fx))return false;
+    if(previous.state==next.state)return true;
+    if(next.state.empty())return false;
+    // Only the parked copy is writable. Disqualify a partial restore from
+    // reuse even if the subsequent rebuild fails. prepare() rebinds the
+    // timeline, sidechains and latency before this receiver can run again.
+    auto &descriptor=preparedEffects_[bus][slot];
+    descriptor.id.clear();
+    try{
+        restorePluginState(*fx,next.state);
+        if(fx->processingSuspendedForRestart())return false;
+        descriptor.state=next.state;
+        descriptor.id=next.id;
+        return true;
+    }catch(const std::exception &){return false;}
 }
 bool AudioEngine::keepStoppedSourceForInsert(std::size_t i,const Channel &channel,InitialGraphPlugin &prepared,
                                              const std::filesystem::path &root,const std::filesystem::path &worker) {
@@ -3728,6 +3759,22 @@ void AudioEngine::setLoop(bool enabled){
     while(!loopMode_.compare_exchange_weak(current,((current+2)&~std::uint64_t{1})|std::uint64_t(enabled),
         std::memory_order_relaxed)){}
     if(programSources_)programSources_->syncLoopTransport();
+}
+bool AudioEngine::needsPlaybackPrefill() const noexcept {
+    // Filling the endpoint advances the entire mix. Keep other plug-ins, live
+    // inputs, recording and offline renders on their usual start path.
+    if(offline_ || !sourceWorkerExecutable_.empty() || livePrograms_ || mixerBusObserver_)return false;
+    if(std::ranges::any_of(preparedEffects_,[](const auto &slots){return !slots.empty();}))return false;
+    bool pending=false;
+    for(std::size_t i=0;i<preparedChannels_.size();++i){
+        const auto &kind=preparedChannels_[i].kind;
+        if(!isPluginKind(kind))continue;
+        const auto *source=renderInstrument(i);
+        if(kind!="vst3" || !source || !canShareDirectVst3Transport(*source))return false;
+        // A previously played instance must not hide a newly added one.
+        pending=pending || needsDirectVst3Prefill(*source);
+    }
+    return pending;
 }
 IInstrument *AudioEngine::renderInstrument(std::size_t i)const noexcept{return programSources_ && programSources_->source(i)?programSources_->source(i):i<instruments_.size()?instruments_[i].get():nullptr;}
 bool AudioEngine::setNativeTouchReadGuard(std::size_t channel,bool enabled){
@@ -5758,9 +5805,12 @@ void AudioEngine::captureStatesImpl(Document &d,bool preserveRestartRoutes,const
             :makeRemotePlugin(sourceWorkerExecutable_,path,sampleRate_,index,state,sourceBridgeFrames_);
     };
     std::vector<std::pair<std::size_t,std::string>> capturedSources;
+    std::vector<std::pair<PluginSlot *,std::string>> capturedEffects;
     for (std::size_t i = 0; i < preparedChannels_.size(); ++i) {
         auto &original = preparedChannels_[i];
-        if (!isPluginKind(original.kind))
+        // The inactive transport can describe a borrowed plugin's layout,
+        // but must never overwrite the preset saved by the actual owner.
+        if (!isPluginKind(original.kind) || isPatternSourceSlot(instruments_[i].get()))
             continue;
         for (auto &current : next.channels)
             if (current.id == original.id && sameInstrumentSource(current,original)){
@@ -5818,6 +5868,8 @@ void AudioEngine::captureStatesImpl(Document &d,bool preserveRestartRoutes,const
                             requireStableGraph?captureSuspendedProjectPluginState(effect):capturePluginState(effect);
                         const bool checkRoutes=preserveRestartRoutes &&
                             (!requests || restarting || state!=current.state);
+                        if(updatePrepared && !restarting && current==preparedEffects_[bus][slot])
+                            capturedEffects.emplace_back(&preparedEffects_[bus][slot],state);
                         current.state=std::move(state);
                         if(checkRoutes && std::any_of(current.inputRoutes.begin(),current.inputRoutes.end(),
                                 [](const auto &route){return !route.stableId;})){
@@ -5861,6 +5913,7 @@ void AudioEngine::captureStatesImpl(Document &d,bool preserveRestartRoutes,const
     checkStableGraph();
     d = std::move(next);
     for(auto &[index,state]:capturedSources)preparedChannels_[index].pluginState.swap(state);
+    for(auto &[effect,state]:capturedEffects)effect->state.swap(state);
     if(changedLayouts)*changedLayouts=changed;
 }
 void AudioEngine::prepareDirectVst3RestartOpening(std::uint64_t startFrame) {
@@ -6127,6 +6180,8 @@ void AudioEngine::reset() {
     for (auto &instrument : instruments_){
         instrument->silence();instrument->clearMidiControls();
         discardStoppedRemoteAudio(*instrument);
+        discardStoppedVst2Audio(*instrument);
+        discardStoppedVst3Audio(*instrument);
     }
     for(auto &chain:effects_)for(auto &effect:chain)if(effect)discardStoppedRemoteAudio(*effect);
     sf2ReplayFrame_=0;sf2ReplayOrigin_=Sf2ReplayOrigin::Linear;historyReplayMask_=sf2NoteReplayMask_=0;
@@ -7464,6 +7519,38 @@ PluginInputContinuation AudioEngine::capturePluginInputContinuation(std::size_t 
     // but do not render/advance the arrangement merely to save an input prefix.
     if(flushQueued)drainPreview(true,true);
     return livePrograms_->captureContinuation();
+}
+std::optional<PluginProgramInputEpoch::Config> AudioEngine::automaticInputConfig(std::size_t channel)const{
+    if(offline_ || sourceWorkerExecutable_.empty() || !sourceOverride_.empty() ||
+       channel>=instruments_.size() || channel>=preparedChannels_.size() ||
+       channel>=liveProgramOrigins_.size() || !liveProgramOrigins_[channel] || !instruments_[channel] ||
+       !isolatedSchedulingFlags(*instruments_[channel]) || hasPreparedProgramSource(channel))return {};
+    const auto &descriptor=preparedChannels_[channel];
+    if(!isPluginKind(descriptor.kind))return {};
+    auto path=cw::pathFromUtf8(descriptor.asset);
+    if(path.is_relative())path=sourceRoot_/path;
+    return PluginProgramInputEpoch::Config{path,sourceWorkerExecutable_,sampleRate_,descriptor.preset,
+                                           *liveProgramOrigins_[channel],sourceBridgeFrames_};
+}
+bool AudioEngine::startAutomaticPluginInput(std::size_t channel,std::uint64_t deviceSession,
+                                             std::unique_ptr<PluginProgramInputEpoch::Preload> preload,bool captureEditor){
+    auto config=automaticInputConfig(channel);
+    if(!deviceSession || !config)return false;
+    auto &source=*instruments_[channel];
+    // The first driver event can follow an unreported native preset edit.
+    // Both audio callbacks are stopped here. Never read back the editor for
+    // mouse preview or a transport change just because an input port exists.
+    if(captureEditor)config->origin=captureSuspendedProjectPluginState(source);
+    const auto budget=liveProgramLatencyBudget(channel,source);
+    PluginInputContinuation initial;
+    initial.origin=config->origin;
+    initial.deviceSession=deviceSession;
+    auto session=std::make_unique<LivePluginProgramInput>(std::move(*config),source,budget);
+    session->prime(initial,renderedFrames_,std::move(preload));
+    session->pump();
+    adoptPluginInput(std::move(session),channel,budget);
+    liveProgramOrigins_[channel]=std::move(initial.origin);
+    return true;
 }
 void AudioEngine::primePluginInputContinuation(std::size_t channel,const PluginInputContinuation &snapshot){
     if(channel>=instruments_.size() || (!isPluginKind(preparedChannels_[channel].kind)))throw std::invalid_argument("Plugin input continuation requires a plugin track");

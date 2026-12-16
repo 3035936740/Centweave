@@ -1,7 +1,37 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginProgramInputEpoch.h"
+#include "plugins/PluginHost.h"
 #include <stdexcept>
 namespace cw {
+PluginProgramInputEpoch::Preload::Preload(Config config,std::unique_ptr<Preload> retired)
+    :config_(std::move(config)){
+    if(retired)retired->cancel();
+    future_=std::async(std::launch::async,[this,retired=std::move(retired)]() mutable {
+        retired.reset();
+        if(cancelled_.load(std::memory_order_acquire))return std::unique_ptr<PluginWorkerAudioClient::Standby>{};
+        const auto &c=config_;
+        auto child=std::make_unique<PluginWorkerAudioClient::Standby>(pluginWorkerExecutableFor(c.worker,c.plugin));
+        child->loadPlugin(c.plugin,c.rate,c.index,c.origin,cancelled_);
+        return child;
+    });
+}
+PluginProgramInputEpoch::Preload::~Preload(){
+    // The job borrows the immutable descriptor and the cancellation flag.
+    cancel();
+    if(future_.valid())future_.wait();
+}
+bool PluginProgramInputEpoch::Preload::matches(const Config &c)const{
+    return config_.plugin==c.plugin && config_.worker==c.worker && config_.rate==c.rate &&
+           config_.index==c.index && config_.bridgeFrames==c.bridgeFrames && config_.origin==c.origin;
+}
+bool PluginProgramInputEpoch::Preload::ready()const{
+    return future_.wait_for(std::chrono::seconds(0))==std::future_status::ready;
+}
+std::unique_ptr<PluginWorkerAudioClient::Standby> PluginProgramInputEpoch::Preload::take(){
+    auto child=future_.get();
+    if(child)child->deferInputExit();
+    return child;
+}
 struct PluginProgramInputEpoch::Impl {
     PluginProgramVoices &bank;Config config;Request request;
     const std::thread::id owner=std::this_thread::get_id();
@@ -14,6 +44,17 @@ struct PluginProgramInputEpoch::Impl {
     std::size_t completed=0,total=0;unsigned refreshes=0;std::string reason;
     bool accepted=false,pumping=false; // Control owner.
     bool admitted=false;std::uint64_t frame=0; // Processing owner.
+    // Only the isolated child starts off-thread. The owning control thread
+    // adopts its reply and creates the receiver and its admission envelope.
+    using Standby=PluginWorkerAudioClient::Standby;
+    std::vector<PluginPresetControl> pendingHistory;
+    std::unique_ptr<Preload> standby;
+    void prepare(std::span<const PluginPresetControl> history,Standby *loaded=nullptr){
+        job=std::make_unique<PluginPresetPreparationJob>(config.plugin,config.rate,config.index,config.origin,
+            history,request.ticket.generation,config.worker,config.bridgeFrames,std::stop_token{},
+            PluginPresetPreparationJob::UnavailablePolicy::Fail,PluginPresetPreparationJob::ReceiverMode::PreserveControls,
+            config.offline,config.projectMidiSource,false,loaded);
+    }
     Impl(PluginProgramVoices &b,Config c,Request r):bank(b),config(std::move(c)),request(r){}
     void control()const{if(std::this_thread::get_id()!=owner)throw std::logic_error("Program input epoch requires its control owner");}
     void publish()noexcept{queued.store(input->queued(),std::memory_order_relaxed);held.store(input->held(),std::memory_order_relaxed);delay.store(input->delayFrames(),std::memory_order_relaxed);}
@@ -47,21 +88,33 @@ struct PluginProgramInputEpoch::Impl {
 PluginProgramInputEpoch::PluginProgramInputEpoch(PluginProgramVoices &bank,Config config,Request request):impl_(std::make_unique<Impl>(bank,std::move(config),request)){
     if(!impl_->config.receiverKey || (request.program && *request.program>127) || !impl_->input->begin(request.ticket,request.address,request.frame))throw std::invalid_argument("Invalid program input epoch");
 }
-PluginProgramInputEpoch::~PluginProgramInputEpoch(){if(std::this_thread::get_id()!=impl_->owner)std::terminate();}
-bool PluginProgramInputEpoch::start(std::span<const PluginPresetControl> history){
+PluginProgramInputEpoch::~PluginProgramInputEpoch(){
+    if(std::this_thread::get_id()!=impl_->owner)std::terminate();
+}
+bool PluginProgramInputEpoch::start(std::span<const PluginPresetControl> history,std::unique_ptr<Preload> preload){
     auto &s=*impl_;s.control();if(s.preparation.load()!=Preparation::Idle || s.cancelled.load())return false;
     try{
         for(const auto &event:history)if(!std::visit([](const auto &m){return m.valid();},event))throw std::invalid_argument("Invalid program input history");
         if(s.request.program){const auto *last=history.empty()?nullptr:std::get_if<MidiProgramMessage>(&history.back());if(!last || last->channel!=s.request.address.channel || last->program!=*s.request.program)throw std::invalid_argument("Program input history does not end at the requested Program");}
-        s.job=std::make_unique<PluginPresetPreparationJob>(s.config.plugin,s.config.rate,s.config.index,s.config.origin,history,s.request.ticket.generation,s.config.worker,s.config.bridgeFrames,std::stop_token{},PluginPresetPreparationJob::UnavailablePolicy::Fail,PluginPresetPreparationJob::ReceiverMode::PreserveControls,s.config.offline,s.config.projectMidiSource);
+        if(!s.config.worker.empty() && !s.config.offline && !s.request.program){
+            s.pendingHistory.assign(history.begin(),history.end());
+            s.standby=preload && preload->matches(s.config)?std::move(preload):std::make_unique<Preload>(s.config,std::move(preload));
+        }else s.prepare(history);
         s.total=history.size();s.preparation.store(Preparation::Loading,std::memory_order_release);return true;
     }catch(const std::exception &e){s.fail(e.what());return false;}
 }
 bool PluginProgramInputEpoch::startPrepared(std::unique_ptr<IInstrument> instrument){
     auto &s=*impl_;s.control();
-    if(!instrument || s.request.program || s.config.projectMidiSource ||
-       s.preparation.load()!=Preparation::Idle || s.cancelled.load())return false;
+    if(!instrument || s.request.program || s.preparation.load()!=Preparation::Idle || s.cancelled.load())return false;
     try{
+        if(s.config.projectMidiSource){
+            // A prepared origin must get the same zone and channel binding
+            // as a freshly restored PluginPresetPreparationJob receiver.
+            if(const auto mpe=pluginMpeOutputState(s.config.origin);mpe && !instrument->configureMpeOutput(*mpe))
+                throw std::runtime_error("Preset receiver rejected MPE output configuration");
+            if(!instrument->configureProjectMidiSource(*s.config.projectMidiSource))
+                throw std::runtime_error("Plugin rejected project MIDI source binding");
+        }
         s.submitReceiver(std::move(instrument));
         return true;
     }catch(const std::exception &e){s.fail(e.what());return false;}
@@ -71,6 +124,18 @@ void PluginProgramInputEpoch::pump(){
     auto &s=*impl_;s.control();if(s.pumping)return;s.pumping=true;struct Guard {bool &v;~Guard(){v=false;}} guard{s.pumping};
     try{
         const bool cancelled=s.cancelled.load(std::memory_order_acquire);
+        if(s.standby){
+            if(cancelled){
+                s.standby->cancel();
+                s.preparation.store(Preparation::Cancelled,std::memory_order_release);
+                return;
+            }
+            if(!s.standby->ready())return;
+            auto loading=std::move(s.standby);
+            auto child=loading->take();
+            s.prepare(s.pendingHistory,child.get());
+            s.pendingHistory.clear();
+        }
         if(s.job){
             if(cancelled)s.job->cancel();s.job->pump();const auto status=s.job->status();s.completed=status.completed;s.refreshes=status.metadataRefreshes;
             if(status.phase==PluginPresetPreparationJob::Phase::Failed){s.fail(status.error.c_str());s.job.reset();}

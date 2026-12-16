@@ -48,6 +48,7 @@
 #include "app/WindowTextInput.h"
 #include "app/PluginRestartWake.h"
 #include "ui/AppShell.h"
+#include "engine/PatternSourceSlot.h"
 #include "ui/MuseScoreGeneral.h"
 #include "project/InstrumentKeyLabelIO.h"
 #include "plugins/PluginInputContinuation.h"
@@ -1221,6 +1222,11 @@ struct UiTests {
             app.rollNotation_=PitchNotation::Automatic;
             app.rollKeyboard_.tuning=true;
             require(!app.tuningKeyboardFor(nullptr,nullptr),"Automatic notation needs the reference keyboard without a tuning");
+            app.rollKeyboard_.pattern=KeyPattern::WhiteDegrees;
+            auto &numberedDefault=app.keyboardRowsFor(nullptr,nullptr);
+            require(numberedDefault.row(0).name=="0@0" && std::abs(numberedDefault.row(0).cents+5700.)<1e-7 &&
+                    numberedDefault.row(48).name=="0@4","Default white keyboard must count from C0");
+            app.rollKeyboard_.pattern=KeyPattern::Natural;
             const PatternPitchGrid pattern31{TuningScale{},31};
             require(app.tuningKeyboardFor(&pattern31,nullptr),"Automatic notation ignored the pattern's 31-EDO grid");
             app.rollNotation_=notation;
@@ -1228,6 +1234,18 @@ struct UiTests {
                                   .scaleGrid=PatternPitchGrid{ascendingPythagoreanScale(),13}};
             require(!app.tuningKeyboardFor(nullptr,&keyboardMarker),
                     "An unmarked accidental layout for a Pythagorean marker must use the reference keyboard");
+            keyboardMarker.keyboardMode=MarkerKeyboardMode::WhiteDegrees;
+            keyboardMarker.scaleRootOffsetCents=50.;
+            keyboardMarker.scaleGrid->scale.rootCents=-850.;
+            auto &white=app.keyboardRowsFor(nullptr,&keyboardMarker);
+            require(app.tuningKeyboardFor(nullptr,&keyboardMarker) && white.row(0).name=="0@0" &&
+                    std::abs(white.row(0).cents+850.)<1e-7 && white.row(white.count()).name=="0@1",
+                    "Numbered white keys must start at the offset tonic");
+            for(int i=0;i<white.count();++i)
+                require(white.row(i).face==KeyFace::White && white.row(i).width==1.f,
+                        "Numbered marker keys must all be full width");
+            keyboardMarker.scaleRootOffsetCents=0.;
+            keyboardMarker.scaleGrid->scale.rootCents=-900.;
             keyboardMarker.keyboardMode=MarkerKeyboardMode::Custom;
             require(app.tuningKeyboardFor(nullptr,&keyboardMarker),"Marker custom layout must override the fallback");
             app.rollKeyboard_.tuning=false;
@@ -1527,6 +1545,10 @@ struct UiTests {
         require(app.markerDraft_->value.keyboardMode==MarkerKeyboardMode::Automatic,"Scale marker keyboard default");
         auto keyboardModePoint=findText(l("Microtonal keyboard"));
         keyboardModePoint.x+=240;
+        click(keyboardModePoint);
+        click(findText(l("All white keys (degrees)")));
+        require(app.markerDraft_->value.keyboardMode==MarkerKeyboardMode::WhiteDegrees &&
+                !app.markerDraft_->keyboardEditorOpen,"White keys must be a direct marker option");
         click(keyboardModePoint);
         click(findText(l("Custom")));
         findText(l("Marker keyboard configuration"));
@@ -2500,7 +2522,19 @@ struct UiTests {
             require(gui.popupOpen() && editor.draft && editor.source=="a" && editor.endpoints.sourceTail==tail &&
                     editor.draft->start==Beat(tail?2:1) && editor.value=="3/2" && app.document_==before,
                     "Double-clicking an unconnected handle must open an uncommitted pitch link");
-            textAt(localized("Arrow color",language));
+            const auto popupBounds=[&]() {
+                for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                    if(cmd.type==gui::DrawCmd::Fill && cmd.c0==gui.theme().menu && cmd.rect.w==347.f)
+                        return cmd.rect;
+                throw std::runtime_error("Pitch editor missing");
+            };
+            const auto centered=popupBounds();
+            require(std::abs(centered.cx()-gui.screen().cx())<2 && std::abs(centered.cy()-gui.screen().cy())<2,
+                    "Pitch editor did not open in the center");
+            const gui::Vec2 grabTitle{centered.cx(),centered.y+12},moved{grabTitle.x+91,grabTitle.y-47};
+            pointer(grabTitle,true,1,0);pointer(moved,true,0,0);pointer(moved,false,0,1);frame();
+            require(popupBounds().x==centered.x+91 && popupBounds().y==centered.y-47,
+                    "Pitch editor cannot be dragged by its title");
             click(textAt(localized("Cancel",language)));
             require(!gui.popupOpen() && app.rollPitchLinkGesture_.source.empty() && app.document_==before,
                     "Cancel left a link gesture or modified a note");
@@ -2688,8 +2722,9 @@ struct UiTests {
         require(notes[1].pitchLinks.size()==1 && notes[1].pitchLinks[0].arrowColor==0x12ab34 && notes[1].pitchLinks[0].source=="a" &&
                 notes[1].pitch.hz(440.)==384.,"Link popup did not apply an exact 3/2");
         const auto settingsButton=[&] {
-            auto at=textAt(localized("Pitch Linking",language));
-            at.x+=std::max(90.f,font.measure(localized("Pitch Linking",language),gui.theme().fontSize)+30.f)*.5f+8.f;
+            const auto title=localized(app.linkSnap_.settings.adaptiveMode?"Adaptive JI":"Pitch Linking",language);
+            auto at=textAt(title);
+            at.x+=std::max(90.f,font.measure(title,gui.theme().fontSize)+30.f)*.5f+8.f;
             click(at);
         };
         settingsButton();
@@ -3242,6 +3277,459 @@ struct UiTests {
         click(textAt(localized("Delete",language)));
         for(auto &n:linear.patterns.front().notes)if(n.slide)n.slide->target.clear();
         require(app.document_==linear && app.rollLinks_.selected.empty(),"Delete in the menu must unlink the group only");
+        // A chain of two 9/8 steps constrains the end to 81/64. A custom
+        // 5/4 is still the ordinary snap even when a second route is offered.
+        app.document_=Document{};
+        app.history_={};
+        app.lowMidi_=48;app.highMidi_=84;app.firstBeat_=0;app.beatWidth_=100;
+        app.rollSlideMode_=false;app.rollPitchLinkMode_=true;
+        app.rollTool_=AppShell::RollTool::Draw;
+        app.rollKeyboard_.tuning=false;
+        app.noteSelection_.clear();app.selected_.clear();app.recentLinks_.clear();
+        auto &fixture=app.document_.patterns.front();
+        fixture.notes={
+            Note{.id="first",.start=Beat(1),.pitch={PitchBinding::AbsoluteHz,256.,{}}},
+            Note{.id="second",.start=Beat(3),.pitch={PitchBinding::AbsoluteHz,288.,{}}},
+            Note{.id="third",.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,324.,{}}},
+            Note{.id="free",.start=Beat(7),.pitch={PitchBinding::AbsoluteHz,320.,{}}}
+        };
+        setPitchLink(fixture,"first","second",{{{9,8}}},440.,{true,true});
+        setPitchLink(fixture,"second","third",{{{9,8}}},440.,{true,true});
+        app.linkSnap_=buildLinkSnap({.ratios=false,.custom="5/4"});
+        const auto commaStart=app.document_;
+        gui.bringToFront("roll");frame();frame();
+        const auto shot=[&](const char *name) {
+            renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(surface,output/name);
+        };
+        settingsButton();click(textAt(localized("Advanced",language)));
+        require(!app.linkDraft_.offerComma && !app.linkDraft_.highlightComma && app.linkPreview_.rows.size()==1,
+                "Dynamic paths are not off by default");
+        click(textAt(localized("Offer comma compensation paths",language)));
+        click(textAt(localized("Highlight new comma paths",language)));
+        require(app.linkDraft_.offerComma && app.linkDraft_.highlightComma &&
+                app.linkPreview_.rows.size()==1 && app.linkPreview_.rows.front().interval==parseLinkInput("5/4"),
+                "Enabling dynamic paths changed the static candidate preview");
+        shot("comma-settings.png");
+        click(textAt(localized("Apply",language)));
+        require(app.linkSnap_.settings.offerComma && loadLinkSnap(output/"user-data"/"pitch-link-snap.json").settings.highlightComma,
+                "Could not restore dynamic path settings");
+        const auto handle=[&](std::size_t index,float offset=9.f) {
+            const auto box=noteBody(currentNotes().at(index));
+            return gui::Vec2{box.x+offset,box.cy()};
+        };
+        const auto from=handle(0),to=handle(2,26.f);
+        const auto awaitPath=[&](std::optional<gui::Vec2> probe={},bool held=true) {
+            const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(4);
+            while(app.linkAnalysis_.pending && std::chrono::steady_clock::now()<until) {
+                std::this_thread::yield();
+                if(probe)pointer(*probe,held,0,0);
+                else frame();
+            }
+            require(!app.linkAnalysis_.pending && !app.linkAnalysis_.current.failed,
+                    "Background pitch path did not complete");
+            // Popup clipping uses the previous frame's measured content height.
+            if(!probe)frame();
+        };
+        // Hold the one calculation slot busy deterministically. Mouse moves
+        // must not enqueue work, replace the ordinary snap, or publish a
+        // completed answer for a target we have already left.
+        std::promise<AppShell::LinkAnalysisResult> busy;
+        app.linkAnalysisTask_=busy.get_future();
+        pointer(from,false,0,0);pointer(from,true,1,0);pointer(to,true,0,0);
+        AppShell::LinkAnalysisResult stale;
+        stale.input=app.linkAnalysis_.current.input;
+        stale.paths=std::make_shared<const PitchLinkPaths>(*stale.input.snapshot,0,440.);
+        stale.path=stale.paths->to(2);
+        stale.offers=stale.input.query.calculate(&*stale.path);
+        const auto sharedIndex=stale.paths;
+        require(stale.offers.conflict,"Busy test did not create a conflicting result");
+        const auto freeTarget=handle(3,26.f);
+        for(int i=0;i<12;++i)pointer(i%2?freeTarget:to,true,0,0);
+        require(app.linkAnalysis_.pending && !app.linkAnalysis_.current.paths &&
+                app.linkAnalysis_.current.offers.choices.empty() &&
+                app.rollPitchLinkGesture_.previous==parseLinkInput("5/4") && app.document_==commaStart,
+                "A busy worker interrupted ordinary snapping or leaked another target");
+        busy.set_value(std::move(stale));
+        awaitPath(freeTarget);
+        require(app.linkAnalysis_.current.paths==sharedIndex && app.linkAnalysis_.current.offers.choices.empty() &&
+                app.linkAnalysis_.flashAt<0.,"An obsolete result flashed or its reusable index was lost");
+        pointer(to,true,0,0);awaitPath(to);
+        const double flashed=app.linkAnalysis_.flashAt;
+        require(flashed>=0. && app.linkAnalysis_.current.offers.conflict && app.linkAnalysis_.current.offers.choices.size()==1 &&
+                app.linkAnalysis_.lit==std::vector<bool>{true,true,true,false},"Drag did not expose the alternate route");
+        for(int i=0;i<9;++i)pointer(to,true,0,0);
+        textAt("5/4 × 81/80  =  81/64");
+        require(app.document_==commaStart && app.linkAnalysis_.flashAt==flashed,"Hover replayed the pulse or changed a note");
+        shot("comma-drag.png");
+        pointer(to,false,0,1);frame();frame();awaitPath();
+        require(gui.popupOpen() && !app.rollPitchLinkEditor_.chosen && app.rollPitchLinkEditor_.value=="5/4",
+                "Conflict must offer a choice without applying it");
+        click(textAt(localized("Apply",language)));
+        require(gui.popupOpen() && app.document_==commaStart,"A conflicting ordinary snap was saved");
+        click(textAt(localized("Use this path",language)));
+        require(app.rollPitchLinkEditor_.chosen && app.document_==commaStart,"Selecting a route committed it prematurely");
+        shot("comma-editor.png");
+        click(textAt(localized("Cancel",language)));
+        require(!gui.popupOpen() && app.document_==commaStart,"Cancel mutated the pitch graph");
+        click(from);click(to);awaitPath();
+        shot("comma-unselected.png");
+        const auto beforeReference=app.linkAnalysis_.flashAt;
+        click(textAt(std::string(localized("Automatic",language))+"  ·  #1 → #1    1/1"));
+        click(textAt(localized("Use target note",language)));awaitPath();
+        require(app.linkAnalysis_.flashAt==beforeReference && app.linkAnalysis_.current.paths && app.linkAnalysis_.current.paths->reference==2 &&
+                app.linkAnalysis_.current.offers.choices.at(0).correction==parseLinkInput("81/80"),
+                "Changing the reference changed the closure ratio");
+        click(textAt(localized("Use this path",language)));
+        click(textAt(localized("Apply",language)));
+        const PitchLinkInterval product{{{5,4},{81,80}}};
+        require(!gui.popupOpen() && currentNotes()[2].pitchLinks.size()==2 &&
+                currentNotes()[2].pitchLinks.back().interval==product && currentNotes()[2].pitch.value==324. &&
+                app.linkSnap_.settings.custom=="5/4" && app.recentLinks_.empty(),"Applying the alternative lost exact factors or polluted snap sources");
+        const auto compensated=app.document_;
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==commaStart,"Undo did not remove only the additional path");
+        key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        require(app.document_==compensated,"Redo lost the chosen compensation");
+        doublePort(handle(2));awaitPath();
+        require(gui.popupOpen() && app.rollPitchLinkEditor_.value==linkInput(product) &&
+                app.linkAnalysis_.current.offers.choices.empty(),"Reopening a product changed it or proposed a second correction");
+        click(textAt(localized("Cancel",language)));
+        app.linkSnap_=buildLinkSnap({.prompt=true,.ratios=false,.custom="5/4",.offerComma=true});
+        click(handle(0));click(handle(3,26.f));awaitPath();
+        require(gui.popupOpen() && app.linkAnalysis_.current.offers.choices.empty(),"A disconnected pitch was mistaken for an expectation");
+        click(textAt(localized("Optional, e.g. 81/64",language)));
+        gui::Input expectedInput;expectedInput.text="81/64";frame(expectedInput);frame();awaitPath();
+        require(app.linkAnalysis_.current.offers.choices.size()==1 &&
+                app.linkAnalysis_.current.offers.choices[0].sources==LinkExpectedRatio,"Expected ratio entry did not generate an alternative");
+        click(textAt(localized("Use this path",language)));
+        click(textAt(localized("Cancel",language)));
+        require(app.document_==compensated,"Cancel applied a manual expectation");
+        PatternPitchGrid commaGrid;
+        commaGrid.scale.mode="just";
+        commaGrid.scale.rootCents=1200.*std::log2(256./app.document_.referenceHz);
+        commaGrid.scale.intervals={"81/64","3/1"};
+        app.document_.markers.push_back(Marker{.id="comma-marker",.type="scale",.at=Beat(7),
+            .patternId=app.document_.patterns.front().id,.channelId="piano",.scaleGrid=commaGrid,.scaleSnap=true});
+        app.linkSnap_=buildLinkSnap({.ratios=false,.markers=true,.custom="5/4",.offerComma=true});
+        frame();frame();
+        const auto markerDrop=[&] {
+            const auto target=handle(3,26.f);
+            click(handle(0));pointer(target,false,0,0);
+            awaitPath(target,false);
+            click(target);awaitPath();
+        };
+        markerDrop();
+        require(gui.popupOpen() && app.linkAnalysis_.current.offers.choices.size()==1 &&
+                app.linkAnalysis_.current.offers.choices[0].sources==LinkScaleMarker,"A target-beat marker did not supply an optional route");
+        shot("comma-marker.png");
+        click(textAt(localized("Apply",language)));
+        require(!gui.popupOpen() && !currentNotes()[3].pitchLinks.empty() &&
+                currentNotes()[3].pitchLinks.back().interval==parseLinkInput("5/4") &&
+                currentNotes()[3].pitch.value==320.,"An optional marker correction was applied without consent");
+        key(gui::Key::Z,gui::ModCtrl);
+        const auto withMarker=app.document_;
+        markerDrop();
+        click(textAt(localized("Use this path",language)));
+        app.document_.markers.clear();
+        frame();frame();awaitPath();
+        require(gui.popupOpen() && app.linkAnalysis_.current.offers.choices.empty(),"Stale marker compensation survived removal");
+        click(textAt(localized("Apply",language)));
+        require(gui.popupOpen() && currentNotes()==withMarker.patterns[0].notes,"A changed marker committed a stale choice");
+        key(gui::Key::Escape);
+        app.document_=withMarker;
+        app.linkSnap_=buildLinkSnap({.prompt=true,.ratios=false,.markers=true,.custom="5/4",.offerComma=true});
+        frame();frame();
+        click(handle(0));
+        gui::Input bypass;bypass.mouse=handle(3,26.f);bypass.mods=gui::ModAlt;
+        frame(bypass);bypass.presses[0]=1;bypass.buttons[0]=true;frame(bypass);
+        pointer(bypass.mouse,false,0,1);frame();
+        require(gui.popupOpen() && app.rollPitchLinkEditor_.bypass && !app.rollPitchLinkEditor_.chosen &&
+                app.rollPitchLinkEditor_.kind==1,"Alt did not bypass both ordinary and dynamic snapping");
+        key(gui::Key::Escape);
+        require(app.document_==withMarker,"Cancelling Alt changed the document");
+        app.document_=commaStart;
+        app.document_.markers=withMarker.markers;
+        const auto busyDocument=app.document_;
+        app.history_={};
+        app.linkSnap_=buildLinkSnap({.ratios=false,.markers=true,.custom="5/4",.offerComma=true,.highlightComma=true});
+        frame();frame();
+        std::promise<AppShell::LinkAnalysisResult> delayed;
+        app.linkAnalysisTask_=delayed.get_future();
+        // The active marker can change row coordinates. Always hit the
+        // currently rendered note bodies, including after undo.
+        click(handle(0));
+        require(app.rollPitchLinkGesture_.source=="first","Did not start the pending link on the source handle");
+        pointer(handle(2,26.f),false,0,0);
+        require(app.linkAnalysis_.pending && app.linkAnalysis_.current.input.target==2,
+                "No pending gesture to cancel");
+        auto abandoned=app.linkAnalysis_.current;
+        abandoned.paths=sharedIndex;
+        abandoned.path=sharedIndex->to(2);
+        abandoned.offers=abandoned.input.query.calculate(&*abandoned.path);
+        key(gui::Key::Escape);
+        require(app.document_==busyDocument && app.rollPitchLinkGesture_.source.empty() &&
+                !app.linkAnalysis_.current.input.snapshot,"Cancelling did not retire the pending gesture");
+        click(handle(0));pointer(handle(3,26.f),false,0,0);
+        require(app.linkAnalysis_.pending && app.linkAnalysis_.current.input.query.marker==parseLinkInput("81/64"),
+                "A competing marker must not force a popup while analysis is busy");
+        click(handle(3,26.f));
+        require(!gui.popupOpen() && currentNotes()[3].pitchLinks.size()==1 &&
+                currentNotes()[3].pitchLinks[0].interval==parseLinkInput("5/4"),
+                "A pending analysis blocked an ordinary drop");
+        delayed.set_value(std::move(abandoned));
+        frame();frame();
+        require(!app.linkAnalysisTask_.valid() && !gui.popupOpen() && app.linkAnalysis_.flashAt<0.,
+                "A late result from a cancelled gesture appeared on a different link");
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==busyDocument,"An ordinary drop while busy did not undo cleanly");
+        app.linkSnap_=buildLinkSnap({.ratios=false,.custom="5/4",.offerComma=true});
+        click(handle(0));click(handle(2,26.f));awaitPath();
+        click(textAt(localized("Use this path",language)));
+        auto &live=app.document_.patterns.front();
+        removePitchLink(live,"second","third");
+        const auto nowDisconnected=app.document_;
+        click(textAt(localized("Apply",language)));awaitPath();
+        require(gui.popupOpen() && app.document_==nowDisconnected && app.linkAnalysis_.current.offers.choices.empty(),
+                "Applying a stale graph choice reconnected the user's notes");
+        key(gui::Key::Escape);
+        app.document_=Document{};
+        app.history_={};app.linkReference_.clear();app.beatWidth_=62;
+        app.linkSnap_=buildLinkSnap({.ratios=false,.markers=true,.primeEnabled=true,.prime="3",
+                                     .offerComma=true,.highlightComma=true});
+        auto &fifthChain=app.document_.patterns.front();
+        for(int i=0;i<=12;++i) {
+            fifthChain.notes.push_back(Note{.id="fifth"+std::to_string(i),.start=Beat(i),
+                .pitch={PitchBinding::AbsoluteHz,261.625565,{}}});
+            if(i)setPitchLink(fifthChain,"fifth"+std::to_string(i-1),"fifth"+std::to_string(i),
+                              parseLinkInput(i%2?"3/2":"3/4").value(),440.,{true,false});
+        }
+        frame();frame();
+        auto returnCell=handle(12);
+        returnCell.x+=app.beatWidth_;
+        const auto lastSource=handle(11,app.beatWidth_-9);
+        pointer(lastSource,false,0,0);pointer(lastSource,true,1,0);pointer(returnCell,true,0,0);
+        awaitPath(returnCell);
+        require(!app.linkAnalysis_.current.input.target && app.linkAnalysis_.current.offers.choices.size()==1 &&
+                app.linkAnalysis_.current.offers.choices.front().sources==LinkPeriodReturn,
+                "An empty drop cell did not offer a periodic return");
+        pointer(returnCell,false,0,1);frame();frame();awaitPath();
+        require(gui.popupOpen(),"Return was not offered on release");
+        key(gui::Key::Escape);frame();frame();
+        require(currentNotes().size()==13,"Cancelling the return inserted a note");
+        const auto uncorrected=handle(12,app.beatWidth_-9);
+        auto nextReturn=uncorrected;
+        nextReturn.x+=app.beatWidth_*.5f;
+        nextReturn.y-=app.rollGridRect_.h*7.f/(app.highMidi_-app.lowMidi_);
+        pointer(uncorrected,false,0,0);pointer(uncorrected,true,1,0);pointer(nextReturn,true,0,0);
+        awaitPath(nextReturn);
+        require(app.linkAnalysis_.current.offers.choices.size()==1 &&
+                app.linkAnalysis_.current.offers.choices.front().sources==LinkEarlierReturn &&
+                app.linkAnalysis_.current.offers.choices.front().correction==parseLinkInput("524288/531441"),
+                "Previous return correction was lost when continuing from the ordinary pitch");
+        pointer(nextReturn,false,0,1);frame();frame();key(gui::Key::Escape);frame();frame();
+        // The same graph with the final arrow reversed has no incoming
+        // links on the drag source. Its actual return path is unchanged.
+        auto &routeNotes=app.document_.patterns.front().notes;
+        const auto finalArrow=routeNotes[12].pitchLinks;
+        routeNotes[12].pitchLinks.clear();
+        routeNotes[11].pitchLinks.push_back({"fifth12",*parseLinkInput("4/3"),{false,true}});
+        app.linkAnalysis_={};frame();frame();
+        pointer(uncorrected,false,0,0);pointer(uncorrected,true,1,0);pointer(nextReturn,true,0,0);
+        awaitPath(nextReturn);
+        require(app.linkAnalysis_.current.offers.choices.size()==1 &&
+                app.linkAnalysis_.current.offers.choices.front().sources==LinkEarlierReturn &&
+                app.linkAnalysis_.current.offers.choices.front().correction==parseLinkInput("524288/531441"),
+                "Only an outgoing arrow remained. The prior return was not found.");
+        pointer(nextReturn,false,0,1);frame();frame();key(gui::Key::Escape);frame();frame();
+        routeNotes[11].pitchLinks.pop_back();
+        routeNotes[12].pitchLinks=finalArrow;
+        app.linkAnalysis_={};frame();frame();
+        doublePort(handle(12));awaitPath();
+        const auto &returns=app.linkAnalysis_.current.offers.choices;
+        require(returns.size()==1 && returns.front().sources==LinkPeriodReturn &&
+                returns.front().correction==parseLinkInput("524288/531441") &&
+                app.linkAnalysis_.lit.size()==13 && app.linkAnalysis_.lit.front() && app.linkAnalysis_.lit.back(),
+                "Missing open-chain return or pulse");
+        click(textAt(localized("Use this path",language)));
+        click(textAt(localized("Apply",language)));
+        require(std::abs(currentNotes()[12].pitch.hz(440.)-523.25113)<1e-6,"Return did not reach C5");
+        app.document_=Document{};
+        app.history_={};
+        app.noteSelection_.clear();
+        app.selected_.clear();
+        app.firstBeat_=0;app.lowMidi_=48;app.highMidi_=84;app.beatWidth_=96;
+        app.linkSnap_=buildLinkSnap({.ratios=false,.only=true,.custom="5/4,81/64,6/5,3/2"});
+        for(int midi:{60,64,67})
+            app.document_.patterns.front().notes.push_back(Note{.id="test"+std::to_string(midi),.start=Beat(1),
+                .pitch={PitchBinding::AbsoluteHz,440.*std::exp2((midi-69.)/12.),{}}});
+        const auto untuned=app.document_;
+        frame();frame();
+        settingsButton();
+        const auto labelAt=[&](const char *name){return textAt(localized(name,language));};
+        click(labelAt("Adaptive JI"));
+        require(app.linkDraft_.adaptiveMode && !app.linkAdvanced_ &&
+                app.linkDraft_.adaptive.comma==AdaptiveComma::Preserve &&
+                app.linkDraft_.adaptive.sustain==AdaptiveSustain::Hold,"Wrong adaptive defaults");
+        shot("adaptive-settings.png");
+        click(labelAt("Advanced"));
+        require(app.linkAdvanced_ && app.linkDraft_.adaptiveMode,"Missing shared interval space");
+        shot("adaptive-space.png");
+        click(labelAt("Apply"));
+        auto &preview=app.adaptive_;
+        require(app.adaptiveMode() && !app.manualLinkMode() && !preview.task.valid() && !preview.input &&
+                loadLinkSnap(output/"user-data"/"pitch-link-snap.json").settings==app.linkSnap_.settings &&
+                app.document_==untuned,"Tool switch analyzed or modified unselected notes");
+        const auto awaitTuning=[&] {
+            const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(6);
+            do {
+                frame();
+                std::this_thread::yield();
+            }while((preview.task.valid() || preview.dirty) && std::chrono::steady_clock::now()<until);
+            frame();
+            require(preview.input && preview.result.applicable() && preview.error.empty() &&
+                    !preview.task.valid() && !preview.dirty,"Adaptive preview not ready");
+        };
+        const auto boxNotes=[&] {
+            const auto high=position(currentNotes()[2],9),low=position(currentNotes()[0],9);
+            const gui::Vec2 left{high.x-35,high.y-21},right{low.x+121,low.y+21};
+            pointer(left,false,0,0);pointer(left,true,1,0);pointer(right,true,0,0);pointer(right,false,0,1);
+            frame();
+            require(app.noteSelection_.size()==3 && !app.selecting_,"Adaptive tool did not box-select notes");
+            awaitTuning();
+        };
+        boxNotes();
+        require(preview.result.rows.size()==3 && !preview.result.unresolved &&
+                preview.result.rows.front().relation.anchor && app.document_==untuned,"Wrong adaptive analysis");
+        shot("adaptive-preview.png");
+        const auto pickRow=[&](int i,unsigned mods=0) {
+            gui::Input in;
+            in.mouse={preview.rect.x+38,preview.rect.y+110.f+i*26};
+            in.mods=mods;
+            frame(in);
+            in.buttons[0]=true;in.presses[0]=1;frame(in);
+            in.buttons[0]=false;in.presses[0]=0;in.releases[0]=1;frame(in);frame();
+        };
+        pickRow(0);pickRow(2,gui::ModCtrl);
+        require(preview.selectedRows==std::set<std::size_t>{0,2},"Ctrl nonadjacent selection");
+        pickRow(2,gui::ModCtrl);
+        require(preview.selectedRows==std::set<std::size_t>{0},"Ctrl deselect");
+        pickRow(0);pickRow(2,gui::ModShift);
+        require(preview.selectedRows.size()==3,"Shift range selection");
+        shot("adaptive-selected.png");
+        click(labelAt("Write ratio to base"));
+        require(preview.result.baseEdits.size()==2 && app.document_==untuned,"Batch write changed reference or project");
+        click(labelAt("Restore original pitch"));
+        require(!preview.result.layers.at(preview.result.rows[1].id) &&
+                !preview.result.layers.at(preview.result.rows[2].id),"Batch restore missed a target");
+        click(labelAt("Recalculate"));awaitTuning();
+        pickRow(0);
+        std::cout<<"PASS adaptive Ctrl toggle, Shift range, batch write and restore\n";
+        click(labelAt("Lock pitch"));awaitTuning();
+        require(preview.locked.contains("test60") && app.document_==untuned,"Lock changed live pitch");
+        click(labelAt("Cancel"));frame();
+        require(preview.dismissed && !preview.input && app.document_==untuned,"Cancel retained an adaptive preview");
+        boxNotes();
+        click(labelAt("Recalculate"));awaitTuning();
+        click(labelAt("Apply"));frame();
+        const auto retuned=app.document_;
+        require(preview.applied && currentNotes()[1].adaptive && currentNotes()[1].adaptive->enabled &&
+                std::abs(currentNotes()[1].adaptive->offsets.front().cents+13.686286)<.0001 &&
+                currentNotes()[1].pitch==untuned.patterns.front().notes[1].pitch,
+                "Apply did not add a separate 4:5:6 layer");
+        shot("adaptive-applied.png");
+        click(labelAt("Disable"));awaitTuning();
+        require(currentNotes()[1].adaptive && !currentNotes()[1].adaptive->enabled,"Disable removed or kept sounding a layer");
+        click(labelAt("Enable"));awaitTuning();
+        require(app.document_==retuned,"Disable/enable changed tuning");
+        click(labelAt("Clear"));awaitTuning();
+        require(app.document_==untuned,"Clearing tuning changed the original notes");
+        click(labelAt("Cancel"));frame();
+        gui.bringToFront("roll");frame();
+        key(gui::Key::Z,gui::ModCtrl);
+        require(app.document_==retuned,"Undo lost applied tuning");
+        key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
+        require(app.document_==untuned,"Redo changed cleared tuning");
+        key(gui::Key::Z,gui::ModCtrl);
+        app.noteSelection_.clear();app.selected_.clear();frame();frame();
+        settingsButton();
+        click(labelAt("Pitch Linking"));click(labelAt("Apply"));frame();
+        require(app.manualLinkMode() && !app.adaptiveMode() && app.document_==retuned &&
+                !loadLinkSnap(output/"user-data"/"pitch-link-snap.json").settings.adaptiveMode,
+                "Returning to manual mode changed the applied tuning");
+        {
+            // Reproduce the two sequential notes in the 25/21 base-pitch report.
+            const auto previousRules=app.linkSnap_.settings;
+            auto rules=previousRules;
+            rules.adaptiveMode=true;
+            rules.custom="25/21";
+            app.linkSnap_=buildLinkSnap(rules);
+            app.document_=Document{};
+            app.history_={};
+            const double gb=440.*std::exp2(-3./12.);
+            app.document_.patterns.front().notes={
+                Note{.id="Gb",.pitch={PitchBinding::AbsoluteHz,gb,{}}},
+                Note{.id="A",.start=Beat(1),.pitch={PitchBinding::AbsoluteHz,440.,{}}}};
+            const auto pair=app.document_;
+            const auto selectPair=[&] {
+                app.noteSelection_={"Gb","A"};
+                app.selected_="A";
+                app.invalidateAdaptive();
+                awaitTuning();
+                pickRow(1);
+                require(preview.row==1 && std::abs(preview.result.rows[1].offset-1.846520395)<1.e-7,
+                        "Wrong initial AJI ratio or offset");
+            };
+            selectPair();
+            shot("adaptive-ratio.png");
+            click(labelAt("Write ratio to base"));
+            require(preview.result.rows[1].offset==0. && app.document_==pair,"Base write changed the live document");
+            click(labelAt("Cancel"));frame();
+            require(preview.dismissed && app.document_==pair,"Cancel kept a base edit");
+            selectPair();
+            click(labelAt("Write ratio to base"));
+            click(labelAt("Apply"));frame();
+            require(preview.applied && currentNotes()[1].adaptive &&
+                    currentNotes()[1].adaptive->originalPitch==pair.patterns.front().notes[1].pitch &&
+                    currentNotes()[1].adaptive->offsets[0].cents==0. &&
+                    currentNotes()[1].adaptive->relations[0].interval==parseLinkInput("25/21") &&
+                    std::abs(currentNotes()[1].pitch.hz(440.)-gb*25./21.)<1.e-10,
+                    "Apply did not write 25/21 or reapplied the cent offset");
+            const auto exactPair=app.document_;
+            shot("adaptive-ratio-zero.png");
+            click(labelAt("Restore original pitch"));
+            require(!preview.applied && app.document_==exactPair && preview.result.rows[1].targetHz==440.,
+                    "Restore was not a non-destructive preview");
+            click(labelAt("Apply"));frame();
+            require(preview.applied && currentNotes()[1]==pair.patterns.front().notes[1] &&
+                    currentNotes()[0]==exactPair.patterns.front().notes[0],"Restore did not affect just A");
+            shot("adaptive-ratio-restored.png");
+            click(labelAt("Close"));frame();
+            gui.bringToFront("roll");frame();
+            key(gui::Key::Z,gui::ModCtrl);
+            require(app.document_==exactPair,"Undo missed the original base write");
+            key(gui::Key::Z,gui::ModCtrl);
+            require(app.document_==pair,"Base write was not a single undo");
+            app.noteSelection_.clear();app.selected_.clear();
+            app.linkSnap_=buildLinkSnap(previousRules);
+            app.document_=retuned;
+            app.history_={};
+            frame();frame();
+            std::cout<<"PASS 25/21 write, zero shift, cancel, original pitch restore and single-step undo\n";
+        }
+        app.openBasicSettings(AppShell::SettingsSection::About);
+        frame();frame();
+        app.dialogRects_.at("basic-settings")={50,52,1160,804};
+        frame();frame();
+        click(labelAt("Adaptive Just Intonation"));frame();frame();
+        require(app.adaptiveAboutOpen_,"Missing adaptive theory and limitations in About");
+        labelAt("Theory reference: Xenharmonic Wiki.");
+        labelAt("Fluid JI");labelAt("Comma pump");
+        shot("adaptive-about.png");
+        std::cout<<"PASS adaptive mode, shared interval space, box selection, lock, cancel, preview, apply, disable, clear and undo/redo\n";
+        std::cout<<"PASS open fifth chain return and pulse without marker\n";
+        std::cout<<"PASS single background calculation, latest-only hover, cancellation, ordinary drop and live revalidation\n";
+        std::cout<<"PASS dynamic comma drag, reference, optional marker, explicit target, cancel, exact product and undo/redo\n";
         std::cout<<"PASS slide menu batch shape, undo/redo, single edit, mixed shapes and group unlink\n";
         std::cout<<"PASS pitch-link and slide box selection, curve hover and undoable batch unlink\n";
         std::cout<<"PASS automatic 12-EDT degree labels, pitch link bounds and note property viewport tracking\n";
@@ -3400,6 +3888,30 @@ struct UiTests {
         return report["passed"]==true?0:1;
     }
 #ifdef _WIN32
+    // Hidden owner for real plugin dialogs. Titles are chosen by the plugin,
+    // so match by owner when closing and reopening the fixture's window.
+    struct PluginTestOwner {
+        HWND window=nullptr;
+        explicit PluginTestOwner(bool active){
+            if(!active)return;
+            window=CreateWindowExW(0,L"STATIC",L"Centweave plugin test",WS_OVERLAPPEDWINDOW,
+                50,50,800,600,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+            require(window,"Cannot create plugin editor test owner");
+            setApplicationWindowOwner(window);
+        }
+        PluginTestOwner(const PluginTestOwner &)=delete;
+        PluginTestOwner &operator=(const PluginTestOwner &)=delete;
+        ~PluginTestOwner(){if(window){setApplicationWindowOwner(nullptr);DestroyWindow(window);}}
+        void pump() const {
+            if(!window)return;
+            MSG message{};
+            while(PeekMessageW(&message,window,0,0,PM_REMOVE)){
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    };
+#include "../../tests/PluginInteractionUiCase.h"
     enum class EditorPlayback {None,Song,Pattern,MidiReplay,MixSong,MixPattern};
     static int checkLegacyVst2(const std::filesystem::path &base, const std::filesystem::path &output,
                                const std::filesystem::path &fixture, bool liveEditor = false,
@@ -3447,7 +3959,11 @@ struct UiTests {
                                 laterNotePlayed=true;
                         }
                     }
-                    if(!measuring.load(std::memory_order_acquire)){quiet=0;return;}
+                    if(!measuring.load(std::memory_order_acquire)){
+                        quiet=0;
+                        std::fill_n(pcm,2*count,0.f);
+                        return;
+                    }
                     auto longest=maxQuietFrames.load(std::memory_order_relaxed);
                     double squares=0;
                     float loudest=peak.load(std::memory_order_relaxed);
@@ -3466,8 +3982,14 @@ struct UiTests {
                     left=l;right=r;
                     maxQuietFrames.store(longest,std::memory_order_relaxed);
                     frames.fetch_add(count,std::memory_order_relaxed);
+                    std::fill_n(pcm,2*count,0.f);
                 }
             } observer;
+            struct SilentOutput : AudioCallbackObserver {
+                void enter() noexcept override {}
+                void leave(float *samples,std::uint32_t count) noexcept override {std::fill_n(samples,2*count,0.f);}
+            } mute;
+            PluginTestOwner windowOwner(liveEditor);
             auto shell = std::make_unique<AppShell>(base, output / "user-data", liveEditor || firstTransport || repeatEdits || scalePitch, true);
             auto &app = *shell;
             const bool editorReplay=editorPlayback==EditorPlayback::MidiReplay;
@@ -3477,6 +3999,7 @@ struct UiTests {
             const auto transportRunning=[&]{return patternEditor?app.auditioning_:app.playing_;};
             const auto outputDevice=[&]{return patternEditor?app.auditionDevice_.get():app.device_.get();};
             if (liveEditor) require(bool(app.device_), "The editor regression test needs a WASAPI output");
+            if(app.device_)app.device_->attachObserver(&mute);
             app.startupMidiPending_ = false;
             app.document_ = Document{};
             app.document_.channels.clear();
@@ -3486,6 +4009,7 @@ struct UiTests {
             const auto start = Clock::now();
             bool allowFixtureEditor=false;
             const auto frame = [&] {
+                windowOwner.pump();
                 if(firstTransport || scalePitch || ((repeatEdits || editorReplay) && !allowFixtureEditor) || pianoteqState || (playingEditor && !repeatEdits && !transportRunning()))app.pendingPluginEditorId_.clear();
                 gui.beginFrame({}, 1440, 900, std::chrono::duration<double>(Clock::now() - start).count());
                 app.draw(gui);
@@ -3503,9 +4027,12 @@ struct UiTests {
             app.addPluginFromPath(fixture);
             until([&] { return app.pluginImports_.empty() && !app.addedAudioPending_ && !app.projectAudioLoad_ &&
                                app.pendingPluginEditorId_.empty() && app.openingPluginEditors_.empty(); });
+            if(app.auditionDevice_ && !app.auditionDevice_->running())app.auditionDevice_->attachObserver(&mute);
             require(app.document_.channels.size() == 1, app.status_.c_str());
             const auto channel = app.document_.channels.front();
-            require(channel.kind == pluginFileKind(fixture) && pathFromUtf8(channel.asset) == std::filesystem::absolute(fixture),
+            // Bundled instruments are portable, so their asset path is relative to the application root.
+            const auto imported = std::filesystem::absolute(base / pathFromUtf8(channel.asset)).lexically_normal();
+            require(channel.kind == pluginFileKind(fixture) && imported == std::filesystem::absolute(fixture).lexically_normal(),
                     "Unexpected imported channel");
             report["channel"] = channel.name;
             require(app.pluginEditorIssue_.empty(), app.pluginEditorIssue_.c_str());
@@ -3639,11 +4166,14 @@ struct UiTests {
                     app.toggleTransport();
                     until([&]{require(transportRunning() && !app.pluginFailure_,app.status_.c_str());return engine.position()>=16000;});
                     observer.measuring=false;
+                    require(engine.instrument(0)==installed.front(),"Note mix replaced instrument");
+                    const auto borrowed=patternEditor && (app.patternSourceMask_&1u);
                     app.toggleTransport();
                     const auto left=observer.left.load(),right=observer.right.load();
                     report[name]={{"left",left},{"right",right}};
                     std::ofstream(output/"legacy-vst2.json")<<report.dump(2);
-                    require(engine.instrument(0)==installed.front(),"Note mix replaced instrument");
+                    require((borrowed?app.engine_:engine).instrument(0)==installed.front(),
+                            "Stopping after a mix edit lost the active receiver");
                     return std::pair{left,right};
                 };
                 const bool nativePan=installed.front()->supportsNotePan();
@@ -3778,6 +4308,7 @@ struct UiTests {
                         const auto offset=count.load(std::memory_order_relaxed);
                         const auto n=std::min(std::size_t(size),samples.size()-offset);
                         for(std::size_t i=0;i<n;++i)samples[offset+i]=pcm[2*i];
+                        std::fill_n(pcm,2*size,0.f);
                         count.store(offset+n,std::memory_order_release);
                     }
                 } capture(unsigned(rate*captureSeconds));
@@ -3836,8 +4367,9 @@ struct UiTests {
                 report["maxErrorCents"]=maxError;
                 const auto diagnostic=[&](bool offline,bool restoreState){
                     auto probe=std::make_unique<AudioEngine>();
-                    auto score=app.document_;
-                    if(restoreState)score.channels.front().pluginState=capturePluginState(*engine.instrument(0));
+                    // After Stop, PAT may hold only a layout. Use the actual
+                    // export snapshot, taken from the current project owner.
+                    const auto score=restoreState?app.audioExportSnapshot():app.document_;
                     probe->prepare(score,base,rate,offline,currentExecutable());
                     const auto total=std::size_t(rate*captureSeconds+255)/256*256;
                     std::vector<float> stereo(total*2),mono(total);
@@ -3892,6 +4424,8 @@ struct UiTests {
                 require(song && app.preparedRollPlugins_ && app.preparedRollPlugins_->plugins.size()==1,
                         "VST2 SONG and PAT receivers should be ready after insertion");
                 auto *pattern=app.preparedRollPlugins_->plugins.front().source.get();
+                const bool borrowed=isPatternSourceSlot(pattern);
+                require(borrowed,"A compatible isolated PAT should stage the layout without a second VST2 worker");
                 app.stop();
                 app.keyboardOn(440.);
                 require(app.keyboardId_ && app.keyboardMain_ && app.enginePreviewing_ &&
@@ -3914,11 +4448,12 @@ struct UiTests {
                 app.toggleTransport();
                 app.setPatternTransport(true);
                 app.toggleTransport();
-                require(app.auditioning_ && app.auditionEngine_.instrument(0)==pattern,
-                        "First PAT playback rebuilt the VST2 receiver");
+                require(app.auditioning_ && app.auditionEngine_.instrument(0)==song &&
+                        app.engine_.instrument(0)==pattern,"PAT did not take the original VST2 receiver");
                 until([&]{require(!app.pluginFailure_,app.status_.c_str());return app.auditionEngine_.position()>=4096;});
                 report["patternFrames"]=app.auditionEngine_.position();
                 app.stop();
+                require(app.engine_.instrument(0)==song,"PAT failed to return the VST2 receiver");
                 report["passed"]=true;
                 std::ofstream(output / "legacy-vst2.json") << report.dump(2) << '\n';
                 return 0;
@@ -3947,8 +4482,9 @@ struct UiTests {
                 app.changed(initial);
                 app.setPatternTransport(patternEditor);
                 app.loop_ = true;
-                auto *expected = patternEditor ? app.preparedRollPlugins_->plugins.front().source.get()
-                                               : app.engine_.instrument(0);
+                auto *expected=app.engine_.instrument(0);
+                auto *parked=patternEditor?app.preparedRollPlugins_->plugins.front().source.get():expected;
+                require(!patternEditor || isPatternSourceSlot(parked),"PAT staged a duplicate plugin");
                 // Repeated Space restarts after chord edits must keep the preloaded
                 // receiver, including a duration-only edit without a keyboard preview.
                 const auto singleNotes=app.document_.patterns.front().notes;
@@ -3987,7 +4523,7 @@ struct UiTests {
                     const auto playStart=Clock::now();
                     app.toggleTransport();
                     const auto started=Clock::now();
-                    const bool same=engine.instrument(0)==expected && app.engine_.instrument(0)==songReceiver;
+                    const bool same=engine.instrument(0)==expected && app.engine_.instrument(0)==parked;
                     chordReused &= same;
                     report["chordEdits"].push_back({
                         {"editMs",std::chrono::duration<double,std::milli>(playStart-editStart).count()},
@@ -3996,6 +4532,7 @@ struct UiTests {
                     until([&]{require(transportRunning() && !app.pluginFailure_,app.status_.c_str());
                               return engine.position()>=3000 && engine.channelPeak(0)>.001f;});
                     app.toggleTransport();
+                    require(app.engine_.instrument(0)==songReceiver,"Stopped PAT lost the edited song receiver");
                 }
                 const auto beforeRestore=app.document_;
                 app.document_.patterns.front().notes=singleNotes;
@@ -4131,9 +4668,14 @@ struct UiTests {
                 const int testBeats=nativeEdit?256:48;
                 clip.length=Beat(testBeats);
                 auto &notes=app.document_.patterns.front().notes;
-                for(int beat=0;beat<testBeats;++beat)
-                    for(int key:{48,55,60,64})
-                        notes.push_back({newId(),Beat(beat),Beat(2),Pitch{PitchBinding::AbsoluteHz,standardHz(key)},.8,channel.id});
+                // Repeated Note On events can mask a held voice lost on editor attach.
+                if(GetEnvironmentVariableW(L"CW_TEST_EDITOR_DRONE",nullptr,0)){
+                    notes.push_back({newId(),Beat{},Beat(testBeats),Pitch{PitchBinding::AbsoluteHz,standardHz(48)},.8,channel.id});
+                }else{
+                    for(int beat=0;beat<testBeats;++beat)
+                        for(int key:{48,55,60,64})
+                            notes.push_back({newId(),Beat(beat),Beat(2),Pitch{PitchBinding::AbsoluteHz,standardHz(key)},.8,channel.id});
+                }
                 app.changed(before);
                 require(outputDevice(),"Playback test device was not prepared");
                 outputDevice()->attachObserver(&observer);
@@ -4153,7 +4695,10 @@ struct UiTests {
                     std::wstring_view(name) != L"CentweavePluginEditor") return TRUE;
                 auto &result = *reinterpret_cast<Editor *>(data);
                 wchar_t title[256]{};
-                if (!GetWindowTextW(window, title, 256) || !std::wstring_view(title).starts_with(result.expected)) return TRUE;
+                if (!GetWindowTextW(window, title, 256)) return TRUE;
+                if (const auto ownerWindow=applicationWindowOwner()) {
+                    if (GetWindow(window,GW_OWNER)!=ownerWindow) return TRUE;
+                } else if (!std::wstring_view(title).starts_with(result.expected)) return TRUE;
                 DWORD pid = 0;
                 GetWindowThreadProcessId(window, &pid);
                 if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
@@ -6659,6 +7204,26 @@ struct UiTests {
                     "Audio context action did not import a waveform clip");
             key(gui::Key::Z,gui::ModCtrl);
             require(app.document_==beforeWave,"Audio context edits did not undo cleanly");
+            for(const std::string kind : {"sf2","sampler"}) {
+                const bool sf2=kind=="sf2";
+                app.addChannel(kind);
+                require(app.fileRequest_ && app.document_==beforeWave &&
+                        app.fileRequest_->kind==(sf2?FileDialogKind::SoundFontFile:FileDialogKind::AudioClip),
+                        "Adding a file instrument must wait for the appropriate picker");
+                frame();
+                key(gui::Key::Escape);
+                require(!app.fileRequest_ && app.document_==beforeWave,"Cancelling added an instrument");
+                const auto chosen=sf2?base/Channel::defaultPianoAsset:wav;
+                app.fileChooser_=[&](FileDialogKind){return std::optional{chosen};};
+                app.addChannel(kind);
+                app.fileChooser_={};
+                require(app.document_.channels.size()==beforeWave.channels.size()+1 &&
+                        app.document_.channels.back().kind==kind && app.document_.clips==beforeWave.clips &&
+                        std::filesystem::equivalent(pathFromUtf8(app.document_.channels.back().asset),chosen),
+                        "Picker did not add the selected file as a single instrument");
+                key(gui::Key::Z,gui::ModCtrl);
+                require(app.document_==beforeWave,"File instrument addition did not undo cleanly");
+            }
 
             openAssetMenu("right-click.wav");
             gui::Input hover;
@@ -19542,6 +20107,8 @@ int runUiScreenshots(const std::filesystem::path &base, const std::filesystem::p
 int runUiTest(const std::filesystem::path &base, const std::filesystem::path &output, Language language, bool light, std::string_view test,const std::filesystem::path &fixture,bool texturePresent) {
 #ifdef _WIN32
     if (test == "plugin-midi-editor-replay") return UiTests::checkLegacyVst2(base,output,fixture,true,false,false,UiTests::EditorPlayback::MidiReplay);
+    if(test=="plugin-interaction-pattern" || test=="plugin-interaction-song")
+        return UiTests::checkPluginInteraction(base,output,fixture,test=="plugin-interaction-pattern");
     if (test == "legacy-vst2") return UiTests::checkLegacyVst2(base, output, fixture);
     if (test == "pianoteq9-project-state") return UiTests::checkLegacyVst2(base,output,fixture,false,false,true);
     if (test == "legacy-vst2-live-editor" || test == "plugin-live-editor") return UiTests::checkLegacyVst2(base, output, fixture, true);

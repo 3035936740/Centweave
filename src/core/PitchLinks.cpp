@@ -1,9 +1,11 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/PitchLinkSnap.h"
 #include "core/BeatMath.h"
+#include "core/TuningMonzo.h"
 #include <array>
 #include <cstdio>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <tuple>
 #include <unordered_map>
@@ -14,28 +16,36 @@ namespace {
 constexpr auto none=std::numeric_limits<std::size_t>::max();
 constexpr double tolerance=.00001; // cents
 constexpr double minHz=.000001, maxHz=1e9;
-struct Edge {std::size_t source,target,index;};
+struct Edge {std::size_t source,target,index; const PitchLinkInterval *interval=nullptr;};
 struct Arc {std::size_t other,edge; bool inverse;};
 
 struct Graph {
-    const Pattern &pattern;
+    // IDs and intervals borrow from the pattern or snapshot for this traversal.
     std::unordered_map<std::string_view,std::size_t> ids;
     std::vector<Edge> edges;
     std::vector<std::vector<Arc>> neighbors;
-    explicit Graph(const Pattern &p) : pattern(p),neighbors(p.notes.size()) {
-        for(std::size_t i=0;i<p.notes.size();++i)ids.emplace(p.notes[i].id,i);
+    bool hasOffsets=false;
+    template<class Score>
+    explicit Graph(const Score &p) : neighbors(p.notes.size()) {
+        ids.reserve(p.notes.size());
+        std::size_t count=0;
+        for(std::size_t i=0;i<p.notes.size();++i) {
+            ids.emplace(p.notes[i].id,i);
+            count+=p.notes[i].pitchLinks.size();
+        }
+        edges.reserve(count);
         for(std::size_t i=0;i<p.notes.size();++i)for(std::size_t j=0;j<p.notes[i].pitchLinks.size();++j) {
             const auto found=ids.find(p.notes[i].pitchLinks[j].source);
             if(found==ids.end() || found->second==i)throw std::invalid_argument("Invalid pitch link endpoints.");
+            hasOffsets|=p.notes[i].pitchLinks[j].interval.cents!=0.;
             const auto edge=edges.size();
-            edges.push_back({found->second,i,j});
+            edges.push_back({found->second,i,j,&p.notes[i].pitchLinks[j].interval});
             neighbors[found->second].push_back({i,edge,false});
             neighbors[i].push_back({found->second,edge,true});
         }
     }
     const PitchLinkInterval &interval(std::size_t index) const {
-        const auto &edge=edges[index];
-        return pattern.notes[edge.target].pitchLinks[edge.index].interval;
+        return *edges[index].interval;
     }
     std::size_t id(std::string_view name) const {
         const auto it=ids.find(name);
@@ -48,20 +58,40 @@ struct Tree {
     std::vector<std::size_t> nodes,parent;
     std::vector<Arc> path;
     std::vector<double> cents;
+    struct Prefix {std::size_t origin; PitchLinkPrefix product;};
+    std::vector<Prefix> prefixes;
+    bool prepared=false;
+    void prepareRatios(const Graph &);
     explicit Tree(const Graph &g)
         : parent(g.neighbors.size(),none),path(g.neighbors.size()),cents(g.neighbors.size()) {}
     Tree(const Graph &g,std::size_t root):Tree(g){reset(g,root);}
-    void reset(const Graph &g,std::size_t root) {
+    void reset(const Graph &g,std::size_t root,std::size_t skip=none,bool preferExact=false) {
+        prepared=false;
         for(const auto node:nodes)parent[node]=none;
         nodes.assign(1,root);
         parent[root]=root;
         cents[root]=0.;
-        for(std::size_t i=0;i<nodes.size();++i)
-            for(const auto arc:g.neighbors[nodes[i]])if(parent[arc.other]==none) {
-                parent[arc.other]=nodes[i];
-                path[arc.other]=arc;
-                cents[arc.other]=cents[nodes[i]]+pitchLinkCents(g.interval(arc.edge))*(arc.inverse?-1.:1.);
-                nodes.push_back(arc.other);
+        const bool exactFirst=preferExact && g.hasOffsets;
+        const auto attach=[&](std::size_t node,Arc arc) {
+            parent[arc.other]=node;
+            path[arc.other]=arc;
+            cents[arc.other]=cents[node]+pitchLinkCents(g.interval(arc.edge))*(arc.inverse?-1.:1.);
+            nodes.push_back(arc.other);
+        };
+        // Finish each exact component before crossing another measured edge.
+        // Otherwise a shorter path in cents can mask a conflicting ratio cycle.
+        const auto visit=[&](std::size_t start) {
+            for(auto i=start;i<nodes.size();++i)
+                for(const auto arc:g.neighbors[nodes[i]])
+                    if(arc.edge!=skip && parent[arc.other]==none && (!exactFirst || !g.interval(arc.edge).cents))
+                        attach(nodes[i],arc);
+        };
+        visit(0);
+        if(exactFirst)for(std::size_t i=0;i<nodes.size();++i)
+            for(const auto arc:g.neighbors[nodes[i]])if(arc.edge!=skip && parent[arc.other]==none) {
+                const auto start=nodes.size();
+                attach(nodes[i],arc);
+                visit(start);
             }
     }
 };
@@ -104,6 +134,98 @@ void append(PitchLinkInterval &result,const PitchLinkInterval &interval,bool inv
         } else result.factors.push_back(factor);
     }
 }
+// A single fraction covers most paths. For wide products cache only a
+// bounded number of prime coordinates per node. Unusual bases and denser
+// products fall back to the exact factor chain, never to a cent estimate.
+PitchLinkPrefix extendRatio(const PitchLinkPrefix &prior,const PitchLinkInterval &edge,
+                            bool inverse,PitchLinkInterval &work) {
+    constexpr std::size_t cachedPrimes=32;
+    const PitchLinkPrefix uncached{{0,0}};
+    if(!prior.stored())return uncached;
+    if(edge.factors.empty())return prior;
+    if(prior.ratio.numerator) {
+        work.factors.clear();
+        work.cents=0.;
+        if(prior.ratio!=TuningRatio{1,1})work.factors.push_back(prior.ratio);
+        append(work,edge,inverse);
+        if(work.factors.empty())return {};
+        if(work.factors.size()==1)return {work.factors.front()};
+    }
+    auto powers=prior.ratio.numerator?tuningMonzo(prior.ratio):
+        std::optional<PrimeMonzo>(std::in_place,prior.powers.begin(),prior.powers.end());
+    if(!powers)return uncached;
+    for(const auto factor:edge.factors) {
+        const auto part=tuningMonzo(factor);
+        if(!part)return uncached;
+        powers=combineMonzos(std::move(*powers),*part,inverse);
+        if(!powers || powers->size()>cachedPrimes)return uncached;
+    }
+    if(const auto small=monzoRatio(*powers))return {*small};
+    return {{0,0},{powers->begin(),powers->end()}};
+}
+
+void Tree::prepareRatios(const Graph &g) {
+    if(prepared)return;
+    prefixes.resize(parent.size());
+    PitchLinkInterval work;
+    for(const auto node:nodes) {
+        const auto arc=path[node];
+        if(node==parent[node] || g.interval(arc.edge).cents!=0.) {
+            prefixes[node]={node,{}};
+        } else {
+            const auto &prior=prefixes[parent[node]];
+            prefixes[node]={prior.origin,extendRatio(prior.product,g.interval(arc.edge),arc.inverse,work)};
+        }
+    }
+    prepared=true;
+}
+
+template<class Powers>
+void appendPowers(PitchLinkInterval &result,const Powers &powers) {
+    constexpr auto max=std::numeric_limits<std::uint64_t>::max();
+    const auto start=result.factors.size();
+    for(const bool down:{false,true}) {
+        auto index=start;
+        for(auto [prime,exponent]:powers)if((exponent<0)==down) {
+            auto remaining=std::abs(std::int64_t(exponent));
+            while(remaining>0) {
+                if(index==result.factors.size())result.factors.push_back({1,1});
+                auto &r=result.factors[index];
+                auto &part=down?r.denominator:r.numerator;
+                if(part>max/prime) {++index;continue;}
+                part*=prime;
+                --remaining;
+            }
+        }
+    }
+}
+
+// A long chain can have very large intermediate numerators even in a narrow
+// register. Cancel prime exponents before packing the result into 64-bit factors.
+// Factors outside the JI prime table still use the exact GCD implementation.
+PitchLinkInterval pathProduct(const PitchLinkInterval &input) {
+    if(input.factors.size()<=32)return reducedLink(input);
+    PrimeMonzo powers;
+    PitchLinkInterval other;
+    for(const auto ratio:input.factors) {
+        const auto monzo=tuningMonzo(ratio);
+        if(!monzo) {
+            other.factors.push_back(ratio);
+            continue;
+        }
+        for(auto [p,e]:*monzo) {
+            const auto sum=std::int64_t(powers[p])+e;
+            if(sum<std::numeric_limits<int>::min() || sum>std::numeric_limits<int>::max())
+                throw std::invalid_argument("Invalid pitch link interval.");
+            powers[p]=int(sum);
+        }
+    }
+    PitchLinkInterval result{{},input.cents};
+    appendPowers(result,powers);
+    append(result,other,false);
+    return result;
+}
+
 PitchLinkInterval shiftedInterval(const PitchLinkInterval &original,const PitchLinkInterval &shift,bool inverse) {
     auto result=original;
     append(result,shift,inverse);
@@ -113,7 +235,7 @@ PitchLinkInterval shiftedInterval(const PitchLinkInterval &original,const PitchL
 
 PitchLinkInterval between(const Graph &graph,const Tree &tree,std::size_t from,std::size_t to,bool *includesCents=nullptr) {
     std::unordered_set<std::size_t> ancestors;
-    for(auto i=from;;i=tree.parent[i]){
+    if(tree.parent[to]!=to)for(auto i=from;;i=tree.parent[i]){
         ancestors.insert(i);
         if(i==tree.parent[i])break;
     }
@@ -122,9 +244,13 @@ PitchLinkInterval between(const Graph &graph,const Tree &tree,std::size_t from,s
     const auto appendArc=[&](Arc arc,bool inverse) {
         const auto &interval=graph.interval(arc.edge);
         if(includesCents && interval.cents!=0.)*includesCents=true;
-        append(result,interval,inverse);
+        result.cents+=inverse?-interval.cents:interval.cents;
+        for(auto factor:interval.factors) {
+            if(inverse)std::swap(factor.numerator,factor.denominator);
+            result.factors.push_back(factor);
+        }
     };
-    while(!ancestors.contains(common)) {
+    while(common!=tree.parent[common] && !ancestors.contains(common)) {
         const auto arc=tree.path[common];
         appendArc(arc,arc.inverse);
         common=tree.parent[common];
@@ -133,7 +259,7 @@ PitchLinkInterval between(const Graph &graph,const Tree &tree,std::size_t from,s
         const auto arc=tree.path[from];
         appendArc(arc,!arc.inverse);
     }
-    return result;
+    return pathProduct(result);
 }
 
 void checkInterval(const PitchLinkInterval &interval) {
@@ -144,10 +270,25 @@ void checkInterval(const PitchLinkInterval &interval) {
 void checkClosure(const Graph &graph,const Tree &tree,const Edge &edge,const PitchLinkInterval &interval) {
     const double error=pitchLinkCents(interval)-(tree.cents[edge.target]-tree.cents[edge.source]);
     if(std::abs(error)<=tolerance) {
-        bool includesCents=interval.cents!=0.;
-        auto difference=between(graph,tree,edge.source,edge.target,&includesCents);
-        append(difference,interval,true);
-        if(includesCents || difference.factors.empty())return;
+        if(interval.cents!=0.)return;
+        PitchLinkPath expected;
+        if(tree.prepared) {
+            const auto &a=tree.prefixes[edge.source],&b=tree.prefixes[edge.target];
+            // Different origins mean the tree path crosses a measured offset.
+            if(a.origin!=b.origin)return;
+            const auto &left=a.product,&right=b.product;
+            if(left.ratio.numerator && right.ratio.numerator)
+                expected.interval.factors={{left.ratio.denominator,left.ratio.numerator},right.ratio};
+            else if(left.stored() && right.stored()) {
+                // Compare large products directly in prime coordinates. Only a
+                // mismatch needs the full path for conflict diagnostics.
+                PitchLinkInterval work;
+                if(extendRatio(left,interval,false,work)==right)return;
+            }
+        }
+        if(expected.interval.factors.empty())
+            expected.interval=between(graph,tree,edge.source,edge.target,&expected.includesCents);
+        if(pitchLinkClosure(expected,interval).consistent)return;
     }
     char detail[150];
     std::snprintf(detail,sizeof detail,"Pitch link conflict: existing path differs by %+.6f cents (%s).",
@@ -207,6 +348,15 @@ struct Components {
 };
 }
 
+std::vector<std::size_t> pitchLinkComponents(const Pattern &pattern) {
+    const Graph graph(pattern);
+    Components components(pattern.notes.size());
+    for(const auto edge:graph.edges)components.join(edge.source,edge.target);
+    std::vector<std::size_t> roots(pattern.notes.size());
+    for(std::size_t i=0;i<roots.size();++i)roots[i]=components.root(i);
+    return roots;
+}
+
 bool hasPitchLinks(const Pattern &pattern) {
     return std::ranges::any_of(pattern.notes,[](const Note &note){return !note.pitchLinks.empty()||note.pitchLinkAnchor;});
 }
@@ -221,12 +371,169 @@ PitchLinkInterval reducedLink(const PitchLinkInterval &interval) {
     append(reduced,interval,false);
     return reduced;
 }
+PitchLinkClosure pitchLinkClosure(const PitchLinkPath &path,const PitchLinkInterval &candidate) {
+    checkInterval(path.interval);
+    checkInterval(candidate);
+    if(path.includesCents || path.interval.cents!=0. || candidate.cents!=0.) {
+        const auto error=pitchLinkCents(path.interval)-pitchLinkCents(candidate);
+        if(!std::isfinite(error))throw std::invalid_argument("Invalid pitch link interval.");
+        return {{{},error},true,std::abs(error)<=tolerance};
+    }
+    auto difference=path.interval;
+    for(auto factor:candidate.factors)
+        difference.factors.push_back({factor.denominator,factor.numerator});
+    auto residual=pathProduct(difference);
+    const bool closed=residual.factors.empty();
+    if(closed)residual.factors.push_back({1,1});
+    return {std::move(residual),false,closed};
+}
+
+PitchLinkSnapshot::PitchLinkSnapshot(const Pattern &pattern) {
+    notes.reserve(pattern.notes.size());
+    for(const auto &note:pattern.notes)
+        notes.push_back({note.id,note.start,note.pitch,note.pitchLinks});
+}
+
+bool PitchLinkSnapshot::matches(const Pattern &pattern) const {
+    return std::ranges::equal(notes,pattern.notes,[](const Node &node,const Note &note) {
+        return node.id==note.id && node.start==note.start && node.pitch==note.pitch &&
+               node.pitchLinks==note.pitchLinks;
+    });
+}
+
+PitchLinkPaths::PitchLinkPaths(const Pattern &pattern,std::size_t from,double referenceHz,
+                               std::optional<std::size_t> replacing,std::string_view referenceNote)
+    :PitchLinkPaths(PitchLinkSnapshot(pattern),from,referenceHz,replacing,referenceNote) {}
+
+PitchLinkPaths::PitchLinkPaths(const PitchLinkSnapshot &pattern,std::size_t from,double referenceHz,
+                               std::optional<std::size_t> replacing,std::string_view referenceNote)
+    :steps_(pattern.notes.size(),Step{none}),source(from),reference(from) {
+    const Graph graph(pattern);
+    if(from>=steps_.size())throw std::invalid_argument("Missing pitch link source.");
+    Tree tree(graph);
+    tree.reset(graph,from,none,true);
+    const auto requested=graph.ids.find(referenceNote);
+    if(requested!=graph.ids.end() && tree.parent[requested->second]!=none)reference=requested->second;
+    else {
+        const auto order=[&](std::size_t i) {
+            const auto &n=pattern.notes[i];
+            return std::tuple{n.start.value(),n.pitch.hz(referenceHz),std::string_view(n.id)};
+        };
+        reference=*std::ranges::min_element(tree.nodes,{},order);
+    }
+    if(reference!=source)fromReference=between(graph,tree,reference,source);
+    if(fromReference.factors.empty() && !fromReference.cents)fromReference.factors.push_back({1,1});
+
+    // Only the edge being replaced is omitted. A reverse link is an independent constraint.
+    if(replacing)for(const auto arc:graph.neighbors[from])if(!arc.inverse && arc.other==*replacing) {
+        tree.reset(graph,from,arc.edge,true);
+        break;
+    }
+    steps_[from].parent=from;
+    PitchLinkInterval work;
+    for(const auto node:tree.nodes)if(node!=from) {
+        auto &step=steps_[node];
+        step.parent=tree.parent[node];
+        const auto &prior=steps_[step.parent];
+        const auto arc=tree.path[node];
+        const auto &edge=graph.interval(arc.edge);
+        step.includesCents=prior.includesCents || edge.cents!=0.;
+        step.offset=prior.offset+(arc.inverse?-edge.cents:edge.cents);
+        step.prefix=extendRatio(prior.prefix,edge,arc.inverse,work);
+        if(step.prefix.stored())continue;
+        // Store only the edge beyond the compact prefix. Copying all preceding
+        // factors into each successive node would require quadratic storage.
+        step.first=suffixFactors_.size();
+        for(auto factor:edge.factors) {
+            if(arc.inverse)std::swap(factor.numerator,factor.denominator);
+            suffixFactors_.push_back(factor);
+        }
+        step.last=suffixFactors_.size();
+    }
+}
+
+bool PitchLinkPaths::contains(std::size_t target) const {
+    return target<steps_.size() && steps_[target].parent!=none;
+}
+
+std::optional<PitchLinkPath> PitchLinkPaths::to(std::size_t target) const {
+    if(!contains(target))return {};
+    PitchLinkPath result{{},steps_[target].includesCents};
+    auto &v=result.interval;
+    const auto *step=&steps_[target];
+    v.cents=step->offset;
+    while(!step->prefix.stored()) {
+        v.factors.insert(v.factors.end(),suffixFactors_.begin()+step->first,suffixFactors_.begin()+step->last);
+        step=&steps_[step->parent];
+    }
+    if(!step->prefix.powers.empty())appendPowers(v,step->prefix.powers);
+    else if(step->prefix.ratio!=TuningRatio{1,1})v.factors.push_back(step->prefix.ratio);
+    if(step!=&steps_[target])v=pathProduct(v);
+    if(v.factors.empty() && !v.cents && !result.includesCents)v.factors.push_back({1,1});
+    return result;
+}
+
+std::vector<std::size_t> PitchLinkPaths::route(std::size_t target) const {
+    std::vector<std::size_t> nodes;
+    if(!contains(target))return nodes;
+    for(auto i=target;;i=steps_[i].parent) {
+        nodes.push_back(i);
+        if(i==source)break;
+    }
+    std::ranges::reverse(nodes);
+    return nodes;
+}
+
+namespace {
+// A residual can be the quotient of two enormous, nearly equal products.
+// Keep a binary scale and the low part of each rounded multiplication.
+// This is used only for tiny differences. Exact closure still uses the
+// integer ratios above, including when a difference is below audio precision.
+struct ScaledProduct {
+    double high=1.,low=0.;
+    int exponent=0;
+    void multiply(std::uint64_t n) {
+        if(n==1)return;
+        const double value=double(n);
+        // Recover the bits lost converting a 64-bit integer to double.
+        const double remainder=(double(n>>32)*4294967296.-value)+double(std::uint32_t(n));
+        const double rounded=high*value;
+        const double error=std::fma(high,value,-rounded)+(high*remainder+low*value);
+        const double sum=rounded+error;
+        int shift;
+        high=std::frexp(sum,&shift);
+        low=std::ldexp(error-(sum-rounded),-shift);
+        exponent+=shift;
+    }
+};
+double smallRatioCents(const PitchLinkInterval &interval) {
+    double distance;
+    if(interval.factors.size()==1) {
+        const auto [n,d]=interval.factors.front();
+        distance=(n>=d?double(n-d):-double(d-n))/double(d);
+    }else {
+        ScaledProduct numerator,denominator;
+        for(const auto &factor:interval.factors) {
+            numerator.multiply(factor.numerator);
+            denominator.multiply(factor.denominator);
+        }
+        const int shift=numerator.exponent-denominator.exponent;
+        const double difference=(std::ldexp(numerator.high,shift)-denominator.high)+
+                                (std::ldexp(numerator.low,shift)-denominator.low);
+        distance=difference/denominator.high;
+    }
+    return 1200.*std::log1p(distance)/std::numbers::ln2;
+}
+} // namespace
+
 double pitchLinkCents(const PitchLinkInterval &interval) {
-    long double cents=interval.cents;
+    if(interval.factors.empty())return interval.cents;
+    long double cents=0.;
     for(auto factor:interval.factors)
         cents+=1200.L*(std::log2(static_cast<long double>(factor.numerator))-
                        std::log2(static_cast<long double>(factor.denominator)));
-    return double(cents);
+    if(std::abs(cents)<1.)return interval.cents+smallRatioCents(interval);
+    return double(cents+interval.cents);
 }
 double pitchLinkedFrequency(double frequency,const PitchLinkInterval &interval) {
     if(interval.factors.size()>1)return frequency*std::exp2(pitchLinkCents(interval)/1200.);
@@ -297,7 +604,7 @@ std::optional<TuningRatio> parsePitchLinkRatio(std::string_view text,bool invers
 std::string pitchLinkLabel(const PitchLinkInterval &interval,bool arrows) {
     std::string label;
     for(auto factor:interval.factors) {
-        if(!label.empty())label+=" ";
+        if(!label.empty())label+=" × ";
         if(arrows) {
             const bool down=factor.numerator<factor.denominator ||
                 (factor.numerator==factor.denominator && interval.downAtUnison);
@@ -357,7 +664,8 @@ void setPitchLink(Pattern &pattern,std::string_view source,std::string_view targ
     if(existing!=incoming.end())incoming.erase(existing);
     const Graph graph(next);
     const auto from=graph.id(source);
-    const Tree sourceTree(graph,from);
+    Tree sourceTree(graph);
+    sourceTree.reset(graph,from,none,interval.cents==0.);
     if(sourceTree.parent[to]!=none) {
         checkClosure(graph,sourceTree,{from,to,0},interval);
     } else {
@@ -402,13 +710,16 @@ void validatePitchLinks(const Pattern &pattern,double reference) {
         throw std::invalid_argument("A saved pitch link does not match its note pitches.");
     Tree tree(graph);
     for(std::size_t i=0;i<graph.neighbors.size();++i)if(!visited[i] && !graph.neighbors[i].empty()) {
-        tree.reset(graph,i);
+        tree.reset(graph,i,none,true);
         for(const auto node:tree.nodes) {
             visited[node]=true;
             for(const auto arc:graph.neighbors[node])
                 if(!arc.inverse && (node==i || tree.path[node].edge!=arc.edge) &&
-                   (arc.other==i || tree.path[arc.other].edge!=arc.edge))
+                   (arc.other==i || tree.path[arc.other].edge!=arc.edge)) {
+                    // Only components with cycles need prefixes for repeated closure checks.
+                    tree.prepareRatios(graph);
                     checkClosure(graph,tree,graph.edges[arc.edge],graph.interval(arc.edge));
+                }
         }
     }
     auto anchors=pattern;

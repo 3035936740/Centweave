@@ -23,6 +23,70 @@ int main(int argc,char **argv){try{
  check(argc==3 || argc==4,"host MPE fixture [isolated] required");const auto plugin=std::filesystem::absolute(pathFromUtf8(argv[2]));const auto worker=argc==4?std::filesystem::absolute(pathFromUtf8(argv[1])):std::filesystem::path{};
  auto make=[&]{auto p=worker.empty()?makePlugin(plugin,48000,0,{}):makeRemotePlugin(worker,plugin,48000,0,{});p->setOfflineRender(true);return p;};
  auto budget=make();const auto origin=capturePluginState(*budget);PluginProgramInputEpoch::Config config{plugin,worker,48000,0,origin,512,0,true};
+ if(!worker.empty()){
+  auto streaming=config;
+  streaming.offline=false;
+  auto seed=makeRemotePlugin(worker,plugin,48000,0,origin);
+  LivePluginProgramInput session(streaming,std::move(seed));
+  PluginInputContinuation baseline;
+  baseline.origin=origin;
+  baseline.deviceSession=5;
+  session.prime(baseline,0);
+  check(session.status().active==1 && session.rewindUnused(5,origin),"Unused MPE sources started eagerly or blocked rewind");
+  for(unsigned ch=0;ch<16;++ch)check(session.selected(ch),"An idle MIDI source cannot accept its first note");
+  probe::Allocations realtime;
+  probe::enter(&realtime);
+  const bool queued=session.controller(2,7,0,0,1) && session.noteOn(10,2,431,1,0) &&
+      session.noteOn(11,2,445,1,0) && session.noteOn(12,11,567,1,0);
+  probe::leave();
+  check(queued && session.status().preparing==2,"Distinct sources did not reserve separate pending receivers");
+  const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(12);
+  std::uint64_t time=0;
+  do{
+   session.pump();
+   probe::enter(&realtime);
+   session.process(time);
+   probe::leave();
+   check(!session.failed() && std::chrono::steady_clock::now()<timeout,"On-demand MIDI admission failed");
+   std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   time+=128;
+  }while(session.status().preparing);
+  check(session.status().active==3 && session.owns(10) && session.owns(11) && session.owns(12),
+        "First MPE chord lost ownership or spawned unused channels");
+  const auto history=session.captureContinuation();
+  check(!history.failed && history.controls.size()==1 && history.inputOrders==std::vector<std::uint64_t>{1}
+        && std::holds_alternative<MidiCCMessage>(history.controls[0]),"Activating MIDI sources changed the control history");
+  const auto render=[&]{
+   std::vector<float> block(2*8192);
+   bool ok=true;
+   std::thread audio([&]{
+    // Never compress late blocks into a burst faster than the real-time bridge.
+    for(unsigned at=0;at<8192;at+=256){
+     probe::enter(&realtime);
+     session.process(time);
+     if(!session.render(block.data()+2*at,256))ok=false;
+     probe::leave();
+     time+=256;
+     std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    }
+    session.stopProcessing();
+   });
+   audio.join();
+   session.pump();
+   if(!ok || session.failed())throw std::runtime_error("Streaming the deferred receivers failed: "+session.status().reason+" frame "+std::to_string(time));
+   return levels(block);
+  };
+  const auto m=render();
+  check(m[0]<1e-4 && m[1]<1e-4 && m[2]>.01,"Deferred origin lost its CC prefix or muted a different source");
+  check(session.controller(2,7,127,time,2),"Restoring the deferred origin rejected its controller");
+  const auto sound=render();
+  for(auto level:sound)check(level>.01,"A deferred microtonal voice did not reach the output");
+  check(!realtime.allocations && !realtime.deallocations,"Deferred MIDI activation allocated on the render thread");
+  check(session.noteOn(14,6,440,1,time),"Could not request another channel");
+  session.pump();
+  session.cancel();
+  session.pump();
+ }
  LivePluginProgramInput live(config,std::move(budget));live.prime(0);
  std::uint64_t frame=0;probe::Allocations trace;
  auto advance=[&](LivePluginProgramInput &session,auto input){std::vector<float> result(8192*2);std::exception_ptr failure;std::thread audio([&]{try{

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/NotePitchCurve.h"
+#include "core/AdaptiveJI.h"
 #include <utility>
 
 namespace cw {
@@ -38,6 +39,7 @@ inline std::pair<Note,Note> splitRollNote(const Note &note, double beat, double 
     left.slide.reset();
     right.pitchLinks.clear();
     right.pitchLinkAnchor=false;
+    if(note.adaptive)splitAdaptive(left,right);
     if(note.glideCents!=0) {
         const auto consumed=std::min(1.,left.duration.value()/note.glideBeats);
         const auto offset=note.glideCents*consumed;

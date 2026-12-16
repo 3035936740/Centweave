@@ -7,6 +7,7 @@
 #include "engine/AudioEngine.h"
 #include "instruments/sampler/SampleAsset.h"
 #include "project/ProjectIO.h"
+#include <chrono>
 #include <iostream>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -119,6 +120,20 @@ void snapOptions(const std::filesystem::path &output) {
     grid.scale.mode="just";grid.scale.intervals={"5/4","3/1"};
     LinkMarkerGrid tritave(doc,grid);
     require(snapLink(cache,550,1321,&tritave,false).interval==parseLinkInput("12/5"),"Tritave lost exact ratio");
+    // An off-grid leg can inherit exact provenance from the reference, never
+    // from a merely close cent value or a mixed link containing pitch offsets.
+    const auto offset=440.*81/64;
+    const auto measured=edo.nearest(offset,880.);
+    require(measured.interval.factors.empty(),"Off-grid pitch invented a marker ratio");
+    PitchLinkPath back{*parseLinkInput("64/81")};
+    require(edo.viaReference(offset,measured.interval,back)==parseLinkInput("128/81"),
+            "Exact reference -> marker leg was lost");
+    back.includesCents=true;
+    require(edo.viaReference(offset,measured.interval,back)==measured.interval,
+            "Measured path inferred by ear");
+    back.includesCents=false;
+    require(edo.viaReference(offset+.01,measured.interval,back)==measured.interval,
+            "Stale marker target snapped to a different pitch");
     for(auto kind:{ScaleStructure::Aperiodic,ScaleStructure::Finite}){
         grid.scale.structure=kind;grid.scale.pitchIds={1,2,3};
         LinkMarkerGrid finite(doc,grid);
@@ -249,6 +264,436 @@ void generatedSpace(const std::filesystem::path &output) {
     require(!migrated.settings.ratios && migrated.settings.subgroupEnabled && migrated.settings.minExponent=="-3" &&
             has(migrated.choices,{5,4},LinkSubgroup) && !has(migrated.choices,{3,2},LinkSubgroup),"v1 snap migration failed");
 }
+void commaCompensation(const std::filesystem::path &output) {
+    const auto ratio=[](std::string_view text){return parseLinkInput(text).value();};
+    LinkSnapSettings settings;
+    settings.ratios=false;
+    settings.markers=true;
+    settings.custom="5/4";
+    const auto off=buildLinkSnap(settings);
+    const auto third=ratio("5/4"),ditone=ratio("81/64");
+    const PitchLinkPath path{ditone};
+    require(!settings.offerComma && !settings.highlightComma &&
+            linkCompensations(off,third,&path,nullptr,nullptr).choices.empty(),"Comma offers must be opt-in");
+    settings.offerComma=true;
+    settings.highlightComma=true;
+    const auto cache=buildLinkSnap(settings);
+    const auto none=[&](const LinkSnapCache &s,const PitchLinkPath *p,bool bypass=false){
+        return linkCompensations(s,third,p,nullptr,nullptr,bypass).choices.empty();
+    };
+    const PitchLinkPath equal{third};
+    require(none(cache,nullptr) && none(cache,&path,true) && none(cache,&equal),
+            "A missing goal, Alt, or a unison residual produced a correction");
+    const auto before=linkPreview(off,440.,nullptr);
+    const auto check=[&](const char *start,const char *goal,const char *delta) {
+        const auto original=ratio(start),expected=ratio(goal);
+        const PitchLinkPath constraint{expected};
+        const auto result=linkCompensations(cache,original,&constraint,nullptr,nullptr);
+        require(result.conflict && result.choices.size()==1,"Missing exact alternate path");
+        const auto &choice=result.choices.front();
+        require(choice.correction==ratio(delta) && choice.result==expected &&
+                choice.residual==ratio("1/1") && !choice.measured &&
+                choice.sources==LinkExistingPath && choice.outsideSpace &&
+                choice.product.factors.size()==2 && choice.product.factors.front()==original.factors.front() &&
+                reducedLink(choice.product)==expected,"Wrong correction or lost exact product");
+        return choice.cents;
+    };
+    require(std::abs(check("5/4","81/64","81/80")-21.5062895967)<1e-8 &&
+            std::abs(check("81/64","5/4","80/81")+21.5062895967)<1e-8,"Wrong comma direction");
+    check("9/8","10/9","80/81");
+    check("5/4","32/25","128/125");
+    check("7/6","75/64","225/224");
+    check("1/1","1025/1024","1025/1024");
+    check("5/4","162/125","648/625");
+    check("3/1","243/80","81/80");
+    {
+        LinkCompensationQuery q{ratio("3/4")};
+        q.returnToken="2/1";q.returnCents=1200.;q.returnRadius=50.;
+        PitchLinkPath back{ratio("65536/177147")};
+        const auto result=q.calculate(nullptr,&back);
+        require(!result.conflict && result.choices.size()==1 &&
+                result.choices.front().correction==ratio("524288/531441") &&
+                result.choices.front().result==ratio("131072/177147"),"Open fifth chain return");
+        q.maximum=20;
+        require(q.calculate(nullptr,&back).choices.empty(),"Open chain ignored maximum");
+        q.maximum=0;q.returnToken="3/1";q.returnCents=1200.*std::log2(3.);
+        require(q.calculate(nullptr,&back).choices.empty(),"Forced octave on tritave");
+        back.interval=ratio("1/4");q.candidate=ratio("81/107");
+        require(q.calculate(nullptr,&back).choices.at(0).result==ratio("3/4"),"Tritave return");
+    }
+    // A single small step is valid music. Do not carry it onto subsequent
+    // notes as a drift unless the actual chain left the reference degree.
+    {
+        Pattern p;
+        p.notes={Note{.id="ref"},Note{.id="step",.start=1}};
+        setPitchLink(p,"ref","step",ratio("81/80"),440.);
+        const PitchLinkSnapshot score(p);
+        const PitchLinkPaths paths(score,1,440.);
+        LinkCompensationQuery q{ratio("3/2")};
+        q.returnToken="2/1";q.returnCents=1200.;q.returnRadius=50.;
+        require(q.continuePath(paths,score,440.).choices.empty(),"Authored microstep was carried as drift");
+        q.candidate=ratio("1/1");
+        require(q.continuePath(paths,score,440.).choices.empty(),"No departure before alleged return");
+        q.expected=ratio("80/81");
+        require(q.continuePath(paths,score,440.).choices.size()==1,"Explicit goal overridden by return heuristic");
+    }
+    // Arriving back exactly and *then* writing an adjacent microstep
+    // should not erase the distinction between the two degrees.
+    {
+        Pattern p;
+        p.notes={Note{.id="ref"},Note{.id="away",.start=1},
+                 Note{.id="here",.start=2},Note{.id="shade",.start=3}};
+        setPitchLink(p,"ref","away",ratio("3/2"),440.);
+        setPitchLink(p,"away","here",ratio("4/3"),440.);
+        setPitchLink(p,"here","shade",ratio("81/80"),440.);
+        const PitchLinkSnapshot score(p);
+        LinkCompensationQuery q{ratio("81/80")};
+        q.returnToken="2/1";q.returnCents=1200.;q.returnRadius=50.;
+        require(q.continuePath(PitchLinkPaths(score,2,440.),score,440.).choices.empty(),
+                "Intentional comma after an exact return was classified as drift");
+        q.candidate=ratio("3/2");
+        require(q.continuePath(PitchLinkPaths(score,3,440.),score,440.).choices.empty(),
+                "Intentional comma after an exact return leaked to another degree");
+        setPitchLink(p,"away","here",ratio("27/20"),440.);
+        setPitchLink(p,"here","shade",ratio("1/1"),440.);
+        const PitchLinkSnapshot replay(p);
+        const auto offers=q.continuePath(PitchLinkPaths(replay,3,440.),replay,440.);
+        require(offers.choices.size()==1 && offers.choices.front().correction==ratio("80/81"),
+                "Reiterating a return lost its original path");
+    }
+    // A return left at 9/8 * 9/5 can be corrected on a later leg. Walking
+    // a stored inverse edge must not cause the product to be corrected twice.
+    {
+        Pattern p;
+        p.notes={Note{.id="origin"},Note{.id="high",.start=1},
+                 Note{.id="return",.start=2},Note{.id="next",.start=3}};
+        setPitchLink(p,"origin","high",ratio("9/8"),440.);
+        setPitchLink(p,"high","return",ratio("9/5"),440.);
+        LinkCompensationQuery q{ratio("5/4")};
+        q.returnToken="2/1";q.returnCents=1200.;q.returnRadius=50.;
+        const auto carry=[&] {
+            const PitchLinkSnapshot score(p);
+            return q.continuePath(PitchLinkPaths(score,3,440.),score,440.);
+        };
+        setPitchLink(p,"return","next",ratio("3/2"),440.);
+        const auto offered=carry();
+        require(offered.choices.size()==1 && offered.choices.front().sources==LinkEarlierReturn &&
+                offered.choices.front().correction==ratio("80/81"),"Lost earlier return");
+        setPitchLink(p,"return","next",PitchLinkInterval{{{3,2},{80,81}}},440.);
+        require(carry().choices.empty(),"Repeated correction on forward path");
+        p.notes[3].pitchLinks.clear();
+        p.notes[2].pitchLinks.push_back({"next",PitchLinkInterval{{{2,3},{81,80}}}});
+        require(carry().choices.empty(),"Repeated correction on reverse path");
+    }
+    // Fractions stay comparable far below a cent. Names never supply goals.
+    check("11/10","10/9","100/99");
+    // Xen Wiki /w/561/560 and /w/273/272. Equal ratios from different
+    // harmonic paths must retain one identity, in both directions.
+    check("20/17","33/28","561/560");
+    check("33/28","20/17","560/561");
+    check("16/13","21/17","273/272");
+    check("17/14","39/32","273/272");
+    require(commaName(ratio("560/561"))=="monardisma" && commaName(ratio("273/272"))=="tannisma" &&
+            commaName(ratio("27300001/27200000")).empty(),"Nearby frequency inherited a name");
+    const PitchLinkInterval mixture{{{81,80},{225,224}}};
+    require(pitchLinkClosure({mixture},ratio("3645/3584")).consistent &&
+            commaName(mixture)=="schismean comma","Mixed comma product not identified");
+    const PitchLinkInterval neutral{{{128,125},{81,80},{125,128},{80,81}}};
+    require(pitchLinkClosure({neutral},ratio("1/1")).consistent && commaName(neutral).empty(),
+            "Cancelled factors reported as a new comma");
+    check("81/80","531441/524288","32805/32768");
+    check("1/1","2401/2400","2401/2400");
+    check("1/1","4375/4374","4375/4374");
+    check("1/1","4096/4095","4096/4095");
+    // Comparing the two paths matters more than the rounded cent value:
+    // 4096/4095 = (64/63) / (65/64), 256/253 = 2^8 / (11 * 23).
+    check("65/64","64/63","4096/4095");
+    check("1/1","389/385","389/385");
+    const PitchLinkInterval twethuluma{{{256,11},{1,23}}};
+    require(commaName(ratio("4095/4096"))=="minisma" &&
+            commaName(twethuluma)=="twethuluma" && commaName(ratio("253/256"))=="twethuluma" &&
+            std::abs(pitchLinkCents(twethuluma)-20.407710366828)<1.e-9 &&
+            commaName(ratio("389/385"))=="Rebbe comma" &&
+            std::abs(pitchLinkCents(ratio("389/385"))-17.894051284714)<1.e-9 &&
+            commaName({{},17.8794}).empty(),"Misidentified a small comma by its rounded size");
+    check("1/1","6115295232/6103515625","6115295232/6103515625");
+    require(commaName(ratio("32768/32805"))=="schisma" && commaName(ratio("4375/4374"))=="ragisma" &&
+            commaName(ratio("32769/32768")).empty() && commaName({{},1.9537}).empty(),"Comma name guessed by distance");
+    {
+        LinkCompensationQuery q{ratio("3/4")};
+        q.returnToken="2/1";q.returnCents=1200.;q.returnRadius=50.;
+        PitchLinkPath measured{ratio("65536/177147"),true};
+        require(q.calculate(nullptr,&measured).choices.empty(),"Mixed chain identified from centroid");
+        measured.includesCents=false;q.candidate={{},pitchLinkCents(q.candidate)};
+        require(q.calculate(nullptr,&measured).choices.empty(),"Guessed a comma at a free pitch");
+        q.candidate=ratio("3/4");q.returnToken="1200.001";q.returnCents=1200.001;
+        require(q.calculate(nullptr,&measured).choices.empty(),"Inexact period identified as an exact return");
+        // Fifty-three fifths / 31 octaves, expressed at the last bounded step.
+        q.returnToken="2/1";q.returnCents=1200.;q.candidate=ratio("3/2");
+        measured.interval.factors.assign(52,{2,3});
+        measured.interval.factors.insert(measured.interval.factors.end(),30,{2,1});
+        const auto mercator=q.calculate(nullptr,&measured).choices.at(0);
+        require(mercator.name=="Mercator's comma" && std::abs(mercator.cents+3.61505)<.0001 &&
+                mercator.residual==ratio("1/1"),"53-fifth chain lost its exact comma");
+        PitchLinkInterval wide;
+        wide.factors.insert(wide.factors.end(),485,{2,1});
+        wide.factors.insert(wide.factors.end(),306,{1,3});
+        const auto closure=pitchLinkClosure({wide},ratio("1/1"));
+        require(!closure.consistent && !closure.measured && commaName(closure.residual)=="Qian's small comma",
+                "Wide 3-limit product lost");
+    }
+    check("1/1","9007199254740993/9007199254740992","9007199254740993/9007199254740992");
+    require(pitchLinkCents(ratio("9007199254740993/9007199254740992"))>0 &&
+            pitchLinkCents(ratio("18446744073709551614/18446744073709551615"))<0,
+            "A near-unison numerator lost its direction in floating point");
+    // Additional numerical entries in Xen Wiki /w/Category:Small_commas.
+    // A factor becomes a correction only in the presence of an actual goal.
+    for(const char *text:{"128/127","1815/1792","189/187","1890/1859","2023/2000","28672/28561",
+                          "294/289","33698267/33554432","4107/4096","4125/4096","6240321451/6220800000","9625/9477"}) {
+        const auto factor=ratio(text);
+        require(LinkCompensationQuery{factor}.calculate(nullptr).choices.empty(),"False positive without a goal");
+        auto combined=third;
+        combined.factors.push_back(factor.factors.front());
+        const PitchLinkPath destination{combined};
+        LinkCompensationQuery query{third};
+        query.expected=combined;
+        query.marker=combined;
+        const auto merged=query.calculate(&destination);
+        require(merged.choices.size()==1 &&
+                merged.choices.front().sources==(LinkExistingPath|LinkExpectedRatio|LinkScaleMarker) &&
+                merged.choices.front().correction==factor,"Small residual or corroborating evidence lost");
+        query.maximum=std::abs(pitchLinkCents(factor))*.5;
+        const auto limited=query.calculate(&destination);
+        require(limited.conflict && limited.choices.empty(),"Limit bypassed a conflicting path");
+    }
+    // https://en.xen.wiki/w/Small_comma and /w/Unnoticeable_comma.
+    // The size label is independent of the exact mathematical identity.
+    require(std::string_view(commaSizeLabel(3.5,false))=="Unnoticeable comma" &&
+            std::string_view(commaSizeLabel(-3.5001,false))=="Small comma" &&
+            std::string_view(commaSizeLabel(30.,false))=="Small comma" &&
+            std::string_view(commaSizeLabel(31.,false))=="Interval correction" &&
+            commaName(ratio("98/99"))=="mothwellsma" && commaName(ratio("540/539"))=="swetisma",
+            "Comma category confused with a named ratio");
+    {
+        // Neutrino: [1889 -2145 138 424>. The logs of the two sides of
+        // this product can round to the same double even in a Kahan sum.
+        PitchLinkInterval small;
+        small.factors.insert(small.factors.end(),1889,{2,1});
+        small.factors.insert(small.factors.end(),2145,{1,3});
+        small.factors.insert(small.factors.end(),138,{5,1});
+        small.factors.insert(small.factors.end(),424,{7,1});
+        for(const int direction:{1,-1}) {
+            if(direction<0)for(auto &f:small.factors)std::swap(f.numerator,f.denominator);
+            const PitchLinkPath goal{small};
+            LinkCompensationQuery query{ratio("1/1")};
+            const auto entry=query.calculate(&goal).choices.at(0);
+            constexpr auto expected=1.636118748444002e-10;
+            require(commaCents(entry.cents).find("e-")!=std::string::npos &&
+                    entry.name=="Neutrino" && !entry.measured &&
+                    std::abs(entry.cents-direction*expected)<1.e-17 &&
+                    entry.residual==ratio("1/1") && pitchLinkClosure(goal,entry.product).consistent,
+                    "A sub-nanocent monzo lost direction, identity or closure");
+            query.maximum=expected*.99;
+            require(query.calculate(&goal).choices.empty(),"Tiny residual bypassed user limit");
+        }
+        // Names are metadata. An arbitrary unlisted residual is just as
+        // usable as a named one and must survive both directions.
+        for(std::uint64_t d=61;d<2400;d+=11) {
+            const PitchLinkInterval factor{{{d+1,d}}};
+            const PitchLinkPath goal{factor};
+            const auto entry=LinkCompensationQuery{ratio("1/1")}.calculate(&goal).choices.at(0);
+            const PitchLinkPath unison{ratio("1/1")};
+            const auto back=LinkCompensationQuery{factor}.calculate(&unison).choices.at(0);
+            require(entry.cents>0. && back.cents<0. &&
+                    std::abs(entry.cents+back.cents)<1.e-10 &&
+                    entry.correction==factor && back.correction==PitchLinkInterval{{{d,d+1}}} &&
+                    entry.residual==ratio("1/1") && back.residual==ratio("1/1"),
+                    "Exact non-dictionary residual lost");
+        }
+    }
+    const auto merged=linkCompensations(cache,third,&path,&ditone,&ditone);
+    require(merged.choices.size()==1 && merged.choices.front().sources==
+            (LinkExistingPath|LinkScaleMarker|LinkExpectedRatio),"Deduplication discarded the detection basis");
+    const auto other=ratio("32/25");
+    const auto priority=linkCompensations(cache,third,&path,&other,&other);
+    require(priority.choices.size()==1 && priority.choices.front().result==ditone,
+            "A manual or marker target displaced a hard constraint");
+    const auto alternatives=linkCompensations(cache,third,nullptr,&other,&ditone);
+    require(!alternatives.conflict && alternatives.choices.size()==2,"Distinct explicit targets must remain optional");
+    const auto after=linkPreview(cache,440.,nullptr);
+    require(before.size()==after.size() && cache.settings.custom=="5/4" &&
+            std::ranges::equal(before,after,{},&LinkCandidate::interval,&LinkCandidate::interval),
+            "Transient compensation polluted the static space");
+    settings.maxComma="21.50c";
+    const auto limited=linkCompensations(buildLinkSnap(settings),third,&path,nullptr,nullptr);
+    require(limited.conflict && limited.choices.empty(),"A distance limit must not hide or override a hard conflict");
+    settings.maxComma="21.51";
+    require(!none(buildLinkSnap(settings),&path),"A small valid comma was filtered out");
+    const auto preset=output/"comma-options.json";
+    saveLinkSnap(preset,settings);
+    require(loadLinkSnap(preset).settings==settings,"Comma settings did not round trip");
+    auto legacy=nlohmann::json::parse(std::ifstream(preset));
+    for(auto key:{"offerComma","highlightComma","maxComma"})legacy["settings"].erase(key);
+    std::ofstream(preset)<<legacy;
+    require(loadLinkSnap(preset).settings==off.settings,"Existing v2 settings enabled compensation");
+    for(const char *bad:{"-1","NaN","inf","1/1",""}) {
+        settings.maxComma=bad;
+        try {buildLinkSnap(settings);throw std::runtime_error("Invalid comma limit accepted");}
+        catch(const std::invalid_argument &){}
+    }
+
+    Document d;
+    auto &p=d.patterns.front();
+    p.notes={note("a",256,Beat(2)),note("b",288,Beat(0)),note("c",324,Beat(100)),note("lo",144,Beat(0))};
+    link(p,"a","b",9,8);link(p,"b","c",9,8);link(p,"lo","b",2,1);
+    const auto original=d;
+    const PitchLinkSnapshot snapshot(p);
+    const PitchLinkPaths index(snapshot,0,reference);
+    require(snapshot.matches(p) && index.reference==3 && index.fromReference==ratio("16/9") &&
+            index.route(2)==std::vector<std::size_t>{0,1,2},"Wrong component reference, pitch tie or route across a gap");
+    const PitchLinkPaths manual(p,0,reference,{},"c");
+    const auto actual=index.to(2);
+    require(actual && actual->interval==ditone && manual.reference==2 &&
+            manual.to(2)->interval==actual->interval && manual.fromReference==ratio("64/81"),
+            "Analysis reference changed the closure");
+    const auto choice=linkCompensations(cache,third,&*actual,nullptr,nullptr).choices.at(0);
+    require(d==original,"Preview mutated the document");
+    setPitchLink(p,"a","c",choice.product,reference);
+    require(!snapshot.matches(p) && PitchLinkPaths(snapshot,0,reference).route(2)==index.route(2),
+            "A pending calculation shared writable link data with the edited document");
+    validatePitchLinks(p,reference);
+    const PitchLinkPaths editing(p,0,reference,2);
+    require(editing.route(2)==std::vector<std::size_t>{0,1,2} && editing.to(2)->interval==ditone,
+            "Editing counted the current edge as its own constraint");
+    saveProject(d,output/"comma.cwv");
+    require(loadProject(output/"comma.cwv")==d,"Saving a chosen route lost its factors");
+    const auto applied=d;
+    History history;
+    history.commit(original,d);
+    require(history.undo(d) && d==original && history.redo(d) && d==applied,"Undo/redo lost the optional route");
+    auto disconnected=original.patterns.front();
+    removePitchLink(disconnected,"b","c");
+    const PitchLinkPaths split(disconnected,2,reference,{},"lo");
+    require(split.reference==2 && !split.to(0) && !PitchLinkPaths(disconnected,0,reference,1).to(1),
+            "A disconnected component retained a previous path or reference");
+
+    Pattern mixed;
+    mixed.notes={note("a",256),note("b",320),note("c",320)};
+    link(mixed,"a","b",5,4);cents(mixed,"b","c",3.75);
+    const auto measured=PitchLinkPaths(mixed,0,reference).to(2);
+    const auto adjusted=linkCompensations(cache,third,&*measured,nullptr,nullptr).choices.at(0);
+    require(adjusted.measured && std::abs(adjusted.cents-3.75)<1e-10 &&
+            adjusted.correction.factors.empty() && adjusted.residual.factors.empty() && adjusted.residual.cents==0.,
+            "A measured residual was presented as an exact comma");
+    setPitchLink(mixed,"a","c",adjusted.product,reference);
+    validatePitchLinks(mixed,reference);
+    Pattern shortcut;
+    shortcut.notes={note("root",128),note("a",256),note("b",256),note("c",256)};
+    cents(shortcut,"root","a",1200.);
+    cents(shortcut,"root","c",1200.);
+    link(shortcut,"a","b",1,1);
+    link(shortcut,"b","c",1,1);
+    link(shortcut,"a","c",1,1);
+    validatePitchLinks(shortcut,reference);
+    shortcut.notes[3].pitchLinks.back().interval=ratio("9007199254740993/9007199254740992");
+    try {
+        validatePitchLinks(shortcut,reference);
+        throw std::runtime_error("A measured shortcut obscured a conflicting exact cycle");
+    } catch(const std::invalid_argument &) {}
+    PatternPitchGrid grid;
+    grid.scale.mode="just";grid.scale.intervals={"5/4","3/1"};
+    grid.scale.rootCents=0.;
+    const auto tritave=LinkMarkerGrid(d,grid).nearest(d.referenceHz,d.referenceHz*3.);
+    const auto projected=linkCompensations(cache,ratio("80/27"),nullptr,&tritave.interval,nullptr);
+    require(projected.choices.size()==1 && projected.choices[0].correction==ratio("81/80") &&
+            projected.choices[0].result==ratio("3/1"),"A non-octave marker was octave reduced");
+}
+void longLinkPaths() {
+    // Build the fixture directly. Replaying thousands of independent user edits
+    // would measure document copies rather than the cost of a single drag.
+    constexpr std::size_t count=16384;
+    Pattern p;
+    p.notes.reserve(count);
+    for(std::size_t i=0;i<count;++i) {
+        auto &item=p.notes.emplace_back(note("n"+std::to_string(i),i%2?288.:256.,Beat(i)));
+        if(i)item.pitchLinks.push_back({p.notes[i-1].id,{{i%2?TuningRatio{9,8}:TuningRatio{8,9}}}});
+        if(i>=2)item.pitchLinks.push_back({p.notes[i-2].id,{{{1,1}}}});
+    }
+    const auto start=std::chrono::steady_clock::now();
+    const PitchLinkSnapshot snapshot(p);
+    const auto captured=std::chrono::steady_clock::now();
+    const PitchLinkPaths paths(snapshot,0,reference);
+    const auto built=std::chrono::steady_clock::now();
+    for(std::size_t i=0;i<count;++i) {
+        const auto path=paths.to(i);
+        require(path && path->interval.factors.front()==(i%2?TuningRatio{9,8}:TuningRatio{1,1}),
+                "A branching chain lost a prefix");
+    }
+    const auto queried=std::chrono::steady_clock::now();
+    std::cout<<"Pitch paths: "<<count<<" notes, "<<count*2-3<<" edges, snapshot "
+             <<std::chrono::duration<double,std::milli>(captured-start).count()<<" ms, index "
+             <<std::chrono::duration<double,std::milli>(built-captured).count()<<" ms, "<<count<<" queries "
+             <<std::chrono::duration<double,std::milli>(queried-built).count()<<" ms\n";
+    // A closing edit must also verify the existing cross-links, even if the
+    // shortest tree reaches their ends along two separate long branches.
+    p.notes.resize(4096);
+    selectPitchLinkAnchors(p);
+    const auto validation=std::chrono::steady_clock::now();
+    validatePitchLinks(p,reference);
+    std::cout<<"Validation: "<<p.notes.size()<<" notes, "
+             <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-validation).count()<<" ms\n";
+    // The middle prefix grows beyond 64 bits, but the inverse half cancels exactly.
+    p.notes.resize(2049);
+    for(std::size_t i=1;i<p.notes.size();++i) {
+        auto &item=p.notes[i];
+        item.pitchLinks.resize(1);
+        item.pitchLinks[0].interval={{{i<=1024?81u:80u,i<=1024?80u:81u}}};
+    }
+    const PitchLinkPaths large(p,0,reference);
+    require(large.to(1024)->interval.factors.size()>1 &&
+            large.to(2048)->interval==parseLinkInput("1/1"),"A long exact product overflowed or lost cancellation");
+    const auto middle=large.to(1024);
+    const auto wideOffers=linkCompensations(buildLinkSnap({.offerComma=true}),{{{3,2}}},&*middle,nullptr,nullptr);
+    require(wideOffers.choices.size()==1 && !wideOffers.choices.front().measured &&
+            wideOffers.choices.front().residual==parseLinkInput("1/1"),
+            "A wide correction lost its exact closure");
+    // Cross-links on the same chain also need exact validation beyond 64 bits.
+    for(std::size_t i=1;i<p.notes.size();++i) {
+        auto &item=p.notes[i];
+        const auto ratio=item.pitchLinks.front().interval.factors.front();
+        item.pitch.value=p.notes[i-1].pitch.value*ratio.value();
+        if(i>=2)item.pitchLinks.push_back({p.notes[i-2].id,
+            {{p.notes[i-1].pitchLinks.front().interval.factors.front(),ratio}}});
+    }
+    selectPitchLinkAnchors(p);
+    const auto wide=std::chrono::steady_clock::now();
+    validatePitchLinks(p,reference);
+    std::cout<<"Wide validation: "<<p.notes.size()<<" notes, "
+             <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-wide).count()<<" ms\n";
+    // A short measured path must not hide a longer exact path between the same notes.
+    p.notes.resize(5);
+    for(std::size_t i=2;i<p.notes.size();++i)p.notes[i].pitchLinks.resize(1);
+    p.notes[4].pitchLinks.push_back({"n0",{{},4*pitchLinkCents({{{81,80}}})}});
+    const auto exact=PitchLinkPaths(p,0,reference).to(4);
+    require(exact && !exact->includesCents && exact->interval==parseLinkInput("43046721/40960000"),
+            "Measured shortcut took priority over a hard ratio");
+
+    // 10007 falls outside the generator's prime table. The fallback must
+    // retain its exact factors across a long path in both directions.
+    Pattern unusual;
+    unusual.notes.push_back(note("0",220.));
+    for(int i=1;i<=80;++i) {
+        const auto factor=i<=40?TuningRatio{10007,10000}:TuningRatio{10000,10007};
+        const auto hz=unusual.notes.back().pitch.value*factor.value();
+        auto &n=unusual.notes.emplace_back(note(std::to_string(i),hz));
+        n.pitchLinks.push_back({std::to_string(i-1),{{factor}}});
+    }
+    const PitchLinkPaths outOfTable(unusual,0,reference);
+    require(outOfTable.to(40)->interval.factors.size()>1 &&
+            outOfTable.to(80)->interval==parseLinkInput("1/1") &&
+            PitchLinkPaths(unusual,80,reference).to(0)->interval==parseLinkInput("1/1"),
+            "Out-of-table factors were lost or approximated");
+}
 void ratioSnapping() {
     require(parsePitchLinkRatio("2/3",false)==TuningRatio{2,3} &&
             parsePitchLinkRatio("2/3",true)==TuningRatio{3,2},
@@ -277,6 +722,9 @@ void ratioSnapping() {
 }
 void intervalLabelModes() {
     const PitchLinkInterval down{{{3,4}},0.};
+    const PitchLinkInterval productLabel{{{3,4},{524288,531441}}};
+    require(pitchLinkLabel(productLabel,false)=="3/4 × 524288/531441" &&
+            pitchLinkLabel(productLabel,true)=="↓ 4/3 × ↓ 531441/524288","Missing factor separator");
     require(pitchLinkLabel(down)=="↓ 4/3" && pitchLinkLabel(down,false)=="3/4",
             "Descending ratios must use the inverse when arrows are hidden");
     require(pitchLinkLabel({{{3,2}},0.},false)=="3/2","Ascending ratios must keep their value without arrows");
@@ -631,6 +1079,8 @@ int main(int argc,char **argv) {
         require(argc==3,"Expected test output directory and calibrated SoundFont");
         snapOptions(argv[1]);
         generatedSpace(argv[1]);
+        commaCompensation(argv[1]);
+        longLinkPaths();
         ratioSnapping();
         intervalLabelModes();
         ratiosAndCents();

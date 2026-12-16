@@ -140,6 +140,7 @@ double spectral(const std::vector<float> &a, double hz, int first = 12000, int c
 #include "IsolatedLiveControlsTests.h"
 #include "CallbackTimingTests.h"
 #include "PluginPitchTestCases.h"
+#include "PluginDirectPlaybackTests.h"
 int main(int argc, char **argv) {
     if (argc < 3)
         return 2;
@@ -3903,6 +3904,7 @@ int main(int argc, char **argv) {
         }
     });
     pluginPitchTests();
+    pluginDirectPlaybackTests();
     test("Real plugin chords keep independent tuning in either attack order", [&] {
         const std::filesystem::path installed="C:/Program Files/Common Files/VST3";
         for(const auto &path:{

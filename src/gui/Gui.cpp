@@ -61,6 +61,7 @@ struct Gui::PopupState {
     std::size_t mark = 0;
     Id openChild = 0;
     Vec2 cursorAt{};
+    std::optional<Vec2> movedTo;
     std::string menuKey;
 };
 Gui::Gui(Font &font) : font_(font) {
@@ -531,7 +532,7 @@ void Gui::openPopup(std::string_view key) {
     openPopups_.push_back(pid);
     auto &state = popups_[pid];
     if(!state)state = std::make_unique<PopupState>();
-    state->id = pid;state->frame = frame_;state->cursorAt = input_.mouse;
+    state->id = pid;state->frame = frame_;state->cursorAt = input_.mouse;state->movedTo.reset();
     requestRedraw(0);
 }
 void Gui::togglePopup(std::string_view key) {
@@ -551,6 +552,11 @@ void Gui::layoutPopup(PopupState &p) {
     case Side::Above: r.y = p.anchor.y - h - 1;break;
     case Side::Right: r.x = p.anchor.right() - 2;r.y = p.anchor.y - popupPadding;break;
     case Side::Left: r.x = p.anchor.x - p.width + 2;r.y = p.anchor.y - popupPadding;break;
+    case Side::Floating:
+        r.x = p.movedTo ? p.movedTo->x : (width_-p.width)*.5f;
+        r.y = p.movedTo ? p.movedTo->y : (height_-h)*.5f;
+        r.y = std::max(2.f, r.y);
+        break;
     case Side::Cursor: r.x = p.cursorAt.x;r.y = p.cursorAt.y;break;
     case Side::Below: break;
     }
@@ -580,6 +586,17 @@ bool Gui::beginPopup(std::string_view key, Rect anchor, float width, float heigh
     stack_.push_back(&l);
     popupStack_.push_back(pid);
     idStack_.push_back(pid);
+    if(side==Side::Floating) {
+        const auto title=p.rect.takeTop(23.f+popupPadding);
+        const auto drag=behavior(id("floating-title"),title);
+        if(drag.pressed) {l.grab=input_.mouse;l.startRect=p.rect;}
+        if(drag.hovered || drag.held)setCursor(Cursor::Move);
+        if(drag.held || drag.released) {
+            p.movedTo=Vec2{l.startRect.x+input_.mouse.x-l.grab.x,l.startRect.y+input_.mouse.y-l.grab.y};
+            layoutPopup(p);
+            l.rect=p.rect;
+        }
+    }
     p.mark = l.list.mark();
     const bool scrolling=p.height<=0 && p.measured>p.rect.h;
     p.scroll=scrolling?std::clamp(p.scroll,0.f,p.measured-p.rect.h):0;
@@ -595,7 +612,9 @@ void Gui::endPopup() {
     auto &l = current();
     if (menuHook && p.height <= 0) menuHook(p.menuKey);
     if(p.height <= 0) {
-        p.measured = p.cursor-p.rect.y+popupPadding+p.scroll;
+        const float measured=p.cursor-p.rect.y+popupPadding+p.scroll;
+        if(p.side==Side::Floating && p.measured!=measured)requestRedraw(0);
+        p.measured=measured;
         p.rect.h = std::min(p.measured,std::min(popupMaxHeight,std::max(8.f,height_-4)));
         if(p.rect.bottom() > height_ - 2)p.rect.y = std::max(2.f, height_ - 2 - p.rect.h);
         if(p.measured>p.rect.h)scrollbar("popup-scrollbar",{p.rect.right()-11,p.rect.y+popupPadding,8,p.rect.h-2*popupPadding},p.scroll,p.measured-2*popupPadding,p.rect.h-2*popupPadding);

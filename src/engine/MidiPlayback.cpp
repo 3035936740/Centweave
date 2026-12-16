@@ -192,25 +192,7 @@ void compilePedalAutomation(const Document &document,RenderPlan &plan,double rat
                 curve.values.emplace_back(at,value);
             }
         };
-        for(std::size_t i=0;i<lane.points.size();++i) {
-            cancel.check();
-            const auto &point=lane.points[i];
-            const double start=point.at.value();
-            append(start,point.value);
-            if(i+1==lane.points.size())break;
-            const auto &next=lane.points[i+1];
-            const auto shape=point.shape==AutomationShape::Inherit?
-                (lane.step?AutomationShape::Hold:AutomationShape::Linear):point.shape;
-            if(shape==AutomationShape::Hold || point.value==next.value)continue;
-            // Use the same shape as the editor, emitting only changes in the
-            // seven-bit value. Bound the work even on very long arrangements.
-            constexpr int subdivisions=256;
-            for(int step=1;step<subdivisions;++step) {
-                const double fraction=double(step)/subdivisions;
-                append(std::lerp(start,next.at.value(),fraction),
-                    std::lerp(point.value,next.value,automationShapeFraction(shape,fraction)));
-            }
-        }
+        visitPedalCurve(lane,append,[&]{cancel.check();});
         curves[std::size_t(rack-document.channels.begin())].push_back(std::move(curve));
     }
     if(std::ranges::all_of(curves,[](const auto &rack){return rack.empty();}))return;
@@ -721,18 +703,27 @@ void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,
 static void prepareMidiPlaybackImpl(RenderPlan &plan,const std::vector<std::unique_ptr<IInstrument>> &instruments,
     std::uint32_t prevalidated){
     auto owned=[&](std::size_t channel){return channel<32 && (prevalidated&(std::uint32_t(1)<<channel));};
+    // A remote MIDI mapping refresh is synchronous with the plugin editor.
+    // Notes alone use the receiver's existing mapping. Only prepare sources
+    // whose controller state is actually validated or chased in this plan.
+    std::array<bool,32> needed{};
+    for(const auto &event:plan.midiEvents)needed.at(event.channel)=true;
+    for(const auto &initial:plan.midiInitial)needed.at(initial.channel)=true;
+    for(const auto &receiver:plan.pluginProgramReceivers)needed.at(receiver.channel)=true;
     struct Preparation {
-        const std::vector<std::unique_ptr<IInstrument>> &sources;std::size_t count=0;
-        ~Preparation(){for(std::size_t i=0;i<count;++i)if(sources[i])sources[i]->setMidiControlPreparation(false);}
-    } preparation{instruments};
-    for(const auto &instrument:instruments){
-        if(instrument)instrument->setMidiControlPreparation(true);
-        else if(!owned(preparation.count))throw std::runtime_error("MIDI playback source missing");
-        ++preparation.count;
-    }
+        std::array<IInstrument *,32> sources{};
+        void clear(){for(auto *source:sources)if(source)source->clearMidiControls();}
+        ~Preparation(){for(auto *source:sources)if(source)source->setMidiControlPreparation(false);}
+    } preparation;
     std::array<std::uint32_t,3> unsupported{};
-    for(std::size_t rack=0;rack<instruments.size();++rack)
-        if(!owned(rack) && instruments[rack])checkPedalPlaybackCapabilities(unsupported,*instruments[rack],rack);
+    for(std::size_t rack=0;rack<instruments.size();++rack){
+        auto *instrument=instruments[rack].get();
+        if(!instrument && !owned(rack))throw std::runtime_error("MIDI playback source missing");
+        if(!instrument || !needed.at(rack))continue;
+        instrument->setMidiControlPreparation(true);
+        preparation.sources[rack]=instrument;
+        if(!owned(rack))checkPedalPlaybackCapabilities(unsupported,*instrument,rack);
+    }
     applyPedalPlaybackFallback(plan,unsupported);
     auto require=[](bool ok){if(!ok)throw std::runtime_error("Instrument does not support this MIDI controller or controller state restoration");};
     // Baseline receivers may also own released pre-trim voices that are absent
@@ -760,11 +751,11 @@ static void prepareMidiPlaybackImpl(RenderPlan &plan,const std::vector<std::uniq
     }
     // Validate stateful RPN/NRPN sequences across the entire plan before audio starts.
     for(const auto &e:plan.midiEvents)if(!owned(e.channel))require(dispatchMidiPlayback(*instruments[e.channel],plan,e));
-    for(auto &instrument:instruments)if(instrument)instrument->clearMidiControls();
+    preparation.clear();
     for(const auto &e:plan.midiEvents){if(e.frame>=plan.loopStart)break;if(!owned(e.channel))require(dispatchMidiPlayback(*instruments[e.channel],plan,e));}
     auto chase=chaseMidiPlayback(plan,plan.loopStart,false);plan.loopHeld=std::move(chase.notes);plan.loopMidi=std::move(chase.contexts);
     for(auto &context:plan.loopMidi)if(!owned(context.channel))context.state=instruments[context.channel]->midiControlState(context.address);
-    for(auto &instrument:instruments)if(instrument)instrument->clearMidiControls();
+    preparation.clear();
 }
 void prepareMidiPlayback(RenderPlan &plan,const std::vector<std::unique_ptr<IInstrument>> &instruments,
     std::span<IInstrument *const> independentPrograms){

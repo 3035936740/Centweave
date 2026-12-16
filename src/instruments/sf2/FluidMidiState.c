@@ -204,6 +204,16 @@ FLUIDSYNTH_API int cw_fluid_reset_transport_audio(fluid_synth_t *s) {
         for(int j=0;j<2;++j)for(unsigned k=0;k<voices[j]->buffers.count;++k)
             voices[j]->buffers.bufs[k].current_amp=0;
     }
+    /* Discard wet audio on hard resets too. The drain block advances the
+       chorus LFO, which clearing the delay alone does not reset. Reapply
+       the existing speed without locking the settings registry. */
+    if(s->with_reverb && fluid_synth_reset_reverb(s)!=FLUID_OK)return FLUID_FAILED;
+    if(s->with_chorus){
+        if(fluid_synth_reset_chorus(s)!=FLUID_OK ||
+           fluid_synth_set_chorus_full(s,-1,FLUID_CHORUS_SET_SPEED,s->chorus_param)!=FLUID_OK)
+            return FLUID_FAILED;
+        fluid_rvoice_eventhandler_flush(s->eventhandler);
+    }
     return FLUID_OK;
 }
 

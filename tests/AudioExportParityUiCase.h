@@ -12,7 +12,8 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
     require(bool(report),"Cannot write parity report");
     enum class Output { Float, Pcm16, Pcm24, Mono, Flac, Tail };
     const auto render=[](AppShell &app,const std::filesystem::path &path) {
-        app.startExport(path);
+        if(path.extension()==".mp4")app.startScorePreviewExport(path);
+        else app.startExport(path);
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         while(app.exportFuture_.valid() && std::chrono::steady_clock::now()<deadline) {
             app.pluginMainTasks_.pump();
@@ -25,10 +26,23 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
         return std::ranges::any_of(score.mixer,[](const auto &bus){return !bus.effects.empty();}) ||
             std::ranges::any_of(score.channels,[](const auto &channel){return isPluginKind(channel.kind);});
     };
+    const auto waitPreview=[](AppShell &app) {
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+        while(app.scorePreviewLoad_ && std::chrono::steady_clock::now()<deadline) {
+            app.pollScorePreviewLoad();
+            app.pluginMainTasks_.pump();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if(!app.scorePreviewError_.empty())throw std::runtime_error(app.scorePreviewError_);
+        require(!app.scorePreviewLoad_ && app.scorePreviewScene_,"Score preview preparation timed out");
+    };
+    enum class Edit { None, ReplaceSource, Instrument, Insert, DuringPlayback };
     bool passed=true;
     const auto check=[&](std::string name,const Document &score,Scope scope=AppShell::ExportScope::Song,
-                         unsigned block=512,bool isolated=false,Output format=Output::Float) {
+                         unsigned block=512,bool isolated=false,Output format=Output::Float,Edit edit=Edit::None) {
         try {
+            gui::Font font;
+            gui::Gui ui(font);
             auto shell=std::make_unique<AppShell>(base,dir/name,false);
             auto &app=*shell;
             app.headlessAudio_=true;
@@ -39,6 +53,22 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
 #endif
             app.document_=score;
             app.metronome_=app.loop_=false;
+            // Compare the same arrangement. Intro silence, outro gain and a
+            // separate MIDI soundtrack are deliberate presentation choices.
+            const bool compareScore=(scope==Scope::Song && format==Output::Float) || edit==Edit::DuringPlayback;
+            const auto openPreview=[&] {
+                app.g_=&ui;
+                app.scorePreviewOpen_=true;
+                app.scorePreviewSettings_.intro=0;
+                app.scorePreviewSettings_.outroFade=false;
+                app.refreshScorePreview(true);
+                waitPreview(app);
+            };
+            if(edit!=Edit::None && edit!=Edit::DuringPlayback) {
+                if(edit==Edit::ReplaceSource)app.document_.channels[0]=Channel{"piano",Channel::defaultPianoName,"sf2",Channel::defaultPianoAsset};
+                openPreview();
+                app.document_=score;
+            }
             const bool pat=scope==Scope::Pattern;
             if(pat)app.playCurrentPattern();
             else {
@@ -49,25 +79,58 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             auto &engine=pat?app.auditionEngine_:app.engine_;
             const bool plugins=hasPlugins(score);
             if(plugins)app.tick();
-            const auto latency=engine.latencyFrames();
+            // Native editor state can change while the document still holds
+            // the original preset. Force a different audible gain on the fixture.
+            if(edit==Edit::Instrument || edit==Edit::Insert || edit==Edit::DuringPlayback) {
+                auto *plugin=edit==Edit::Insert ? engine.effect(1,0) : engine.instrument(0);
+                require(plugin!=nullptr,"No live plugin to edit");
+                if(pat && !app.usingProjectSource(0)) {
+                    // Mirror pollPluginEditor: only an explicitly edited PAT
+                    // receiver owns a preset. Other PAT copies are disposable.
+                    const auto &id=score.channels[0].id;
+                    require(app.patternPluginEditor(id)==plugin,"Edited the wrong PAT receiver");
+                    app.patternPluginEditors_[id]=plugin;
+                }
+                plugin->setParameter(0,.25);
+            }
             // Capture one pass at device rate, including the delay the host trims for a file.
             const auto body=scope==Scope::Range?48000:pat?96000:compilePlayback(score,48000).length;
             const auto frames=std::size_t(body)+(format==Output::Tail?48000:0);
             require(frames && frames<=48000*120,"Unexpected test length");
-            std::vector<float> live(2*(frames+latency));
-            for(std::size_t pos=0;pos<frames+latency;) {
-                const auto count=unsigned(std::min<std::size_t>(block,frames+latency-pos));
-                engine.processInputAt(nullptr,0,live.data()+2*pos,count,1'000'000'000ull+pos*1'000'000'000ull/48000);
-                if(engine.takePluginProcessingError())
-                    throw std::runtime_error("Live processing error: "+engine.processingErrorReason());
-                pos+=count;
-                if(plugins && pos<frames && pos%(2*block)==0)app.tick();
-                // Pace plugin playback even for saved projects. A 32-bit VST2
-                // uses the real-time bridge regardless of the isolation setting.
-                if(plugins)
+            // Align every path to the first audible frame, accounting for
+            // both the plugin bridge and effect lookahead on that engine.
+            const auto capture=[&](AudioEngine &source,bool preview) {
+                const auto delay=source.latencyFrames();
+                std::vector<float> samples(2*(frames+delay));
+                for(std::size_t pos=0;pos<frames+delay;) {
+                    const auto count=unsigned(std::min<std::size_t>(block,frames+delay-pos));
+                    source.processInputAt(nullptr,0,samples.data()+2*pos,count,1'000'000'000ull+pos*1'000'000'000ull/48000);
+                    if(source.takePluginProcessingError())throw std::runtime_error(source.processingErrorReason());
+                    pos+=count;
+                    if(!plugins)continue;
+                    if(pos<frames && pos%(2*block)==0) {
+                        if(preview)source.mainThreadTick();
+                        else app.tick();
+                    }
+                    // Even direct 32-bit VST2 uses the real-time bridge.
                     std::this_thread::sleep_for(std::chrono::duration<double>(double(count)/48000));
-            }
-            app.stop();
+                }
+                return std::pair{delay,std::move(samples)};
+            };
+            const auto [latency,live]=capture(engine,false);
+            const auto startPreview=[&] {
+                app.playScorePreview(0);
+                waitPreview(app);
+                require(app.scorePreviewPlaying_ && app.scorePreviewAudio_,"Score preview did not start");
+            };
+            if(edit==Edit::DuringPlayback) {
+                openPreview();
+                require((pat?app.auditioning_:app.playing_) && !app.scorePreviewAudio_,
+                        "Opening preview interrupted playback or accessed a running plugin");
+                startPreview();
+                require(!app.playing_ && !app.auditioning_,"Preview did not take over playback");
+                app.pauseScorePreview();
+            } else app.stop();
             // Let stopped plugins publish pending port/latency changes as on the UI thread.
             app.tick();
             const auto path=dir/(name+(format==Output::Flac?".flac":".wav"));
@@ -76,36 +139,73 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             if(format==Output::Pcm24)app.exportEncodingIndex_=int(WavEncoding::Pcm24);
             if(format==Output::Mono)app.exportAudioChannelIndex_=1;
             app.exportScopeIndex_=int(scope);
-            app.exportTailIndex_=int(format==Output::Tail?AppShell::ExportTail::Fixed:AppShell::ExportTail::Trim);
-            app.exportTailSeconds_=1.;
-            render(app,path);
-            // Keep the aligned signal for cross-run comparisons of third-party
-            // instruments that vary even between identical offline renders.
-            if(plugins && !fixture.empty()) {
-                std::ofstream capture(dir/(name+".live.f32"),std::ios::binary);
-                capture.write(reinterpret_cast<const char *>(live.data()+2*latency),
-                              std::streamsize(2*frames*sizeof(float)));
-                capture.close();
-                require(bool(capture),"Cannot write playback capture");
+            require(app.exportTailIndex_==int(AppShell::ExportTail::Trim),"Audio export must default to trimming at the end");
+            if(format==Output::Tail) {
+                app.exportTailIndex_=int(AppShell::ExportTail::Fixed);
+                app.exportTailSeconds_=1.;
             }
+            render(app,path);
             const auto wav=SampleAsset::load(path);
             require(wav.sampleRate==48000 && wav.frames()==frames,"Missing frames or wrong sample rate");
-            double livePeak=0,filePeak=0,error=0,squares=0;
-            for(std::size_t i=0;i<frames*2;++i) {
-                const auto at=2*latency+i;
-                const double x=format==Output::Mono?.5*(live[at]+live[at^1]):live[at];
-                const double y=wav.stereo[i];
-                require(std::isfinite(x) && std::isfinite(y),"Non-finite audio");
-                livePeak=std::max(livePeak,std::abs(x));
-                filePeak=std::max(filePeak,std::abs(y));
-                error=std::max(error,std::abs(x-y));
-                squares+=(x-y)*(x-y);
+            const auto compare=[&](bool preview,std::size_t delay,std::span<const float> samples) {
+                samples=samples.subspan(2*delay);
+                // Keep aligned signals for independent checks of third-party instruments.
+                if(plugins && !fixture.empty()) {
+                    std::ofstream out(dir/(name+(preview?".preview.f32":".live.f32")),std::ios::binary);
+                    out.write(reinterpret_cast<const char *>(samples.data()),std::streamsize(samples.size_bytes()));
+                    out.close();
+                    require(bool(out),"Cannot write audio capture");
+                }
+                double peak=0,filePeak=0,error=0,squares=0;
+                for(std::size_t i=0;i<frames*2;++i) {
+                    const double x=format==Output::Mono?.5*(samples[i]+samples[i^1]):samples[i];
+                    const double y=wav.stereo[i];
+                    require(std::isfinite(x) && std::isfinite(y),"Non-finite audio");
+                    peak=std::max(peak,std::abs(x));
+                    filePeak=std::max(filePeak,std::abs(y));
+                    error=std::max(error,std::abs(x-y));
+                    squares+=(x-y)*(x-y);
+                }
+                report<<name<<(preview?"-preview":"")<<','<<block<<','<<frames<<','<<delay<<','<<peak<<','<<filePeak<<','
+                      <<error<<','<<std::sqrt(squares/(2*frames))<<std::endl;
+                const double tolerance=format==Output::Pcm16?1./32768:
+                    format==Output::Pcm24 || format==Output::Flac?1./8388608:1.e-6;
+                if(peak<1.e-6 || error>tolerance)passed=false;
+            };
+            compare(false,latency,live);
+            if(!compareScore)return;
+            if(edit==Edit::None)openPreview();
+            const auto prepared=app.scorePreviewProject_;
+            startPreview();
+            if(edit==Edit::DuringPlayback || (edit==Edit::None && !plugins))
+                require(prepared==app.scorePreviewProject_,"Unchanged preview needlessly rebuilt its input");
+            const auto [delay,samples]=capture(app.scorePreviewAudio_->engine,true);
+            app.pauseScorePreview();
+            compare(true,delay,samples);
+            if(edit!=Edit::None || name=="expression" || name=="instrument" || name=="insert") {
+                auto &look=app.scorePreviewSettings_;
+                look.width=480;look.height=270;look.fps=12;
+                render(app,dir/(name+".mp4"));
+                if(name=="expression") {
+                    // Check the actual presentation defaults as well as the dry comparison.
+                    const ScorePreviewSettings defaults;
+                    look.intro=defaults.intro;
+                    look.outroFade=defaults.outroFade;
+                    app.scorePreviewAudio_->seek(0);
+                    startPreview();
+                    const auto [offset,faded]=capture(app.scorePreviewAudio_->engine,true);
+                    app.pauseScorePreview();
+                    const auto content=app.scorePreviewScene_->contentSeconds(look.offset);
+                    const auto fade=look.outroFadeLength(content);
+                    for(std::size_t i=0;i<frames;++i) {
+                        const auto gain=fade>0?std::clamp((content-double(i)/48000.)/fade,0.,1.):1.;
+                        for(unsigned ch=0;ch<2;++ch)
+                            require(std::abs(faded[2*(offset+i)+ch]-wav.stereo[2*i+ch]*gain)<1.e-6,
+                                    "Score presentation changed more than the requested outro fade");
+                    }
+                    render(app,dir/"presentation.mp4");
+                }
             }
-            report<<name<<','<<block<<','<<frames<<','<<latency<<','<<livePeak<<','<<filePeak<<','
-                  <<error<<','<<std::sqrt(squares/(2*frames))<<std::endl;
-            const double tolerance=format==Output::Pcm16?1./32768:
-                format==Output::Pcm24 || format==Output::Flac?1./8388608:1.e-6;
-            if(livePeak<1.e-6 || error>tolerance)passed=false;
         } catch(const std::exception &e) {
             report<<name<<",ERROR,"<<e.what()<<std::endl;
             passed=false;
@@ -132,6 +232,13 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
     if(fixture.empty()) {
         check("dry",dry);
         check("expression",express);
+        auto changedBank=express;
+        changedBank.channels[0].asset="resources/soundfonts/MuseScore_General.sf2";
+        changedBank.channels[0].preset=40;
+        check("changed-bank",changedBank,Scope::Song,512,false,Output::Float,Edit::ReplaceSource);
+        changedBank.channels[0].sf2Tone.values={300,75,1.2,-325,0,0,0,-175,0,12,7};
+        check("sf2-wet",changedBank);
+        check("sf2-wet-pat",changedBank,Scope::Pattern);
         check("expression-pat",express,Scope::Pattern);
         check("pcm16",express,Scope::Song,512,false,Output::Pcm16);
         check("pcm24",express,Scope::Song,512,false,Output::Pcm24);
@@ -245,7 +352,6 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
                 auto shell=std::make_unique<AppShell>(base,dir/extension,false);
                 shell->document_=express;
                 shell->exportFormatIndex_=int(format);
-                shell->exportTailIndex_=int(AppShell::ExportTail::Trim);
                 const auto path=dir/("expression"+std::string(extension));
                 render(*shell,path);
                 require(std::filesystem::file_size(path)>0,"Encoding failed");
@@ -327,6 +433,9 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             check("instrument-limiter",limited);
             check("instrument-limiter-mono",limited,Scope::Song,512,false,Output::Mono);
             if(fixture.filename()=="CentweaveTestSynth.clap") {
+                check("changed-plugin",plugin,Scope::Song,512,false,Output::Float,Edit::Instrument);
+                check("playing-plugin",plugin,Scope::Song,512,true,Output::Float,Edit::DuringPlayback);
+                check("playing-pat",plugin,Scope::Pattern,512,false,Output::Float,Edit::DuringPlayback);
                 plugin.automation={ramp("piano","plugin:0",.2,.8)};
                 check("plugin-automation",plugin);
                 check("plugin-automation-isolated",plugin,Scope::Song,512,true);
@@ -340,6 +449,7 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
                 auto fx=express;
                 fx.mixer[1].effects.push_back({newId(),asset});
                 check("insert",fx);
+                check("changed-insert",fx,Scope::Song,512,false,Output::Float,Edit::Insert);
                 fx.mixer[0].effects=std::move(fx.mixer[1].effects);
                 check("master",fx);
                 fx.automation={ramp(fx.mixer[0].effects[0].id,"plugin:0",.21,.81)};

@@ -232,8 +232,12 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
         std::unique_ptr<RowNotationEngine> backend,int referenceEdo)
     :grid(doc,&pitch),pitch_(pitch),appearance_(appearance),names_(pitch,doc.referenceHz),layout_(layout),
      request_(request),resolved_(request),reference_(doc.referenceHz),flats_(flats),tonic_(tonic),size_(grid.rowCount(pitch.edo)),referenceEdo_(referenceEdo) {
+    if(layout.pattern==KeyPattern::WhiteDegrees) {
+        resolved_=request=PitchNotation::Degree;
+        referenceEdo=0;
+    }
     const bool uniformOctave=octavePeriod(pitch.scale,names_) && equalDivision(names_,1200.);
-    if(referenceEdo_ && referenceEdo_==compatibleReferenceEdo())activeReferenceEdo_=referenceEdo_;
+    if(referenceEdo && referenceEdo==compatibleReferenceEdo())activeReferenceEdo_=referenceEdo_;
     octaveEdo_=activeReferenceEdo_?activeReferenceEdo_:uniformOctave?size_:0;
     const std::string_view wart=appearance.wart.empty()?defaultKeyboardWart(size_):appearance.wart;
     // The spelling tables stop at 72 EDO. Larger equal divisions still have native rows.
@@ -422,7 +426,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     }
     if(resolved_==PitchNotation::Kud || resolved_==PitchNotation::Color)
         if(auto named=replacePitchOctaveLabel(appearance_,r.name))r.name=std::move(*named);
-    if(layout_.bothNames && r.aliases.size()>1) {
+    if(layout_.pattern!=KeyPattern::WhiteDegrees && layout_.bothNames && r.aliases.size()>1) {
         for(const auto &s:r.aliases)if(s!=r.spelling.name) {
             const auto named=resolved_==PitchNotation::Kud?replacePitchOctaveLabel(appearance_,s):std::nullopt;
             r.name+=" / "+named.value_or(s);
@@ -434,7 +438,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     if(match && std::abs(match->offset)<=matchTolerance) {
         r.markedDegree=markedNames_.has_value() && appearance_.backgroundEnabled;
         const auto it=appearance_.degrees.find(match->id);
-        if(it!=appearance_.degrees.end() && appearance_.degreesEnabled &&
+        if(layout_.pattern!=KeyPattern::WhiteDegrees && it!=appearance_.degrees.end() && appearance_.degreesEnabled &&
            (request_==PitchNotation::Automatic || request_==PitchNotation::TwelveTone)) {
             const auto &name=it->second.noteName.empty()?it->second.degreeName:it->second.noteName;
             if(!name.empty())r.name=customScaleNoteName(name,scaleOctaveLabel(appearance_,octave));
@@ -453,6 +457,10 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     const bool layeredWhite=layered && group>=0 && groups_[group].face==KeyFace::White;
     r.face=natural || layeredWhite?KeyFace::White:KeyFace::Black;
     if(!naturalFaces_.empty())r.face=naturalFaces_[r.degree];
+    else if(layout_.pattern==KeyPattern::WhiteDegrees) {
+        r.face=KeyFace::White;
+        if(!pitch_.scale.periodic())r.name=std::to_string(r.degree);
+    }
     else if(layout_.pattern==KeyPattern::Uniform){r.face=KeyFace::White;r.background.reset();r.markedDegree=false;}
     else if(layered && r.face!=KeyFace::White)
         r.face=octaveEdo_==12 || arrowLayer?KeyFace::Black:KeyFace::Grey;
@@ -476,6 +484,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
     if(r.layer>=0 && r.face==KeyFace::White)r.width=1.f;
     else if(r.layer>=0 && layout_.pattern==KeyPattern::Groups)r.width*=groups_[r.layer].widthFactor;
     r.brightness=style.brightness;r.faceColor=appearanceColor(style.color);
+    if(layout_.pattern==KeyPattern::WhiteDegrees){r.width=1.f;r.faceColor.reset();}
     if(layout_.pattern==KeyPattern::Natural && octaveEdo_==19 && sharpSteps()==1 &&
        r.face==KeyFace::Black && !r.faceColor) {
         PitchRowDescriptor previous;
@@ -517,7 +526,7 @@ const PitchRowDescriptor &KeyboardRows::row(int index) {
     return rows_.emplace(index,makeRow(index)).first->second;
 }
 std::string KeyboardRows::label(double hz) {
-    if(request_==PitchNotation::Reference || resolved_==PitchNotation::Frequency) {
+    if((request_==PitchNotation::Reference && layout_.pattern!=KeyPattern::WhiteDegrees) || resolved_==PitchNotation::Frequency) {
         auto ref=describePitch(hz,reference_,flats_);
         return resolved_==PitchNotation::Frequency?ref.frequency:ref.name;
     }
@@ -551,7 +560,7 @@ KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &j) {
     auto ordinal=[&](const auto &v,int max){check(v.is_number_integer() && v>=0 && v<=max);return v.template get<int>();};
     auto fraction=[&](const auto &v,float min){check(v.is_number() && v>=min && v<=1.);return v.template get<float>();};
     auto color=[&](const auto &v){auto s=v.template get<std::string>();check(s.empty() || bool(appearanceColor(s)));return s;};
-    layout.pattern=KeyPattern(ordinal(j.at("pattern"),int(KeyPattern::Custom)));
+    layout.pattern=KeyPattern(ordinal(j.at("pattern"),int(KeyPattern::WhiteDegrees)));
     layout.tuning=j.at("tuning").get<bool>();layout.bothNames=j.at("bothNames").get<bool>();
     layout.fifthChain=j.value("fifthChain",false);
     const auto &layers=j.at("layers"),&keys=j.at("keys");

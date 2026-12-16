@@ -16,9 +16,13 @@ PluginWorkerAudioClient::Standby::Standby(const std::filesystem::path &,bool){un
 void PluginWorkerAudioClient::Standby::loadForInsert(const std::filesystem::path &,double,const std::atomic<bool> &){unavailable();}
 void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &,double,int,const std::string &,
                                                   const std::atomic<bool> &,std::string *){unavailable();}
+void PluginWorkerAudioClient::Standby::loadPlaybackPlugin(const std::filesystem::path &,double,int,const std::string &,
+                                                          const std::atomic<bool> &,std::string *,std::uintptr_t){unavailable();}
 bool PluginWorkerAudioClient::Standby::beginVst3Load(const std::filesystem::path &,double,int,const std::string &){return false;}
 PluginWorkerAudioClient::Result PluginWorkerAudioClient::Standby::pollVst3Load() noexcept{return Result::Failed;}
 PluginWorkerAudioClient::Standby::~Standby()=default;
+void PluginWorkerAudioClient::Standby::deferInputExit() noexcept {}
+void PluginWorkerAudioClient::pollInputExits() noexcept {}
 PluginWorkerAudioClient::PluginWorkerAudioClient(const std::filesystem::path &, const std::filesystem::path &, double, int, std::uint32_t,const std::string &,Standby *) {unavailable();}
 PluginWorkerAudioClient::~PluginWorkerAudioClient() = default;
 bool PluginWorkerAudioClient::submit(const worker::Wire &) {return false;}

@@ -2,6 +2,7 @@
 #pragma once
 #include "plugins/PluginWorker.h"
 #include "plugins/RemoteInstrument.h"
+#include <cstdlib>
 static void isolatedLiveControlsTests(const std::filesystem::path &plugin){
     const auto exe=std::filesystem::path(CW_APP_PATH);
     test("Device bridge latency reaches engine PDC, source staging and offline isolated output",[&]{
@@ -14,6 +15,33 @@ static void isolatedLiveControlsTests(const std::filesystem::path &plugin){
         check(first>=1344 && first<1600,"Offline remote does not expose the same configured bridge delay");
     });
     auto await=[](PluginWorkerAudioClient &client){std::array<float,512> out{};std::uint32_t voices=0;const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);for(;;){auto result=client.poll(out.data(),voices);if(result!=PluginWorkerAudioClient::Result::Pending)return result;check(std::chrono::steady_clock::now()<until,"Live control worker did not finish");std::this_thread::sleep_for(std::chrono::milliseconds(1));}};
+    test("Stop discards the old bridge and insert delay up to the first new sample",[&]{
+        auto insert=makeRemotePlugin(exe,plugin,48000,0,{},512);
+        check(insert->inputBusCount()==1 && insert->latencyFrames()==576,"Expected 512 bridge and 64 plugin frames");
+        // Wait for each reply outside the audio callback. Exercise the real-time
+        // delay lines without depending on the test machine's scheduling.
+        insert->setPlaybackPreparation(true);
+        std::array<float,512> input{},audio{};
+        const auto render=[&](float level){
+            input.fill(level);
+            insert->setAudioInput(input.data());
+            insert->render(audio.data(),256);
+            check(!insert->takeProcessingError(),"Insert failed during the stop transition");
+        };
+        for(int block=0;block<4;++block)render(.5f);
+        const auto old=audio.back();
+        check(old>0,"Test insert did not process its input");
+        discardStoppedRemoteAudio(*insert);
+        for(unsigned block=0;block<3;++block){
+            render(.25f);
+            for(unsigned i=0;i<audio.size();++i){
+                const auto frame=block*256+i/2;
+                near(audio[i],frame<576?0.:old*.5,1.e-6,"Stop leaked an old sample or cut a new sample");
+            }
+        }
+        insert->setPlaybackPreparation(false);
+        insert->stopProcessing();
+    });
     test("Isolated parameter snapshots never send RPC and old acknowledgements cannot replace newer GUI intent",[&]{
         PluginWorkerAudioClient client(exe,plugin);check(client.audioSchedulingFlags()!=0,"Worker did not report its scheduler initialization");auto wire=std::make_unique<worker::Wire>();wire->frames=256;wire->eventCount=1;wire->events[0]={0,8,0,.2,0,1};check(client.requestParameter(0,.2,1) && client.submit(*wire),"First manual request rejected");check(client.requestParameter(0,.8,2),"New desired value rejected");
         for(unsigned i=0;i<500;++i)near(client.parameterSnapshot()[0].value,.8,1e-12,"Snapshot overwrote in-flight request");check(await(client)==PluginWorkerAudioClient::Result::Ready,"First live request failed");near(client.parameterSnapshot()[0].value,.8,1e-12,"Older applied value overwrote newest queued GUI value");
@@ -41,6 +69,70 @@ static void isolatedLiveControlsTests(const std::filesystem::path &plugin){
         PluginWorkerAudioClient client(exe,plugin);auto wire=std::make_unique<worker::Wire>();wire->clockFrame=0;wire->clockFrames=256;wire->clockRate=44100;check(client.submit(*wire),"Invalid clock validation fixture submit");check(await(client)==PluginWorkerAudioClient::Result::Failed,"Worker accepted mismatched UI-clock sample rate");
         PluginWorkerAudioClient large(exe,plugin);wire->clockRate=48000;wire->clockFrames=1000000;check(large.submit(*wire) && await(large)==PluginWorkerAudioClient::Result::Ready,"Valid large callback clock was restricted by the internal render block size");
     });
+    if(const auto *fixture=std::getenv("CENTWEAVE_TEST_SERUM_VST2")){
+        test("Serum 1.301 edited VST2 patch matches streamed restore on a just triad",[&]{
+            const auto path=pathFromUtf8(fixture);
+            PluginWorkerAudioClient seed(exe,path);
+            if(std::getenv("CENTWEAVE_TEST_SERUM_24"))
+                check(seed.configureMpeOutput({false,15,24,true}),"Serum rejected 24 semitone MPE range");
+            const auto parameters=seed.parameters();
+            auto change=[&](std::string_view name,double value){
+                const auto entry=std::find_if(parameters.begin(),parameters.end(),[&](const auto &p){return p.name==name;});
+                check(entry!=parameters.end(),"Expected Serum parameter unavailable");
+                near(seed.setParameter(entry->id,value),value,1e-5,"Serum rejected test edit");
+            };
+            change("MasterVol",.42);
+            change("A Vol",.67);
+            change("A Pan",.25);
+            change("A WTPos",.62);
+            change("A RandPhase",0.);
+            change("A Phase",.25);
+            const auto state=seed.saveProjectState();
+            check(!state.empty() && state.size()<=sizeof(worker::Wire::stateChunk),"Expected a startup-size patch");
+
+            // Trailing JSON whitespace forces the same snapshot through the bank-size transfer.
+            PluginWorkerAudioClient streamed(exe,path,48000,0,10000,state+std::string(sizeof(worker::Wire::stateChunk),' '));
+            PluginWorkerAudioClient startup(exe,path,48000,0,10000,state);
+            const auto before=seed.parameters(),control=streamed.parameters(),actual=startup.parameters();
+            check(before.size()==control.size() && before.size()==actual.size(),"Parameter table changed on startup");
+            for(std::size_t i=0;i<before.size();++i){
+                check(before[i].id==control[i].id && before[i].id==actual[i].id,"Serum parameter ID changed");
+                near(control[i].value,before[i].value,1e-5,"Streamed restore lost edit");
+                near(actual[i].value,before[i].value,1e-5,"Startup restore lost edit");
+            }
+            check(seed.mpeOutputConfiguration() && seed.mpeOutputConfiguration()==startup.mpeOutputConfiguration() &&
+                  seed.mpeOutputConfiguration()==streamed.mpeOutputConfiguration(),"Serum MPE range changed on restore");
+            auto render=[](PluginWorkerAudioClient &client){
+                client.setOfflineRender(true);
+                auto block=std::make_unique<worker::RenderRequest>();
+                block->frames=256;
+                for(const double ratio:{1.,1.25,1.5}){
+                    const auto i=block->eventCount++;
+                    block->events[i]={i+1,1,0,261.625565*ratio,.75};
+                }
+                std::vector<float> pcm(512*96);
+                for(unsigned b=0;b<96;++b){
+                    std::uint32_t voices=0;
+                    block->projectFrame=b*256;
+                    check(client.submit(*block) &&
+                          client.wait(pcm.data()+512*b,voices,5000)==PluginWorkerAudioClient::Result::Ready,
+                          "Serum triad processing failed");
+                    block->eventCount=0;
+                }
+                return pcm;
+            };
+            const auto reference=render(streamed),result=render(startup);
+            double peak=0,maxDiff=0;
+            for(std::size_t i=0;i<reference.size();++i){
+                check(std::isfinite(reference[i]) && std::isfinite(result[i]),"Nonfinite restored signal");
+                peak=std::max(peak,std::abs(double(reference[i])));
+                maxDiff=std::max(maxDiff,std::abs(double(result[i])-reference[i]));
+            }
+            std::cout<<"Serum 1.301 edited state bytes="<<state.size()<<" parameters="<<before.size()
+                     <<" peak="<<peak<<" maxDiff="<<maxDiff<<"\n";
+            check(peak>1e-4 && maxDiff<1e-6,"Serum startup changed edited triad audio");
+        });
+    }
     test("Installed VST3 live controls reach isolated processors and survive state capture",[&]{
         const std::array<std::filesystem::path,2> paths={L"C:/Program Files/Common Files/VST3/RasterTone.vst3",L"C:/Program Files/Common Files/VST3/Magical8bitPlug2/Magical8bitPlug2.vst3"};
         for(const auto &path:paths){if(!std::filesystem::exists(path)){std::cout<<"SKIP absent isolated VST3 "<<pathToUtf8(path)<<"\n";continue;}auto remote=makeRemotePlugin(exe,path,48000,0);remote->setOfflineRender(true);const auto parameters=remote->parameterSnapshot();const auto parameter=std::find_if(parameters.begin(),parameters.end(),[&](const auto &p){auto name=p.name;std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(std::tolower(c));});return remote->supportsLiveParameter(p.id) && (name.find("output")!=std::string::npos || name.find("volume")!=std::string::npos || name.find("gain")!=std::string::npos);});check(parameter!=parameters.end(),"No measurable continuous output control in installed VST3");check(remote->noteOn(7,431,.7) && remote->setLiveParameter(parameter->id,.67),"Installed VST3 live edit rejected");std::array<float,512> out{};double peak=0;

@@ -285,6 +285,11 @@ struct PluginRenderPipeline::Impl {
     }
     // Jobs and requests are at most 256 frames, shorter than the ring.
     // Split once at wrap so each bus moves in contiguous stereo spans.
+    void discardPreviousOutput(float *out,unsigned offset,unsigned count) const noexcept {
+        const auto start=clock+offset;
+        if(start<discardOutputBefore)
+            std::fill_n(out+offset*2,2*std::min<std::uint64_t>(count,discardOutputBefore-start),0.f);
+    }
     template<class Visit>
     void ringSpans(std::uint64_t frame,unsigned frames,Visit &&visit) const {
         if(!frames)return;
@@ -404,7 +409,11 @@ bool PluginRenderPipeline::drainAndReset(std::uint32_t timeoutMs){
 }
 void PluginRenderPipeline::discardStoppedOutput() noexcept {
     auto &p=*impl_;
+    // An insert can still hold samples from the last transport position
+    // inside its own lookahead, after the bridge queue has been discarded.
+    // Cut only the declared delay. Do not flush the live DSP on a loop wrap.
     p.discardOutputBefore=p.clock+p.latency;
+    if(!p.client.inputBusInfo().empty())p.discardOutputBefore+=p.client.latencyFrames();
     p.lastFrames=0;
 }
 bool PluginRenderPipeline::process(const worker::Wire &request,float *stereo,std::uint64_t loopOffset){
@@ -469,9 +478,7 @@ bool PluginRenderPipeline::processImpl(const worker::Wire &request,float *stereo
         auto copyPage=[&](std::size_t page,float *output){
             auto *first=p.ring[page].data()+slot*2;
             std::copy_n(first,count*2,output+offset*2);
-            const auto start=p.clock+offset;
-            if(start<p.discardOutputBefore)
-                std::fill_n(output+offset*2,2*std::min<std::uint64_t>(count,p.discardOutputBefore-start),0.f);
+            p.discardPreviousOutput(output,offset,count);
             if(p.restartAudioExhausted || restarting)
                 for(unsigned i=0;i<count;++i)if(offset+i>=p.lastRenderPrefix || p.ready[slot+i]!=1){
                     output[2*(offset+i)]=0.f;output[2*(offset+i)+1]=0.f;
@@ -510,6 +517,7 @@ unsigned PluginRenderPipeline::takeRestartAudio(float *stereo,unsigned frames) n
         auto consume=[&](std::size_t page,float *destination){
             auto *samples=p.ring[page].data()+2*slot;
             std::copy_n(samples,2*valid,destination+2*offset);
+            p.discardPreviousOutput(destination,offset,valid);
             std::fill_n(samples,2*valid,0.f);
         };
         consume(0,stereo);

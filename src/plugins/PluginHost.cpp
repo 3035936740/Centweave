@@ -477,7 +477,7 @@ std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &pat
     const auto kind=pluginFileKind(path);
 #ifdef CW_VST2_X86_WORKER
     if(kind!="vst2")throw std::runtime_error("This worker only loads 32-bit VST2 modules");
-    auto instrument=makeVst2(path,sr,index);
+    auto instrument=makeVst2FromState(path,sr,index,state);
 #else
 #ifdef _WIN32
     if(kind=="vst2"){
@@ -485,10 +485,10 @@ std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &pat
         if(pluginWorkerExecutableFor(host,path)!=host)return makeRemotePlugin(host,path,sr,index,state,bridgeFrames);
     }
 #endif
-    auto instrument=kind=="vst2"?makeVst2(path,sr,index):kind=="clap"?makeClap(path,sr,index):makeVst3(path,sr,index);
-#endif
-    if (!state.empty())
+    auto instrument=kind=="vst2"?makeVst2FromState(path,sr,index,state):kind=="clap"?makeClap(path,sr,index):makeVst3(path,sr,index);
+    if (kind!="vst2" && !state.empty())
         restorePluginState(*instrument,state);
+#endif
     instrument->setMidiControlPreparation(true);
     instrument->setMidiControlPreparation(false);
     return instrument;

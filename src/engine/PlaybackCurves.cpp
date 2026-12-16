@@ -34,7 +34,7 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
         const auto next=std::upper_bound(master.begin(),master.end(),at,[&](auto value,const auto *e){return value<masterFrame(e);});
         const auto cents=next==master.begin()?0:(*(next-1))->cents;
         const double tuning = tune ? automationValueAtBeat(*referenceCurve, tempo.beatAt((double(at) + .499999) / rate), reference) / reference : 1.;
-        return baseHz * tuning * std::exp2((cents+note.glideCents*std::min(1.,elapsed/note.glideBeats)+notePitchCurveAt(note,elapsed))/1200);
+        return baseHz * tuning * std::exp2((cents+note.glideCents*std::min(1.,elapsed/note.glideBeats)+notePitchCurveAt(note,elapsed)+adaptiveOffset(note,elapsed))/1200);
     };
     CompiledPitchHistory history;history.origin=frame(originBeat);
     auto add=[&](std::int64_t at,double elapsed){cancel.check();if(++work>1000000)throw std::runtime_error("Playback pitch history limit exceeded");history.points.push_back({at,pitch(at,std::max(0.,elapsed)),0});};
@@ -50,7 +50,20 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
         const auto changeEnd=frame(originBeat+changing),last=std::min(end-1,changeEnd);
         if(interpolate)for(auto at=history.origin+64;at<last;at+=64)add(at,tempo.beatAt(double(at)/rate)-originBeat);
         if(last>history.origin)add(last,last==changeEnd?changing:tempo.beatAt(double(last)/rate)-originBeat);
-        for(const auto &point:note.pitchCurve){const auto at=frame(originBeat+point.at.value());if(at>=history.origin && at<end)add(at,point.at.value());}
+    }
+    const auto *curve=adaptiveCurve(note);
+    if(curve) {
+        // Sample just the moving portions. Instant transitions must not
+        // turn a long sustain into a dense stream of pitch events.
+        for(std::size_t i=0;i<curve->size();++i) {
+            const auto &point=(*curve)[i];
+            const auto at=frame(originBeat+point.at.value());
+            if(i && !(*curve)[i-1].stepToNext && (*curve)[i-1].cents!=point.cents) {
+                const auto from=frame(originBeat+(*curve)[i-1].at.value());
+                for(auto f=from+64;f<std::min(at,end);f+=64)add(f,tempo.beatAt(double(f)/rate)-originBeat);
+            }
+            if(at>=end)break;
+        }
     }
     if (tune) {
         const auto sampleAt = [&](std::int64_t at) {
@@ -81,6 +94,21 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
         }
     }
     add(start,elapsed);
+    // A seek or automation sample can be a fraction of a frame earlier
+    // than a step rounded to that same frame. Give exact knots precedence.
+    // Merge in beat order so both curves use the final change in the frame.
+    std::span<const NotePitchPoint> authored(note.pitchCurve);
+    std::span<const NotePitchPoint> adjusted;
+    if(curve)adjusted=*curve;
+    while(!authored.empty() || !adjusted.empty()){
+        const auto beat=adjusted.empty() || (!authored.empty() && authored.front().at.value()<adjusted.front().at.value())
+            ?authored.front().at:adjusted.front().at;
+        const auto at=frame(originBeat+beat.value());
+        if(at>=end)break;
+        if(beat.value()>0.)add(at,beat.value());
+        if(!authored.empty() && authored.front().at==beat)authored=authored.subspan(1);
+        if(!adjusted.empty() && adjusted.front().at==beat)adjusted=adjusted.subspan(1);
+    }
     std::uint64_t comparisons=0;std::stable_sort(history.points.begin(),history.points.end(),[&](const auto &a,const auto &b){if(!(++comparisons%4096))cancel.check();return a.frame<b.frame;});
     std::size_t kept=0;for(const auto &point:history.points){if(kept && history.points[kept-1].frame==point.frame)history.points[kept-1]=point;else history.points[kept++]=point;}history.points.resize(kept);
     for(std::size_t i=1;i<history.points.size();++i){auto &point=history.points[i];const auto &previous=history.points[i-1];point.integral=previous.integral+previous.hz*double(point.frame-previous.frame)/rate;}

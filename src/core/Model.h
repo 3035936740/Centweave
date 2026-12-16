@@ -82,6 +82,41 @@ struct PitchLink {
     std::optional<std::uint32_t> arrowColor; // RGB, empty follows the theme.
     bool operator==(const PitchLink &) const = default;
 };
+// AJI is a non-destructive performance layer. Positions are local to the
+// owning note. Sources describe the analysis, never manual graph edges.
+struct AdaptiveRelation {
+    Beat at;
+    std::string source;
+    PitchLinkInterval interval;
+    unsigned sources=0;
+    bool anchor=false, common=false, unresolved=false, compensated=false;
+    PitchLinkInterval comma, accumulated;
+    bool operator==(const AdaptiveRelation &) const=default;
+};
+struct AdaptiveTuning {
+    bool enabled=true, locked=false, manualReference=false;
+    std::vector<NotePitchPoint> offsets;
+    std::vector<AdaptiveRelation> relations;
+    std::vector<std::string> ignored;
+    // Present only after an explicit ratio write. Keep the binding and any exact source intact.
+    std::optional<Pitch> originalPitch;
+    // Identical settings (including the actual recent ratios) are shared.
+    std::shared_ptr<const std::string> recipe;
+    bool operator==(const AdaptiveTuning &other) const {
+        return enabled==other.enabled && locked==other.locked && manualReference==other.manualReference &&
+            offsets==other.offsets && relations==other.relations && ignored==other.ignored &&
+            originalPitch==other.originalPitch &&
+            (recipe==other.recipe || (recipe && other.recipe && *recipe==*other.recipe));
+    }
+};
+struct AdaptiveLayer {
+    std::shared_ptr<const AdaptiveTuning> data;
+    explicit operator bool() const {return bool(data);}
+    const AdaptiveTuning *operator->() const {return data.get();}
+    bool operator==(const AdaptiveLayer &other) const {
+        return data==other.data || (data && other.data && *data==*other.data);
+    }
+};
 struct Note {
     static constexpr unsigned colorCount = 16;
     static constexpr double velocityPlaybackGain = 4.;
@@ -109,6 +144,7 @@ struct Note {
     std::string diagramRatio; // Reduced child/parent frequency ratio for an explicitly authored interval.
     std::vector<PitchLink> pitchLinks;
     bool pitchLinkAnchor=false;
+    AdaptiveLayer adaptive;
     bool operator==(const Note &) const = default;
 };
 struct SampleProcessing {

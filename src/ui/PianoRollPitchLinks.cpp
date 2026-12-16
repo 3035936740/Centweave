@@ -29,6 +29,47 @@ void drawDraftOutline(gui::DrawList &draw,gui::Rect rect,gui::Rect grid,gui::Rgb
         draw.vline(rect.right()-1.f,y,end,ink);
     }
 }
+
+std::string intervalText(const PitchLinkInterval &interval) {
+    return interval.factors.empty()?commaCents(interval.cents):pitchLinkLabel(interval,false);
+}
+std::string commaEquation(const PitchLinkInterval &original,const LinkCompensation &item) {
+    const auto delta=item.measured?"  "+commaCents(item.cents):" × "+pitchLinkLabel(item.correction,false);
+    return intervalText(original)+delta+"  =  "+intervalText(item.result);
+}
+std::string commaBasis(const LinkCompensation &item,const Language &language) {
+    std::string result;
+    const auto add=[&](unsigned source,const char *label) {
+        if(!(item.sources&source))return;
+        if(!result.empty())result+=" · ";
+        result+=localized(label,language);
+    };
+    add(LinkExistingPath,"Existing link path");
+    add(LinkExpectedRatio,"Expected ratio");
+    add(LinkPeriodReturn,"Return to reference degree");
+    add(LinkEarlierReturn,"Earlier uncompensated return");
+    add(LinkScaleMarker,"Scale marker");
+    if(!item.name.empty())result+="  ·  "+std::string(item.name);
+    if(item.outsideSpace)result+="  ·  "+std::string(localized("Factor outside current space",language));
+    return result;
+}
+std::string commaDetails(const LinkCompensation &item,const Language &language) {
+    const char *label=item.measured?"Cent correction":commaSizeLabel(item.cents,!item.name.empty());
+    const auto kind=localized(label,language);
+    return std::string(kind)+"  "+commaCents(item.cents)+"     "+localized("Residual",language)+
+           "  "+intervalText(item.residual);
+}
+std::string linkRouteText(std::span<const std::size_t> route) {
+    std::string result;
+    for(std::size_t i=0;i<route.size();++i) {
+        if(i)result+=" → ";
+        if(i==3 && route.size()>7) {
+            result+="…";
+            i=route.size()-4;
+        } else result+="#"+std::to_string(route[i]+1);
+    }
+    return result;
+}
 }
 
 void AppShell::rememberLink(const PitchLinkInterval &interval) {
@@ -39,6 +80,167 @@ void AppShell::rememberLink(const PitchLinkInterval &interval) {
     const auto cents=value.factors.empty()?value.cents:1200.*std::log2(value.factors.front().value());
     recentLinks_.insert(recentLinks_.begin(),LinkCandidate{cents,std::move(value),LinkRecent});
     if(recentLinks_.size()>8)recentLinks_.pop_back();
+}
+
+bool AppShell::LinkAnalysisInput::sameTree(const LinkAnalysisInput &other) const {
+    return snapshot==other.snapshot && source==other.source && omitted==other.omitted &&
+           referenceHz==other.referenceHz && preferred==other.preferred;
+}
+
+const LinkCompensations &AppShell::analyzeLink(const Pattern &pattern,std::size_t source,
+                                               std::optional<std::size_t> target,const PitchLinkInterval &input,
+                                               const std::optional<PitchLinkInterval> &marker,
+                                               const std::optional<PitchLinkInterval> &expected,const Marker *active,bool refresh) {
+    auto &state=linkAnalysis_;
+    auto &current=state.current;
+    const auto &notes=pattern.notes;
+    const auto &id=notes[source].id;
+    std::optional<std::size_t> omitted;
+    if(target && std::ranges::find(notes[*target].pitchLinks,id,&PitchLink::source)!=notes[*target].pitchLinks.end())
+        omitted=target;
+
+    // Edits and history changes invalidate the snapshot. Recheck even edits
+    // made outside the regular change notifications before applying a choice.
+    auto score=current.input.snapshot;
+    if(refresh && (!score || !score->matches(pattern))) {
+        state={};
+        throw std::invalid_argument("Path changed. Review again.");
+    }
+    if(!score || state.pattern!=pattern.id || score->notes.size()!=notes.size() || score->notes[source].id!=id) {
+        state={};
+        state.pattern=pattern.id;
+        score=std::make_shared<const PitchLinkSnapshot>(pattern);
+    }
+    LinkAnalysisInput request{score,source,omitted,target,document_.referenceHz,linkReference_,
+                              {input,marker,expected,linkSnap_.maxComma}};
+    if(marker && marker->factors.empty() && active && active->scaleGrid) {
+        const auto &grid=current.input.markerGrid;
+        request.markerGrid=grid && *grid==*active->scaleGrid?grid:
+            std::make_shared<const PatternPitchGrid>(*active->scaleGrid);
+    }
+    // A new draft can continue the chain, as can an edit of its final edge.
+    // A separate existing note has its own identity. Proximity to a period of
+    // the last analysis reference alone doesn't establish an expected pitch.
+    if((!target || omitted) && !marker && !expected && !input.cents && !input.factors.empty()) {
+        const auto *grid=active && active->scaleGrid?&*active->scaleGrid:patternTuningGrid(document_,pattern);
+        const auto &scale=grid?grid->scale:document_.tuning;
+        if(scale.periodic() && !scale.keyboardMapping) {
+            const auto period=scalePeriod(scale);
+            request.query.returnToken=period.token;
+            request.query.returnCents=period.cents;
+            request.query.returnRadius=std::min(50.,minimumTuningStepCents(scale,grid?grid->edo:document_.edo)*.5);
+        }
+    }
+    if(request!=current.input) {
+        const bool sameTree=request.sameTree(current.input);
+        state.knownTarget=state.knownTarget && sameTree && target==current.input.target;
+        // Changing only the analysis reference can enable the return search
+        // but must not repeat the pulse on the same closed path.
+        state.pulse=request.target!=current.input.target || request.source!=current.input.source ||
+                    request.query.candidate!=current.input.query.candidate ||
+                    request.query.marker!=current.input.query.marker ||
+                    request.query.expected!=current.input.query.expected ||
+                    (request.preferred==current.input.preferred && request.query!=current.input.query);
+        if(!sameTree)current.paths.reset();
+        if(!state.knownTarget) {
+            current.path.reset();
+            current.route.clear();
+        }
+        current.input=std::move(request);
+        current.offers={};
+        current.failed=false;
+        state.pending=true;
+    }
+    if(!state.pending) {
+        if(state.period!=linkSnap_.periodKey) {
+            state.period=linkSnap_.periodKey;
+            current.offers.markSpace(linkSnap_);
+        }
+        return current.offers;
+    }
+
+    // Never queue pointer positions. While busy the ordinary snap is still
+    // available. A stale result can contribute its immutable index only.
+    g().requestRedraw();
+    if(linkAnalysisTask_.valid()) {
+        if(linkAnalysisTask_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return current.offers;
+        auto done=linkAnalysisTask_.get();
+        if(done.input==current.input) {
+            current=std::move(done);
+            state.pending=false;
+            state.knownTarget=!current.failed;
+            state.period=linkSnap_.periodKey;
+            current.offers.markSpace(linkSnap_);
+            if(state.pulse && linkSnap_.settings.highlightComma &&
+               std::ranges::any_of(current.offers.choices,[](const auto &offer){return !offer.measured;})) {
+                state.flashAt=g().time();
+                state.lit.assign(notes.size(),false);
+                state.lit[source]=true;
+                if(target)state.lit[*target]=true;
+                for(auto i:current.route)state.lit[i]=true;
+            }
+            return current.offers;
+        }
+        if(!done.failed && done.input.sameTree(current.input))current.paths=std::move(done.paths);
+    }
+    try {
+        linkAnalysisTask_=std::async(std::launch::async,[job=LinkAnalysisResult{current.input,current.paths}]() mutable {
+            const auto &request=job.input;
+            try {
+                if(!job.paths)job.paths=std::make_shared<const PitchLinkPaths>(*request.snapshot,request.source,
+                                            request.referenceHz,request.omitted,request.preferred);
+                if(request.target) {
+                    job.path=job.paths->to(*request.target);
+                    if(job.path)job.route=job.paths->route(*request.target);
+                }
+                auto query=request.query;
+                if(request.markerGrid && query.marker && job.paths->reference!=request.source) {
+                    if(const auto back=job.paths->to(job.paths->reference)) {
+                        Document context;
+                        context.referenceHz=request.referenceHz;
+                        const LinkMarkerGrid grid(context,*request.markerGrid);
+                        const auto hz=request.snapshot->notes[request.source].pitch.hz(request.referenceHz);
+                        query.marker=grid.viaReference(hz,*query.marker,*back);
+                    }
+                }
+                job.offers=job.path?query.calculate(&*job.path):
+                    query.continuePath(*job.paths,*request.snapshot,request.referenceHz);
+                if(!job.path && !job.offers.choices.empty() &&
+                   (job.offers.choices.front().sources&(LinkEarlierReturn|LinkPeriodReturn)))
+                    job.route=job.paths->route(job.paths->reference);
+            } catch(const std::exception &) {
+                job.failed=true;
+            }
+            return std::move(job);
+        });
+    } catch(const std::system_error &) {
+        state.pending=false;
+        current.failed=true;
+    }
+    return current.offers;
+}
+
+std::string AppShell::linkSourceNames(unsigned mask,bool compact) const {
+    std::string result;
+    int count=0;
+    const auto add=[&](unsigned flag,const char *name){
+        if(!(mask&flag))return;
+        if(++count>1 && compact)return;
+        if(!result.empty())result+=" · ";
+        result+=L(name);
+    };
+    add(LinkPrime,"Prime limit");
+    add(LinkOdd,"Odd limit");
+    add(LinkSubgroup,"Prime subgroup");
+    add(LinkPowers,"Generator powers");
+    add(LinkCustom,"Custom");
+    add(LinkPreset,"Common ratios");
+    add(LinkRecent,"Recent intervals");
+    add(LinkCentGrid,"Cent snap");
+    add(LinkScaleMarker,"Scale marker");
+    add(LinkExistingPath,"Existing link path");
+    if(compact && count>1)result+=" +"+std::to_string(count-1);
+    return result;
 }
 
 void AppShell::linkGeneratorPanel(gui::Rect area) {
@@ -163,20 +365,63 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
             s.reduction=mode==1?"octave":mode==2?"period":"none";
             if(mode)ui.checkbox(L("Also keep original intervals"),row(),s.keepOriginal);
         }
+    }
+    if(!s.off && (!s.adaptiveMode || enabled || s.adaptive.comma!=AdaptiveComma::Preserve))
         section(Icon::PianoRoll,"Snap options");
+    if(enabled){
         const auto grids=row();
-        ui.checkbox(L("Cent snap"),column(grids,0),s.cents);
-        ui.checkbox(L("Snap to scale markers"),column(grids,1),s.markers);
-        if(s.cents){
+        if(!s.adaptiveMode)ui.checkbox(L("Cent snap"),column(grids,0),s.cents);
+        ui.checkbox(L("Snap to scale markers"),s.adaptiveMode?grids:column(grids,1),s.markers);
+        if(!s.adaptiveMode && s.cents){
             const auto step=row();
             ui.label(column(step,0),L("Relative step (cents)"),t.textDim,t.smallFont);
             ui.textField("cent-step",column(step,1),s.step);
         }
     }
     if(!s.off){
-        const auto sensitivity=row(54);
-        field(column(sensitivity,0),"Snap radius (¢, 0 = unlimited)",s.distance);
-        field(column(sensitivity,1),"Switch hysteresis (¢)",s.hysteresis);
+        if(!s.adaptiveMode) {
+            const auto sensitivity=row(54);
+            field(column(sensitivity,0),"Snap radius (¢, 0 = unlimited)",s.distance);
+            field(column(sensitivity,1),"Switch hysteresis (¢)",s.hysteresis);
+            ui.checkbox(L("Offer comma compensation paths"),row(),s.offerComma);
+        }
+        if(s.adaptiveMode?s.adaptive.comma!=AdaptiveComma::Preserve:s.offerComma) {
+            const auto amount=row();
+            const auto input=amount.takeRight(std::min(90.f,amount.w*.28f));
+            ui.label(amount.cutRight(input.w+6),L("Max comma (¢, 0 = unlimited)"),t.textDim,t.smallFont);
+            if(ui.textField("max-comma",input,s.maxComma,"0"))linkSettingsError_.clear();
+            if(!s.adaptiveMode) {
+                ui.checkbox(L("Highlight new comma paths"),row(),s.highlightComma);
+                ui.textWrapped(row(43),L("Only shown while linking. Choose a path to apply it."),t.textDim,t.smallFont);
+            }
+        }
+    }
+    if(s.adaptiveMode) {
+        auto &a=s.adaptive;
+        section(Icon::Expression,"Adaptive search");
+        const auto weight=[&](const char *name,double &value,double cap,double step) {
+            const auto r=row();
+            ui.label(r.cutRight(110),L(name),t.textDim,t.smallFont);
+            ui.number(name,r.takeRight(104),value,0.,cap,step,"%.4g");
+        };
+        weight("Max adjustment per note (¢)",a.maxShift,12000.,1.);
+        weight("Simplicity (¢ per bit)",a.heightWeight,1000.,.1);
+        weight("Original pitch weight",a.pitchWeight,1000.,.1);
+        weight("Sustain stability weight",a.stability,1000.,.1);
+        weight("Memory (beats)",a.memoryBeats,1000000.,.25);
+        ui.checkbox(L("Transfer without a common tone"),row(),a.transfer);
+        ui.checkbox(L("Reset between manual link groups"),row(),a.resetDisconnected);
+        section(Icon::PianoRoll,"Adaptive display");
+        auto r=row();
+        ui.checkbox(L("Automatic links"),column(r,0),a.links);
+        ui.checkbox(L("References"),column(r,1),a.anchors);
+        r=row();
+        ui.checkbox(L("Comma ratios"),column(r,0),a.commas);
+        ui.checkbox(L("Accumulated commas"),column(r,1),a.accumulated);
+        r=row();
+        ui.checkbox(L("Cent offsets"),column(r,0),a.offsets);
+        ui.checkbox(L("Conflicts"),column(r,1),a.conflicts);
+        ui.checkbox(L("Highlight new comma paths"),row(),a.pulse);
     }
     state.formHeight=y-origin.y;
     ui.endScroll();
@@ -199,8 +444,15 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
     const auto period=usePeriod && scale.periodic()?scalePeriod(scale).token:std::string{};
     const double hz=selected?note->pitch.hz(document_.referenceHz):document_.referenceHz;
     const bool newMarker=mark?mark->scaleGrid!=state.marker:state.marker.has_value();
-    if(!state.inputs || *state.inputs!=s || newMarker || state.period!=period || state.hz!=hz){
-        state.inputs=s;
+    // Dynamic paths are not part of the generated space or its cache key.
+    auto previewSettings=s;
+    previewSettings.offerComma=previewSettings.highlightComma=false;
+    previewSettings.maxComma="0";
+    if(s.adaptiveMode)previewSettings.cents=false;
+    previewSettings.adaptiveMode=false;
+    previewSettings.adaptive={};
+    if(!state.inputs || *state.inputs!=previewSettings || newMarker || state.period!=period || state.hz!=hz){
+        state.inputs=std::move(previewSettings);
         state.period=period;
         state.hz=hz;
         state.marker=mark?mark->scaleGrid:std::nullopt;
@@ -208,7 +460,7 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
         state.rows.clear();
         linkSettingsError_.clear();
         try {
-            auto cache=buildLinkSnap(s);
+            auto cache=buildLinkSnap(*state.inputs);
             selectLinkPeriod(cache,scale);
             std::optional<LinkMarkerGrid> axis;
             if(s.markers && state.marker)axis.emplace(document_,*state.marker);
@@ -220,27 +472,7 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
             state.scroll=std::max(0.f,rowHeight*(state.selected-3));
         } catch(const std::exception &e){state.error=e.what();}
     }
-    const auto sourceNames=[&](unsigned mask,bool compact=false) {
-        std::string result;
-        int count=0;
-        const auto add=[&](unsigned flag,const char *name){
-            if(!(mask&flag))return;
-            if(++count>1 && compact)return;
-            if(!result.empty())result+=" · ";
-            result+=L(name);
-        };
-        add(LinkPrime,"Prime limit");
-        add(LinkOdd,"Odd limit");
-        add(LinkSubgroup,"Prime subgroup");
-        add(LinkPowers,"Generator powers");
-        add(LinkCustom,"Custom");
-        add(LinkPreset,"Common ratios");
-        add(LinkRecent,"Recent intervals");
-        add(LinkCentGrid,"Cent snap");
-        add(LinkScaleMarker,"Scale marker");
-        if(compact && count>1)result+=" +"+std::to_string(count-1);
-        return result;
-    };
+
     const auto number=[](double x,int precision=4){
         char buf[64];
         std::snprintf(buf,sizeof(buf),"%.*f",precision,x);
@@ -299,7 +531,7 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
         if(i%2)ui.dl().fill(r,gui::withAlpha(t.text,.034f));
         if(ui.selectable("##candidate",r,i==state.selected))state.selected=i;
         cells(Rect{r.x,r.y,list.w-10,r.h}.shrink(13,0),c.interval.factors.empty()?"—":linkInput(c.interval),
-              number(c.cents),sourceNames(c.sources,true),c.foldedSources?L("Yes"):"—");
+              number(c.cents),linkSourceNames(c.sources,true),c.foldedSources?L("Yes"):"—");
     }
     ui.endScroll();
     if(!state.rows.empty()){
@@ -329,8 +561,8 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
         };
         ui.dl().hline(metrics.x,metrics.right(),metrics.y+51,t.border);
         details(58,"Monzo",monzo);
-        details(81,"Sources",sourceNames(c.sources));
-        details(104,"Folded",c.foldedSources?sourceNames(c.foldedSources):"—");
+        details(81,"Sources",linkSourceNames(c.sources));
+        details(104,"Folded",c.foldedSources?linkSourceNames(c.foldedSources):"—");
         ui.popClip();
     }
 }
@@ -366,7 +598,36 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
     const auto footer=content.takeBottom(48);
     if(!expanded){
         ui.menuLabel(L("Pitch linking settings"));
-        ui.checkbox(L("Open editor when linking"),row(),s.prompt);
+        const std::array<std::string_view,2> tools{L("Pitch Linking"),L("Adaptive JI")};
+        s.adaptiveMode=ui.segmented("link-tool",row(),tools,s.adaptiveMode?1:0)==1;
+        ui.menuSeparator();
+        if(s.adaptiveMode) {
+            auto &a=s.adaptive;
+            const auto combo=[&](const char *label,auto &mode,const auto &items) {
+                const auto line=row();
+                ui.label(line.takeLeft(127),L(label),theme.textDim);
+                int selected=int(mode);
+                if(ui.combo(label,line.cutLeft(130),selected,std::span<const std::string_view>(items)))
+                    mode=static_cast<std::remove_reference_t<decltype(mode)>>(selected);
+            };
+            combo("Reference",a.anchor,std::array<std::string_view,4>{
+                L("First low note"),L("Preserve common tones"),L("Follow the bass"),L("Manual reference")});
+            combo("Comma handling",a.comma,std::array<std::string_view,4>{
+                L("Keep commas"),L("Offer corrections"),L("Auto-compensate"),L("Limit drift")});
+            if(a.comma==AdaptiveComma::Limit) {
+                const auto line=row();
+                ui.label(line.takeLeft(180),L("Max drift (¢)"),theme.textDim);
+                ui.number("max-drift",line.cutLeft(185),a.maxDrift,0.,12000.,1.);
+            }
+            combo("Sustained notes",a.sustain,std::array<std::string_view,3>{
+                L("Keep pitch"),L("Retune immediately"),L("Smooth transition")});
+            if(a.sustain==AdaptiveSustain::Smooth) {
+                const auto line=row();
+                ui.label(line.takeLeft(180),L("Transition (ms)"),theme.textDim);
+                ui.number("smooth-time",line.cutLeft(185),a.smoothMs,1.,60000.,1.);
+            }
+            ui.menuSeparator();
+        }else ui.checkbox(L("Open editor when linking"),row(),s.prompt);
         ui.checkbox(L("Off (free pitch)"),row(),s.off);
         const bool sources=!s.off && !s.only;
         const auto options=row();
@@ -375,9 +636,11 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
             if(ui.checkbox(L(name),r,selected,sources))enabled=selected;
         };
         sourceOption("Common ratios",options.takeLeft(180),s.ratios);
-        sourceOption("Cent snap",options.cutLeft(186),s.cents);
-        if(sources && s.cents)field("Relative step (cents)",s.step);
-        sourceOption("Snap to scale markers",row(),s.markers);
+        if(!s.adaptiveMode) {
+            sourceOption("Cent snap",options.cutLeft(186),s.cents);
+            if(sources && s.cents)field("Relative step (cents)",s.step);
+        }
+        sourceOption("Snap to scale markers",s.adaptiveMode?options.cutLeft(186):row(),s.markers);
         ui.menuSeparator();
         ui.label(row(),L("Custom intervals (comma separated)"),theme.text);
         ui.textField("custom-intervals",row(),s.custom,"5/4, 4/5, 100cent, 19/11, 23.46c",!s.off);
@@ -397,7 +660,8 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
         }
         if(ui.button(L("Clear custom list"),lists.takeRight(151))){s.custom.clear();s.only=false;}
         ui.checkbox(L("Advanced"),row(),linkAdvanced_);
-        ui.label(row(),L("Alt temporarily bypasses interval snapping."),theme.textDim,theme.smallFont);
+        ui.label(row(),s.adaptiveMode?L("Select notes to preview adaptive tuning."):
+                  L("Alt temporarily bypasses interval snapping."),theme.textDim,theme.smallFont);
     }else{
         const auto back=heading.takeLeft(80).shrink(0,7);
         if(ui.button("##back",back,gui::ButtonStyle::Flat))linkAdvanced_=false;
@@ -418,6 +682,9 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
     const auto applySettings=[this](LinkSnapCache next){
         saveLinkSnap(user_/"pitch-link-snap.json",next.settings);
         linkSnap_=std::move(next);
+        invalidateAdaptive();
+        rollLinks_={};
+        rollPitchLinkEditor_={};
         linkSettingsError_.clear();
         rollPitchLinkGesture_={};
     };
@@ -441,7 +708,8 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
             ui.menuRow(ui.wrappedHeight(ui.popupContent().w,msg,theme.smallFont)+6);
         ui.textWrapped(error,msg,theme.red,theme.smallFont);
     }else if(expanded){
-        ui.label(footer.cutLeft(110).cutRight(250),L("Alt temporarily bypasses interval snapping."),theme.textDim,theme.smallFont);
+        ui.label(footer.cutLeft(110).cutRight(250),s.adaptiveMode?L("Select notes to preview adaptive tuning."):
+                 L("Alt temporarily bypasses interval snapping."),theme.textDim,theme.smallFont);
     }
     const auto actions=expanded?footer.shrink(0,9):row();
     const auto cancel=expanded?actions.cutRight(125).takeRight(105):actions.cutLeft(127).takeLeft(100);
@@ -465,24 +733,39 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                                  std::span<const Marker> snapMarkers,const Note *hit,bool left,bool right,
                                  bool editable,bool followPointer,bool &handleHovered,
                                  std::optional<gui::Rect> linkBox,bool clickLink) {
-    if(!rollPitchLinkMode_ && !hasPitchLinks(pattern))return false;
+    const bool manual=manualLinkMode() || hasPitchLinks(pattern);
+    if(!manual && !adaptiveMode())return false;
     auto &gui=g();
     auto &draw=gui.dl();
     const auto &theme=gui.theme();
     const auto mouse=gui.mouse();
     const auto probe=left?gui.leftPressPosition():mouse;
-    const bool pick=rollPitchLinkMode_ && (editable || clickLink) && !gui.popupOpen() && !gui.modalOpen() &&
+    const bool pick=manualLinkMode() && (editable || clickLink) && !gui.popupOpen() && !gui.modalOpen() &&
                     grid.contains(probe) && gui.layerHovered();
     const auto &notes=pattern.notes;
     std::unordered_map<std::string_view,const Note *> byId;
-    byId.reserve(notes.size());
-    for(const auto &note:notes)if(note.channelId==channel)byId.emplace(note.id,&note);
     const auto findNote=[&](std::string_view id)->const Note * {
+        if(id.empty())return nullptr;
+        // The preview already indexed its snapshot. Check the ID if the
+        // user is moving notes, then fall back to a single shared lookup.
+        if(adaptiveMode() && adaptive_.input && !adaptive_.dirty && adaptive_.pattern==pattern.id) {
+            const auto &positions=adaptive_.input->positions;
+            if(const auto pos=positions.find(id);pos!=positions.end() && pos->second<notes.size()) {
+                const auto &n=notes[pos->second];
+                if(n.id==id && n.channelId==channel)return &n;
+            }
+        }
+        if(byId.empty()) {
+            byId.reserve(notes.size());
+            for(const auto &note:notes)if(note.channelId==channel)byId.emplace(note.id,&note);
+        }
         const auto found=byId.find(id);
         return found==byId.end()?nullptr:found->second;
     };
+    if(adaptiveMode())adaptiveDrawing(pattern,channel,grid,visible,point,findNote);
+    if(!manual)return false;
     auto &gesture=rollPitchLinkGesture_;
-    if(!editable || !rollPitchLinkMode_ || !findNote(gesture.source) || gui.focusLost() ||
+    if(!editable || !manualLinkMode() || !findNote(gesture.source) || gui.focusLost() ||
        (!gesture.source.empty() && gui.isWindowFront("roll") && gui.key(gui::Key::Escape)))
         gesture={};
     const auto grip=[&](const Note &note,bool tail=false) {
@@ -533,7 +816,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             const float dx=b.x-a.x,dy=b.y-a.y,length=std::hypot(dx,dy);
             const gui::Vec2 bend{(a.x+b.x)*.5f+(length<8.f?14.f:0.f),
                                  (a.y+b.y)*.5f-(length<8.f?16.f:0.f)};
-            const auto label=rollPitchLinkMode_?pitchLinkLabel(link.interval,rollPitchLinkLabelArrows_):std::string{};
+            const auto label=manualLinkMode()?pitchLinkLabel(link.interval,rollPitchLinkLabelArrows_):std::string{};
             const gui::Rect caption{bend.x+4,bend.y-18,gui.font().measure(label,theme.smallFont)+10,17};
             const float distance=caption.contains(mouse)?0.f:
                 std::min(segmentDistance(mouse,a,bend),segmentDistance(mouse,bend,b));
@@ -544,24 +827,24 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 edgeHit=&link;
             }
             const bool editing=editorOpen && savedEditor.source==source->id && savedEditor.target==note.id;
-            if(rollPitchLinkMode_ && linkBox && (rollLinkCrosses(*linkBox,a,bend) ||
+            if(manualLinkMode() && linkBox && (rollLinkCrosses(*linkBox,a,bend) ||
                rollLinkCrosses(*linkBox,bend,b) || caption.overlaps(*linkBox)))
                 rollLinks_.selected[note.id].insert(source->id);
-            const bool marked=rollPitchLinkMode_ && rollLinks_.contains(source->id,note.id);
+            const bool marked=manualLinkMode() && rollLinks_.contains(source->id,note.id);
             const bool selected=marked || selected_==note.id || selected_==source->id;
             const auto rgb=editing?appearanceColor(savedEditor.arrowColor):link.arrowColor;
             const auto color=editing && !savedEditor.error.empty()?theme.red:
                 rgb?gui::Rgba{0xff000000u|*rgb}:hover || editing?theme.accent:normalInk;
-            const auto ink=gui::withAlpha(color,hover || editing || selected?1.f:rollPitchLinkMode_?.84f:.58f);
+            const auto ink=gui::withAlpha(color,hover || editing || selected?1.f:manualLinkMode()?.84f:.58f);
             if(marked) {
                 draw.line(a,bend,theme.textBright,4.f);
                 draw.line(bend,b,theme.textBright,4.f);
             }
             draw.line(a,bend,ink,hover || editing?2.5f:1.5f);
             draw.line(bend,b,ink,hover || editing?2.5f:1.5f);
-            if(!rollPitchLinkMode_)draw.circle(a,2.f,ink);
+            if(!manualLinkMode())draw.circle(a,2.f,ink);
             const float lastLength=std::hypot(b.x-bend.x,b.y-bend.y);
-            if(rollPitchLinkMode_ && lastLength>0.f) {
+            if(manualLinkMode() && lastLength>0.f) {
                 const float ux=(b.x-bend.x)/lastLength,uy=(b.y-bend.y)/lastLength;
                 const float size=std::min(8.f,lastLength);
                 const float clearance=radius(note)+2.f;
@@ -571,7 +854,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                     draw.triangle(tip,{base.x-uy*3.5f,base.y+ux*3.5f},{base.x+uy*3.5f,base.y-ux*3.5f},ink);
                 }
             }
-            if(rollPitchLinkMode_) {
+            if(manualLinkMode()) {
                 draw.roundFill(caption,2.f,gui::withAlpha(theme.panelDark,.94f));
                 if(marked)draw.stroke(caption,theme.textBright);
                 draw.text(gui.font(),caption.x+5,caption.y+2,label,theme.textBright,theme.smallFont);
@@ -583,6 +866,22 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         if(clickLink)rollLinks_.click(edgeHit->source,edgeTarget->id);
     }
     const auto *pending=findNote(gesture.source);
+    const auto &options=linkSnap_.settings;
+    const bool dynamicLinks=options.offerComma && !options.off;
+    const bool offerPaths=dynamicLinks && !gui.alt();
+    if(!dynamicLinks || (!pending && !editorOpen)) {
+        if(linkAnalysis_.current.input.snapshot)linkAnalysis_={};
+        // A future from a cancelled gesture may still be finishing. Destroy
+        // only a ready future here, never join the worker on a mouse event.
+        if(linkAnalysisTask_.valid()) {
+            if(linkAnalysisTask_.wait_for(std::chrono::seconds(0))==std::future_status::ready)linkAnalysisTask_={};
+            else gui.requestRedraw();
+        }
+    }
+    const auto indexOf=[&](const Note *note)->std::optional<std::size_t>{
+        if(!note)return {};
+        return std::size_t(note-notes.data());
+    };
     // A locked draft follows time only. Passing over an unrelated grip must
     // not redirect the drop or edit an existing note at the pointer's Y.
     const bool horizontalOnly=pending && (gui.shift() || (left && (gui.leftPressMods() & gui::ModShift)));
@@ -591,9 +890,9 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     bool snappedToCandidate=false;
     std::string snapWarning;
     std::optional<PitchLinkInterval> suggestion;
-    const auto snapAt=[&](double sourceHz,double desiredHz,double targetBeat){
+    const auto snapAt=[&](double sourceHz,double desiredHz,double targetBeat,
+                          std::optional<LinkMarkerGrid> &axis){
         const double reference=document_.referenceHz;
-        const auto &options=linkSnap_.settings;
         const bool byPeriod=options.reduction=="period" && !linkSnap_.unprojected.empty();
         const auto *active=(options.markers || byPeriod) && !options.only && !options.off && !gui.alt() ?
             rollPitchSnapMarkerAt(snapMarkers,targetBeat):nullptr;
@@ -603,15 +902,15 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             if(linkSnap_.missingPeriod)snapWarning=L("No period on this non-repeating grid.");
         }
         if(active && active->scaleGrid){
-            if(!gesture.marker || gesture.marker->grid!=*active->scaleGrid || gesture.marker->reference!=reference){
-                gesture.marker.emplace(document_,*active->scaleGrid);
+            if(!axis || axis->grid!=*active->scaleGrid || axis->reference!=reference){
+                axis.emplace(document_,*active->scaleGrid);
                 gesture.previous.reset();
             }
-        }else if(gesture.marker){
-            gesture.marker.reset();
+        }else if(axis){
+            axis.reset();
             gesture.previous.reset();
         }
-        auto result=snapLink(linkSnap_,sourceHz,desiredHz,gesture.marker?&*gesture.marker:nullptr,
+        auto result=snapLink(linkSnap_,sourceHz,desiredHz,axis?&*axis:nullptr,
                         gui.alt(),gesture.previousSnapped && gesture.previous?&*gesture.previous:nullptr,recentLinks_);
         if(!options.off && !options.only && !gui.alt() && linkSnap_.choices.empty() && !options.cents &&
            !options.markers && snapWarning.empty() && (!options.recentEnabled || recentLinks_.empty()))
@@ -621,6 +920,10 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     };
     // Keep previewing across the ruler, keys and control lane. The drop
     // still requires a real hit inside the grid.
+    std::optional<gui::Rect> pulseDraft;
+    const LinkCompensation *dropAlternative=nullptr;
+    const LinkCompensations *alternatives=nullptr;
+    double desiredHz=0;
     const bool heldAtSource=gesture.press && gui.down(0) && destination==pending;
     if(pending && (pick || followPointer) && (destination!=pending || heldAtSource)) {
         const gui::Vec2 at{std::clamp(probe.x,grid.x,grid.right()),std::clamp(probe.y,grid.y,grid.bottom())};
@@ -628,14 +931,17 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         auto &cursorNote=cursorCell->first;
         const double reference=document_.referenceHz;
         const double sourceHz=pending->pitch.hz(reference);
+        desiredHz=destination?destination->pitch.hz(reference):cursorNote.pitch.hz(reference);
+        const double targetBeat=destination?destination->start.value():cursorNote.start.value();
+        std::optional<PitchLinkInterval> markerGoal;
         if(horizontalOnly) {
             if(gesture.previous)suggestion=gesture.previous;
             else suggestion=PitchLinkInterval{{{1,1}}};
             snappedToCandidate=gesture.previousSnapped;
             snapWarning=gesture.previousWarning;
         } else {
-            const double desiredHz=destination?destination->pitch.hz(reference):cursorNote.pitch.hz(reference);
-            auto snapped=snapAt(sourceHz,desiredHz,destination?destination->start.value():cursorNote.start.value());
+            auto snapped=snapAt(sourceHz,desiredHz,targetBeat,gesture.marker);
+            markerGoal=std::move(snapped.markerTarget);
             snappedToCandidate=snapped.snapped;
             suggestion=std::move(snapped.interval);
             if(!heldAtSource) {
@@ -645,6 +951,14 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             }
         }
         const double suggestedHz=pitchLinkedFrequency(sourceHz,*suggestion);
+        if(horizontalOnly) {
+            desiredHz=suggestedHz;
+            if(offerPaths && options.markers)
+                markerGoal=snapAt(sourceHz,desiredHz,targetBeat,gesture.marker).markerTarget;
+        }
+        if(offerPaths && !heldAtSource && (destination || markerGoal || gesture.linked || !linkReference_.empty())) {
+            alternatives=&analyzeLink(pattern,*indexOf(pending),indexOf(destination),*suggestion,markerGoal,{},rollPitchSnapMarkerAt(snapMarkers,targetBeat));
+        }
         const bool outside=!range.contains(suggestedHz);
         // Pin only the preview. The exact interval remains the input to the editor and commit.
         cursorNote.pitch.value=std::clamp(suggestedHz,range.low,range.high);
@@ -669,11 +983,74 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                                 std::clamp(captionY,grid.y,std::max(grid.y,grid.bottom()-16.f)),width,16.f};
         draw.roundFill(caption,2.f,gui::withAlpha(theme.panelDark,.94f));
         draw.text(gui.font(),caption.x+5.f,caption.y+2.f,label,theme.textBright,theme.smallFont,caption.w-10.f);
+        if(alternatives && (!alternatives->choices.empty() || alternatives->conflict)) {
+            if(!destination && !alternatives->choices.empty()) {
+                pulseDraft=tile;
+                const auto &choice=alternatives->choices.front();
+                const double corrected=pitchLinkedFrequency(sourceHz,choice.product);
+                if(range.contains(corrected)) {
+                    auto alternative=cursorNote;
+                    alternative.pitch.value=corrected;
+                    const float lineY=point(alternative,false).y;
+                    const bool closer=!horizontalOnly && std::abs(probe.y-lineY)+.5f<std::abs(probe.y-y);
+                    // Keep both destinations visible even at a fraction of a row.
+                    const auto tint=closer?theme.green:theme.accent;
+                    draw.line({tile.x,lineY},{tile.right(),lineY},tint,closer?2.f:1.f);
+                    if(closer) {
+                        // Merely releasing a normally snapped link keeps its
+                        // original ratio. Only an explicit hit on the extra line
+                        // preselects it, and Apply is still required.
+                        if(std::abs(probe.y-lineY)<=2.f && std::abs(lineY-y)>=4.f)
+                            dropAlternative=&choice;
+                        pulseDraft->y=lineY-half;
+                        drawDraftOutline(draw,*pulseDraft,grid,tint);
+                    }
+                }
+            }
+            // Keep the regular snap on the pointer. The second route is read-only
+            // until the user explicitly selects it in the editor.
+            const auto widthHint=std::min(394.f,grid.w-12.f);
+            const auto height=alternatives->choices.empty()?29.f:74.f;
+            const gui::Rect card{probe.x>grid.cx()?grid.x+6.f:grid.right()-widthHint-6.f,
+                                 probe.y>grid.cy()?grid.y+6.f:grid.bottom()-height-6.f,widthHint,height};
+            if(widthHint>0 && card.h<grid.h) {
+                draw.fill(card,gui::withAlpha(theme.panelDark,.97f));
+                draw.stroke(card,theme.accent);
+                const auto info=card.shrink(9,4);
+                if(alternatives->choices.empty())
+                    draw.textIn(gui.font(),info,L("The original interval conflicts with an existing path."),theme.red,theme.smallFont);
+                else {
+                    const auto &item=alternatives->choices.front();
+                    draw.textIn(gui.font(),info.takeTop(22),commaEquation(*suggestion,item),theme.textBright,theme.fontSize);
+                    draw.textIn(gui.font(),info.cutTop(22).takeTop(21),commaDetails(item,language_),theme.accent,theme.smallFont);
+                    draw.textIn(gui.font(),info.takeBottom(21),commaBasis(item,language_),theme.textDim,theme.smallFont);
+                }
+            }
+        }
         if(outside)gui.tooltip(L("Pitch outside the piano roll. Choose a smaller interval."));
-        else if(!snapWarning.empty())gui.tooltip(snapWarning);
+        else if(!pulseDraft && !snapWarning.empty())gui.tooltip(snapWarning);
         else gui.hint(L("Hold Shift to lock pitch. Choose a note or click empty space to add a linked note."));
     }
-    if(rollPitchLinkMode_)for(const auto index:visible) {
+    if(offerPaths && linkAnalysis_.flashAt>=0.) {
+        constexpr double duration=.42;
+        const double phase=(gui.time()-linkAnalysis_.flashAt)/duration;
+        if(phase>=0 && phase<1.) {
+            const float scale=float(4.*phase*(1.-phase));
+            const float half=std::clamp(grid.h/std::max(1.f,highMidi_-lowMidi_)*.47f,4.f,10.f);
+            if(pulseDraft)draw.stroke(pulseDraft->grow(4.f*scale),gui::withAlpha(theme.textBright,scale));
+            for(const auto i:visible)if(i<linkAnalysis_.lit.size() && linkAnalysis_.lit[i]) {
+                const auto &n=notes[i];
+                if(n.channelId!=channel)continue;
+                const auto a=point(n,false),b=point(n,true);
+                const gui::Rect body{a.x,a.y-half,std::max(3.f,b.x-a.x-1.f),2.f*half};
+                const auto glow=body.grow(4.f*scale);
+                draw.fill(glow,gui::withAlpha(theme.accent,.30f*scale));
+                draw.stroke(glow,gui::withAlpha(theme.textBright,scale));
+            }
+            gui.requestRedraw();
+        }
+    }
+    if(manualLinkMode())for(const auto index:visible) {
         const auto &note=notes[index];
         if(note.channelId!=channel)continue;
         const float r=radius(note);
@@ -701,6 +1078,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         auto &editor=rollPitchLinkEditor_;
         editor={.source=source.id,.target=target.id,.value="3/2",.endpoints=endpoints};
         if(newNote)editor.draft=target;
+        editor.bypass=gui.alt();
+        editor.desiredHz=desiredHz>0?desiredHz:target.pitch.hz(document_.referenceHz);
         const auto *edge=newNote?nullptr:existingEdge(target,source.id);
         const auto *interval=edge?&edge->interval:suggested;
         if(interval){
@@ -725,7 +1104,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     // Copy IDs before growing the note vector. A color-only edit skips the graph solver.
     const auto commitLink=[&](std::string sourceId,std::string targetId,const Note *draft,
                               PitchLinkEndpoints endpoints,const PitchLinkInterval *interval,
-                              std::optional<std::uint32_t> color) {
+                              std::optional<std::uint32_t> color,bool compensated=false) {
         if(interval) {
             const auto *source=findNote(sourceId);
             if(!source)throw std::invalid_argument("Missing pitch link source.");
@@ -741,6 +1120,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         try {
             if(interval) {
                 setPitchLink(pattern,sourceId,targetId,*interval,document_.referenceHz,endpoints);
+                if(dynamicLinks)validatePitchLinks(pattern,document_.referenceHz);
                 // Changing an existing edge can move its whole branch, including notes off screen.
                 const auto &original=before.patterns[patternIndex_].notes;
                 for(std::size_t i=0;i<original.size();++i)
@@ -757,7 +1137,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         std::ranges::find(links,sourceId,&PitchLink::source)->arrowColor=color;
         if(draft)syncRollArrangement(before);
         if(interval) {
-            rememberLink(*interval);
+            if(!compensated)rememberLink(*interval);
             rollRevealPitch_=targetId;
         }
         selected_=targetId;
@@ -800,7 +1180,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                     draft.duration=Beat::fromDouble(1000000.-draft.start.value());
             }
             const double hz=portNote->pitch.hz(document_.referenceHz);
-            const auto snapped=snapAt(hz,hz*1.5,draft.start.value());
+            desiredHz=hz*1.5;
+            const auto snapped=snapAt(hz,desiredHz,draft.start.value(),gesture.marker);
             draft.pitch.value=std::clamp(pitchLinkedFrequency(hz,snapped.interval),range.low,range.high);
             startEditor(draft,*portNote,{portTail,false},true,&snapped.interval);
             if(!snapWarning.empty())rollPitchLinkEditor_.error=snapWarning;
@@ -834,9 +1215,13 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             const PitchLinkEndpoints endpoints{gesture.tail,destination && portTail};
             const auto *existing=destination?existingEdge(target,pending->id):nullptr;
             if(!snapWarning.empty())status_=snapWarning;
-            if(linkSnap_.settings.prompt || existing || (!snapWarning.empty() && !snappedToCandidate)){
+            // Pending work never delays a normal drop or opens a speculative
+            // editor. A hard conflict still fails the live check in commitLink.
+            if(options.prompt || existing || (alternatives && (alternatives->conflict || !alternatives->choices.empty())) ||
+               (!snapWarning.empty() && !snappedToCandidate)){
                 startEditor(target,*pending,existing?existing->endpoints:endpoints,!destination,&*suggestion);
-                if(!snapWarning.empty())rollPitchLinkEditor_.error=snapWarning;
+                if(dropAlternative && !existing)rollPitchLinkEditor_.chosen=*dropAlternative;
+                if(!pulseDraft && !snapWarning.empty())rollPitchLinkEditor_.error=snapWarning;
             }else{
                 const auto from=pending->id;
                 try {
@@ -857,27 +1242,22 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         consumed=true;
     } else if(!consumed && pick && left && portNote) {
         gesture={portNote->id,portTail,false,gui.down(0)?std::optional{probe}:std::nullopt};
+        // Notes only store incoming arrows. Check the other direction once
+        // per gesture, never by scanning the entire pattern on every move.
+        gesture.linked=dynamicLinks && (!portNote->pitchLinks.empty() || isPitchLinked(pattern,portNote->id));
         rollSlideSource_.clear();
         consumed=true;
     }
     if(consumed && !gui.isPopupOpen("link-choices"))gui.requestRedraw();
-    constexpr float popupWidth=347.f;
-    auto popupAnchor=grid;
-    auto popupSide=gui::Side::Cursor;
-    if(savedEditor.draft) {
-        const auto begin=point(*savedEditor.draft,false),end=point(*savedEditor.draft,true);
-        const bool openRight=gui.screen().right()-end.x>=popupWidth+12.f;
-        popupAnchor={openRight?end.x+10.f:begin.x-10.f,begin.y,0.f,0.f};
-        popupSide=openRight?gui::Side::Right:gui::Side::Left;
-    }
-    if(!gui.beginPopup("pitch-link-editor",popupAnchor,popupWidth,0,popupSide)) {
+    const float popupWidth=std::min(dynamicLinks && !savedEditor.bypass?458.f:347.f,gui.screen().w-8.f);
+    if(!gui.beginPopup("pitch-link-editor",{},popupWidth,0,gui::Side::Floating)) {
         rollPitchLinkEditor_.draft.reset();
         return consumed || gesture.dragging;
     }
     auto &editor=rollPitchLinkEditor_;
     const auto *source=findNote(editor.source);
     const auto *target=editor.draft?&*editor.draft:findNote(editor.target);
-    if(!source || !target || !rollPitchLinkMode_) {
+    if(!source || !target || !manualLinkMode()) {
         gui.closePopup();
         gui.endPopup();
         editor.draft.reset();
@@ -894,7 +1274,10 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         return directedLink(*parsed,editor.direction!=0);
     };
     const std::array<std::string_view,2> kinds{L("Frequency ratio"),L("Cent interval")},directions{L("↑ Up"),L("↓ Down")};
-    gui.label(gui.menuRow(23),L("Pitch Linking"),theme.textBright);
+    const auto title=gui.menuRow(23);
+    gui.dl().fill(title,theme.panelInset);
+    gui.label(title.cutLeft(6),L("Pitch Linking"),theme.textBright);
+    for(int i=0;i<3;++i)gui.dl().fill({title.right()-21,title.cy()-4+i*4.f,14,1},theme.textDim);
     const auto frequencyRow=gui.menuRow(21);
     const double sourceHz=source->pitch.hz(document_.referenceHz);
     double targetHz=target->pitch.hz(document_.referenceHz);
@@ -909,30 +1292,139 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     const int kind=gui.segmented("kind",choices.takeLeft(choices.w*.48f),kinds,editor.kind);
     if(kind!=editor.kind) {
         editor.kind=kind;
+        editor.chosen.reset();
         editor.value=kind==0?"3/2":"100";
         editor.error.clear();
     }
     const int direction=gui.segmented("direction",choices.takeRight(choices.w*.48f),directions,editor.direction);
     if(direction!=editor.direction) {
         editor.direction=direction;
+        editor.chosen.reset();
         editor.error.clear();
     }
     if(gui.textField("interval",gui.menuRow(28).shrink(0,2),editor.value,"5/4, 100c")){
         editor.error.clear();
+        editor.chosen.reset();
         if(auto value=parseLinkInput(editor.value)){
             editor.kind=value->factors.empty()?1:0;
             editor.direction=editor.kind?value->cents<0:
                 value->factors.front().numerator<value->factors.front().denominator;
         }
     }
-    try{targetHz=pitchLinkedFrequency(sourceHz,intervalFromEditor());}
-    catch(const std::invalid_argument &){}
+    const auto destinationIndex=editor.draft?std::optional<std::size_t>{}:indexOf(target);
+    const auto sourceIndex=*indexOf(source);
+    const bool usingPaths=offerPaths && !editor.bypass;
+    bool pathConflict=false,invalidGoal=false,staleChoice=false;
+    std::optional<PitchLinkInterval> input;
+    try {
+        input=intervalFromEditor();
+        targetHz=pitchLinkedFrequency(sourceHz,*input);
+    } catch(const std::invalid_argument &) {}
+    const auto manualGoal=[&]()->std::optional<PitchLinkInterval> {
+        const auto parsed=parseLinkInput(editor.expected);
+        if(!parsed || parsed->factors.empty())return {};
+        return parsed;
+    };
+    const auto alternativesFor=[&](const PitchLinkInterval &value,bool refresh=false)->const LinkCompensations & {
+        std::optional<PitchLinkInterval> marked;
+        if(options.markers || options.reduction=="period") {
+            const double hz=editor.draft?editor.desiredHz:target->pitch.hz(document_.referenceHz);
+            marked=snapAt(sourceHz,hz,target->start.value(),editor.marker).markerTarget;
+        }
+        return analyzeLink(pattern,sourceIndex,destinationIndex,value,marked,manualGoal(),rollPitchSnapMarkerAt(snapMarkers,target->start.value()),refresh);
+    };
+    if(usingPaths && input) {
+        auto &state=linkAnalysis_;
+        const auto &offers=alternativesFor(*input);
+        const auto &current=state.current;
+        if(state.knownTarget && current.paths) {
+            const auto &paths=*current.paths;
+            const auto referenceRow=gui.menuRow(30).shrink(0,3);
+            gui.label(referenceRow.takeLeft(116),L("Analysis reference"),theme.textDim,theme.smallFont);
+            const auto automatic=linkReference_!=notes[paths.reference].id;
+            const auto label=std::string(automatic?L("Automatic"):L("Manual"))+"  ·  #"+
+                std::to_string(paths.reference+1)+" → #"+std::to_string(sourceIndex+1)+"    "+intervalText(paths.fromReference);
+            if(gui.beginCombo("analysis-reference",referenceRow.cutLeft(116),label,315.f,true,label)) {
+                const auto pickReference=[&](const char *name,std::optional<std::size_t> index) {
+                    const auto id=index?notes[*index].id:std::string{};
+                    const auto ordinal=index?"#"+std::to_string(*index+1):std::string{};
+                    const auto option=gui.menuRow(25);
+                    const bool picked=gui.selectable(L(name),option,index?linkReference_==id:automatic);
+                    gui.label(option.takeRight(56).cutRight(8),ordinal,theme.textDim,theme.smallFont,gui::Align::Right);
+                    if(picked) {
+                        linkReference_=id;
+                        gui.closePopup();
+                        gui.requestRedraw();
+                    }
+                };
+                pickReference("Earliest note, then lowest",std::nullopt);
+                pickReference("Use source note",sourceIndex);
+                if(destinationIndex && (current.path || old))pickReference("Use target note",destinationIndex);
+                if(const auto other=findNote(selected_);other && other!=source && other!=target && paths.contains(*indexOf(other)))
+                    pickReference("Use selected note",indexOf(other));
+                gui.endPopup();
+            }
+            const auto goalRow=gui.menuRow(29).shrink(0,3);
+            if(current.path) {
+                const auto route=linkRouteText(current.route)+"    ·    "+intervalText(current.path->interval);
+                gui.label(goalRow.takeLeft(116),L("Existing link path"),theme.textDim,theme.smallFont);
+                gui.label(goalRow.cutLeft(116),route,theme.textBright,theme.smallFont);
+                if(gui.hoverable(goalRow))gui.tooltip(route);
+            } else {
+                gui.label(goalRow.takeLeft(116),L("Expected ratio"),theme.textDim,theme.smallFont);
+                if(gui.textField("expected-ratio",goalRow.cutLeft(116),editor.expected,L("Optional, e.g. 81/64"))) {
+                    editor.chosen.reset();
+                    editor.error.clear();
+                    alternativesFor(*input);
+                }
+                invalidGoal=!editor.expected.empty() && !manualGoal();
+                if(invalidGoal)gui.label(gui.menuRow(22),L("Enter a positive integer ratio or leave blank."),theme.red,theme.smallFont);
+            }
+        }
+        if(state.pending) {
+            if(!state.knownTarget)gui.menuRow(59); // Reserve the reference and target rows while the index is built.
+            gui.label(frequencyRow.takeRight(211),L("Analyzing in background..."),theme.textDim,theme.smallFont,gui::Align::Right);
+        }
+        if(current.failed)gui.label(gui.menuRow(23),L("Unable to analyze the compensation path."),theme.red,theme.smallFont);
+        if(offers.conflict) {
+            const bool resolved=editor.chosen && std::ranges::find(offers.choices,*editor.chosen)!=offers.choices.end();
+            gui.label(gui.menuRow(23),resolved?L("Selected path closes the interval."):
+                      L("The original interval conflicts with an existing path."),resolved?theme.green:theme.red,theme.smallFont);
+        }
+        for(std::size_t i=0;i<offers.choices.size();++i) {
+            gui::Gui::Scope scope(gui,i+1);
+            const auto &item=offers.choices[i];
+            bool selected=editor.chosen==item;
+            const auto box=gui.menuRow(86).shrink(0,3);
+            gui.panel(box,selected?theme.selection:theme.panelInset,selected?theme.accent:theme.border);
+            const auto inner=box.shrink(9,5);
+            const auto first=inner.takeTop(24);
+            const auto formula=commaEquation(*input,item);
+            gui.label(first.cutRight(138),formula,theme.textBright);
+            if(gui.hoverable(first.cutRight(138)))gui.tooltip(formula);
+            if(gui.checkbox(L("Use this path"),first.takeRight(132),selected)) {
+                if(selected)editor.chosen=item;
+                else editor.chosen.reset();
+                editor.error.clear();
+                gui.requestRedraw();
+            }
+            gui.label(inner.cutTop(24).takeTop(22),commaDetails(item,language_),theme.accent,theme.smallFont);
+            const auto reason=commaBasis(item,language_);
+            gui.label(inner.takeBottom(22),reason,theme.textDim,theme.smallFont);
+            if(gui.hoverable(inner.takeBottom(22)))gui.tooltip(reason);
+        }
+        pathConflict=offers.conflict && !editor.chosen;
+        staleChoice=editor.chosen && std::ranges::find(offers.choices,*editor.chosen)==offers.choices.end();
+        if(staleChoice && !state.pending) {
+            if(gui.button(L("Path changed. Review again."),gui.menuRow(26)))editor.chosen.reset();
+        } else if(editor.chosen && !staleChoice)targetHz=pitchLinkedFrequency(sourceHz,editor.chosen->product);
+    }
     const auto colorRow=gui.menuRow(28).shrink(0,2);
     gui.label(colorRow.takeLeft(115),L("Arrow color"),theme.text);
     appearanceColorField(gui,colorRow.cutLeft(115),"link-color",editor.arrowColor,language_);
     const auto rgb=appearanceColor(editor.arrowColor);
     const bool validColor=editor.arrowColor.empty() || rgb.has_value();
-    const bool styleOnly=old && editor.value==editor.initialValue && editor.kind==editor.initialKind &&
+    const bool styleOnly=old && !editor.chosen && editor.value==editor.initialValue && editor.kind==editor.initialKind &&
         editor.direction==editor.initialDirection && editor.endpoints==old->endpoints;
     if(!validColor)gui.label(gui.menuRow(22),L("Enter a color as #RRGGBB."),theme.red);
     const bool outside=!styleOnly && !range.contains(targetHz);
@@ -957,6 +1449,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         gui.textWrapped(gui.menuRow(gui.wrappedHeight(width,message,theme.smallFont)+6),
                         message,theme.red,theme.smallFont);
     }
+    const bool canApply=validColor && !outside && !invalidGoal && !staleChoice && !pathConflict &&
+                        (!editor.chosen || usingPaths) && (styleOnly || !editor.value.empty());
     const auto controls=gui.menuRow(29).shrink(0,2);
     if(restore) {
         try {
@@ -968,11 +1462,17 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             editor.error=L(error.what());
             gui.requestRedraw();
         }
-    } else if(gui.button(L("Apply"),controls.takeRight(100),gui::ButtonStyle::Accent,validColor && !outside && (styleOnly || !editor.value.empty()))) {
+    } else if(gui.button(L("Apply"),controls.takeRight(100),gui::ButtonStyle::Accent,canApply)) {
         try {
             auto interval=styleOnly?PitchLinkInterval{}:intervalFromEditor();
+            if(editor.chosen) {
+                const auto &live=alternativesFor(interval,true);
+                const auto match=std::ranges::find(live.choices,*editor.chosen);
+                if(match==live.choices.end())throw std::invalid_argument("Path changed. Review again.");
+                interval=match->product;
+            }
             commitLink(editor.source,editor.target,editor.draft?&*editor.draft:nullptr,
-                       editor.endpoints,styleOnly?nullptr:&interval,rgb);
+                       editor.endpoints,styleOnly?nullptr:&interval,rgb,editor.chosen.has_value());
             editor.draft.reset();
             gui.closePopup();
         } catch(const std::exception &error) {

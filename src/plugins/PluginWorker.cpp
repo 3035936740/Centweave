@@ -8,6 +8,8 @@
 #include "plugins/PluginWorker.h"
 #include "plugins/PluginWorkerProtocol.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginStopPolicy.h"
+#include "plugins/PluginLocalContext.h"
 static_assert(cw::worker::Wire{}.parameters.size()==cw::pluginParameterCapacity);
 #include "core/Model.h"
 #include "core/Paths.h"
@@ -79,6 +81,38 @@ namespace {
 // Cold plugin initialization can take longer than a control or render request
 // (e.g. Pianoteq 6). Use the state-restore budget for all startup paths.
 constexpr DWORD pluginStartupTimeoutMs=15000;
+// A detached MIDI receiver has no editor and owns the worker side of all
+// its IPC handles. Only the process handle is needed after sending Quit.
+// Poll on the same control thread. A burst beyond capacity uses normal teardown.
+struct InputExits {
+    struct Pending {Handle process{nullptr};ULONGLONG deadline=0;};
+    std::array<Pending,16> entries{};
+    void collect(bool drain=false) noexcept {
+        for(auto &item:entries){
+            auto &process=item.process.value;
+            if(!process)continue;
+            const auto now=GetTickCount64();
+            const auto wait=drain && now<item.deadline?DWORD(item.deadline-now):0;
+            if(WaitForSingleObject(process,wait)==WAIT_TIMEOUT){
+                if(!drain && now<item.deadline)continue;
+                TerminateProcess(process,1);
+                if(drain)WaitForSingleObject(process,1000);
+            }
+            CloseHandle(std::exchange(process,nullptr));
+        }
+    }
+    bool add(HANDLE &process) noexcept {
+        collect();
+        for(auto &item:entries)if(!item.process.value){
+            item.deadline=GetTickCount64()+1000;
+            item.process.value=std::exchange(process,nullptr);
+            return true;
+        }
+        return false;
+    }
+    ~InputExits(){collect(true);}
+};
+thread_local InputExits inputExits;
 }
 struct PluginWorkerAudioClient::Impl {
     using Clock=std::chrono::steady_clock;
@@ -92,6 +126,7 @@ struct PluginWorkerAudioClient::Impl {
         bool initialized=false;
     };
     std::optional<PreparedLoad> preparedLoad;
+    bool deferInputExit=false;
     const std::atomic<bool> *insertCancel=nullptr;
     ULONGLONG startupDeadline=0;
     std::uint64_t projectStateCaptureDeadline=0;
@@ -270,7 +305,11 @@ struct PluginWorkerAudioClient::Impl {
     void waitForInsertReply();
     std::vector<PluginParameter> readParameters();
     ~Impl(){if(process.value && WaitForSingleObject(process.value,0)==WAIT_TIMEOUT){
-        if(!pending && !projectStateCaptureDeadline && !failed && view.value){view.value->command=4;MemoryBarrier();SetEvent(request.value);}
+        if(!pending && !projectStateCaptureDeadline && !failed && view.value){
+            view.value->command=4;MemoryBarrier();
+            const bool sent=SetEvent(request.value)!=0;
+            if(sent && deferInputExit && std::this_thread::get_id()==owner && inputExits.add(process.value))return;
+        }
         const HANDLE handles[]{process.value};
         const auto waitForExit=[&]{return std::this_thread::get_id()==owner?
             waitControlHandles(handles,1,1000):WaitForSingleObject(process.value,1000);};
@@ -312,6 +351,10 @@ PluginWorkerAudioClient::Standby::Standby(const std::filesystem::path &executabl
     require(p.view.value->status==1,p.view.value->error.data());
 }
 PluginWorkerAudioClient::Standby::~Standby()=default;
+void PluginWorkerAudioClient::Standby::deferInputExit() noexcept {
+    if(impl_ && impl_->view.value && !impl_->view.value->editorOwner)impl_->deferInputExit=true;
+}
+void PluginWorkerAudioClient::pollInputExits() noexcept {inputExits.collect();}
 
 namespace {
 std::wstring lowerExtension(const std::filesystem::path &plugin){
@@ -328,8 +371,11 @@ bool PluginWorkerAudioClient::Impl::sendLoad(const std::filesystem::path &plugin
     wire.rate=rate;wire.index=static_cast<std::uint32_t>(index);
     wire.editorOwner=reinterpret_cast<std::uintptr_t>(editorOwner);
     std::memcpy(wire.path.data(),path.c_str(),path.size()+1);
-    vst3=lowerExtension(plugin)==L".vst3";
-    const bool inlineState=vst3 && !state.empty() && state.size()<=wire.stateChunk.size();
+    const auto extension=lowerExtension(plugin);
+    vst3=extension==L".vst3";
+    // Small VST2 patches can be applied at activation, like VST3 snapshots.
+    // Larger banks still use the chunked restore after startup.
+    const bool inlineState=(vst3 || extension==L".dll") && !state.empty() && state.size()<=wire.stateChunk.size();
     if(inlineState){
         wire.initialState=1;
         wire.stateBytes=static_cast<std::uint32_t>(state.size());
@@ -361,6 +407,10 @@ void PluginWorkerAudioClient::Standby::loadForInsert(const std::filesystem::path
 void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &plugin,double rate,int index,
                                                   const std::string &state,const std::atomic<bool> &cancel,
                                                   std::string *inputOrigin){
+    loadPlaybackPlugin(plugin,rate,index,state,cancel,inputOrigin,0);
+}
+void PluginWorkerAudioClient::Standby::loadPlaybackPlugin(const std::filesystem::path &plugin,double rate,int index,
+        const std::string &state,const std::atomic<bool> &cancel,std::string *inputOrigin,std::uintptr_t editorOwner){
     const auto extension=lowerExtension(plugin);
     require(impl_ && !impl_->preparedLoad && !impl_->pending && !impl_->failed &&
             !pluginFileKind(plugin).empty() &&
@@ -380,7 +430,7 @@ void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &p
     p.startupDeadline=GetTickCount64()+pluginStartupTimeoutMs;
     try{
         p.pending=true;
-        const bool inlineState=p.sendLoad(plugin,rate,index,state,nullptr);
+        const bool inlineState=p.sendLoad(plugin,rate,index,state,reinterpret_cast<HWND>(editorOwner));
         p.waitForInsertReply();
         MemoryBarrier();
         p.pending=false;
@@ -471,7 +521,7 @@ PluginWorkerAudioClient::PluginWorkerAudioClient(const std::filesystem::path &ex
     if(initialized)return;
     const auto extension=lowerExtension(plugin);
     // CLAP may need a separate startup restart settled before state restore.
-    // Small VST3 states fit in the startup request and need no upload RPCs.
+    // Small VST2 and VST3 states fit in the startup request.
     const auto requested=Impl::Clock::now();
     if(!loaded)p.startupDeadline=GetTickCount64()+pluginStartupTimeoutMs;
     const bool inlineState=loaded || p.sendLoad(plugin,rate,index,initialState,applicationWindowOwner());
@@ -507,7 +557,7 @@ void PluginWorkerAudioClient::finishStartup(const std::wstring &extension,const 
     if(extension==L".vst3"){
         require(wire.presentationEpoch!=0,"Worker did not publish startup parameters");
         p.readParameters();
-    }else if(initialState.empty())parameters();
+    }else if(initialState.empty() || inlineState)parameters();
     else{
         // Service startup callbacks without requesting a parameter table that
         // loadProjectState will immediately replace with the restored values.
@@ -1132,6 +1182,9 @@ void probePluginWorkerOrphan(const std::filesystem::path &executable,const std::
 }
 #endif
 int runPluginWorker(const std::filesystem::path &name){
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+    PluginLocalContext::workerOwner=true;
+#endif
     // Workers start before SDL video initialization. Use the same DPI mode as
     // the main window before COM or a plugin can create native windows.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1159,10 +1212,9 @@ int runPluginWorker(const std::filesystem::path &name){
     bool restartPending=false,restartReported=false,deferredRestartReported=false;
     bool rendered=false,initialStateUsed=false,initialStateRestore=false;
     bool stoppedMetadataNeedsPublication=false,legacyVst2=false;
-    bool pianoteq9=false;
+    auto stoppedRelease=StoppedRelease::Native;
     // The GUI thread can start a note without any corresponding host event.
-    enum class PianoState { Fresh, Playing, Stopped };
-    std::atomic<PianoState> pianoState{PianoState::Fresh};
+    PluginTransportSound transportSound;
     static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
     std::vector<PluginParameter> presentationPending;std::size_t presentationAt=0;
     std::vector<PluginParameter> displaySamples;std::size_t displaySampleAt=0;
@@ -1382,7 +1434,7 @@ int runPluginWorker(const std::filesystem::path &name){
                     while(cursor<wire.frames){
                         while(index<wire.eventCount && wire.events[index].offset==cursor){
                             const auto &event=wire.events[index++];
-                            if(pianoteq9 && (event.type==1 || event.type==10))pianoState=PianoState::Playing;
+                            if(stoppedRelease!=StoppedRelease::Native && (event.type==1 || event.type==10))transportSound.play();
                             if(event.type==1)require(plugin->noteOn(event.id,event.hz,event.velocity),"Worker note rejected");
                             else if(event.type==10)require(plugin->noteOnMidiChannel(event.id,event.hz,event.velocity,unsigned(event.serial)),"Worker channel note rejected");
                             else if(event.type==2)plugin->noteOff(event.id);
@@ -1394,11 +1446,10 @@ int runPluginWorker(const std::filesystem::path &name){
                             else if(event.type==14)require(plugin->setMpeMasterPitch(event.hz),"Worker MPE master pitch rejected");
                             else if(event.type==4){
                                 if(event.serial==worker::stoppedTransportPanic){
-                                    // Pianoteq 9 keeps old voices across All Notes Off. Reset
-                                    // its processing only on Stop, never on a loop wrap.
-                                    auto playing=PianoState::Playing;
-                                    if(pianoteq9 && pianoState.compare_exchange_strong(playing,PianoState::Stopped))
-                                        plugin->stopProcessing();
+                                    if(stoppedRelease!=StoppedRelease::Native && transportSound.stopIfPlaying()){
+                                        // Only Pianoteq 9 needs a processing restart in addition to gating.
+                                        if(stoppedRelease==StoppedRelease::ResetAndDiscard)plugin->stopProcessing();
+                                    }
                                     silencePluginAfterTransportStop(*plugin);
                                 }
                                 else plugin->silence();
@@ -1459,9 +1510,9 @@ int runPluginWorker(const std::filesystem::path &name){
                         }
                         for(std::uint32_t bus=0;bus<wire.busCount;++bus){auto *out=wire.busAudio[bus].data()+cursor*2;require(plugin->copyOutputBus(bus,out,int(end-cursor)),"Worker output bus copy failed");for(std::uint32_t i=0;i<(end-cursor)*2;++i)require(std::isfinite(out[i]),"Worker nonfinite bus audio");}
 
-                        // Its release samples can still produce sound after a reset.
+                        // Mute stale releases until a new sequencer, MIDI or editor note.
                         // Keep rendering all buses so the editor and DSP remain live.
-                        if(pianoteq9 && pianoState==PianoState::Stopped){
+                        if(stoppedRelease!=StoppedRelease::Native && transportSound.stopped()){
                             std::fill(wire.output.data()+cursor*2,wire.output.data()+end*2,0.f);
                             for(std::uint32_t bus=0;bus<wire.busCount;++bus)
                                 std::fill(wire.busAudio[bus].data()+cursor*2,wire.busAudio[bus].data()+end*2,0.f);
@@ -1543,9 +1594,9 @@ int runPluginWorker(const std::filesystem::path &name){
                 return false;
             }
             // The plugin's on-screen keyboard bypasses host MIDI entirely.
-            if(pianoteq9 && message.hwnd && (message.message==WM_LBUTTONDOWN ||
+            if(stoppedRelease!=StoppedRelease::Native && message.hwnd && (message.message==WM_LBUTTONDOWN ||
                message.message==WM_LBUTTONDBLCLK || message.message==WM_KEYDOWN))
-                pianoState=PianoState::Playing;
+                transportSound.play();
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -1634,12 +1685,19 @@ int runPluginWorker(const std::filesystem::path &name){
                 }
                 const auto pluginPath=pathFromUtf8(wire.path.data());
                 legacyVst2=pluginFileKind(pluginPath)=="vst2";
-                pianoteq9=_wcsicmp(pluginPath.stem().c_str(),L"Pianoteq 9")==0;
-                pianoState=PianoState::Fresh;
+                transportSound.reset();
                 using Clock=std::chrono::steady_clock;
                 const auto startPlugin=Clock::now();
                 plugin=makePlugin(pluginPath,wire.rate,int(wire.index),initial);
                 const auto pluginReady=Clock::now();
+                stoppedRelease=StoppedRelease::Native;
+                if(legacyVst2)stoppedRelease=vst2StoppedRelease(*plugin);
+#ifndef CW_VST2_X86_WORKER
+                else if(pluginFileKind(pluginPath)=="vst3")stoppedRelease=vst3StoppedRelease(*plugin);
+#endif
+                // Retain the existing fallback for older builds without class metadata.
+                if(_wcsicmp(pluginPath.stem().c_str(),L"Pianoteq 9")==0)
+                    stoppedRelease=StoppedRelease::ResetAndDiscard;
                 if(wire.initialState)wire.initialState=2;
                 publishMidiParameters();wire.midiNoteChannels=plugin->midiNoteChannelMask();wire.midiCC=plugin->midiCCCapabilities();wire.expressionMask=expressionFlags(*plugin);wire.latency=plugin->latencyFrames();const auto tail=plugin->tailFrames();wire.tailKnown=tail.has_value();wire.tail=tail.value_or(0);
                 auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});

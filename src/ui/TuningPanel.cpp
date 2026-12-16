@@ -156,7 +156,7 @@ void AppShell::tuningPanel() {
             double offset = tuning.rootCents - semitone * 100.;
             f->pushDisabled(bool(tuning.keyboardMapping));
             const bool rootChanged=f->combo(L("Starting note"),rootClass,pitchClassChoices());
-            const bool octaveChanged=f->integer(L("Starting octave"),octave,-1,10,4);
+            const bool octaveChanged=f->integer(L("Starting octave"),octave,0,10,0);
             const bool offsetChanged=f->number(L("Root offset cents"),offset,-50.,49.9999,.1,"%+.4f","cent");
             if(rootChanged || octaveChanged || offsetChanged)
                 tuning.rootCents=(rootClass-9)*100.+(octave-4)*1200.+offset;

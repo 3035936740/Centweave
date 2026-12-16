@@ -6,6 +6,7 @@
 #include "platform/windows/WindowOwner.h"
 #include "project/ResourceRelink.h"
 #include "ui/AppShell.h"
+#include "engine/PatternSourceSlot.h"
 #include "core/ArrangementRows.h"
 #include <algorithm>
 #include <cctype>
@@ -407,7 +408,7 @@ std::optional<std::size_t> AppShell::reusableKeyboardChannel(double rate,std::ui
         // path to a single origin without arrangement automation or presets.
         const bool selectable=isBuiltinInstrument(document_.channels[channelIndex_]) ||
             (score.channels.size()==1 && score.automation.empty() && !auditionEngine_.hasPreparedProgramSources());
-        if(selectable &&
+        if(selectable && !isPatternSourceSlot(auditionEngine_.renderInstrument(channelIndex_)) &&
            AudioEngine::sameStoppedPlaybackGraph(score,document_))return channelIndex_;
         return {};
     }
@@ -429,11 +430,13 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
     if (!playing_ && !paused_ && !enginePreviewing_ && !auditioning_ && !rollPreview_ &&
         !projectAudioLoad_ && !addedAudioPending_ && !pluginFailure_ &&
         !inputSession_ && device_ && isPluginKind(source.kind) && preparedDocument_ &&
-        // On a late MIDI connection, use the stopped song if no separate
-        // keyboard has been prepared and there is only one unambiguous preset.
-        (!midiInput_ || (!auditionGraph_ && sources.empty() && !midiSeed && document_.channels.size()==1 &&
-                         document_.automation.empty() && !engine_.hasPreparedProgramSources())) &&
-        ((midiInput_ && engine_.pluginInputPrimed(channelIndex_)) || !hasPluginInputHistory(source)) &&
+        // An automatically opened port may first receive a key after the
+        // user has closed the editor. Use the selected song track, not a
+        // newly constructed one-channel preview with no prepared origin.
+        (!midiMonitoring() || (sources.empty() && !midiSeed &&
+            (midiMonitor_==MidiMonitor::Automatic || (!auditionGraph_ && document_.channels.size()==1)) &&
+            document_.automation.empty() && !engine_.hasPreparedProgramSources())) &&
+        ((midiMonitoring() && engine_.pluginInputPrimed(channelIndex_)) || !hasPluginInputHistory(source)) &&
         AudioEngine::sameStoppedPlaybackGraph(*preparedDocument_,document_) &&
         engine_.playbackTimingMatches(device_->sampleRate(),device_->pluginBridgeFrames()) &&
         engine_.sourceMatches(channelIndex_,source) && engine_.instrument(channelIndex_)) {
@@ -493,7 +496,7 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
         const bool plugin=isPluginKind(source.kind);
         // Without MIDI input or retained controls, preview the existing
         // receiver directly. Building a private MIDI session opens more SDK instances.
-        if(!plugin || midiInput_ || hasPluginInputHistory(source))
+        if(!plugin || midiMonitoring() || hasPluginInputHistory(source))
             primeMidiControls(auditionEngine_,keyboardChannel_,std::move(midiSeed));
         if(auditionDevice_)auditionDevice_->start();
         auditioning_=true;

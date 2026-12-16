@@ -3,6 +3,7 @@
 
 #include "analysis/ChordDictionary.h"
 #include "core/Paths.h"
+#include "instruments/BuiltinFactory.h"
 #include <SDL3/SDL_misc.h>
 #include <algorithm>
 #include <charconv>
@@ -76,13 +77,39 @@ void AppShell::refreshScorePreview(bool currentProject, std::filesystem::path mi
     g().requestRedraw();
 }
 
+std::shared_ptr<const Document> AppShell::scorePreviewProjectInput(bool startingPlayback) {
+    if (std::ranges::all_of(document_.channels, isBuiltinInstrument) &&
+        std::ranges::all_of(document_.mixer, [](const auto &bus) { return bus.effects.empty(); })) {
+        if (scorePreviewProject_ && *scorePreviewProject_ == document_) return scorePreviewProject_;
+        return std::make_shared<const Document>(document_);
+    }
+
+    // Opening the panel must not interrupt the transport. Build only the
+    // visual scene until Play can safely snapshot the live instrument owners.
+    const bool editable = auditionStateEditable();
+    if (playing_ || enginePreviewing_ || auditioning_ || rollPreview_ || patternSourceMask_ ||
+        (device_ && device_->running()) || (auditionDevice_ && auditionDevice_->running())) {
+        if (!startingPlayback) return {};
+        stop();
+    }
+    checkPluginCapture();
+    auto snapshot = stoppedAudioSnapshot(editable);
+    if (scorePreviewProject_ && *scorePreviewProject_ == snapshot) return scorePreviewProject_;
+    return std::make_shared<const Document>(std::move(snapshot));
+}
+
 void AppShell::pollScorePreviewLoad() {
     if (!scorePreviewLoad_) return;
     auto &load = *scorePreviewLoad_;
     try {
         if (!load.work.valid() && std::chrono::steady_clock::now() >= load.startAfter) {
             auto input = load.currentProject ? nullptr : scorePreviewMidi_;
-            if (load.midi.empty() && !input) input = std::make_shared<Document>(document_);
+            bool prepareAudio = true;
+            if (load.midi.empty() && !input) {
+                if (!load.project) load.project = scorePreviewProjectInput(false);
+                prepareAudio = bool(load.project);
+                input = load.project ? load.project : std::make_shared<const Document>(document_);
+            }
             auto settings = scorePreviewSettings_;
             auto excluded = scorePreviewExcluded_;
             auto soundtrack = !load.resetSource && !load.currentProject && scorePreviewMidi_ && scorePreviewScene_
@@ -96,7 +123,7 @@ void AppShell::pollScorePreviewLoad() {
                 [input = std::move(input), midi = load.midi, foldInitialBend = foldMidiInitialBend_,
                  keepMidi = !load.currentProject && bool(scorePreviewMidi_),
                  replacement = load.replacement, soundtrack = std::move(soundtrack),
-                 position = load.position,
+                 position = load.position, prepareAudio,
                  settings = std::move(settings), excluded = std::move(excluded), root = base_,
                  worker = pluginWorkerExecutable(true), deviceSettings = audioSettings_, headless = headlessAudio_]
                 () mutable -> ScorePreviewLoad::Result {
@@ -106,7 +133,7 @@ void AppShell::pollScorePreviewLoad() {
                     auto scene = makeScorePreview(*input, excluded, settings, soundtrack);
                     std::unique_ptr<ScorePreviewAudio> audio;
                     const double content = scene->contentSeconds(settings.offset);
-                    if (content > 0) {
+                    if (prepareAudio && content > 0) {
                         audio = std::make_unique<ScorePreviewAudio>();
                         audio->soundtrack = std::move(soundtrack);
                         if (!headless) audio->device = std::make_unique<MiniaudioBackend>(audio->engine, deviceSettings);
@@ -158,13 +185,16 @@ void AppShell::pollScorePreviewLoad() {
             if (load.currentProject) scorePreviewName_.clear();
             else if (!load.midi.empty()) scorePreviewName_ = pathToUtf8(load.midi.filename());
             scorePreviewMidi_ = std::move(midi);
+            scorePreviewProject_ = std::move(load.project);
             scorePreviewScene_ = std::move(scene);
             scoreChordCache_ = {};
             scoreChordEditKey_.clear();
             scorePreviewLayers_.reset();
             scorePreviewAudio_ = std::move(audio);
             scorePreviewPosition_ = std::min(load.position, scorePreviewDuration());
+            const bool play = load.playWhenReady;
             scorePreviewLoad_.reset();
+            if (play && scorePreviewPosition_ < scorePreviewDuration()) startPreparedScorePreview();
         }
     } catch (const std::exception &error) {
         scorePreviewError_ = L(error.what());
@@ -187,6 +217,7 @@ void AppShell::updateScorePreviewOutput() {
 
 void AppShell::pauseScorePreview() {
     scorePreviewStartAfterSeek_ = false;
+    if (scorePreviewLoad_) scorePreviewLoad_->playWhenReady = false;
     if (!std::exchange(scorePreviewPlaying_, false) || !scorePreviewAudio_) return;
     auto &audio = *scorePreviewAudio_;
     if (audio.device) audio.device->holdPlayback(true);
@@ -208,12 +239,20 @@ void AppShell::startPreparedScorePreview() {
     scorePreviewError_.clear();
 }
 
-void AppShell::playScorePreview(double seconds) {
+void AppShell::playScorePreview(double seconds, bool checkProject) {
     if (scorePreviewLoad_ || scorePreviewSeek_.valid() || !scorePreviewScene_ ||
         scorePreviewDuration() <= 0 || recordingOwnsTimeline() || recordingOpen_ ||
         latencyProbe_ || projectAudioLoad_ || exportFuture_.valid()) return;
-    if (!scorePreviewAudio_) {
-        refreshScorePreview();
+    // A native editor can change its patch without editing document_. Check
+    // on explicit Play, never on a redraw, loop wrap or scrub continuation.
+    auto project = scorePreviewProject_;
+    if (!scorePreviewMidi_ && (checkProject || !scorePreviewAudio_))
+        project = scorePreviewProjectInput(true);
+    if (!scorePreviewAudio_ || project != scorePreviewProject_) {
+        refreshScorePreview(!scorePreviewMidi_);
+        scorePreviewLoad_->project = std::move(project);
+        scorePreviewLoad_->position = seconds;
+        scorePreviewLoad_->playWhenReady = true;
         return;
     }
     const bool resumePosition = std::abs(scorePreviewPosition_ - seconds) <= .001;
@@ -572,6 +611,7 @@ void AppShell::scorePreviewPanel() {
         scorePreviewViewDragging_ = false;
         pauseScorePreview();
         scorePreviewAudio_.reset();
+        scorePreviewProject_.reset();
         if (scorePreviewScene_ && scorePreviewScene_->soundtrack) scorePreviewScene_.reset();
         scorePreviewScrub_.reset();
         scorePreviewArrowResume_.reset();
@@ -600,8 +640,8 @@ void AppShell::scorePreviewPanel() {
     const double duration = scorePreviewDuration();
     const bool hasScore = duration > 0;
     const auto *soundtrack = scorePreviewScene_ ? scorePreviewScene_->soundtrack.get() : nullptr;
-    const auto play = [&](double seconds) {
-        try { playScorePreview(seconds); }
+    const auto play = [&](double seconds, bool checkProject = false) {
+        try { playScorePreview(seconds, checkProject); }
         catch (const std::exception &error) { scorePreviewError_ = L(error.what()); }
     };
     if (scorePreviewPlaying_ && scorePreviewAudio_) {
@@ -654,7 +694,7 @@ void AppShell::scorePreviewPanel() {
     };
     const auto togglePlayback = [&] {
         if (scorePreviewPlaying_) pauseScorePreview();
-        else if (hasScore && !busy) play(scorePreviewPosition_ >= duration ? 0. : scorePreviewPosition_);
+        else if (hasScore && !busy) play(scorePreviewPosition_ >= duration ? 0. : scorePreviewPosition_, true);
     };
     const Rect area = ui.windowContent();
     const Rect toolbar = area.takeTop(46);

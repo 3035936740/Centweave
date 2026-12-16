@@ -321,27 +321,41 @@ void AppShell::queuePluginImport(PluginImport request) {
 }
 
 void AppShell::cancelPluginImports() {
+    if(effectImport_)effectImport_->cancel->store(true);
     if (pluginImportTask_.valid()) {
         pluginImportCancel_->store(true);
         pluginImports_.erase(std::next(pluginImports_.begin()), pluginImports_.end());
     } else pluginImports_.clear();
 }
 
-std::string AppShell::insertScannedPlugin(const PluginImport &request) {
+std::string AppShell::insertScannedPlugin(const PluginImport &request,std::string initialEffectState) {
     const auto relative = request.path.lexically_relative(std::filesystem::absolute(base_).lexically_normal());
     const bool factoryAsset=!factoryPluginPlatform.empty() && relative.parent_path()==factoryPluginDirectory;
     const auto asset = pathToUtf8(factoryAsset ? relative : request.path);
     const std::string kind(pluginFileKind(request.path));
     if(kind.empty())throw std::invalid_argument("Unsupported plugin file format");
     const auto name = pathToUtf8(request.path.stem());
+    // Appending leaves the current receiver in the graph. Closing a visible
+    // legacy editor here also waits for its pending DSP blocks to drain.
+    const auto stopForAppend=[&]{
+        // Only inspect control-side state here. The engine validates the
+        // actual receiver pointers after both callbacks have stopped.
+        const bool retain=isolatePlugins_ && device_ && !patternSourceMask_ &&
+            engine_.playbackTimingMatches(device_->sampleRate(),device_->pluginBridgeFrames()) &&
+            std::ranges::none_of(document_.channels,[&](const Channel &channel){
+                return isPluginKind(channel.kind) && hasPluginInputHistory(channel);
+            });
+        if(retain)stop(nullptr,StopReason::PlaybackTransition);
+        else stop();
+    };
     if (request.destination == PluginDestination::Effect) {
         if (request.bus >= document_.mixer.size()) return {};
         if (document_.mixer[request.bus].effects.size() >= 8)
             throw std::runtime_error("Eight effect slots maximum");
-        stop();
+        stopForAppend();
         auto before = document_;
         auto id = newId();
-        document_.mixer[request.bus].effects.push_back({id, asset, {}, 0, true});
+        document_.mixer[request.bus].effects.push_back({id, asset, std::move(initialEffectState), 0, true});
         changed(before);
         return id;
     }
@@ -353,7 +367,7 @@ std::string AppShell::insertScannedPlugin(const PluginImport &request) {
         channel.asset = asset;
         channel.kind = kind;
         channel.mixer = std::min(int(document_.channels.size() + 1), int(document_.mixer.size() - 1));
-        stop();
+        stopForAppend();
         const auto before = document_;
         document_.channels.push_back(std::move(channel));
         channelIndex_ = document_.channels.size() - 1;
@@ -380,7 +394,18 @@ std::string AppShell::insertScannedPlugin(const PluginImport &request) {
     return request.channelId;
 }
 
+void AppShell::discardEffectImport() {
+    if(!effectImport_)return;
+    // Release the future through the normal warmup poll. Dropping a running
+    // std::async here would block the window on a failed/cancelled insertion.
+    effectImport_->cancel->store(true);
+    patternWarmups_.push_front({{},effectImport_->cancel,std::move(effectImport_->task)});
+    effectImport_.reset();
+}
+
 void AppShell::pollPluginImports() {
+    if(effectImport_ && !pluginImportTask_.valid() && !addedAudioPending_ && !projectAudioLoad_)
+        discardEffectImport();
     if (pluginImports_.empty() || !g_ || g().modalOpen() || fileRequest_ ||
         pendingProjectAction_ != ProjectAction::None || closeApproved_) return;
     auto &request = pluginImports_.front();
@@ -388,21 +413,39 @@ void AppShell::pollPluginImports() {
     // A live replacement uses the existing staged playback handoff.
     const bool preload = isolatePlugins_ && !(playing_ && request.destination == PluginDestination::Replacement);
     if (!pluginImportTask_.valid()) {
-        if (recordingOwnsTimeline() || exportFuture_.valid()) return;
+        if (recordingOwnsTimeline() || exportFuture_.valid() || effectImport_) return;
         try {
             pluginImportIsolated_ = isolatePlugins_;
             pluginImportRate_ = rate;
             pluginImportCancel_ = std::make_shared<std::atomic<bool>>(false);
             pluginImportTask_ = std::async(std::launch::async,
                 [path=request.path, cache=storageDirectory(StorageLocation::PluginCache), worker=pluginWorkerExecutable(),
-                 preload, rate, cancel=pluginImportCancel_, instrument=request.destination!=PluginDestination::Effect]
+                 preload, rate, cancel=pluginImportCancel_,
+                 owner=request.destination==PluginDestination::Effect?0:playbackEditorOwner()]
                 () -> std::unique_ptr<PreparedProjectPlugin> {
                     if (!preload) { scanPluginIsolated(path, cache, cancel.get()); return {}; }
                     auto plugin = std::make_unique<PreparedProjectPlugin>();
                     plugin->path=path;
-                    plugin->load(worker,rate,*cancel,instrument,false);
+                    // Capture the actual default while the worker is already
+                    // stopped. A first PAT start must not query an opening UI.
+                    plugin->load(worker,rate,*cancel,true,false,owner);
                     return plugin;
                 });
+            if(preload && device_ && request.destination==PluginDestination::Effect){
+                // Start the independent pattern effect alongside the primary
+                // isolated load. Only the primary controls insertion success.
+                try{
+                    const auto worker=pluginWorkerExecutable();
+                    auto task=std::async(std::launch::async,[path=request.path,worker,rate,cancel=pluginImportCancel_]{
+                        std::vector<PreparedProjectPlugin> slots;
+                        auto &slot=slots.emplace_back();
+                        slot.path=path;
+                        slot.load(worker,rate,*cancel,true,false);
+                        return slots;
+                    });
+                    effectImport_.emplace(EffectImport{{},worker,rate,pluginImportCancel_,std::move(task)});
+                }catch(const std::exception &){/* The normal PAT warmup can still prepare it. */}
+            }
         } catch (const std::exception &error) {
             pluginImports_.pop_front();
             status_ = error.what();
@@ -421,12 +464,16 @@ void AppShell::pollPluginImports() {
                 const auto bridge = device_ ? device_->pluginBridgeFrames() : 512u;
                 initial = standby->takePlayback(pluginWorkerExecutable(),rate,bridge);
             }
-            auto id = insertScannedPlugin(request);
+            std::string effectState;
+            if(request.destination==PluginDestination::Effect && initial.inputOrigin)
+                effectState=std::move(*initial.inputOrigin);
+            auto id = insertScannedPlugin(request,std::move(effectState));
             if (!id.empty()) {
                 pendingPluginEditorId_ = id;
                 initial.id = std::move(id);
                 if (device_ && !playing_ && (addedAudioPending_ || request.destination == PluginDestination::Replacement)) {
                     addedAudioPending_ = true;
+                    if(effectImport_)effectImport_->id=initial.id;
                     addedAudioPlugin_ = std::move(initial);
                 }
                 else pollPluginEditor(std::move(initial));
@@ -447,7 +494,7 @@ IInstrument *AppShell::patternPluginEditor(const std::string &id) {
 }
 
 bool AppShell::canSharePatternSource(std::size_t i,const Channel &source) {
-    return i<32 && preparedDocument_ && !inputSession_ && !midiInput_ && !pluginFailure_ &&
+    return i<32 && preparedDocument_ && !inputSession_ && !midiMonitoring() && !pluginFailure_ &&
         (!device_ || !device_->running()) && (!auditionDevice_ || !auditionDevice_->running()) &&
         engine_.sourceMatches(i,source) && !hasPluginInputHistory(source) &&
         engine_.canExchangeStoppedSource(auditionEngine_,i);
@@ -623,6 +670,8 @@ void AppShell::pollOpeningPluginEditors() {
         if (current && current == it->second) {
             const auto reply = current->pollEditorOpen();
             if (reply == PluginEditorOpenResult::Pending) { ++it; continue; }
+            if(channel==document_.channels.end() && reply==PluginEditorOpenResult::Opened)
+                pendingPatternSync_.insert(current);
             if (reply == PluginEditorOpenResult::Failed) {
                 status_ = editorOpenFailure(current, language_);
                 if (channel != document_.channels.end() && pluginEditorIssueChannel_ == id) pluginEditorIssue_ = status_;
@@ -693,7 +742,7 @@ void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
         auto *patternEditor=isInstrument && auditioning_?patternPluginEditor(id):nullptr;
         if(patternEditor){
             if(!usingProjectSource(index))patternPluginEditors_[id]=patternEditor;
-        }else if(isInstrument && midiInput_ && auditioning_ && !rollPreview_ &&
+        }else if(isInstrument && midiMonitoring() && auditioning_ && !rollPreview_ &&
                  !playing_ && !paused_ && !enginePreviewing_ && auditionChannel_==id){
             // Move the idle MIDI route to the editor's real instrument. The
             // separate keyboard audition graph cannot hear native GUI notes.
@@ -717,7 +766,10 @@ void AppShell::pollPluginEditor(InitialGraphPlugin initial) {
                   !(patternEditor?plugin->showEditor():openPluginEditor(plugin,quiesceEditor))))
             throw std::runtime_error(editorOpenFailure(plugin, language_));
         // A native preset/wavetable edit need not produce parameter events.
-        if (!patternEditor) pendingPatternSync_.insert(plugin);
+        // Effects still opening have no new edits to read. Leave any older
+        // dirty token intact and watch the new editor once it acknowledges.
+        if (!patternEditor && (isInstrument || reply!=PluginEditorOpenResult::Pending))
+            pendingPatternSync_.insert(plugin);
     } catch (const std::exception &e) {
         if(enginePreviewing_ && device_ && !device_->running())enginePreviewing_=false;
         status_ = L(e.what());
@@ -1617,7 +1669,7 @@ void AppShell::pluginPanel(Form &f) {
             capturePluginAutomation(channelIndex_, PluginEditKind::Value, parameter.id, value);
             try {
                 if(deferredOscillatorChoice(channel,parameter,value) && !playing_ && !auditioning_ &&
-                   !paused_ && !busy && !keyboardId_ && !midiInput_ && !inputSession_ && !latencyProbe_ &&
+                   !paused_ && !busy && !keyboardId_ && !midiMonitoring() && !inputSession_ && !latencyProbe_ &&
                    !remoteEditorVisible(*plugin) && openingPluginEditors_.empty() &&
                    !hasPluginInputHistory(channel) && !engine_.hasPreparedProgramSource(channelIndex_)){
                     const bool resume=device_ && device_->running();

@@ -13,6 +13,7 @@
 #include "app/WindowTextInput.h"
 #include "app/PluginRestartWake.h"
 #include "app/PluginPitchProbe.h"
+#include "core/PluginFormat.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/PluginWorker.h"
@@ -551,7 +552,19 @@ int runApp(int argc, char **argv) {
                 const bool isolated=std::any_of(argv,argv+argc,[](const char *arg){return std::strcmp(arg,"--isolated")==0;});
                 report["hostingMode"]=isolated?"isolated worker":"in-process probe";
                 report["latencyIncludesBridge"]=isolated;
-                auto create=[&]()->std::unique_ptr<cw::IInstrument>{return isolated?cw::makeRemotePlugin(cw::currentExecutable(),cw::pathFromUtf8(argv[2]),48000,0):cw::makePlugin(cw::pathFromUtf8(argv[2]),48000,0,{});};
+                const auto path=cw::pathFromUtf8(argv[2]);
+                auto create=[&](const std::string &initial=std::string{}){
+                    auto source=isolated?cw::makeRemotePlugin(cw::currentExecutable(),path,48000,0,initial)
+                                        :cw::makePlugin(path,48000,0,initial);
+                    // Match the playback graph. CLAP can publish a port or
+                    // latency change on activation, before rendering starts.
+                    if(cw::pluginFileKind(path)=="clap" && source->processingSuspendedForRestart()){
+                        report["startupRefresh"]=true;
+                        if(!source->refreshStoppedMetadata(false))
+                            throw std::runtime_error("CLAP probe could not stabilize audio ports or latency");
+                    }
+                    return source;
+                };
                 auto plugin=create();
                 report["pitchCapabilities"]={{"livePitch",plugin->supportsLivePitch()},
                     {"pressure",plugin->supportsPressure()},{"brightness",plugin->supportsBrightness()},
@@ -601,7 +614,8 @@ int runApp(int argc, char **argv) {
                 for(int block=0;block<128;++block){
                     if(sineInput){for(int frame=0;frame<256;++frame){const float value=float(.1*std::sin(2*3.141592653589793*440*(block*256+frame)/48000.));inputAudio[frame*2]=inputAudio[frame*2+1]=value;}plugin->setAudioInput(inputAudio.data());}
                     plugin->setEventProjectFrame(block*256);plugin->render(audio.data(),256);
-                    if(plugin->takeProcessingError() || plugin->takeRestartRequest())throw std::runtime_error("Plugin processing failed or requested reconfiguration during probe");
+                    if(plugin->takeProcessingError())throw std::runtime_error("Plugin processing failed during probe at block "+std::to_string(block));
+                    if(plugin->takeRestartRequest())throw std::runtime_error("Plugin requested reconfiguration during probe at block "+std::to_string(block));
                     referenceAudio.insert(referenceAudio.end(),audio.begin(),audio.end());
                     for(float value:audio){if(!std::isfinite(value))throw std::runtime_error("Nonfinite plugin audio");peak=std::max(peak,std::abs(double(value)));}
                     for(std::size_t bus=0;bus<busPeaks.size();++bus){if(!plugin->copyOutputBus(bus,busAudio.data(),256))throw std::runtime_error("Output bus unavailable");for(float value:busAudio){if(!std::isfinite(value))throw std::runtime_error("Nonfinite bus audio");busPeaks[bus]=std::max(busPeaks[bus],std::abs(double(value)));}}
@@ -610,9 +624,7 @@ int runApp(int argc, char **argv) {
                 report["peak"]=peak;report["busPeaks"]=busPeaks;report["audible"]=peak>1e-8;
                 report["stateRestoreMode"]=projectSnapshot ? "project native state plus parameter snapshot" : "native state only";
                 report["stateRestoreLifecycle"]=projectSnapshot?"factory initial state before publication":"existing instance state load";
-                auto restored=projectSnapshot
-                    ? (isolated?cw::makeRemotePlugin(cw::currentExecutable(),cw::pathFromUtf8(argv[2]),48000,0,projectState):cw::makePlugin(cw::pathFromUtf8(argv[2]),48000,0,projectState))
-                    : create();
+                auto restored=create(projectState);
                 if(!projectSnapshot)restored->loadState(state);
                 report["restoredInputBusCount"]=restored->inputBusCount();
                 const auto restoredParameters=restored->parameters();

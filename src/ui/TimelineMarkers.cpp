@@ -46,7 +46,7 @@ void copyCurrentTuning(Marker &marker, const Document &document, bool useCurrent
         marker.appearance=local?pattern->appearance.get():document.appearance.get();
     marker.scaleGrid->allowMarkerSnap = false;
     if (!useCurrentRoot && !marker.scaleGrid->scale.keyboardMapping)
-        marker.scaleGrid->scale.rootCents = TuningScale{}.rootCents;
+        marker.scaleGrid->scale.rootCents = (12 - 69) * 100.; // C0 relative to A4
     syncMarkerRoot(marker);
 }
 
@@ -391,7 +391,7 @@ void AppShell::markerEditorPanel() {
             const double oldOffset = marker.scaleRootOffsetCents;
             form.pushDisabled(!custom && bool(marker.scaleGrid->scale.keyboardMapping));
             const bool rootChanged = form.combo(L("Starting note"), marker.scaleRoot, pitchClassChoices());
-            const bool octaveChanged = form.integer(L("Starting octave"),marker.scaleRootOctave,-1,10,4);
+            const bool octaveChanged = form.integer(L("Starting octave"),marker.scaleRootOctave,0,10,0);
             const bool offsetChanged = form.number(L("Root offset (cents)"), marker.scaleRootOffsetCents,
                 -100, 100, .1, "%+.4f", "cent", 0);
             form.popDisabled();
@@ -547,7 +547,7 @@ void AppShell::markerEditorPanel() {
         if(scaleMarker) {
             int keyboard=int(marker.keyboardMode);
             const bool picked=form.combo(L("Microtonal keyboard"),keyboard,
-                                         {L("Automatic"),L("Off"),L("Custom")},0);
+                                         {L("Automatic"),L("Off"),L("Custom"),L("All white keys (degrees)")},0);
             if(picked)marker.keyboardMode=MarkerKeyboardMode(keyboard);
             if(marker.keyboardMode==MarkerKeyboardMode::Custom) {
                 if(!marker.keyboardLayout) {

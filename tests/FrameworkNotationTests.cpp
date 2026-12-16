@@ -1121,6 +1121,12 @@ int main() try {
     {
         auto keyed=wartDocument;
         auto &marker=keyed.markers.front();
+        marker.keyboardMode=MarkerKeyboardMode::WhiteDegrees;
+        require(parseProjectData(projectData(keyed,true)).markers==keyed.markers,
+                "Numbered white keyboard marker was not saved");
+        KeyboardLayout numbered{.tuning=true,.pattern=KeyPattern::WhiteDegrees};
+        require(parseKeyboardLayoutData(keyboardLayoutData(numbered))==numbered,
+                "Numbered white keyboard layout did not round trip");
         marker.keyboardMode=MarkerKeyboardMode::Custom;
         marker.keyboardLayout=fifthLayout;
         auto data=projectData(keyed,true);

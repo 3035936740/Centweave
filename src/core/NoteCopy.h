@@ -1,16 +1,17 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
-#include "core/PitchLinks.h"
+#include "core/AdaptiveJI.h"
 #include <algorithm>
 #include <unordered_map>
 
 namespace cw {
 inline bool hasNoteReferences(const Note &note) {
-    return note.slide.has_value() || !note.diagramParent.empty() || !note.pitchLinks.empty() || note.pitchLinkAnchor;
+    return note.adaptive || note.slide.has_value() || !note.diagramParent.empty() || !note.pitchLinks.empty() || note.pitchLinkAnchor;
 }
 
 // Only edges inside the copied group survive. A slide without its target remains editable.
 inline void remapCopiedNote(Note &note, const auto &lookup) {
+    if (note.adaptive) remapAdaptive(note,lookup);
     if (!note.pitchLinks.empty()) remapPitchLinks(note,lookup);
     if (note.slide) note.slide->target=lookup(note.slide->target);
     if (!note.diagramParent.empty()) {

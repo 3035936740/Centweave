@@ -61,6 +61,26 @@ int main(int argc,char **argv){try{
         replay.advanceTo(at/2);replay.advanceTo(at,{},inclusive);reference(ref,at,inclusive);
         check(replay.position()==at,"Replay lost the requested sample position");const auto actual=render(replay.instrument(),2048),expected=render(ref,2048);if(at==128){double energy=0;for(auto sample:expected)energy+=double(sample)*sample;check(energy>1e-10,"Held-note reference unexpectedly silent");}equal(actual,expected);++cases;
     }
+    // File export starts from a prepared synth. Live play and score preview
+    // also seek to zero, sometimes after a different note was sounding.
+    for(unsigned rate:{44100u,48000u,96000u,192000u})for(auto send:{Sf2ToneSettings::reverb,Sf2ToneSettings::chorus}){
+        Sf2ToneSettings tone;
+        tone.values[send]=75;
+        const auto piano=pathFromUtf8(argv[2]);
+        Sf2Instrument fresh(piano,rate,0,0,tone),restarted(piano,rate,0,0,tone);
+        const auto play=[rate](Sf2Instrument &s){
+            check(s.noteOn(1,326.72,.8),"Wet SF2 note failed");
+            return render(s,rate/2+13);
+        };
+        fresh.silence();
+        const auto expected=play(fresh);
+        check(std::ranges::any_of(expected,[](float x){return std::abs(x)>1.e-4;}),"Wet SF2 was silent");
+        restarted.silence();
+        restarted.silence();
+        equal(play(restarted),expected);
+        restarted.silence();
+        equal(play(restarted),expected);
+    }
     const auto file=pathFromUtf8(argv[1]);auto p=score();
     for(int font=1;font<3;++font)for(unsigned rate:{44100u,48000u,96000u}){
         const auto asset=pathFromUtf8(argv[font]);

@@ -51,7 +51,7 @@ enum class WasapiEndpointProbeEvent { UnrelatedRemoval, Active, Disabled, Unplug
 class MiniaudioBackend {
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    void startPlayback(bool clickOnly);
+    void startPlayback(bool clickOnly,bool transport=false);
 
   public:
     explicit MiniaudioBackend(AudioEngine &, const AudioDeviceSettings & = {},const std::optional<AudioInputSettings> & = {});
@@ -61,6 +61,7 @@ class MiniaudioBackend {
     std::string name() const;
     ~MiniaudioBackend();
     void start();
+    void startTransport(); // Playback only. Recording and live input use start().
     void setPlaybackLeadIn(std::uint32_t frames) noexcept; // Set while playback is held.
     std::uint32_t playbackLeadIn() const noexcept;
     void holdPlayback(bool held) noexcept; // Keep the device running without advancing the engine.

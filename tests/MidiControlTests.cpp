@@ -19,7 +19,8 @@ template<class F>void rejects(F &&fn){bool rejected=false;try{fn();}catch(const 
 // Preparation must retain the source MIDI channel even for a trimmed prefix.
 class ChannelStateProbe final:public IInstrument {
 public:
-    unsigned prepared=0;
+    unsigned prepared=0,entered=0,exited=0;
+    void setMidiControlPreparation(bool enabled) override {if(enabled)++entered;else ++exited;}
     bool noteOn(std::uint64_t,double,double) override{return true;}
     void noteOff(std::uint64_t) override{}
     void releaseAllNotes(std::uint64_t) override{}
@@ -38,7 +39,13 @@ void prefixSourceChannel(){
     for(unsigned source:{2u,11u})document.patterns[0].midiControls.push_back({newId(),Beat(0),document.channels[0].id,source,7,source+40,false});
     auto plan=compilePlayback(document,48000);std::vector<std::unique_ptr<IInstrument>> instruments;
     auto probe=std::make_unique<ChannelStateProbe>();auto *observed=probe.get();instruments.push_back(std::move(probe));
+    auto idle=std::make_unique<ChannelStateProbe>();auto *unrelated=idle.get();instruments.push_back(std::move(idle));
+    RenderPlan plain;
+    prepareMidiPlayback(plain,instruments);
+    check(!observed->entered && !unrelated->entered,"Empty plan refreshed an idle plugin's MIDI map");
     prepareMidiPlayback(plan,instruments);
+    check(observed->entered==1 && observed->exited==1 && !unrelated->entered && !unrelated->exited,
+          "MIDI preparation reached an unrelated receiver or failed to leave preparation");
     check(plan.midiInitial.size()==2 && observed->prepared==((1u<<2)|(1u<<11)),"Prefix state prepared on the wrong source MIDI channel");
     for(const auto &initial:plan.midiInitial)check(initial.state.size()==1 && initial.state[0]==initial.midiChannel,"Prefix snapshot lost its source channel");
 }

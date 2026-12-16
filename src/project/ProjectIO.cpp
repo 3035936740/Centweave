@@ -8,6 +8,7 @@
 #include "core/ScaleAppearance.h"
 #include "core/TuningRatio.h"
 #include "core/PitchLinks.h"
+#include "core/AdaptiveJI.h"
 #include "project/InstrumentKeyLabelIO.h"
 #include "core/KeyboardRows.h"
 #include "core/PatternEdit.h"
@@ -250,6 +251,94 @@ static json beatJson(Beat b) {
 static Beat readBeat(const json &j) {
     return Beat(std::stoll(j.at("n").get<std::string>()), std::stoll(j.at("d").get<std::string>()));
 }
+// AJI snapshots are interned per pattern. A long selection normally shares
+// one recipe, including the exact recent intervals used at analysis time.
+static json pitchJson(const Pitch &value) {
+    json pitch = {
+        {"binding", value.binding == PitchBinding::AbsoluteHz ? "absolute" : "relative"},
+        {"value", value.value}};
+    if (value.exactRatio)
+        pitch["ratio"] = {{"n", value.exactRatio->numerator},
+                          {"d", value.exactRatio->denominator}};
+    return pitch;
+}
+static Pitch readPitch(const json &z) {
+    auto binding = z.at("binding").get<std::string>();
+    if (binding != "absolute" && binding != "relative")
+        throw std::runtime_error("Unknown pitch binding");
+    Pitch pitch{binding == "absolute" ? PitchBinding::AbsoluteHz
+                                      : PitchBinding::RelativeToReference,
+                z.at("value"),
+                {}};
+    if (z.contains("ratio"))
+        pitch.exactRatio = Ratio{z["ratio"].at("n"), z["ratio"].at("d")};
+    return pitch;
+}
+using AdaptiveRecipes=std::vector<std::shared_ptr<const std::string>>;
+static json adaptiveJson(const AdaptiveTuning &data) {
+    const auto factors=[](const PitchLinkInterval &r) {
+        auto a=json::array();
+        for(auto f:r.factors)a.push_back(std::to_string(f.numerator)+"/"+std::to_string(f.denominator));
+        return a;
+    };
+    json j={{"enabled",data.enabled},{"locked",data.locked},{"reference",data.manualReference},
+            {"ignored",data.ignored},{"offsets",json::array()},{"relations",json::array()}};
+    if(data.originalPitch)j["originalPitch"]=pitchJson(*data.originalPitch);
+    for(const auto &k:data.offsets)
+        j["offsets"].push_back({{"at",beatJson(k.at)},{"cents",k.cents},{"step",k.stepToNext}});
+    for(const auto &r:data.relations) {
+        json v={{"at",beatJson(r.at)},{"source",r.source},{"ratio",factors(r.interval)},{"sources",r.sources},
+                {"anchor",r.anchor},{"common",r.common},{"unresolved",r.unresolved},{"compensated",r.compensated}};
+        if(!r.comma.factors.empty())v["comma"]=factors(r.comma);
+        if(!r.accumulated.factors.empty())v["accumulated"]=factors(r.accumulated);
+        j["relations"].push_back(std::move(v));
+    }
+    return j;
+}
+static AdaptiveLayer readAdaptive(const json &j,const AdaptiveRecipes &recipes) {
+    const auto array=[](const json &a)->const json &{
+        if(!a.is_array() || a.size()>4096)throw std::runtime_error("Invalid adaptive tuning array");
+        return a;
+    };
+    const auto factors=[&](const json &a) {
+        PitchLinkInterval ratio;
+        for(const auto &v:array(a)) {
+            const auto r=parseTuningRatio(v.get<std::string>());
+            if(!r)throw std::runtime_error("Invalid adaptive ratio");
+            ratio.factors.push_back(*r);
+        }
+        return ratio;
+    };
+    auto result=std::make_shared<AdaptiveTuning>();
+    if(j.contains("originalPitch"))result->originalPitch=readPitch(j.at("originalPitch"));
+    result->enabled=j.at("enabled").get<bool>();
+    result->locked=j.at("locked").get<bool>();
+    result->manualReference=j.at("reference").get<bool>();
+    if(const auto it=j.find("recipe");it!=j.end()) {
+        if(!it->is_number_unsigned() || *it>=recipes.size())throw std::runtime_error("Invalid adaptive settings index");
+        result->recipe=recipes.at(it->get<std::size_t>());
+    }
+    result->ignored=array(j.at("ignored")).get<std::vector<std::string>>();
+    for(const auto &v:array(j.at("offsets")))
+        result->offsets.push_back({readBeat(v.at("at")),v.at("cents").get<double>(),v.at("step").get<bool>()});
+    for(const auto &v:array(j.at("relations"))) {
+        AdaptiveRelation r;
+        r.at=readBeat(v.at("at"));
+        r.source=v.at("source").get<std::string>();
+        r.interval=factors(v.at("ratio"));
+        if(!v.at("sources").is_number_unsigned() || v.at("sources")>8191)
+            throw std::runtime_error("Invalid adaptive tuning source");
+        r.sources=v.at("sources").get<unsigned>();
+        r.anchor=v.at("anchor").get<bool>();
+        r.common=v.at("common").get<bool>();
+        r.unresolved=v.at("unresolved").get<bool>();
+        r.compensated=v.at("compensated").get<bool>();
+        if(v.contains("comma"))r.comma=factors(v.at("comma"));
+        if(v.contains("accumulated"))r.accumulated=factors(v.at("accumulated"));
+        result->relations.push_back(std::move(r));
+    }
+    return {std::move(result)};
+}
 static json scaleJson(const TuningScale &scale) {
     json result = {{"mode", scale.mode}, {"name", scale.name}, {"intervals", scale.intervals},
                    {"rootCents", scale.rootCents}};
@@ -382,7 +471,9 @@ static constexpr int extensionSettingsProjectVersion=90;
 static constexpr int pitchLinkProjectVersion=91;
 static constexpr int pitchLinkEndpointsProjectVersion=92;
 static constexpr int scaleSettingsProjectVersion=93;
-static constexpr int newestProjectVersion=scaleSettingsProjectVersion;
+static constexpr int adaptiveProjectVersion=94;
+static constexpr int adaptiveBaseVersion=95;
+static constexpr int newestProjectVersion=adaptiveBaseVersion;
 static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
                               const std::optional<ScaleBuildSource> &source) {
     if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
@@ -410,6 +501,12 @@ static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    bool adaptive=false;
+    for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.adaptive) {
+        if(n.adaptive->originalPitch)return adaptiveBaseVersion;
+        adaptive=true;
+    }
+    if(adaptive)return adaptiveProjectVersion;
     // Older readers would silently replace custom equal divisions with EDO.
     if(requiresScaleSettingsVersion(d))return scaleSettingsProjectVersion;
     for(const auto &pattern:d.patterns)
@@ -736,6 +833,8 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
         }
     }
     for (auto &p : d.patterns) {
+        validateAdaptive(p,d.referenceHz);
+        std::map<std::string_view,std::size_t> recipes;
         json jp = {{"id", p.id}, {"name", p.name}, {"notes", json::array()}};
         if (p.arrangementOnly) jp["arrangementOnly"] = true;
         if(p.clipColor)jp["clipColor"]=*p.clipColor;
@@ -786,12 +885,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                 jp["midiControls"].push_back(std::move(event));}
         }
         for (auto &n : p.notes) {
-            json pitch = {
-                {"binding", n.pitch.binding == PitchBinding::AbsoluteHz ? "absolute" : "relative"},
-                {"value", n.pitch.value}};
-            if (n.pitch.exactRatio)
-                pitch["ratio"] = {{"n", n.pitch.exactRatio->numerator},
-                                  {"d", n.pitch.exactRatio->denominator}};
+            const auto pitch=pitchJson(n.pitch);
             jp["notes"].push_back({{"id", n.id},
                                    {"start", beatJson(n.start)},
                                    {"duration", beatJson(n.duration)},
@@ -804,6 +898,15 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             if(n.pan != 0.)jp["notes"].back()["pan"]=n.pan;
             if(n.muted)jp["notes"].back()["muted"]=true;
             if (n.slide) jp["notes"].back()["slide"]={{"target",n.slide->target},{"shape",unsigned(n.slide->shape)}};
+            if(n.adaptive) {
+                auto data=adaptiveJson(*n.adaptive.data);
+                if(const auto &recipe=n.adaptive->recipe) {
+                    const auto [it,added]=recipes.emplace(*recipe,recipes.size());
+                    if(added)jp["adaptiveSettings"].push_back(json::parse(*recipe));
+                    data["recipe"]=it->second;
+                }
+                jp["notes"].back()["adaptiveJI"]=std::move(data);
+            }
             if(n.pitchLinkAnchor)jp["notes"].back()["pitchLinkAnchor"]=true;
             if(!n.pitchLinks.empty()) {
                 auto &links=jp["notes"].back()["pitchLinks"]=json::array();
@@ -1207,6 +1310,16 @@ static Document parseProjectDataImpl(json j,const Document *before) {
     }
     std::size_t remainingSysEx=maxProjectSysExBytes;
     for (auto &x : j.at("patterns")) {
+        AdaptiveRecipes recipes;
+        if(const auto saved=x.find("adaptiveSettings");saved!=x.end()) {
+            if(version<adaptiveProjectVersion || !saved->is_array() || saved->size()>x.at("notes").size())
+                throw std::runtime_error("Invalid adaptive tuning settings");
+            for(const auto &entry:*saved) {
+                auto recipe=std::make_shared<const std::string>(entry.dump());
+                readLinkRecipe(*recipe);
+                recipes.push_back(std::move(recipe));
+            }
+        }
         Pattern p;
         p.id = x.at("id");
         p.name = x.at("name");
@@ -1311,19 +1424,16 @@ static Document parseProjectDataImpl(json j,const Document *before) {
                 if(c.contains("order")){if(!c["order"].is_number_integer())throw std::runtime_error("Invalid MIDI event order");auto &event=p.midiControls.back();event.order=c.at("order");if(event.order){if(version<33)throw std::runtime_error("MIDI capture order requires project format 33");event.orderAt=readBeat(c.at("orderAt"));}}}
         }
         for (auto &y : x.at("notes")) {
-            auto &z = y.at("pitch");
-            auto binding = z.at("binding").get<std::string>();
-            if (binding != "absolute" && binding != "relative")
-                throw std::runtime_error("Unknown pitch binding");
-            Pitch pitch{binding == "absolute" ? PitchBinding::AbsoluteHz
-                                              : PitchBinding::RelativeToReference,
-                        z.at("value"),
-                        {}};
-            if (z.contains("ratio"))
-                pitch.exactRatio = Ratio{z["ratio"].at("n"), z["ratio"].at("d")};
+            const auto pitch=readPitch(y.at("pitch"));
             p.notes.push_back({y.at("id"), readBeat(y.at("start")), readBeat(y.at("duration")),
                                pitch, y.at("velocity"), y.at("channelId"),
                                y.value("glideCents", 0.), y.value("glideBeats", 1.)});
+            if(y.contains("adaptiveJI")) {
+                if(version<adaptiveProjectVersion)throw std::runtime_error("Adaptive JI requires project format 94");
+                if(version<adaptiveBaseVersion && y.at("adaptiveJI").contains("originalPitch"))
+                    throw std::runtime_error("Restorable base pitch requires project format 95");
+                p.notes.back().adaptive=readAdaptive(y.at("adaptiveJI"),recipes);
+            }
             if(y.contains("pitchLinks") || y.contains("pitchLinkAnchor")) {
                 if(version<pitchLinkProjectVersion)throw std::runtime_error("Pitch links require project format 91");
                 auto &note=p.notes.back();
@@ -1446,9 +1556,13 @@ static Document parseProjectDataImpl(json j,const Document *before) {
         }
         if(before) {
             const auto prior=std::ranges::find(before->patterns,p.id,&Pattern::id);
-            if(prior!=before->patterns.end())reconcilePitchLinks(p,*prior,d.referenceHz);
+            if(prior!=before->patterns.end()) {
+                reconcilePitchLinks(p,*prior,d.referenceHz);
+                reconcileAdaptive(p,*prior,d.referenceHz);
+            }
         }
         validatePitchLinks(p,d.referenceHz);
+        validateAdaptive(p,d.referenceHz);
         d.patterns.push_back(std::move(p));
     }
     for (auto &x : j.at("clips"))
@@ -1524,7 +1638,7 @@ static Document parseProjectDataImpl(json j,const Document *before) {
                 throw std::runtime_error("Invalid marker keyboard settings.");
             const auto mode=x.value("keyboardMode",0);
             const auto notation=x.value("keyboardNotation",int(PitchNotation::Automatic));
-            if(mode<0 || mode>int(MarkerKeyboardMode::Custom) || notation<0 || notation>int(PitchNotation::Degree))
+            if(mode<0 || mode>int(MarkerKeyboardMode::WhiteDegrees) || notation<0 || notation>int(PitchNotation::Degree))
                 throw std::runtime_error("Invalid marker keyboard settings.");
             m.keyboardMode=MarkerKeyboardMode(mode);
             m.keyboardNotation=PitchNotation(notation);

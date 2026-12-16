@@ -28,7 +28,7 @@ struct LivePluginProgramInput::Impl {
         bool restorePerformancePedals=false;
         std::atomic<std::uint64_t> preparationDelay{UINT64_MAX};
     };
-    struct Control {bool program;unsigned channel,number,value,slot;std::uint64_t frame,key;bool parameter=false;double normalized=0;std::uint64_t inputOrder=0;};
+    struct Control {bool program;unsigned channel,number,value,slot;std::uint64_t frame,key;bool parameter=false;double normalized=0;std::uint64_t inputOrder=0;bool origin=false;};
     // A nonzero ID without a receiver belongs to a rejected, unstarted key
     // until its final release. Keep it out of the editable project source.
     struct Claim {std::uint64_t id=0;unsigned slot=capacity;};
@@ -41,6 +41,10 @@ struct LivePluginProgramInput::Impl {
     std::unique_ptr<IInstrument> seed;
     std::array<Slot,capacity> slots;
     std::array<unsigned,16> current{},admitted{}; // Pending input destination and last admitted receiver, respectively.
+    // Live isolated MIDI reserves a route, not a running plugin, for every
+    // as-yet unused logical source. Only the processing owner changes this mask.
+    std::uint16_t deferredOrigins=0;
+    bool request(unsigned channel,std::optional<unsigned> program,std::uint64_t frame,std::uint64_t inputOrder)noexcept;
     std::array<Claim,256> claims{};
     std::array<bool,16> damper{},sostenuto{};
     std::array<double,16> masterPitch{};
@@ -52,18 +56,18 @@ struct LivePluginProgramInput::Impl {
     std::uint64_t serial=1,frame=0;std::atomic<bool> closed{false};
     bool receivedInput=true; // Processing owner while the device is running.
     unsigned preparingProgram=capacity;std::size_t preparingHistoryIndex=SIZE_MAX; // Control owner.
-    Impl(Epoch::Config c,std::unique_ptr<IInstrument> source,std::optional<std::uint32_t> fixedLatency):config(std::move(c)){
+    Impl(Epoch::Config c,IInstrument *source,std::optional<std::uint32_t> fixedLatency):config(std::move(c)){
         if(!source)throw std::invalid_argument("Missing input budget source");controls=source->midiCCCapabilities();const auto available=source->midiProgramCapabilities();programs=std::any_of(available.counts.begin(),available.counts.end(),[](auto count){return count!=0;});
         // A zero mask with live pitch denotes automatic member allocation.
         // Such an output cannot carry independent logical source CC on the
-        // same physical zone. Prepare private origins before audio attaches.
+        // same physical zone. Reserve a separate route for each logical source.
         sourceScoped=!source->midiNoteChannelMask() && source->supportsLivePitch();
         for(const auto &p:source->parameterSnapshot())if(p.id!=UINT32_MAX && parameterCount<parameterIds.size() && source->supportsParameterAutomation(p.id))parameterIds[parameterCount++]=p.id;
         std::sort(parameterIds.begin(),parameterIds.begin()+parameterCount);
         for(auto &p:pedalParameters)p.fill(UINT32_MAX);
         if(auto mapping=source->midiParameterMap()){mapped=true;for(unsigned ch=0;ch<16;++ch){pedalParameters[ch]={(*mapping)[ch][64].id,(*mapping)[ch][66].id};for(unsigned cc=0;cc<128;++cc)mappedParameterIds[ch][cc]=(*mapping)[ch][cc].id;}}
         bank=std::make_unique<PluginProgramVoices>(*source,fixedLatency);
-        seed=std::move(source);current.fill(capacity);admitted.fill(capacity);history.reserve(4096);inputOrders.reserve(4096);
+        current.fill(capacity);admitted.fill(capacity);history.reserve(4096);inputOrders.reserve(4096);
     }
     void control()const{if(std::this_thread::get_id()!=owner)throw std::logic_error("Live Program input requires its control owner");}
     void fail(const char *text){reason=text;error.store(true,std::memory_order_release);}
@@ -81,7 +85,13 @@ struct LivePluginProgramInput::Impl {
     Claim *claim(std::uint64_t id)noexcept{auto it=std::find_if(claims.begin(),claims.end(),[&](const auto &c){return c.id==id;});return it==claims.end()?nullptr:&*it;}
     void clear(unsigned index)noexcept{for(auto &c:claims)if(c.id && c.slot==index)c={};for(auto &c:current)if(c==index)c=capacity;for(auto &c:admitted)if(c==index)c=capacity;slots[index].audio=nullptr;slots[index].state.store(Returned,std::memory_order_release);}
 };
-LivePluginProgramInput::LivePluginProgramInput(Epoch::Config config,std::unique_ptr<IInstrument> source,std::optional<std::uint32_t> fixedLatency):impl_(std::make_unique<Impl>(std::move(config),std::move(source),fixedLatency)){}
+LivePluginProgramInput::LivePluginProgramInput(Epoch::Config config,std::unique_ptr<IInstrument> source,
+                                                 std::optional<std::uint32_t> fixedLatency)
+    :impl_(std::make_unique<Impl>(std::move(config),source.get(),fixedLatency)){
+    impl_->seed=std::move(source);
+}
+LivePluginProgramInput::LivePluginProgramInput(Epoch::Config config,IInstrument &prototype,std::uint32_t fixedLatency)
+    :impl_(std::make_unique<Impl>(std::move(config),&prototype,fixedLatency)){}
 LivePluginProgramInput::~LivePluginProgramInput(){if(std::this_thread::get_id()!=impl_->owner)std::terminate();}
 bool LivePluginProgramInput::supportsPrograms()const noexcept{return impl_->programs;}
 bool LivePluginProgramInput::supportsController(unsigned channel,unsigned cc)const noexcept{return impl_->controls.supports(channel,cc);}
@@ -101,15 +111,30 @@ void continuationGates(std::array<bool,16> &damper,std::array<bool,16> &sostenut
     }
 }
 }
-void LivePluginProgramInput::prime(const PluginInputContinuation &snapshot,std::uint64_t frame){
+void LivePluginProgramInput::prime(const PluginInputContinuation &snapshot,std::uint64_t frame,
+                                   std::unique_ptr<Epoch::Preload> preload){
     auto &s=*impl_;s.control();if(s.serial!=1 || s.closed)throw std::logic_error("Input continuation requires a new session");
     auto plans=planPluginInputContinuation(snapshot); // Validate before changing this candidate.
+    const bool streaming=!s.seed;
+    if(streaming && (s.config.worker.empty() || s.config.offline || !snapshot.pristine()))
+        throw std::logic_error("Automatic input requires a fresh isolated receiver");
     s.receivedInput=!snapshot.pristine();
     s.masterPitch=snapshot.masterPitch;s.masterPressure=snapshot.masterPressure;s.masterBrightness=snapshot.masterBrightness;
     if(snapshot.pedals)s.performancePedals=*snapshot.pedals;
+    const bool onDemand=s.sourceScoped && !s.config.worker.empty() && !s.config.offline && !s.config.projectMidiSource;
     if(s.sourceScoped){
         std::vector<PluginInputReceiverPlan> privatePlans;privatePlans.reserve(16);
-        for(const auto &plan:plans)for(unsigned ch=0;ch<16;++ch)if(plan.channels&(1u<<ch)){auto split=plan;split.channels=std::uint16_t(1u<<ch);privatePlans.push_back(std::move(split));}
+        for(const auto &plan:plans)for(unsigned ch=0;ch<16;++ch)if(plan.channels&(1u<<ch)){
+            // Keep a ready default channel. Program changes must still be
+            // validated before restoring a session, even on a silent channel.
+            if(onDemand && ch!=0 && !plan.selectedProgram){
+                s.deferredOrigins|=std::uint16_t(1u<<ch);
+                continue;
+            }
+            auto split=plan;
+            split.channels=std::uint16_t(1u<<ch);
+            privatePlans.push_back(std::move(split));
+        }
         plans=std::move(privatePlans);
     }
     if(s.config.origin!=snapshot.origin)throw std::invalid_argument("Continuation origin differs from the prepared input baseline");
@@ -127,10 +152,17 @@ void LivePluginProgramInput::prime(const PluginInputContinuation &snapshot,std::
         if(s.sourceScoped || plan.selectedProgram)config.projectMidiSource=slot.channel;
         slot.owned=std::make_unique<Epoch>(*s.bank,std::move(config),Epoch::Request{{slot.key,1},{0,slot.channel<16?slot.channel:0},{},frame});
         histories.push_back(pluginInputReceiverHistory(snapshot,plan));
-        const bool ready=plans.size()==1 && slot.channel==16 && !s.config.projectMidiSource && histories.back().empty();
-        if(!(ready?slot.owned->startPrepared(std::move(s.seed)):slot.owned->start(histories.back())))
+        const bool ready=s.seed && plans.size()==1 && (slot.channel==16 || onDemand) &&
+            !s.config.projectMidiSource && histories.back().empty();
+        if(!(ready?slot.owned->startPrepared(std::move(s.seed)):slot.owned->start(histories.back(),std::move(preload))))
             throw std::runtime_error(slot.owned->status().reason);
         for(unsigned ch=0;ch<16;++ch)if(plan.channels&(1u<<ch))s.current[ch]=unsigned(i);
+    }
+    if(streaming){
+        // The real-time path already timestamps and buffers notes during
+        // Program preparation. Use it for the first private receiver as well.
+        for(std::size_t i=0;i<plans.size();++i)s.slots[i].state.store(Impl::Published,std::memory_order_release);
+        return;
     }
     s.seed.reset();
     for(bool waiting=true;waiting;){waiting=false;
@@ -176,6 +208,30 @@ void LivePluginProgramInput::pump(){
             // Resolve the earlier Program before replaying this prefix for another.
             if(command.program && s.preparingProgram!=capacity && !s.closed.load(std::memory_order_acquire) && !s.error.load(std::memory_order_acquire))break;
             r=unsigned((r+1)%s.commands.size());
+            if(command.origin){
+                // A new logical source gets the same prefix as the baseline
+                // plan (all CC/parameter edits, no other source's Programs).
+                // Its creation is not itself a Program or a journal entry.
+                auto &slot=s.slots[command.slot];
+                if(s.closed || s.error){
+                    // No epoch has been published, and closed sessions reject
+                    // further requests. Retire the reservation without a job.
+                    slot.state.store(Impl::Free,std::memory_order_release);
+                    continue;
+                }
+                auto config=s.config;
+                config.receiverKey=command.key;
+                config.projectMidiSource=command.channel;
+                std::vector<PluginPresetControl> history;
+                history.reserve(s.history.size());
+                for(const auto &event:s.history)
+                    if(!std::holds_alternative<MidiProgramMessage>(event))history.push_back(event);
+                slot.owned=std::make_unique<Epoch>(*s.bank,std::move(config),
+                    Epoch::Request{{command.key,1},{0,command.channel},{},command.frame});
+                if(!slot.owned->start(history))s.fail(slot.owned->status().reason.c_str());
+                slot.state.store(Impl::Published,std::memory_order_release);
+                continue;
+            }
             const bool full=s.history.size()+s.rejectedDeviceControls.size()>=PluginInputContinuation::capacity;
             if(!full)s.inputOrders.push_back(command.inputOrder);
             if(full)s.fail("Live Program history capacity reached; reconnect input to recover");
@@ -232,17 +288,38 @@ LivePluginProgramInput::Status LivePluginProgramInput::status()const{
             result.delayFrames=std::max(result.delayFrames,status.delayFrames);if(preparedDelay!=UINT64_MAX){result.preparationDelayFrames=std::max(result.preparationDelayFrames,preparedDelay);if(slot.key>result.readyRequestKey){result.readyRequestKey=slot.key;result.readyFrame=slot.frame+preparedDelay;}}}}
     return result;
 }
+bool LivePluginProgramInput::Impl::request(unsigned channel,std::optional<unsigned> program,
+                                            std::uint64_t at,std::uint64_t inputOrder)noexcept{
+    if(channel>15 || (program && *program>127) || closed || error.load() || serial==UINT64_MAX)return false;
+    unsigned index=0;
+    while(index<capacity && slots[index].state.load(std::memory_order_acquire)!=Free)++index;
+    if(index==capacity){error=true;return false;}
+    auto &slot=slots[index];
+    slot.channel=channel;slot.key=++serial;slot.frame=at;slot.count=0;
+    slot.audio=nullptr;slot.cancelled=false;slot.selected=true;
+    slot.damper=damper;slot.sostenuto=sostenuto;
+    slot.initialMaster=masterPitch[channel];
+    slot.initialPressure=masterPressure[channel];
+    slot.initialBrightness=masterBrightness[channel];
+    slot.preparationDelay.store(UINT64_MAX,std::memory_order_relaxed);
+    slot.restorePerformancePedals=(performancePedals.channels&(1u<<channel))!=0;
+    if(slot.restorePerformancePedals){
+        slot.damper[channel]=performancePedals.damper[channel];
+        slot.sostenuto[channel]=performancePedals.sostenuto[channel];
+    }
+    slot.state.store(Requested,std::memory_order_release);
+    if(!push({program.has_value(),channel,program.value_or(0),0,index,at,slot.key,false,0,inputOrder,!program})){
+        slot.state.store(Free,std::memory_order_release);
+        return false;
+    }
+    deferredOrigins&=std::uint16_t(~(1u<<channel));
+    const auto previous=current[channel];
+    current[channel]=index;
+    if(previous!=capacity)slots[previous].selected=std::find(current.begin(),current.end(),previous)!=current.end();
+    return true;
+}
 bool LivePluginProgramInput::program(unsigned channel,unsigned program,std::uint64_t frame,std::uint64_t inputOrder)noexcept{
-    auto &s=*impl_;if(channel>15 || program>127 || s.closed || s.error.load() || s.serial==UINT64_MAX)return false;
-    unsigned index=0;for(;index<capacity;++index)if(s.slots[index].state.load(std::memory_order_acquire)==Impl::Free)break;
-    if(index==capacity){s.error=true;return false;}
-    auto &slot=s.slots[index];slot.channel=channel;slot.key=++s.serial;slot.frame=frame;slot.count=0;slot.audio=nullptr;slot.cancelled=false;slot.selected=true;slot.damper=s.damper;slot.sostenuto=s.sostenuto;slot.initialMaster=s.masterPitch[channel];slot.initialPressure=s.masterPressure[channel];slot.initialBrightness=s.masterBrightness[channel];slot.preparationDelay.store(UINT64_MAX,std::memory_order_relaxed);
-    slot.restorePerformancePedals=(s.performancePedals.channels&(1u<<channel))!=0;
-    if(slot.restorePerformancePedals){slot.damper[channel]=s.performancePedals.damper[channel];slot.sostenuto[channel]=s.performancePedals.sostenuto[channel];}
-    slot.state.store(Impl::Requested,std::memory_order_release);
-    if(!s.push({true,channel,program,0,index,frame,slot.key,false,0,inputOrder})){slot.state.store(Impl::Free,std::memory_order_release);return false;}
-    const auto previous=s.current[channel];s.current[channel]=index;
-    if(previous!=capacity)s.slots[previous].selected=std::find(s.current.begin(),s.current.end(),previous)!=s.current.end();return true;
+    return impl_->request(channel,program,frame,inputOrder);
 }
 bool LivePluginProgramInput::controller(unsigned channel,unsigned cc,unsigned value,std::uint64_t frame,std::uint64_t inputOrder,bool journal)noexcept{
     auto &s=*impl_;if(channel>15 || cc>127 || value>127 || s.closed)return false;
@@ -291,7 +368,9 @@ bool LivePluginProgramInput::parameter(std::uint32_t id,double value,std::uint64
     }return okay;
 }
 bool LivePluginProgramInput::noteOn(std::uint64_t id,unsigned channel,double hz,double velocity,std::uint64_t frame,bool mpeMember)noexcept{
-    auto &s=*impl_;if(!id || channel>15 || s.current[channel]==capacity || s.claim(id))return false;
+    auto &s=*impl_;if(!id || channel>15 || s.claim(id))return false;
+    if(s.current[channel]==capacity &&
+       (!(s.deferredOrigins&(1u<<channel)) || !s.request(channel,std::nullopt,frame,0)))return false;
     auto free=s.claim(0);if(!free){s.error=true;return false;}const auto index=s.current[channel];
     Input::Event event{Input::Kind::NoteOn,frame,id,hz,velocity,0,0,channel,s.masterPitch[channel]};
     event.mpeMember=mpeMember;
@@ -342,7 +421,7 @@ bool LivePluginProgramInput::owns(std::uint64_t id)const noexcept{return id && i
 bool LivePluginProgramInput::canAuditionOnOrigin()const noexcept{
     return impl_->deviceSession && !impl_->receivedInput && accepting();
 }
-bool LivePluginProgramInput::selected(unsigned channel)const noexcept{return channel<16 && impl_->current[channel]!=capacity;}
+bool LivePluginProgramInput::selected(unsigned channel)const noexcept{return channel<16 && (impl_->current[channel]!=capacity || (impl_->deferredOrigins&(1u<<channel)));}
 void LivePluginProgramInput::process(std::uint64_t frame)noexcept{
     auto &s=*impl_;s.frame=frame;std::uint64_t retired=0;
     for(unsigned i=0;i<capacity;++i){auto &slot=s.slots[i];if(slot.state.load(std::memory_order_acquire)!=Impl::Published)continue;
@@ -453,7 +532,7 @@ bool LivePluginProgramInput::rewindUnused(std::uint64_t deviceSession,const std:
        s.performancePedals.channels)return false;
     for(unsigned ch=0;ch<16;++ch){
         if(s.masterPitch[ch]!=0 || s.masterPressure[ch] || s.masterBrightness[ch] ||
-           s.current[ch]==capacity || s.current[ch]!=s.admitted[ch])return false;
+           !selected(ch) || s.current[ch]!=s.admitted[ch])return false;
     }
     // The caller discards the whole bank if any slot cannot be rewound.
     for(auto &slot:s.slots){

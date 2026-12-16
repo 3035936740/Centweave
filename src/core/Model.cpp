@@ -8,6 +8,7 @@
 #include "core/ScaleAppearance.h"
 #include "core/MarkerScales.h"
 #include "core/NoteSlides.h"
+#include "core/NotePitchCurve.h"
 #include "core/TuningRatio.h"
 #include "core/PatternEdit.h"
 #include "core/ClipSourceWindow.h"
@@ -525,15 +526,18 @@ void validate(const Document &d) {
             if (!std::isfinite(n.glideCents) || std::abs(n.glideCents) > 9600 ||
                 !std::isfinite(n.glideBeats) || n.glideBeats <= 0 || n.glideBeats > 100000)
                 throw std::invalid_argument("Invalid note glide");
-            if (n.pitch.exactRatio) {
-                auto &r = *n.pitch.exactRatio;
+            const auto checkExactRatio = [](const Pitch &pitch) {
+                if (!pitch.exactRatio) return;
+                const auto &r = *pitch.exactRatio;
                 auto positive = [](const std::string &s) {
                     return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos &&
                            s.find_first_not_of('0') != std::string::npos;
                 };
                 if (!positive(r.numerator) || !positive(r.denominator))
                     throw std::invalid_argument("Invalid exact ratio");
-            }
+            };
+            checkExactRatio(n.pitch);
+            if (n.adaptive && n.adaptive->originalPitch) checkExactRatio(*n.adaptive->originalPitch);
         }
     }
     for (auto &c : d.clips) {
@@ -890,9 +894,12 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
         const auto baseHz = head.pitch.hz(referenceHz);
         std::vector<NotePitchPoint> curve;
         std::vector<NoteExpressionPoint> volume;
-        bool hasVolume = false;
-        for (auto i = first; i != none; i = next[i])
+        bool hasVolume = false,hasTuning=false;
+        for (auto i = first; i != none; i = next[i]) {
             hasVolume |= !notes[i].volumeCurve.empty();
+            hasTuning |= adaptiveCurve(notes[i])!=nullptr;
+        }
+        std::vector<NotePitchPoint> tuning;
         bool volumeFits = hasVolume;
         const auto appendVolume = [&](double beat, double value, bool hold) {
             if (!volumeFits) return;
@@ -902,6 +909,13 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
             else volumeFits = false;
         };
         bool viable = true;
+        const auto tune=[&](double beat,double cents,bool hold) {
+            if(!hasTuning)return;
+            const NotePitchPoint point{Beat::fromDouble(std::max(0.,beat-origin)),cents,hold};
+            if(!tuning.empty() && tuning.back().at==point.at)tuning.back()=point;
+            else if(tuning.size()<4096)tuning.push_back(point);
+            else viable=false;
+        };
         const auto append = [&](double beat, double cents, bool hold) {
             if (!std::isfinite(cents) || std::abs(cents) > 25600. || beat - origin > 1000000.) {
                 viable = false;
@@ -920,12 +934,31 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
             end = target ? noteSlideStart(note, *target) : start + note.duration.value();
             const double baseOffset = 1200. * std::log2(note.pitch.hz(referenceHz) / baseHz);
             const auto centsAt = [&](double elapsed) {return baseOffset+authoredNotePitchOffset(note,elapsed,entries[i].bend);};
-            const auto holdsAt = [&](double elapsed) {
-                const auto point = std::ranges::upper_bound(note.pitchCurve, elapsed, {}, [](const auto &p) {return p.at.value();});
-                return point != note.pitchCurve.begin() && std::prev(point)->stepToNext;
-            };
-            append(start, centsAt(0.), holdsAt(0.));
             const auto length = end - start;
+            const auto appendBend = [&](double elapsed) {
+                const auto nextPoint = std::ranges::upper_bound(note.pitchCurve, elapsed, {}, [](const auto &p) {return p.at.value();});
+                const bool held = nextPoint != note.pitchCurve.begin() && std::prev(nextPoint)->stepToNext;
+                const bool gliding = note.glideCents != 0. && elapsed < note.glideBeats;
+                // Holding the bend must not freeze the independent glide.
+                append(start+elapsed, centsAt(elapsed), held && !gliding);
+                if (!gliding || !held || nextPoint == note.pitchCurve.end() ||
+                    nextPoint->cents == std::prev(nextPoint)->cents) return;
+                // A ramp followed by a bend jump needs two distinct knots.
+                // Stop the ramp one Beat::fromDouble tick before the jump.
+                const auto jump = nextPoint->at.value();
+                if (jump <= std::min(length, note.glideBeats) && jump-elapsed > .000001)
+                    append(start+jump-.000001, centsAt(jump-.000001), true);
+            };
+            appendBend(0.);
+            if(hasTuning) {
+                const auto *knots=adaptiveCurve(note);
+                tune(start,adaptiveOffset(note,0.),!knots || knots->front().stepToNext);
+                if(knots)for(const auto &p:*knots) {
+                    if(p.at.value()>=length)break;
+                    if(p.at.numerator)tune(start+p.at.value(),p.cents,p.stepToNext);
+                }
+                tune(end,adaptiveOffset(note,length),false);
+            }
             if (volumeFits) {
                 const auto &points = note.volumeCurve;
                 appendVolume(start, noteExpressionCurveAt(points,0.,entries[i].volume),
@@ -942,12 +975,12 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
                 const auto at = point.at.value();
                 if (!viable || at >= length) break;
                 if (glideKnot && note.glideBeats < at) {
-                    append(start + note.glideBeats, centsAt(note.glideBeats), holdsAt(note.glideBeats));
+                    appendBend(note.glideBeats);
                     glideKnot = false;
                 }
-                if (at > 0.) append(start + at, centsAt(at), point.stepToNext);
+                if (at > 0.) appendBend(at);
             }
-            if (glideKnot) append(start + note.glideBeats, centsAt(note.glideBeats), holdsAt(note.glideBeats));
+            if (glideKnot) appendBend(note.glideBeats);
             if (!target) {
                 append(end, centsAt(length), false);
                 continue;
@@ -962,12 +995,19 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
             for (int point = 0; point <= steps && viable; ++point) {
                 const double t = double(point) / steps;
                 const double level = point == steps ? 1. : automationShapeFraction(shape, t);
+                if(hasTuning)tune(std::lerp(end,arrival,t),
+                    std::lerp(adaptiveOffset(note,length),adaptiveOffset(*target,0.),level),stepped && point<steps);
                 append(std::lerp(end, arrival, t), std::lerp(from, to, level), stepped && point < steps);
             }
         }
         if (!viable) continue;
         head.duration = Beat::fromDouble(end - origin);
         head.pitchCurve = std::move(curve);
+        if(hasTuning) {
+            auto playback=std::make_shared<AdaptiveTuning>();
+            playback->offsets=std::move(tuning);
+            head.adaptive.data=std::move(playback);
+        }
         if (volumeFits) head.volumeCurve = std::move(volume);
         head.glideCents = 0;
         head.midiKeyRelease.reset();
@@ -1114,7 +1154,7 @@ HistoryAction noteEditAction(const Note &before, const Note &after) {
     if(before.velocity!=after.velocity)return HistoryAction::ChangeVelocity;
     if(before.muted!=after.muted)return HistoryAction::ChangeNoteMute;
     if(before.noteColor!=after.noteColor)return HistoryAction::ChangeNoteColor;
-    if(before.pan!=after.pan || before.pitchCurve!=after.pitchCurve || before.volumeCurve!=after.volumeCurve ||
+    if(before.adaptive!=after.adaptive || before.pan!=after.pan || before.pitchCurve!=after.pitchCurve || before.volumeCurve!=after.volumeCurve ||
        before.pressureCurve!=after.pressureCurve || before.brightnessCurve!=after.brightnessCurve ||
        before.glideCents!=after.glideCents || before.glideBeats!=after.glideBeats || before.slide!=after.slide)
         return HistoryAction::ChangeExpression;

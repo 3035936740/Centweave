@@ -15,9 +15,13 @@ public:
     static constexpr unsigned capacity=64;
     struct Status {unsigned preparing,active;std::uint64_t delayFrames;bool failed;std::string reason;std::uint64_t preparationDelayFrames=0,readyRequestKey=0,readyFrame=0;std::optional<PluginProgramVoices::ReceiverFailure> processingFailure;};
     LivePluginProgramInput(PluginProgramInputEpoch::Config,std::unique_ptr<IInstrument> budgetSource,std::optional<std::uint32_t> fixedLatency={});
+    // Automatic live input may copy metadata from the stopped project source.
+    // It is never stored or used as the private MIDI receiver.
+    LivePluginProgramInput(PluginProgramInputEpoch::Config,IInstrument &prototype,std::uint32_t fixedLatency);
     ~LivePluginProgramInput();
     void prime(std::uint64_t frame); // Control owner, stopped/new session; config origin is already restored.
-    void prime(const PluginInputContinuation &,std::uint64_t frame); // New session only; prepares all selected source receivers before attachment.
+    void prime(const PluginInputContinuation &,std::uint64_t frame,
+               std::unique_ptr<PluginProgramInputEpoch::Preload> preload={}); // New session only. Live origins may queue input while loading.
     void invalidateHistory(const char *reason); // Control owner; missing native edits cannot be replayed.
     void pump(); // Control owner: consumes ordered CC/Program journal, prepares and reclaims.
     PluginInputContinuation captureContinuation(); // Control owner, ingress/audio detached; allocates a value snapshot.

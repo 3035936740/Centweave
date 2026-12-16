@@ -16,6 +16,7 @@ inline void renewPatternIds(Pattern &p){
 inline void keepPatternChannel(Pattern &pattern, const std::string &channel) {
     const auto otherChannel = [&](const auto &entry) { return entry.channelId != channel; };
     std::erase_if(pattern.notes, otherChannel);
+    trimAdaptiveReferences(pattern);
     if(hasPitchLinks(pattern)) {
         std::unordered_map<std::string_view,const Note *> surviving;
         for(const auto &note:pattern.notes)surviving.emplace(note.id,&note);

@@ -67,7 +67,7 @@ struct WindowTitleButton {
     Rect bounds{};
     bool clicked = false;
 };
-enum class Side : std::uint8_t {Below, Above, Right, Left, Cursor};
+enum class Side : std::uint8_t {Below, Above, Right, Left, Cursor, Floating};
 enum class ButtonStyle : std::uint8_t {Normal, Accent, Flat, Danger, Tool, Tab};
 enum class KnobStyle : std::uint8_t {Unipolar, Bipolar};
 struct ControlMenu {

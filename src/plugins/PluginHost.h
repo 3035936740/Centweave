@@ -33,8 +33,13 @@ struct ClapNotePortScan {
 std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &,double sampleRate,int index,ClapNotePortScan &);
 std::unique_ptr<IInstrument> makeVst3(const std::filesystem::path &, double sampleRate,int index);
 std::unique_ptr<IInstrument> makeVst2(const std::filesystem::path &, double sampleRate,int index);
+std::unique_ptr<IInstrument> makeVst2FromState(const std::filesystem::path &,double sampleRate,int index,
+                                                const std::string &state);
 void silencePluginAfterTransportStop(IInstrument &);
 std::filesystem::path pluginWorkerExecutableFor(const std::filesystem::path &host,const std::filesystem::path &plugin);
+// Inspect only while playback is stopped, before handing the DSP to the device.
+bool needsDirectVst3Prefill(const IInstrument &) noexcept;
+bool canShareDirectVst3Transport(const IInstrument &) noexcept;
 // Query the native VST3 controller on its metadata thread. A declaration
 // alone does not establish that the processor applies pitch bend per channel.
 std::array<std::optional<std::uint32_t>,16> vst3PitchBendAssignments(const IInstrument &);

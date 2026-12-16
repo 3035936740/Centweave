@@ -416,6 +416,13 @@ void AppShell::selectChannel(std::size_t index, bool useReusablePattern) {
 }
 void AppShell::addChannel(const std::string &kind) {
     if(document_.channels.size() >= 32 || recorder_ || midiTake_ || exportFuture_.valid())return;
+    if(kind == "sf2" || kind == "sampler") {
+        requestFile(kind == "sf2" ? FileDialogKind::SoundFontFile : FileDialogKind::AudioClip,
+                    [this, kind](const std::filesystem::path &path) {
+            if(assetKind(path) == kind)useAsset(path, std::nullopt, /*channelOnly=*/true);
+        });
+        return;
+    }
     stop();
     const auto before = document_;
     Channel channel;
@@ -424,23 +431,17 @@ void AppShell::addChannel(const std::string &kind) {
     channel.asset.clear();
     channel.preset = 0;
     channel.mixer = std::min(int(document_.channels.size() + 1), int(document_.mixer.size() - 1));
-    if(kind == "sf2") {
-        channel.asset = !document_.channels.empty() && document_.channels[channelIndex_].kind == "sf2"
-            ? document_.channels[channelIndex_].asset : Channel::defaultPianoAsset;
-        channel.name = channel.asset.empty() ? Channel::defaultPianoName : instrumentAssetName(pathFromUtf8(channel.asset));
-    } else if(kind == "raster") {
+    if(kind == "raster") {
         channel.name = "RasterTone";
         RasterSettings settings;
         applyRasterNamedPreset(settings,channel.preset,rasterEditTonePreset);
         settings.volume = RasterSettings::defaultVolume;
         channel.pluginState=writeRasterSettings(settings);
-    } else if(kind == "additive")channel.name = "Additive";
-    else channel.name = "Sampler";
+    } else channel.name = "Additive";
     channel.name = uniqueInstrumentName(document_.channels, channel.name);
     document_.channels.push_back(std::move(channel));
     changed(before);
     selectChannel(document_.channels.size() - 1);
-    if(kind == "sampler")status_ = "Sampler added. Drop a WAV on its channel button or choose a sample in its settings.";
 }
 
 void AppShell::cloneInstrumentTracks(std::span<const std::string> ids) {

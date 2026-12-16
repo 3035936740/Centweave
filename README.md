@@ -111,10 +111,22 @@ Use **P** to draw a clip, **B** to paint, **D** to delete, **E** to select, **C*
 - Combine ratios, cent steps relative to the source, and scale markers active at the target onset. Exact ratios win ties. Hold **Alt** to bypass snapping or select **Off**.
 - Append a directed list such as `5/4, 4/5, 100cent, 19/11, 23.46c` or use it alone. Import and export settings as JSON. In **Advanced**, a zero radius means unlimited distance. Hysteresis sets how many cents closer another candidate must be to replace the current one.
 - Open **Pitch Linking → gear → Advanced** to combine sources. To isolate a generator, disable **Common ratios**, clear the custom list and disable the other sources. Select a preview row to inspect the exact ratio, cents, Monzo, Tenney height, all matching sources and which sources used reduction. **Recent intervals** uses the current session’s history.
+- In **Advanced → Snap options**, enable **Offer comma compensation paths** (off by default). Two successive `9/8` steps reach `81/64`. If the ordinary snap is `5/4`, the editor offers `5/4 × 81/80 = 81/64` ([syntonic comma](https://en.xen.wiki/w/81/80), +21.506290 ¢). Choose **Use this path** and **Apply** to accept. An existing path must close. Without one, an active scale-marker snap or an optional **Expected ratio** can suggest a target. A maximum of zero allows any size.
+- Only one suggestion runs in the background at a time. Moving on skips intermediate targets. If you drop before it finishes, a valid ordinary snap still applies. Suggestions leave the static preview and recent intervals unchanged. A path containing cent offsets shows a cent correction. **Analysis reference** defaults to the earliest connected note, breaking ties by lowest pitch. Changing it affects only the readout. Hold **Alt** to bypass suggestions.
 - [Prime limit](https://en.xen.wiki/w/Harmonic_limit) allows every prime up to the selected prime. [Odd limit](https://en.xen.wiki/w/Odd_limit) tests the odd parts of the reduced numerator and denominator after removing all factors of two. A limit of 9 admits `9/8` and excludes `16/15`. A prime subgroup such as `2.3.7` specifies an independent, possibly sparse basis.
 - **Generator powers** multiplies one power from each row, with independent start, end and step. To see all 25 powers of `3/2` from −12 through 12, use that generator alone, step 1, a Tenney height limit of 32 and no reduction. The default height of 12 excludes more complex powers.
 - Bound the generated ratios by [Monzo exponents](https://en.xen.wiki/w/Monzo), numerator, denominator and [Tenney height](https://en.xen.wiki/w/Tenney_height). Keep compounds, reduce into `[1, P)` by octave or by the destination beat’s active period, or keep both. Numerator, denominator and height limits also apply after reduction. The final range filter uses absolute cents. Non-repeating grids have no period. Preview uses the selected note’s onset or the start of the viewport and shows up to 24 live grid steps in each direction. Snapping uses the full grids.
 - Prime factors and odd limits run up to 8191. Numerators and denominators use unsigned 64-bit integers. Use up to 12 generators with powers from −1024 to 1024, step 1 to 2048, and Monzo bounds from −63 to 63. Narrow the search if it exceeds 65,536 combinations or generated candidates, or 300,000 search visits.
+
+#### Adaptive JI
+
+Open the gear next to **Pitch Linking**, choose **Adaptive JI**, activate the tool and marquee-select notes. The preview uses your interval space to track references, common tones and commas. It preserves commas by default and respects manual links. Playback changes when you click **Apply**.
+
+- To keep the original base pitches, apply the tuning layer directly. You can disable or clear it later.
+- To set one note to a static ratio, select its preview row and choose **Write ratio to base → Apply**. With a source of 369.9944227 Hz and a ratio of `25/21`, the new base is about 440.4695508 Hz and the tuning shift is 0 ¢.
+- Use **Restore original pitch → Apply** to recover the previous value, even after reopening the project. Tuning layers use CWV 94. Saving a restorable base pitch requires CWV 95. Save a separate copy if you also use older versions.
+
+See the [Adaptive JI and comma compensation guide (Chinese)](docs/adaptive-ji.zh-CN.md) for sustain modes, compensation, instrument limits and test results.
 
 ### Timeline markers and custom scales
 

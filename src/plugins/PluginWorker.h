@@ -19,11 +19,17 @@ class PluginWorkerAudioClient {
     public:
         explicit Standby(const std::filesystem::path &executable,bool waitUntilReady=false);
         ~Standby();
+        // Only for a headless, isolated MIDI receiver adopted on the control thread.
+        void deferInputExit() noexcept;
         bool available() const noexcept { return bool(impl_); }
         // Prepare a fresh child off the GUI thread, then transfer it to the control owner.
         void loadForInsert(const std::filesystem::path &plugin,double rate,const std::atomic<bool> &cancel);
         void loadPlugin(const std::filesystem::path &plugin,double rate,int index,const std::string &state,
                         const std::atomic<bool> &cancel,std::string *inputOrigin=nullptr);
+        // An editor-capable playback receiver inherits the GUI window sampled
+        // by the caller. Input standbys and headless loads keep a null owner.
+        void loadPlaybackPlugin(const std::filesystem::path &plugin,double rate,int index,const std::string &state,
+                                const std::atomic<bool> &cancel,std::string *inputOrigin,std::uintptr_t editorOwner);
         // Submit a small VST3 state to this child. The control owner still
         // constructs its client from the completed reply.
         bool beginVst3Load(const std::filesystem::path &plugin,double rate,int index,const std::string &state);
@@ -35,6 +41,7 @@ class PluginWorkerAudioClient {
     };
     PluginWorkerAudioClient(const std::filesystem::path &executable,const std::filesystem::path &plugin,double rate=48000,int index=0,std::uint32_t timeoutMs=5000,const std::string &initialState={},Standby *standby=nullptr);
     ~PluginWorkerAudioClient();
+    static void pollInputExits() noexcept;
     PluginWorkerAudioClient(const PluginWorkerAudioClient &)=delete;
     bool submit(const worker::Wire &request);
     bool submit(const worker::RenderRequest &request,const worker::RenderRequest *replaySuccessor=nullptr);

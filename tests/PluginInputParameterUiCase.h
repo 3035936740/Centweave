@@ -561,8 +561,7 @@ if(test=="plugin-timeline-parameter" || test=="plugin-timeline-parameter-isolate
         std::cout<<"UI_TIMELINE_PARAMETER isolated="<<isolated<<" mode="<<mode<<" compared="<<compared<<" maxError="<<error<<" actualSlider=1 writeInitial=1 release=1 keepUndoRedoSave=1 language="<<(language==Language::Chinese?"zh":"en")<<'\n';
     }
     if(native && isolated){
-        // Start with two different, already-warm workers. Changing the project
-        // editor must be audible on the first PAT start, even after a save.
+        // A plain pattern should be playable immediately with the already loaded worker.
         app.stop();
         auto plain=baseline;
         plain.patterns.front().midiControls.clear();
@@ -587,6 +586,26 @@ if(test=="plugin-timeline-parameter" || test=="plugin-timeline-parameter-isolate
             transport.stopProcessing();
             return power;
         };
+        // Check identity, not wall time. Even a fast second instance is a regression.
+        for(const auto length:{Beat(2),Beat(1)}){
+            app.document_.patterns.front().notes.front().duration=length;
+            const auto power=playPattern();
+            require(power>0 && app.auditionEngine_.instrument(0)==owner &&
+                    isPatternSourceSlot(app.engine_.instrument(0)),
+                    "Cold PAT or duration edit loaded another worker");
+            app.stop();
+            require(app.engine_.instrument(0)==owner && isPatternSourceSlot(app.auditionEngine_.instrument(0)),
+                    "Stop did not return the original worker to the project");
+        }
+        app.document_=plain;
+        app.auditionGraph_.reset();
+        app.auditionEngine_.releasePrepared();
+        // Now supply an independent warm receiver explicitly. Editing the project
+        // owner must still be audible on the first PAT start, even after a save.
+        app.preparedRollPlugins_.emplace(AppShell::PreparedRollPlugins{
+            std::make_shared<const Document>(plain),{},app.pluginWorkerExecutable(),48000,512});
+        app.preparedRollPlugins_->plugins.push_back({n.channelId,makeRemotePlugin(
+            app.pluginWorkerExecutable(),std::filesystem::absolute(fixture),48000,0,plain.channels[0].pluginState)});
         const auto initialPower=playPattern();
         auto *standby=app.auditionEngine_.instrument(0);
         require(initialPower>0 && standby!=owner,"PAT needs a separate warm receiver for this regression");
@@ -721,6 +740,31 @@ if(test=="plugin-timeline-parameter" || test=="plugin-timeline-parameter-isolate
         app.pollPatternWarmups();
         require(app.rollPreview_ && app.auditioning_ && !app.pendingPatternStart_ &&
                 app.patternWarmups_.empty(),"Pending PAT did not start when ready");
+        app.stop();
+
+        // An automatically connected keyboard can be idle while the user
+        // edits a native preset. Its in-flight standby must not undo that edit.
+        app.document_=plain;
+        app.prepareMainAudio(48000,512);
+        app.engine_.prepareInputOrigins();
+        const auto original=app.engine_.automaticInputConfig(0);
+        require(original.has_value(),"Missing automatic MIDI origin");
+        auto preload=std::make_unique<PluginProgramInputEpoch::Preload>(*original);
+        auto different=*original;
+        ++different.index;
+        require(!preload->matches(different),"Standby matched a different plugin index");
+        different=*original;
+        different.rate=44100;
+        require(!preload->matches(different),"Standby matched a different sample rate");
+        app.engine_.instrument(0)->setParameter(0,.375);
+        require(app.engine_.startAutomaticPluginInput(0,123,std::move(preload),true),
+                "Automatic MIDI did not accept the edited receiver");
+        const auto connected=app.engine_.capturePluginInputContinuation(0,false);
+        require(connected.deviceSession==123 && connected.origin!=original->origin,
+                "Automatic input selected the stale startup preset");
+        reopened=makePlugin(std::filesystem::absolute(fixture),48000,0,connected.origin);
+        require(std::abs(reopened->parameters()[0].value-.375)<1e-5,
+                "Automatic input lost the editor's gain");
         app.stop();
     }
     return 0;

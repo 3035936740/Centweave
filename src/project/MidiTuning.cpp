@@ -16,7 +16,7 @@ double wrap(double cents) { return cents - octave * std::floor(cents / octave); 
 void collectPitches(std::vector<double> &values, const Note &note, double referenceHz,
                     std::span<const Pattern::MasterPitchEvent *const> bends) {
     const double base=hzToCents(note.pitch.hz(referenceHz),referenceHz)+900.;
-    if (note.pitchCurve.empty() && note.glideCents==0 && bends.empty()) {
+    if (!adaptiveCurve(note) && note.pitchCurve.empty() && note.glideCents==0 && bends.empty()) {
         values.push_back(wrap(base));
         return;
     }
@@ -26,6 +26,7 @@ void collectPitches(std::vector<double> &values, const Note &note, double refere
     auto edge=[&](double x) { if (x>0 && x<duration) edges.push_back(x); };
     if (note.glideCents!=0) edge(note.glideBeats);
     for (const auto &point : note.pitchCurve) edge(point.at.value());
+    if(const auto *curve=adaptiveCurve(note))for(const auto &point:*curve)edge(point.at.value());
     auto bend=std::upper_bound(bends.begin(),bends.end(),start,
         [](double beat,const auto *point){return beat<point->at.value();});
     for (;bend!=bends.end() && (*bend)->at.value()<start+duration;++bend) edge((*bend)->at.value()-start);

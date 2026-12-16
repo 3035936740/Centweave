@@ -9,7 +9,7 @@
 #pragma once
 #include "ui/TuningBuildControls.h"
 #include "core/PianoNoteTools.h"
-#include "core/PitchLinkSnap.h"
+#include "core/AdaptiveJI.h"
 #include "core/AssetLibrary.h"
 #include "analysis/Spectrum.h"
 #include "analysis/SpectralResynthesis.h"
@@ -128,7 +128,7 @@ class AppShell {
     void factoryPluginMenu(bool enabled, std::optional<std::size_t> bus = {}, std::string_view replacement = {});
     void cancelPluginImports();
     void pollPluginImports();
-    std::string insertScannedPlugin(const PluginImport &);
+    std::string insertScannedPlugin(const PluginImport &,std::string initialEffectState={});
     void pollPluginEditor(InitialGraphPlugin initial = {});
     std::map<std::string, IInstrument *> openingPluginEditors_;
     std::map<std::string, IInstrument *> patternPluginEditors_;
@@ -137,6 +137,8 @@ class AppShell {
     std::uint32_t patternSourceMask_ = 0;
     bool usingProjectSource(std::size_t i) const { return i<32 && (patternSourceMask_ & (std::uint32_t(1)<<i)); }
     bool canSharePatternSource(std::size_t i, const Channel &source);
+    IInstrument *patternSourceOwner(const Document &, const Channel &, double rate, std::uint32_t bridge,
+                                    const std::filesystem::path &worker);
     void adoptPatternPluginEditors(bool keepEditor);
     void finishPatternPluginEditors(bool commit, bool keepEditor);
     void returnPatternSources() noexcept;
@@ -370,6 +372,7 @@ class AppShell {
     void drawStorageSettings(Form &);
     void drawAboutSettings(Form &);
     bool basicSettingsOpen_ = false;
+    bool adaptiveAboutOpen_ = false;
     bool basicAudioPrepared_ = false;
     SettingsSection settingsSection_=SettingsSection::General;
     int editHistoryLimitDraft_ = 200;
@@ -396,7 +399,7 @@ class AppShell {
     void prepareMidiSettings();
     void drawMidiSettings(Form &);
     void refreshMidiDevices();
-    void connectMidiDevice(const MidiDevice &);
+    void connectMidiDevice(const MidiDevice &,bool waitForInput=false);
     void connectStartupMidi();
     void updateMidiDeviceLists(std::vector<MidiDevice> inputs
 #ifdef _WIN32
@@ -454,7 +457,8 @@ class AppShell {
     std::string midiInputOwner(const std::string &id)const{return std::to_string(midiInputProject_)+":"+id;}
     enum class MidiDrain {Immediate, Poll, FinishTake};
     bool retainMidiInputHistory(MidiDrain mode=MidiDrain::Immediate);
-    void replaceMidiInput(std::unique_ptr<MidiInputPort>,std::string name={},std::string deviceInterface={});
+    void replaceMidiInput(std::unique_ptr<MidiInputPort>,std::string name={},std::string deviceInterface={},
+                          bool waitForInput=false);
     std::uint64_t midiRecordFrame_ = 0;
     int midiTakeAdvanceMs_=0;
     int midiCountInBars_=0;
@@ -507,6 +511,14 @@ class AppShell {
     bool keyboardSf2Ready();
     void sendKeyboardNote(double velocity = .8);
     std::unique_ptr<MidiInputPort> midiInput_;
+    // A startup port can receive and timestamp input before any sound bank is needed.
+    enum class MidiMonitor { Explicit, Waiting, Automatic };
+    MidiMonitor midiMonitor_ = MidiMonitor::Explicit;
+    std::unique_ptr<PluginProgramInputEpoch::Preload> midiPreload_;
+    std::string midiPreloadTrack_;
+    std::future<void> retiredMidiPreload_;
+    void refreshAutomaticInputPreload(bool graphChanged = false);
+    bool midiMonitoring() const noexcept { return midiInput_ && midiMonitor_!=MidiMonitor::Waiting; }
     MidiPerformance midiPerformance_;
     std::vector<MidiDevice> midiDevices_;
     int midiDeviceIndex_ = -1;
@@ -636,6 +648,7 @@ class AppShell {
     void prepareMainAudio(double rate,std::uint32_t bridgeFrames,InitialGraphPlugin initial = {},
                           std::span<InitialGraphPlugin> projectSources = {});
     bool prepareStoppedMainAudio(double rate,std::uint32_t bridgeFrames);
+    static std::uintptr_t playbackEditorOwner() noexcept;
     struct PreparedProjectPlugin {
         std::string id;
         std::filesystem::path path;
@@ -644,7 +657,8 @@ class AppShell {
         std::unique_ptr<PluginWorkerAudioClient::Standby> playback,midi;
         std::optional<std::string> inputOrigin;
         std::unique_ptr<IInstrument> direct;
-        void load(const std::filesystem::path &,double,const std::atomic<bool> &,bool captureOrigin,bool preloadMidi);
+        void load(const std::filesystem::path &,double,const std::atomic<bool> &,bool captureOrigin,bool preloadMidi,
+                  std::uintptr_t editorOwner=0);
         InitialGraphPlugin takePlayback(const std::filesystem::path &,double,std::uint32_t);
         InitialGraphPlugin takeMidi(const std::filesystem::path &,double,std::uint32_t);
     };
@@ -681,10 +695,21 @@ class AppShell {
         std::future<std::vector<PreparedProjectPlugin>> task;
     };
     std::deque<PatternWarmup> patternWarmups_;
+    // A new effect needs a separate PAT receiver. Its worker may be ready
+    // before the primary graph, but never owns an editor or a transport.
+    struct EffectImport {
+        std::string id;
+        std::filesystem::path worker;
+        double rate;
+        std::shared_ptr<std::atomic<bool>> cancel;
+        std::future<std::vector<PreparedProjectPlugin>> task;
+    };
+    std::optional<EffectImport> effectImport_;
+    void discardEffectImport();
     void startPatternWarmup(const ProjectAudioLoad &);
     void pollPatternWarmups();
     bool patternWarmupPending() const;
-    bool canRetainOnInsert(const ProjectAudioLoad &) const;
+    bool canRetainOnInsert(double rate, std::uint32_t bridge) const;
     bool addedAudioPending_ = false;
     InitialGraphPlugin addedAudioPlugin_;
     void queueAddedAudio(const Document &before);
@@ -900,6 +925,39 @@ class AppShell {
     bool rollDegreeNumbers_ = false;
     LinkSnapCache linkSnap_=buildLinkSnap({});
     LinkSnapSettings linkDraft_;
+    bool adaptiveMode() const {return rollPitchLinkMode_ && linkSnap_.settings.adaptiveMode;}
+    bool manualLinkMode() const {return rollPitchLinkMode_ && !linkSnap_.settings.adaptiveMode;}
+    struct AdaptivePreview {
+        struct Input {
+            Pattern pattern;
+            AdaptiveContext context;
+            std::map<std::string,std::size_t,std::less<>> positions;
+            LinkSnapSettings settings;
+            std::vector<LinkCandidate> recent;
+        };
+        std::shared_ptr<const Input> input;
+        std::future<AdaptiveResult> task;
+        std::stop_source stop;
+        AdaptiveResult result;
+        std::string pattern,channel,error,manual;
+        std::set<std::string> locked,accepted,flashes,reported;
+        std::set<std::pair<std::string,std::string>> ignored;
+        std::unordered_set<std::string> selection;
+        std::shared_ptr<const std::string> restore;
+        gui::Rect rect;
+        double flashAt=-1.;
+        float scroll=0;
+        std::size_t row=0,rangeStart=0;
+        std::set<std::size_t> selectedRows;
+        bool dirty=true,reset=true,dismissed=false,applied=false,shared=false,raise=false;
+    } adaptive_;
+    void invalidateAdaptive(bool reset=true);
+    void adaptivePanel();
+    void adaptiveDrawing(const Pattern &,std::string_view channel,gui::Rect grid,
+                         std::span<const std::size_t> visible,
+                         const std::function<gui::Vec2(const Note &,bool)> &point,
+                         const std::function<const Note *(std::string_view)> &findNote);
+    std::string linkSourceNames(unsigned mask,bool compact=false) const;
     bool linkAdvanced_=false;
     struct LinkPreviewState {
         std::optional<LinkSnapSettings> inputs;
@@ -916,6 +974,39 @@ class AppShell {
     std::vector<std::pair<std::string,std::string>> linkChoices_;
     void linkSnapSettings(gui::Rect);
     void rememberLink(const PitchLinkInterval &);
+    // One in-flight calculation. Its snapshot and result own all data, so
+    // cancelling a gesture or undoing an edit never has to wait for the worker.
+    struct LinkAnalysisInput {
+        std::shared_ptr<const PitchLinkSnapshot> snapshot;
+        std::size_t source=0;
+        std::optional<std::size_t> omitted,target;
+        double referenceHz=0.;
+        std::string preferred;
+        LinkCompensationQuery query;
+        std::shared_ptr<const PatternPitchGrid> markerGrid;
+        bool sameTree(const LinkAnalysisInput &) const;
+        bool operator==(const LinkAnalysisInput &) const=default;
+    };
+    struct LinkAnalysisResult {
+        LinkAnalysisInput input;
+        std::shared_ptr<const PitchLinkPaths> paths;
+        std::optional<PitchLinkPath> path;
+        std::vector<std::size_t> route;
+        LinkCompensations offers;
+        bool failed=false;
+    };
+    std::future<LinkAnalysisResult> linkAnalysisTask_;
+    struct LinkAnalysis {
+        std::string pattern,period;
+        LinkAnalysisResult current;
+        bool pending=false,knownTarget=false,pulse=false;
+        std::vector<bool> lit;
+        double flashAt=-1.;
+    } linkAnalysis_;
+    std::string linkReference_;
+    const LinkCompensations &analyzeLink(const Pattern &,std::size_t source,std::optional<std::size_t> target,
+                                       const PitchLinkInterval &,const std::optional<PitchLinkInterval> &marker,
+                                       const std::optional<PitchLinkInterval> &expected,const Marker *active,bool refresh=false);
     struct PitchLinkGesture {
         std::string source;
         bool tail=false, dragging=false;
@@ -925,6 +1016,7 @@ class AppShell {
         bool previousSnapped=false;
         std::string previousWarning;
         std::optional<LinkMarkerGrid> marker;
+        bool linked=false;
     } rollPitchLinkGesture_;
     struct PitchLinkEditor {
         std::string source, target, value, error, arrowColor, initialValue;
@@ -933,6 +1025,11 @@ class AppShell {
         PitchLinkEndpoints endpoints;
         std::optional<Note> draft;
         std::optional<PitchLinkInterval> original;
+        std::string expected;
+        std::optional<LinkCompensation> chosen;
+        std::optional<LinkMarkerGrid> marker;
+        double desiredHz=0.;
+        bool bypass=false;
     } rollPitchLinkEditor_;
     bool painting_ = false, erasing_ = false;
     double paintNext_ = 0;
@@ -971,6 +1068,7 @@ class AppShell {
     bool audioExportActive() const noexcept { return exportRenderActive_ && !exportMidiActive_; }
     void checkPluginCapture();
     void stopForAudioExport();
+    Document stoppedAudioSnapshot(bool editableAudition);
     Document audioExportSnapshot();
     void audioExportModal();
     void pluginPitchWarning(Form &form);
@@ -1010,7 +1108,7 @@ class AppShell {
     enum class ExportFormat { Wav, Flac, Ogg, Mp3, M4a, Midi };
     enum class ExportScope { Song, Pattern, Range };
     enum class ExportTail { Trim, Fixed, Automatic };
-    int exportFormatIndex_=0, exportScopeIndex_=0, exportTailIndex_=1;
+    int exportFormatIndex_=0, exportScopeIndex_=0, exportTailIndex_=int(ExportTail::Trim);
     int exportRateIndex_ = 1;
     int exportLossyRateIndex_=1, exportAudioChannelIndex_=0, exportFlacDepthIndex_=1;
     int exportBitrateIndex_=3, exportFlacCompression_=5;
@@ -1612,6 +1710,8 @@ class AppShell {
     std::string scorePreviewTimeInput_;
     std::string scorePreviewName_, scorePreviewError_;
     std::shared_ptr<const Document> scorePreviewMidi_;
+    // Unfiltered input, before preview-only track selection and clip placement.
+    std::shared_ptr<const Document> scorePreviewProject_;
     struct ScorePreviewAudio {
         std::shared_ptr<const ScorePreviewSoundtrack> soundtrack;
         AudioEngine engine;
@@ -1630,7 +1730,8 @@ class AppShell {
         // Absent keeps this MIDI's soundtrack. An empty path restores its instruments.
         std::optional<std::filesystem::path> replacement;
         double position = 0.;
-        bool resetSource = false, currentProject = false;
+        bool resetSource = false, currentProject = false, playWhenReady = false;
+        std::shared_ptr<const Document> project;
         std::chrono::steady_clock::time_point startAfter;
         struct Result {
             std::shared_ptr<const Document> midi;
@@ -1657,7 +1758,8 @@ class AppShell {
     double scorePreviewDuration() const;
     void updateScorePreviewOutput();
     void startPreparedScorePreview();
-    void playScorePreview(double seconds);
+    std::shared_ptr<const Document> scorePreviewProjectInput(bool startingPlayback);
+    void playScorePreview(double seconds, bool checkProject = true);
     void startScorePreviewExport(std::filesystem::path);
     bool auditionStateEditable() const noexcept {
         return !rollPreview_ && (!auditionGraph_ || !auditionGraph_->range ||

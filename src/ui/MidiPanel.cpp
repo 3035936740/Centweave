@@ -4,6 +4,7 @@
 #include "instruments/sf2/Sf2Instrument.h"
 #include "plugins/PluginInputContinuation.h"
 #include "plugins/PluginInputHistory.h"
+#include "plugins/RemoteInstrument.h"
 #include "core/Paths.h"
 #include "core/SettingsFileWriteLock.h"
 #ifdef _WIN32
@@ -313,7 +314,7 @@ bool AppShell::hasPluginInputHistory(const Channel &source) {
         bool(midiInputHistory_.get(source,base_,midiControlInput_.generation()));
 }
 void AppShell::resetKeyboardAudio(AudioEngine &engine,std::size_t channel){
-    if(midiInput_ && !midiHistoryQuarantined_ && channelIndex_<document_.channels.size()){
+    if(midiMonitoring() && !midiHistoryQuarantined_ && channelIndex_<document_.channels.size()){
         const auto &source=document_.channels[channelIndex_];
         if(isPluginKind(source.kind) && engine.sourceMatches(channel,source) &&
            pluginInputDeviceHistory(midiControlInput_,midiInputOwner(source.id)).empty()){
@@ -341,6 +342,10 @@ void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel,std::un
         if(auto cached=midiInputHistory_.get(source,base_,midiControlInput_.generation())){
             const auto merged=mergePluginInputDeviceHistory(*cached,midiControlInput_.generation(),deviceHistory);
             engine.primePluginInputContinuation(channel,merged);status_="Plugin input history restored for this track";
+        }else if(midiMonitor_==MidiMonitor::Automatic && deviceHistory.empty() && !prepared &&
+                 engine.startAutomaticPluginInput(channel,midiControlInput_.generation(),std::move(midiPreload_),
+                    pendingPatternSync_.contains(instrument) || remoteEditorVisible(*instrument))){
+            return;
         }else if(engine.primePluginInputDeviceHistory(channel,deviceHistory,midiControlInput_.generation(),std::move(prepared)))midiError_="Unavailable historical plugin controls skipped; previous valid sound retained";
         if(midiInputHistory_.invalidations()!=invalidations)midiError_="Plugin input cache invalidated; source or device session changed";
         return;
@@ -389,10 +394,21 @@ bool AppShell::retainMidiInputHistory(MidiDrain mode){
         snapshot=engine->capturePluginInputContinuation(channel,true);
         // Opening a plugin editor can prime an input receiver without making
         // any performance changes. Do not restore it as a distinct live source.
-        if(snapshot.origin==source.pluginState && snapshot.pristine()){
+        // A saved patch is the starting sound, not an earlier MIDI performance.
+        // Reopening a project must not turn a released pedal into a new source.
+        const bool automaticBaseline=midiMonitor_==MidiMonitor::Automatic && !hasPluginInputHistory(source);
+        // A complete press/release on an otherwise untouched automatic input
+        // leaves a "known up" bit. It is redundant only for a fresh receiver
+        // with no older controls to override. Keep held pedals and all receipts.
+        const auto pedals=snapshot.pedals;
+        if(automaticBaseline && pedals && snapshot.controls.empty() &&
+           std::ranges::none_of(pedals->damper,std::identity{}) &&
+           std::ranges::none_of(pedals->sostenuto,std::identity{}))snapshot.pedals.reset();
+        if((snapshot.origin==source.pluginState || automaticBaseline) && snapshot.pristine()){
             midiInputHistory_.eraseTrack(source.id);
             resume();return true;
         }
+        snapshot.pedals=pedals;
         const auto stored=midiInputHistory_.put(source,base_,std::move(snapshot));
         if(!stored.stored)throw std::runtime_error("Cannot retain plugin input history for this source");
         if(stored.evicted)midiError_="Plugin input cache limit reached; older track histories were discarded";
@@ -413,7 +429,7 @@ void AppShell::detachMidiAudio(bool drain,MidiDrain mode) {
 }
 void AppShell::refreshMidiAudio(bool startingMain){
     if (document_.channels.empty()) return;
-    if(!midiInput_ || midiRouteChanging_ || pluginFailure_ || latencyProbe_ || recordingOpen_ || rollPreview_ ||
+    if(!midiMonitoring() || midiRouteChanging_ || pluginFailure_ || latencyProbe_ || recordingOpen_ || rollPreview_ ||
        (midiTake_ && engine_.countInRemaining()))return;
     if(!midiAudioEngine_ && midiPerformance_.voices())return; // Finish a legacy fallback key before switching its ownership.
     // Space already detached the previous route. Attach the prepared bank
@@ -526,6 +542,13 @@ void AppShell::handleMidi(std::uint32_t packed,std::uint64_t timestampNs,bool au
     if (!message || (!midiExpressionInput_ && message->isExpressionController()) || document_.channels.empty() || latencyProbe_ || recordingOpen_ || (rollPreview_ && !auditioning_) ||
         (midiTake_ && engine_.countInRemaining()))
         return;
+    // Only a decoded channel message activates an automatically opened port.
+    // This byte is already in the UI queue. Deliver it below exactly once,
+    // then the audio sink handles subsequent driver messages.
+    if(midiMonitor_==MidiMonitor::Waiting){
+        midiMonitor_=MidiMonitor::Automatic;
+        refreshMidiAudio();
+    }
     const auto &channel = document_.channels[channelIndex_];
     const bool main = playing_ || (enginePreviewing_ && !paused_);
     if (midiTarget_ != channel.id || (midiPerformance_.voices() && main != midiMain_)){
@@ -650,8 +673,38 @@ void AppShell::handleMidi(std::uint32_t packed,std::uint64_t timestampNs,bool au
         ++midiLoopRevision_;
     }
 }
+void AppShell::refreshAutomaticInputPreload(bool graphChanged){
+    // Only one selected instrument needs an idle keyboard receiver. Coalesce
+    // rapid track changes while the previous child is being reaped.
+    if(closeApproved_ || (!graphChanged && !pluginImports_.empty()))return;
+    const auto *source=midiInput_ && midiMonitor_==MidiMonitor::Waiting && !midiHistoryQuarantined_ &&
+        !pluginFailure_ && preparedDocument_ && channelIndex_<document_.channels.size() &&
+        isPluginKind(document_.channels[channelIndex_].kind)?&document_.channels[channelIndex_]:nullptr;
+    if(graphChanged)midiPreloadTrack_.clear();
+    if(source?source->id==midiPreloadTrack_:midiPreloadTrack_.empty() && !midiPreload_)return;
+    // Only replacing another standby needs the retirement slot. After opening
+    // a project the first selected instrument can start while the old worker
+    // exits, before the editor starts the preview device.
+    if(midiPreload_ && retiredMidiPreload_.valid() &&
+       retiredMidiPreload_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+    if(source && (patternSourceMask_ || (device_ && device_->running()) ||
+                  (auditionDevice_ && auditionDevice_->running())))return;
+    try{
+        midiPreloadTrack_=source?source->id:std::string{};
+        auto config=source && engine_.sourceMatches(channelIndex_,*source) && !hasPluginInputHistory(*source)?
+            engine_.automaticInputConfig(channelIndex_):std::nullopt;
+        if(midiPreload_){
+            if(config && midiPreload_->matches(*config))return;
+            midiPreload_->cancel();
+            retiredMidiPreload_=std::async(std::launch::async,[old=std::move(midiPreload_)]() mutable {old.reset();});
+        }
+        if(config)midiPreload_=std::make_unique<PluginProgramInputEpoch::Preload>(std::move(*config));
+    }catch(const std::exception &error){midiError_=error.what();}
+}
 void AppShell::midiTick() {
+    PluginWorkerAudioClient::pollInputExits();
     if(std::exchange(startupMidiPending_,false) && !midiInput_)connectStartupMidi();
+    refreshAutomaticInputPreload();
     if (document_.channels.empty()) {drainMidiInput(MidiDrain::Poll);return;}
     try {
     if (midiTake_ && (document_.channels[channelIndex_].id != midiTake_->channel() ||
@@ -659,7 +712,7 @@ void AppShell::midiTick() {
                        (midiLoop_?engine_.capturePosition():engine_.position()) - midiRecordFrame_ >=
                            std::uint64_t((device_ ? device_->sampleRate() : 48000) * 600))))
         finishMidiRecording(true);
-    if (midiTarget_ != document_.channels[channelIndex_].id || recordingOpen_)
+    if ((midiMonitor_!=MidiMonitor::Waiting && midiTarget_ != document_.channels[channelIndex_].id) || recordingOpen_)
         releaseMidiNotes();
     if(midiTake_ && midiLoop_ && midiRecordingBeat()>=midiLoop_->limit(midiTake_->origin()))finishMidiRecording(true);
     if (!midiInput_){updateMidiLoopPlayback();return;}
@@ -752,21 +805,22 @@ void AppShell::connectStartupMidi(){
             if(port==midiDevices_.end())return;
             midiDeviceIndex_=int(port-midiDevices_.begin());
         }
-        if(midiDeviceIndex_>=0)connectMidiDevice(midiDevices_[std::size_t(midiDeviceIndex_)]);
+        if(midiDeviceIndex_>=0)
+            connectMidiDevice(midiDevices_[std::size_t(midiDeviceIndex_)],true);
     }catch(const std::exception &error){
         midiError_=error.what();
         if(auto &trace=midiAuditionTrace();trace.is_open())
             trace<<"error,"<<traceTimeMs()<<','<<error.what()<<std::endl;
     }
 }
-void AppShell::connectMidiDevice(const MidiDevice &device){
+void AppShell::connectMidiDevice(const MidiDevice &device,bool waitForInput){
     const auto preferred=midiRecordingProfileKey(device.name,device.deviceInterface);
 #ifdef _WIN32
     auto input=std::make_unique<MidiInputPort>(device);
 #else
     auto input=std::make_unique<MidiInputPort>(device.id);
 #endif
-    replaceMidiInput(std::move(input),device.name,device.deviceInterface);
+    replaceMidiInput(std::move(input),device.name,device.deviceInterface,waitForInput);
     if(preferred.find_first_of("\r\n")==std::string::npos && midiPreferredInput_!=preferred){
         midiPreferredInput_=preferred;
         savePreferences();
@@ -800,7 +854,8 @@ void AppShell::updateMidiDeviceLists(std::vector<MidiDevice> inputs
 #endif
     midiDevices_=std::move(inputs);
 }
-void AppShell::replaceMidiInput(std::unique_ptr<MidiInputPort> input,std::string name,std::string deviceInterface){
+void AppShell::replaceMidiInput(std::unique_ptr<MidiInputPort> input,std::string name,std::string deviceInterface,
+                                bool waitForInput){
     if(midiTake_)throw std::runtime_error("Finish the MIDI take before changing input devices");
     keyboardOff();
     if(!retainMidiInputHistory())throw std::runtime_error("Cannot retain plugin input history for this source");
@@ -817,6 +872,7 @@ void AppShell::replaceMidiInput(std::unique_ptr<MidiInputPort> input,std::string
     auto previousShort=std::move(midiPendingShort_);auto previousSysEx=std::move(midiPendingSysEx_);
     const auto previousClockWait=std::exchange(midiClockWaitUntil_,{});
     const bool previousQuarantine=midiHistoryQuarantined_;
+    const auto previousMonitor=std::exchange(midiMonitor_,input && waitForInput?MidiMonitor::Waiting:MidiMonitor::Explicit);
     midiInput_=std::move(input);midiControlInput_=std::move(nextControls);midiPerformance_.resetInput([](MidiAction){});
     midiConnectedName_=std::move(name);midiHistoryQuarantined_=false;midiPendingPort_=nullptr;midiPendingShort_.reset();midiPendingSysEx_.reset();
     midiConnectedInterface_=std::move(deviceInterface);
@@ -838,6 +894,7 @@ void AppShell::replaceMidiInput(std::unique_ptr<MidiInputPort> input,std::string
         midiInputHistory_.swapHistories(*nextCache);midiInput_=std::move(previousInput);midiControlInput_=std::move(previousControls);midiPerformance_=previousPerformance;
         midiConnectedName_=std::move(previousName);midiHistoryQuarantined_=previousQuarantine;midiPendingPort_=previousPendingPort;midiPendingShort_=std::move(previousShort);midiPendingSysEx_=std::move(previousSysEx);
         midiConnectedInterface_=std::move(previousInterface);
+        midiMonitor_=previousMonitor;
         midiClockWaitUntil_=previousClockWait;
         try{attach();}catch(const std::exception &e){midiError_=e.what();status_=midiError_;}
         std::rethrow_exception(failure);

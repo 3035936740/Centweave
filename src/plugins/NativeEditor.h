@@ -12,6 +12,7 @@
 #include "platform/windows/WindowOwner.h"
 #include "platform/windows/ModalWindows.h"
 #include "plugins/NativeEditorChrome.h"
+#include "plugins/PluginStopPolicy.h"
 #include <memory>
 #include <array>
 #include <algorithm>
@@ -199,17 +200,24 @@ class NativeEditor {
                         message.message=WM_NULL;message.wParam=0;message.lParam=0;
                     }else if((down || up) && self->chrome_.menuKey(message.wParam,down)){
                         message.message=WM_NULL;message.wParam=0;message.lParam=0;
-                    }else if(GetAncestor(message.hwnd,GA_ROOT)==self->window_ && (down || up) && self->keyEvent && message.wParam<256 && message.wParam!=VK_PROCESSKEY && message.wParam!=VK_PACKET){
-                        const auto key=unsigned(message.wParam);const bool prior=self->consumedKeys_[key];
-                        bool handled=false;
-                        try{handled=self->keyEvent(self->context,key,unsigned((std::uintptr_t(message.lParam)>>16)&0xffff),down);}catch(...){handled=false;}
-                        self->consumedKeys_[key]=down && (handled || prior);
-                        if(handled || prior){message.message=WM_NULL;message.wParam=0;message.lParam=0;}
-                    }else if(GetAncestor(message.hwnd,GA_ROOT)==self->window_ && wheel && self->wheelEvent){
-                        const float distance=float(static_cast<short>(HIWORD(message.wParam)))/float(WHEEL_DELTA);
-                        bool handled=false;
-                        try{handled=self->wheelEvent(self->context,distance);}catch(...){handled=false;}
-                        if(handled){message.message=WM_NULL;message.wParam=0;message.lParam=0;}
+                    }else{
+                        // Native editor keyboards can start a voice without a host
+                        // Note On, even when the VST3 view consumes the key here.
+                        if(self->instrumentSound && (message.message==WM_LBUTTONDOWN ||
+                           message.message==WM_LBUTTONDBLCLK || message.message==WM_KEYDOWN))
+                            self->instrumentSound->play();
+                        if(GetAncestor(message.hwnd,GA_ROOT)==self->window_ && (down || up) && self->keyEvent && message.wParam<256 && message.wParam!=VK_PROCESSKEY && message.wParam!=VK_PACKET){
+                            const auto key=unsigned(message.wParam);const bool prior=self->consumedKeys_[key];
+                            bool handled=false;
+                            try{handled=self->keyEvent(self->context,key,unsigned((std::uintptr_t(message.lParam)>>16)&0xffff),down);}catch(...){handled=false;}
+                            self->consumedKeys_[key]=down && (handled || prior);
+                            if(handled || prior){message.message=WM_NULL;message.wParam=0;message.lParam=0;}
+                        }else if(GetAncestor(message.hwnd,GA_ROOT)==self->window_ && wheel && self->wheelEvent){
+                            const float distance=float(static_cast<short>(HIWORD(message.wParam)))/float(WHEEL_DELTA);
+                            bool handled=false;
+                            try{handled=self->wheelEvent(self->context,distance);}catch(...){handled=false;}
+                            if(handled){message.message=WM_NULL;message.wParam=0;message.lParam=0;}
+                        }
                     }
             }
         }
@@ -331,6 +339,7 @@ class NativeEditor {
         return DefWindowProcW(window,message,w,l);
     }
 public:
+    PluginTransportSound *instrumentSound=nullptr;
     void *context=nullptr;
     void (*closed)(void *)=nullptr;
     bool (*constrain)(void *,int &,int &)=nullptr;
@@ -365,6 +374,7 @@ public:
             windowTitle_.assign(title);
     }
     void clearCallbacks() noexcept {
+        instrumentSound=nullptr;
         context=nullptr;closed=nullptr;constrain=nullptr;resized=nullptr;scaleChanged=nullptr;focusChanged=nullptr;keyEvent=nullptr;wheelEvent=nullptr;
     }
     void destroy() {

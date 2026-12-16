@@ -1011,6 +1011,7 @@ class AudioEngine {
     void cancelLoopActivation(std::uint64_t token) noexcept {
         loopMode_.compare_exchange_strong(token,token+2,std::memory_order_relaxed);
     }
+    bool needsPlaybackPrefill() const noexcept; // Stopped device only.
     IInstrument *renderInstrument(std::size_t) const noexcept; // Playback metadata; instrument() remains the editable preset.
     std::uint64_t position() const {
         return displayedPosition_.load(std::memory_order_relaxed);
@@ -1035,6 +1036,9 @@ class AudioEngine {
     // on the stopped control owner. prepare() rechecks before moving anything.
     IInstrument *retainedInsertSource(const Document &,const std::string &id,
         const std::filesystem::path &root,const std::filesystem::path &worker) const;
+    // Only on a discarded PAT graph, immediately before prepare().
+    bool reuseStoppedPatternEffect(const Document &before,std::size_t bus,std::size_t slot,const PluginSlot &next,
+                                   const std::filesystem::path &root,const std::filesystem::path &worker);
     bool keepStoppedSourceForInsert(std::size_t channel, const Channel &, InitialGraphPlugin &,
                                     const std::filesystem::path &root, const std::filesystem::path &worker);
     void exchangeStoppedSources(AudioEngine &other, std::uint32_t mask) noexcept;
@@ -1170,6 +1174,11 @@ class AudioEngine {
     std::size_t primePluginInputHistory(std::size_t,std::span<const PluginPresetControl>,bool preserveHistory=false); // Control owner, device stopped; returns skipped count.
     std::size_t primePluginInputDeviceHistory(std::size_t,std::span<const PluginInputDeviceControl>,std::uint64_t deviceSession,std::unique_ptr<IInstrument> prepared={}); // Exact history and accepted/rejected device receipts.
     PluginInputContinuation capturePluginInputContinuation(std::size_t,bool flushQueued=false); // Control owner, ingress/audio detached; optionally settle accepted queued input without advancing transport.
+    // Control owner, with the device stopped. Only a pristine, isolated origin
+    // can supply a standby receiver, never a live controller history.
+    std::optional<PluginProgramInputEpoch::Config> automaticInputConfig(std::size_t) const;
+    bool startAutomaticPluginInput(std::size_t,std::uint64_t deviceSession,
+                                   std::unique_ptr<PluginProgramInputEpoch::Preload>,bool captureEditor);
     void primePluginInputContinuation(std::size_t,const PluginInputContinuation &); // Transactional candidate; explicitly chosen plugin track.
     bool pluginInputPrimed(std::size_t channel)const noexcept{return liveProgramsPrimed_ && liveProgramsChannel_==channel && livePrograms_ && livePrograms_->accepting();}
     std::span<const std::uint8_t> acceptedPluginInputHistory()const noexcept{return liveHistoryAccepted_;}

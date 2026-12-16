@@ -8,14 +8,18 @@
 #include "core/ChannelEdit.h"
 #include "core/PatternClone.h"
 #include "core/PatternEdit.h"
+#include "core/PedalAutomation.h"
 #include <ranges>
 #include "core/Paths.h"
 #include "instruments/BuiltinFactory.h"
 #include "core/EffectAutomationTarget.h"
 #include "instruments/sampler/SampleAsset.h"
 #include "platform/Process.h"
+#include "platform/windows/WindowOwner.h"
 #include "plugins/PluginHost.h"
 #include "plugins/RemoteInstrument.h"
+#include "engine/PatternSourceSlot.h"
+#include "core/PluginAutomationTarget.h"
 #include "project/Export.h"
 #include "project/ProjectIO.h"
 #include <algorithm>
@@ -501,9 +505,11 @@ void AppShell::dropFiles(std::span<const gui::FileDrop> drops) {
     }
 }
 AppShell::~AppShell() {
+    adaptive_.stop.request_stop();
     for(auto &job:patternWarmups_)job.cancel->store(true);
     if(projectAudioLoad_)projectAudioLoad_->cancel->store(true,std::memory_order_release);
     cancelPluginImports();
+    if(midiPreload_)midiPreload_->cancel();
     midiInputHistoryEnabled_=false;
     // Let independent jobs wind down together before waiting for any one of them.
     if(compCancel_)compCancel_->store(true);if(compWaveCancel_)compWaveCancel_->store(true);
@@ -612,8 +618,11 @@ void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<P
     stopAssetPreview();
     // A normal Space transition keeps the same editor and resumes its audio.
     // Closing Serum here queues a costly shutdown on every audition -> play.
+    // An explicit MIDI port on the same SONG engine also keeps its editor.
+    // Detaching the driver below does not transfer the instrument to another owner.
     const bool keepEditor=reason==StopReason::PlaybackTransition && preparedDocument_ &&
-        !inputSession_ && !midiInput_ && !pluginFailure_ &&
+        !inputSession_ && !pluginFailure_ &&
+        (!midiMonitoring() || midiMonitor_==MidiMonitor::Automatic || (!rollPreview_ && midiAudioEngine_==&engine_)) &&
         AudioEngine::sameStoppedPlaybackGraph(*preparedDocument_,document_);
     try{
         if(!keepEditor && device_ && device_->running() && (playing_ || enginePreviewing_))
@@ -629,6 +638,14 @@ void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<P
         if(owner && owner->running() && !owner->stop())status_="Audio stop failed; check device connection.";
     }
     releaseMidiNotes();
+    // After a plain keyboard phrase the automatic port can go back to
+    // listening. Keep explicit monitoring and stateful CC/Program routes intact.
+    if(midiMonitor_==MidiMonitor::Automatic && midiInput_ && !midiHistoryQuarantined_ &&
+       channelIndex_<document_.channels.size() && (!isPluginKind(document_.channels[channelIndex_].kind) ||
+       !hasPluginInputHistory(document_.channels[channelIndex_]))){
+        midiMonitor_=MidiMonitor::Waiting;
+        keepPreparedMidi=false;
+    }
     if (device_ && !device_->stop()){
         device_.reset();inputSession_=false; // Uninit joins a failed callback before reset mutates DSP.
         status_="Audio stop failed; check device connection.";
@@ -718,7 +735,7 @@ void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<P
             (!saved || (saved->origin==prepared.origin && saved->pristine()));
     }else keepPreparedMidi=false;
     if(!keepPreparedMidi){
-        if(midiInput_ && reason!=StopReason::PluginRestart && preparedDocument_ &&
+        if(midiMonitoring() && reason!=StopReason::PluginRestart && preparedDocument_ &&
            AudioEngine::sameStoppedPlaybackGraph(*preparedDocument_,document_))
             resetKeyboardAudio(engine_,channelIndex_);
         else engine_.reset();
@@ -877,7 +894,7 @@ void AppShell::prepareMainAudio(double rate,std::uint32_t bridgeFrames,InitialGr
     std::unordered_set<IInstrument *> kept;
     // Adding a channel should not close the editors of the existing tracks.
     // The outgoing and incoming receivers were prepared at the same device clock.
-    if(projectAudioLoad_ && canRetainOnInsert(*projectAudioLoad_)){
+    if(projectAudioLoad_ && projectAudioLoad_->addition && canRetainOnInsert(rate,bridgeFrames)){
         for(std::size_t i=0;i<document_.channels.size() && i<projectSources.size();++i){
             const auto &channel=document_.channels[i];
             if(!isPluginKind(channel.kind) || hasPluginInputHistory(channel))continue;
@@ -885,6 +902,11 @@ void AppShell::prepareMainAudio(double rate,std::uint32_t bridgeFrames,InitialGr
                 if(auto *source=engine_.retainedInsertSource(document_,channel.id,base_,worker))kept.insert(source);
             }else if(!worker.empty() && engine_.keepStoppedSourceForInsert(i,channel,projectSources[i],base_,worker))
                 kept.insert(projectSources[i].source.get());
+        }
+        for(std::size_t i=document_.channels.size();i<projectSources.size();++i){
+            if(projectSources[i].source)continue;
+            auto *fx=engine_.retainedInsertSource(document_,projectSources[i].id,base_,worker);
+            if(fx && pendingPatternSync_.contains(fx))kept.insert(fx);
         }
     }
     pendingPatternSync_=std::move(kept);
@@ -926,7 +948,40 @@ bool AppShell::beginAddedAudioLoad() {
     }
     try {
         stop();
-        if(preparedDocument_)capturePluginStates();
+        if(preparedDocument_){
+            checkPluginCapture();
+            // A plain append transfers every current plugin intact. A
+            // full state dump here can stall the UI for a second per editor.
+            // Keep the save path for replacements and mutable audition graphs.
+            const auto canAppend=[&]{
+                if(!addedAudioPlugin_.source || (auditionGraph_ && auditionStateEditable()) ||
+                   !device_ || !isolatePlugins_)return false;
+                const auto &id=addedAudioPlugin_.id;
+                const auto fx=effectLocation(document_,id);
+                if(fx){
+                    if(document_.channels.size()!=preparedDocument_->channels.size() ||
+                       fx->bus>=preparedDocument_->mixer.size() ||
+                       fx->slot!=preparedDocument_->mixer[fx->bus].effects.size())return false;
+                }else if(document_.channels.size()!=preparedDocument_->channels.size()+1 ||
+                         document_.channels.back().id!=id)return false;
+                if(!canRetainOnInsert(device_->sampleRate(),device_->pluginBridgeFrames()) ||
+                   engine_.observePluginRestartRequests())return false;
+                const auto worker=pluginWorkerExecutable();
+                for(const auto &source:preparedDocument_->channels){
+                    // Rebuilding a sampler's stream has no bearing on the
+                    // native presets captured by capturePluginStates().
+                    if(!isPluginKind(source.kind))continue;
+                    if(hasPluginInputHistory(source) ||
+                       !engine_.retainedInsertSource(document_,source.id,base_,worker))return false;
+                }
+                for(const auto &bus:preparedDocument_->mixer)
+                    for(const auto &effect:bus.effects)
+                        if(effect.enabled && !engine_.retainedInsertSource(document_,effect.id,base_,worker))
+                            return false;
+                return true;
+            };
+            if(!canAppend())capturePluginStates();
+        }
         beginProjectAudioLoad(true);
     } catch(const std::exception &error) {
         addedAudioPlugin_ = {};
@@ -935,12 +990,25 @@ bool AppShell::beginAddedAudioLoad() {
     return projectAudioLoad_.has_value();
 }
 
+std::uintptr_t AppShell::playbackEditorOwner() noexcept {
+#ifdef _WIN32
+    // Only the GUI thread can resolve the parent. The worker validates its
+    // process and window again before creating a native editor.
+    return reinterpret_cast<std::uintptr_t>(applicationWindowOwner());
+#else
+    return 0;
+#endif
+}
 void AppShell::PreparedProjectPlugin::load(const std::filesystem::path &worker,double rate,
-                                            const std::atomic<bool> &cancel,bool captureOrigin,bool preloadMidi){
+                                            const std::atomic<bool> &cancel,bool captureOrigin,bool preloadMidi,
+                                            std::uintptr_t editorOwner){
+    // Choose the DLL's architecture before launching a process. Otherwise
+    // Standby must shut down an unused x64 process before loading an x86 VST2.
+    const auto host=pluginWorkerExecutableFor(worker,path);
     const bool savedOrigin=captureOrigin && pluginStateHasParameterSnapshot(state);
     const auto loadMidi=[&](const std::string &origin) -> std::unique_ptr<PluginWorkerAudioClient::Standby>{
         try{
-            auto receiver=std::make_unique<PluginWorkerAudioClient::Standby>(worker);
+            auto receiver=std::make_unique<PluginWorkerAudioClient::Standby>(host);
             receiver->loadPlugin(path,rate,index,origin,cancel);
             return receiver;
         }catch(const std::exception &){return {};}
@@ -950,8 +1018,9 @@ void AppShell::PreparedProjectPlugin::load(const std::filesystem::path &worker,d
     std::future<std::unique_ptr<PluginWorkerAudioClient::Standby>> savedMidi;
     if(preloadMidi && savedOrigin)
         savedMidi=std::async(std::launch::async,[&]{return loadMidi(state);});
-    playback=std::make_unique<PluginWorkerAudioClient::Standby>(worker);
-    playback->loadPlugin(path,rate,index,state,cancel,captureOrigin && !savedOrigin?&inputOrigin.emplace():nullptr);
+    playback=std::make_unique<PluginWorkerAudioClient::Standby>(host);
+    playback->loadPlaybackPlugin(path,rate,index,state,cancel,
+        captureOrigin && !savedOrigin?&inputOrigin.emplace():nullptr,editorOwner);
     if(savedOrigin)inputOrigin=state;
     if(preloadMidi)midi=savedMidi.valid()?savedMidi.get():loadMidi(*inputOrigin);
 }
@@ -991,7 +1060,7 @@ void AppShell::beginProjectAudioLoad(bool addition) {
     if(addition)load.initial = std::move(addedAudioPlugin_);
     else addedAudioPlugin_ = {};
     load.loaded.reserve(load.sources.size());
-    if(midiInput_ && !midiHistoryQuarantined_ && !load.worker.empty() && channelIndex_<load.project->channels.size()){
+    if(midiMonitoring() && !midiHistoryQuarantined_ && !load.worker.empty() && channelIndex_<load.project->channels.size()){
         const auto &channel=load.project->channels[channelIndex_];
         if((isPluginKind(channel.kind)) && !hasPluginInputHistory(channel)){
             try{
@@ -1016,10 +1085,47 @@ void AppShell::beginProjectAudioLoad(bool addition) {
     }
     projectAudioLoad_.emplace(std::move(load));
 }
-bool AppShell::canRetainOnInsert(const ProjectAudioLoad &load) const {
-    return load.addition && preparedDocument_ && !pluginFailure_ && !inputSession_ && !midiInput_ &&
+bool AppShell::canRetainOnInsert(double rate,std::uint32_t bridge) const {
+    return preparedDocument_ && !pluginFailure_ && !inputSession_ && !midiMonitoring() &&
         !patternSourceMask_ && (!device_ || !device_->running()) && (!auditionDevice_ || !auditionDevice_->running()) &&
-        engine_.playbackTimingMatches(load.rate,load.bridge);
+        engine_.playbackTimingMatches(rate,bridge);
+}
+
+IInstrument *AppShell::patternSourceOwner(const Document &score,const Channel &channel,double rate,
+                                          std::uint32_t bridge,const std::filesystem::path &worker) {
+    // Only plain stopped receivers can be handed off. MIDI validation and
+    // program/parameter chase need an independent, fully functional receiver.
+    if(!preparedDocument_ || inputSession_ || midiMonitoring() || pluginFailure_ ||
+       !isPluginKind(channel.kind) || !engine_.playbackTimingMatches(rate,bridge) ||
+       (device_ && device_->running()) || (auditionDevice_ && auditionDevice_->running()) ||
+       hasPluginInputHistory(channel))return nullptr;
+    if(worker.empty()){
+        // This only lends the verified direct instrument. Other plug-ins
+        // keep their own receivers and still start after the device clock.
+        if(channel.kind!="vst3" || recordingOwnsTimeline() || protectDirectVst3Playback_ ||
+           coverDirectVst3OpeningRestarts_ ||
+           std::ranges::any_of(score.mixer,[](const auto &bus){return !bus.effects.empty();}))return nullptr;
+    }
+    const auto targetsSource=[&](const auto &event){return event.channelId==channel.id;};
+    // A clip may redirect channel events to a different rack instrument.
+    // Unrelated tracks' control data must not force a second synth instance.
+    const bool redirected=std::ranges::any_of(score.clips,[&](const auto &clip){
+        return !clip.channelScoped && clip.channelId==channel.id;
+    });
+    const auto applicable=[&](const auto &events){
+        return redirected?!events.empty():std::ranges::any_of(events,targetsSource);
+    };
+    if(std::ranges::any_of(score.patterns,[&](const Pattern &part){
+        return !part.midiSysEx.empty() || applicable(part.midiControls) || applicable(part.pluginInputStates) ||
+               applicable(part.masterPitch) || applicable(part.masterExpression);
+    }) || std::ranges::any_of(score.automation,[&](const AutomationLane &lane){
+        return lane.channelId==channel.id && lane.enabled && !lane.outsideArrangement &&
+               (pluginAutomationId(lane.parameter).has_value() || pedalAutomationTarget(lane.parameter));
+    }))return nullptr;
+    auto *owner=engine_.retainedInsertSource(score,channel.id,base_,worker);
+    if(!owner)return nullptr;
+    if(worker.empty())return canShareDirectVst3Transport(*owner)?owner:nullptr;
+    return isolatedSchedulingFlags(*owner)?owner:nullptr;
 }
 
 void AppShell::startPatternWarmup(const ProjectAudioLoad &load) {
@@ -1047,7 +1153,7 @@ void AppShell::startPatternWarmup(const ProjectAudioLoad &load) {
                 if(a==old.channels.end() || b==load.project->channels.end())return false;
                 if(sameInstrumentSource(*a,*b))return true;
                 const auto index=std::size_t(b-load.project->channels.begin());
-                if(!isolated || !load.addition || midiInput_ || a->kind!=b->kind || a->asset!=b->asset ||
+                if(!isolated || !load.addition || midiMonitoring() || a->kind!=b->kind || a->asset!=b->asset ||
                    a->preset!=b->preset || a->bank!=b->bank || !pendingPatternSync_.contains(engine_.instrument(index)))
                     return false;
                 if(!parked)parked=std::make_shared<Document>(*load.project);
@@ -1058,6 +1164,10 @@ void AppShell::startPatternWarmup(const ProjectAudioLoad &load) {
                preparedRollPlugins_->bridge==bridge && preparedRollPlugins_->worker==load.worker){
                 const auto &old=*preparedRollPlugins_->project;
                 for(auto &entry:preparedRollPlugins_->plugins){
+                    // Layouts have no preset of their own. Recreate them from
+                    // the retained owner after capture rather than restoring
+                    // a previous, possibly empty, serialized state.
+                    if(isPatternSourceSlot(entry.source.get()))continue;
                     bool match=reusable(old,entry.id);
                     if(const auto prev=effectLocation(old,entry.id)){
                         const auto now=effectLocation(*load.project,entry.id);
@@ -1070,19 +1180,43 @@ void AppShell::startPatternWarmup(const ProjectAudioLoad &load) {
                 }
             }
             if(load.addition && auditionGraphMatches(rate,bridge,load.worker) && auditionGraph_->range &&
-               !auditionDevice_->running() && !midiInput_){
+               !auditionDevice_->running() && !midiMonitoring()){
                 const auto &old=*auditionGraph_->score;
                 for(const auto &channel:old.channels){
-                    if(!ready.contains(channel.id) && preloadRollSource(channel) &&
-                       auditionEngine_.retainedInsertSource(old,channel.id,base_,load.worker) &&
-                       reusable(old,channel.id))ready.insert(channel.id);
+                    if(ready.contains(channel.id) || !preloadRollSource(channel))continue;
+                    auto *parkedSource=auditionEngine_.retainedInsertSource(old,channel.id,base_,load.worker);
+                    if(parkedSource && !isPatternSourceSlot(parkedSource) && reusable(old,channel.id))
+                        ready.insert(channel.id);
                 }
+                // Adding another channel doesn't invalidate an unchanged
+                // parked insert. Playback verifies the descriptor again.
+                if(hasRollEffects)for(const auto &bus:load.project->mixer)for(const auto &fx:bus.effects)
+                    if(fx.enabled && auditionEngine_.retainedInsertSource(*load.project,fx.id,base_,load.worker))
+                        ready.insert(fx.id);
+            }
+            bool needWorker=hasRollEffects && std::ranges::any_of(load.project->mixer,[&](const auto &bus){
+                return std::ranges::any_of(bus.effects,[&](const auto &fx){
+                    return fx.enabled && !ready.contains(fx.id);
+                });
+            });
+            for(const auto &channel:load.project->channels){
+                if(!preloadRollSource(channel) || ready.contains(channel.id))continue;
+                if(auto *owner=patternSourceOwner(*load.project,channel,rate,bridge,load.worker)){
+                    ready.insert(channel.id);
+                    next.plugins.push_back({channel.id,std::make_unique<PatternSourceSlot>(*owner)});
+                }else needWorker=true;
             }
             if(parked)next.project=std::move(parked);
+            if(!needWorker){
+                preparedRollPlugins_=std::move(next);
+                return;
+            }
             preparedRollPlugins_.reset();
-            auto cancel=std::make_shared<std::atomic<bool>>(false);
+            if(effectImport_ && (!load.addition || load.worker!=effectImport_->worker || rate!=effectImport_->rate ||
+               effectImport_->id.empty() || !effectLocation(*load.project,effectImport_->id)))discardEffectImport();
+            auto cancel=effectImport_?effectImport_->cancel:std::make_shared<std::atomic<bool>>(false);
             auto task=std::async(std::launch::async,[project=load.project,root=base_,worker=load.worker,
-                rate,cancel,preloadRollSource,ready=std::move(ready)]{
+                rate,cancel,preloadRollSource,owner=playbackEditorOwner(),ready=std::move(ready),fx=std::exchange(effectImport_,{})]() mutable {
                 const auto host=currentExecutable();
                 std::vector<PreparedProjectPlugin> plugins;
                 // Capture pristine MIDI origins during preload, not from the
@@ -1091,9 +1225,27 @@ void AppShell::startPatternWarmup(const ProjectAudioLoad &load) {
                     if(ready.contains(id))return;
                     auto path=pathFromUtf8(asset);
                     if(path.is_relative())path=root/path;
+                    if(!instrument && fx && fx->id==id){
+                        try{
+                            auto prepared=fx->task.get();
+                            auto &slot=prepared.front();
+                            if(slot.path==path && slot.index==index &&
+                               (slot.state==state || (slot.inputOrigin && *slot.inputOrigin==state))){
+                                slot.id=id;
+                                plugins.push_back(std::move(slot));
+                                return;
+                            }
+                        }catch(const std::exception &){
+                            if(cancel->load())return;
+                            // Retry with the full project descriptor below.
+                        }
+                    }
                     auto &plugin=plugins.emplace_back(PreparedProjectPlugin{id,std::move(path),state,index});
                     if(!worker.empty() || pluginWorkerExecutableFor(host,plugin.path)!=host)
-                        plugin.load(worker.empty()?host:worker,rate,*cancel,instrument,false);
+                        // For a new insert, the first editor read converts an
+                        // empty preset into the plugin's serialized defaults.
+                        // Capture those defaults on this worker for an exact match.
+                        plugin.load(worker.empty()?host:worker,rate,*cancel,instrument || state.empty(),false,instrument?owner:0);
                     else plugin.direct=makePlugin(plugin.path,rate,plugin.index,plugin.state);
                 };
                 for(const auto &channel:project->channels){
@@ -1152,11 +1304,33 @@ void AppShell::pollProjectAudioLoad() {
     std::string name;
     try {
         using Stage=ProjectAudioLoad::Stage;
+        // Cached entries require no SDK work. Consume them in the same poll
+        // instead of waiting for a repaint for every existing track and effect.
+        if(load.stage==Stage::Sources && load.addition && !load.builtin.valid() && !load.isolated.valid()){
+            const bool retain=canRetainOnInsert(load.rate,load.bridge);
+            while(load.loaded.size()<load.sources.size()){
+                const auto [channel,effect]=load.sources[load.loaded.size()];
+                const auto &id=channel?channel->id:effect->id;
+                if(load.initial.source && load.initial.id==id)
+                    load.loaded.push_back(std::move(load.initial));
+                else if(retain && (!channel || channel->kind=="sf2" ||
+                        (isPluginKind(channel->kind) && !hasPluginInputHistory(*channel))) &&
+                        engine_.retainedInsertSource(*load.project,id,base_,load.worker))
+                    load.loaded.push_back({id,{}});
+                else break;
+            }
+        }
         if(load.loaded.size()==load.sources.size()){
-            if(load.stage==Stage::Sources){load.stage=Stage::Graph;return;}
+            if(load.stage==Stage::Sources){
+                load.stage=Stage::Graph;
+                if(!load.addition)return;
+            }
             if(load.stage==Stage::Graph){
                 engine_.setLoop(loop_);
-                openingPluginEditors_.clear();
+                // An append can keep the receiver while its editor is opening.
+                // pollOpeningPluginEditors verifies the id and pointer before
+                // consuming the result and discards any retired requests.
+                if(!load.addition)openingPluginEditors_.clear();
                 prepareMainAudio(load.rate,load.bridge,{},load.loaded);
                 load.stage=Stage::Origins;
                 return;
@@ -1164,10 +1338,10 @@ void AppShell::pollProjectAudioLoad() {
             if(load.stage==Stage::Origins){
                 engine_.prepareInputOrigins();
                 load.stage=Stage::Midi;
-                if(midiInput_)return;
+                if(midiMonitoring())return;
             }
             if(load.stage==Stage::Midi){
-                if(midiInput_ && channelIndex_<document_.channels.size()){
+                if(midiMonitoring() && channelIndex_<document_.channels.size()){
                     const auto &kind=document_.channels[channelIndex_].kind;
                     if(isPluginKind(kind)){
                         // The stopped graph can prepare the live receiver before
@@ -1187,7 +1361,7 @@ void AppShell::pollProjectAudioLoad() {
                 if(load.keyboard.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
                 try{
                     auto plugins=load.keyboard.get();
-                    if(midiInput_ && auditionDevice_ && channelIndex_<document_.channels.size() &&
+                    if(midiMonitoring() && auditionDevice_ && channelIndex_<document_.channels.size() &&
                        plugins.front().id==document_.channels[channelIndex_].id){
                         const auto rate=auditionDevice_->sampleRate();
                         const auto bridge=auditionDevice_->pluginBridgeFrames();
@@ -1201,6 +1375,7 @@ void AppShell::pollProjectAudioLoad() {
             }
             status_="Project audio ready.";
             startPatternWarmup(load);
+            refreshAutomaticInputPreload(true);
             projectAudioLoad_.reset();
             if(g_)g().requestRedraw();
             return;
@@ -1210,15 +1385,6 @@ void AppShell::pollProjectAudioLoad() {
         const auto &asset=channel?channel->asset:effect->asset;
         name=channel?channel->name:pathToUtf8(pathFromUtf8(asset).stem());
         std::unique_ptr<IInstrument> source;
-        if(load.initial.source && load.initial.id == id){
-            load.loaded.push_back(std::move(load.initial));
-            return;
-        }
-        if((!channel || (isPluginKind(channel->kind) && !hasPluginInputHistory(*channel))) &&
-           canRetainOnInsert(load) && engine_.retainedInsertSource(*load.project,id,base_,load.worker)){
-            load.loaded.push_back({id,{}});
-            return;
-        }
         if(channel && isBuiltinInstrument(*channel)){
             if(!load.builtin.valid()){
                 load.builtin=std::async(std::launch::async,
@@ -1237,13 +1403,14 @@ void AppShell::pollProjectAudioLoad() {
             if(load.worker.empty())source=makePlaybackPlugin(path,load.rate,index,state,load.bridge);
             else{
                 if(!load.isolated.valid()){
-                    const bool preloadMidi=channel && midiInput_ && !midiHistoryQuarantined_ &&
+                    const bool preloadMidi=channel && midiMonitoring() && !midiHistoryQuarantined_ &&
                         channelIndex_<load.project->channels.size() && channel==&load.project->channels[channelIndex_] &&
                         !hasPluginInputHistory(*channel);
                     load.isolated=std::async(std::launch::async,[worker=load.worker,rate=load.rate,cancel=load.cancel,
-                                                              id,path,index,state,instrument=bool(channel),preloadMidi]{
+                                                              id,path,index,state,instrument=bool(channel),preloadMidi,
+                                                              owner=channel?playbackEditorOwner():0]{
                         PreparedProjectPlugin result{id,path,state,index};
-                        result.load(worker,rate,*cancel,instrument,preloadMidi);
+                        result.load(worker,rate,*cancel,instrument,preloadMidi,owner);
                         return result;
                     });
                     return;
@@ -1281,7 +1448,7 @@ void AppShell::drawProjectAudioLoad(){
     g().dl().fill(card,theme.panel);
     g().label({card.x+18,card.y+12,card.w-36,25},L(load.addition ? "Loading added audio..." : "Loading project audio..."),theme.text,theme.titleFont);
     using Stage=ProjectAudioLoad::Stage;
-    const auto total=load.sources.size()+2+std::size_t(bool(midiInput_))+std::size_t(load.keyboard.valid());
+    const auto total=load.sources.size()+2+std::size_t(midiMonitoring())+std::size_t(load.keyboard.valid());
     auto done=load.loaded.size();
     std::string item;
     if(done<load.sources.size()){
@@ -1367,11 +1534,11 @@ void AppShell::play(int countInBars,std::span<const ProgramRestartEdits> restart
         !pendingSourceReplay_ && !timedPlayback_ && !engine_.playbackUpdatePending() &&
         !engine_.effectReplacementPending() && !engine_.programOriginRestartPending() &&
         (!device_ || !device_->running());
-    const bool alreadyStopped=idleMain && !midiInput_ && !assetPreview_ && !auditioning_ && (!auditionDevice_ || !auditionDevice_->running());
+    const bool alreadyStopped=idleMain && !midiMonitoring() && !assetPreview_ && !auditioning_ && (!auditionDevice_ || !auditionDevice_->running());
     if(!alreadyStopped){
         // Stop the keyboard preview without discarding an unused playback
         // receiver. If MIDI controls changed, Stop falls back to a full reset.
-        const bool keepPreparedMidi=idleMain && midiInput_ && midiAudioEngine_!=&engine_ &&
+        const bool keepPreparedMidi=idleMain && midiMonitoring() && midiAudioEngine_!=&engine_ &&
             engine_.pluginInputPrimed(channelIndex_);
         stop(nullptr,StopReason::PlaybackTransition,nullptr,keepPreparedMidi);
     }
@@ -1389,10 +1556,10 @@ void AppShell::play(int countInBars,std::span<const ProgramRestartEdits> restart
     const auto &source=document_.channels[channelIndex_];
     const bool plugin=isPluginKind(source.kind);
     // A disconnected plugin can keep previous MIDI controls on a private receiver.
-    const bool controlHistory=plugin && !midiInput_ && hasPluginInputHistory(source);
+    const bool controlHistory=plugin && !midiMonitoring() && hasPluginInputHistory(source);
     engine_.setDirectVst3ShadowCover(coverDirectVst3OpeningRestarts_ &&
         !isolatePlugins_ && !protectDirectVst3Playback_ && !countInBars && !inputSession_ &&
-        !midiInput_ && !controlHistory && restartEdits.empty(),/*extend=*/true);
+        !midiMonitoring() && !controlHistory && restartEdits.empty(),/*extend=*/true);
     engine_.setLoop(loop_);
     const bool freshGraph=prepareStoppedMainAudio(rate,device_?device_->pluginBridgeFrames():512);
     // Stop has already silenced the retained receivers. Leave the ordinary
@@ -1400,13 +1567,14 @@ void AppShell::play(int countInBars,std::span<const ProgramRestartEdits> restart
     const auto seekState = !freshGraph && resetByStop ? AudioEngine::SeekState::AlreadyReset : AudioEngine::SeekState::Reset;
     engine_.seek(frame,device_?device_->playbackServiceFrames():audioSettings_.bufferFrames,seekState);
     engine_.restoreProgramRestartEdits(restartEdits);
-    if(midiInput_ || !plugin || controlHistory)primeMidiControls(engine_,channelIndex_);
+    if(midiMonitoring() || !plugin || controlHistory)primeMidiControls(engine_,channelIndex_);
     engine_.setMetronome(metronome_);
     auto meter=meterAt(document_,tempo.beatAt(double(engine_.position())/rate));
     engine_.beginCountIn(countInBars,meter.numerator,meter.denominator);
     if (device_){
         refreshMidiAudio(true);
-        device_->start();
+        if(countInBars || inputSession_ || midiMonitoring() || recordingOwnsTimeline())device_->start();
+        else device_->startTransport();
     }
     playing_ = true;inputRunning_=inputSession_;pluginFailure_=false;
     restartResumePoint_.reset();
@@ -1427,9 +1595,11 @@ void AppShell::ensurePluginPreview(InitialGraphPlugin initial,bool startDevice) 
     if(channelIndex_<document_.channels.size()){
         const auto &source=document_.channels[channelIndex_];
         const bool plugin=isPluginKind(source.kind);
-        if(!plugin || midiInput_ || hasPluginInputHistory(source))
+        if(!plugin || midiMonitoring() || hasPluginInputHistory(source))
             primeMidiControls(engine_,channelIndex_);
     }
+    // A rack selection can open the editor in the same frame, after midiTick.
+    refreshAutomaticInputPreload();
     enginePreviewing_ = true;inputRunning_=inputSession_;
     if (device_ && startDevice)
         device_->start();
@@ -1514,6 +1684,9 @@ void AppShell::completeProjectAction() {
         }
         nextRecordingLoopRange_.reset();nextRecordingLoopEditor_.reset();rangeDragging_=false;playlistRangeButton_=-1;
         history_ = History{};history_.setActionLimit(std::size_t(editHistoryLimit_));
+        linkAnalysis_={};
+        invalidateAdaptive();
+        linkReference_.clear();
         browserScroll_[std::size_t(BrowserTab::History)]=0;mixBefore_.reset();pointerEditBefore_.reset();mixEdited_ = false;editCommitted_ = true;
         if(auditionGraph_ && auditionGraph_->range)auditionEngine_.releasePrepared();
         preparedDocument_.reset();auditionGraph_.reset();clipSelection_.clear();rackPatternDeleteId_.clear();automationPoint_.clear();automationLaneId_.clear();tempoPoint_.clear();automationAll_=tempoAll_=false;
@@ -1626,6 +1799,10 @@ void AppShell::stopForAudioExport() {
 Document AppShell::audioExportSnapshot() {
     const bool editableAudition=auditionStateEditable();
     stopForAudioExport();
+    return stoppedAudioSnapshot(editableAudition);
+}
+// Both playback callbacks must be stopped and any borrowed PAT sources returned.
+Document AppShell::stoppedAudioSnapshot(bool editableAudition) {
     auto snapshot=document_;
     engine_.captureExportStates(snapshot);
     if(editableAudition){
@@ -1902,11 +2079,16 @@ void AppShell::pollLiveBaseTempo() {
 static void reconcileEditedPitchLinks(const Document &before,Document &after) {
     for(auto &pattern:after.patterns) {
         const auto old=std::ranges::find(before.patterns,pattern.id,&Pattern::id);
-        if(old!=before.patterns.end())reconcilePitchLinks(pattern,*old,after.referenceHz);
+        if(old!=before.patterns.end()) {
+            reconcilePitchLinks(pattern,*old,after.referenceHz);
+            reconcileAdaptive(pattern,*old,after.referenceHz);
+        }
     }
 }
 
 void AppShell::changed(const Document &before) {
+    linkAnalysis_={};
+    invalidateAdaptive();
     try {reconcileEditedPitchLinks(before,document_);}
     catch(const std::exception &error) {
         document_=before;status_=error.what();g().requestRedraw();return;
@@ -1932,6 +2114,8 @@ void AppShell::changed(const Document &before) {
     }
 }
 void AppShell::changed(Document &&before, bool keepKeyboardAudition){
+    linkAnalysis_={};
+    invalidateAdaptive();
     if(playing_ || paused_ || rollPreview_ || pluginTake_){changed(static_cast<const Document &>(before));return;}
     try {reconcileEditedPitchLinks(before,document_);}
     catch(const std::exception &error) {
@@ -1975,6 +2159,8 @@ void AppShell::restoreHistory(bool redo, std::size_t steps) {
     }
 }
 void AppShell::reconcileDocumentEditors(const Document &before) {
+    linkAnalysis_={};
+    invalidateAdaptive();
     rollLinks_={};
     if(before.spectralMasks!=document_.spectralMasks){spectralMaskWork_.reset();spectralMaskGesture_.reset();spectralMaskDragging_=spectralMaskSelecting_=false;spectralMaskPixelsDirty_=true;spectralRenderedStale_=true;spectralMaskRenderChanged_=true;}
     reconcilePatternSelection(before);
@@ -2212,7 +2398,7 @@ void AppShell::tick() {
             (canResume && !requests.replaySources && !engine_.playbackUpdatePending() &&
              *preparedDocument_==document_ && !playbackCompileTicket_);
         auto eligibleSources=requests.sources;
-        if(midiInput_){
+        if(midiMonitoring()){
             // A known route may stay attached. On its own track this requires
             // a separate playing MIDI receiver and a compatible replacement.
             const bool routed=midiAudioEngine_==&engine_ && midiAudioChannel_==channelIndex_ &&
@@ -2648,6 +2834,7 @@ void AppShell::draw(gui::Gui &gui) {
         channelSettingsPanel();
         typingPianoKeyboard();
         roll();
+        adaptivePanel();
         noteInspectorPanel();
         midiEventPanel();
     }

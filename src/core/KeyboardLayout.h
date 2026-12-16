@@ -6,7 +6,7 @@
 
 namespace cw {
 enum class PitchNotation { TwelveTone, Frequency, Automatic, Kud, Lambda, Reference, Color, Degree };
-enum class KeyPattern { Natural, Layered, Groups, Uniform, Custom };
+enum class KeyPattern { Natural, Layered, Groups, Uniform, Custom, WhiteDegrees };
 enum class KeyFace { White, Grey, Black };
 struct KeyboardKey {
     KeyFace face=KeyFace::White;
@@ -27,5 +27,5 @@ struct KeyboardLayout {
     std::vector<KeyboardKey> keys=std::vector<KeyboardKey>(12);
     bool operator==(const KeyboardLayout &) const = default;
 };
-enum class MarkerKeyboardMode { Automatic, Off, Custom };
+enum class MarkerKeyboardMode { Automatic, Off, Custom, WhiteDegrees };
 }

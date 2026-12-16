@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <string_view>
 #include "platform/MiniaudioConfig.h"
+#include "plugins/PluginLocalContext.h"
 #ifdef CW_WASAPI_PADDING_PROBE
 #include <audioclient.h>
 #include <array>
@@ -117,6 +118,10 @@ struct MiniaudioBackend::Impl {
         case ma_device_notification_type_unlocked:event=AudioDeviceEvent::Unlocked;break;
         default:return;
         }
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        if(event==AudioDeviceEvent::Started)PluginLocalContext::deviceStarted();
+        if(event==AudioDeviceEvent::Stopped)PluginLocalContext::deviceStopped();
+#endif
         self.deviceEvents.record(event,self.stopRequested.load(std::memory_order_acquire));
     }
     AudioCallbackObserver *observer=nullptr;
@@ -130,6 +135,49 @@ struct MiniaudioBackend::Impl {
     bool clickInProgress=false;
     std::uint64_t previewStallNs=50000000;
     static std::uint64_t now() noexcept {return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+#if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+    std::atomic<bool> prefillPending{false};
+
+    // Run on miniaudio's device thread, while the endpoint is stopped. The
+    // first FAMISYNTH-II process call can exceed a small buffer deadline.
+    // Queue the actual opening audio through miniaudio's normal converter:
+    // even a single discarded warm-up sample changes this synth's state.
+    static ma_result startWithOpeningAudio(ma_device *device) noexcept {
+        auto &self=*static_cast<Impl *>(device->pUserData);
+        if(!self.prefillPending.exchange(false) || self.clickOnly.load() ||
+           self.playbackHeld.load() || self.playbackLeadInFrames.load() || self.stopRequested.load())
+            return ma_device_start__wasapi(device);
+
+        // Use the same endpoint guard as ma_device_start__wasapi. A reroute
+        // must not replace the render client between GetBuffer and Start.
+        auto &endpoint=device->wasapi;
+        ma_mutex_lock(&endpoint.rerouteLock);
+        auto *client=static_cast<ma_IAudioRenderClient *>(endpoint.pRenderClient);
+        const auto frames=endpoint.periodSizeInFramesPlayback;
+        BYTE *data=nullptr;
+        ma_result result=MA_SUCCESS;
+        const bool acquired=client && frames && !endpoint.pMappedBufferPlayback &&
+            device->type==ma_device_type_playback && device->playback.shareMode==ma_share_mode_shared &&
+            ma_IAudioRenderClient_GetBuffer(client,frames,&data)==S_OK;
+        if(acquired){
+            PluginLocalContext::deviceStarted();
+            try {result=ma_device_handle_backend_data_callback(device,data,nullptr,frames);}
+            catch(...) {result=MA_ERROR;}
+            const auto hr=ma_IAudioRenderClient_ReleaseBuffer(client,frames,
+                result==MA_SUCCESS?0:MA_AUDCLNT_BUFFERFLAGS_SILENT);
+            if(FAILED(hr))result=ma_result_from_HRESULT(hr);
+        }
+        // If no buffer was available the engine hasn't advanced. Once audio
+        // was consumed, never silently retry playback past the first notes.
+        if(result==MA_SUCCESS)result=ma_device_start__wasapi_nolock(device);
+        if(acquired && result!=MA_SUCCESS){
+            ma_IAudioClient_Reset(static_cast<ma_IAudioClient *>(endpoint.pAudioClientPlayback));
+            PluginLocalContext::deviceStopped();
+        }
+        ma_mutex_unlock(&endpoint.rerouteLock);
+        return result;
+    }
+#endif
     static void callback(ma_device *device,void *output,const void *input,ma_uint32 frames){
         auto &self=*static_cast<Impl *>(device->pUserData);
 #ifdef CW_WASAPI_PADDING_PROBE
@@ -259,6 +307,10 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
     impl_->requestedBuffer=settings.bufferFrames;
     initDeviceContext(impl_->context);
     impl_->contextInitialized = true;
+#if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+    if(!input && impl_->context.callbacks.onDeviceStart==ma_device_start__wasapi)
+        impl_->context.callbacks.onDeviceStart=Impl::startWithOpeningAudio;
+#endif
     if(input && (input->channels<1 || input->channels>2))throw std::runtime_error("Invalid audio input format");
     auto config = ma_device_config_init(input?ma_device_type_duplex:ma_device_type_playback);
     ma_device_id selectedInput{};
@@ -453,6 +505,9 @@ std::string MiniaudioBackend::name() const {
 void MiniaudioBackend::start() {
     startPlayback(false);
 }
+void MiniaudioBackend::startTransport() {
+    startPlayback(false,true);
+}
 void MiniaudioBackend::setPlaybackLeadIn(std::uint32_t frames) noexcept {
     impl_->playbackLeadInFrames.store(frames, std::memory_order_release);
 }
@@ -476,10 +531,14 @@ void MiniaudioBackend::previewMetronomeClick(bool accent) {
 void MiniaudioBackend::stopMetronomePreview() {
     if(running() && impl_->clickOnly.load(std::memory_order_acquire))stop();
 }
-void MiniaudioBackend::startPlayback(bool clickOnly) {
+void MiniaudioBackend::startPlayback(bool clickOnly,[[maybe_unused]] bool transport) {
     impl_->clickOnly.store(clickOnly,std::memory_order_release);
     const bool starting=!ma_device_is_started(&impl_->device);
     if(starting){
+#if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+        impl_->prefillPending.store(transport && impl_->context.callbacks.onDeviceStart==Impl::startWithOpeningAudio &&
+                                    impl_->engine->needsPlaybackPrefill());
+#endif
         impl_->clickInProgress=false;
         impl_->callbackLoadHundredths.store(0,std::memory_order_relaxed);
 #ifdef _WIN32

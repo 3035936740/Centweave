@@ -34,6 +34,15 @@ void AppShell::startMidiRecording() {
         if(playing_ && (engine_.position()<midiLoop_->first || engine_.position()>midiLoop_->last))throw std::runtime_error("Move playback inside the loop range before recording");
         if(!playing_ && (seekBeat_<midiLoop_->start || seekBeat_>=midiLoop_->end)){seekBeat_=midiLoop_->start;paused_=false;}
     }
+    // Arm the input before playback so the first captured byte uses the audio clock.
+    struct ArmMonitor {
+        AppShell &app;
+        MidiMonitor previous;
+        ~ArmMonitor(){
+            if(previous!=MidiMonitor::Explicit)
+                app.midiMonitor_=app.midiTake_ || app.midiAudioEngine_?MidiMonitor::Automatic:previous;
+        }
+    } monitor{*this,std::exchange(midiMonitor_,MidiMonitor::Explicit)};
     std::optional<PluginInputContinuation> continued;
     const auto &source=document_.channels[channelIndex_];
     if((isPluginKind(source.kind)) && !midiHistoryQuarantined_){

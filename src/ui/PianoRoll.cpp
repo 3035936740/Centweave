@@ -2,6 +2,8 @@
 // Piano roll window: FL-style tool strip, keyboard, microtonal note grid with
 // ghost notes and glides, velocity lane, and the note inspector dialog.
 #include "core/NotePaste.h"
+#include "core/NoteCopy.h"
+#include "engine/PatternSourceSlot.h"
 #include "core/NoteCurveEdit.h"
 #include "core/NotePitchCurve.h"
 #include "core/NoteSlides.h"
@@ -422,9 +424,29 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
     const auto bridge=auditionDevice_?auditionDevice_->pluginBridgeFrames():512;
     const auto worker=pluginWorkerExecutable();
     auditionEngine_.setLoop(repeat);
+    // Capture non-transferable editors before preparing a receiver. Preparing
+    // from a stale patch and then discovering a new one costs two loads.
+    std::array<IInstrument *,32> owners{};
+    std::uint32_t planned=0,pluginMask=0;
+    for(std::size_t i=0;i<preview.channels.size() && i<owners.size();++i){
+        if(isPluginKind(preview.channels[i].kind))pluginMask|=std::uint32_t(1)<<i;
+        owners[i]=patternSourceOwner(preview,preview.channels[i],rate,bridge,worker);
+        if(owners[i])planned|=std::uint32_t(1)<<i;
+    }
+    syncPatternPluginStates(preview,planned);
     bool retained=false;
     std::uint32_t cachedStateMask=0;
-    const bool sameGraph=auditionGraphMatches(rate,bridge,worker);
+    bool sameGraph=auditionGraphMatches(rate,bridge,worker);
+    // A change to the device, routing or MIDI program can invalidate a
+    // parked layout. Never validate MIDI or parameter lanes on a layout.
+    if(sameGraph){
+        for(std::size_t i=0;i<preview.channels.size();++i){
+            if(isPatternSourceSlot(auditionEngine_.instrument(i)) && (i>=owners.size() || !owners[i])){
+                sameGraph=false;
+                break;
+            }
+        }
+    }
     if(sameGraph){
         auditionEngine_.reset();
         // A save changes the project snapshot, not the parked PAT receiver.
@@ -433,7 +455,7 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
         const auto &cached=auditionGraph_->score->channels;
         for(std::size_t i=0;i<preview.channels.size() && i<cached.size();++i){
             auto &source=preview.channels[i];
-            if(isPluginKind(source.kind) && source.pluginState!=cached[i].pluginState &&
+            if(i<owners.size() && owners[i] && source.pluginState!=cached[i].pluginState &&
                pendingPatternSync_.contains(engine_.instrument(i)) && auditionEngine_.sourceMatches(i,cached[i]) &&
                canSharePatternSource(i,source)){
                 source.pluginState=cached[i].pluginState;
@@ -450,9 +472,18 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
     if(!retained){
         if(sameGraph)updatePatternPluginSnapshot(preview);
         cachedStateMask=0;
-        const bool reuseParked=sameGraph && auditionGraph_->range && !midiInput_;
+        const bool reuseParked=sameGraph && auditionGraph_->range && !midiMonitoring();
+        const auto parked=reuseParked?auditionGraph_->score:nullptr;
         auditionGraph_.reset();
         std::vector<InitialGraphPlugin> preloaded;
+        if(parked){
+            for(std::size_t bus=0;bus<preview.mixer.size();++bus){
+                const auto &chain=preview.mixer[bus].effects;
+                for(std::size_t slot=0;slot<chain.size();++slot)
+                    if(auditionEngine_.reuseStoppedPatternEffect(*parked,bus,slot,chain[slot],base_,worker))
+                        preloaded.push_back({chain[slot].id,{}});
+            }
+        }
         if(preparedRollPlugins_ && preparedRollPlugins_->rate==rate &&
            preparedRollPlugins_->bridge==bridge && preparedRollPlugins_->worker==worker){
             for(std::size_t i=0;i<preview.channels.size();++i){
@@ -462,7 +493,7 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
                 const auto old=std::ranges::find(cached,source.id,&Channel::id);
                 if(old==cached.end() || old->asset!=source.asset || old->kind!=source.kind ||
                    old->preset!=source.preset || old->bank!=source.bank)continue;
-                if(old->pluginState!=source.pluginState && i<32 &&
+                if(old->pluginState!=source.pluginState && i<owners.size() && owners[i] &&
                    pendingPatternSync_.contains(engine_.instrument(i)) && engine_.sourceMatches(i,source)){
                     source.pluginState=old->pluginState;
                     cachedStateMask|=std::uint32_t(1)<<i;
@@ -477,55 +508,73 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
                 const auto after=std::ranges::find(preview.channels,entry.id,&Channel::id);
                 if(before!=preparedRollPlugins_->project->channels.end() && after!=preview.channels.end() &&
                    sameInstrumentSource(*before,*after)) {
-                    preloaded.push_back(std::move(entry));
+                    const auto index=std::size_t(after-preview.channels.begin());
+                    if(!isPatternSourceSlot(entry.source.get()) || (index<owners.size() && owners[index]))
+                        preloaded.push_back(std::move(entry));
                 } else if (const auto oldEffect=effectLocation(*preparedRollPlugins_->project,entry.id)) {
                     const auto nextEffect=effectLocation(preview,entry.id);
-                    if(nextEffect &&
-                       preparedRollPlugins_->project->mixer[oldEffect->bus].effects[oldEffect->slot] ==
-                           preview.mixer[nextEffect->bus].effects[nextEffect->slot])
+                    if(!nextEffect)continue;
+                    const auto &old=preparedRollPlugins_->project->mixer[oldEffect->bus].effects[oldEffect->slot];
+                    const auto &next=preview.mixer[nextEffect->bus].effects[nextEffect->slot];
+                    // Only accept a serialized default when the worker actually
+                    // captured it. A changed editor state must still win.
+                    if(old==next || (old.state.empty() && entry.inputOrigin && *entry.inputOrigin==next.state &&
+                       old.asset==next.asset && old.index==next.index && old.enabled==next.enabled &&
+                       old.inputRoutes==next.inputRoutes))
                         preloaded.push_back(std::move(entry));
                 }
             }
             preparedRollPlugins_.reset();
+        }
+        for(std::size_t i=0;i<preview.channels.size() && i<owners.size();++i){
+            const auto &id=preview.channels[i].id;
+            if(owners[i] && std::ranges::find(preloaded,id,&InitialGraphPlugin::id)==preloaded.end())
+                preloaded.push_back({id,std::make_unique<PatternSourceSlot>(*owners[i])});
         }
         auditionEngine_.prepare(preview,base_,rate,false,worker,bridge,false,directVst3PlaybackProtectionFrames,
                                 false,{},{},preloaded);
     }
     const auto compatibleSources=[&]{
         std::uint32_t mask=0;
-        if(pendingPatternSync_.empty())return mask;
         for(std::size_t i=0;i<preview.channels.size() && i<document_.channels.size();++i){
             const auto &source=document_.channels[i];
-            if(isPluginKind(source.kind) && pendingPatternSync_.contains(engine_.instrument(i)) &&
-               canSharePatternSource(i,source))mask|=std::uint32_t(1)<<i;
+            if(i<owners.size() && owners[i] && (isPatternSourceSlot(auditionEngine_.instrument(i)) ||
+               pendingPatternSync_.contains(engine_.instrument(i))) && canSharePatternSource(i,source))
+                mask|=std::uint32_t(1)<<i;
         }
         return mask;
     };
     auto shared=compatibleSources();
+    for(std::size_t i=0;i<preview.channels.size();++i)
+        if(isPatternSourceSlot(auditionEngine_.instrument(i)))cachedStateMask|=std::uint32_t(1)<<i;
     // Recompiling a score can add a MIDI program or plugin automation.
     // Never play the cached state if the new plan cannot use its live owner.
     const bool restoreSnapshot=(cachedStateMask & ~shared)!=0;
     if(restoreSnapshot)updatePatternPluginSnapshot(preview);
-    if(syncPatternPluginStates(preview,shared) || restoreSnapshot){
+    if(((planned & ~shared) && syncPatternPluginStates(preview,shared)) || restoreSnapshot){
         auditionGraph_.reset();
         auditionEngine_.prepare(preview,base_,rate,false,worker,bridge);
         shared=compatibleSources();
     }
     // prepare() and the retained path above both reset the receivers. The
     // device has not started yet, so the project editor can travel with its DSP.
+    // A direct loan must not skip the usual seek reset on unrelated
+    // plug-ins in a freshly prepared, mixed PAT graph.
+    const bool alreadyReset=retained || (shared && (!worker.empty() || shared==pluginMask));
     patternSourceMask_=shared;
     engine_.exchangeStoppedSources(auditionEngine_,shared);
     try{
         auditionEngine_.seek(std::uint64_t(std::llround(TempoMap(preview).secondsAt(resumeBeat)*rate)),
                             auditionDevice_?auditionDevice_->playbackServiceFrames():audioSettings_.bufferFrames,
-                            retained || shared?AudioEngine::SeekState::AlreadyReset:AudioEngine::SeekState::Reset);
+                            alreadyReset?AudioEngine::SeekState::AlreadyReset:AudioEngine::SeekState::Reset);
         auditionGraph_=AuditionGraph{std::make_shared<const Document>(std::move(preview)),base_,worker,
             auditionEngine_.playbackGeneration(),true};
         auditionEngine_.setMetronome(metronome_ && range.wholePattern);
         rollPreview_=range;
         if(auditionDevice_){
             auditionDevice_->holdPlayback(false);
-            auditionDevice_->start();
+            if(inputSession_ || midiMonitoring() || recordingOwnsTimeline())auditionDevice_->start();
+            else auditionDevice_->startTransport();
         }
     }catch(...){
         if(auditionDevice_ && !auditionDevice_->stop())auditionDevice_.reset();
@@ -587,7 +636,8 @@ void AppShell::roll() {
     const Rect content = g().windowContent();
     const bool compact=content.w<930;
     const auto slideModeWidth = std::max(90.f, g().font().measure(L("Slide mode"), t.fontSize) + 30.f);
-    const auto pitchLinkWidth=28.f+std::max(90.f,g().font().measure(L("Pitch Linking"),t.fontSize)+30.f);
+    const auto linkTitle=linkSnap_.settings.adaptiveMode?L("Adaptive JI"):L("Pitch Linking");
+    const auto pitchLinkWidth=28.f+std::max(90.f,g().font().measure(linkTitle,t.fontSize)+30.f);
     // Keep both selectors accessible when the pitch controls need a separate row.
     const bool narrow = compact && content.w < 350 + slideModeWidth + pitchLinkWidth;
     const float toolbarHeight = narrow ? 96.f : compact ? 64.f : 32.f;
@@ -649,7 +699,8 @@ void AppShell::roll() {
 
     const auto pitchModeToggles=[&] {
         slideModeToggle();
-        if(g().toggle(L("Pitch Linking"),{x,y,pitchLinkWidth-28.f,h},rollPitchLinkMode_,!rollEditorActive(),
+        if(g().toggle(linkTitle,{x,y,pitchLinkWidth-28.f,h},rollPitchLinkMode_,!rollEditorActive(),
+                      linkSnap_.settings.adaptiveMode?L("Select notes to preview adaptive tuning."):
                       L("Click or drag either end of a note to link it."))) {
             rollPitchLinkGesture_={};
             if(rollPitchLinkMode_) {
@@ -1436,7 +1487,7 @@ void AppShell::rollEditor(Rect area) {
     const float timeMouseX = std::clamp(mouse.x, grid.x, grid.right());
     const auto gridId=g().id("roll-grid");
     auto &linkGesture=rollPitchLinkGesture_;
-    const bool linking=rollPitchLinkMode_ && !linkGesture.source.empty();
+    const bool linking=manualLinkMode() && !linkGesture.source.empty();
     const bool linkHeld=linkGesture.press && g().isActive(gridId) && g().down(0);
     // A held grip owns the pointer outside the roll. After a click only the
     // grid and its immediate border should follow it, not other windows.
@@ -1719,6 +1770,7 @@ void AppShell::rollEditor(Rect area) {
         } else rollKeyLabelFeedback_.reset();
     }
     auto auditionNote = [&](double hz, const Note *note = nullptr) {
+        if(note && adaptiveCurve(*note))hz*=std::exp2(adaptiveOffset(*note,0.)/1200.);
         const double velocity = note && isPluginKind(channel.kind) ? note->velocity : .8;
         if (velocity > 0. && keyboardId_ && keyboardHz_ == hz) return;
         keyboardOn(hz, velocity);
@@ -2160,7 +2212,7 @@ void AppShell::rollEditor(Rect area) {
     }
     const auto press = g().behavior(gridId, grid, !zoomDragging && !rangeClearedByDoubleClick);
     const bool inside = press.hovered;
-    const bool tool = !g().ctrl();
+    const bool tool = !g().ctrl() && !(adaptiveMode() && !pattern.audioClip);
     const bool rightShiftAtPress=(g().leftPressMods() & gui::ModRightShift)!=0;
     const bool startSlice=press.pressed && tool && rollTool_==RollTool::Slice && !rightShiftAtPress &&
         !selecting_ && !erasing_ && !dragging_ && !g().modalOpen();
@@ -2183,7 +2235,7 @@ void AppShell::rollEditor(Rect area) {
         return beat-note.start.value()>=.001 && note.start.value()+note.duration.value()-beat>=.001;
     };
     std::vector<std::pair<std::size_t,double>> sliceCuts;
-    const bool linkMode=(rollPitchLinkMode_ || rollSlideMode_) && !pattern.audioClip;
+    const bool linkMode=(manualLinkMode() || rollSlideMode_) && !pattern.audioClip;
     if(!rollLinks_.pattern.empty() && (!linkMode || rollLinks_.pattern!=pattern.id ||
        rollLinks_.channel!=channelId || rollLinks_.slides!=rollSlideMode_ ||
        (!selecting_ && (!noteSelection_.empty() || !selected_.empty()))))rollLinks_={};
@@ -2474,7 +2526,7 @@ void AppShell::rollEditor(Rect area) {
         if(r.w > 14 && r.h >= 9) {
             const auto text = noteLabelAt(n, noteHz, framework ? &*framework : nullptr);
             const int size = int(std::clamp(r.h - 2, 8.f, float(t.smallFont)));
-            const bool linkGrips=!draft && !ghost && rollPitchLinkMode_;
+            const bool linkGrips=!draft && !ghost && manualLinkMode();
             const auto labelArea=showTriangle?r.takeLeft(handle.x-r.x):
                 (linkGrips?r.cutRight(13.f):r);
             dl.pushClip(labelArea.shrink(2, 0));
@@ -3756,6 +3808,7 @@ void AppShell::rollEditor(Rect area) {
         copy.diagramInterval.reset();
         copy.diagramRatio.clear();
         copy.pitchLinks.clear();
+        copy.adaptive={};
         copy.pitchLinkAnchor=false;
         return copy;
     };
@@ -3863,6 +3916,7 @@ void AppShell::rollEditor(Rect area) {
                 copy.diagramInterval=notes[original].diagramInterval;
                 copy.diagramRatio=notes[original].diagramRatio;
                 copy.pitchLinks=notes[original].pitchLinks;
+                copy.adaptive=notes[original].adaptive;
                 copy.pitchLinkAnchor=notes[original].pitchLinkAnchor;
                 ids.emplace(notes[original].id, copy.id);
                 rollCloneSources_.emplace(copy.id,original);
@@ -3871,19 +3925,10 @@ void AppShell::rollEditor(Rect area) {
                 notes.push_back(std::move(copy));
             }
             for (auto i = firstCopy; i < notes.size(); ++i) {
-                if(!notes[i].pitchLinks.empty())remapPitchLinks(notes[i],[&](std::string_view source) {
+                remapCopiedNote(notes[i],[&](std::string_view source) {
                     const auto found=ids.find(std::string(source));
                     return found==ids.end()?std::string{}:found->second;
                 });
-                if(auto &slide=notes[i].slide) {
-                    const auto target=ids.find(slide->target);
-                    slide->target=target==ids.end()?std::string{}:target->second;
-                }
-                if(!notes[i].diagramParent.empty()) {
-                    const auto parent=ids.find(notes[i].diagramParent);
-                    notes[i].diagramParent=parent==ids.end()?std::string{}:parent->second;
-                    if(notes[i].diagramParent.empty()){notes[i].diagramInterval.reset();notes[i].diagramRatio.clear();}
-                }
             }
             if(hasPitchLinks(pattern))selectPitchLinkAnchors(pattern);
         }
@@ -4276,7 +4321,7 @@ void AppShell::rollSelectionShortcuts(double pointerBeat,double cursorBeat) {
     if (deleteKey || (canDelete && g().key(Key::Backspace))) {
         auto &pattern=document_.patterns[patternIndex_];
         if(!rollLinks_.selected.empty() && rollLinks_.pattern==pattern.id && rollLinks_.channel==channelId &&
-           (rollLinks_.slides?rollSlideMode_:rollPitchLinkMode_)) {
+           (rollLinks_.slides?rollSlideMode_:manualLinkMode())) {
             auto before=document_;
             for(auto &note:notes)if(note.channelId==channelId) {
                 if(rollLinks_.slides) {

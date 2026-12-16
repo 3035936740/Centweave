@@ -831,6 +831,27 @@ void AppShell::drawAboutSettings(Form &form) {
     form.wrapped(L("Pitch accuracy varies by sound source, plugin and preset. Some plugins round notes to semitones or share one pitch bend across a chord. Where available, apply the correction suggested by the pitch test to reduce deviations. Even after calibration, some notes or chords may still be noticeably out of tune during playback or export."));
     form.wrapped(L("To check a plugin or SoundFont, stop playback and run Pitch accuracy test in Channel settings. It measures the selected sound before mixing, including deviations from 12 EDO."));
     form.separator();
+    const auto more=form.row(23);
+    if(g().button("##adaptive-about",more,gui::ButtonStyle::Flat))adaptiveAboutOpen_=!adaptiveAboutOpen_;
+    g().icon(more.takeLeft(20).centered(12,12),
+             adaptiveAboutOpen_?gui::Icon::ChevronDown:gui::Icon::ChevronRight,g().theme().accent);
+    g().label(more.cutLeft(24),L("Adaptive Just Intonation"),g().theme().accent);
+    if(adaptiveAboutOpen_) {
+        form.wrapped(L("Centweave's Adaptive Just Intonation feature is informed by the adaptive tuning, floating pitch reference, and common-tone preservation concepts described in the Xenharmonic Wiki. It uses heuristic tuning algorithms based on musical context, interval spaces, and pitch-link constraints."));
+        form.wrapped(L("The algorithm cannot guarantee correct interpretation of musical intent, tonal centers, harmonic relationships, or all commas, nor can it guarantee a globally optimal tuning solution. Results may contain ambiguities, approximations, omissions, accumulated commas, and pitch drift."));
+        form.wrapped(L("Users should review the tuning results and decide whether to preserve or compensate for commas according to their musical intentions. Automatically generated tuning results should not be considered the only correct just intonation solution."));
+        form.wrapped(L("Theory reference: Xenharmonic Wiki."));
+        const auto theory=form.row(24);
+        const auto wiki=[&](int index,const char *label,const char *url) {
+            const float w=(theory.w-2*gap)/3;
+            if(g().button(L(label),theory.cutLeft(index*(w+gap)).takeLeft(w),gui::ButtonStyle::Flat,true,url))
+                openProjectLink(g(),url);
+        };
+        wiki(0,"Adaptive JI","https://en.xen.wiki/w/Adaptive_just_intonation");
+        wiki(1,"Fluid JI","https://en.xen.wiki/w/Fluid_just_intonation");
+        wiki(2,"Comma pump","https://en.xen.wiki/w/Comma_pump");
+        form.separator();
+    }
     form.text(L("Copyright (c) 2026 BingAlpha"));
     form.wrapped(L("Centweave original application code is licensed under MIT. Third-party components retain their own licenses."));
     form.wrapped(L("Thanks to BioHazard for MusicBoxDesigner, providing design references and reusable technical resources."));

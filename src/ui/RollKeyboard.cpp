@@ -9,7 +9,7 @@
 #include <numeric>
 namespace cw {
 namespace {
-constexpr const char *patterns[]{"Natural notes","Layered keyboard","5n + 7m layout","Uniform keyboard","Custom keyboard"};
+constexpr const char *patterns[]{"Natural notes","Layered keyboard","5n + 7m layout","Uniform keyboard","Custom keyboard","All white keys (degrees)"};
 constexpr gui::Rgba grey(int level) {return gui::rgba(level,level,level);}
 gui::Rgba greyKey(const gui::Theme &theme) {return gui::mix(theme.keyWhite,theme.keyBlack,.48f);}
 
@@ -189,8 +189,19 @@ KeyboardRows &AppShell::keyboardRowsFor(const PatternPitchGrid *base,const Marke
     }
     const auto tonic=marker?std::optional{int(std::lround(69.+(active->scale.rootCents-marker->scaleRootOffsetCents)/100.))}:std::nullopt;
     const bool custom=marker && marker->keyboardMode==MarkerKeyboardMode::Custom && marker->keyboardLayout;
-    const auto &layout=custom?*marker->keyboardLayout:rollKeyboard_;
-    const auto notation=custom?marker->keyboardNotation:rollNotation_;
+    static const KeyboardLayout whiteDegrees{.tuning=true,.pattern=KeyPattern::WhiteDegrees};
+    const auto &layout=marker && marker->keyboardMode==MarkerKeyboardMode::WhiteDegrees
+        ?whiteDegrees:custom?*marker->keyboardLayout:rollKeyboard_;
+    const bool numbered=layout.pattern==KeyPattern::WhiteDegrees;
+    // Only the implicit keyboard gets a C0 origin. Explicit roots belong to the tuning.
+    if(numbered && !marker && usesDefaultPitchSnapTuning(document_,base)) {
+        if(base)project=*base;
+        project.scale.rootCents=(12-69)*100.;
+        active=&project;
+    }
+    if(numbered && marked && marker->keyboardMode!=MarkerKeyboardMode::Custom)
+        active=marked;
+    const auto notation=numbered?PitchNotation::Degree:custom?marker->keyboardNotation:rollNotation_;
     const int referenceEdo=custom?marker->keyboardReferenceEdo:0;
     auto &model=rollRows_[marker?marker->id:std::string{}];
     if(!model || !model->matches(*active,appearance,layout,document_.referenceHz,notation,flatNames_,tonic,marked,referenceEdo))
@@ -213,13 +224,15 @@ std::vector<Marker> AppShell::rollKeyboardMarkers(const Pattern &pattern,std::st
 bool AppShell::tuningKeyboardFor(const PatternPitchGrid *base,const Marker *marker) {
     if(marker) {
         if(marker->keyboardMode!=MarkerKeyboardMode::Automatic)
-            return marker->keyboardMode==MarkerKeyboardMode::Custom;
+            return marker->keyboardMode!=MarkerKeyboardMode::Off;
+        if(rollKeyboard_.pattern==KeyPattern::WhiteDegrees)return true;
         const auto &grid=*marker->scaleGrid;
         if(!grid.scale.periodic())return rollKeyboard_.tuning;
         if(!grid.scale.keyboardMapping && std::abs(scalePeriod(grid.scale).cents-1200.)>1e-7)return true;
         if(grid.scale.mode=="edo")return grid.edo>=1 && !grid.scale.keyboardMapping;
         return keyboardRowsFor(base,marker).automaticKeyboardEdo()!=0;
     }
+    if(rollKeyboard_.pattern==KeyPattern::WhiteDegrees)return true;
     if(rollNotation_!=RollNotation::Automatic)return rollKeyboard_.tuning;
     if(usesDefaultPitchSnapTuning(document_,base))return false;
     const auto &scale=base?base->scale:document_.tuning;
@@ -320,6 +333,8 @@ void AppShell::keyboardConfigPanel() {
             int layout=rollKeyboard_.tuning?1:0;
             if(f->combo(L("Keyboard layout"),layout,{L("12-EDO reference keyboard"),L("Tuning keyboard")},0)) {
                 rollKeyboard_.tuning=layout==1;
+                if(!rollKeyboard_.tuning && rollKeyboard_.pattern==KeyPattern::WhiteDegrees)
+                    rollKeyboard_.pattern=KeyPattern::Natural;
                 storeKeyboardConfig();
             }
         }
@@ -401,6 +416,8 @@ void AppShell::keyboardConfigPanel() {
         int pattern=int(layoutSettings.pattern);
         if(f->combo(L("Key pattern"),pattern,options)) {
             layoutSettings.pattern=KeyPattern(pattern);
+            if(layoutSettings.pattern==KeyPattern::WhiteDegrees)layoutSettings.tuning=true;
+            if(draft)previewMarker->keyboardLayout=layoutSettings;
             edited=true;
         }
         const bool custom=layoutSettings.pattern==KeyPattern::Custom;

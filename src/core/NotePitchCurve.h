@@ -14,8 +14,15 @@ template<class Point,class Value> inline double noteCurveValueAt(const std::vect
 inline double notePitchCurveAt(const Note &note,double elapsed,double initial=0.) noexcept {
     return noteCurveValueAt(note.pitchCurve,elapsed,initial,[](const auto &p){return p.cents;});
 }
+inline const std::vector<NotePitchPoint> *adaptiveCurve(const Note &note) noexcept {
+    return note.adaptive && note.adaptive->enabled && !note.adaptive->offsets.empty()?&note.adaptive->offsets:nullptr;
+}
+inline double adaptiveOffset(const Note &note,double elapsed) noexcept {
+    const auto *curve=adaptiveCurve(note);
+    return curve?noteCurveValueAt(*curve,elapsed,0.,[](const auto &p){return p.cents;}):0.;
+}
 inline double soundingPitchOffset(const Note &note, double elapsed, std::span<const Pattern::MasterPitchEvent *const> bends) {
-    double cents = notePitchCurveAt(note, elapsed);
+    double cents = notePitchCurveAt(note, elapsed) + adaptiveOffset(note,elapsed);
     if (note.glideBeats > 0) cents += note.glideCents * std::min(1.,elapsed/note.glideBeats);
     const auto next = std::upper_bound(bends.begin(),bends.end(),note.start.value()+elapsed,
         [](double beat, const auto *bend) {return beat < bend->at.value();});

@@ -1,5 +1,7 @@
 ﻿// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginHost.h"
+#include "plugins/PluginStopPolicy.h"
+#include "plugins/PluginLocalContext.h"
 #include "plugins/PluginPitchAdjustment.h"
 #include "plugins/ClapMidiPitch.h"
 #include "core/MidiTuning.h"
@@ -66,17 +68,24 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
     bool scopedMidi_=false;
     bool perChannelPitch_=false,optionalChannelPitch_=false;
     bool serumMpe_=false;
-    bool magical8bit_=false;
+    enum class MagicalBuild {None,V100,V110};
+    MagicalBuild magicalBuild_=MagicalBuild::None;
+    bool magical8bit() const noexcept {return magicalBuild_!=MagicalBuild::None;}
+    int bendParameter() const noexcept {return magicalBuild_==MagicalBuild::V100?12:13;}
     std::atomic<unsigned> magicalRange_{2};
     void cacheBendRange(int index,double value) noexcept {
-        if(magical8bit_ && index==13 && value>=0 && value<=1)
+        if(magical8bit() && index==bendParameter() && value>=0 && value<=1)
             magicalRange_.store(unsigned(std::lround(value*24)),std::memory_order_relaxed);
+    }
+    void readMagicalBendRange(){
+        if(magical8bit())cacheBendRange(bendParameter(),effect_->getParameter(effect_,bendParameter()));
     }
     bool serumHasNoteHistory_=false,discardSerumRelease_=false;
     int serumQuietFrames_=0;
     Vst2MpeMembers pitchMembers_;
     SerumVelocityGain serumVelocity_;
     bool pianoteqPitch_=false;
+    std::optional<PluginTransportSound> transportSound_;
     MpeOutputConfig pitchZone_{false,15,2,true};
     double bendDown_=2.,bendUp_=2.;
     std::optional<double> pianoteqWideBend_;
@@ -193,7 +202,7 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     unsigned channelWheel(double pitch,unsigned key) const noexcept {
         const auto offset=pitchAdjustment_.offset(pitch+masterCents_/100.-key);
-        const double range=magical8bit_?magicalRange_.load(std::memory_order_relaxed):
+        const double range=magical8bit()?magicalRange_.load(std::memory_order_relaxed):
             pianoteqPitch_?(offset<0?bendDown_:bendUp_):double(pitchZone_.bendSemitones);
         if(!range)return 8192;
         return unsigned(std::clamp(std::lround(8192.+8192.*std::clamp(offset/range,-1.,1.)),0l,16383l));
@@ -343,7 +352,7 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
     }
 #endif
 public:
-    LegacyInstrument(const std::filesystem::path &path,double rate,int index):module_(path),rate_(rate){
+    LegacyInstrument(const std::filesystem::path &path,double rate,int index,const std::string &initial):module_(path),rate_(rate){
         if(index!=0)throw std::runtime_error("VST2 module only exposes one plugin");
         auto entry=reinterpret_cast<MainProc>(module_.symbol("VSTPluginMain"));
         if(!entry)entry=reinterpret_cast<MainProc>(module_.symbol("main"));
@@ -373,15 +382,33 @@ public:
             // Pianoteq 9.0.2 accepts independent MIDI wheels, but parameter 2
             // is Main.Volume. Never use the v6 global pitch parameter here.
             const bool pianoteq9=effect_->uniqueID==pianoteq9Id && version==0x9000200;
-            // This JUCE build has independent MIDI wheels, but does not
-            // advertise MPE. Its Bend Range control spans 0..24 semitones.
-            magical8bit_=effect_->uniqueID==0x73796e6a && version==0x10100 &&
-                         effect_->numParams==27 && effect_->getParameter;
-            perChannelPitch_=pianoteqPitch_ || pianoteq9 || magical8bit_;
+            // The Bend Range control moved one slot between these two builds.
+            if(effect_->uniqueID==0x73796e6a && effect_->getParameter){
+                if(version==0x10100 && effect_->numParams==27)magicalBuild_=MagicalBuild::V110;
+                if(version==0x10000 && effect_->numParams==26)magicalBuild_=MagicalBuild::V100;
+            }
+            perChannelPitch_=pianoteqPitch_ || pianoteq9 || magical8bit();
             if(pianoteqPitch_)pitchZone_.bendSemitones=24;
+            std::optional<float> savedMasterVolume;
             if(serumMpe_){
                 pitchZone_.bendSemitones=48;
-                perChannelPitch_=enableSerumMpe(saveState(),pitchZone_.bendSemitones);
+                // Serum 1.301 reloads the whole patch on an active effSetChunk.
+                // Apply the saved patch and MPE range together before activation.
+                if(initial.empty() || !restoresStateBeforeActivation())
+                    perChannelPitch_=enableSerumMpe(saveState(),pitchZone_.bendSemitones);
+                else{
+                    perChannelPitch_=true;
+                    // MasterVol has a smoothed transition. The streamed path warms
+                    // the DSP at its initial gain and applies the saved gain only
+                    // after that silent block. Keep the same first audible sample.
+                    const float initialGain=effect_->getParameter(effect_,0);
+                    restorePluginState(*this,initial);
+                    const float patchGain=effect_->getParameter(effect_,0);
+                    if(patchGain!=initialGain && std::isfinite(initialGain) && std::isfinite(patchGain)){
+                        savedMasterVolume=patchGain;
+                        effect_->setParameter(effect_,0,initialGain);
+                    }
+                }
             }
             // Unknown instruments keep the original shared wheel. Only the
             // isolated pitch check may propose assigning one channel per note.
@@ -395,17 +422,43 @@ public:
 #endif
             // Some legacy plugins initialize their DSP in effMainsChanged or
             // the first audio block. Do this before the worker has a deadline.
-            call(effMainsChanged,0,1);
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+            if(pianoteqPitch_ && !PluginLocalContext::workerOwner){
+                // With 6.7.0 the attack differs from the second instance on.
+                // Only activation needs fresh runtime state, not render or GUI.
+                transportSound_.emplace();
+                PluginLocalContext activation;
+                activation.run([&]{call(effMainsChanged,0,1);});
+            }else
+#endif
+                call(effMainsChanged,0,1);
             mainsOn_=true;
             std::array<float,blockSize*2> warmup{};
             render(warmup.data(),blockSize);
             stopProcessing();
             time_.samplePos=0.;
+            if(savedMasterVolume){
+                effect_->setParameter(effect_,0,*savedMasterVolume);
+                if(effect_->getParameter(effect_,0)!=*savedMasterVolume)
+                    throw std::runtime_error("Serum rejected the restored master volume");
+            }
+            // Pianoteq 6.7's first CC120 changes the following attack even
+            // without active voices. Match loadState and transport reset before
+            // measuring, using the same silent buffers as the bend-range probe.
+            if(pianoteqPitch_)silence();
             readPianoteqBendRange();
-            if(magical8bit_)cacheBendRange(13,effect_->getParameter(effect_,13));
-        }catch(...){close();throw;}
+            readMagicalBendRange();
+#ifdef _WIN32
+            // Magical 8bit Plug 2 clears sounding voices on effEditOpen.
+            // Attach once, hidden, before this playback worker receives notes.
+            if(magical8bit() && pluginEditorWindowOwner())openEditor(false);
+#endif
+        }catch(...){closeEditor();close();throw;}
     }
-    ~LegacyInstrument() override {hideEditor();close();}
+    bool restoresStateBeforeActivation() const {
+        return serumMpe_ && effect_->numParams>0 && effect_->getParameter && effect_->setParameter;
+    }
+    ~LegacyInstrument() override {closeEditor();close();}
     const char *pitchSupport() const override {
         if(pitchAdjustment_.mts)return "MIDI Tuning Standard (single-note tuning)";
         return perChannelPitch_?"VST2 pitch bend per MIDI channel"
@@ -482,7 +535,11 @@ public:
     void loadState(const std::vector<std::uint8_t> &state) override{
         if(pitchAdjustment_.clapMidi2 || (pitchAdjustment_.mts && perChannelPitch_ && !optionalChannelPitch_))
             throw std::runtime_error("Incompatible VST2 tuning route");
-        if(state.empty())return;
+        if(state.empty()){
+            // Parameter-only snapshots still need the default patch's MPE setup.
+            if(serumMpe_ && !mainsOn_)perChannelPitch_=enableSerumMpe(saveState(),pitchZone_.bendSemitones);
+            return;
+        }
         std::lock_guard lock(sdk_);
         if(state.size()>maxChunk || !(effect_->flags & effFlagsProgramChunks))throw std::runtime_error("Invalid VST2 state");
         if(!serumMpe_ || !enableSerumMpe(state,pitchZone_.bendSemitones)){
@@ -493,7 +550,7 @@ public:
         }
         silence();
         if(pianoteqPitch_)readPianoteqBendRange();
-        if(magical8bit_)cacheBendRange(13,effect_->getParameter(effect_,13));
+        readMagicalBendRange();
     }
     void setOfflineRender(bool offline) override{offline_=offline;}
     void setTransport(double bpm,double beat,int numerator,int denominator,bool playing,bool looping,double start,double end) override{
@@ -567,9 +624,11 @@ public:
             if(!member)return false;
             pitch+=pitchAdjustment_.keyOffset(*key);
             const auto wheel=channelWheel(pitch,unsigned(*key));
-            if(!pitchAdjustment_.reverseBendOrder)queueWheel(*member,wheel);
+            // Magical 8bit 1.0.0 discards bends sent before Note On.
+            const bool bendAfterNote=magicalBuild_==MagicalBuild::V100 || pitchAdjustment_.reverseBendOrder;
+            if(!bendAfterNote)queueWheel(*member,wheel);
             queue(0x90|*member,unsigned(*key),unsigned(std::max(1l,std::lround(velocity*127))));
-            if(pitchAdjustment_.reverseBendOrder)queueWheel(*member,wheel);
+            if(bendAfterNote)queueWheel(*member,wheel);
             voices_.emplace(id,Voice{*member,unsigned(*key),pitch,wheel});
             if(serumMpe_)serumVelocity_.noteOn(*member,velocity);
         }else{
@@ -580,6 +639,7 @@ public:
             sharedPitch_.noteOn(channel,*note);
             voices_.emplace(id,Voice{channel,unsigned(note->key),pitch,unsigned(note->bend)});
         }
+        if(transportSound_)transportSound_->play();
         if(serumMpe_){
             serumHasNoteHistory_=true;
             discardSerumRelease_=false;
@@ -636,6 +696,13 @@ public:
             queue(0xb0|c,123);
             if(resetWheel)queueWheel(c,8192);
         }
+    }
+    StoppedRelease stoppedRelease() const noexcept {
+        if(perChannelPitch_ && effect_->uniqueID==pianoteq9Id)return StoppedRelease::ResetAndDiscard;
+        return pianoteqPitch_?StoppedRelease::Discard:StoppedRelease::Native;
+    }
+    void discardStoppedAudio() noexcept {
+        if(transportSound_)transportSound_->stopIfPlaying();
     }
     void silenceAfterTransportStop(){
         if(std::exchange(serumHasNoteHistory_,false)){
@@ -694,6 +761,8 @@ public:
         auto process=effect_->processReplacing?effect_->processReplacing:effect_->process;
         process(effect_,inputPointers_.data(),outputPointers_.data(),frames);
         if(serumMpe_ && perChannelPitch_)serumVelocity_.apply(outputPointers_.data(),outputs_,frames);
+        if(transportSound_ && transportSound_->stopped())
+            for(int port=0;port<outputs_;++port)std::fill_n(output_[port].data(),frames,0.f);
         if(discardSerumRelease_){
             // Serum 1.301 responds to Note Off but still renders the old
             // release after All Sound Off. Let its envelopes advance while
@@ -720,16 +789,18 @@ public:
         if(bus>=outputBusCount() || frames<0 || frames>lastFrames_)return false;
         std::copy_n(rendered_[bus].data(),frames*2,output);return true;
     }
-    bool showEditor() override{
+    bool showEditor() override{return openEditor(true);}
+    bool openEditor([[maybe_unused]] bool visible){
 #ifdef _WIN32
         // GUI opcodes run on the owner thread. Holding the DSP lock across
         // effEditOpen can stall the isolated worker while a window is painted.
-        if(offline_ || !(effect_->flags & effFlagsHasEditor) || pluginEditorModalBlocked())return false;
-        if(editorOpened_)return editor_.show();
+        if(offline_ || !(effect_->flags & effFlagsHasEditor) || (visible && pluginEditorModalBlocked()))return false;
+        if(editorOpened_)return !visible || editor_.show();
         ERect *bounds=nullptr;
         call(effEditGetRect,0,0,&bounds);
         if(bounds && bounds->Width()>0 && bounds->Height()>0){editorWidth_=bounds->Width();editorHeight_=bounds->Height();}
         editor_.context=this;
+        if(transportSound_)editor_.instrumentSound=&*transportSound_;
         editor_.closed=[](void *context){static_cast<LegacyInstrument *>(context)->hideEditor();};
         const auto parent=editor_.create(editorWidth_,editorHeight_,false);
         if(!parent)return false;
@@ -742,14 +813,21 @@ public:
             editor_.resizeClient(editorWidth_,editorHeight_);
         }
         applyEditorSizeRequest();
-        if((bounds || GetWindow(parent,GW_CHILD)) && editor_.show())return true;
-        hideEditor();
+        if((bounds || GetWindow(parent,GW_CHILD)) && (!visible || editor_.show()))return true;
+        closeEditor();
         return false;
 #else
         return false;
 #endif
     }
     void hideEditor() override{
+#ifdef _WIN32
+        // Reopening the retained child must not silence a sustained key.
+        if(magical8bit()){editor_.hide();return;}
+#endif
+        closeEditor();
+    }
+    void closeEditor(){
 #ifdef _WIN32
         if(editorOpened_){editorOpened_=false;call(effEditClose);}
         editor_.hide();
@@ -771,7 +849,7 @@ public:
     }
     void mainThreadTick() override{
 #ifdef _WIN32
-        if(editorOpened_){
+        if(editorOpened_ && (!magical8bit() || editor_.hasVisibleEmbeddedChild())){
             applyEditorSizeRequest();
             call(effEditIdle);
         }
@@ -779,11 +857,23 @@ public:
     }
 };
 }
+void discardStoppedVst2Audio(IInstrument &source) noexcept {
+    if(auto *vst2=dynamic_cast<LegacyInstrument *>(&source))vst2->discardStoppedAudio();
+}
+StoppedRelease vst2StoppedRelease(const IInstrument &source) noexcept {
+    if(const auto *vst2=dynamic_cast<const LegacyInstrument *>(&source))return vst2->stoppedRelease();
+    return StoppedRelease::Native;
+}
 void silencePluginAfterTransportStop(IInstrument &plugin){
     if(auto *vst2=dynamic_cast<LegacyInstrument *>(&plugin))vst2->silenceAfterTransportStop();
     else plugin.silence();
 }
+std::unique_ptr<IInstrument> makeVst2FromState(const std::filesystem::path &path,double rate,int index,const std::string &state){
+    auto plugin=std::make_unique<LegacyInstrument>(path,rate,index,state);
+    if(!state.empty() && !plugin->restoresStateBeforeActivation())restorePluginState(*plugin,state);
+    return plugin;
+}
 std::unique_ptr<IInstrument> makeVst2(const std::filesystem::path &path,double rate,int index){
-    return std::make_unique<LegacyInstrument>(path,rate,index);
+    return makeVst2FromState(path,rate,index,{});
 }
 }

@@ -3,6 +3,7 @@
 #include "core/TuningMonzo.h"
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -390,11 +391,16 @@ void selectLinkPeriod(LinkSnapCache &cache,const TuningScale &scale) {
 LinkSnapCache buildLinkSnap(const LinkSnapSettings &s) {
     LinkSnapCache cache;
     cache.settings=s;
+    validateAdaptiveSettings(s.adaptive);
     if(s.custom.size()>16384 || s.subgroup.size()>256 || s.generators.size()>12)
         throw std::invalid_argument("Snap list too long.");
     if(s.reduction!="none" && s.reduction!="octave" && s.reduction!="period")
         throw std::invalid_argument("Unsupported pitch link preset.");
     if(s.off)return cache;
+    if(s.offerComma || (s.adaptiveMode && s.adaptive.comma!=AdaptiveComma::Preserve)) {
+        cache.maxComma=centValue(trimmed(s.maxComma)).value_or(-1.);
+        if(cache.maxComma<0)throw std::invalid_argument("Use a nonnegative comma limit.");
+    }
     if(s.cents && !s.only)cache.step=centValue(trimmed(s.step)).value_or(-1);
     cache.distance=centValue(trimmed(s.distance)).value_or(-1);
     cache.hysteresis=centValue(trimmed(s.hysteresis)).value_or(-1);
@@ -495,6 +501,269 @@ LinkCandidate LinkMarkerGrid::nearest(double source,double desired) const {
     return {delta,std::move(result)};
 }
 
+PitchLinkInterval LinkMarkerGrid::viaReference(double source,const PitchLinkInterval &measured,
+                                                const PitchLinkPath &toReference) const {
+    if(!measured.factors.empty() || toReference.includesCents || toReference.interval.cents ||
+       toReference.interval.factors.empty() || grid.scale.keyboardMapping)return measured;
+    // Keep the very same marker target. Only its provenance changes. This
+    // requires an exact source -> reference path and two proven grid positions.
+    const auto root=pitchLinkedFrequency(source,toReference.interval);
+    const auto target=pitchLinkedFrequency(source,measured);
+    const auto fromRoot=nearest(root,target);
+    if(fromRoot.interval.factors.empty() || fromRoot.interval.cents ||
+       std::abs(pitchLinkCents(toReference.interval)+fromRoot.cents-measured.cents)>1.e-7)return measured;
+    auto inverse=toReference.interval;
+    for(auto &f:inverse.factors)std::swap(f.numerator,f.denominator);
+    return pitchLinkClosure({fromRoot.interval},inverse).residual;
+}
+
+std::string commaCents(double value) {
+    char text[64];
+    std::snprintf(text,sizeof(text),value!=0. && std::abs(value)<.000001?"%+.6g ¢":"%+.6f ¢",value);
+    return text;
+}
+
+const char *commaSizeLabel(double cents,bool named) {
+    // Approximate size categories in Xen Wiki /w/Small_comma and
+    // /w/Unnoticeable_comma are descriptive, never evidence of a return.
+    const auto size=std::abs(cents);
+    if(size<=3.5)return "Unnoticeable comma";
+    if(size<=30.)return "Small comma";
+    return named?"Comma compensation":"Interval correction";
+}
+
+std::string_view commaName(const PitchLinkInterval &value) {
+    if(value.cents!=0. || value.factors.empty())return {};
+    // Exact identities, in either direction. The size and etymology categories
+    // on Xen Wiki do not determine whether an interval needs compensation.
+    // https://en.xen.wiki/w/Comma and /w/Unnoticeable_comma
+    static constexpr struct {TuningRatio ratio;std::string_view name;} names[]{
+        {{81,80},"syntonic comma"},{{531441,524288},"Pythagorean comma"},
+        {{128,125},"diesis"},{{225,224},"marvel comma"},{{64,63},"septimal comma"},
+        {{126,125},"starling comma"},{{100,99},"ptolemisma"},{{36,35},"septimal quartertone"},
+        {{250,243},"porcupine comma"},{{273,272},"tannisma"},{{561,560},"monardisma"},
+        {{3125,3072},"magic comma"},{{20000,19683},"tetracot comma"},{{2048,2025},"diaschisma"},
+        {{15625,15552},"kleisma"},{{3645,3584},"schismean comma"},{{875,864},"keema"},
+        {{78732,78125},"sensipent comma"},{{393216,390625},"Würschmidt comma"},
+        {{1029,1024},"gamelisma"},{{99,98},"mothwellsma"},{{121,120},"biyatisma"},
+        {{176,175},"valinorsma"},{{243,242},"rastma"},{{385,384},"keenanisma"},
+        {{441,440},"werckisma"},{{65,64},"wilsorma"},{{78,77},"negustma"},
+        {{91,90},"biome comma"},{{144,143},"grossma"},{{169,168},"buzurgisma"},
+        {{196,195},"mynucuma"},{{351,350},"ratwolfsma"},{{400,399},"devichroma"},
+        {{540,539},"swetisma"},{{625,624},"tunbarsma"},{{676,675},"island comma"},
+        {{729,728},"squbema"},{{513,512},"undevicesimal schisma"},
+        {{32805,32768},"schisma"},{{2401,2400},"breedsma"},{{4375,4374},"ragisma"},
+        {{4096,4095},"minisma"},{{250047,250000},"landscape comma"},
+        {{256,253},"twethuluma"},{{389,385},"Rebbe comma"},
+        {{65625,65536},"Horwell comma"},{{420175,419904},"wizma"},
+        {{2100875,2097152},"rainy comma"},{{6115295232ULL,6103515625ULL},"vishnuzma"}
+    };
+    const auto byRatio=[](TuningRatio r)->std::string_view {
+        if(r.numerator<r.denominator)std::swap(r.numerator,r.denominator);
+        for(const auto &entry:names)if(entry.ratio==r)return entry.name;
+        return {};
+    };
+    if(value.factors.size()<=32) {
+        const auto product=reducedLink(value);
+        if(product.factors.empty())return {};
+        if(product.factors.size()==1)return byRatio(product.factors.front());
+    }
+    // Some exact names require hundreds or thousands of digits. Match
+    // their sparse prime exponents directly, including the inverse.
+    PrimeMonzo powers;
+    for(const auto factor:value.factors) {
+        const auto part=tuningMonzo(factor);
+        if(!part)return {};
+        auto sum=combineMonzos(std::move(powers),*part);
+        if(!sum)return {};
+        powers=std::move(*sum);
+    }
+    if(const auto ratio=monzoRatio(powers))return byRatio(*ratio);
+    if(powers.size()>4 || powers.rbegin()->first>7)return {};
+    static constexpr struct {int two,three,five,seven;std::string_view name;} wide[] {
+        {-84,53,0,0,"Mercator's comma"},{485,-306,0,0,"Qian's small comma"},
+        {-569,359,0,0,"Qian's large comma"},{-1054,665,0,0,"Satanic comma"},
+        {301994,-190537,0,0,"Archangelic comma"},{-573,237,85,0,"Quark"},
+        {-5836,4293,-417,0,"Scamp"},{1634,1502,-1729,0,"Rover"},
+        {-7470,2791,1312,0,"Rascal"},{1889,-2145,138,424,"Neutrino"}
+    };
+    const auto exponent=[&](int p)->std::int64_t {
+        const auto pos=powers.find(p);
+        return pos==powers.end()?0:pos->second;
+    };
+    const auto two=exponent(2),three=exponent(3),five=exponent(5),seven=exponent(7);
+    for(const auto &entry:wide) {
+        const int sign=entry.two==two?1:-1;
+        if(entry.two==sign*two && entry.three==sign*three && entry.five==sign*five && entry.seven==sign*seven)
+            return entry.name;
+    }
+    return {};
+}
+
+LinkCompensations linkCompensations(const LinkSnapCache &cache,const PitchLinkInterval &candidate,
+                                   const PitchLinkPath *path,const PitchLinkInterval *marker,
+                                   const PitchLinkInterval *expected,bool bypass) {
+    if(!cache.settings.offerComma || cache.settings.off || bypass)return {};
+    LinkCompensationQuery query{candidate};
+    if(expected)query.expected=*expected;
+    if(marker && cache.settings.markers && !cache.settings.only)query.marker=*marker;
+    query.maximum=cache.maxComma;
+    auto offers=query.calculate(path);
+    offers.markSpace(cache);
+    return offers;
+}
+
+void LinkCompensations::markSpace(const LinkSnapCache &cache) {
+    const auto inSpace=[&](const PitchLinkInterval &ratio,double cents) {
+        const auto end=cache.choices.end();
+        auto it=std::ranges::lower_bound(cache.choices,cents-1e-8,{},&LinkCandidate::cents);
+        for(;it!=end && it->cents<=cents+1e-8;++it)
+            if(it->interval==ratio || (!it->interval.cents && !it->interval.factors.empty() &&
+                pitchLinkClosure({it->interval},ratio).consistent))return true;
+        return false;
+    };
+    for(auto &item:choices)item.outsideSpace=!item.measured && !inSpace(item.correction,item.cents);
+}
+
+LinkCompensations LinkCompensationQuery::continuePath(const PitchLinkPaths &tree,
+        const PitchLinkSnapshot &snapshot,double referenceHz) const {
+    if(expected || marker || returnRadius<=0 || returnCents<=0 || tree.source==tree.reference)return calculate(nullptr);
+    const auto back=tree.to(tree.reference);
+    if(!back || back->includesCents || candidate.cents!=0. || candidate.factors.empty())return {};
+    // With no explicit destination there is no basis for naming a comma
+    // on a measured leg, even when its error happens to sound identical.
+    const auto nearReturn=[&](double span) {
+        return std::abs(std::remainder(span,returnCents))<returnRadius;
+    };
+    const double root=snapshot.notes[tree.reference].pitch.hz(referenceHz);
+    const auto route=tree.route(tree.reference);
+    const auto onReference=[&](std::size_t k) {
+        return nearReturn(hzToCents(snapshot.notes[route[k]].pitch.hz(referenceHz),root));
+    };
+    // An explicit alternative path or goal takes precedence (handled by
+    // the caller and above). Infer a return only after an actual departure.
+    const bool returning=nearReturn(pitchLinkCents(candidate)-pitchLinkCents(back->interval));
+    if(returning && !onReference(0))return calculate(nullptr,&*back);
+    const auto correctionAt=[&](std::size_t k) {
+        const auto prefix=tree.to(route[k]);
+        if(!prefix || prefix->includesCents)return LinkCompensations{};
+        auto prior=*this;
+        prior.candidate=prefix->interval;
+        return prior.calculate(nullptr,&*back);
+    };
+    for(std::size_t k=0;k<route.size();++k) {
+        if(!onReference(k))continue;
+        // Only the first arrival in a run on the same degree can establish
+        // drift. A repeated pitch can carry it. A subsequent microstep may
+        // be intentional, even when its exact value is a named comma.
+        auto first=k;
+        while(first+1<route.size() && onReference(first+1))++first;
+        if(first+1==route.size())return {};
+        const auto priorOffer=correctionAt(first);
+        if(priorOffer.choices.empty() || priorOffer.choices.front().measured)return {};
+        const auto &delta=priorOffer.choices.front().correction;
+        if(first!=k || returning) {
+            auto latest=returning?calculate(nullptr,&*back):correctionAt(k);
+            if(latest.choices.empty() ||
+               !pitchLinkClosure({delta},latest.choices.front().correction).consistent)return {};
+            if(returning)return latest;
+        }
+        auto goal=candidate;
+        // Applied products keep their factors. A carried path stops at the
+        // first edge that already used this correction.
+        const auto corrected=[&](const PitchLinkInterval &edge,bool reverse=false) {
+            // A path can run against the arrow. Its factors are still
+            // stored in input order, but the correction has the opposite sign.
+            return edge.factors.size()>delta.factors.size() && !delta.factors.empty() &&
+                   std::equal(delta.factors.rbegin(),delta.factors.rend(),edge.factors.rbegin(),
+                       [reverse](TuningRatio expected,TuningRatio stored) {
+                           if(reverse)std::swap(stored.numerator,stored.denominator);
+                           return expected==stored;
+                       });
+        };
+        if(corrected(candidate))return {};
+        for(std::size_t j=0;j<k;++j) {
+            const auto &after=snapshot.notes[route[j]],&before=snapshot.notes[route[j+1]];
+            for(const auto &edge:after.pitchLinks)
+                if(edge.source==before.id && corrected(edge.interval))return {};
+            for(const auto &edge:before.pitchLinks)
+                if(edge.source==after.id && corrected(edge.interval,true))return {};
+        }
+        goal.factors.insert(goal.factors.end(),delta.factors.begin(),delta.factors.end());
+        goal.cents+=delta.cents;
+        auto carry=*this;
+        carry.expected=reducedLink(goal);
+        if(carry.expected->factors.empty() && !carry.expected->cents)
+            carry.expected->factors.push_back({1,1});
+        auto offers=carry.calculate(nullptr);
+        for(auto &item:offers.choices)item.sources=LinkEarlierReturn;
+        return offers;
+    }
+    return {};
+}
+
+LinkCompensations LinkCompensationQuery::calculate(const PitchLinkPath *path,const PitchLinkPath *toReference) const {
+    LinkCompensations offers;
+    const auto consider=[&](const PitchLinkPath &goal,unsigned origin) {
+        auto delta=pitchLinkClosure(goal,candidate);
+        if(origin==LinkExistingPath)offers.conflict=!delta.consistent;
+        if(delta.consistent)return;
+        const double cents=pitchLinkCents(delta.residual);
+        if(!std::isfinite(cents) || (maximum>0 && std::abs(cents)>maximum))return;
+        for(auto &prior:offers.choices) {
+            if(pitchLinkClosure(goal,prior.result).consistent) {
+                prior.sources|=origin;
+                return;
+            }
+        }
+        // An alternate graph path is mandatory. A marker or explicit ratio
+        // may corroborate that path, but cannot replace it.
+        if(path && origin!=LinkExistingPath)return;
+        LinkCompensation item;
+        item.result=goal.interval;
+        item.correction=std::move(delta.residual);
+        item.measured=delta.measured;
+        if(!item.measured)item.name=commaName(item.correction);
+        item.cents=cents;
+        item.sources=origin;
+        item.product=candidate;
+        item.product.downAtUnison=false;
+        item.product.cents+=item.correction.cents;
+        item.product.factors.insert(item.product.factors.end(),
+                                    item.correction.factors.begin(),item.correction.factors.end());
+        if(item.product.factors.size()>100000)return;
+        const auto closure=pitchLinkClosure(goal,item.product);
+        if(!closure.consistent)return;
+        item.residual=closure.residual;
+        if(item.measured && !closure.measured)item.residual={};
+        // When a measured input is corrected onto an exact goal, retain that
+        // goal's ratio rather than a decimal approximation of it.
+        if(item.measured && !goal.includesCents && !goal.interval.cents)item.product=goal.interval;
+        offers.choices.push_back(std::move(item));
+    };
+    if(path)consider(*path,LinkExistingPath);
+    if(expected)consider({*expected},LinkExpectedRatio);
+    if(marker)consider({*marker},LinkScaleMarker);
+    // An open chain can return to the reference degree without sharing its
+    // note ID. This is an optional target, never a hard closure constraint.
+    if(!path && !expected && !marker && toReference && returnCents>0 && returnRadius>0 &&
+       !toReference->includesCents && !toReference->interval.cents && !candidate.cents &&
+       !candidate.factors.empty() && !toReference->interval.factors.empty()) {
+        const double span=pitchLinkCents(candidate)-pitchLinkCents(toReference->interval);
+        const double count=std::round(span/returnCents);
+        if(std::abs(count)<=128 && std::abs(span-count*returnCents)<returnRadius) {
+            auto goal=*toReference;
+            if(auto r=parseTuningPeriod(returnToken)) {
+                if(count<0)std::swap(r->numerator,r->denominator);
+                goal.interval.factors.insert(goal.interval.factors.end(),static_cast<size_t>(std::abs(count)),*r);
+                goal.interval=reducedLink(goal.interval);
+            } else if(count!=0)return offers;
+            consider(goal,LinkPeriodReturn);
+        }
+    }
+    return offers;
+}
+
 LinkSnapResult snapLink(const LinkSnapCache &cache,double source,double desired,const LinkMarkerGrid *marker,
                         bool bypass,const PitchLinkInterval *previous,std::span<const LinkCandidate> recent) {
     const auto &s=cache.settings;
@@ -533,6 +802,9 @@ LinkSnapResult snapLink(const LinkSnapCache &cache,double source,double desired,
             auto candidate=marker->nearest(source,desired);
             candidate.sources=LinkScaleMarker;
             consider(candidate);
+            if(s.offerComma && std::isfinite(candidate.cents) &&
+               (!cache.distance || std::abs(candidate.cents-raw)<=cache.distance))
+                result.markerTarget=std::move(candidate.interval);
         }
         else result.missingMarker=true;
     }
@@ -583,10 +855,47 @@ std::vector<LinkCandidate> linkPreview(const LinkSnapCache &cache,double source,
 }
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(LinkPower,ratio,first,last,step)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(AdaptiveSettings,anchor,comma,sustain,maxShift,heightWeight,pitchWeight,
+    stability,memoryBeats,smoothMs,maxDrift,transfer,resetDisconnected,links,anchors,commas,accumulated,offsets,pulse,conflicts)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(LinkSnapSettings,prompt,off,ratios,cents,markers,only,
                                   custom,step,distance,hysteresis,prime,subgroup,height,
                                   primeEnabled,oddEnabled,subgroupEnabled,powersEnabled,recentEnabled,odd,
-                                  minExponent,maxExponent,numerator,denominator,range,reduction,keepOriginal,generators)
+                                  minExponent,maxExponent,numerator,denominator,range,reduction,keepOriginal,generators,
+                                  offerComma,highlightComma,maxComma,adaptiveMode,adaptive)
+
+void validateAdaptiveSettings(const AdaptiveSettings &s) {
+    const auto valid=[](double n,double max) {return std::isfinite(n) && n>=0 && n<=max;};
+    if(s.anchor<AdaptiveAnchor::First || s.anchor>AdaptiveAnchor::Manual ||
+       s.comma<AdaptiveComma::Preserve || s.comma>AdaptiveComma::Limit ||
+       s.sustain<AdaptiveSustain::Hold || s.sustain>AdaptiveSustain::Smooth ||
+       !valid(s.maxShift,12000) || !valid(s.maxDrift,12000) || !valid(s.heightWeight,1000) ||
+       !valid(s.pitchWeight,1000) || !valid(s.stability,1000) || !valid(s.memoryBeats,1000000) ||
+       !valid(s.smoothMs,60000) || s.smoothMs<1)
+        throw std::invalid_argument("Invalid adaptive tuning settings.");
+}
+
+std::string linkRecipe(const LinkSnapSettings &settings,std::span<const LinkCandidate> recent) {
+    nlohmann::json data=settings;
+    auto &list=data["recent"]=nlohmann::json::array();
+    if(settings.recentEnabled && !settings.only)
+        for(const auto &item:recent)list.push_back(linkInput(item.interval));
+    return data.dump();
+}
+LinkSnapSettings readLinkRecipe(std::string_view text,std::vector<LinkCandidate> *recent) {
+    if(text.size()>131072)throw std::invalid_argument("Invalid adaptive tuning settings.");
+    const auto data=nlohmann::json::parse(text);
+    auto settings=data.get<LinkSnapSettings>();
+    validateAdaptiveSettings(settings.adaptive);
+    const auto &list=data.at("recent");
+    if(!list.is_array() || list.size()>8)throw std::invalid_argument("Invalid adaptive tuning settings.");
+    if(recent)recent->clear();
+    for(const auto &item:list) {
+        const auto parsed=parseLinkInput(item.get<std::string>());
+        if(!parsed)throw std::invalid_argument("Invalid custom interval.");
+        if(recent)recent->push_back({pitchLinkCents(*parsed),*parsed,LinkRecent});
+    }
+    return settings;
+}
 
 void saveLinkSnap(const std::filesystem::path &path,const LinkSnapSettings &s) {
     const nlohmann::json data={{"centweaveLinkSnap",2},{"settings",s}};
@@ -611,7 +920,16 @@ LinkSnapCache loadLinkSnap(const std::filesystem::path &path) {
     std::ifstream file(path,std::ios::binary);
     auto json=nlohmann::json::parse(file);
     const auto &data=json.at("settings");
-    if(json.at("centweaveLinkSnap")==2)return buildLinkSnap(data.get<LinkSnapSettings>());
+    if(json.at("centweaveLinkSnap")==2) {
+        auto settings=data;
+        // Optional since the first version-2 presets. Keep validation of all older fields.
+        settings.emplace("offerComma",false);
+        settings.emplace("highlightComma",false);
+        settings.emplace("maxComma","0");
+        settings.emplace("adaptiveMode",false);
+        settings.emplace("adaptive",AdaptiveSettings{});
+        return buildLinkSnap(settings.get<LinkSnapSettings>());
+    }
     if(json.at("centweaveLinkSnap")!=1)throw std::invalid_argument("Unsupported pitch link preset.");
     // The old generator replaced the table and optionally restricted its prime basis.
     nlohmann::json migrated=LinkSnapSettings{};
