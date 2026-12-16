@@ -11,14 +11,7 @@
 /labs/**/bin/
 /labs/**/build/
 /Centweave-src*.tar.gz
-/docs/*
-!/docs/plugin-compatibility/
-/docs/plugin-compatibility/*
-!/docs/plugin-compatibility/README.md
-!/docs/MUSICBOX_INTERCHANGE.md
-!/docs/WORLD_TUNING.md
-!/docs/CUSTOMIZATION_PACKS.md
-!/docs/WORKSPACE_EXTENSIONS.md
+/local-archive/
 *.user
 *.pdb
 *.wav

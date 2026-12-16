@@ -196,7 +196,7 @@ The Workbench is a bundled Lua extension. Manage it from **Basic settings → Ex
 - [World tunings and pattern grids](docs/WORLD_TUNING.md) · Historical temperaments, world tuning presets, and the pitch models they use
 - [MusicBoxDesigner offline conversion](docs/MUSICBOX_INTERCHANGE.md) · MIDI, EMID, and FMP interchange and format limits
 - [Development checklist](DEVELOPMENT_CHECKLIST.md) · Delivery and verification status
-- [Development log](schedule.md) · Dated changes
+- [Documentation and release notes](docs/README.md)
 
 Centweave's own code is licensed under [MIT](LICENSE), **Copyright (c) 2026 BingAlpha**. Third-party components and resources retain their own licenses. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [license directory](LICENSES/).
 

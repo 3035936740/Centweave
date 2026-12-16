@@ -1,0 +1,18 @@
+# Centweave 使用指南 · Documentation
+
+## 调律与音准 · Tuning and pitch
+
+- [世界律制与音型网格 · World tunings](WORLD_TUNING.md) — 选择律制，在不同片段使用不同音高网格。
+- [自适应纯律与音差补偿 · Adaptive JI](adaptive-ji.zh-CN.md) — 预览和声关系，判断何时补偿音差，恢复原音高。
+- [插件兼容与校准 · Plugin compatibility](plugin-compatibility/README.md) — 核对弯音范围、逐键补偿和特定插件的兼容条件。
+
+## 工具与扩展 · Tools and extensions
+
+- [MusicBoxDesigner 文件转换 · Interchange](MUSICBOX_INTERCHANGE.md)
+- [主题与语言包 · Customization packs](CUSTOMIZATION_PACKS.md)
+- [工作区扩展 · Workspace extensions](WORKSPACE_EXTENSIONS.md)
+
+## 版本日志 · Release notes
+
+- [1.0.0e](releases/1.0.0e.md) — 自适应纯律、音差补偿、全白键音级序号。
+- [所有版本与下载 · All releases](https://github.com/3035936740/Centweave/releases)

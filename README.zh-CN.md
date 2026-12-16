@@ -196,7 +196,7 @@
 - [世界律制与音型网格](docs/WORLD_TUNING.md) · 历史律制、世界调式预设及其音高模型
 - [MusicBoxDesigner 离线转换](docs/MUSICBOX_INTERCHANGE.md) · MIDI、EMID 和 FMP 之间的交换及格式限制
 - [开发清单](DEVELOPMENT_CHECKLIST.md) · 交付与验收记录
-- [开发日志](schedule.md) · 按日期记录的改动
+- [使用指南与版本日志](docs/README.md)
 
 Centweave 自有代码采用 [MIT](LICENSE)，版权为 **Copyright (c) 2026 BingAlpha**。第三方组件和资源保留各自的许可，详见 [第三方声明](THIRD_PARTY_NOTICES.md) 与 [许可证目录](LICENSES/)。
 
