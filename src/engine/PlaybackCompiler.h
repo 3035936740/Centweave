@@ -33,7 +33,7 @@ public:
 // Caller keeps loop recording/publication enabled and stops audio before reset.
 class LoopPlaybackPreview {
 public:
-    enum class Kind { Arrangement, Automation };
+    enum class Kind { Arrangement, Automation, LiveEdit };
 private:
     AudioEngine &engine_;
     const Kind kind_;
@@ -42,7 +42,7 @@ private:
     std::shared_ptr<LoopPlaybackPublication> queued_;
     std::unique_ptr<PlaybackCompiler::Result> ready_;
     std::uint64_t generation_=0,ticket_=0,adoptions_=0;
-    bool restoring_=false;
+    bool restoring_=false,boundaryFallback_=false,queuedLive_=false;
     std::string error_;
     void fail(std::string);
 public:

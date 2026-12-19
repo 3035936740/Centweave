@@ -217,7 +217,9 @@ const PatternPitchGrid *AppShell::rollKeyboardBase(const Pattern &pattern) const
 }
 
 std::vector<Marker> AppShell::rollKeyboardMarkers(const Pattern &pattern,std::string_view channel) {
-    return rollMarkers(document_,pattern.id,channel,clipSelection_,playbackBeat(),true,
+    const auto beat=playbackBeat();
+    const auto *clip=rollArrangementClip(document_,pattern.id,channel,clipSelection_,beat,playing_);
+    return rollMarkers(document_,pattern.id,channel,clip?clip->id:clipSelection_,beat,true,
         [&](const Marker &marker){return tuningKeyboardFor(nullptr,&marker);});
 }
 

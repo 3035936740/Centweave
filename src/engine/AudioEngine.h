@@ -148,6 +148,9 @@ struct RenderPlan {
     std::shared_ptr<const CompiledPluginSysEx> pluginSysEx;
     // Channel gain/pan, soft pedal and the plug-in output fallback for note volume/pan.
     std::array<std::array<CompiledAutomation, 5>, 32> automation;
+    // First onset of each change of playlist row on a channel.
+    using RowStart=std::pair<std::uint64_t,int>;
+    std::array<std::vector<RowStart>,32> rowStarts;
     std::uint32_t sharedNotePanMask=0; // CLAP channels without simultaneous independent pans.
     CompiledAutomation masterAutomation;
     std::array<std::array<CompiledAutomation,2>,33> mixerAutomation;
@@ -262,6 +265,7 @@ struct PlaybackCompileContext {
     };
     std::array<Sf2LoopPlan,16> retiredSf2LoopPlans;
     bool prepareLoopActivation=false;
+    bool liveArrangementMix=false;
     const Sf2LoopPlan *retiredSf2Plan(std::uint64_t revision) const noexcept;
     std::shared_ptr<const RenderPlan> retiredSf2LoopPlan(std::uint64_t iteration,
         std::shared_ptr<const std::vector<Channel>> *sources=nullptr) const noexcept;
@@ -537,6 +541,8 @@ class AudioEngine {
     std::array<IInstrument *,32> audioInstruments_{}; // Audio owner; GUI never mutates these while processing.
     std::filesystem::path sourceRoot_,sourceOverride_;
     bool offline_=false;
+    bool liveArrangementMix_=false;
+    std::array<std::atomic<std::uint64_t>,2> mutedRows_{};
     std::string overrideKind_,overrideAsset_;
     std::uint32_t sourceLatencyBudget_=0;
     PrimaryLatencyHistory primaryHistory_; // Control owner, updated when a source transition is reclaimed.
@@ -959,6 +965,10 @@ class AudioEngine {
     }
     AudioEngine();
     ~AudioEngine();
+    // Opt in on the SONG engine only, before preparing its first graph.
+    void enableLiveArrangementMix() noexcept {liveArrangementMix_=true;}
+    static bool canMixArrangementRows(const Document &);
+    static std::optional<Document> liveArrangementScore(const Document &);
     void setMetronome(bool enabled) {metronome_.store(enabled,std::memory_order_relaxed);}
     void beginCountIn(int bars,int numerator,int denominator); // Device stopped.
     std::uint64_t countInRemaining() const {return countInRemaining_.load(std::memory_order_relaxed);}

@@ -480,51 +480,6 @@ void AppShell::cloneInstrumentTracks(std::span<const std::string> ids) {
     } catch (const std::exception &e) {status_ = L(e.what());}
 }
 
-void AppShell::placeRackPattern(std::size_t index) {
-    const auto &pattern = document_.patterns[activeUserPatternIndex()];
-    const auto &channel = document_.channels[index];
-    double end = 0;
-    for (const auto &note : pattern.notes)
-        if (note.channelId == channel.id)
-            end = std::max(end, note.start.value() + note.duration.value());
-    if (end <= 0) return;
-    const auto meter = meterAt(document_, 0);
-    const auto length = Beat::fromDouble(std::max(end, meter.numerator * 4. / meter.denominator));
-    const auto existing = std::ranges::find_if(document_.clips, [&](const auto &clip) {
-        return clip.patternId == pattern.id && (clip.channelId == channel.id || clip.channelId.empty()) &&
-            clip.start == Beat{} && clip.sourceOffset == Beat{} && !clip.repeat;
-    });
-    if (existing != document_.clips.end()) {
-        if (existing->length.value() < length.value()) {
-            auto before = document_;
-            existing->length = length;
-            changed(before);
-        }
-        clipSelection_ = existing->id;
-    } else {
-        auto next = document_;
-        auto clip = makeArrangementPatternClip(pattern, firstFreeArrangementRow(next), 0);
-        // A loaded pattern may already have separately routed clips at bar 1.
-        // Keep those scoped when adding the remaining rack channel there.
-        if(std::ranges::any_of(next.clips, [&](const Clip &part) {
-            return part.patternId == pattern.id && !part.channelId.empty() && part.start == Beat{};
-        })) {
-            clip.channelId = channel.id;
-            clip.channelScoped = true;
-            clip.length = length;
-        }
-        next.clips.push_back(clip);
-        try {
-            validate(next);
-            auto before = std::exchange(document_, std::move(next));
-            clipSelection_ = clip.id;
-            changed(std::move(before));
-        } catch (const std::exception &error) { status_ = L(error.what()); return; }
-    }
-    selectChannel(index);
-    playlistVisible_ = playlistWin_.open = true;
-}
-
 void AppShell::rackGroupsBar(Rect area, bool editable) {
     if(rackFilter_ && !rackFilter_->empty() && std::ranges::find(document_.rackGroups,*rackFilter_) == document_.rackGroups.end())
         rackFilter_.reset();
@@ -696,7 +651,7 @@ void AppShell::channelRack() {
         const auto channel=std::ranges::find(score.channels,channelId,&Channel::id);
         return channel==score.channels.end()?0.f:engine.channelPeak(std::size_t(channel-score.channels.begin()));
     };
-    std::optional<std::size_t> deleteTrack, openRoll, placePattern;
+    std::optional<std::size_t> deleteTrack, openRoll;
     std::vector<std::string> cloneTracks;
     std::optional<std::pair<std::size_t,std::size_t>> reorder;
     bool replacedAsset=false;
@@ -901,15 +856,11 @@ void AppShell::channelRack() {
                 g().dl().vline(x,preview.y,preview.bottom(),t.playhead);
                 g().dl().popClip();
             }
-            const bool hasNotes = indexed && low <= high;
             if (press.hovered) {
                 g().dl().roundStroke(preview, 1.5f, withAlpha(t.accent, .6f));
-                g().hint(L(hasNotes && !rackStepView_
-                    ? "Click to place at bar 1. Right-click to open the piano roll."
-                    : "Click to edit this channel in the piano roll"));
+                g().hint(L("Click to edit this channel in the piano roll"));
             }
-            if (openEditor || (press.clicked && (rackStepView_ || !hasNotes))) openRoll = i;
-            else if (press.clicked && !busy) placePattern = i;
+            if (openEditor || press.clicked) openRoll = i;
         }
     }
     if(replacedAsset){g().endScroll();g().endWindow();return;}
@@ -962,7 +913,6 @@ void AppShell::channelRack() {
     g().endWindow();
     if(reorder)moveInstrumentTrack(reorder->first,reorder->second);
     else if(deleteTrack)deleteInstrumentTrack(*deleteTrack);
-    else if(placePattern && !openRoll) placeRackPattern(*placePattern);
     if(openRoll) {selectChannel(*openRoll);showPianoRoll();}
 }
 

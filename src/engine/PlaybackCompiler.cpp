@@ -129,7 +129,7 @@ void LoopPlaybackPreview::fail(std::string error){compiler_.cancel();ticket_=0;r
 void LoopPlaybackPreview::request(std::shared_ptr<const Document> desired,bool cancelUnapplied){
     if(!desired)throw std::invalid_argument("Missing loop preview snapshot");
     if(*desired_==*desired)return;
-    desired_=std::move(desired);error_.clear();restoring_=false;
+    desired_=std::move(desired);error_.clear();restoring_=false;boundaryFallback_=false;
     if(cancelUnapplied){
         compiler_.cancel();ticket_=0;ready_.reset();
         if(queued_)queued_->cancel();
@@ -162,32 +162,46 @@ void LoopPlaybackPreview::pump(){
         if(phase==Phase::Queued || phase==Phase::Applying || (phase==Phase::Cancelled && engine_.playbackUpdatePending()))return;
         if(phase==Phase::Adopted){actual_=queuedAfter_;++adoptions_;}
         const bool failed=phase==Phase::Failed,unexpected=phase==Phase::Rejected && !restoring_;
+        const bool retryBoundary=unexpected && queuedLive_ && queuedAfter_==desired_;
         queued_.reset();queuedAfter_.reset();
         if(failed){fail("Loop preview audio failed; stop and prepare the committed project.");return;}
-        if(unexpected){fail("Loop preview publication rejected; original playback retained.");return;}
+        if(retryBoundary)boundaryFallback_=true;
+        else if(unexpected){fail("Loop preview publication rejected; original playback retained.");return;}
     }
     if(!error_.empty())return;
     if(auto result=compiler_.take())if(result->ticket==ticket_)ready_=std::move(result);
     if(ready_){
-        if(ready_->retryMidi){ready_.reset();ticket_=0;}
+        const bool live=kind_==Kind::LiveEdit && !ready_->loopBoundary;
+        if(live && (ready_->retryMidi || !ready_->error.empty())){
+            boundaryFallback_=true;ready_.reset();ticket_=0;
+        }else if(ready_->retryMidi){ready_.reset();ticket_=0;}
         else if(!ready_->error.empty()){fail(ready_->error);return;}
         else {
             try{
                 if(!ready_->update)throw std::runtime_error("Loop preview has no compiled plan");
                 if(!ready_->update->loopPublication)ready_->update->loopPublication=std::make_shared<LoopPlaybackPublication>();
                 ready_->update->automationOnlyLoop=kind_==Kind::Automation;
+                // A linear score edit needs the same claim/cancel acknowledgement
+                // as a future MIDI edit. Never advance actual_ on enqueue alone.
+                queuedLive_=live && !ready_->update->loopBoundary;
+                if(queuedLive_ && !ready_->update->hasGuardedNativeUpdate())
+                    ready_->update->futureMidiPublication=true;
                 const auto receipt=ready_->update->loopPublication;
                 const auto result=engine_.queueCompiledPlayback(ready_->update,ready_->generation);
                 if(result==PlaybackQueueResult::Busy)return;
                 if(result==PlaybackQueueResult::Queued){queued_=receipt;queuedAfter_=ready_->after;ready_.reset();ticket_=0;return;}
-                if(result==PlaybackQueueResult::Stale){ready_.reset();ticket_=0;}
+                if(queuedLive_){boundaryFallback_=true;ready_.reset();ticket_=0;}
+                else if(result==PlaybackQueueResult::Stale){ready_.reset();ticket_=0;}
                 else {fail("Loop preview exceeds the current playback graph; snapshot retained.");return;}
             }catch(const std::exception &e){fail(e.what());return;}
         }
     }
     if(ticket_ || engine_.playbackUpdatePending())return;
     if(*actual_==*desired_){restoring_=false;return;}
-    try{auto context=engine_.playbackCompileContext();ticket_=compiler_.submit(actual_,desired_,std::move(context),true);}
+    // Recording and restoration still require a complete loop. For ordinary
+    // edits publish at the next safe block, falling back for private MIDI state.
+    const bool atBoundary=kind_!=Kind::LiveEdit || restoring_ || boundaryFallback_;
+    try{auto context=engine_.playbackCompileContext();ticket_=compiler_.submit(actual_,desired_,std::move(context),atBoundary);}
     catch(const std::exception &e){fail(e.what());}
 }
 }

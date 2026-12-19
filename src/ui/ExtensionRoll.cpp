@@ -137,9 +137,9 @@ void AppShell::extensionRollEditor(Rect area) {
     auto &notes=pattern.notes;
     const auto reference=document_.referenceHz;
     const auto projectBeat=playbackBeat();
-    const auto *clip=rollArrangementClip(document_,pattern.id,channel.id,clipSelection_,projectBeat);
+    const auto *clip=rollArrangementClip(document_,pattern.id,channel.id,clipSelection_,projectBeat,playing_);
     const auto timeline=rollArrangementWindow(clip,projectBeat);
-    const double projectToRoll=pattern.audioClip?timeline.local-timeline.origin:0.;
+    const double projectToRoll=timeline.local-timeline.origin;
     const bool patternCursorHere=patternTransport_ && !pattern.arrangementOnly;
     const bool previewHere=rollPreview_ && rollPreview_->patternId==pattern.id;
     const bool running=playing_ || (previewHere && auditioning_);
@@ -284,7 +284,7 @@ void AppShell::extensionRollEditor(Rect area) {
         loopHandleCaptured=handle(false) || loopHandleCaptured;
     }
     if(!ui.down())rollEditorLoopDraft_.reset();
-    const auto visibleMarkers=rollMarkers(document_,pattern.id,channel.id,clipSelection_,projectBeat);
+    const auto visibleMarkers=rollMarkers(document_,pattern.id,channel.id,clip?clip->id:clipSelection_,projectBeat);
     const auto [markerHit,markerCaptured]=rulerMarkers(ruler,visibleMarkers,true,firstBeat_,beatWidth_,snapTime);
     ui.dl().triangle({anchorX-6,ruler.bottom()-9},{anchorX+6,ruler.bottom()-9},{anchorX,ruler.bottom()-1},theme.playhead);
     ui.dl().popClip();

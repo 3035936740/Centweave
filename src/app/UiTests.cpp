@@ -18756,6 +18756,85 @@ struct UiTests {
             auto &part=project.clips.front();
             part.patternId=phrase.id;part.channelId=source.id;part.start=Beat{};part.sourceOffset=Beat{};
             part.length=Beat(12);part.repeat=true;part.loopLength=Beat(1);part.muted=false;part.row=0;
+            {
+                require(app.timeGridLabel()=="1/16","Expected the initial sixteenth-note time grid");
+                app.snapDivision_=4;app.resetTimeGrid();
+                require(app.timeGridLabel()=="1/16","Time grid reset did not restore 1/16");
+                auto rows=project;
+                auto later=part;later.start=Beat(32);later.id=newId();later.sourceOffset=Beat(2);
+                later.loopLength=Beat(4);rows.clips.push_back(later);
+                const auto *playingPart=rollArrangementClip(rows,phrase.id,source.id,part.id,37,true);
+                const auto window=rollArrangementWindow(playingPart,37);
+                require(playingPart==&rows.clips.back() && 37-window.origin+window.local==3 &&
+                        rollArrangementClip(rows,phrase.id,source.id,part.id,37)==&rows.clips.front(),
+                        "SONG cursor did not follow the playing occurrence or lost the stopped selection");
+                rows.clips.pop_back();
+                rows.patterns.front().midiControls.clear();
+                rows.clips.front().repeat=false;
+                rows.patterns.front().notes.front().start=Beat{};
+                rows.patterns.front().notes.front().duration=Beat(4);
+                for(int i=1;i<3;++i){
+                    auto instrument=source;instrument.id=newId();instrument.pan=i==1?-.8:.8;
+                    rows.channels.push_back(instrument);
+                    auto clip=rows.clips.front();clip.id=newId();clip.channelId=instrument.id;clip.row=i;
+                    rows.clips.push_back(clip);
+                }
+                const auto original=rows;
+                storeArrangementTrack(rows,2,ArrangementTrack{.muted=true});
+                require(AudioEngine::canMixArrangementRows(rows),"Lost initially muted row");
+                app.document_=rows;app.loop_=false;app.patternTransport_=false;
+                app.engine_.setLoop(false);app.engine_.prepare(rows,base,48000,false);
+                app.preparedDocument_=std::make_shared<const Document>(rows);
+                app.playing_=app.enginePreviewing_=true;
+                const auto init=app.engine_.playbackGeneration();
+                auto control=std::make_unique<AudioEngine>();
+                control->prepare(original,base,48000,false);
+                std::array<float,512> samples{},expected{};
+                for(int i=0;i<12;++i){
+                    app.engine_.process(samples.data(),256);
+                    control->process(expected.data(),256);
+                }
+                auto checkMix=[&](const Document &next,unsigned audible){
+                    const auto prior=app.document_;
+                    app.document_=next;app.updatePlaybackAfterEdit(prior);
+                    app.engine_.process(samples.data(),256);
+                    require(app.playing_ && !app.playbackCompileTicket_ && app.engine_.playbackGeneration()==init &&
+                            *app.preparedDocument_==next,"Row change recompiled or stopped the score");
+                    auto mix=original;
+                    for(unsigned i=0;i<3;++i)mix.channels[i].muted=!(audible&(1u<<i));
+                    control->updateMix(mix);control->process(expected.data(),256);
+                    require(std::ranges::any_of(expected,[](float x){return std::abs(x)>1e-5f;}) &&
+                            samples==expected,"Row mute or restore missed the next audio block");
+                };
+                rows.arrangementSoloRow=0;checkMix(rows,1);
+                rows.arrangementSoloRow=1;checkMix(rows,2);
+                rows.arrangementSoloRow.reset();checkMix(rows,3);
+                checkMix(original,7);
+                rows.clips.back().channelId=source.id;
+                require(!AudioEngine::canMixArrangementRows(rows),"Shared channel cannot be gated by one row");
+                rows.clips.back().start=Beat(12);
+                require(AudioEngine::canMixArrangementRows(rows),"Disjoint rows may share a channel");
+                const auto plan=compilePlayback(rows,48000);
+                require(plan.rowStarts[0].size()==2 && plan.rowStarts[0].back().second==2,
+                        "Playback lost the second owner of a shared instrument");
+                app.loop_=true;app.engine_.setLoop(true);
+                auto entered=original;
+                entered.patterns.front().notes.push_back({newId(),Beat(6),Beat(1),{PitchBinding::AbsoluteHz,550},.7,source.id});
+                const auto applyLive=[&](const Document &score){
+                    auto before=app.document_;
+                    app.document_=score;app.updatePlaybackAfterEdit(before);
+                    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+                    while(*app.preparedDocument_!=score || app.engine_.playbackUpdatePending()){
+                        app.engine_.process(samples.data(),256);
+                        app.engine_.mainThreadTick();app.pollPlaybackCompilation();
+                        require(app.playing_ && app.preparedDocument_ && app.engine_.position()<96000 &&
+                            std::chrono::steady_clock::now()<deadline,"Loop edit did not settle before the next note");
+                        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                    }
+                };
+                applyLive(entered);applyLive(original);
+                app.stop();
+            }
             app.document_=project;app.history_=History{};app.loop_=false;
             app.engine_.setLoop(false);app.engine_.prepare(project,base,48000,false);
             app.preparedDocument_=std::make_shared<const Document>(project);

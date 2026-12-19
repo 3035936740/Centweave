@@ -6,18 +6,23 @@
 #include <functional>
 #include <string_view>
 namespace cw {
-// Choose the occurrence shown in the roll. The selected Playlist clip wins;
-// otherwise follow the project cursor, with the first matching clip as fallback.
+// Keep the selected occurrence while editing. During SONG playback follow
+// another sounding instance of the pattern when the cursor reaches it.
 inline const Clip *rollArrangementClip(const Document &document, std::string_view pattern,
-                                      std::string_view channel, std::string_view selectedClip, double cursor) {
-    const Clip *first=nullptr,*underCursor=nullptr;
+                                      std::string_view channel, std::string_view selectedClip, double cursor, bool playing=false) {
+    const Clip *first=nullptr,*underCursor=nullptr,*selected=nullptr;
     for(const auto &clip:document.clips){
         if(clip.patternId!=pattern || !clip.includesChannel(channel))continue;
-        if(clip.id==selectedClip)return &clip;
+        const bool inside=cursor>=clip.start.value() && cursor<clip.start.value()+clip.length.value();
+        const bool active=inside && (!playing || (!clip.muted && arrangementRowAudible(document,clip.row)));
+        if(clip.id==selectedClip){
+            if(!playing || active)return &clip;
+            selected=&clip;
+        }
         if(!first || clip.start.value()<first->start.value())first=&clip;
-        if(!underCursor && cursor>=clip.start.value() && cursor<clip.start.value()+clip.length.value())underCursor=&clip;
+        if(!underCursor && active)underCursor=&clip;
     }
-    return underCursor?underCursor:first;
+    return underCursor?underCursor:selected?selected:first;
 }
 
 struct RollArrangementWindow { double origin=0, local=0, limit=1e6; };

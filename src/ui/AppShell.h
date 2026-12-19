@@ -1038,7 +1038,7 @@ class AppShell {
     double lastNoteVelocity_ = .75;
     enum class TimeGridMode { Fraction, Beat, Bar };
     TimeGridMode timeGridMode_ = TimeGridMode::Fraction;
-    static constexpr int defaultSnapDivision = 4;
+    static constexpr int defaultSnapDivision = 16;
     int snapDivision_ = defaultSnapDivision, snapNumerator_ = 1;
     void resetTimeGrid();
     int gridNumeratorDraft_=4, gridDenominatorDraft_=4;
@@ -1483,7 +1483,6 @@ class AppShell {
     void revealPlaylistPosition(int row, double start, double end);
     std::optional<PatternNameDraft> rackPatternNameDraft_;
     std::size_t activeUserPatternIndex();
-    void placeRackPattern(std::size_t channel);
     void rackPatternDeletePanel();
     void rackPatternNamePanel();
     void reconcilePatternSelection(const Document &before);

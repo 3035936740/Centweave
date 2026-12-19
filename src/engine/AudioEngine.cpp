@@ -491,6 +491,8 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                 for(const auto &event:pattern.masterExpression)if(clip.includesChannel(event.channelId))controlled.emplace(clip.channelId.empty()?event.channelId:clip.channelId,event.midiChannel);
                 const MidiProgramTimeline programTimeline(d,pattern,clip);
                 const MasterPitchTimeline masterTimeline(pattern,clip);
+                std::array<std::uint64_t,32> firstOnset;
+                firstOnset.fill(UINT64_MAX);
                 for (auto &occurrence : midiClipNotes(clip, pattern,cancel)) {
                     cancel.check();
                     auto &n = *occurrence.note;
@@ -506,6 +508,7 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                                                                                 : clip.channelId);
                                      }) -
                         d.channels.begin();
+                    firstOnset[channel]=std::min(firstOnset[channel],start);
                     const auto originBeat=clip.start.value()+occurrence.start-occurrence.elapsed;
                     // Fixed-Hz Pattern notes use their stored pitch as the base for A4 automation.
                     // Audio clips retain their source pitch unless their note follows project tuning.
@@ -586,7 +589,14 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                     if (p.events.size() >= 1000000)
                         throw std::runtime_error("Playback event limit exceeded");
                 }
+                for(std::size_t i=0;i<d.channels.size();++i)
+                    if(firstOnset[i]!=UINT64_MAX)p.rowStarts[i].emplace_back(firstOnset[i],clip.row);
             }
+    }
+    for(auto &rows:p.rowStarts){
+        std::ranges::sort(rows);
+        const auto redundant=std::ranges::unique(rows,{},&RenderPlan::RowStart::second);
+        rows.erase(redundant.begin(),redundant.end());
     }
 
     if (!p.length)
@@ -1507,10 +1517,60 @@ static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &d
     update->replacementMidi=std::move(midi);
     return update;
 }
+// Rows can reuse an instrument in different sections. Overlapping owners
+// and captured controller state still need per-clip event projection.
+bool AudioEngine::canMixArrangementRows(const Document &d){
+    if(d.channels.size()>32)return false;
+    std::vector<const Clip *> clips;
+    for(const auto &clip:d.clips)if(!clip.muted)clips.push_back(&clip);
+    std::ranges::sort(clips,{},[](const Clip *c){return c->start.value();});
+    std::array<int,32> owners;
+    owners.fill(-1);
+    std::array<double,32> ends{};
+    std::unordered_map<std::string_view,const Pattern *> patterns;
+    for(const auto &p:d.patterns)patterns.emplace(p.id,&p);
+    for(const auto *clip:clips){
+        const auto found=patterns.find(clip->patternId);
+        if(found==patterns.end())return false;
+        const auto *p=found->second;
+        if(!p->midiControls.empty() || !p->midiSysEx.empty() || !p->masterPitch.empty() ||
+           !p->masterExpression.empty() || !p->pluginInputStates.empty())return false;
+        const auto start=clip->start.value(),end=start+clip->length.value();
+        const auto assign=[&](const std::string &id){
+            const auto channel=std::ranges::find(d.channels,id,&Channel::id);
+            if(channel==d.channels.end())return false;
+            const auto i=std::size_t(channel-d.channels.begin());
+            if(owners[i]!=clip->row && ends[i]>start+1e-9)return false;
+            owners[i]=clip->row;
+            ends[i]=std::max(ends[i],end);
+            return true;
+        };
+        if(!clip->channelId.empty()){
+            if(!assign(clip->channelId))return false;
+        }else for(const auto &note:p->notes)if(clip->includesChannel(note.channelId) && !assign(note.channelId))return false;
+    }
+    return true;
+}
+std::optional<Document> AudioEngine::liveArrangementScore(const Document &d){
+    if(!d.arrangementSoloRow && std::ranges::none_of(d.arrangementTracks,[](const auto &t){return t.style.muted;}))return {};
+    if(!canMixArrangementRows(d))return {};
+    auto score=d;
+    score.arrangementSoloRow.reset();
+    for(auto &entry:score.arrangementTracks)entry.style.muted=false;
+    return score;
+}
 static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Document &before,const Document &after,
         const PlaybackCompileContext &context,bool loopBoundary,const PlaybackCancellation &cancel,
         const RenderPlan *preparedRestartScore){
     cancel.check();
+    if(context.liveArrangementMix){
+        const auto a=AudioEngine::liveArrangementScore(before),b=AudioEngine::liveArrangementScore(after);
+        if(a || b){
+            auto projectedContext=context;
+            projectedContext.liveArrangementMix=false;
+            return compilePlaybackChangeImpl(a?*a:before,b?*b:after,projectedContext,loopBoundary,cancel,preparedRestartScore);
+        }
+    }
     const auto projectedBefore=projectClipPlayback(before),projectedAfter=projectClipPlayback(after);
     if(projectedBefore || projectedAfter)
         return compilePlaybackChangeImpl(projectedBefore?*projectedBefore:before,projectedAfter?*projectedAfter:after,
@@ -3186,6 +3246,7 @@ static bool reuseStoppedMidiCheckpoints(const RenderPlan &previous,RenderPlan &n
 PlaybackCompileContext AudioEngine::playbackCompileContext() const {
     PlaybackCompileContext result{sampleRate_,playbackGeneration_.load(std::memory_order_relaxed),playbackBindings_,
         sourceRoot_,sourceOverride_,offline_,position(),overrideKind_,overrideAsset_,sourceLatencyBudget_,sourceWorkerExecutable_};
+    result.liveArrangementMix=liveArrangementMix_ && !offline_;
     result.bridgeFrames=sourceBridgeFrames_;
     result.primaryHistory=primaryHistory_;
     result.programMask=programSourceMask();
@@ -3237,9 +3298,13 @@ bool AudioEngine::canExchangeStoppedSource(const AudioEngine &other, std::size_t
     return movableStoppedSource(channel) && other.movableStoppedSource(channel) &&
         playbackTimingMatches(other.sampleRate_,other.sourceBridgeFrames_) &&
         sourceWorkerExecutable_==other.sourceWorkerExecutable_ && sourceRoot_==other.sourceRoot_ &&
-        isPluginKind(preparedChannels_[channel].kind) &&
         samePluginRoute(preparedChannels_[channel],other.preparedChannels_[channel]) &&
-        interchangeableReceivers(*instruments_[channel],*other.instruments_[channel],true);
+        (preparedChannels_[channel].kind=="sf2"
+            ? isPatternSourceSlot(other.instruments_[channel].get()) &&
+              dynamic_cast<Sf2Instrument *>(instruments_[channel].get()) &&
+              sameInstrumentSource(preparedChannels_[channel],other.preparedChannels_[channel])
+            : isPluginKind(preparedChannels_[channel].kind) &&
+              interchangeableReceivers(*instruments_[channel],*other.instruments_[channel],true));
 }
 IInstrument *AudioEngine::retainedInsertSource(const Document &d,const std::string &id,
         const std::filesystem::path &root,const std::filesystem::path &worker) const {
@@ -3325,7 +3390,7 @@ bool AudioEngine::refreshStoppedPlayback(const Document &before,const Document &
     // with private MIDI program receivers or SysEx. Keep their prepared state.
     const auto score=[](const Document &d){
         return std::tie(d.referenceHz,d.tuning,d.edo,d.patterns,d.clips,d.audioComps,d.automation,
-                        d.markers,d.spectralMasks,d.loopRange,d.loopStart,d.loopEnd);
+                        d.markers,d.spectralMasks,d.loopRange,d.loopStart,d.loopEnd,d.arrangementTracks,d.arrangementSoloRow);
     };
     if(plan_.channels.size()==after.channels.size() && score(before)==score(after)){
         validate(after);
@@ -3339,7 +3404,8 @@ bool AudioEngine::refreshStoppedPlayback(const Document &before,const Document &
         return true;
     }
     if(programSourceMask() || plan_.pluginSysEx || hasScheduledSysEx(after))return false;
-    auto next=compilePlayback(after,sampleRate_);
+    const auto live=liveArrangementMix_ && !offline_?liveArrangementScore(after):std::nullopt;
+    auto next=compilePlayback(live?*live:after,sampleRate_);
     if(!next.pluginProgramReceivers.empty())return false;
     if(!bindTimelineAutomation(next,*playbackBindings_))return false;
     std::optional<ClickTrack> click;
@@ -3441,7 +3507,8 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
                 surge[i]=RestartStandby::open(workerExecutable);
         }
     }
-    auto plan = compilePlayback(d, sampleRate);sourceWorkerExecutable_=workerExecutable;sourceBridgeFrames_=bridgeFrames;
+    const auto live=liveArrangementMix_ && !offline?liveArrangementScore(d):std::nullopt;
+    auto plan = compilePlayback(live?*live:d, sampleRate);sourceWorkerExecutable_=workerExecutable;sourceBridgeFrames_=bridgeFrames;
     std::vector<std::unique_ptr<IInstrument>> instruments;
     bool overrideFile = !std::filesystem::is_directory(asset);
     if (overrideFile && d.channels.size() != 1)
@@ -6281,6 +6348,16 @@ static double builtinTailSeconds(const Document &document) {
 void AudioEngine::updateMix(const Document &d) {
     if (d.channels.size() != instruments_.size() || d.mixer.size() != busCount_)
         return;
+    if(liveArrangementMix_){
+        static_assert(Clip::maxRow==127);
+        std::array<std::uint64_t,2> mask{};
+        if(!offline_ && (d.arrangementSoloRow || std::ranges::any_of(d.arrangementTracks,
+                [](const auto &row){return row.style.muted;})) && canMixArrangementRows(d)){
+            for(int row=0;row<=Clip::maxRow;++row)
+                if(!arrangementRowAudible(d,row))mask[row/64]|=std::uint64_t(1)<<(row%64);
+        }
+        for(unsigned i=0;i<mask.size();++i)mutedRows_[i].store(mask[i],std::memory_order_relaxed);
+    }
     // Apply the three-second playback floor only at the stop check so a
     // notification extending a short tail does not add to that floor.
     const auto pluginTail=preparedTailFrames_+(effectBypasses_?effectBypasses_->totalTail:0);
@@ -6327,6 +6404,9 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
     std::array<float, 512> scratch{},previousSource{};
     std::array<std::array<float, 256>, 33> detector;
     std::array<float, 33> peaks{};
+    std::array<std::uint64_t,2> mutedRows{};
+    if(timeline && liveArrangementMix_)for(unsigned i=0;i<mutedRows.size();++i)
+        mutedRows[i]=mutedRows_[i].load(std::memory_order_relaxed);
     bool channelSolo = false, busSolo = false;
     bool anyPreviewDamper=false;
     for (std::size_t i = 0; i < instruments_.size(); ++i){
@@ -6693,7 +6773,18 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             const auto &strip=channelMix_[channel];
             const auto stripGain=strip.gain.load(std::memory_order_relaxed);
             const auto stripPan=strip.pan.load(std::memory_order_relaxed);
-            const bool stripMuted=channelMutedByMix(strip.muted.load(std::memory_order_relaxed),
+            bool rowMuted=false;
+            if(mutedRows[0] || mutedRows[1]){
+                // Note onsets already split render segments. Lookup also works
+                // after a seek, a loop wrap or a new plan adoption.
+                const auto &rows=plan_.rowStarts[channel];
+                const auto next=std::ranges::upper_bound(rows,frame,{},&RenderPlan::RowStart::first);
+                if(next!=rows.begin()){
+                    const auto row=std::prev(next)->second;
+                    rowMuted=(mutedRows[row/64]&(std::uint64_t(1)<<(row%64)))!=0;
+                }
+            }
+            const bool stripMuted=rowMuted || channelMutedByMix(strip.muted.load(std::memory_order_relaxed),
                 strip.solo.load(std::memory_order_relaxed), channelSolo);
             const auto fixedGains=stereoGain(stripMuted?0.f:stripGain,stripPan);
             const auto channelRoute=strip.route.load(std::memory_order_relaxed);
@@ -8969,7 +9060,8 @@ void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clo
                         if(tempoReplayOutdated)receipt->obsoleteHistory();
                         else receipt->reject();
                     }
-                    if(!rejected->linearProgramReplacement && !rejected->hasGuardedNativeUpdate())planRejected_.store(true,std::memory_order_release);
+                    if(!rejected->linearProgramReplacement && !rejected->hasGuardedNativeUpdate() && !rejected->futureMidiPublication)
+                        planRejected_.store(true,std::memory_order_release);
                     retiredPlan_.store(rejected,std::memory_order_release);
                 }
             }

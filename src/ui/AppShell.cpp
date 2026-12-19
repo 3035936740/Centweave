@@ -172,6 +172,7 @@ bool AppShell::differsOnlyByPluginRoutes(const Document &prepared, const Documen
 }
 AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool enableDevice, bool suspendExtensions)
     : base_(std::move(base)), user_(std::move(user)) {
+    engine_.enableLiveArrangementMix();
     headlessAudio_ = !enableDevice;
     startupMidiPending_ = enableDevice;
     std::filesystem::create_directories(user_);
@@ -1095,11 +1096,12 @@ IInstrument *AppShell::patternSourceOwner(const Document &score,const Channel &c
                                           std::uint32_t bridge,const std::filesystem::path &worker) {
     // Only plain stopped receivers can be handed off. MIDI validation and
     // program/parameter chase need an independent, fully functional receiver.
+    const bool soundFont=channel.kind=="sf2";
     if(!preparedDocument_ || inputSession_ || midiMonitoring() || pluginFailure_ ||
-       !isPluginKind(channel.kind) || !engine_.playbackTimingMatches(rate,bridge) ||
+       (!soundFont && !isPluginKind(channel.kind)) || !engine_.playbackTimingMatches(rate,bridge) ||
        (device_ && device_->running()) || (auditionDevice_ && auditionDevice_->running()) ||
        hasPluginInputHistory(channel))return nullptr;
-    if(worker.empty()){
+    if(!soundFont && worker.empty()){
         // This only lends the verified direct instrument. Other plug-ins
         // keep their own receivers and still start after the device clock.
         if(channel.kind!="vst3" || recordingOwnsTimeline() || protectDirectVst3Playback_ ||
@@ -1123,7 +1125,7 @@ IInstrument *AppShell::patternSourceOwner(const Document &score,const Channel &c
                (pluginAutomationId(lane.parameter).has_value() || pedalAutomationTarget(lane.parameter));
     }))return nullptr;
     auto *owner=engine_.retainedInsertSource(score,channel.id,base_,worker);
-    if(!owner)return nullptr;
+    if(!owner || soundFont)return owner;
     if(worker.empty())return canShareDirectVst3Transport(*owner)?owner:nullptr;
     return isolatedSchedulingFlags(*owner)?owner:nullptr;
 }
@@ -1941,6 +1943,25 @@ bool AppShell::keepStoppedAudioAfterEdit(const Document &before) const{
         AudioEngine::sameStoppedPlaybackGraph(before,document_);
 }
 void AppShell::updatePlaybackAfterEdit(const Document &before,bool retry) {
+    if(!retry && (before.arrangementSoloRow!=document_.arrangementSoloRow ||
+                  before.arrangementTracks!=document_.arrangementTracks)){
+        auto rows=before;
+        rows.arrangementSoloRow=document_.arrangementSoloRow;
+        rows.arrangementTracks=document_.arrangementTracks;
+        if(rows==document_){
+            if(rollPreview_)return; // Playlist track switches never change PAT.
+            if(playing_ && preparedDocument_ && !recordingOwnsTimeline() &&
+               AudioEngine::canMixArrangementRows(document_)){
+                engine_.updateMix(document_);
+                if(*preparedDocument_==before && !playbackCompileTicket_ && !playbackReady_ &&
+                   !engine_.playbackUpdatePending() && !pendingSourceReplay_ && !playlistLoopPreview_ &&
+                   !timedPlayback_ && !pluginLoopPreview_ && !pendingMidiLoopPublication_){
+                    preparedDocument_=std::make_shared<const Document>(document_);
+                    return;
+                }
+            }
+        }
+    }
     if(!retry && onlyArrangementAppearanceChanged(before, document_)) {
         if(preparedDocument_ && !playbackCompileTicket_ && !playbackReady_ && !playbackRecompilePending_ &&
            !timedPlayback_ && !pendingSourceReplay_ && !pendingMidiLoopPublication_ && !engine_.playbackUpdatePending() &&
@@ -1977,7 +1998,7 @@ void AppShell::updatePlaybackAfterEdit(const Document &before,bool retry) {
                 auto preview=std::make_shared<Document>(*auditionGraph_->score);
                 preview->patterns.front().notes=next->notes;
                 if(!patternLoopEdit_)
-                    patternLoopEdit_=std::make_unique<LoopPlaybackPreview>(auditionEngine_,auditionGraph_->score);
+                    patternLoopEdit_=std::make_unique<LoopPlaybackPreview>(auditionEngine_,auditionGraph_->score,LoopPlaybackPreview::Kind::LiveEdit);
                 patternLoopEdit_->request(std::move(preview),true);
                 return;
             }
@@ -1992,7 +2013,7 @@ void AppShell::updatePlaybackAfterEdit(const Document &before,bool retry) {
         shape.clips=document_.clips;
         if(before.clips!=document_.clips)shape.patterns=document_.patterns;
         if(shape==document_ && (playlistLoopPreview_ || preparedDocument_->clips!=document_.clips)){
-            if(!playlistLoopPreview_)playlistLoopPreview_=std::make_unique<LoopPlaybackPreview>(engine_,preparedDocument_);
+            if(!playlistLoopPreview_)playlistLoopPreview_=std::make_unique<LoopPlaybackPreview>(engine_,preparedDocument_,LoopPlaybackPreview::Kind::LiveEdit);
             playlistLoopPreview_->request(std::make_shared<const Document>(document_),true);
             return;
         }

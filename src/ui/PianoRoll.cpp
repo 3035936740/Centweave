@@ -560,7 +560,8 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
     // device has not started yet, so the project editor can travel with its DSP.
     // A direct loan must not skip the usual seek reset on unrelated
     // plug-ins in a freshly prepared, mixed PAT graph.
-    const bool alreadyReset=retained || (shared && (!worker.empty() || shared==pluginMask));
+    // Reset on the actual SoundFont to initialize its native replay masks.
+    const bool alreadyReset=!(shared & ~pluginMask) && (retained || (shared && (!worker.empty() || shared==pluginMask)));
     patternSourceMask_=shared;
     engine_.exchangeStoppedSources(auditionEngine_,shared);
     try{
@@ -1334,9 +1335,13 @@ void AppShell::rollEditor(Rect area) {
         !(scale.mode=="edo" && scale.equalPeriod.empty() && edo==12 && std::remainder(scale.rootCents,100.)==0.);
     const auto channelId = channel.id;
     const auto &keyLabels = channel.keyLabels;
-    const auto marks=rollMarkers(document_,pattern.id,channelId,clipSelection_,playbackBeat());
+    // Use the same occurrence for the ruler, markers, cursor and reference notes.
+    const auto globalBeat = playbackBeat();
+    const auto *placement = rollArrangementClip(document_, pattern.id, channelId, clipSelection_, globalBeat, playing_);
+    const auto &occurrenceId=placement?placement->id:clipSelection_;
+    const auto marks=rollMarkers(document_,pattern.id,channelId,occurrenceId,globalBeat);
     const std::span<const Marker> meterMarks{marks};
-    const auto snapMarkers=drumKeys ? std::vector<Marker>{} : rollPitchSnapMarkers(document_,pattern,channelId,clipSelection_,playbackBeat());
+    const auto snapMarkers=drumKeys ? std::vector<Marker>{} : rollPitchSnapMarkers(document_,pattern,channelId,occurrenceId,globalBeat);
     const auto snapMarkerAt = [&](double beat) {return rollPitchSnapMarkerAt(snapMarkers, beat);};
     const auto keyboardMarkers=drumKeys ? std::vector<Marker>{} : rollKeyboardMarkers(pattern,channelId);
     const auto keyboardMarkerAt=[&](double beat){return rollPitchSnapMarkerAt(keyboardMarkers,beat);};
@@ -1575,9 +1580,6 @@ void AppShell::rollEditor(Rect area) {
     if(rollDragScrollVelocity_!=0.f)g().requestRedraw(1./60);
 
     const bool previewHere = rollPreview_ && rollPreview_->patternId == pattern.id;
-    const auto globalBeat = playbackBeat();
-    const auto *placement = pattern.audioClip
-        ? rollArrangementClip(document_, pattern.id, channelId, clipSelection_, globalBeat) : nullptr;
     const auto window = rollArrangementWindow(placement, globalBeat);
     const double toSource = window.local - window.origin;
     const bool patternCursorHere = patternTransport_ && !pattern.arrangementOnly;
@@ -2576,11 +2578,8 @@ void AppShell::rollEditor(Rect area) {
     struct CrossTrackHit {const Clip *clip=nullptr; const Pattern *pattern=nullptr; const Note *note=nullptr;};
     CrossTrackHit crossHit;
     if(rollCrossTrackNotes_) {
-        const double cursor = playbackBeat();
-        const auto *anchor = rollArrangementClip(document_,pattern.id,channelId,clipSelection_,cursor);
-        if(anchor) {
-            const auto window = rollArrangementWindow(anchor,cursor);
-            const double origin = window.origin - window.local;
+        if(const auto *anchor = placement) {
+            const double origin = -toSource;
             const double viewStart = origin + firstBeat_, viewEnd = origin + endBeat;
             const auto trackColors=arrangementTrackOverrides(document_,t);
             std::unordered_map<std::string_view,const Pattern *> sources;
