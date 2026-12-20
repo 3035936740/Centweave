@@ -36,6 +36,16 @@ inline constexpr std::array<Cadence,3> cadences{{
 inline constexpr int sampleRate = 48000;
 struct Cancelled {};
 
+// The normal 1.36 s probe is too late for short, beating treble strings.
+// A trim sweep can instead measure three overlapping windows near the attack.
+enum class ProbeWindow { Sustain, UpperAttack, TrebleAttack };
+struct ProbeLayout { unsigned fft,hop,settle; };
+constexpr ProbeLayout probeLayout(ProbeWindow window) {
+    if(window==ProbeWindow::TrebleAttack)return {8192,1024,3};
+    if(window==ProbeWindow::UpperAttack)return {16384,2048,3};
+    return {32768,16384,20};
+}
+
 // The CLI and the channel panel use the same instrument events and capture
 // window. Only an independent test receiver may be processed by this renderer.
 class Renderer {
@@ -43,7 +53,7 @@ class Renderer {
     const std::atomic<bool> *cancel_;
     std::int64_t frame_ = 0;
     std::uint64_t id_ = 100;
-    unsigned settleBlocks_;
+    unsigned latencyBlocks_;
     std::array<float,512> scratch_{};
     void block(float *out) {
         if (cancel_ && cancel_->load(std::memory_order_relaxed)) throw Cancelled{};
@@ -63,9 +73,8 @@ class Renderer {
         : instrument_(instrument), cancel_(cancel) {
         const auto latency = instrument.latencyFrames();
         if (latency > sampleRate*10) throw std::runtime_error("Pitch probe latency exceeds ten seconds");
-        settleBlocks_ = 20 + latency/256;
+        latencyBlocks_ = latency/256;
         capture_.sampleRate = sampleRate;
-        capture_.stereo.resize(65536*2);
     }
     // A/B measurements on a disposable receiver only. An accepted event
     // alone says nothing about how the patch actually uses the controller.
@@ -87,7 +96,7 @@ class Renderer {
             restore();
             return {};
         }
-        skip(settleBlocks_);
+        skip(latencyBlocks_+probeLayout(ProbeWindow::Sustain).settle);
         if(cc==64){
             instrument_.noteOff(id);
             skip(48);
@@ -106,9 +115,12 @@ class Renderer {
     }
     std::array<bool,3> accepted{};
     const SampleAsset &capture(std::span<const double> notes, unsigned inputChannel=0, bool reverse=false,
-                               std::span<const double> held={}, bool resetBetween=false) {
+                               std::span<const double> held={}, bool resetBetween=false,
+                               ProbeWindow window=ProbeWindow::Sustain) {
         if (notes.empty() || notes.size()>3 || (!held.empty() && held.size()!=notes.size()))
             throw std::invalid_argument("Invalid pitch probe voices");
+        const auto layout=probeLayout(window);
+        capture_.stereo.resize(2*(layout.fft+2*layout.hop));
         instrument_.setTransport(120, frame_/24000., 4,4,true,false,0,0);
         const auto first = id_;
         const auto index = [&](std::size_t n) { return reverse ? notes.size()-1-n : n; };
@@ -118,11 +130,11 @@ class Renderer {
             accepted[i] = inputChannel ? instrument_.noteOnMidiChannel(id_++,notes[i],.75,inputChannel)
                                        : instrument_.noteOn(id_++,notes[i],.75);
         }
-        skip(settleBlocks_);
+        skip(latencyBlocks_+layout.settle);
         if (!held.empty()) {
             for (std::size_t n=0; n<notes.size(); ++n)
                 if (accepted[index(n)]) instrument_.setPitch(first+n,held[index(n)]);
-            skip(settleBlocks_);
+            skip(latencyBlocks_+layout.settle);
         }
         for (std::size_t i=0; i<capture_.stereo.size(); i+=512) block(capture_.stereo.data()+i);
         for (std::size_t n=0; n<notes.size(); ++n)
@@ -308,7 +320,8 @@ struct FramePitch { double hz; bool modulated; };
 // key. For solo notes identify a spectral family without using the expected
 // frequency as its centre. For triads use non-overlapping voice windows.
 inline std::optional<FramePitch> fundamental(const std::vector<SpectralPeak> &peaks,
-                                             const HarmonicAnalysis &analysis, double target, bool chord, double binHz) {
+                                             const HarmonicAnalysis &analysis, double target, bool chord, double binHz,
+                                             ProbeWindow window=ProbeWindow::Sustain) {
     if (peaks.empty()) return {};
     const auto strongest=std::ranges::max_element(peaks,{},&SpectralPeak::db);
     const double threshold=std::max(analysis.noiseFloorDb+24.,strongest->db-36.);
@@ -318,7 +331,7 @@ inline std::optional<FramePitch> fundamental(const std::vector<SpectralPeak> &pe
         if (!best || peak.db>best->db) best=&peak;
     }
     if (!best) return {};
-    if (!chord) {
+    if (!chord && window==ProbeWindow::Sustain) {
         // Apply the same audibility threshold when grouping partials. Weak
         // peaks near a stretched piano partial can otherwise steal its slot
         // and leave a loud fourth harmonic in a separate, rootless group.
@@ -376,10 +389,11 @@ inline std::optional<double> refineFrequency(const SampleAsset &audio, double co
     if (std::abs(correction)>.5*audio.sampleRate/settings.fftSize) return {};
     return coarse+correction;
 }
-inline void measure(const SampleAsset &audio, std::span<Reading> voices, std::array<bool,3> accepted) {
+inline void measure(const SampleAsset &audio, std::span<Reading> voices, std::array<bool,3> accepted,
+                    ProbeWindow window=ProbeWindow::Sustain) {
     SpectrumSettings settings;
-    settings.fftSize=32768;
-    settings.hop=16384;
+    settings.fftSize=probeLayout(window).fft;
+    settings.hop=probeLayout(window).hop;
     settings.maxWindows=3;
     settings.maxPeaks=96;
     settings.minimumHz=24;
@@ -393,7 +407,7 @@ inline void measure(const SampleAsset &audio, std::span<Reading> voices, std::ar
         std::size_t mirrored=0;
         for (std::size_t k=0;k<spectrum.framePeaks.size();++k) {
             const auto pitch=fundamental(spectrum.framePeaks[k],spectrum.frameHarmonics[k],r.targetHz,
-                                         voices.size()>1,double(audio.sampleRate)/settings.fftSize);
+                                         voices.size()>1,double(audio.sampleRate)/settings.fftSize,window);
             if (!pitch) continue;
             estimates.push_back(pitch->hz);
             if(pitch->modulated)++mirrored;
@@ -405,6 +419,18 @@ inline void measure(const SampleAsset &audio, std::span<Reading> voices, std::ar
             continue;
         }
         const auto coarse=estimates.size()==3 ? estimates[1] : std::sqrt(estimates[0]*estimates[1]);
+        if(window!=ProbeWindow::Sustain){
+            // Use the actual strongest peak, without inferring a missing
+            // fundamental from sympathetic strings. Beating changes phase
+            // during decay, so require three consistent, unmodulated peaks.
+            if(mirrored || estimates.size()!=3 || 1200*std::log2(estimates.back()/estimates.front())>3){
+                r.status=Reading::Status::Unstable;
+                continue;
+            }
+            r.measuredHz=coarse;
+            r.status=Reading::Status::Measured;
+            continue;
+        }
         auto refined=refineFrequency(audio,coarse,settings);
         if(voices.size()>1){
             // Growing vibrato can reverse carrier phase. Require both mirror

@@ -1196,6 +1196,12 @@ HistoryAction describeEdit(const Document &before, const Document &after) {
 }
 }
 
+void History::reset(std::shared_ptr<const Document> opened) {
+    undo_.clear();redo_.clear();actions_.clear();
+    firstAction_=position_=firstRedoAfterReset_=0;
+    lastUndo_=false;
+    resetDocument_=std::move(opened);
+}
 void History::setActionLimit(std::size_t limit) {
     actionLimit_=limit;
     if(actions_.size()>limit){
@@ -1216,7 +1222,13 @@ void History::commitEntry(Document &&before,const Document &after){
     if(keep==actions_.capacity() && keep<actionLimit_)
         actions_.reserve(std::min(actionLimit_,std::max(std::size_t(8),keep*2)));
     undo_.push_back(std::move(before));
-    if(undo_.size()>128)undo_.erase(undo_.begin());
+    if(undo_.size()>128){
+        // Untitled projects have no saved snapshot. Pin their initial state
+        // only when the oldest normal undo entry would otherwise expire.
+        if(!resetDocument_)resetDocument_=std::make_shared<Document>(std::move(undo_.front()));
+        undo_.erase(undo_.begin());
+    }
+    firstRedoAfterReset_=0;
     redo_.clear();lastUndo_=false;
     if(actionLimit_){
         if(position_<firstAction_)firstAction_=position_;
@@ -1234,6 +1246,12 @@ void History::commitEntry(Document &&before,const Document &after){
 std::optional<std::ptrdiff_t> History::stepsToAction(std::size_t index) const noexcept {
     if(index>=actions_.size())return {};
     const auto target=firstAction_+index+1;
+    if(firstRedoAfterReset_){
+        if(target<firstRedoAfterReset_)return {};
+        const auto steps=target-firstRedoAfterReset_+1;
+        if(steps<=redo_.size())return std::ptrdiff_t(steps);
+        return {};
+    }
     if(target>=position_){
         const auto steps=target-position_;
         if(steps<=redo_.size())return std::ptrdiff_t(steps);
@@ -1242,6 +1260,23 @@ std::optional<std::ptrdiff_t> History::stepsToAction(std::size_t index) const no
         if(steps<=undo_.size())return -std::ptrdiff_t(steps);
     }
     return {};
+}
+bool History::returnToReset(Document &d) {
+    if(atReset())return false;
+    const auto oldest=position_-undo_.size();
+    if(oldest && !resetDocument_)return false;
+    // Keep all available redo steps. A gap in expired history is crossed
+    // only by this explicit action, never by an ordinary Ctrl+Z.
+    redo_.reserve(redo_.size()+undo_.size()+bool(oldest));
+    if(!undo_.empty())undo(d,undo_.size());
+    if(oldest){
+        redo_.push_back(std::move(d));
+        firstRedoAfterReset_=oldest;
+        position_=0;
+    }
+    if(resetDocument_ && (oldest || d!=*resetDocument_))d=*resetDocument_;
+    lastUndo_=true;
+    return true;
 }
 bool History::undo(Document &d, std::size_t steps) {
     if(!steps || steps>undo_.size())return false;
@@ -1257,6 +1292,12 @@ bool History::undo(Document &d, std::size_t steps) {
 }
 bool History::redo(Document &d, std::size_t steps) {
     if(!steps || steps>redo_.size())return false;
+    if(firstRedoAfterReset_){
+        d=std::move(redo_.back());redo_.pop_back();
+        position_=firstRedoAfterReset_;
+        firstRedoAfterReset_=0;
+        --steps;
+    }
     if(steps>1)undo_.reserve(undo_.size()+steps);
     for(std::size_t i=0;i<steps;++i){
         undo_.push_back(std::move(d));

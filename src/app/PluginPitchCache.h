@@ -65,7 +65,7 @@ public:
             std::ifstream input(module->binary,std::ios::binary);
             if(!input)return;
             Digest d;
-            d.add(keys?"keys-v1:":"route-v1:");
+            d.add(keys?"keys-v2:":"route-v1:");
             d.add(std::string(pluginFileKind(path))+":"+std::to_string(index)+":"+std::to_string(sampleRate)+":");
             d.add(pathToUtf8(module->binary));
             d.add(":"+std::to_string(module->size)+":");

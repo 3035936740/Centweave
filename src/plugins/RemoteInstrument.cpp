@@ -228,6 +228,13 @@ public:
                 " Bridge requests completed: "+std::to_string(diagnostic.completed)+"/"+std::to_string(diagnostic.submitted)+".");
         }
     }
+    bool supportsPedalPitchReserve() const override {
+        return !failed_ && client_.supportsPedalPitchReserve();
+    }
+    void preparePedalPitchReserve() override {
+        control();
+        client_.preparePedalPitchReserve();
+    }
     bool configureProjectMidiSource(unsigned channel,bool allDialects=false) override{
         if(channel>15 || logicalVoices() || request_->eventCount)return false;
         control();
@@ -449,6 +456,9 @@ public:
         return true;
     }
     bool noteOnMidiChannel(std::uint64_t id,double hz,double velocity,unsigned channel) override {
+        return startChannelNote(id,hz,velocity,channel,false);
+    }
+    bool startChannelNote(std::uint64_t id,double hz,double velocity,unsigned channel,bool fixedPitch) {
         if(channel>15 || failed_ || request_->eventCount==request_->events.size() ||
            supportsMpeMasterPitch() || !(midiNoteChannelMask()&(1u<<channel)) ||
            (privateAllDialects_ && projectMidiSource_!=channel) || !id || !std::isfinite(hz) || hz<=0 || hz>=rate_/2 ||
@@ -463,7 +473,7 @@ public:
             if(!key)return false;
             standardMidiKeys_[free-notes_.begin()]=*key;
         }
-        if(!appendNoteEvent({id,10,0,hz,velocity,channel},channel))return false;
+        if(!appendNoteEvent({id,10,0,hz,velocity,fixedPitch?worker::fixedPitchSource:channel},channel))return false;
         if(sharedNote){
             standardMidiKeys_[free-notes_.begin()]=sharedNote->key;
             midiPitch_.noteOn(pitchChannel(channel),*sharedNote);
@@ -595,11 +605,17 @@ public:
         return rejectMappedMidi();
     }
     bool noteOnWithMidi(std::uint64_t id,double hz,double velocity,MidiControlAddress address) override{
+        return startProjectNote(id,hz,velocity,address,false);
+    }
+    bool noteOnFixedPitch(std::uint64_t id,double hz,double velocity,MidiControlAddress address) override {
+        return startProjectNote(id,hz,velocity,address,!address.channel);
+    }
+    bool startProjectNote(std::uint64_t id,double hz,double velocity,MidiControlAddress address,bool fixedPitch){
         if(!mappedMidi_)return IInstrument::noteOnWithMidi(id,hz,velocity,address);
         // Note-only clip scopes may coexist until a mapped CC leases the channel.
         // Match the in-process VST3 path: controller changes still check voices.
         if(!client_.midiMetadataValid() || !midiControls_.available(address))return false;
-        if(!noteOnMidiChannel(id,hz,velocity,address.channel))return false;
+        if(!startChannelNote(id,hz,velocity,address.channel,fixedPitch))return false;
         noteOwners_[std::find(notes_.begin(),notes_.end(),id)-notes_.begin()]=address;return true;
     }
     bool restoreMidiNoteState(std::uint64_t id,bool released,bool sostenuto) override {

@@ -733,6 +733,9 @@ class History {
 
   private:
     std::vector<Document> undo_, redo_;
+    // The project as opened is independent of both Save and the rolling undo budget.
+    std::shared_ptr<const Document> resetDocument_;
+    std::size_t firstRedoAfterReset_=0;
     // The visible log is lightweight. Its limit does not change the undo snapshot budget.
     std::vector<Action> actions_;
     std::size_t actionLimit_=200, firstAction_=0, position_=0;
@@ -740,6 +743,9 @@ class History {
     void commitEntry(Document &&before, const Document &after);
 
   public:
+    void reset(std::shared_ptr<const Document> opened={});
+    bool atReset() const noexcept {return position_==0;}
+    bool returnToReset(Document &);
     void commit(const Document &before, const Document &after);
     void commit(Document &&before, const Document &after);
     bool undo(Document &, std::size_t steps=1);

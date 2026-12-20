@@ -6,6 +6,66 @@
 #include <cstdlib>
 
 static void pluginDirectPlaybackTests() {
+    if(const auto *path=std::getenv("CW_TEST_PIANOTEQ9");path && *path)
+        test("Pianoteq 9 keeps two extra bends under one continuous pedal", [=]{
+            auto piano=makePlugin(path,pitchTest::sampleRate,0,{});
+            check(piano->supportsPedalPitchReserve(),"Piano does not advertise its pedal reserve");
+            const auto before=piano->parameters();
+            piano->preparePedalPitchReserve();
+            piano->preparePedalPitchReserve(); // may be retained across preparations
+            const auto after=piano->parameters();
+            check(before.size()==after.size(),"Primary parameter set changed");
+            for(std::size_t i=0;i<before.size();++i)
+                check(before[i].id==after[i].id && before[i].value==after[i].value,
+                      "Preparing the spare edited the primary piano");
+            piano->setOfflineRender(true);
+            piano->setTransport(120.,0.,4,4,true,false,0.,0.);
+            std::int64_t frame=0;
+            SampleAsset audio;
+            audio.sampleRate=pitchTest::sampleRate;
+            auto render=[&](int blocks,bool capture=false){
+                std::array<float,512> block{};
+                while(blocks--){
+                    piano->setEventProjectFrame(frame);
+                    piano->render(block.data(),256);
+                    check(!piano->takeProcessingError() && !piano->takeRestartRequest(),"Piano processing failed");
+                    if(capture)audio.stereo.insert(audio.stereo.end(),block.begin(),block.end());
+                    frame+=256;
+                }
+            };
+            auto attack=[&](unsigned id,double hz,double velocity){
+                check(piano->noteOnFixedPitch(id,hz,velocity,{UINT64_MAX,0}),"Rejected piano key");
+            };
+            render(32);
+            check(piano->sendMidiCC({0,64,95}),"Rejected sustain depth");
+            render(32);
+            // Very quiet, distinct negative bends occupy all sixteen
+            // wheels. Any fallback would flatten the two positive probes.
+            for(unsigned k=0;k<16;++k)
+                attack(k+1,standardHz(36+k)*std::exp2((double(k)-35)/1200),.001);
+            render(2);
+            for(unsigned key=1;key<=16;++key)piano->noteOff(key);
+            render(2);
+            std::array<pitchTest::Reading,2> probes{{
+                {"first",standardHz(60)*std::exp2(23./1200)},
+                {"second",standardHz(66)*std::exp2(35./1200)}}};
+            for(unsigned i=0;i<2;++i)attack(i+17,probes[i].targetHz,.72);
+            render(16);
+            piano->noteOff(17);piano->noteOff(18);
+            check(piano->logicalVoices()==18,"Damper did not retain both extra notes");
+            constexpr auto layout=pitchTest::probeLayout(pitchTest::ProbeWindow::Sustain);
+            render((layout.fft+2*layout.hop)/256,true);
+            check(piano->sendMidiCC({0,64,0}),"Rejected pedal up");
+            render(4);
+            check(!piano->logicalVoices(),"Pedal up stranded a key on the reserve");
+            piano->stopProcessing();
+            pitchTest::measure(audio,probes,{true,true,false});
+            for(const auto &probe:probes){
+                check(probe.status==pitchTest::Reading::Status::Measured,"Unstable extra piano voice");
+                std::cout<<"Pianoteq 9 "<<probe.label<<" extra wheel "<<probe.cents()<<" cents\n";
+                check(std::abs(probe.cents())<5.,"Extra note did not receive its independent positive bend");
+            }
+        });
     test("Stopped plugin output waits for a fresh attack", []{
         PluginTransportSound sound;
         check(!sound.stopIfPlaying() && !sound.stopped(),"Fresh plugin was muted");

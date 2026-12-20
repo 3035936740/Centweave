@@ -13,6 +13,7 @@
 #include "instruments/sampler/SampleAsset.h"
 #include "platform/FileDialogs.h"
 #include "ui/AppShell.h"
+#include "ui/AutomationCurveDrawing.h"
 #include "ui/EditorAbout.h"
 #include "ui/DragEdgeScroll.h"
 #include "ui/ArrangementTrackColor.h"
@@ -2422,7 +2423,6 @@ void AppShell::playlistEditor(Rect area, bool front) {
         const float anchor = dragX - float(playlistAutomationDragOffset_) * playlistBeatWidth_;
         automationDrop = AutomationDrop{dropRow, beatAt(anchor)};
     }
-    const auto tempoPreview = document_.tempo.empty() ? std::optional<TempoMap>{} : std::optional<TempoMap>{std::in_place, document_, true};
     const std::string tempoId;
     const auto drawAutomationPart = [&](const AutomationPart &part, bool moving, bool background) {
         const auto *lane = part.lane;
@@ -2458,28 +2458,33 @@ void AppShell::playlistEditor(Rect area, bool front) {
         }
         dl.pushClip(visible);
         if(captionHeight >= 10)g().label(title.shrink(5, 0), label, t.textBright, t.smallFont);
-        const auto drawCurve = [&](const auto &points, auto value, auto sample) {
+        const auto drawCurve = [&](const auto &points, auto value, auto shape) {
             const auto [low,high] = std::ranges::minmax_element(points,{},value);
             const auto lowValue = std::invoke(value,*low), highValue = std::invoke(value,*high);
             const auto mid = (lowValue + highValue) * .5;
             const auto range = std::max(1e-8,highValue - lowValue);
             const auto curveY = [&](double v) {return title.bottom() + 1 + float(.5 - (v - mid) / range * .82) * std::max(1.f, box.h - captionHeight - 4);};
-            const int segments = std::clamp(int(visible.w / 6),1,120);
-            const auto at = [&](float px) {return std::clamp(start + (px - box.x) / playlistBeatWidth_,start,end);};
-            gui::Vec2 previous{visible.x,curveY(sample(at(visible.x)))};
-            for(int i = 1; i <= segments; ++i) {
-                const float px = visible.x + visible.w * float(i) / float(segments);
-                const gui::Vec2 next{px,curveY(sample(at(px)))};
-                dl.line(previous,next,color,1.5f);
-                previous = next;
+            // Anchor every segment to its actual beats. View-relative sampling
+            // can miss short pedal releases as the playback view scrolls.
+            const auto px=[&](const auto &p){return x(p.at.value()+(shownStart-start));};
+            const auto pos=[&](const auto &p){return gui::Vec2{px(p),curveY(std::invoke(value,p))};};
+            auto it=std::ranges::lower_bound(points,visible.x,{},px);
+            if(it!=points.begin())--it;
+            auto previous=pos(*it);
+            const auto line=[&](gui::Vec2 a,gui::Vec2 b){dl.line(a,b,color,1.5f);};
+            while(previous.x<visible.right() && std::next(it)!=points.end()){
+                const auto mode=shape(*it);
+                const auto next=pos(*++it);
+                visitAutomationSegment(previous,next,mode,line);
+                previous=next;
             }
+            if(previous.x<visible.right())line(previous,{visible.right(),previous.y});
         };
-        if(lane)drawCurve(lane->points,&AutomationPoint::value,[&](double beat) {
-            return automationValueAtBeat(*lane,beat,lane->points.front().value);
+        if(lane)drawCurve(lane->points,&AutomationPoint::value,[&](const AutomationPoint &point) {
+            if(point.shape!=AutomationShape::Inherit)return point.shape;
+            return lane->step?AutomationShape::Hold:AutomationShape::Linear;
         });
-        else drawCurve(document_.tempo,&TempoPoint::bpm,[&](double beat) {
-            return tempoPreview->bpmAt(beat);
-        });
+        else drawCurve(document_.tempo,&TempoPoint::bpm,tempoPointShape);
         dl.popClip();
         gui::Gui::Scope scope(g(), id);
         // The title is the automation handle where a pattern and curve overlap.

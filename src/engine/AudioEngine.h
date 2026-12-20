@@ -80,6 +80,7 @@ struct PlaybackEvent {
     bool tempoPitchFromIdentity=false;
     double volume=-1; // Chase value; -1 leaves the voice at unity gain.
     double pan=0;
+    bool fixedPitch=false; // No later pitch events in this compiled note.
     NotePlaybackHistory historyAt(std::uint64_t at,double rate) const noexcept {
         if(!hasPitchHistory){const auto age=elapsedSeconds+double(at-frame)/rate;return {age,hz*age,sampleOffsetSeconds};}
         return {(double(at)-double(pitchOriginFrame))/rate,frequencySeconds+hz*(double(at)-double(pitchAnchorFrame))/rate,sampleOffsetSeconds};

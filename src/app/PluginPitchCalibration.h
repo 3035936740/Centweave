@@ -266,16 +266,99 @@ inline bool preferMeasuredRoute(const Test &before,const Test &after,bool matche
     return newScore+.1<oldScore;
 }
 
-inline constexpr int firstTrimKey=36,lastTrimKey=96;
+inline constexpr int firstTrimKey=36,lastTrimKey=PluginPitchAdjustment::lastTrebleKey;
 inline constexpr std::size_t trimKeyCount=lastTrimKey-firstTrimKey+1;
+inline constexpr std::size_t keyVerificationCount=trimKeyCount+(lastTrimKey-PluginPitchAdjustment::firstTrebleKey+1);
+inline constexpr std::size_t keyCalibrationCount=2*trimKeyCount+keyVerificationCount;
+using KeyReadings=std::array<Reading,trimKeyCount>;
 
-inline double stableTrim(const Reading &a,const Reading &b) {
+inline Reading readTrimKey(Renderer &renderer,unsigned key,double shift=1.) {
+    // Halve the window one octave at a time. At higher frequencies we
+    // retain comparable resolution in cents before the strings die out.
+    const auto window=key>=PluginPitchAdjustment::firstTrebleKey ? ProbeWindow::TrebleAttack :
+                      key>=72 ? ProbeWindow::UpperAttack : ProbeWindow::Sustain;
+    const std::array hz{standardHz(key)*shift};
+    std::array<Reading,1> reading{{{"",hz[0]}}};
+    const auto &audio=renderer.capture(hz,0,false,{},true,window);
+    measure(audio,reading,renderer.accepted,window);
+    return reading[0];
+}
+
+inline KeyReadings keySweep(IInstrument &receiver,Progress &progress,bool descending=false) {
+    Renderer audio(receiver,&progress.cancel);
+    KeyReadings readings;
+    for(std::size_t i=0;i<trimKeyCount;++i){
+        const auto index=descending ? trimKeyCount-1-i : i;
+        readings[index]=readTrimKey(audio,firstTrimKey+unsigned(index));
+        progress.completed.store((descending?trimKeyCount:0)+i+1,std::memory_order_relaxed);
+    }
+    return readings;
+}
+
+inline double stableTrim(const Reading &a,const Reading &b,unsigned key=0) {
     if(a.status!=Reading::Status::Measured || b.status!=Reading::Status::Measured ||
        a.modulated || b.modulated || a.targetHz!=b.targetHz)return 0;
     const auto x=a.cents(),y=b.cents();
-    // Ignore noisy, deliberately transposed or already centred keys.
-    if(!(std::abs(x)<=8 && std::abs(y)<=8 && std::abs(x-y)<=.6 && x*y>0))return 0;
+    const double limit=PluginPitchAdjustment::keyLimit(key);
+    // The short treble window has slightly coarser resolution. Large trims
+    // also require a stretch curve and a fresh, independently shifted attack.
+    const double tolerance=std::max(std::abs(x),std::abs(y))>PluginPitchAdjustment::normalLimit ? 1.2 : .6;
+    if(!(std::abs(x)<=limit && std::abs(y)<=limit && std::abs(x-y)<=tolerance && x*y>0))return 0;
     return std::abs(x+y)<.2 ? 0 : -.5*(x+y);
+}
+
+// A single outlier, a split at one note, and a constant master offset
+// are not evidence of stretch. Never interpolate a missing measurement.
+inline bool supportedStretch(const PluginPitchAdjustment &measured,unsigned key) {
+    if(key<PluginPitchAdjustment::firstTrebleKey || key>PluginPitchAdjustment::lastTrebleKey)return false;
+    const double value=measured.keyCents[key];
+    unsigned nearby=0,lower=0;
+    for(unsigned other=key-12;other<=std::min(key+3,PluginPitchAdjustment::lastTrebleKey);++other){
+        const double c=measured.keyCents[other];
+        if(other==key || c*value<=0)continue;
+        const int distance=std::abs(int(key)-int(other));
+        if(std::abs(value-c)>5*distance)continue;
+        if(distance<=3)++nearby;
+        if(other<key && std::abs(c)+2<std::abs(value))++lower;
+    }
+    return nearby>=2 && lower>=2;
+}
+
+inline PluginPitchAdjustment trimProposal(PluginPitchAdjustment base,const KeyReadings &up,const KeyReadings &down) {
+    for(unsigned k=firstTrimKey;k<=lastTrimKey;++k)
+        base.keyCents[k]=stableTrim(up[k-firstTrimKey],down[k-firstTrimKey],k);
+    const auto measured=base;
+    for(unsigned k=PluginPitchAdjustment::firstTrebleKey;k<=lastTrimKey;++k)
+        if(std::abs(measured.keyCents[k])>PluginPitchAdjustment::normalLimit && !supportedStretch(measured,k))
+            base.keyCents[k]=0;
+    return base;
+}
+
+inline bool trimImproves(const Reading &r,double c) {
+    return r.status==Reading::Status::Measured && !r.modulated && std::abs(r.cents())<std::abs(c) &&
+           (std::abs(c)<=PluginPitchAdjustment::normalLimit || std::abs(r.cents())<=3.);
+}
+
+// Check the actual corrected receiver. For larger corrections, include a
+// different frequency on the very same key so a failed bend cannot pass.
+inline PluginPitchAdjustment verifiedTrims(IInstrument &receiver,Progress &progress,PluginPitchAdjustment trim,
+                                           std::size_t completedBefore=2*trimKeyCount) {
+    Renderer audio(receiver,&progress.cancel);
+    // Replay the same sequence for fresh, cached and Apply checks. Skipping
+    // rejected keys or alternating with shifted probes changes the resonance
+    // history of later attacks on a physical-model piano.
+    const auto verify=[&](unsigned first,double shift,bool extendedOnly){
+        for(unsigned k=first;k<=lastTrimKey;++k){
+            const auto reading=readTrimKey(audio,k,shift);
+            auto &c=trim.keyCents[k];
+            if(c && (!extendedOnly || std::abs(c)>PluginPitchAdjustment::normalLimit) &&
+               !trimImproves(reading,c))c=0;
+            progress.completed.store(++completedBefore,std::memory_order_relaxed);
+        }
+    };
+    verify(firstTrimKey,1.,false);
+    verify(PluginPitchAdjustment::firstTrebleKey,std::exp2(4./12)/1.25,true);
+    return trim;
 }
 
 // Encode only host settings with the same validation as project snapshots.
@@ -318,80 +401,59 @@ inline Test measureKeyTrim(Calibration &cal,const Test &baseline,Progress &progr
         plugin->setOfflineRender(true);
         return plugin;
     };
-    Test sweep;
-    sweep.beginGroup("12 EDO");
-    for(int key=firstTrimKey;key<=lastTrimKey;++key)
-        sweep.add(std::to_string(key),440*std::exp2((key-69)/12.));
+    auto trim=cal.previous;
     const PitchCache cache(root,path,preset,state,baseline,true,progress);
+    // Start the chord test on a clean receiver in both cases. The last
+    // high-key attack can leave resonances even after an all-notes-off.
+    const auto compare=[&](std::string snapshot,const PluginPitchAdjustment &table,bool cached){
+        auto plugin=open(snapshot);
+        const auto response=probeResponse(*plugin,progress);
+        auto verified=verifyPitchRepair(*plugin,baseline,progress,Repair::PerKey,response,true,
+                                        keyCalibrationCount,&cal.controls,&cal.verifiedControls);
+        if(verified){
+            cal.proposal=std::move(snapshot);
+            cal.proposed=table;
+            cal.repair=Repair::PerKey;
+            cal.verified=response;
+            cal.cacheVerified=cached;
+            if(!cached && !progress.cancel.load())cache.write(cacheRecord(cal.repair,cal.proposal));
+        }
+        return verified;
+    };
     if(auto hit=cachedProposal(cache.read(),state,true)){
         try {
-            auto plugin=open(hit->second);
-            auto trim=pluginPitchAdjustment(hit->second);
-            if(!plugin->usesSharedMidiPitchBend() && !plugin->usesGlobalPitchBendOnly()){
-                auto tuned=sweep;
-                run(*plugin,tuned,progress);
-                bool good=true;
-                for(std::size_t i=0;i<trimKeyCount;++i){
-                    const auto c=trim.keyCents[firstTrimKey+i];
-                    const auto &r=tuned.readings[i];
-                    if(c && (r.status!=Reading::Status::Measured || r.modulated || !(std::abs(r.cents())<std::abs(c))))good=false;
-                }
-                if(good){
-                    const auto response=probeResponse(*plugin,progress);
-                    if(auto verified=verifyPitchRepair(*plugin,baseline,progress,Repair::PerKey,response,true,
-                            3*trimKeyCount,&cal.controls,&cal.verifiedControls)){
-                        cal.proposal=std::move(hit->second);
-                        cal.proposed=trim;
-                        cal.repair=Repair::PerKey;
-                        cal.verified=response;
-                        cal.cacheVerified=true;
-                        return std::move(*verified);
-                    }
-                }
+            const auto cached=pluginPitchAdjustment(hit->second);
+            auto check=open(hit->second);
+            if(!check->usesSharedMidiPitchBend() && !check->usesGlobalPitchBendOnly() &&
+               verifiedTrims(*check,progress,cached)==cached){
+                check->stopProcessing();
+                check.reset();
+                if(auto result=compare(std::move(hit->second),cached,true))return std::move(*result);
             }
         }catch(const Cancelled &){throw;}
          catch(const std::exception &){/* Fall through to full calibration. */}
     }
-    auto repeat=sweep;
-    auto trim=cal.previous;
     {
         auto source=open(state);
         cal.shared=source->usesSharedMidiPitchBend() || source->usesGlobalPitchBendOnly();
         if(cal.shared)return {};
-        run(*source,sweep,progress);
+        const auto sweep=keySweep(*source,progress);
         // Reverse the second sweep to detect drift and history dependence.
-        std::ranges::reverse(repeat.readings);
-        run(*source,repeat,progress,true,trimKeyCount);
+        const auto repeat=keySweep(*source,progress,true);
         source->stopProcessing();
+        trim=trimProposal(trim,sweep,repeat);
     }
-    for(std::size_t i=0;i<trimKeyCount;++i)
-        trim.keyCents[firstTrimKey+i]=stableTrim(sweep.readings[i],repeat.readings[trimKeyCount-1-i]);
     if(!trim.hasKeyTrim())return {};
     // Confirm each proposed key through the actual adapter before testing
     // the whole table on fresh chords. Do not extrapolate into other keys.
     {
         auto check=open(pluginStateWithPitchAdjustment(state,trim));
-        auto tuned=sweep;
-        run(*check,tuned,progress,true,2*trimKeyCount);
+        trim=verifiedTrims(*check,progress,trim);
         check->stopProcessing();
-        for(std::size_t i=0;i<trimKeyCount;++i){
-            auto &c=trim.keyCents[firstTrimKey+i];
-            const auto &r=tuned.readings[i];
-            if(r.status!=Reading::Status::Measured || r.modulated || !(std::abs(r.cents())<std::abs(c)))c=0;
-        }
     }
     if(!trim.hasKeyTrim())return {};
-    auto candidate=pluginStateWithPitchAdjustment(state,trim);
-    auto plugin=open(candidate);
-    const auto response=probeResponse(*plugin,progress);
-    auto verified=verifyPitchRepair(*plugin,baseline,progress,Repair::PerKey,response,true,3*trimKeyCount,&cal.controls,&cal.verifiedControls);
-    if(!verified)return {};
-    cal.proposal=std::move(candidate);
-    cal.proposed=trim;
-    cal.repair=Repair::PerKey;
-    cal.verified=response;
-    if(!progress.cancel.load())cache.write(cacheRecord(cal.repair,cal.proposal));
-    return std::move(*verified);
+    auto result=compare(pluginStateWithPitchAdjustment(state,trim),trim,false);
+    return result ? std::move(*result) : Test{};
 }
 
 // Test copies use the same factories and project snapshots as offline export.

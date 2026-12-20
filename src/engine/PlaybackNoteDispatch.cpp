@@ -25,9 +25,10 @@ bool restorePlaybackNote(IInstrument &instrument,const PlaybackEvent &event,std:
         started=instrument.startMidiNoteWithProgram(event.id,event.hz,event.velocity,history,event.midi,*event.midiProgram);
     else{
         const MidiControlAddress output{event.midi.context,mpeInputNoteChannel(instrument,event.midi.channel,event.mpeMember)};
-        started=history.seconds==0 && history.frequencySeconds==0 && history.sampleOffsetSeconds==0
-            ?instrument.noteOnWithMidi(event.id,event.hz,event.velocity,output)
-            :instrument.seekNoteWithMidi(event.id,event.hz,event.velocity,history,output);
+        if(history.seconds!=0 || history.frequencySeconds!=0 || history.sampleOffsetSeconds!=0)
+            started=instrument.seekNoteWithMidi(event.id,event.hz,event.velocity,history,output);
+        else if(event.fixedPitch)started=instrument.noteOnFixedPitch(event.id,event.hz,event.velocity,output);
+        else started=instrument.noteOnWithMidi(event.id,event.hz,event.velocity,output);
     }
     if(started) {
         instrument.bindPlaybackVoice(event.id,identity);

@@ -727,6 +727,7 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
 }
 
 bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::string_view channel,gui::Rect grid,
+                                 std::size_t noteLayer,
                                  std::span<const std::size_t> visible,
                                  const std::function<gui::Vec2(const Note &,bool)> &point,
                                  const std::function<std::pair<Note,float>(gui::Vec2)> &draftAt,
@@ -804,22 +805,126 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     const auto normalInk=gui::mix(theme.textBright,theme.accent,.32f);
     const auto &savedEditor=rollPitchLinkEditor_;
     const bool editorOpen=gui.isPopupOpen("pitch-link-editor");
+    // Use musical positions, including just beyond the viewport, so scrolling
+    // doesn't change the route of a connection already on screen.
+    std::vector<double> destinations;
+    if(!classicPitchLinks_)for(const auto &n:notes)if(n.channelId==channel)
+        for(const auto &link:n.pitchLinks)
+            destinations.push_back(n.start.value()+(link.endpoints.targetTail?n.duration.value():0.));
+    if(!std::ranges::is_sorted(destinations))std::ranges::sort(destinations);
+    struct Route {gui::Vec2 top,bend;bool dense;};
+    const auto linkRoute=[&](gui::Vec2 a,gui::Vec2 b,const Note *from=nullptr,const Note *to=nullptr){
+        if(classicPitchLinks_){
+            const bool shortLink=std::hypot(b.x-a.x,b.y-a.y)<8.f;
+            const gui::Vec2 mid{(a.x+b.x)*.5f+(shortLink?14.f:0.f),(a.y+b.y)*.5f-(shortLink?16.f:0.f)};
+            return Route{mid,mid,false};
+        }
+        const auto beat=firstBeat_+(b.x-grid.x)/beatWidth_;
+        const auto first=std::ranges::lower_bound(destinations,beat-100.01/beatWidth_);
+        const bool dense=destinations.end()-first>=5 && first[4]<=beat+100.01/beatWidth_;
+        if(std::hypot(b.x-a.x,b.y-a.y)<8.f){
+            const gui::Vec2 tip{a.x+14,a.y-16};
+            return Route{tip,tip,false};
+        }
+        // A level link has no elbow. Keep its full span for labels and hit testing.
+        if(!dense || a.y==b.y)return Route{a,a,dense};
+        float x=a.x+std::clamp((b.x-a.x)*.25f,-10.f,10.f);
+        // An elbow inside a note would split its name or hide the arrow.
+        // Prefer a direct diagonal when the two grips leave no clear lane.
+        if(from && to){
+            const bool forward=b.x>a.x;
+            const float exit=point(*from,forward).x,entry=point(*to,!forward).x;
+            const float direction=forward?1.f:-1.f;
+            if((exit-x)*direction>4 || (entry-exit)*direction<6 || (entry-x)*direction<3)
+                return Route{a,a,false};
+            if((x-exit)*direction<1)x=exit+direction;
+        }
+        return Route{{x,a.y},{x,b.y},true};
+    };
+    const auto connection=[&](gui::Vec2 a,gui::Vec2 b,gui::Rgba ink,float width,const Route *resolved=nullptr){
+        const auto path=resolved?*resolved:linkRoute(a,b);
+        if(!path.dense){
+            if(a.x!=path.top.x || a.y!=path.top.y)draw.line(a,path.top,ink,width);
+            draw.line(path.bend,b,ink,width);
+            return;
+        }
+        const float x=path.top.x;
+        if(a.y!=b.y){
+            if(a.x!=x)draw.line(a,{x,a.y},ink,width);
+            draw.line({x,a.y},{x,b.y},ink,width);
+        }
+        const float start=a.y==b.y?a.x:x;
+        const float left=std::min(start,b.x),right=std::min(grid.right(),std::max(start,b.x));
+        // Keep dash phase tied to the notes while clipping long links.
+        const float first=left+std::max(0.f,std::floor((grid.x-left)/8.f))*8.f;
+        for(float px=first;px<right;px+=8.f)
+            draw.line({px,b.y},{std::min(px+5.f,right),b.y},ink,width);
+    };
+    struct LinkCaption {gui::Rect rect;std::string label;gui::Vec2 pin;gui::Rgba ink;bool marked;};
+    std::vector<LinkCaption> captions;
+    std::vector<std::vector<gui::Rect>> occupied(std::size_t(std::max(0.f,grid.h)/20)+1);
+    const auto band=[&](float y){return std::clamp(int((y-grid.y)/20),0,int(occupied.size())-1);};
+    const auto reserve=[&](gui::Rect r){
+        for(int i=band(r.y);i<=band(r.bottom());++i)occupied[i].push_back(r);
+    };
+    if(manualLinkMode() && !classicPitchLinks_)for(auto index:visible){
+        const auto &n=notes[index];
+        if(n.channelId!=channel)continue;
+        const auto pos=point(n,false);
+        reserve({pos.x-2,pos.y-9,float(n.duration.value()*beatWidth_)+4,18});
+    }
+    // Resolve collisions before clipping, so entering the viewport cannot
+    // move a label to the opposite side of its leader.
+    const auto layout=grid.grow(128.f);
     draw.pushClip(grid);
+    const auto lineLayer=draw.mark();
     for(const auto &note:notes) {
         if(note.channelId!=channel)continue;
         for(const auto &link:note.pitchLinks) {
             const auto *source=findNote(link.source);
             if(!source)continue;
             const auto a=grip(*source,link.endpoints.sourceTail),b=grip(note,link.endpoints.targetTail);
-            if(std::max(a.x,b.x)<grid.x-18.f || std::min(a.x,b.x)>grid.right()+18.f ||
+            if(std::max(a.x,b.x)<layout.x || std::min(a.x,b.x)>layout.right() ||
                std::max(a.y,b.y)<grid.y-18.f || std::min(a.y,b.y)>grid.bottom()+18.f)continue;
-            const float dx=b.x-a.x,dy=b.y-a.y,length=std::hypot(dx,dy);
-            const gui::Vec2 bend{(a.x+b.x)*.5f+(length<8.f?14.f:0.f),
-                                 (a.y+b.y)*.5f-(length<8.f?16.f:0.f)};
+            const auto path=linkRoute(a,b,source,&note);
+            const auto [top,bend,dense]=path;
             const auto label=manualLinkMode()?pitchLinkLabel(link.interval,rollPitchLinkLabelArrows_):std::string{};
-            const gui::Rect caption{bend.x+4,bend.y-18,gui.font().measure(label,theme.smallFont)+10,17};
-            const float distance=caption.contains(mouse)?0.f:
-                std::min(segmentDistance(mouse,a,bend),segmentDistance(mouse,bend,b));
+            const float w=gui.font().measure(label,theme.smallFont)+8;
+            float centerX=(bend.x+b.x)*.5f;
+            if(a.y==b.y && top.x==a.x){
+                const auto sourceStart=point(*source,false).x,sourceEnd=point(*source,true).x;
+                const auto start=point(note,false).x,end=point(note,true).x;
+                if(sourceEnd<=start)centerX=(sourceEnd+start)*.5f;
+                else if(end<=sourceStart)centerX=(end+sourceStart)*.5f;
+            }
+            const float midX=centerX-w*.5f,midY=(a.y+b.y-17)*.5f;
+            gui::Vec2 pin{};
+            gui::Rect caption{};
+            const auto place=[&](float x,float y,gui::Vec2 at){
+                if(caption.w || !manualLinkMode())return;
+                gui::Rect r{x,y,w,17};
+                if(!layout.overlaps(r))return;
+                for(int i=band(y);i<=band(r.bottom());++i)
+                    for(const auto &other:occupied[i])if(other.overlaps(r))return;
+                caption=r;pin=at;
+            };
+            const gui::Vec2 mid{midX+w*.5f,dense?b.y:midY+8.5f};
+            if(classicPitchLinks_ && manualLinkMode()){
+                caption={bend.x+4,bend.y-18,w+2,17};
+                pin={caption.cx(),caption.cy()};
+            }
+            if(std::abs(b.x-bend.x)>w+18)place(midX,mid.y-8.5f,mid);
+            if(a.y==b.y){
+                place(midX,mid.y-28,mid);
+                place(midX,mid.y+11,mid);
+            }
+            for(float f:{.5f,.3f,.7f}){
+                const gui::Vec2 p{dense?bend.x:std::lerp(a.x,b.x,f),std::lerp(a.y,b.y,f)};
+                place(p.x+5,p.y-8.5f,p);place(p.x-w-5,p.y-8.5f,p);
+            }
+            place(midX,mid.y-28,mid);place(midX,mid.y+11,mid);
+            const float distance=caption.contains(mouse)?-1.f:
+                std::min({segmentDistance(mouse,a,top),segmentDistance(mouse,top,bend),segmentDistance(mouse,bend,b)});
             const bool hover=pick && !hit && !portNote && distance<6.f;
             if(hover && distance<closest) {
                 closest=distance;
@@ -827,8 +932,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 edgeHit=&link;
             }
             const bool editing=editorOpen && savedEditor.source==source->id && savedEditor.target==note.id;
-            if(manualLinkMode() && linkBox && (rollLinkCrosses(*linkBox,a,bend) ||
-               rollLinkCrosses(*linkBox,bend,b) || caption.overlaps(*linkBox)))
+            if(manualLinkMode() && linkBox && (rollLinkCrosses(*linkBox,a,top) || rollLinkCrosses(*linkBox,top,bend) ||
+               rollLinkCrosses(*linkBox,bend,b) || (caption.w && caption.overlaps(*linkBox))))
                 rollLinks_.selected[note.id].insert(source->id);
             const bool marked=manualLinkMode() && rollLinks_.contains(source->id,note.id);
             const bool selected=marked || selected_==note.id || selected_==source->id;
@@ -836,18 +941,20 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             const auto color=editing && !savedEditor.error.empty()?theme.red:
                 rgb?gui::Rgba{0xff000000u|*rgb}:hover || editing?theme.accent:normalInk;
             const auto ink=gui::withAlpha(color,hover || editing || selected?1.f:manualLinkMode()?.84f:.58f);
-            if(marked) {
-                draw.line(a,bend,theme.textBright,4.f);
-                draw.line(bend,b,theme.textBright,4.f);
-            }
-            draw.line(a,bend,ink,hover || editing?2.5f:1.5f);
-            draw.line(bend,b,ink,hover || editing?2.5f:1.5f);
+            if(marked)connection(a,b,theme.textBright,4.f,&path);
+            connection(a,b,ink,hover || editing?2.5f:1.5f,&path);
             if(!manualLinkMode())draw.circle(a,2.f,ink);
-            const float lastLength=std::hypot(b.x-bend.x,b.y-bend.y);
+            const auto from=std::abs(b.x-bend.x)<8.f?top:bend;
+            const float lastLength=std::hypot(b.x-from.x,b.y-from.y);
             if(manualLinkMode() && lastLength>0.f) {
-                const float ux=(b.x-bend.x)/lastLength,uy=(b.y-bend.y)/lastLength;
-                const float size=std::min(8.f,lastLength);
-                const float clearance=radius(note)+2.f;
+                const float ux=(b.x-from.x)/lastLength,uy=(b.y-from.y)/lastLength;
+                // Stop at the outside edge of the key, not at the centre of
+                // the inset grip. The stroke itself runs underneath the key.
+                const float dx=std::abs(b.x-point(note,ux<0).x);
+                const float dy=std::clamp(grid.h/(highMidi_-lowMidi_)*.45f,4.f,10.f);
+                const float edge=std::min(dx/std::max(.0001f,std::abs(ux)),dy/std::max(.0001f,std::abs(uy)));
+                const float clearance=classicPitchLinks_?radius(note)+2.f:std::max(radius(note)+2.f,edge+1.f);
+                const float size=classicPitchLinks_?std::min(8.f,lastLength):std::min(7.f,lastLength-clearance);
                 if(lastLength>clearance+2.f) {
                     const gui::Vec2 tip{b.x-ux*clearance,b.y-uy*clearance};
                     const gui::Vec2 base{tip.x-ux*size,tip.y-uy*size};
@@ -855,11 +962,28 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 }
             }
             if(manualLinkMode()) {
-                draw.roundFill(caption,2.f,gui::withAlpha(theme.panelDark,.94f));
-                if(marked)draw.stroke(caption,theme.textBright);
-                draw.text(gui.font(),caption.x+5,caption.y+2,label,theme.textBright,theme.smallFont);
+                if(!caption.w && (hover || marked || editing)){
+                    pin=mid;
+                    caption={std::clamp(midX,grid.x,std::max(grid.x,grid.right()-w)),mid.y-20,w,17};
+                }
+                if(caption.w){
+                    reserve(caption);
+                    if(!grid.overlaps(caption))continue;
+                    captions.push_back({caption,label,pin,ink,marked || hover || editing});
+                }
             }
         }
+    }
+    for(const auto &c:captions){
+        if(!c.rect.contains(c.pin))
+            draw.line(c.pin,{std::clamp(c.pin.x,c.rect.x,c.rect.right()),std::clamp(c.pin.y,c.rect.y,c.rect.bottom())},c.ink,1.5f);
+    }
+    if(!classicPitchLinks_)draw.moveTailBefore(lineLayer,noteLayer);
+    for(const auto &c:captions){
+        draw.fill(c.rect,gui::withAlpha(theme.panelDark,.96f));
+        if(c.marked)draw.stroke(c.rect,c.ink);
+        draw.textIn(gui.font(),c.rect,c.label,c.marked?theme.textBright:gui::mix(theme.textBright,c.ink,.32f),
+                    theme.smallFont,gui::Align::Center);
     }
     if(edgeHit) {
         gui.hint(L("Ctrl+drag to select links. Ctrl+click to toggle a link. Delete unlinks without deleting notes."));
@@ -963,7 +1087,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         // Pin only the preview. The exact interval remains the input to the editor and commit.
         cursorNote.pitch.value=std::clamp(suggestedHz,range.low,range.high);
         const auto end=destination?grip(*destination,heldAtSource?gesture.tail:portTail):grip(cursorNote);
-        draw.line(grip(*pending,gesture.tail),end,gui::withAlpha(outside?theme.red:theme.accent,.83f),1.5f);
+        connection(grip(*pending,gesture.tail),end,gui::withAlpha(outside?theme.red:theme.accent,.83f),1.5f);
         const auto cell=point(cursorNote,false);
         const float y=destination?end.y:cell.y;
         const float half=std::clamp(grid.h/std::max(1.f,highMidi_-lowMidi_)*.47f,4.f,10.f);
@@ -1064,7 +1188,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     }
     if(editorOpen && !savedEditor.error.empty()) {
         const auto *from=findNote(savedEditor.source),*to=findNote(savedEditor.target);
-        if(from && to)draw.line(grip(*from,savedEditor.endpoints.sourceTail),grip(*to,savedEditor.endpoints.targetTail),
+        if(from && to)connection(grip(*from,savedEditor.endpoints.sourceTail),grip(*to,savedEditor.endpoints.targetTail),
                                gui::withAlpha(theme.red,.84f),2.f);
     }
     draw.popClip();
@@ -1436,7 +1560,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         const gui::Rect box{a.x,a.y-half,std::max(3.f,b.x-a.x-1.f),half*2};
         const auto ink=outside || !editor.error.empty()?theme.red:rgb?gui::Rgba{0xff000000u|*rgb}:theme.accent;
         draw.pushClip(grid);
-        draw.line(grip(*source,editor.endpoints.sourceTail),grip(preview),gui::withAlpha(ink,.8f),1.5f);
+        connection(grip(*source,editor.endpoints.sourceTail),grip(preview),gui::withAlpha(ink,.8f),1.5f);
         if(grid.overlaps(box))drawDraftOutline(draw,box,grid,ink);
         draw.popClip();
     }

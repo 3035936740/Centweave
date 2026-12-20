@@ -836,13 +836,24 @@ void AppShell::roll() {
     const Rect aboutButton{moreButton.x-h-4,menuButton.y,h,h};
     editorAbout(g(),aboutButton,true,language_);
     pianoToolsMenu(moreButton);
-    if(g().beginCombo("note-color", paletteButton, {}, 230, true, L("Color for new notes"))) {
+    if(g().beginCombo("note-color", paletteButton, {}, 230, true, L("Note color"))) {
         const auto ids = effectiveNoteSelection();
         auto &notes = document_.patterns[patternIndex_].notes;
-        const auto needsColor = [&](const Note &note) {
-            return note.channelId == document_.channels[channelIndex_].id && ids.contains(note.id) && note.noteColor != rollNoteColor_;
+        const auto selectedHere = [&](const Note &note) {
+            return note.channelId == channel.id && ids.contains(note.id);
         };
-        g().menuLabel(L("Color for new notes"));
+        const bool hasSelection = !ids.empty() && std::ranges::any_of(notes, selectedHere);
+        const auto needsColor = [&](const Note &note) {
+            return selectedHere(note) && note.noteColor != rollNoteColor_;
+        };
+        const auto applyColor = [&](unsigned color) {
+            rollNoteColor_ = color;
+            if(!hasSelection || std::ranges::none_of(notes, needsColor))return;
+            auto before = document_;
+            for(auto &note : notes)if(needsColor(note))note.noteColor = color;
+            changed(std::move(before), true);
+        };
+        g().menuLabel(L(hasSelection ? "Color for selected notes" : "Color for new notes"));
         constexpr unsigned columns = 4;
         for(unsigned first = 1; first <= Note::colorCount; first += columns) {
             const Rect row = g().menuRow(24);
@@ -855,19 +866,19 @@ void AppShell::roll() {
                 g().dl().roundFill(cell, 2, pick.hovered ? gui::lighten(color, .18f) : color);
                 g().dl().roundStroke(cell, 2, index == rollNoteColor_ ? t.textBright : t.border, index == rollNoteColor_ ? 2.f : 1.f);
                 g().label(cell, std::to_string(index), t.noteText, t.smallFont, gui::Align::Center);
-                if(pick.clicked) {
-                    rollNoteColor_ = index;
+                if(pick.hovered && hasSelection)g().hint(L("Right-click to choose a color without recoloring notes"));
+                if(pick.clicked || pick.rightClicked) {
+                    if(pick.rightClicked)rollNoteColor_ = index;
+                    else applyColor(index);
                     g().closePopup();
                 }
             }
         }
-        if(g().menuItem(L("Theme note color"), {}, rollNoteColor_ == 0))rollNoteColor_ = 0;
+        if(g().menuItem(L("Theme note color"), {}, rollNoteColor_ == 0))applyColor(0);
         g().menuSeparator();
-        if(g().menuItem(L("Apply color to selected notes"), {}, false, std::any_of(notes.begin(), notes.end(), needsColor))) {
-            auto before = document_;
-            for(auto &note : notes)if(needsColor(note))note.noteColor = rollNoteColor_;
-            changed(before);
-        }
+        if(g().menuItem(L("Select by color"), "Shift+C"))selectRollNotesByColor();
+        if(g().menuItem(L("Apply color to selected notes"), {}, false, hasSelection && std::ranges::any_of(notes, needsColor)))
+            applyColor(rollNoteColor_);
         g().endCombo();
     }
     const Rect swatch{paletteButton.x + 4, paletteButton.y + 5, 11, paletteButton.h - 10};
@@ -889,6 +900,7 @@ void AppShell::roll() {
         };
         g().menuLabel(L("Selection"));
         if(g().menuItem(L("Select current track"), "Ctrl+A"))selectWhere([](const Note &) {return true;});
+        if(g().menuItem(L("Select by color"), "Shift+C"))selectRollNotesByColor();
         if(g().menuItem(L("Invert current track"), "Shift+I")) {
             const auto old = effectiveNoteSelection();
             selectWhere([&](const Note &note) {return !old.contains(note.id);});
@@ -906,6 +918,16 @@ void AppShell::roll() {
         g().menuSeparator();
         g().menuLabel(L("View"));
         noteLabelMenuItems();
+        if(g().beginMenu(L("Pitch link view"))) {
+            for(bool classic:{true,false}){
+                if(g().menuItem(classic?L("Classic arrows"):L("Adaptive connectors"),{},classicPitchLinks_==classic)){
+                    classicPitchLinks_=classic;
+                    savePreferences();
+                    g().requestRedraw();
+                }
+            }
+            g().endMenu();
+        }
         if(g().menuItem(L("Pitch link arrows in labels"),{},rollPitchLinkLabelArrows_)) {
             rollPitchLinkLabelArrows_=!rollPitchLinkLabelArrows_;
             savePreferences();
@@ -2431,7 +2453,8 @@ void AppShell::rollEditor(Rect area) {
     const auto drawNote = [&](const Note &n, std::size_t i) {
         const bool draft = i == notes.size();
         const float left = xOf(n.start.value()), right = xOf(n.start.value() + n.duration.value());
-        if(right < grid.x || left > grid.right())return;
+        const bool offscreen=right < grid.x || left > grid.right();
+        if(offscreen && (draft || !manualLinkMode() || n.channelId!=channelId))return;
         const double noteHz = n.pitch.hz(document_.referenceHz);
         const auto *localAxis=markerAxisAt(n.start.value());
         const auto *axis=axisAt(n.start.value());
@@ -2474,6 +2497,10 @@ void AppShell::rollEditor(Rect area) {
         const float noteHeight = rows ? (roomForBorder?std::floor(bottom):bottom)-noteTop : std::round(noteHalf * 2);
         if (noteHeight<=0) return;
         const Rect r{left, noteTop, std::max(3.f, right - left - 1), noteHeight};
+        if(offscreen){
+            pitchLinkCenters.emplace(&n,r.cy());
+            return;
+        }
         if(!draft && !ghost && eraseDrag && !edgeBlocked && rollErasePoint_ &&
            (rollErasePoint_->x!=erasePoint.x || rollErasePoint_->y!=erasePoint.y) &&
            sliceIntersectionX(*rollErasePoint_,erasePoint,r.intersect(grid)))
@@ -2636,7 +2663,12 @@ void AppShell::rollEditor(Rect area) {
             std::erase_if(rollCrossTrackIndices_,[&](const auto &entry) {return !synced.contains(entry.first);});
         }
     }
-    for(const auto i : visibleNotes)if(notes[i].channelId == channelId)drawNote(notes[i],i);
+    // Keep offscreen neighbours in the layout, without extending the edit/hit area.
+    const auto paddedNotes=manualLinkMode()?rollTimeIndex_.query(double(firstBeat_)-256./beatWidth_,
+        double(firstBeat_)+(grid.w+256)/beatWidth_):std::vector<std::size_t>{};
+    const auto &layoutNotes=manualLinkMode()?paddedNotes:visibleNotes;
+    const auto noteLayer=dl.mark();
+    for(const auto i : layoutNotes)if(notes[i].channelId == channelId)drawNote(notes[i],i);
     const auto hitSlideHandle = hit >= 0 ? slideHandle(hitNoteBody) : Rect{};
     const bool atSlideHandle = hitSlideHandle.contains(hitPoint);
     const bool atResizeHandle = hit >= 0 && hitPoint.x >= resizeHandle(hitNoteBody).x;
@@ -2750,7 +2782,9 @@ void AppShell::rollEditor(Rect area) {
         : playbackAnchor_ ? *playbackAnchor_ + toSource : cursorBeat);
     if(std::abs(anchorX-cursorX)>1)
         dl.vline(anchorX, grid.y, grid.bottom(), withAlpha(t.playhead, .55f));
-    dl.vline(cursorX, grid.y, grid.bottom(), running ? t.playhead : withAlpha(t.playhead, .55f), running ? 2.f : 1.f);
+    const bool frontCursor=running && manualLinkMode();
+    if(!frontCursor)
+        dl.vline(cursorX, grid.y, grid.bottom(), running ? t.playhead : withAlpha(t.playhead, .55f), running ? 2.f : 1.f);
     if(selectionBox && g().down(0))dl.stroke(selectionBox->intersect(grid),t.selectionBorder);
     if(selecting_ && !g().down(0)) {
         if(!selectionBox && hit>=0) {
@@ -2818,6 +2852,8 @@ void AppShell::rollEditor(Rect area) {
     }
     const auto [markerHit, markerCaptured]=rulerMarkers(rulerRect,marks,true,firstBeat_,beatWidth_,snapBeat);
     dl.triangle({anchorX - 6, rulerRect.bottom() - 10}, {anchorX + 6, rulerRect.bottom() - 10}, {anchorX, rulerRect.bottom() - 2}, t.playhead);
+    if(frontCursor && std::abs(cursorX-anchorX)>10)
+        dl.triangle({cursorX-4,rulerRect.bottom()-6},{cursorX+4,rulerRect.bottom()-6},{cursorX,rulerRect.bottom()},t.playhead);
     dl.popClip();
     if(keyRows && (keyRows->warning() || (tuningKeys && keyRows->layoutWarning()))) {
         std::string message;
@@ -3475,7 +3511,7 @@ void AppShell::rollEditor(Rect area) {
     const bool editSlide = rollSlideMode_ && tool && !pattern.audioClip && !dragging_ && !selecting_ && !erasing_ && !slicing;
     const bool plainSlideLeft = !(g().leftPressMods() & (gui::ModShift | gui::ModCtrl | gui::ModAlt));
     bool pitchLinkHandleHovered=false;
-    if(editRollPitchLinks(rollBounds,pattern,channelId,grid,visibleNotes,[&](const Note &note,bool tail) {
+    const bool linkHandled=editRollPitchLinks(rollBounds,pattern,channelId,grid,noteLayer,layoutNotes,[&](const Note &note,bool tail) {
         const double start=note.start.value();
         const auto center=pitchLinkCenters.find(&note);
         const float y=center!=pitchLinkCenters.end()?center->second:yAt(note.pitch.hz(document_.referenceHz),start);
@@ -3492,7 +3528,15 @@ void AppShell::rollEditor(Rect area) {
       press.pressed && !(g().leftPressMods() & gui::ModCtrl) && (linking || !(g().leftPressMods() & gui::ModShift)),plainRight,
       (tool || linking) && !pattern.audioClip && !rollPlacement_ && !dragging_ && !selecting_ && !erasing_ && !slicing &&
       (rollTool_==RollTool::Draw || rollTool_==RollTool::Paint),followLink,pitchLinkHandleHovered,
-      linkBox,clickLink))return;
+      linkBox,clickLink);
+    if(frontCursor){
+        dl.pushClip(grid);
+        const float x=std::round(cursorX);
+        dl.vline(x-2,grid.y,grid.bottom(),withAlpha(t.panelDark,.52f),4.f);
+        dl.vline(x-1,grid.y,grid.bottom(),withAlpha(t.playhead,.90f),2.f);
+        dl.popClip();
+    }
+    if(linkHandled)return;
     if(selectingLinks) {
         if(!rollLinks_.selected.empty()) {
             noteSelection_.clear();
@@ -4262,9 +4306,23 @@ void AppShell::rollNavigationShortcuts(float gridWidth) {
     }
 }
 
+void AppShell::selectRollNotesByColor() {
+    const auto &channelId=document_.channels[channelIndex_].id;
+    rollLinks_={};
+    noteSelection_.clear();
+    selected_.clear();
+    for(const auto &note:document_.patterns[patternIndex_].notes){
+        if(note.channelId!=channelId || note.noteColor!=rollNoteColor_)continue;
+        if(selected_.empty())selected_=note.id;
+        noteSelection_.insert(note.id);
+    }
+    g().requestRedraw();
+}
+
 void AppShell::rollSelectionShortcuts(double pointerBeat,double cursorBeat) {
     auto &notes=document_.patterns[patternIndex_].notes;
     const auto &channelId=document_.channels[channelIndex_].id;
+    if(g().key(Key::C, gui::ModShift, false))selectRollNotesByColor();
     if(g().key(Key::A, gui::ModCtrl, false)) {
         rollLinks_={};
         noteSelection_.clear();

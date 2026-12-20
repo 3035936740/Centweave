@@ -578,6 +578,31 @@ int main(int argc, char **argv) {
         check(h.undo(d) && d == before, "Undo");
         check(h.redo(d) && d == after, "Redo");
     });
+    test("last reset survives undo eviction and branching", [] {
+        History h;
+        Document d;
+        const auto start=d;
+        for(int i=1;i<=140;++i){
+            auto before=d;
+            d.bpm=start.bpm+i;
+            h.commit(std::move(before),d);
+        }
+        const auto end=d;
+        check(h.undoSnapshots().size()==128 && h.undo(d,4),"Snapshot budget changed");
+        check(h.returnToReset(d) && d==start && h.atReset() && !h.canUndo() && h.canRedo(),"Opening state expired");
+        check(!h.stepsToAction(10) && h.stepsToAction(11)==1 && h.stepsToAction(139)==129,"Expired states appeared reachable");
+        check(h.redo(d) && d.bpm==start.bpm+12 && h.actionApplied(11) && !h.actionApplied(12),"Wrong first retained redo");
+        check(h.redo(d,128) && d==end,"Reset lost the original redo chain");
+        h.setActionLimit(1);
+        check(h.returnToReset(d) && d==start && h.stepsToAction(0)==129,"Limited log lost reset");
+        d.bpm=77;
+        h.commit(start,d);
+        check(!h.canRedo() && h.stepsToAction(0)==0 && h.undo(d) && d==start,"Branch from reset kept old actions");
+        h.reset(std::make_shared<const Document>(end));
+        d=end;d.bpm=81;
+        h.commit(end,d);
+        check(h.returnToReset(d) && d==end && !h.returnToReset(d),"New project kept previous opening snapshot");
+    });
     test("project exact roundtrip and backup", [&] {
         auto d = demoDocument();
         d.patterns[0].notes[0].pitch = Pitch::relative(32.0);

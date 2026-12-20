@@ -136,6 +136,10 @@ void DrawList::push(const DrawCmd &cmd) {
     if(cmd.clip.empty() || !cmd.clip.overlaps(cmd.rect))return;
     cmds_.push_back(cmd);
 }
+void DrawList::moveTailBefore(std::size_t first, std::size_t at) {
+    if(at<first && first<cmds_.size())
+        std::rotate(cmds_.begin()+std::ptrdiff_t(at),cmds_.begin()+std::ptrdiff_t(first),cmds_.end());
+}
 void DrawList::insertAt(std::size_t at, const DrawCmd &cmd) {
     cmds_.insert(cmds_.begin() + std::ptrdiff_t(std::min(at, cmds_.size())), cmd);
 }

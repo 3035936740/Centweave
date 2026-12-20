@@ -98,6 +98,11 @@ nlohmann::json parsePluginSnapshot(const std::string &state){
     if(state.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
     return nlohmann::json::parse(std::string_view(state).substr(snapshotPrefix.size()));
 }
+using TrebleTable=std::array<double,PluginPitchAdjustment::lastTrebleKey-PluginPitchAdjustment::firstTrebleKey+1>;
+double legacyKeyTrim(double cents) {
+    constexpr double limit=PluginPitchAdjustment::normalLimit;
+    return std::clamp(cents,-limit,limit);
+}
 PluginPitchAdjustment snapshotPitchAdjustment(const nlohmann::json &saved) {
     const auto field=saved.find("pitchAdjustment");
     if (field==saved.end()) return {};
@@ -112,6 +117,18 @@ PluginPitchAdjustment snapshotPitchAdjustment(const nlohmann::json &saved) {
         if(!keys->is_array() || keys->size()!=value.keyCents.size())
             throw std::runtime_error("Invalid per-key pitch table");
         keys->get_to(value.keyCents);
+        if(!std::ranges::all_of(value.keyCents,[](double c){return c==legacyKeyTrim(c);}))
+            throw std::runtime_error("Invalid per-key pitch table");
+    }
+    if(const auto high=field->find("trebleKeyCents");high!=field->end()){
+        if(!high->is_array() || high->size()!=TrebleTable{}.size() || !field->contains("keyCents"))
+            throw std::runtime_error("Invalid treble pitch table");
+        const auto table=high->get<TrebleTable>();
+        for(std::size_t i=0;i<table.size();++i){
+            auto &key=value.keyCents[PluginPitchAdjustment::firstTrebleKey+i];
+            if(legacyKeyTrim(table[i])!=key)throw std::runtime_error("Inconsistent treble pitch table");
+            key=table[i];
+        }
     }
     value.reverseBendOrder=field->value("reverseBendOrder",false);
     value.preferNoteTuning=field->value("preferNoteTuning",false);
@@ -127,7 +144,18 @@ void setSnapshotPitchAdjustment(nlohmann::json &saved,PluginPitchAdjustment valu
     else {
         auto &field=saved["pitchAdjustment"];
         field={{"up",value.up},{"down",value.down},{"mappedVst3",value.mappedVst3}};
-        if(value.hasKeyTrim())field["keyCents"]=value.keyCents;
+        if(value.hasKeyTrim()){
+            // Older hosts can still load this patch with their original ±8¢
+            // limits. The extended values replace, never add to, that table.
+            auto legacy=value.keyCents;
+            std::ranges::transform(legacy,legacy.begin(),legacyKeyTrim);
+            field["keyCents"]=legacy;
+            if(legacy!=value.keyCents){
+                TrebleTable high;
+                std::copy_n(value.keyCents.begin()+PluginPitchAdjustment::firstTrebleKey,high.size(),high.begin());
+                field["trebleKeyCents"]=high;
+            }
+        }
         if(value.reverseBendOrder)field["reverseBendOrder"]=true;
         if(value.preferNoteTuning)field["preferNoteTuning"]=true;
         if(value.mts)field["mts"]=true;

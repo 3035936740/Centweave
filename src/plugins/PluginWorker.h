@@ -77,6 +77,8 @@ class PluginWorkerAudioClient {
     void loadProjectState(const std::string &state);
     void stopRemoteProcessing();
     void setOfflineRender(bool); // Owner thread, rendering externally suspended.
+    bool supportsPedalPitchReserve() const;
+    void preparePedalPitchReserve();
     bool configureProjectMidiSource(unsigned,bool allDialects=false);
     PluginEditorOpenResult requestEditorOpen() noexcept; // GUI owner, independent of audio.
     PluginEditorOpenResult pollEditorOpen() noexcept;

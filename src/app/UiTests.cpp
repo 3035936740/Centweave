@@ -2814,10 +2814,22 @@ struct UiTests {
         require(gui.popupOpen() && app.rollPitchLinkEditor_.value=="7/5","Applied generator did not control real snap");
         click(textAt(localized("Cancel",language)));
         app.linkSnap_=buildLinkSnap({.prompt=true});
-        const auto toggleLinkArrows=[&] {
+        const auto openRollView=[&] {
             const auto &area=app.rollDropRect_;
             const float toolbarCenter=area.w+editorNavigationSize<930.f?48.f:16.f;
             click({area.right()+editorNavigationSize-18.f,area.y-editorNavigationSize-toolbarCenter});
+        };
+        const auto chooseLinkView=[&](bool classic){
+            openRollView();
+            pointer(textAt(localized("Pitch link view",language)),false,0,0);
+            frame();
+            click(textAt(localized(classic?"Classic arrows":"Adaptive connectors",language)));
+            require(app.classicPitchLinks_==classic &&
+                    std::make_unique<AppShell>(base,output/"user-data",false)->classicPitchLinks_==classic,
+                    "Pitch link view menu selection did not persist");
+        };
+        const auto toggleLinkArrows=[&] {
+            openRollView();
             click(textAt(localized("Pitch link arrows in labels",language)));
         };
         toggleLinkArrows();
@@ -3151,6 +3163,54 @@ struct UiTests {
         app.rollPitchLinkMode_=true;
         app.rollSlideMode_=false;
         auto &chain=app.document_.patterns.front();
+        {
+            // Dense octave pairs use the vertical leg. The sparse chain below
+            // must still be selectable at the midpoint of each diagonal.
+            for(int i=0;i<7;++i){
+                const auto id="pair"+std::to_string(i);
+                for(int j=0;j<2;++j)
+                    chain.notes.push_back(Note{.id=id+std::to_string(j),.start=Beat(8+i*3+2*j,8),.duration=Beat(1,8),
+                        .pitch={PitchBinding::AbsoluteHz,standardHz(60+i%3+12*j),{}}});
+                setPitchLink(chain,id+"0",id+"1",{{{2,1}}},440.);
+            }
+            gui.bringToFront("roll");frame();frame();
+            const auto lo=noteBody(chain.notes[6]),hi=noteBody(chain.notes[7]);
+            const gui::Vec2 leg{lo.x+9.25f,(lo.cy()+hi.cy())*.5f};
+            pointer(leg,false,0,0);
+            renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(surface,output/"dense-pitch-links.png");
+            click(leg);
+            require(app.rollPitchLinkEditor_.source=="pair30" && app.rollPitchLinkEditor_.target=="pair31",
+                    "Picking a dense link did not identify its ratio");
+            key(gui::Key::Escape);
+            const auto beforeView=app.document_;
+            chooseLinkView(true);
+            frame();
+            renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(surface,output/"classic-pitch-links.png");
+            click({(lo.cx()+hi.cx())*.5f,leg.y});
+            require(app.rollPitchLinkEditor_.source=="pair30" && app.rollPitchLinkEditor_.target=="pair31",
+                    "Classic view must pick the original diagonal");
+            key(gui::Key::Escape);
+            chooseLinkView(false);
+            require(app.document_==beforeView,"Changing pitch link views modified the project");
+            // Unequal widths, dense neighbourhood: use the visible gap, not
+            // the midpoint of two inset grips or a phantom elbow.
+            chain.notes.push_back(Note{.id="gapA",.start=Beat(2),.duration=Beat(1,2),
+                .pitch={PitchBinding::AbsoluteHz,standardHz(55),{}}});
+            chain.notes.push_back(Note{.id="gapB",.start=Beat(11,4),.duration=Beat(1,4),
+                .pitch={PitchBinding::AbsoluteHz,standardHz(55),{}}});
+            setPitchLink(chain,"gapA","gapB",{{{1,1}}},440.);
+            for(float start:{0.f,.375f,1.25f,2.2f}){
+                app.firstBeat_=start;
+                frame();
+                const auto label=textAt("1/1");
+                require(std::abs(label.x-(app.rollGridRect_.x+(2.625f-start)*100))<2,
+                        "Horizontal ratio drifted from the gap while scrolling");
+            }
+            app.firstBeat_=0;
+            chain.notes.clear();
+        }
         for(int i=0;i<4;++i)
             chain.notes.push_back(Note{.id=std::string(1,char('a'+i)),.start=Beat(1+2*i),.duration=Beat(1),
                 .pitch={PitchBinding::AbsoluteHz,standardHz(i%2?72:60),{}}});
@@ -6836,7 +6896,7 @@ struct UiTests {
         if(vst3Restart)test="plugin-restart-latency";
         else if(nativeRestart)test.remove_suffix(7);
         const bool staleMpeOutput=test=="plugin-mpe-output-stale" || test=="plugin-mpe-output-stale-isolated";
-        require(test=="musescore-general" || test=="pedal-automation" || test=="browser-settings" || test=="arrangement-tools" || test=="delete-shortcuts" || test=="form-columns" || staleMpeOutput || steppeHotLayout || clapAudioLayoutCase || ordrumboxProgramCase || test == "effect-loop-edge" || test == "effect-loop-edge-isolated" || test == "effect-loop-native" || test == "effect-loop-native-isolated" || test == "effect-loop-take" || test == "effect-loop-take-isolated" || test == "eq-loop-take" || test == "plugin-loop-native-parameter-short-isolated" || test == "plugin-loop-parameter-clock" || test == "plugin-loop-parameter-clock-isolated" || test == "plugin-loop-parameter-write" || test == "plugin-loop-parameter-write-isolated" || test == "plugin-clap-native-parameter" || test == "plugin-clap-native-parameter-isolated" || test == "plugin-loop-native-parameter" || test == "plugin-loop-native-parameter-isolated" || test == "plugin-native-parameter" || test == "plugin-native-parameter-isolated" || test == "plugin-timeline-parameter" || test == "plugin-timeline-parameter-isolated" || test == "plugin-loop-first" || test == "plugin-loop-first-isolated" || test == "plugin-loop-history" || test == "plugin-loop-history-isolated" || test == "plugin-input-edit-loss" || test == "plugin-input-edit-loss-isolated" || test == "plugin-mpe-output" || test == "plugin-mpe-output-isolated" || test == "workflow-interactions" || test == "plugin-midi-cc-realtime" || test == "transport-feedback" || test == "responsive-workspace" || test == "responsive-panels" || test == "responsive-toolbar" || test == "future-cc-update" || test == "future-cc-update-isolated" || test == "future-cc-device" || test == "future-cc-device-isolated" || test == "future-cc-device-add" || test == "future-cc-device-add-isolated" || test == "future-cc-device-first" || test == "future-cc-device-first-isolated" || test == "future-cc-device-first-late-isolated" || test == "future-cc-device-first-loop" || test == "future-cc-device-first-loop-isolated" || test == "future-cc-device-first-loop-history" || test == "future-cc-device-first-loop-history-isolated" || test == "future-cc-deadline" || test == "sysex-note-update" || test == "sysex-note-update-isolated" || test == "shortcut-focus" || test == "tempo-sampler" || (test == "tempo-sampler-device" || test == "tempo-sampler-device-half" || test == "tempo-sampler-device-half-trace" || test == "tempo-sampler-device-normal" || test == "tempo-sampler-device-double" || test == "tempo-sampler-device-double-unison" || test == "tempo-sampler-device-double-transposed" || test == "tempo-sampler-device-double-transposed-trace" || test == "tempo-sampler-device-burst") || test == "additive" || test == "spectral-mask" || test == "harmonics" || test == "plugin-input-parameter" || test == "plugin-input-parameter-isolated" || test == "plugin-midi-repair" || test == "plugin-midi-repair-isolated" || test == "plugin-midi-bank" || test == "plugin-midi-bank-isolated" || test == "plugin-midi-history" || test == "plugin-midi-history-isolated" || test == "midi-sysex-recording" || test == "midi-sysex" || test == "plugin-program-preset" || test == "plugin-program-preset-isolated" || test == "plugin-program-preset-dexed" || test == "plugin-program-preset-dexed-isolated" || test == "plugin-program-preset-dexed-bank-cc" || test == "plugin-program-preset-dexed-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap" || test == "plugin-program-preset-dexed-clap-isolated" || test == "plugin-program-preset-dexed-clap-bank" || test == "plugin-program-preset-dexed-clap-bank-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc" || test == "plugin-program-preset-dexed-clap-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc-learn" || test == "plugin-program-preset-dexed-clap-bank-cc-learn-isolated" || test == "plugin-program-preset-dynamic" || test == "plugin-program-preset-dynamic-isolated" || test == "plugin-program-preset-dynamic-ports" || test == "plugin-program-preset-dynamic-ports-isolated" || test == "plugin-program-preset-dynamic-latency" || test == "sf2-deadline-retry" || test == "sf2-ended-restore" || test == "sf2-limiter-bypass-live" || test == "sf2-limiter-lookahead-rebuild" || test == "sf2-reverb-predelay-live" || test == "sf2-pitch-live-ui" || test == "sf2-pressure-live-ui" || test == "sf2-brightness-live-ui" || test == "sf2-note-loop-undo" || test == "sf2-note-undo" || test == "sf2-automatic-restore" || test == "sf2-expression-reset" || test == "sf2-control-history" || test == "playback-registry" || test == "sampler-control-history" || test == "midi-gate-edit" || test == "midi-held-pitch" || test == "midi-note-update" || test == "audio-comp" || test == "audio-punch" || test == "audio-loop" || test == "midi-realtime" || test == "midi-events" || test == "midi-program" || test == "performance-window" || test == "performance-1080p" || test == "plugin-midi-cc-isolated" || test == "plugin-midi-cc" || test == "raster-tuning" || test == "raster-sfx" || test == "raster-import" || test == "raster-custom" || test == "raster-params" || test == "sampler-cc" || test == "midi-cc" || test == "midi-export" || test == "midi-mpe" || test == "time-stretch" || test == "plugin-sidechain" || test == "plugin-restart-latency" || test == "plugin-restart-layout" || test == "plugin-restart" || test == "plugin-failure" || test == "performance-unique" || test == "performance" || test == "smoke" || test == "layout" || test == "transport" || test == "roll" || test == "playlist" || test.starts_with("playlist-plugin-history") || test == "playlist-sf2-linear" || test == "mixer" || test == "dialogs", "Unknown GUI test case");
+        require(test=="musescore-general" || test=="pedal-automation" || test=="browser-settings" || test=="arrangement-tools" || test=="delete-shortcuts" || test=="history-reset" || test=="note-colors" || test=="form-columns" || staleMpeOutput || steppeHotLayout || clapAudioLayoutCase || ordrumboxProgramCase || test == "effect-loop-edge" || test == "effect-loop-edge-isolated" || test == "effect-loop-native" || test == "effect-loop-native-isolated" || test == "effect-loop-take" || test == "effect-loop-take-isolated" || test == "eq-loop-take" || test == "plugin-loop-native-parameter-short-isolated" || test == "plugin-loop-parameter-clock" || test == "plugin-loop-parameter-clock-isolated" || test == "plugin-loop-parameter-write" || test == "plugin-loop-parameter-write-isolated" || test == "plugin-clap-native-parameter" || test == "plugin-clap-native-parameter-isolated" || test == "plugin-loop-native-parameter" || test == "plugin-loop-native-parameter-isolated" || test == "plugin-native-parameter" || test == "plugin-native-parameter-isolated" || test == "plugin-timeline-parameter" || test == "plugin-timeline-parameter-isolated" || test == "plugin-loop-first" || test == "plugin-loop-first-isolated" || test == "plugin-loop-history" || test == "plugin-loop-history-isolated" || test == "plugin-input-edit-loss" || test == "plugin-input-edit-loss-isolated" || test == "plugin-mpe-output" || test == "plugin-mpe-output-isolated" || test == "workflow-interactions" || test == "plugin-midi-cc-realtime" || test == "transport-feedback" || test == "responsive-workspace" || test == "responsive-panels" || test == "responsive-toolbar" || test == "future-cc-update" || test == "future-cc-update-isolated" || test == "future-cc-device" || test == "future-cc-device-isolated" || test == "future-cc-device-add" || test == "future-cc-device-add-isolated" || test == "future-cc-device-first" || test == "future-cc-device-first-isolated" || test == "future-cc-device-first-late-isolated" || test == "future-cc-device-first-loop" || test == "future-cc-device-first-loop-isolated" || test == "future-cc-device-first-loop-history" || test == "future-cc-device-first-loop-history-isolated" || test == "future-cc-deadline" || test == "sysex-note-update" || test == "sysex-note-update-isolated" || test == "shortcut-focus" || test == "tempo-sampler" || (test == "tempo-sampler-device" || test == "tempo-sampler-device-half" || test == "tempo-sampler-device-half-trace" || test == "tempo-sampler-device-normal" || test == "tempo-sampler-device-double" || test == "tempo-sampler-device-double-unison" || test == "tempo-sampler-device-double-transposed" || test == "tempo-sampler-device-double-transposed-trace" || test == "tempo-sampler-device-burst") || test == "additive" || test == "spectral-mask" || test == "harmonics" || test == "plugin-input-parameter" || test == "plugin-input-parameter-isolated" || test == "plugin-midi-repair" || test == "plugin-midi-repair-isolated" || test == "plugin-midi-bank" || test == "plugin-midi-bank-isolated" || test == "plugin-midi-history" || test == "plugin-midi-history-isolated" || test == "midi-sysex-recording" || test == "midi-sysex" || test == "plugin-program-preset" || test == "plugin-program-preset-isolated" || test == "plugin-program-preset-dexed" || test == "plugin-program-preset-dexed-isolated" || test == "plugin-program-preset-dexed-bank-cc" || test == "plugin-program-preset-dexed-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap" || test == "plugin-program-preset-dexed-clap-isolated" || test == "plugin-program-preset-dexed-clap-bank" || test == "plugin-program-preset-dexed-clap-bank-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc" || test == "plugin-program-preset-dexed-clap-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc-learn" || test == "plugin-program-preset-dexed-clap-bank-cc-learn-isolated" || test == "plugin-program-preset-dynamic" || test == "plugin-program-preset-dynamic-isolated" || test == "plugin-program-preset-dynamic-ports" || test == "plugin-program-preset-dynamic-ports-isolated" || test == "plugin-program-preset-dynamic-latency" || test == "sf2-deadline-retry" || test == "sf2-ended-restore" || test == "sf2-limiter-bypass-live" || test == "sf2-limiter-lookahead-rebuild" || test == "sf2-reverb-predelay-live" || test == "sf2-pitch-live-ui" || test == "sf2-pressure-live-ui" || test == "sf2-brightness-live-ui" || test == "sf2-note-loop-undo" || test == "sf2-note-undo" || test == "sf2-automatic-restore" || test == "sf2-expression-reset" || test == "sf2-control-history" || test == "playback-registry" || test == "sampler-control-history" || test == "midi-gate-edit" || test == "midi-held-pitch" || test == "midi-note-update" || test == "audio-comp" || test == "audio-punch" || test == "audio-loop" || test == "midi-realtime" || test == "midi-events" || test == "midi-program" || test == "performance-window" || test == "performance-1080p" || test == "plugin-midi-cc-isolated" || test == "plugin-midi-cc" || test == "raster-tuning" || test == "raster-sfx" || test == "raster-import" || test == "raster-custom" || test == "raster-params" || test == "sampler-cc" || test == "midi-cc" || test == "midi-export" || test == "midi-mpe" || test == "time-stretch" || test == "plugin-sidechain" || test == "plugin-restart-latency" || test == "plugin-restart-layout" || test == "plugin-restart" || test == "plugin-failure" || test == "performance-unique" || test == "performance" || test == "smoke" || test == "layout" || test == "transport" || test == "roll" || test == "playlist" || test.starts_with("playlist-plugin-history") || test == "playlist-sf2-linear" || test == "mixer" || test == "dialogs", "Unknown GUI test case");
         std::filesystem::create_directories(output);
         const auto user = test=="browser-settings"
             ? output/("browser-settings-user-"+newId()) : output/"user-data";
@@ -6912,7 +6972,7 @@ struct UiTests {
             require(point.has_value(), "Expected UI text was not rendered");
             return *point;
         };
-        if(test=="arrangement-tools" || test=="delete-shortcuts"){
+        if(test=="arrangement-tools" || test=="delete-shortcuts" || test=="history-reset" || test=="note-colors"){
             using gui::Key;
             Document score;
             score.channels.resize(3);
@@ -6937,6 +6997,131 @@ struct UiTests {
             app.playlistFirstBeat_=0;app.trackOffset_=0;app.playlistBeatWidth_=64;app.snapDivision_=16;
             app.showPlaylist();app.rollWin_.open=true;
             frame();frame();gui.bringToFront("playlist");frame();
+            if(test=="history-reset"){
+                const auto path=output/"initial-history.cwv";
+                saveProject(score,path);
+                const auto open=[&]{
+                    app.pendingProjectAction_=AppShell::ProjectAction::Open;
+                    app.pendingProjectPath_=path;
+                    app.completeProjectAction();
+                    app.browserVisible_=true;
+                    app.browserWidth_=300;
+                    app.browserTab_=AppShell::BrowserTab::History;
+                    frame();frame();
+                };
+                const auto resetLabel=localized("Last reset",language);
+                open();
+                textPoint(resetLabel);
+                require(app.history_.atReset() && app.history_.actions().empty() && app.document_==score,
+                        "Opening did not start a fresh project history");
+                app.document_.patterns.front().notes.front().noteColor=7;
+                app.changed(score);
+                const auto saved=app.document_;
+                app.saveTo(path);
+                app.document_.clips.pop_back();
+                app.changed(saved);
+                const auto latest=app.document_;
+                frame();frame();
+                const float colorY=textPoint(localized("Change note color",language)).y;
+                require(textPoint(resetLabel).y<colorY && colorY<textPoint(localized("Delete clips",language)).y,
+                        "History should run from reset to newest edit");
+                shot("history-reset");
+                click(textPoint(resetLabel));
+                require(app.document_==score && app.documentUnsaved_ && app.history_.canRedo() && !app.history_.canUndo(),
+                        "Reset restored the saved project instead of the opened project or lost redo");
+                click(textPoint(localized("Redo",language)));
+                require(app.document_==saved && !app.documentUnsaved_,"Redo did not reach the saved snapshot");
+                click(textPoint(localized("Delete clips",language)));
+                require(app.document_==latest,"Undo history row did not work after jumping to the start");
+                open();
+                app.document_.bpm+=2;
+                app.changed(saved);
+                frame();frame();
+                click(textPoint(resetLabel));
+                require(app.document_==saved && !app.documentUnsaved_,"Reopening kept an obsolete reset state");
+                app.history_.setActionLimit(80);
+                const auto editTempo=[&]{
+                    auto before=app.document_;
+                    app.document_.bpm+=.1;
+                    app.changed(before);
+                };
+                for(int i=0;i<80;++i)editTempo();
+                frame();frame();
+                auto &scroll=app.browserScroll_[std::size_t(AppShell::BrowserTab::History)];
+                const auto bottom=scroll;
+                require(bottom>0,"Long history did not follow the latest edit");
+                scroll=0;
+                frame();frame();
+                require(scroll==0,"History prevented reading earlier entries");
+                editTempo();
+                frame();frame();
+                require(scroll==bottom,"A new edit at the history limit did not scroll to the end");
+                std::cout<<"PASS last reset, save, redo, reopen and scroll\n";
+                return 0;
+            }
+            if (test == "note-colors") {
+                const auto a=pattern.notes.front().id,b=pattern.notes.back().id;
+                setPitchLink(pattern,a,b,{{{2,1}}},440.);
+                pattern.notes[1].noteColor=10; // Same swatch in a different instrument.
+                app.document_=score;
+                app.rollWin_.rect={36,120,1260,620};
+                app.showPianoRoll();
+                gui.bringToFront("roll");
+                frame();frame();
+                const auto palette=[&] {
+                    const auto &r=app.rollWin_.rect;
+                    click({r.right()-51,r.y+gui::windowTitle::frame+gui::windowTitle::height+16});
+                };
+                app.selected_=a;
+                app.noteSelection_.clear();
+                palette();
+                textPoint(localized("Color for selected notes",language));
+                shot("selected-note-colors");
+                click(textPoint("10"));
+                auto one=score;
+                one.patterns.front().notes.front().noteColor=10;
+                require(app.document_==one && app.rollNoteColor_==10,"Single-note recolor changed the link or a different note");
+                key(Key::C,gui::ModShift);
+                require(app.effectiveNoteSelection().size()==1 && app.effectiveNoteSelection().contains(a) &&
+                        app.rollTool_==AppShell::RollTool::Draw,"Shift+C selected a ghost note or activated Slice");
+                key(Key::A,gui::ModCtrl);
+                palette();
+                click(textPoint("3"));
+                auto two=one;
+                two.patterns.front().notes.front().noteColor=two.patterns.front().notes.back().noteColor=3;
+                require(app.document_==two,"One palette click did not recolor both selected notes");
+                palette();
+                click(textPoint("3"));
+                key(Key::Z,gui::ModCtrl);
+                require(app.document_==one,"A multi-note recolor must undo as one edit, even after reselecting its swatch");
+                app.restoreHistory(true);
+                frame();
+                require(app.document_==two,"Redo lost a color or a pitch link");
+                key(Key::C,gui::ModShift);
+                require(app.effectiveNoteSelection().size()==2 && app.effectiveNoteSelection().contains(a) &&
+                        app.effectiveNoteSelection().contains(b),"Shift+C missed notes with the active color");
+                palette();
+                gui::Input right;
+                right.mouse=textPoint("7");frame(right);
+                right.buttons[1]=true;right.presses[1]=1;frame(right);
+                right.buttons[1]=false;right.presses[1]=0;right.releases[1]=1;frame(right);frame();
+                require(app.document_==two && app.rollNoteColor_==7,"Choosing a swatch with right click recolored the selection");
+                key(Key::C,gui::ModShift);
+                require(app.effectiveNoteSelection().empty(),"An absent color kept the old selection");
+                palette();
+                textPoint(localized("Color for new notes",language));
+                click(textPoint("3"));
+                require(app.document_==two && app.rollNoteColor_==3,"A new-note swatch edited existing notes");
+                palette();
+                click(textPoint(localized("Select by color",language)));
+                palette();
+                click(textPoint(localized("Theme note color",language)));
+                require(app.document_==score && !app.rollNoteColor_,"Theme reset lost notes or links");
+                key(Key::C,gui::ModShift);
+                require(app.effectiveNoteSelection().size()==2,"Theme-default notes cannot be selected by color");
+                std::cout<<"PASS Piano Roll note colors, active channel, Shift+C, history and pitch links\n";
+                return 0;
+            }
             if (test == "delete-shortcuts") {
                 app.showPianoRoll();
                 gui.bringToFront("roll");
@@ -20291,7 +20476,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
         return UiTests::checkDeviceChannelModes(base,fixture,output,test.ends_with("-isolated"),
                                                 test.starts_with("plugin-channel-mode-batch"));
     if(test.starts_with("edit-playback") || test=="playlist-sf2-linear" || test=="pedal-automation" || test=="pedal-transport" || test=="midi-export" || test=="midi-realtime" || test=="midi-sysex" || test=="midi-sysex-recording" || test=="midi-cc" || test=="midi-mpe" || test=="midi-program" || test=="midi-events" ||
-       diagramTest || test=="arrangement-tools" || test=="delete-shortcuts" || test=="form-columns" || test=="browser-settings" || test=="responsive-panels" || test=="dialogs" ||
+       diagramTest || test=="arrangement-tools" || test=="delete-shortcuts" || test=="history-reset" || test=="note-colors" || test=="form-columns" || test=="browser-settings" || test=="responsive-panels" || test=="dialogs" ||
        test=="workflow-interactions" || test=="shortcut-focus" || test=="sf2-deadline-retry" || test.starts_with("future-cc-") || test.starts_with("sysex-note-update") || test=="tempo-sampler" || test.starts_with("tempo-sampler-device") || test=="smoke" ||
        test=="roll" || test.starts_with("performance") || test=="playlist" || test.starts_with("playlist-plugin-history") || test=="spectral-mask" || test=="audio-loop" || test=="audio-punch" || test=="audio-comp" || test.starts_with("transport") ||
        test=="sf2-control-history" || test=="sampler-control-history" || test.starts_with("plugin-program-preset") ||

@@ -127,8 +127,9 @@ class DrawList {
     const std::vector<std::uint32_t> &pixels() const {return pixels_;}
     std::uint64_t hash() const;
     Rect bounds() const {return bounds_;}
-    // Moves all commands after `mark` behind commands recorded before it.
     std::size_t mark() const {return cmds_.size();}
+    // Insert the commands from 'first' to the end before 'at', retaining order.
+    void moveTailBefore(std::size_t first, std::size_t at);
     void insertAt(std::size_t mark, const DrawCmd &cmd);
     Font *font = nullptr;
 

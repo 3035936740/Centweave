@@ -599,7 +599,7 @@ set_tests_properties(resource_and_license_audit PROPERTIES LABELS centweave)
 add_test(NAME license_inventory_regression COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_license_inventory.py")
 set_tests_properties(license_inventory_regression PROPERTIES LABELS centweave)
 # Headless interface tests: the software renderer runs without a display.
-foreach(cw_ui_test smoke layout transport roll playlist mixer dialogs arrangement-tools delete-shortcuts note-control-lanes release-update)
+foreach(cw_ui_test smoke layout transport roll playlist mixer dialogs arrangement-tools delete-shortcuts history-reset note-colors note-control-lanes release-update)
  add_test(NAME gui_${cw_ui_test} COMMAND Centweave --ui-test ${cw_ui_test} "${CMAKE_BINARY_DIR}/test-output/ui/${cw_ui_test}" --language zh)
  set_tests_properties(gui_${cw_ui_test} PROPERTIES LABELS centweave TIMEOUT 60)
 endforeach()

@@ -3,6 +3,8 @@
 
 #include "app/PluginPitchCalibration.h"
 #include "plugins/ClapMidi2.h"
+#include "plugins/Vst3PianoWheels.h"
+#include "engine/PianoPitchReserve.h"
 #include "instruments/BuiltinFactory.h"
 
 static void pluginPitchTests() {
@@ -268,6 +270,251 @@ static void pluginPitchTests() {
         bad.finish();
         check(bad.summary.rms<before.summary.rms && !pitchTest::preservesNotes(before,bad),
               "Lower RMS hid an incorrect quarter tone on a different key");
+    });
+    test("A sustained piano only reuses unprotected wheels without moving their pitch", [] {
+        struct Wheel { unsigned value=8192; };
+        std::array<Wheel,16> wheels{};
+        wheels[9].value=7500;
+        wheels[10].value=7550;
+        wheels[12].value=7551;
+        wheels[13].value=7551;
+        Vst3PianoWheels use;
+        use.observe(9,0,true);
+        use.observe(10,0,true);
+        use.observe(12,0,false); // live key
+        use.observe(13,2,true);  // different owner
+        check(use.canRestrike(9) && use.canRestrike(10) && !use.canRestrike(12) &&
+              !use.canRestrike(13) && !use.canRestrike(1),"Invalid damper re-strike");
+        check(use.nearestHeld(7551,wheels)==10,"Took a live or foreign wheel");
+        use.observe(10,0,true);
+        check(!use.canRestrike(10),"Released a wheel shared by two keys");
+        use.protectedChannels|=1u<<10;
+        check(use.nearestHeld(7551,wheels)==9,"Selected a protected channel");
+        check(!use.nearestHeld(8190,wheels),"Used a worse pitch than the source wheel");
+        use.observe(4,9,false);
+        check(!use.canRestrike(9) && !use.nearestHeld(7551,wheels),"Took an explicit MIDI source");
+    });
+    test("Piano fixed pitch sharing preserves expressive notes and pedal ownership", [] {
+        struct Wheel {unsigned value=8192;};
+        std::array<Wheel,16> wheels{};
+        wheels[4].value=7872;
+        wheels[5].value=7873;
+        Vst3PianoWheels use;
+        use.observe(4,0,false,true);
+        use.observe(5,0,false);
+        check(use.matching(7872,wheels)==4 && !use.matching(7873,wheels),"A moving voice was treated as fixed");
+        check(!use.nearestHeld(7872,wheels) && !use.canRestrike(4),"Borrowed an active key for a different pitch");
+        use.observe(4,0,true);
+        check(use.canShare(4) && !use.canRestrike(4),"A fixed companion lost its channel");
+        use.observe(7,4,true);
+        check(!use.matching(7872,wheels),"Shared a wheel with a different MIDI source");
+        use.observe(0,0,true);
+        check(use.matching(8192,wheels)==0 && !use.matching(8193,wheels),"Source channel or one-unit difference ignored");
+        use.protectedChannels|=1;
+        check(!use.matching(8192,wheels),"Borrowed a captured or reserved channel");
+    });
+    test("Piano pedal reserve counts exact calibrated wheels across key releases", [] {
+        RenderPlan plan;
+        PluginPitchAdjustment trim;
+        for(unsigned i=0;i<18;++i){
+            const auto key=40+i;
+            // Initially 18 different keys all need the same bend.
+            const double hz=440*std::exp2((double(key)-69)/12);
+            PlaybackEvent note{4*i,i+1,hz,.75,true};
+            note.fixedPitch=true;
+            plan.events.push_back(note);
+            note.frame+=3;note.on=false;
+            plan.events.push_back(note);
+        }
+        RenderPlan::MidiEvent pedal{};
+        pedal.controller=64;pedal.value=95;
+        pedal.frame=1; // The first key is already down.
+        plan.midiEvents.push_back(pedal);
+        check(!needsPedalPitchReserve(plan,0,trim),"Shared unisons started a second piano");
+        for(unsigned i=0;i<15;++i)trim.keyCents[i+40]=(i+1)/40.96;
+        check(!needsPedalPitchReserve(plan,0,trim),"16 bend codes overflowed");
+        trim.keyCents[55]=16/40.96;
+        check(needsPedalPitchReserve(plan,0,trim),"17th wheel under the damper was missed");
+        trim.keyCents[56]=17/40.96;
+        check(needsPedalPitchReserve(plan,0,trim),"18th calibrated wheel was missed");
+        check(!needsPedalPitchReserve(plan,1,trim),"Different instrument inherited the pedal");
+        pedal.frame=25;pedal.value=98;
+        plan.midiEvents.push_back(pedal);
+        check(needsPedalPitchReserve(plan,0,trim),"Continuous pedal pressure split a stroke");
+        plan.midiEvents.back().value=0;
+        check(!needsPedalPitchReserve(plan,0,trim),"Pedal up failed to release old keys");
+        plan.midiEvents.clear();
+        check(!needsPedalPitchReserve(plan,0,trim),"Unpedalled notes allocated an extra processor");
+    });
+    test("Piano reserve ignores foreign pedals moving notes and tuning messages", [] {
+        RenderPlan plan;
+        for(unsigned i=0;i<17;++i){
+            PlaybackEvent note{i,i+1,440*std::exp2(double(i)/1200),.75,true};
+            note.fixedPitch=true;
+            plan.events.push_back(note);
+        }
+        auto &pedal=plan.midiEvents.emplace_back();
+        pedal.controller=64;pedal.value=127;
+        check(needsPedalPitchReserve(plan,0,{}),"Damper on the first frame was ignored");
+        pedal.address.channel=1;
+        check(!needsPedalPitchReserve(plan,0,{}),"Off-channel pedal triggered a reserve");
+        pedal.address.channel=0;pedal.value=63;
+        check(!needsPedalPitchReserve(plan,0,{}),"Half-open pedal counted as sustain");
+        pedal.value=64;
+        plan.events.back().fixedPitch=false;
+        check(!needsPedalPitchReserve(plan,0,{}),"Moving attack counted as a fixed note");
+        plan.events.back().fixedPitch=true;
+        PluginPitchAdjustment mts; mts.mts=true;
+        check(!needsPedalPitchReserve(plan,0,mts),"MTS allocated a pitch-bend reserve");
+        check(Vst3PianoWheels::nearestKey(72.5)==72 &&
+              Vst3PianoWheels::wheel(-.5,2)==6144 && !Vst3PianoWheels::wheel(2.1,2),
+              "Wheel forecast differed from the host at a key boundary");
+    });
+    test("Only stationary VST3 onsets request fixed pitch sharing", [] {
+        auto d=demoDocument();
+        auto &p=d.patterns.front();
+        auto &c=d.channels.front();
+        c.kind="vst3";c.asset="test.vst3";
+        p.notes={{"fixed",Beat{},Beat(1),{PitchBinding::AbsoluteHz,440},.75,c.id}};
+        auto &n=p.notes.front();
+        const auto fixed=[&](){
+            const auto compiled=compilePlayback(d,48000);
+            const auto onset=std::ranges::find_if(compiled.events,[](const auto &e){return e.on;});
+            check(onset!=compiled.events.end(),"No VST3 attack compiled");
+            return onset->fixedPitch;
+        };
+        check(fixed(),"Fixed VST3 pitch missed");
+        n.glideCents=4;
+        check(!fixed(),"Glide may not share a fixed wheel");
+        n.glideCents=0;
+        n.pitchCurve={{Beat{},0},{Beat(1,2),-1.5}};
+        check(!fixed(),"Bent note may not share a fixed wheel");
+        n.pitchCurve.clear();n.midiChannel=2;
+        check(!fixed(),"Explicit channel treated as the default piano source");
+    });
+    test("Treble stretch needs stable neighbours and a verified shifted attack", [] {
+        using namespace pitchTest;
+        const auto reading=[](unsigned key,double cents) {
+            const double hz=standardHz(key);
+            return Reading{"",hz,Reading::Status::Measured,hz*std::exp2(cents/1200)};
+        };
+        KeyReadings up{},down{};
+        for(unsigned k=firstTrimKey;k<=lastTrimKey;++k)
+            up[k-firstTrimKey]=down[k-firstTrimKey]=reading(k,1.5*(int(k)-82));
+        auto proposed=trimProposal({},up,down);
+        near(proposed.keyCents[102],-30,1e-7,"Missed the rising stretch at F#7");
+        near(proposed.keyCents[108],-39,1e-7,"C8 omitted at the edge of the sweep");
+        check(proposed.keyCents[69]==0,"Large trim allowed below C6");
+        check(!trimImproves(reading(102,3.1),-30) && trimImproves(reading(102,-1.1),-30),
+              "Large trim did not require a close match on the receiver");
+        auto unstable=down;
+        unstable[102-firstTrimKey].modulated=true;
+        check(trimProposal({},up,unstable).keyCents[102]==0,"Inferred a missing trim from neighbouring tones");
+        unstable[102-firstTrimKey]=reading(102,28);
+        check(trimProposal({},up,unstable).keyCents[102]==0,"History-dependent stretch accepted");
+        for(unsigned k=firstTrimKey;k<=lastTrimKey;++k)
+            up[k-firstTrimKey]=down[k-firstTrimKey]=reading(k,25);
+        check(!trimProposal({},up,down).hasKeyTrim(),"Constant transposition mistaken for stretch");
+        up={};down={};
+        up[102-firstTrimKey]=down[102-firstTrimKey]=reading(102,25);
+        check(!trimProposal({},up,down).hasKeyTrim(),"Isolated high outlier accepted");
+        check(!stableTrim(reading(102,49),reading(102,49),102),"Compensation above the treble limit");
+    });
+    test("Treble verification keeps the same strike order after discarding a trim", [] {
+        using namespace pitchTest;
+        struct Piano final : IInstrument {
+            std::vector<double> attacks;
+            double hz=0,phase=0;
+            bool noteOn(std::uint64_t,double target,double) override {
+                attacks.push_back(target);
+                // One key responds at centre but ignores the fractional bend.
+                hz=std::abs(target/standardHz(101)-1)<.02 ? standardHz(101) : target;
+                phase=0;
+                return true;
+            }
+            void noteOff(std::uint64_t) override {hz=0;}
+            void releaseAllNotes(std::uint64_t) override {hz=0;}
+            void silence() override {hz=0;}
+            std::size_t logicalVoices() const override {return hz>0;}
+            void render(float *out,int frames) override {
+                for(int i=0;i<frames;++i){
+                    phase+=hz/pitchTest::sampleRate;
+                    out[2*i]=out[2*i+1]=hz ? float(.2*std::sin(2*std::numbers::pi*phase)) : 0.f;
+                }
+            }
+        } piano;
+        Progress progress;
+        PluginPitchAdjustment proposal;
+        proposal.keyCents[101]=-26;
+        proposal.keyCents[102]=-29;
+        const auto checked=verifiedTrims(piano,progress,proposal);
+        check(checked.keyCents[101]==0 && checked.keyCents[102]==-29,"Shifted verification missed a failed bend");
+        check(progress.completed.load()==keyCalibrationCount && piano.attacks.size()==keyVerificationCount,
+              "Incomplete sweep progress");
+        const auto order=piano.attacks;
+        piano.attacks.clear();
+        check(verifiedTrims(piano,progress,checked,0)==checked && piano.attacks==order &&
+              progress.completed.load()==keyVerificationCount,"A cache or Apply check changed the attack sequence");
+    });
+    test("Treble attack measures a decaying fundamental and rejects competing peaks", [] {
+        using namespace pitchTest;
+        SampleAsset s;
+        s.sampleRate=pitchTest::sampleRate;
+        const auto layout=probeLayout(ProbeWindow::TrebleAttack);
+        s.stereo.resize((layout.fft+2*layout.hop)*2);
+        const double actual=2970*std::exp2(30./1200);
+        auto probe=[&](double unison){
+            for(std::size_t i=0;i<s.frames();++i){
+                const double t=double(i)/s.sampleRate,phase=2*std::numbers::pi*t;
+                const float x=float(.3*std::exp(-9*t)*(std::sin(actual*phase)+unison*std::sin(2970*phase)));
+                s.stereo[2*i]=x;
+                s.stereo[2*i+1]=-x;
+            }
+            std::array<Reading,1> hits{{{"F#7",2970}}};
+            measure(s,hits,{true},ProbeWindow::TrebleAttack);
+            return hits[0];
+        };
+        auto simple=probe(0);
+        check(simple.status==Reading::Status::Measured,"Missed short treble note");
+        near(simple.cents(),30,.2,"Biased treble measurement");
+        check(probe(1).status!=Reading::Status::Measured,"Chose a side of a split tone");
+    });
+    test("Extended key trims preserve the native sound and an older host fallback", [] {
+        using namespace pitchTest;
+        const std::string state=R"(cwv-plugin-state:{"native":"abcdeffe","parameters":[],"version":1})";
+        PluginPitchAdjustment trim;
+        trim.keyCents[60]=1.75;
+        trim.keyCents[102]=-30.471;
+        trim.keyCents[108]=43.;
+        auto stored=pluginStateWithPitchAdjustment(state,trim);
+        check(pluginPitchAdjustment(stored)==trim && pluginStateWithoutPitchAdjustment(stored)==state,
+              "Treble correction lost the original patch");
+        const auto cache=cachedProposal(cacheRecord(Repair::PerKey,stored),state,true);
+        check(cache && cache->second==stored,"Cached correction lost extended trims");
+        const std::string prefix="cwv-plugin-state:";
+        auto doc=nlohmann::json::parse(stored.substr(prefix.size()));
+        auto &settings=doc.at("pitchAdjustment");
+        auto original=settings.at("trebleKeyCents");
+        settings.erase("trebleKeyCents");
+        auto fallback=pluginPitchAdjustment(prefix+doc.dump());
+        check(fallback.keyCents[102]==-8 && fallback.keyCents[108]==8 && fallback.keyCents[60]==1.75,
+              "Invalid legacy table");
+        auto &high=settings["trebleKeyCents"];
+        high=original;
+        high[18]=8;
+        rejects([&]{pluginPitchAdjustment(prefix+doc.dump());});
+        high[18]=-49;
+        rejects([&]{pluginPitchAdjustment(prefix+doc.dump());});
+        high=nlohmann::json::array();
+        rejects([&]{pluginPitchAdjustment(prefix+doc.dump());});
+        high=original;
+        settings.erase("keyCents");
+        rejects([&]{pluginPitchAdjustment(prefix+doc.dump());});
+        trim.keyCents[83]=9;
+        rejects([&]{pluginStateWithPitchAdjustment(state,trim);});
+        trim.keyCents[83]=0;
+        trim.keyCents[109]=9;
+        rejects([&]{pluginStateWithPitchAdjustment(state,trim);});
     });
     test("Per-key pitch compensation rejects unstable keys and regressing chords", [] {
         using namespace pitchTest;

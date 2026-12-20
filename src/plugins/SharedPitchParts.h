@@ -7,12 +7,14 @@
 #include <vector>
 
 namespace cw {
-// For verified single-wheel synths only. Prepare the extra processors on the
+// For verified pitch adapters only. Prepare the extra processors on the
 // owner thread. Never instantiate a plugin on a note, a seek or a loop boundary.
 template<class Host> class SharedPitchParts {
     std::vector<std::unique_ptr<Host>> parts_;
     std::size_t next_=0;
 public:
+    void add(std::unique_ptr<Host> part) {parts_.push_back(std::move(part));}
+    void clear() {parts_.clear();next_=0;}
     template<class Factory> void prepare(Factory create) {
         // Keep the original processor for unbent notes. Bound the cost of
         // duplicating a synth independently of project length and polyphony.

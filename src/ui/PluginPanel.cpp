@@ -1028,7 +1028,7 @@ void AppShell::pluginPitchTestPanel() {
             ui.dl().fill(bar,theme.field);
             if (done) ui.dl().fill(bar.takeLeft(bar.w*float(done)/float(session.total)),theme.accent);
             form->spacing(6);
-            form->wrapped(L(session.measuringKeys ? "C2 to C7 at 75% velocity. Only verified keys are corrected. Retest after changing the sound." : session.rechecking ?
+            form->wrapped(L(session.measuringKeys ? "C2 to C8 at 75% velocity. Only verified keys are corrected. Retest after changing the sound." : session.rechecking ?
                 "The plugin returned new sound data. Verifying the correction on a fresh copy before applying it." :
                 session.pluginSnapshot ? "The most accurate verified host route is selected automatically. Plugin parameter edits require confirmation." :
                 "Offline test of the current sound, without mixer effects. The test does not change the project."),theme.textDim);
@@ -1159,13 +1159,13 @@ void AppShell::pluginPitchTestPanel() {
                     const auto action=form->row(25);
                     ui.label(action.cutRight(218),L("Per-key compensation active"),theme.accent);
                     clearKeys=ui.button(L("Remove per-key compensation"),action.takeRight(216));
-                    form->wrapped(L("C2 to C7 at 75% velocity. Only verified keys are corrected. Retest after changing the sound."),theme.textDim);
+                    form->wrapped(L("C2 to C8 at 75% velocity. Only verified keys are corrected. Retest after changing the sound."),theme.textDim);
                 }else if(!session.keyWorker.empty() && (session.applied ||
                          (!cal.comparison && cal.current.matched() && !cal.shared))){
                     const auto action=form->row(25);
                     ui.label(action.cutRight(218),L("Per-key pitch compensation"),theme.textBright);
                     measureKeys=ui.button(L("Measure individual keys"),action.takeRight(216));
-                    form->wrapped(L("C2 to C7 at 75% velocity. Only verified keys are corrected. Retest after changing the sound."),theme.textDim);
+                    form->wrapped(L("C2 to C8 at 75% velocity. Only verified keys are corrected. Retest after changing the sound."),theme.textDim);
                 }
                 auto route=active;
                 route.keyCents={};
@@ -1280,7 +1280,7 @@ void AppShell::pluginPitchTestPanel() {
                     return pitchTest::measureKeyTrim(session.calibration,*session.report,session.progress,
                                                      session.keyWorker,path,source.preset,source.pluginState,root);
                 });
-            session.total+=3*pitchTest::trimKeyCount;
+            session.total+=pitchTest::keyCalibrationCount;
             session.measuringKeys=true;
             ui.requestRedraw();
         }catch(const std::exception &e){session.applyError=L(e.what());}
@@ -1325,18 +1325,32 @@ void AppShell::pluginPitchTestPanel() {
                     session.work=std::async(std::launch::async,
                         [worker,path=sf2Path(index),preset=current.preset,state=std::move(state),
                          &progress=session.progress,&baseline=*session.report,&calibration]() {
-                            if (progress.cancel.load()) throw pitchTest::Cancelled{};
-                            auto plugin=makeRemotePlugin(worker,path,pitchTest::sampleRate,preset,state);
-                            plugin->setOfflineRender(true);
-                            const auto response=pitchTest::probeResponse(*plugin,progress);
+                            const auto open=[&]{
+                                if (progress.cancel.load()) throw pitchTest::Cancelled{};
+                                auto plugin=makeRemotePlugin(worker,path,pitchTest::sampleRate,preset,state);
+                                plugin->setOfflineRender(true);
+                                return plugin;
+                            };
                             const bool perKey=calibration.repair==pitchTest::Repair::PerKey;
+                            if(perKey){
+                                auto check=open();
+                                if(check->usesSharedMidiPitchBend() || check->usesGlobalPitchBendOnly() ||
+                                   pitchTest::verifiedTrims(*check,progress,calibration.proposed,0)!=calibration.proposed)
+                                    throw std::runtime_error("The sound has changed. Test it again before applying.");
+                                check->stopProcessing();
+                            }
+                            auto plugin=open();
+                            const auto response=pitchTest::probeResponse(*plugin,progress);
                             if (perKey || pitchTest::centresPreserved(calibration.current,response))
                                 if (auto verified=pitchTest::verifyPitchRepair(*plugin,baseline,progress,
-                                                                             calibration.repair,response,true,0,&calibration.controls))
+                                                                             calibration.repair,response,true,
+                                                                             perKey ? pitchTest::keyVerificationCount : 0,
+                                                                             &calibration.controls))
                                     if(perKey || pitchTest::preferMeasuredRoute(baseline,*verified,calibration.current.matched() && !calibration.orderSensitive))
                                         return std::move(*verified);
                             throw std::runtime_error("The sound has changed. Test it again before applying.");
                         });
+                    if(calibration.repair==pitchTest::Repair::PerKey)session.total+=pitchTest::keyVerificationCount;
                     session.rechecking=true;
                     ui.requestRedraw();
                     return;

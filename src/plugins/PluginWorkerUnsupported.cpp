@@ -47,6 +47,8 @@ std::optional<std::uint32_t> PluginWorkerAudioClient::announcedRestartLatency() 
 void PluginWorkerAudioClient::loadProjectState(const std::string &) {unavailable();}
 void PluginWorkerAudioClient::stopRemoteProcessing() {}
 void PluginWorkerAudioClient::setOfflineRender(bool) {unavailable();}
+bool PluginWorkerAudioClient::supportsPedalPitchReserve() const {return false;}
+void PluginWorkerAudioClient::preparePedalPitchReserve() {unavailable();}
 bool PluginWorkerAudioClient::configureProjectMidiSource(unsigned,bool) {unavailable();}
 PluginEditorOpenResult PluginWorkerAudioClient::requestEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}
 PluginEditorOpenResult PluginWorkerAudioClient::pollEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}

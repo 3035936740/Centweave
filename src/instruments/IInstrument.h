@@ -206,6 +206,10 @@ class IInstrument {
       // allDialects opts a private CLAP candidate into a stable physical origin
       // across note-dialect changes; ordinary native receivers keep their parts.
       virtual bool configureProjectMidiSource(unsigned channel,bool =false) {return channel<16;}
+    // Query cached capability before scanning the score. Only prepare on the
+    // stopped owner thread, when held keys need more than 16 independent bends.
+    virtual bool supportsPedalPitchReserve() const {return false;}
+    virtual void preparePedalPitchReserve() {}
     // Exclusive control owner, with no held/pending notes. Native CLAP notes
     // keep their dialect; this configures its MIDI-MPE fallback only.
     virtual std::optional<MpeOutputConfig> mpeOutputConfiguration() const {return {};}
@@ -214,6 +218,11 @@ class IInstrument {
         if(address.channel>15)return false;
         const auto mask=midiNoteChannelMask();
         return mask?((mask&(1u<<address.channel)) && noteOnMidiChannel(id,hz,velocity,address.channel)):noteOn(id,hz,velocity);
+    }
+    // Only compiled onsets with no scheduled pitch changes may share a
+    // matching wheel. Live input and seeks keep the ordinary expressive path.
+    virtual bool noteOnFixedPitch(std::uint64_t id,double hz,double velocity,MidiControlAddress address) {
+        return noteOnWithMidi(id,hz,velocity,address);
     }
     // SDK-level CC delivery. Routing/chase owns Clip contexts separately; this
     // interface neither invents a mapping nor silently translates unsupported CCs.

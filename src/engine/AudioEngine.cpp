@@ -14,6 +14,7 @@
 #include "mixer/PluginBypass.h"
 #include "engine/MidiPlayback.h"
 #include "engine/PlaybackNoteDispatch.h"
+#include "engine/PianoPitchReserve.h"
 #include "engine/SamplerTempoPreparation.h"
 #ifdef CW_TEMPO_STAGE_TRACE
 #include "engine/TempoStageTrace.h"
@@ -526,6 +527,8 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                     onset.midi={(d.channels[channel].kind=="vst3" || controlled.contains({d.channels[channel].id,n.midiChannel}) ||
                         programChannels.contains(d.channels[channel].id))?midiClipContext(clip.id,occurrence.repeatIndex):UINT64_MAX,n.midiChannel};
                     onset.mpeMember=n.mpeMember;
+                    onset.fixedPitch=d.channels[channel].kind=="vst3" && !n.midiChannel &&
+                        !n.mpeMember && !occurrence.elapsed && history.points.size()==1;
                     onset.midiReleased=occurrence.midiReleased;onset.midiSostenuto=occurrence.midiSostenuto;
                     onset.midiProgram=programTimeline.at(d.channels[channel].id,n);
                     if(programChannels.contains(d.channels[channel].id)){
@@ -3539,6 +3542,14 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
         else instruments.push_back(makeBuiltinInstrument(channel,std::filesystem::is_directory(asset)?asset:asset.parent_path(),sampleRate,offline,overrideFile?std::filesystem::absolute(asset):std::filesystem::path{},&d));
     }
 
+    // The live receiver owns the current calibration, including edits made
+    // after loading a project. Never parse a patch or instantiate DSP on attack.
+    if(!plan.midiEvents.empty() && plan.events.size()>16)for(std::size_t i=0;i<instruments.size();++i){
+        if(!instruments[i] || !instruments[i]->supportsPedalPitchReserve())continue;
+        const auto *receiver=dynamic_cast<const PluginPitchReceiver *>(instruments[i].get());
+        if(receiver && needsPedalPitchReserve(plan,i,receiver->pitchAdjustment()))
+            instruments[i]->preparePedalPitchReserve();
+    }
     if(offline)for(auto &source:instruments)source->setOfflineRender(true);
     std::shared_ptr<EngineProgramSources> programs;
     const bool directVst3=!offline && workerExecutable.empty() &&

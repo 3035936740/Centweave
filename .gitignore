@@ -12,6 +12,7 @@
 /labs/**/build/
 /Centweave-src*.tar.gz
 /local-archive/
+/showcase/
 *.user
 *.pdb
 *.wav

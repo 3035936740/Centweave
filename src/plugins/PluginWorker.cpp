@@ -60,6 +60,7 @@ std::uint32_t expressionFlags(const IInstrument &plugin) {
            (plugin.usesGlobalPitchBendOnly()?worker::globalPitchBendOnlyFlag:0u)|
            (plugin.usesSharedMidiPitchBend()?worker::sharedMidiPitchBendFlag:0u)|
            (plugin.supportsNotePan()?worker::notePanFlag:0u)|
+           (plugin.supportsPedalPitchReserve()?worker::pedalPitchReserveFlag:0u)|
            (std::string_view(plugin.pitchSupport())==rasterToneLegacyPitchStatus?worker::rasterToneLegacyPitchFlag:0u);
 }
 DWORD waitControlHandles(const HANDLE *handles,DWORD count,DWORD timeout){
@@ -975,6 +976,14 @@ PluginPresetAction PluginWorkerAudioClient::takePresetMenuRequest() noexcept {
     return action <= std::uint32_t(PluginPresetAction::ShowName) ? PluginPresetAction(action) : PluginPresetAction::None;
 }
 void PluginWorkerAudioClient::stopRemoteProcessing(){auto &p=*impl_;p.control(14);p.resultFrames=0;}
+bool PluginWorkerAudioClient::supportsPedalPitchReserve() const {
+    return !impl_->failed && (impl_->expressionMask&worker::pedalPitchReserveFlag)!=0;
+}
+void PluginWorkerAudioClient::preparePedalPitchReserve(){
+    auto &p=*impl_;
+    p.checkControl();
+    p.control(worker::preparePedalPitchReserve);
+}
 void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t id){
     auto &p=*impl_;p.checkControl();
     p.view.value->parameterId=id;
@@ -1388,7 +1397,7 @@ int runPluginWorker(const std::filesystem::path &name){
                     if(event.type==worker::notePanEvent)
                         require(std::isfinite(event.hz) && event.hz>=0 && event.hz<=1 && event.velocity==0,"Invalid worker note pan");
                     if(event.type==4)require(event.serial<=worker::stoppedTransportPanic,"Invalid worker transport reset");
-                    else require(event.type==9 || (event.type==8?event.serial!=0:(event.type==10?event.serial<16:event.serial==0)),"Invalid worker parameter serial");
+                    else require(event.type==9 || (event.type==8?event.serial!=0:(event.type==10?event.serial<=worker::fixedPitchSource:event.serial==0)),"Invalid worker parameter serial");
                     if(event.type==1 || event.type==10)require(std::isfinite(event.velocity) && event.velocity>=0 && event.velocity<=1,"Invalid worker velocity");
                 }
                 require(wire.clockFrame>=-1 && std::isfinite(wire.clockRate) && (wire.clockFrame<0 || (wire.clockRate==wire.rate && wire.clockFrames && wire.clockFrame<=INT64_MAX-wire.clockFrames)),"Invalid worker UI clock");
@@ -1436,6 +1445,8 @@ int runPluginWorker(const std::filesystem::path &name){
                             const auto &event=wire.events[index++];
                             if(stoppedRelease!=StoppedRelease::Native && (event.type==1 || event.type==10))transportSound.play();
                             if(event.type==1)require(plugin->noteOn(event.id,event.hz,event.velocity),"Worker note rejected");
+                            else if(event.type==10 && event.serial==worker::fixedPitchSource)
+                                require(plugin->noteOnFixedPitch(event.id,event.hz,event.velocity,{UINT64_MAX,0}),"Worker fixed-pitch note rejected");
                             else if(event.type==10)require(plugin->noteOnMidiChannel(event.id,event.hz,event.velocity,unsigned(event.serial)),"Worker channel note rejected");
                             else if(event.type==2)plugin->noteOff(event.id);
                             else if(event.type==3)plugin->setPitch(event.id,event.hz);
@@ -1841,6 +1852,11 @@ int runPluginWorker(const std::filesystem::path &name){
             else if(wire.command==23){const auto config=MpeOutputConfig::unpack(wire.parameterId);require(plugin && !uploading && !stateFault && !restartPending && config.has_value(),"Worker MPE configuration unavailable");stop();require(plugin->configureMpeOutput(*config),"Worker rejected MPE output configuration");publishMidiParameters();
                 wire.midiNoteChannels=plugin->midiNoteChannelMask();wire.midiCC=plugin->midiCCCapabilities();
                 wire.expressionMask=expressionFlags(*plugin);
+            }
+            else if(wire.command==worker::preparePedalPitchReserve){
+                require(plugin && !uploading && !stateFault && !restartPending,"Worker pitch reserve unavailable");
+                stop();
+                plugin->preparePedalPitchReserve();
             }
             else if(wire.command==worker::enableDeferredClapRestart){
                 require(plugin && !uploading && !stateFault && !restartPending,"Worker deferred restart policy unavailable");

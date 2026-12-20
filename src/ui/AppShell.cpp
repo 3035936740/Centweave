@@ -224,6 +224,8 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
         else if(preference=="roll-degree-numbers=off")rollDegreeNumbers_=false;
         else if(preference=="pitch-link-label-arrows=on")rollPitchLinkLabelArrows_=true;
         else if(preference=="pitch-link-label-arrows=off")rollPitchLinkLabelArrows_=false;
+        else if(preference=="pitch-link-view=classic")classicPitchLinks_=true;
+        else if(preference=="pitch-link-view=adaptive")classicPitchLinks_=false;
         else if(preference.starts_with("roll-notation=")) {
             const auto value = std::string_view(preference).substr(std::string_view("roll-notation=").size());
             const auto option = std::ranges::find(rollNotationOptions_, value, &RollNotationOption::preference);
@@ -298,6 +300,7 @@ void AppShell::savePreferences() {
          << "white-note-labels=" << (showWhiteNoteLabels_ ? "on" : "off") << "\n"
          << "roll-degree-numbers=" << (rollDegreeNumbers_ ? "on" : "off") << "\n"
          << "pitch-link-label-arrows=" << (rollPitchLinkLabelArrows_ ? "on" : "off") << "\n"
+         << "pitch-link-view=" << (classicPitchLinks_ ? "classic" : "adaptive") << "\n"
          << "roll-notation=" << notation->preference << "\n"
          << "show-preset-names=" << (showPresetNames_ ? "on" : "off") << "\n"
          << "playlist-picker-width=" << playlistPickerWidth_.preferred << "\n"
@@ -1678,14 +1681,14 @@ void AppShell::completeProjectAction() {
         engine_.takePluginStateDirty();auditionEngine_.takePluginStateDirty();
         pluginStateUnsaved_ = false;
         if (action == ProjectAction::Open) {
-            savedDocument_ = document_;documentUnsaved_ = false;
+            savedDocument_ = std::make_shared<const Document>(document_);documentUnsaved_ = false;
             projectPath_ = pathToUtf8(pendingProjectPath_);
         } else {
             savedDocument_.reset();documentUnsaved_ = true;
             projectPath_ = pathToUtf8(storageDirectory(StorageLocation::Projects) / "Untitled.cwv");
         }
         nextRecordingLoopRange_.reset();nextRecordingLoopEditor_.reset();rangeDragging_=false;playlistRangeButton_=-1;
-        history_ = History{};history_.setActionLimit(std::size_t(editHistoryLimit_));
+        history_.reset(savedDocument_);history_.setActionLimit(std::size_t(editHistoryLimit_));
         linkAnalysis_={};
         invalidateAdaptive();
         linkReference_.clear();
@@ -1757,8 +1760,8 @@ void AppShell::saveTo(const std::filesystem::path &path) {
         (auditionStateEditable() || patternSourceMask_ || !patternPluginEditors_.empty());
     pluginStateUnsaved_ = pluginStateUnsaved_ || mainDirty || auditionDirty;
     capturePluginStates();
-    auto snapshot = document_;
-    saveProject(snapshot, path);
+    auto snapshot = std::make_shared<const Document>(document_);
+    saveProject(*snapshot, path);
     savedDocument_ = std::move(snapshot);
     projectPath_ = pathToUtf8(path);
     documentUnsaved_ = false;
@@ -2122,6 +2125,7 @@ void AppShell::changed(const Document &before) {
         return;
     // Commit the user edit before stopping: stop may append a separate automation take.
     history_.commit(before, document_);
+    historyFollowLatest_=true;
     extensionEvent("project.changed");
     editCommitted_ = true;
     updatePlaybackAfterEdit(before);
@@ -2152,6 +2156,7 @@ void AppShell::changed(Document &&before, bool keepKeyboardAudition){
     const bool keepStoppedAudio=keepKeyboard || keepStoppedAudioAfterEdit(before);
     queueAddedAudio(before);
     history_.commit(std::move(before),document_);
+    historyFollowLatest_=true;
     extensionEvent("project.changed");
     editCommitted_=true;
     if(!keepStoppedAudio)stop();
@@ -2163,6 +2168,9 @@ void AppShell::restoreHistory(bool redo, std::size_t steps) {
     auto before = document_;
     if (!(redo ? history_.redo(document_,steps) : history_.undo(document_,steps)))
         return;
+    finishHistoryRestore(before,redo);
+}
+void AppShell::finishHistoryRestore(const Document &before,bool redo) {
     extensionEvent("project.changed");
     // Button/menu undo owns its transaction just like keyboard undo. Do not
     // let the generic end-of-frame edit detector commit the restoration and
@@ -2967,6 +2975,7 @@ void AppShell::draw(gui::Gui &gui) {
         }
         if (mixBefore_ && !g().anyActive()) {
             history_.commit(*mixBefore_, document_);
+            historyFollowLatest_=true;
             extensionEvent("project.changed");
             mixBefore_.reset();
             try {

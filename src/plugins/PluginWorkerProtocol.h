@@ -8,7 +8,8 @@
 #include <cstdint>
 #include <type_traits>
 namespace cw::worker {
-inline constexpr std::uint32_t protocolVersion=77; // Shared Centweave preset-menu appearance.
+inline constexpr std::uint32_t protocolVersion=79; // Stopped preparation of an optional piano pitch reserve.
+inline constexpr std::uint64_t fixedPitchSource=16; // Type 10 serial. Ordinary MIDI channels remain 0..15.
 inline constexpr std::uint32_t activatedLatencySnapshot=2;
 inline constexpr std::int64_t unsetTransportSample=INT64_MIN;
 constexpr std::int64_t transportSampleAt(std::int64_t start,unsigned offset) noexcept {
@@ -17,10 +18,11 @@ constexpr std::int64_t transportSampleAt(std::int64_t start,unsigned offset) noe
 inline constexpr std::uint32_t mpeDamperMembersFlag=64, mpeDeferredPedalsFlag=128;
 inline constexpr std::uint32_t mpeSostenutoMembersFlag=256, globalPitchBendOnlyFlag=512,
                                sharedMidiPitchBendFlag=1024, rasterToneLegacyPitchFlag=2048,
-                               notePanFlag=4096, allExpressionFlags=8191;
+                               notePanFlag=4096, pedalPitchReserveFlag=8192, allExpressionFlags=16383;
 inline constexpr std::uint32_t notePanEvent=17; // Normalized balance in hz, addressed by note ID.
 inline constexpr std::uint32_t restoreInlineState=24,enableDeferredClapRestart=25,confirmReplayControls=26,deferEditorParameter=29;
 inline constexpr std::uint32_t refreshStoppedKeepingPorts=28;
+inline constexpr std::uint32_t preparePedalPitchReserve=30;
 enum class RestartNotification : std::uint32_t {None, Suspend, KeepPlaying};
 enum class EditorOpenState : std::uint32_t {Idle,Requested,Opening,Opened,Failed,Cancelled,CloseRequested};
 inline constexpr std::size_t maxOutputBuses=32;

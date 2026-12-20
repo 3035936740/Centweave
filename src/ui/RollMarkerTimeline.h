@@ -142,7 +142,8 @@ std::string drawTimelineMarkers(gui::Gui &g,gui::Rect ruler,std::span<const Mark
         if(mark.id.empty() || (!roll && !mark.patternId.empty()))continue;
         const bool moving = target && mark.id == movingId;
         const float x = xOf(moving ? target->value() : mark.at.value());
-        if(x < ruler.x - 2 || x >= ruler.right())continue;
+        // The flag can still be visible after its anchor scrolls off the left.
+        if(x < ruler.x - 232.f || x >= ruler.right())continue;
         auto text = timelineMarkerLabel(mark);
         if(text.empty())continue;
         const bool inherited = roll && mark.patternId.empty();
@@ -160,6 +161,7 @@ std::string drawTimelineMarkers(gui::Gui &g,gui::Rect ruler,std::span<const Mark
         badge.rect = {badge.anchor + 2 + sameBeatOffset, ruler.bottom() - 18, width, 16};
         sameBeatOffset += width - 10;
     }
+    std::erase_if(badges,[&](const Badge &badge){return badge.rect.right()<=ruler.x;});
     std::ranges::stable_sort(badges, {}, [](const Badge &badge) {return badge.rect.x;});
     Badge *furthest = nullptr;
     for(auto &badge : badges) {

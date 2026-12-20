@@ -362,6 +362,7 @@ void AppShell::finishPluginAutomationTake(bool keep){
         if(next==document_){if(pluginLoopPreview_){pluginLoopFinalizing_=true;pluginLoopPreview_->restore(pluginLoopBaseline_);}status_="Automation take empty; project unchanged";return;}
         const auto before=document_;
         document_=std::move(next);history_.commit(before,document_);editCommitted_=true;
+        historyFollowLatest_=true;
         refreshSaveState();
         if(pluginLoopPreview_){pluginLoopFinalizing_=true;pluginLoopPreview_->request(std::make_shared<const Document>(document_));}else preparedDocument_.reset();
         recoveryWriter_.submit(document_,storageDirectory(StorageLocation::Recovery) / "recovery.cwv");

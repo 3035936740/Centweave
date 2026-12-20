@@ -922,6 +922,7 @@ class AppShell {
     bool rollSlideMode_ = false;
     bool rollPitchLinkMode_ = false;
     bool rollPitchLinkLabelArrows_ = false;
+    bool classicPitchLinks_ = false;
     bool rollDegreeNumbers_ = false;
     LinkSnapCache linkSnap_=buildLinkSnap({});
     LinkSnapSettings linkDraft_;
@@ -1133,7 +1134,7 @@ class AppShell {
     double exportSilenceDb_ = -100, exportSilenceSeconds_ = .5;
     bool exportSettingsOpen_ = false;
     bool pluginStateUnsaved_ = false;
-    std::optional<Document> savedDocument_;
+    std::shared_ptr<const Document> savedDocument_;
     bool documentUnsaved_ = true;
     bool hasUnsavedChanges() const {return documentUnsaved_ || pluginStateUnsaved_;}
     void refreshSaveState() {documentUnsaved_ = !savedDocument_ || !(document_ == *savedDocument_);}
@@ -1265,6 +1266,7 @@ class AppShell {
     bool rollPitchCache_=true; // Benchmark can disable for same-build comparison.
     bool flatNames_ = false;
     void restoreHistory(bool redo, std::size_t steps=1);
+    void finishHistoryRestore(const Document &before,bool redo);
     enum class StopReason { Normal, PlaybackTransition, PluginRestart };
     void stop(std::uint64_t *stoppedFrame=nullptr, StopReason reason=StopReason::Normal,
               std::vector<ProgramRestartEdits> *restartEdits=nullptr, bool keepPreparedMidi=false);
@@ -1286,6 +1288,7 @@ class AppShell {
     void restoreRollPitch(RollPitchRange range,Pattern &,const Note &target,const PitchLink &link);
     std::string rollRevealPitch_;
     bool editRollPitchLinks(RollPitchRange range,Pattern &,std::string_view channel,gui::Rect grid,
+                            std::size_t noteLayer,
                             std::span<const std::size_t> visible,
                             const std::function<gui::Vec2(const Note &,bool tail)> &point,
                             const std::function<std::pair<Note,float>(gui::Vec2)> &draftAt,
@@ -1300,6 +1303,7 @@ class AppShell {
     void seekRollPlayback(double localBeat, double songBeat);
     void rollNavigationShortcuts(float gridWidth);
     void rollSelectionShortcuts(double pointerBeat, double cursorBeat);
+    void selectRollNotesByColor();
     bool rollEditorActive() const;
     bool &rollPitchSnap();
     static gui::Rgba noteColor(unsigned index, const gui::Theme &theme);
@@ -1658,6 +1662,7 @@ class AppShell {
     enum class BrowserTab {Files,History,Favorites};
     BrowserTab browserTab_=BrowserTab::Files;
     std::array<float,3> browserScroll_{};
+    bool historyFollowLatest_=true;
     std::vector<AssetEntry> browserEntries_,browserFavorites_;
     std::vector<BrowserTag> browserTags_;
     std::optional<AssetEntry> browserContext_,browserRecycle_;

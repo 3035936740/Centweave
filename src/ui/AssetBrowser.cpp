@@ -867,21 +867,20 @@ void AppShell::drawEditHistory(gui::Rect area) {
     const auto list=area.cutTop(28);
     g().inset(list);
     const auto actions=history_.actions();
-    if(actions.empty()){
-        g().label(list,L(editHistoryLimit_?"No edits yet":"Edit history is off"),theme.textDim,theme.smallFont,gui::Align::Center);
-        return;
-    }
     constexpr float rowHeight=24;
     const auto view=list.shrink(1);
-    const float contentHeight=float(actions.size())*rowHeight+4;
+    const float contentHeight=float(actions.size()+1)*rowHeight+4;
     auto &scroll=browserScroll_[std::size_t(BrowserTab::History)];
+    if(historyFollowLatest_){
+        scroll=std::max(0.f,contentHeight-view.h);
+        historyFollowLatest_=false;
+    }
     const auto origin=g().beginScroll("edit-history",view,contentHeight,scroll);
-    const auto skip=std::min(actions.size(),std::size_t(std::max(0.f,view.y-origin.y-2)/rowHeight));
+    const auto skip=std::size_t(std::max(0.f,view.y-origin.y-2-rowHeight)/rowHeight);
     std::ptrdiff_t jump=0;
-    for(std::size_t i=skip;i<actions.size();++i){
-        const Rect row{view.x,origin.y+2+float(i)*rowHeight,view.w-(contentHeight>view.h?10.f:0.f),rowHeight};
+    for(std::size_t index=skip;index<actions.size();++index){
+        const Rect row{view.x,origin.y+2+float(index+1)*rowHeight,view.w-(contentHeight>view.h?10.f:0.f),rowHeight};
         if(row.y>=view.bottom())break;
-        const auto index=actions.size()-1-i;
         const bool applied=history_.actionApplied(index);
         const bool latest=applied && (index+1==actions.size() || !history_.actionApplied(index+1));
         const auto steps=history_.stepsToAction(index);
@@ -896,8 +895,23 @@ void AppShell::drawEditHistory(gui::Rect area) {
         g().label(row.cutLeft(24).cutRight(4),label,latest?theme.textBright:applied?theme.text:theme.textDim,theme.smallFont);
         if(g().hoverable(row))g().hint(!steps?L("This state is outside the undo range."):latest?label:L("Return to this edit"));
     }
+    const Rect reset{view.x,origin.y+2,view.w-(contentHeight>view.h?10.f:0.f),rowHeight};
+    const auto atReset=history_.atReset();
+    const auto jumpToReset=g().behavior(g().id("edit-history-reset"),reset,!busy && !atReset);
+    if(atReset){
+        g().dl().fill(reset,theme.selection);
+        g().dl().fill({reset.x,reset.y,2,reset.h},theme.accent);
+    }else if(jumpToReset.hovered)g().dl().fill(reset,theme.hover);
+    g().icon({reset.x+5,reset.y+5,14,14},Icon::Home,atReset?theme.accent:theme.textDim);
+    g().label(reset.cutLeft(24).cutRight(4),L("Last reset"),atReset?theme.textBright:theme.text,theme.smallFont);
+    if(g().hoverable(reset))g().hint(L("Return to the state when this project was opened or created"));
+    if(!editHistoryLimit_)g().label(view.cutTop(rowHeight+4),L("Edit history is off"),theme.textDim,theme.smallFont,gui::Align::Center);
     g().endScroll();
-    if(jump){
+    if(jumpToReset.clicked){
+        const auto before=document_;
+        if(history_.returnToReset(document_))finishHistoryRestore(before,false);
+        g().requestRedraw();
+    }else if(jump){
         restoreHistory(jump>0,std::size_t(jump>0?jump:-jump));
         g().requestRedraw();
     }
@@ -916,7 +930,10 @@ void AppShell::browser(gui::Rect area) {
     const auto tab=[&](BrowserTab mode,const char *key,const char *label){
         const auto cell=tabs.next(tabWidth);
         const auto press=g().behavior(g().id(key),cell);
-        if(press.clicked)browserTab_=mode;
+        if(press.clicked){
+            browserTab_=mode;
+            if(mode==BrowserTab::History)historyFollowLatest_=true;
+        }
         const bool active=browserTab_==mode;
         if(active || press.hovered)g().dl().roundFill(cell,2,active?t.selection:t.hover);
         if(active)g().dl().hline(cell.x+3,cell.right()-3,cell.bottom()-1,t.accent);

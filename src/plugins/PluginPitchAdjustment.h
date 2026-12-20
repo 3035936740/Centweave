@@ -14,6 +14,13 @@ class IInstrument;
 // Measured on an isolated copy of one patch. Scale the offset at the plugin
 // boundary, never a project frequency, the MIDI key or a saved MIDI file.
 struct PluginPitchAdjustment {
+    // Keep ordinary trimming narrow. The optional, separately verified
+    // treble stretch table never changes which key starts a voice.
+    static constexpr unsigned firstTrebleKey=84,lastTrebleKey=108;
+    static constexpr double normalLimit=8,trebleLimit=48;
+    static constexpr double keyLimit(unsigned key) noexcept {
+        return key>=firstTrebleKey && key<=lastTrebleKey ? trebleLimit : normalLimit;
+    }
     double up=1,down=1;
     bool mappedVst3=false,clapMidi2=false;
     // Keep the pre-test route so clearing a correction also undoes a
@@ -35,7 +42,8 @@ struct PluginPitchAdjustment {
     bool reverseBendOrder=false,preferNoteTuning=false;
     bool operator==(const PluginPitchAdjustment &) const = default;
     bool valid() const noexcept {
-        if(!std::ranges::all_of(keyCents,[](double c){return std::abs(c)<=8;}))return false;
+        for(unsigned key=0;key<keyCents.size();++key)
+            if(!(std::abs(keyCents[key])<=keyLimit(key)))return false;
         const auto validGain=[](double gain) {return gain>=1./96 && gain<=96;};
         if (originalMpe && (!originalMpe->valid() || mappedVst3))return false;
         if (!(centreLossCents>=0 && centreLossCents<=2))return false;
