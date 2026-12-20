@@ -922,7 +922,8 @@ class AppShell {
     bool rollSlideMode_ = false;
     bool rollPitchLinkMode_ = false;
     bool rollPitchLinkLabelArrows_ = false;
-    bool classicPitchLinks_ = false;
+    enum class LinkView { Classic, Adaptive, Elbows };
+    LinkView linkView_ = LinkView::Adaptive;
     bool rollDegreeNumbers_ = false;
     LinkSnapCache linkSnap_=buildLinkSnap({});
     LinkSnapSettings linkDraft_;
@@ -1018,6 +1019,7 @@ class AppShell {
         std::string previousWarning;
         std::optional<LinkMarkerGrid> marker;
         bool linked=false;
+        bool targetTail=false;
     } rollPitchLinkGesture_;
     struct PitchLinkEditor {
         std::string source, target, value, error, arrowColor, initialValue;
@@ -1409,7 +1411,6 @@ class AppShell {
     float playlistPickerScroll_ = 0;
     double playlistAutomationDragOffset_ = 0;
     std::optional<std::string> playlistAutomationSelection_;
-    bool autoPlaceNewPatterns_ = true;
     Clip makeArrangementPatternClip(const Pattern &pattern, int row, double beat) const;
     void tempoPanel();
     struct TempoEstimate { double bpm = 0, score = 0; };

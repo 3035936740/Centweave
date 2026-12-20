@@ -805,10 +805,37 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     const auto normalInk=gui::mix(theme.textBright,theme.accent,.32f);
     const auto &savedEditor=rollPitchLinkEditor_;
     const bool editorOpen=gui.isPopupOpen("pitch-link-editor");
+    const auto *pending=findNote(gesture.source);
+    // Shift locks the draft to horizontal movement, even over another grip.
+    const bool horizontalOnly=pending && (gui.shift() || (left && (gui.leftPressMods() & gui::ModShift)));
+    const auto *destination=pick && !horizontalOnly?(portNote?portNote:hit):nullptr;
+    const bool endLocked=gui.ctrl() || (left && (gui.leftPressMods() & gui::ModCtrl));
+    if(!endLocked && pending && destination && destination!=pending){
+        const float middle=(point(*destination,false).x+point(*destination,true).x)*.5f;
+        gesture.targetTail=portNote==destination?portTail:probe.x>middle;
+    }
+    const Note *moveTarget=nullptr;
+    const PitchLink *moving=nullptr;
+    PitchLinkEndpoints moved{};
+    if(pending && destination && destination!=pending){
+        const auto check=[&](const Note *from,const Note *to,PitchLinkEndpoints ends){
+            const auto it=std::ranges::find(to->pitchLinks,from->id,&PitchLink::source);
+            if(it==to->pitchLinks.end())return false;
+            if(it->endpoints!=ends){
+                moving=&*it;
+                moveTarget=to;
+                moved=ends;
+            }
+            return true;
+        };
+        if(!check(pending,destination,{gesture.tail,gesture.targetTail}) && portNote)
+            check(destination,pending,{gesture.targetTail,gesture.tail});
+    }
     // Use musical positions, including just beyond the viewport, so scrolling
     // doesn't change the route of a connection already on screen.
     std::vector<double> destinations;
-    if(!classicPitchLinks_)for(const auto &n:notes)if(n.channelId==channel)
+    const bool classicPitchLinks_=linkView_==LinkView::Classic;
+    if(linkView_==LinkView::Adaptive)for(const auto &n:notes)if(n.channelId==channel)
         for(const auto &link:n.pitchLinks)
             destinations.push_back(n.start.value()+(link.endpoints.targetTail?n.duration.value():0.));
     if(!std::ranges::is_sorted(destinations))std::ranges::sort(destinations);
@@ -821,7 +848,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         }
         const auto beat=firstBeat_+(b.x-grid.x)/beatWidth_;
         const auto first=std::ranges::lower_bound(destinations,beat-100.01/beatWidth_);
-        const bool dense=destinations.end()-first>=5 && first[4]<=beat+100.01/beatWidth_;
+        const bool forced=linkView_==LinkView::Elbows;
+        const bool dense=forced || (destinations.end()-first>=5 && first[4]<=beat+100.01/beatWidth_);
         if(std::hypot(b.x-a.x,b.y-a.y)<8.f){
             const gui::Vec2 tip{a.x+14,a.y-16};
             return Route{tip,tip,false};
@@ -829,6 +857,10 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         // A level link has no elbow. Keep its full span for labels and hit testing.
         if(!dense || a.y==b.y)return Route{a,a,dense};
         float x=a.x+std::clamp((b.x-a.x)*.25f,-10.f,10.f);
+        if(forced){
+            if(std::abs(b.x-a.x)<16.f)x=b.x;
+            return Route{{x,a.y},{x,b.y},true};
+        }
         // An elbow inside a note would split its name or hide the arrow.
         // Prefer a direct diagonal when the two grips leave no clear lane.
         if(from && to){
@@ -883,7 +915,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         for(const auto &link:note.pitchLinks) {
             const auto *source=findNote(link.source);
             if(!source)continue;
-            const auto a=grip(*source,link.endpoints.sourceTail),b=grip(note,link.endpoints.targetTail);
+            const auto ends=&link==moving?moved:link.endpoints;
+            const auto a=grip(*source,ends.sourceTail),b=grip(note,ends.targetTail);
             if(std::max(a.x,b.x)<layout.x || std::min(a.x,b.x)>layout.right() ||
                std::max(a.y,b.y)<grid.y-18.f || std::min(a.y,b.y)>grid.bottom()+18.f)continue;
             const auto path=linkRoute(a,b,source,&note);
@@ -939,7 +972,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             const bool selected=marked || selected_==note.id || selected_==source->id;
             const auto rgb=editing?appearanceColor(savedEditor.arrowColor):link.arrowColor;
             const auto color=editing && !savedEditor.error.empty()?theme.red:
-                rgb?gui::Rgba{0xff000000u|*rgb}:hover || editing?theme.accent:normalInk;
+                rgb?gui::Rgba{0xff000000u|*rgb}:hover || editing || &link==moving?theme.accent:normalInk;
             const auto ink=gui::withAlpha(color,hover || editing || selected?1.f:manualLinkMode()?.84f:.58f);
             if(marked)connection(a,b,theme.textBright,4.f,&path);
             connection(a,b,ink,hover || editing?2.5f:1.5f,&path);
@@ -989,7 +1022,6 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         gui.hint(L("Ctrl+drag to select links. Ctrl+click to toggle a link. Delete unlinks without deleting notes."));
         if(clickLink)rollLinks_.click(edgeHit->source,edgeTarget->id);
     }
-    const auto *pending=findNote(gesture.source);
     const auto &options=linkSnap_.settings;
     const bool dynamicLinks=options.offerComma && !options.off;
     const bool offerPaths=dynamicLinks && !gui.alt();
@@ -1006,10 +1038,6 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         if(!note)return {};
         return std::size_t(note-notes.data());
     };
-    // A locked draft follows time only. Passing over an unrelated grip must
-    // not redirect the drop or edit an existing note at the pointer's Y.
-    const bool horizontalOnly=pending && (gui.shift() || (left && (gui.leftPressMods() & gui::ModShift)));
-    const auto *destination=pick && !horizontalOnly?(portNote?portNote:hit):nullptr;
     std::optional<std::pair<Note,float>> cursorCell;
     bool snappedToCandidate=false;
     std::string snapWarning;
@@ -1049,7 +1077,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     const LinkCompensations *alternatives=nullptr;
     double desiredHz=0;
     const bool heldAtSource=gesture.press && gui.down(0) && destination==pending;
-    if(pending && (pick || followPointer) && (destination!=pending || heldAtSource)) {
+    if(!moving && pending && (pick || followPointer) && (destination!=pending || heldAtSource)) {
         const gui::Vec2 at{std::clamp(probe.x,grid.x,grid.right()),std::clamp(probe.y,grid.y,grid.bottom())};
         cursorCell=draftAt(at);
         auto &cursorNote=cursorCell->first;
@@ -1086,18 +1114,27 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         const bool outside=!range.contains(suggestedHz);
         // Pin only the preview. The exact interval remains the input to the editor and commit.
         cursorNote.pitch.value=std::clamp(suggestedHz,range.low,range.high);
-        const auto end=destination?grip(*destination,heldAtSource?gesture.tail:portTail):grip(cursorNote);
+        if(!destination && !endLocked){
+            // The draft starts at the snapped pointer, so the pointer itself
+            // cannot cross its midpoint. Compare the actual musical endpoints,
+            // not their inset grip pixels, including exact half overlap.
+            const double sourceBeat=pending->start.value()+(gesture.tail?pending->duration.value():0.);
+            const double middle=cursorNote.start.value()+cursorNote.duration.value()*.5;
+            gesture.targetTail=sourceBeat>=middle;
+        }
+        const auto end=grip(destination?*destination:cursorNote,heldAtSource?gesture.tail:gesture.targetTail);
         connection(grip(*pending,gesture.tail),end,gui::withAlpha(outside?theme.red:theme.accent,.83f),1.5f);
         const auto cell=point(cursorNote,false);
         const float y=destination?end.y:cell.y;
         const float half=std::clamp(grid.h/std::max(1.f,highMidi_-lowMidi_)*.47f,4.f,10.f);
-        const gui::Rect tile{cell.x,y-half,std::max(5.f,cursorCell->second),half*2.f};
+        const gui::Rect tile{destination?end.x:cell.x,y-half,cursorCell->second,half*2.f};
         const auto gray=theme.dark?gui::rgba(196,196,196):gui::rgba(91,91,91);
         if(horizontalOnly)drawDraftOutline(draw,tile,grid,theme.accent);
-        else if(grid.overlaps(tile)) {
+        else if(!destination && grid.overlaps(tile)) {
             draw.fill(tile,gui::withAlpha(gray,.24f));
             draw.stroke(tile,gui::withAlpha(gray,.72f));
         }
+        if(!destination)draw.circle(end,2.6f,outside?theme.red:theme.accent);
         // A snapped beat or pitch may already be beyond the last visible
         // cell. Pin the readout, leaving the actual target coordinates intact.
         const auto label=pitchLinkLabel(*suggestion,rollPitchLinkLabelArrows_);
@@ -1258,7 +1295,9 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             throw;
         }
         auto &links=std::ranges::find(pattern.notes,targetId,&Note::id)->pitchLinks;
-        std::ranges::find(links,sourceId,&PitchLink::source)->arrowColor=color;
+        auto &saved=*std::ranges::find(links,sourceId,&PitchLink::source);
+        saved.arrowColor=color;
+        if(!interval)saved.endpoints=endpoints;
         if(draft)syncRollArrangement(before);
         if(interval) {
             if(!compensated)rememberLink(*interval);
@@ -1334,9 +1373,14 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         consumed=true;
     }
     if(!consumed && pending && ((pick && (left || right)) || dropped)) {
+        if(pick && !right && moving){
+            commitLink(moving->source,moveTarget->id,nullptr,moved,nullptr,moving->arrowColor);
+            gui.requestRedraw();
+            return true;
+        }
         if(pick && !right && suggestion && (destination || notes.size()<100000)){
             const auto &target=destination?*destination:cursorCell->first;
-            const PitchLinkEndpoints endpoints{gesture.tail,destination && portTail};
+            const PitchLinkEndpoints endpoints{gesture.tail,gesture.targetTail};
             const auto *existing=destination?existingEdge(target,pending->id):nullptr;
             if(!snapWarning.empty())status_=snapWarning;
             // Pending work never delays a normal drop or opens a speculative
@@ -1376,7 +1420,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     const float popupWidth=std::min(dynamicLinks && !savedEditor.bypass?458.f:347.f,gui.screen().w-8.f);
     if(!gui.beginPopup("pitch-link-editor",{},popupWidth,0,gui::Side::Floating)) {
         rollPitchLinkEditor_.draft.reset();
-        return consumed || gesture.dragging;
+        // While linking, Ctrl owns the endpoint lock, not the roll's selection cursor.
+        return consumed || gesture.dragging || (pending && endLocked);
     }
     auto &editor=rollPitchLinkEditor_;
     const auto *source=findNote(editor.source);
@@ -1560,7 +1605,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         const gui::Rect box{a.x,a.y-half,std::max(3.f,b.x-a.x-1.f),half*2};
         const auto ink=outside || !editor.error.empty()?theme.red:rgb?gui::Rgba{0xff000000u|*rgb}:theme.accent;
         draw.pushClip(grid);
-        connection(grip(*source,editor.endpoints.sourceTail),grip(preview),gui::withAlpha(ink,.8f),1.5f);
+        connection(grip(*source,editor.endpoints.sourceTail),grip(preview,editor.endpoints.targetTail),gui::withAlpha(ink,.8f),1.5f);
         if(grid.overlaps(box))drawDraftOutline(draw,box,grid,ink);
         draw.popClip();
     }

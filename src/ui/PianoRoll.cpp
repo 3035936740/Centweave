@@ -278,16 +278,13 @@ void AppShell::syncRollArrangement(const Document &before) {
            clip.sourceOffset == Beat{} && !clip.repeat && clip.length.value() + 1e-6 >= oldTail && clip.length.value() < updatedTail)
             clip.length = Beat::fromDouble(updatedTail);
     }
-    if (placed || (!autoPlaceNewPatterns_ && !pattern.arrangementOnly) || pattern.notes.size() <= old->notes.size()) return;
+    // Reusable patterns enter the playlist only through explicit placement.
+    if (placed || !pattern.arrangementOnly || pattern.notes.size() <= old->notes.size()) return;
     auto clip = makeArrangementPatternClip(pattern, firstFreeArrangementRow(document_), 0);
-    if(pattern.arrangementOnly || std::ranges::any_of(document_.clips, [&](const Clip &part) {
-        return part.patternId == pattern.id && !part.channelId.empty();
-    })) {
-        clip.channelId = channel.id;
-        clip.channelScoped = true;
-        const auto meter = meterAt(document_, 0);
-        clip.length = Beat::fromDouble(std::max(end, meter.numerator * 4. / meter.denominator));
-    }
+    clip.channelId = channel.id;
+    clip.channelScoped = true;
+    const auto meter = meterAt(document_, 0);
+    clip.length = Beat::fromDouble(std::max(end, meter.numerator * 4. / meter.denominator));
     clipSelection_ = clip.id;
     document_.clips.push_back(std::move(clip));
 }
@@ -919,9 +916,9 @@ void AppShell::roll() {
         g().menuLabel(L("View"));
         noteLabelMenuItems();
         if(g().beginMenu(L("Pitch link view"))) {
-            for(bool classic:{true,false}){
-                if(g().menuItem(classic?L("Classic arrows"):L("Adaptive connectors"),{},classicPitchLinks_==classic)){
-                    classicPitchLinks_=classic;
+            for(auto view:{LinkView::Classic,LinkView::Adaptive,LinkView::Elbows}){
+                if(g().menuItem(view==LinkView::Classic?L("Classic arrows"):view==LinkView::Elbows?L("Force elbows"):L("Adaptive connectors"),{},linkView_==view)){
+                    linkView_=view;
                     savePreferences();
                     g().requestRedraw();
                 }
@@ -2263,7 +2260,7 @@ void AppShell::rollEditor(Rect area) {
     if(!rollLinks_.pattern.empty() && (!linkMode || rollLinks_.pattern!=pattern.id ||
        rollLinks_.channel!=channelId || rollLinks_.slides!=rollSlideMode_ ||
        (!selecting_ && (!noteSelection_.empty() || !selected_.empty()))))rollLinks_={};
-    if(press.pressed && !erasing_ && ((rollTool_ == RollTool::Select && !rightShiftAtPress) || !tool)) {
+    if(!linking && press.pressed && !erasing_ && ((rollTool_ == RollTool::Select && !rightShiftAtPress) || !tool)) {
         selecting_ = true;
         selectX_ = g().leftPressPosition().x;
         selectY_ = g().leftPressPosition().y;
@@ -3522,10 +3519,10 @@ void AppShell::rollEditor(Rect area) {
         const double hz=std::clamp(frequencyAt(at.y,axisAt(start)),lowestPitch,highestPitch);
         Note note{.start=Beat::fromDouble(start),.duration=Beat::fromDouble(duration),
                   .pitch={PitchBinding::AbsoluteHz,hz,{}},.velocity=lastNoteVelocity_,.channelId=channelId,.noteColor=rollNoteColor_};
-        const float cellWidth=float(timeGridStep(meterAt(meterMarks,start))*beatWidth_);
-        return std::pair{std::move(note),cellWidth};
+        const float draftWidth=std::max(3.f,xOf(start+note.duration.value())-xOf(start)-1.f);
+        return std::pair{std::move(note),draftWidth};
     },snapMarkers,hit>=0?&notes[std::size_t(hit)]:nullptr,
-      press.pressed && !(g().leftPressMods() & gui::ModCtrl) && (linking || !(g().leftPressMods() & gui::ModShift)),plainRight,
+      press.pressed && (linking || !(g().leftPressMods() & (gui::ModCtrl|gui::ModShift))),plainRight,
       (tool || linking) && !pattern.audioClip && !rollPlacement_ && !dragging_ && !selecting_ && !erasing_ && !slicing &&
       (rollTool_==RollTool::Draw || rollTool_==RollTool::Paint),followLink,pitchLinkHandleHovered,
       linkBox,clickLink);

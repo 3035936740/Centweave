@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/PitchLinks.h"
 #include "core/PatternClone.h"
+#include "core/PatternEdit.h"
 #include "core/FrameworkNotation.h"
 #include "extensions/WorkspaceExtensions.h"
 // Headless interface screenshots: drives AppShell through the software
@@ -2689,6 +2690,35 @@ struct UiTests {
         }
         std::cout<<"PASS Shift locks exact and free link previews across horizontal movement\n";
         const auto firstBody=noteBody(notes[0]);
+        {
+            const auto previousLength=app.lastNoteLength_;
+            const auto previousSnap=app.document_.timeSnap;
+            app.document_.timeSnap=false;
+            app.lastNoteLength_=1.;
+            app.linkSnap_=buildLinkSnap({.prompt=true});
+            const auto atDraft=[&](float offset){
+                return gui::Vec2{firstBody.x+offset*app.beatWidth_,firstBody.cy()-70};
+            };
+            click({firstBody.right()-5,firstBody.cy()});
+            pointer(atDraft(.75f),false,0,0);
+            require(!app.rollPitchLinkGesture_.targetTail,"Draft beyond halfway must attach at the left");
+            pointer(atDraft(.5f),false,0,0);
+            require(app.rollPitchLinkGesture_.targetTail,"Half-overlapping draft did not attach at the right");
+            gui::Input hold;
+            hold.mods=gui::ModCtrl;
+            hold.mouse=atDraft(.75f);
+            frame(hold);
+            require(app.rollPitchLinkGesture_.targetTail && !app.selecting_,"Ctrl did not hold the draft tail");
+            hold.buttons[0]=true;hold.presses[0]=1;frame(hold);
+            pointer(hold.mouse,false,0,1);frame();
+            require(gui.popupOpen() && app.rollPitchLinkEditor_.draft && app.rollPitchLinkEditor_.endpoints.targetTail &&
+                    !app.selecting_,"Ctrl drop entered selection or lost the draft endpoint");
+            click(textAt(localized("Cancel",language)));
+            app.lastNoteLength_=previousLength;
+            app.document_.timeSnap=previousSnap;
+            app.linkSnap_=buildLinkSnap({});
+            frame();
+        }
         click({firstBody.x+5.f,firstBody.cy()});
         const Note guide{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,416.,{}}};
         const Note nearGuide{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,417.,{}}};
@@ -2700,7 +2730,7 @@ struct UiTests {
         for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
             if(cmd.type==gui::DrawCmd::Fill && cmd.c0==gui::withAlpha(gray,.24f) &&
                std::abs(cmd.rect.x-guideAt.x)<.1f && std::abs(cmd.rect.cy()-guideAt.y)<.1f)
-                grayCell=true;
+                grayCell=std::abs(cmd.rect.w-std::max(3.f,float(app.lastNoteLength_*app.beatWidth_)-1.f))<.1f;
         require(grayCell && notes.size()==3,"Moving the cursor must show a gray cell at the snapped pitch");
         gui::Surface surface;
         surface.resize(1440,900);
@@ -2710,6 +2740,16 @@ struct UiTests {
         const Note below{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,205.,{}}};
         pointer(position(below,2),false,0,0);
         textAt("↓ 5/4");
+        const auto rightHalf=position(notes[1],float(notes[1].duration.value()*app.beatWidth_*.72));
+        pointer(rightHalf,false,0,0);
+        require(app.rollPitchLinkGesture_.targetTail,"Right half did not select the tail");
+        gui::Input lockedEnd;
+        lockedEnd.mods=gui::ModCtrl;
+        lockedEnd.mouse=position(notes[1],25);
+        frame(lockedEnd);
+        require(app.rollPitchLinkGesture_.targetTail,"Ctrl did not hold the current endpoint");
+        pointer(lockedEnd.mouse,false,0,0);
+        require(!app.rollPitchLinkGesture_.targetTail,"Releasing Ctrl did not restore endpoint tracking");
         click(position(notes[1],25));
         require(!gui.popupOpen() && notes[1].pitchLinks.size()==1 && notes[1].pitch.hz(440.)==384.,
                 "Default link should apply directly");
@@ -2819,13 +2859,13 @@ struct UiTests {
             const float toolbarCenter=area.w+editorNavigationSize<930.f?48.f:16.f;
             click({area.right()+editorNavigationSize-18.f,area.y-editorNavigationSize-toolbarCenter});
         };
-        const auto chooseLinkView=[&](bool classic){
+        const auto chooseLinkView=[&](AppShell::LinkView view){
             openRollView();
             pointer(textAt(localized("Pitch link view",language)),false,0,0);
             frame();
-            click(textAt(localized(classic?"Classic arrows":"Adaptive connectors",language)));
-            require(app.classicPitchLinks_==classic &&
-                    std::make_unique<AppShell>(base,output/"user-data",false)->classicPitchLinks_==classic,
+            click(textAt(localized(view==AppShell::LinkView::Classic?"Classic arrows":view==AppShell::LinkView::Elbows?"Force elbows":"Adaptive connectors",language)));
+            require(app.linkView_==view &&
+                    std::make_unique<AppShell>(base,output/"user-data",false)->linkView_==view,
                     "Pitch link view menu selection did not persist");
         };
         const auto toggleLinkArrows=[&] {
@@ -2855,6 +2895,9 @@ struct UiTests {
         const auto sourceTail=tailPosition(notes[1]);
         const auto targetTail=tailPosition(notes[2]);
         pointer(sourceTail,false,0,0);pointer(sourceTail,true,1,0);pointer(targetTail,true,0,0);
+        for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+            require(cmd.type!=gui::DrawCmd::Fill || cmd.c0!=gui::withAlpha(gray,.24f),
+                    "Existing target showed a new note preview");
         pointer(targetTail,false,0,1);pointer(targetTail,false,0,0);
         require(gui.popupOpen() && !app.rollPitchLinkEditor_.draft,"Dragging to an existing tail must reuse the note");
         click(textAt("16/13"));key(gui::Key::A,gui::ModCtrl);
@@ -2863,6 +2906,18 @@ struct UiTests {
         require(notes[1].pitchLinkAnchor && notes[2].pitch.hz(440.)==480.,"Creating a chain did not select its anchor");
         require(notes[2].pitchLinks.front().endpoints==PitchLinkEndpoints{true,true},"Tail-to-tail link lost its endpoints");
         const auto linked=notes;
+        const auto moveGrip=[&](gui::Vec2 to){
+            const auto from=tailPosition(notes[1]);
+            pointer(from,false,0,0);pointer(from,true,1,0);pointer(to,true,0,0);
+            pointer(to,false,0,1);frame();
+            require(!gui.popupOpen(),"Endpoint move opened the interval editor");
+        };
+        moveGrip(position(notes[2],9));
+        auto movedNotes=linked;
+        movedNotes[2].pitchLinks.front().endpoints.targetTail=false;
+        require(notes==movedNotes,"Endpoint move changed more than the target grip");
+        moveGrip(tailPosition(notes[2]));
+        require(notes==linked,"Moving the endpoint back lost link data");
         click(position(notes[0],5));click(position(notes[2],25));
         click(textAt(localized("Apply",language)));
         require(gui.popupOpen() && notes==linked,"A conflicting link changed the graph");
@@ -3184,7 +3239,7 @@ struct UiTests {
                     "Picking a dense link did not identify its ratio");
             key(gui::Key::Escape);
             const auto beforeView=app.document_;
-            chooseLinkView(true);
+            chooseLinkView(AppShell::LinkView::Classic);
             frame();
             renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
             gui::writePng(surface,output/"classic-pitch-links.png");
@@ -3192,7 +3247,11 @@ struct UiTests {
             require(app.rollPitchLinkEditor_.source=="pair30" && app.rollPitchLinkEditor_.target=="pair31",
                     "Classic view must pick the original diagonal");
             key(gui::Key::Escape);
-            chooseLinkView(false);
+            chooseLinkView(AppShell::LinkView::Elbows);
+            frame();
+            renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(surface,output/"forced-elbows.png");
+            chooseLinkView(AppShell::LinkView::Adaptive);
             require(app.document_==beforeView,"Changing pitch link views modified the project");
             // Unequal widths, dense neighbourhood: use the visible gap, not
             // the midpoint of two inset grips or a phantom elbow.
@@ -20009,6 +20068,43 @@ struct UiTests {
             app.stop();return 0;
         }
         if(test == "playlist") {
+            {
+                auto editor=std::make_unique<AppShell>(base,output/"pattern-placement",false);
+                auto next=editor->document_;
+                const auto clips=next.clips;
+                require(clips.size()==1 && clips.front().patternId==next.patterns.front().id,
+                        "New project must start with Pattern 1 in the arrangement");
+                const auto id=newId();
+                next.patterns.emplace_back().id=id;
+                next.patterns.back().name="Unplaced phrase";
+                editor->commitPatternList(std::move(next),id);
+                auto &project=editor->document_;
+                auto &part=project.patterns.at(editor->patternIndex_);
+                require(part.id==id && project.clips==clips,"Creating a pattern placed it in the arrangement");
+                for(int i=0;i<3;++i){
+                    const auto prior=project;
+                    part.notes.push_back(Note{.id=newId(),.start=Beat(i),.channelId=project.channels.front().id});
+                    editor->syncRollArrangement(prior);
+                    require(project.clips==clips,"Adding pattern notes created an arrangement clip");
+                }
+                auto reduced=project;
+                const auto firstId=reduced.patterns.front().id;
+                require(removePattern(reduced,firstId),"Failed to remove Pattern 1");
+                editor->commitPatternList(std::move(reduced));
+                require(project.patterns.size()==1 && project.patterns.front().id==id && project.clips.empty(),
+                        "Deleting Pattern 1 inserted the surviving Pattern 2");
+                auto cleared=project;
+                require(removePattern(cleared,id),"Failed to remove the last pattern");
+                editor->commitPatternList(std::move(cleared));
+                require(project.patterns.size()==1 && project.patterns.front().id!=id &&
+                        project.clips.size()==1 && project.clips.front().patternId==project.patterns.front().id,
+                        "Missing default clip for the new replacement pattern");
+                project.clips.clear();
+                const auto unplaced=project;
+                project.patterns.front().notes.push_back(Note{.id=newId(),.start=Beat(4),.channelId=project.channels.front().id});
+                editor->syncRollArrangement(unplaced);
+                require(project.clips.empty(),"Editing the sole pattern restored a manually removed clip");
+            }
             app.showPlaylist();gui.bringToFront("playlist");frame();frame();
             app.snapDivision_=16;
             app.playbackScroll_=AppShell::PlaybackScroll::Off;

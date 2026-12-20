@@ -212,8 +212,6 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
         else if(preference=="keep-note-positions=on")keepNotePositionsOnReferenceEdit_=true;
         else if(preference=="cross-track-notes=on")rollCrossTrackNotes_=true;
         else if(preference=="cross-track-notes=off")rollCrossTrackNotes_=false;
-        else if(preference=="auto-place-new-patterns=on")autoPlaceNewPatterns_=true;
-        else if(preference=="auto-place-new-patterns=off")autoPlaceNewPatterns_=false;
         else if(preference=="note-labels=on")showBlackNoteLabels_=showWhiteNoteLabels_=true;
         else if(preference=="note-labels=off")showBlackNoteLabels_=showWhiteNoteLabels_=false;
         else if(preference=="black-note-labels=on")showBlackNoteLabels_=true;
@@ -224,8 +222,9 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
         else if(preference=="roll-degree-numbers=off")rollDegreeNumbers_=false;
         else if(preference=="pitch-link-label-arrows=on")rollPitchLinkLabelArrows_=true;
         else if(preference=="pitch-link-label-arrows=off")rollPitchLinkLabelArrows_=false;
-        else if(preference=="pitch-link-view=classic")classicPitchLinks_=true;
-        else if(preference=="pitch-link-view=adaptive")classicPitchLinks_=false;
+        else if(preference=="pitch-link-view=classic")linkView_=LinkView::Classic;
+        else if(preference=="pitch-link-view=adaptive")linkView_=LinkView::Adaptive;
+        else if(preference=="pitch-link-view=elbows")linkView_=LinkView::Elbows;
         else if(preference.starts_with("roll-notation=")) {
             const auto value = std::string_view(preference).substr(std::string_view("roll-notation=").size());
             const auto option = std::ranges::find(rollNotationOptions_, value, &RollNotationOption::preference);
@@ -242,7 +241,6 @@ AppShell::AppShell(std::filesystem::path base, std::filesystem::path user, bool 
     }
     engine_.setMidiExpressionInput(midiExpressionInput_);
     auditionEngine_.setMidiExpressionInput(midiExpressionInput_);
-    if(enableDevice && !autoPlaceNewPatterns_)document_.clips.clear();
     const auto sampleLibrary = storageDirectory(StorageLocation::Samples);
     const auto initialLibrary = sampleLibrary.empty() ? base_ / "resources/soundfonts" : sampleLibrary;
     browserDirectory_ = folder.empty() ? initialLibrary : pathFromUtf8(folder);
@@ -300,13 +298,12 @@ void AppShell::savePreferences() {
          << "white-note-labels=" << (showWhiteNoteLabels_ ? "on" : "off") << "\n"
          << "roll-degree-numbers=" << (rollDegreeNumbers_ ? "on" : "off") << "\n"
          << "pitch-link-label-arrows=" << (rollPitchLinkLabelArrows_ ? "on" : "off") << "\n"
-         << "pitch-link-view=" << (classicPitchLinks_ ? "classic" : "adaptive") << "\n"
+         << "pitch-link-view=" << (linkView_==LinkView::Classic ? "classic" : linkView_==LinkView::Elbows ? "elbows" : "adaptive") << "\n"
          << "roll-notation=" << notation->preference << "\n"
          << "show-preset-names=" << (showPresetNames_ ? "on" : "off") << "\n"
          << "playlist-picker-width=" << playlistPickerWidth_.preferred << "\n"
          << "roll-keyboard-width=" << rollKeyboardWidth_.preferred << "\n"
          << "cross-track-notes=" << (rollCrossTrackNotes_ ? "on" : "off") << "\n"
-         << "auto-place-new-patterns=" << (autoPlaceNewPatterns_ ? "on" : "off") << "\n"
          << "midi-fold-initial-bend=" << (foldMidiInitialBend_ ? "on" : "off") << "\n"
          << "midi-expression=" << (midiExpressionInput_ ? "on" : "off") << "\n"
          << "midi-input=" << midiPreferredInput_ << "\n";
@@ -1643,7 +1640,6 @@ void AppShell::completeProjectAction() {
         // Prepare replacement first: a failed read must leave the current project intact.
         auto next = action == ProjectAction::Import ? std::move(*pendingImportedProject_) : opened ? std::move(*opened) :
                     action == ProjectAction::Demo ? demoDocument() : Document{};
-        if(action == ProjectAction::New && !autoPlaceNewPatterns_)next.clips.clear();
         stop();
         engine_.releasePrepared();
         auditionEngine_.releasePrepared();

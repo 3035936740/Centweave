@@ -13,8 +13,8 @@
 #include "core/Paths.h"
 #include "core/ChannelSolo.h"
 #include "ui/ArrangementTrackColor.h"
-#include "core/ArrangementRows.h"
 #include "core/PatternEdit.h"
+#include "core/ArrangementRows.h"
 #include "core/PedalAutomation.h"
 #include "ui/AppShell.h"
 #include "ui/MuseScoreGeneral.h"
@@ -925,36 +925,30 @@ void AppShell::beginRackPatternCreate(std::string_view insertBefore) {
 }
 
 void AppShell::commitPatternList(Document next, std::string newPatternId) {
-    const bool explicitlyCreated = !newPatternId.empty();
     ensureEditablePattern(next);
-    if(!explicitlyCreated) {
+    if(newPatternId.empty()) {
         const auto &last = next.patterns.back();
-        if(!last.arrangementOnly && std::ranges::find(document_.patterns, last.id, &Pattern::id) == document_.patterns.end())
+        // Only the blank replacement created by ensureEditablePattern gets
+        // a default clip. An existing pattern keeps its original placements.
+        if(!last.arrangementOnly && std::ranges::find(document_.patterns, last.id, &Pattern::id) == document_.patterns.end()){
             newPatternId = last.id;
+            if(std::ranges::find(next.clips,last.id,&Clip::patternId)==next.clips.end())
+                next.clips.push_back(makeArrangementPatternClip(last,firstFreeArrangementRow(next),0));
+        }
     }
     const auto pattern = std::ranges::find(next.patterns, newPatternId, &Pattern::id);
-    std::optional<Clip> placement;
-    if(explicitlyCreated && pattern != next.patterns.end() && autoPlaceNewPatterns_) {
-        placement = makeArrangementPatternClip(*pattern, firstFreeArrangementRow(next), 0);
-        next.clips.push_back(*placement);
-    }
-    const bool select = pattern != next.patterns.end();
+    const auto createdIndex=std::size_t(pattern-next.patterns.begin());
     auto before = std::exchange(document_, std::move(next));
     reconcilePatternSelection(before);
-    if(select) {
+    if(createdIndex<document_.patterns.size()) {
         rackPatternId_ = std::move(newPatternId);
         playlistPatternSelection_ = {rackPatternId_};
-        patternIndex_ = activeUserPatternIndex();
+        patternIndex_ = createdIndex;
         selected_.clear();
         noteSelection_.clear();
         midiEventSelected_.clear();
         clipSelection_.clear();
         playlistClipSelection_.clear();
-        if(placement) {
-            clipSelection_ = placement->id;
-            playlistClipSelection_.insert(clipSelection_);
-            revealPlaylistPosition(placement->row, 0, placement->length.value());
-        }
     }
     changed(std::move(before));
 }

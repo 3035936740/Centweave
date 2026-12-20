@@ -259,8 +259,6 @@ void AppShell::drawGeneralSettings(Form &form) {
     if(form.checkbox(L("Show degree numbers"),rollDegreeNumbers_,false))savePreferences();
     drawLanguageSettings(form);
     form.heading(L("Arrangement"));
-    if(form.checkbox(L("Place new patterns in the arrangement"),autoPlaceNewPatterns_,true))
-        savePreferences();
     bool crossTrackNotes = rollCrossTrackNotes_;
     if(form.checkbox(L("Show notes from other arrangement tracks"),crossTrackNotes,true))
         setRollCrossTrackNotes(crossTrackNotes);

@@ -399,6 +399,7 @@ if(test=="workflow-interactions"){
         click(point(hitText(localized("Create",language),all)));
         require(app.document_.patterns.size()==2 && !app.document_.patterns.back().arrangementOnly,"New pattern did not create a reusable Pattern");
         const auto created=app.document_;
+        require(created.clips==original.clips,"Creating a pattern inserted an arrangement clip");
         historyRoundTrip(original,created);key(gui::Key::Z,gui::ModCtrl|gui::ModShift);
         app.patternIndex_=1;frame();
         openPatternOptions();click(point(hitText(localized("Rename pattern...",language),all)));
