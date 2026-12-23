@@ -4,6 +4,10 @@
 
 <h1 align="center">Centweave</h1>
 
+<p align="center">
+  <a href="https://github.com/3035936740/Centweave/actions/workflows/build.yml"><img src="https://github.com/3035936740/Centweave/actions/workflows/build.yml/badge.svg?branch=main" alt="Windows 和 Ubuntu 构建状态"></a>
+</p>
+
 <p align="center"><strong>面向微分音作曲的桌面数字音频工作站</strong></p>
 
 <p align="center">
@@ -152,33 +156,48 @@
 
 ## 构建与打包
 
-### Windows x64
+向 `main` 推送代码或提交合并请求时，[Build 工作流](.github/workflows/build.yml) 会在 Windows 和 Ubuntu 上分别编译 Release。也可以在 **Actions → Build → Run workflow** 手动运行。要在本机复现，请先克隆仓库，再按系统选择下面的步骤。
 
-需要 Visual Studio 的 **C++ 桌面开发工具**和 Windows SDK、CMake 3.26+、Ninja、Python 3.10+。
-
-```powershell
-.\build.bat
+```sh
+git clone https://github.com/3035936740/Centweave.git
+cd Centweave
 ```
 
-默认构建 Release，完成后运行 `bin\Centweave.exe`。首次构建会按锁定清单获取缺失的依赖和资源。构建缓存与日志位于 `build`，可运行文件及许可证位于 `bin`。
+首次构建需要联网下载锁定的依赖和缺失的资源，包括 MuseScore General 音源。脚本会校验下载文件和许可证，并把程序安装到 `bin`。编译成功后，还可以执行下面的 `ctest` 命令，复现 CI 的 4 项无界面测试。
+
+### Windows x64
+
+安装 Visual Studio 2022，勾选**使用 C++ 的桌面开发**（含 x64 和 x86 工具）及 Windows SDK。另需 CMake 3.26+、Ninja 和 Python 3.10+。在仓库根目录打开 PowerShell 执行以下命令。
+
+```powershell
+.\build.bat -Jobs 4
+ctest --test-dir build/windows-ninja -C Release --output-on-failure --no-tests=error -R '^(gui_roll|gui_pitch_linking|gui_timeline_zoom|gui_release-update)$'
+```
+
+运行 `bin\Centweave.exe` 启动程序。编译日志位于 `build\logs`。Windows 音频后端使用 WASAPI。
 
 ```powershell
 .\build.bat -Package Portable
 .\build.bat -Package Installer
 ```
 
-便携 ZIP 和安装程序生成到 `build/windows-ninja/packages`。生成安装程序需要 NSIS 3.03 或更新版本。Windows 音频后端使用 WASAPI。
+便携 ZIP 和安装程序生成到 `build/windows-ninja/packages`。生成安装程序需要 NSIS 3.03 或更新版本。
 
 ### Linux 和 macOS
 
-需要 C++20 编译器、CMake 3.26+、Ninja 和 Python 3.10+。Linux 需要 X11 与 GLib 开发包。macOS 需要 Xcode Command Line Tools 及 FluidSynth 所需的 GLib 开发环境。
+需要 C++20 编译器、CMake 3.26+、Ninja 和 Python 3.10+。在 Ubuntu 24.04 上可用以下命令安装 X11 和 GLib 开发包，再用 GCC 编译。
 
 ```bash
-./build.sh
-./bin/Centweave
+sudo apt-get update
+sudo apt-get install -y build-essential cmake ninja-build pkg-config libglib2.0-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev
+CC=gcc CXX=g++ ./build.sh --jobs 4
+ctest --test-dir build/linux-g++-release -C Release --output-on-failure --no-tests=error -R '^(gui_roll|gui_pitch_linking|gui_timeline_zoom|gui_release-update)$'
 ```
 
-使用 `./build.sh --package` 生成便携归档。Linux x64 已在 Ubuntu WSL 编译和打包。macOS 提供源码构建入口，实际构建、设备与桌面运行仍待 Mac 验证。
+macOS 需要安装 Xcode Command Line Tools 和 GLib，然后运行 `./build.sh`。实际编译和桌面运行仍待 Mac 验证。
+
+在桌面环境运行 `./bin/Centweave` 启动程序。使用 `./build.sh --package` 生成便携归档。
 
 ## 自定义包
 

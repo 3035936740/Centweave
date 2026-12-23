@@ -1,7 +1,27 @@
 # Preserve audited license/source bytes: Git newline conversion invalidates hashes.
 /LICENSES/** -text
+# These upstream notices are stored as LF in Git but audited as CRLF.
+/LICENSES/miniz-MIT.txt text eol=crlf
+/LICENSES/development/backports_zstd-1.7.0.dist-info/licenses/LICENSE_zstd.txt text eol=crlf
+/LICENSES/development/brotli-1.2.0.dist-info/licenses/LICENSE text eol=crlf
+/LICENSES/development/inflate64-1.0.4.dist-info/licenses/COPYING text eol=crlf
+/LICENSES/development/psutil-7.2.2.dist-info/LICENSE text eol=crlf
+/LICENSES/development/pybcj-1.0.8.dist-info/licenses/LICENSE text eol=crlf
+/LICENSES/development/pycryptodomex-3.24.0.dist-info/LICENSE.rst text eol=crlf
+/LICENSES/development/pyppmd-1.3.1.dist-info/licenses/LICENSE text eol=crlf
+
+/resources/extensions/centweave.tuning-workbench/extension.json text eol=lf
+/resources/extensions/centweave.tuning-workbench/main.lua text eol=lf
+/resources/fonts/OFL.txt text eol=lf
+/resources/soundfonts/*.txt text eol=lf
+/resources/soundfonts/MuseScore_General_License.md text eol=crlf
+/resources/soundfonts/MuseScore_General_Sample_Sources.csv text eol=lf
+/resources/soundfonts/Release-Cut-VCSL-CC0.md text eol=lf
 /resources/samples/CC0-1.0.txt -text
 /resources/samples/**/*.wav binary
+
 /cmake/FluidSynthContinuousPitch.cmake text eol=lf
 /cmake/FluidSynthSf3.cmake text eol=lf
+/cmake/PffftAlignedAllocator.cmake text eol=lf
+/cmake/SignalsmithPrecision.cmake text eol=lf
 /build.sh text eol=lf

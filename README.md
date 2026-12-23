@@ -4,6 +4,10 @@
 
 <h1 align="center">Centweave</h1>
 
+<p align="center">
+  <a href="https://github.com/3035936740/Centweave/actions/workflows/build.yml"><img src="https://github.com/3035936740/Centweave/actions/workflows/build.yml/badge.svg?branch=main" alt="Windows and Ubuntu build status"></a>
+</p>
+
 <p align="center"><strong>A desktop digital audio workstation for microtonal composition</strong></p>
 
 <p align="center">
@@ -152,33 +156,48 @@ See the [Adaptive JI and comma compensation guide (Chinese)](docs/adaptive-ji.zh
 
 ## Build and package
 
-### Windows x64
+The [Build workflow](.github/workflows/build.yml) builds Release on Windows and Ubuntu for pushes and pull requests to `main`. You can also start it from **Actions → Build → Run workflow**. To reproduce either job locally, clone the repository and follow the steps for your system.
 
-Install Visual Studio with **Desktop development with C++** and a Windows SDK, plus CMake 3.26 or later, Ninja, and Python 3.10 or later.
-
-```powershell
-.\build.bat
+```sh
+git clone https://github.com/3035936740/Centweave.git
+cd Centweave
 ```
 
-This builds Release by default. Run `bin\Centweave.exe` when the build finishes. The first build fetches missing dependencies and assets from the lock files. Build files and logs go into `build`. The executable, resources, and licenses go into `bin`.
+The first build downloads the locked dependencies and missing assets, including the MuseScore General SoundFont. The scripts verify the downloads and license files, then install the application in `bin`. The optional `ctest` commands below run the same four headless checks as CI.
+
+### Windows x64
+
+Install Visual Studio 2022 with **Desktop development with C++** (x64 and x86 tools) and a Windows SDK, plus CMake 3.26+, Ninja, and Python 3.10+. Run in PowerShell from the repository root.
+
+```powershell
+.\build.bat -Jobs 4
+ctest --test-dir build/windows-ninja -C Release --output-on-failure --no-tests=error -R '^(gui_roll|gui_pitch_linking|gui_timeline_zoom|gui_release-update)$'
+```
+
+Launch `bin\Centweave.exe`. Build logs are in `build\logs`. Windows audio uses WASAPI.
 
 ```powershell
 .\build.bat -Package Portable
 .\build.bat -Package Installer
 ```
 
-The portable ZIP and installer are written to `build/windows-ninja/packages`. Building the installer requires NSIS 3.03 or later. Windows audio uses WASAPI.
+The portable ZIP and installer are written to `build/windows-ninja/packages`. Building the installer requires NSIS 3.03 or later.
 
 ### Linux and macOS
 
-Use a C++20 compiler, CMake 3.26 or later, Ninja, and Python 3.10 or later. Linux needs the X11 and GLib development packages. macOS requires the Xcode Command Line Tools and the GLib development environment used by FluidSynth.
+Use a C++20 compiler, CMake 3.26+, Ninja, and Python 3.10+. On Ubuntu 24.04, install the X11 and GLib development packages and build with GCC.
 
 ```bash
-./build.sh
-./bin/Centweave
+sudo apt-get update
+sudo apt-get install -y build-essential cmake ninja-build pkg-config libglib2.0-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev
+CC=gcc CXX=g++ ./build.sh --jobs 4
+ctest --test-dir build/linux-g++-release -C Release --output-on-failure --no-tests=error -R '^(gui_roll|gui_pitch_linking|gui_timeline_zoom|gui_release-update)$'
 ```
 
-Use `./build.sh --package` to create a portable archive. The Linux x64 build and package were completed under Ubuntu WSL. The macOS source build is available for verification on a Mac, where compilation, device access, and desktop operation still need to be checked.
+On macOS, install Xcode Command Line Tools and GLib, then run `./build.sh`. The macOS build and desktop operation still need verification on a Mac.
+
+Launch `./bin/Centweave` from a desktop session. Use `./build.sh --package` to create a portable archive.
 
 ## Custom packs
 

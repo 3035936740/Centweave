@@ -1,0 +1,68 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / Release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            build_dir: build/windows-ninja
+          - os: ubuntu-24.04
+            build_dir: build/linux-g++-release
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config libglib2.0-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev
+
+      # Cache downloads only. The build scripts extract and verify the pinned inputs.
+      - name: Cache dependency archives and SoundFont
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            downloads/*.zip
+            downloads/*.tar.gz
+            resources/soundfonts/MuseScore_General.sf2
+          key: ${{ runner.os }}-inputs-${{ hashFiles('dependencies.lock.json', 'resources/resource_manifest.json') }}
+
+      - name: Build and install Centweave on Windows
+        if: runner.os == 'Windows'
+        run: .\build.bat -Jobs 4
+
+      - name: Build and install Centweave on Linux
+        if: runner.os == 'Linux'
+        run: CC=gcc CXX=g++ ./build.sh --jobs 4
+
+      - name: Run headless smoke tests
+        run: >-
+          ctest --test-dir ${{ matrix.build_dir }} -C Release --output-on-failure --no-tests=error
+          -R '^(gui_roll|gui_pitch_linking|gui_timeline_zoom|gui_release-update)$'
