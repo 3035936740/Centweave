@@ -593,7 +593,8 @@ int LuaExtension::api(lua_State *L, int op) {
     case ThemeColor: {
         auto key = stringArg(L, 1);
         const auto &t = g.theme();
-        static constexpr std::pair<std::string_view, gui::Rgba gui::Theme::*> roles[] = {
+        using ThemeColorMember = decltype(&gui::Theme::text);
+        static constexpr std::pair<std::string_view, ThemeColorMember> roles[] = {
             {"text",&gui::Theme::text},{"dim",&gui::Theme::textDim},{"accent",&gui::Theme::accent},{"panel",&gui::Theme::panel},
             {"field",&gui::Theme::field},{"border",&gui::Theme::border},{"note",&gui::Theme::note},{"playhead",&gui::Theme::playhead},
             {"grid",&gui::Theme::gridBg},{"selection",&gui::Theme::selection},{"meter",&gui::Theme::meterLow},

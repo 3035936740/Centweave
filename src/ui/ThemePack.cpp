@@ -24,7 +24,8 @@ constexpr auto surfaces = std::to_array<std::pair<std::string_view, SkinSurface>
     {"pianoRoll", SkinSurface::PianoRoll}, {"button", SkinSurface::Button},
     {"glassDecoration", SkinSurface::GlassDecoration}, {"scorePreview", SkinSurface::ScorePreview}
 });
-constexpr auto palette = std::to_array<std::pair<std::string_view, Rgba gui::Theme::*>>({
+using ThemeColorMember = decltype(&gui::Theme::desktop);
+constexpr auto palette = std::to_array<std::pair<std::string_view, ThemeColorMember>>({
 #define COLOR(name) {#name, &gui::Theme::name}
     COLOR(desktop),
     COLOR(desktopLine),
