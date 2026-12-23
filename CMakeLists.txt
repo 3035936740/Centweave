@@ -309,6 +309,7 @@ if(APPLE)
  list(APPEND CW_RUNTIME_LIBRARIES $<TARGET_SONAME_FILE:libfluidsynth> $<TARGET_SONAME_FILE:sndfile>)
 endif()
 set(CW_EXAMPLE_PROJECTS
+ "${CMAKE_SOURCE_DIR}/example/README.md"
  "${CMAKE_SOURCE_DIR}/example/Practice.scl"
  "${CMAKE_SOURCE_DIR}/example/False-Testament.mid"
  "${CMAKE_SOURCE_DIR}/example/example.cwv"

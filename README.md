@@ -212,6 +212,7 @@ The Workbench is a bundled Lua extension. Manage it from **Basic settings → Ex
 - [MusicBoxDesigner offline conversion](docs/MUSICBOX_INTERCHANGE.md) · MIDI, EMID, and FMP interchange and format limits
 - [Development checklist](DEVELOPMENT_CHECKLIST.md) · Delivery and verification status
 - [Documentation and release notes](docs/README.md)
+- [Example song credits and licensing](example/README.md) · Original music by BingAlpha, the 22 EDO arrangement by 真理哥 and four CC0 projects
 
 Centweave's own code is licensed under [MIT](LICENSE), **Copyright (c) 2026 BingAlpha**. Third-party components and resources retain their own licenses. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [license directory](LICENSES/).
 

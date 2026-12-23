@@ -212,6 +212,7 @@
 - [MusicBoxDesigner 离线转换](docs/MUSICBOX_INTERCHANGE.md) · MIDI、EMID 和 FMP 之间的交换及格式限制
 - [开发清单](DEVELOPMENT_CHECKLIST.md) · 交付与验收记录
 - [使用指南与版本日志](docs/README.md)
+- [示例曲署名与授权](example/README.md) · BingAlpha 原创音乐、真理哥的 22 EDO 改编和四份 CC0 工程
 
 Centweave 自有代码采用 [MIT](LICENSE)，版权为 **Copyright (c) 2026 BingAlpha**。第三方组件和资源保留各自的许可，详见 [第三方声明](THIRD_PARTY_NOTICES.md) 与 [许可证目录](LICENSES/)。
 

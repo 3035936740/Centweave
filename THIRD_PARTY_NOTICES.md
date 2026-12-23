@@ -1,5 +1,11 @@
 # Third-party notices
 
+## Example music
+
+The 22 EDO arrangement of *Flight of the Bumblebee* is © 真理哥.
+The music in *False Testament*, *Overclocked Reason* and `example.cwv` is © BingAlpha.
+See [example song credits and licensing](example/README.md) for the full list, including the four CC0 projects.
+
 ## Workspace extensions
 
 Centweave embeds Lua 5.4.8 (MIT) for workstation extensions. Package installation
