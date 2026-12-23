@@ -1259,6 +1259,45 @@ struct GuideWalkthrough {
         picture("example-order");
         named(examples::liszt);cleanPrompt();
         app.showPlaylist();idle(3);
+        // Pan the actual Liszt tempo labels past both edges. Several points
+        // have the same BPM, so identify the draw command by its origin too.
+        const auto checkRulerEdges=[&](bool roll,int beat,const char *text,float zoom,bool tempo) {
+            auto &scale=roll?app.beatWidth_:app.playlistBeatWidth_;
+            auto &first=roll?app.firstBeat_:app.playlistFirstBeat_;
+            scale=zoom;idle();
+            const auto grid=roll?app.rollGridRect_:app.playlistDropRect_;
+            const auto scroll=[&](float offset)->Rect {
+                first=beat+(4.f-offset)/scale;
+                idle();
+                for(const auto *layer:ui.drawOrder())for(const auto &cmd:layer->commands()) {
+                    if(cmd.type!=gui::DrawCmd::Text || cmd.c0!=(tempo?ui.theme().marker:ui.theme().rulerText) ||
+                       std::abs(cmd.rect.x-grid.x-offset)>.1f ||
+                       std::string_view(layer->textData()).substr(cmd.offset,cmd.count)!=text)continue;
+                    return cmd.rect.intersect(cmd.clip);
+                }
+                return {};
+            };
+            const auto full=scroll(8);
+            check(full.w>6,"missing reference ruler number");
+            for(float offset:{1.f,0.f,-1.f,-full.w*.5f,2-full.w,-full.w-1,-3.f,1.f,
+                              grid.w-full.w,grid.w-4,grid.w-1,grid.w+1,grid.w-3}){
+                const auto expected=Rect{grid.x+offset,full.y,full.w,full.h}.intersect({grid.x,full.y,grid.w,full.h});
+                const auto visible=scroll(offset);
+                check(expected.empty()?visible.empty():!visible.empty() &&
+                      std::abs(visible.x-expected.x)<.1f && std::abs(visible.w-expected.w)<.1f,
+                      "ruler number vanished, shifted or escaped its clip");
+            }
+            scroll(-3);
+            picture(id);
+        };
+        id="tempo-left-edge";
+        checkRulerEdges(false,13,"45",96,true);
+        id="tempo-left-edge-late";
+        checkRulerEdges(false,151,"43",36,true);
+        id="tempo-dense-edge";
+        checkRulerEdges(false,144,"36",6,true);
+        id="arrangement-bar-left-edge";
+        checkRulerEdges(false,160,"81",6,false);
         // Approach the same right edge in both directions, including the
         // closely spaced Strepitoso / Arpeggiando flags in the Liszt example.
         const auto rightEdge=[&](std::string scenario,const std::string &text,float beat,bool roll,
@@ -1313,6 +1352,8 @@ struct GuideWalkthrough {
         // Keep the identically named clip flag out of the draw lists behind the roll.
         app.playlistFirstBeat_=0;
         app.showPianoRoll();idle(3);
+        id="pattern-bar-left-edge";
+        checkRulerEdges(true,160,"81",6,false);
         rightEdge("pattern-right-edge","Local phrase",68,true,app.document_.markers.back().id);
         rightEdge("inherited-right-edge",std::string(app.L("Arrangement"))+" / "+mark,56,true);
         app.document_.markers=saved;

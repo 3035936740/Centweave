@@ -2414,7 +2414,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
     const double right = playlistFirstBeat_ + grid.w / playlistBeatWidth_;
     std::vector<TimelineBarLabel> bars;
     dl.pushClip(grid);
-    forEachTimelineBar(document_, playlistFirstBeat_, right, playlistBeatWidth_,
+    forEachTimelineBar(document_, firstRulerBeat(g(), playlistFirstBeat_, playlistBeatWidth_), right, playlistBeatWidth_,
         [&](const MeterPosition &meter, double next, bool meterChange) {
             const double bar = meter.barStart;
             const double beatStep=4./meter.denominator;
@@ -2933,14 +2933,27 @@ void AppShell::playlistEditor(Rect area, bool front) {
         labelBoundary(examples::testamentLoopStart,"10");
         labelBoundary(examples::testamentLoopEnd,"66");
     }
-    float nextTempoX = rulerRect.x;
-    for (const auto &point : document_.tempo) {
-        const float px = x(point.at.value()) + 4;
-        if (px < nextTempoX || px >= rulerRect.right()) continue;
+    // Start before the left edge so the ruler clip can trim individual digits.
+    // Keep a dense run anchored to its first point, not to the scrolling viewport.
+    const auto &tempo = document_.tempo;
+    constexpr int tempoSize = 9;
+    const double lookback = rulerNumberSpan(g().font(), tempoSize, int(Document::maxBpm)) / playlistBeatWidth_;
+    auto point = std::ranges::lower_bound(tempo, playlistFirstBeat_ - lookback, {},
+                                          [](const TempoPoint &p) { return p.at.value(); });
+    while (point != tempo.begin() && point != tempo.end() && point->at.value() - (point - 1)->at.value() < lookback)
+        --point;
+    double nextTempoBeat = 0;
+    for (; point != tempo.end(); ++point) {
+        const double at = point->at.value();
+        if (at < nextTempoBeat) continue;
+        const float px = x(at) + 4;
+        if (px >= rulerRect.right()) break;
         char label[32];
-        std::snprintf(label, sizeof(label), "%.0f", point.bpm);
-        dl.text(g().font(), px, rulerRect.y + 12, label, t.marker, 9);
-        nextTempoX = px + g().font().measure(label, 9) + 4;
+        std::snprintf(label, sizeof(label), "%.0f", point->bpm);
+        const auto width = g().font().measure(label, tempoSize);
+        nextTempoBeat = at + (width + 4) / playlistBeatWidth_;
+        if (px + width + 2 > rulerRect.x)
+            dl.text(g().font(), px, rulerRect.y + 12, label, t.marker, tempoSize);
     }
     const auto [markerHit, markerCaptured]=rulerMarkers(rulerRect,document_.markers,false,playlistFirstBeat_,playlistBeatWidth_,
         [&](double at){return beatAt(x(at));});

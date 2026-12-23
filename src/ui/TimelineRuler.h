@@ -17,6 +17,21 @@ inline int timelineStride(double pixels, float minimum) {
     return stride;
 }
 
+// Keep the full label in the draw list while its origin is off-screen.
+// Use the widest digit so a proportional UI font cannot shorten the margin.
+inline float rulerNumberSpan(gui::Font &font, int size, int maximum) {
+    float digit = 0;
+    for (char c = '0'; c <= '9'; ++c) digit = std::max(digit, font.advance(c, size));
+    int digits = 1;
+    for (; maximum >= 10; maximum /= 10) ++digits;
+    return 4 + digits * digit + 4; // inset and separation
+}
+
+inline double firstRulerBeat(gui::Gui &ui, double first, float width) {
+    const float margin = rulerNumberSpan(ui.font(), ui.theme().smallFont, std::numeric_limits<int>::max());
+    return std::max(0., first - margin / width);
+}
+
 // Visit the visible part of each meter segment. At overview scales a single
 // screen can contain tens of thousands of short bars. Query the meter only
 // at changes and skip bars that would fall on top of one another.

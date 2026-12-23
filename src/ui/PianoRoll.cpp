@@ -2385,7 +2385,7 @@ void AppShell::rollEditor(Rect area) {
         dl.vline(px, grid.y, grid.bottom(), gridColor);
         dl.vline(px, lane.y, lane.bottom(), laneColor);
     };
-    forEachTimelineBar(meterMarks, firstBeat_, endBeat, beatWidth_,
+    forEachTimelineBar(meterMarks, firstRulerBeat(g(), firstBeat_, beatWidth_), endBeat, beatWidth_,
         [&](const MeterPosition &meter, double next, bool meterChange) {
             const double bar = meter.barStart;
             const double step=timeGridStep(meter);
