@@ -154,7 +154,24 @@ int main(int argc,char **argv){try{
         wire->eventCount=1;wire->events[0]={0x1000000,9,0,0,0,1};check(client.submit(*wire),"Malformed test packet submit failed");
         bool rejected=false;for(;;){const auto result=client.wait(audio.data(),voices,10);if(result==PluginWorkerAudioClient::Result::Failed){rejected=true;break;}if(result==PluginWorkerAudioClient::Result::Ready)break;}
         check(rejected,"Worker accepted invalid CC bytes");
-        PluginWorkerAudioClient invalidChannel(app,path);wire->eventCount=1;wire->events[0]={3,10,0,440,1,16};check(invalidChannel.submit(*wire),"Invalid channel test submit failed");
+        // Source 16 is the dedicated fixed-pitch path on the wire. Verify
+        // its full note lifetime, then reject the first unassigned source.
+        static_assert(worker::fixedPitchSource==16);
+        PluginWorkerAudioClient invalidChannel(app,path);
+        const auto fixedPacket=[&](worker::NoteEvent event,unsigned expected){
+            wire->eventCount=1;wire->events[0]=event;
+            check(invalidChannel.submit(*wire),"Fixed-pitch packet submit failed");
+            for(;;){
+                const auto result=invalidChannel.wait(audio.data(),voices,10);
+                if(result==PluginWorkerAudioClient::Result::Ready)break;
+                check(result!=PluginWorkerAudioClient::Result::Failed,"Worker rejected fixed-pitch source");
+            }
+            check(voices==expected,"Worker lost or stuck a fixed-pitch note");
+        };
+        fixedPacket({3,10,0,440,1,worker::fixedPitchSource},1);
+        fixedPacket({3,2,0,0,0},0);
+        wire->eventCount=1;wire->events[0]={4,10,0,440,1,worker::fixedPitchSource+1};
+        check(invalidChannel.submit(*wire),"Invalid channel test submit failed");
         rejected=false;for(;;){const auto result=invalidChannel.wait(audio.data(),voices,10);if(result==PluginWorkerAudioClient::Result::Failed){rejected=true;break;}if(result==PluginWorkerAudioClient::Result::Ready)break;}
         check(rejected,"Worker accepted invalid note channel");
         std::cout<<"PASS "<<(kind?"VST3 MIDI Mapping":"CLAP native+MIDI port")<<": channel 2/11 actual output, state/native/isolated, offset 73/128 and malformed bytes\n";

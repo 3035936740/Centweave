@@ -2,7 +2,7 @@
 #include "core/RasterPresets.h"
 #include "core/Paths.h"
 #include "plugins/PluginHost.h"
-#include "instruments/raster/RasterInstrument.h"
+#include "instruments/rastertone/RasterInstrument.h"
 #include "RasterToneFixtures.h"
 #include <nlohmann/json.hpp>
 #include <fstream>

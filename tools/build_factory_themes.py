@@ -30,7 +30,11 @@ SKEUO_CREDITS = (
     "Centweave covers and brass highlights | original procedural artwork | CC0-1.0\n"
 )
 AERO_CREDITS = (
-    "Centweave meadow, skyline, sky, bubbles, glass highlights and cover | original procedural artwork | CC0-1.0\n"
+    "Meadow: Hochsal Field | Adrian Kubasa | https://polyhaven.com/a/hochsal_field | CC0-1.0\n"
+    "Towers: Skyline Frankfurt am Main 2019 | Marco Almbauer | CC0-1.0\n"
+    "https://commons.wikimedia.org/wiki/File:Skyline_Frankfurt_am_Main_2019.jpg\n"
+    "Centweave cropped, masked, recolored and composited the photographs.\n"
+    "Sky, clouds, bubbles, glass highlights and cover graphics | original Centweave artwork | CC0-1.0\n"
     f"Style reference: {AERO_REFERENCE}\n"
     "Context: https://uwaterloo.ca/computer-museum/exhibits/frutiger-aero-future-2000s\n"
     "Bubble motion reference: https://linusheidfeld.com/project/frutiger-aero\n"
@@ -146,70 +150,92 @@ def cloud_bands(size):
     return clouds
 
 
-def city_skyline(size):
+AERO_ART = ROOT / "tools/theme-art"
+
+
+def city_skyline(size, ridge):
+    """Isolate the glass façades in the CC0 photo, leaving the sky and streets out."""
     width, height = size
     skyline = Image.new("RGBA", size)
-    draw = ImageDraw.Draw(skyline)
-    rng = random.Random(9)
-    horizon = round(.755 * height)
-    for x, span, floors in (
-        (.52, .037, 5), (.55, .035, 7), (.585, .043, 5), (.625, .039, 9),
-        (.67, .05, 12), (.704, .039, 7), (.733, .043, 17), (.777, .035, 10),
-        (.815, .047, 14), (.86, .051, 8), (.905, .033, 10), (.932, .039, 6),
-    ):
-        left, facade = round(x * width), round(span * width)
-        roof = horizon - round(floors * height * .0115)
-        side = max(6, facade // 4)
-        draw.rectangle((left, roof, left + facade - side, horizon), fill="#78AEC7")
-        draw.polygon(((left + facade - side, roof), (left + facade, roof + 5),
-                      (left + facade, horizon), (left + facade - side, horizon)), fill="#A2CDDB")
-        draw.line((left, roof, left + facade - side, roof), fill="#E2F4F7", width=2)
-        if floors in (9, 14, 17):
-            draw.rectangle((left + 4, roof - 6, left + facade - side - 5, roof), fill="#C9E5EF")
-            draw.line((left + facade // 2, roof - 15, left + facade // 2, roof - 6), fill="#8EBFD1")
-        for y in range(roof + 6, horizon - 2, 7):
-            for window in range(left + 3, left + facade - side - 2, 6):
-                color = rng.choice(("#DBEFF3", "#AACFDF", "#5997B8", "#C4E4EE"))
-                draw.rectangle((window, y, window + 3, y + 3), fill=color)
-    return skyline.filter(ImageFilter.GaussianBlur(.55))
+    with Image.open(AERO_ART / "glass-towers.webp") as image:
+        photo = image.convert("L")
+    # Roof outlines in the source crop. The lower edge is always behind the turf,
+    # even where the hill descends. Haze increases towards the foot of each tower.
+    def towers(x, span, roof, floor, haze):
+        left, right = roof[0][0], roof[-1][0]
+        top = min(y for _, y in roof)
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).polygon([*roof, (right, floor), (left, floor)], fill=255)
+        crop = (left, top, right, floor)
+        light = photo.crop(crop)
+        facade = ImageOps.colorize(light, "#287DAA", "#FDFFFF", "#91D6ED",
+                                   blackpoint=17, whitepoint=207, midpoint=93).convert("RGBA")
+        mist = gradient(light.size, ("#E6FAFF00", "#CBF3FF15", "#D4F5FFA8"))
+        facade.alpha_composite(mist)
+        facade.putalpha(mask.crop(crop).point(lambda p: p * (1 - haze)))
+        # Enlarge the whole skyline about the central tower. Scaling the
+        # positions as well as the façades keeps neighbouring roofs aligned.
+        scale, pivot = 1.19, .74
+        pos, w = round((pivot + (x - pivot) * scale) * width), round(span * scale * width)
+        h = round(w * light.height / light.width)
+        ground = max(ridge[pos:pos + w]) + round(height * .012)
+        skyline.alpha_composite(facade.resize((w, h), Image.Resampling.LANCZOS), (pos, ground - h))
+
+    towers(.497, .061, [(879, 146), (895, 144), (930, 146), (930, 194),
+                        (940, 194), (940, 145), (966, 138), (993, 141)], 256, .41)
+    towers(.629, .059, [(289, 139), (302, 136), (349, 136), (350, 105),
+                        (360, 100), (360, 61), (395, 54), (405, 55), (454, 100)], 256, .32)
+    towers(.845, .056, [(168, 118), (192, 117), (192, 134), (222, 132), (242, 136)], 239, .34)
+    towers(.892, .046, [(351, 106), (360, 101), (360, 62), (395, 55), (405, 56), (454, 100)], 185, .24)
+    towers(.542, .099, [(6, 93), (34, 91), (34, 84), (82, 85), (135, 90),
+                        (135, 97), (160, 103), (160, 153), (200, 156)], 292, .17)
+    towers(.718, .082, [(748, 22), (758, 19), (778, 17), (799, 19), (799, 59),
+                        (813, 55), (862, 60)], 240, .10)
+    towers(.676, .057, [(703, 198), (715, 191), (756, 191), (756, 214), (785, 214)], 325, .08)
+    towers(.796, .056, [(898, 199), (915, 198), (915, 191), (948, 191), (948, 198),
+                        (958, 198)], 323, .07)
+    return skyline
 
 
-def meadow(size):
+def meadow(size, ridge):
+    """Fit the sunlit field to a rolling crest, keeping the near grass in focus."""
     width, height = size
-    image = Image.new("RGBA", size)
-    rng = random.Random(247)
-    for base, slope, colors, strokes in (
-        (.765, .035, ("#D6EF79", "#9ACC47", "#6BAA3C"), 3400),
-        (.837, .069, ("#BEDC59", "#83BB35", "#4F942B"), 4900),
-        (.938, .044, ("#B5D447", "#6FB233", "#377B26"), 3200),
-    ):
-        ridge = [round(height * (base - slope * math.sin(x / width * 6.9 + base * 21) -
-                                 .013 * math.sin(x / width * 12.3 + base * 7))) for x in range(width)]
-        top = min(ridge)
-        mask = Image.new("L", size)
-        ImageDraw.Draw(mask).polygon(list(enumerate(ridge)) + [(width, height), (0, height)], fill=255)
-        turf = gradient((width, height - top), colors).convert("RGBA")
-        noise = Image.new("RGBA", turf.size)
-        blades = ImageDraw.Draw(noise)
-        for _ in range(strokes):
-            x = rng.randrange(width)
-            y = rng.randrange(ridge[x] - top, height - top)
-            depth = (y + top - ridge[x]) / (height - top)
-            tone = rng.choice(("#F8FA795C", "#C8EA7D78", "#E6F7AF73", "#2F781F66", "#27852B50"))
-            blades.line((x, y, x + rng.uniform(-1, 2) * depth, y - 1 - depth * rng.uniform(1, 9)), fill=tone)
-        turf.alpha_composite(noise)
-        turf.putalpha(mask.crop((0, top, width, height)))
-        image.alpha_composite(turf, (0, top))
-    return image
+    top = min(ridge)
+    with Image.open(AERO_ART / "meadow.webp") as image:
+        grass = image.convert("L")
+    grass = ImageOps.autocontrast(grass, cutoff=(1, 1))
+    turf = ImageOps.colorize(grass, "#186020", "#FBFFAD", "#74BC30", midpoint=128)
+    # Preserve the photographed light from the upper right. Follow the contour
+    # with narrow strips rather than stretching a flat horizon across the city.
+    mesh = []
+    for x in range(0, width, 8):
+        end = min(width, x + 8)
+        y0, y1 = ridge[x] - top, ridge[end - 1] - top
+        u, v = x * grass.width / width, end * grass.width / width
+        # Leave a few extra source rows under the feathered crest.
+        a = 6 - y0 * (grass.height - 6) / (height - top - y0)
+        b = 6 - y1 * (grass.height - 6) / (height - top - y1)
+        mesh.append(((x, 0, end, height - top), (u, a, u, grass.height, v, grass.height, v, b)))
+    field = turf.transform((width, height - top), Image.Transform.MESH, mesh, Image.Resampling.BICUBIC)
+    depth = gradient(field.size, ("#FFFFFF", "#000000", "#000000")).convert("L")
+    field = Image.composite(field.filter(ImageFilter.GaussianBlur(1.4)), field, depth).convert("RGBA")
+    field.alpha_composite(gradient(field.size, ("#EEFF957A", "#BAEE4709", "#1B660F39")))
+    mask = Image.new("L", field.size)
+    ImageDraw.Draw(mask).polygon([(x, y - top) for x, y in enumerate(ridge)] +
+                                 [(width, field.height), (0, field.height)], fill=255)
+    field.putalpha(mask.filter(ImageFilter.GaussianBlur(.65)))
+    return field
 
 
 def aero_sky():
-    size = (1280, 720)
+    size = width, height = (1920, 1080)
     sky = gradient(size, ("#1F70CB", "#4DA8ED", "#9BDDFA", "#EEF8DC")).convert("RGBA")
     sky.alpha_composite(sky_light(size))
     sky.alpha_composite(cloud_bands(size))
-    sky.alpha_composite(city_skyline(size))
-    sky.alpha_composite(meadow(size))
+    ridge = [round(height * (.821 + .024 * math.sin(6.65 * x / width + .27)
+                             - .014 * math.sin(12.3 * x / width - .6))) for x in range(width)]
+    sky.alpha_composite(city_skyline(size, ridge))
+    sky.alpha_composite(meadow(size, ridge), (0, min(ridge)))
     return sky.convert("RGB")
 
 

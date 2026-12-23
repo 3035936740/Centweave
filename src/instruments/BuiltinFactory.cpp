@@ -2,7 +2,7 @@
 #include "instruments/BuiltinFactory.h"
 #include "instruments/sampler/SamplerInstrument.h"
 #include "instruments/sf2/Sf2Instrument.h"
-#include "instruments/raster/RasterInstrument.h"
+#include "instruments/rastertone/RasterInstrument.h"
 #include "core/Paths.h"
 #include "instruments/additive/AdditiveInstrument.h"
 #include <algorithm>

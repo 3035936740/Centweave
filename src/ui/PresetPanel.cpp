@@ -9,6 +9,7 @@
 #include "plugins/OutputRouting.h"
 #include "plugins/RemoteInstrument.h"
 #include "project/ProjectIO.h"
+#include "project/BundledAssets.h"
 #include <algorithm>
 #include <nlohmann/json.hpp>
 
@@ -122,6 +123,7 @@ void AppShell::runPresetAction(PresetTarget target, PresetAction action, bool re
             } else {
                 copyEffectPreset(target.tab, document_.mixer[target.bus], snapshot.mixer.front());
             }
+            normalizeBundledAssets(snapshot,base_);
             auto data = nlohmann::json{{"format", "Centweave preset"}, {"version", 1}, {"target", category},
                                       {"project", projectData(snapshot, false)}};
             requestFile(FileDialogKind::PresetSave, [this, target, action, directory, data = std::move(data)](const auto &path) {
@@ -142,7 +144,8 @@ void AppShell::runPresetAction(PresetTarget target, PresetAction action, bool re
                 if (!presetEditAllowed()) throw std::runtime_error("Finish the current operation before using presets.");
                 auto data = loadPresetData(path);
                 if (data["target"] != category) throw std::runtime_error(mismatch);
-                const auto saved = parseProjectData(std::move(data["project"]));
+                auto saved = parseProjectData(std::move(data["project"]));
+                normalizeBundledAssets(saved,base_,true);
                 if (target.kind == Kind::PluginEffect ||
                     (category.starts_with("channel-") && isPluginKind(std::string_view(category).substr(8))))
                     capturePluginStates();

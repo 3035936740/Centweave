@@ -180,9 +180,16 @@ void AppShell::quantizePanel() {
             list.vline(x,grid.y+24,grid.bottom()-4,theme.accent);
         }
         auto preview=pattern;
+        const bool teaching=guide_.open && guide_.wanted=="roll-quantize" && !guide_.observed;
+        if(teaching)guide_.avoid=g().windowContent();
+        bool noChanges=false;
+        const bool selected=teaching && std::ranges::any_of(pattern.notes,[&](const Note &note){
+            return note.channelId==channel && (noteSelection_.empty()?selected_==note.id:noteSelection_.contains(note.id));
+        });
         try {
             const auto targets=pianoToolTargets(pattern,effectiveNoteSelection(),channel);
             const auto changes=pattern.audioClip?0:quantizeNotes(preview,targets,channel,settings);
+            noChanges=!changes;
             f->valueRow(L("Notes changed"), std::to_string(changes));
             previewRows(*f, document_.patterns[patternIndex_], preview, [&](const Note &a, const Note &b) {
                 char text[160];
@@ -198,7 +205,9 @@ void AppShell::quantizePanel() {
                 changed(before);
                 status_ = L("Notes quantized. Undo restores timing.");
                 quantizePopupOpen_ = false;
+                if(teaching && selected)guide_.observed=true;
             }
+            if(teaching && changes && selected)guideRollCue(RollCue::Apply,f->lastRect());
             f->popDisabled();
         } catch (const std::exception &e) {
             f->warning(L(e.what()));
@@ -211,8 +220,12 @@ void AppShell::quantizePanel() {
             quantizeDivision_=snapDivision_;quantizeNumerator_=snapNumerator_;
         }
         f->sameLine();
-        if (f->button(L("Cancel")))
+        if (f->button(L("Cancel"))) {
             quantizePopupOpen_ = false;
+            if(teaching && selected && noChanges)guide_.unchanged=guide_.observed=true;
+        }
+        if(teaching && (!selected || noChanges))
+            guideRollCue(selected?RollCue::NoChanges:RollCue::CancelEmpty,f->lastRect());
     }
     endDialog("quantize", f);
 }

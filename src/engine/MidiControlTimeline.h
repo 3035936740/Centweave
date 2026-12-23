@@ -25,7 +25,8 @@ bool isLivePluginPerformanceController(unsigned controller) noexcept;
 bool sameMidiChannelExceptPerformanceControls(const RenderPlan &,const RenderPlan &,std::size_t);
 std::uint64_t firstMidiChannelChange(const RenderPlan &,const RenderPlan &,std::size_t,bool ignoreSourceIndex,
     bool ignoreSamplerMix=false,std::uint64_t fromFrame=0);
-std::vector<MidiControlTimeline> compileNativeControlTimelines(const RenderPlan &,RenderPlan &,std::uint32_t,const PlaybackCancellation &,std::span<IInstrument *const> receivers={});
+std::vector<MidiControlTimeline> compileNativeControlTimelines(const RenderPlan &,RenderPlan &,std::uint32_t,const PlaybackCancellation &,std::span<IInstrument *const> receivers={},
+    std::span<const std::vector<std::uint8_t>> defaults={});
 void prepareRetargetedMidiPlan(RenderPlan &,const PreparedMidiPlayback &,std::uint32_t,const std::vector<MidiControlTimeline> &,const PlaybackCancellation &,
     std::uint32_t independentMask=0);
 }

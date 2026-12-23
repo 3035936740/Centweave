@@ -1,3 +1,4 @@
+#include "RasterToneFixtures.h"
 #include "analysis/Spectrum.h"
 #include "analysis/Oscilloscope.h"
 #include "app/PluginPitchProbe.h"
@@ -46,7 +47,7 @@
 #include "core/NoteTimeTransform.h"
 #include "engine/AudioEngine.h"
 #include "engine/AudioRecorder.h"
-#include "instruments/raster/RasterInstrument.h"
+#include "instruments/rastertone/RasterInstrument.h"
 #include "instruments/sampler/SamplerInstrument.h"
 #include "instruments/sf2/Sf2Instrument.h"
 #include "instruments/sf2/Sf2AssetIdentity.h"
@@ -2625,7 +2626,7 @@ int main(int argc, char **argv) {
         double latest=0;while(!done.load())feedback.drain([&](auto,double value){latest=value;return true;});audio.join();feedback.drain([&](auto,double value){latest=value;return true;});near(latest,1,0,"Concurrent feedback lost final value");
     });
     test("VST3 real automation feedback reaches controller and saved state", [&] {
-        const auto path=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+        const auto path=cw::raster_fixture::externalInstrument();
         if(!std::filesystem::exists(path)){std::cout<<"SKIP VST3 automation feedback: module unavailable\n";return;}
         auto plugin=makeVst3(path,48000,0);
         plugin->publishUiEventClock(48000,480,48000,1000000000);
@@ -3303,7 +3304,7 @@ int main(int argc, char **argv) {
         check(plugin->noteOn(1,440,.8) && !plugin->setPressure(1,.5) && !plugin->setBrightness(1,.5),"Plain MIDI accepted per-note expression");
     });
     test("Real VST3 processing can stop and resume repeatedly", [&] {
-        const auto path=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+        const auto path=cw::raster_fixture::externalInstrument();
         if(!std::filesystem::exists(path)){std::cout<<"SKIP VST3 stop resume: module unavailable\n";return;}
         auto plugin=makeVst3(path,48000,0);std::array<float,512> audio{};
         for(int round=0;round<3;++round){
@@ -3814,7 +3815,7 @@ int main(int argc, char **argv) {
         engine.captureStates(d);
     });
     test("VST3 real parameter changes report dirty and reject invalid edits", [&] {
-        auto path=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+        auto path=cw::raster_fixture::externalInstrument();
         if(!std::filesystem::exists(path)){std::cout<<"SKIP VST3 dirty integration: module unavailable\n";return;}
         auto plugin=makeVst3(path,48000,0);auto params=plugin->parameters();check(!params.empty(),"VST3 dirty parameters missing");
         plugin->takeStateDirty();auto before=plugin->saveState();
@@ -3826,7 +3827,7 @@ int main(int argc, char **argv) {
         near(restored->parameters()[0].value,plugin->parameters()[0].value,1e-6,"Dirty VST3 state lost on save");
     });
     test("VST3 local RasterTone immediate parameter save preserves pending notes", [&] {
-        auto path=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+        auto path=cw::raster_fixture::externalInstrument();
         if(!std::filesystem::exists(path)){std::cout<<"SKIP VST3 immediate save: module unavailable\n";return;}
         auto plugin=makeVst3(path,48000,0);auto params=plugin->parameters();check(!params.empty(),"VST3 immediate save parameters missing");
         const auto before=plugin->saveState();
@@ -3849,7 +3850,7 @@ int main(int argc, char **argv) {
         check(peak>1e-5,"VST3 save lost pending note audio");
     });
     test("VST3 local RasterTone offline render and return to realtime", [&] {
-        auto path=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+        auto path=cw::raster_fixture::externalInstrument();
         if(!std::filesystem::exists(path)){std::cout<<"SKIP VST3 offline integration: module unavailable\n";return;}
         auto plugin=makeVst3(path,48000,0);auto params=plugin->parameters();
         plugin->setOfflineRender(true);
@@ -3868,7 +3869,7 @@ int main(int argc, char **argv) {
         check(std::filesystem::file_size(out/"vst3-offline.wav")>44,"VST3 offline WAV missing");
     });
     test("Real RasterTone VST3 background export matches synchronous audio", [&] {
-        auto path=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+        auto path=cw::raster_fixture::externalInstrument();
         if(!std::filesystem::exists(path)){std::cout<<"SKIP real VST3 background export: module unavailable\n";return;}
         auto d=demoDocument();d.channels[0].kind="vst3";d.channels[0].asset=pathToUtf8(path);
         d.patterns[0].notes={{newId(),Beat{},Beat(1,4),Pitch{PitchBinding::AbsoluteHz,440,std::nullopt},.8,d.channels[0].id}};
@@ -4024,8 +4025,7 @@ int main(int argc, char **argv) {
     });
 #endif
     test("VST3 local RasterTone module audio and state", [&] {
-        auto path = std::filesystem::path(
-            L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+        auto path = cw::raster_fixture::externalInstrument();
         if (!std::filesystem::exists(path)) {
             std::cout << "SKIP local VST3 integration: source module unavailable\n";
             return;

@@ -53,7 +53,8 @@ if(test=="workflow-interactions"){
         // A directory/filter transition must not leave actions targeting a hidden old file.
         click(point(hitText("tone.wav",all)));require(app.selectedAsset_==tone,"Browser selection failed");
         click(point(hitText("subfolder",all)),2);require(app.browserDirectory_==folder/"subfolder" && app.selectedAsset_.empty(),"Folder navigation kept a stale selected asset");
-        click(hintPoint(localized("Up",language),{0,app.workspace_.y,app.browserWidth_,60}));frame();
+        const auto localTitle=hitText(localized("Local files",language),all);
+        click(hintPoint(localized("Up",language),{0,localTitle.bottom(),app.browserWidth_,32}));frame();
         click(point(hitText("tone.wav",all)));click(point(hitText(localized("Search files and folders",language),all)),2);
         gui::Input query;query.text="no-match";frame(query);require(gui.keyboardCaptured() && app.selectedAsset_.empty(),"Browser filtering kept a hidden selected asset");
         key(gui::Key::Space);key(gui::Key::Z,gui::ModCtrl);require(!app.playing_ && app.document_==beforeFiltering,"Browser text editing leaked transport/undo shortcuts");key(gui::Key::Escape);frame();frame();
@@ -306,7 +307,18 @@ if(test=="workflow-interactions"){
                 *app.preparedDocument_==loopBaseline,"Playlist undo did not cancel the candidate before the wrap");
             keyAt(gui::Key::Z,from,gui::ModCtrl|gui::ModShift);
             require(app.document_==moved && app.playlistLoopPreview_,"Playlist redo did not queue the restored edit");
-            settle();
+            // Live edits can be claimed in the next audio block. Exercise the
+            // actual wrap as well, even when the edit settled before it.
+            const auto throughWrap=[&]{
+                settle();
+                for(int n=0;n<189 && app.engine_.capturePosition()<=48000;++n)
+                    app.engine_.process(pcm.data(),256);
+                app.engine_.mainThreadTick();frame();
+                require(app.engine_.playbackGeneration()==generation && !app.engine_.takePlanRejection() &&
+                    app.playing_ && app.preparedDocument_ && *app.preparedDocument_==app.document_ &&
+                    !app.engine_.playbackUpdatePending(),"Playlist edit was lost at the loop boundary");
+            };
+            throughWrap();
             require(app.document_.clips[0].start==Beat(1,2) && app.engine_.capturePosition()>48000 &&
                 !app.playlistLoopPreview_,"Playlist loop edit did not adopt after wrapping");
             app.stop();
@@ -347,7 +359,7 @@ if(test=="workflow-interactions"){
             app.changed(beforeRoute);
             require(app.playlistLoopPreview_ && *app.preparedDocument_==beforeRoute,
                 "Private pattern reroute was not staged at the boundary");
-            settle();
+            throughWrap();
             const auto &movedPattern=app.document_.patterns.back();
             require(movedPattern.midiControls[0].channelId==loopBaseline.channels[1].id &&
                 app.document_.patterns[0]==loopBaseline.patterns[0] && app.engine_.capturePosition()>48000,
@@ -374,7 +386,7 @@ if(test=="workflow-interactions"){
                 *app.preparedDocument_==sf2Loop,"SF2 repeat checkbox did not stage a boundary edit");
             app.partPropertiesOpen_=false;frame();frame();
             const auto repeated=app.document_;
-            settle();
+            throughWrap();
             require(app.engine_.capturePosition()>48000 && *app.preparedDocument_==repeated,
                 "SF2 repeat checkbox did not adopt at a wrap");
             keyAt(gui::Key::Z,from,gui::ModCtrl);settle();

@@ -2,8 +2,23 @@
 #pragma once
 #include "core/RasterSettings.h"
 #include <bit>
+#include <cstdlib>
+#include <filesystem>
 #include <string>
 namespace cw::raster_fixture {
+// Optional files for reference comparisons in the host tests only.
+inline std::filesystem::path externalInstrument() {
+    if(const char *path=std::getenv("CW_TEST_RASTERTONE_VST3"))return std::filesystem::u8path(path);
+#ifdef _WIN32
+    if(const char *root=std::getenv("CommonProgramFiles"))
+        return std::filesystem::path(root)/"VST3"/"RasterTone.vst3";
+#endif
+    return {};
+}
+inline std::filesystem::path externalSfx() {
+    if(const char *path=std::getenv("CW_TEST_RASTERTONE_SFX"))return std::filesystem::u8path(path);
+    return {};
+}
 inline void append(std::string &s,std::uint64_t value,unsigned bytes){for(unsigned i=0;i<bytes;++i)s+=char((value>>(8*i))&255);}
 inline std::string encoded(const RasterToneBank &bank,int version=2){
     std::string bytes;append(bytes,version,4);

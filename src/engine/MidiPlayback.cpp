@@ -213,7 +213,7 @@ void compilePedalAutomation(const Document &document,RenderPlan &plan,double rat
     // Unscoped rack notes share one pedal state through every clip and gap.
     // Keep independent source/program scopes where the existing MIDI plan has them.
     std::vector<bool> hasScope(document.channels.size());
-    for(auto &e:plan.events) {
+    for(auto &e:plan.events.edit()) {
         cancel.check();
         if(curves[e.channel].empty() || !e.on || e.pitch || e.expression || e.velocity<=0)continue;
         e.midi.context=scoped[e.channel]?e.playback.scope:rackPedalContext;
@@ -570,7 +570,7 @@ void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,
         for(auto it=pedal.notes.begin();it!=pedal.notes.end();) {
             auto &voice=it->second;
             if(voice.release!=SIZE_MAX && (closing || (!pedal.sustain && !(pedal.sostenuto && voice.captured)))) {
-                auto &off=plan.events[voice.release];
+                auto &off=plan.events.edit()[voice.release];
                 timingChanged|=off.frame!=at;
                 off.frame=at;
                 owner.erase(it->first);
@@ -623,7 +623,7 @@ void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,
             if(!down)release(pedal,e.frame,false);
         } else {
             const auto index=ni++;
-            auto &e=plan.events[index];
+            auto &e=plan.events.edit()[index];
             if(e.pitch || e.expression || !((gates|soft)&(std::uint32_t(1)<<e.channel)))continue;
             if(e.on) {
                 if(e.velocity<=0)continue;
@@ -649,7 +649,7 @@ void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,
         if(e.pedalAutomation && (e.kind==1 || e.kind==2) && !remaining.contains(key(e.channel,e.address)))
             keep[i]=false;
     }
-    for(auto &e:plan.events) {
+    for(auto &e:plan.events.edit()) {
         const auto id=key(e.channel,e.midi);
         if(synthetic.contains(id) && !remaining.contains(id))e.midi.context=UINT64_MAX;
     }
@@ -676,7 +676,7 @@ void applyPedalPlaybackFallback(RenderPlan &plan,const std::array<std::uint32_t,
         sorted.reserve(order.size());
         for(const auto index:order) {
             noteIndices[index]=sorted.size();
-            sorted.push_back(std::move(plan.events[index]));
+            sorted.push_back(std::move(plan.events.edit()[index]));
         }
         plan.events=std::move(sorted);
     }

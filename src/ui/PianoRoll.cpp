@@ -15,6 +15,9 @@
 #include "core/ScaleAppearance.h"
 #include "core/PatternEdit.h"
 #include "ui/AppShell.h"
+#include "ui/TimelineRuler.h"
+#include "ui/ExampleProjects.h"
+#include "ui/FirstBarGuide.h"
 #include "ui/PitchSymbols.h"
 #include "ui/MuseScoreGeneral.h"
 #include "extensions/WorkspaceExtensions.h"
@@ -65,7 +68,6 @@ Beat pitchKnotTime(const Note &note, std::size_t point, Beat original, double de
     return result;
 }
 
-constexpr float rollMinBeatWidth = 6, rollMaxBeatWidth = 800;
 constexpr float rollMinPitchSpan = 3, rollMaxPitchSpan = 262, rollDefaultPitchSpan = 17;
 constexpr float rollLowestKey = Channel::firstRollKey, rollHighestKey = Channel::lastRollKey;
 const MarkerScale *selectiveScaleFamily(const Marker *marker) {
@@ -181,6 +183,11 @@ constexpr std::array<Rgba, Note::colorCount> noteColors{
     gui::rgba(209, 143, 226), gui::rgba(233, 140, 199), gui::rgba(237, 168, 187), gui::rgba(189, 199, 214)
 };
 
+std::optional<std::uint32_t> linkSwatch(unsigned index) {
+    if(!index || index>noteColors.size())return std::nullopt;
+    return noteColors[index-1] & 0xffffffu;
+}
+
 bool blackKey(int key) {
     const int pc = ((key % 12) + 12) % 12;
     return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
@@ -295,6 +302,14 @@ void AppShell::finishRollNoteDrag() {
     rollCloneSources_.clear();
     keyboardOff();
     if(const auto *note=selectedNote()){
+        if(guide_.open && guide_.wanted=="roll-move" && !guide_.observed && patternIndex_<dragBefore_.patterns.size()){
+            const auto &before=dragBefore_.patterns[patternIndex_].notes;
+            const auto old=std::ranges::find(before,note->id,&Note::id);
+            if(old!=before.end()){
+                if(guide_.editNote.empty() && (old->start!=note->start || old->pitch!=note->pitch))guide_.editNote=note->id;
+                else if(guide_.editNote==note->id && old->duration!=note->duration)guide_.observed=true;
+            }
+        }
         lastNoteLength_=note->duration.value();
         lastNoteVelocity_=note->velocity;
     }
@@ -315,6 +330,13 @@ void AppShell::finishRollVelocityDrag() {
     rollVelocityStroke_.reset();
     rollVelocityRamp_.reset();
     if(const auto *note=selectedNote())lastNoteVelocity_=note->velocity;
+    if(guide_.open && guide_.wanted=="roll-lane" && rollControlLane_==0 &&
+       patternIndex_<velocityBefore_.patterns.size() && patternIndex_<document_.patterns.size()){
+        const auto &was=velocityBefore_.patterns[patternIndex_].notes;
+        const auto &now=document_.patterns[patternIndex_].notes;
+        if(was.size()==now.size())for(std::size_t i=0;i<was.size();++i)
+            if(now[i].id==was[i].id && now[i].velocity!=was[i].velocity){guide_.observed=true;break;}
+    }
     changed(std::move(velocityBefore_), true);
 }
 
@@ -460,7 +482,7 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
             }
         }
     }
-    if(sameGraph && AudioEngine::sameStoppedPlaybackGraph(*auditionGraph_->score,preview)){
+    if(sameGraph && AudioEngine::canRefreshStoppedPlayback(*auditionGraph_->score,preview)){
         if(*auditionGraph_->score==preview){
             auditionEngine_.updateMix(preview);
             retained=true;
@@ -647,6 +669,70 @@ void AppShell::roll() {
     const float h = 24;
     float toolbarRightSpace = compact ? 126.f : 158.f;
     auto room = [&](float w) {return x + w <= strip.right() - 6;};
+    const auto practiceSetup=guide_.open && guide_.wanted=="roll-first" ?
+        firstBarSetup(rollTool_==RollTool::Draw,document_.timeSnap,rollPitchSnap(),
+                      rollSlideMode_,rollPitchLinkMode_,timeGridStep(MeterPosition{})) : FirstBarSetup::Ready;
+    // Only count editable notes in this instrument. Outlined ghost notes and
+    // selected link arrows are not targets for the note exercises.
+    const bool snapLesson=guide_.open && guide_.wanted=="roll-snap";
+    const auto lesson=[&]{
+        if((!guide_.noteExercise() && !snapLesson) || guide_.observed ||
+           (guide_.wanted=="roll-quantize" && quantizePopupOpen_))return RollCue::None;
+        const auto &part=document_.patterns[patternIndex_];
+        if(part.audioClip)return RollCue::PickPattern;
+        if(snapLesson){
+            if(!rollPitchSnap())return RollCue::None;
+            if(rollPitchLinkMode_)return RollCue::LinkOff;
+            if(rollSlideMode_)return RollCue::SlideOff;
+            return rollTool_==RollTool::Draw?RollCue::Place:RollCue::Draw;
+        }
+        unsigned count=0;
+        unsigned selected=0;
+        bool allBlue=true;
+        for(const auto &note:part.notes)if(note.channelId==channel.id){
+            ++count;
+            if(noteSelection_.empty()?note.id==selected_:noteSelection_.contains(note.id)){
+                ++selected;
+                allBlue &= note.noteColor==10;
+            }
+        }
+        if(guide_.wanted=="roll-place"){
+            if(guide_.drawingPattern!=part.id || guide_.drawingChannel!=channel.id){
+                guide_.drawingPattern=part.id;
+                guide_.drawingChannel=channel.id;
+                guide_.notesAtStart=count;
+            }
+            guide_.notesAdded=count>guide_.notesAtStart?count-guide_.notesAtStart:0;
+            if(guide_.notesAdded>=3){
+                if(!g().down())guide_.observed=true;
+                return RollCue::None;
+            }
+        }
+        if(rollPitchLinkMode_)return RollCue::LinkOff;
+        if(rollSlideMode_)return RollCue::SlideOff;
+        if(guide_.wanted=="roll-place" || count<(guide_.wanted=="roll-group"?2u:1u))
+            return rollTool_==RollTool::Draw?RollCue::Place:RollCue::Draw;
+        if(guide_.wanted=="roll-lane")return rollControlLane_==0?RollCue::Velocity:RollCue::VelocityLane;
+        if(guide_.wanted=="roll-move" || guide_.wanted=="roll-erase" || guide_.wanted=="roll-properties"){
+            if(rollTool_!=RollTool::Draw)return RollCue::Draw;
+            if(guide_.wanted=="roll-erase")return RollCue::Erase;
+            if(guide_.wanted=="roll-properties")return RollCue::Inspect;
+            if(!guide_.editNote.empty() && !std::ranges::any_of(part.notes,[&](const Note &n){
+                return n.id==guide_.editNote && n.channelId==channel.id;
+            }))guide_.editNote.clear();
+            return guide_.editNote.empty()?RollCue::Move:RollCue::Resize;
+        }
+        if(!selected || selecting_ || (guide_.wanted=="roll-group" && selected<2))
+            return rollTool_==RollTool::Select?RollCue::Marquee:RollCue::Select;
+        if(guide_.wanted=="roll-group"){
+            if(guide_.lesson!="link-adaptive")guide_.observed=true;
+            return RollCue::None;
+        }
+        if(guide_.wanted=="roll-quantize")return RollCue::More;
+        guide_.suggestedColor=allBlue?2:10;
+        return RollCue::Palette;
+    }();
+    if(guide_.noteExercise() || snapLesson)guide_.rollCue=lesson;
     // ----- tools
     struct Tool {RollTool tool;Icon icon;const char *hint;};
     const Tool tools[] = {{RollTool::Draw,Icon::Pencil,"Draw (P)"},
@@ -657,6 +743,16 @@ void AppShell::roll() {
                           {RollTool::Mute,Icon::Mute,"Mute (T)"}};
     for(std::size_t i=0;i<std::size(tools);++i) {
         gui::Gui::Scope scope(g(), std::uint64_t(i));
+        if(practiceSetup==FirstBarSetup::Draw && tools[i].tool==RollTool::Draw)
+            guideMark("roll-first",{x,y,h,h});
+        if(guide_.open && guide_.wanted=="roll-slide" && !guide_.observed &&
+           rollTool_!=RollTool::Draw && tools[i].tool==RollTool::Draw){
+            guideMark("roll-slide",{x,y,h,h});
+            guide_.prompt="Click the pencil to draw notes.";
+        }
+        if((lesson==RollCue::Draw && tools[i].tool==RollTool::Draw) ||
+           (lesson==RollCue::Select && tools[i].tool==RollTool::Select))
+            guideRollCue(lesson,{x,y,h,h});
         if(g().iconButton("tool", tools[i].icon, {x, y, h, h}, rollTool_ == tools[i].tool, L(tools[i].hint)))rollTool_ = tools[i].tool;
         x += h + 1;
     }
@@ -665,23 +761,32 @@ void AppShell::roll() {
     x += 7;
     // ----- snap
     const Rect timeSnapControl{x, y, h, h};
+    if(!document_.timeSnap)guideMark("roll-grid-size",timeSnapControl);
+    if(practiceSetup==FirstBarSetup::TimeSnap)guideMark("roll-first",timeSnapControl);
     if(g().iconButton("time-snap", Icon::Magnet, timeSnapControl, document_.timeSnap, L("Time snap (Alt bypasses)")))document_.timeSnap = !document_.timeSnap;
     if(g().controlResetMenu("time-snap", timeSnapControl))document_.timeSnap = true;
     x += h + 2;
     {
         const auto gridWidth=timeGridWidth();
         timeGridControl({x,y,gridWidth,h});
+        if(document_.timeSnap)guideMark("roll-grid-size", {x,y,gridWidth,h});
+        if(practiceSetup==FirstBarSetup::Grid)guideMark("roll-first",{x,y,gridWidth,h});
         x+=gridWidth+4;
     }
     const auto pitchSnapToggle = [&] {
         bool &pitchSnap = rollPitchSnap();
         const Rect pitchSnapControl{x, y, 92, h};
+        if(!pitchSnap && lesson==RollCue::None)guideMark("roll-snap",pitchSnapControl);
+        if(practiceSetup==FirstBarSetup::PitchSnap)guideMark("roll-first",pitchSnapControl);
         g().toggle(L("Pitch snap"), pitchSnapControl, pitchSnap, true, L("Snap pitch to the tuning grid (Alt bypasses)"));
         if(g().controlResetMenu("pitch-snap", pitchSnapControl))pitchSnap = false;
         x += 98;
     };
     if (!narrow) pitchSnapToggle();
     const auto slideModeToggle = [&] {
+        if(lesson==RollCue::SlideOff)guideRollCue(lesson,{x,y,slideModeWidth,h});
+        if(!rollSlideMode_)guideMark("roll-slide", {x,y,slideModeWidth,h});
+        if(practiceSetup==FirstBarSetup::Slide)guideMark("roll-first",{x,y,slideModeWidth,h});
         if (g().toggle(L("Slide mode"), {x, y, slideModeWidth, h}, rollSlideMode_, true,
                        L("Click a note's slide handle to start connecting."))) {
             rollSlideSource_.clear();
@@ -697,6 +802,13 @@ void AppShell::roll() {
 
     const auto pitchModeToggles=[&] {
         slideModeToggle();
+        if(lesson==RollCue::LinkOff)guideRollCue(lesson,{x,y,pitchLinkWidth-28.f,h});
+        if(guide_.open && (guide_.wanted=="roll-link" || (guide_.linkGestureLesson() && !manualLinkMode())))
+            guideMark(guide_.wanted,linkSnap_.settings.adaptiveMode?
+                      Rect{x+pitchLinkWidth-27.f,y,27.f,h}:Rect{x,y,pitchLinkWidth-28.f,h});
+        if(practiceSetup==FirstBarSetup::Link)guideMark("roll-first",{x,y,pitchLinkWidth-28.f,h});
+        guideMark("roll-gear", {x+pitchLinkWidth-27.f,y,27.f,h});
+        guideMark("roll-adaptive",{x,y,pitchLinkWidth-28.f,h});
         if(g().toggle(linkTitle,{x,y,pitchLinkWidth-28.f,h},rollPitchLinkMode_,!rollEditorActive(),
                       linkSnap_.settings.adaptiveMode?L("Select notes to preview adaptive tuning."):
                       L("Click or drag either end of a note to link it."))) {
@@ -741,6 +853,16 @@ void AppShell::roll() {
     };
     if(room(130 + toolbarRightSpace)) {
         const Rect box{x,y,124,h};
+        if(guide_.open && guide_.wanted=="roll-selectors"){
+            const bool both=room(128 + 150 + toolbarRightSpace);
+            if(!both)guide_.prompt="This box selects the pattern. Read the instrument name at the end of the piano roll title. Widen the window to show its selector.";
+            const Rect selectors{x,y,both?274.f:box.w,h};
+            guideMark("roll-selectors",selectors);
+            if(g().hoverable(selectors) && !g().down())guide_.observed=true;
+        }
+        if(lesson==RollCue::PickPattern)guideRollCue(lesson,box);
+        const bool practicePicker=guide_.open && (guide_.wanted=="roll-practice" || guide_.wanted=="roll-fifths");
+        if(practicePicker)guideMark(guide_.wanted,box);
         if(const auto i=wheelChoice(box,patternIndex_,document_.patterns.size(),true);i!=patternIndex_){
             patternIndex_=i;selected_.clear();noteSelection_.clear();
         }
@@ -748,10 +870,18 @@ void AppShell::roll() {
             for(std::size_t i = 0; i < document_.patterns.size(); ++i) {
                 if(document_.patterns[i].arrangementOnly && i != patternIndex_)continue;
                 gui::Gui::Scope scope(g(), document_.patterns[i].id);
-                if(g().selectable(document_.patterns[i].name, g().menuRow(22), i == patternIndex_, true, Icon::PianoRoll)) {
+                const auto row=g().menuRow(22);
+                const bool inspect=guide_.wanted=="roll-fifths";
+                const bool guided=practicePicker && document_.patterns[i].id==(inspect?examples::chainId:examples::practiceId);
+                if(g().selectable(document_.patterns[i].name, row, i == patternIndex_, true, Icon::PianoRoll)) {
                     patternIndex_ = i;selected_.clear();noteSelection_.clear();
+                    if(guided){
+                        firstBeat_=0;
+                        if(inspect)fitRollOnOpen_=document_.patterns[i].id;
+                        else beatWidth_=100.f;
+                    }
                     g().closePopup();
-                }
+                } else if(guided)guidePopupCue(row,inspect?"Click Pythagorean Fifths in the list.":"Click Practice in the list.");
             }
             g().endCombo();
         }
@@ -828,29 +958,43 @@ void AppShell::roll() {
     }
     // ----- view menu (always at the right edge)
     const Rect menuButton{strip.right() - 6 - h, strip.y+4, h, h};
+    guideMark("roll-menu",menuButton);
     const Rect paletteButton{menuButton.x - (compact ? 8.f : 36.f), menuButton.y + (compact ? 32.f : 0.f), 32, h};
     const Rect moreButton{menuButton.x-(compact?62.f:94.f),menuButton.y,54,h};
+    if(lesson==RollCue::More)guideRollCue(lesson,moreButton);
+    if(lesson==RollCue::Palette)guideRollCue(lesson,paletteButton);
     const Rect aboutButton{moreButton.x-h-4,menuButton.y,h,h};
     editorAbout(g(),aboutButton,true,language_);
     pianoToolsMenu(moreButton);
     if(g().beginCombo("note-color", paletteButton, {}, 230, true, L("Note color"))) {
         const auto ids = effectiveNoteSelection();
-        auto &notes = document_.patterns[patternIndex_].notes;
+        auto &part = document_.patterns[patternIndex_];
+        auto &notes = part.notes;
+        const bool links=manualLinkMode() && !rollLinks_.slides && rollLinks_.pattern==part.id &&
+            rollLinks_.channel==channel.id && !rollLinks_.selected.empty();
         const auto selectedHere = [&](const Note &note) {
             return note.channelId == channel.id && ids.contains(note.id);
         };
-        const bool hasSelection = !ids.empty() && std::ranges::any_of(notes, selectedHere);
+        const bool hasSelection = links || (!ids.empty() && std::ranges::any_of(notes, selectedHere));
         const auto needsColor = [&](const Note &note) {
+            if(links)return note.channelId==channel.id && std::ranges::any_of(note.pitchLinks,[&](const PitchLink &link){
+                return rollLinks_.contains(link.source,note.id) && link.arrowColor!=linkSwatch(rollNoteColor_);
+            });
             return selectedHere(note) && note.noteColor != rollNoteColor_;
         };
         const auto applyColor = [&](unsigned color) {
             rollNoteColor_ = color;
             if(!hasSelection || std::ranges::none_of(notes, needsColor))return;
             auto before = document_;
-            for(auto &note : notes)if(needsColor(note))note.noteColor = color;
+            for(auto &note : notes)if(needsColor(note)) {
+                if(!links)note.noteColor = color;
+                else for(auto &link:note.pitchLinks)
+                    if(rollLinks_.contains(link.source,note.id))link.arrowColor=linkSwatch(color);
+            }
+            if(lesson==RollCue::Palette && !links)guide_.observed=true;
             changed(std::move(before), true);
         };
-        g().menuLabel(L(hasSelection ? "Color for selected notes" : "Color for new notes"));
+        g().menuLabel(L(links ? "Color for selected pitch links" : hasSelection ? "Color for selected notes" : "Color for new notes"));
         constexpr unsigned columns = 4;
         for(unsigned first = 1; first <= Note::colorCount; first += columns) {
             const Rect row = g().menuRow(24);
@@ -863,7 +1007,8 @@ void AppShell::roll() {
                 g().dl().roundFill(cell, 2, pick.hovered ? gui::lighten(color, .18f) : color);
                 g().dl().roundStroke(cell, 2, index == rollNoteColor_ ? t.textBright : t.border, index == rollNoteColor_ ? 2.f : 1.f);
                 g().label(cell, std::to_string(index), t.noteText, t.smallFont, gui::Align::Center);
-                if(pick.hovered && hasSelection)g().hint(L("Right-click to choose a color without recoloring notes"));
+                if(lesson==RollCue::Palette && index==guide_.suggestedColor)guideRollCue(RollCue::Swatch,cell);
+                if(pick.hovered && hasSelection)g().hint(L(links?"Right-click to choose without recoloring links":"Right-click to choose a color without recoloring notes"));
                 if(pick.clicked || pick.rightClicked) {
                     if(pick.rightClicked)rollNoteColor_ = index;
                     else applyColor(index);
@@ -871,10 +1016,10 @@ void AppShell::roll() {
                 }
             }
         }
-        if(g().menuItem(L("Theme note color"), {}, rollNoteColor_ == 0))applyColor(0);
+        if(g().menuItem(L(links?"Theme link color":"Theme note color"), {}, rollNoteColor_ == 0))applyColor(0);
         g().menuSeparator();
-        if(g().menuItem(L("Select by color"), "Shift+C"))selectRollNotesByColor();
-        if(g().menuItem(L("Apply color to selected notes"), {}, false, hasSelection && std::ranges::any_of(notes, needsColor)))
+        if(g().menuItem(L("Select by color"), "Shift+C"))selectRollByColor();
+        if(g().menuItem(L(links?"Apply color to selected links":"Apply color to selected notes"), {}, false, hasSelection && std::ranges::any_of(notes, needsColor)))
             applyColor(rollNoteColor_);
         g().endCombo();
     }
@@ -897,7 +1042,7 @@ void AppShell::roll() {
         };
         g().menuLabel(L("Selection"));
         if(g().menuItem(L("Select current track"), "Ctrl+A"))selectWhere([](const Note &) {return true;});
-        if(g().menuItem(L("Select by color"), "Shift+C"))selectRollNotesByColor();
+        if(g().menuItem(L("Select by color"), "Shift+C"))selectRollByColor();
         if(g().menuItem(L("Invert current track"), "Shift+I")) {
             const auto old = effectiveNoteSelection();
             selectWhere([&](const Note &note) {return !old.contains(note.id);});
@@ -917,16 +1062,16 @@ void AppShell::roll() {
         noteLabelMenuItems();
         if(g().beginMenu(L("Pitch link view"))) {
             for(auto view:{LinkView::Classic,LinkView::Adaptive,LinkView::Elbows}){
-                if(g().menuItem(view==LinkView::Classic?L("Classic arrows"):view==LinkView::Elbows?L("Force elbows"):L("Adaptive connectors"),{},linkView_==view)){
-                    linkView_=view;
+                if(g().menuItem(view==LinkView::Classic?L("Classic arrows"):view==LinkView::Elbows?L("Force elbows"):L("Adaptive connectors"),{},currentLinkView()==view)){
+                    currentLinkView()=view;
                     savePreferences();
                     g().requestRedraw();
                 }
             }
             g().endMenu();
         }
-        if(g().menuItem(L("Pitch link arrows in labels"),{},rollPitchLinkLabelArrows_)) {
-            rollPitchLinkLabelArrows_=!rollPitchLinkLabelArrows_;
+        if(g().menuItem(L("Pitch link arrows in labels"),{},currentLabelArrows())) {
+            currentLabelArrows()=!currentLabelArrows();
             savePreferences();
             g().requestRedraw();
         }
@@ -941,7 +1086,8 @@ void AppShell::roll() {
         {
             const Rect row = g().menuRow(26);
             g().label({row.x + 26, row.y, 120, row.h}, L("Beat width"), t.menuText);
-            g().slider("beat-width", {row.x + 150, row.y + 4, row.w - 158, 18}, beatWidth_, rollMinBeatWidth, rollMaxBeatWidth, "%.0f", true, {100});
+            timeZoomSlider(g(), "beat-width", {row.x + 150, row.y + 4, row.w - 158, 18},
+                           beatWidth_, rollMinBeatWidth, rollMaxBeatWidth, 100);
         }
         {
             const Rect row = g().menuRow(26);
@@ -1460,6 +1606,36 @@ void AppShell::rollEditor(Rect area) {
     const bool overEditor = g().hoverable(Rect{area.x, grid.y, area.w, grid.h + 4 + laneH}) || g().hoverable(rulerRect);
     rollDropRect_ = area;
     rollGridRect_ = grid;
+    const bool fifthsChain=fifthsPresentation_ && pattern.id==examples::chainId;
+    // Measure after layout. A fresh window has no previous grid and a
+    // translated or resized keyboard can change the width on this frame.
+    if(!fitRollOnOpen_.empty() && grid.w>0){
+        if(fitRollOnOpen_==pattern.id && !notes.empty()){
+            double lo=1e9,hi=-1e9,end=0;
+            // This lesson asks the user to inspect the imported melody. Fitting an
+            // entire multi-track score here makes each note only a pixel wide.
+            const bool focusLead=guide_.open && guide_.lesson=="midi-import" && guide_.observed &&
+                std::ranges::any_of(notes,[&](const auto &n){return n.channelId==channel.id;});
+            for(const auto &note:notes){
+                if(focusLead && note.channelId!=channel.id)continue;
+                const double key=69.+12.*std::log2(note.pitch.hz(document_.referenceHz)/rowReference);
+                lo=std::min(lo,key);
+                hi=std::max(hi,key);
+                end=std::max(end,note.start.value()+note.duration.value());
+            }
+            const double margin=fifthsChain?3.:4.;
+            lowMidi_=float(lo-margin);
+            highMidi_=float(hi+margin);
+            firstBeat_=0;
+            rollPanSpeed_={};
+            beatWidth_=std::clamp((grid.w-5.f)/float(std::max(1.,end+(fifthsChain?0.:1.))),
+                                  rollMinBeatWidth,rollMaxBeatWidth);
+            if(focusLead)beatWidth_=std::max(beatWidth_,std::clamp(grid.w/18.f,24.f,60.f));
+        }
+        fitRollOnOpen_.clear();
+    }
+    if(guide_.open && guide_.wanted=="roll-grid" && !guide_.observed)
+        guideMark("roll-grid",grid.centered(38,25).intersect(grid));
     std::string midiFile;
     if(g().dropTarget(area, "midi-file", &midiFile))beginMidiImport(pathFromUtf8(midiFile), channelIndex_, true);
     if(assetDropTarget(grid,channelIndex_))return;
@@ -1477,7 +1653,7 @@ void AppShell::rollEditor(Rect area) {
         const ViewportRange pitchView{top - highMidi_, highMidi_ - lowMidi_};
         const auto applyTime = [&](ViewportRange range) {
             firstBeat_ = float(std::clamp(range.start, 0., std::max(0., 1000000. - range.size)));
-            beatWidth_ = float(width / range.size);
+            beatWidth_ = std::clamp(float(width / range.size), rollMinBeatWidth, rollMaxBeatWidth);
         };
         const auto applyPitch = [&](ViewportRange range) {
             const float span = float(range.size);
@@ -1535,6 +1711,11 @@ void AppShell::rollEditor(Rect area) {
     const bool draftMove=draftHere && !rollPlacement_->sizing && !g().shift();
     const bool pitchDrag=g().isActive(gridId) && g().down(0) && (noteMove || draftMove);
     const bool boxDrag=selecting_ && g().isActive(gridId) && g().down(0);
+    // Reproject the press from content space after any pan, zoom or edge scroll.
+    const auto selectionOrigin=[&] {
+        return gui::Vec2{grid.x+float(rollSelectionBeat_-firstBeat_)*beatWidth_,
+                         grid.y+float((highMidi_-rollSelectionRow_)/(highMidi_-lowMidi_))*height};
+    };
     const bool noteTimeDrag=dragging_ && !painting_ && g().isActive(gridId) && g().down(0);
     const bool draftTimeDrag=draftHere && g().isActive(gridId) && g().down(0);
     const bool eraseDrag=erasing_ && (g().down(0) || g().down(1));
@@ -1546,7 +1727,7 @@ void AppShell::rollEditor(Rect area) {
     const bool timeDrag=noteTimeDrag || draftTimeDrag || boxDrag || eraseDrag || laneDrag || followLink;
     const bool movedVertically=(noteMove && std::abs(mouse.y-dragY_)>=2.f) ||
         (draftMove && std::abs(mouse.y-rollPlacement_->press.y)>=2.f) ||
-        (boxDrag && std::abs(mouse.y-selectY_)>=2.f);
+        (boxDrag && std::abs(mouse.y-selectionOrigin().y)>=2.f);
     const double time=g().time();
     const double elapsed=time-rollDragScrollTime_;
     rollDragScrollTime_=time;
@@ -1560,7 +1741,7 @@ void AppShell::rollEditor(Rect area) {
         const bool moved=linkPanX || eraseMoved || (noteTimeDrag && std::abs(mouse.x-dragX_)>=2.f) ||
             (draftTimeDrag && std::abs(mouse.x-(rollPlacement_->sizing ? rollPlacement_->sizingX :
                                               rollPlacement_->press.x))>=2.f) ||
-            (boxDrag && std::abs(mouse.x-selectX_)>=2.f) ||
+            (boxDrag && std::abs(mouse.x-selectionOrigin().x)>=2.f) ||
             (laneDrag && std::abs(mouse.x-g().pressPosition(laneDragButton).x)>=2.f);
         rollDragTimeScrollVelocity_=dragEdgeScrollVelocity(mouse.x,grid.x,grid.right(),
             rollDragTimeScrollVelocity_,edgeDt,moved);
@@ -1571,7 +1752,6 @@ void AppShell::rollEditor(Rect area) {
             const float offset=(firstBeat_-previous)*beatWidth_;
             if(noteTimeDrag)dragX_-=offset;
             if(draftTimeDrag && rollPlacement_->sizing)rollPlacement_->sizingX-=offset;
-            if(boxDrag)selectX_-=offset;
             if(rollErasePoint_)rollErasePoint_->x-=offset;
             if(firstBeat_!=desired)rollDragTimeScrollVelocity_=0;
             if(offset!=0.f || rollDragTimeScrollVelocity_!=0.f)g().requestRedraw(1./60);
@@ -1591,7 +1771,6 @@ void AppShell::rollEditor(Rect area) {
             lowMidi_=rollPitchStart(desired,span, channel,base_);
             highMidi_=lowMidi_+span;
             if(pitchDrag && noteMove)dragPitchViewOffset_+=lowMidi_-previous;
-            if(boxDrag)selectY_+=(lowMidi_-previous)*height/span;
             if(rollErasePoint_)rollErasePoint_->y+=(lowMidi_-previous)*height/span;
             if(lowMidi_!=desired)rollDragScrollVelocity_=0;
         }
@@ -1815,11 +1994,39 @@ void AppShell::rollEditor(Rect area) {
         const double target=document_.pitchSnap && !g().alt() ? snapToPitchGrid(hz, snapMarkerAt(beat)) : hz;
         return std::clamp(target,lowestPitch,highestPitch);
     };
+    const auto practice=guide_.open && guide_.wanted=="roll-first" ?
+        firstBarGuide(document_,patternIndex_,channelIndex_) : FirstBarGuide{};
+    if(practice.supported && !practice.extra && practice.next<4) {
+        // Show only the part of the pitch row which snaps to this beat.
+        const auto beat=practice.next;
+        const float x=xOf(beat);
+        const auto hz=standardHz(practice.midi)*rowReference/440.;
+        const float y=yAt(hz,beat);
+        const float halfWidth=std::min(12.f,beatWidth_*float(timeGridStep(meterAt(meterMarks,beat)))*.45f);
+        const float halfHeight=height/(highMidi_-lowMidi_)*.45f;
+        if(grid.contains({x,y}) && !g().alt() && std::abs(hzToCents(snapHz(hz,beat),hz))<.01)
+            guideMark("roll-first",Rect{x-halfWidth,y-halfHeight,2*halfWidth,2*halfHeight}.intersect(grid));
+    }
     // ----- background rows and keyboard
     dl.fill(area, t.gridBg);
     dl.pushClip({area.x, grid.y, area.w, grid.h});
     const auto editBlack = gui::darken(t.blue, .25f);
     std::vector<std::pair<float, Rgba>> basePitchLines;
+    const bool teachAudition=guide_.open && guide_.wanted=="roll-keys" && !guide_.observed;
+    Rect auditionFace{};
+    bool middleC=false;
+    // Folded scales and scrolled keyboards may have no visible C4. Use a real
+    // playable face near the centre instead of sending a learner off-screen.
+    const auto offerKey=[&](Rect face,bool c4){
+        face=face.intersect(keys);
+        if(face.h<2 || face.w<2)return;
+        const bool prefer=c4 && face.h>=6;
+        if(auditionFace.empty() || (prefer && !middleC) ||
+           (prefer==middleC && std::abs(face.cy()-keys.cy())<std::abs(auditionFace.cy()-keys.cy()))) {
+            middleC=prefer;
+            auditionFace=face;
+        }
+    };
     const auto drawTuningRows=[&](double beat,Rect region,bool keyboardFace) {
         auto &model=rowsAt(beat);
         const auto *axis=axisAt(beat);
@@ -1857,6 +2064,7 @@ void AppShell::rollEditor(Rect area) {
                 dl.fill(cell,keyboardFaceColor(row,true));
                 drawKeyboardGreyShoulder(row,cell,false);
                 cell.w*=row.width;
+                if(teachAudition)offerKey(cell,std::abs(hzToCents(row.frequency,standardHz(60)*rowReference/440.))<.01);
                 const auto face=keyboardFaceColor(row);
                 const InstrumentKeyLabel *label=nullptr;
                 bool flashing=false;
@@ -1952,6 +2160,7 @@ void AppShell::rollEditor(Rect area) {
         dl.hline(keys.x, keys.right(), std::floor(bottom), pc == 0 || pc == 5 ? t.keyEdge : withAlpha(t.keyEdge, .45f));
         const auto sound = drumName(key);
         const bool silent = drumKeys && sound.empty();
+        if(teachAudition && !silent && !black)offerKey({keys.x,top,keys.w,keyHeight},!drumKeys && key==60);
         const auto *mark = silent ? nullptr : instrumentKeyLabel(channel,key,drumLabelPitch(key));
         const auto name = mark ? std::string_view(mark->name) : sound;
         const bool marked = !name.empty();
@@ -1988,6 +2197,11 @@ void AppShell::rollEditor(Rect area) {
             dl.textIn(g().font(), {faceLeft + 4, top, keys.x + faceWidth - faceLeft - 8, keyHeight},
                       pitch, color, fontSize, gui::Align::Right);
         }
+    }
+    if(teachAudition && !auditionFace.empty()) {
+        guideMark("roll-keys",auditionFace);
+        if(!middleC || tuningKeys || frequencyView() || !showPitchLabel(60))
+            guide_.prompt="Hold the highlighted key with the left mouse button. Release it to stop. You can try the keys above and below it too.";
     }
     dl.vline(keys.right() - 1, keys.y, keys.bottom(), t.border);
     dl.popClip();
@@ -2159,8 +2373,7 @@ void AppShell::rollEditor(Rect area) {
         drawHighlights(from, end, active);
     }
     // ----- time grid
-    struct BarLabel {float x;int bar;};
-    std::vector<BarLabel> bars;
+    std::vector<TimelineBarLabel> bars;
     dl.popClip();
     dl.fill(lane, t.panelInset);
     dl.pushClip({grid.x, grid.y, grid.w, lane.bottom() - grid.y});
@@ -2172,24 +2385,21 @@ void AppShell::rollEditor(Rect area) {
         dl.vline(px, grid.y, grid.bottom(), gridColor);
         dl.vline(px, lane.y, lane.bottom(), laneColor);
     };
-    {
-        double bar = meterAt(meterMarks, firstBeat_).barStart;
-        for(int n = 0; n < 2000 && bar <= endBeat; ++n) {
-            const auto meter = meterAt(meterMarks, bar + 1e-8);
-            const auto next=nextMeter(bar,bar+meter.numerator*4./meter.denominator);
+    forEachTimelineBar(meterMarks, firstBeat_, endBeat, beatWidth_,
+        [&](const MeterPosition &meter, double next, bool meterChange) {
+            const double bar = meter.barStart;
             const double step=timeGridStep(meter);
             if(timeGridMode_==TimeGridMode::Fraction && step*beatWidth_>=6)
-                for(double at=bar+step;at<next-1e-8;at+=step)
-                    if(at>=firstBeat_ && at<=endBeat)drawTimeLine(at, t.gridStep, laneStep);
-            for(int beat = 0; beat < meter.numerator; ++beat) {
-                const double at = bar + beat * 4. / meter.denominator;
-                if(at >= next)break;
-                drawTimeLine(at, beat == 0 ? t.gridBar : t.gridBeat, beat == 0 ? laneBar : laneBeatLine);
-            }
-            bars.push_back({xOf(bar), meter.bar});
-            bar = next;
-        }
-    }
+                for(int division = std::max(1, int(std::ceil((firstBeat_ - bar) / step)));
+                    bar+division*step < next-1e-8 && bar+division*step <= endBeat; ++division)
+                    drawTimeLine(bar+division*step, t.gridStep, laneStep);
+            const double beatStep = 4. / meter.denominator;
+            drawTimeLine(bar, t.gridBar, laneBar);
+            if (beatStep * beatWidth_ >= 4)
+                for (int beat = 1; beat < meter.numerator && bar + beat * beatStep < next - 1e-8; ++beat)
+                    drawTimeLine(bar + beat * beatStep, t.gridBeat, laneBeatLine);
+            bars.push_back({xOf(bar), meter.bar, meter.numerator * beatStep * beatWidth_, meterChange});
+        });
     dl.popClip();
     dl.pushClip(grid);
     if(harmonics_ && std::isfinite(harmonicRoot_) && harmonicRoot_ > 0) {
@@ -2262,8 +2472,9 @@ void AppShell::rollEditor(Rect area) {
        (!selecting_ && (!noteSelection_.empty() || !selected_.empty()))))rollLinks_={};
     if(!linking && press.pressed && !erasing_ && ((rollTool_ == RollTool::Select && !rightShiftAtPress) || !tool)) {
         selecting_ = true;
-        selectX_ = g().leftPressPosition().x;
-        selectY_ = g().leftPressPosition().y;
+        const auto origin=g().leftPressPosition();
+        rollSelectionBeat_=firstBeat_+double(origin.x-grid.x)/beatWidth_;
+        rollSelectionRow_=highMidi_-double(origin.y-grid.y)/height*(highMidi_-lowMidi_);
         const auto modifiers=g().leftPressMods();
         if(linkMode) {
             rollSlideSource_.clear();
@@ -2279,9 +2490,10 @@ void AppShell::rollEditor(Rect area) {
         noteSelection_=rollSelectionBase_;
         const float x=std::clamp(mouse.x,grid.x,grid.right());
         const float y=std::clamp(mouse.y,grid.y,grid.bottom());
-        const float width=std::abs(x-selectX_), height=std::abs(y-selectY_);
+        const auto origin=selectionOrigin();
+        const float width=std::abs(x-origin.x), height=std::abs(y-origin.y);
         if(width>=2 || height>=2) {
-            selectionBox=Rect{std::min(selectX_,x),std::min(selectY_,y),std::max(1.f,width),std::max(1.f,height)};
+            selectionBox=Rect{std::min(origin.x,x),std::min(origin.y,y),std::max(1.f,width),std::max(1.f,height)};
             if(g().down(0))dl.fill(selectionBox->intersect(grid),t.selection);
         }
     }
@@ -2294,6 +2506,59 @@ void AppShell::rollEditor(Rect area) {
     rollTimeIndex_.sync(notes);
     const auto visibleNotes=rollTimeIndex_.query(double(firstBeat_)-6./beatWidth_,double(firstBeat_)+(grid.w+6)/beatWidth_);
     const float noteHalf = std::clamp(height / (highMidi_ - lowMidi_) * .45f, 4.f, 10.f);
+    Rect lessonNotes{};
+    // Offer an empty spot near each successive beat, even when the user
+    // starts the exercise in a populated pattern. Never aim at a note edge.
+    std::array<Rect,15> lessonCells{};
+    std::array<Rect,15> pairedCells{};
+    const Marker *compareAt=nullptr;
+    const bool compareSnap=guide_.open && guide_.wanted=="roll-snap" && guide_.rollCue==RollCue::Place;
+    if(compareSnap){
+        // Reserve an empty place on both sides of a real scale change. Prefer
+        // the C4 +50 marker from the preceding lesson, even in a busy project.
+        for(const auto &m:snapMarkers)if(m.at.value()>0) {
+            if(!compareAt)compareAt=&m;
+            if(m.scaleRoot==0 && m.scaleRootOctave==4 && std::abs(m.scaleRootOffsetCents-50.)<.0001){
+                compareAt=&m;
+                break;
+            }
+        }
+        if(!compareAt)guide_.rollCue=RollCue::None;
+        else {
+            const double boundary=compareAt->at.value();
+            const auto prior=std::ranges::find(notes,guide_.editNote,&Note::id);
+            guide_.armed=prior!=notes.end() && prior->channelId==channelId && prior->start.value()<boundary;
+            if(!guide_.armed)guide_.editNote.clear();
+            const auto y=guide_.armed?yAt(prior->pitch.hz(document_.referenceHz),prior->start.value()):grid.cy();
+            const auto right=grid.right()-16.f;
+            const auto left=grid.x+16.f;
+            const auto edge=xOf(boundary);
+            const auto before=edge-std::max(32.f,beatWidth_*float(lastNoteLength_));
+            const auto after=std::min(right,edge+std::max(24.f,beatWidth_*.5f));
+            for(int i=0;i<int(lessonCells.size());++i) {
+                const auto cy=guide_.armed?y:y+float((i+1)/2)*(i%2==0?1:-1)*std::max(16.f,2.5f*noteHalf);
+                const auto ax=std::max(left,before);
+                const auto bx=after+(guide_.armed?float(i)*26.f:0.f);
+                if(bx>right || bx<left || cy<grid.y+8 || cy>grid.bottom()-8 ||
+                   snapBeat(firstBeat_+(bx-grid.x)/beatWidth_)<boundary-1e-8)continue;
+                const Rect b{bx-9,cy-6,18,12};
+                if(guide_.armed)lessonCells[i]=b;
+                else if(ax<edge-10 && snapBeat(firstBeat_+(ax-grid.x)/beatWidth_)<boundary-1e-8){
+                    lessonCells[i]={ax-9,cy-6,18,12};
+                    pairedCells[i]=b;
+                }
+            }
+        }
+    } else if(guide_.rollCue==RollCue::Place){
+        constexpr float rows[]{.58f,.46f,.34f,.72f,.22f};
+        for(std::size_t i=0;i<lessonCells.size();++i){
+            const auto col=(guide_.notesAdded+i/5)%3;
+            const auto cx=grid.x+grid.w*(.20f+.24f*float(col));
+            const auto cy=grid.y+grid.h*rows[(i+col)%5];
+            lessonCells[i]=Rect{cx-11,cy-7,22,14}.intersect(grid.shrink(2));
+        }
+    }
+    int lessonCount=0;
     const auto noteHalfAt = [&](float y) {
         const auto lower = std::upper_bound(pitchBoundaries.begin(), pitchBoundaries.end(), y);
         if(lower == pitchBoundaries.begin() || lower == pitchBoundaries.end())return noteHalf;
@@ -2431,6 +2696,8 @@ void AppShell::rollEditor(Rect area) {
     }
     std::unordered_set<std::string_view> linkedSlideSources;
     std::unordered_set<std::string_view> occupiedSlideTargets;
+    const bool teachSlide=guide_.open && guide_.wanted=="roll-slide" && !guide_.observed &&
+                          rollSlideMode_ && rollTool_==RollTool::Draw && !guide_.layer;
     if (showSlides) {
         for (const auto &note : notes)
             if (note.channelId == channelId) slideNotes.emplace(note.id, &note);
@@ -2440,18 +2707,26 @@ void AppShell::rollEditor(Rect area) {
                 const auto target = slideNotes.find(note.slide->target);
                 if (target == slideNotes.end() || !canLinkNoteSlide(note, *target->second)) continue;
                 linkedSlideSources.insert(note.id);
-                if (pickSlideTarget && &note != pendingSlide) occupiedSlideTargets.insert(target->first);
+                if ((pickSlideTarget || teachSlide) && &note != pendingSlide) occupiedSlideTargets.insert(target->first);
             }
         }
     }
     const Note *slideTarget = nullptr;
     float slideTargetDistance = 100.f; // Ten logical pixels outside the note body.
     float slideTargetCenterDistance = std::numeric_limits<float>::infinity();
+    // Use the handles after pitch/keyboard mapping. The next note can be
+    // offscreen or already occupied, even when two notes exist in the pattern.
+    const Note *slideExample=nullptr,*lastAvailable=nullptr;
+    Rect slideExampleHandle,slideExampleEnd;
+    // At laptop sizes, keep names on the bars and put cents on the
+    // outside of the zigzag. Leave the space between notes for ratios.
+    const bool separateOffsets=fifthsChain && manualLinkMode() && beatWidth_>=40.f &&
+        (beatWidth_<g().font().measure("G#6+25.42c",9)+30.f || grid.h/(highMidi_-lowMidi_)<12.f);
     const auto drawNote = [&](const Note &n, std::size_t i) {
         const bool draft = i == notes.size();
         const float left = xOf(n.start.value()), right = xOf(n.start.value() + n.duration.value());
         const bool offscreen=right < grid.x || left > grid.right();
-        if(offscreen && (draft || !manualLinkMode() || n.channelId!=channelId))return;
+        if(offscreen && (draft || (!manualLinkMode() && !selectionBox) || n.channelId!=channelId))return;
         const double noteHz = n.pitch.hz(document_.referenceHz);
         const auto *localAxis=markerAxisAt(n.start.value());
         const auto *axis=axisAt(n.start.value());
@@ -2494,16 +2769,43 @@ void AppShell::rollEditor(Rect area) {
         const float noteHeight = rows ? (roomForBorder?std::floor(bottom):bottom)-noteTop : std::round(noteHalf * 2);
         if (noteHeight<=0) return;
         const Rect r{left, noteTop, std::max(3.f, right - left - 1), noteHeight};
+        if(practice.extra && !draft && i==practice.mistake)guideMark("roll-first",r.intersect(grid));
+        if(!draft && !ghost && selectionBox && selectionBox->overlaps(r))noteSelection_.insert(n.id);
         if(offscreen){
-            pitchLinkCenters.emplace(&n,r.cy());
+            if(manualLinkMode())pitchLinkCenters.emplace(&n,r.cy());
             return;
         }
         if(!draft && !ghost && eraseDrag && !edgeBlocked && rollErasePoint_ &&
            (rollErasePoint_->x!=erasePoint.x || rollErasePoint_->y!=erasePoint.y) &&
            sliceIntersectionX(*rollErasePoint_,erasePoint,r.intersect(grid)))
             sweptNotes.insert(n.id);
-        if(!draft && !ghost && selectionBox && !selectionBox->empty() && selectionBox->overlaps(r))noteSelection_.insert(n.id);
         if(outside)return;
+        if(!draft && !ghost && guide_.open && guide_.wanted=="roll-note" && r.w>12)
+            guideMark("roll-note",r.shrink(5,0).intersect(grid));
+        const auto cue=guide_.rollCue;
+        if(!draft && !ghost && !guide_.layer &&
+           (cue==RollCue::Move || cue==RollCue::Inspect || cue==RollCue::Erase ||
+            (cue==RollCue::Resize && guide_.editNote==n.id))){
+            auto box=(cue==RollCue::Resize?resizeHandle(r):r.cutRight(resizeHandle(r).w)).intersect(grid);
+            if(box.w>=4 && box.h>=3)guideRollCue(cue,box.centered(std::min(30.f,box.w),box.h));
+        }
+        if(guide_.rollCue==RollCue::Place && !draft && !ghost)
+            for(std::size_t j=0;j<lessonCells.size();++j)if(!lessonCells[j].empty() &&
+               (r.overlaps(lessonCells[j].grow(3)) || (!pairedCells[j].empty() && r.overlaps(pairedCells[j].grow(3)))))
+                lessonCells[j]={};
+        if(guide_.rollCue==RollCue::Marquee && !draft && !ghost && lessonCount<2) {
+            auto box=r.intersect(grid);
+            if(box.w>=2 && box.h>=2) {
+                // Point at real note bodies even when a long note crosses the viewport.
+                box.w=std::min(box.w,64.f);
+                if(!lessonCount)lessonNotes=box;
+                else {
+                    const auto x=std::min(lessonNotes.x,box.x), y=std::min(lessonNotes.y,box.y);
+                    lessonNotes={x,y,std::max(lessonNotes.right(),box.right())-x,std::max(lessonNotes.bottom(),box.bottom())-y};
+                }
+                ++lessonCount;
+            }
+        }
         // Row placement and pixel rounding can shift the body away from the exact pitch.
         if(!draft && !ghost && (rollPitchLinkMode_ || pitchLinked))
             pitchLinkCenters.emplace(&n,r.cy());
@@ -2511,6 +2813,18 @@ void AppShell::rollEditor(Rect area) {
         const bool offGrid = !ghost && outsidePitchGrid;
         const auto handle = !draft && !ghost ? slideHandle(r) : Rect{};
         const bool showTriangle = !handle.empty() && !linkedSlideSources.contains(n.id);
+        if(teachSlide && !draft && !ghost && grid.contains(r.cx(),r.cy())){
+            if(!pendingSlide && showTriangle && grid.contains(handle.cx(),handle.cy()) &&
+               (!slideExample || n.start.value()<slideExample->start.value())){
+                slideExample=&n;
+                slideExampleHandle=handle;
+            }
+            if(!occupiedSlideTargets.contains(n.id) && (!lastAvailable || n.start.value()>lastAvailable->start.value()))
+                lastAvailable=&n;
+            if(pendingSlide && canLinkNoteSlide(*pendingSlide,n) && !occupiedSlideTargets.contains(n.id) &&
+               (slideExampleEnd.empty() || r.x<slideExampleEnd.x))
+                slideExampleEnd=r.cutRight(resizeHandle(r).w).intersect(grid);
+        }
         const auto framework = frameworkLabel(n, noteHz);
         if(ghost) {
             dl.roundFill(r, 2, t.noteGhost);
@@ -2549,16 +2863,42 @@ void AppShell::rollEditor(Rect area) {
             dl.line({left, py}, {tx, ty}, withAlpha(t.accent, ghost ? .4f : .95f), 2);
             dl.circle({tx, ty}, 3, withAlpha(t.accent, ghost ? .4f : .95f));
         }
-        if(r.w > 14 && r.h >= 9) {
-            const auto text = noteLabelAt(n, noteHz, framework ? &*framework : nullptr);
-            const int size = int(std::clamp(r.h - 2, 8.f, float(t.smallFont)));
+        if(r.w > 14 && (r.h >= 9 || separateOffsets)) {
+            auto text = noteLabelAt(n, noteHz, framework ? &*framework : nullptr);
+            int size = int(std::clamp(r.h - 2, 8.f, float(t.smallFont)));
             const bool linkGrips=!draft && !ghost && manualLinkMode();
             const auto labelArea=showTriangle?r.takeLeft(handle.x-r.x):
                 (linkGrips?r.cutRight(13.f):r);
-            dl.pushClip(labelArea.shrink(2, 0));
             const Rgba textColor = ghost ? withAlpha(t.text, .5f) : n.muted ? t.text : t.noteText;
-            const float inset=linkGrips?16.f:3.f;
-            dl.text(g().font(), r.x + inset, r.y + std::floor((r.h - float(g().font().lineHeight(size))) * .5f), text, textColor, size);
+            const bool split=separateOffsets && linkGrips && r.w>=38.f;
+            const float inset=linkGrips?14.f:3.f;
+            // Keep both decimals visible between the two pitch-link handles.
+            // Only abbreviate the generated cents suffix, never custom names.
+            const float available=labelArea.w-inset-2;
+            std::string compact;
+            if(linkGrips && text.ends_with(" cent") && text==labels.get(noteHz,document_.referenceHz,flatNames_).name
+               && (split || g().font().measure(text,size)>available)) {
+                const auto name=text.substr(0,text.find(' '));
+                compact=text.substr(name.size()+1,text.size()-name.size()-6);
+                compact+='c';
+                if(split) {
+                    const bool high=i && noteHz>notes[i-1].pitch.hz(document_.referenceHz);
+                    if(r.h<9)compact=std::string(name)+" "+compact;
+                    const Rect offset{r.x,high?r.y-17:r.bottom()+1,r.w,16};
+                    dl.textIn(g().font(),offset,compact,t.textBright,10,gui::Align::Center);
+                    text=r.h<9?std::string_view{}:name;
+                } else {
+                    compact.insert(0,name);
+                    int small=size;
+                    while(small>8 && g().font().measure(compact,small)>available)--small;
+                    if(g().font().measure(compact,small)>available)compact.pop_back();
+                    if(g().font().measure(compact,small)<=available){text=compact;size=small;}
+                    else text=name;
+                }
+            }
+            dl.pushClip(labelArea.shrink(2, 0));
+            const float labelX=split?std::floor(r.cx()-g().font().measure(text,size)*.5f):r.x+inset;
+            dl.text(g().font(), labelX, r.y + std::floor((r.h - float(g().font().lineHeight(size))) * .5f), text, textColor, size);
             dl.popClip();
         }
         if(drawSlice && !draft && !ghost) {
@@ -2660,12 +3000,29 @@ void AppShell::rollEditor(Rect area) {
             std::erase_if(rollCrossTrackIndices_,[&](const auto &entry) {return !synced.contains(entry.first);});
         }
     }
-    // Keep offscreen neighbours in the layout, without extending the edit/hit area.
-    const auto paddedNotes=manualLinkMode()?rollTimeIndex_.query(double(firstBeat_)-256./beatWidth_,
-        double(firstBeat_)+(grid.w+256)/beatWidth_):std::vector<std::size_t>{};
-    const auto &layoutNotes=manualLinkMode()?paddedNotes:visibleNotes;
+    // Selection spans the full drag. Keep drawing and pointer hits clipped to the viewport.
+    const float pad=manualLinkMode()?256.f:6.f;
+    const bool extendLayout=manualLinkMode() || selectionBox.has_value();
+    const auto paddedNotes=extendLayout?rollTimeIndex_.query(
+        (selectionBox?std::min(double(firstBeat_),rollSelectionBeat_):firstBeat_)-pad/beatWidth_,
+        std::max(double(firstBeat_)+grid.w/beatWidth_,selectionBox?rollSelectionBeat_:0.)+pad/beatWidth_)
+        :std::vector<std::size_t>{};
+    const auto &layoutNotes=extendLayout?paddedNotes:visibleNotes;
     const auto noteLayer=dl.mark();
     for(const auto i : layoutNotes)if(notes[i].channelId == channelId)drawNote(notes[i],i);
+    if(lessonCount)guideRollCue(RollCue::Marquee,lessonNotes.grow(7).intersect(grid.shrink(2)));
+    if(guide_.rollCue==RollCue::Place)for(const auto &cell:lessonCells)
+        if(!cell.empty()){guideRollCue(RollCue::Place,cell);break;}
+    if(teachSlide && g().isWindowFront("roll")){
+        if(pendingSlide && !slideExampleEnd.empty()){
+            guideMark("roll-slide",slideExampleEnd);
+            guide_.prompt="Click the body of the later note once. Avoid its right edge. Esc cancels the connection.";
+        }else if(!pendingSlide && slideExample && lastAvailable && canLinkNoteSlide(*slideExample,*lastAvailable)){
+            guideMark("roll-slide",slideExampleHandle);
+            guide_.prompt="Click the small triangle just inside the end of this note. Keep the mouse still and release.";
+        }else if(pendingSlide)guide_.prompt="No later note is available here. Press Esc to cancel, then zoom out or add a later note.";
+        else guide_.needsLinkExample=true;
+    }
     const auto hitSlideHandle = hit >= 0 ? slideHandle(hitNoteBody) : Rect{};
     const bool atSlideHandle = hitSlideHandle.contains(hitPoint);
     const bool atResizeHandle = hit >= 0 && hitPoint.x >= resizeHandle(hitNoteBody).x;
@@ -2696,9 +3053,10 @@ void AppShell::rollEditor(Rect area) {
         const auto toBend=preview?notePitchCurveAt(from,elapsed,fromBend):slideEntry(std::size_t(&to-notes.data())).bend;
         const gui::Vec2 a{xOf(start),slideY(from,elapsed,fromBend)};
         const gui::Vec2 b{xOf(to.start.value()),slideY(to,0.,toBend)};
-        if (a.x > grid.right() || b.x < grid.x) return;
+        const bool clipped=a.x > grid.right() || b.x < grid.x;
         const bool selectable=rollSlideMode_ && !preview;
         const bool testBox=selectable && linkBox && b.x>=linkBox->x && a.x<=linkBox->right();
+        if(clipped && !testBox)return;
         const bool testMouse=pickSlideCurve && selectable && mouse.x>=a.x-5.f && mouse.x<=b.x+5.f;
         bool crossed=false;
         if(testBox || testMouse)visitAutomationSegment(a,b,from.slide->shape,[&](gui::Vec2 first,gui::Vec2 last) {
@@ -2718,6 +3076,7 @@ void AppShell::rollEditor(Rect area) {
             }
         });
         if(crossed)rollLinks_.selected[to.id].insert(from.id);
+        if(clipped)return;
         const bool selected=selectable && rollLinks_.contains(from.id,to.id);
         const bool editing=selectable && slideMenuOpen && rollSlideMenuNote_==from.id;
         const auto color=editing?slideHighlight:selected?t.textBright:
@@ -2784,6 +3143,7 @@ void AppShell::rollEditor(Rect area) {
         dl.vline(cursorX, grid.y, grid.bottom(), running ? t.playhead : withAlpha(t.playhead, .55f), running ? 2.f : 1.f);
     if(selectionBox && g().down(0))dl.stroke(selectionBox->intersect(grid),t.selectionBorder);
     if(selecting_ && !g().down(0)) {
+        rollDragScrollVelocity_=rollDragTimeScrollVelocity_=0;
         if(!selectionBox && hit>=0) {
             const auto &id=notes[std::size_t(hit)].id;
             lastNoteVelocity_=notes[std::size_t(hit)].velocity;
@@ -2839,14 +3199,32 @@ void AppShell::rollEditor(Rect area) {
     if(!heldKeysTooltip.empty() && g().hoverable(keyHeader))g().tooltip(heldKeysTooltip);
     dl.hline(area.x, area.right(), rulerRect.bottom() - 1, t.border);
     dl.pushClip(rulerRect);
+    if(guide_.open && guide_.wanted=="roll-unloop" && rangeHere)
+        guideClearRange(rulerRect,xOf(rollTimeRange_->start),xOf(rollTimeRange_->end));
     if(rangeHere)dl.fill({xOf(rollTimeRange_->start),rulerRect.y,
                          xOf(rollTimeRange_->end)-xOf(rollTimeRange_->start),rulerRect.h},t.loopRange);
-    for(const auto &bar : bars) {
-        char label[16];
-        std::snprintf(label, sizeof(label), "%d", bar.bar);
-        dl.vline(std::floor(bar.x), rulerRect.y + 12, rulerRect.bottom(), t.rulerText);
-        dl.text(g().font(), bar.x + 4, rulerRect.y + 3, label, t.rulerText, t.smallFont);
+    const bool cueRuler=guide_.open && (guide_.wanted=="roll-ruler" || guide_.wanted=="roll-loop");
+    int cueBar=guide_.wanted=="roll-loop" && rollRangeButton_<0 ? 1 : 2;
+    if(cueRuler && guide_.wanted=="roll-ruler" && guide_.markerLesson!=MarkerLesson::Origin) {
+        // Offer the first free visible bar for a new exercise. Leave
+        // markers created by the previous exercise in place.
+        const auto freeBar=std::ranges::find_if(bars,[&](const auto &line) {
+            return line.bar>=2 && line.x>=rulerRect.x+4 && line.x<=rulerRect.right()-4 &&
+                std::ranges::none_of(marks,[&](const auto &m){
+                    return m.type=="scale" && std::abs(xOf(m.at.value())-line.x)<1.f;
+                });
+        });
+        if(freeBar!=bars.end())cueBar=freeBar->bar;
     }
+    if (cueRuler) {
+        const auto bar = std::ranges::find(bars, cueBar, &TimelineBarLabel::bar);
+        if (bar != bars.end()) {
+            // Land inside the same snap cell as the numbered bar line.
+            const float radius=std::clamp(beatWidth_*float(timeGridStep(meterAt(meterMarks,firstBeat_)))*.45f,3.f,10.f);
+            guideMark(guide_.wanted,Rect{bar->x-radius,rulerRect.y,2*radius,std::min(16.f,rulerRect.h)}.intersect(rulerRect));
+        }
+    }
+    drawTimelineRuler(g(), rulerRect, bars, 3);
     const auto [markerHit, markerCaptured]=rulerMarkers(rulerRect,marks,true,firstBeat_,beatWidth_,snapBeat);
     dl.triangle({anchorX - 6, rulerRect.bottom() - 10}, {anchorX + 6, rulerRect.bottom() - 10}, {anchorX, rulerRect.bottom() - 2}, t.playhead);
     if(frontCursor && std::abs(cursorX-anchorX)>10)
@@ -2914,7 +3292,9 @@ void AppShell::rollEditor(Rect area) {
     dl.hline(area.cx() - 15.f, area.cx() + 15.f, lane.y - 2, resizingLane ? t.accent : t.textDim, 2);
     const bool resizingKeyboard = g().active() == g().id("roll-keyboard-divider");
     dl.vline(lane.x - 1, lane.y, lane.bottom(), resizingKeyboard ? t.accent : t.border);
-    g().combo("roll-control-lane", {laneLabel.x + 4, laneLabel.y + 6, laneLabel.w - 10, 22}, rollControlLane_, lanes, !velocityDragging_, {}, 0);
+    const Rect laneBox{laneLabel.x + 4, laneLabel.y + 6, laneLabel.w - 10, 22};
+    if(guide_.rollCue==RollCue::VelocityLane)guideRollCue(RollCue::VelocityLane,laneBox);
+    g().combo("roll-control-lane", laneBox, rollControlLane_, lanes, !velocityDragging_, {}, 0);
     const bool panLane = rollControlLane_ == 3;
     const bool curveLane = rollControlLane_ == 1 || rollControlLane_ == 2;
     const bool volumeLane = rollControlLane_ == 1;
@@ -3119,6 +3499,11 @@ void AppShell::rollEditor(Rect area) {
             const auto &note=notes[index];
             const bool mine=note.channelId==channelId;
             const bool selected=mine && controlSelected(index);
+            if(guide_.rollCue==RollCue::Velocity && !guide_.layer && mine && (!hasLaneSelection || selected)){
+                const auto x=xOf(note.start.value())+1;
+                const auto y=velocityY(levelOf(note));
+                if(lane.contains(x,y))guideRollCue(RollCue::Velocity,Rect{x-5,y-5,10,10}.intersect(lane));
+            }
             if(selected && (note.id==selected_ || index==primarySlideHead))frontNote=std::pair{index,end};
             else drawVelocity(note,end,selected);
         };
@@ -3508,7 +3893,7 @@ void AppShell::rollEditor(Rect area) {
     const bool editSlide = rollSlideMode_ && tool && !pattern.audioClip && !dragging_ && !selecting_ && !erasing_ && !slicing;
     const bool plainSlideLeft = !(g().leftPressMods() & (gui::ModShift | gui::ModCtrl | gui::ModAlt));
     bool pitchLinkHandleHovered=false;
-    const bool linkHandled=editRollPitchLinks(rollBounds,pattern,channelId,grid,noteLayer,layoutNotes,[&](const Note &note,bool tail) {
+    const bool linkHandled=editRollPitchLinks(rollBounds,pattern,channelId,grid,noteLayer,pitchLinkedIds,layoutNotes,[&](const Note &note,bool tail) {
         const double start=note.start.value();
         const auto center=pitchLinkCenters.find(&note);
         const float y=center!=pitchLinkCenters.end()?center->second:yAt(note.pitch.hz(document_.referenceHz),start);
@@ -3567,7 +3952,8 @@ void AppShell::rollEditor(Rect area) {
         rollSlideSource_ = note.id;
         g().requestRedraw();
     };
-    if (editSlide && g().layerHovered() && pendingSlide && g().key(Key::Escape))
+    if (editSlide && pendingSlide && (g().layerHovered() || g().isWindowFront("roll")) &&
+        !g().keyboardCaptured() && !g().modalOpen() && !g().popupOpen() && g().key(Key::Escape))
         cancelSlide();
     if (editSlide && pendingSlide && atResizeHandle && press.pressed)
         cancelSlide();
@@ -3579,6 +3965,7 @@ void AppShell::rollEditor(Rect area) {
         if (pendingSlide->slide->target != slideTarget->id) {
             auto before = document_;
             pendingSlide->slide->target = slideTarget->id;
+            if(teachSlide)guide_.observed=true;
             changed(std::move(before), true);
         }
         cancelSlide();
@@ -3769,6 +4156,10 @@ void AppShell::rollEditor(Rect area) {
         if(!sweptNotes.empty()) {
             std::erase_if(notes,[&](const Note &note) {
                 if(!sweptNotes.contains(note.id))return false;
+                if(guide_.open && guide_.wanted=="roll-erase" && !guide_.observed && guide_.editNote.empty()){
+                    guide_.editNote=note.id;
+                    guide_.drawingPattern=pattern.id;
+                }
                 if(note.id==selected_)selected_.clear();
                 noteSelection_.erase(note.id);
                 return true;
@@ -3908,6 +4299,10 @@ void AppShell::rollEditor(Rect area) {
                 rollPlacement_.reset();
                 keyboardOff();
                 const auto &note=notes.back();
+                if(compareAt && !g().alt() && !guide_.target.empty() && guide_.target.contains(g().leftPressPosition())) {
+                    if(note.start.value()<compareAt->at.value()-1e-8)guide_.editNote=note.id;
+                    else if(guide_.armed && std::abs(mouse.y-guide_.target.cy())<8)guide_.observed=true;
+                }
                 lastNoteLength_=note.duration.value();
                 lastNoteVelocity_=note.velocity;
                 selected_.clear();
@@ -4303,12 +4698,20 @@ void AppShell::rollNavigationShortcuts(float gridWidth) {
     }
 }
 
-void AppShell::selectRollNotesByColor() {
+void AppShell::selectRollByColor() {
     const auto &channelId=document_.channels[channelIndex_].id;
+    const auto &part=document_.patterns[patternIndex_];
+    const bool links=manualLinkMode() && !part.audioClip && effectiveNoteSelection().empty();
     rollLinks_={};
     noteSelection_.clear();
     selected_.clear();
-    for(const auto &note:document_.patterns[patternIndex_].notes){
+    if(links) {
+        rollLinks_.begin(part.id,channelId,false,false,false);
+        const auto color=linkSwatch(rollNoteColor_);
+        for(const auto &note:part.notes)if(note.channelId==channelId)
+            for(const auto &link:note.pitchLinks)if(link.arrowColor==color)
+                rollLinks_.selected[note.id].insert(link.source);
+    } else for(const auto &note:part.notes){
         if(note.channelId!=channelId || note.noteColor!=rollNoteColor_)continue;
         if(selected_.empty())selected_=note.id;
         noteSelection_.insert(note.id);
@@ -4319,7 +4722,7 @@ void AppShell::selectRollNotesByColor() {
 void AppShell::rollSelectionShortcuts(double pointerBeat,double cursorBeat) {
     auto &notes=document_.patterns[patternIndex_].notes;
     const auto &channelId=document_.channels[channelIndex_].id;
-    if(g().key(Key::C, gui::ModShift, false))selectRollNotesByColor();
+    if(g().key(Key::C, gui::ModShift, false))selectRollByColor();
     if(g().key(Key::A, gui::ModCtrl, false)) {
         rollLinks_={};
         noteSelection_.clear();
@@ -4409,6 +4812,8 @@ void AppShell::rollSelectionShortcuts(double pointerBeat,double cursorBeat) {
 void AppShell::noteInspectorPanel() {
     auto f = dialog("note-inspector", L("Note properties"), noteInspectorOpen_, 440);
     if(f)inspector(*f);
+    if(f && guide_.open && guide_.wanted=="note-close" && g().isWindowFront("note-inspector"))
+        guideCloseButton(dialogRects_.at("note-inspector"));
     endDialog("note-inspector", f);
 }
 bool AppShell::canEditNotePan(std::size_t index) {
@@ -4529,7 +4934,7 @@ void AppShell::inspector(Form &f) {
         auto exact=link.interval;
         exact.cents=0.;
         const auto row=f.row(26);
-        g().label(row.cutLeft(158),pitchLinkLabel(exact,rollPitchLinkLabelArrows_),t.accent,t.smallFont);
+        g().label(row.cutLeft(158),pitchLinkLabel(exact,currentLabelArrows()),t.accent,t.smallFont);
         const bool restore=g().button(L("Restore linked pitch"),row.takeLeft(150).takeTop(23));
         if(restore) {
             try {
@@ -4567,8 +4972,14 @@ void AppShell::inspector(Form &f) {
         for(auto *note:targets)delta=std::max(delta,-note->start.value());
         for(auto *note:targets)note->start=Beat::fromDouble(note->start.value()+delta);
     }
+    const bool practice=guide_.open && guide_.wanted=="note-length" && g().isWindowFront("note-inspector");
+    if(practice){
+        guide_.avoid=g().windowContent();
+        guideMark("note-length",lengthField.cutTop(18).takeTop(22));
+    }
     if (field("Length / beats", lengthField, length, 1e-6, 99999, .25, defaults.duration.value(), "%.6g")) {
         const double delta=length-n->duration.value();
+        if(practice && delta!=0)guide_.armed=true;
         for(auto *note:targets)note->duration=Beat::fromDouble(std::max(1e-6,note->duration.value()+delta));
     }
 

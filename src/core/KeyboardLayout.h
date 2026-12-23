@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include <array>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,11 +21,23 @@ struct KeyboardLayer {
     std::string color;
     bool operator==(const KeyboardLayer &) const = default;
 };
+// Coordinates on ... Bb F C G D A E B F# ... with C at zero.
+struct FifthRange {
+    static constexpr int maxSteps=1000000; // numeric input guard, independent of EDO
+    int origin=0,down=1,up=5;
+    int first() const {return origin-down;}
+    int last() const {return origin+up;}
+    bool valid() const {
+        return origin>=-maxSteps && origin<=maxSteps && down>=0 && down<=maxSteps && up>=0 && up<=maxSteps;
+    }
+    bool operator==(const FifthRange &) const = default;
+};
 struct KeyboardLayout {
     bool tuning=false, bothNames=false, fifthChain=false;
     KeyPattern pattern=KeyPattern::Natural;
     std::array<KeyboardLayer,3> layers{{{1,.9f,{}},{.8f,.5f,{}},{.62f,.1f,{}}}};
     std::vector<KeyboardKey> keys=std::vector<KeyboardKey>(12);
+    std::optional<FifthRange> arrowBases;
     bool operator==(const KeyboardLayout &) const = default;
 };
 enum class MarkerKeyboardMode { Automatic, Off, Custom, WhiteDegrees };

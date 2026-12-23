@@ -116,11 +116,26 @@ void liveNoteUpdate(const std::filesystem::path &path,bool clap,const std::files
     if(mode==1){before.clips[0].sourceOffset=Beat(16,24000);before.clips[0].length=Beat(240,24000);}
     if(mode==2){before.clips[0].repeat=true;before.clips[0].length=Beat(512,24000);}
     before.masterGain=1;before.channels[0].gain=1;before.channels[0].pan=0;before.channels[0].mixer=1;before.mixer.assign(9,MixerStrip{});
-    auto after=before;after.patterns[0].notes.back().pitch.value=564.707394928;after.patterns[0].notes.back().velocity=.9;
-    check(compatiblePlaybackDocuments(before,after),"Unchanged SysEx future-note edit rejected by graph");
+    auto after=before;
+    const bool packetEdit=mode>=3;
+    if(mode==3) {
+        auto &event=after.patterns[0].midiSysEx.back();
+        event.at=Beat(104,24000);
+        event.order=0;
+        event.orderAt={};
+    } else if(mode==4)after.patterns[0].midiSysEx.pop_back();
+    else {
+        after.patterns[0].notes.back().pitch.value=564.707394928;
+        after.patterns[0].notes.back().velocity=.9;
+    }
+    check(compatiblePlaybackDocuments(before,after),"Future edit rejected by SysEx graph");
     auto oldPlan=std::make_shared<RenderPlan>(compilePlayback(before,48000));
     auto newPlan=std::make_shared<RenderPlan>(compilePlayback(after,48000));
-    check(bool(preparePluginProgramPlanPatch(*oldPlan,newPlan,0)),"Equivalent SysEx payload ownership prevented future note patch");
+    if(packetEdit){
+        check(onlyMidiEventsAndPluginRoutesChanged(before,after),"Packet edit lost the audio receipt");
+        const auto patch=preparePluginProgramPlanPatch(*oldPlan,newPlan,0,&before.channels[0],48000,{});
+        check(patch && patch->safeUntil==(mode==3?104:160),"Moved or deleted SysEx has the wrong deadline");
+    }else check(bool(preparePluginProgramPlanPatch(*oldPlan,newPlan,0)),"Equivalent SysEx payload ownership prevented future note patch");
     for(unsigned field=0;field<9;++field){
         auto broken=std::make_shared<RenderPlan>(*newPlan);auto commands=std::make_shared<CompiledPluginSysEx>(*newPlan->pluginSysEx);broken->pluginSysEx=commands;
         if(field==0)commands->timeline.sources[0].bytes[2]^=1;
@@ -171,6 +186,16 @@ void liveNoteUpdate(const std::filesystem::path &path,bool clap,const std::files
     const auto context=changed->playbackCompileContext();auto late=compilePlaybackChange(after,altered,context);
     check(late && changed->queueCompiledPlayback(late,context.generation)==PlaybackQueueResult::Unsafe,
           "Historical SysEx voice edit bypassed safe-prefix deadline");compare(64);
+    if(packetEdit){
+        altered=after;
+        auto &past=altered.patterns[0].midiSysEx.front();
+        past.at=Beat(17,24000);past.order=0;past.orderAt={};
+        const auto current=changed->playbackCompileContext();
+        auto stale=compilePlaybackChange(after,altered,current);
+        check(!stale || changed->queueCompiledPlayback(stale,current.generation)==PlaybackQueueResult::Unsafe,
+              "Moving a delivered SysEx packet replayed its side effects");
+        compare(64);
+    }
     std::cout<<"LIVE_SYSEX_NOTE clap="<<clap<<" remote="<<!worker.empty()<<" mode="<<mode<<" independentSamples="<<compared<<" undoRedo=1 sameDsp=1 hotNewDelete=0\n";
 }
 void cacheValidation(const std::filesystem::path &path,const std::filesystem::path &output,bool clap){
@@ -308,7 +333,7 @@ int main(int argc,char **argv){try{
     }
     check(argc==5,"Expected application, state CLAP/VST3 fixtures and output folder");unsigned samples=0,positions=0,trimmed=0,repeats=0,loops=0;
     const auto output=std::filesystem::absolute(argv[4]);std::filesystem::create_directories(output);
-    for(unsigned kind=0;kind<2;++kind)for(bool remote:{false,true})for(unsigned mode=0;mode<3;++mode)
+    for(unsigned kind=0;kind<2;++kind)for(bool remote:{false,true})for(unsigned mode=0;mode<5;++mode)
         liveNoteUpdate(std::filesystem::absolute(argv[kind+2]),kind==0,remote?std::filesystem::absolute(argv[1]):std::filesystem::path{},mode);
     for(unsigned kind=0;kind<2;++kind)for(bool remote:{false,true})for(double rate:{48000.,44100.}){
         const auto worker=remote?std::filesystem::path(argv[1]):std::filesystem::path{};

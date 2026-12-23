@@ -149,7 +149,7 @@ inline const TuningPreset *historicalTuningPresetOptions(Form &form, Language la
 // Used inside either scale combo. The caller owns the grid being edited.
 inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language language,
                                 bool &noticeShown, std::optional<HistoricalTuningGroup> &expandedGroup,
-                                ScaleBuildDraft &builder, bool highlight) {
+                                ScaleBuildDraft &builder, bool highlight, gui::Rect *buildChoice=nullptr) {
     auto &g = form.gui();
     highlight = highlight && !builder.open;
     const auto label = [language](const char *name) {return bilingualLabel(name, localized(name, language));};
@@ -196,8 +196,10 @@ inline bool tuningPresetOptions(Form &form, TuningScale &tuning, Language langua
         return true;
     }
     g.menuSeparator();
+    const auto buildRow=g.menuRow(22);
+    if(buildChoice)*buildChoice=buildRow;
     if(g.selectable(localized(builder.open ? "Hide scale builder" : "Build scale...",language),
-                    g.menuRow(22),builder.open,form.enabled())) {
+                    buildRow,builder.open,form.enabled())) {
         builder.open=!builder.open;
         builder.initialize=builder.open;
         builder.advanced=false;

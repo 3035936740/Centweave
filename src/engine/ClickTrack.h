@@ -50,7 +50,7 @@ class ClickTrack {
     std::vector<Meter> meters_;
     TempoMap tempo_;
     double rate_ = 48000, nextBeat_ = 0;
-    std::uint64_t nextFrame_ = 0, lastFrame_ = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t nextFrame_ = 0, expectedFrame_ = std::numeric_limits<std::uint64_t>::max();
     bool accent_ = true;
     ClickPulse pulse_;
     void schedule(double beat) noexcept {
@@ -91,7 +91,7 @@ class ClickTrack {
     }
     void reset() noexcept {
         pulse_.reset();
-        lastFrame_ = std::numeric_limits<std::uint64_t>::max();
+        expectedFrame_ = std::numeric_limits<std::uint64_t>::max();
     }
     void seek(std::uint64_t frame) noexcept {
         reset();
@@ -100,6 +100,7 @@ class ClickTrack {
         const auto beat=tempo_.beatAt(std::max(0.,double(frame)-.5)/rate_);
         schedule(beat);
         if(nextFrame_<frame)schedule(nextBeat_+1e-7);
+        expectedFrame_=frame;
     }
     void retime(ClickTrack &prepared) noexcept {
         // A shared-prefix update keeps any click already in flight. Only
@@ -107,14 +108,21 @@ class ClickTrack {
         std::swap(tempo_,prepared.tempo_);
         nextFrame_=std::uint64_t(std::llround(tempo_.secondsAt(nextBeat_)*rate_));
     }
+    void continuePulse(const ClickTrack &previous,std::uint64_t oldFrame,std::uint64_t newFrame) noexcept {
+        // The pulse ages in output samples. Keep the next musical tick too,
+        // since the jump can round back onto the beat that just sounded.
+        if(previous.expectedFrame_!=oldFrame || !previous.pulse_.active())return;
+        pulse_=previous.pulse_;
+        schedule(previous.nextBeat_);
+        expectedFrame_=newFrame;
+    }
     float sample(std::uint64_t frame) noexcept {
-        if (lastFrame_ == std::numeric_limits<std::uint64_t>::max() || frame != lastFrame_ + 1)
-            seek(frame);
+        if (frame != expectedFrame_) seek(frame);
         if (frame >= nextFrame_) {
             pulse_.trigger(accent_, 3.f);
             schedule(nextBeat_ + 1e-7);
         }
-        lastFrame_ = frame;
+        expectedFrame_ = frame + 1;
         return pulse_.sample();
     }
 };

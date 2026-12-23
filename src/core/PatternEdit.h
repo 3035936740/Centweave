@@ -55,7 +55,7 @@ inline void isolatePatternPlaybackSettings(Document &document, std::string_view 
     document.automationClipOrder.clear();
     document.tempoAutomationRow.reset();
     document.arrangementTracks.clear();
-    document.arrangementSoloRow.reset();
+    document.arrangementSoloRows.clear();
     std::erase_if(document.markers, [&](const Marker &marker) {
         return marker.type != "meter" ||
             (marker.patternId != patternId && !(marker.arrangementGlobal() && marker.at == Beat{}));

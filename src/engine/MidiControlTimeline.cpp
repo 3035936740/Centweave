@@ -69,18 +69,35 @@ SamplerMidiState prefixState(const std::vector<MidiControlCommand> &prefix){
     SamplerMidiState s;for(const auto &m:prefix)if(m.kind!=MidiControlKind::Controller || !s.apply(m.controller,m.value))throw std::runtime_error("Unsupported sampler MIDI history");return s;
 }
 }
-std::vector<MidiControlTimeline> compileNativeControlTimelines(const RenderPlan &old,RenderPlan &next,std::uint32_t mask,const PlaybackCancellation &cancel,std::span<IInstrument *const> receivers){
+std::vector<MidiControlTimeline> compileNativeControlTimelines(const RenderPlan &old,RenderPlan &next,std::uint32_t mask,const PlaybackCancellation &cancel,std::span<IInstrument *const> receivers,
+        std::span<const std::vector<std::uint8_t>> defaults){
     auto receiver=[&](std::size_t ch){return ch<receivers.size()?receivers[ch]:nullptr;};
     std::map<Key,MidiControlTimeline> lines;
     auto line=[&](std::size_t ch,MidiControlAddress a)->MidiControlTimeline &{auto &v=lines[key(ch,a)];v.channel=ch;v.address=a;return v;};
     for(const auto *plan:std::array<const RenderPlan *,2>{&old,&next}){
         for(const auto &e:plan->midiEvents){cancel.check();if(!(mask&(std::uint32_t(1)<<e.channel)))continue;auto &v=line(e.channel,e.address);v.start=std::min(v.start,e.frame);v.end=std::max(v.end,e.frame+1);}
-        for(const auto &e:plan->events){cancel.check();if(!e.on || e.pitch || e.expression || !(mask&(std::uint32_t(1)<<e.channel)))continue;auto &v=line(e.channel,e.midi);v.start=std::min(v.start,e.frame);if(e.midi.context==UINT64_MAX)v.end=std::max(v.end,plan->length+1);}
+        plan->events.chasePrefix(plan->events.size(),[&](const auto &e){
+            cancel.check();
+            if(!e.on || e.pitch || e.expression || !(mask&(std::uint32_t(1)<<e.channel)))return;
+            auto &v=line(e.channel,e.midi);
+            v.start=std::min(v.start,e.frame);
+            if(e.midi.context==UINT64_MAX)v.end=std::max(v.end,plan->length+1);
+        });
     }
     struct State {SamplerMidiState value;std::int64_t kill=INT64_MIN;double prefixKill=-1;std::int64_t pressureReset=INT64_MIN,brightnessReset=INT64_MIN;};
     std::map<Key,State> states;std::size_t totalBytes=0,totalPoints=0;
     auto emit=[&](MidiControlTimeline &v,std::uint64_t frame,bool active,const State &s){
-        cancel.check();const auto native=s.value.bytes();std::vector<std::uint8_t> prepared;std::span<const std::uint8_t> data(native.data(),s.value.encodedSize());if(active && receiver(v.channel)){prepared=receiver(v.channel)->midiControlState(v.address);data=prepared;}const auto size=active?data.size():0;
+        cancel.check();
+        const auto native=s.value.bytes();
+        std::vector<std::uint8_t> prepared;
+        std::span<const std::uint8_t> data(native.data(),s.value.encodedSize());
+        if(active && receiver(v.channel)){
+            prepared=receiver(v.channel)->midiControlState(v.address);
+            data=prepared;
+        }else if(active && v.address.context==UINT64_MAX && v.channel<defaults.size() && !defaults[v.channel].empty()){
+            data=defaults[v.channel];
+        }
+        const auto size=active?data.size():0;
         if(!v.points.empty()){const auto &p=v.points.back();if(p.size==size && p.killFrame==s.kill && p.prefixKillBeat==s.prefixKill && p.pressureReset==s.pressureReset && p.brightnessReset==s.brightnessReset && (!size || std::equal(data.begin(),data.end(),v.bytes.begin()+p.offset)))return;}
         const auto offset=v.bytes.size();std::size_t tailOffset=0,tailSize=0;if(!v.points.empty()){tailOffset=v.points.back().tailOffset;tailSize=v.points.back().tailSize;}
         if(size){if((totalBytes+=size)>16*1024*1024)throw std::runtime_error("MIDI control snapshot byte budget exceeded");v.bytes.insert(v.bytes.end(),data.begin(),data.end());tailOffset=offset;tailSize=size;}
@@ -88,7 +105,14 @@ std::vector<MidiControlTimeline> compileNativeControlTimelines(const RenderPlan 
         if(!v.points.empty() && v.points.back().frame==frame)v.points.back()=point;
         else {if(++totalPoints>1000000)throw std::runtime_error("MIDI control snapshot point budget exceeded");v.points.push_back(point);}
     };
-    for(const auto &e:next.events)if(e.on && !e.pitch && !e.expression && (mask&(std::uint32_t(1)<<e.channel)) && e.midi.context==UINT64_MAX){auto &v=line(e.channel,e.midi);if(v.points.empty()){if(receiver(e.channel) && !receiver(e.channel)->beginMidiControls(e.midi))throw std::runtime_error("Native default MIDI controller failed");emit(v,0,true,{});}}
+    next.events.chasePrefix(next.events.size(),[&](const auto &e){
+        if(!e.on || e.pitch || e.expression || !(mask&(std::uint32_t(1)<<e.channel)) || e.midi.context!=UINT64_MAX)return;
+        auto &v=line(e.channel,e.midi);
+        if(!v.points.empty())return;
+        if(receiver(e.channel) && !receiver(e.channel)->beginMidiControls(e.midi))
+            throw std::runtime_error("Native default MIDI controller failed");
+        emit(v,0,true,{});
+    });
     for(const auto &e:next.midiEvents){cancel.check();if(e.kind==3)continue;if(!(mask&(std::uint32_t(1)<<e.channel)))continue;auto &v=line(e.channel,e.address);auto &s=states[key(e.channel,e.address)];
         if(e.kind==1){auto &initial=next.midiInitial[e.value];s={};s.prefixKill=initial.prefixKillBeat;s.pressureReset=e.pressureReset;s.brightnessReset=e.brightnessReset;if(auto *r=receiver(e.channel)){r->endMidiControls(e.address);if(!r->beginMidiControls(e.address))throw std::runtime_error("Native MIDI controller initialization failed");for(const auto &m:initial.prefix){cancel.check();if(!(m.kind==MidiControlKind::ProgramChange?r->programChange(e.address,m.controller):r->controlChange(e.address,m.controller,m.value)))throw std::runtime_error("Native MIDI prefix rejected");}initial.state=r->midiControlState(e.address);}else s.value=prefixState(initial.prefix);emit(v,e.frame,true,s);}
         else if(e.kind==2){emit(v,e.frame,false,s);if(receiver(e.channel))receiver(e.channel)->endMidiControls(e.address);}

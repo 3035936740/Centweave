@@ -315,6 +315,40 @@ void checkKeyboardRows() {
     Document doc;
     KeyboardLayout layout;
     // The natural keyboard's staff names are independent of the patent val.
+    {
+        KeyboardLayout custom;
+        custom.arrowBases=FifthRange{0,0,7};
+        custom.bothNames=true;
+        require(fifthBaseName(0)=="C" && fifthBaseName(6)=="F♯" && fifthBaseName(7)=="C♯" &&
+                fifthBaseName(-5)=="D♭","Fifths coordinates must count from C");
+        const PatternPitchGrid pitch{TuningScale{},17};
+        KeyboardRows shifted(doc,pitch,{},custom,PitchNotation::Kud,false,60);
+        require(shifted.row(1).name=="C^4 / D♭4" && shifted.row(2).name=="C♯4 / Dv4",
+                "17 EDO C to C sharp bases or parallel spelling failed");
+        require(parseKeyboardLayoutData(keyboardLayoutData(custom))==custom,
+                "Fifths range must round-trip with the keyboard layout");
+        custom.bothNames=false;
+        custom.arrowBases=FifthRange{-1,0,7};
+        KeyboardRows lower(doc,pitch,{},custom,PitchNotation::Kud,false,60);
+        require(lower.row(2).name=="Dv4" && lower.row(2).frequency==shifted.row(2).frequency,
+                "Shifting the plain-note range failed to respell C sharp as down D");
+        custom.arrowBases=FifthRange{0,5,5};
+        KeyboardRows flat(doc,pitch,{},custom,PitchNotation::Kud,false,60);
+        require(flat.row(1).name=="D♭4" && flat.row(2).name=="Dv4","Flat-side fifth range ignored");
+        for(int n=5;n<=72;++n) {
+            const PatternPitchGrid grid{TuningScale{},n};
+            KeyboardRows standard(doc,grid,{},layout,PitchNotation::Kud,false,60);
+            KeyboardRows limited(doc,grid,{},custom,PitchNotation::Kud,false,60);
+            for(int i=-n;i<=n;++i) {
+                const auto &a=standard.row(i),&b=limited.row(i);
+                require(a.frequency==b.frequency && a.face==b.face,"Changing names moved a key");
+                const auto &s=b.spelling;
+                const int base=int(std::string_view("FCGDAEB").find(s.nominal))-1+s.alteration*7;
+                require(base>=-5 && base<=5 && (base*((limited.sharpSteps()+4*n)/7)+s.arrows-i)%n==0,
+                        "A restricted arrow label is outside the chain or identifies the wrong EDO step");
+            }
+        }
+    }
     const auto checkStaff=[&](int edo,std::string_view sharps,std::string_view flats,int blackCount) {
         for(bool preferFlats:{false,true}) {
             auto paired=layout;

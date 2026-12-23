@@ -72,6 +72,7 @@ void AppShell::playlistSlice(gui::Rect grid,float rowHeight,float trackOffset,in
         validate(next);
         auto before=std::exchange(document_,std::move(next));
         changed(std::move(before));
+        if(guide_.open && guide_.wanted=="list-cut")guide_.observed=true;
     }catch(const std::exception &error){status_=L(error.what());}
     g().requestRedraw();
 }

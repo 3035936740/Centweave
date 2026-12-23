@@ -1,10 +1,13 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/EffectAutomationTarget.h"
+#include "gui/FaderGeometry.h"
 #include "core/Paths.h"
 #include "platform/FileDialogs.h"
 #include "plugins/OutputRouting.h"
 #include "plugins/PluginHost.h"
 #include "ui/AppShell.h"
+#include "ui/MixLight.h"
+#include "core/ChannelSolo.h"
 #include <kiss_fftr.h>
 #include <algorithm>
 #include <cstdlib>
@@ -221,6 +224,14 @@ void AppShell::mixerPanel() {
     const bool compact=content.w<600;
     if(compact){
         const Rect bar=content.takeTop(30);dl.gradient(bar,t.panelLight,t.panel);
+        if(guide_.open && guide_.wanted=="mix-effect" && !mixerDetails_ && !guide_.observed){
+            guide_.prompt="Click the gear at the top left of the mixer to show Routing and effects.";
+            guideMark("mix-effect",{bar.x+34,bar.y+3,26,24});
+        }else if(mixerDetails_ && guide_.open && guide_.wanted.starts_with("mix-") &&
+                 guide_.wanted!="mix-effect" && !guide_.observed){
+            guide_.prompt="Click Mixer strips at the top left of the mixer to show the faders and lights.";
+            guideMark(guide_.wanted,{bar.x+4,bar.y+3,26,24});
+        }
         if(g().iconButton("strips-view",gui::Icon::Mixer,{bar.x+4,bar.y+3,26,24},!mixerDetails_,L("Mixer strips")))mixerDetails_=false;
         if(g().iconButton("details-view",gui::Icon::Gear,{bar.x+34,bar.y+3,26,24},mixerDetails_,L("Routing and effects")))mixerDetails_=true;
         std::vector<std::string> buses;for(std::size_t i=0;i<document_.mixer.size();++i){char label[64];if(i)std::snprintf(label,sizeof(label),L("Insert %d"),int(i));else std::snprintf(label,sizeof(label),"%s",L("Master"));buses.emplace_back(label);}
@@ -268,8 +279,24 @@ void AppShell::mixerPanel() {
     auto &verticalScroll=dialogScroll_["mixer-strips"];
     const float stripHeight=std::max(228.f,strips.h);
     const bool horizontal=contentW>strips.w-(stripHeight>strips.h?10.f:0.f);
+    if(guide_.open && guide_.position && guide_.wanted.starts_with("mix-") && !guide_.observed){
+        // In a short dock the lights are below a second scroll boundary.
+        // Reveal the target once, leaving manual scrolling alone afterwards.
+        const bool light=guide_.wanted=="mix-mute";
+        verticalScroll=light?std::max(0.f,stripHeight-strips.h+(horizontal?10.f:0.f)):0.f;
+        const auto &buses=document_.mixer;
+        const auto solo=std::find_if(buses.begin()+1,buses.end(),[](const auto &bus){return bus.solo;});
+        const float index=light && solo!=buses.end()?float(solo-buses.begin()):1.f;
+        const float left=12.f+index*(stripW+gap);
+        const auto width=strips.w-(stripHeight>strips.h?10.f:0.f);
+        if(left<mixerScroll_ || left+stripW>mixerScroll_+width)
+            mixerScroll_=std::max(0.f,left-(width-stripW)*.5f);
+    }
     const auto origin = g().beginScroll("strips", strips, stripHeight, verticalScroll, contentW, &mixerScroll_);
     std::optional<std::size_t> deleteInsert;
+    const auto inserts=std::span(document_.mixer).subspan(1);
+    const bool insertSolo=std::ranges::any_of(inserts,&MixerStrip::solo);
+    std::optional<std::pair<std::size_t,bool>> lightClick;
     for (std::size_t i = 0; i < document_.mixer.size(); ++i) {
         auto &strip = document_.mixer[i];
         gui::Gui::Scope scope(g(), std::uint64_t(i));
@@ -297,6 +324,11 @@ void AppShell::mixerPanel() {
         const Rect toggles{r.x + 4, r.bottom() - 32, r.w - 8, 26};
         const Rect muteControl{toggles.x + 4, toggles.y + 4, 18, 18};
         const Rect soloControl{toggles.right() - 26, toggles.y + 2, 22, 22};
+        if(i && (insertSolo?strip.solo:i==1))guideMark("mix-mute",muteControl);
+        if (i == 1) {
+            guideMark("mix-pan", panControl);
+            guideMark("mix-strip", nameRect);
+        }
         const bool overAutomationControl = g().hoverable(panControl) || g().hoverable(faderControl) || g().hoverable(dbControl) ||
             g().hoverable(muteControl) || (i && g().hoverable(soloControl));
         const bool canAutomate = !recordingOwnsTimeline() && !exportFuture_.valid();
@@ -331,7 +363,7 @@ void AppShell::mixerPanel() {
             g().label({r.x, r.y + 20, r.w, 12}, text, t.green, 9, gui::Align::Center);
         }
         double gain = i == 0 ? document_.masterGain : strip.gain, pan = strip.pan;
-        bool mute = strip.muted, solo = strip.solo, edited = false;
+        bool edited = false;
         // Pan knob.
         if (g().knob("pan", panControl, pan, -1, 1, 0, L("Pan"), gui::KnobStyle::Bipolar, "%.2f", true, canAutomate ? &automatePan : nullptr)) edited = true;
         // Fader and meter.
@@ -350,28 +382,55 @@ void AppShell::mixerPanel() {
             gain = faderDb <= -60 ? 0 : gainAtDb(faderDb);
             edited = true;
         }
+        if(i==1 && guide_.open && guide_.wanted=="mix-level" && !guide_.observed && !guide_.layer){
+            const auto cap=gui::faderCap(faderControl,faderDb,-60,maxDb);
+            if(cap.y<strips.y || cap.bottom()>strips.bottom()-(horizontal?10.f:0.f)){
+                if(!g().down()){
+                    verticalScroll=std::max(0.f,verticalScroll+cap.cy()-strips.cy());
+                    g().requestRedraw();
+                }
+            }else guideMark("mix-level",cap);
+        }
         // dB readout and mute/solo.
         double db = gain > 0 ? 20 * std::log10(gain) : -96.;
         if (g().number("db", dbControl, db, -96, maxDb, .1, "%.1f", true, {}, {defaultDb, canAutomate ? &automateGain : nullptr})) {
             gain = db <= -96 ? 0 : gainAtDb(db);
             edited = true;
         }
-        bool audible = !mute;
-        if (g().led("mute", muteControl, audible, L("Mute"), 0, {true})) {mute = !audible;edited = true;}
-        if (i && g().iconButton("solo", gui::Icon::Headphones, soloControl, solo, L("Solo"), true, t.yellow)) {solo = !solo;edited = true;}
-        if (i && g().controlResetMenu("solo", soloControl)) {solo = false;edited = true;}
+        bool audible = !channelMutedByMix(strip.muted,strip.solo,i && insertSolo);
+        if(i) {
+            const bool left=g().led("mute",muteControl,audible,L("Click to mute this track. Right-click to toggle solo."),t.green);
+            const bool headphones=g().iconButton("solo",gui::Icon::Headphones,soloControl,strip.solo,L("Solo"),true,t.green);
+            const bool right=g().pressed(1) && (g().hoverable(muteControl) || g().hoverable(soloControl));
+            if(left || right || headphones) {
+                if(!mixBefore_)mixBefore_=document_;
+                lightClick={{i,right || headphones}};
+                mixEdited_=true;
+            }
+        } else if(g().led("mute",muteControl,audible,L("Mute"),t.green,{true})) {
+            if(!mixBefore_)mixBefore_=document_;
+            strip.muted=!audible;
+            mixEdited_=true;
+        }
+        if(i==1 && guide_.open && !guide_.observed && (guide_.wanted=="mix-pan" || guide_.wanted=="mix-level")){
+            const bool level=guide_.wanted=="mix-level";
+            if(edited && (level?gain!=strip.gain:pan!=strip.pan))guide_.armed=true;
+            if(guide_.armed && !g().down())guide_.observed=true;
+        }
         if (edited) {
             if (!mixBefore_) mixBefore_ = document_;
             if (i == 0) document_.masterGain = gain;
             else strip.gain = gain;
             strip.pan = pan;
-            strip.muted = mute;
-            strip.solo = solo;
             mixEdited_ = true;
         }
         if (automateGain || automatePan) selectMixAutomation(i, automatePan, true);
         // Drop a channel button here to route it to this insert.
         std::string payload;
+        if (g().dropTarget(r, "factory-effect", &payload)) {
+            mixerSelection_ = int(i);
+            useBrowserPlugin(pathFromUtf8(payload), {}, i);
+        }
         if (g().dropTarget(r, "channel", &payload)) {
             const auto found = std::find_if(document_.channels.begin(), document_.channels.end(), [&](auto &c) {return c.id == payload;});
             if (found != document_.channels.end()) {
@@ -381,6 +440,9 @@ void AppShell::mixerPanel() {
             }
         }
     }
+    // The LED draws before reporting the click. Finish the entire row with
+    // the same mute/solo state, then commit once before this frame's mix update.
+    if(lightClick)clickMixLight(inserts,document_.mixer[lightClick->first],lightClick->second);
     {
         const float sx = origin.x + 12 + float(document_.mixer.size()) * (stripW + gap);
         const Rect add{sx, origin.y + 4, 28, 28};
@@ -449,6 +511,14 @@ void AppShell::mixerInsertPanel(Rect area) {
     }
     f.sameLine();
     if (f.button(L("Built-in effects..."))) showPanel("builtin-effects",builtinEffectsOpen_);
+    if(guide_.open && guide_.wanted=="mix-effect" && !guide_.observed && !guide_.layer){
+        const auto button=f.lastRect();
+        if(button.y<area.y || button.bottom()>area.bottom()){
+            effectsScroll_=std::max(0.f,effectsScroll_+button.cy()-area.cy());
+            g().requestRedraw();
+        }
+    }
+    guideMark("mix-effect",f.lastRect());
     std::optional<std::tuple<std::string, std::uint32_t, double, std::string>> selectAutomation;
     std::optional<std::size_t> removeEffect;
     std::optional<std::pair<std::size_t,std::vector<PluginInputRoute>>> inputChange;

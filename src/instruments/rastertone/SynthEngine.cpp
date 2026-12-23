@@ -1,4 +1,5 @@
-#include "SynthEngine.h"
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "instruments/rastertone/SynthEngine.h"
 #include "core/RasterSettings.h"
 
 #include <algorithm>
@@ -6,18 +7,18 @@
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
-namespace lovely {
+namespace cw::rastertone {
 template<class T> T limit(T low, T high, T x) { return std::clamp(x, low, high); }
 static float map(float x, float lo, float hi, float a, float b) { return a + (x-lo)*(b-a)/(hi-lo); }
 }
 
-namespace lovely
+namespace cw::rastertone
 {
 namespace
 {
 constexpr float twoPi = (2.f * std::numbers::pi_v<float>);
-constexpr float lc2CellSeconds = 0.25f;
-constexpr float lc2NativeNoteUnits = 1.0f;
+constexpr float cellSeconds = 0.25f;
+constexpr float nativeNoteUnits = 1.0f;
 constexpr float connectionFadeSeconds = 0.003f;
 
 float wrap01(float value) noexcept
@@ -25,14 +26,14 @@ float wrap01(float value) noexcept
     return value - std::floor(value);
 }
 
-float lc2Triangle(float phase) noexcept
+float triangleWave(float phase) noexcept
 {
     return std::abs(wrap01(phase + 0.75f) * 4.0f - 2.0f) - 1.0f;
 }
 
-float doxelPcm(float sample, int bits) noexcept
+float quantizePcm(float sample, int bits) noexcept
 {
-    // Doxel 1.3.2's native path is signed 16-bit PCM with modular wrap and no
+    // The native path is signed 16-bit PCM with modular wrap and no
     // soft limiter. 8/32-bit reuse that integer behaviour. 64-bit is
     // effectively unquantised at the VST float-buffer boundary, but retains
     // the same modular overload wrap.
@@ -139,7 +140,7 @@ SynthEngine::Voice& SynthEngine::startVoice(int note, int inputNote, float veloc
     v.owner = owner;
     v.lane = lane;
     v.slideFromNote = slideFrom;v.slideCentsFrom=slideCents;v.nativeSlide=previousLane;
-    // Doxel retains Pyxel's 0x8000 LFSR seed for both noise tones. Their
+    // Both oscillators retain the 0x8000 LFSR seed for both noise tones. Their
     // character differs through the feedback tap, not through different seeds.
     v.noise = 0x8000u;
     return v;
@@ -150,7 +151,7 @@ void SynthEngine::releaseNote(int inputNote, int extensionMode)
     for (auto& v : voices)
         if (v.active && v.owner == 0 && v.inputNote == inputNote && ! v.releasing)
         {
-            // A normal LC2 note is a complete sequencer cell, not a gated MIDI
+            // A normal native note is a complete sequencer cell, not a gated MIDI
             // oscillator.  Releasing a short piano-roll note must therefore
             // not cut off DRUM LIKE's F envelope or FLUTE/ROBOT's I envelope;
             // the voice finishes when its native cell finishes below.
@@ -158,15 +159,15 @@ void SynthEngine::releaseNote(int inputNote, int extensionMode)
                 continue;
 
             // A plain extension line enters the user ADSR release at note-off.
-            // With the default R=0 this is the same immediate boundary as LC2;
+            // With the default R=0 this is an immediate boundary.
             // a non-zero R deliberately adds the requested VST envelope tail.
             v.releasing = true;
             v.releaseStart = v.env;
-            // LC2's fade-out extension occupies one complete native note cell.
+            // the synthesizer's fade-out extension occupies one complete native note cell.
             // At the 4-BARS/120-BPM reference this is one second; effectAge and
             // tempoScale use the same clock.
             if (extensionMode == 2)
-                v.releaseSecondsOverride = lc2NativeNoteUnits / (float) std::max(0.0001, tempoScale);
+                v.releaseSecondsOverride = nativeNoteUnits / (float) std::max(0.0001, tempoScale);
         }
 }
 
@@ -201,7 +202,7 @@ void SynthEngine::updateSequences(const Preset& preset, int)
             auto &v=startVoice(note,note,seq.velocity,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope,seq.owner,e.lane);
             v.noteId=seq.noteId;v.noteVolume=seq.noteVolume;v.notePan=seq.notePan;v.targetCents=seq.targetCents;v.targetHz=float(hz);v.keyReleased=seq.keyReleased;
         }
-        // LC2's event grid follows its internal BARS/BPM clock rather than
+        // the synthesizer's event grid follows its internal BARS/BPM clock rather than
         // wall-clock seconds. The plug-in's BARS control is deliberately
         // independent of the host time signature.
         seq.samplePosition += tempoScale;
@@ -219,10 +220,10 @@ float SynthEngine::oscillator(Voice& v, float phase, const Preset& preset) noexc
     phase -= std::floor(phase);
     switch (v.tone)
     {
-        case 0: return lc2Triangle(phase);                                            // triangle
+        case 0: return triangleWave(phase);                                            // triangle
         case 1: return phase < 0.5f ? 0.2f : -0.2f;                                  // square
         case 2: return phase < 0.25f ? 0.2f : -0.2f;                                 // pulse 25%
-        case 3: return v.noiseSample;                                                // LC2 LFSR noise
+        case 3: return v.noiseSample;                                                // native LFSR noise
         case 4: return (2.0f * phase - 1.0f) * 0.275f;                               // saw
         case 5: return std::sin(twoPi * phase);                                      // sine
         case 6: return v.noiseSample;                                                // short-frequency noise
@@ -250,10 +251,10 @@ float SynthEngine::oscillator(Voice& v, float phase, const Preset& preset) noexc
         }
         case 11:
         {
-            // Native PhaserTriangle (DLL RVA 0x60160): the second period
+            // Native PhaserTriangle (dual oscillator): the second period
             // is multiplied by 1.0085. Its phase keeps running; it does not
             // stop at a half-cycle offset (which permanently silenced V17).
-            return 0.5f * (lc2Triangle(phase) + lc2Triangle((float) v.phaserPhase));
+            return 0.5f * (triangleWave(phase) + triangleWave((float) v.phaserPhase));
         }
         case 12: return std::sin(twoPi * std::sqrt(phase));
         case 13: return std::sin(twoPi * std::sqrt(phase)) * std::exp(-3.0f * phase);
@@ -300,13 +301,13 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
     float semitone = (float) v.midiNote;
     float effectiveCents=centsOffset;
     const float fxTime = (float) v.effectAge;
-    const lovely::CustomToneSettings* custom = nullptr;
+    const rastertone::CustomToneSettings* custom = nullptr;
     if (v.tone >= 15 && v.tone <= 18)
         custom = &preset.customTones[(size_t) (v.tone - 15)];
     const int activeEffect = custom != nullptr ? custom->effect : v.effect;
-    const float fxProgress = fxTime / lc2CellSeconds;
+    const float fxProgress = fxTime / cellSeconds;
     bool effectGate = true;
-    // Measured from LC2's bundled libdoxelcore: effect O is one oscillator
+    // Effect O is one oscillator
     // stepping down an octave every 15 ms at the 120-BPM reference tempo.
     constexpr float orchestraStepSeconds = 0.015f;
     const int orchestraStep = int(std::min(5.f, std::floor(fxTime / orchestraStepSeconds)));
@@ -322,29 +323,29 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
         case 2: break;                                                                         // vibrato below
         case 5: case 6:
         {
-            const float progress = fxTime / (lc2CellSeconds * 0.25f);
+            const float progress = fxTime / (cellSeconds * 0.25f);
             semitone += (activeEffect == 5 ? -24.0f : 24.0f) * std::min(1.0f, progress);
             effectGate = progress < 1.0f;
             break;
         }
         case 7:
         {
-            const float local = std::fmod(fxTime, lc2CellSeconds * 0.5f);
-            const float progress = local / (lc2CellSeconds * 0.25f);
+            const float local = std::fmod(fxTime, cellSeconds * 0.5f);
+            const float progress = local / (cellSeconds * 0.25f);
             semitone -= 24.0f * std::min(1.0f, progress);
             effectGate = progress < 1.0f;
             break;
         }
         case 8:
-            effectGate = std::fmod(fxTime, lc2CellSeconds * 0.3f) < lc2CellSeconds * 0.2f;
+            effectGate = std::fmod(fxTime, cellSeconds * 0.3f) < cellSeconds * 0.2f;
             break;
-        case 10: semitone += 24.0f - 12.0f * (float) orchestraStep; break;                 // LC2 effect O
+        case 10: semitone += 24.0f - 12.0f * (float) orchestraStep; break;                 // native effect O
         case 13: semitone -= 12.0f * std::min(1.0f, fxProgress); break;
         case 14: semitone += 12.0f * std::min(1.0f, fxProgress); break;
         default: break;
     }
 
-    // LC2 ends the hit after five octave steps even while the MIDI key remains held.
+    // The engine ends the hit after five octave steps even while the MIDI key remains held.
     if ((activeEffect == 7 || activeEffect == 9) && fxProgress >= 1.0f)
     {
         v.active = false;
@@ -363,7 +364,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
     };
     if (custom != nullptr)
     {
-        // Native LC2 advances both EDIT TONE tables at speed * 8 cells/sec.
+        // The engine advances both EDIT TONE tables at speed * 8 cells/sec.
         const double rawStep = std::floor(v.effectAge * std::max(1, custom->pitchSpeed) * 8.);
         const int customStep = tableStep(rawStep, custom->pitchOneShot);
         semitone += custom->pitch[(size_t) customStep] * (float) custom->pitchDepth;
@@ -375,16 +376,16 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
     if(semitone==float(v.midiNote) && effectiveCents==centsOffset)requestedHz=v.targetHz;
     if (activeEffect == 2)
     {
-        // Pyxel/Doxel 1.3.2 Channel::Update: pitch + Lfo(time) *
+        // Vibrato: pitch + Lfo(time) *
         // (NoteToPitch(note + .5) - pitch). Its LFO first bends downward.
         const float halfStepHz = noteFrequency(semitone + 0.5f, equalDivisions, effectiveCents, referenceHz);
-        requestedHz += -lc2Triangle(fxTime * 8.0f) * (halfStepHz - requestedHz);
+        requestedHz += -triangleWave(fxTime * 8.0f) * (halfStepHz - requestedHz);
     }
     requestedHz = limit(0.0f, (float) sampleRate * 0.49f, requestedHz);
 
     // Oscillator::Output latches pending tone/period/volume only while its
     // sample phase is in [0,1). This period-quantized modulation is an audible
-    // part of LC2's coarse vibrato character.
+    // part of the synthesizer's coarse vibrato character.
     const bool atCycleStart = v.phase >= 0.0 && v.phase < 1.0;
     if (atCycleStart || v.latchedHz <= 0.0f)
     {
@@ -395,7 +396,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
     const float normalizedPhase = (float)(v.phase / period);
     if (v.tone == 3 || v.tone == 6)
     {
-        // Lovely Composer's Doxel fork clocks noise one octave above the
+        // The noise generator runs one octave above the
         // nominal note: phase modulo one eighth-period in [0, 1). This differs
         // from upstream Pyxel's quarter-period clock. The discrete test is
         // especially audible in very low and high registers and eventually
@@ -418,7 +419,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
             {
                 const float bit = (float) clockNoise(2);
 
-                // Doxel Oscillator::Noise.  Above F7 the binary LFSR is
+                // Above F7 the binary LFSR is
                 // progressively high-passed in eight semitone-sized bands.
                 // Beyond B7 it uses this fixed biquad instead.  These values
                 // and thresholds are the native 1.3.2 constants.
@@ -503,13 +504,13 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
     v.age += 1.0 / sampleRate;
     v.effectAge += tempoScale / sampleRate;
 
-    // NONE means one ordinary LC2 note cell. It deliberately ignores MIDI
+    // NONE means one ordinary native note cell. It deliberately ignores MIDI
     // note-off until the built-in effect (F/I/V/etc.) has had the whole cell
     // in which to run, then stops even when the host note is still held.
     // Extension modes alone are allowed to cross this boundary. SFX sequence
     // voices have their own event lifetime and must not be affected here.
     if (v.owner == 0 && instrumentExtensionMode == 0
-        && v.effectAge >= lc2NativeNoteUnits)
+        && v.effectAge >= nativeNoteUnits)
     {
         v.active = false;
         return {};
@@ -517,7 +518,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
 
     if (! v.releasing)
     {
-        // General-purpose ADSR is independent of LC2's per-preset F/I effect
+        // General-purpose ADSR is independent of the synthesizer's per-preset F/I effect
         // envelope. Defaults D=0/S=1 preserve the previous attack-only sound.
         const float attackTime = std::max(0.0f, attack);
         const float decayTime = std::max(0.0f, decay);
@@ -548,7 +549,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
     switch (activeEffect)
     {
         // Native effect F/I spans one second at the 4-BARS/120-BPM reference
-        // clock. effectAge already carries the host BPM and LC2 BARS scaling.
+        // clock. effectAge already carries the host BPM and native BARS scaling.
         case 3: effectGain = std::max(0.0f, 1.0f - fxTime); break;
         case 4: effectGain = limit(0.0f, 1.0f, fxTime); break;
         case 7: case 8: effectGain = effectGate ? 1.0f : 0.0f; break;
@@ -556,7 +557,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
         case 10: effectGain = 1.25f; break;
         default: break;
     }
-    // Doxel's extended PhaserTriangle reads the already-advanced sample
+    // The PhaserTriangle reads the already-advanced sample
     // counter internally; keeping that ordering is required for its native
     // beating envelope. The inherited Pyxel tones output before advancing.
     const float outputPhase = v.tone == 11
@@ -576,7 +577,7 @@ std::pair<float, float> SynthEngine::renderVoice(Voice& v, const Preset& preset,
         // of allowing the cell boundary itself to become a discontinuity.
         if (v.owner == 0 && instrumentExtensionMode == 0)
         {
-            const float remainingSeconds = (float) ((lc2NativeNoteUnits - v.effectAge)
+            const float remainingSeconds = (float) ((nativeNoteUnits - v.effectAge)
                                                    / std::max(0.0001, tempoScale));
             sample *= limit(0.0f, 1.0f, remainingSeconds / connectionFadeSeconds);
         }
@@ -628,7 +629,7 @@ void SynthEngine::noteOff(std::uint64_t id) {
         v.keyReleased = true;
         if(noteExtensionMode_==0)continue;
         v.releasing = true; v.releaseStart = v.env;
-        if(noteExtensionMode_==2)v.releaseSecondsOverride=lc2NativeNoteUnits/float(std::max(.0001,tempoScale));
+        if(noteExtensionMode_==2)v.releaseSecondsOverride=nativeNoteUnits/float(std::max(.0001,tempoScale));
     }
 }
 void SynthEngine::releaseAllNotes(std::uint64_t throughId) {
@@ -638,7 +639,7 @@ void SynthEngine::releaseAllNotes(std::uint64_t throughId) {
         v.keyReleased = true;
         if(noteExtensionMode_==0)continue;
         v.releasing = true; v.releaseStart = v.env;
-        if(noteExtensionMode_==2)v.releaseSecondsOverride=lc2NativeNoteUnits/float(std::max(.0001,tempoScale));
+        if(noteExtensionMode_==2)v.releaseSecondsOverride=nativeNoteUnits/float(std::max(.0001,tempoScale));
     }
 }
 void SynthEngine::setPitch(std::uint64_t id, double hz) {
@@ -678,7 +679,7 @@ void SynthEngine::render(float *out, int frames, const Preset &preset, float gai
         std::ranges::any_of(preset.customTones, strongerCustomTone);
     const auto quantize=[&](float sample) {
         if(extendedVolume)sample=std::clamp(sample,-1.f,std::nextafter(1.f,0.f));
-        return doxelPcm(sample,quantizationBits);
+        return quantizePcm(sample,quantizationBits);
     };
     for (int sample = 0; sample < frames; ++sample) {
         tempoScale=std::clamp(tempoBpm_+tempoIncrement_*sample,1.,1000.)/120*tempoBars_/4;
@@ -697,6 +698,6 @@ void SynthEngine::render(float *out, int frames, const Preset &preset, float gai
         renderAccumulator += sampleRate / outputSampleRate;
     }
 }
-} // namespace lovely
+} // namespace cw::rastertone
 
-namespace lovely {bool SynthEngine::isNoteHeld(std::uint64_t id) const {return id && (std::any_of(voices.begin(),voices.end(),[&](const auto &v){return v.active && !v.owner && !v.releasing && !v.keyReleased && v.noteId==id;}) || std::any_of(sequences.begin(),sequences.end(),[&](const auto &s){return s.active && !s.keyReleased && s.noteId==id;}));}}
+namespace cw::rastertone {bool SynthEngine::isNoteHeld(std::uint64_t id) const {return id && (std::any_of(voices.begin(),voices.end(),[&](const auto &v){return v.active && !v.owner && !v.releasing && !v.keyReleased && v.noteId==id;}) || std::any_of(sequences.begin(),sequences.end(),[&](const auto &s){return s.active && !s.keyReleased && s.noteId==id;}));}}

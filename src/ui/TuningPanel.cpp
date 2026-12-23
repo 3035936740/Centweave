@@ -25,6 +25,7 @@ void AppShell::tuningPanel() {
     }
     auto f = dialog("tuning", L("Tuning"), tuningOpen_, 520);
     if(!tuningOpen_ && tuningBuilder_.open)tuningBuilder_={};
+    const bool guided=guide_.open && guide_.lesson=="project-tuning" && !guide_.observed;
     bool editingPattern = false;
     if(f) {
         auto &pattern = document_.patterns[patternIndex_];
@@ -32,11 +33,25 @@ void AppShell::tuningPanel() {
         const auto patternScope = L("Pattern pitch grid");
         const auto wasPattern=tuningPatternScope_;
         if(f->beginCombo(L("Pitch grid scope"), tuningPatternScope_ ? patternScope : projectScope)) {
+            auto projectRow=g().popupContent().takeTop(22);
+            projectRow.y=g().menuCursor();
             if(f->option(projectScope, !tuningPatternScope_))tuningPatternScope_ = false;
+            if(guided && tuningPatternScope_)guidePopupCue(projectRow,"Choose Project pitch grid. This only changes what the window shows.");
             if(f->option(patternScope, tuningPatternScope_))tuningPatternScope_ = true;
             f->endCombo();
         }
         if(wasPattern!=tuningPatternScope_)tuningBuilder_={};
+        if(guided){
+            const auto &bounds=dialogRects_.at("tuning");
+            guide_.avoid=bounds;
+            if(guide_.wanted=="tuning-close") {
+                guideCloseButton(bounds);
+                guide_.prompt="Close Tuning with its X. You can add markers without changing the entire project.";
+            }else if(tuningPatternScope_ && !guide_.popupCue){
+                guideMark("tuning-details",f->lastRect().cutLeft(f->labelWidth()));
+                guide_.prompt="Click Pitch grid scope. Switch from the pattern to the project.";
+            }
+        }
         if(tuningPatternScope_) {
             f->text(pattern.name);
             if(pattern.pitchGrid) {
@@ -120,6 +135,7 @@ void AppShell::tuningPanel() {
             }
             f->endCombo();
         } else tuningPresetNoticeShown_ = false;
+        const auto presetField=f->lastRect();
         PatternPitchGrid currentGrid;
         if(tuningBuilder_.open)currentGrid={tuning,edo};
         ScaleAppearance edited;
@@ -139,6 +155,14 @@ void AppShell::tuningPanel() {
             tuningScroll_=0;
         }
         if(!tuningBuilder_.open && tuning.mode=="edo" && edoDivisionsField(*f,edo,language_))replacePreset();
+        if(guided && guide_.wanted=="tuning-details" && !tuningPatternScope_ && !guide_.popupCue){
+            const auto field=(!tuningBuilder_.open && tuning.mode=="edo"?f->lastRect():presetField).cutLeft(f->labelWidth());
+            guideMark("tuning-details",field);
+            guide_.prompt=(!tuningBuilder_.open && tuning.mode=="edo")?
+                "Move the pointer over Divisions per period to read the value. Leave it as it is.":
+                "Move the pointer over the current scale to inspect it. Leave the values as they are.";
+            if(g().hoverable(field) && !g().down())guide_.wanted="tuning-close";
+        }
         if(tuningPrimeLimitField(*f,tuning,language_)){
             replacePreset();
             if(editingPattern)pattern.pitchGrid->allowMarkerSnap=false;

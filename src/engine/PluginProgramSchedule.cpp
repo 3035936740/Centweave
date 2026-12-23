@@ -175,7 +175,7 @@ static void shareChannelModeReceivers(const Document &document,RenderPlan &plan,
                 e.pluginProgramReceiver=key->second;
         }
     };
-    redirect(plan.events);redirect(plan.loopHeld);
+    redirect(plan.events.edit());redirect(plan.loopHeld);
     // Begin/end events still describe the MIDI channel scopes. Route each
     // begin to the shared receiver and close it at the primary scope's end.
     redirect(plan.midiEvents);
@@ -337,7 +337,7 @@ void attachGlobalAutomationReceivers(const Document &document,RenderPlan &plan,s
         plan.pluginProgramHistories.push_back({channel,0,"automation:"+source.id,{},{},{}});
         RenderPlan::PluginProgramReceiver receiver;receiver.key=key;receiver.channel=channel;receiver.address=address;receiver.history=history;receiver.selectedAt=0;receiver.globalNotes=true;
         auto bind=[&](auto &event){if(event.channel!=channel)return;event.pluginProgramReceiver=key;event.midi.context=address.context;};
-        for(auto &event:plan.events){bind(event);if(event.channel==channel && event.on && !event.pitch && !event.expression){++receiver.notes;receiver.lastNoteOn=std::max(receiver.lastNoteOn,event.frame);}}
+        for(auto &event:plan.events.edit()){bind(event);if(event.channel==channel && event.on && !event.pitch && !event.expression){++receiver.notes;receiver.lastNoteOn=std::max(receiver.lastNoteOn,event.frame);}}
         for(auto &event:plan.loopHeld)bind(event);
         plan.pluginProgramReceivers.push_back(std::move(receiver));
         RenderPlan::MidiInitial initial;initial.channel=channel;initial.midiChannel=0;const auto index=plan.midiInitial.size();plan.midiInitial.push_back(std::move(initial));

@@ -1242,10 +1242,102 @@ static void replaceSourceLatency(const std::filesystem::path &app,const std::fil
              <<" sidechain="<<sidechain<<" insertLatency="<<insertLatency<<" warmFrames="<<warmFrames<<'\n';
 }
 
+// Two microtonal voices, including one sounding across the edit, share a
+// private program bank. Compare the future to a fresh render, including a
+// step not aligned to either the control quantum or an audio buffer.
+static void liveProgramCurve(const std::filesystem::path &plugin,bool clap,const std::filesystem::path &root,
+                             const std::filesystem::path &worker){
+    auto before=document(plugin,clap),after=before;
+    after.automation.front().points.back()={"retimed",Beat(147,24000),.23};
+    auto engine=std::make_unique<AudioEngine>(),reference=std::make_unique<AudioEngine>();
+    engine->prepare(before,root,48000,true,worker);reference->prepare(after,root,48000,true,worker);
+    auto *receiver=engine->renderInstrument(0);
+    const auto generation=engine->playbackGeneration();
+    probe::Allocations trace;
+    double peak=0;
+    auto compare=[&](unsigned frames){
+        std::exception_ptr failure;
+        std::thread audio([&]{try{
+            std::array<float,256> actual{},expected{};
+            while(frames){
+                const auto n=std::min(71u,frames);
+                probe::enter(&trace);engine->process(actual.data(),n);probe::leave();
+                reference->process(expected.data(),n);
+                for(unsigned i=0;i<2*n;++i){
+                    close(actual[i],expected[i],"Live program automation altered the held note or missed the step");
+                    peak=std::max(peak,std::abs(double(actual[i])));
+                }
+                frames-=n;
+            }
+        }catch(...){probe::leave();failure=std::current_exception();}
+        engine->stopProcessing();reference->stopProcessing();});
+        audio.join();if(failure)std::rethrow_exception(failure);
+    };
+    compare(115);
+    auto context=engine->playbackCompileContext();context.allowNative=true;
+    check(context.programMask==1,"Missing private program fixture");
+    auto update=compilePlaybackChange(before,after,context);
+    check(update && !update->rebuiltLoopProgramMask &&
+          engine->queueCompiledPlayback(update,generation)==PlaybackQueueResult::Queued,"Bound live program curve rejected");
+    compare(3000);engine->mainThreadTick();
+    check(peak>.0001 && receiver==engine->renderInstrument(0) && engine->playbackGeneration()==generation &&
+          !engine->takePlanRejection() && !engine->takePluginProcessingError(),"Program curve replaced DSP, failed or was silent");
+    check(!trace.allocations && !trace.deallocations,"Audio callback allocated or freed memory on curve adoption");
+}
+static void liveNewAutomationTargets(const std::filesystem::path &plugin,const std::filesystem::path &root){
+    auto before=demoDocument();before.automation.clear();
+    before.channels[0].kind="clap";before.channels[0].asset=pathToUtf8(plugin);
+    const auto effect=newId();before.mixer[0].effects={{effect,pathToUtf8(plugin),{},0,true}};
+    auto engine=std::make_unique<AudioEngine>();engine->prepare(before,root,48000);
+    auto *instrument=engine->instrument(0),*processor=engine->effect(0,0);
+    const auto generation=engine->playbackGeneration();
+    probe::Allocations trace;
+    auto render=[&](bool audible){
+        std::array<float,4096> audio{};
+        probe::enter(&trace);engine->process(audio.data(),2048);probe::leave();
+        engine->mainThreadTick();
+        const auto heard=std::ranges::any_of(audio.begin()+2048,audio.end(),[](float x){return std::abs(x)>.0001f;});
+        check(heard==audible && !engine->takePlanRejection() && !engine->takePluginProcessingError(),"New native curve did not reach the running DSP");
+    };
+    render(true);
+    const auto id=before.channels[0].id;
+    auto edit=[&](Document next,bool audible){
+        auto context=engine->playbackCompileContext();context.allowNative=true;
+        auto update=compilePlaybackChange(before,next,context);
+        const bool newBinding=next.automation.size()!=before.automation.size();
+        check(update && engine->queueCompiledPlayback(update,generation)==PlaybackQueueResult::Queued,"Live binding refused");
+        if(newBinding)check(!engine->setParameterAutomationRead(0,0,false),"Read changed while indices were being published");
+        render(audible);before=std::move(next);
+    };
+    auto next=before;
+    next.automation.push_back({newId(),id,"plugin:0",true,false,{{newId(),Beat{},0}}});
+    auto invalid=next;invalid.automation.back().parameter="plugin:4294967295";
+    auto context=engine->playbackCompileContext();context.allowNative=true;
+    auto bad=compilePlaybackChange(before,invalid,context);
+    check(!bad || engine->queueCompiledPlayback(bad,generation)==PlaybackQueueResult::Unsafe,"Unknown parameter bound during playback");
+    edit(next,false);
+    next.automation.front().points.front().value=.75;edit(next,true);
+    check(engine->setParameterAutomationRead(0,0,false),"Could not manually take control of new lane");
+    next.automation.front().points.front().value=0;
+    next.automation.push_back({newId(),effect,"plugin:0",true,false,{{newId(),Beat{},.5}}});
+    edit(next,true); // Existing disabled Read survives the additional effect lane.
+    next.automation.back().points.front().value=0;edit(next,false);
+    next.automation.back().points.front().value=.6;edit(next,true);
+    check(engine->setParameterAutomationRead(0,0,true),"Read failed to resume");render(false);
+    check(instrument==engine->instrument(0) && processor==engine->effect(0,0) && generation==engine->playbackGeneration(),
+          "A new binding recreated the instrument or effect");
+    check(!trace.allocations && !trace.deallocations,"Live binding adopted with an allocation or delete on the audio thread");
+}
 int main(int argc,char **argv){try{
     if(argc==2 && std::string_view(argv[1])=="handoff-gate"){handoffGatePriority();return 0;}
     check(argc==5 || argc==6 || argc==7,"Application, multibus CLAP/VST3 and output directory required");const auto root=std::filesystem::absolute(argv[4]);std::filesystem::create_directories(root);unsigned samples=0,cycles=0;
     const std::string_view mode=argc==7?argv[6]:"";
+    if(mode=="curve-live"){
+        liveNewAutomationTargets(std::filesystem::absolute(argv[5]),root);
+        for(bool remote:{false,true})for(bool clap:{true,false})
+            liveProgramCurve(std::filesystem::absolute(argv[clap?2:3]),clap,root,remote?std::filesystem::absolute(argv[1]):std::filesystem::path{});
+        return 0;
+    }
     if(mode=="source-latency-borrow-seek"){
         for(bool isolated:{false,true})
             replaceSourceLatency(std::filesystem::absolute(argv[1]),std::filesystem::absolute(argv[3]),

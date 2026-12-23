@@ -361,9 +361,9 @@ static void pluginPitchTests() {
         pedal.address.channel=0;pedal.value=63;
         check(!needsPedalPitchReserve(plan,0,{}),"Half-open pedal counted as sustain");
         pedal.value=64;
-        plan.events.back().fixedPitch=false;
+        plan.events.edit().back().fixedPitch=false;
         check(!needsPedalPitchReserve(plan,0,{}),"Moving attack counted as a fixed note");
-        plan.events.back().fixedPitch=true;
+        plan.events.edit().back().fixedPitch=true;
         PluginPitchAdjustment mts; mts.mts=true;
         check(!needsPedalPitchReserve(plan,0,mts),"MTS allocated a pitch-bend reserve");
         check(Vst3PianoWheels::nearestKey(72.5)==72 &&

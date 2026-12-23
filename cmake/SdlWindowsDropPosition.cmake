@@ -271,8 +271,25 @@ HRESULT CW_TestWindowsOleHover(SDL_Window *window, IDataObject *files, POINTL en
     return SDLDropTarget_DragOver(target, key_state, over_point, over);
 }
 ]=])
+ # A maximized borderless window uses the entire monitor work area in
+ # WM_NCCALCSIZE. Reusing the old client origin as its new outer origin
+ # clips the custom caption by exactly the height of the native caption.
+ set(frame_anchor [=[    WIN_SetWindowPositionInternal(window, data->copybits_flag | SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE, SDL_WINDOWRECT_CURRENT);
+    data->in_border_change = false;]=])
+ set(frame_replacement [=[    /* Centweave modification (c) 2026 BingAlpha, zlib license.
+     * Keep the maximized HWND bounds while Windows recalculates its frame. */
+    UINT flags = data->copybits_flag | SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+    if (IsZoomed(hwnd) && !IsIconic(hwnd) && !(window->flags & SDL_WINDOW_FULLSCREEN)) {
+        flags |= SWP_NOMOVE | SWP_NOSIZE;
+    }
+    WIN_SetWindowPositionInternal(window, flags, SDL_WINDOWRECT_CURRENT);
+    data->in_border_change = false;]=])
+ string(REPLACE "${frame_anchor}" "${frame_replacement}" with_frame "${updated}")
+ if(with_frame STREQUAL updated)
+  message(FATAL_ERROR "SDL maximized window frame patch point was not found")
+ endif()
  set(output "${CMAKE_BINARY_DIR}/generated/sdl/SDL_windowswindow.c")
- file(CONFIGURE OUTPUT "${output}" CONTENT "${updated}" @ONLY)
+ file(CONFIGURE OUTPUT "${output}" CONTENT "${with_frame}" @ONLY)
  get_target_property(sources SDL3-static SOURCES)
  list(FIND sources "${upstream}" source_index)
  if(source_index EQUAL -1)

@@ -205,13 +205,13 @@ struct AacEncoder {
 }
 
 void writeScoreMp4(const std::filesystem::path &output, const std::filesystem::path &audio,
-                   const ScorePreviewSettings &settings, double contentSeconds, double duration,
+                   const ScorePreviewSettings &settings, double contentSeconds, ScorePreviewRange range,
                    const std::atomic<bool> &cancel, std::atomic<float> &progress, std::atomic<double> &position,
                    const std::function<std::span<const std::uint32_t>(double, bool)> &renderFrame) {
     const int width = settings.width, height = settings.height, fps = settings.fps;
     if (width < 2 || height < 2 || ((width | height) & 1) || fps <= 0)
         throw std::runtime_error(videoError);
-    const double requestedFrames = std::ceil(duration * fps);
+    const double requestedFrames = std::ceil(range.length() * fps - 1e-9);
     // minimp4 writes version-zero media headers with 32-bit durations.
     if (!std::isfinite(requestedFrames) || requestedFrames < 1 ||
         requestedFrames * videoClock / fps >= std::numeric_limits<std::uint32_t>::max())
@@ -300,8 +300,17 @@ void writeScoreMp4(const std::filesystem::path &output, const std::filesystem::p
         throw std::runtime_error(muxError);
     cw_mp4_trim_audio(mux.get(), audioTrackId, aacDelay, static_cast<unsigned>(audioFrames));
 
-    const auto silenceFrames = std::uint64_t(std::llround(settings.intro * scoreMp4SampleRate));
-    const auto audioEnd = std::min(audioFrames, silenceFrames + std::uint64_t(audioInfo.frames));
+    // Trim the already rendered mix, retaining voices, delays and pedal
+    // history across the in point. Intro silence belongs to the timeline.
+    const auto frameAt=[](double seconds){return std::uint64_t(std::llround(seconds*scoreMp4SampleRate));};
+    const auto firstFrame=frameAt(range.start),intro=frameAt(settings.intro);
+    const auto silenceFrames=intro>firstFrame?intro-firstFrame:0;
+    const auto skip=firstFrame>intro?firstFrame-intro:0;
+    const auto available=std::uint64_t(audioInfo.frames);
+    if(skip && skip<available && sf_seek(wav.get(),sf_count_t(skip),SEEK_SET)!=sf_count_t(skip))
+        throw std::runtime_error(audioError);
+    // A fractional final video frame must never leak audio past the out point.
+    const auto audioEnd=std::min({audioFrames,frameAt(range.end)-firstFrame,silenceFrames+available-std::min(skip,available)});
     const double outro = settings.outroFadeLength(contentSeconds);
     std::uint64_t audioCursor = 0;
     const auto writeAudioThrough = [&](std::uint64_t target) {
@@ -316,7 +325,7 @@ void writeScoreMp4(const std::filesystem::path &output, const std::filesystem::p
                 if (count != static_cast<sf_count_t>(end - first))
                     throw std::runtime_error(audioError);
                 for (sf_count_t i = 0; i < count; ++i) {
-                    const double seconds = double(first - silenceFrames + i) / scoreMp4SampleRate;
+                    const double seconds = double(skip + first - silenceFrames + i) / scoreMp4SampleRate;
                     double gain = settings.volumeFadeIn ? std::min(1., seconds / scorePreviewAudioFadeIn) : 1.;
                     if (outro > 0.)
                         gain *= std::clamp((contentSeconds - seconds) / outro, 0., 1.);

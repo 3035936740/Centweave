@@ -1,11 +1,17 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Paths.h"
 #include "instruments/BuiltinFactory.h"
+#include "instruments/sf2/Sf2Instrument.h"
 #include "instruments/sampler/SampleAsset.h"
 #include "platform/FileDialogs.h"
 #include "platform/windows/WindowOwner.h"
 #include "project/ResourceRelink.h"
+#include "project/BundledAssets.h"
 #include "ui/AppShell.h"
+#include "ui/ExampleProjects.h"
+#include "ui/FactoryPlugins.h"
+#include <set>
+#include "gui/Font.h"
 #include "engine/PatternSourceSlot.h"
 #include "core/ArrangementRows.h"
 #include <algorithm>
@@ -84,7 +90,7 @@ void AppShell::loadBrowserPreferences(){
             if(version=="CWAB2" && type=='A'){
                 const auto tag=std::ranges::find(browserTags_,encoded,&BrowserTag::name);
                 if(tag==browserTags_.end() || !(record>>std::quoted(encoded)))continue;
-                const auto path=pathFromUtf8(encoded);
+                const auto path=resolveLibraryPath(pathFromUtf8(encoded),base_);
                 if(!path.is_absolute())continue;
                 auto normalized=browserPath(path);
                 if(std::ranges::none_of(tag->assets,[&](const auto &asset){return sameBrowserPath(asset,normalized);}))
@@ -92,8 +98,8 @@ void AppShell::loadBrowserPreferences(){
                 continue;
             }
             if(type!='D' && type!='F')continue;
-            const auto path=pathFromUtf8(encoded);
-            if(!path.is_absolute() || (type=='F' && assetKind(path).empty() && !isMidiFile(path)))continue;
+            const auto path=resolveLibraryPath(pathFromUtf8(encoded),base_);
+            if(!path.is_absolute() || (type=='F' && assetKind(path).empty() && !isMidiFile(path) && !factoryPluginAt(path,base_)))continue;
             auto normalized=browserPath(path);
             if(std::ranges::none_of(browserFavorites_,[&](const auto &entry){return sameBrowserPath(entry.path,normalized);}))
                 browserFavorites_.push_back({std::move(normalized),type=='D'});
@@ -108,11 +114,11 @@ void AppShell::saveBrowserPreferences(int historyLimit,std::span<const AssetEntr
         std::ofstream output(temporary,std::ios::binary);
         output<<"CWAB2 "<<historyLimit<<'\n';
         for(const auto &entry:favorites)
-            output<<(entry.directory?'D':'F')<<' '<<std::quoted(pathToUtf8(entry.path))<<'\n';
+            output<<(entry.directory?'D':'F')<<' '<<std::quoted(storeLibraryPath(entry.path,base_))<<'\n';
         for(const auto &tag:tags){
             output<<"T "<<std::quoted(tag.name)<<'\n';
             for(const auto &asset:tag.assets)
-                output<<"A "<<std::quoted(tag.name)<<' '<<std::quoted(pathToUtf8(asset))<<'\n';
+                output<<"A "<<std::quoted(tag.name)<<' '<<std::quoted(storeLibraryPath(asset,base_))<<'\n';
         }
         output.close();
         if(!output)throw std::runtime_error("Asset browser preferences write failed");
@@ -161,6 +167,101 @@ void AppShell::pollWaveform(){
     try{auto result=waveformFuture_.get();if(!waveformCancel_->load()){waveform_=std::move(result);waveformAsset_=waveformJobAsset_;if(notify)status_="Decoded sample waveform (peak envelope).";}}
     catch(const std::exception &e){if(!waveformCancel_->load() && notify)status_=e.what();}
 }
+void AppShell::refreshResourceLibrary() {
+    // Scan once on startup/refresh. Keep expansion state across refreshes and
+    // discover new sound banks and sample packs without a hard-coded file list.
+    std::set<std::string> expanded;
+    const auto remember = [&](auto &&self, const BrowserResourceGroup &group) -> void {
+        if (group.expanded) expanded.insert(group.folder);
+        for (const auto &child : group.children) self(self, child);
+    };
+    for (const auto &root : browserResources_) remember(remember, root);
+
+    struct Category { const char *folder, *title; };
+    constexpr Category categories[]{
+        {"Drum-Loops","Drum loops"}, {"One-Shots","One-shots"}, {"Melodic","Melodic loops"},
+        {"Guitar-FX","Guitar FX"}, {"Foley","Foley"}
+    };
+    const auto rank = [&](const std::string &folder) {
+        const auto name = pathFromUtf8(folder).filename();
+        return std::ranges::find_if(categories, [&](const Category &c) { return name == c.folder; }) - std::begin(categories);
+    };
+    const auto scan = [&](auto &&self, BrowserResourceGroup &group, std::string_view kind) -> void {
+        group.expanded = expanded.contains(group.folder);
+        try {
+            for (const auto &entry : listAssets(browserPath(base_ / pathFromUtf8(group.folder)))) {
+                if (entry.directory) {
+                    std::error_code error;
+                    if (std::filesystem::is_symlink(entry.path, error) || error) continue;
+                    const auto name = pathToUtf8(entry.path.filename());
+                    BrowserResourceGroup child{group.folder + "/" + name, name};
+                    if (group.folder == "resources/samples") {
+                        const auto index = rank(child.folder);
+                        if (index < std::ssize(categories)) child.title = categories[index].title;
+                    }
+                    self(self, child, kind);
+                    if (!child.count) continue;
+                    group.count += child.count;
+                    group.children.push_back(std::move(child));
+                } else if (assetKind(entry.path) == kind) {
+                    group.entries.push_back(entry);
+                    ++group.count;
+                }
+            }
+        } catch (const std::filesystem::filesystem_error &) {
+            // An optional pack may be missing or unreadable.
+        }
+    };
+    browserResources_ = {{"resources/preset-plugins","Preset plugins"},
+                         {"resources/soundfonts","SoundFonts"}, {"resources/samples","Samples"}};
+    auto &plugins = browserResources_[0];
+    plugins.expanded = expanded.contains(plugins.folder);
+    if (!factoryPluginPlatform.empty()) for (const auto &preset : factoryPlugins) {
+        // Favorites use native separators for case-insensitive comparisons on Windows.
+        const auto path = browserPath(base_ / factoryPluginDirectory / preset.file);
+        std::error_code error;
+        if (std::filesystem::exists(path, error)) plugins.entries.push_back({path, false});
+    }
+    plugins.count = plugins.entries.size();
+    scan(scan, browserResources_[1], "sf2");
+    auto &samples = browserResources_[2];
+    scan(scan, samples, "sampler");
+    std::stable_sort(samples.children.begin(), samples.children.end(),
+                     [&](const auto &a, const auto &b) { return rank(a.folder) < rank(b.folder); });
+}
+void AppShell::showResourceLibrary(bool practice) {
+    browserVisible_=true;
+    browserTab_=BrowserTab::Files;
+    browserResourcesOpen_=true;
+    browserResourceScroll_=0;
+    browserSearch_.clear();
+    if (practice) {
+        const auto folder = std::filesystem::path(examples::practiceWave).parent_path();
+        for (auto &group : browserResources_) {
+            group.expanded = group.folder == "resources/samples";
+            for (auto &child : group.children) child.expanded = pathFromUtf8(child.folder) == folder;
+        }
+    }
+}
+void AppShell::useBrowserPlugin(const std::filesystem::path &file, std::optional<std::size_t> replace,
+                                std::optional<std::size_t> bus) {
+    const auto *plugin = factoryPluginAt(file, base_);
+    if (!plugin) return;
+    try {
+        if (plugin->effect) {
+            const auto target = bus.value_or(std::size_t(mixerSelection_));
+            if (document_.mixer.at(target).effects.size() >= 8) {
+                status_ = L("This mixer track already has eight effects.");
+                return;
+            }
+            queuePluginImport({file, PluginDestination::Effect, {}, target});
+        } else if (replace) {
+            queuePluginImport({file, PluginDestination::Replacement, document_.channels.at(*replace).id});
+        } else {
+            queuePluginImport({file, PluginDestination::Instrument, {}});
+        }
+    } catch (const std::exception &e) { status_ = L(e.what()); }
+}
 void AppShell::refreshBrowser() {
     const bool recovering=!browserError_.empty();
     try {
@@ -180,6 +281,7 @@ void AppShell::openBrowserDirectory(const std::filesystem::path &directory){
     if(assetPreview_ && sameBrowserPath(assetPreview_->file,selectedAsset_))stopAssetPreview();
     browserVisible_=true;
     browserTab_=BrowserTab::Files;
+    browserLocalOpen_=true;
     browserDirectory_=directory;
     browserScroll_[std::size_t(BrowserTab::Files)]=0;
     browserSearch_.clear();
@@ -190,7 +292,7 @@ void AppShell::useAsset(const std::filesystem::path &file, std::optional<std::si
     try {
         const auto kind=assetKind(file);
         if (kind.empty() || !std::filesystem::is_regular_file(file))
-            throw std::invalid_argument("Select an existing audio or SF2 file");
+            throw std::invalid_argument("Select an existing audio or SF2/SF3 file");
         if (kind == "sampler" && !replace && !channelOnly) {
             importAudioClip(file, 0, 0);
             if (!playlistWin_.open) showPlaylist();
@@ -203,6 +305,7 @@ void AppShell::useAsset(const std::filesystem::path &file, std::optional<std::si
         auto before = document_;
         auto next = before;
         const auto index = assignAsset(next, file, replace);
+        makeBundledAssetRelative(next.channels[index].asset,base_);
         const auto &channel = next.channels[index];
         const bool hasNotes = std::ranges::any_of(next.patterns, [&](const Pattern &pattern) {
             return std::ranges::any_of(pattern.notes, [&](const Note &note) { return note.channelId == channel.id; });
@@ -230,6 +333,10 @@ void AppShell::useAsset(const std::filesystem::path &file, std::optional<std::si
 }
 bool AppShell::assetDropTarget(gui::Rect r, std::optional<std::size_t> replace) {
     std::string payload;
+    if (g().dropTarget(r, "factory-instrument", &payload)) {
+        useBrowserPlugin(pathFromUtf8(payload), replace);
+        return true;
+    }
     if (!g().dropTarget(r, "asset", &payload))return false;
     useAsset(pathFromUtf8(payload), replace);
     return true;
@@ -316,6 +423,7 @@ void AppShell::placeBrowserAsset(const std::filesystem::path &path) {
     auto before=document_;
     auto next=before;
     const auto row=assignAsset(next,path);
+    makeBundledAssetRelative(next.channels[row].asset,base_);
     Clip clip;
     clip.id=newId();
     clip.patternId=next.patterns[pattern].id;
@@ -395,6 +503,15 @@ void AppShell::recycleBrowserAsset(const AssetEntry &entry) {
     } catch(const std::exception &) {
         status_=L("Asset moved to the system trash. Browser preferences could not be saved.");
     }
+}
+// A pending keyboard preload owns the same bank even if a knob moved
+// during decoding. Publish the latest tone when taking the receiver.
+static bool sameKeyboardBank(const Channel &loaded,const Channel &source){
+    if(loaded.id!=source.id || source.kind!="sf2")return false;
+    if(loaded.sf2Tone==source.sf2Tone)return sameInstrumentSource(loaded,source);
+    auto updated=loaded;
+    updated.sf2Tone=source.sf2Tone;
+    return sameInstrumentSource(updated,source);
 }
 bool AppShell::auditionGraphMatches(double rate,std::uint32_t bridge,const std::filesystem::path &worker) const{
     return auditionGraph_ && auditionGraph_->generation==auditionEngine_.playbackGeneration() &&
@@ -480,6 +597,20 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
             auditionGraph_->generation=auditionEngine_.playbackGeneration();
             keyboardChannel_=*channel;
         }else{
+            // A monitored rack selection may have prepared this exact receiver.
+            // Only consume a completed matching job. A stale job belongs to its
+            // original preset, root and device rate.
+            if(!preloadedSf2 && source.kind=="sf2" && keyboardSf2Load_ && keyboardSf2PendingChannel_.empty()) {
+                auto &load=*keyboardSf2Load_;
+                if(sameKeyboardBank(load.source,source) &&
+                   load.root==base_ && load.rate==rate && load.future.valid() &&
+                   load.future.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+                    auto ready=std::move(load.future);
+                    keyboardSf2Load_.reset();
+                    preloadedSf2=ready.get();
+                }
+            }
+            if(auto *sf=dynamic_cast<Sf2Instrument *>(preloadedSf2.get()))sf->requestTone(source.sf2Tone);
             auditionGraph_.reset();
             Document preview;
             preview.channels = {source};
@@ -521,13 +652,17 @@ bool AppShell::keyboardSf2Ready() {
     if (keyboardSf2Load_) {
         const auto &load = *keyboardSf2Load_;
         const bool busy = load.future.valid() && load.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-        if (load.source.id == source.id && sameInstrumentSource(load.source, source) &&
+        if (sameKeyboardBank(load.source,source) &&
             load.root == base_ && load.rate == rate && load.future.valid()) return !busy;
         if (busy) return false;
-        keyboardSf2Load_.reset();
     }
+    // Retiring a large SoundFont can itself stall a click. Destroy the
+    // completed, superseded result on the loader before creating its successor.
+    auto retired=std::move(keyboardSf2Load_);
+    keyboardSf2Load_.reset();
     keyboardSf2Load_.emplace(Sf2KeyboardLoad{source, base_, rate,
-        std::async(std::launch::async, [source, root = base_, rate] {
+        std::async(std::launch::async, [source, root = base_, rate, retired=std::move(retired)]() mutable {
+            retired.reset();
             return makeBuiltinInstrument(source, root, rate);
         })});
     return false;
@@ -668,7 +803,9 @@ void AppShell::browserContextMenu() {
     const bool hasParent=!parent.empty() && parent!=path;
     std::error_code error;
     const auto state=std::filesystem::status(path,error);
-    const bool available=!error && (entry.directory ? std::filesystem::is_directory(state) : std::filesystem::is_regular_file(state));
+    const auto *plugin=factoryPluginAt(path,base_);
+    const bool available=!error && (plugin ? std::filesystem::exists(state) :
+        entry.directory ? std::filesystem::is_directory(state) : std::filesystem::is_regular_file(state));
     const auto kind=entry.directory ? std::string{} : assetKind(path);
     const bool canEdit=!recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid();
     const bool canAdd=canEdit && document_.channels.size()<32;
@@ -683,6 +820,14 @@ void AppShell::browserContextMenu() {
         if(g().menuItem(L("Browse folder"),{},false,available,Icon::FolderOpen))action=Action::Browse;
     } else if(isMidiFile(path)) {
         if(g().menuItem(L("Import MIDI"), {}, false, canAdd && available, Icon::Midi))beginMidiImport(path, std::nullopt);
+    } else if(plugin) {
+        if(plugin->effect) {
+            if(g().menuItem(L("Add to mixer"),{},false,available && canEdit,Icon::Mixer))action=Action::Add;
+        } else {
+            if(g().menuItem(L("Add instrument channel"),{},false,available && canAdd,Icon::Plus))action=Action::Add;
+            if(g().menuItem(L("Replace channel"),{},false,available && canEdit && channelIndex_<document_.channels.size()))
+                action=Action::Replace;
+        }
     } else if(!kind.empty()) {
         if(g().menuItem(L("Preview"),{},false,available,Icon::Headphones))action=Action::Preview;
         if(g().menuItem(L("Replace channel"),{},false,available && canEdit && channelIndex_<document_.channels.size()))
@@ -725,8 +870,12 @@ void AppShell::browserContextMenu() {
     try{
         switch(action){
         case Action::Preview:previewAsset(path);break;
-        case Action::Replace:useAsset(path,channelIndex_);break;
-        case Action::Add:useAsset(path,{},true);break;
+        case Action::Replace:
+            if(plugin)useBrowserPlugin(path,channelIndex_);else useAsset(path,channelIndex_);
+            break;
+        case Action::Add:
+            if(plugin)useBrowserPlugin(path);else useAsset(path,{},true);
+            break;
         case Action::Arrange:placeBrowserAsset(path);break;
         case Action::Browse:openBrowserDirectory(path);break;
         case Action::Parent:
@@ -862,8 +1011,18 @@ void AppShell::drawEditHistory(gui::Rect area) {
     const bool busy=recordingOwnsTimeline() || exportFuture_.valid();
     gui::Row tools(area.takeTop(24),4);
     const auto half=(area.w-tools.gap)*.5f;
-    if(g().button(L("Undo"),tools.next(half),gui::ButtonStyle::Normal,!busy && history_.canUndo()))restoreHistory(false);
-    if(g().button(L("Redo"),tools.next(half),gui::ButtonStyle::Normal,!busy && history_.canRedo()))restoreHistory(true);
+    const auto undo=tools.next(half),redo=tools.next(half);
+    if(guide_.open && guide_.wanted=="browser-history" && !guide_.observed && !busy){
+        if(guide_.armed && history_.canRedo()){
+            guideMark("browser-history",redo);
+            guide_.prompt="Click Redo or press Ctrl+Shift+Z now. Do not make another edit until this one is back.";
+        }else if(history_.canUndo()){
+            guideMark("browser-history",undo);
+            guide_.prompt="Click Undo or press Ctrl+Z once. Watch the last change disappear. Next you will put it back.";
+        }
+    }
+    if(g().button(L("Undo"),undo,gui::ButtonStyle::Normal,!busy && history_.canUndo()))restoreHistory(false);
+    if(g().button(L("Redo"),redo,gui::ButtonStyle::Normal,!busy && history_.canRedo()))restoreHistory(true);
     const auto list=area.cutTop(28);
     g().inset(list);
     const auto actions=history_.actions();
@@ -935,6 +1094,10 @@ void AppShell::browser(gui::Rect area) {
             if(mode==BrowserTab::History)historyFollowLatest_=true;
         }
         const bool active=browserTab_==mode;
+        if(!active && guide_.open){
+            if(mode==BrowserTab::Files)guideMark("browser-preview",cell);
+            if(mode==BrowserTab::History)guideMark("browser-history",cell);
+        }
         if(active || press.hovered)g().dl().roundFill(cell,2,active?t.selection:t.hover);
         if(active)g().dl().hline(cell.x+3,cell.right()-3,cell.bottom()-1,t.accent);
         g().label(cell,L(label),active?t.textBright:t.text,t.smallFont,gui::Align::Center);
@@ -949,76 +1112,133 @@ void AppShell::browser(gui::Rect area) {
         drawEditHistory(body);
         return;
     }
-    if(files){
-        gui::Row pathRow(body.takeTop(22),1);
-        if(g().iconButton("browser-folder",Icon::FolderOpen,pathRow.fromRight(22),false,L("Choose folder")))
-            requestFile(FileDialogKind::Folder,[this](const std::filesystem::path &dir){openBrowserDirectory(dir);});
-        if(g().iconButton("browser-refresh",Icon::Recovery,pathRow.fromRight(22),false,L("Refresh")))refreshBrowser();
-        if(g().iconButton("browser-up",Icon::Up,pathRow.fromRight(22),false,L("Up"),browserDirectory_.parent_path()!=browserDirectory_))
-            openBrowserDirectory(browserDirectory_.parent_path());
-        if(g().textField("browser-path",pathRow.rest(),browserPath_,{},true,true)){
-            try{openBrowserDirectory(pathFromUtf8(browserPath_));}
-            catch(const std::exception &error){status_=L(error.what());}
-        }
-        body=body.cutTop(26);
-    }
     gui::Row searchRow(body.takeTop(22),2);
     if(g().iconButton("browser-preview",Icon::Headphones,searchRow.fromRight(22),autoPreview_,L("Preview on click"))) {
         autoPreview_=!autoPreview_;
         if(!autoPreview_)stopAssetPreview();
     }
-    g().textField("browser-search",searchRow.rest(),browserSearch_,L("Search files and folders"));
+    if(g().textField("browser-search",searchRow.rest(),browserSearch_,L("Search files and folders"))){
+        browserScroll_[std::size_t(browserTab_)]=0;
+        if(files)browserResourceScroll_=0;
+    }
     body=body.cutTop(26);
-    const bool stackedButtons=area.w<260;
-    const auto help=L("Right-click for asset actions. Drag files into Channels or onto the piano roll.");
     const auto search=foldBrowserText(browserSearch_);
-    const auto &entries=files?browserEntries_:browserFavorites_;
     std::vector<const BrowserTag *> matchingTags;
     if(!search.empty())
         for(const auto &tag:browserTags_)
             if(foldBrowserText(tag.name).find(search)!=std::string::npos)matchingTags.push_back(&tag);
-    std::vector<const AssetEntry *> shown;
-    for(const auto &entry:entries)
-        if(search.empty() || foldBrowserText(pathToUtf8(files?entry.path.filename():entry.path)).find(search)!=std::string::npos ||
-           std::ranges::any_of(matchingTags,[&](const auto *tag){
-               return std::ranges::any_of(tag->assets,[&](const auto &asset){return sameBrowserPath(asset,entry.path);});
-           }))
-            shown.push_back(&entry);
-    if(!selectedAsset_.empty() && std::ranges::none_of(shown,[&](const auto *entry){return !entry->directory && sameBrowserPath(entry->path,selectedAsset_);}))selectedAsset_.clear();
-    const bool selectedMidi = isMidiFile(selectedAsset_);
+    const auto matches=[&](const AssetEntry &entry){
+        if (search.empty() || foldBrowserText(pathToUtf8(files?entry.path.filename():entry.path)).find(search)!=std::string::npos)
+            return true;
+        if (const auto *plugin=factoryPluginAt(entry.path,base_);plugin && foldBrowserText(plugin->name).find(search)!=std::string::npos)
+            return true;
+        return std::ranges::any_of(matchingTags,[&](const auto *tag){
+                return std::ranges::any_of(tag->assets,[&](const auto &asset){return sameBrowserPath(asset,entry.path);});
+            });
+    };
+    // Keep the library, the local folder and Favorites independent. A search
+    // can reach a file in any category without changing its expansion state.
+    struct ResourceRow {BrowserResourceGroup *group; const AssetEntry *file; int depth;};
+    std::vector<ResourceRow> library;
+    std::size_t resourceCount=0;
+    int guideRow=-1;
+    const bool guideSample=guide_.open && guide_.wanted=="browser-preview" && files && !guide_.observed;
+    const auto practice=guideSample?base_/examples::practiceWave:std::filesystem::path{};
+    const auto appendGroup = [&](auto &&self, BrowserResourceGroup &group, int depth, bool matchParent) -> void {
+        if (search.empty()) {
+            if (guideSample && !group.expanded && (group.folder=="resources/samples" ||
+                base_/pathFromUtf8(group.folder)==practice.parent_path())) guideRow=int(library.size());
+            library.push_back({&group,nullptr,depth});
+            if (!group.expanded) return;
+        }
+        const bool matchGroup=matchParent || search.empty() ||
+            foldBrowserText(L(group.title.c_str())).find(search)!=std::string::npos ||
+            foldBrowserText(group.folder).find(search)!=std::string::npos;
+        for(auto &child:group.children)self(self,child,depth+1,matchGroup);
+        for(const auto &entry:group.entries) {
+            if (!matchGroup && !matches(entry)) continue;
+            if (guideSample && entry.path==practice) guideRow=int(library.size());
+            library.push_back({&group,&entry,depth+1});
+        }
+    };
+    for (auto &group:browserResources_) {
+        resourceCount+=group.count;
+        if(files)appendGroup(appendGroup,group,0,false);
+    }
+    const auto headerButton=[&](const char *key,Rect r,Icon icon,const char *title,bool open,std::string count){
+        auto press=g().behavior(g().id(key),r);
+        auto &draw=g().dl();
+        if(press.hovered)draw.fill(r,t.hover);
+        else draw.gradient(r,t.panelLight,t.panel);
+        draw.hline(r.x,r.right(),r.bottom()-1,t.border);
+        g().icon(r.takeLeft(16).centered(14,14),open?Icon::ChevronDown:Icon::ChevronRight,t.text);
+        g().icon(r.cutLeft(17).takeLeft(16).centered(14,14),icon,t.accent);
+        const float countWidth=count.empty()?4.f:std::max(24.f,g().font().measure(count,t.smallFont)+9.f);
+        g().label(r.cutLeft(37).cutRight(countWidth),L(title),t.textBright,t.smallFont);
+        if(!count.empty())g().label(r.takeRight(countWidth).cutRight(5),count,t.textDim,t.smallFont,gui::Align::Right);
+        return press.clicked;
+    };
+    const auto resourcesButton=body.takeTop(25);
+    const bool needLibrary=guideSample && (!browserResourcesOpen_ || !search.empty());
+    if(needLibrary){
+        guideMark("browser-preview",resourcesButton);
+        guide_.prompt=search.empty()?"Click Built-in resources below the search box.":
+            "Click Built-in resources to clear the search and show all categories.";
+    }
+    if(headerButton("browser-resources",resourcesButton,Icon::FolderOpen,"Built-in resources",files && browserResourcesOpen_,
+                    std::to_string(files && !search.empty()?library.size():resourceCount))){
+        if(!files || needLibrary)showResourceLibrary();
+        else browserResourcesOpen_=!browserResourcesOpen_;
+    }
+    body=body.cutTop(26);
+    const bool showLibrary=files && browserResourcesOpen_;
+    const bool selectedResource=showLibrary && !selectedAsset_.empty() &&
+        std::ranges::any_of(library,[&](const auto &row){return row.file && sameBrowserPath(row.file->path,selectedAsset_);});
+    const bool sampleSelected=guideSample && !needLibrary && selectedResource && selectedAsset_==practice;
+    const auto &entries=files?browserEntries_:browserFavorites_;
+    if(!selectedAsset_.empty() && !selectedResource && ((files && !browserLocalOpen_) ||
+       std::ranges::none_of(entries,[&](const auto &entry){return !entry.directory && sameBrowserPath(entry.path,selectedAsset_) && matches(entry);}))){
+        if(assetPreview_ && sameBrowserPath(assetPreview_->file,selectedAsset_))stopAssetPreview();
+        selectedAsset_.clear();
+    }
+    const bool stackedButtons=area.w<260;
+    const bool selectedMidi=isMidiFile(selectedAsset_);
+    const auto *selectedPlugin=factoryPluginAt(selectedAsset_,base_);
     const bool showFileActions=!selectedAsset_.empty();
+    const auto help=L("Drag audio or MIDI to the playlist. Right-click a file for more actions.");
     const float helpHeight=g().wrappedHeight(body.w,help,t.smallFont);
     const float buttonHeight=showFileActions?(stackedButtons && !selectedMidi ? 74.f : 22.f):0.f;
-    const float footer=std::max(showFileActions?80.f:52.f,helpHeight+buttonHeight+12);
-    const Rect list = body.cutBottom(footer);
-    g().inset(list);
+    // A press must not move the row out from under a subsequent drag or double click.
+    const float footer=std::max(stackedButtons?80.f:58.f,helpHeight+12.f);
+    auto list=body.cutBottom(footer);
     const float rowH=22;
-    const Rect view = list.shrink(1);
-    const float contentHeight=float(shown.size())*rowH+4;
-    const auto origin=g().beginScroll("browser-files",view,contentHeight,browserScroll_[std::size_t(browserTab_)]);
     std::filesystem::path navigate,selectedFile,activateFile;
-    std::optional<AssetEntry> favorite;
-    std::optional<AssetEntry> context;
-    for (std::size_t i = 0; i < shown.size(); ++i) {
-        const auto &entry = *shown[i];
-        const Rect row{view.x,origin.y+2+float(i)*rowH,view.w-(contentHeight>view.h?10.f:0.f),rowH};
-        if (row.bottom() < view.y || row.y > view.bottom())
-            continue;
+    std::optional<AssetEntry> favorite,context;
+    const auto drawEntry=[&](const AssetEntry &entry,Rect row) {
         const auto path=pathToUtf8(entry.path);
         gui::Gui::Scope scope(g(),path);
-        const auto name=entry.path.has_filename()?pathToUtf8(entry.path.filename()):path;
+        const auto *plugin=factoryPluginAt(entry.path,base_);
+        const auto name=plugin?std::string(plugin->name):entry.path.has_filename()?pathToUtf8(entry.path.filename()):path;
         const auto press=g().behavior(g().id("entry"),row.cutRight(23));
         const bool selected=(!selectedAsset_.empty() && sameBrowserPath(selectedAsset_,entry.path)) ||
             (browserContext_ && sameBrowserPath(browserContext_->path,entry.path));
         if (selected) {g().dl().fill(row, t.selection);g().dl().fill({row.x, row.y, 2, row.h}, t.accent);}
         else if (press.hovered) g().dl().fill(row, t.hover);
         const bool sf2 = !entry.directory && assetKind(entry.path) == "sf2";
-        g().icon({row.x+6,row.y+4,14,14},entry.directory?Icon::Folder:sf2?Icon::SoundFont:Icon::AudioFile,entry.directory?t.accent:sf2?t.blue:t.green);
+        const auto icon=entry.directory?Icon::Folder:plugin?(plugin->effect?Icon::Mixer:Icon::Plugin):
+                        sf2?Icon::SoundFont:Icon::AudioFile;
+        g().icon({row.x+6,row.y+4,14,14},icon,entry.directory || plugin?t.accent:sf2?t.blue:t.green);
         g().label(row.cutLeft(25).cutRight(25),name,selected?t.textBright:t.text,t.smallFont);
         const bool starred=!files || std::ranges::any_of(browserFavorites_,[&](const auto &saved){return sameBrowserPath(saved.path,entry.path);});
         if(g().iconButton("favorite",starred?Icon::StarFilled:Icon::Star,row.takeRight(23),starred,
                           L(starred?"Remove from favorites":"Add to favorites"),true,t.yellow))favorite=entry;
-        if (press.hovered) g().hint(path);
+        if (press.hovered) {
+            if(plugin)g().hint(L(plugin->effect?
+                "Double-click to add this effect to the selected mixer track or drag it to a mixer strip.":
+                "Double-click to add this instrument or drag it to a channel to replace its sound."));
+            else g().hint(path);
+            if(g().font().measure(name,t.smallFont)>row.w-50)g().tooltip(name);
+        }
         if(press.rightClicked || (g().pressed(1) && !g().anyActive() && g().hoverable(row.takeRight(23))))
             context=entry;
         if (press.pressed && !entry.directory) {
@@ -1032,21 +1252,120 @@ void AppShell::browser(gui::Rect area) {
         if (!entry.directory && press.held && !g().dragging()) {
             const auto at = g().pressPosition();
             if (std::abs(g().mouse().x - at.x) + std::abs(g().mouse().y - at.y) > 6)
-                g().startDrag(isMidiFile(entry.path) ? "midi-file" : "asset",path,name);
+                g().startDrag(plugin ? (plugin->effect ? "factory-effect" : "factory-instrument") :
+                              isMidiFile(entry.path) ? "midi-file" : "asset",path,name);
+        }
+    };
+    if(showLibrary){
+        gui::Gui::Scope scope(g(),"factory-resource-list");
+        // Both section titles stay available even when a long list scrolls.
+        const float content=std::max(1.f,float(library.size()))*rowH+4;
+        const float room=std::max(0.f,list.h-(browserLocalOpen_?53.f:27.f));
+        // Keep four local rows in reach on short screens, with room to scroll both lists.
+        const float localReserve=std::min(room*2.f/3.f,4*rowH+6.f);
+        const float height=browserLocalOpen_?std::min({content+2,std::ceil(room*.57f),room-localReserve}):room;
+        const Rect box=list.takeTop(height), view=box.shrink(1);
+        list=list.cutTop(height);
+        g().inset(box);
+        if(!view.empty()){
+            if(guideRow>=0 && !sampleSelected && !needLibrary){
+                const auto top=2+guideRow*rowH;
+                if(top<browserResourceScroll_ || top+rowH>browserResourceScroll_+view.h)
+                    browserResourceScroll_=std::max(0.f,top-(view.h-rowH)*.5f);
+            }
+            const auto origin=g().beginScroll("resources",view,content,browserResourceScroll_);
+            for(std::size_t i=0;i<library.size();++i){
+                const Rect row{view.x,origin.y+2+float(i)*rowH,view.w-(content>view.h?10.f:0.f),rowH};
+                if(!row.overlaps(view))continue;
+                auto [group,file,depth]=library[i];
+                const auto item=row.cutLeft(search.empty()?std::min(10.f*depth, row.w*.25f):0.f);
+                if(!sampleSelected && !needLibrary && int(i)==guideRow){
+                    if(file){
+                        guideMark("browser-preview",item.cutRight(23));
+                        guide_.prompt="Left-click the highlighted audio file once. With headphones enabled it plays immediately. Double-click would load the sound.";
+                    }else{
+                        guide_.wanted=depth==0?"browser-samples":"browser-melodic";
+                        guideMark(guide_.wanted,item);
+                    }
+                }
+                if(file){
+                    drawEntry(*file,item);
+                    continue;
+                }
+                const auto press=g().behavior(g().id(group->folder),item,group->count!=0);
+                if(press.hovered)g().dl().fill(row,t.hover);
+                g().icon(item.takeLeft(16).centered(13,13),group->expanded?Icon::ChevronDown:Icon::ChevronRight,t.textDim);
+                const auto icon=depth ? (group->expanded?Icon::FolderOpen:Icon::Folder) :
+                    group->folder=="resources/preset-plugins"?Icon::Plugin:
+                    group->folder=="resources/soundfonts"?Icon::SoundFont:Icon::Wave;
+                g().icon(item.cutLeft(16).takeLeft(16).centered(14,14),icon,depth?t.accent:
+                         icon==Icon::SoundFont?t.blue:icon==Icon::Wave?t.green:t.accent);
+                const auto title=L(group->title.c_str());
+                const auto count=std::to_string(group->count);
+                const float countWidth=std::max(22.f,g().font().measure(count,t.smallFont)+9.f);
+                const auto textArea=item.cutLeft(36).cutRight(countWidth);
+                g().label(textArea,title,!group->count?t.textDim:group->expanded?t.textBright:t.text,t.smallFont);
+                if(press.hovered && g().font().measure(title,t.smallFont)>textArea.w)g().tooltip(title);
+                g().label(item.takeRight(countWidth).cutRight(5),count,t.textDim,t.smallFont,gui::Align::Right);
+                if(press.clicked){
+                    group->expanded=!group->expanded;
+                    if(group->expanded){
+                        const float top=2+float(i)*rowH;
+                        const float bottom=top+(1+float(group->entries.size()+group->children.size()))*rowH;
+                        browserResourceScroll_=std::min(top,std::max(browserResourceScroll_,bottom-view.h));
+                    }
+                    g().requestRedraw();
+                }
+            }
+            if(library.empty())g().label(view,L(resourceCount?"No matches":"No built-in resources found"),t.textDim,t.smallFont,gui::Align::Center);
+            g().endScroll();
         }
     }
-    g().endScroll();
+    if(files) {
+        if(headerButton("browser-local",list.takeTop(25),Icon::Folder,"Local files",browserLocalOpen_,{}))
+            browserLocalOpen_=!browserLocalOpen_;
+        list=list.cutTop(27);
+    }
+    if(files && browserLocalOpen_) {
+        gui::Row pathRow(list.takeTop(22),1);
+        if(g().iconButton("browser-folder",Icon::FolderOpen,pathRow.fromRight(22),false,L("Choose folder")))
+            requestFile(FileDialogKind::Folder,[this](const std::filesystem::path &dir){openBrowserDirectory(dir);});
+        if(g().iconButton("browser-refresh",Icon::Recovery,pathRow.fromRight(22),false,L("Refresh"))){
+            refreshBrowser();
+            refreshResourceLibrary();
+        }
+        if(g().iconButton("browser-up",Icon::Up,pathRow.fromRight(22),false,L("Up"),browserDirectory_.parent_path()!=browserDirectory_))
+            openBrowserDirectory(browserDirectory_.parent_path());
+        if(g().textField("browser-path",pathRow.rest(),browserPath_,{},true,true)){
+            try{openBrowserDirectory(pathFromUtf8(browserPath_));}
+            catch(const std::exception &error){status_=error.what();}
+        }
+        list=list.cutTop(26);
+    }
+    if((!files || browserLocalOpen_) && list.h>2){
+        std::vector<const AssetEntry *> shown;
+        for(const auto &entry:entries)if(matches(entry))shown.push_back(&entry);
+        g().inset(list);
+        const Rect view=list.shrink(1);
+        const float contentHeight=float(shown.size())*rowH+4;
+        const auto origin=g().beginScroll("browser-files",view,contentHeight,browserScroll_[std::size_t(browserTab_)]);
+        for(std::size_t i=0;i<shown.size();++i){
+            const Rect row{view.x,origin.y+2+float(i)*rowH,view.w-(contentHeight>view.h?10.f:0.f),rowH};
+            if(row.overlaps(view))drawEntry(*shown[i],row);
+        }
+        g().endScroll();
+        if(shown.empty()) {
+            if(files && !browserError_.empty()){
+                g().textWrapped(list.shrink(8),std::string(L("Folder unavailable."))+"\n"+L("Choose another folder or go up."),t.red,t.smallFont);
+                if(g().hoverable(list))g().tooltip(browserError_);
+            }else g().label(list,L(!entries.empty()?"No matches":files?"Empty folder":"No favorites yet"),
+                           t.textDim,t.smallFont,gui::Align::Center);
+        }
+    }
     if(context && !g().dragging()){
         selectedAsset_=context->directory ? std::filesystem::path{} : context->path;
         browserContext_=std::move(context);
         g().openPopup("browser-context");
-    }
-    if (shown.empty()) {
-        if(files && !browserError_.empty()) {
-            g().textWrapped(list.shrink(8),std::string(L("Folder unavailable."))+"\n"+L("Choose another folder or go up."),t.red,t.smallFont);
-            if(g().hoverable(list))g().tooltip(browserError_);
-        }else g().label(list,L(!entries.empty()?"No matches":files?"Empty folder":"No favorites yet"),
-                       t.textDim,t.smallFont,gui::Align::Center);
     }
     if(!navigate.empty())openBrowserDirectory(navigate);
     if(favorite){
@@ -1056,26 +1375,61 @@ void AppShell::browser(gui::Rect area) {
     }
     if(!selectedFile.empty() && autoPreview_ && assetKind(selectedFile)=="sampler")previewAsset(selectedFile);
     if(!activateFile.empty()) {
-        if(isMidiFile(activateFile))beginMidiImport(activateFile, std::nullopt);
+        if(factoryPluginAt(activateFile,base_))useBrowserPlugin(activateFile);
+        else if(isMidiFile(activateFile))beginMidiImport(activateFile, std::nullopt);
         else useAsset(activateFile,channelIndex_<document_.channels.size()?std::optional(channelIndex_):std::nullopt);
     }
-    gui::Column foot({list.x, list.bottom() + 6, list.w, footer - 6}, 4);
+    gui::Column foot(body.takeBottom(footer).cutTop(6),4);
     if(showFileActions && selectedMidi) {
         if(g().button(L("Import MIDI"), foot.next(22)))beginMidiImport(selectedAsset_, std::nullopt);
+    } else if(showFileActions && selectedPlugin){
+        const bool available=!recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid();
+        if(selectedPlugin->effect) {
+            const auto bus=std::size_t(mixerSelection_);
+            if(bus<document_.mixer.size()) {
+                char name[64];
+                if(bus)std::snprintf(name,sizeof(name),L("Insert %d"),int(bus));
+                else std::snprintf(name,sizeof(name),"%s",L("Master"));
+                g().label(foot.next(22),name,t.textBright,t.smallFont,gui::Align::Center);
+                if(g().button(L("Add to mixer"),foot.next(22),gui::ButtonStyle::Normal,available && document_.mixer[bus].effects.size()<8))
+                    useBrowserPlugin(selectedAsset_,{},bus);
+            }
+        } else {
+            if(g().button(L("Add channel"),foot.next(22),gui::ButtonStyle::Normal,available && document_.channels.size()<32))
+                useBrowserPlugin(selectedAsset_);
+            if(g().button(L("Replace channel"),foot.next(22),gui::ButtonStyle::Normal,available && channelIndex_<document_.channels.size()))
+                useBrowserPlugin(selectedAsset_,channelIndex_);
+        }
     } else if(showFileActions && !selectedAsset_.empty()){
         gui::Row buttons(foot.next(stackedButtons?74.f:22.f), 4);
         const float w = (buttons.area.w - 8) / 3;
         gui::Column vertical(buttons.area,4);
         const bool previewing=assetPreview_ && sameBrowserPath(assetPreview_->file,selectedAsset_);
-        if (g().button(previewing?L("Stop"):L("Preview"),stackedButtons?vertical.next(22):buttons.next(w))) {
-            if(previewing)stopAssetPreview();
+        const auto previewBox=stackedButtons?vertical.next(22):buttons.next(w);
+        if(sampleSelected) {
+            guideMark("browser-preview",previewBox);
+            guide_.prompt=previewing?"Listen for a few seconds, then click Stop below the file list.":
+                "Click Preview below the file list to hear the selected sample without adding a channel.";
+        }
+        if (g().button(previewing?L("Stop"):L("Preview"),previewBox)) {
+            if(previewing){
+                stopAssetPreview();
+                if(sampleSelected)guide_.observed=true;
+            }
             else previewAsset(selectedAsset_);
         }
-        if (g().button(L("Replace channel"),stackedButtons?vertical.next(22):buttons.next(w),gui::ButtonStyle::Normal,
-                       channelIndex_<document_.channels.size()))useAsset(selectedAsset_,channelIndex_);
-        if (g().button(L("Add channel"),stackedButtons?vertical.next(22):buttons.next(w)))useAsset(selectedAsset_,{});
+        const auto action=stackedButtons?vertical.next(22):buttons.next(w);
+        if(selectedResource && assetKind(selectedAsset_)=="sampler"){
+            if(g().button(L("Place audio at cursor"),action,gui::ButtonStyle::Normal,
+                          !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid())){
+                try{placeBrowserAsset(selectedAsset_);}
+                catch(const std::exception &e){status_=L(e.what());}
+            }
+        }else if(g().button(L("Replace channel"),action,gui::ButtonStyle::Normal,
+                            channelIndex_<document_.channels.size()))useAsset(selectedAsset_,channelIndex_);
+        if (g().button(L("Add channel"),stackedButtons?vertical.next(22):buttons.next(w)))useAsset(selectedAsset_,{},true);
     }
-    g().textWrapped(foot.rest(),help,t.textDim,t.smallFont);
+    if(footer>=helpHeight+buttonHeight+12.f)g().textWrapped(foot.rest(),help,t.textDim,t.smallFont);
     browserContextMenu();
 }
 } // namespace cw

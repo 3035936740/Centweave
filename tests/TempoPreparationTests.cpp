@@ -403,7 +403,7 @@ int main(int argc,char **argv){try{
  // Exercise the same compiler/dispatcher bridge used by AudioEngine::prepare.
  auto bridge=std::make_unique<SamplerInstrument>(file,48000,settings,false,SampleLoadMode::Automatic,&doc);RenderPlan plan;
  for(unsigned i=0;i<keys.size();++i){const auto &k=keys[i];PlaybackEvent e{};e.frame=k.at;e.id=k.id;e.hz=k.hz;e.velocity=.7;e.on=true;e.elapsedSeconds=double(k.at-k.origin)/48000;e.sampleOffsetSeconds=k.offset;e.playback={k.scope,0,k.origin,0,true};plan.events.push_back(e);}
- auto ignored=plan.events[0];ignored.id=99;ignored.channel=1;plan.events.insert(plan.events.begin(),ignored);prepareSamplerTempoPlayback(*bridge,plan,0,48000);
+ auto ignored=plan.events[0];ignored.id=99;ignored.channel=1;auto &events=plan.events.edit();events.insert(events.begin(),ignored);prepareSamplerTempoPlayback(*bridge,plan,0,48000);
  for(const auto &event:plan.events)if(event.channel==0)check(restorePlaybackNote(*bridge,event,event.frame,48000,0),"Prepared dispatch failed");check(bridge->preparedTempoStarts()==8 && bridge->tempoPreparationMisses()==0,"Compiler bridge keys differ from dispatcher keys");
  Document song=doc;song.channels[0].kind="sampler";song.channels[0].asset=pathToUtf8(file);song.channels[0].sampler=settings;song.patterns[0].notes.clear();
  for(unsigned i=0;i<8;++i){Note n;n.id="prepared-"+std::to_string(i);n.pitch.value=keys[i].hz;n.start=Beat(0);n.duration=Beat(2);song.patterns[0].notes.push_back(n);}

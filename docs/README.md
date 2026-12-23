@@ -14,6 +14,7 @@
 
 ## 版本日志 · Release notes
 
+- [1.0.0g](releases/1.0.0g.md) — 分板块教程、内置资源、RasterTone、SF3 与示例曲。
 - [1.0.0f](releases/1.0.0f.md) — 钢琴卷帘播放定位、轨道静音恢复、实时编辑和默认 1/16 网格。
 - [1.0.0e](releases/1.0.0e.md) — 自适应纯律、音差补偿、全白键音级序号。
 - [所有版本与下载 · All releases](https://github.com/3035936740/Centweave/releases)

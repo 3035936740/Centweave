@@ -44,6 +44,7 @@ void AppShell::pianoToolsMenu(gui::Rect rect){
     g().menuSeparator();
     if(g().menuItem(L("Quick quantize"),"Ctrl+Q",false,true,Icon::Quantize))quickQuantizePending_=1;
     if(g().menuItem(L("Quick quantize starts"),"Shift+Q"))quickQuantizePending_=2;
+    if(guide_.open && guide_.rollCue==RollCue::More)guideRollCue(RollCue::Quantizer,{});
     if(g().menuItem(L("Quantizer"),"Alt+Q"))openQuantize();
     g().menuSeparator();
     for(std::size_t i=2;i<std::size(tools);++i){

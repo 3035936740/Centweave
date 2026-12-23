@@ -97,7 +97,7 @@ inline void applyMidiPhysicalReleaseSchedule(RenderPlan &plan,const Document &do
     const auto chases=midiPhysicalChases(document,cancel);
     std::unordered_map<std::uint64_t,std::pair<std::uint64_t,bool>> onsets;
     for(const auto &event:plan.events)if(event.on && !event.pitch && !event.expression)onsets.emplace(event.id,std::pair{event.frame,event.elapsedSeconds>0});
-    for(auto &event:plan.events){
+    for(auto &event:plan.events.edit()){
         if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");
         if(const auto chase=chases.find(event.id);chase!=chases.end()){
             if(!chase->second.active){changed=true;continue;}
@@ -119,7 +119,7 @@ inline void applyMidiPhysicalReleaseSchedule(RenderPlan &plan,const Document &do
         return plan.events[a].frame<plan.events[b].frame;
     });
     std::vector<PlaybackEvent> events;events.reserve(plan.events.size());
-    for(const auto index:order){indices[index]=events.size();events.push_back(std::move(plan.events[index]));}
+    for(const auto index:order){indices[index]=events.size();events.push_back(std::move(plan.events.edit()[index]));}
     plan.events=std::move(events);
     std::erase_if(plan.pluginDispatch,[&](const auto &ref){return !ref.midi && !ref.sysEx && indices.at(ref.index)==SIZE_MAX;});
     for(auto &ref:plan.pluginDispatch)if(!ref.midi && !ref.sysEx){ref.index=indices.at(ref.index);ref.frame=plan.events[ref.index].frame;}

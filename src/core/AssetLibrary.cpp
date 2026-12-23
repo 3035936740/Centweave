@@ -13,14 +13,14 @@ std::string assetKind(const std::filesystem::path &path) {
                    [](unsigned char c) { return char(std::tolower(c)); });
     if (ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".m4a" || ext == ".wv" || ext == ".aif" || ext == ".aiff")
         return "sampler";
-    if (ext == ".sf2")
+    if (ext == ".sf2" || ext == ".sf3") // Both use the same SoundFont channel and preset model.
         return "sf2";
     return {};
 }
 bool isMidiFile(const std::filesystem::path &path) {
     auto extension = pathToUtf8(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) {return char(std::tolower(c));});
-    return extension == ".mid" || extension == ".midi";
+    return extension == ".mid" || extension == ".midi" || extension == ".midi2";
 }
 std::string instrumentAssetName(const std::filesystem::path &file) {
     if (file.filename() == pathFromUtf8(Channel::defaultPianoAsset).filename()) return Channel::defaultPianoName;
@@ -91,7 +91,7 @@ std::size_t setAsset(Document &next, const std::filesystem::path &file,
                      std::optional<std::size_t> replace) {
     auto kind = assetKind(file);
     if (kind.empty() || !std::filesystem::is_regular_file(file))
-        throw std::invalid_argument("Select an existing audio or SF2 file");
+        throw std::invalid_argument("Select an existing audio or SF2/SF3 file");
     std::size_t index = replace ? *replace : next.channels.size();
     if (replace && index >= next.channels.size())
         throw std::invalid_argument("Instrument channel no longer exists");
@@ -141,7 +141,7 @@ std::size_t assignAsset(Document &document, const std::filesystem::path &file,
 }
 std::size_t appendAssets(Document &document, std::span<const std::filesystem::path> files) {
     if (files.empty())
-        throw std::invalid_argument("Select an existing audio or SF2 file");
+        throw std::invalid_argument("Select an existing audio or SF2/SF3 file");
     auto next = document;
     for (const auto &file : files)
         setAsset(next, file, std::nullopt);

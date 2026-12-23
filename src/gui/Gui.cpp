@@ -8,7 +8,7 @@ namespace cw::gui {
 namespace {
 constexpr Id noLayer = ~Id(0);
 constexpr float titleHeight = windowTitle::height, popupPadding = menuPadding, popupMaxHeight = 440;
-constexpr int zModal = 1000000, zPopup = 2000000, zOverlay = 3000000;
+constexpr int zModal = 1000000, zPopup = 2000000, zOverlay = 3000000, zTool = zModal - 1;
 struct BubbleMotion {float x, size, speed, phase;};
 
 void drawRisingBubbles(DrawList &d, Rect area, const SkinTexture &texture, std::span<const BubbleMotion> bubbles,
@@ -333,7 +333,7 @@ void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool
     const auto &t = theme_;
     const bool front = [&] {
         int best = -1;Id bestId = 0;
-        for(auto &other : layers_)if(other->kind == Layer::Window && other->visibleLastFrame && other->z > best) {best = other->z;bestId = other->id;}
+        for(auto &other : layers_)if(other->kind == Layer::Window && other->visibleLastFrame && other->z != zTool && other->z > best) {best = other->z;bestId = other->id;}
         return bestId == l.id || l.kind == Layer::Modal;
     }();
     const auto pane = rect.shrink(1);
@@ -415,6 +415,7 @@ bool Gui::beginWindow(std::string_view key, std::string_view title, Rect &rect, 
     l.frame = frame_;
     const bool hovered = hoveredLayer_ == wid;
     if(hovered && (pressed(0) || pressed(1)))l.z = ++zCounter_;
+    if(flags & WindowFloatingTool)l.z = zTool;
     // Keep the title bar reachable when the workspace shrinks.
     rect.w = std::min(rect.w, std::max(160.f, width_));
     rect.h = std::min(rect.h, std::max(80.f, height_));
@@ -504,7 +505,7 @@ void Gui::bringToFront(std::string_view key) {
 bool Gui::isWindowFront(std::string_view key) const {
     const Id wid = mixId(idStack_.front(), key.data(), key.size());
     int best = -1;Id bestId = 0;
-    for(auto &l : layers_)if(l->kind == Layer::Window && (l->frame == frame_ || l->visibleLastFrame) && l->z > best) {best = l->z;bestId = l->id;}
+    for(auto &l : layers_)if(l->kind == Layer::Window && (l->frame == frame_ || l->visibleLastFrame) && l->z != zTool && l->z > best) {best = l->z;bestId = l->id;}
     return bestId == wid;
 }
 

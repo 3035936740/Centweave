@@ -1,11 +1,12 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 
-#include "PresetLibrary.h"
+#include "instruments/rastertone/Preset.h"
 #include <cstdint>
 #include <limits>
 #include <array>
 
-namespace lovely
+namespace cw::rastertone
 {
 class SynthEngine
 {
@@ -41,7 +42,7 @@ private:
         std::uint64_t owner=0;
         float velocity = 1.0f, noteVolume = 1.0f, notePan = 0.0f, env = 0.0f, releaseStart = 1.0f;
         // phase is a sample counter modulo the currently latched period,
-        // matching Pyxel/Doxel 1.3.2's Oscillator::Output.
+        // matching the oscillator output phase.
         double phase = 0.0, phaserPhase = 0.0, age = 0.0;
         float latchedHz = 0.0f;
         double volumeTableAge = 0.0;
@@ -51,7 +52,7 @@ private:
         uint32_t noise = 0x8000u;
         int noiseOutput = 0;
         float noiseSample = 0.0f;
-        // State used by Doxel's high-register noise paths.  The normal noise
+        // State used by high-register noise paths.  The normal noise
         // switches from eight compensated one-pole filters to a biquad, while
         // short noise accumulates a fractional number of LFSR clocks.
         float noiseHighpassState = 0.0f;
@@ -74,8 +75,8 @@ private:
 
     std::array<Voice, 64> voices {};
     std::array<Sequence, 12> sequences {};
-    // libdoxelcore's AUDIO_SAMPLE_RATE is fixed at 22050. Keep synthesis at
-    // that rate and sample/hold it into the DAW's rate to preserve LC2 grit.
+    // The default synthesis rate is fixed at 22050. Keep synthesis at
+    // that rate and sample/hold it into the DAW's rate to preserve native grit.
     double sampleRate = 22050.0;
     double outputSampleRate = 44100.0;
     double renderAccumulator = 1.0;
@@ -103,4 +104,4 @@ private:
     float oscillator(Voice&, float normalizedPhase, const Preset&) noexcept;
     static float noteFrequency(float note, int equalDivisions, float centsOffset, float referenceHz) noexcept;
 };
-} // namespace lovely
+} // namespace cw::rastertone

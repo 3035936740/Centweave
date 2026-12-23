@@ -5,6 +5,7 @@
 #include "core/Paths.h"
 #include <sndfile.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <numbers>
@@ -27,6 +28,41 @@ int main(int argc,char **argv){try{
     const auto written=sf_writef_float(wave,source.data(),48000);const auto closed=sf_close(wave);check(written==48000 && !closed,"Test sample write failed");
     const MidiControlAddress a{17,2},b{18,2},other{17,11},live{0,2};
     SamplerSettings settings;settings.loop=true;settings.attack=settings.decay=settings.release=0;settings.sustain=1;
+    for(auto mode:{SampleLoadMode::Memory,SampleLoadMode::Streaming}){
+        auto prior=std::make_unique<SamplerInstrument>(file,48000,settings,false,mode);
+        auto edit=settings;
+        edit.processing.normalize=true;
+        check(!prior->withStoppedSettings(edit),"Sampler retained PCM after processing changed");
+        edit=settings;edit.startSeconds=.25;
+        if(mode==SampleLoadMode::Streaming){
+            check(!prior->withStoppedSettings(edit),"Streaming sampler retained old region pins");
+            edit.startSeconds=0;
+        }
+        edit.reverse=true;edit.fineCents=75;edit.attack=.002;
+        auto next=prior->withStoppedSettings(edit);
+        check(next && next->usesStreaming()==prior->usesStreaming(),"Stopped sampler could not reuse its source");
+        prior.reset();
+        SamplerInstrument fresh(file,48000,edit);
+        check(next->noteOn(1,440,1) && fresh.noteOn(1,440,1),"Retuned sample did not play");
+        equal(audio(*next),audio(fresh));
+    }
+    {
+        SamplerInstrument prior(file,48000,settings);
+        auto adjusted=settings;
+        adjusted.playbackRate=.9;
+        auto next=std::make_unique<SamplerInstrument>(file,48000,adjusted,false);
+        adjusted.processing.invertPolarity=true;
+        auto inverted=std::make_unique<SamplerInstrument>(file,48000,adjusted,false);
+        check(next->noteOn(1,440,1) && inverted->noteOn(1,440,1),"Successive live sampler updates failed");
+        auto samples=audio(*next);
+        check(energy(samples)>.01,"Silent PCM reuse fixture");
+        for(auto &value:samples)value=-value;
+        equal(samples,audio(*inverted));
+        const auto stamp=std::filesystem::last_write_time(file);
+        std::filesystem::last_write_time(file,stamp+std::chrono::seconds(2));
+        check(!prior.withStoppedSettings(settings),"Sampler retained stale PCM after source changed");
+        std::filesystem::last_write_time(file,stamp);
+    }
     {
         SamplerInstrument sourceWithMaster(file,48000,settings,true),reference(file,48000,settings,true);
         check(sourceWithMaster.beginMidiControls(a) && sourceWithMaster.setPlaybackMasterExpression(a,96./127,false) &&

@@ -32,7 +32,12 @@ Sf2ClipHistory compileSf2ClipHistory(const Document &d,const std::string &clipId
     for(const auto &e:pattern.masterExpression)if(routed(e))controlled.insert(e.midiChannel);
     std::unordered_map<std::uint64_t,const Note *> ids;std::unordered_set<std::uint64_t> prefixIds;std::uint64_t work=0;const MidiProgramTimeline programs(d,pattern,clip);const MasterPitchTimeline masters(pattern,clip);
     std::vector<double> noteBeats,midiBeats;
-    auto addNote=[&](PlaybackEvent e,double beat){p.events.push_back(e);noteBeats.push_back(beat);};
+    const auto pitchBudget=playbackPitchBudget(rate);
+    auto addNote=[&](PlaybackEvent e,double beat){
+        if(p.events.size()>=pitchBudget)throw std::runtime_error("SF2 history event limit exceeded");
+        p.events.push_back(e);
+        noteBeats.push_back(beat);
+    };
     auto addMidi=[&](RenderPlan::MidiEvent e,double beat){p.midiEvents.push_back(e);midiBeats.push_back(beat);};
     const auto *referenceCurve = referenceAutomation(d);
     for(const auto &n:pattern.notes)if(routed(n) && n.velocity>0){
@@ -48,9 +53,9 @@ Sf2ClipHistory compileSf2ClipHistory(const Document &d,const std::string &clipId
             0, work, cancel, masters.at(channelId, n.midiChannel), noteReferenceCurve);
         PlaybackEvent on{result.toReplay(start),id,0,n.velocity,true,channel};on.pan=n.pan;on.midi={controlled.contains(n.midiChannel)?scope:UINT64_MAX,n.midiChannel};on.midiProgram=programs.at(channelId,n);on.playback={scope,0,start,n.start.value(),true};history.assign(on,rate,result.frameBias);addNote(on,n.start.value());
         if(naturalEnd<=result.audibleStart){auto off=on;off.frame=result.toReplay(naturalEnd);off.on=false;history.assign(off,rate,result.frameBias);addNote(off,std::min(n.start.value()+n.duration.value(),offset+window));}
-        appendNoteExpressions(p.events,n.pressureCurve,1,0,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true);
-        appendNoteExpressions(p.events,n.brightnessCurve,2,64./127,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true);
-        appendNoteExpressions(p.events,n.volumeCurve,3,1.,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true);
+        appendNoteExpressions(p.events.edit(),n.pressureCurve,1,0,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true,1.,pitchBudget);
+        appendNoteExpressions(p.events.edit(),n.brightnessCurve,2,64./127,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true,1.,pitchBudget);
+        appendNoteExpressions(p.events.edit(),n.volumeCurve,3,1.,on,result.toReplay(end),p.tempo,rate,noteOrigin,0,cancel,result.frameBias,true,1.,pitchBudget);
         noteBeats.resize(p.events.size(),0); // Expression actions have end-of-sample priority.
         for(const auto &point:history.points)if(point.frame>start && point.frame<=result.audibleStart && point.frame<naturalEnd){auto event=on;event.frame=result.toReplay(point.frame);event.on=false;event.pitch=true;history.assign(event,rate,result.frameBias);addNote(event,0);}
     }
@@ -87,7 +92,8 @@ Sf2ClipHistory compileSf2ClipHistory(const Document &d,const std::string &clipId
         }
         addMidi({result.toReplay(result.audibleEnd),channel,{scope,midiChannel},2},offset+window);
     }
-    if(p.events.size()>1000000 || p.midiEvents.size()>1000000)throw std::runtime_error("SF2 history event limit exceeded");
+    if(tooManyNonPitchEvents(p.events) || p.midiEvents.size()>1000000)
+        throw std::runtime_error("SF2 history event limit exceeded");
     auto noteOrder=[](const auto &e){return e.expression?3:e.pitch?2:e.on?1:0;};
     auto reorder=[&](auto &events,auto &beats,auto compare){
         std::vector<std::size_t> indices(events.size());std::iota(indices.begin(),indices.end(),0);
@@ -95,7 +101,7 @@ Sf2ClipHistory compileSf2ClipHistory(const Document &d,const std::string &clipId
         std::remove_reference_t<decltype(events)> sorted;sorted.reserve(events.size());std::vector<double> times;times.reserve(events.size());
         for(auto i:indices){cancel.check();sorted.push_back(std::move(events[i]));times.push_back(beats[i]);}events=std::move(sorted);beats=std::move(times);
     };
-    reorder(p.events,noteBeats,[&](const auto &a,const auto &b){return a.frame<b.frame || (a.frame==b.frame && noteOrder(a)<noteOrder(b));});
+    reorder(p.events.edit(),noteBeats,[&](const auto &a,const auto &b){return a.frame<b.frame || (a.frame==b.frame && noteOrder(a)<noteOrder(b));});
     auto midiOrder=[](unsigned kind){return kind==2?0:kind==1?1:2;};
     reorder(p.midiEvents,midiBeats,[&](const auto &a,const auto &b){return a.frame<b.frame || (a.frame==b.frame && midiOrder(a.kind)<midiOrder(b.kind));});
     const auto cut=result.toReplay(result.audibleStart);

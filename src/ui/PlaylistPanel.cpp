@@ -12,7 +12,10 @@
 #include "instruments/BuiltinFactory.h"
 #include "instruments/sampler/SampleAsset.h"
 #include "platform/FileDialogs.h"
+#include "project/BundledAssets.h"
 #include "ui/AppShell.h"
+#include "ui/TimelineRuler.h"
+#include "ui/ExampleProjects.h"
 #include "ui/AutomationCurveDrawing.h"
 #include "ui/EditorAbout.h"
 #include "ui/DragEdgeScroll.h"
@@ -282,6 +285,7 @@ void AppShell::importAudioClips(std::span<const std::filesystem::path> paths,dou
         Channel channel;
         channel.id=newId();channel.name=uniqueInstrumentName(next.channels, pathToUtf8(path.stem()));channel.kind="sampler";
         channel.asset=pathToUtf8(std::filesystem::absolute(path));
+        makeBundledAssetRelative(channel.asset,base_);
         channel.mixer=std::min(int(row+1),int(next.mixer.size()-1));
         next.channels.push_back(std::move(channel));
         appendSamplePart(next, row, at, sample, sourceOffsetSeconds, recordedTake);
@@ -353,6 +357,8 @@ void AppShell::finishPlaylistRangeDrag(){
     else {
         nextRecordingLoopRange_.reset();
         commitPlaylistLoopRange(rangeDraft_);
+        if(guide_.open && guide_.wanted=="list-bgm")
+            guide_.observed=rangeDraft_.start==Beat{examples::testamentLoopStart} && rangeDraft_.end==Beat{examples::testamentLoopEnd};
         playbackAnchor_=rangeDraft_.start.value();
         if(!playing_) {
             seekBeat_=*playbackAnchor_;
@@ -395,6 +401,16 @@ void AppShell::recordingLoopRangeControls(Form &form){
 void AppShell::finishPlaylistClipDrag() {
     if (!clipDragging_)
         return;
+    if(guide_.open && !clipResizing_ && !playlistPainting_ &&
+       (guide_.wanted=="list-place" || guide_.wanted=="list-move")){
+        const auto now=std::ranges::find(document_.clips,clipSelection_,&Clip::id);
+        const auto old=std::ranges::find(clipBefore_.clips,clipSelection_,&Clip::id);
+        if(now!=document_.clips.end() && !now->audioSource){
+            if(guide_.wanted=="list-place" && old==clipBefore_.clips.end())guide_.observed=true;
+            if(guide_.wanted=="list-move" && old!=clipBefore_.clips.end() &&
+               (old->row!=now->row || old->start!=now->start))guide_.observed=true;
+        }
+    }
     clipDragging_ = false;
     clipResizing_ = false;
     playlistPainting_ = false;
@@ -453,7 +469,7 @@ void AppShell::removeArrangementRows(std::span<const int> rows) {
         automationIds.emplace_back();
     for (const auto &id : automationIds) eraseAutomationClipContent(next, id);
     for (const int row : rows) eraseArrangementTrack(next, row);
-    if (next.arrangementSoloRow && picked(*next.arrangementSoloRow)) next.arrangementSoloRow.reset();
+    std::erase_if(next.arrangementSoloRows,picked);
     const auto remap = [rows](int source) {
         return source - int(std::ranges::lower_bound(rows, source) - rows.begin());
     };
@@ -510,7 +526,10 @@ void AppShell::playlist() {
         !clipDragging_ && !playlistSelecting_ && !playlistSliceStart_ && !rangeDragging_ && !automationKeyboardFocus_;
     for (const auto &tool : tools) {
         gui::Gui::Scope scope(g(), std::uint64_t(tool.tool));
-        if (g().iconButton("tool", tool.icon, bar.next(24), playlistTool_ == tool.tool, L(tool.hint)) ||
+        const auto toolBox=bar.next(24);
+        if(tool.tool==RollTool::Draw)guideMark("list-pencil",toolBox);
+        if(tool.tool==RollTool::Slice)guideMark("list-scissors",toolBox);
+        if (g().iconButton("tool", tool.icon, toolBox, playlistTool_ == tool.tool, L(tool.hint)) ||
             (toolKeys && g().key(tool.key, gui::ModNone, false))) {
             finishPlaylistClipDrag();
             playlistSelecting_ = false;
@@ -531,7 +550,8 @@ void AppShell::playlist() {
         document_.pitchSnap = !document_.pitchSnap;
     if (g().controlResetMenu("pitch-snap", pitchBox)) document_.pitchSnap = false;
     if (content.w >= 340) g().label(bar.next(35), L("Zoom"), t.textDim, t.smallFont, gui::Align::Right);
-    g().slider("zoom", bar.next(content.w < 340 ? 79 : 110).shrink(0, 3), playlistBeatWidth_, playlistMinBeatWidth, playlistMaxBeatWidth, "%.0f", true, {36});
+    timeZoomSlider(g(), "zoom", bar.next(content.w < 340 ? 79 : 110).shrink(0, 3),
+                   playlistBeatWidth_, playlistMinBeatWidth, playlistMaxBeatWidth, 36);
     bar.next(4);
     if (g().iconButton("automation", Icon::Automation, bar.next(24), automationVisible_, L("Automation")))
         automationVisible_ = !automationVisible_;
@@ -547,7 +567,9 @@ void AppShell::playlist() {
     if(g().iconButton("cross-track-notes",Icon::Link,bar.next(24),rollCrossTrackNotes_,L("Show notes from other arrangement tracks")))
         setRollCrossTrackNotes(!rollCrossTrackNotes_);
     const bool hasClip = std::any_of(document_.clips.begin(), document_.clips.end(), [&](const auto &c) {return c.id == clipSelection_;});
-    if (g().iconButton("part", Icon::Gear, bar.next(24), partPropertiesOpen_, L("Part properties"), hasClip))
+    const auto properties=bar.next(24);
+    if(hasClip)guideMark("list-properties",properties);
+    if (g().iconButton("part", Icon::Gear, properties, partPropertiesOpen_, L("Part properties"), hasClip))
         togglePanel("part-properties",partPropertiesOpen_);
     editorAbout(g(),bar.next(24),false,language_);
     bar.next(6);
@@ -563,7 +585,8 @@ void AppShell::playlist() {
         const float automatic = std::clamp(editor.w * .19f, language_ == Language::Chinese ? 170.f : 208.f, 222.f);
         const float pickerWidth = resizeSidePane(editor, "playlist-picker-divider", playlistPickerWidth_,
                                                  automatic, 140.f, std::min(550.f, editor.w - 205.f));
-        playlistPicker(editor.takeLeft(pickerWidth));
+        const auto picker = editor.takeLeft(pickerWidth);
+        playlistPicker(picker);
         const Rect divider{editor.x + pickerWidth, editor.y, 4, editor.h};
         g().dl().fill(divider, t.panelInset);
         const bool dragging = g().active() == g().id("playlist-picker-divider");
@@ -609,6 +632,7 @@ void AppShell::playlist() {
                 f->heading(L("Audio fades"));
                 f->number(L("Fade length (beats)"),audioFadeBeats_,.001,1000000,.25,"%.3f",{},1.);
                 const bool fadeIn=f->button(L("Create fade in"));
+                if(!busy)guideMark("part-fade",f->lastRect());
                 f->sameLine();
                 const bool fadeOut=f->button(L("Create fade out"));
                 const Clip *outgoing=nullptr,*incoming=nullptr;
@@ -652,6 +676,8 @@ void AppShell::playlist() {
                         changed(before);
                         openAutomationEditor(0);
                         automationLaneId_=std::move(laneId);
+                        if(guide_.open && guide_.lesson=="audio-fade" && document_.automation!=before.automation)
+                            guide_.observed=true;
                         g().requestRedraw();
                     }catch(const std::exception &error){status_=L(error.what());}
                 }
@@ -705,6 +731,11 @@ void AppShell::playlistPicker(Rect area) {
     g().dl().vline(area.right() - 1, area.y, area.bottom(),t.border);
     const auto header = area.shrink(5,4).takeTop(25);
     const std::array<std::string_view,3> tabs{L("Pattern"), L("Audio clip"), language_ == Language::English ? "Auto" : L("Auto##Playlist")};
+    if(playlistPickerTab_!=PlaylistPickerTab::Patterns) {
+        const auto patternTab=header.takeLeft(header.w/float(tabs.size()));
+        guideMark("list-picker",patternTab);
+        guideMark("list-new-pattern",patternTab);
+    }
     const auto tab=static_cast<PlaylistPickerTab>(g().segmented("playlist-picker-mode",header,tabs,int(playlistPickerTab_)));
     if(tab!=playlistPickerTab_)playlistPickerScroll_=0;
     playlistPickerTab_=tab;
@@ -719,6 +750,7 @@ void AppShell::playlistPicker(Rect area) {
     if(!automation) {
         const auto footer = view.takeBottom(24);
         g().dl().hline(footer.x,footer.right(),footer.y,t.border);
+        if(patternManagementEditable)guideMark("list-new-pattern",footer.shrink(1,1));
         if(g().iconButton("picker-add-pattern",Icon::Plus,footer.shrink(1,1),false,
                           L("New pattern..."),patternManagementEditable)) {
             playlistPatternSelection_.clear();
@@ -771,6 +803,7 @@ void AppShell::playlistPicker(Rect area) {
     for(std::size_t i = 0; i < count; ++i) {
         const Rect row{origin.x,origin.y + height * float(i),width,height - 1};
         if(row.bottom() <= view.y || row.y >= view.bottom())continue;
+        if(!automation && row.cy()>=view.y && row.cy()<view.bottom())guideMark("list-picker",row);
         const auto *lane = automation ? lanes[i] : nullptr;
         const auto id = automation ? lane ? lane->id : std::string{} : patterns[i]->id;
         const auto name = automation ? lane ? automationLabel(*lane) : document_.tempoAutomationName.empty() ?
@@ -786,7 +819,10 @@ void AppShell::playlistPicker(Rect area) {
             if (picked) {
                 if (automation) {
                     if (!(g().leftPressMods() & gui::ModCtrl)) openAutomationClip(lane);
-                } else selectPattern(*patterns[i]);
+                } else {
+                    selectPattern(*patterns[i]);
+                    if(guide_.open && guide_.wanted=="list-picker")guide_.observed=true;
+                }
             }
         }
         if (press.rightClicked) {
@@ -1320,6 +1356,7 @@ void AppShell::playlistAudioPicker(Rect view,bool editable) {
                         auto next=before;
                         const auto row=std::size_t(track-document_.channels.data());
                         assignAsset(next,file,row);
+                        makeBundledAssetRelative(next.channels[row].asset,base_);
                         auto &replacement=*std::ranges::find(next.patterns,id,&Pattern::id);
                         bindAudioClipChannel(replacement,next.channels[row].id);
                         if(replacement.notes.size()==1 && replacement.notes.front().start==Beat{}) {
@@ -1798,7 +1835,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
     const double minTrackSpan = grid.h / playlistMaxRowHeight, maxTrackSpan = grid.h / playlistMinRowHeight;
     const auto applyTimeViewport = [&](ViewportRange range) {
         playlistFirstBeat_ = float(std::clamp(range.start, 0., std::max(0., 1000000. - range.size)));
-        playlistBeatWidth_ = float(grid.w / range.size);
+        playlistBeatWidth_ = std::clamp(float(grid.w / range.size), playlistMinBeatWidth, playlistMaxBeatWidth);
     };
     const auto setTrackViewport = [&](ViewportRange range, float maxStart) {
         trackOffset_ = float(std::clamp(range.start, 0., double(maxStart)));
@@ -1885,7 +1922,15 @@ void AppShell::playlistEditor(Rect area, bool front) {
     const bool movingClip = clipDragging_ && !playlistPainting_ && g().isActive(g().id("arrangement"));
     const bool followClip = movingClip && g().down(0);
     const bool clipRowLocked = g().shift() && !playlistDragCloned_;
-    const bool followRange = rangeDragging_ && playlistRangeButton_ >= 0 && g().down(playlistRangeButton_);
+    // The last bar of the fitted example ends within the edge-scroll zone.
+    const bool bgmLesson=guide_.open && guide_.wanted=="list-bgm" && !guide_.observed && !recordingRange;
+    const auto nearCue=[&](float px,int beat) {
+        return bgmLesson && playlistRangeShift_ && !g().alt() &&
+            std::abs(px-grid.x-(beat-playlistFirstBeat_)*playlistBeatWidth_)<=6.f;
+    };
+    const bool guidedRangeVisible=bgmLesson && playlistRangeShift_ && playlistFirstBeat_<=examples::testamentLoopStart &&
+        (examples::testamentLoopEnd-playlistFirstBeat_)*playlistBeatWidth_<grid.w;
+    const bool followRange = rangeDragging_ && playlistRangeButton_ >= 0 && g().down(playlistRangeButton_) && !guidedRangeVisible;
     const double time = g().time();
     const double elapsed = time - playlistDragScrollTime_;
     playlistDragScrollTime_ = time;
@@ -1936,7 +1981,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
         return double(playlistFirstBeat_) + (px - grid.x) / double(playlistBeatWidth_);
     };
     if (rangeDragging_ && playlistRangeButton_ >= 0) {
-        const double pos = playlistBeatAt(dragX);
+        const double pos = nearCue(dragX,examples::testamentLoopEnd)?examples::testamentLoopEnd:playlistBeatAt(dragX);
         rangeDraft_ = {Beat::fromDouble(std::min(pos, rangeAnchor_)), Beat::fromDouble(std::max(pos, rangeAnchor_))};
     }
     if (followClip) g().setCursor(clipResizing_ ? gui::Cursor::ResizeH : gui::Cursor::Move);
@@ -1959,7 +2004,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
     addAutomationPart(nullptr,automationRows.tempo);
     for(std::size_t i=0;i<document_.automation.size();++i)addAutomationPart(&document_.automation[i],automationRows.lanes[i]);
     if(!document_.arrangementTracks.empty())contentRows=std::max(contentRows,document_.arrangementTracks.back().row+1);
-    if(document_.arrangementSoloRow)contentRows=std::max(contentRows,*document_.arrangementSoloRow+1);
+    if(!document_.arrangementSoloRows.empty())contentRows=std::max(contentRows,*document_.arrangementSoloRows.rbegin()+1);
     if(document_.tempoAutomationRow)contentRows=std::max(contentRows,*document_.tempoAutomationRow+1);
     for(const auto &lane : document_.automation)
         if(lane.arrangementRow)contentRows=std::max(contentRows,*lane.arrangementRow+1);
@@ -2150,7 +2195,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
         } else dl.fill(head, trackSelected ? t.accentDim : t.panelDark);
         if (trackSelected) dl.stroke(head.shrink(1), t.accent);
         dl.vline(head.right()-1,head.y,head.bottom(),t.border);
-        const bool solo=document_.arrangementSoloRow==row;
+        const bool solo=std::ranges::binary_search(document_.arrangementSoloRows,row);
         const bool showLight=part || solo || rowStyle.muted;
         auto title=head.shrink(9,0).cutRight(showLight?25.f:0.f);
         if(rowStyle.icon!=ArrangementTrackIcon::Automatic) {
@@ -2191,14 +2236,45 @@ void AppShell::playlistEditor(Rect area, bool front) {
         bool soloGesture=false;
         if(showLight) {
             const gui::Rect light{head.right()-24,head.cy()-8,16,16};
+            if((document_.arrangementSoloRows.empty() || solo) && headers.contains(light.cx(),light.cy()))
+                guideMark("list-light", light);
             bool on=arrangementRowAudible(document_,row);
-            if(g().led("mute",light,on,L("Click to mute this track. Right-click to toggle solo."),solo?t.yellow:t.green) && trackEditing) {
-                auto draft=rowStyle;
-                draft.muted=!draft.muted;
-                setArrangementTrack(row,std::move(draft));
-            }
+            // Only rows with a track light participate, including off-screen rows.
+            const auto setAllMuted=[&](bool mute) {
+                document_.arrangementSoloRows.clear();
+                for(int i=0;i<=Clip::maxRow;++i) {
+                    auto style=arrangementTrack(document_,i);
+                    if(style.muted==mute || (mute && !rowClips[i] && i!=row))continue;
+                    style.muted=mute;
+                    if(style==ArrangementTrack{})eraseArrangementTrack(document_,i);
+                    else storeArrangementTrack(document_,i,std::move(style));
+                }
+            };
+            const bool left=g().led("mute",light,on,L("Click to mute this track. Right-click to toggle solo."),t.green);
             soloGesture=g().pressed(1) && g().hoverable(light);
-            if(trackEditing && soloGesture)toggleArrangementSolo(row);
+            if(trackEditing && (left || soloGesture)) {
+                auto &solos=document_.arrangementSoloRows;
+                const bool allOff=solos.empty() && rowStyle.muted && std::ranges::none_of(rowClips,[&](const Clip *clip) {
+                    return clip && !arrangementTrack(document_,clip->row).muted;
+                });
+                const bool lastSolo=solo && solos.size()==1;
+                if(allOff || soloGesture || lastSolo) {
+                    auto before=document_;
+                    if(lastSolo && left)setAllMuted(true);
+                    else if(lastSolo)solos.clear();
+                    else {
+                        if(allOff)setAllMuted(false);
+                        solos.assign(1,row);
+                    }
+                    changed(std::move(before));
+                    g().requestRedraw();
+                } else if(!solos.empty())toggleArrangementSolo(row);
+                else {
+                    auto draft=rowStyle;
+                    draft.muted=!draft.muted;
+                    setArrangementTrack(row,std::move(draft));
+                }
+            }
         }
         if (trackEditing && !soloGesture && g().hoverable(head.intersect(headers)) && g().pressed(1)) {
             if (!playlistTrackSelection_.contains(row)) playlistTrackSelection_ = {row};
@@ -2336,19 +2412,17 @@ void AppShell::playlistEditor(Rect area, bool front) {
     gui::drawSkin(dl, grid, t, gui::SkinSurface::Arrangement);
     // ----- time grid
     const double right = playlistFirstBeat_ + grid.w / playlistBeatWidth_;
-    struct BarLabel {float x;int bar;};
-    std::vector<BarLabel> bars;
+    std::vector<TimelineBarLabel> bars;
     dl.pushClip(grid);
-    {
-        double bar = meterAt(document_, playlistFirstBeat_).barStart;
-        for (int n = 0; n < 2000 && bar <= right; ++n) {
-            const auto meter = meterAt(document_, bar + 1e-8);
-            bars.push_back({x(bar), meter.bar});
-            const double next = playlistBarEnd(meter);
+    forEachTimelineBar(document_, playlistFirstBeat_, right, playlistBeatWidth_,
+        [&](const MeterPosition &meter, double next, bool meterChange) {
+            const double bar = meter.barStart;
             const double beatStep=4./meter.denominator;
+            bars.push_back({x(bar), meter.bar, meter.numerator * beatStep * playlistBeatWidth_, meterChange});
             const double gridStep=timeGridStep(meter);
             if (document_.timeSnap && playlistBeatWidth_*gridStep >= 7)
-                for (int division = 1; bar+division*gridStep < next-1e-8; ++division) {
+                for (int division = std::max(1, int(std::ceil((playlistFirstBeat_ - bar) / gridStep)));
+                     bar+division*gridStep < next-1e-8 && bar+division*gridStep <= right; ++division) {
                     const double relative = division*gridStep;
                     if (std::abs(relative - std::round(relative/beatStep)*beatStep) > 1e-8)
                         dl.vline(std::floor(x(bar+relative)),grid.y,grid.bottom(),gui::withAlpha(t.gridBeat,.45f));
@@ -2356,9 +2430,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
             if(playlistBeatWidth_*beatStep>=4)
                 for(int beat=1;beat<meter.numerator && bar+beat*beatStep<next-1e-8;++beat)
                     dl.vline(std::floor(x(bar+beat*beatStep)),grid.y,grid.bottom(),t.gridBeat);
-            bar = next;
-        }
-    }
+        });
     for (const auto &bar : bars)
         dl.vline(std::floor(bar.x), grid.y, grid.bottom(), t.gridBar);
     dl.popClip();
@@ -2390,6 +2462,97 @@ void AppShell::playlistEditor(Rect area, bool front) {
             overlapping[clip.index] = true;
         }
         if(!furthest || furthest->row != clip.row || clip.right > furthest->right)furthest = &clip;
+    }
+    // Follow the visible arrangement, including scrolling, zoom and actual clip hit areas.
+    if(guide_.open && !guide_.observed && trackEditing && (guide_.wanted=="list-place" ||
+       guide_.wanted=="list-move" || guide_.wanted=="list-cut")){
+        // A practice copy must not cover an existing part, including a hidden
+        // segment off to the right or an automation lane with no notes.
+        const auto emptyRow=[&](int row) {
+            return row>=0 && row<=Clip::maxRow && !rowClips[std::size_t(row)] &&
+                std::ranges::none_of(automationParts,[&](const auto &a){return a.row==row;});
+        };
+        if(guide_.wanted=="list-place"){
+            for(int row=firstVisibleRow;row<pastVisibleRow && row<=Clip::maxRow;++row){
+                if(!emptyRow(row) || rowY(row)<grid.y || rowY(row+1)>grid.bottom())continue;
+                const float width=std::min(24.f,grid.w);
+                guideMark("list-place",{grid.x,rowY(row)+4,width,rowHeight-8});
+                guide_.prompt="Click once in the small box on the empty row. A copy of the selected pattern will appear.";
+                break;
+            }
+            if(!guide_.layer){
+                guide_.rollCue=RollCue::Pan;
+                guide_.prompt="Scroll down in the playlist until you see an empty row below the existing tracks.";
+                guideMark("list-place",verticalBar);
+            }
+        }else{
+            const bool cut=guide_.wanted=="list-cut";
+            // Prefer the clip just placed, then a fully accessible pattern.
+            for(bool selected:{true,false}){
+                for(const auto &visible:visibleClips){
+                    const auto &clip=document_.clips[visible.index];
+                    if((clip.id==clipSelection_)!=selected || clip.audioSource || overlapping[visible.index] ||
+                       visible.right-visible.left<22 || rowY(visible.row)<grid.y || rowY(visible.row+1)>grid.bottom())continue;
+                    const float cx=(visible.left+visible.right)*.5f;
+                    if(cut){
+                        const auto at=playlistBeatAt(cx);
+                        if(at<=clip.start.value() || at>=clip.start.value()+clip.length.value())continue;
+                        guide_.prompt="Drag down the narrow box from top to bottom. Stay inside this row so only one clip is cut.";
+                        guideMark("list-cut",{cx-5,rowY(visible.row)+3,10,rowHeight-6});
+                    }else{
+                        guide_.prompt="Hold the left button in the box. Drag the block to a free row, then release. Keep away from its right edge.";
+                        guideMark("list-move",{cx-9,rowY(visible.row)+4,18,rowHeight-8});
+                    }
+                    if(guide_.layer)break;
+                }
+                if(guide_.layer)break;
+            }
+        }
+    }
+    if(guide_.open && guide_.wanted=="list-wave" && trackEditing) {
+        for(const auto &visible:visibleClips) {
+            const auto &clip=document_.clips[visible.index];
+            if(!clip.audioSource || clip.channelId!=guide_.laneId || overlapping[visible.index])continue;
+            const Rect bounds{visible.left,rowY(visible.row)+2,visible.right-visible.left,rowHeight-5};
+            const auto part=bounds.intersect(grid);
+            if(part.w<8 || part.h<6)continue;
+            guideMark("list-wave",part.centered(std::min(100.f,part.w-2),part.h-2));
+            break;
+        }
+    }
+    if(guide_.open && trackEditing && guide_.wanted=="list-open-clip" &&
+       (playlistTool_==RollTool::Draw || playlistTool_==RollTool::Select)) {
+        for(const auto &visible:visibleClips) {
+            const auto &clip=document_.clips[visible.index];
+            if(overlapping[visible.index] || audioPartChannel(document_,clip))continue;
+            const Rect bounds{visible.left,rowY(visible.row)+2,visible.right-visible.left,rowHeight-5};
+            guideMark("list-open-clip",bounds.intersect(grid));
+            if(guide_.layer)break;
+        }
+    }
+    if(guide_.open && trackEditing && guide_.wanted=="list-repeat" && !document_.clips.empty() &&
+       playlistTool_==RollTool::Draw && playlistPickerTab_==PlaylistPickerTab::Patterns) {
+        const auto &first=document_.clips.front();
+        const auto meter=meterAt(document_,0);
+        const double barEnd=playlistBarEnd(meter);
+        if(first.start==Beat{} && first.patternId==sourcePattern.id && !first.audioSource) {
+            const float top=rowY(first.row)+2;
+            // First aim inside the 9 px resize handle. While dragging, show the
+            // destination. After release aim just outside the clip to insert.
+            Rect target{x(barEnd),top,8,rowHeight-5};
+            if(clipResizing_ && clipSelection_==first.id && !playlistDragClips_.empty()) {
+                target.x=x(barEnd+playlistDragOriginBeat_-playlistDragClips_.front().length.value())-4;
+            } else if(first.length.value()!=barEnd) {
+                target.x=x(first.length.value())-8;
+            } else {
+                // Only the first half-cell after the bar line snaps to the
+                // downbeat. Never prompt a second insertion over an existing clip.
+                target.w=std::min(8.f,playlistBeatWidth_*float(timeGridStep(meter))*.48f);
+                for(const auto &part:visibleClips)
+                    if(part.row==first.row && part.right>target.x && part.left<target.right())target.w=0;
+            }
+            guideMark("list-repeat",target.intersect(grid));
+        }
     }
     // ----- clips
     int hit = -1;
@@ -2489,6 +2652,15 @@ void AppShell::playlistEditor(Rect area, bool front) {
         gui::Gui::Scope scope(g(), id);
         // The title is the automation handle where a pattern and curve overlap.
         const auto handle = hit >= 0 ? title.intersect(visible) : visible;
+        if(guide_.open && !moving && lane && id==guide_.laneId) {
+            guideMark("list-volume",handle.takeLeft(std::min(140.f,handle.w)));
+            if(guide_.wanted=="list-pedal") {
+                // Track the actual reading position, including scrolled and partially visible clips.
+                const float w=std::min(90.f,visible.w);
+                const float cx=std::clamp(x(playbackBeat()),visible.x+w*.5f,visible.right()-w*.5f);
+                guideMark("list-pedal",{cx-w*.5f,visible.y,w,visible.h});
+            }
+        }
         const auto interaction = g().behavior(g().id("automation-clip"), handle,
                                                !sliceTool && !clipDragging_ && !playlistSelecting_ && !ctrlBoxPress);
         if(interaction.hovered && trackEditing) {
@@ -2621,6 +2793,15 @@ void AppShell::playlistEditor(Rect area, bool front) {
                 const auto period=clip.repeat?clip.loopLength.value():length;
                 const auto cycles=clipCycleCount(clip);
                 const Rect visible=box.intersect(grid);
+                const float flagY=box.bottom()-14;
+                std::vector<TimelineBadge> flags;
+                const float cycleWidth=float(period*playlistBeatWidth_);
+                const bool labels=!clip.repeat || cycleWidth>24.f;
+                // Spacing depends on at most two neighbors. In a repeating
+                // clip, two complete cycles already include both of them.
+                const float margin=labels?6.f+TimelineBadge::compactLimit*marks->second.size()+timelineBadgeShift:6.f;
+                const float lookAround=clip.repeat?std::min(2*margin,2*cycleWidth+6.f):margin;
+                const float firstFlag=visible.x-lookAround;
                 for(const auto *mark:marks->second) {
                     const double offset=mark->at.value()-source;
                     if(offset<0 || offset>=period)continue;
@@ -2629,28 +2810,33 @@ void AppShell::playlistEditor(Rect area, bool front) {
                     } else if(std::ranges::none_of(pat->notes,[&](const Note &n){return n.channelId==mark->channelId;}))continue;
                     const auto label=timelineMarkerLabel(*mark);
                     if(label.empty())continue;
-                    const auto color=timelineMarkerColor(t,*mark);
-                    const float labelWidth=std::min(g().font().measure(label,10)+8.f,140.f);
-                    const float flagY=box.bottom()-14;
-                    float lastFlag=visible.x-8;
+                    float lastFlag=firstFlag-8;
                     for(unsigned cycle=0;cycle<cycles;++cycle) {
                         const double relative=offset+cycle*period-clip.repeatPhase.value();
                         if(relative<0)continue;
                         if(relative>=length)break;
                         const float flagX=x(start+relative);
-                        if(flagX>=visible.right())break;
-                        if(flagX<visible.x || flagX-lastFlag<7)continue;
+                        if(flagX>=visible.right()+lookAround)break;
+                        if(flagX<firstFlag || flagX-lastFlag<7)continue;
                         lastFlag=flagX;
-                        const Rect badge{flagX+6,flagY,labelWidth,13};
+                        if(labels)flags.push_back({mark,relative,flagX,label});
+                        if(flagX>=visible.right() || flagX+6<=visible.x)continue;
+                        const auto color=timelineMarkerColor(t,*mark);
                         dl.vline(flagX,flagY,box.bottom(),color);
                         dl.triangle({flagX,flagY},{flagX+5,flagY},{flagX,flagY+5},color);
-                        if(badge.x+12<visible.right() && (!clip.repeat || badge.w+6<period*playlistBeatWidth_)) {
-                            dl.roundFill(badge,2,t.panelDark);
-                            g().label(badge.shrink(3,0),label,t.text,10);
-                        }
-                        if(g().hoverable({flagX,flagY,std::min(6.f+labelWidth,visible.right()-flagX),14}))
+                        if(!labels && g().hoverable(Rect{flagX,flagY,6,14}.intersect(visible)))
                             g().tooltip(std::string(L("Track marker"))+" · "+label);
                     }
+                }
+                layoutTimelineBadges(flags,{visible.x,flagY,visible.w,13},g().font(),10,true,box.right());
+                for(const auto &flag:flags) {
+                    if(flag.rect.w>=12) {
+                        dl.fill(flag.rect,t.panelDark);
+                        dl.vline(flag.rect.x,flagY,flag.rect.bottom(),timelineMarkerColor(t,*flag.mark));
+                        g().label(flag.rect.shrink(3,0),flag.text,t.text,10);
+                    }
+                    if(g().hoverable(flag.rect.intersect(visible)))
+                        g().tooltip(std::string(L("Track marker"))+" · "+flag.text);
                 }
             }
             dl.popClip();
@@ -2689,11 +2875,18 @@ void AppShell::playlistEditor(Rect area, bool front) {
     // ----- ruler
     dl.gradient(rulerRect, t.rulerTop, t.rulerBottom);
     dl.fill({area.x, area.y, header, ruler}, t.panelDark);
-    if(g().iconButton("arrangement-picker", Icon::Browser, {area.x + 6,area.y + 7,24,24},
+    const Rect pickerToggle{area.x+6,area.y+7,24,24};
+    if(!playlistPickerOpen_) {
+        guideMark("list-picker",pickerToggle);
+        guideMark("list-new-pattern",pickerToggle);
+    }
+    if(g().iconButton("arrangement-picker", Icon::Browser, pickerToggle,
                       playlistPickerOpen_,L("Arrangement clip picker")))
         playlistPickerOpen_ = !playlistPickerOpen_;
     dl.hline(area.x, area.right(), rulerRect.bottom() - 1, t.border);
     dl.pushClip(rulerRect);
+    if(guide_.open && (guide_.wanted=="list-unloop" || guide_.wanted=="list-bgm-clear") && document_.loopRange)
+        guideClearRange(rulerRect,x(document_.loopStart.value()),x(document_.loopEnd.value()));
     if(document_.loopRange || (rangeDragging_ && !recordingRange)){
         const auto range=rangeDragging_ && !recordingRange?rangeDraft_:PlaylistLoopRange{document_.loopStart,document_.loopEnd};
         const float a=x(range.start.value()),b=x(range.end.value());
@@ -2708,14 +2901,46 @@ void AppShell::playlistEditor(Rect area, bool front) {
         dl.vline(a,top,top+7,t.marker);
         dl.vline(b,top,top+7,t.marker);
     }
-    for (const auto &bar : bars) {
-        dl.vline(std::floor(bar.x), rulerRect.y + 12, rulerRect.bottom(), t.rulerText);
-        dl.text(g().font(), bar.x + 4, rulerRect.y + 2, std::to_string(bar.bar), t.rulerText, t.smallFont);
+    if(guide_.open && (bgmLesson || guide_.wanted=="list-midway" || guide_.wanted=="list-loop" || guide_.wanted=="list-ruler")) {
+        const bool loop=bgmLesson || guide_.wanted=="list-loop";
+        const auto first=bgmLesson?10:guide_.wanted=="list-ruler"?2:5;
+        const auto start=std::ranges::find(bars,first,&TimelineBarLabel::bar);
+        const auto end=loop?std::ranges::find(bars,bgmLesson?66:9,&TimelineBarLabel::bar):start;
+        // Check both ends *before* asking for a drag. With wider localized
+        // headers the last bar may fall only a few pixels outside the ruler.
+        const bool left=(!bars.empty() && bars.front().bar>first) || (start!=bars.end() && start->x<rulerRect.x);
+        if(left || start==bars.end() || end==bars.end() || end->x>=rulerRect.right()-1) {
+            guide_.prompt=left?"Hold Shift and scroll up here to bring earlier bars back into view.":
+                "Hold Ctrl and scroll down here to zoom out until the arrow moves to the bar number.";
+            guideMark(guide_.wanted,rulerRect.takeLeft(56).shrink(3));
+        } else {
+            const auto &bar=loop && playlistRangeButton_>=0?*end:*start;
+            guideMark(guide_.wanted,Rect{bar.x-6,rulerRect.y,12,bgmLesson?16.f:rulerRect.h}.intersect(rulerRect));
+        }
     }
+    drawTimelineRuler(g(), rulerRect, bars, 2);
+    if(bgmLesson && !guide_.prompt) {
+        // The overview labels every fourth bar (9, 13, ... 65). Show the
+        // actual boundaries under the cue even at the right edge.
+        const auto labelBoundary=[&](int beat,const char *label) {
+            const float px=x(beat);
+            const float width=g().font().measure(label,t.smallFont);
+            const float center=std::clamp(px,rulerRect.x+width*.5f+3,rulerRect.right()-width*.5f-3);
+            dl.fill({center-width*.5f-3,rulerRect.y,width+6,16},t.panelDark);
+            dl.text(g().font(),center-width*.5f,rulerRect.y+2,label,t.accent,t.smallFont);
+            dl.vline(px,rulerRect.y+16,rulerRect.bottom(),t.accent);
+        };
+        labelBoundary(examples::testamentLoopStart,"10");
+        labelBoundary(examples::testamentLoopEnd,"66");
+    }
+    float nextTempoX = rulerRect.x;
     for (const auto &point : document_.tempo) {
+        const float px = x(point.at.value()) + 4;
+        if (px < nextTempoX || px >= rulerRect.right()) continue;
         char label[32];
         std::snprintf(label, sizeof(label), "%.0f", point.bpm);
-        dl.text(g().font(), x(point.at.value()) + 4, rulerRect.y + 12, label, t.marker, 9);
+        dl.text(g().font(), px, rulerRect.y + 12, label, t.marker, 9);
+        nextTempoX = px + g().font().measure(label, 9) + 4;
     }
     const auto [markerHit, markerCaptured]=rulerMarkers(rulerRect,document_.markers,false,playlistFirstBeat_,playlistBeatWidth_,
         [&](double at){return beatAt(x(at));});
@@ -2737,9 +2962,9 @@ void AppShell::playlistEditor(Rect area, bool front) {
         changed(before);
         g().requestRedraw();
     };
-    const Rect cursorHitBand{rulerRect.x, rulerRect.bottom() - 14, rulerRect.w, 22};
-    const bool cursorDoubleClick = g().doubleClicked() && g().hoverable(cursorHitBand);
-    if (canClearLoop && onLoopCursor && !rangeModifier && (rulerPress.doubleClicked || cursorDoubleClick)) {
+    // Only a ruler gesture can clear the loop. The first clip's caption
+    // starts exactly at rulerRect.bottom(), even directly under the cursor.
+    if (canClearLoop && onLoopCursor && !rangeModifier && rulerPress.doubleClicked) {
         clearRange();
         return;
     }
@@ -2750,7 +2975,8 @@ void AppShell::playlistEditor(Rect area, bool front) {
         playlistRangeButton_=g().pressed(1)?1:0;
         playlistRulerPress_=mouse;
         playlistRangeShift_=playlistRangeButton_==0 && g().shift();
-        rangeAnchor_=std::clamp(beatAt(mouse.x),0.,1000000.);
+        rangeAnchor_=nearCue(mouse.x,examples::testamentLoopStart)?examples::testamentLoopStart:
+            std::clamp(beatAt(mouse.x),0.,1000000.);
     }
     bool markerClick=false;
     if(playlistRangeButton_>=0){
@@ -2850,6 +3076,10 @@ void AppShell::playlistEditor(Rect area, bool front) {
                     return;
                 }
             }
+        }
+        if (g().dropTarget(grid, "midi-file", &payload)) {
+            beginPlaylistMidiImport(pathFromUtf8(payload),mouse);
+            return;
         }
         if (g().dropTarget(grid, "asset", &payload)) {
             try {importAudioClip(pathFromUtf8(payload), beatAt(mouse.x), 0);}

@@ -17,18 +17,60 @@
 #include <cstdlib>
 #endif
 namespace cw {
-namespace {
-SampleAsset prepareSamplerAsset(const std::filesystem::path &path,double rate,
-                                const SamplerSettings &settings,bool offline,SampleLoadMode mode){
-    auto sample=settings.tempoSync?prepareTempoSample(path,rate,settings):SampleAsset::loadForPlayback(path,offline,mode);
-    sample.applyProcessing(path,settings.processing);
-    return sample;
+SamplerInstrument::SampleStorage::SampleStorage(const std::filesystem::path &source,double rate,
+                                               const SamplerSettings &settings,bool offline,SampleLoadMode mode){
+    if(!settings.tempoSync){
+        // Capture before decoding so a file edited during preparation will
+        // invalidate this receiver's PCM on the next settings change.
+        std::error_code error;
+        path=std::filesystem::absolute(source,error);
+        if(!error)bytes=std::filesystem::file_size(path,error);
+        if(!error)modified=std::filesystem::last_write_time(path,error);
+        if(error)path.clear();
+    }
+    // A drag builds successive receivers on the same playback compiler thread.
+    // Reuse only immutable resident PCM. A stream has a private reader and
+    // the cache must never extend the lifetime of an old recording.
+    struct LastSample {
+        std::filesystem::path path;
+        std::uintmax_t bytes=0;
+        std::filesystem::file_time_type modified{};
+        SampleProcessing processing;
+        std::weak_ptr<const SampleAsset> asset;
+    };
+    static thread_local LastSample last;
+    const bool reusable=!offline && mode==SampleLoadMode::Automatic && !path.empty();
+    if(reusable && path==last.path && bytes==last.bytes && modified==last.modified &&
+       settings.processing==last.processing){
+        asset=last.asset.lock();
+        if(asset)return;
+    }
+    auto sample=settings.tempoSync?prepareTempoSample(source,rate,settings):SampleAsset::loadForPlayback(source,offline,mode);
+    sample.applyProcessing(source,settings.processing);
+    asset=std::make_shared<const SampleAsset>(std::move(sample));
+    if(reusable && !asset->stream)last={path,bytes,modified,settings.processing,asset};
 }
+bool SamplerInstrument::SampleStorage::current() const{
+    std::error_code error;
+    return !path.empty() && std::filesystem::file_size(path,error)==bytes && !error &&
+        std::filesystem::last_write_time(path,error)==modified && !error;
+}
+std::unique_ptr<SamplerInstrument> SamplerInstrument::withStoppedSettings(const SamplerSettings &settings) const{
+    if(settings_.tempoSync || settings.tempoSync || settings_.processing!=settings.processing)return {};
+    // A stream has one audio reader and permanently pins both region ends.
+    // Moving either end needs a new cache so old pins cannot accumulate.
+    if(sample_.stream && (sample_.stream->failed() || settings_.startSeconds!=settings.startSeconds ||
+                          settings_.endSeconds!=settings.endSeconds))return {};
+    if(!sampleStorage_.current())return {};
+    return std::unique_ptr<SamplerInstrument>(new SamplerInstrument(sampleStorage_,sampleRate_,settings,false,nullptr));
 }
 SamplerInstrument::SamplerInstrument(const std::filesystem::path &path, double rate,
                                      const SamplerSettings &settings,bool offline,SampleLoadMode mode,const Document *timeline)
-    : sampleStorage_(std::make_shared<const SampleAsset>(prepareSamplerAsset(path,rate,settings,offline,mode))),
-      sample_(*sampleStorage_), settings_(settings), sampleRate_(rate), fineTuneFactor_(std::exp2(settings.fineCents/1200)),
+    : SamplerInstrument(SampleStorage(path,rate,settings,offline,mode),rate,settings,offline,timeline) {}
+SamplerInstrument::SamplerInstrument(SampleStorage storage,double rate,
+                                     const SamplerSettings &settings,bool offline,const Document *timeline)
+    : sampleStorage_(std::move(storage)), sample_(*sampleStorage_.asset),
+      settings_(settings), sampleRate_(rate), fineTuneFactor_(std::exp2(settings.fineCents/1200)),
       newVoiceEnvelope_{settings.attack*rate,settings.decay*rate,settings.sustain,settings.release*rate} {
     validateSampler(settings_);
     if (!std::isfinite(rate) || rate < 8000 || rate > 384000)
@@ -70,7 +112,7 @@ SamplerInstrument::SamplerInstrument(const std::filesystem::path &path, double r
         tempoTimeline_=TempoMap(*timeline);
         const TempoWarpMap mapping(*timeline,rate,settings_.sourceBpm,0,0,settings_.playbackRate);
         tempoIdentityMapping_=mapping.unitRate();
-        warped_[0]=std::make_unique<TempoStretchVoice>(sampleStorage_,mapping,256,settings_.loop);
+        warped_[0]=std::make_unique<TempoStretchVoice>(sampleStorage_.asset,mapping,256,settings_.loop);
         for(unsigned i=1;i<settings_.tempoVoices;++i)warped_[i]=warped_[0]->unpreparedSibling();
 #ifndef CW_TEMPO_INVERSE_WORKER
         // Keep the configured root onset separate from active voices so it

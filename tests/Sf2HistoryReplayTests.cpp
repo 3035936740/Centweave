@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/Sf2HistoryReplay.h"
+#include "engine/MidiGateTimeline.h"
+#include "engine/Sf2RestorePreparation.h"
 #include "core/Paths.h"
 #include <algorithm>
 #include <cmath>
@@ -24,7 +26,7 @@ RenderPlan score(){
     pressure.frame=320;pressure.expressionFrame=320;pressure.expressionValue=.4;p.events.push_back(pressure);
     p.events.push_back(note(384,101,457,true));p.events.push_back(note(480,101,0,false));
     // Unrelated channels must be excluded before their controls are interpreted.
-    auto ignored=note(0,999,777,true);ignored.channel=1;p.events.insert(p.events.begin(),ignored);
+    auto ignored=note(0,999,777,true);ignored.channel=1;auto &events=p.events.edit();events.insert(events.begin(),ignored);
     return p;
 }
 std::vector<float> render(Sf2Instrument &s,unsigned frames){std::vector<float> pcm(frames*2);unsigned at=0;constexpr unsigned sizes[]{1,73,256,97};unsigned i=0;while(at<frames){const auto n=std::min(sizes[i++%4],frames-at);s.render(pcm.data()+at*2,n);at+=n;}check(!s.takeProcessingError(),"Replay/reference processing failed");return pcm;}
@@ -82,6 +84,65 @@ int main(int argc,char **argv){try{
         equal(play(restarted),expected);
     }
     const auto file=pathFromUtf8(argv[1]);auto p=score();
+    {
+        Document d;
+        auto &channel=d.channels.front();
+        channel.kind="sf2";channel.asset=pathToUtf8(file);
+        d.clips.front().length=Beat(12);
+        d.automation.push_back({newId(),"","referenceHz",true,false,{{newId(),Beat{},460},{newId(),Beat(12),432}}});
+        for(int i=0;i<4;++i){
+            Note note{newId(),Beat(i,2),Beat(8),Pitch::relative(i*123.4),.55,channel.id};
+            note.midiChannel=i;
+            d.patterns.front().notes.push_back(note);
+        }
+        auto engine=std::make_unique<AudioEngine>();
+        engine->prepare(d,file.parent_path(),48000);
+        engine->seek(72000);
+        auto context=engine->playbackCompileContext();
+        check(context.noteSnapshot && context.sf2Defaults.size()==1 && !context.sf2Defaults[0].empty(),
+              "Missing immutable SF2 defaults");
+        auto next=d;
+        next.patterns.front().notes.back().velocity=.25;
+        const auto fast=compilePlaybackChange(d,next,context);
+        context.sf2Defaults.clear();
+        const auto fresh=compilePlaybackChange(d,next,context);
+        check(fast && fresh && fast->midiControlMask==1 && fast->controlTimelines.size()==4 &&
+              fresh->controlTimelines.size()==4,"Missing live SF2 control timelines");
+        for(const auto &line:fast->controlTimelines){
+            const auto other=std::ranges::find(fresh->controlTimelines,line.address,&MidiControlTimeline::address);
+            check(other!=fresh->controlTimelines.end() && !line.bytes.empty() && line.bytes==other->bytes &&
+                  line.start==other->start && line.end==other->end,
+                  "Cached SF2 preset differs from a fresh receiver");
+        }
+        std::vector<std::uint64_t> ids;
+        for(const auto &event:fast->plan.events)if(event.on && !event.pitch && !event.expression)ids.push_back(event.id);
+        auto plain=fast->plan;plain.events.edit();
+        const auto pagedGates=compileMidiGateTimelines(fast->plan,ids),plainGates=compileMidiGateTimelines(plain,ids);
+        check(ids.size()==4 && pagedGates.size()==4 && plainGates.size()==4,"Missing SF2 gates");
+        for(const auto id:ids)
+            check(std::ranges::equal(pagedGates.at(id),plainGates.at(id),[](const auto &a,const auto &b){
+                return a.frame==b.frame && a.state==b.state;
+            }),"Paged SF2 gate history differs from the complete timeline");
+
+        // A note ending before the seek did not sound on the current pass.
+        // Adopting it must leave the four already-held voices untouched.
+        auto clean=std::make_unique<AudioEngine>();
+        clean->prepare(d,file.parent_path(),48000);clean->seek(72000);
+        std::array<float,512> a{},b{};
+        engine->process(a.data(),256);clean->process(b.data(),256);
+        check(a==b,"Seek control mismatch");
+        auto early=d;
+        early.patterns.front().notes.push_back({newId(),Beat(1),Beat(1),Pitch::relative(27.),.8,channel.id});
+        const auto active=engine->playbackCompileContext();
+        auto edit=compilePlaybackChange(d,early,active);
+        check(edit && edit->midiControlMask==1 && !prepareAutomaticSf2Restore(*edit,d,early,active,{}) &&
+              !edit->sf2Restore,"Pre-seek note prepared an unnecessary SF2 donor");
+        check(engine->queueCompiledPlayback(edit,active.generation)==PlaybackQueueResult::Queued,"Pre-seek edit rejected");
+        for(int i=0;i<8;++i){
+            engine->process(a.data(),256);clean->process(b.data(),256);
+            check(!engine->takePlanRejection() && a==b,"Pre-seek edit changed the sound of held notes");
+        }
+    }
     for(int font=1;font<3;++font)for(unsigned rate:{44100u,48000u,96000u}){
         const auto asset=pathFromUtf8(argv[font]);
         auto job=std::async(std::launch::async,[asset,rate]{auto worker=std::make_unique<Sf2HistoryReplay>(score(),2,std::make_unique<Sf2Instrument>(asset,rate),rate);worker->advanceTo(320,{},true);return worker;});
@@ -101,9 +162,9 @@ int main(int argc,char **argv){try{
     fails([&]{Sf2HistoryReplay bad(p,3,std::make_unique<Sf2Instrument>(file,48000),48000);});
     fails([&]{Sf2HistoryReplay bad(p,2,std::make_unique<Sf2Instrument>(file,44100),48000);});
     auto active=std::make_unique<Sf2Instrument>(file,48000);check(active->noteOn(100,431,.8),"Active-source guard setup failed");fails([&]{Sf2HistoryReplay bad(p,2,std::move(active),48000);});
-    auto trim=p;for(auto &e:trim.events)if(e.channel==2 && e.on && !e.pitch && !e.expression){e.elapsedSeconds=.1;break;}
+    auto trim=p;for(auto &e:trim.events.edit())if(e.channel==2 && e.on && !e.pitch && !e.expression){e.elapsedSeconds=.1;break;}
     fails([&]{Sf2HistoryReplay bad(trim,2,std::make_unique<Sf2Instrument>(file,48000),48000);});
     auto invalid=p;invalid.midiEvents[0].value=0;fails([&]{Sf2HistoryReplay bad(invalid,2,std::make_unique<Sf2Instrument>(file,48000),48000);});
-    invalid=p;std::swap(invalid.events[1],invalid.events.back());fails([&]{Sf2HistoryReplay bad(invalid,2,std::make_unique<Sf2Instrument>(file,48000),48000);});
+    invalid=p;auto &unordered=invalid.events.edit();std::swap(unordered[1],unordered.back());fails([&]{Sf2HistoryReplay bad(invalid,2,std::make_unique<Sf2Instrument>(file,48000),48000);});
     std::cout<<"PASS SF2 history replay: "<<cases<<" independent PCM checkpoints, two fonts/three rates, exact boundaries, pitch/pressure/brightness, pedal/reset/program context, source filtering, incremental replay, worker ownership handoff and in-flight cancellation; cropped history explicitly rejected\n";return 0;
 }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}

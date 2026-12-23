@@ -5,6 +5,7 @@
 #include "core/EqAutomationTarget.h"
 #include "core/PedalAutomation.h"
 #include "project/ProjectIO.h"
+#include "project/BundledAssets.h"
 #include "core/ScaleAppearance.h"
 #include "core/TuningRatio.h"
 #include "core/PitchLinks.h"
@@ -473,7 +474,8 @@ static constexpr int pitchLinkEndpointsProjectVersion=92;
 static constexpr int scaleSettingsProjectVersion=93;
 static constexpr int adaptiveProjectVersion=94;
 static constexpr int adaptiveBaseVersion=95;
-static constexpr int newestProjectVersion=adaptiveBaseVersion;
+static constexpr int keyboardOriginProjectVersion=96;
+static constexpr int newestProjectVersion=keyboardOriginProjectVersion;
 static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
                               const std::optional<ScaleBuildSource> &source) {
     if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
@@ -501,6 +503,8 @@ static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if(std::ranges::any_of(d.patterns,[](const Pattern &p){return p.keyboardOrigin.has_value();}))
+        return keyboardOriginProjectVersion;
     bool adaptive=false;
     for(const auto &p:d.patterns)for(const auto &n:p.notes)if(n.adaptive) {
         if(n.adaptive->originalPitch)return adaptiveBaseVersion;
@@ -579,7 +583,7 @@ static int requiredProjectVersion(const Document &d){
         return lane.clipColor.has_value() ||
             (target && target->parameter >= BuiltinEffectParameter::CompressorEnabled);
     }))return automationToolsProjectVersion;
-    if(!d.arrangementTracks.empty() || d.arrangementSoloRow || std::ranges::any_of(d.patterns,[](const Pattern &pattern) {
+    if(!d.arrangementTracks.empty() || !d.arrangementSoloRows.empty() || std::ranges::any_of(d.patterns,[](const Pattern &pattern) {
         return pattern.clipColor.has_value();
     }))return arrangementTrackProjectVersion;
     if(d.tempoAutomationRow || std::ranges::any_of(d.automation,[](const AutomationLane &lane) {
@@ -703,7 +707,8 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             tracks.push_back(std::move(item));
         }
     }
-    if(d.arrangementSoloRow)j["arrangementSoloRow"]=*d.arrangementSoloRow;
+    if(d.arrangementSoloRows.size()==1)j["arrangementSoloRow"]=*d.arrangementSoloRows.begin();
+    else if(!d.arrangementSoloRows.empty())j["arrangementSoloRows"]=d.arrangementSoloRows;
     for (auto &lane : d.automation) {
         json points = json::array();
         for (auto &p : lane.points) {
@@ -848,6 +853,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             if(p.pitchGrid->allowMarkerSnap)jp["pitchGrid"]["allowMarkerSnap"]=true;
         }
         if(p.keyboardFallback)jp["keyboardEdo"]=p.keyboardFallback->edo;
+        if(p.keyboardOrigin)jp["keyboardOrigin"]=keyboardOriginData(*p.keyboardOrigin);
         if (p.midiTuning) {
             const auto &grid = p.midiTuning->grid;
             jp["midiTuning"] = grid ? json{{"scale",scaleJson(grid->scale)},{"edo",grid->edo}} : json(nullptr);
@@ -1148,7 +1154,14 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             d.arrangementTracks.insert(pos,{row,std::move(track)});
         }
     }
-    if(j.contains("arrangementSoloRow"))d.arrangementSoloRow=readArrangementRow(j.at("arrangementSoloRow"));
+    if(j.contains("arrangementSoloRow"))d.arrangementSoloRows.push_back(readArrangementRow(j.at("arrangementSoloRow")));
+    if(j.contains("arrangementSoloRows")) {
+        const auto &rows=j.at("arrangementSoloRows");
+        if(!d.arrangementSoloRows.empty() || !rows.is_array() || rows.size()>Clip::maxRow+1)
+            throw std::runtime_error("Invalid solo arrangement tracks");
+        for(const auto &row:rows)d.arrangementSoloRows.push_back(readArrangementRow(row));
+        std::ranges::sort(d.arrangementSoloRows);
+    }
     if(j.contains("tempoAutomationRow")) {
         const auto &row=j.at("tempoAutomationRow");
         if(version<placedAutomationProjectVersion || !row.is_number_integer() || row<0 || row>Clip::maxRow)
@@ -1343,6 +1356,11 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             if(version<keyboardFallbackProjectVersion || !edo->is_number_integer() || *edo<1 || *edo>maxTuningDegrees)
                 throw std::runtime_error("Invalid keyboard fallback tuning");
             p.keyboardFallback=PatternPitchGrid{TuningScale{},edo->get<int>()};
+        }
+        if(const auto origin=x.find("keyboardOrigin");origin!=x.end()) {
+            if(version<keyboardOriginProjectVersion || !p.keyboardFallback)
+                throw std::runtime_error("Invalid keyboard fallback tuning");
+            p.setKeyboardFallback(p.keyboardFallback->edo,parseKeyboardOrigin(*origin));
         }
         if (const auto tuning=x.find("midiTuning"); tuning!=x.end()) {
             if (version<midiTuningProjectVersion) throw std::runtime_error("MIDI tuning estimate requires project format 81");
@@ -1838,8 +1856,10 @@ static void writeProjectArchive(const Document &stored, const std::filesystem::p
     output.close();
     if (!output) throw std::runtime_error("Project write failed; original preserved");
 }
-void saveProject(const Document &d, const std::filesystem::path &path) {
+void saveProject(const Document &d, const std::filesystem::path &path, const std::filesystem::path &resourceBase) {
     auto stored = d;
+    // Normalize the serialized copy without disturbing running instruments or undo history.
+    if (!resourceBase.empty()) normalizeBundledAssets(stored, resourceBase);
     const auto root = std::filesystem::absolute(path.parent_path()).lexically_normal();
     for (auto &channel : stored.channels) {
         auto asset = pathFromUtf8(channel.asset);

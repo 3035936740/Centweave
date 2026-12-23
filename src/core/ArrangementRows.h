@@ -53,7 +53,8 @@ void remapArrangementRows(Document &document, Remap remap) {
     for(auto &lane : document.automation)
         if(!lane.outsideArrangement && lane.arrangementRow)*lane.arrangementRow = remap(*lane.arrangementRow);
     if(!document.tempoOutsideArrangement && document.tempoAutomationRow)*document.tempoAutomationRow = remap(*document.tempoAutomationRow);
-    if(document.arrangementSoloRow)*document.arrangementSoloRow = remap(*document.arrangementSoloRow);
+    for(auto &row:document.arrangementSoloRows)row=remap(row);
+    std::ranges::sort(document.arrangementSoloRows);
 }
 inline void moveArrangementRow(Document &document, int from, int to) {
     const auto low = std::min(from,to), high = std::max(from,to);

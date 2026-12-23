@@ -7,7 +7,7 @@ for resource in manifest['resources']:
  p=root/'resources'/resource['file'];data=p.read_bytes()
  assert hashlib.sha256(data).hexdigest()==resource['sha256'],str(p)+' hash mismatch'
  for evidence in resource['licenseEvidence']:assert (root/'resources'/evidence).is_file(),evidence
- if p.suffix=='.sf2':
+ if p.suffix.lower() in ('.sf2','.sf3'):
   assert data[:4]==b'RIFF' and data[8:12]==b'sfbk' and struct.unpack('<I',data[4:8])[0]+8==len(data)
   offset=12;sections=[]
   while offset<len(data):

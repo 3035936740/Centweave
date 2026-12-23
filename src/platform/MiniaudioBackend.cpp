@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
 #include <algorithm>
 #include <string_view>
@@ -178,6 +179,33 @@ struct MiniaudioBackend::Impl {
         return result;
     }
 #endif
+    void acknowledgeStop() {
+        if(stopAcknowledged.load(std::memory_order_relaxed))return;
+        if(!clickOnly.load(std::memory_order_acquire))engine->stopProcessing();
+        stopAcknowledged.store(true,std::memory_order_release);
+    }
+#if defined(MA_HAS_WASAPI)
+    // Only the control thread owns the future. The worker releases the
+    // engine after all callbacks, before WASAPI drains its queued samples.
+    std::future<ma_result> transportStop;
+    std::atomic<bool> workerReleased{false};
+    void releaseWorker() noexcept {
+        workerReleased.store(true,std::memory_order_release);
+        workerReleased.notify_one();
+    }
+    // On the synchronous WASAPI backend the stop hook follows the final
+    // data callback on the *same* worker. Do not wait for an extra callback
+    // full of silence before requesting stop. Let miniaudio drain and reset
+    // the actual endpoint as usual, including the end of very short notes.
+    static ma_result stopOnWorker(ma_device *device) {
+        auto &self=*static_cast<Impl *>(device->pUserData);
+        if(self.stopRequested.load(std::memory_order_acquire)){
+            self.acknowledgeStop();
+            self.releaseWorker();
+        }
+        return ma_device_stop__wasapi(device);
+    }
+#endif
     static void callback(ma_device *device,void *output,const void *input,ma_uint32 frames){
         auto &self=*static_cast<Impl *>(device->pUserData);
 #ifdef CW_WASAPI_PADDING_PROBE
@@ -188,10 +216,7 @@ struct MiniaudioBackend::Impl {
         const bool clickOnly=self.clickOnly.load(std::memory_order_acquire);
         if(self.observer)self.observer->enter();
         if(self.stopRequested.load(std::memory_order_acquire)){
-            if(!self.stopAcknowledged.load(std::memory_order_relaxed)){
-                if(!clickOnly)self.engine->stopProcessing();
-                self.stopAcknowledged.store(true,std::memory_order_release);
-            }
+            self.acknowledgeStop();
             std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
         } else if (self.playbackHeld.load(std::memory_order_acquire)) {
             std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
@@ -310,6 +335,11 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
 #if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
     if(!input && impl_->context.callbacks.onDeviceStart==ma_device_start__wasapi)
         impl_->context.callbacks.onDeviceStart=Impl::startWithOpeningAudio;
+#endif
+#if defined(MA_HAS_WASAPI)
+    if(!input && impl_->context.callbacks.onDeviceStop==ma_device_stop__wasapi &&
+       !ma_context_is_backend_asynchronous(&impl_->context))
+        impl_->context.callbacks.onDeviceStop=Impl::stopOnWorker;
 #endif
     if(input && (input->channels<1 || input->channels>2))throw std::runtime_error("Invalid audio input format");
     auto config = ma_device_config_init(input?ma_device_type_duplex:ma_device_type_playback);
@@ -532,6 +562,10 @@ void MiniaudioBackend::stopMetronomePreview() {
     if(running() && impl_->clickOnly.load(std::memory_order_acquire))stop();
 }
 void MiniaudioBackend::startPlayback(bool clickOnly,[[maybe_unused]] bool transport) {
+#if defined(MA_HAS_WASAPI)
+    if(impl_->transportStop.valid() && !stop())
+        throw std::runtime_error("Audio stop failed; check device connection.");
+#endif
     impl_->clickOnly.store(clickOnly,std::memory_order_release);
     const bool starting=!ma_device_is_started(&impl_->device);
     if(starting){
@@ -564,13 +598,43 @@ bool MiniaudioBackend::running() const {return ma_device_is_started(&impl_->devi
 double MiniaudioBackend::callbackLoadPercent() const noexcept {
     return impl_->callbackLoadHundredths.load(std::memory_order_relaxed)/100.;
 }
+bool MiniaudioBackend::stopForTransport() {
+#if defined(MA_HAS_WASAPI)
+    auto &s=*impl_;
+    if(s.context.callbacks.onDeviceStop==Impl::stopOnWorker && ma_device_is_started(&s.device)){
+        s.workerReleased.store(false,std::memory_order_relaxed);
+        s.stopRequested.store(true,std::memory_order_release);
+        try {
+            s.transportStop=std::async(std::launch::async,[&s] {
+                const auto result=ma_device_stop(&s.device);
+                // A lost endpoint may exit without entering the stop hook.
+                s.releaseWorker();
+                return result;
+            });
+        }catch(...){return stop();} // A helper is optional.
+        s.workerReleased.wait(false,std::memory_order_acquire);
+        if(!s.stopAcknowledged.load(std::memory_order_acquire))return stop();
+        return true;
+    }
+#endif
+    return stop();
+}
 bool MiniaudioBackend::stop() {
+#if defined(MA_HAS_WASAPI)
+    if(impl_->transportStop.valid())
+        return impl_->transportStop.get()==MA_SUCCESS && impl_->stopAcknowledged.load(std::memory_order_acquire);
+#endif
     if(!ma_device_is_started(&impl_->device))return impl_->stopAcknowledged.load(std::memory_order_acquire);
     impl_->stopRequested.store(true,std::memory_order_release);
-    const auto waitMs=(std::max)(500.,100.+2000.*impl_->device.playback.internalPeriodSizeInFrames/(std::max)(1u,impl_->device.playback.internalSampleRate));
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(static_cast<long long>(waitMs));
-    while(!impl_->stopAcknowledged.load(std::memory_order_acquire) && std::chrono::steady_clock::now()<deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#if defined(MA_HAS_WASAPI)
+    if(impl_->context.callbacks.onDeviceStop!=Impl::stopOnWorker)
+#endif
+    {
+        const auto waitMs=(std::max)(500.,100.+2000.*impl_->device.playback.internalPeriodSizeInFrames/(std::max)(1u,impl_->device.playback.internalSampleRate));
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(static_cast<long long>(waitMs));
+        while(!impl_->stopAcknowledged.load(std::memory_order_acquire) && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     const auto result=ma_device_stop(&impl_->device);
     return result==MA_SUCCESS && impl_->stopAcknowledged.load(std::memory_order_acquire);
 }

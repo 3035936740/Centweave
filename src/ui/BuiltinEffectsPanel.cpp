@@ -152,7 +152,16 @@ void AppShell::builtinEffectsPanel() {
         f->combo(L("Mixer track"), mixerSelection_, targets, 0);
         f->spacing(2);
         const std::array<std::string_view,5> tabs{L("EQ"), L("Compressor"), L("Stereo delay"), L("Reverb"), L("Limiter")};
-        builtinEffectTab_ = g().segmented("effect-tab", f->row(27), tabs, builtinEffectTab_);
+        const auto tabBar=f->row(27);
+        builtinEffectTab_ = g().segmented("effect-tab", tabBar, tabs, builtinEffectTab_);
+        const bool practice=guide_.open && guide_.wanted=="fx-reverb" && !guide_.observed;
+        if(practice){
+            guide_.avoid=g().windowContent();
+            if(builtinEffectTab_!=3){
+                guideMark("fx-reverb",tabBar.cutLeft(tabBar.w*.6f).takeLeft(tabBar.w*.2f));
+                if(guide_.layer)guide_.prompt="Click the Reverb tab. The track name above tells you which insert you are editing.";
+            }
+        }
 
         const auto bus = std::size_t(mixerSelection_);
         const PresetTarget preset{PresetTarget::Kind::BuiltinEffect, {}, bus, builtinEffectTab_};
@@ -182,7 +191,18 @@ void AppShell::builtinEffectsPanel() {
             const auto toggle = header.takeLeft(g().font().measure(label, t.fontSize) + 33);
             bool enabled = draft.*activation.toggle;
             bool automate = false;
-            edited |= g().checkbox(label, toggle, enabled, editable);
+            const bool switched=g().checkbox(label, toggle, enabled, editable);
+            edited |= switched;
+            if(practice && builtinEffectTab_==3){
+                guideMark("fx-reverb",toggle);
+                if(guide_.layer)guide_.prompt=guide_.armed?
+                    "Press Space to listen if playback stopped. Click the same switch once more to restore the original sound.":
+                    "Click the reverb switch once. Listen to the end of each note.";
+                if(switched){
+                    if(guide_.armed)guide_.observed=true;
+                    else guide_.armed=true;
+                }
+            }
             if(g().controlResetMenu("activation", toggle, editable, editable ? &automate : nullptr)) {
                 enabled = defaults.*activation.toggle;
                 edited = true;

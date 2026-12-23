@@ -2,6 +2,329 @@
   "formatVersion": 1,
   "resources": [
     {
+      "name": "Fugue State Audio - 120-crossed",
+      "file": "samples/Drum-Loops/120-crossed.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/fugue-state-audio/loops/120-crossed.wav",
+      "modified": false,
+      "sha256": "aa4965a194500e4965aacbed5f4ce953714b7edc1661198ea10b89e37f33735a",
+      "size": 1059136
+    },
+    {
+      "name": "Fugue State Audio - 120-filterhats",
+      "file": "samples/Drum-Loops/120-filterhats.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/fugue-state-audio/loops/120-filterhats.wav",
+      "modified": false,
+      "sha256": "e1871a396fae6161179adb50804fabd9c3cacf32110da80678ee9928daf9ea3f",
+      "size": 2117536
+    },
+    {
+      "name": "Fugue State Audio - 120-funkybeat",
+      "file": "samples/Drum-Loops/120-funkybeat.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/fugue-state-audio/loops/120-funkybeat.wav",
+      "modified": false,
+      "sha256": "767af9fa3e164f3472623fe6c93f1d61d45f259cc66bd1ff1f5c28ef5a8c6d02",
+      "size": 1059242
+    },
+    {
+      "name": "Microlag - Drums_120BPM",
+      "file": "samples/Drum-Loops/Drums_120BPM.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/Loops/Drums_120BPM.wav",
+      "modified": false,
+      "sha256": "b5a0b00d3e2162f7c127206d07f1bc7c56ccec646569bed97ecc78ea1e0580f6",
+      "size": 2117536
+    },
+    {
+      "name": "Microlag - Drums_5-8_75BPM",
+      "file": "samples/Drum-Loops/Drums_5-8_75BPM.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/Loops/Drums_5-8_75BPM.wav",
+      "modified": false,
+      "sha256": "d4d7466044611beb79e45f68656cdb4f33b279a7412c0e55d6b68c26e12eb4d0",
+      "size": 2117536
+    },
+    {
+      "name": "Microlag - Drums_90BPM",
+      "file": "samples/Drum-Loops/Drums_90BPM.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/Loops/Drums_90BPM.wav",
+      "modified": false,
+      "sha256": "6ff12a65cda0f646f9f944067d769fb91304579f8826ee622705d3fc9d138e8c",
+      "size": 2823136
+    },
+    {
+      "name": "Fugue State Audio - coinshake1",
+      "file": "samples/Foley/coinshake1.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/fugue-state-audio/found-sounds/coinshake1.wav",
+      "modified": false,
+      "sha256": "99364999b89f70be6a3a696045c4831a4b1c68a215a6162338d8bf7e44fdf436",
+      "size": 724218
+    },
+    {
+      "name": "Fugue State Audio - glass-hit",
+      "file": "samples/Foley/glass-hit.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/fugue-state-audio/found-sounds/glass-hit.wav",
+      "modified": false,
+      "sha256": "bd6c8adbeb5c6f903fc16f4f6ae9e642ef87deda96613e5bad8f842fbc1bb4ee",
+      "size": 35358
+    },
+    {
+      "name": "Fugue State Audio - a-harm",
+      "file": "samples/Guitar-FX/a-harm.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/fugue-state-audio/guitar-fx/a-harm.wav",
+      "modified": false,
+      "sha256": "57dcf7ff15f7c109d244f54c78d1611d80237c2c690b12ed561f0a792452052e",
+      "size": 1035998
+    },
+    {
+      "name": "Fugue State Audio - d-harm",
+      "file": "samples/Guitar-FX/d-harm.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/fugue-state-audio/guitar-fx/d-harm.wav",
+      "modified": false,
+      "sha256": "3fdbe9d034fc2999848c79c34269ca0776a94bb159c85a34b13f1711bb6f530f",
+      "size": 907358
+    },
+    {
+      "name": "Fugue State Audio - e-harm",
+      "file": "samples/Guitar-FX/e-harm.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/fugue-state-audio/guitar-fx/e-harm.wav",
+      "modified": false,
+      "sha256": "9e940c4411d99dc400a81af59c3f3ed483855845fd934a6dbab4589c69595c48",
+      "size": 923996
+    },
+    {
+      "name": "Microlag - Bass_C_Minor_76BPM",
+      "file": "samples/Melodic/Bass_C_Minor_76BPM.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/Loops/Bass_C_Minor_76BPM.wav",
+      "modified": false,
+      "sha256": "12f490e8ea2c66190de8b0d79f9b64dd2d76b28b3339092770418216f019f735",
+      "size": 1671892
+    },
+    {
+      "name": "Microlag - Chord_D_Harmonic_Minor_81BPM",
+      "file": "samples/Melodic/Chord_D_Harmonic_Minor_81BPM.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/Loops/Chord_D_Harmonic_Minor_81BPM.wav",
+      "modified": false,
+      "sha256": "b93be8ffa76eff134af0c9979c32d61ab38a4ed18300fdf7c26f790d489ca4bd",
+      "size": 3136656
+    },
+    {
+      "name": "Microlag - Guitar_Db_Minor_74BPM",
+      "file": "samples/Melodic/Guitar_Db_Minor_74BPM.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/Loops/Guitar_Db_Minor_74BPM.wav",
+      "modified": false,
+      "sha256": "75f227fa3ef98131adf2796b70deb6aadd8b97e90a6736f64468322556dc95be",
+      "size": 3433384
+    },
+    {
+      "name": "Microlag - Clap1",
+      "file": "samples/One-Shots/Clap1.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/One-Shots/Drums/Clap1.wav",
+      "modified": false,
+      "sha256": "b85c03b4c534698b6e0d4c9d1ab1ca01f224cb64fafc205f6e9ec9724cf548f5",
+      "size": 66006
+    },
+    {
+      "name": "Microlag - Hihat1",
+      "file": "samples/One-Shots/Hihat1.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/One-Shots/Drums/Hihat1.wav",
+      "modified": false,
+      "sha256": "14dddc4b2041900c1a88e560dff4dc557649c6350631a831c6f63c4df0d1b83a",
+      "size": 17472
+    },
+    {
+      "name": "Microlag - Hihat2",
+      "file": "samples/One-Shots/Hihat2.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/One-Shots/Drums/Hihat2.wav",
+      "modified": false,
+      "sha256": "094af95ce38c97239872183442d98427144e0e4a3eaf41bf7cf973a19da1a74f",
+      "size": 34404
+    },
+    {
+      "name": "Microlag - Kick1",
+      "file": "samples/One-Shots/Kick1.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/One-Shots/Drums/Kick1.wav",
+      "modified": false,
+      "sha256": "76421cd952998571df801a8b96ccb8c756103029f49e099dda2b55fe49b9fe6b",
+      "size": 196680
+    },
+    {
+      "name": "Microlag - Snare1",
+      "file": "samples/One-Shots/Snare1.wav",
+      "format": "WAV",
+      "role": "factory-sample",
+      "license": "CC0-1.0",
+      "licenseEvidence": [
+        "samples/CC0-1.0.txt",
+        "samples/README.md"
+      ],
+      "source": "https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "downloadUrl": "https://raw.githubusercontent.com/stargatedaw/stargate-sample-pack/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/stargate-sample-pack/microlag/One-Shots/Drums/Snare1.wav",
+      "modified": false,
+      "sha256": "9986f9928cdf2118b7e95faeecfcc571d3767f2ec14eff98d2b0f4ede98a3bd8",
+      "size": 332334
+    },
+    {
       "name": "Tuning Workbench extension.json",
       "version": "1.0.2",
       "format": "Lua workspace extension",
@@ -255,8 +578,8 @@
       "designReference": "https://cari.institute/aesthetics/frutiger-aero",
       "modified": true,
       "generator": "tools/build_factory_themes.py",
-      "sha256": "21161ec4d6ac8471ea0f5531db113363776b2cbc142a44378211e40907ac424a",
-      "size": 429648
+      "sha256": "bff076c707fe68e4946d7c0041eec3179b8239dcc8a35d9fed8f35a85f4d5bfb",
+      "size": 1638516
     },
     {
       "name": "Skeuomorphism official theme",

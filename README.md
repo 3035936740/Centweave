@@ -22,6 +22,19 @@ Write **C♯5 + 32 cents** in the Piano Roll, or enter **431 Hz** in the Frequen
 
 ## Get started
 
+Open **Beginner guide → First session** and click **Open example**. Follow the arrows to play and stop the song, then double-click a clip to see its notes. Choose **Make your first loop** to write a short piece. Save your current work before opening an exercise. Press **Ctrl + Shift + S** to save a practice copy of an example.
+
+You can jump straight to a topic such as microtonal editing, automation or recording. In **Help → Keyboard and mouse shortcuts**, search by key or action. Try “quantize” to compare quick edits with the preview.
+
+- **Built-in resources** — Press **F8** and expand **Preset plugins**, **SoundFonts** or **Samples**. Drag an instrument to a channel, an effect to a mixer strip or a sample to the playlist. Click a sample to audition it. The search box also looks inside collapsed folders. Click the star to save a favorite. [Sample credits](resources/samples/README.md).
+- **22 EDO** — Under **File → Example songs**, choose `Flight-of-the-Bumblebee-22EDO-zhenlige.cwv` below the Liszt example. Press **F7** to see the opening tuning marker. The marker and scale-building lessons use this project at A4 = 440 Hz.
+- **Time zoom** — Hold **Ctrl** and scroll over the playlist, piano roll or automation curve. Double-click a zoom slider to type the exact width in pixels per beat.
+- **Audio clips** — Open `Audio-Clips.cwv` from **File → Example songs**. Listen to the guitar alone in bar one. Kick, clap and hi-hat join in bar two. Try muting a drum track or fading the guitar.
+- **Pitch links** — Open `Pitch-Links.cwv`. Follow ↑ 3/2 and ↓ 4/3 from C5 to G6 in *Pythagorean Fifths*. Press Space in SONG to hear the chain followed by *Answer*, a descending variation. Choose *Practice* above the grid and switch to PAT to try linking the last two notes without changing the song.
+- **Arrangement** — Open `False-Testament.cwv` in **File → Example songs**. Listen for G4 on beat two of the 2/4 pickup, then the change to 4/4. The drums enter at 0:11. At A′ (0:43), right-click the green light on Piano Lead to solo it, then left-click Piano Chords and Piano Arp to add them back. Piano Answer enters at 1:05. All four pianos use Release Cut VCSL and the five drum parts use MuseScore. A4 is set to 475.097 Hz to preserve the FL Studio pitch bend.
+- **RasterTone** — Open `Overclocked-Reason.cwv` below False Testament. Play in SONG mode to hear the eight-bar intro, then bars 9–116 on repeat. The 20 channels use the built-in synth at 22,050 Hz and 16 bits. Open a lead part near bar 109 to inspect the volume curve of the sustained note.
+- **Import** — Click **Practice MIDI** for `False-Testament.mid`, or drag a MIDI file onto the playlist and confirm to place the clip where you released it. Use `Practice.scl` for Scala scales.
+
 1. Open Centweave. A new project loads the **FM Electric Piano** SoundFont. Select its channel in the Channel Rack and open the Piano Roll.
 2. Choose a pitch grid in **Tuning**. Start with 24 or 31 EDO, or import a Scala scale. Time snap and pitch snap have separate controls.
 3. Draw some notes, then switch to **Frequency Roll** to see their frequencies. Click the ruler to set the playback start and press **Space** to play.
@@ -32,6 +45,7 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | Action | Shortcut or control |
 | --- | --- |
 | Play or pause | Space |
+| Quantize piano roll notes | Alt + Q opens the preview. Ctrl + Q applies the current grid immediately. |
 | Set playback start | Click the timeline ruler in the roll or Playlist |
 | Loop a time range | Shift + left-drag the Playlist or roll ruler, then press Space |
 | Clear a loop range | Double-click the loop cursor, or Shift + left-click the ruler |
@@ -44,7 +58,8 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | Toggle the Piano Roll | F7 |
 | Delete one note | Left-click it, then press Delete, or right-click the note |
 | Save or Save As | Ctrl + S or Ctrl + Shift + S |
-| Replace a track's instrument | Drop a sample or SF2 onto its channel in the Channel Rack |
+| Edit a RasterTone sound | Click **+** in the Channel Rack and choose **RasterTone**. Click the channel name, drag across the waveform and hold a key below to listen. New channels open on **Custom tone** with **Extension line** selected. |
+| Replace a track's instrument | Drop a sample or an SF2/SF3 SoundFont onto its channel in the Channel Rack |
 | Rename a channel or remove a Mixer Insert | Right-click the channel or Insert |
 | Edit a track | Right-click its Playlist header to rename, color, mute, solo, move, or delete it |
 | Select the audio device and buffer size | Open Audio Settings from the toolbar |
@@ -55,7 +70,7 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | --- | --- |
 | **Notes and tuning** | The Piano Roll shows note names and cents, and the Frequency Roll shows Hz. Use per-note slides and expression, ghost notes, separate time and pitch snap, just intonation, historical temperaments, world tuning presets, and Scala `.scl` / `.kbm`. Each pattern can have its own pitch grid. |
 | **Arrangement and projects** | Arrange patterns and audio clips in the Playlist. Set loop regions, time signatures, mode markers, and tempo changes. Undo, project recovery, and asset collection are built in. |
-| **Instruments** | Assign the bundled CC0 piano, another SF2, a WAV sampler, RasterTone, the additive synthesizer, or a third-party plugin to each instrument track. Exchange additive presets as `.cwa` files. |
+| **Instruments** | Assign the bundled CC0 piano, an SF2 or SF3 SoundFont, a WAV sampler, RasterTone, the additive synthesizer, or a third-party plugin to each instrument track. Exchange additive presets as `.cwa` files. |
 | **Mixing and plugins** | Use dB faders, pan, buses, EQ, sidechain compression, delay, reverb, limiting, and effect chains. Host VST3 and CLAP instruments and effects, and record and edit parameter automation. Per-note tuning depends on the plugin's expression support. |
 | **Recording and analysis** | Monitor audio input, record loop takes and multiple punch regions, and comp takes. Record MIDI and per-note expression, and edit MIDI events. Spectral tools cover FFT and STFT, fundamental and harmonic analysis, time–frequency masking, and WAV reconstruction. |
 | **Time stretching and exports** | Tempo Sync follows project tempo while preserving pitch. Export WAV and microtonal MIDI, or encode OGG and MP3 with FFmpeg. |

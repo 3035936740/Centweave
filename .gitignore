@@ -1,5 +1,6 @@
 /bin/
 /build/
+/.ignonre/
 /labs/*
 !/labs/pitch-check/
 /downloads/
@@ -17,5 +18,15 @@
 *.pdb
 *.wav
 *.cwv
+!/example/Bach-BWV846-JI.cwv
+!/example/example.cwv
+!/example/Liszt-S140-4b-JI.cwv
+!/example/Flight-of-the-Bumblebee-22EDO-zhenlige.cwv
+!/example/Audio-Clips.cwv
+!/example/Pitch-Links.cwv
+!/example/False-Testament.cwv
+!/example/Overclocked-Reason.cwv
+!/example/False-Testament.mid
+!/resources/samples/**/*.wav
 __pycache__/
 /*.log

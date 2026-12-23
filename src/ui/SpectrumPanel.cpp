@@ -14,6 +14,7 @@ void AppShell::oscilloscopePanel() {
     const bool preview = !playing_ && !rollPreview_ && !assetPreview_ && (enginePreviewing_ || auditioning_);
     const bool useAudition = preview ? !enginePreviewing_ : pattern;
     auto *source = useAudition ? auditionDevice_.get() : device_.get();
+    auto *tap = source ? &source->outputTap() : (!useAudition ? headlessOutput_.get() : nullptr);
     if (oscilloscopeOpen_ && !scopeDisplay_) scopeDisplay_ = std::make_unique<ScopeDisplay>();
     if (!oscilloscopeOpen_) scopeDisplay_.reset();
     const bool running = preview || (pattern ? (rollPreview_ && auditioning_) : playing_);
@@ -26,22 +27,23 @@ void AppShell::oscilloscopePanel() {
             view.frames = 0;
             view.pattern = pattern;
             view.preview = preview;
-            if (source) source->outputTap().select(33, MixerTapPoint::Eq);
+            if (tap) tap->select(33, MixerTapPoint::Eq);
         }
     }
     if (scopeDisplay_) scopeDisplay_->capturing = capture;
     if (auditionDevice_) auditionDevice_->outputTap().select(capture && useAudition ? 0 : 33, MixerTapPoint::Eq);
     if (device_) device_->outputTap().select(capture && !useAudition ? 0 : 33, MixerTapPoint::Eq);
+    if (headlessOutput_) headlessOutput_->select(capture && !useAudition ? 0 : 33, MixerTapPoint::Eq);
     if (!form || !scopeDisplay_) {
         endDialog("oscilloscope", form, 438);
         return;
     }
     auto &view = *scopeDisplay_;
-    if (capture && source) {
+    if (capture && tap) {
         unsigned count = 0;
-        if (source->outputTap().read(view.pending, &count)) {
+        if (tap->read(view.pending, &count)) {
             view.frames = count;
-            view.rate = source->sampleRate();
+            view.rate = source ? source->sampleRate() : 48000.;
             std::copy_n(view.pending.end() - 2 * count, 2 * count, view.samples.begin());
         }
         g().requestRedraw(1. / 30.);
@@ -55,6 +57,17 @@ void AppShell::oscilloscopePanel() {
     if (g().button(view.frozen ? L("Unfreeze") : L("Freeze"), freeze,
                    view.frozen ? gui::ButtonStyle::Accent : gui::ButtonStyle::Normal, view.frames > 0))
         view.frozen = !view.frozen;
+    if(guide_.open && guide_.wanted=="scope" && !guide_.observed && view.frames &&
+       g().isWindowFront("oscilloscope")){
+        guide_.avoid=g().windowContent();
+        if(guide_.armed && !view.frozen)guide_.observed=true;
+        else {
+            guide_.armed=view.frozen;
+            guideMark("scope",freeze);
+            guide_.prompt=view.frozen?"The waveform is held. Click Unfreeze to follow the audio again.":
+                "Try L, R and L + R, then click Freeze to hold a waveform. The music keeps playing.";
+        }
+    }
     const float group = std::min(198.f, header.w * .62f);
     const char *channels[] = {"L + R", "L", "R"};
     for (int i = 0; i < 3; ++i) {
@@ -207,8 +220,21 @@ void AppShell::spectrumPanel(){
     const auto &t=g().theme();
     auto &dl=g().dl();
     const bool busy=spectrumFuture_.valid() || spectralRenderFuture_.valid();
+    const bool lesson=guide_.open && guide_.wanted=="spectrum" && !guide_.observed && g().isWindowFront("spectrum");
+    if(lesson){
+        guide_.avoid=g().windowContent();
+        if(guide_.armed && !busy){
+            guide_.observed=spectrumResult_.has_value() && spectrumResultPath_==spectrumPath_;
+            guide_.armed=false;
+        }
+        if(busy)guide_.prompt="Analyzing in background...";
+    }
     f->pushDisabled(busy);
     if(f->button(L("Choose audio for analysis")))requestFile(FileDialogKind::AudioFile,[this](const std::filesystem::path &path){spectrumPath_=path;});
+    if(lesson && !busy && spectrumPath_.empty()){
+        guideMark("spectrum",f->lastRect());
+        if(guide_.layer)guide_.prompt="Click Choose audio for analysis. Use Practice WAV if you have no recording yet.";
+    }
     f->sameLine();
     if(f->button(L("Use current sample"),gui::ButtonStyle::Normal) && !document_.channels.empty() && document_.channels[channelIndex_].kind=="sampler")spectrumPath_=sf2Path();
     f->wrapped(spectrumPath_.empty()?std::string(L("No audio selected")):pathToUtf8(spectrumPath_),t.textDim);
@@ -223,7 +249,14 @@ void AppShell::spectrumPanel(){
     f->number(L("Peak threshold / dB"),spectrumSettings_.thresholdDb,-200,0,1,"%.1f");
     f->number(L("Track match / cents"),spectrumSettings_.tracking.toleranceCents,0,1200,1,"%.1f");
     f->pushDisabled(spectrumPath_.empty());
-    if(f->button(L("Analyze spectrum"),gui::ButtonStyle::Accent))try{startSpectrumAnalysis();}catch(const std::exception &e){spectrumError_=e.what();}
+    if(f->button(L("Analyze spectrum"),gui::ButtonStyle::Accent))try{
+        startSpectrumAnalysis();
+        if(lesson)guide_.armed=spectrumFuture_.valid();
+    }catch(const std::exception &e){spectrumError_=e.what();}
+    if(lesson && !busy && !spectrumPath_.empty() && !guide_.observed){
+        guideMark("spectrum",f->lastRect());
+        if(guide_.layer)guide_.prompt="Check the filename above, then click Analyze spectrum. The audio file is not changed.";
+    }
     f->popDisabled();
     f->popDisabled();
     if(busy)f->text(L(spectralRenderFuture_.valid()?"Resynthesizing in background...":"Analyzing in background..."),t.accent);

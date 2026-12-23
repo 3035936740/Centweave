@@ -5,7 +5,7 @@ param(
  [ValidateRange(0,127)][int]$NoteKey=69,
  [switch]$Exact,
  [string[]]$PluginPaths=@(
-  'D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3',
+  $(if($env:CW_TEST_RASTERTONE_VST3){$env:CW_TEST_RASTERTONE_VST3}else{"$env:CommonProgramFiles/VST3/RasterTone.vst3"}),
   'C:/Program Files/Common Files/VST3/Magical8bitPlug2/Magical8bitPlug2.vst3',
   'C:/Program Files/Common Files/VST3/GB DrumBox/GB DrumBox.vst3',
   'C:/Program Files/Common Files/CLAP/MIDI Lens.clap',

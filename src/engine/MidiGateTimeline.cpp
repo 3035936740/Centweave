@@ -14,7 +14,6 @@ MidiGateTimelines compileMidiGateTimelines(const RenderPlan &plan,std::span<cons
     using Key=std::tuple<std::size_t,std::uint64_t,unsigned>;
     auto key=[](std::size_t channel,MidiControlAddress address){return Key{channel,address.context,address.channel};};
     std::unordered_set<std::uint64_t> wanted(ids.begin(),ids.end());std::set<Key> relevant;std::unordered_map<std::uint64_t,Key> addresses;
-    for(const auto &e:plan.events){cancel.check();if(e.on && !e.pitch && !e.expression && wanted.contains(e.id)){const auto address=key(e.channel,e.midi);relevant.insert(address);addresses.emplace(e.id,address);}}
     struct Group {bool sustain=false,sostenuto=false;std::set<std::uint64_t> down,released,unprotected,captured,known;};
     std::map<Key,Group> groups;std::unordered_map<std::uint64_t,MidiGateState> states;MidiGateTimelines result;std::size_t points=0,actions=0;
     auto emit=[&](std::uint64_t id,MidiGateState state,std::uint64_t frame){
@@ -22,6 +21,17 @@ MidiGateTimelines compileMidiGateTimelines(const RenderPlan &plan,std::span<cons
         auto &line=result[id];if(!line.empty() && line.back().frame==frame)line.back().state=state;
         else {if(++points>2000000)throw std::runtime_error("Playback MIDI gate point limit exceeded");line.push_back({frame,state});}
     };
+    // A controller-free score cannot sustain or capture a key. Its gate
+    // changes are fully described by the on/off entries retained in each page.
+    if(plan.events.paged() && plan.midiEvents.empty()){
+        plan.events.chasePrefix(plan.events.size(),[&](const PlaybackEvent &e){
+            cancel.check();
+            if(!e.pitch && !e.expression && wanted.contains(e.id))
+                emit(e.id,{e.on && !e.midiReleased},e.frame);
+        });
+        return result;
+    }
+    for(const auto &e:plan.events){cancel.check();if(e.on && !e.pitch && !e.expression && wanted.contains(e.id)){const auto address=key(e.channel,e.midi);relevant.insert(address);addresses.emplace(e.id,address);}}
     auto remove=[&](Group &g,std::uint64_t id,std::uint64_t frame){g.down.erase(id);g.released.erase(id);g.unprotected.erase(id);g.captured.erase(id);emit(id,{},frame);};
     auto release=[&](Group &g,std::uint64_t id,std::uint64_t frame){auto state=states[id];if(!state.active || state.released)return;state.released=true;g.down.erase(id);
         if(g.sustain || (g.sostenuto && state.sostenuto)){g.released.insert(id);if(!state.sostenuto)g.unprotected.insert(id);emit(id,state,frame);}else remove(g,id,frame);

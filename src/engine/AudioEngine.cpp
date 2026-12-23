@@ -2,6 +2,7 @@
 #include "core/ChannelSolo.h"
 #include "core/ClipSourceWindow.h"
 #include "engine/Sf2PreparedRestore.h"
+#include "engine/Sf2PreparedChord.h"
 #include "engine/Sf2RestorePreparation.h"
 #include "core/NotePitchCurve.h"
 #include "plugins/RemoteInstrument.h"
@@ -13,6 +14,8 @@
 #include "mixer/LatencyLayout.h"
 #include "mixer/PluginBypass.h"
 #include "engine/MidiPlayback.h"
+#include "engine/PlaybackNotePatch.h"
+#include "engine/PlaybackSweep.h"
 #include "engine/PlaybackNoteDispatch.h"
 #include "engine/PianoPitchReserve.h"
 #include "engine/SamplerTempoPreparation.h"
@@ -35,7 +38,7 @@
 #include "core/PluginAutomationTarget.h"
 #include "core/PedalAutomation.h"
 #include "core/Paths.h"
-#include "instruments/raster/RasterInstrument.h"
+#include "instruments/rastertone/RasterInstrument.h"
 #include "instruments/sampler/SamplerInstrument.h"
 #include "instruments/sampler/SamplerTempo.h"
 #include "instruments/sf2/Sf2Instrument.h"
@@ -269,6 +272,48 @@ static void updateHeldPitch(PlaybackEvent &held,const PlaybackEvent &pitch){
     held.pitchOriginFrame=pitch.pitchOriginFrame;held.pitchAnchorFrame=pitch.pitchAnchorFrame;held.frequencySeconds=pitch.frequencySeconds;
 }
 
+static void chaseNoteEvent(std::unordered_map<std::uint64_t,PlaybackEvent> &held,const PlaybackEvent &e){
+    if(e.expression || e.pitch){
+        const auto it=held.find(e.id);
+        if(it==held.end())return;
+        auto &voice=it->second;
+        if(e.expression==1){voice.pressure=e.expressionValue;voice.pressureFrame=e.expressionFrame;}
+        else if(e.expression==2){voice.brightness=e.expressionValue;voice.brightnessFrame=e.expressionFrame;}
+        else if(e.expression==3)voice.volume=e.expressionValue;
+        else if(e.pitch)updateHeldPitch(voice,e);
+    }else if(e.on)held[e.id]=e;
+    else held.erase(e.id);
+}
+
+static void setLoopFrames(RenderPlan &p,const Document &d,double rate){
+    const auto frame=[&](Beat beat){return std::uint64_t(std::llround(p.tempo.secondsAt(beat.value())*rate));};
+    p.explicitLoopRange=d.loopRange;
+    p.loopStart=d.loopRange?frame(d.loopStart):0;
+    // Even a musical range that rounds to one sample must advance the clock.
+    p.loopEnd=d.loopRange?std::max(p.loopStart+1,frame(d.loopEnd)):p.length;
+}
+
+// A loop chases events strictly before its start. Events on that sample
+// are dispatched normally on each pass, after the held voices are restored.
+static void indexLoopNotes(RenderPlan &plan,const PlaybackCancellation &cancel){
+    plan.loopEvent=std::ranges::lower_bound(plan.events,plan.loopStart,{},&PlaybackEvent::frame)-plan.events.begin();
+    std::unordered_map<std::uint64_t,PlaybackEvent> held;
+    std::size_t checked=0;
+    plan.events.chasePrefix(plan.loopEvent,[&](const PlaybackEvent &e){
+        if(!(checked++%256))cancel.check();
+        chaseNoteEvent(held,e);
+    });
+    plan.loopHeld.clear();
+    for(const auto &[id,e]:held)plan.loopHeld.push_back(e);
+    std::ranges::sort(plan.loopHeld,{},&PlaybackEvent::id);
+}
+static void finishNotePatch(const PlaybackNotePatch &patch,const RenderPlan &prior,RenderPlan &next,
+                            const Document &document,double rate,const PlaybackCancellation &cancel={}){
+    patch.splice(prior,next,rate,cancel);
+    indexLoopNotes(next,cancel);
+    PlaybackNotePatch::remember(next,document,rate);
+}
+
 // Non-real-time: musical curve positions stay unchanged; only scheduling boundaries include PDC.
 static void rebuildPluginAutomationFrames(RenderPlan &plan){
     plan.pluginAutomationFrames.clear();
@@ -372,11 +417,11 @@ static void compilePluginNoteMix(RenderPlan &plan,const Document &doc,std::uint3
     }
     // Avoid sending a second balance or gain to the instrument.
     if(plan.sharedNotePanMask)
-        for(auto &event:plan.events)
+        for(auto &event:plan.events.edit())
             if(plan.sharedNotePanMask&(1u<<event.channel))event.pan=0.;
-    std::erase_if(plan.events,[mask](const PlaybackEvent &e){return e.expression==3 && (mask&(1u<<e.channel));});
+    std::erase_if(plan.events.edit(),[mask](const PlaybackEvent &e){return e.expression==3 && (mask&(1u<<e.channel));});
 }
-static RenderPlan compilePlaybackImpl(const Document &d,double sr,const PlaybackCancellation &cancel,const std::set<std::string> &independent,std::shared_ptr<const CompiledPluginSysEx> sysEx={}) {
+static RenderPlan compilePlaybackImpl(const Document &d,double sr,const PlaybackCancellation &cancel,const std::set<std::string> &independent,std::shared_ptr<const CompiledPluginSysEx> sysEx={},PlaybackNotePatch *patch=nullptr) {
     cancel.check();validate(d);cancel.check();
     std::uint32_t pluginNoteMix=0;
     if (!std::isfinite(sr) || sr < 8000 || sr > 384000)
@@ -476,7 +521,13 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
         return id;
     };
     auto programChannels=pluginProgramChannels(d,cancel);programChannels.insert(independent.begin(),independent.end());
+    const auto pitchBudget=playbackPitchBudget(sr);
     std::uint64_t pitchHistoryWork=0;
+    std::size_t pitchCount=0;
+    const bool deferSweep=!patch && referenceCurve && referenceCurve->points.size()>1 &&
+        !p.pluginSysEx && independent.empty() && programChannels.empty() && PlaybackNotePatch::simple(d) &&
+        frame(referenceCurve->points.back().at.value())>=65536;
+    std::vector<SweepVoice> sweep;
     for (auto &clip : d.clips) {
         cancel.check();
         p.length = std::max(p.length, frame(clip.start.value() + clip.length.value()));
@@ -510,12 +561,13 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                                      }) -
                         d.channels.begin();
                     firstOnset[channel]=std::min(firstOnset[channel],start);
+                    if(patch && patch->retain(id,runtimeIds.size()))continue;
                     const auto originBeat=clip.start.value()+occurrence.start-occurrence.elapsed;
                     // Fixed-Hz Pattern notes use their stored pitch as the base for A4 automation.
                     // Audio clips retain their source pitch unless their note follows project tuning.
                     const auto *noteReferenceCurve = (clip.audioSource || pattern.audioClip) &&
                         n.pitch.binding == PitchBinding::AbsoluteHz ? nullptr : referenceCurve;
-                    const auto history = compilePitchHistory(n, p.tempo, d.referenceHz, sr, originBeat, start, end,
+                    auto history = deferSweep ? CompiledPitchHistory{} : compilePitchHistory(n, p.tempo, d.referenceHz, sr, originBeat, start, end,
                         occurrence.elapsed, pitchHistoryWork, cancel,
                         masterTimeline.at(d.channels[channel].id, n.midiChannel), noteReferenceCurve);
                     PlaybackEvent onset{start,id,0,n.velocity,true,std::size_t(channel),false,
@@ -546,8 +598,11 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                        (occurrence.elapsed==0 || (p.pluginSysEx && p.pluginSysEx->wireExport)) &&
                        !pattern.midiCaptureId.empty() && n.midiCaptureId==pattern.midiCaptureId)onset.captureOrder=n.midiOrder;
                     onset.playback={midiClipContext(clip.id,occurrence.repeatIndex),0,history.origin,n.start.value(),true};
-                    history.assign(onset,sr);const auto hz=onset.hz;p.events.push_back(onset);
-                    PlaybackEvent off{end,id,hz,n.velocity,false,std::size_t(channel)};off.sampleOffsetSeconds=onset.sampleOffsetSeconds;off.pluginProgramReceiver=onset.pluginProgramReceiver;if(off.pluginProgramReceiver)off.midi=onset.midi;history.assign(off,sr);
+                    const auto onsetIndex=std::uint32_t(p.events.size());
+                    if(!deferSweep)history.assign(onset,sr);
+                    const auto hz=onset.hz;p.events.push_back(onset);
+                    PlaybackEvent off{end,id,hz,n.velocity,false,std::size_t(channel)};off.sampleOffsetSeconds=onset.sampleOffsetSeconds;off.pluginProgramReceiver=onset.pluginProgramReceiver;if(off.pluginProgramReceiver)off.midi=onset.midi;
+                    if(!deferSweep)history.assign(off,sr);
                     const auto period=clip.repeat?clip.loopLength.value():clip.length.value();
                     const auto originalEnd=double(occurrence.repeatIndex)*period+(n.start.value()-clip.sourceOffset.value()+n.duration.value());
                     if(n.midiOffOrder && n.midiCaptureId==pattern.midiCaptureId && !pattern.midiCaptureId.empty() &&
@@ -567,34 +622,34 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                         }
                     }
                     p.events.push_back(off);
-                    appendNoteExpressions(p.events,n.pressureCurve,1,0,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel);
-                    appendNoteExpressions(p.events,n.brightnessCurve,2,64./127,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel);
+                    appendNoteExpressions(p.events.edit(),n.pressureCurve,1,0,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel);
+                    appendNoteExpressions(p.events.edit(),n.brightnessCurve,2,64./127,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel);
                     const auto &track=d.channels[channel];
                     const double noteGain=track.kind=="sampler" && !clip.audioSource && !pattern.audioClip?
                         Note::velocityPlaybackGain:1.;
                     if(isPluginKind(track.kind) && (n.pan!=0. || !n.volumeCurve.empty()))pluginNoteMix|=1u<<channel;
                     if(isBuiltinInstrument(track) || isPluginKind(track.kind))
-                        appendNoteExpressions(p.events,n.volumeCurve,3,1.,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel,0,false,noteGain);
-                    const bool tempoSampler=track.kind=="sampler" && track.sampler.tempoSync;
-                    const auto fine=tempoSampler?std::exp2(track.sampler.fineCents/1200):1.;
-                    auto previousPitch=onset.hz;
-                    for(const auto &point:history.points){
-                        if(point.frame<=std::int64_t(start) || point.frame>=std::int64_t(end))continue;
-                        PlaybackEvent event{std::uint64_t(point.frame),id,point.hz,n.velocity,false,std::size_t(channel),true};event.sampleOffsetSeconds=onset.sampleOffsetSeconds;event.pluginProgramReceiver=onset.pluginProgramReceiver;if(event.pluginProgramReceiver)event.midi=onset.midi;history.assign(event,sr);
-                        if(tempoSampler && (previousPitch*fine)/track.sampler.rootHz==1. &&
-                           (event.hz*fine)/track.sampler.rootHz!=1.){
-                            event.tempoPitchFromIdentity=true;
-                            event.playback=onset.playback;
-                        }
-                        previousPitch=event.hz;
-                        p.events.push_back(event);
+                        appendNoteExpressions(p.events.edit(),n.volumeCurve,3,1.,onset,end,p.tempo,sr,clip.start.value()+occurrence.start,occurrence.elapsed,cancel,0,false,noteGain);
+                    if(deferSweep){
+                        sweep.push_back({&n,noteReferenceCurve,originBeat,occurrence.elapsed,onsetIndex,p.events.size(),{}});
+                    }else if(history.points.size()>1 && history.points.back().frame>std::int64_t(start)){
+                        auto &voice=sweep.emplace_back(SweepVoice{&n,noteReferenceCurve,originBeat,occurrence.elapsed,
+                                                                  onsetIndex,p.events.size(),std::move(history)});
+                        voice.trim(onset,end,track);
+                        pitchCount+=voice.emitted();
                     }
-                    if (p.events.size() >= 1000000)
+                    if (p.events.size() >= playbackEventLimit || p.events.size()+pitchCount >= pitchBudget)
                         throw std::runtime_error("Playback event limit exceeded");
                 }
                 for(std::size_t i=0;i<d.channels.size();++i)
                     if(firstOnset[i]!=UINT64_MAX)p.rowStarts[i].emplace_back(firstOnset[i],clip.row);
             }
+    }
+    if(deferSweep){
+        compileSweepVoices(sweep,p,d,sr,cancel);
+        for(const auto &job:sweep)pitchCount+=job.emitted();
+        if(p.events.size()+pitchCount>=pitchBudget)
+            throw std::runtime_error("Playback event limit exceeded");
     }
     for(auto &rows:p.rowStarts){
         std::ranges::sort(rows);
@@ -605,15 +660,19 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
     if (!p.length)
         p.length = frame(8);
     std::uint64_t comparisons=0;
-    std::stable_sort(p.events.begin(), p.events.end(), [&](auto &a, auto &b) {
-        if(!(++comparisons%4096))cancel.check();
-        auto order=[](const auto &e){return e.expression?3:e.pitch?2:e.on?1:0;};return a.frame<b.frame || (a.frame==b.frame && order(a)<order(b));
-    });
-    p.explicitLoopRange = d.loopRange;
-    p.loopStart = d.loopRange ? frame(d.loopStart.value()) : 0;
-    // A positive musical range can collapse when both endpoints round to
-    // the same sample. The render loop needs at least one frame to advance.
-    p.loopEnd = d.loopRange ? std::max(p.loopStart+1,frame(d.loopEnd.value())) : p.length;
+    const auto priority=[](const PlaybackEvent &e){return e.expression?3:e.pitch?2:e.on?1:0;};
+    if(!pitchCount){
+        std::stable_sort(p.events.edit().begin(), p.events.edit().end(), [&](const auto &a,const auto &b) {
+            if(!(++comparisons%4096))cancel.check();
+            return a.frame<b.frame || (a.frame==b.frame && priority(a)<priority(b));
+        });
+    }else{
+        const auto count=p.events.size()+pitchCount;
+        const bool paged=!patch && referenceCurve && count>=8192 && !p.pluginSysEx &&
+            (deferSweep || PlaybackNotePatch::simple(d));
+        mergePitchEvents(p.events,sweep,count,paged,cancel);
+    }
+    setLoopFrames(p,d,sr);
     compileMidiPlayback(d,p,sr,cancel,programChannels);
     // A restored pre-trim note was already down before the window. A CC120 at
     // that window's first sample must clear it, while a fresh same-frame onset
@@ -628,32 +687,13 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
             if(e.on && !e.pitch && !e.expression && e.elapsedSeconds>0 &&
                kills.contains({e.frame,e.channel,e.midi.context,e.midi.channel}))omitted.insert(e.id);
         }
-        std::erase_if(p.events,[&](const auto &e){return omitted.contains(e.id);});
+        std::erase_if(p.events.edit(),[&](const auto &e){return omitted.contains(e.id);});
     }
 
     compilePluginNoteMix(p,d,pluginNoteMix,cancel);
-    p.loopEvent =
-        std::lower_bound(p.events.begin(), p.events.end(), p.loopStart,
-                         [](auto &event, auto position) { return event.frame < position; }) -
-        p.events.begin();
-    std::unordered_map<std::uint64_t, PlaybackEvent> held;
-    for (std::size_t i = 0; i < p.loopEvent; ++i) {
-        if(!(i%256))cancel.check();
-        auto &e = p.events[i];
-        if(e.expression){if(auto it=held.find(e.id);it!=held.end()){if(e.expression==1){it->second.pressure=e.expressionValue;it->second.pressureFrame=e.expressionFrame;}else if(e.expression==2){it->second.brightness=e.expressionValue;it->second.brightnessFrame=e.expressionFrame;}else if(e.expression==3)it->second.volume=e.expressionValue;}}
-        else if (e.pitch) {
-            if (auto it = held.find(e.id); it != held.end())
-                updateHeldPitch(it->second,e);
-        } else if (e.on)
-            held[e.id] = e;
-        else
-            held.erase(e.id);
-    }
-    for (auto &[id, e] : held) {
-        p.loopHeld.push_back(e);
-    }
-    std::sort(p.loopHeld.begin(), p.loopHeld.end(), [](auto &a, auto &b) { return a.id < b.id; });
+    if(!patch)indexLoopNotes(p,cancel);
     if(!p.pluginSysEx || !p.pluginSysEx->wireExport)compilePluginProgramSchedule(d,p,cancel,programChannels);
+    PlaybackNotePatch::remember(p,d,sr);
     cancel.check();return p;
 }
 RenderPlan compilePlayback(const Document &d,double sr,const PlaybackCancellation &cancel){
@@ -676,7 +716,7 @@ RenderPlan compileMidiWirePlayback(const Document &d,double sr,const PlaybackCan
     auto p=compilePlaybackImpl(d,sr,cancel,channels,std::move(data));
     const bool solo=std::any_of(d.channels.begin(),d.channels.end(),[](const auto &c){return c.solo;});
     auto muted=[&](const auto &e){const auto &channel=d.channels[e.channel];return channelMutedByMix(channel.muted,channel.solo,solo);};
-    std::erase_if(p.events,muted);std::erase_if(p.midiEvents,muted);
+    std::erase_if(p.events.edit(),muted);std::erase_if(p.midiEvents,muted);
     if(p.events.size()+p.midiEvents.size()>3000000)throw std::runtime_error("MIDI export schedule capacity exceeded");
     for(std::size_t i=0;i<p.midiEvents.size();++i){cancel.check();p.pluginDispatch.push_back({p.midiEvents[i].frame,i,true});}
     for(std::size_t i=0;i<p.events.size();++i){cancel.check();p.pluginDispatch.push_back({p.events[i].frame,i});}
@@ -742,8 +782,17 @@ void AudioEngine::adoptPlaybackPlan(PlanUpdate &update,std::optional<PlanCursors
         update.retiredSf2LoopPlanRevision=playbackPlanRevision_;
     activePlanHasCompletedSf2Loop_=false;
     if(update.retimedClick){
-        if(update.loopBoundary)std::swap(clickTrack_,*update.retimedClick);
+        // The clock history still describes the outgoing score until renderSegment.
+        if(update.retimeAtPlayhead && latency_==masterLimiterLatency_)
+            update.retimedClick->continuePulse(clickTrack_,automationClock_.delayed(renderedFrames_,0).frame,position_);
+        if(update.loopBoundary || update.retimeAtPlayhead)std::swap(clickTrack_,*update.retimedClick);
         else clickTrack_.retime(*update.retimedClick);
+    }
+    // Bindings and lane-indexed Read state must become visible in the same
+    // callback. Retain the old arrays until the control owner reclaims them.
+    if(update.replacementBindings){
+        pluginAutomationReads_.swap(update.replacementAutomationReads);
+        update.automationBindingsAdopted=true;
     }
     std::swap(plan_,update.plan);
     ++playbackPlanRevision_;
@@ -833,6 +882,26 @@ bool AudioEngine::waitingForNativeRestartRetirement(std::size_t channel) const n
         !nativeRestartRetirementHasRoom();
 }
 
+// Control owner only, after the callback has relinquished this schedule.
+// A long reference curve can leave hundreds of MB of pages and per-voice
+// pitch values to free. Transfer only those value arrays, never a plugin,
+// instrument, editor, or live plan. Bound cleanup to one job per engine.
+void AudioEngine::retirePitchEvents(RenderPlan &old,std::vector<PlanUpdate::Delta> *changes) noexcept {
+    if(offline_ || !old.events.paged() || old.events.size()<32768 ||
+       (retiringPitchEvents_.valid() &&
+        retiringPitchEvents_.wait_for(std::chrono::seconds(0))!=std::future_status::ready))return;
+    old.noteSnapshot.reset(); // Keep the pages alive via old.events until handoff.
+    std::vector<PlanUpdate::Delta> deltas;
+    if(changes)deltas.swap(*changes);
+    try{
+        retiringPitchEvents_=std::async(std::launch::async,
+            [events=std::move(old.events),deltas=std::move(deltas)]() mutable {
+                // Free on the worker even if its future retains the callable.
+                events=PlaybackEvents{};
+                std::vector<PlanUpdate::Delta>{}.swap(deltas);
+            });
+    }catch(...){ /* The control thread reclaims the arrays on launch failure. */ }
+}
 void AudioEngine::reclaimPlaybackUpdate(PlanUpdate *update,bool duringPlayback) noexcept {
     if(!update)return;
     if(update->retiredSf2LoopPlanRevision)try{
@@ -934,6 +1003,7 @@ void AudioEngine::reclaimPlaybackUpdate(PlanUpdate *update,bool duringPlayback) 
             commitSourceLatencyGrowth(update->sourceLatencyGrowth,std::move(update->sourceGrowthBindings));
         sourceTransitionMask_.store(0,std::memory_order_release);
     }
+    retirePitchEvents(update->plan,&update->deltas);
     delete update;
 }
 void AudioEngine::clearPlanUpdates() noexcept {
@@ -944,7 +1014,10 @@ void AudioEngine::clearPlanUpdates() noexcept {
     reclaimPlaybackUpdate(pendingPlan_.exchange(nullptr));
     reclaimPlaybackUpdate(retiredPlan_.exchange(nullptr));
     reclaimPlaybackUpdate(missedPrimedSourceRestart_.exchange(nullptr));
-    reclaimPlaybackUpdate(automationTransition_);automationTransition_=nullptr;
+    // A tempo-synced source swap can drain both its old automation and PCM.
+    // They share one plan, reclaimed only after the last reader releases it.
+    if(automationTransition_!=sourceTransition_)reclaimPlaybackUpdate(automationTransition_);
+    automationTransition_=nullptr;
     reclaimPlaybackUpdate(sourceTransition_);sourceTransition_=nullptr;sourceFadeCursor_=0;sourceWaitFrames_=0;
     deferredNativeRestartRetirements_={};
     planRejected_.store(false);
@@ -986,13 +1059,29 @@ static bool sameEffectRoutingGraph(const PluginSlot &a,const PluginSlot &b){
 // EQ and effect targets use metadata prepared with the running graph.
 // Faders are evaluated by the mixer. Existing parameter lanes can exchange
 // curves without changing the order of the installed plug-in bindings.
-static bool reusableAutomation(const Document &a,const Document &b){
+static bool reusableAutomation(const Document &a,const Document &b,bool rebuildPitch=false,bool rebuildPedals=false,
+                               bool allowNewTargets=false){
     if(a.automation==b.automation)return true;
     if(builtinEffectPreparation(a)!=builtinEffectPreparation(b))return false;
-    const auto bound=[](const AutomationLane &lane){
+    // Point drags keep lane identifiers in order. Avoid scanning the old
+    // document once per plug-in or EQ lane on each interactive update.
+    if(allowNewTargets && std::ranges::equal(a.automation,b.automation,{},
+                                           &AutomationLane::id,&AutomationLane::id))
+        allowNewTargets=false;
+    const auto bound=[rebuildPitch,rebuildPedals](const AutomationLane &lane){
+        // A4 is compiled into pitch events and pedal lanes into MIDI CCs.
+        if(rebuildPitch && lane.parameter==Document::referenceAutomationKey)return false;
+        if(rebuildPedals && pedalAutomationTarget(lane.parameter))return false;
         return lane.parameter!="gainDb" && lane.parameter!="pan" && !mixerFaderTarget(lane.parameter);
     };
-    return std::ranges::equal(a.automation|std::views::filter(bound),b.automation|std::views::filter(bound),
+    // Creating an automation clip appends a lane. Only add pre-existing DSP
+    // targets; removing or redirecting a binding needs a separate restore.
+    auto existing=[&](const AutomationLane &lane){
+        if(!bound(lane))return false;
+        if(!allowNewTargets || (!pluginAutomationId(lane.parameter) && !eqAutomationTarget(lane.parameter)))return true;
+        return std::ranges::find(a.automation,lane.id,&AutomationLane::id)!=a.automation.end();
+    };
+    return std::ranges::equal(a.automation|std::views::filter(bound),b.automation|std::views::filter(existing),
         [](const AutomationLane &x,const AutomationLane &y){
             if(x==y)return true;
             if(x.parameter!=y.parameter || x.channelId!=y.channelId)return false;
@@ -1050,6 +1139,20 @@ static bool samePlaybackMeters(const Document &a, const Document &b) {
                                          left.denominator == right.denominator && left.grouping == right.grouping;
                               });
 }
+// The MIDI editor can move a packet, delete it, or undo that deletion.
+// Never treat a change of receiver or of an opaque payload as a timing edit.
+static bool compatibleSysExEdit(const Pattern &a,const Pattern &b) {
+    if(a.midiSysEx==b.midiSysEx)return true;
+    if(a.midiSysEx.empty() || b.midiSysEx.empty())return false;
+    std::unordered_map<std::string_view,const Pattern::SysExEvent *> previous;
+    for(const auto &packet:a.midiSysEx)previous.emplace(packet.id,&packet);
+    for(const auto &packet:b.midiSysEx) {
+        const auto it=previous.find(packet.id);
+        if(it==previous.end())continue;
+        if(it->second->channelId!=packet.channelId || it->second->bytes!=packet.bytes)return false;
+    }
+    return true;
+}
 static bool compatibleGraph(const Document &before,const Document &after,bool sources,bool native=false,bool loopBoundary=false,
                             ControlClipDeadline *changedControlClip=nullptr,double playbackBeat=-1,
                             std::vector<const Clip *> *removedControlClips=nullptr,std::uint32_t preparedPrograms=0,std::uint32_t restartingSource=0){
@@ -1058,7 +1161,9 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
         if(before.clips!=after.clips || before.patterns.size()!=after.patterns.size())return false;
         for(std::size_t i=0;i<before.patterns.size();++i){const auto &a=before.patterns[i],&b=after.patterns[i];
             if(a.id!=b.id || a.name!=b.name || a.midiCaptureId!=b.midiCaptureId ||
-               (a.midiControls!=b.midiControls && !nativeControlChanges(before,after,a,b)) || a.midiSysEx!=b.midiSysEx || a.pluginInputStates!=b.pluginInputStates)return false;
+               (a.midiControls!=b.midiControls && !nativeControlChanges(before,after,a,b)) ||
+               (loopBoundary ? a.midiSysEx!=b.midiSysEx : !compatibleSysExEdit(a,b)) ||
+               a.pluginInputStates!=b.pluginInputStates)return false;
         }
     }
     // Preserve controlled Clip structure and unsupported receiver histories. Native
@@ -1217,10 +1322,14 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
         }
     }
     // Atomic mix controls can change while a worker holds the last published note snapshot.
+    const bool nativeLanes=sources && native && !loopBoundary && before.automation!=after.automation &&
+        std::ranges::all_of(after.channels,[](const Channel &c){
+            return c.kind=="sf2" || (c.kind=="sampler" && !c.sampler.tempoSync);
+        });
     if(before.channels.size()!=after.channels.size() || before.mixer.size()!=after.mixer.size() ||
        before.bpm!=after.bpm || before.tempo!=after.tempo || before.tempoAutomationEnabled!=after.tempoAutomationEnabled || before.tempoOutsideArrangement!=after.tempoOutsideArrangement || !samePlaybackMeters(before,after) ||
        (loopBoundary ? before.automation!=after.automation && !loopAutomationChangeMask(before,after)
-                     : !reusableAutomation(before,after)) ||
+                     : !reusableAutomation(before,after,nativeLanes,nativeLanes,sources && native)) ||
        before.loopRange!=after.loopRange || before.loopStart!=after.loopStart || before.loopEnd!=after.loopEnd)return false;
     for(std::size_t i=0;i<before.channels.size();++i){const auto &a=before.channels[i],&b=after.channels[i];
         if(a.id!=b.id)return false;
@@ -1273,14 +1382,44 @@ static bool sameArrangementExceptClipNoteAndControlEdits(const Document &a,const
     return std::equal(a.patterns.begin(),a.patterns.end(),b.patterns.begin(),
         [&](const auto &left,const auto &right){return content(left)==content(right);});
 }
+// Temporary grouping during a live edit. Pin immutable event pages rather
+// than making a full copy per voice (and another for each delta). Flat
+// timelines can still be rewritten by MIDI preparation, so keep their own
+// values. No references into these groups escape the compiler.
+namespace {
+struct VoiceEventGroup {
+    std::vector<const PlaybackEvent *> pinned;
+    std::vector<PlaybackEvent> owned;
+    std::size_t pitches=0;
+    void append(const PlaybackEvent &e,bool immutable=false){
+        if(immutable)pinned.push_back(&e);
+        else owned.push_back(e);
+        pitches+=e.pitch;
+    }
+    // A late gate reconciliation, if present, always appends owned events
+    // after the original group. Compare values in the original order.
+    const PlaybackEvent &at(std::size_t i) const {
+        return i<pinned.size()?*pinned[i]:owned[i-pinned.size()];
+    }
+    const PlaybackEvent &front() const {return at(0);}
+    auto sequence() const {
+        return std::views::iota(std::size_t{},pinned.size()+owned.size()) |
+               std::views::transform([this](std::size_t i)->const PlaybackEvent &{return at(i);});
+    }
+    bool operator==(const VoiceEventGroup &other) const {
+        return std::ranges::equal(sequence(),other.sequence());
+    }
+};
+}
 static std::uint32_t changedNoteChannels(const RenderPlan &before,const RenderPlan &after,const PlaybackCancellation &cancel,
-    std::array<std::uint64_t,32> *firstChanges=nullptr,std::uint64_t fromFrame=0,bool onsetsOnly=false){
+    std::array<std::uint64_t,32> *firstChanges=nullptr,std::uint64_t fromFrame=0,bool onsetsOnly=false,
+    const PlaybackNotePatch *patch=nullptr){
     const auto included=[&](const PlaybackEvent &event){return event.frame>=fromFrame &&
         (!onsetsOnly || (event.on && !event.pitch && !event.expression));};
     std::array<std::vector<const PlaybackEvent *>,32> events;
-    for(const auto &event:before.events){
+    PlaybackNotePatch::visitEvents(before,patch,[&](const PlaybackEvent &event,std::size_t){
         cancel.check();if(included(event))events[event.channel].push_back(&event);
-    }
+    });
     std::array<std::size_t,32> cursor{};
     std::uint32_t changed=0;
     auto mark=[&](std::size_t ch,std::uint64_t frame){
@@ -1288,16 +1427,16 @@ static std::uint32_t changedNoteChannels(const RenderPlan &before,const RenderPl
         changed|=bit;
         if(firstChanges)(*firstChanges)[ch]=std::min((*firstChanges)[ch],frame);
     };
-    for(const auto &event:after.events){
+    PlaybackNotePatch::visitEvents(after,patch,[&](const PlaybackEvent &event,std::size_t){
         cancel.check();
         const auto bit=std::uint32_t(1)<<event.channel;
-        if(!included(event) || (changed&bit))continue;
+        if(!included(event) || (changed&bit))return;
         auto &at=cursor[event.channel];
         const auto &previous=events[event.channel];
         if(at==previous.size() || *previous[at]!=event)
             mark(event.channel,at==previous.size()?event.frame:std::min(event.frame,previous[at]->frame));
         else ++at;
-    }
+    });
     for(std::size_t ch=0;ch<events.size();++ch)
         if(cursor[ch]!=events[ch].size())mark(ch,events[ch][cursor[ch]]->frame);
     return changed;
@@ -1322,17 +1461,28 @@ static bool bindTimelineAutomation(RenderPlan &plan,const PlaybackBindings &bind
     rebuildPluginAutomationFrames(plan);
     return true;
 }
-static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &document,
-    const PlaybackCompileContext &context,const PlaybackCancellation &cancel,const Document *previousTempo=nullptr){
+static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &before,const Document &document,
+    const PlaybackCompileContext &context,const PlaybackCancellation &cancel,bool retime){
     if(!context.bindings || !context.midi || context.restartingSource)return {};
+    const auto *previousTempo=retime?&before:nullptr;
+    const auto *saved=PlaybackNoteSnapshot::find(before,context);
     auto update=std::make_unique<PlaybackPlanUpdate>();
     update->bindings=context.bindings;
     update->midi=context.midi;
     update->loopRangeEdit=!previousTempo;
     update->futureTempoEdit=previousTempo!=nullptr;
     update->requiresUnchangedPrefix=true;
-    update->plan=compilePlayback(document,context.rate,cancel);
     auto &plan=update->plan;
+    if(saved && !retime){
+        // Only the loop range changed. Keep the full-resolution pitch pages
+        // and reconstruct the voices held at the new entrance.
+        cancel.check();
+        validate(document);
+        plan=*saved;
+        setLoopFrames(plan,document,context.rate);
+        indexLoopNotes(plan,cancel);
+        PlaybackNotePatch::remember(plan,document,context.rate);
+    }else plan=compilePlayback(document,context.rate,cancel);
     applyPedalPlaybackFallback(plan,context.pedalPlaybackFallback,cancel);
     attachGlobalAutomationReceivers(document,plan,context.programMask,cancel);
     std::uint32_t independent=0;
@@ -1362,7 +1512,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &d
         });
         if(rewarp && !tempoCursor)return {};
         linearRewarp=rewarp && !tempoCursor->loop;
-        priorScore=compilePlayback(*previousTempo,context.rate,cancel);
+        priorScore=saved?*saved:compilePlayback(*previousTempo,context.rate,cancel);
         applyPedalPlaybackFallback(priorScore,context.pedalPlaybackFallback,cancel);
         attachGlobalAutomationReceivers(*previousTempo,priorScore,context.programMask,cancel);
         const auto oldReplay=update->linearProgramReplacement?
@@ -1372,7 +1522,39 @@ static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &d
         if(prior.midiEvents!=context.midi->events || prior.midiInitial!=plan.midiInitial ||
            prior.midiInitial.size()!=context.midi->initial.size())return {};
 
-        // Adopt only while both scores still describe the same rendered prefix.
+        // Match note gates, not the pitch/expression samples between them.
+        // The latter are emitted on a frame grid and vary in count with BPM.
+        const auto matchGates=[&]{
+            std::size_t next=0;
+            const auto skipCurves=[&]{
+                while(next<plan.events.size() && (plan.events[next].pitch || plan.events[next].expression)){
+                    cancel.check();
+                    ++next;
+                }
+            };
+            for(std::size_t i=0;i<prior.events.size();++i){
+                cancel.check();
+                const auto &a=prior.events[i];
+                if(a.pitch || a.expression)continue;
+                skipCurves();
+                if(next==plan.events.size())return false;
+                const auto &b=plan.events[next];
+                if(std::tie(a.channel,a.id,a.on,a.midi)!=std::tie(b.channel,b.id,b.on,b.midi))return false;
+                update->retimedGates.push_back({i,next++});
+            }
+            skipCurves();
+            return next==plan.events.size();
+        };
+        update->retimeAtPlayhead=context.followPlayheadTempo && !independent &&
+            !prior.pluginSysEx && !plan.pluginSysEx &&
+            matchGates() && std::ranges::equal(prior.midiEvents,plan.midiEvents,[&](const auto &a,const auto &b){
+                cancel.check();
+                return std::tie(a.channel,a.address,a.kind,a.messageKind,a.controller,a.value,a.masterCents,a.masterValue)==
+                       std::tie(b.channel,b.address,b.kind,b.messageKind,b.controller,b.value,b.masterCents,b.masterValue);
+            });
+
+        if(rewarp && update->retimeAtPlayhead)linearRewarp=true;
+        // Without playhead retiming, adopt only while both scores describe the same rendered prefix.
         // Curves inside notes can move earlier than the first tempo divergence.
         auto deadline=std::min(prior.length,plan.length);
         if(const auto beat=prior.tempo.firstDifferentBeat(plan.tempo)){
@@ -1443,18 +1625,32 @@ static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &d
         for(const auto &curve:plan.builtinEffectAutomation)
             update->automationTailFrames=std::max(update->automationTailFrames,curve.latencyOffset);
         if(linearRewarp){
-            // Both schedules agree through the end of the crossfade. The
-            // new spectral receiver may differ even before the edited tempo
-            // (for example the old unit-rate voice used direct PCM).
+            // Reserve the outgoing clock through the fade. For an active
+            // retime the worker checks the incoming beat on its own clock.
             update->sourceWarmFrames=context.sourceLatencyBudget;
             const auto fade=std::uint64_t(update->sourceWarmFrames)+256;
+            if(update->retimeAtPlayhead)update->safeUntil=prior.length;
             update->safeUntil-=std::min(update->safeUntil,fade);
-            if(context.frame>=update->safeUntil)return {};
+            if(context.frame>=update->safeUntil){
+                if(update->retimeAtPlayhead && tempoCursor->loop && tempoCursor->loopEnd>tempoCursor->loopStart+fade+257)
+                    throw SourceLoopWindowMiss{*tempoCursor};
+                return {};
+            }
         }
         update->retimedClick.emplace().prepare(document,context.rate);
         update->loopPublication=std::make_shared<LoopPlaybackPublication>();
     }else if(plan.midiEvents!=context.midi->events)return {};
     plan.midiInitial=context.midi->initial;
+    // A tempo-only edit with the same ordered controller stream and no
+    // pre-loop history cannot change the initial receiver state. In particular,
+    // avoid opening every SoundFont again just to validate the same pedals.
+    const bool sameInitialMidi=update->retimeAtPlayhead && !plan.loopStart && !priorScore.loopStart && context.midi->loop.empty();
+    if(sameInitialMidi && !linearRewarp){
+        auto midi=std::make_shared<PreparedMidiPlayback>(*context.midi);
+        midi->events=plan.midiEvents;
+        update->replacementMidi=std::move(midi);
+        return update;
+    }
     std::uint32_t deferred=0;
     std::vector<std::unique_ptr<IInstrument>> sources(document.channels.size());
     for(std::size_t i=0;i<document.channels.size();++i){
@@ -1464,14 +1660,14 @@ static std::unique_ptr<PlaybackPlanUpdate> compileLiveTimeline(const Document &d
             deferred|=std::uint32_t(1)<<i;
             continue;
         }
-        if(plan.midiEvents.empty() && !(channel.kind=="sampler" && channel.sampler.tempoSync))continue;
+        if((sameInitialMidi || plan.midiEvents.empty()) && !(channel.kind=="sampler" && channel.sampler.tempoSync))continue;
         const auto file=channel.asset==context.overrideAsset && channel.kind==context.overrideKind?
             context.sourceOverride:std::filesystem::path{};
         const bool rewarp=previousTempo && channel.kind=="sampler" && channel.sampler.tempoSync;
         sources[i]=makeBuiltinInstrument(channel,context.sourceRoot,context.rate,
             !rewarp || linearRewarp || context.offline,file,&document);
     }
-    if(!plan.midiEvents.empty())prepareMidiPlaybackWithDeferredSources(plan,sources,deferred);
+    if(!sameInitialMidi && !plan.midiEvents.empty())prepareMidiPlaybackWithDeferredSources(plan,sources,deferred);
     const auto clock=context.renderCursor?context.renderCursor->read():std::nullopt;
     const auto opening=std::max(256u,clock?unsigned(clock->callbackFrames):0u);
     auto history=context.primaryHistory;
@@ -1555,10 +1751,10 @@ bool AudioEngine::canMixArrangementRows(const Document &d){
     return true;
 }
 std::optional<Document> AudioEngine::liveArrangementScore(const Document &d){
-    if(!d.arrangementSoloRow && std::ranges::none_of(d.arrangementTracks,[](const auto &t){return t.style.muted;}))return {};
+    if(d.arrangementSoloRows.empty() && std::ranges::none_of(d.arrangementTracks,[](const auto &t){return t.style.muted;}))return {};
     if(!canMixArrangementRows(d))return {};
     auto score=d;
-    score.arrangementSoloRow.reset();
+    score.arrangementSoloRows.clear();
     for(auto &entry:score.arrangementTracks)entry.style.muted=false;
     return score;
 }
@@ -1578,9 +1774,9 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
     if(projectedBefore || projectedAfter)
         return compilePlaybackChangeImpl(projectedBefore?*projectedBefore:before,projectedAfter?*projectedAfter:after,
                                          context,loopBoundary,cancel,preparedRestartScore);
-    if(!loopBoundary && onlyTempoMapChanged(before,after))return compileLiveTimeline(after,context,cancel,&before);
+    if(!loopBoundary && onlyTempoMapChanged(before,after))return compileLiveTimeline(before,after,context,cancel,true);
     if(!loopBoundary && (compatibleLiveLoopRange(before,after,context.allowNative) ||
-       (context.prepareLoopActivation && context.programMask && before==after)))return compileLiveTimeline(after,context,cancel);
+       (context.prepareLoopActivation && context.programMask && before==after)))return compileLiveTimeline(before,after,context,cancel,false);
     std::uint32_t programSourceReplacementMask=0;
     bool linearProgramReplacement=false;
     if(!loopBoundary && context.allowNative && before.channels.size()==after.channels.size()){
@@ -1630,8 +1826,9 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         clipDeadline=std::min(clipDeadline,edge?edge-1:0);
     }
     if(clipDeadline!=UINT64_MAX && (!context.midi || context.frame>=clipDeadline))return {};
-    auto compileCurrent=[&](const Document &document,std::uint32_t retained){
-        auto plan=compilePlayback(document,context.rate,cancel);
+    auto compileCurrent=[&](const Document &document,std::uint32_t retained,PlaybackNotePatch *patch=nullptr){
+        auto plan=patch?compilePlaybackImpl(document,context.rate,cancel,{},{},patch)
+                       :compilePlayback(document,context.rate,cancel);
         auto unsupported=context.pedalPlaybackFallback;
         for(auto &mask:unsupported)mask&=~retained;
         applyPedalPlaybackFallback(plan,unsupported,cancel);
@@ -1649,8 +1846,11 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
     // Read the installed score during the synchronous restart visit.
     // Only the candidate needs private storage for the later handoff.
     RenderPlan compiledOld;
-    if(!preparedRestartScore && (!loopBoundary || linearScoreEdit))
-        compiledOld=compileCurrent(before,context.programMask);
+    if(!preparedRestartScore && (!loopBoundary || linearScoreEdit)){
+        if(const auto *saved=loopBoundary?nullptr:PlaybackNoteSnapshot::find(before,context))
+            compiledOld=*saved;
+        else compiledOld=compileCurrent(before,context.programMask);
+    }
     if(loopBoundary && context.midi){
         if(preparedRestartScore)return {};
         compiledOld.midiEvents=context.midi->events;
@@ -1668,8 +1868,18 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
     // Live restart only replaces the plugin state and its output routing.
     // An opaque SysEx plan also owns the document used for replay.
     const bool restartReusesScore=context.restartingSource && !old.pluginSysEx;
+    // Unchanged pages are immutable for both the renderer and worker.
+    PlaybackNotePatch notePatch;
+    bool incremental=false;
+    if(!loopBoundary && !preparedRestartScore && !context.restartingSource && !context.programMask &&
+       old.events.size()>=8192 && referenceAutomation(after) && before.channels==after.channels &&
+       before.mixer==after.mixer && AudioEngine::sameStoppedPlaybackGraph(before,after)){
+        validate(after);
+        incremental=notePatch.prepare(before,after,old,context.rate,cancel);
+    }
     auto next=restartReusesScore?old:
-        compileCurrent(after,context.programMask|changedAutomation);
+        compileCurrent(after,context.programMask|changedAutomation,incremental?&notePatch:nullptr);
+    if(incremental)finishNotePatch(notePatch,old,next,after,context.rate,cancel);
     std::uint32_t firstProgramCreation=0;
     std::uint64_t firstNewControl=UINT64_MAX;
     // Both paths inspect the same edits. Normalizing routes copies the score.
@@ -1726,14 +1936,19 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
     std::uint64_t linearNoteDeadline=UINT64_MAX;
     std::uint32_t changedTempoSchedules=0,futureTempoSchedules=0,futureNativeVoiceSchedules=0;
     std::array<std::uint64_t,32> futureNativeNoteDeadlines;
+    const auto noteChanges=[&](std::array<std::uint64_t,32> *first,std::uint64_t from=0,bool onsetsOnly=false){
+        return changedNoteChannels(old,next,cancel,first,from,onsetsOnly,incremental?&notePatch:nullptr);
+    };
+    const auto a4Lane=[](const AutomationLane &lane){return lane.parameter==Document::referenceAutomationKey;};
     const bool scoreNotesChanged=!loopBoundary && !restartReusesScore &&
         (before.clips!=after.clips || before.referenceHz!=after.referenceHz ||
+        !std::ranges::equal(before.automation|std::views::filter(a4Lane),after.automation|std::views::filter(a4Lane)) ||
         !std::equal(before.patterns.begin(),before.patterns.end(),after.patterns.begin(),after.patterns.end(),
             [](const auto &a,const auto &b){return a.notes==b.notes;}));
     if(!(restartReusesScore && !loopBoundary) &&
        (linearScoreEdit || scoreNotesChanged || (!loopBoundary && std::any_of(after.channels.begin(),after.channels.end(),tempoSampler)))){
         std::array<std::uint64_t,32> firstChanges;firstChanges.fill(UINT64_MAX);
-        const auto changed=changedNoteChannels(old,next,cancel,&firstChanges);
+        const auto changed=noteChanges(&firstChanges);
         for(std::size_t channel=0;channel<after.channels.size();++channel){
             const auto bit=std::uint32_t(1)<<channel;
             if((changed&~context.programMask)&bit){
@@ -1752,12 +1967,16 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             }
         }
         if(futureNativeVoiceSchedules){
-            futureNativeVoiceSchedules&=~changedNoteChannels(old,next,cancel,nullptr,0,true);
+            // With no MIDI state to rebuild, a future onset edit can use the
+            // same guarded prefix as a future release. If playback catches up
+            // first, the existing deadline check rejects the stale packet.
+            if(!incremental || !context.midi)
+                futureNativeVoiceSchedules&=~noteChanges(nullptr,0,true);
             futureNativeNoteDeadlines=firstChanges;
         }
         if(linearTempoHistoryMask){
             firstChanges.fill(UINT64_MAX);
-            changedNoteChannels(old,next,cancel,&firstChanges,context.frame);
+            noteChanges(&firstChanges,context.frame);
             for(std::size_t channel=0;channel<after.channels.size();++channel)
                 if(linearTempoHistoryMask&(std::uint32_t(1)<<channel))
                     linearNoteDeadline=std::min(linearNoteDeadline,firstChanges[channel]);
@@ -1766,6 +1985,10 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
     }
     ProgramClipReplayPlan programReplay;
     if(!next.pluginProgramReceivers.empty())programReplay=compileProgramClipReplayPlan(after,next,context.rate,cancel);
+    const bool commandEdit=!loopBoundary && (old.pluginSysEx || next.pluginSysEx) &&
+        (!old.pluginSysEx || !next.pluginSysEx || !old.pluginSysEx->sameCommands(*next.pluginSysEx));
+    if(commandEdit && (!old.pluginSysEx || !next.pluginSysEx || !programReplay.plan || !context.midi ||
+                      !context.programMask || context.restartingSource))return {};
     const auto &binding=*context.bindings;
     // An ordinary restart can borrow the installed score. Its compiled
     // boundaries remain valid while these bindings keep every PDC offset.
@@ -1792,13 +2015,16 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         if(saved!=binding.plugins.end()){
             automationFramesCurrent&=curve.latencyOffset==saved->latency;
             curve.latencyOffset=saved->latency;
-        }else if(loopBoundary && curve.isEffect()){
+        }else if(curve.isEffect()){
             const auto prepared=std::find_if(binding.availableEffects.begin(),binding.availableEffects.end(),[&](const auto &p){return sameBinding(curve,p);});
             if(prepared==binding.availableEffects.end())return {};
             curve.latencyOffset=prepared->latency;
             changedEffectBindings=true;
         }
-        else if(!loopBoundary || !changedAutomation || curve.isEffect() || curve.channel>=32 || !((context.programMask|changedAutomation)&(std::uint32_t(1)<<curve.channel)))return {};
+        else if(curve.channel>=32 || curve.channel>=after.channels.size() ||
+                (loopBoundary ? !changedAutomation || !((context.programMask|changedAutomation)&(std::uint32_t(1)<<curve.channel))
+                              : !context.allowNative || !isPluginKind(after.channels[curve.channel].kind) ||
+                                (context.programMask&(std::uint32_t(1)<<curve.channel))))return {};
         else curve.latencyOffset=0; // Instrument parameters are applied at source input.
         bindingChanged|=i>=binding.plugins.size() || !sameBinding(curve,binding.plugins[i]);
         newBindings->plugins.push_back({curve.channel,curve.bus,curve.slot,curve.parameter,curve.latencyOffset});
@@ -1810,16 +2036,31 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         effectRestores.push_back({previous});
         changedEffectBindings=true;
     }
-    if(bindingChanged && (!loopBoundary || (!changedAutomation && !changedEffectBindings)))return {};
+    if(bindingChanged){
+        if(loopBoundary){
+            if(!changedAutomation && !changedEffectBindings)return {};
+        }else if(!context.allowNative || context.restartingSource ||
+                 newBindings->plugins.size()<=binding.plugins.size() ||
+                 !std::equal(binding.plugins.begin(),binding.plugins.end(),newBindings->plugins.begin(),sameBinding))return {};
+    }
     if(!automationFramesCurrent)rebuildPluginAutomationFrames(next);
     cancel.check();
-    std::unordered_map<std::uint64_t, std::vector<PlaybackEvent>> previous, replacement;
+    PlaybackEvents pinnedBefore,pinnedAfter;
+    std::unordered_map<std::uint64_t,VoiceEventGroup> previous,replacement;
     const bool sharedRestartVoiceIndex=restartReusesScore && !loopBoundary;
     if(!loopBoundary){ // Boundary adoption needs no musical-prefix diff or event-ID grouping.
         const auto tracks=sharedRestartVoiceIndex?context.restartingSource:UINT32_MAX;
-        for(const auto &e:old.events)if(tracks&(std::uint32_t(1)<<e.channel))previous[e.id].push_back(e);
-        if(!sharedRestartVoiceIndex)
-            for(const auto &e:next.events)replacement[e.id].push_back(e);
+        const auto indexVoices=[&](const RenderPlan &plan,auto &voices,PlaybackEvents &pin){
+            if(plan.events.paged())pin=plan.events;
+            std::size_t checked=0;
+            PlaybackNotePatch::visitEvents(plan,incremental?&notePatch:nullptr,[&](const auto &e,std::size_t){
+                if(!(checked++%4096))cancel.check();
+                if((tracks&(std::uint32_t(1)<<e.channel)) && !(incremental && notePatch.unchanged(e.id)))
+                    voices[e.id].append(e,pin.paged());
+            });
+        };
+        indexVoices(old,previous,pinnedBefore);
+        if(!sharedRestartVoiceIndex)indexVoices(next,replacement,pinnedAfter);
     }
     auto update=std::make_unique<PlaybackPlanUpdate>();
     update->futureMidiMask=mappedControlAtLoop;
@@ -1938,7 +2179,10 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             if(linearClipEdit && !sameMidiChannel(*previousReplay.plan,*programReplay.plan,channel,true))
                 linearNoteMask|=std::uint32_t(1)<<channel;
             if(loopBoundary){rebuild|=!patch || patch->safeUntil!=UINT64_MAX;continue;}
-            if(!patch)return {};
+            // Recording and replay callers require the full old prefix. Only
+            // the interactive editor opts into prospective native changes.
+            if(!patch || (patch->automationChanged && !context.allowNative))return {};
+            if(commandEdit && patch->safeUntil!=UINT64_MAX)update->futureMidiMask|=std::uint32_t(1)<<channel;
             if(patch->safeUntil!=UINT64_MAX)update->safeUntil=std::min(update->safeUntil,patch->safeUntil<=programReplay.prefixFrames?0:patch->safeUntil-programReplay.prefixFrames);
         }
         if(rebuild){
@@ -1977,8 +2221,8 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             update->replaySourceMask|=bit;
     }
     auto sf2HistoryChanged=[&](const auto *a,const auto *b){
-        auto gate=[](const auto *events,bool on)->const PlaybackEvent *{
-            if(events)for(const auto &event:*events)if(!event.pitch && !event.expression && event.on==on)return &event;
+        auto gate=[](const VoiceEventGroup *events,bool on)->const PlaybackEvent *{
+            if(events)for(const auto &event:events->sequence())if(!event.pitch && !event.expression && event.on==on)return &event;
             return nullptr;
         };
         const auto *x=gate(a,true),*y=gate(b,true),*offX=gate(a,false),*offY=gate(b,false);
@@ -1986,19 +2230,15 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         if(!changed)changed=x->frame!=y->frame || x->elapsedSeconds!=y->elapsedSeconds || x->sampleOffsetSeconds!=y->sampleOffsetSeconds || x->midiProgram!=y->midiProgram || x->velocity!=y->velocity || offX->frame!=offY->frame;
         if(!changed){
             changed=x->pressure!=y->pressure || x->brightness!=y->brightness;
-            auto ia=a->begin(),ib=b->begin();
-            while(!changed){
-                ia=std::find_if(ia,a->end(),[](const auto &event){return event.expression!=0;});
-                ib=std::find_if(ib,b->end(),[](const auto &event){return event.expression!=0;});
-                if(ia==a->end() || ib==b->end()){changed=(ia==a->end())!=(ib==b->end());break;}
-                cancel.check();changed=*ia!=*ib;++ia;++ib;
-            }
+            const auto expression=std::views::filter([](const auto &event){return event.expression!=0;});
+            if(!changed)changed=!std::ranges::equal(a->sequence()|expression,b->sequence()|expression,
+                [&](const auto &left,const auto &right){cancel.check();return left==right;});
         }
         if(!changed)return;
         for(const auto *event:{x,y})if(event && event->channel<after.channels.size() && after.channels[event->channel].kind=="sf2" && context.midi && (context.midi->controlRetargetMask&(std::uint32_t(1)<<event->channel)))sf2HistoryMask|=std::uint32_t(1)<<event->channel;
     };
-    for(const auto &[id,events]:previous){cancel.check();const auto found=replacement.find(id);sf2HistoryChanged(&events,found==replacement.end()?static_cast<const std::vector<PlaybackEvent> *>(nullptr):&found->second);}
-    for(const auto &[id,events]:replacement)if(!previous.contains(id)){cancel.check();sf2HistoryChanged(static_cast<const std::vector<PlaybackEvent> *>(nullptr),&events);}
+    for(const auto &[id,events]:previous){cancel.check();const auto found=replacement.find(id);sf2HistoryChanged(&events,found==replacement.end()?static_cast<const VoiceEventGroup *>(nullptr):&found->second);}
+    for(const auto &[id,events]:replacement)if(!previous.contains(id)){cancel.check();sf2HistoryChanged(static_cast<const VoiceEventGroup *>(nullptr),&events);}
     // An identical private replay can keep its existing loop receiver pool.
     // A changed SDK history still needs a separately prepared boundary handoff.
     if(loopBoundary && preparedMask){
@@ -2012,7 +2252,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         // Resolve replay lanes before classifying independent future controls.
         // The result must be the same in either track order.
         bool inPlaceTempoMix=!linearProgramReplacement && !context.restartingSource &&
-            old.events==next.events && std::equal(before.channels.begin(),before.channels.end(),
+            std::ranges::any_of(after.channels,tempoSampler) && old.events==next.events && std::equal(before.channels.begin(),before.channels.end(),
                 after.channels.begin(),sameInstrumentSource);
         if(!loopBoundary)for(std::size_t channel=0;channel<after.channels.size();++channel){
             const auto &source=after.channels[channel];
@@ -2055,7 +2295,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
         std::array<std::uint64_t,32> firstNoteChanges;firstNoteChanges.fill(UINT64_MAX);
         const bool multipleSf2=(sf2Candidates&(sf2Candidates-1))!=0;
         if(!loopBoundary && (update->replaySourceMask || (samplerCandidates && sf2Candidates) || multipleSf2))
-            changedNoteChannels(old,next,cancel,&firstNoteChanges);
+            noteChanges(&firstNoteChanges);
         if((samplerCandidates && sf2Candidates) || multipleSf2 || sf2BesideBuiltinSwap){
             std::uint32_t sf2NoteHistory=0,sf2ControlHistory=0,samplerHistory=0;
             for(std::size_t channel=0;channel<after.channels.size();++channel){
@@ -2189,7 +2429,7 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             update->safeUntil=std::min(update->safeUntil,futureNativeNoteDeadlines[channel]);
     if(jointNativeReplayMask){
         std::array<std::uint64_t,32> firstChanges;firstChanges.fill(UINT64_MAX);
-        changedNoteChannels(old,next,cancel,&firstChanges,context.frame);
+        noteChanges(&firstChanges,context.frame);
         for(std::size_t channel=0;channel<after.channels.size();++channel)
             if(jointNativeReplayMask&(std::uint32_t(1)<<channel))
                 update->safeUntil=std::min(update->safeUntil,firstChanges[channel]);
@@ -2210,8 +2450,20 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             compiledOld.events=compileCurrent(before,context.programMask).events;
         }
         std::array<std::unique_ptr<IInstrument>,32> compilers;std::array<IInstrument *,32> receivers{};
-        makeControlCompilers(controlSnapshotMask,compilers,receivers);
-        update->controlTimelines=compileNativeControlTimelines(old,next,controlSnapshotMask,cancel,receivers);
+        // With an unchanged preset and no authored MIDI messages, the
+        // controller state is exactly the receiver's initial state. Loading
+        // another full SoundFont for this state can stall the worker.
+        auto compileMask=controlSnapshotMask;
+        std::span<const std::vector<std::uint8_t>> defaults;
+        if(incremental && old.midiEvents.empty() && next.midiEvents.empty() &&
+           PlaybackNoteSnapshot::find(before,context)){
+            defaults=context.sf2Defaults;
+            for(std::size_t ch=0;ch<defaults.size() && ch<after.channels.size();++ch)
+                if(!defaults[ch].empty() && after.channels[ch].kind=="sf2")
+                    compileMask&=~(std::uint32_t(1)<<ch);
+        }
+        makeControlCompilers(compileMask,compilers,receivers);
+        update->controlTimelines=compileNativeControlTimelines(old,next,controlSnapshotMask,cancel,receivers,defaults);
         prepareRetargetedMidiPlan(next,*context.midi,controlSnapshotMask,update->controlTimelines,cancel,
             linearProgramReplacement?preparedMask:0);
         if(linearProgramReplacement){
@@ -2219,8 +2471,8 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             // the interval tree intact when only some tracks need reconciliation.
             update->midiControlMask=linearNativeHistoryMask;
             if(linearNativeGateMask){
-                for(const auto &e:old.events){cancel.check();if(linearNativeGateMask&(std::uint32_t(1)<<e.channel))previous[e.id].push_back(e);}
-                for(const auto &e:next.events){cancel.check();if(linearNativeGateMask&(std::uint32_t(1)<<e.channel))replacement[e.id].push_back(e);}
+                for(const auto &e:old.events){cancel.check();if(linearNativeGateMask&(std::uint32_t(1)<<e.channel))previous[e.id].append(e);}
+                for(const auto &e:next.events){cancel.check();if(linearNativeGateMask&(std::uint32_t(1)<<e.channel))replacement[e.id].append(e);}
             }
         }
         if(!update->midiControlMask)update->controlTimelines.clear();
@@ -2443,11 +2695,14 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             update->previousSourceMidi.push_back({old.midiEvents[i],i});
     }
     if(update->crossfadeSourceMask())for(std::size_t i=0;i<old.events.size();++i){if(!(i%256))cancel.check();if(update->crossfadeSourceMask()&(std::uint32_t(1)<<old.events[i].channel))update->previousSourceEvents.push_back({old.events[i],i});}
-    auto voice=[](const std::vector<PlaybackEvent> &events){
+    auto voice=[&](const VoiceEventGroup &events){
         PlaybackPlanUpdate::Voice v;
-        for(const auto &e:events){
-            if(e.pitch)v.values[0].push_back(e);
-            else if(e.expression)v.values[e.expression].push_back(e);
+        v.pitches.reserve(events.pitches);
+        std::size_t visited=0;
+        for(const auto &e:events.sequence()){
+            if(!(visited++%4096))cancel.check();
+            if(e.pitch)v.pitches.push_back(e.pitchPoint());
+            else if(e.expression)v.expressions[e.expression-1].push_back(e);
             else if(e.on)v.on=e;
             else v.end=e.frame;
         }
@@ -2501,16 +2756,16 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
            independentPitch && a && b && prior.on.id && nextVoice.on.id && (context.midi->pitchRetargetMask&pitchBit)){
             auto x=delta.before.on,y=delta.after.on;
             x.hz=y.hz;x.hasPitchHistory=y.hasPitchHistory;x.pitchOriginFrame=y.pitchOriginFrame;x.pitchAnchorFrame=y.pitchAnchorFrame;x.frequencySeconds=y.frequencySeconds;
-            auto playable=[&](const auto &voice){if(!std::isfinite(voice.on.hz) || voice.on.hz<=0 || voice.on.hz>=context.rate*.5)return false;for(const auto &point:voice.values[0])if(!std::isfinite(point.hz) || point.hz<=0 || point.hz>=context.rate*.5)return false;return true;};
+            auto playable=[&](const auto &voice){if(!std::isfinite(voice.on.hz) || voice.on.hz<=0 || voice.on.hz>=context.rate*.5)return false;for(const auto &point:voice.pitches)if(!std::isfinite(point.hz) || point.hz<=0 || point.hz>=context.rate*.5)return false;return true;};
             // Expression events copy the onset frequency, but only pitch events apply it.
             const auto sameExpression=[](PlaybackEvent lhs, const PlaybackEvent &rhs) {
                 lhs.hz=rhs.hz;
                 return lhs==rhs;
             };
             delta.midiPitchOnly=x==y && delta.before.end==delta.after.end &&
-                std::ranges::equal(prior.values[1],nextVoice.values[1],sameExpression) &&
-                std::ranges::equal(prior.values[2],nextVoice.values[2],sameExpression) &&
-                std::ranges::equal(prior.values[3],nextVoice.values[3],sameExpression) &&
+                std::ranges::equal(prior.expression(1),nextVoice.expression(1),sameExpression) &&
+                std::ranges::equal(prior.expression(2),nextVoice.expression(2),sameExpression) &&
+                std::ranges::equal(prior.expression(3),nextVoice.expression(3),sameExpression) &&
                 playable(prior) && playable(nextVoice);
             update->hasMidiPitchRetarget|=delta.midiPitchOnly;
         }
@@ -2522,13 +2777,13 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
             const bool sameBasis=a && b && sameChannel && x.on.frame==y.on.frame && x.on.elapsedSeconds==y.on.elapsedSeconds && x.on.sampleOffsetSeconds==y.on.sampleOffsetSeconds && (x.on.midi==y.on.midi || (update->midiControlMask&(std::uint32_t(1)<<channel))) && x.on.mpeMember==y.on.mpeMember && x.on.midiProgram==y.on.midiProgram && x.on.pluginProgramReceiver==y.on.pluginProgramReceiver && x.on.captureOrder==y.on.captureOrder;
             const bool sf2Replay=after.channels[channel].kind=="sf2" && (update->midiControlMask&(std::uint32_t(1)<<channel));
             const bool velocity=!a || !b || x.on.velocity==y.on.velocity || (context.midi->velocityEditMask&(std::uint32_t(1)<<channel)) || sf2Replay;
-            const bool expressions=(!a || !b || (x.values[1]==y.values[1] && x.values[2]==y.values[2]));
+            const bool expressions=(!a || !b || (x.expression(1)==y.expression(1) && x.expression(2)==y.expression(2)));
             const bool reconstruct=(context.midi->reconstructMask&(std::uint32_t(1)<<channel)) || sf2Replay;
             forward=a && b && sameChannel && y.on.frame>x.on.frame;
             // Ordinary sampler notes have a volume event even without a drawn curve.
             // Their gate edits restore the current gain alongside pitch and pan.
             const bool volumeSupported=after.channels[channel].kind=="sampler" ||
-                (x.values[3].empty() && y.values[3].empty());
+                (x.expression(3).empty() && y.expression(3).empty());
             if(gate && sameChannel && volumeSupported && (expressions || sf2Replay) && (!b || forward || (velocity && (sameBasis || reconstruct)))){
                 delta.midiGateEdit=true;update->hasMidiGateEdits=true;
                 if(forward && !reconstruct)update->safeUntil=std::min(update->safeUntil,y.on.frame);
@@ -2562,11 +2817,11 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
     }
     for(const auto &[id,events]:previous){
         cancel.check();const auto found=incomingVoices.find(id);
-        if(found==incomingVoices.end())include(id,&events,static_cast<const std::vector<PlaybackEvent> *>(nullptr));
+        if(found==incomingVoices.end())include(id,&events,static_cast<const VoiceEventGroup *>(nullptr));
         else if(found->second!=events || ((update->midiControlMask&~tempoMixHistoryMask)&(std::uint32_t(1)<<events.front().channel)) || (update->sourceMask&(std::uint32_t(1)<<events.front().channel)) || (update->sourceMask&(std::uint32_t(1)<<found->second.front().channel)))include(id,&events,&found->second);
     }
     if(!sharedRestartVoiceIndex)
-        for(const auto &[id,events]:replacement)if(!previous.contains(id))include(id,static_cast<const std::vector<PlaybackEvent> *>(nullptr),&events);
+        for(const auto &[id,events]:replacement)if(!previous.contains(id))include(id,static_cast<const VoiceEventGroup *>(nullptr),&events);
     for(const auto &[id,kill]:trimmedKills)if(!previous.contains(id) && !incomingVoices.contains(id)){
         // A prior hot release can still be audible although this score already
         // omits its onset. Retain the ID so CC120 also clears that physical tail.
@@ -2598,11 +2853,13 @@ static std::unique_ptr<PlaybackPlanUpdate> compilePlaybackChangeImpl(const Docum
     }
     std::sort(update->deltas.begin(),update->deltas.end(),[](const auto &a,const auto &b){return a.id<b.id;});
     auto find=[&](std::uint64_t id){return std::lower_bound(update->deltas.begin(),update->deltas.end(),id,[](const auto &v,auto id){return v.id<id;});};
-    for(std::size_t i=0;i<old.events.size();++i){
-        if(!(i%256))cancel.check();const auto &e=old.events[i];if(e.pitch || e.expression)continue;
-        const auto d=find(e.id);if(d==update->deltas.end() || d->id!=e.id)continue;
+    PlaybackNotePatch::visitEvents(old,incremental?&notePatch:nullptr,[&](const auto &e,std::size_t i){
+        if(!(i%256))cancel.check();
+        if(e.pitch || e.expression)return;
+        const auto d=find(e.id);
+        if(d==update->deltas.end() || d->id!=e.id)return;
         if(e.on)d->before.onIndex=i;else d->before.offIndex=i;
-    }
+    });
     if(update->hasMidiGateEdits){
         std::vector<std::uint64_t> ids;for(const auto &d:update->deltas)if(d.midiGateEdit)ids.push_back(d.id);
         auto previousGates=compileMidiGateTimelines(old,ids,cancel),nextGates=compileMidiGateTimelines(next,ids,cancel);
@@ -2787,12 +3044,12 @@ PlaybackQueueResult AudioEngine::queueCompiledPlayback(std::unique_ptr<PlaybackP
        midiLoopRecording_.load(std::memory_order_relaxed)))return PlaybackQueueResult::Unsafe;
     if(update->futureTempoEdit){
         const auto programs=programSourceMask();
-        update->loopBoundary=loopEnabled();
+        update->loopBoundary=loopEnabled() && !update->retimeAtPlayhead;
         if(!update->loopPublication || programs!=update->rebuiltLoopProgramMask ||
            (programs && update->loopBoundary==update->linearProgramReplacement) ||
            midiLoopRecording_.load(std::memory_order_relaxed))
             return PlaybackQueueResult::Unsafe;
-        if(update->loopBoundary)
+        if(update->loopBoundary || update->retimeAtPlayhead)
             update->automationTailFrames=std::max(update->automationTailFrames,latency_-masterLimiterLatency_);
         if(!update->loopBoundary && !update->loopRangeTempo.empty())return PlaybackQueueResult::Unsafe;
         if(update->linearProgramReplacement && linearPlaybackRestartPending()){
@@ -2840,7 +3097,8 @@ PlaybackQueueResult AudioEngine::queueCompiledPlayback(std::unique_ptr<PlaybackP
         for(const auto &source:update->sources)if(update->replaySourceMask&(std::uint32_t(1)<<source.channel)){
             if(!supportsSourceReplay(preparedChannels_[source.channel],source.descriptor) ||
                !supportsSourceReplay(source.instrument.get()) || source.native ||
-               source.replayFrame!=update->adoptionTime->frame)return PlaybackQueueResult::Unsafe;
+               !source.replayFrame || (!update->retimeAtPlayhead && *source.replayFrame!=update->adoptionTime->frame))
+                return PlaybackQueueResult::Unsafe;
             const auto *sampler=dynamic_cast<const SamplerInstrument *>(source.instrument.get());
             if(linearReplacement && (!sampler || !sampler->tempoPreparationCapacity()))return PlaybackQueueResult::Unsafe;
             if(update->futureTempoEdit){
@@ -2914,7 +3172,7 @@ PlaybackQueueResult AudioEngine::queueCompiledPlayback(std::unique_ptr<PlaybackP
         update->liveProgramRouting->epoch!=inputParameterEpoch_.load(std::memory_order_acquire)))return PlaybackQueueResult::Unsafe;
     if(update->requiresUnchangedPrefix && update->midi!=playbackMidi_)return PlaybackQueueResult::Stale;
     const bool tempoAtLoop=update->futureTempoEdit && update->loopBoundary;
-    if(const auto at=position();update->requiresUnchangedPrefix && !tempoAtLoop &&
+    if(const auto at=position();update->requiresUnchangedPrefix && !tempoAtLoop && !update->retimeAtPlayhead &&
        (at>update->safeUntil || (at==update->safeUntil && !update->sourceOnsetBoundary)))
         return PlaybackQueueResult::Unsafe;
     if(update->loopPublication && ((!update->loopBoundary && !linearReplacement && !update->hasGuardedNativeUpdate() && !update->futureMidiPublication) ||
@@ -2936,6 +3194,20 @@ PlaybackQueueResult AudioEngine::queueCompiledPlayback(std::unique_ptr<PlaybackP
     if(loopReplacement && !canGrowSourceLatency(update->sourceLatencyGrowth))
         return prepareSourceHistoryGrowth(update->sourceLatencyGrowth)?PlaybackQueueResult::Busy:PlaybackQueueResult::Unsafe;
     const auto programMask=programSources_?programSources_->mask():0;
+    if(update->replacementBindings && !update->loopBoundary){
+        // The control owner validates newly bound parameters against live
+        // metadata. Never probe a plug-in or grow a Read array in render().
+        if(sourceMask || update->rebuiltLoopProgramMask || update->replacementBindings->plugins.size()<=playbackBindings_->plugins.size())
+            return PlaybackQueueResult::Unsafe;
+        for(std::size_t i=playbackBindings_->plugins.size();i<update->replacementBindings->plugins.size();++i){
+            const auto &binding=update->replacementBindings->plugins[i];
+            if(binding.channel==SIZE_MAX){
+                if(!effectAutomationParameter(binding.bus,binding.slot,binding.parameter))return PlaybackQueueResult::Unsafe;
+            }else if(binding.channel>=instruments_.size() || binding.channel>=32 ||
+                     (programMask&(std::uint32_t(1)<<binding.channel)) ||
+                     !instruments_[binding.channel]->supportsParameterAutomation(binding.parameter))return PlaybackQueueResult::Unsafe;
+        }
+    }
     if(update->loopRangeEdit || update->futureTempoEdit){
         std::uint32_t mapped=0;
         for(const auto &snapshot:update->plan.loopMidi)if(snapshot.state.empty() &&
@@ -3176,7 +3448,7 @@ PlaybackQueueResult AudioEngine::queueCompiledPlayback(std::unique_ptr<PlaybackP
     }
     if(update->sf2Restore && !update->sf2Restore->markQueued()){if(update->programNotes)update->programNotes->reject();return PlaybackQueueResult::Unsafe;}
     if(update->replacementBindings){
-        if(!update->loopBoundary || (!update->rebuiltLoopProgramMask && !update->changedEffectBindings))return PlaybackQueueResult::Unsafe;
+        if(update->loopBoundary && !update->rebuiltLoopProgramMask && !update->changedEffectBindings)return PlaybackQueueResult::Unsafe;
         update->replacementAutomationReads=std::make_unique<std::atomic<bool>[]>(update->replacementBindings->plugins.size());
         for(std::size_t i=0;i<update->replacementBindings->plugins.size();++i)
             update->replacementAutomationReads[i].store(automationReadFor(update->replacementBindings->plugins[i]),std::memory_order_relaxed);
@@ -3219,20 +3491,40 @@ static std::shared_ptr<const PreparedMidiPlayback> stoppedMidiPlayback(
     }
     return midi;
 }
-bool AudioEngine::sameStoppedPlaybackGraph(const Document &a,const Document &b){
-    if(std::tie(a.bpm,a.tempo,a.tempoAutomationEnabled,a.tempoOutsideArrangement)!=
-       std::tie(b.bpm,b.tempo,b.tempoAutomationEnabled,b.tempoOutsideArrangement) ||
-       !reusableAutomation(a,b))return false;
+static auto playbackTempoKey(const Document &d){
+    return std::tie(d.bpm,d.tempo,d.tempoAutomationEnabled,d.tempoOutsideArrangement);
+}
+static bool stoppedGraphMatches(const Document &a,const Document &b,bool allowRefresh){
+    const bool retime=playbackTempoKey(a)!=playbackTempoKey(b);
+    if((retime && !allowRefresh) || !reusableAutomation(a,b,true,allowRefresh))return false;
     // updateMix owns the scalar strip controls and the main channel route.
     // Native output assignments, effect wiring and latency still require preparation.
-    return std::ranges::equal(a.channels,b.channels,[](const Channel &x,const Channel &y){
-        return x.id==y.id && sameInstrumentSource(x,y) && x.pluginOutputRoutes==y.pluginOutputRoutes &&
+    return std::ranges::equal(a.channels,b.channels,[=](const Channel &x,const Channel &y){
+        // A stretched sampler owns its original tempo map and prepared onsets.
+        if(retime && x.kind=="sampler" && x.sampler.tempoSync)return false;
+        const bool settingsOnly=allowRefresh && x.kind=="sampler" && !x.sampler.tempoSync &&
+            !y.sampler.tempoSync && !x.asset.empty() && x.sampler!=y.sampler;
+        const auto matches=[&]{
+            const bool toneOnly=allowRefresh && x.kind=="sf2" && x.sf2Tone!=y.sf2Tone;
+            if(!settingsOnly && !toneOnly)return sameInstrumentSource(x,y);
+            auto prior=y;
+            if(toneOnly)prior.sf2Tone=x.sf2Tone;
+            else prior.sampler=x.sampler;
+            return sameInstrumentSource(x,prior);
+        };
+        return x.id==y.id && matches() && x.pluginOutputRoutes==y.pluginOutputRoutes &&
             x.pluginOutputIds==y.pluginOutputIds && x.vst3OutputIdentities==y.vst3OutputIdentities &&
             x.recordedTakes==y.recordedTakes;
     }) && std::ranges::equal(a.mixer,b.mixer,[](const MixerStrip &x,const MixerStrip &y){
         return x.effects==y.effects && x.sidechain==y.sidechain && x.reverbEnabled==y.reverbEnabled &&
             x.limiterEnabled==y.limiterEnabled && x.limiterLookaheadMs==y.limiterLookaheadMs;
     });
+}
+bool AudioEngine::sameStoppedPlaybackGraph(const Document &a,const Document &b){
+    return stoppedGraphMatches(a,b,false);
+}
+bool AudioEngine::canRefreshStoppedPlayback(const Document &a,const Document &b){
+    return stoppedGraphMatches(a,b,true);
 }
 static bool reuseStoppedMidiCheckpoints(const RenderPlan &previous,RenderPlan &next,std::span<const Channel> channels){
     if(next.loopStart!=previous.loopStart || next.midiEvents!=previous.midiEvents ||
@@ -3256,9 +3548,19 @@ PlaybackCompileContext AudioEngine::playbackCompileContext() const {
     result.sourcePreviewControlMask=sourcePreviewControlMask_.load(std::memory_order_acquire);
     result.untrackedAuditionMask=untrackedAuditionMask_.load(std::memory_order_acquire);
     result.midi=playbackMidi_;
+    // Only the control owner can enqueue a swap. Once the previous one is
+    // retired the shared snapshot is stable for this worker submission.
+    if(!playbackUpdatePending())result.noteSnapshot=plan_.noteSnapshot;
     result.renderCursor=renderCursor_;
     result.retiredSf2LoopPlans=retiredSf2LoopPlans_;
     for(std::size_t i=0;i<instruments_.size();++i)if(auto *source=renderInstrument(i)) {
+        if(result.noteSnapshot && i<result.noteSnapshot->source.channels.size() &&
+           sourceMatches(i,result.noteSnapshot->source.channels[i])){
+            if(const auto *sf2=dynamic_cast<const Sf2Instrument *>(source)){
+                if(result.sf2Defaults.empty())result.sf2Defaults.resize(instruments_.size());
+                result.sf2Defaults[i]=sf2->defaultMidiState();
+            }
+        }
         result.sourceOutputs[i]=source->outputBusInfo();
         if(result.sourceOutputs[i].empty() && source->outputBusCount()==1)
             result.sourceOutputs[i].push_back({0,"Main",2,true,false});
@@ -3384,19 +3686,120 @@ void AudioEngine::exchangeStoppedSources(AudioEngine &other, std::uint32_t mask)
         instruments_[i].swap(other.instruments_[i]);
         std::swap(audioInstruments_[i],other.audioInstruments_[i]);
         liveProgramOrigins_[i].swap(other.liveProgramOrigins_[i]);
+        // PAT can change the tone while borrowing a SONG receiver. Each
+        // graph retains its own descriptor, including when undoing the edit.
+        if(preparedChannels_[i].kind=="sf2" && preparedChannels_[i].sf2Tone!=other.preparedChannels_[i].sf2Tone){
+            if(auto *sf=dynamic_cast<Sf2Instrument *>(instruments_[i].get()))sf->requestTone(preparedChannels_[i].sf2Tone);
+            if(auto *sf=dynamic_cast<Sf2Instrument *>(other.instruments_[i].get()))sf->requestTone(other.preparedChannels_[i].sf2Tone);
+        }
     }
 }
-bool AudioEngine::refreshStoppedPlayback(const Document &before,const Document &after){
+static void preparePitchReserve(const RenderPlan &plan,const std::vector<std::unique_ptr<IInstrument>> &instruments){
+    // The live receiver owns the calibration, including edits made after loading.
+    if(plan.midiEvents.empty() || plan.events.size()<=16)return;
+    for(std::size_t i=0;i<instruments.size();++i){
+        if(!instruments[i] || !instruments[i]->supportsPedalPitchReserve())continue;
+        const auto *receiver=dynamic_cast<const PluginPitchReceiver *>(instruments[i].get());
+        if(receiver && needsPedalPitchReserve(plan,i,receiver->pitchAdjustment()))
+            instruments[i]->preparePedalPitchReserve();
+    }
+}
+bool AudioEngine::updateSoundFontTone(std::size_t i,const Channel &before,const Channel &after){
+    if(before.kind!="sf2" || !movableStoppedSource(i) || !sourceMatches(i,before))return false;
+    auto expected=before;
+    expected.sf2Tone=after.sf2Tone;
+    if(expected!=after)return false;
+    auto *synth=dynamic_cast<Sf2Instrument *>(instruments_[i].get());
+    if(!synth)return false;
+    validateSf2Tone(after.sf2Tone);
+    synth->requestTone(after.sf2Tone);
+    preparedChannels_[i].sf2Tone=after.sf2Tone;
+    return true;
+}
+bool AudioEngine::needsStoppedPitchRebuild(const Document &before,const Document &after) const {
+    // The GUI calls this only after the device has released the renderer.
+    // Ordinary note edits can splice a handful of pages immediately. A clock
+    // or tuning sweep edit invalidates every 64-frame sample in the plan.
+    if(offline_ || !liveArrangementMix_ || !playbackBindings_ || position_ || renderedFrames_ ||
+       playbackUpdatePending() || !plan_.events.paged() || plan_.events.size()<32768 ||
+       programSourceMask() || after.channels.empty())return false;
+    const auto *old=referenceAutomation(before),*next=referenceAutomation(after);
+    return old && next &&
+        (playbackTempoKey(before)!=playbackTempoKey(after) || before.referenceHz!=after.referenceHz || *old!=*next) &&
+        std::ranges::all_of(after.channels,[](const Channel &c){return c.kind=="sf2";}) &&
+        PlaybackNotePatch::simple(after) && canRefreshStoppedPlayback(before,after);
+}
+void AudioEngine::prepareSf2Opening() noexcept {
+    if(!offline_ && plan_.midiEvents.empty() && plan_.loopHeld.empty() &&
+       plan_.loopMidi.empty() && plan_.events.size()>=64){
+        const auto &events=plan_.events;
+        // Check the first chord and the loop entrance without walking a
+        // potentially multi-million-event score on every small edit.
+        for(const auto frame:{events.front().frame,plan_.loopStart}){
+            auto i=std::size_t(std::ranges::lower_bound(events,frame,{},&PlaybackEvent::frame)-events.begin());
+            while(i<events.size() && events[i].frame==frame){
+                const auto first=i;
+                const auto channel=events[i].channel;
+                while(i<events.size() && events[i].frame==frame && events[i].channel==channel)++i;
+                if(i-first<64)continue;
+                auto *sf=dynamic_cast<Sf2Instrument *>(audioInstruments_[channel]);
+                if(!sf)continue;
+                try{
+                    auto file=sourceOverride_.empty()?sourceRoot_/pathFromUtf8(preparedChannels_[channel].asset):sourceOverride_;
+                    Sf2PreparedChord::prepare(sf2Opening_,events,first,*sf,file);
+                    if(sf2Opening_)return;
+                }catch(...){ /* Preparation is optional. A normal onset is always available. */ }
+            }
+        }
+    }
+    sf2Opening_.reset();
+}
+bool AudioEngine::refreshStoppedPlayback(const Document &before,const Document &after,RenderPlan *staged){
     if(!playbackBindings_ || position_ || renderedFrames_ || playbackUpdatePending() ||
-       !sameStoppedPlaybackGraph(before,after))return false;
+       !canRefreshStoppedPlayback(before,after))return false;
+    const bool retime=playbackTempoKey(before)!=playbackTempoKey(after);
+    // Keep the installed receivers until every changed region and the new score are valid.
+    std::vector<std::pair<std::size_t,std::unique_ptr<IInstrument>>> samplers;
+    std::vector<std::pair<std::size_t,Sf2Instrument *>> tones;
+    for(std::size_t i=0;i<after.channels.size();++i){
+        const auto &channel=after.channels[i];
+        if(channel.kind=="sf2" && channel.sf2Tone!=before.channels[i].sf2Tone){
+            if(!movableStoppedSource(i) || !sourceMatches(i,before.channels[i]))return false;
+            auto *synth=dynamic_cast<Sf2Instrument *>(instruments_[i].get());
+            if(!synth && !isPatternSourceSlot(instruments_[i].get()))return false;
+            tones.emplace_back(i,synth);
+        }
+        if(channel.sampler==before.channels[i].sampler)continue;
+        if(!movableStoppedSource(i) || !sourceMatches(i,before.channels[i]) || programSourceMask())return false;
+        const auto *source=dynamic_cast<const SamplerInstrument *>(instruments_[i].get());
+        if(!source)return false;
+        std::unique_ptr<IInstrument> next=source->withStoppedSettings(channel.sampler);
+        if(!next)next=makeBuiltinInstrument(channel,sourceRoot_,sampleRate_,false,{},&after);
+        samplers.emplace_back(i,std::move(next));
+    }
+    const auto applySettings=[&]{
+        for(auto [i,synth]:tones){
+            if(synth)synth->requestTone(after.channels[i].sf2Tone);
+            preparedChannels_[i].sf2Tone=after.channels[i].sf2Tone;
+        }
+        if(samplers.empty())return;
+        for(auto &[i,source]:samplers){
+            instruments_[i].swap(source);
+            audioInstruments_[i]=instruments_[i].get();
+            preparedChannels_[i].sampler=after.channels[i].sampler;
+        }
+        streamingSources_=std::ranges::any_of(audioSources(),[](auto *s){return s->usesStreaming();});
+        resetPrefetchCursor(0);
+    };
     // A fader gesture does not change any scheduled events, even for sources
     // with private MIDI program receivers or SysEx. Keep their prepared state.
     const auto score=[](const Document &d){
         return std::tie(d.referenceHz,d.tuning,d.edo,d.patterns,d.clips,d.audioComps,d.automation,
-                        d.markers,d.spectralMasks,d.loopRange,d.loopStart,d.loopEnd,d.arrangementTracks,d.arrangementSoloRow);
+                        d.markers,d.spectralMasks,d.loopRange,d.loopStart,d.loopEnd,d.arrangementTracks,d.arrangementSoloRows);
     };
-    if(plan_.channels.size()==after.channels.size() && score(before)==score(after)){
+    if(!retime && plan_.channels.size()==after.channels.size() && score(before)==score(after)){
         validate(after);
+        applySettings();
         updateMix(after);
         plan_.gain=after.masterGain;
         const bool solo=std::ranges::any_of(after.channels,&Channel::solo);
@@ -3408,29 +3811,48 @@ bool AudioEngine::refreshStoppedPlayback(const Document &before,const Document &
     }
     if(programSourceMask() || plan_.pluginSysEx || hasScheduledSysEx(after))return false;
     const auto live=liveArrangementMix_ && !offline_?liveArrangementScore(after):std::nullopt;
-    auto next=compilePlayback(live?*live:after,sampleRate_);
+    const auto &scoreAfter=live?*live:after;
+    PlaybackNotePatch patch;
+    bool incremental=false;
+    // A job can finish after another edit, a sample-rate change or a row
+    // mute. Never play its notes unless the exact projected score matches.
+    const bool reuse=staged && staged->noteSnapshot && staged->noteSnapshot->rate==sampleRate_ &&
+                     staged->noteSnapshot->source==scoreAfter;
+    if(!reuse && !retime && plan_.events.size()>=8192 && referenceAutomation(scoreAfter)) {
+        validate(scoreAfter);
+        incremental=patch.prepare(before,scoreAfter,plan_,sampleRate_);
+    }
+    auto next=reuse ? std::move(*staged) :
+        incremental ? compilePlaybackImpl(scoreAfter,sampleRate_,{},{},{},&patch)
+                          : compilePlayback(scoreAfter,sampleRate_);
     if(!next.pluginProgramReceivers.empty())return false;
     if(!bindTimelineAutomation(next,*playbackBindings_))return false;
     std::optional<ClickTrack> click;
-    if(!samePlaybackMeters(before,after))click.emplace().prepare(after,sampleRate_);
+    if(retime || !samePlaybackMeters(before,after))click.emplace().prepare(after,sampleRate_);
     std::shared_ptr<const PreparedMidiPlayback> midi;
     try{
-        if(!next.midiEvents.empty() && !reuseStoppedMidiCheckpoints(plan_,next,preparedChannels_))
+        if(!next.midiEvents.empty() && !reuseStoppedMidiCheckpoints(plan_,next,preparedChannels_)){
+            preparePitchReserve(next,instruments_);
             prepareMidiPlayback(next,instruments_);
+        }
         midi=stoppedMidiPlayback(next,instruments_);
     }catch(...){
         // A controller validation failure may have left scratch scopes open.
         reset();
         throw;
     }
+    if(incremental)finishNotePatch(patch,plan_,next,scoreAfter,sampleRate_);
+    applySettings();
     if(click)clickTrack_=std::move(*click);
     updateMix(after);
+    retirePitchEvents(plan_);
     plan_=std::move(next);
     ++playbackPlanRevision_;
     setPlaybackMidi(std::move(midi));
     invalidateTempoPreparation();
     resetPrefetchCursor(0);
     publishRenderCursor(0,false);
+    prepareSf2Opening();
     return true;
 }
 void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
@@ -3542,14 +3964,7 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
         else instruments.push_back(makeBuiltinInstrument(channel,std::filesystem::is_directory(asset)?asset:asset.parent_path(),sampleRate,offline,overrideFile?std::filesystem::absolute(asset):std::filesystem::path{},&d));
     }
 
-    // The live receiver owns the current calibration, including edits made
-    // after loading a project. Never parse a patch or instantiate DSP on attack.
-    if(!plan.midiEvents.empty() && plan.events.size()>16)for(std::size_t i=0;i<instruments.size();++i){
-        if(!instruments[i] || !instruments[i]->supportsPedalPitchReserve())continue;
-        const auto *receiver=dynamic_cast<const PluginPitchReceiver *>(instruments[i].get());
-        if(receiver && needsPedalPitchReserve(plan,i,receiver->pitchAdjustment()))
-            instruments[i]->preparePedalPitchReserve();
-    }
+    preparePitchReserve(plan,instruments);
     if(offline)for(auto &source:instruments)source->setOfflineRender(true);
     std::shared_ptr<EngineProgramSources> programs;
     const bool directVst3=!offline && workerExecutable.empty() &&
@@ -3800,6 +4215,7 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     }
     updateMix(d);
     reset();
+    prepareSf2Opening();
     programSources_=std::move(programs);if(programSources_)programSources_->syncLoopTransport();
     pendingPluginRestarts_={};
     if(primeAfterInsert){
@@ -4777,7 +5193,7 @@ bool AudioEngine::primeSourceRestart(PlanUpdate &update,const PlanUpdate::Adopti
     auto adoption=PlanUpdate::AdoptionTime{*anchor,finish,0,through};
     const auto &plan=update.plan;
     const auto tempoBeat=[&](std::uint64_t frame){return plan.tempo.beatAt(double(frame)/sampleRate_);};
-    using NoteCursor=std::vector<PlaybackEvent>::const_iterator;
+    using NoteCursor=PlaybackEvents::const_iterator;
     const auto noteAt=[&](std::uint64_t frame){return std::lower_bound(plan.events.begin(),plan.events.end(),frame,
         [](const auto &event,auto at){return event.frame<at;});};
     const auto endNote=noteAt(loopSpan?anchor->loopEnd:update.plan.length);
@@ -6067,6 +6483,8 @@ void AudioEngine::seek(std::uint64_t frame,unsigned openingFrames,SeekState stat
                 unrenderedOpening[track]=std::move(shadow);
         }
     if (state == SeekState::Reset) reset();
+    // A restart can arrive before the last opening has been fully re-armed.
+    if(sf2Opening_ && (frame==0 || frame==plan_.loopStart))sf2Opening_->prime(128);
     for(std::size_t track=0;track<unrenderedOpening.size();++track){
         auto &shadow=unrenderedOpening[track];
         if(!shadow)continue;
@@ -6113,17 +6531,8 @@ void AudioEngine::seek(std::uint64_t frame,unsigned openingFrames,SeekState stat
         return;
     }
     std::unordered_map<std::uint64_t, PlaybackEvent> held;
-    while (event_ < plan_.events.size() && plan_.events[event_].frame <= position_) {
-        auto e = plan_.events[event_++];
-        if(e.expression){if(auto it=held.find(e.id);it!=held.end()){if(e.expression==1){it->second.pressure=e.expressionValue;it->second.pressureFrame=e.expressionFrame;}else if(e.expression==2){it->second.brightness=e.expressionValue;it->second.brightnessFrame=e.expressionFrame;}else if(e.expression==3)it->second.volume=e.expressionValue;}}
-        else if (e.pitch) {
-            if (held.contains(e.id))
-                updateHeldPitch(held[e.id],e);
-        } else if (e.on)
-            held[e.id] = e;
-        else
-            held.erase(e.id);
-    }
+    event_=std::ranges::upper_bound(plan_.events,position_,{},&PlaybackEvent::frame)-plan_.events.begin();
+    plan_.events.chasePrefix(event_,[&](const PlaybackEvent &e){chaseNoteEvent(held,e);});
     consumeChasedNotes(plan_,position_,held,[&](const PlaybackEvent &e){
         instruments_[e.channel]->prefetchNoteWithHistory(e.hz,e.historyAt(position_,sampleRate_),true);
         restorePlaybackNote(*instruments_[e.channel],e,position_,sampleRate_,loopOffset_);
@@ -6362,7 +6771,7 @@ void AudioEngine::updateMix(const Document &d) {
     if(liveArrangementMix_){
         static_assert(Clip::maxRow==127);
         std::array<std::uint64_t,2> mask{};
-        if(!offline_ && (d.arrangementSoloRow || std::ranges::any_of(d.arrangementTracks,
+        if(!offline_ && (!d.arrangementSoloRows.empty() || std::ranges::any_of(d.arrangementTracks,
                 [](const auto &row){return row.style.muted;})) && canMixArrangementRows(d)){
             for(int row=0;row<=Clip::maxRow;++row)
                 if(!arrangementRowAudible(d,row))mask[row/64]|=std::uint64_t(1)<<(row%64);
@@ -6388,7 +6797,8 @@ void AudioEngine::updateMix(const Document &d) {
     }
     for (std::size_t i = 0; i < d.mixer.size(); ++i) {
         auto &m = d.mixer[i];
-        update(busMix_[i], m.gain, m.pan, m.muted, m.solo);
+        // Solo temporarily overrides a stored insert mute, including taps and automation.
+        update(busMix_[i], m.gain, m.pan, m.muted && !(i && m.solo), m.solo);
         busEffects_[i].update(m);
         for(std::size_t slot=0;slot<std::min(m.effects.size(),effects_[i].size());++slot){
             const auto &current=m.effects[slot],&prepared=preparedEffects_[i][slot];
@@ -6472,18 +6882,22 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
         const auto frame=position_+offset;
         if(timeline && programSources_)count=int(programSources_->restartBoundary(frame,unsigned(count)));
         if(timeline && !postroll_ && sourceTransition_ && sourceHadAudio_){
+            // A clock change can move the playhead in either direction. Feed
+            // the fading receiver only events on its original frame axis.
+            const auto oldFrame=sourceTransition_->retimeAtPlayhead && sourceTransition_->adoptionTime?
+                sourceTransition_->adoptionTime->frame+sourceFadeCursor_:frame;
             const auto &controls=sourceTransition_->previousSourceMidi;
-            while(sourceOldMidiEvent_<controls.size() && controls[sourceOldMidiEvent_].event.frame<=frame){
+            while(sourceOldMidiEvent_<controls.size() && controls[sourceOldMidiEvent_].event.frame<=oldFrame){
                 const auto &event=controls[sourceOldMidiEvent_++].event;
                 auto source=std::find_if(sourceTransition_->sources.begin(),sourceTransition_->sources.end(),
                     [&](const auto &s){return s.channel==event.channel;});
                 if(source!=sourceTransition_->sources.end() && source->previous && !source->previousQuiesced && !source->previousFailed &&
                    !dispatchMidiPlayback(*source->previous,sourceTransition_->plan,event))source->previousFailed=true;
             }
-            if(sourceOldMidiEvent_<controls.size())count=int(std::min(std::uint64_t(count),controls[sourceOldMidiEvent_].event.frame-frame));
+            if(sourceOldMidiEvent_<controls.size())count=int(std::min(std::uint64_t(count),controls[sourceOldMidiEvent_].event.frame-oldFrame));
             const auto &events=sourceTransition_->previousSourceEvents;
-            while(sourceOldEvent_<events.size() && events[sourceOldEvent_].event.frame<=frame)dispatchPreviousSource(events[sourceOldEvent_++].event);
-            if(sourceOldEvent_<events.size())count=int(std::min(std::uint64_t(count),events[sourceOldEvent_].event.frame-frame));
+            while(sourceOldEvent_<events.size() && events[sourceOldEvent_].event.frame<=oldFrame)dispatchPreviousSource(events[sourceOldEvent_++].event);
+            if(sourceOldEvent_<events.size())count=int(std::min(std::uint64_t(count),events[sourceOldEvent_].event.frame-oldFrame));
         }
         const auto boundary=std::upper_bound(plan_.pluginAutomationFrames.begin(),plan_.pluginAutomationFrames.end(),frame);
         auto controlFrame=(frame/32)*32;
@@ -7250,6 +7664,12 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 auto &track=automationTransition_ && automationTransition_->retimedClick &&
                     rendered-automationTransitionStart_<upstream?*automationTransition_->retimedClick:clickTrack_;
                 const float click=track.sample(clock);
+                // Transfer after the final delayed sample. The old plan can
+                // retire at this block boundary before the next sample runs.
+                if(&track!=&clickTrack_ && automationTransition_->retimeAtPlayhead &&
+                   rendered-automationTransitionStart_+1==upstream &&
+                   (!looping || clock+1<automationTransition_->plan.loopEnd))
+                    clickTrack_.continuePulse(track,clock+1,automationClock_.delayed(rendered+1,upstream).frame);
                 l+=click;r+=click;
             }
             if(countInRender_){const auto click=countIn_.sample();l+=click;r+=click;}
@@ -7260,12 +7680,15 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
         const auto fadeEnd = auditionFadeEnd_.load(std::memory_order_relaxed);
         const auto fadeInFrames = auditionFadeIn_.load(std::memory_order_relaxed);
         const auto fadeOutFrames = auditionFadeOut_.load(std::memory_order_relaxed);
-        if (mutedOutput || fadeInFrames || fadeOutFrames) {
+        // A selected score-preview range must stop at its exact sample even
+        // if the UI misses the last refresh or the outro fade is disabled.
+        const auto cut=auditionCut_.load(std::memory_order_relaxed);
+        if (mutedOutput || fadeInFrames || fadeOutFrames || cut) {
             for (int i = 0; i < count; ++i) {
                 const double sample = std::max(0., double(frame + i) - latency_);
                 const double fadeInGain = fadeInFrames ? sample / fadeInFrames : 1.;
                 const double fadeOutGain = fadeOutFrames ? (double(fadeEnd) - sample) / fadeOutFrames : 1.;
-                const float gain = mutedOutput ? 0.f :
+                const float gain = mutedOutput || (cut && sample>=cut) ? 0.f :
                     float(std::clamp(fadeInGain, 0., 1.) * std::clamp(fadeOutGain, 0., 1.));
                 output[2 * (offset + i)] = buses[0][2 * i] * gain;
                 output[2 * (offset + i) + 1] = buses[0][2 * i + 1] * gain;
@@ -7282,7 +7705,7 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             renderedFrames_+=unsigned(count);
             if(timeline && automationTransition_ && renderedFrames_-automationTransitionStart_>=automationTransition_->automationTailFrames){
                 auto *drained=automationTransition_;automationTransition_=nullptr;
-                retiredPlan_.store(drained,std::memory_order_release);
+                if(drained!=sourceTransition_)retiredPlan_.store(drained,std::memory_order_release);
             }
             if(sourceTransition_){
                 sourceFadeCursor_+=unsigned(count);
@@ -8240,16 +8663,17 @@ void AudioEngine::processInputAt(const float *input,unsigned channels,float *out
     callbackInput_=nullptr;callbackInputChannels_=0;callbackInputCursor_=0;
 }
 double PlaybackPlanUpdate::Voice::valueAt(unsigned lane,std::uint64_t frame,double fallback) const noexcept {
-    const auto &points=values[lane];
-    const auto next=std::upper_bound(points.begin(),points.end(),frame,[](auto f,const auto &e){return f<e.frame;});
-    if(next==points.begin())return fallback;
-    return lane==0?(next-1)->hz:(next-1)->expressionValue;
+    const auto lookup=[frame,fallback](const auto &points,auto field){
+        const auto next=std::upper_bound(points.begin(),points.end(),frame,[](auto f,const auto &e){return f<e.frame;});
+        return next==points.begin()?fallback:(*(next-1)).*field;
+    };
+    return lane==0?lookup(pitches,&PlaybackPitchPoint::hz):lookup(expression(lane),&PlaybackEvent::expressionValue);
 }
 static std::int64_t expressionStampAt(const PlaybackPlanUpdate::Voice &voice,unsigned lane,std::uint64_t frame) noexcept {
-    const auto &points=voice.values[lane];const auto next=std::upper_bound(points.begin(),points.end(),frame,[](auto f,const auto &e){return f<e.frame;});if(next==points.begin())return std::int64_t(voice.on.frame);const auto &e=*(next-1);return e.expressionFrame==INT64_MIN?std::int64_t(e.frame):e.expressionFrame;
+    const auto &points=voice.expression(lane);const auto next=std::upper_bound(points.begin(),points.end(),frame,[](auto f,const auto &e){return f<e.frame;});if(next==points.begin())return std::int64_t(voice.on.frame);const auto &e=*(next-1);return e.expressionFrame==INT64_MIN?std::int64_t(e.frame):e.expressionFrame;
 }
 NotePlaybackHistory PlaybackPlanUpdate::Voice::historyAt(std::uint64_t frame,double rate) const noexcept {
-    const auto &points=values[0];const auto next=std::upper_bound(points.begin(),points.end(),frame,[](auto f,const auto &e){return f<e.frame;});
+    const auto &points=pitches;const auto next=std::upper_bound(points.begin(),points.end(),frame,[](auto f,const auto &e){return f<e.frame;});
     if(next==points.begin())return on.historyAt(frame,rate);
     return (next-1)->historyAt(frame,rate);
 }
@@ -8406,7 +8830,7 @@ NoteReadiness AudioEngine::prepareMidiVoiceBatch(const PlanUpdate &update) noexc
                     const auto hz=voice.valueAt(0,position_,voice.on.hz);
                     if(hz!=voice.valueAt(0,pitchFrame,voice.on.hz))target.hz=hz;
                     for(unsigned lane=1;lane<=2;++lane){
-                        const auto &points=voice.values[lane];
+                        const auto &points=voice.expression(lane);
                         const auto end=std::upper_bound(points.begin(),points.end(),position_,
                             [](auto at,const auto &event){return at<event.frame;});
                         if(end==points.begin() || (end-1)->frame!=position_)continue;
@@ -8513,13 +8937,13 @@ bool AudioEngine::reconcilePlayback(PlanUpdate &update, std::uint32_t restarting
         else {const auto history=b.historyAt(position_,sampleRate_);prepareSamplerPlaybackContext(instrument,d.id,b.on.playback,std::int64_t(position_),history);started=instrument.seekNoteWithMidi(d.id,hz,b.on.velocity,history,{b.on.midi.context,mpeInputNoteChannel(instrument,b.on.midi.channel,b.on.mpeMember)});}
         if(!started && replacement)return false;
         if(started){auto identity=b.on.playback;identity.iteration=loopOffset_;instrument.bindPlaybackVoice(d.id,identity);}
-        if(!a.values[1].empty() || !b.values[1].empty()){
+        if(!a.expression(1).empty() || !b.expression(1).empty()){
             if(instrument.supportsPressure())instrument.setPlaybackExpression(d.id,1,b.valueAt(1,position_,0),expressionStampAt(b,1,position_));
         }
-        if(!a.values[2].empty() || !b.values[2].empty()){
+        if(!a.expression(2).empty() || !b.expression(2).empty()){
             if(instrument.supportsBrightness())instrument.setPlaybackExpression(d.id,2,b.valueAt(2,position_,64./127),expressionStampAt(b,2,position_));
         }
-        if(started && (!a.values[3].empty() || !b.values[3].empty()))instrument.setNoteVolume(d.id,b.valueAt(3,position_,1.));
+        if(started && (!a.expression(3).empty() || !b.expression(3).empty()))instrument.setNoteVolume(d.id,b.valueAt(3,position_,1.));
         if(started && (preserve ? a.on.pan != b.on.pan : b.on.pan != 0.))instrument.setNotePan(d.id,b.on.pan);
         if(started && !preserve && (gate.released || gate.sostenuto) &&
            !instrument.restoreMidiNoteState(d.id,gate.released,gate.sostenuto))return false;
@@ -8583,7 +9007,7 @@ NoteReadiness AudioEngine::sourcesReady(PlanUpdate &update) noexcept {
     }
     return ready?NoteReadiness::Ready:NoteReadiness::Pending;
 }
-bool AudioEngine::stageSourceReplayAudition(PlanUpdate::Source &source) noexcept {
+bool AudioEngine::stageSourceReplayAudition(PlanUpdate::Source &source,std::uint64_t incomingLoopEnd) noexcept {
     auto &incoming=*source.instrument;
     const auto *previous=audioInstruments_[source.channel];
     const auto belongs=[&](const auto &voice){return voice.id && voice.channel==source.channel;};
@@ -8600,8 +9024,8 @@ bool AudioEngine::stageSourceReplayAudition(PlanUpdate::Source &source) noexcept
             const auto &audition=tempoAudition_[source.channel];
             if(notes || !audition)return false;
             const auto looping=loopEnabled();
-            sampler->advanceTempoOnsets(loopOffset_,std::int64_t(position_),tempoTrackRevisions_[source.channel],
-                tempoAuditionRevision_,looping,looping?plan_.loopEnd:UINT64_MAX);
+            sampler->advanceTempoOnsets(loopOffset_,std::int64_t(source.replayFrame.value_or(position_)),tempoTrackRevisions_[source.channel],
+                tempoAuditionRevision_,looping,looping?incomingLoopEnd:UINT64_MAX);
             const auto *workspaces=dynamic_cast<const SamplerInstrument *>(source.outgoingTempoWorkspaces.get());
             const auto rebind=audition->prepareRebind(*sampler,workspaces);
             source.tempoAuditionPrepared=rebind!=TempoAuditionInput::Rebind::Rejected;
@@ -8786,7 +9210,7 @@ void AudioEngine::finishSourceTransition(std::uint64_t frame) noexcept {
         claimObservedSourceQuiescence(update->sourceMask);
     }
     const bool nextAlreadyAcknowledged=ordinaryRestart && audioQuiescedSource_>=0;
-    retiredPlan_.store(update,std::memory_order_release); // Nothing below this store may touch update.
+    if(update!=automationTransition_)retiredPlan_.store(update,std::memory_order_release); // Nothing below this store may touch update.
     // The second source's snapshot may already be ready. Its earlier
     // acknowledgement only allowed preparation, not another publication.
     if(nextAlreadyAcknowledged)notifyPluginRestartOwner();
@@ -8967,6 +9391,7 @@ void AudioEngine::allowRestartPreflight(bool nativeStopAvailable) noexcept {
 void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clockNs,
                             PreviewClockBlock previewClock,bool deferTimedUpdate) noexcept {
     if(!frames)return;
+    if(sf2Opening_)sf2Opening_->prime(std::clamp(frames/64u,1u,4u));
     directVst3ShadowPristine_=false;
     suspendedOrdinarySources_=suspendedOriginSources_=0;
     const bool stoppedAtStart=beginRequestedSourceQuiescence();
@@ -9151,6 +9576,80 @@ void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clo
         if(update)retiredPlan_.store(update,std::memory_order_release);
         pending=nullptr;
     }
+    // Binding the new receiver in installSources is reversible. Only move
+    // held audition voices once the entire update has been accepted.
+    const auto commitTempoAuditions=[this](const PlanUpdate &update) noexcept {
+        for(const auto &source:update.sources)if(source.tempoAuditionPrepared)
+            tempoAudition_[source.channel]->commitPreparedRebind(
+                static_cast<SamplerInstrument &>(*source.previous),source.tempoAuditionCarry,
+                static_cast<SamplerInstrument *>(source.outgoingTempoWorkspaces.get()));
+    };
+    if(pending && pending->retimeAtPlayhead && !(deferTimedUpdate && pending->adoptionTime) &&
+       !countIn_.remaining() && !postroll_ &&
+       !auditionOnly_.load(std::memory_order_relaxed) && !inputOnly_.load(std::memory_order_relaxed) &&
+       !sourceTransition_ && !retiredPlan_.load(std::memory_order_acquire)){
+        auto *update=pendingPlan_.exchange(nullptr,std::memory_order_acq_rel);
+        auto &receipt=*update->loopPublication;
+        // Use the actual callback boundary, never the cursor sampled by the editor.
+        const auto mapFrame=[&](std::uint64_t old) {
+            const auto beat=plan_.tempo.beatAt(double(old)/sampleRate_);
+            return std::uint64_t(std::llround(update->plan.tempo.secondsAt(beat)*sampleRate_));
+        };
+        const auto target=mapFrame(position_);
+        const bool ready=!update->sourceMask || (update->sourceMask==update->replaySourceMask &&
+            !(update->sourceMask&restartNeedsNativeStopMask_.load(std::memory_order_acquire)) &&
+            sourcesReady(*update)==NoteReadiness::Ready &&
+            std::ranges::all_of(update->sources,[&](auto &source){
+                return source.replayFrame==target && !audioSourceQuiesced(source.channel) &&
+                    stageSourceReplayAudition(source,update->plan.loopEnd);
+            }));
+        if(ready && !midiLoopRecording_.load(std::memory_order_relaxed) && !programSourceMask() && receipt.claim()){
+            // Follow the new sample grid but never lose or retrigger a gate at
+            // a rounded frame boundary, including a partially dispatched seek.
+            const auto &gates=update->retimedGates;
+            const auto gate=std::ranges::lower_bound(gates,event_,{},&PlanUpdate::GateCursor::before);
+            const auto &events=update->plan.events;
+            const std::size_t cursor=std::ranges::lower_bound(events,target,{},&PlaybackEvent::frame)-events.begin();
+            const auto nextEvent=std::clamp(cursor,gate==gates.begin()?0:(gate-1)->after+1,
+                                             gate==gates.end()?events.size():gate->after);
+            if(update->replaySourceMask)installSources(*update);
+            if(target==position_){
+                // An edit ahead of the cursor has no discontinuity. Preserve
+                // the in-flight click, including its delayed limiter tail.
+                update->retimeAtPlayhead=false;
+                update->automationTailFrames=0;
+            }else{
+                // loopOffset_ identifies the pass that owns the held voices.
+                // Moving the time origin is not a wrap.
+                position_=target;
+                automationClock_.markRetime();
+                // Tails played under the previous clock cannot be replayed
+                // exactly from a single score until the next fresh pass.
+                historyReplayMask_=update->replaySourceMask;
+                sf2NoteReplayMask_=0;
+                if(historyReplayMask_)sf2ReplayFrame_=mapFrame(sf2ReplayFrame_);
+            }
+            adoptPlaybackPlan(*update,PlanCursors{nextEvent,midiEvent_});
+            event_=nextEvent;
+            ++renderEpoch_;
+            if(update->sourceMask)invalidateTempoPreparation(update->tempoPreparationChanges);
+            resetPrefetchCursor(event_);
+            update->midiAdopted=true;
+            receipt.finish(true);
+            if(update->sourcesAdopted){
+                commitTempoAuditions(*update);
+                sourceTransition_=update;
+                sourceFadeCursor_=0;
+            }
+            if(update->automationTailFrames){
+                automationTransition_=update;
+                automationTransitionStart_=renderedFrames_;
+            }
+            if(update->sourcesAdopted || update->automationTailFrames)update=nullptr;
+        }else receipt.reject();
+        if(update)retiredPlan_.store(update,std::memory_order_release);
+        pending=nullptr;
+    }
     if(pending && pending->loopRangeEdit && !pending->loopBoundary && !countIn_.remaining() && !postroll_ &&
        !auditionOnly_.load(std::memory_order_relaxed) && !inputOnly_.load(std::memory_order_relaxed) &&
        !sourceTransition_ && !retiredPlan_.load(std::memory_order_acquire)){
@@ -9238,7 +9737,7 @@ void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clo
                     if(!controlsReady)continue;
                     if(!audioSourceQuiesced(source.channel)){
                         if(update->auditionReplayMask&(std::uint32_t(1)<<source.channel)){
-                            controlsReady=stageSourceReplayAudition(source);
+                            controlsReady=stageSourceReplayAudition(source,update->plan.loopEnd);
                             continue;
                         }
                         const auto *previous=dynamic_cast<const Sf2Instrument *>(audioInstruments_[source.channel]);
@@ -9387,10 +9886,7 @@ void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clo
                     applyPlaybackRoutes(*update);
                     if(update->loopPublication)update->loopPublication->finish(true);
                     if(!update->sources.empty()){
-                        for(const auto &source:update->sources)if(source.tempoAuditionPrepared)
-                            tempoAudition_[source.channel]->commitPreparedRebind(
-                                static_cast<SamplerInstrument &>(*source.previous),source.tempoAuditionCarry,
-                                static_cast<SamplerInstrument *>(source.outgoingTempoWorkspaces.get()));
+                        commitTempoAuditions(*update);
                         for(const auto &source:update->sources)
                             if(!source.previousAdditionalOutputs.empty()){
                                 auto &fade=sourceRestartFades_[source.channel];
@@ -9682,7 +10178,6 @@ void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clo
                 if(publicationAllowed){
                     for(auto &entry:boundaryUpdate->tempoLoopOnsets)
                         static_cast<SamplerInstrument &>(*audioInstruments_[entry.channel]).swapTempoOnsets(*entry.batch,loopOffset_);
-                    if(boundaryUpdate->replacementBindings){pluginAutomationReads_.swap(boundaryUpdate->replacementAutomationReads);boundaryUpdate->automationBindingsAdopted=true;}
                     adoptPlaybackPlan(*boundaryUpdate);
                     applyPlaybackRoutes(*boundaryUpdate);
                     boundaryUpdate->midiAdopted=bool(boundaryUpdate->replacementMidi);
@@ -9756,7 +10251,7 @@ void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clo
         }
         restoredBoundaryControllers=0;
         while (event_ < plan_.events.size() && plan_.events[event_].frame <= position_) {
-            auto &e = plan_.events[event_++];
+            const auto &e = plan_.events[event_++];
             if(e.frame==restartBoundary){
                 if(restoredBoundarySources&(std::uint32_t(1)<<e.channel))continue;
                 // The source fade keeps the accepted update alive until rendering.
@@ -9766,6 +10261,12 @@ void AudioEngine::processAt(float *output,std::uint32_t frames,std::uint64_t clo
                     if(delta!=deltas.end() && delta->id==e.id && !delta->midiPitchOnly && !delta->midiGateEdit &&
                        !dispatchSourceOnsetAtBoundary(*sourceTransition_,*delta,position_))continue;
                 }
+            }
+            if(sf2Opening_ && e.on && e.frame==position_ && !sourceTransition_ &&
+               !midiLoopRecording_.load(std::memory_order_relaxed) && !audioSourceQuiesced(e.channel) &&
+               (!programSources_ || !programSources_->source(e.channel))){
+                const auto started=sf2Opening_->take(*audioInstruments_[e.channel],plan_.events,event_-1,loopOffset_);
+                if(started){event_+=started-1;continue;}
             }
             dispatchPlaybackEvent(e);
         }

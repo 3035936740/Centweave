@@ -151,11 +151,14 @@ void AppShell::drawAudioSettings(Form &form) {
         engine_.effectControlEditPending() || engine_.programOriginRestartPending() || liveSourceRestartPending_;
     form.heading(L("Playback output"));
     form.pushDisabled(hardwareBusy);
+    const bool guided=guide_.open && guide_.wanted=="settings-panel" && guide_.lesson=="settings-audio" && !guide_.observed;
+    if(guided && hardwareBusy)guide_.prompt="Finish the active operation before applying audio settings.";
     std::string selected = audioDraft_.outputId.empty() ? L("System default") : L("Unavailable output");
     for (const auto &entry : audioOutputs_)
         if (entry.id == audioDraft_.outputId)
             selected = entry.name;
-    if (form.beginCombo(L("Output device"), selected)) {
+    const bool outputOpen=form.beginCombo(L("Output device"), selected);
+    if (outputOpen) {
         if (form.option(L("System default"), audioDraft_.outputId.empty()))
             audioDraft_.outputId.clear();
         for (const auto &entry : audioOutputs_) {
@@ -164,6 +167,11 @@ void AppShell::drawAudioSettings(Form &form) {
                 audioDraft_.outputId = entry.id;
         }
         form.endCombo();
+    }
+    if(guided && !hardwareBusy && guide_.settings==SettingsCue::Output){
+        guideMark("settings-panel",form.lastRect().cutLeft(form.labelWidth()));
+        if(guide_.layer)guide_.prompt="Open Output device to see where the sound goes. Keep System default if it already works. Esc closes the list.";
+        if(outputOpen)guide_.settings=SettingsCue::Input;
     }
     if (form.button(L("Refresh output devices"))) {
         try {
@@ -268,8 +276,16 @@ void AppShell::drawAudioSettings(Form &form) {
                 status_ = L("Audio settings applied; preferences could not be saved.");
             audioError_.clear();
             audioSettingsOpen_ = false;
+            if(guided && guide_.settings==SettingsCue::ApplyAudio)guide_.settings=SettingsCue::Close;
         } catch (const std::exception &e) {
             audioError_ = L(e.what());
+        }
+    }
+    if(guided && !hardwareBusy && guide_.settings==SettingsCue::ApplyAudio){
+        if(audioDraft_.outputId==audioSettings_.outputId)guide_.settings=SettingsCue::Close;
+        else {
+            guideMark("settings-panel",form.lastRect());
+            if(guide_.layer)guide_.prompt="You chose a different output. Apply stops playback and switches devices. Close with X instead to leave the output unchanged.";
         }
     }
     form.popDisabled();

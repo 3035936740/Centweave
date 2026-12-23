@@ -53,7 +53,16 @@ class SamplerInstrument final : public IInstrument {
     double toneCoefficient_=0;
     void startRelease(Voice &);
     void releaseIfUnheld(Voice &);
-    std::shared_ptr<const SampleAsset> sampleStorage_;
+    struct SampleStorage {
+        std::shared_ptr<const SampleAsset> asset;
+        std::filesystem::path path;
+        std::uintmax_t bytes=0;
+        std::filesystem::file_time_type modified{};
+        SampleStorage(const std::filesystem::path &,double,const SamplerSettings &,bool,SampleLoadMode);
+        bool current() const;
+    };
+    SamplerInstrument(SampleStorage,double,const SamplerSettings &,bool,const Document *);
+    SampleStorage sampleStorage_;
     const SampleAsset &sample_;
     std::uint64_t tempoPcmSignature_=0;
     SamplerSettings settings_;
@@ -170,6 +179,9 @@ class SamplerInstrument final : public IInstrument {
 
   public:
     SamplerInstrument(const std::filesystem::path &, double outputRate, const SamplerSettings &,bool offline=false,SampleLoadMode=SampleLoadMode::Automatic,const Document *musicalTimeline=nullptr);
+    // Stopped owner only. Discard one receiver before rendering the other.
+    // A null result means the source needs normal preparation.
+    std::unique_ptr<SamplerInstrument> withStoppedSettings(const SamplerSettings &) const;
     void prepareTempoContext(std::uint64_t,const PlaybackVoiceIdentity &,std::int64_t,const NotePlaybackHistory &) noexcept;
     ~SamplerInstrument() override;
     // Exclusive preparation owner only, before handing this instrument to audio.

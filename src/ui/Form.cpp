@@ -112,9 +112,10 @@ bool Form::integer(std::string_view label, int &value, int lo, int hi, std::opti
     return g_.integer(label,stretchNumericFields_ ? r : r.takeLeft(120),value,lo,hi,enabled(),{},
                       {defaultValue,nullptr,false,allowedValues});
 }
-bool Form::slider(std::string_view label, double &value, double lo, double hi, const char *format, std::optional<double> defaultValue) {
+bool Form::slider(std::string_view label, double &value, double lo, double hi, const char *format,
+                  std::optional<double> defaultValue, bool logarithmic) {
     const Rect r=labeledRow(label,20,enabled()?g_.theme().text:g_.theme().textDisabled);
-    return g_.slider(label,r,value,lo,hi,format,enabled(),false,{defaultValue});
+    return g_.slider(label,r,value,lo,hi,format,enabled(),logarithmic,{defaultValue});
 }
 bool Form::slider(std::string_view label, float &value, float lo, float hi, const char *format, std::optional<double> defaultValue) {
     double v = value;

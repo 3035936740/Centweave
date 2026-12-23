@@ -2,6 +2,7 @@
 #pragma once
 
 #include "gui/Canvas.h"
+#include "core/KeyboardLayout.h"
 #include "analysis/MicrotonalChords.h"
 #include "project/Export.h"
 #include <array>
@@ -11,6 +12,7 @@
 #include <unordered_set>
 
 namespace cw {
+class KeyboardRows;
 inline constexpr double scorePreviewAudioTail = 1.25;
 inline constexpr double scorePreviewAudioFadeIn = .45;
 inline constexpr double scorePreviewMaxMidiOffset = 10.;
@@ -19,13 +21,14 @@ enum ScorePreviewPitchLabels { NoPitchLabels, MicrotoneLabels, AllPitchLabels };
 enum ScoreChordMode { TraditionalChordMode, PitchCollectionMode, MicrotonalChordMode };
 enum ScorePitchCollectionFormat { CollectionFrequency, CollectionNoteCents, CollectionScaleDegree };
 inline constexpr int scorePreviewNoMarker = 2;
+inline constexpr int scorePreviewHitParticles = 2;
 inline constexpr int scorePreviewConfetti = 8;
 inline constexpr std::array scorePreviewMarkers{
     "Diamond", "Heart", "None", "Circle", "Square", "Triangle", "Five-point star", "Plus sign",
     "Diagonal cross", "Hexagon", "Crescent", "Arrow", "Lightning bolt", "Leaf", "Droplet",
     "Eighth note", "Shield", "Hourglass", "Infinity"};
 inline constexpr std::array scorePreviewHitEffects{
-    "Ring", "Glow", "Sparks", "Double wave", "Starburst", "Square pulse", "Cross flash",
+    "Ring", "Glow", "Hit particles", "Double wave", "Starburst", "Square pulse", "Cross flash",
     "Light beam", "Confetti", "Orbit", "Petals", "Comet", "Scan brackets", "None"};
 inline constexpr int scorePreviewNoHitEffect = int(scorePreviewHitEffects.size()) - 1;
 inline constexpr std::array<std::pair<const char *, gui::Rgba>, 10> scorePreviewGrades{{
@@ -46,7 +49,22 @@ struct ScorePreviewKeyboard {
     gui::Rgba white = 0xffdee2e4, black = 0xff24282c, whiteDown = 0xfff7b05c, blackDown = 0xffc47a2c;
     gui::Rgba edge = 0xff969ea3;
 };
+// Presentation seconds, including the silent intro. A zero right edge follows
+// the end of the source if the intro, track selection or soundtrack changes.
+struct ScorePreviewRange {
+    double start=0.,end=0.;
+    double length() const {return end-start;}
+    bool selected() const {return start>0. || end>0.;}
+    ScorePreviewRange within(double duration) const {
+        const double right=end>0.?std::min(end,duration):duration;
+        return start>=0. && start<right?ScorePreviewRange{start,right}:ScorePreviewRange{0.,duration};
+    }
+    double playbackStart(double seconds) const {
+        return seconds>=start && seconds<end?seconds:start;
+    }
+};
 struct ScorePreviewSettings {
+    ScorePreviewRange range;
     int width = 1440, height = 1080, fps = 30;
     int style = 1, palette = 0, colors = 0, preset = 0;
     int marker = scorePreviewNoMarker, line = 0, ripple = scorePreviewNoHitEffect, animation = 0, grade = 0;
@@ -66,15 +84,37 @@ struct ScorePreviewSettings {
     std::string title, titleColor = "#F4F7FF", background = "#000000", accent = "#70DCCE";
     std::shared_ptr<const gui::Texture> backdrop;
     ScorePreviewKeyboard keys;
+    bool customKeyboardEdo = false;
+    int keyboardEdo = 12;
+    std::optional<PatternPitchGrid> rollEdo;
+    std::optional<KeyboardOrigin> rollOrigin,customOrigin;
+    std::optional<KeyboardOrigin> previewOrigin() const {
+        return customKeyboardEdo && customOrigin?customOrigin:rollOrigin;
+    }
+    KeyboardLayout keyboardLayout;
+    PitchNotation keyboardNotation = PitchNotation::Automatic;
+    PatternPitchGrid previewGrid(const Document &score) const {
+        if(customKeyboardEdo)return previewOrigin().value_or(KeyboardOrigin{}).grid(std::clamp(keyboardEdo,1,maxTuningDegrees));
+        if(rollEdo)return *rollEdo;
+        if(score.tuning.mode=="edo" && score.tuning.equalPeriod.empty() && !score.tuning.keyboardMapping)
+            return {score.tuning,score.edo};
+        return {};
+    }
     std::array<std::string, 8> customColors;
     std::vector<std::string> patternOrder;
     std::unordered_map<std::string, std::vector<std::string>> instrumentOrder;
     int pitchLabels = NoPitchLabels;
     bool flatPitchNames = false;
     bool keyboard = false, rounded = false, playhead = true, showTitle = false;
-    bool bloom = false, transition = false, volumeFadeIn = false, outroFade = true, shake = false, fisheye = true;
+    bool bloom = false, transition = false, volumeFadeIn = false, outroFade = true, shake = false, fisheye = false;
     bool noteSink = true, highlightPlayingNotes = true, dimPlayedNotes = false;
     bool particles = false, accelerateFisheye = true;
+    bool showsKeyboard() const {return keyboard && !fisheye;}
+    int distortion=0; // Pincushion, Barrel
+    double lensStrength=.35;
+    int particleMode=0,particleDirection=1,particleAmount=120;
+    double particleSize=1.5,particleSpeed=1.2,particleOpacity=.5;
+    std::string particleColor="#FFFFFF";
     std::unordered_map<std::string, std::unordered_map<std::string, ScorePreviewInstrument>> instruments;
     std::unordered_set<std::string> mutedInstruments, soloInstruments;
     std::unordered_map<std::string, std::unordered_set<std::string>> chordTracks;
@@ -139,12 +179,26 @@ struct ScorePreviewScene {
         if (soundtrack) return std::max(soundtrack->seconds, duration > 0 ? duration + midiOffset : 0.);
         return duration > 0 ? duration + scorePreviewAudioTail : 0.;
     }
-    double exportSeconds(const ScorePreviewSettings &look) const {
+    double fullExportSeconds(const ScorePreviewSettings &look) const {
         return look.intro + contentSeconds(look.offset) + (soundtrack ? 0. : std::max(0., look.offset));
+    }
+    ScorePreviewRange exportRange(const ScorePreviewSettings &look) const {
+        // A selection follows the time bar, even with a delayed MIDI overlay.
+        // Whole-song exports retain the original extra tail for delayed notes.
+        if(look.range.selected())return look.range.within(look.intro+contentSeconds(look.offset));
+        return {0.,fullExportSeconds(look)};
+    }
+    double exportSeconds(const ScorePreviewSettings &look) const {
+        return exportRange(look).length();
     }
 };
 
+struct ScorePreviewLens;
+gui::Vec2 scoreLensSource(gui::Vec2,gui::Rect,const ScorePreviewSettings &);
 struct ScorePreviewLayers {
+    mutable std::shared_ptr<ScorePreviewLens> lens;
+    // Each preview or export builds its own lazy notation cache.
+    mutable std::shared_ptr<KeyboardRows> keyboardRows;
     struct Style {
         gui::Rgba color = 0;
         float distance = 0;
@@ -176,7 +230,7 @@ struct ScoreChordCache {
 };
 void drawScorePreview(gui::DrawList &, gui::Font &, gui::Rect, const ScorePreviewScene &, const ScorePreviewLayers &,
                       const ScorePreviewSettings &, double seconds, gui::Font *titleFont = nullptr,
-                      std::span<const float> lens = {}, gui::Vec2 viewPan = {}, double midiOffset = 0.,
+                      gui::Vec2 viewPan = {}, double midiOffset = 0.,
                       gui::Font *chordFont = nullptr, ScoreChordCache *chordCache = nullptr,
                       const ChordAnnotations *annotations = nullptr);
 struct ScorePreviewExportPlayback {

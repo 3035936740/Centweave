@@ -118,11 +118,12 @@ int main(int argc,char **argv){try{
         d.clips[0].sourceOffset=Beat(0);const auto untrimmed=compileSf2ClipHistory(d,d.clips[0].id,0,0,rate);const auto canonical=compilePlayback(d,rate);std::vector<PlaybackEvent> canonicalNotes;std::vector<RenderPlan::MidiEvent> canonicalControls;
         for(const auto &e:canonical.events){bool matches=false;for(const auto &n:d.patterns[0].notes)matches|=e.id==midiRuntimeId(d.clips[0],{&n,0,0,0,0});if(matches)canonicalNotes.push_back(e);}
         for(const auto &e:canonical.midiEvents)if(e.address.context==midiClipContext(d.clips[0].id,0))canonicalControls.push_back(e);
-        if(untrimmed.plan.events!=canonicalNotes || untrimmed.plan.midiEvents!=canonicalControls){
-            std::cerr<<"ZERO_HISTORY notes="<<untrimmed.plan.events.size()<<"/"<<canonicalNotes.size()<<" equal="<<(untrimmed.plan.events==canonicalNotes)<<" midi="<<untrimmed.plan.midiEvents.size()<<"/"<<canonicalControls.size()<<" rate="<<rate<<"\n";
+        const bool notesMatch=std::ranges::equal(untrimmed.plan.events,canonicalNotes);
+        if(!notesMatch || untrimmed.plan.midiEvents!=canonicalControls){
+            std::cerr<<"ZERO_HISTORY notes="<<untrimmed.plan.events.size()<<"/"<<canonicalNotes.size()<<" equal="<<notesMatch<<" midi="<<untrimmed.plan.midiEvents.size()<<"/"<<canonicalControls.size()<<" rate="<<rate<<"\n";
             for(std::size_t i=0;i<std::min(untrimmed.plan.midiEvents.size(),canonicalControls.size());++i)if(untrimmed.plan.midiEvents[i]!=canonicalControls[i]){const auto &x=untrimmed.plan.midiEvents[i],&y=canonicalControls[i];std::cerr<<"MIDI index="<<i<<" frame="<<x.frame<<"/"<<y.frame<<" kind="<<x.kind<<"/"<<y.kind<<" source="<<x.sourceBeat<<"/"<<y.sourceBeat<<" sourceIndex="<<x.sourceIndex<<"/"<<y.sourceIndex<<"\n";break;}
         }
-        check(untrimmed.plan.events==canonicalNotes && untrimmed.plan.midiEvents==canonicalControls,"Zero-offset history differs from canonical playback");++cases;
+        check(notesMatch && untrimmed.plan.midiEvents==canonicalControls,"Zero-offset history differs from canonical playback");++cases;
     }
     auto d=song(pathFromUtf8(argv[1]),false);fails([&]{compileSf2ClipHistory(d,"missing",0,0,48000);});fails([&]{compileSf2ClipHistory(d,d.clips[0].id,3,0,48000);});fails([&]{compileSf2ClipHistory(d,d.clips[0].id,0,d.channels.size(),48000);});
     auto h=compileSf2ClipHistory(d,d.clips[0].id,0,0,48000);fails([&]{h.toReplay(-h.frameBias-1);});fails([&]{h.toProject(UINT64_MAX);});

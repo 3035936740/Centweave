@@ -52,7 +52,7 @@ inline void recordingPostrollTests(const std::filesystem::path &out,const std::f
         factories.push_back([&]{return std::make_unique<Sf2Instrument>(sf2,48000);});
         factories.push_back([&]{return makePlugin(plugin,48000,0,{});});
         factories.push_back([&]{auto i=makeRemotePlugin(std::filesystem::path(CW_APP_PATH),plugin,48000,0);i->setOfflineRender(true);return i;});
-        const std::filesystem::path vst=L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3";
+        const std::filesystem::path vst=cw::raster_fixture::externalInstrument();
         if(std::filesystem::exists(vst))factories.push_back([&]{return makeVst3(vst,48000,0);});
         for(std::size_t kind=0;kind<factories.size();++kind){const auto &factory=factories[kind];auto all=factory(),manual=factory();std::array<float,512> a{},b{};for(auto *i:{all.get(),manual.get()}){check(i->noteOn(1,431,.5) && i->noteOn(2,440,.5),"Release voices rejected");i->render(a.data(),256);}
             all->releaseAllNotes(0);check(all->logicalVoices()==2,"Selective release killed IDs above the bound");

@@ -72,6 +72,7 @@ struct PluginProgramPlanPatch {
     std::shared_ptr<const RenderPlan> plan;
     std::shared_ptr<const std::vector<RenderPlan::PluginDispatch>> dispatch;
     std::uint64_t safeUntil=UINT64_MAX;
+    bool automationChanged=false;
 };
 // Non-real-time: checks all source-control and receiver-lifetime metadata and
 // finds the first changed source event. SDK/DSP state is never rebuilt here.
@@ -113,7 +114,8 @@ private:
     int rendered_=0;bool failed_=false,postroll_=false,draining_=false;
     bool automationEnabled_=false,automationApplied_=false;std::uint64_t automationFrame_=0;
     std::atomic<bool> manualHistory_{false}; // Set by the processing owner and read during recovery.
-    // Owned by plan_, which stays fixed while eventPlan_ may be replaced.
+    // Fixed parameter identities for Read/Touch. The render owner reads
+    // values from the corresponding, validated index in eventPlan_.
     std::vector<const RenderPlan::PluginCurve *> automationLanes_;
     std::unique_ptr<std::atomic<bool>[]> automationReads_;
     struct ManualRead {bool held=false;std::uint64_t valueFrame=UINT64_MAX,releaseFrame=UINT64_MAX;};

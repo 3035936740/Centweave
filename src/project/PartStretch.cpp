@@ -42,7 +42,7 @@ void renderStretchedPart(const Document &d,const std::string &id,double beats,co
     keepPatternChannel(render.patterns[0], channel.id);
     // The temporary row is only a render destination. Do not bake the playlist's mute/solo mask.
     render.arrangementTracks.clear();
-    render.arrangementSoloRow.reset();
+    render.arrangementSoloRows.clear();
     std::erase_if(render.markers,[](const auto &m){return !m.arrangementGlobal();});
     render.clips={p};render.clips[0].row=0;render.automation.clear();render.masterGain=1;render.mixer=std::vector<MixerStrip>(d.mixer.size());render.loopRange=false;
     exportWav(render,root,source,48000,cancel,0,WavEncoding::Float32,false,-100,.5,nullptr,{},p.start.value(),p.start.value()+p.length.value());

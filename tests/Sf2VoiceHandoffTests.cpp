@@ -26,7 +26,8 @@ RenderPlan score(unsigned mode,unsigned bias=0){
     auto pressure=note(4101,false);pressure.expression=1;pressure.expressionValue=.65;pressure.expressionFrame=4101+bias;p.events.push_back(pressure);
     if(mode==1 || mode==2)p.events.push_back(note(4117,false));if(mode==4)p.events.push_back(note(4112,false));
     pitch.frame=4200+bias;pitch.hz=457;p.events.push_back(pitch);
-    std::stable_sort(p.events.begin(),p.events.end(),[](const auto &a,const auto &b){return a.frame<b.frame;});return p;
+    auto &events=p.events.edit();
+    std::stable_sort(events.begin(),events.end(),[](const auto &a,const auto &b){return a.frame<b.frame;});return p;
 }
 // Independent explicit native controls, not the plan dispatcher or replay.
 struct Oracle {

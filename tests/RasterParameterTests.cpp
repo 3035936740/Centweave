@@ -1,11 +1,12 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/RasterSettings.h"
+#include "core/RasterPresets.h"
 #include "core/RasterToneImport.h"
 #include "RasterToneFixtures.h"
 #include "plugins/PluginHost.h"
 #include <fstream>
 #include "instruments/BuiltinFactory.h"
-#include "instruments/raster/RasterInstrument.h"
+#include "instruments/rastertone/RasterInstrument.h"
 #include "project/ProjectIO.h"
 #include "engine/AudioEngine.h"
 #include "instruments/sampler/SampleAsset.h"
@@ -21,6 +22,11 @@ double energy(const std::vector<float> &s){double value=0;for(auto v:s){check(st
 int main(int argc,char **argv){try{
     check(argc==2,"Output directory required");const auto root=std::filesystem::path(argv[1]);std::filesystem::create_directories(root);
     SamplerSettings envelope;envelope.attack=envelope.decay=envelope.release=0;envelope.sustain=1;RasterSettings defaults;
+    int newTone=0;
+    const auto initial=initialRasterSettings(newTone);
+    check(initial.extension==1 && newTone==rasterFirstCustomTone && initial.customTones &&
+          readRasterSettings(writeRasterSettings(initial))==initial,"New channel must start with Extension line");
+    check(defaults.extension==-1,"A legacy empty state must keep its gate");
     check(readRasterSettings("")==defaults && readRasterSettings(writeRasterSettings(defaults))==defaults,"Raster defaults/roundtrip failed");
     for(int tone=0;tone<15;++tone){RasterInstrument legacy(48000,tone,envelope),explicitDefaults(48000,tone,envelope,writeRasterSettings(defaults));
         check(legacy.noteOn(1,431,.8) && explicitDefaults.noteOn(1,431,.8),"Raster legacy note rejected");check(audio(legacy)==audio(explicitDefaults),"New Raster defaults changed old sound");}
@@ -61,7 +67,7 @@ int main(int argc,char **argv){try{
         check(readRasterSettings(writeRasterSettings(settings))==settings,"Custom tone state roundtrip failed");
         for(unsigned slot=0;slot<4;++slot){auto &t=(*settings.customTones)[slot];for(unsigned i=0;i<64;++i)t.waveform[i]=float(std::sin(i*.098174770424681*double(slot+1)));for(unsigned i=0;i<32;++i){t.pitch[i]=(int(i%5)-2)*.125f;t.volume[i]=(i%9)/8.f;}t.amplitude=2+slot;t.effect=slot==3?2:0;t.pitchSpeed=3+slot;t.pitchDepth=1+slot;t.volumeSpeed=7+slot;t.volumeDepth=8+slot;t.pitchOneShot=slot&1;t.volumeOneShot=slot&2;t.volumeCurveType=slot&1;t.waveformType=slot&1;}
         const auto state=writeRasterSettings(settings);check(readRasterSettings(state)==settings,"Custom tone nondefault state lost");
-        for(unsigned slot=0;slot<4;++slot){RasterInstrument instrument(48000,15+slot,envelope,state);lovely::SynthEngine reference;reference.prepare(48000);reference.configureRendering(settings.internalRate,settings.bits,settings.extension,settings.smoothing);reference.setTiming(120,settings.bars);lovely::Preset preset;preset.tone=15+slot;
+        for(unsigned slot=0;slot<4;++slot){RasterInstrument instrument(48000,15+slot,envelope,state);cw::rastertone::SynthEngine reference;reference.prepare(48000);reference.configureRendering(settings.internalRate,settings.bits,settings.extension,settings.smoothing);reference.setTiming(120,settings.bars);cw::rastertone::Preset preset;preset.tone=15+slot;
             for(unsigned i=0;i<4;++i){const auto &a=(*settings.customTones)[i];auto &b=preset.customTones[i];b.waveform=a.waveform;b.pitch=a.pitch;b.volume=a.volume;b.amplitude=a.amplitude;b.effect=a.effect;b.pitchSpeed=a.pitchSpeed;b.pitchDepth=a.pitchDepth;b.pitchOneShot=a.pitchOneShot;b.volumeSpeed=a.volumeSpeed;b.volumeDepth=a.volumeDepth;b.volumeOneShot=a.volumeOneShot;b.volumeCurveType=a.volumeCurveType;b.waveformType=a.waveformType;}
             instrument.noteOn(1,431,.8);reference.noteOn(1,431,.8f,preset);auto out=audio(instrument,36000);std::vector<float> expected(out.size());reference.render(expected.data(),36000,preset,float(settings.gain),0,0,0,1);check(energy(out)>0 && out==expected,"Custom tone adapter differs from native table DSP");
         }
@@ -84,7 +90,7 @@ int main(int argc,char **argv){try{
         const auto valid=raster_fixture::xml(bank);for(auto size:{1u,8u,40u,500u})rejects([&]{parseRasterToneBank(valid.substr(0,size));});
         auto broken=raster_fixture::preset(raster_fixture::native(valid));broken[40]=0;rejects([&]{parseRasterToneBank(broken);});broken=raster_fixture::native(valid);broken[4]=char(255);broken[5]=char(255);rejects([&]{parseRasterToneBank(broken);});
 #ifdef _WIN32
-        const auto pluginPath=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+        const auto pluginPath=cw::raster_fixture::externalInstrument();
         if(std::filesystem::is_regular_file(pluginPath)){
             auto plugin=makeVst3(pluginPath,48000,0);const auto state=plugin->saveState();check(state.size()>12,"Real source plugin state missing");std::uint32_t count=0;for(int i=0;i<4;++i)count|=std::uint32_t(state[i])<<(8*i);check(count<=state.size()-4,"Real source plugin state bounds invalid");
             const auto component=std::string(reinterpret_cast<const char *>(state.data()+4),count);const auto actual=parseRasterToneBank(component);check(actual==defaultRasterToneBank(),"Source plugin default tone bank differs from audited source");

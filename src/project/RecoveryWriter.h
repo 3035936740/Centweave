@@ -13,6 +13,7 @@ class RecoveryWriter {
     struct Job {Document document;std::filesystem::path path;};
     std::mutex mutex_;std::condition_variable wake_,idle_;
     std::unique_ptr<Job> pending_;bool busy_=false,closing_=false;std::exception_ptr error_;
+    const std::filesystem::path resourceBase_;
     std::thread worker_;
     static std::string describeError(const std::exception_ptr &error){
         try{std::rethrow_exception(error);}
@@ -25,7 +26,7 @@ class RecoveryWriter {
             {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return closing_ || bool(pending_);});if(!pending_)return;job=std::move(pending_);busy_=true;}
             // Copying an error string here can itself throw after a failed save.
             std::exception_ptr error;
-            try{saveProject(job->document,job->path);}catch(...){error=std::current_exception();}
+            try{saveProject(job->document,job->path,resourceBase_);}catch(...){error=std::current_exception();}
             job.reset();
             bool idle;
             {std::lock_guard lock(mutex_);if(error)std::swap(error_,error);busy_=false;idle=!pending_;}
@@ -33,7 +34,7 @@ class RecoveryWriter {
         }
     }
 public:
-    RecoveryWriter(){worker_=std::thread([this]{run();});}
+    explicit RecoveryWriter(std::filesystem::path base = {}) : resourceBase_(std::move(base)),worker_([this]{run();}){}
     RecoveryWriter(const RecoveryWriter &)=delete;
     ~RecoveryWriter(){ {std::lock_guard lock(mutex_);closing_=true;}wake_.notify_one();worker_.join();}
     void submit(const Document &document,const std::filesystem::path &path){

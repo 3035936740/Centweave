@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include "RasterToneFixtures.h"
 #include "core/Paths.h"
 #include "LatencyFixture.h"
 #include "core/NoteTranspose.h"
@@ -510,7 +511,7 @@ struct UiSmoke {
             app.stop();std::cout<<"UI immediate plugin save PASS: queued parameter flushed, restored value and clean baseline\n";
         }
         if(frame==287) {
-            auto path=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/dist/RasterTone.vst3");
+            auto path=cw::raster_fixture::externalInstrument();
             if(std::filesystem::exists(path)) {
                 app.stop();app.document_.channels[0].kind="vst3";app.document_.channels[0].asset=pathToUtf8(path);app.document_.channels[0].pluginState.clear();app.preparedDocument_.reset();
                 app.ensurePluginPreview();app.saveTo(app.user_/"vst3-dirty-ui.cwv");require(!app.hasUnsavedChanges(),"VST3 initial clean baseline failed");

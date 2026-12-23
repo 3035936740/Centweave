@@ -10,12 +10,16 @@ namespace cw {
 bool onlyMidiEventsAndPluginRoutesChanged(const Document &before,const Document &after){
     if(before.patterns.size()!=after.patterns.size() || before.channels.size()!=after.channels.size() ||
        before.mixer.size()!=after.mixer.size())return false;
-    const auto sameEvents=[](const Pattern &a,const Pattern &b){return a.midiControls==b.midiControls;};
+    const auto sameEvents=[](const Pattern &a,const Pattern &b){
+        return a.midiControls==b.midiControls && a.midiSysEx==b.midiSysEx;
+    };
     if(std::equal(before.patterns.begin(),before.patterns.end(),after.patterns.begin(),sameEvents))return false;
     // Compare the rest of the authored document on the compiler thread.
     auto normalized=after;
-    for(std::size_t i=0;i<before.patterns.size();++i)
+    for(std::size_t i=0;i<before.patterns.size();++i) {
         normalized.patterns[i].midiControls=before.patterns[i].midiControls;
+        normalized.patterns[i].midiSysEx=before.patterns[i].midiSysEx;
+    }
     for(std::size_t channel=0;channel<before.channels.size();++channel){
         const auto &prior=before.channels[channel];
         auto &next=normalized.channels[channel];
@@ -61,22 +65,29 @@ struct PlaybackCompiler::Impl {
             result->compilerThread=std::this_thread::get_id();
             const auto start=std::chrono::steady_clock::now();
             try{
-                const auto &before=*request->before;
                 const auto &after=*result->after;
                 const auto &context=request->context;
                 const PlaybackCancellation cancel{&revision,ticket};
                 cancel.check();
-                result->sourceChange=context.prepareLoopActivation ||
-                    (!compatiblePlaybackDocuments(before,after) && compatiblePlaybackUpdate(before,after,context.allowNative));
-                cancel.check();
-                result->midiEventsOnly=!result->loopBoundary && !result->sourceChange &&
-                                       onlyMidiEventsAndPluginRoutesChanged(before,after);
-                result->update=compilePlaybackChange(before,after,context,result->loopBoundary,cancel);
-                if(result->update)prepareBuiltinSourceReplacement(*result->update,before,context,cancel);
-                if(result->update)prepareAutomaticSf2Restore(*result->update,before,after,context,cancel);
-                if(result->update)prepareLinearTempoOnsets(*result->update,after,context,cancel);
-                if(!result->update)result->error="Playback update requires a compatible source and routing graph.";
-                else result->error.clear();
+                if(!request->before){
+                    const auto live=AudioEngine::liveArrangementScore(after);
+                    result->stoppedScore=std::make_unique<RenderPlan>(
+                        compilePlayback(live?*live:after,context.rate,cancel));
+                    result->error.clear();
+                }else{
+                    const auto &before=*request->before;
+                    result->sourceChange=context.prepareLoopActivation ||
+                        (!compatiblePlaybackDocuments(before,after) && compatiblePlaybackUpdate(before,after,context.allowNative));
+                    cancel.check();
+                    result->midiEventsOnly=!result->loopBoundary && !result->sourceChange &&
+                                           onlyMidiEventsAndPluginRoutesChanged(before,after);
+                    result->update=compilePlaybackChange(before,after,context,result->loopBoundary,cancel);
+                    if(result->update)prepareBuiltinSourceReplacement(*result->update,before,context,cancel);
+                    if(result->update)prepareAutomaticSf2Restore(*result->update,before,after,context,cancel);
+                    if(result->update)prepareLinearTempoOnsets(*result->update,after,context,cancel);
+                    if(!result->update)result->error="Playback update requires a compatible source and routing graph.";
+                    else result->error.clear();
+                }
             }catch(const PlaybackCompileCancelled &){cancelled.fetch_add(1,std::memory_order_relaxed);result.reset();}
             catch(const SourceLoopWindowMiss &miss){result->retryMidi=true;result->retryAfterLoop=miss.cursor;result->error.clear();}
             catch(const PlaybackCompileStale &){result->retryMidi=true;result->error.clear();}
@@ -97,6 +108,16 @@ PlaybackCompiler::PlaybackCompiler():impl_(std::make_unique<Impl>()){}
 PlaybackCompiler::~PlaybackCompiler()=default;
 std::uint64_t PlaybackCompiler::submit(std::shared_ptr<const Document> before,std::shared_ptr<const Document> after,PlaybackCompileContext context,bool loopBoundary){
     if(!before || !after)throw std::invalid_argument("Missing playback document snapshot");
+    return enqueue(std::move(before),std::move(after),std::move(context),loopBoundary);
+}
+std::uint64_t PlaybackCompiler::submitStopped(std::shared_ptr<const Document> after,double rate){
+    if(!after || !(rate>0))throw std::invalid_argument("Missing stopped score or sample rate");
+    PlaybackCompileContext context;
+    context.rate=rate;
+    return enqueue({},std::move(after),std::move(context),false);
+}
+std::uint64_t PlaybackCompiler::enqueue(std::shared_ptr<const Document> before,std::shared_ptr<const Document> after,
+                                        PlaybackCompileContext context,bool loopBoundary){
     // Allocate on the caller before superseding a published or running request.
     // The worker can report allocation failure using this result and diagnostic.
     auto prepared=std::make_unique<Result>();

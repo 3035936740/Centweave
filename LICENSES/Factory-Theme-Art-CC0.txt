@@ -11,7 +11,13 @@ Centweave converted, resized and toned the source textures in PNG format.
 The cover and brass highlights are original Centweave procedural artwork.
 
 Frutiger Aero
-The meadow, skyline, sky, clouds, soap bubbles, glass highlights and cover are original Centweave procedural artwork.
+Meadow: Hochsal Field by Adrian Kubasa (Poly Haven), CC0-1.0.
+https://polyhaven.com/a/hochsal_field
+Glass towers: Skyline Frankfurt am Main 2019 by Marco Almbauer (Wikimedia Commons), CC0-1.0.
+https://commons.wikimedia.org/wiki/File:Skyline_Frankfurt_am_Main_2019.jpg
+Centweave cropped and converted the photographs to grayscale WebP inputs in tools/theme-art,
+then masked, recolored and composited them for the desktop, glass and cover.
+Sky, clouds, soap bubbles, glass highlights and cover graphics are original Centweave artwork.
 Style reference: https://cari.institute/aesthetics/frutiger-aero
 Historical context: https://uwaterloo.ca/computer-museum/exhibits/frutiger-aero-future-2000s
 Bubble motion reference: https://linusheidfeld.com/project/frutiger-aero

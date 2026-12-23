@@ -157,7 +157,11 @@ void AppShell::adaptivePanel() {
     const auto &t=ui.theme();
     const auto &channel=document_.channels[channelIndex_];
     auto &pattern=document_.patterns[patternIndex_];
-    if(!rollWin_.open || !adaptiveMode() || pattern.audioClip || selecting_ || dragging_ ||
+    const bool teaching=guide_.open && guide_.wanted=="adaptive-preview" && !guide_.observed;
+    // Editing a link in the preceding exercise leaves one note selected.
+    // Keep the roll accessible until the learner has made a group.
+    const bool choosing=guide_.open && guide_.lesson=="link-adaptive" && !guide_.observed && noteSelection_.size()<2;
+    if(!rollWin_.open || !adaptiveMode() || pattern.audioClip || selecting_ || dragging_ || choosing ||
        (noteSelection_.empty() && selected_.empty())) {
         if(!a.selection.empty()) {
             invalidateAdaptive();
@@ -171,6 +175,7 @@ void AppShell::adaptivePanel() {
     const bool sameSelection=noteSelection_.empty()?a.selection.size()==1 && a.selection.contains(selected_):
                                                      noteSelection_==a.selection;
     if(!sameSelection || a.pattern!=pattern.id || a.channel!=channel.id) {
+        if(teaching)guide_.armed=false;
         invalidateAdaptive();
         a.selection=effectiveNoteSelection();
         a.pattern=pattern.id;
@@ -289,6 +294,11 @@ void AppShell::adaptivePanel() {
         a.rect.x=std::max(a.rect.x,ui.screen().right()-a.rect.w-24);
     }
     const auto dismiss=[&] {
+        if(teaching) {
+            guide_.observed=guide_.armed;
+            guide_.unchanged=!a.applied;
+            guide_.armed=false;
+        }
         a.stop.request_stop();
         a.dismissed=true;
         a.input.reset();
@@ -303,6 +313,7 @@ void AppShell::adaptivePanel() {
         return;
     }
     if(a.raise){ui.bringToFront(key);a.raise=false;}
+    if(teaching)guide_.avoid=ui.windowContent();
     const auto content=ui.windowContent().shrink(11,9);
     const auto header=content.takeTop(27);
     const auto footer=content.takeBottom(26);
@@ -395,7 +406,14 @@ void AppShell::adaptivePanel() {
             const Rect line{origin.x,origin.y+height*i,list.w,height};
             if(i%2)ui.dl().fill(line.cutRight(11),gui::withAlpha(t.text,.034f));
             const bool selected=a.selectedRows.contains(i);
+            if(teaching && !guide_.armed && a.selection.size()>=2 && !guide_.layer &&
+               line.y>=list.y && line.bottom()<=list.bottom() && (i>0 || rows.size()==1)) {
+                const auto values=line.cutRight(14);
+                guideMark("adaptive-preview",values.cutLeft(values.w*.5f).takeLeft(values.w*.34f));
+                guide_.prompt="Click the highlighted row. Compare Target (Hz) and Tuning shift. This only selects a row.";
+            }
             if(ui.selectable("##relation",line.cutRight(11),selected)) {
+                if(teaching && a.selection.size()>=2)guide_.armed=true;
                 if(ui.shift()) {
                     if(!ui.ctrl())a.selectedRows.clear();
                     for(auto j=std::min(i,a.rangeStart);j<=std::max(i,a.rangeStart);++j)a.selectedRows.insert(j);
@@ -605,7 +623,14 @@ void AppShell::adaptivePanel() {
     }
     if(ui.button(L("Apply"),controls.takeRight(87),ButtonStyle::Accent,!busy && !a.applied && a.result.applicable()))
         mutate([&](Pattern &p){applyAdaptive(p,a.result,ctx.referenceHz);},true);
-    const auto cancel=ui.button(L(a.applied?"Close":"Cancel"),controls.cutRight(92).takeRight(75)) ||
+    const auto cancelBox=controls.cutRight(92).takeRight(75);
+    if(teaching && !guide_.layer && !busy) {
+        guideMark("adaptive-preview",cancelBox);
+        guide_.prompt=a.applied?"Click Close to return to the piano roll.":
+            guide_.armed?"Click Cancel to leave the notes unchanged. Only Apply writes the preview to your project.":
+            "Click Cancel, then select two notes in the current channel and try again.";
+    }
+    const auto cancel=ui.button(L(a.applied?"Close":"Cancel"),cancelBox) ||
         (ui.isWindowFront(key) && !ui.popupOpen() && ui.key(gui::Key::Escape));
     ui.endWindow();
     if(cancel || !open)dismiss();

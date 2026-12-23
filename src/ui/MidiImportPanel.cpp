@@ -1,6 +1,9 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "ui/BeginnerGuide.h"
+#include "ui/ExampleProjects.h"
 #include "core/ArrangementRows.h"
+#include "core/BeatMath.h"
 #include "core/Paths.h"
 #include "core/InstrumentNames.h"
 #include "project/MidiImport.h"
@@ -27,6 +30,8 @@ void AppShell::beginMidiImport(const std::filesystem::path &path, std::optional<
     try {
         MidiImportDraft draft{};
         draft.midi = std::make_shared<const ImportedMidi>(readMidiFile(path));
+        if(!channel && std::ranges::any_of(draft.midi->tracks,midi_import::namesDancePiano))
+            draft.source = 2;
         // All imported tracks use this file's base name for their group.
         draft.name = pathToUtf8(path.stem());
         if(draft.name.empty())draft.name = "MIDI";
@@ -43,6 +48,24 @@ void AppShell::beginMidiImport(const std::filesystem::path &path, std::optional<
     } catch(const std::exception &error) {status_ = L(error.what());}
 }
 
+void AppShell::beginPlaylistMidiImport(const std::filesystem::path &path, gui::Vec2 point,
+                                        std::optional<bool> bypassSnap) {
+    if(midiImportDraft_)return;
+    beginMidiImport(path,std::nullopt);
+    if(!midiImportDraft_ || !playlistDropRect_.contains(point))return;
+    auto &draft = *midiImportDraft_;
+    const int row = int(std::floor(trackOffset_ + (point.y - playlistDropRect_.y) / playlistRowHeight_));
+    const auto rows = arrangementAutomationRows(document_);
+    draft.playlistRow = rows.tempo == row || std::ranges::find(rows.lanes,row) != rows.lanes.end()
+        ? firstFreeArrangementRow(document_) : std::clamp(row,0,Clip::maxRow);
+    draft.playlistStart = Beat::fromDouble(playlistBeatAt(point.x,bypassSnap));
+    // A positioned clip should not silently overwrite a song's conductor track.
+    if(draft.playlistStart != Beat{} || !document_.tempo.empty() || !document_.markers.empty() ||
+       std::ranges::any_of(document_.patterns,[](const Pattern &p) {return !p.notes.empty();})) {
+        draft.tempo = draft.meters = false;
+    }
+}
+
 void AppShell::midiImportPanel() {
     if(!midiImportDraft_)return;
     auto &draft = *midiImportDraft_;
@@ -54,10 +77,19 @@ void AppShell::midiImportPanel() {
         return;
     }
     bool open = true, apply = false;
-    if(g().beginModal("midi-file-import", L("Import MIDI data"), 492, 312, &open)) {
-        const auto content = g().windowContent().shrink(12);
+    const bool teaching=guide_.open && guide_.lesson=="midi-import";
+    if(g().beginModal("midi-file-import", L("Import MIDI data"), 492, teaching?382:312, &open)) {
+        auto content = g().windowContent().shrink(12);
+        if(teaching) {
+            guide_.embedded=true;
+            g().textWrapped(content.takeTop(64),L(!targeted && draft.name + ".mid" == examples::practiceMidi?
+                "Keep All MIDI tracks and all channels on for the full song. Channel 1 plays the lead, 2 plays chords and 10 plays drums. Click Import MIDI to confirm.":
+                "Select the tracks and channels you want to hear, then click Import MIDI. Cancel leaves the project untouched."),g().theme().accent);
+            content=content.cutTop(70);
+        }
         Form form(g(), content.cutBottom(35), 132);
-        form.dim(targeted ? draft.name + "  /  " + channel->name + "  /  " + pattern->name : draft.name);
+        form.dim(targeted ? draft.name + "  /  " + channel->name + "  /  " + pattern->name :
+            draft.playlistRow ? draft.name + "  /  " + L("Track") + " " + std::to_string(*draft.playlistRow + 1) : draft.name);
         std::vector<std::string> tracks{L("All MIDI tracks")};
         for(std::size_t i = 0; i < draft.midi->tracks.size(); ++i)
             tracks.push_back(std::to_string(i + 1) + "  " + trackName(draft.midi->tracks[i], i));
@@ -74,7 +106,9 @@ void AppShell::midiImportPanel() {
         }
         if(targeted)form.checkbox(L("Merge with existing notes"), draft.merge);
         else {
-            form.combo(L("SoundFont"), draft.source, {"MuseScore General", "Upright Piano KW"});
+            if(std::ranges::any_of(draft.midi->tracks,midi_import::namesDancePiano))
+                form.combo(L("SoundFont"), draft.source, {"MuseScore General", "Upright Piano KW", "Release Cut VCSL + MuseScore General"});
+            else form.combo(L("SoundFont"), draft.source, {"MuseScore General", "Upright Piano KW"});
             form.checkbox(L("Import tempo"), draft.tempo);
         }
         if(!draft.midi->meters.empty())form.checkbox(L("Import time signatures"), draft.meters);
@@ -84,12 +118,21 @@ void AppShell::midiImportPanel() {
         if(g().key(gui::Key::Escape))open = false;
         const bool allowed = !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid() &&
             std::ranges::any_of(draft.channels, [](bool channelEnabled) {return channelEnabled;});
-        const bool clicked = g().button(L("Import MIDI"), actions.fromRight(128), gui::ButtonStyle::Accent, allowed);
+        const auto submit=actions.fromRight(128);
+        const bool clicked = g().button(L("Import MIDI"), submit, gui::ButtonStyle::Accent, allowed);
+        if(teaching) {
+            guide_.cue=!allowed?buttons.takeLeft(width-3).takeTop(22):submit;
+            markerGuideArrow(g(),guide_.cue);
+        }
         apply = open && allowed && (clicked || g().key(gui::Key::Enter, gui::ModNone, false));
     }
     g().endModal();
     if(apply) {
-        try {applyMidiImport(draft);open = false;}
+        try {
+            applyMidiImport(draft);
+            if(teaching)guide_.observed=true;
+            open = false;
+        }
         catch(const std::exception &error) {draft.error = L(error.what());g().requestRedraw();}
     }
     if(!open) {
@@ -122,10 +165,11 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
         imported.name = draft.name;
     }
     const auto group = targeted ? std::string{} : uniqueGroupName(next, draft.name);
-    const std::string bankAsset = draft.source == 0 ? "resources/soundfonts/MuseScore_General.sf2" : Channel{}.asset;
+    const bool usePrograms = !targeted && draft.source != 1;
+    const std::string bankAsset = usePrograms ? "resources/soundfonts/MuseScore_General.sf2" : Channel{}.asset;
     if(!targeted && !std::filesystem::is_regular_file(base_ / pathFromUtf8(bankAsset)))
         throw std::runtime_error("Bundled SoundFont missing. Rebuild or repair the installation.");
-    const auto lanes=midi_import::lanes(midi,draft.track,draft.channels,targeted,!targeted && draft.source==0);
+    const auto lanes=midi_import::lanes(midi,draft.track,draft.channels,targeted,usePrograms);
     if(lanes.empty())throw std::runtime_error("The selected MIDI tracks and channels contain no notes or controllers.");
     std::vector<unsigned> counts(midi.tracks.size());
     std::array<bool,16> reserved{},assigned{};
@@ -156,8 +200,13 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
             if(counts[lane.track]>1)channel.name += " / " + std::to_string(midiChannel + 1);
             channel.name = uniqueInstrumentName(next.channels, channel.name);
             channel.asset = bankAsset;
+            if(draft.source == 2 && midi_import::usesDancePiano(midi,lane)) {
+                channel.asset = midi_import::dancePianoAsset;
+                if(!std::filesystem::is_regular_file(base_ / channel.asset))
+                    throw std::runtime_error("Bundled SoundFont missing. Rebuild or repair the installation.");
+            }
             channel.rackGroup = group;
-            channel.bank = draft.source == 0 && midiChannel == 9 ? 128 : 0;
+            channel.bank = usePrograms && midiChannel == 9 ? 128 : 0;
             channel.mixer = std::min(int(next.channels.size() + 1), int(next.mixer.size() - 1));
             target = channel.id;
             next.channels.push_back(std::move(channel));
@@ -168,7 +217,19 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
     midi_import::sortEvents(imported);
     if (hasNewNotes) imported.midiTuning=inferMidiTuning(next,std::span(&imported,1),midi,draft.track);
     std::ranges::stable_sort(imported.masterPitch, {}, [](const Pattern::MasterPitchEvent &event) {return event.at.value();});
-    if(!targeted && draft.tempo) {
+    const auto songBeat = [&](ImportedMidi::Tick tick) {return combineBeat(draft.playlistStart,beat(tick),1);};
+    if(!targeted && draft.tempo && draft.playlistStart != Beat{} && !midi.tempo.empty()) {
+        // Keep existing tempo settings outside the dropped region. SMF events are steps.
+        if(next.tempo.empty() || next.tempo.front().at != Beat{})
+            next.tempo.insert(next.tempo.begin(),{newId(),Beat{},next.bpm,false});
+        const auto first = songBeat(midi.tempo.begin()->first);
+        const auto last = songBeat(midi.tempo.rbegin()->first);
+        std::erase_if(next.tempo,[&](const TempoPoint &p) {
+            return p.at.value() >= first.value() && p.at.value() <= last.value();
+        });
+        for(const auto &[tick,bpm] : midi.tempo)next.tempo.push_back({newId(),songBeat(tick),bpm,false});
+        std::ranges::sort(next.tempo,{},[](const TempoPoint &p) {return p.at.value();});
+    } else if(!targeted && draft.tempo && draft.playlistStart == Beat{}) {
         next.bpm = midi.tempo.contains(0) ? midi.tempo.at(0) : Document::defaultBpm;
         next.tempo.clear();
         next.tempoAutomationRow.reset();
@@ -191,7 +252,7 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
             Marker marker;
             marker.id = newId();
             marker.type = "meter";
-            marker.at = beat(tick);
+            marker.at = songBeat(tick);
             marker.numerator = meter.numerator;
             marker.denominator = meter.denominator;
             if(targeted) {marker.patternId = draft.patternId;marker.channelId = draft.channelId;}
@@ -208,8 +269,9 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
         *std::ranges::find(next.patterns, id, &Pattern::id) = std::move(imported);
     } else {
         next.rackGroups.push_back(group);
-        auto clip = makeArrangementPatternClip(imported, firstFreeArrangementRow(next), 0);
-        const auto meter = meterAt(next, 0);
+        const auto start = draft.playlistStart.value();
+        auto clip = makeArrangementPatternClip(imported,draft.playlistRow.value_or(firstFreeArrangementRow(next)),start);
+        const auto meter = meterAt(next,start);
         const double bar = meter.numerator * 4. / meter.denominator;
         double length = bar;
         for(const auto &note : imported.notes)length = std::max(length, note.start.value() + note.duration.value());
@@ -229,10 +291,22 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
         patternIndex_ = std::size_t(std::ranges::find(document_.patterns, id, &Pattern::id) - document_.patterns.begin());
         syncRollArrangement(before);
     } else {
+        if(draft.playlistRow)playlistPickerTab_ = PlaylistPickerTab::Patterns;
         rackFilter_ = group;
         rackScroll_ = 0;
-        rackPatternId_ = id;
-        selectChannel(firstNewChannel);
+        // selectChannel() normally reuses the previous Pattern. Select the
+        // appended one first, even if the original Pattern is still valid.
+        patternIndex_ = document_.patterns.size()-1;
+        playlistPatternSelection_ = {id};
+        const auto &notes=document_.patterns.back().notes;
+        auto channel=firstNewChannel;
+        if(!notes.empty()) {
+            // A conductor/controller-only track can precede all the notes.
+            const auto first=std::ranges::find(document_.channels,notes.front().channelId,&Channel::id);
+            if(first!=document_.channels.end())channel=std::size_t(first-document_.channels.begin());
+            fitRollOnOpen_=id;
+        }
+        selectChannel(channel);
         const auto &clip = document_.clips.back();
         clipSelection_ = clip.id;
         playlistClipSelection_ = {clip.id};

@@ -81,7 +81,7 @@ void checkStretchedPlayback(const std::filesystem::path &root,const std::string 
  const auto applied=applyStretchedPart(d,clip.id,4,dry);
  const auto after=render(applied,"-after");
  check(after==original,"Unity stretch changed audio clip playback");
- d.arrangementSoloRow=clip.row;
+ d.arrangementSoloRows={clip.row};
  d.arrangementTracks.push_back({0,{.muted=true}});
  const auto solo=root/(run+"-solo.wav");
  renderStretchedPart(d,clip.id,4,{},solo);

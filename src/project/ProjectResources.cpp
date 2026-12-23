@@ -2,6 +2,7 @@
 #include "core/Paths.h"
 #include "project/ProjectIO.h"
 #include "project/ProjectPublication.h"
+#include "project/BundledAssets.h"
 #include <array>
 #include <fstream>
 #include <map>
@@ -94,8 +95,10 @@ std::filesystem::path collectProject(const Document &document, const std::filesy
             copyVerified(source, staging / relative, cancel);
             reference = pathToUtf8(relative);
             copied.emplace(canonical, reference);
+            auto origin=pathToUtf8(source);
+            makeBundledAssetRelative(origin,resourceBase);
             resources.push_back({{"file", reference},
-                                 {"source", pathToUtf8(source)},
+                                 {"source", origin},
                                  {"bytes", std::filesystem::file_size(staging / relative)}});
     };
     for (auto &channel : portable.channels) {
@@ -106,7 +109,7 @@ std::filesystem::path collectProject(const Document &document, const std::filesy
             collectAsset(channel.asset,channel.name);
         } else if (!channel.asset.empty()) {
             channel.asset = pathToUtf8(absolute(channel.asset));
-            plugins.push_back(channel.asset);
+            if(!makeBundledAssetRelative(channel.asset,resourceBase))plugins.push_back(channel.asset);
         }
         for(auto &pattern:portable.patterns)for(auto &state:pattern.pluginInputStates)
             if(state.channelId==channel.id && state.sourceKind==channel.kind && state.sourceAsset==previousAsset && state.sourceIndex==channel.preset)
@@ -117,7 +120,7 @@ std::filesystem::path collectProject(const Document &document, const std::filesy
     for (auto &strip : portable.mixer)
         for (auto &effect : strip.effects) {
             effect.asset = pathToUtf8(absolute(effect.asset));
-            plugins.push_back(effect.asset);
+            if(!makeBundledAssetRelative(effect.asset,resourceBase))plugins.push_back(effect.asset);
         }
     auto cc0 = resourceBase / "resources/soundfonts/CC0-1.0.txt";
     if (std::filesystem::is_regular_file(cc0))

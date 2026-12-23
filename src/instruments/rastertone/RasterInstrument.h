@@ -3,12 +3,12 @@
 #include "instruments/IInstrument.h"
 #include "core/Model.h"
 #include "core/RasterSettings.h"
-#include "SynthEngine.h"
+#include "instruments/rastertone/SynthEngine.h"
 #include <algorithm>
 namespace cw {
 class RasterInstrument final : public IInstrument {
-    lovely::SynthEngine engine_;
-    lovely::Preset preset_;
+    rastertone::SynthEngine engine_;
+    rastertone::Preset preset_;
     SamplerSettings envelope_;
     RasterSettings settings_;
     double bpm_=120;
@@ -18,7 +18,7 @@ public:
         if(settings_.customTones)for(unsigned i=0;i<4;++i){const auto &a=(*settings_.customTones)[i];auto &b=preset_.customTones[i];
             b.waveform=a.waveform;b.pitch=a.pitch;b.volume=a.volume;b.waveformType=a.waveformType;b.amplitude=a.amplitude;b.effect=a.effect;b.pitchSpeed=a.pitchSpeed;b.pitchDepth=a.pitchDepth;b.pitchOneShot=a.pitchOneShot;b.volumeSpeed=a.volumeSpeed;b.volumeDepth=a.volumeDepth;b.volumeOneShot=a.volumeOneShot;b.volumeCurveType=a.volumeCurveType;
         }
-        if(settings_.sequence){const auto &q=*settings_.sequence;preset_.kind=lovely::PresetKind::importedSfx;preset_.name=q.name;preset_.rootNote=q.rootNote;preset_.lengthTicks=q.lengthTicks;preset_.secondsPerTick=q.secondsPerTick;for(const auto &e:q.events)preset_.events.push_back({e.tick,e.lane,e.note,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope});}
+        if(settings_.sequence){const auto &q=*settings_.sequence;preset_.kind=rastertone::PresetKind::importedSfx;preset_.name=q.name;preset_.rootNote=q.rootNote;preset_.lengthTicks=q.lengthTicks;preset_.secondsPerTick=q.secondsPerTick;for(const auto &e:q.events)preset_.events.push_back({e.tick,e.lane,e.note,e.tone,e.volume,e.effect,e.expression,e.pan,e.envelope});}
         preset_.customVolumeGain = float(settings_.customVolume) / RasterSettings::defaultVolume;
         preset_.tone = std::clamp(tone, 0, 18);preset_.volume=settings_.volume;preset_.effect=settings_.effect;preset_.expression=settings_.expression;preset_.pan=float(settings_.pan);preset_.envelope=settings_.envelope;
     }

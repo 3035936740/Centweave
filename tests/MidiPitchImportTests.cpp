@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/MidiImport.h"
+#include "project/MidiClipWriter.h"
 #include "project/MidiTuning.h"
 #include "project/Export.h"
 #include "core/NotePitchCurve.h"
@@ -34,6 +35,54 @@ static ImportedMidi fileWithTracks(const std::filesystem::path &root,
     }
     stream.close();
     return readMidiFile(path);
+}
+
+static void testMidiClip(const std::filesystem::path &root) {
+    const auto path=root/(newId()+".midi2");
+    MidiClipWriter writer;
+    writer.begin();
+    writer.timing(0,{0xff,0x51,3,7,161,32});
+    writer.timing(0,{0xff,0x58,4,3,2,24,8});
+    writer.channel(0,0,{0xb0,0,1});writer.channel(0,0,{0xc0,40});
+    writer.send(0,0,midi2::sensitivity(0,12));
+    writer.send(0,0,midi2::note79(0,40,.75,*midi2::pitch79(69.25)));
+    writer.send(0,0,midi2::note(0,72,.5,true));
+    writer.send(0,1,midi2::pitch(0,40,*midi2::pitchValue(60.12345)));
+    writer.send(0,1,midi2::note(0,40,.5,true));
+    writer.send(240,0,*midi2::bend(0,40,-.375,12));
+    writer.send(360,0,midi2::pressure(0,40,.875));
+    writer.send(480,0,midi2::control(0,64,127));
+    writer.send(960,0,midi2::note(0,40,0,false));
+    writer.send(960,0,midi2::note(0,72,0,false));
+    writer.send(960,1,midi2::note(0,40,0,false));
+    writer.send(960,0,midi2::detachAndReset(0,40));
+    writer.send(960,0,midi2::note(0,40,.7,true));
+    writer.send(1440,0,midi2::note(0,40,0,false));
+    const auto &bytes=writer.finish();
+    auto write=[&](std::size_t size){
+        std::ofstream file(path,std::ios::binary|std::ios::trunc);
+        file.write(reinterpret_cast<const char *>(bytes.data()),size);
+    };
+    write(bytes.size());
+    const auto midi=readMidiFile(path);
+    check(midi.division==960 && midi.tracks.size()==2 && midi.tempo.at(0)==120 &&
+          midi.meters.at(0).numerator==3 && midi.meters.at(0).denominator==4,"Clip timing or groups");
+    const auto &track=midi.tracks.front();
+    check(track.notes.size()==3 && track.controls.size()==4 && track.controls[2].program &&
+          track.controls[3].number==64 && track.controls[3].at==480,"Clip bank, program, pedal");
+    const auto note=importedMidiNote(track.notes[0],960,"test",false);
+    check(note.duration==Beat(1) && std::abs(note.pitch.value*1200-25.)<1e-7 &&
+          std::abs(note.velocity-.75)<.00001 && std::abs(notePitchCurveAt(note,.3)+37.5)<1e-6 &&
+          !note.pressureCurve.empty() && std::abs(note.pressureCurve.back().value-.875)<1e-7,"Clip Pitch 7.9, bend, velocity or pressure");
+    check(track.notes[1].pitch.empty() && track.notes[2].cents==0 &&
+          std::abs(midi.tracks[1].notes[0].cents-2012.345)<.00001,"Per-note/group isolation or reset");
+    for(auto n:{bytes.size()-1,bytes.size()-20}) {
+        write(n);
+        bool rejected=false;
+        try{(void)readMidiFile(path);}catch(const std::runtime_error &){rejected=true;}
+        check(rejected,"Truncated MIDI Clip accepted");
+    }
+    std::cout<<"PASS MIDI 2.0 groups, pitch, pressure, velocity, program, timing and truncation\n";
 }
 
 static void testInitialBend(const std::filesystem::path &root){
@@ -199,6 +248,7 @@ int main(int argc,char **argv) try {
     const auto root=std::filesystem::path(argv[1]);
     std::filesystem::create_directories(root);
     testInitialBend(root);
+    testMidiClip(root);
     testPortPairing(root);
     testControlImport(root);
     // Port 0's RPN range and bends are in a different track from its notes.

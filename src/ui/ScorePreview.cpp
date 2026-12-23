@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/MidiTuning.h"
 #include "ui/ScorePreview.h"
+#include "ui/PitchSymbols.h"
 #include "analysis/ChordDictionary.h"
 
 #include "core/NotePitchCurve.h"
@@ -79,16 +80,6 @@ constexpr auto presetNames = [] {
     return names;
 }();
 constexpr double fadeIn = .45, fadeOut = .65;
-float lensCurve(float pitch) {
-    const float x = 2 * pitch - 1;
-    return .5f + .5f * (1.22f * x - .22f * x * x * x);
-}
-
-bool previewBlackKey(int key) {
-    const int pc = (key % 12 + 12) % 12;
-    return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
-}
-
 gui::Rgba previewColor(std::string_view text, gui::Rgba fallback) {
     if (text.starts_with('#')) text.remove_prefix(1);
     if (text.size() != 6) return fallback;
@@ -518,7 +509,8 @@ Document readScorePreviewMidi(const std::filesystem::path &file,bool foldInitial
                 Channel channel;
                 id=channel.id=newId();
                 channel.name="MIDI "+std::to_string(lane.channel+1);
-                channel.asset="resources/soundfonts/MuseScore_General.sf2";
+                channel.asset=midi_import::usesDancePiano(midi,lane) ? midi_import::dancePianoAsset :
+                    "resources/soundfonts/MuseScore_General.sf2";
                 channel.bank=lane.channel==9?128:0;
                 result.channels.push_back(std::move(channel));
             }
@@ -644,7 +636,7 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
         const double length = patternPlaybackLength(score, part);
         if (endBeat + length > 1000000.) throw std::runtime_error("Score preview exceeds the project timeline.");
         score.clips.push_back(Clip{.id = newId(), .patternId = part.id, .start = Beat::fromDouble(endBeat),
-            .length = Beat::fromDouble(length), .row = score.arrangementSoloRow.value_or(0)});
+            .length = Beat::fromDouble(length), .row = score.arrangementSoloRows.empty()?0:*score.arrangementSoloRows.begin()});
         endBeat += length;
     }
     validate(score);
@@ -781,12 +773,134 @@ ScorePreviewLayers prepareScorePreviewLayers(const ScorePreviewScene &scene, con
     return layers;
 }
 
-void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
-                      const ScorePreviewSettings &look, double seconds, gui::Font *titleFont, std::span<const float> lens,
+// The inverse projection maps each output pixel back to the flat piano roll.
+// Normalizing both axes separately keeps the same field of view for portrait
+// and landscape videos. Both curves are monotone out to the four corners.
+gui::Vec2 scoreLensSource(gui::Vec2 p,gui::Rect box,const ScorePreviewSettings &look) {
+    if(!look.fisheye || look.lensStrength<=0 || box.empty())return p;
+    const float x=(p.x-box.cx())*2/box.w,y=(p.y-box.cy())*2/box.h;
+    const float k=1.65f*float(look.lensStrength);
+    const float r2=x*x+y*y;
+    const float scale=look.distortion==0?std::sqrt((1+k)/(1+k*r2)):std::sqrt((1+k*r2)/(1+2*k));
+    return {box.cx()+(p.x-box.cx())*scale,box.cy()+(p.y-box.cy())*scale};
+}
+
+struct ScorePreviewLens {
+    gui::DrawList scene;
+    gui::Surface flat;
+    std::vector<gui::Rgba> warped;
+    // One quadrant in 24.8 fixed point. Reflecting the taps, rather than
+    // rounded pixels, keeps even and odd canvas sizes exactly symmetric.
+    struct Sample {int x,y;};
+    std::vector<Sample> samples;
+    double strength=-1;
+    int mode=-1;
+    static gui::Rgba blend(gui::Rgba a,gui::Rgba b,unsigned f) {
+        constexpr unsigned pair=0x00ff00ffu;
+        const auto rb=(((a&pair)*(256-f)+(b&pair)*f+0x00800080u)>>8)&pair;
+        const auto g=(((a&0xff00u)*(256-f)+(b&0xff00u)*f+0x8000u)>>8)&0xff00u;
+        return 0xff000000u|rb|g;
+    }
+    void composite(gui::DrawList &out,gui::Rect frame,const ScorePreviewSettings &look){
+        const int w=std::max(1,int(std::round(frame.w))),h=std::max(1,int(std::round(frame.h)));
+        if(flat.width!=w || flat.height!=h){
+            flat.resize(w,h);
+            warped.resize(flat.pixels.size());
+            samples.clear();
+        }
+        gui::Renderer(flat).render(scene);
+        if(w<2 || h<2){out.image(frame,flat.pixels.data(),w,h);return;}
+        const int cols=(w+1)/2,rows=(h+1)/2;
+        const gui::Rect box{0,0,float(w),float(h)};
+        const auto sample=[&](int x,int y){
+            const auto p=scoreLensSource({x+.5f,y+.5f},box,look);
+            return Sample{std::clamp(int((p.x-.5f)*256+.5f),0,(w-1)*256-1),
+                          std::clamp(int((p.y-.5f)*256+.5f),0,(h-1)*256-1)};
+        };
+        if(!look.accelerateFisheye)samples.clear();
+        else if(samples.empty() || mode!=look.distortion || strength!=look.lensStrength){
+            samples.resize(std::size_t(cols)*rows);
+            for(int y=0;y<rows;++y)for(int x=0;x<cols;++x)samples[y*cols+x]=sample(x,y);
+            strength=look.lensStrength;
+            mode=look.distortion;
+        }
+        for(int y=0;y<rows;++y)for(int x=0;x<cols;++x){
+            const auto s=samples.empty()?sample(x,y):samples[y*cols+x];
+            const int u=s.x>>8,v=s.y>>8;
+            const auto paint=[&](int dst,int src,int dx,int dy){
+                const auto *p=flat.pixels.data()+src;
+                if(p[0]==p[dx] && p[0]==p[dy] && p[0]==p[dy+dx])warped[dst]=p[0];
+                else warped[dst]=blend(blend(p[0],p[dx],s.x&255),blend(p[dy],p[dy+dx],s.x&255),s.y&255);
+            };
+            paint(y*w+x,v*w+u,1,w);
+            paint(y*w+w-1-x,v*w+w-1-u,-1,w);
+            paint((h-1-y)*w+x,(h-1-v)*w+u,1,-w);
+            paint((h-y)*w-1-x,(h-v)*w-1-u,-1,-w);
+        }
+        out.image(frame,warped.data(),w,h);
+    }
+};
+
+static void drawScoreParticles(gui::DrawList &dl,gui::Rect box,const ScorePreviewSettings &look,double seconds) {
+    using namespace gui;
+    // A deterministic depth and phase per particle keep pause, seek and MP4
+    // export in sync, including during lead-in and rests between phrases.
+    const auto random=[](unsigned seed){
+        seed=(seed^(seed>>16))*0x7feb352du;
+        seed=(seed^(seed>>15))*0x846ca68bu;
+        return float((seed^(seed>>16))&0xffffffu)/16777216.f;
+    };
+    const float unit=std::min(box.w/960.f,box.h/540.f);
+    const bool across=look.particleDirection==1;
+    const auto color=previewColor(look.particleColor,0xffffffffu);
+    for(int i=0;i<look.particleAmount;++i){
+        const auto seed=unsigned(i)*7+1;
+        const float z=random(seed),phase=6.2831853f*random(seed+1);
+        const double elapsed=seconds*look.particleSpeed;
+        const double travel=random(seed+2)+elapsed*(.018+.046*z)*(look.particleMode==2?3.:1.);
+        const float progress=float(travel-std::floor(travel));
+        const float wobble=float(std::sin(phase+elapsed*(.55+.4*z)));
+        const float lane=random(seed+3)+.012f*wobble;
+        const float t=progress*1.14f-.07f;
+        const Vec2 p{box.x+box.w*(across?1-t:lane),box.y+box.h*(across?lane:t)};
+        const float pulse=.5f+.5f*float(std::sin(phase+seconds*(1.4+random(seed+4)*2)));
+        const float r=std::max(.36f,unit*float(look.particleSize)*(.32f+.65f*z));
+        const float opacity=float(look.particleOpacity)*(.35f+.65f*z);
+        if(look.particleMode==1){
+            const float flash=pulse*pulse*pulse;
+            const auto light=withAlpha(color,opacity*(.2f+.8f*flash));
+            const float reach=r*(1+3.3f*flash);
+            dl.circle(p,reach,withAlpha(color,opacity*flash*.12f));
+            dl.line({p.x-reach,p.y},{p.x+reach,p.y},light,std::max(.55f,r*.63f));
+            dl.line({p.x,p.y-reach},{p.x,p.y+reach},light,std::max(.55f,r*.63f));
+            dl.circle(p,r,light);
+        }else if(look.particleMode==2){
+            const float length=r*(9+15*random(seed+5));
+            const auto tail=[&](float f){return Vec2{p.x+(across?length*f:0),p.y-(across?0:length*f)};};
+            for(int j=0;j<8;++j){
+                const float fade=1-j/8.f;
+                dl.line(tail(j/8.f),tail((j+1)/8.f),withAlpha(color,opacity*fade*fade),std::max(.5f,1.6f*r*fade),LineCap::Flat);
+            }
+            dl.circle(p,r*2,withAlpha(color,.16f*opacity));
+            dl.circle(p,r,withAlpha(color,opacity));
+        }else dl.circle(p,r,withAlpha(color,opacity*(.58f+.42f*pulse)));
+    }
+}
+
+void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
+                      const ScorePreviewSettings &look, double seconds, gui::Font *titleFont,
                       gui::Vec2 viewPan, double midiOffset, gui::Font *chordFont, ScoreChordCache *chordCache,
                       const ChordAnnotations *annotations) {
     using namespace gui;
-    if (box.empty()) return;
+    if(screen.empty())return;
+    auto &lens=layers.lens;
+    auto box=screen;
+    if(look.fisheye && look.lensStrength>0){
+        if(!lens)lens=std::make_shared<ScorePreviewLens>();
+        lens->scene.clear();
+        box={0,0,std::max(1.f,std::round(screen.w)),std::max(1.f,std::round(screen.h))};
+    }else lens.reset();
+    auto &dl=lens?lens->scene:output;
     const double audioSeconds = seconds;
     const double presentationSeconds = std::max(0., audioSeconds + look.intro);
     const double contentSeconds = scene.contentSeconds(midiOffset);
@@ -806,7 +920,7 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
     const bool track = look.style == 1;
     const bool rising = look.style == 2;
     const float unit = std::min(box.w / 960.f, box.h / 540.f);
-    const float keys = look.keyboard ? (track ? box.w : box.h) * float(look.keyboardHeight / 100.) : 0.f;
+    const float keys = look.showsKeyboard() ? (track ? box.w : box.h) * float(look.keyboardHeight / 100.) : 0.f;
     const auto plot = track ? box.cutLeft(keys) : rising ? box.cutTop(keys) : box.cutBottom(keys);
     const auto keyboard = track ? box.takeLeft(keys) : rising ? box.takeTop(keys) : box.takeBottom(keys);
     const float strikeFraction = track ? float(look.horizontalStrike / 100.) :
@@ -823,18 +937,22 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
     const int high = track ? scene.highKey : std::max(108, scene.highKey);
     const int pitches = high - low + 1;
     const float cell = (track ? plot.h : plot.w) * float(look.pitchZoom) / pitches;
-    const float thickness = std::max(.8f, cell * float(look.noteWidth / 100.) * .46f);
+    // The scene uses continuous MIDI pitches. Only keyboard geometry and
+    // labels change here, never the note frequencies or soundtrack.
+    auto grid=keyboard.empty()?PatternPitchGrid{}:look.previewGrid(*scene.score);
+    const auto origin=look.previewOrigin();
+    const auto tonic=origin?std::optional{origin->tonic()}:std::nullopt;
+    if(!origin && look.keyboardLayout.pattern==KeyPattern::WhiteDegrees && grid.scale.rootCents==-900.)
+        grid.scale.rootCents=(12-69)*100.;
+    const double root=69.+grid.scale.rootCents/100.;
+    const double step=12./grid.edo;
+    const auto midiFor=[&](double key){return root+key*step;};
+    const auto keyFor=[&](double midi){return int(std::floor((midi-root)/step+.5));};
+    const int firstKey=keyFor(low-.5),lastKey=keyFor(high+.5);
+    const float thickness = std::max(.8f, cell * float(std::min(1.,step)) * float(look.noteWidth / 100.) * .46f);
     const float shake = look.shake ? 2.5f * unit * std::sin(float(seconds * 13)) : 0.f;
     const auto pitch = [&](double midi) {
         float f = float((midi - low + .5) / pitches);
-        if (look.fisheye && f >= 0 && f <= 1) {
-            if (lens.empty()) f = lensCurve(f);
-            else {
-                const float x = f * float(lens.size() - 1);
-                const auto i = std::min(std::size_t(x), lens.size() - 2);
-                f = std::lerp(lens[i], lens[i + 1], x - float(i));
-            }
-        }
         f = .5f + (f - .5f) * float(look.pitchZoom);
         return (track ? plot.bottom() - f * plot.h : plot.x + f * plot.w) + shake + (track ? viewPan.y * plot.h : viewPan.x * plot.w);
     };
@@ -859,14 +977,16 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
         dl.texture(crop, tex);
         dl.fill(box, withAlpha(background, .25f));
     }
+    if(look.particles)drawScoreParticles(dl,box,look,presentationSeconds);
     dl.pushClip(plot);
-    for (int key = low; key <= high; ++key) {
-        if (key % 12 != 0) continue;
-        const float p = pitch(key);
+    for (int key = firstKey-firstKey%grid.edo; key <= lastKey; key+=grid.edo) {
+        if(key<firstKey)continue;
+        const float p = pitch(midiFor(key));
         if (track) dl.hline(plot.x, plot.right(), p, withAlpha(ink, .08f));
         else dl.vline(p, plot.y, plot.bottom(), withAlpha(ink, .10f));
     }
-    const double tick = look.spanSeconds <= 6 ? .5 : 1.;
+    const double tick = look.spanSeconds < .5 ? .05 : look.spanSeconds <= 6 ? .5 :
+                        look.spanSeconds <= 48 ? 1. : look.spanSeconds <= 96 ? 2. : 4.;
     for (double at = std::max(0., std::ceil(firstTime / tick) * tick); at < lastTime; at += tick)
         timeLine(time(at), withAlpha(ink, .055f), 1);
     if (look.playhead) timeLine(strike, withAlpha(accent, keys > 0 && !track ? .85f : .40f), std::max(1.f, unit));
@@ -875,10 +995,10 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
     constexpr double markerAttack = .18, markerRelease = .22;
     const bool hasMarker = look.marker >= 0 && look.marker < int(scorePreviewMarkers.size()) &&
                            look.marker != scorePreviewNoMarker;
-    const bool triggerEnabled = look.ripple != scorePreviewNoHitEffect || look.particles;
+    const bool triggerEnabled = look.ripple != scorePreviewNoHitEffect;
     struct Hit { float center; Rgba color; std::size_t note; double age, duration; float drop, scale; bool active; };
     std::vector<Hit> hits;
-    std::vector<Rgba> lit(keyboard.empty() ? 0 : std::size_t(pitches), 0);
+    std::unordered_set<int> lit;
     const float depth = layers.frontToBack.size() > 1 ? float(look.depth / 100.) : 0.f;
     const double reach = 1. / (1. - .9 * depth);
     const double firstNoteTime = std::min(firstTime, seconds + (firstTime - seconds) * reach);
@@ -899,7 +1019,14 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
             drop = float(press * (1. - release) * (1. - release)) * 9.f * unit * pitchScale;
         }
         float center = keyboard.empty() ? std::lerp(pitchCenter, pitch(note.midi), pitchScale) : pitch(note.midi);
-        if (track) center += drop;
+        if (track) {
+            // Keep the press animation inside a narrow EDO key.
+            if(!keyboard.empty()){
+                const auto key=keyFor(note.midi);
+                drop=std::min(drop,std::max(0.f,pitch(midiFor(key-.5))-center)*.4f);
+            }
+            center+=drop;
+        }
         if (active || (age >= 0 && ((triggerEnabled && age < hitSeconds) ||
                                    (hasMarker && age < duration + markerRelease))))
             hits.push_back({center, color, i, age, duration, drop, pitchScale, active});
@@ -1058,9 +1185,7 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
             break;
         }
         if (!active) return;
-        const int key = int(std::lround(note.midi));
-        if (key >= low && key <= high && !keyboard.empty())
-            lit[std::size_t(key - low)] = color;
+        if(!keyboard.empty())lit.insert(keyFor(note.midi));
     };
     if (midiOpacity > 0 && depth > 0) {
         // Each group is already chronological. Paint from back to front without sorting notes per frame.
@@ -1102,20 +1227,46 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
             if (track) return Rect{keyboard.x, start, keyboard.w * fraction, size};
             return Rect{start, rising ? keyboard.bottom() - keyboard.h * fraction : keyboard.y, size, keyboard.h * fraction};
         };
-        for (int key = low; key <= high; ++key) {
-            const bool black = previewBlackKey(key);
-            const bool active = lit[std::size_t(key - low)] != 0;
-            const int pc = (key % 12 + 12) % 12;
-            const float a = pitch(key - .5), b = pitch(key + .5);
-            const auto face = keyRect(a, b, black ? .62f : 1.f);
-            const auto idle = black ? style.black : style.white;
-            const auto pressed = black ? style.blackDown : style.whiteDown;
-            const auto color = active ? mix(idle, pressed, midiOpacity) : idle;
-            if (black) dl.roundFill(face, std::max(.65f, 1.5f * unit), color);
-            else dl.fill(face, color);
-            const auto edge = pc == 0 || pc == 5 ? style.edge : withAlpha(style.edge, .45f);
-            if (track) dl.hline(keyboard.x, keyboard.right(), std::floor(std::max(a, b)), edge);
-            else dl.vline(std::floor(std::max(a, b)), keyboard.y, keyboard.bottom(), edge);
+        auto &rows=layers.keyboardRows;
+        const ScaleAppearance appearance;
+        const auto notation=look.keyboardLayout.pattern==KeyPattern::WhiteDegrees?PitchNotation::Degree:look.keyboardNotation;
+        if(!rows || !rows->matches(grid,appearance,look.keyboardLayout,scene.score->referenceHz,notation,look.flatPitchNames,tonic))
+            rows=std::make_shared<KeyboardRows>(*scene.score,grid,appearance,look.keyboardLayout,notation,look.flatPitchNames,tonic);
+        const auto grey=mix(style.white,style.black,.48f);
+        // Group subpixel keys on very dense keyboards, retaining every hit.
+        const int stride=std::max(1,int(std::floor(.75/std::max(.00001,cell*step))));
+        for(int key=firstKey;key<=lastKey;key+=stride){
+            const int limit=std::min(lastKey+1,key+stride);
+            const float a=pitch(midiFor(key-.5)),b=pitch(midiFor(limit-.5));
+            if(keyRect(a,b,1.f).intersect(keyboard).empty())continue;
+            int index=key;
+            for(;index<limit && !lit.contains(index);++index){}
+            const bool active=index!=limit;
+            const auto &row=rows->row(active?index:key);
+            if(row.background)dl.fill(keyRect(a,b,1.f),0xff000000u|*row.background);
+            if(row.greyShoulder){
+                const auto &s=*row.greyShoulder;
+                dl.fill(keyRect(a,b,s.width),s.color?0xff000000u|*s.color:grey);
+            }
+            const auto face=keyRect(a,b,row.width);
+            const bool black=row.face==KeyFace::Black;
+            auto idle=black?style.black:row.face==KeyFace::Grey?grey:style.white;
+            if(row.faceColor)idle=0xff000000u|*row.faceColor;
+            if(row.groupShade>=0)idle=0xff000000u|std::uint32_t(row.groupShade)*0x010101u;
+            const auto color=active?mix(idle,black?style.blackDown:style.whiteDown,midiOpacity):idle;
+            dl.fill(face,color);
+            if(std::abs(a-b)>=3.f || row.periodBoundary){
+                const auto edge=row.periodBoundary || row.groupBoundary?style.edge:withAlpha(style.edge,.45f);
+                if(track)dl.hline(keyboard.x,keyboard.right(),std::floor(std::max(a,b)),edge);
+                else dl.vline(std::floor(std::max(a,b)),keyboard.y,keyboard.bottom(),edge);
+            }
+            if(face.h>=11 && face.w>=12){
+                const int size=std::clamp(int(std::min(face.h-2,13.f*unit)),9,22);
+                const auto label=displayPitch(font,row,row.name);
+                const auto textColor=299*red(color)+587*green(color)+114*blue(color)>=128000?0xff171922u:0xfff7f7f7u;
+                if(font.measure(label,size)+3<=face.w)
+                    dl.textIn(font,face.shrink(1,0),label,textColor,size,Align::Center);
+            }
         }
         dl.popClip();
     }
@@ -1224,14 +1375,14 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
                     dl.line(axes(x, y), axes(tip, y), ink, stroke);
                 }
                 break;
-            }
-            if (look.ripple == 2 || look.particles) {
+            case scorePreviewHitParticles:
                 for (int ray = 0; ray < 6; ++ray) {
                     const float angle = turn * (random(0, 51) + (float(ray) + .82f * random(ray, 52)) / 6);
                     const float distance = rad * (1.f + f * (3.f + ray % 3));
                     const Vec2 p{center.x + std::cos(angle) * distance, center.y + std::sin(angle) * distance};
                     dl.circle(p, std::max(.7f, rad * .30f * (1 - f)), noteAlpha(light, 1 - f));
                 }
+                break;
             }
         }
     }
@@ -1330,16 +1481,24 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
         }
         if (!hit.active || look.pitchLabels == NoPitchLabels) continue;
         const auto &note = scene.notes[hit.note];
-        const int key = int(std::floor(note.midi + .5 - 1e-10));
-        const double cents = (note.midi - key) * 100.;
+        const bool tunedKeys=!keyboard.empty() && layers.keyboardRows;
+        const int key=tunedKeys?keyFor(note.midi):int(std::floor(note.midi+.5-1e-10));
+        const double cents=(note.midi-(tunedKeys?midiFor(key):key))*100.;
         const bool microtone = std::abs(cents) >= .01;
         if (microtone || look.pitchLabels == AllPitchLabels) {
-            const int pc = (key % 12 + 12) % 12;
-            const int octave = (key - pc) / 12 - 1;
-            const auto *name = pitchClassName(pc, look.flatPitchNames);
-            char label[48];
-            if (microtone) std::snprintf(label, sizeof(label), "%s%d %+.2f cent", name, octave, cents);
-            else std::snprintf(label, sizeof(label), "%s%d", name, octave);
+            std::string label;
+            if(tunedKeys){
+                const auto &row=layers.keyboardRows->row(key);
+                label=displayPitch(font,row,row.name);
+            }else{
+                const int pc=(key%12+12)%12;
+                label=std::string(pitchClassName(pc,look.flatPitchNames))+std::to_string((key-pc)/12-1);
+            }
+            if(microtone){
+                char suffix[40];
+                std::snprintf(suffix,sizeof(suffix)," %+.2f cent",cents);
+                label+=suffix;
+            }
             const int size = std::max(8, int(13 * unit));
             const float w = font.measure(label, size) + 8 * unit;
             const Rect area = track ? Rect{center.x + rad + 3 * unit, center.y - size * 1.6f, w, float(size + 4)} :
@@ -1349,11 +1508,14 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
         }
     }
     dl.popClip();
+    dl.popClip();
+    if(lens)lens->composite(output,screen,look);
+    output.pushClip(screen);
     if (look.transition) {
         const float fade = float(std::min(presentationSeconds / fadeIn, (contentSeconds - audioSeconds) / fadeOut));
-        dl.fill(box, withAlpha(background, 1 - std::clamp(fade, 0.f, 1.f)));
+        output.fill(screen, withAlpha(background, 1 - std::clamp(fade, 0.f, 1.f)));
     }
-    const auto overlay = plot.shrink(std::max(7.f, 20 * unit));
+    const auto overlay = (lens?screen:plot).shrink(std::max(7.f, 20 * unit));
     const auto bottomPosition = [](int position) { return position == 2 || position == 3 || position == 5; };
     const auto overlayAlign = [](int position) {
         if (position == 4 || position == 5) return Align::Center;
@@ -1382,8 +1544,8 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
         const auto align = overlayAlign(look.titlePosition);
         auto shadow = titleArea;
         shadow.y += std::max(1.f, unit);
-        dl.textIn(face, shadow, look.title, withAlpha(0xff000000, opacity * .85f), size, align);
-        dl.textIn(face, titleArea, look.title, withAlpha(color, opacity), size, align);
+        output.textIn(face, shadow, look.title, withAlpha(0xff000000, opacity * .85f), size, align);
+        output.textIn(face, titleArea, look.title, withAlpha(color, opacity), size, align);
     }
     if (look.showChords && audioSeconds >= 0) {
         ScoreChordCache scratch;
@@ -1422,10 +1584,10 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
             auto runs = chordTextRuns(chord.symbol);
             symbolSize = fitSize(runs,size,symbolArea.w);
             const float weight = std::max(1.f,std::round(float(symbolSize)/32.f));
-            drawChordText(dl,face,symbolArea,std::move(runs),color,symbolSize,align,weight);
+            drawChordText(output,face,symbolArea,std::move(runs),color,symbolSize,align,weight);
         } else {
             const float weight = std::max(1.f,std::round(float(size)/32.f));
-            drawChordText(dl,face,symbolArea,chordTextRuns(chord.symbol,true),color,size,align,weight);
+            drawChordText(output,face,symbolArea,chordTextRuns(chord.symbol,true),color,size,align,weight);
         }
         if (!chord.alternatives.empty()) {
             const auto alternativesArea = area.cutTop(line).takeTop(alternateLine);
@@ -1453,17 +1615,17 @@ void drawScorePreview(gui::DrawList &dl, gui::Font &font, gui::Rect box, const S
             const int preferred = std::max(8,std::min(alternateSize,symbolSize-1));
             auto runs = chordTextRuns(alternatives);
             const int fittedSize = fitSize(runs,preferred,alternativesArea.w);
-            drawChordText(dl,face,alternativesArea,std::move(runs),withAlpha(color,.78f),fittedSize,align);
+            drawChordText(output,face,alternativesArea,std::move(runs),withAlpha(color,.78f),fittedSize,align);
         }
         const auto infoArea = area.cutTop(line + alternateLine);
         if (!pitchCollection)
-            drawChordText(dl,face,infoArea.takeTop(subline),chordTextRuns(chord.notes,true),
+            drawChordText(output,face,infoArea.takeTop(subline),chordTextRuns(chord.notes,true),
                           withAlpha(color,.85f),small,align);
         // if (!chord.tuning.empty())
-        //     dl.textIn(face, pitchCollection ? infoArea : infoArea.cutTop(subline),
+        //     output.textIn(face, pitchCollection ? infoArea : infoArea.cutTop(subline),
         //               "Tuning: " + chord.tuning, withAlpha(color,.7f), small, align);
     }
-    dl.popClip();
+    output.popClip();
 }
 
 void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettings &settings,
@@ -1474,7 +1636,9 @@ void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettin
     if (fs::exists(output)) throw std::runtime_error("Output exists; choose a new filename");
     const auto scratch = output.parent_path() / pathFromUtf8(".centweave-video-" + newId());
     if (!fs::create_directory(scratch)) throw std::runtime_error("Cannot create temporary video output.");
-    const double duration = scene.exportSeconds(settings);
+    const auto fullLength=scene.fullExportSeconds(settings);
+    const auto range=scene.exportRange(settings);
+    const double duration=range.length();
     const double length = scene.contentSeconds(settings.offset);
     playback.duration.store(duration, std::memory_order_relaxed);
     const auto audio = scratch / "audio.wav";
@@ -1508,24 +1672,19 @@ void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettin
     if (settings.showChords && settings.chordFont > 0)
         chordFace.load(base / (settings.chordFont == 1 ? "resources/fonts/CentweaveSansSC-Regular.ttf" :
                                                         "resources/fonts/CentweaveSansJP-Regular.ttf"));
-    std::vector<float> lens;
-    if (settings.fisheye && settings.accelerateFisheye) {
-        lens.resize(std::size_t(std::max(settings.width, settings.height)) + 1);
-        for (std::size_t i = 0; i < lens.size(); ++i) lens[i] = lensCurve(float(i) / float(lens.size() - 1));
-    }
     gui::DrawList list;
     gui::Renderer renderer(surface);
     const double outro = settings.outroFadeLength(length);
     const gui::Rect canvas{0, 0, float(settings.width), float(settings.height)};
     const auto layers = prepareScorePreviewLayers(scene, settings);
     ScoreChordCache chordCache;
-    writeScoreMp4(video, scene.soundtrack ? scene.soundtrack->wave : audio, settings, length, duration, cancel, progress, playback.position,
+    writeScoreMp4(video, scene.soundtrack ? scene.soundtrack->wave : audio, settings, length, range, cancel, progress, playback.position,
         [&](double presentationTime, bool lastFrame) -> std::span<const std::uint32_t> {
         list.clear();
-        double audioSeconds = presentationTime - settings.intro;
-        if (outro > 0 && lastFrame) audioSeconds = std::max(length, audioSeconds);
+        double audioSeconds = range.start + presentationTime - settings.intro;
+        if (outro > 0 && lastFrame && range.end==fullLength) audioSeconds = std::max(length, audioSeconds);
         drawScorePreview(list, font, canvas, scene, layers, settings, audioSeconds,
-            overlayFont.loaded() ? &overlayFont : nullptr, lens, {}, settings.offset,
+            overlayFont.loaded() ? &overlayFont : nullptr, {}, settings.offset,
             chordFace.loaded() ? &chordFace : nullptr, &chordCache, annotations);
         renderer.render(list);
         return surface.pixels;

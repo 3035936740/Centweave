@@ -59,7 +59,8 @@ struct Input {
     bool compositionHandled = false; // An IME owned the keyboard during this event batch.
 };
 enum WindowFlags : unsigned {
-    WindowNone = 0, WindowNoResize = 1, WindowNoClose = 2, WindowNoMove = 4, WindowNoTitle = 8, WindowCanMaximize = 16
+    WindowNone = 0, WindowNoResize = 1, WindowNoClose = 2, WindowNoMove = 4, WindowNoTitle = 8, WindowCanMaximize = 16,
+    WindowFloatingTool = 32 // above editors, without taking over their shortcuts
 };
 struct WindowTitleButton {
     Icon icon;

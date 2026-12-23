@@ -73,4 +73,4 @@ LICENSE.txt
 
 新增界面文案时，使用英文原文作为本地化键，并更新 `resources/language-packs/ja.json`。暂时没有译文时可缺省该键，运行时显示英文。调整控件时同时考虑暗色主题和外置贴图的可读性。新控件、新颜色和新贴图槽应先有暗色默认值，再按需要写入官方外置主题包。
 
-「拟物风」和「FA 风」的源定义与打包工具见 [build_factory_themes.py](../tools/build_factory_themes.py)。构建时给脚本传入 Memos Plus 的 `example/stylepacks/skeuomorphism/assets` 目录，然后更新资源清单中的包哈希和文件大小。两个 `.cwt` 包内附 `LICENSE.txt`，也可查看 [CC0 素材来源](../LICENSES/Factory-Theme-Art-CC0.txt)。
+「拟物风」和「FA 风」共用[打包工具](../tools/build_factory_themes.py)。安装 Pillow 后，在仓库根目录执行 `python tools/build_factory_themes.py` 即可使用 [CC0 摄影素材](../tools/theme-art) 离线重建 FA 风。若要同时重建拟物风，给脚本传入 Memos Plus 的 `example/stylepacks/skeuomorphism/assets` 目录。构建后请更新资源清单中的包哈希和文件大小。两个 `.cwt` 包内附 `LICENSE.txt`，也可查看 [CC0 素材来源](../LICENSES/Factory-Theme-Art-CC0.txt)。

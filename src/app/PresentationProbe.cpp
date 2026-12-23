@@ -6,6 +6,7 @@
 #include <dxgi1_2.h>
 #endif
 #include "app/WindowPresentation.h"
+#include "app/MainWindowChrome.h"
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
@@ -13,10 +14,38 @@
 #include <chrono>
 #include <thread>
 namespace cw {
+#ifdef _WIN32
+// Checking the SDL surface alone misses a maximized HWND clipping its own
+// client area. Check the real client bounds before any mouse interaction.
+static void checkMaximizedCaption() {
+    std::unique_ptr<SDL_Window,decltype(&SDL_DestroyWindow)> window(
+        SDL_CreateWindow("Centweave frame probe",640,400,SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY),
+        SDL_DestroyWindow);
+    if(!window)throw std::runtime_error(SDL_GetError());
+    MainWindowChrome chrome(window.get());
+    auto hwnd=static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window.get()),
+                                                       SDL_PROP_WINDOW_WIN32_HWND_POINTER,nullptr));
+    if(!hwnd || !SDL_MaximizeWindow(window.get()))throw std::runtime_error("Cannot maximize frame probe");
+    SDL_SyncWindow(window.get());
+    for(bool custom : {true,false,true,false}) {
+        chrome.enable(custom);
+        SDL_SyncWindow(window.get());
+        RECT bounds{},client{},visible{};
+        if(chrome.enabled()!=custom || !IsZoomed(hwnd) || !GetWindowRect(hwnd,&bounds) || !GetClientRect(hwnd,&client))
+            throw std::runtime_error("Maximized frame switch failed");
+        MapWindowPoints(hwnd,nullptr,reinterpret_cast<POINT*>(&client),2);
+        if(!IntersectRect(&visible,&bounds,&client) || !EqualRect(&visible,&client))
+            throw std::runtime_error("Maximized theme switch clipped the client area");
+    }
+}
+#endif
 int runPresentationProbe(const std::filesystem::path &output){
     struct Video {Video(){if(!SDL_InitSubSystem(SDL_INIT_VIDEO))throw std::runtime_error(SDL_GetError());}~Video(){SDL_QuitSubSystem(SDL_INIT_VIDEO);}} video;
     nlohmann::json results=nlohmann::json::array();
     bool texturePathVerified=false;
+#ifdef _WIN32
+    checkMaximizedCaption();
+#endif
     for(unsigned mode=0;mode<3;++mode){
         std::unique_ptr<SDL_Window,decltype(&SDL_DestroyWindow)> window(SDL_CreateWindow("Centweave pixel transport probe",96,64,SDL_WINDOW_HIGH_PIXEL_DENSITY),SDL_DestroyWindow);
         if(!window)throw std::runtime_error(SDL_GetError());

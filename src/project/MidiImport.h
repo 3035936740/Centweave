@@ -30,6 +30,8 @@ struct ImportedMidi {
         unsigned releaseVelocity=0;
         bool zeroVelocityNoteOn=false;
         std::vector<NoteExpressionPoint> pressure;
+        double attributeCents=0; // Absolute UMP pitch relative to the note index, not a wheel offset.
+        double normalizedVelocity=-1;
     };
     struct Control {Tick at; unsigned channel, number, value; bool program; unsigned port=0; std::uint64_t order=0;};
     struct Bend {Tick at; unsigned channel; double cents; std::uint64_t order = 0;};
@@ -39,6 +41,7 @@ struct ImportedMidi {
         std::vector<Control> controls;
         std::vector<Bend> bends;
         std::string tuningText;
+        std::string instrumentName;
     };
     struct Meter {int numerator, denominator;};
     unsigned division = 0;
@@ -108,11 +111,12 @@ inline void readTrack(Reader reader, ImportedMidi &midi, ImportedMidi::Track &tr
                 if(!data.empty())throw std::runtime_error("Invalid MIDI end-of-track event.");
                 break;
             }
-            if(type == 3 && track.name.empty()) {
+            if((type == 3 && track.name.empty()) || (type == 4 && tick == 0 && track.instrumentName.empty())) {
                 // Legacy MIDI names need not use UTF-8. Retain printable ASCII.
+                auto &name = type == 3 ? track.name : track.instrumentName;
                 for(const auto ch : data) {
-                    if(track.name.size() == 120)break;
-                    if(ch >= 32 && ch < 127)track.name.push_back(char(ch));
+                    if(name.size() == 120)break;
+                    if(ch >= 32 && ch < 127)name.push_back(char(ch));
                 }
             }
             // Retuning programs sometimes spell a scale one lyric event at a time.
@@ -289,9 +293,9 @@ inline Note importedMidiNote(const ImportedMidi::Note &source, unsigned division
     // changes relative to it. A later event at the same tick wins at time zero.
     const bool atStart=!source.pitch.empty() && source.pitch.front().at==0;
     const double initial=source.cents+(atStart?source.pitch.front().cents:0.);
-    const double base=foldInitialBend?initial:0.;
+    const double base=foldInitialBend?initial:source.attributeCents;
     note.pitch=Pitch::relative((int(source.key)-69)*100.+base);
-    note.velocity=source.velocity/127.;
+    note.velocity=source.normalizedVelocity>=0 ? source.normalizedVelocity : source.velocity/127.;
     note.pressureCurve=source.pressure;
     note.midiChannel=source.channel;
     if(!atStart && (!source.pitch.empty() || initial!=base))
@@ -310,6 +314,19 @@ struct Lane {
     std::vector<const ImportedMidi::Note *> notes;
     std::vector<const ImportedMidi::Control *> controls;
 };
+
+// FF 04 is descriptive text, never a path to load. Only use the bundled
+// single-preset bank when explicitly named and compatible with the whole lane.
+inline constexpr auto dancePianoAsset = "resources/soundfonts/Release_Cut_VCSL.sf2";
+inline bool namesDancePiano(const ImportedMidi::Track &track) {
+    return track.instrumentName == "Release Cut VCSL";
+}
+inline bool usesDancePiano(const ImportedMidi &midi, const Lane &lane) {
+    return lane.channel != 9 && namesDancePiano(midi.tracks[lane.track]) &&
+        std::ranges::none_of(lane.controls,[](const auto *c) {
+            return c->program ? c->number != 0 : (c->number == 0 || c->number == 32) && c->value != 0;
+        });
+}
 inline std::vector<Lane> lanes(const ImportedMidi &midi,int selectedTrack,
                                const std::array<bool,16> &enabled,bool combineTracks,bool programs){
     using Key=std::pair<std::size_t,unsigned>;
@@ -397,6 +414,10 @@ inline void sortEvents(Pattern &part){
 }
 } // namespace midi_import
 
+namespace midi_import {
+ImportedMidi readMidiClip(Reader reader);
+}
+
 inline ImportedMidi readMidiFile(const std::filesystem::path &path) {
     using namespace midi_import;
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -406,6 +427,7 @@ inline ImportedMidi readMidiFile(const std::filesystem::path &path) {
     if(!file.seekg(0).read(reinterpret_cast<char *>(bytes.data()), std::streamsize(bytes.size())))
         throw std::runtime_error("Could not read MIDI file.");
     Reader reader(bytes);
+    if(Reader(bytes).tag("SMF2CLIP"))return readMidiClip(Reader(std::span<const Byte>(bytes).subspan(8)));
     if(!reader.tag("MThd"))throw std::runtime_error("Invalid MIDI file header.");
     Reader header(reader.take(reader.number(4)));
     const auto format = header.number(2), count = header.number(2), division = header.number(2);

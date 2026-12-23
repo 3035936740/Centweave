@@ -10,6 +10,7 @@
 #include "engine/ClickTrack.h"
 #include "engine/DevicePreviewClock.h"
 #include "engine/PlaybackCursor.h"
+#include "engine/PlaybackEvents.h"
 #include "engine/MidiControlTimeline.h"
 #include "instruments/IInstrument.h"
 #include "plugins/NativeSourceStaging.h"
@@ -33,6 +34,7 @@ inline constexpr std::uint32_t directVst3PlaybackProtectionFrames=4096;
 inline constexpr std::uint32_t directVst3PlaybackProtectionShortFrames=3072;
 class MainThreadTasks;
 class EngineProgramSources;
+class Sf2PreparedChord;
 class PreparedProgramPosition;
 class MixerBusObserver {
 public:
@@ -54,39 +56,6 @@ struct CompiledPluginSysEx;
 struct TempoOnsetBatch;
 struct PluginInputDeviceControl;
 struct MidiGatePoint {std::uint64_t frame=0;MidiGateState state{};};
-struct PlaybackEvent {
-    std::uint64_t frame, id;
-    double hz, velocity;
-    bool on;
-    std::size_t channel = 0;
-    bool pitch = false;
-    double elapsedSeconds = 0;
-    unsigned expression=0; // 1 pressure, 2 brightness, 3 volume.
-    double expressionValue=0,pressure=-1,brightness=-1; // Negative held values mean absent.
-    bool hasPitchHistory=false;
-    std::int64_t pitchOriginFrame=0;
-    std::uint64_t pitchAnchorFrame=0;
-    double frequencySeconds=0;
-    MidiControlAddress midi{};
-    bool midiReleased=false,midiSostenuto=false; // Chase-only flags; source note data is unchanged.
-    std::optional<MidiProgramSelection> midiProgram; // Preset at original source Note On, not at seek time.
-    double sampleOffsetSeconds=0;
-    PlaybackVoiceIdentity playback;
-    std::int64_t expressionFrame=INT64_MIN,pressureFrame=INT64_MIN,brightnessFrame=INT64_MIN;
-    std::uint64_t pluginProgramReceiver=0; // Bound source epoch; zero keeps the ordinary instrument path.
-    std::uint64_t captureOrder=0; // Valid source Note On anchor, scoped by Clip and MIDI channel.
-    std::optional<double> inputMasterCents; // Complete-Hz onset's separate manager component.
-    bool mpeMember=false;
-    bool tempoPitchFromIdentity=false;
-    double volume=-1; // Chase value; -1 leaves the voice at unity gain.
-    double pan=0;
-    bool fixedPitch=false; // No later pitch events in this compiled note.
-    NotePlaybackHistory historyAt(std::uint64_t at,double rate) const noexcept {
-        if(!hasPitchHistory){const auto age=elapsedSeconds+double(at-frame)/rate;return {age,hz*age,sampleOffsetSeconds};}
-        return {(double(at)-double(pitchOriginFrame))/rate,frequencySeconds+hz*(double(at)-double(pitchAnchorFrame))/rate,sampleOffsetSeconds};
-    }
-    bool operator==(const PlaybackEvent &) const = default;
-};
 struct CompiledAutomation {
     struct Point {
         double frame, value, beat=0;
@@ -100,6 +69,7 @@ struct CompiledAutomation {
     double valueAt(double frame, double fallback) const noexcept;
     bool operator==(const CompiledAutomation &) const = default;
 };
+struct PlaybackNoteSnapshot;
 struct RenderPlan {
     struct MidiEvent {
         std::uint64_t frame=0;std::size_t channel=0;MidiControlAddress address{};
@@ -117,7 +87,8 @@ struct RenderPlan {
     };
     struct MidiInitial {std::size_t channel=0;std::vector<MidiControlCommand> prefix;std::vector<std::uint8_t> state;unsigned midiChannel=0;double prefixKillBeat=-1;bool lazyControlScope=false;bool operator==(const MidiInitial &)const=default;};
     struct MidiSnapshot {std::size_t channel=0;MidiControlAddress address{};unsigned sostenuto=0;std::vector<std::uint8_t> state;std::int64_t pressureReset=INT64_MIN,brightnessReset=INT64_MIN;};
-    std::vector<PlaybackEvent> events;
+    PlaybackEvents events;
+    std::shared_ptr<const PlaybackNoteSnapshot> noteSnapshot;
     std::vector<MidiEvent> midiEvents;
     std::vector<MidiInitial> midiInitial;
     std::vector<MidiSnapshot> loopMidi;
@@ -245,6 +216,9 @@ struct PlaybackCompileContext {
     std::string overrideKind,overrideAsset;
     std::uint32_t sourceLatencyBudget=0;
     std::filesystem::path workerExecutable;
+    std::shared_ptr<const PlaybackNoteSnapshot> noteSnapshot;
+    // Private copies of immutable preset defaults, never live controller state.
+    std::vector<std::vector<std::uint8_t>> sf2Defaults;
     std::array<std::shared_ptr<PreparedPluginSource>,32> nativeSources;
     bool allowNative=false;
     std::uint32_t bridgeFrames=512;
@@ -267,6 +241,7 @@ struct PlaybackCompileContext {
     std::array<Sf2LoopPlan,16> retiredSf2LoopPlans;
     bool prepareLoopActivation=false;
     bool liveArrangementMix=false;
+    bool followPlayheadTempo=false; // Interactive transport only, never a recording clock.
     const Sf2LoopPlan *retiredSf2Plan(std::uint64_t revision) const noexcept;
     std::shared_ptr<const RenderPlan> retiredSf2LoopPlan(std::uint64_t iteration,
         std::shared_ptr<const std::vector<Channel>> *sources=nullptr) const noexcept;
@@ -337,7 +312,9 @@ struct PlaybackPlanUpdate {
         std::uint64_t end=0;
         std::size_t onIndex=SIZE_MAX,offIndex=SIZE_MAX;
         std::vector<MidiGatePoint> gates;
-        std::array<std::vector<PlaybackEvent>,4> values; // Pitch, pressure, brightness, volume.
+        std::vector<PlaybackPitchPoint> pitches;
+        std::array<std::vector<PlaybackEvent>,3> expressions; // 1 pressure, 2 brightness, 3 volume.
+        const auto &expression(unsigned lane) const noexcept {return expressions[lane-1];}
         double valueAt(unsigned lane,std::uint64_t frame,double fallback) const noexcept;
         NotePlaybackHistory historyAt(std::uint64_t frame,double rate) const noexcept;
     };
@@ -360,6 +337,11 @@ struct PlaybackPlanUpdate {
     struct TempoLoopOnsets {std::size_t channel;std::shared_ptr<TempoOnsetBatch> batch;};
     std::vector<TempoLoopOnsets> tempoLoopOnsets;
     bool loopRangeEdit=false,futureTempoEdit=false;
+    bool retimeAtPlayhead=false; // Same gate and controller sequence in musical time.
+    // Ordered old/new event indices for note on/off. The number of sampled
+    // pitch and expression events between them can change with tempo.
+    struct GateCursor {std::size_t before,after;};
+    std::vector<GateCursor> retimedGates;
     std::optional<ClickTrack> retimedClick;
     std::optional<std::uint64_t> loopActivationToken;
     bool activatesPreparedLoop() const noexcept {return loopBoundary && loopRangeEdit && loopActivationToken.has_value();}
@@ -748,6 +730,8 @@ class AudioEngine {
     std::atomic<bool> planRejected_{false}, planUpdateBusy_{false};
     void clearPlanUpdates() noexcept; // Audio device must be stopped.
     void reclaimPlaybackUpdate(PlanUpdate *,bool duringPlayback=false) noexcept; // GUI owner.
+    std::future<void> retiringPitchEvents_;
+    void retirePitchEvents(RenderPlan &,std::vector<PlanUpdate::Delta> *changes=nullptr) noexcept;
     void installProgramSourceReplacement(PlanUpdate &) noexcept;
     PlanUpdate *automationTransition_=nullptr; // Audio owner until delayed input for the old curves drains.
     std::uint64_t automationTransitionStart_=0;
@@ -764,7 +748,7 @@ class AudioEngine {
     std::uint64_t sourceWaitFrames_=0,renderedFrames_=0;
     bool collectPlaybackDeltas(const PlanUpdate &,std::size_t &) noexcept;
     NoteReadiness sourcesReady(PlanUpdate &) noexcept;
-    bool stageSourceReplayAudition(PlanUpdate::Source &) noexcept;
+    bool stageSourceReplayAudition(PlanUpdate::Source &,std::uint64_t incomingLoopEnd) noexcept;
     void installSources(PlanUpdate &) noexcept;
     void finishSourceTransition(std::uint64_t frame) noexcept;
     void dispatchPreviousSource(const PlaybackEvent &);
@@ -804,6 +788,8 @@ class AudioEngine {
     bool stageSf2Restore(PlanUpdate &) noexcept;
     bool cursorConsumed() const noexcept;
 
+    std::unique_ptr<Sf2PreparedChord> sf2Opening_;
+    void prepareSf2Opening() noexcept;
     void dispatchPlaybackEvent(const PlaybackEvent &);
     void dispatchMidiEvent(const RenderPlan::MidiEvent &);
     void restoreMidiNotes(const std::vector<PlaybackEvent> &,const std::vector<RenderPlan::MidiSnapshot> &,std::uint64_t);
@@ -843,7 +829,7 @@ class AudioEngine {
     std::array<std::atomic<float>, 33> busPeaks_{};
     std::atomic<float> masterGain_{.7f};
     std::atomic<bool> auditionOutputMuted_{false};
-    std::atomic<std::uint64_t> auditionFadeEnd_{0}, auditionFadeIn_{0}, auditionFadeOut_{0};
+    std::atomic<std::uint64_t> auditionFadeEnd_{0}, auditionFadeIn_{0}, auditionFadeOut_{0}, auditionCut_{0};
     std::size_t busCount_ = 0;
     double sampleRate_ = 48000;
     MixerAudioTap mixerTap_;
@@ -1004,8 +990,9 @@ class AudioEngine {
                         std::uint64_t clockNs,PreviewClockBlock previewClock={}) noexcept;
     void setInputMonitor(bool enabled,int route,double gainDb) noexcept;
     void setAuditionOutput(bool mute = false, double fadeEndSeconds = 0,
-                           double fadeInSeconds = 0, double fadeOutSeconds = 0) noexcept {
+                           double fadeInSeconds = 0, double fadeOutSeconds = 0, double cutSeconds = 0) noexcept {
         auditionOutputMuted_.store(mute, std::memory_order_relaxed);
+        auditionCut_.store(std::uint64_t(std::llround(cutSeconds * sampleRate_)),std::memory_order_relaxed);
         auditionFadeEnd_.store(std::uint64_t(fadeEndSeconds * sampleRate_), std::memory_order_relaxed);
         auditionFadeIn_.store(std::uint64_t(fadeInSeconds * sampleRate_), std::memory_order_relaxed);
         auditionFadeOut_.store(std::uint64_t(fadeOutSeconds * sampleRate_), std::memory_order_relaxed);
@@ -1054,10 +1041,15 @@ class AudioEngine {
                                     const std::filesystem::path &root, const std::filesystem::path &worker);
     void exchangeStoppedSources(AudioEngine &other, std::uint32_t mask) noexcept;
     static bool sameStoppedPlaybackGraph(const Document &,const Document &);
+    // Only for an idle transport. May rebind ordinary samplers and rebuild the score clock.
+    static bool canRefreshStoppedPlayback(const Document &,const Document &);
     bool playbackTimingMatches(double rate,std::uint32_t bridgeFrames) const noexcept {
         return sampleRate_==rate && sourceBridgeFrames_==bridgeFrames;
     }
-    bool refreshStoppedPlayback(const Document &before,const Document &after); // After reset, before seek.
+    bool needsStoppedPitchRebuild(const Document &before,const Document &after) const;
+    // After reset, before seek. Only verified, unbound score snapshots may be reused.
+    bool refreshStoppedPlayback(const Document &before,const Document &after,RenderPlan *staged=nullptr);
+    bool updateSoundFontTone(std::size_t index,const Channel &before,const Channel &after);
     std::vector<ProgramRestartEdits> captureProgramRestartEdits() const; // Device stopped, before reset.
     void restoreProgramRestartEdits(std::span<const ProgramRestartEdits>); // Device stopped, after seek.
     void releasePrepared(); // Owner thread, audio device stopped; retain document state externally.

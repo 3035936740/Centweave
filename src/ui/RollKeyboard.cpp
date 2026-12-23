@@ -187,7 +187,9 @@ KeyboardRows &AppShell::keyboardRowsFor(const PatternPitchGrid *base,const Marke
         const auto source=std::ranges::find(document_.markers,marker->id,&Marker::id);
         if(source!=document_.markers.end() && source->scaleGrid)marked=&*source->scaleGrid;
     }
-    const auto tonic=marker?std::optional{int(std::lround(69.+(active->scale.rootCents-marker->scaleRootOffsetCents)/100.))}:std::nullopt;
+    const bool fallback=pattern.keyboardFallback && base==&*pattern.keyboardFallback;
+    const auto tonic=marker?std::optional{int(std::lround(69.+(active->scale.rootCents-marker->scaleRootOffsetCents)/100.))}:
+        fallback && pattern.keyboardOrigin?std::optional{pattern.keyboardOrigin->tonic()}:std::nullopt;
     const bool custom=marker && marker->keyboardMode==MarkerKeyboardMode::Custom && marker->keyboardLayout;
     static const KeyboardLayout whiteDegrees{.tuning=true,.pattern=KeyPattern::WhiteDegrees};
     const auto &layout=marker && marker->keyboardMode==MarkerKeyboardMode::WhiteDegrees
@@ -236,6 +238,9 @@ bool AppShell::tuningKeyboardFor(const PatternPitchGrid *base,const Marker *mark
     }
     if(rollKeyboard_.pattern==KeyPattern::WhiteDegrees)return true;
     if(rollNotation_!=RollNotation::Automatic)return rollKeyboard_.tuning;
+    const auto &pattern=document_.patterns[patternIndex_];
+    if(rollKeyboard_.tuning && pattern.keyboardOrigin && pattern.keyboardFallback && base==&*pattern.keyboardFallback)
+        return true;
     if(usesDefaultPitchSnapTuning(document_,base))return false;
     const auto &scale=base?base->scale:document_.tuning;
     if(!scale.periodic())return rollKeyboard_.tuning;
@@ -269,7 +274,14 @@ void AppShell::keyboardConfigMenu() {
             }
         g().endMenu();
     }
+    if(guide_.open)guideMark("menu/Keyboard configuration...",{});
     if(g().menuItem(L("Keyboard configuration...")))showPanel("roll-keyboard-config",keyboardConfigOpen_);
+}
+bool AppShell::keyboardOriginFields(Form &form,KeyboardOrigin &origin) {
+    const bool note=form.combo(L("Starting note"),origin.note,pitchClassChoices(),0);
+    const bool octave=form.integer(L("Starting octave"),origin.octave,0,10,4);
+    const bool offset=form.number(L("Root offset (cents)"),origin.offsetCents,-100.,100.,.1,"%+.4f","cent",0.);
+    return note || octave || offset;
 }
 void AppShell::keyboardConfigPanel() {
     auto *draft=markerDraft_ && markerDraft_->keyboardEditorOpen?&*markerDraft_:nullptr;
@@ -285,9 +297,17 @@ void AppShell::keyboardConfigPanel() {
             gui::Rect{origin.x,origin.y,body.w-(draft->keyboardEditorContent>body.h?12:0),100000}};
     }();
     if(f) {
+        const bool guided=!draft && guide_.open && guide_.wanted=="keyboard" && !guide_.observed;
+        const bool findLayout=guided && guide_.lesson=="roll-menu";
+        if(guided)guide_.avoid=dialogRects_.at("roll-keyboard-config");
         if(!draft) {
             const std::array<std::string_view,3> tabs{L("Keyboard and notation"),L("Instrument key label"),L("About")};
-            const int tab=g().segmented("keyboard-config-tab",f->row(27),tabs,std::max(0,keyboardConfigPage_-1));
+            const auto tabArea=f->row(27);
+            const int tab=g().segmented("keyboard-config-tab",tabArea,tabs,std::max(0,keyboardConfigPage_-1));
+            if(guided && tab!=0) {
+                guide_.prompt="Click the Keyboard and notation tab at the top left.";
+                guideMark("keyboard",tabArea.takeLeft(tabArea.w/3));
+            }
             f->spacing(8);
             if(tab==2) {
                 if(keyboardConfigPage_!=3) {
@@ -333,7 +353,24 @@ void AppShell::keyboardConfigPanel() {
             }
             if(keyboardConfigPage_>=2)keyboardConfigPage_=0;
             int layout=rollKeyboard_.tuning?1:0;
-            if(f->combo(L("Keyboard layout"),layout,{L("12-EDO reference keyboard"),L("Tuning keyboard")},0)) {
+            const auto chooseLayout=[&]{
+                if(!findLayout)return f->combo(L("Keyboard layout"),layout,{L("12-EDO reference keyboard"),L("Tuning keyboard")},0);
+                const auto reference=L("12-EDO reference keyboard"),tuning=L("Tuning keyboard");
+                const auto old=layout;
+                if(f->beginCombo(L("Keyboard layout"),layout?tuning:reference)){
+                    if(f->option(reference,!layout))layout=0;
+                    auto row=g().popupContent().takeTop(22);
+                    row.y=g().menuCursor();
+                    if(f->option(tuning,layout))layout=1;
+                    guidePopupCue(row,"Click Tuning keyboard. The preview will follow the tuning in the piano roll.");
+                    f->endCombo();
+                }else {
+                    guide_.prompt="Click Keyboard layout at the top of the window. Choose Tuning keyboard.";
+                    guideMark("keyboard",f->lastRect().cutLeft(f->labelWidth()));
+                }
+                return layout!=old;
+            };
+            if(chooseLayout()) {
                 rollKeyboard_.tuning=layout==1;
                 if(!rollKeyboard_.tuning && rollKeyboard_.pattern==KeyPattern::WhiteDegrees)
                     rollKeyboard_.pattern=KeyPattern::Natural;
@@ -376,18 +413,26 @@ void AppShell::keyboardConfigPanel() {
             }
         }
         if(!draft) {
+            f->stretchNumericFields();
             int edo=patternData.keyboardFallback?patternData.keyboardFallback->edo:12;
             const auto edoField=f->row(24);
             g().label(edoField.takeLeft(f->labelWidth()-8),L("Keyboard fallback EDO"));
-            if(g().integer("keyboard-pattern-edo",edoField.cutLeft(f->labelWidth()),edo,1,maxTuningDegrees,true,"EDO",{12.})) {
+            const bool divisions=g().integer("keyboard-pattern-edo",edoField.cutLeft(f->labelWidth()),edo,1,maxTuningDegrees,true,"EDO",{12.});
+            auto origin=patternData.keyboardOrigin.value_or(KeyboardOrigin{});
+            if(!patternData.keyboardOrigin && !base && layoutSettings.pattern==KeyPattern::WhiteDegrees &&
+               usesDefaultPitchSnapTuning(document_))origin.octave=0;
+            const bool moved=keyboardOriginFields(*f,origin);
+            if(divisions || moved) {
                 const auto before=document_;
-                if(edo==12)patternData.keyboardFallback.reset();
-                else patternData.keyboardFallback=PatternPitchGrid{TuningScale{},edo};
+                patternData.setKeyboardFallback(edo,moved?std::optional{origin}:patternData.keyboardOrigin);
                 changed(before);
                 rollKeyboard_.tuning=true;
                 storeKeyboardConfig();
                 base=rollKeyboardBase(patternData);
             }
+            // Show the keys being edited here even if a local timeline marker
+            // has precedence at the current transport position.
+            if(patternData.keyboardOrigin && rollKeyboard_.tuning)marker=nullptr;
         }
         // A spelling preference must not force a different pitch grid, or
         // make non-EDO scales request Ups and Downs when switching markers.
@@ -413,10 +458,101 @@ void AppShell::keyboardConfigPanel() {
                 else g().requestRedraw();
             }
         }
+        if((draft || !marker || marker->keyboardMode!=MarkerKeyboardMode::Custom) &&
+           (draft || tuningKeyboardFor(base,marker))) {
+            const auto &model=keyboardRowsFor(base,marker);
+            if(model.resolved()==PitchNotation::Kud &&
+               (!model.hasSpellingChoice() || layoutSettings.fifthChain || mode==RollNotation::Kud)) {
+                auto &bases=layoutSettings.arrowBases;
+                bool enabled=bases.has_value();
+                if(f->checkbox(L("Limit arrow bases on the fifth chain"),enabled)) {
+                    if(enabled)bases.emplace();
+                    else bases.reset();
+                    edited=true;
+                }
+                if(bases) {
+                    gui::Gui::Scope scope(g(),"arrow-base-range");
+                    const auto line=f->row(25);
+                    g().label(line.takeLeft(f->labelWidth()-8),L("Fifth-chain origin"));
+                    const auto controls=line.cutLeft(f->labelWidth());
+                    const auto resetRange=L("Reset to default");
+                    const float resetWidth=std::max(76.f,g().font().measure(resetRange,g().fontSize())+20);
+                    if(g().button(resetRange,controls.takeRight(resetWidth))) {
+                        *bases=FifthRange{};
+                        edited=true;
+                    }
+                    constexpr std::array<std::string_view,7> letters{"C","D","E","F","G","A","B"};
+                    constexpr int fifths[]{0,2,4,-1,1,3,5};
+                    const int prior=((bases->origin%7+7)*4)%7;
+                    const int choice=g().segmented("base-origin",controls.cutRight(resetWidth+6),letters,prior);
+                    if(choice!=prior) {
+                        bases->origin=fifths[choice];
+                        edited=true;
+                    }
+                    const auto range=f->row(25);
+                    g().label(range.takeLeft(f->labelWidth()-8),L("Fifths down / up"));
+                    const auto fields=range.cutLeft(f->labelWidth());
+                    const float w=(fields.w-158.f)*.5f;
+                    // Translate both ends while keeping the chosen origin inside the range.
+                    const auto shift=fields.takeRight(146);
+                    if(g().button(L("Down a fifth"),shift.takeLeft(71),gui::ButtonStyle::Normal,
+                                  bases->up>0 && bases->down<FifthRange::maxSteps)) {
+                        ++bases->down;
+                        --bases->up;
+                        edited=true;
+                    }
+                    if(g().button(L("Up a fifth"),shift.takeRight(71),gui::ButtonStyle::Normal,
+                                  bases->down>0 && bases->up<FifthRange::maxSteps)) {
+                        --bases->down;
+                        ++bases->up;
+                        edited=true;
+                    }
+                    edited|=g().integer("base-down",fields.takeLeft(w),bases->down,0,FifthRange::maxSteps,true,{}, {1.});
+                    edited|=g().integer("base-up",fields.cutLeft(w+6).takeLeft(w),bases->up,0,FifthRange::maxSteps,true,{}, {5.});
+                    if(g().hoverable(shift))g().tooltip(L("Shift both endpoints by one fifth"));
+                    std::string chain;
+                    for(int k=bases->first();k<=bases->last();++k) {
+                        if(k>bases->first()+4 && k<bases->origin-4) {
+                            chain+="  …";k=bases->origin-5;continue;
+                        }
+                        if(k>bases->origin+4 && k<bases->last()-4) {
+                            chain+="  …";k=bases->last()-5;continue;
+                        }
+                        if(!chain.empty())chain+="  ·  ";
+                        const auto name=fifthBaseName(k);
+                        chain+=k==bases->origin?"["+name+"]":name;
+                    }
+                    f->wrapped(chain);
+                }
+                if(edited && draft)previewMarker->keyboardLayout=layoutSettings;
+            }
+        }
         std::vector<std::string> options;
         for(auto label:patterns)options.emplace_back(L(label));
         int pattern=int(layoutSettings.pattern);
-        if(f->combo(L("Key pattern"),pattern,options)) {
+        const auto choosePattern=[&] {
+            if(!guided || findLayout)return f->combo(L("Key pattern"),pattern,options);
+            const auto wanted=guide_.armed?guide_.previousKeys:KeyPattern::WhiteDegrees;
+            bool changed=false;
+            if(f->beginCombo(L("Key pattern"),options.at(pattern))) {
+                for(int i=0;i<int(options.size());++i) {
+                    auto row=g().popupContent().takeTop(22);
+                    row.y=g().menuCursor();
+                    if(f->option(options[i],pattern==i)){pattern=i;changed=true;}
+                    if(i==int(wanted))
+                        guidePopupCue(row,guide_.armed?"Choose your previous key pattern to restore the keyboard.":
+                            "Click All white keys (degrees). The keyboard preview will change.");
+                }
+                f->endCombo();
+            }
+            if(!guide_.popupCue && pattern!=int(wanted)) {
+                guide_.prompt=guide_.armed?"Click Key pattern again. Restore the previous layout before trying a marker-specific keyboard.":
+                    "Click Key pattern just above the keyboard preview. Choose All white keys (degrees).";
+                guideMark("keyboard",f->lastRect().cutLeft(f->labelWidth()));
+            }
+            return changed;
+        };
+        if(choosePattern()) {
             layoutSettings.pattern=KeyPattern(pattern);
             if(layoutSettings.pattern==KeyPattern::WhiteDegrees)layoutSettings.tuning=true;
             if(draft)previewMarker->keyboardLayout=layoutSettings;
@@ -442,6 +578,17 @@ void AppShell::keyboardConfigPanel() {
             f->valueRow(L("Keyboard preview"),std::string(L("Tuning keyboard"))+" · "+name);
         } else f->heading(L("Keyboard preview"));
         const auto tray=f->row(68);
+        if(guided && !findLayout && !guide_.popupCue &&
+           layoutSettings.pattern==(guide_.armed?guide_.previousKeys:KeyPattern::WhiteDegrees)) {
+            if(guide_.armed) {
+                guide_.prompt="Click the X on Keyboard configuration to return to the piano roll. The next exercise uses the ruler.";
+                guideCloseButton(guide_.avoid);
+            }else {
+                guide_.prompt="Move the pointer over the preview to check the layout. A marker with its own keyboard can override these keys.";
+                guideMark("keyboard",tray);
+                if(g().hoverable(tray) && !g().down())guide_.armed=true;
+            }
+        }
         g().inset(tray);
         const auto strip=tray.shrink(5,5);
         int shown=std::min(rows.count(),16);
@@ -558,17 +705,29 @@ void AppShell::keyboardConfigPanel() {
         const auto footer=f->row(26);
         const auto files=footer.w>=resetWidth+loadWidth+saveWidth+16?footer:f->row(26);
         if(g().button(reset,footer.takeLeft(resetWidth))) {
+            if(patternData.keyboardOrigin) {
+                const auto before=document_;
+                patternData.setKeyboardFallback(patternData.keyboardFallback->edo,std::nullopt);
+                changed(before);
+            }
             rollKeyboard_=KeyboardLayout{};
             setRollNotation(RollNotation::Automatic);
             keyboardDegree_=keyboardLayer_=keyboardConfigPage_=0;
             storeKeyboardConfig();
         }
         if(g().button(load,files.cutRight(saveWidth+6).takeRight(loadWidth)))requestFile(FileDialogKind::KeyboardLayoutOpen,[this](const auto &p){
-            try {rollKeyboard_=readKeyboardLayout(p);storeKeyboardConfig();}
+            try {
+                auto before=document_;
+                auto &pattern=document_.patterns.at(patternIndex_);
+                rollKeyboard_=readKeyboardLayout(p,&pattern);
+                if(before.patterns[patternIndex_].keyboardOrigin!=pattern.keyboardOrigin ||
+                   before.patterns[patternIndex_].keyboardFallback!=pattern.keyboardFallback)changed(std::move(before));
+                storeKeyboardConfig();
+            }
             catch(const std::exception &e){status_=e.what();}
         });
         if(g().button(save,files.takeRight(saveWidth),gui::ButtonStyle::Accent))requestFile(FileDialogKind::KeyboardLayoutSave,[this](const auto &p){
-            try {writeKeyboardLayout(p,rollKeyboard_);}
+            try {writeKeyboardLayout(p,rollKeyboard_,&document_.patterns.at(patternIndex_));}
             catch(const std::exception &e){status_=e.what();}
         });
     }

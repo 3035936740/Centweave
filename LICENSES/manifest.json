@@ -108,6 +108,14 @@
       ]
     },
     {
+      "name": "stb-vorbis",
+      "version": "2c980bb59875b0d32144a71867fbdebb2f77cd20",
+      "license": "MIT OR Unlicense",
+      "notices": [
+        "stb_vorbis-MIT-or-Unlicense.txt"
+      ]
+    },
+    {
       "name": "fluidsynth",
       "version": "v2.6.1",
       "license": "LGPL-2.1-or-later",
@@ -254,6 +262,14 @@
     }
   ],
   "resources": [
+    {
+      "name": "Stargate Sample Pack selection",
+      "version": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "license": "CC0-1.0",
+      "notices": [
+        "Stargate-Sample-Pack-CC0.txt"
+      ]
+    },
     {
       "name": "Scale Workshop presets",
       "version": "3e92d4f1df388279a5859978f083e50f02ce4a6c",
@@ -478,6 +494,13 @@
     }
   ],
   "notices": [
+    {
+      "file": "Stargate-Sample-Pack-CC0.txt",
+      "sha256": "7a22e076b0e1d701c3204a9f86b5827aa0d124eca0876b968000e1b31d3e3f3a",
+      "source": "resources/samples/CC0-1.0.txt",
+      "sourceSha256": "7a22e076b0e1d701c3204a9f86b5827aa0d124eca0876b968000e1b31d3e3f3a",
+      "upstream": "https://github.com/stargatedaw/stargate-sample-pack/blob/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027/LICENSE"
+    },
     {
       "file": "Scale-Workshop-MIT.txt",
       "sha256": "c43925b315390aa60848b6c1be909afec62f944e97690c97e393135782fce8ac",
@@ -1102,6 +1125,13 @@
       "extracted": true
     },
     {
+      "file": "stb_vorbis-MIT-or-Unlicense.txt",
+      "sha256": "02513c7c7041500985a4478ba8d23f90dc861ed19a42b6d1b5200d1e808d4024",
+      "source": "third_party/sources/stb-vorbis/stb_vorbis.c",
+      "sourceSha256": "4c7cb2ff1f7011e9d67950446b7eb9ca044f2e464d76bfbb0b84dd2e23e65636",
+      "extracted": true
+    },
+    {
       "file": "signalsmith-stretch-MIT.txt",
       "sha256": "ee2ef82481ffb445ecdd4b3a4c1f82c0cddb2da8fe39d8e8dc384fffb3e7f06f",
       "source": "third_party/sources/signalsmith-stretch/LICENSE.txt",
@@ -1237,7 +1267,7 @@
     },
     {
       "file": "Factory-Theme-Art-CC0.txt",
-      "sha256": "c493d96e94b71ae4a109611a30b3b9bb76753ffb295043e522cc765c30b58400",
+      "sha256": "8916d5b520d02fced3995a4354c0a4372dd3a6e18bceb8052667558b1f17fef4",
       "upstream": "https://creativecommons.org/publicdomain/zero/1.0/"
     },
     {

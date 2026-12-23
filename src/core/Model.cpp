@@ -417,8 +417,9 @@ void validate(const Document &d) {
             validateBuildSource(p.scaleBuildSource);
             validateScaleAppearance(p.appearance.get(),*p.pitchGrid);
         }
-        if(p.keyboardFallback && (p.keyboardFallback->edo<1 || p.keyboardFallback->edo>maxTuningDegrees ||
-                                  p.keyboardFallback->scale!=TuningScale{}))
+        if((p.keyboardOrigin && (!p.keyboardFallback || !p.keyboardOrigin->valid())) ||
+           (p.keyboardFallback && (p.keyboardFallback->edo<1 || p.keyboardFallback->edo>maxTuningDegrees ||
+            *p.keyboardFallback!=p.keyboardOrigin.value_or(KeyboardOrigin{}).grid(p.keyboardFallback->edo))))
             throw std::invalid_argument("Invalid keyboard fallback tuning");
         if(p.pluginInputStates.size()>32)throw std::invalid_argument("Plugin input state count exceeds limit");
         std::unordered_set<std::string> initialChannels;
@@ -572,8 +573,12 @@ void validate(const Document &d) {
             throw std::invalid_argument("Invalid arrangement track");
         previousTrack=row;
     }
-    if(d.arrangementSoloRow && (*d.arrangementSoloRow < 0 || *d.arrangementSoloRow > Clip::maxRow))
-        throw std::invalid_argument("Invalid solo arrangement track");
+    int previousSolo=-1;
+    for(int row:d.arrangementSoloRows) {
+        if(row<=previousSolo || row>Clip::maxRow)
+            throw std::invalid_argument("Invalid solo arrangement track");
+        previousSolo=row;
+    }
     if(d.tempoAutomationRow && (*d.tempoAutomationRow < 0 || *d.tempoAutomationRow > Clip::maxRow))
         throw std::invalid_argument("Invalid tempo automation row");
     if (d.automation.size() > 577 + d.mixer.size() * builtinEffectCount)
@@ -1021,7 +1026,7 @@ void bakeNoteSlides(Pattern &pattern, double referenceHz) {
 
 std::optional<Document> projectClipPlayback(const Document &document){
     const bool slices=std::ranges::any_of(document.clips,[](const auto &clip) {return !clip.sliceGroup.empty() || clip.repeatPhase.numerator;});
-    const bool trackMask=document.arrangementSoloRow || std::ranges::any_of(document.arrangementTracks,[](const auto &row) {return row.style.muted;});
+    const bool trackMask=!document.arrangementSoloRows.empty() || std::ranges::any_of(document.arrangementTracks,[](const auto &row) {return row.style.muted;});
     std::unordered_set<std::string_view> selfCut;
     for(const auto &pattern:document.patterns)
         if(pattern.audioClip && pattern.audioClip->cutSelf && !pattern.notes.empty()){
@@ -1038,7 +1043,7 @@ std::optional<Document> projectClipPlayback(const Document &document){
     if(trackMask) {
         for(auto &clip : projected.clips)
             if(!arrangementRowAudible(document,clip.row))clip.muted=true;
-        projected.arrangementSoloRow.reset();
+        projected.arrangementSoloRows.clear();
         for(auto &[row,track] : projected.arrangementTracks)track.muted=false;
     }
     const auto cutOverlappingAudio = [&](std::vector<Clip> &clips) {
@@ -1188,7 +1193,7 @@ HistoryAction describeEdit(const Document &before, const Document &after) {
     if(before.automation!=after.automation)return HistoryAction::EditAutomation;
     if(before.tempo!=after.tempo || before.bpm!=after.bpm || before.tempoAutomationEnabled!=after.tempoAutomationEnabled || before.tempoOutsideArrangement!=after.tempoOutsideArrangement)return HistoryAction::EditTempo;
     if(before.mixer!=after.mixer || before.masterGain!=after.masterGain)return HistoryAction::EditMixer;
-    if(before.channels!=after.channels || before.arrangementTracks!=after.arrangementTracks || before.arrangementSoloRow!=after.arrangementSoloRow)return HistoryAction::EditTracks;
+    if(before.channels!=after.channels || before.arrangementTracks!=after.arrangementTracks || before.arrangementSoloRows!=after.arrangementSoloRows)return HistoryAction::EditTracks;
     if(before.patterns!=after.patterns)return HistoryAction::EditPatterns;
     if(before.tuning!=after.tuning || before.edo!=after.edo || before.referenceHz!=after.referenceHz)
         return HistoryAction::EditTuning;

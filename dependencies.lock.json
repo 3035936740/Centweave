@@ -85,6 +85,16 @@
       "file": "stb_truetype.h"
     },
     {
+      "name": "stb-vorbis",
+      "repository": "nothings/stb",
+      "tag": "2c980bb59875b0d32144a71867fbdebb2f77cd20",
+      "license": "MIT OR Unlicense",
+      "url": "https://raw.githubusercontent.com/nothings/stb/2c980bb59875b0d32144a71867fbdebb2f77cd20/stb_vorbis.c",
+      "sha256": "4c7cb2ff1f7011e9d67950446b7eb9ca044f2e464d76bfbb0b84dd2e23e65636",
+      "kind": "header",
+      "file": "stb_vorbis.c"
+    },
+    {
       "name": "fluidsynth",
       "repository": "FluidSynth/fluidsynth",
       "tag": "v2.6.1",
@@ -98,6 +108,13 @@
           "sha256": "78bc71f7a4df6737a5194287f7fa6168f1337f37f4fa01885d8646304f68e2b9",
           "upstreamSource": "src/rvoice/fluid_rvoice.c",
           "upstreamSourceSha256": "fbc266fa8b48c7458dbcf87634c863b61c2dca525d74453656dff680b90c42cd",
+          "license": "LGPL-2.1-or-later"
+        },
+        {
+          "file": "cmake/FluidSynthSf3.cmake",
+          "sha256": "ff44d565c12b46b0ef9b17b9dc05209a687e1c64bb3ceb43b9e88fce2327bf2f",
+          "upstreamSource": "src/sfloader/fluid_sffile.c",
+          "upstreamSourceSha256": "261e0562bb2f417e773f5cca91c747d1809e9ed3f5d876c9aaf87aabe1ef8329",
           "license": "LGPL-2.1-or-later"
         }
       ]

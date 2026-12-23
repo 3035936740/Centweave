@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "RasterToneFixtures.h"
 #include "core/RasterPresets.h"
-#include "instruments/raster/RasterInstrument.h"
+#include "instruments/rastertone/RasterInstrument.h"
 #include "project/ProjectIO.h"
 #include "engine/AudioEngine.h"
 #include "instruments/sampler/SampleAsset.h"
@@ -33,6 +34,6 @@ int main(int argc,char **argv){try{check(argc==2,"Output directory required");co
     const std::string compact=R"({"version":1,"presets":[{"id":1,"title":"First","speed":12,"events":[[2,0,72,5,4,0,12,0,0],[0,0,60,5,4,0,12,0,0]]},{"id":2,"title":"Second","speed":6,"events":[[0,1,48,2,4,3,12,0,0]]}]})";const auto imported=parseRasterSfx(compact);check(imported.size()==2 && imported[0].sequence.rootNote==72 && imported[0].sequence.lengthTicks==4 && imported[0].sequence.events.front().tick==0 && imported[0].sequence.secondsPerTick==.1,"Compact SFX mapping differs from source");
     const auto lines=std::string("{\"irrelevant\":true}\n")+R"({"__LCMusic__":true,"speed":15,"title":"User","channels":{"channels":[{"sl":[{"vl":[{"n":60,"t":5},{"n":-1},{"n":64,"t":2,"v":5}]}]}]}})";const auto user=parseRasterSfx(lines);check(user.size()==1 && user[0].sequence.events.size()==2 && user[0].sequence.events[1].tick==2 && user[0].sequence.rootNote==64,"JSONL user SFX mapping failed");
     rejects([&]{auto bad=s;bad.sequence->events[0].lane=16;writeRasterSettings(bad);});rejects([&]{auto bad=s;bad.sequence->events[0].tick=100;writeRasterSettings(bad);});rejects([&]{parseRasterSfx("{}");});rejects([&]{parseRasterSfx("{\"version\":1,\"presets\":[]}");});
-    const auto native=std::filesystem::path(L"D:/Tools/Lovely Composer 2.0.0/app/lovely-vst/assets/factory_sfx_compact.json");if(std::filesystem::is_regular_file(native)){const auto bank=importRasterSfx(native);check(!bank.empty(),"Real source factory bank empty");for(const auto &p:bank){auto state=s;state.sequence=p.sequence;state.customTones=p.customTones;RasterInstrument instrument(48000,0,env,writeRasterSettings(state));check(instrument.noteOn(1,440*std::exp2((p.sequence.rootNote-69)/12.),1),"Source factory root rejected");check(energy(audio(instrument,24000))>0,"Source factory SFX silent");}std::cout<<"PASS real source factory bank: "<<bank.size()<<" presets imported and rendered; resource not bundled\n";}
+    const auto native=cw::raster_fixture::externalSfx();if(std::filesystem::is_regular_file(native)){const auto bank=importRasterSfx(native);check(!bank.empty(),"Real source factory bank empty");for(const auto &p:bank){auto state=s;state.sequence=p.sequence;state.customTones=p.customTones;RasterInstrument instrument(48000,0,env,writeRasterSettings(state));check(instrument.noteOn(1,440*std::exp2((p.sequence.rootNote-69)/12.),1),"Source factory root rejected");check(energy(audio(instrument,24000))>0,"Source factory SFX silent");}std::cout<<"PASS real source factory bank: "<<bank.size()<<" presets imported and rendered; resource not bundled\n";}
     std::cout<<"PASS 79 native presets, sequence Hz/identity/tempo/lifecycle/pool, JSONL/compact import, format31 and roundtrip\n";return 0;
 }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}

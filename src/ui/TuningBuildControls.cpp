@@ -370,7 +370,25 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
     std::vector<std::string> choices{l("Load preset scale")};
     for(const auto &method:methods)choices.emplace_back(l(method.name.data()));
     bool needsBuild=false;
-    if(form.combo(l("Scale source"),draft.method,choices)){
+    const bool edt=guide_.markerLesson==MarkerLesson::Edt;
+    const bool teaching=forMarker && guide_.embedded && (edt || guide_.markerLesson==MarkerLesson::Meantone);
+    const auto expected=edt?"Equal temperament":"Historical temperament";
+    const auto sourcePicker=[&] {
+        if(!teaching)return form.combo(l("Scale source"),draft.method,choices);
+        bool changed=false;
+        if(form.beginCombo(l("Scale source"),choices[draft.method])) {
+            for(int i=0;i<int(choices.size());++i) {
+                auto choice=g.popupContent().takeTop(22);
+                choice.y=g.menuCursor();
+                if(form.option(choices[i],draft.method==i)){draft.method=i;changed=true;}
+                if(i>0 && methods[i-1].name==expected)
+                    guideMarkerCue(choice,edt?"Click Equal temperament.":"Click Historical temperament.",true);
+            }
+            form.endCombo();
+        }
+        return changed;
+    };
+    if(sourcePicker()){
         draft.useCurrent=false;
         draft.inputs.clear();
         draft.intervalProbe.clear();
@@ -380,6 +398,9 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
         draft.advanced=false;
     }
     const auto *method=draft.method>0?&methods[draft.method-1]:nullptr;
+    if(teaching && (!method || method->name!=expected))
+        guideMarkerCue(form.lastRect().cutLeft(form.labelWidth()),
+            edt?"Open Scale source and choose Equal temperament.":"Open Scale source and choose Historical temperament.");
     const bool just=method && method->name=="Custom JI generator";
     const bool regular=method && method->name=="Regular temperament";
     if(draft.method==0) {
@@ -447,6 +468,17 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
             }
             const gui::Gui::Scope scope(g,std::uint64_t(i));
             if(form.textField(l(name.data()),draft.inputs[i])) needsBuild=true;
+            if(teaching && method->name==expected) {
+                const auto field=form.lastRect().cutLeft(form.labelWidth());
+                const auto &value=draft.inputs[i];
+                if(name=="Divisions" && value!="12")guideMarkerCue(field,"Click Divisions. Press Ctrl+A, type 12 and press Enter.");
+                if(name=="Pure generator" && value!="3/2")guideMarkerCue(field,"Replace Pure generator with 3/2 and press Enter.");
+                if(name=="Comma" && value!="81/80")guideMarkerCue(field,"Replace Comma with 81/80 and press Enter.");
+                if(name=="Comma fraction per generator" && value!="-1/4")
+                    guideMarkerCue(field,"Set Comma fraction per generator to -1/4, including the minus sign.");
+                if(name=="Degree indices (blank for all)" && !value.empty())
+                    guideMarkerCue(field,"Clear Degree indices to include all twelve steps.");
+            }
         }
     };
     fields(false);
@@ -459,6 +491,8 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
         analyze=draft.advanced;
         g.requestRedraw();
     }
+    if(teaching && edt && !draft.advanced)
+        guideMarkerCue(form.lastRect().takeLeft(114),"Divisions is 12. Click the triangle next to Advanced to show Period / Equave.");
     if(draft.advanced) {
         if (!method && form.checkbox(l("Edit current scale"),draft.useCurrent)) {
             draft.fixedPeriod.clear();
@@ -482,6 +516,8 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
                 input=scalePeriod(draft.useCurrent?current.scale:presets[draft.preset].scale).token;
             if(form.textField(l(integerEquave?"Integer equave":"Period / Equave"),input,
                                integerEquave?"2":just?"2/1":"2/1, 11/9, 347.408 cents"))needsBuild=true;
+            if(teaching && edt && input!="3/1")
+                guideMarkerCue(form.lastRect().cutLeft(form.labelWidth()),"Click Period / Equave. Press Ctrl+A, type 3/1 and press Enter.");
             if (structureField && draft.inputs.back()!="periodic")
                 form.dim(l("The last pitch is playable. Pitches do not repeat."));
             else form.wrapped(l("The scale period also defines pitch class equivalence here. An octave is always 2/1 (1200 cents)."),
@@ -604,6 +640,8 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
         }
     }
     const bool use=g.button(useLabel,apply,gui::ButtonStyle::Normal,form.enabled() && valid);
+    if(teaching)guideMarkerCue(apply,edt?"Check 12 divisions and 3/1. Click Use scale before Apply.":
+        "Check 3/2, 81/80 and -1/4. Click Use scale before Apply.");
     const bool restore=g.button(resetLabel,reset,gui::ButtonStyle::Flat);
     form.separator();
     if(restore){

@@ -71,10 +71,11 @@ class FrameworkRowEngine final : public RowNotationEngine {
     std::optional<FrameworkNotation> alternate_;
     int alternateOffset_=0;
     int referenceEdo_,stride_;
+    bool limited_=false;
     double referenceRoot_;
 public:
     FrameworkRowEngine(const TuningScale &scale,int edo,double reference,bool flats,std::optional<int> tonic,
-                       std::string_view wart={},int referenceEdo=0,int stride=1)
+                       std::string_view wart={},int referenceEdo=0,int stride=1,std::optional<FifthRange> bases={})
         : primary_(scale,edo,reference,flats,tonic,wart),referenceEdo_(referenceEdo),stride_(stride),
           referenceRoot_(reference*std::exp2(scale.rootCents/1200.)) {
         if(edo) {
@@ -83,6 +84,11 @@ public:
             const auto root=primary_.edoSpelling(0,"C");
             alternate_.emplace(scale,edo,reference,!flats,12*(root.octave+1),wart);
             alternateOffset_=root.micro;
+            if(bases) {
+                primary_.setArrowBases(*bases);
+                alternate_->setArrowBases(*bases);
+                limited_=true;
+            }
         }
     }
     int sharpSteps() const override {return primary_.sharpSteps();}
@@ -96,6 +102,7 @@ public:
         const int step=row.index*stride_;
         addUnique(row.aliases,row.spelling.name);
         addUnique(row.aliases,alternate_->edoStepName(step+alternateOffset_));
+        if(limited_)return; // Do not reintroduce out-of-range bases via aliases.
         std::string oppositeArrow;
         for(char letter:std::string_view("CDEFGAB"))for(auto accidental:{"","#","b"}) {
             const auto base=std::string(1,letter)+accidental;
@@ -271,6 +278,9 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
     if(activeReferenceEdo_ && supportsRatioNotation(pitch.scale) &&
        (resolved_==PitchNotation::Color || (appearance.frameworkBackground && appearance.backgroundEnabled)))
         ratioBackend_=std::make_unique<FrameworkRowEngine>(pitch.scale,0,reference_,flats,tonic);
+    if(layout.arrowBases && resolved_==PitchNotation::Kud && staff==KeyboardStaff::FifthChain)
+        arrowBackend_=std::make_unique<FrameworkRowEngine>(pitch.scale,size_,reference_,flats,tonic,wart,
+                                                           activeReferenceEdo_,1,layout.arrowBases);
     // Diatonic and chromatic semitone sizes in EDO steps.
     // https://en.xen.wiki/w/Diatonic_range
     const int white=val?3*octaveEdo_-5*val->fifth():-1;
@@ -410,6 +420,19 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
                            !octavePeriod(pitch_.scale,names_);
     const bool natural=whitePeriod || r.spelling.natural;
     const bool arrowLayer=usesArrowLayer(r.spelling,octaveEdo_,flats_);
+    // Respelling must not change physical key faces or the tuning grid.
+    if(arrowBackend_) {
+        auto conventional=std::move(r.aliases);
+        r.aliases.clear();
+        arrowBackend_->spell(r,true);
+        // Dual labels keep the conventional enharmonic reading as a second
+        // reference. It must never displace the user's primary chain.
+        if(layout_.bothNames && r.aliases.size()==1 && conventional.size()>1)
+            for(const auto &alias:conventional)if(alias!=r.spelling.name) {
+                addUnique(r.aliases,alias);
+                break;
+            }
+    }
     auto ratioColor=r.spelling.rgb;
     if(ratioBackend_) {
         PitchRowDescriptor ratioPitch;
@@ -540,6 +563,16 @@ std::string KeyboardRows::label(double hz) {
     return r.name+suffix;
 }
 
+nlohmann::json keyboardOriginData(const KeyboardOrigin &origin) {
+    return {{"note",origin.note},{"octave",origin.octave},{"offsetCents",origin.offsetCents}};
+}
+KeyboardOrigin parseKeyboardOrigin(const nlohmann::json &j) {
+    const auto &note=j.at("note"),&octave=j.at("octave"),&offset=j.at("offsetCents");
+    if(!note.is_number_integer() || note<0 || note>11 || !octave.is_number_integer() || octave<0 || octave>10 ||
+       !offset.is_number() || offset<-100. || offset>100.)
+        throw std::invalid_argument("Invalid keyboard fallback tuning");
+    return {note.get<int>(),octave.get<int>(),offset.get<double>()};
+}
 nlohmann::json keyboardLayoutData(const KeyboardLayout &layout) {
     const auto validColor=[](const std::string &s){return s.empty() || appearanceColor(s).has_value();};
     if(!std::ranges::all_of(layout.layers,[&](const auto &l){return validColor(l.color);}) ||
@@ -552,6 +585,10 @@ nlohmann::json keyboardLayoutData(const KeyboardLayout &layout) {
     nlohmann::json data={{"tuning",layout.tuning},{"bothNames",layout.bothNames},{"pattern",int(layout.pattern)},
                          {"layers",std::move(layers)},{"keys",std::move(keys)}};
     if(layout.fifthChain)data["fifthChain"]=true;
+    if(layout.arrowBases) {
+        if(!layout.arrowBases->valid())throw std::invalid_argument("Invalid keyboard layout preset.");
+        data["arrowBases"]={{"origin",layout.arrowBases->origin},{"down",layout.arrowBases->down},{"up",layout.arrowBases->up}};
+    }
     return data;
 }
 KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &j) {
@@ -563,6 +600,13 @@ KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &j) {
     layout.pattern=KeyPattern(ordinal(j.at("pattern"),int(KeyPattern::WhiteDegrees)));
     layout.tuning=j.at("tuning").get<bool>();layout.bothNames=j.at("bothNames").get<bool>();
     layout.fifthChain=j.value("fifthChain",false);
+    if(j.contains("arrowBases")) {
+        const auto &range=j.at("arrowBases");
+        const auto &origin=range.at("origin");
+        check(origin.is_number_integer() && origin>=-FifthRange::maxSteps && origin<=FifthRange::maxSteps);
+        layout.arrowBases=FifthRange{origin.get<int>(),ordinal(range.at("down"),FifthRange::maxSteps),
+                                     ordinal(range.at("up"),FifthRange::maxSteps)};
+    }
     const auto &layers=j.at("layers"),&keys=j.at("keys");
     check(layers.is_array() && layers.size()==3 && keys.is_array() && !keys.empty() && keys.size()<=maxTuningDegrees);
     for(int i=0;i<3;++i)layout.layers[i]={fraction(layers[i].at("width"),.1f),fraction(layers[i].at("brightness"),0.f),color(layers[i].at("color"))};
@@ -574,13 +618,26 @@ KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &j) {
     }
     return layout;
 }
-void writeKeyboardLayout(const std::filesystem::path &path,const KeyboardLayout &layout) {
-    savePresetData({{"format","Centweave preset"},{"version",1},{"target","roll-keyboard"},
-                   {"project",keyboardLayoutData(layout)}},path);
+void writeKeyboardLayout(const std::filesystem::path &path,const KeyboardLayout &layout,const Pattern *source) {
+    auto data=keyboardLayoutData(layout);
+    if(source && source->keyboardOrigin && source->keyboardFallback){
+        data["keyboardEdo"]=source->keyboardFallback->edo;
+        data["keyboardOrigin"]=keyboardOriginData(*source->keyboardOrigin);
+    }
+    savePresetData({{"format","Centweave preset"},{"version",1},{"target","roll-keyboard"},{"project",data}},path);
 }
-KeyboardLayout readKeyboardLayout(const std::filesystem::path &path) {
+KeyboardLayout readKeyboardLayout(const std::filesystem::path &path,Pattern *target) {
     const auto preset=loadPresetData(path);
     if(preset.at("target")!="roll-keyboard")throw std::invalid_argument("Invalid keyboard layout preset.");
-    return parseKeyboardLayoutData(preset.at("project"));
+    const auto &data=preset.at("project");
+    auto layout=parseKeyboardLayoutData(data);
+    if(data.contains("keyboardOrigin") || data.contains("keyboardEdo")){
+        const auto &edo=data.at("keyboardEdo");
+        if(!edo.is_number_integer() || edo<1 || edo>maxTuningDegrees)
+            throw std::invalid_argument("Invalid keyboard layout preset.");
+        const auto origin=parseKeyboardOrigin(data.at("keyboardOrigin"));
+        if(target)target->setKeyboardFallback(edo.get<int>(),origin);
+    }
+    return layout;
 }
 } // namespace cw

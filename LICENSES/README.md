@@ -10,6 +10,7 @@ Centweave 自有应用代码：**Copyright (c) 2026 BingAlpha**，使用根目�
 | libarchive 3.8.11 | 读取 ZIP、RAR、7z 扩展包 | [发行许可](libarchive-COPYING.txt)、[源文件声明](libarchive-source-notices.txt) |
 | liblzma 5.8.5、zlib 1.3.2 | 扩展包解压 | [liblzma 0BSD](liblzma-0BSD.txt)、[zlib](zlib-LICENSE.txt) |
 | SDL3 3.4.18 | 窗口、输入、DPI | [zlib](SDL-zlib.txt) |
+| stb_vorbis 1.22（固定提交见锁文件） | 读取 SF3 内的 Vorbis 采样 | [MIT / Unlicense 全文](stb_vorbis-MIT-or-Unlicense.txt)，本项目选择 MIT |
 | stb_truetype 1.26（固定提交见锁文件） | 自有界面的字体栅格化 | [MIT / Unlicense 全文](stb_truetype-MIT-or-Unlicense.txt)，本项目选择 MIT |
 | miniaudio 0.11.25 | WASAPI 音频设备 | [MIT-0 / Public Domain 原文](miniaudio-MIT0-and-PublicDomain.txt)，本项目选择 MIT-0 |
 | FluidSynth 2.6.1 | SF2 合成，共享库 | [LGPL-2.1-or-later](FluidSynth-LGPL.txt) |
@@ -57,6 +58,6 @@ Windows 安装程序使用 NSIS 的 zlib 压缩安装引导，原始声明见 [N
 
 资源提取工具使用的项目内 py7zr 及其依赖声明另存于 [development](development)。这些 Python 工具不编入 DAW，也不需要安装在最终用户的机器上。Windows SDK、MSVC、CMake、Ninja 和 Python 是外部开发/系统组件；FFmpeg 由用户另外安装，不随 `bin` 分发。
 
-FluidSynth 的局部连续音高修改和 MIDI 状态扩展仍使用 LGPL-2.1-or-later，参见 `cmake/FluidSynthContinuousPitch.cmake`、`cmake/FluidSynthMidiState.cmake` 与 `src/instruments/sf2/FluidMidiState.c`。正式分发共享库时仍须满足对应源码、修改记录及可替换共享库等原许可要求；应用的 MIT 许可不免除这些义务。
+FluidSynth 的 SF3 加载器修改（`cmake/FluidSynthSf3.cmake`）、局部连续音高修改和 MIDI 状态扩展仍使用 LGPL-2.1-or-later，参见 `cmake/FluidSynthContinuousPitch.cmake`、`cmake/FluidSynthMidiState.cmake` 与 `src/instruments/sf2/FluidMidiState.c`。正式分发共享库时仍须满足对应源码、修改记录及可替换共享库等原许可要求；应用的 MIT 许可不免除这些义务。
 
 [manifest.json](manifest.json) 登记每份许可的原始来源、SHA-256 和依赖关联。`python tools/verify_resources.py` 检查许可证完整性、固定依赖覆盖和资源哈希。`bin/LICENSES` 随构建复制本目录。

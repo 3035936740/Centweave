@@ -17,19 +17,52 @@
 #include <thread>
 #include <unordered_map>
 namespace cw {
+namespace {
+bool sameReceiverPrefixes(const CompiledPluginSysEx &a,const CompiledPluginSysEx &b) {
+    if(!a.document || !b.document || a.bindings!=b.bindings ||
+       a.timeline.contexts.size()!=a.bindings.size() || b.timeline.contexts.size()!=b.bindings.size())return false;
+    for(std::size_t i=0;i<a.bindings.size();++i) {
+        const auto &x=a.timeline.contexts[i],&y=b.timeline.contexts[i];
+        const auto receiver=[](const auto &c){
+            return std::tie(c.clipId,c.channelId,c.cycle,c.start,c.end,c.sourceOffset,c.sourceEnd,c.prefixCount);
+        };
+        if(receiver(x)!=receiver(y) || x.prefixCount>x.source.size() || y.prefixCount>y.source.size())return false;
+        for(std::size_t j=0;j<x.prefixCount;++j) {
+            if(x.source[j]>=a.timeline.sources.size() || y.source[j]>=b.timeline.sources.size() ||
+               a.timeline.sources[x.source[j]]!=b.timeline.sources[y.source[j]])return false;
+        }
+    }
+    return true;
+}
+}
 std::optional<PluginProgramPlanPatch> preparePluginProgramPlanPatch(const RenderPlan &before,std::shared_ptr<const RenderPlan> after,std::size_t channel,
         const Channel *source,double rate,const std::filesystem::path &root){
     if(!after || channel>=32)return {};
     const auto &next=*after;
     if(bool(before.pluginSysEx)!=bool(next.pluginSysEx))return {};
-    if(before.pluginSysEx && (before.pluginSysEx->wireExport || next.pluginSysEx->wireExport ||
-       !before.pluginSysEx->sameCommands(*next.pluginSysEx)))return {};
+    if(before.pluginSysEx && (before.pluginSysEx->wireExport || next.pluginSysEx->wireExport))return {};
+    const bool commandsChanged=before.pluginSysEx && !before.pluginSysEx->sameCommands(*next.pluginSysEx);
+    if(commandsChanged && (!source || !sameReceiverPrefixes(*before.pluginSysEx,*next.pluginSysEx)))return {};
     if(before.tempo!=next.tempo || before.meters!=next.meters || before.length!=next.length ||
        before.loopStart!=next.loopStart || before.loopEnd!=next.loopEnd || before.sourceTransportBeatOffset!=next.sourceTransportBeatOffset ||
        before.sourceTransportFrameOffset!=next.sourceTransportFrameOffset ||
-       before.midiInitial!=next.midiInitial || before.pluginAutomation!=next.pluginAutomation ||
-       before.pluginAutomationFrames!=next.pluginAutomationFrames || before.pluginProgramHistories.size()!=next.pluginProgramHistories.size() ||
+       before.midiInitial!=next.midiInitial || before.pluginProgramHistories.size()!=next.pluginProgramHistories.size() ||
        before.pluginProgramReceivers.size()!=next.pluginProgramReceivers.size())return {};
+    // Keep the prepared bank, its held voices and manual Read/Touch guards.
+    // Curve values may change prospectively, but a new target on this bank
+    // would require validation and storage for every program receiver.
+    bool automationChanged=false;
+    const auto targetsChannel=[channel](const auto &lane){return !lane.isEffect() && lane.channel==channel;};
+    for(std::size_t i=0;i<std::max(before.pluginAutomation.size(),next.pluginAutomation.size());++i){
+        const bool oldTarget=i<before.pluginAutomation.size() && targetsChannel(before.pluginAutomation[i]);
+        const bool newTarget=i<next.pluginAutomation.size() && targetsChannel(next.pluginAutomation[i]);
+        if(oldTarget!=newTarget)return {};
+        if(!oldTarget)continue;
+        const auto &a=before.pluginAutomation[i],&b=next.pluginAutomation[i];
+        if(a.parameter!=b.parameter || a.latencyOffset!=b.latencyOffset ||
+           a.curve.points.empty()!=b.curve.points.empty())return {};
+        automationChanged|=a.curve!=b.curve;
+    }
     for(std::size_t i=0;i<before.pluginProgramReceivers.size();++i){
         const auto &a=before.pluginProgramReceivers[i],&b=next.pluginProgramReceivers[i];
         if(a.key!=b.key || a.channel!=b.channel || a.address!=b.address || a.history!=b.history || a.event!=b.event ||
@@ -45,7 +78,7 @@ std::optional<PluginProgramPlanPatch> preparePluginProgramPlanPatch(const Render
         if(!source)return {};
         changedHistory=true;
     }
-    if(changedHistory)for(std::size_t i=0;i<before.pluginProgramReceivers.size();++i){
+    if(changedHistory || commandsChanged)for(std::size_t i=0;i<before.pluginProgramReceivers.size();++i){
         const auto &receiver=before.pluginProgramReceivers[i];
         if(receiver.channel!=channel)continue;
         // A future CC can require a live, remapped Program receiver. Rebuild
@@ -78,12 +111,18 @@ std::optional<PluginProgramPlanPatch> preparePluginProgramPlanPatch(const Render
     for(;i<old->size() && i<replacement->size();++i){
         const auto &a=(*old)[i],&b=(*replacement)[i];
         if(a.frame!=b.frame || a.midi!=b.midi || a.sysEx!=b.sysEx || a.captureOrdered!=b.captureOrdered)break;
-        if(a.sysEx ? a.index!=b.index : a.midi?before.midiEvents[a.index]!=next.midiEvents[b.index]:before.events[a.index]!=next.events[b.index])break;
+        if(a.sysEx) {
+            // Indices can change when a packet is deleted. Compare the actual
+            // command in dispatch order and guard the earlier of both times.
+            const auto &x=before.pluginSysEx->timeline,&y=next.pluginSysEx->timeline;
+            const auto &u=x.events[a.index],&v=y.events[b.index];
+            if(u.context!=v.context || x.sources[u.source]!=y.sources[v.source])break;
+        } else if(a.midi?before.midiEvents[a.index]!=next.midiEvents[b.index]:before.events[a.index]!=next.events[b.index])break;
     }
     auto deadline=UINT64_MAX;
     if(i<old->size())deadline=(*old)[i].frame;
     if(i<replacement->size())deadline=std::min(deadline,(*replacement)[i].frame);
-    return PluginProgramPlanPatch{&before,std::move(after),std::move(replacement),deadline};
+    return PluginProgramPlanPatch{&before,std::move(after),std::move(replacement),deadline,automationChanged};
 }
 bool PreparedProgramPosition::supportsPlannedControls(const RenderPlan &next)const {
     const auto *receiver=dynamic_cast<const PreparedProgramInstrument *>(source_.get());
@@ -100,6 +139,7 @@ bool PreparedProgramPosition::canAdoptNotePlan(const PluginProgramPlanPatch &pat
 }
 void PreparedProgramPosition::adoptNotePlan(PluginProgramPlanPatch &patch)noexcept{
     eventPlan_.swap(patch.plan);dispatch_.swap(patch.dispatch);
+    if(patch.automationChanged)automationApplied_=false;
     cursor_=std::lower_bound(dispatch_->begin(),dispatch_->end(),frame_,[](const auto &d,std::uint64_t frame){return d.frame<frame;})-dispatch_->begin();
 }
 bool PreparedProgramPosition::copyOutputBus(std::size_t bus,float *out,int frames)const{
@@ -274,7 +314,8 @@ unsigned PreparedProgramPosition::drainSuspendedRestartReceiverAudio(float *out,
 bool PreparedProgramPosition::applyAutomationAt(std::uint64_t controlFrame,bool healthyOnly) {
     if(automationApplied_ && automationFrame_==controlFrame)return true;
     for(std::size_t i=0;i<automationLanes_.size();++i){
-        const auto &curve=*automationLanes_[i];
+        const auto index=automationLanes_[i]-plan_->pluginAutomation.data();
+        const auto &curve=eventPlan_->pluginAutomation[index];
         if(curve.curve.points.empty() ||
            !automationReads_[i].load(std::memory_order_relaxed) || manualReads_[i].held)continue;
         if(!program_->applyAutomationParameter(curve.parameter,
@@ -293,7 +334,7 @@ std::uint64_t PreparedProgramPosition::skipIdleReplay(std::uint64_t limit) {
         // No receiver processed this interval. Keep the last cached value
         // before the destination; automation that starts there is still pending.
         const auto end=frame_+skipped;
-        const auto &boundaries=plan_->pluginAutomationFrames;
+        const auto &boundaries=eventPlan_->pluginAutomationFrames;
         const auto next=std::lower_bound(boundaries.begin(),boundaries.end(),end);
         auto controlFrame=((end-1)/32)*32;
         if(next!=boundaries.begin())controlFrame=std::max(controlFrame,*std::prev(next));
@@ -408,9 +449,10 @@ bool PreparedProgramPosition::renderBlock(float *out,int frames,std::span<const 
         }
         if(automationEnabled_ && !draining_){
             count=std::min(count,unsigned(32-frame_%32));
-            const auto boundary=std::upper_bound(plan_->pluginAutomationFrames.begin(),plan_->pluginAutomationFrames.end(),frame_);
-            auto controlFrame=(frame_/32)*32;if(boundary!=plan_->pluginAutomationFrames.begin())controlFrame=std::max(controlFrame,*std::prev(boundary));
-            if(boundary!=plan_->pluginAutomationFrames.end())count=unsigned(std::min<std::uint64_t>(count,*boundary-frame_));
+            const auto &boundaries=eventPlan_->pluginAutomationFrames;
+            const auto boundary=std::upper_bound(boundaries.begin(),boundaries.end(),frame_);
+            auto controlFrame=(frame_/32)*32;if(boundary!=boundaries.begin())controlFrame=std::max(controlFrame,*std::prev(boundary));
+            if(boundary!=boundaries.end())count=unsigned(std::min<std::uint64_t>(count,*boundary-frame_));
             if(!applyAutomationAt(controlFrame,continueHealthyDuringRestart))return fail();
         }
         if(continueHealthyDuringRestart){

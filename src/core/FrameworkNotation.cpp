@@ -2,6 +2,7 @@
 #include "core/FrameworkNotation.h"
 #include "core/WartNotation.h"
 #include "core/TuningRatio.h"
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstdio>
@@ -50,9 +51,16 @@ void appendAccidentals(std::string &name, int value, std::string_view positive, 
     else for (int i = 0; i < count; ++i) name += symbol;
 }
 
-std::string spelledNote(int letter, int alteration, int micro, int octave) {
+std::string baseName(int letter,int alteration) {
     std::string name(1, letters[std::size_t(letter)]);
+    // Avoid constructing unbounded accidental strings for distant custom bases.
+    if(std::abs(alteration)>256)
+        return name+(alteration>0?"(♯×":"(♭×")+std::to_string(std::abs(alteration))+")";
     appendAccidentals(name, alteration, "♯", "♭", "x");
+    return name;
+}
+std::string spelledNote(int letter, int alteration, int micro, int octave) {
+    auto name=baseName(letter,alteration);
     appendAccidentals(name, micro, "^", "v");
     name += std::to_string(octave);
     return name;
@@ -159,7 +167,13 @@ int naturalStep(int letter, int edo, int fifth) {
     return naturalFifths[letter] * fifth - quotient(naturalFifths[letter] * 7, 12) * edo;
 }
 
-std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats) {
+EdoSpelling fifthBase(int coordinate) {
+    const int alteration=quotient(coordinate+1,7);
+    const int letter=wrap(coordinate*4,7);
+    return {letter,alteration};
+}
+
+std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats, std::optional<FifthRange> range={}) {
     const int alteration = flats ? -1 : 1;
     const int sharpSteps = 7 * fifth - 4 * edo;
     struct Anchor { int step, letter, alteration; };
@@ -175,6 +189,34 @@ std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats) {
         slot = {base.letter, base.alteration, arrows, -quotient(absoluteStep, edo)};
         --remaining;
     };
+    if(range) {
+        // Plain notes form a consecutive chain of fifths. An arrow is one
+        // EDO step, independent of the size and sign of the sharp.
+        // https://en.xen.wiki/w/Ups_and_downs_notation
+        std::vector<Anchor> bases;
+        // Moving by edo fifths gives the same degree. Keep only the
+        // representatives closest to the natural block, including ties.
+        const int first=std::max(range->first(),std::min(-1,range->last())-edo);
+        const int last=std::min(range->last(),std::max(5,range->first())+edo);
+        for(int k=first;k<=last;++k) {
+            const auto base=fifthBase(k);
+            bases.push_back({naturals[base.letter].step+base.alteration*sharpSteps,
+                             base.letter,base.alteration});
+        }
+        // Prefer fewer arrows, then simpler accidentals, then the user's
+        // sharp/flat preference. Keep the octave carry from the chosen base.
+        std::stable_sort(bases.begin(),bases.end(),[&](const Anchor &a,const Anchor &b) {
+            if(std::abs(a.alteration)!=std::abs(b.alteration))
+                return std::abs(a.alteration)<std::abs(b.alteration);
+            return alteration*a.alteration>alteration*b.alteration;
+        });
+        for(int distance=0;remaining && distance<=edo/2;++distance)
+            for(const auto &base:bases) {
+                insert(base,alteration*distance);
+                if(distance)insert(base,-alteration*distance);
+            }
+        return result;
+    }
     for (const auto &base : naturals) insert(base, 0);
     // Sharp-1 and flat-1 need no arrows. Use the fewest accidentals and
     // break ties by preference, including when a sharp lowers the pitch.
@@ -297,6 +339,15 @@ FrameworkNotation::FrameworkNotation(const TuningScale &scale, int edo, double r
                             degree->semitones-periods*periodSemitones_, std::move(prefix), rgb,std::move(degree->colors)});
     }
     std::stable_sort(degrees_.begin(), degrees_.end(), [](const auto &a, const auto &b) { return a.cents < b.cents; });
+}
+
+std::string fifthBaseName(int coordinate) {
+    const auto base=fifthBase(coordinate);
+    return baseName(base.letter,base.alteration);
+}
+void FrameworkNotation::setArrowBases(FifthRange range) {
+    if(!range.valid() || spellings_.empty())throw std::invalid_argument("Invalid fifth-chain range");
+    spellings_=edoSpellings(edo_,fifthSteps_,flats_,range);
 }
 
 EdoSpelling FrameworkNotation::edoSpelling(int step, std::string_view preferredNote) const {

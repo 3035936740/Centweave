@@ -42,13 +42,20 @@ void AppShell::audioInputControls(Form &form, std::string &error) {
     std::string name = inputId_.empty() ? L("System default") : L("Unavailable input");
     for (const auto &entry : inputDevices_)
         if (entry.id == inputId_) name = entry.name;
-    if (form.beginCombo(L("Input device"), name)) {
+    const bool deviceList=form.beginCombo(L("Input device"), name);
+    if (deviceList) {
         if (form.option(L("System default"), inputId_.empty())) inputId_.clear();
         for (const auto &entry : inputDevices_) {
             gui::Gui::Scope device(g(), entry.id);
             if (form.option(entry.name, inputId_ == entry.id)) inputId_ = entry.id;
         }
         form.endCombo();
+    }
+    if(guide_.open && guide_.wanted=="settings-panel" && guide_.lesson=="settings-audio" &&
+       guide_.settings==SettingsCue::Input && !guide_.observed && basicSettingsOpen_ && g().isWindowFront("basic-settings")){
+        guideMark("settings-panel",form.lastRect().cutLeft(form.labelWidth()));
+        if(guide_.layer)guide_.prompt="Open Input device to check which microphone would be used. Esc closes the list. This does not start recording.";
+        if(deviceList)guide_.settings=SettingsCue::ApplyAudio;
     }
     if (form.button(L("Refresh devices"))) {
         try {

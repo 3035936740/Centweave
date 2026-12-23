@@ -3,6 +3,8 @@
 #include "core/Paths.h"
 #include "platform/LocalFileOperation.h"
 #include "ui/AppShell.h"
+#include "ui/BeginnerGuide.h"
+#include "ui/ExampleProjects.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -18,11 +20,12 @@ using gui::Icon;
 using gui::Rect;
 FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     switch(kind) {
-    case FileDialogKind::SoundFontFile: return {false, false, {".sf2"}, {}};
+    case FileDialogKind::SoundFontFile: return {false, false, {".sf2", ".sf3"}, {}};
     case FileDialogKind::AudioClip: return {false, false, {".wav", ".flac", ".ogg", ".mp3", ".m4a", ".wv", ".aif", ".aiff"}, {}};
     case FileDialogKind::AudioFile: {
         auto spec = fileDialogSpec(FileDialogKind::AudioClip);
         spec.extensions.push_back(".sf2");
+        spec.extensions.push_back(".sf3");
         return spec;
     }
     case FileDialogKind::PluginFile: {
@@ -40,8 +43,6 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
         spec.extensions.insert(spec.extensions.end(),plugin.extensions.begin(),plugin.extensions.end());
         return spec;
     }
-    case FileDialogKind::RasterSfx: return {false,false,{".json",".jsonl"},{}};
-    case FileDialogKind::RasterToneBank: return {false,false,{".vstpreset",".xml",".bin",".json"},{}};
     case FileDialogKind::LanguagePack: return {false,false,{".json"},{}};
     case FileDialogKind::ThemePack: return {false,false,{".cwt",".zip"},{}};
     case FileDialogKind::WorkspaceExtension: return {false,false,{".zip",".rar",".7z"},{}};
@@ -75,7 +76,7 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::ExportM4a: return {true, false, {".m4a"}, ".m4a"};
     case FileDialogKind::ExportMidi2: return {true, false, {".midi2"}, ".midi2"};
     case FileDialogKind::ExportMidi: return {true, false, {".mid", ".midi"}, ".mid"};
-    case FileDialogKind::OpenScoreMidi: return {false, false, {".mid", ".midi"}, {}};
+    case FileDialogKind::OpenScoreMidi: return {false, false, {".mid", ".midi", ".midi2"}, {}};
     case FileDialogKind::OpenScoreBackdrop: return {false, false, {".png"}, {}};
     case FileDialogKind::ExportScoreVideo: return {true, false, {".mp4"}, ".mp4"};
     case FileDialogKind::SpectralWav: return {true, false, {".wav"}, ".wav"};
@@ -103,11 +104,9 @@ const char *dialogTitle(FileDialogKind kind) {
     switch(kind) {
     case FileDialogKind::AudioClip:
     case FileDialogKind::AudioFile: return "Choose audio file";
-    case FileDialogKind::SoundFontFile: return "Choose SF2 file";
+    case FileDialogKind::SoundFontFile: return "Choose SF2/SF3 file";
     case FileDialogKind::PluginFile: return "Choose plugin";
     case FileDialogKind::InstrumentFile: return "Replace instrument...";
-    case FileDialogKind::RasterSfx: return "Import RasterTone SFX";
-    case FileDialogKind::RasterToneBank: return "Import RasterTone tone bank";
     case FileDialogKind::LanguagePack: return "Import language pack...";
     case FileDialogKind::ThemePack: return "Import theme pack...";
     case FileDialogKind::WorkspaceExtension: return "Add extension package...";
@@ -154,10 +153,10 @@ Icon entryIcon(const std::filesystem::directory_entry &entry) {
     const auto ext = lower(pathToUtf8(entry.path().extension()));
     if(!pluginFileKind(entry.path()).empty())return Icon::Plugin;
     if(entry.is_directory())return Icon::Folder;
-    if(ext == ".sf2")return Icon::SoundFont;
+    if(ext == ".sf2" || ext == ".sf3")return Icon::SoundFont;
     if(ext == ".cwv")return Icon::Note;
     if(ext == ".scl" || ext == ".kbm" || ext == ".cws")return Icon::Tuning;
-    if(ext == ".mid" || ext == ".midi2")return Icon::Midi;
+    if(ext == ".mid" || ext == ".midi" || ext == ".midi2")return Icon::Midi;
     return ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".mp3" || ext == ".m4a" || ext == ".wv" || ext == ".aif" || ext == ".aiff" ? Icon::AudioFile : Icon::File;
 }
 } // namespace
@@ -175,8 +174,6 @@ static std::filesystem::path directoryHistory(const std::filesystem::path &user,
     case FileDialogKind::InstrumentFile: return user / "file-dialog-history" / "instrument-file";
     case FileDialogKind::LanguagePack: return user / "file-dialog-history" / "language-pack";
     case FileDialogKind::ThemePack: return user / "file-dialog-history" / "theme-pack";
-    case FileDialogKind::RasterToneBank: return user / "file-dialog-history" / "raster-tone-bank";
-    case FileDialogKind::RasterSfx: return user / "file-dialog-history" / "raster-sfx";
     case FileDialogKind::ScaleFile: return user / "file-dialog-history" / "scale-file";
     case FileDialogKind::KeyboardMappingFile: return user / "file-dialog-history" / "keyboard-mapping-file";
     case FileDialogKind::ScaleExport: return user / "file-dialog-history" / "scale-export";
@@ -330,12 +327,24 @@ void AppShell::refreshFileDialog() {
 void AppShell::fileDialogPanel() {
     if(!fileRequest_)return;
     g().deferInputToModal(fileOverwrite_ ? "overwrite-file" : "file-dialog");
+    const bool previewMidi=guide_.lesson=="score-source-midi" && fileRequest_->kind==FileDialogKind::OpenScoreMidi;
+    const bool practiceScale=guide_.markerLesson==MarkerLesson::Scala && fileRequest_->kind==FileDialogKind::ScaleFile;
+    const bool practice=guide_.open && !guide_.observed && (previewMidi || practiceScale ||
+        (guide_.lesson=="spectrum" && fileRequest_->kind==FileDialogKind::AudioFile) ||
+        ((guide_.lesson=="rack-file" || guide_.lesson=="import-wave") && fileRequest_->kind==FileDialogKind::AudioClip));
+    const auto practicePath=!practice?std::filesystem::path{}:previewMidi?base_/"example"/examples::practiceMidi:
+        practiceScale?base_/"example"/"Practice.scl":
+        base_/examples::practiceWave;
+    const auto practiceFolder=practicePath.parent_path();
     auto complete = [&](const std::filesystem::path &path) {
         const auto kind = fileRequest_->kind;
         const auto history = directoryHistory(user_, kind);
         auto done = std::move(fileRequest_->done);
         fileRequest_.reset();fileOverwrite_.reset();fileName_.clear();
-        try {rememberDirectory(history, kind, path);done(path);} catch(const std::exception &e) {status_ = e.what();}
+        try {
+            if(!practice || path!=practicePath)rememberDirectory(history,kind,path);
+            done(path);
+        }catch(const std::exception &e){status_=e.what();}
     };
     if(fileOverwrite_) {
         bool open = true, replace = false;
@@ -356,6 +365,14 @@ void AppShell::fileDialogPanel() {
         return;
     }
     const auto &spec = fileRequest_->spec;
+    const bool saveCopy=guide_.open && guide_.lesson=="save-copy" && fileRequest_->kind==FileDialogKind::ProjectSave;
+    const bool video=guide_.open && guide_.lesson=="score-export" && fileRequest_->kind==FileDialogKind::ExportScoreVideo;
+    const bool exporting=video || (guide_.open && guide_.lesson.starts_with("export-") &&
+                         (fileRequest_->kind==FileDialogKind::ExportWav || fileRequest_->kind==FileDialogKind::ExportMidi ||
+                          fileRequest_->kind==FileDialogKind::ExportMidi2));
+    const bool guideSave=saveCopy || exporting;
+    const bool rename=guideSave && (fileName_.empty() || (!fileError_.empty() && exporting) ||
+                      (saveCopy && fileName_==pathToUtf8(pathFromUtf8(projectPath_).filename())));
     bool open = true;
     std::optional<std::filesystem::path> chosen;
     auto navigate = [&](const std::filesystem::path &folder) {
@@ -368,7 +385,38 @@ void AppShell::fileDialogPanel() {
     };
     if(g().beginModal("file-dialog", L(dialogTitle(fileRequest_->kind)), std::min(680.f, g().width() - 40), std::min(480.f, g().height() - 40), &open)) {
         const auto &t = g().theme();
-        const Rect c = g().windowContent().shrink(10);
+        Rect c = g().windowContent().shrink(10);
+        const auto cue=[&](Rect box){
+            guide_.cue=box;
+            guidePopupArrow(g(),box);
+        };
+        if(guideSave){
+            guide_.embedded=true;
+            guide_.cue={};
+            const auto bar=c.takeTop(42);
+            g().panel(bar,t.panelInset,t.border);
+            g().textWrapped(bar.shrink(9,5),L(exporting && rename?
+                "Pick a folder and type an unused name, for example MyFirstSong. The file extension is added automatically.":rename?
+                "Choose a folder and type a new file name, such as Practice.cwv. This keeps the original intact.":
+                "Check the folder and file name. Click Save. If the name is taken, go back and use a different one."),t.accent,t.smallFont);
+            c=c.cutTop(48);
+        } else if(practice){
+            guide_.embedded=true;
+            guide_.cue={};
+            const bool here=fileDirectory_==practiceFolder;
+            const auto bar=c.takeTop(42);
+            const auto shortcut=bar.takeRight(133).shrink(2,7);
+            g().panel(bar,t.panelInset,t.border);
+            const auto help=!fileName_.empty()?(previewMidi?"Click Open to preview the MIDI. This does not import notes into the project.":
+                    "Click Open to import the selected file. Cancel leaves your project unchanged."):
+                previewMidi?(here?"Click False-Testament.mid in the list.":"Click Practice MIDI or choose a MIDI or MIDI 2.0 file."):
+                practiceScale?(here?"Click Practice.scl in the list.":"Click Practice scale for the included Scala file, or choose your own."):
+                here?"Click Guitar_Db_Minor_74BPM.wav in the list.":"Click Practice WAV for the bundled sample, or choose your own file.";
+            g().textWrapped(bar.cutLeft(9).cutRight(168).shrink(0,5),L(help),t.accent,t.smallFont);
+            if(g().button(L(practiceScale?"Practice scale":previewMidi?"Practice MIDI":"Practice WAV"),shortcut))navigate(practiceFolder);
+            if(!here && fileName_.empty())cue(shortcut);
+            c=c.cutTop(48);
+        }
         gui::Row top({c.x, c.y, c.w, 24}, 4);
         if(g().iconButton("up", Icon::Up, top.next(24), false, L("Parent folder")) && fileDirectory_.has_parent_path())
             navigate(fileDirectory_.parent_path());
@@ -440,6 +488,8 @@ void AppShell::fileDialogPanel() {
                 fileSelection_ = int(i);
                 if(!directory || spec.folder)fileName_ = name;
             }
+            if(practice && fileName_.empty() && entry.path()==practicePath)
+                cue(row.takeLeft(std::min(row.w,200.f)).intersect(visible));
             if(press.doubleClicked) {
                 if(directory)navigate(entry.path());
                 else chosen = entry.path();
@@ -450,7 +500,11 @@ void AppShell::fileDialogPanel() {
         if(fileEntries_.empty())g().label(list, L(spec.folder ? "No sub-folders" : "No matching files"), t.textDim, 0, gui::Align::Center);
         const float fy = list.bottom() + 8;
         g().label({c.x, fy, 70, 24}, L(spec.folder ? "Folder" : "File name"), t.textDim);
-        const bool enter = g().textField("name", {c.x + 74, fy, c.w - 74, 24}, fileName_, spec.folder ? L("Current folder") : "", true, true);
+        const Rect nameField{c.x + 74, fy, c.w - 74, 24};
+        const auto rejectedName=exporting && !fileError_.empty()?fileName_:std::string{};
+        const bool enter = g().textField("name", nameField, fileName_, spec.folder ? L("Current folder") : "", true, true);
+        if(!rejectedName.empty() && fileName_!=rejectedName)fileError_.clear();
+        if(rename && !fileOverwrite_)cue(nameField);
         if(!fileError_.empty())g().label({c.x, fy + 30, c.w - 200, 24}, fileError_, t.red, t.smallFont);
         else if(!spec.extensions.empty()) {
             std::string filter;
@@ -459,7 +513,9 @@ void AppShell::fileDialogPanel() {
         }
         gui::Row buttons({c.x, fy + 30, c.w, 24}, 6);
         if(g().button(L("Cancel"), buttons.fromRight(86)))open = false;
-        const bool ok = g().button(L(spec.save ? "Save" : spec.folder ? "Choose folder" : "Open"), buttons.fromRight(110), gui::ButtonStyle::Accent);
+        const auto confirm=buttons.fromRight(110);
+        const bool ok = g().button(L(spec.save ? "Save" : spec.folder ? "Choose folder" : "Open"), confirm, gui::ButtonStyle::Accent);
+        if((practice && !fileName_.empty()) || (guideSave && !rename && !fileOverwrite_))cue(confirm);
         if((ok || enter) && !chosen) {
             if(spec.folder) {
                 chosen = fileName_.empty() ? fileDirectory_ : fileDirectory_ / pathFromUtf8(fileName_);

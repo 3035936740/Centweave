@@ -29,15 +29,20 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
     const bool tune = referenceCurve &&
         referenceCurve->enabled && !referenceCurve->outsideArrangement && !referenceCurve->points.empty();
     const double baseHz = note.pitch.hz(reference);
+    const auto *curve=adaptiveCurve(note);
+    const bool fixedMember=note.glideCents==0 && note.pitchCurve.empty() && !curve;
     auto masterFrame=[&](const auto *e){return frame(originBeat+e->at.value()-note.start.value());};
     auto pitch=[&](std::int64_t at,double elapsed){
         const auto next=std::upper_bound(master.begin(),master.end(),at,[&](auto value,const auto *e){return value<masterFrame(e);});
         const auto cents=next==master.begin()?0:(*(next-1))->cents;
         const double tuning = tune ? automationValueAtBeat(*referenceCurve, tempo.beatAt((double(at) + .499999) / rate), reference) / reference : 1.;
+        // The reference sweep alone already supplies this note's exact Hz.
+        if(fixedMember && master.empty())return baseHz*tuning;
         return baseHz * tuning * std::exp2((cents+note.glideCents*std::min(1.,elapsed/note.glideBeats)+notePitchCurveAt(note,elapsed)+adaptiveOffset(note,elapsed))/1200);
     };
     CompiledPitchHistory history;history.origin=frame(originBeat);
-    auto add=[&](std::int64_t at,double elapsed){cancel.check();if(++work>1000000)throw std::runtime_error("Playback pitch history limit exceeded");history.points.push_back({at,pitch(at,std::max(0.,elapsed)),0});};
+    const auto budget=playbackPitchBudget(rate);
+    auto add=[&](std::int64_t at,double elapsed){cancel.check();if(++work>budget)throw std::runtime_error("Playback pitch history limit exceeded");history.points.push_back({at,pitch(at,std::max(0.,elapsed)),0});};
     add(history.origin,0);
     // Master steps contribute their sample-aligned value through pitch().
     // Add their timing points before the exact member knots so a sampled age
@@ -51,7 +56,6 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
         if(interpolate)for(auto at=history.origin+64;at<last;at+=64)add(at,tempo.beatAt(double(at)/rate)-originBeat);
         if(last>history.origin)add(last,last==changeEnd?changing:tempo.beatAt(double(last)/rate)-originBeat);
     }
-    const auto *curve=adaptiveCurve(note);
     if(curve) {
         // Sample just the moving portions. Instant transitions must not
         // turn a long sustain into a dense stream of pitch events.
@@ -65,9 +69,16 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
             if(at>=end)break;
         }
     }
+    // A fixed voice that starts at its origin already has its exact anchor.
+    // Keep the same work accounting without appending a final duplicate that
+    // would force the whole otherwise ordered A4 sweep through a merge sort.
+    const bool anchored=tune && fixedMember && master.empty() && start==history.origin;
     if (tune) {
         const auto sampleAt = [&](std::int64_t at) {
-            if (at > history.origin && at < end) add(at, tempo.beatAt(double(at) / rate) - originBeat);
+            // The unrounded note age is only used by glides and per-note
+            // curves. Always evaluate A4 at the original rounded sample.
+            if (at > history.origin && at < end)
+                add(at, fixedMember ? 0. : tempo.beatAt(double(at) / rate) - originBeat);
         };
         const auto &points = referenceCurve->points;
         const auto upper = std::upper_bound(points.begin(), points.end(), originBeat,
@@ -93,7 +104,8 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
             if (last == end - 1) sampleAt(last);
         }
     }
-    add(start,elapsed);
+    if(!anchored)add(start,elapsed);
+    else if(++work>budget)throw std::runtime_error("Playback pitch history limit exceeded");
     // A seek or automation sample can be a fraction of a frame earlier
     // than a step rounded to that same frame. Give exact knots precedence.
     // Merge in beat order so both curves use the final change in the frame.
@@ -109,17 +121,23 @@ CompiledPitchHistory compilePitchHistory(const Note &note,const TempoMap &tempo,
         if(!authored.empty() && authored.front().at==beat)authored=authored.subspan(1);
         if(!adjusted.empty() && adjusted.front().at==beat)adjusted=adjusted.subspan(1);
     }
-    std::uint64_t comparisons=0;std::stable_sort(history.points.begin(),history.points.end(),[&](const auto &a,const auto &b){if(!(++comparisons%4096))cancel.check();return a.frame<b.frame;});
+    if(!anchored || !std::ranges::is_sorted(history.points,{},&CompiledPitchHistory::Point::frame)){
+        std::uint64_t comparisons=0;
+        std::stable_sort(history.points.begin(),history.points.end(),[&](const auto &a,const auto &b){
+            if(!(++comparisons%4096))cancel.check();
+            return a.frame<b.frame;
+        });
+    }
     std::size_t kept=0;for(const auto &point:history.points){if(kept && history.points[kept-1].frame==point.frame)history.points[kept-1]=point;else history.points[kept++]=point;}history.points.resize(kept);
     for(std::size_t i=1;i<history.points.size();++i){auto &point=history.points[i];const auto &previous=history.points[i-1];point.integral=previous.integral+previous.hz*double(point.frame-previous.frame)/rate;}
     return history;
 }
-void appendNoteExpressions(std::vector<PlaybackEvent> &out,const std::vector<NoteExpressionPoint> &curve,unsigned type,double fallback,const PlaybackEvent &onset,std::uint64_t end,const TempoMap &tempo,double rate,double startBeat,double elapsed,const PlaybackCancellation &cancel,std::int64_t bias,bool allowNegative,double gain){
+void appendNoteExpressions(std::vector<PlaybackEvent> &out,const std::vector<NoteExpressionPoint> &curve,unsigned type,double fallback,const PlaybackEvent &onset,std::uint64_t end,const TempoMap &tempo,double rate,double startBeat,double elapsed,const PlaybackCancellation &cancel,std::int64_t bias,bool allowNegative,double gain,std::uint64_t eventLimit){
     if(curve.empty() && gain==1.)return;
     const auto start=onset.frame;
     auto signedFrame=[&](double beat){const auto value=tempo.secondsAt(beat)*rate;if(!std::isfinite(value) || std::abs(value)>double(INT64_MAX/2))throw std::runtime_error("Playback expression timeline exceeds supported limits");return std::int64_t(std::llround(value));};
     auto frame=[&](double beat){const auto raw=signedFrame(beat);if(raw< -bias || raw>INT64_MAX-bias)throw std::runtime_error("Playback expression frame outside replay origin");return std::uint64_t(raw+bias);};
-    auto emit=[&](std::uint64_t at,double age){cancel.check();if(out.size()>=1000000)throw std::runtime_error("Playback event limit exceeded");PlaybackEvent event{at,onset.id,onset.hz,onset.velocity,false,onset.channel};event.pluginProgramReceiver=onset.pluginProgramReceiver;if(event.pluginProgramReceiver)event.midi=onset.midi;event.expression=type;event.expressionValue=gain*noteExpressionCurveAt(curve,age,fallback);event.expressionFrame=!curve.empty() && age>=curve.back().at.value()?signedFrame(startBeat+curve.back().at.value()-elapsed)+bias:std::int64_t(at);out.push_back(event);};
+    auto emit=[&](std::uint64_t at,double age){cancel.check();if(out.size()>=eventLimit)throw std::runtime_error("Playback event limit exceeded");PlaybackEvent event{at,onset.id,onset.hz,onset.velocity,false,onset.channel};event.pluginProgramReceiver=onset.pluginProgramReceiver;if(event.pluginProgramReceiver)event.midi=onset.midi;event.expression=type;event.expressionValue=gain*noteExpressionCurveAt(curve,age,fallback);event.expressionFrame=!curve.empty() && age>=curve.back().at.value()?signedFrame(startBeat+curve.back().at.value()-elapsed)+bias:std::int64_t(at);out.push_back(event);};
     emit(start,elapsed);
     if(curve.empty())return;
     const auto remaining=curve.back().at.value()-elapsed;

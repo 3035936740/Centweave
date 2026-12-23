@@ -164,6 +164,7 @@ MusicBoxDesigner: Copyright (c) 2023 BioHazard, MIT, pinned commit 56531b9e8319b
 | Upright Piano KW small | SF2 archive 20190703 | CC0-1.0; package license retained in resources/soundfonts | factory piano |
 | FM Electric Piano | Standalone preset from MuseScore General 0.2 | MIT; sample credit to S. Christian Collins and original notices in resources/soundfonts | default piano |
 | Release Cut VCSL | VCSL M1 V2.1, Dance Piano | CC0-1.0; credits Yingchun Soul and Versilian Studios LLC. See `LICENSES/Release-Cut-VCSL-CC0.md`. | preset SoundFont |
+| [Stargate Sample Pack](https://github.com/stargatedaw/stargate-sample-pack/tree/dbfd6ec52d4ed53b60bdbea5fc6adf295127c027) | Microlag and Fugue State Audio (Kevin B.) | [CC0-1.0](LICENSES/Stargate-Sample-Pack-CC0.txt), [credits and original paths](resources/samples/README.md) | 19 unmodified WAV samples, including the sounds for Audio-Clips.cwv |
 
 Full dependency URLs/hashes: dependencies.lock.json. Resource source/hashes: resources/resource_manifest.json.
 
@@ -184,7 +185,7 @@ LGPL DLLs remain replaceable. Release packaging must provide corresponding libra
 
 SDL 3.4.18 Windows builds use altered, generated copies of src/video/windows/SDL_windowsevents.c and src/video/windows/SDL_windowswindow.c. Centweave adds the client drop position to the legacy WM_DROPFILES path. The OLE path rejects points outside the native client area, ends an active drag when it leaves that area, and releases the format enumerator and target device descriptors. The generated window source prefers CF_HDROP over plain text, preserves the OLE release modifiers during event dispatch, accepts copies only when the source offers that effect, and exposes the SDL drop target to the in-process regression test. Both generated files retain the original zlib notice and identify the modifications.
 
-The current UI uses CPU rasterization and default SDL window-surface presentation, without ImGui or OpenGL. Optional Direct3D 11 texture transport uses the pinned SDL renderer/shader sources under the same SDL zlib license; system Direct3D libraries are not bundled. Old ImGui notices remain for historical provenance and do not indicate a current build dependency. Windows SDK/MSVC build tools are not redistributed. No ASIO SDK, JUCE, Qt, commercial FL artwork, or Lovely Composer sound resources are included. Python extraction tooling is a development-only dependency, not part of the runtime package.
+The current UI uses CPU rasterization and default SDL window-surface presentation, without ImGui or OpenGL. Optional Direct3D 11 texture transport uses the pinned SDL renderer/shader sources under the same SDL zlib license; system Direct3D libraries are not bundled. Old ImGui notices remain for historical provenance and do not indicate a current build dependency. Windows SDK/MSVC build tools are not redistributed. No ASIO SDK, JUCE, Qt, commercial artwork, or proprietary factory sound banks are included. Python extraction tooling is a development-only dependency, not part of the runtime package.
 
 Calibration SF2: generated sine data under CC0-1.0, no external samples. Generator code belongs to Centweave under MIT. KISS FFT is used for background analysis. CLAP/VST3 interfaces are pinned in dependencies.lock.json and their full original notices are included. The CLAP test module is Centweave-owned test code, not a bundled third-party instrument.
 
@@ -196,12 +197,6 @@ The unmodified MuseScore General SF2 is distributed under MIT. FluidR3 by Frank 
 ## miniaudio WASAPI capture modification
 
 The Windows build generates a modified miniaudio header from the pinned upstream file. `cmake/MiniaudioCaptureContinuity.cmake` exposes WASAPI capture packet flags and forwards loss of a pinned duplex endpoint to the host's interruption callback. The generated header retains the upstream MIT-0 notice. The vendored header is kept intact.
-
-## User-owned RasterTone migration
-
-The human author explicitly requested integration of their own lovely-vst source. `reuse/lovely_dsp/adapted/SynthEngine.h/.cpp` retain and adapt that sound core; `PresetLibrary.h` contains only the relevant data structures. Source paths and SHA-256 are recorded in `reuse/lovely_dsp/upstream_manifest.json`. Removed JUCE containers/math helpers, supplied native output and continuous-note adapters, and retained original low-resolution synthesis character. Centweave changes are Copyright (c) 2026 BingAlpha under this project's chosen code license.
-
-The original research/redistribution wording is retained in `reuse/lovely_dsp/original_notices/README-license-excerpt.txt`. Human authorization covers their own code integration; it does not license third-party factory banks, graphics, skins, JUCE implementation, or Lovely Composer data. Those resources are excluded. The original plugin project remains unmodified. A locally installed RasterTone.vst3 is loaded only for an optional integration test and is not bundled.
 
 Standalone FLAC, OGG, MP3 and M4A export locates a user-installed FFmpeg executable through PATH.
 

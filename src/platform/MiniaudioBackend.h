@@ -70,6 +70,9 @@ class MiniaudioBackend {
     bool running() const;
     double callbackLoadPercent() const noexcept;
     bool stop(); // False if the handshake or device stop failed.
+    // Stop all callbacks now. Playback-only WASAPI can finish draining
+    // already rendered output in parallel. start(), stop() and destruction join it.
+    bool stopForTransport();
     double sampleRate() const;
     OutputAudioTap &outputTap() noexcept;
     unsigned period() const;

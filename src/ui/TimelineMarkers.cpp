@@ -5,6 +5,7 @@
 #include "core/TuningMonzo.h"
 #include "project/ProjectIO.h"
 #include "ui/AppShell.h"
+#include "ui/BeginnerGuide.h"
 #include "ui/RollMarkerTimeline.h"
 #include "ui/TuningControls.h"
 #include <algorithm>
@@ -122,8 +123,18 @@ std::pair<std::string, bool> AppShell::rulerMarkers(gui::Rect ruler, std::span<c
         }
     }
     const auto x = [&](double at) {return ruler.x + float(at - firstBeat) * beatWidth;};
+    const bool teaching=guide_.open && roll && guide_.wanted=="roll-ruler" &&
+        (guide_.markerLesson==MarkerLesson::Keys || guide_.markerLesson==MarkerLesson::Scala);
+    gui::Rect badge{};
     auto hit = drawTimelineMarkers(g(), ruler, markers, x, roll,
-                                   target ? std::string_view(markerDrag_->markerId) : std::string_view{}, target, L("Arrangement"));
+                                   target ? std::string_view(markerDrag_->markerId) : std::string_view{}, target, L("Arrangement"),
+                                   teaching?&badge:nullptr,guide_.markerLesson==MarkerLesson::Scala);
+    if(teaching && !guide_.menuCue) {
+        if(!badge.empty()) {
+            guide_.target=badge;
+            guide_.layer=&g().dl();
+        } else guide_.prompt="No local scale marker is visible. Right-click here and choose Scale and tuning to create one.";
+    }
     if(owned) {
         if(markerDrag_ && !g().down(0)) {
             auto marker = std::ranges::find(document_.markers, markerDrag_->markerId, &Marker::id);
@@ -153,6 +164,12 @@ std::pair<std::string, bool> AppShell::rulerMarkers(gui::Rect ruler, std::span<c
 
 void AppShell::rulerMarkerMenu(gui::Rect ruler, Beat at, bool patternScope, std::string_view hitMarkerId, bool open) {
     if(open) {
+        // A segment of a grouped flag can sit several beats away from its stem.
+        // Adding another marker there must use the same exact beat, not the label's x.
+        if(!hitMarkerId.empty()) {
+            const auto hit=std::ranges::find(document_.markers,hitMarkerId,&Marker::id);
+            if(hit!=document_.markers.end())at=hit->at;
+        }
         rulerMarkerMenuTarget_ = RulerMarkerTarget{at,
             patternScope ? document_.patterns[patternIndex_].id : std::string{},
             document_.channels.empty() ? std::string{} : document_.channels[channelIndex_].id, std::string(hitMarkerId)};
@@ -167,6 +184,7 @@ void AppShell::rulerMarkerMenu(gui::Rect ruler, Beat at, bool patternScope, std:
        (target.patternId.empty() || hit->channelId.empty() || hit->channelId == target.channelId)) {
         const auto channel = hit->channelId.empty() ? target.channelId : hit->channelId;
         const bool editable = hit->type == "section" || hit->type == "meter" || hit->type == "scale";
+        if(guide_.open && hit->type=="scale")guideMark("menu/Edit marker",{});
         if(g().menuItem(L("Edit marker"), {}, false, enabled && editable, gui::Icon::Pencil)) {
             markerDraft_ = MarkerDraft{*hit, channel, {}, true};
             if(hit->scaleGrid && hit->scaleId==tuningPreset)
@@ -179,6 +197,8 @@ void AppShell::rulerMarkerMenu(gui::Rect ruler, Beat at, bool patternScope, std:
         g().menuSeparator();
     }
     for(const auto *type : {"section", "meter", "scale"}) {
+        if(guide_.open && patternScope==(guide_.wanted=="roll-ruler"))
+            guideMark(std::string("menu/")+type,{});
         if(!g().menuItem(L(addMarkerTitle(type)), {}, false, enabled))continue;
         Marker marker;
         marker.type = type;
@@ -229,14 +249,21 @@ void AppShell::markerEditorPanel() {
     const float errorHeight = draft.error.empty() ? 0.f : 34.f;
     const bool reopeningAppearance=scaleMarker && draft.editing && !draft.appearanceGrid && hasScaleAppearance(marker.appearance);
     const float scaleHeight=reopeningAppearance?std::max(draft.scaleFormHeight, g().height()-104.f):draft.scaleFormHeight;
-    const float height = errorHeight + (scaleMarker ? scaleHeight + 88.f : scopeHeight + (section ? 124.f :
+    const bool sectionGuide=section && guide_.open && guide_.lesson=="list-section" && marker.patternId.empty();
+    const bool guided=sectionGuide || (scaleMarker && guide_.open && guide_.markerLesson!=MarkerLesson::None);
+    const float guideHeight=guided?78.f:0.f;
+    const float height = errorHeight + guideHeight + (scaleMarker ? scaleHeight + 88.f : scopeHeight + (section ? 124.f :
         148.f + (useCustomNumerator ? 27.f : 0.f) + (useCustomDenominator ? 27.f : 0.f)));
-    bool open = true, apply = false;
+    bool open = true, apply = false, guideApply=false;
     if(g().beginModal("timeline-marker", L(scaleMarker ? "Scale and tuning" : draft.editing ? "Edit marker" : addMarkerTitle(marker.type)),
                      scaleMarker ? 680.f : 450.f, height, &open)) {
         if(g().key(gui::Key::Escape))open = false;
         const auto content = g().windowContent().shrink(12);
-        auto body = content.cutBottom(42.f + errorHeight);
+        const auto tutorial=content.takeTop(guideHeight);
+        if(guided)guideMarkerHeader(tutorial,draft.scaleBuilder.open);
+        const auto lesson=guided?guide_.markerLesson:MarkerLesson::None;
+        const auto viewport = content.cutTop(guideHeight).cutBottom(42.f + errorHeight);
+        auto body = viewport;
         if(scaleMarker) {
             const auto origin = g().beginScroll("scale-form", body, draft.scaleFormHeight, draft.scaleFormScroll,
                                                 0, nullptr, false);
@@ -245,6 +272,23 @@ void AppShell::markerEditorPanel() {
         }
         Form form(g(), body, markerLabelWidth);
         form.pushDisabled(!open);
+        // Keep the hint on the actual choice as soon as its menu opens.
+        const auto markerCombo=[&](std::string_view label,int &value,const std::vector<std::string> &items,
+                                   std::optional<int> reset,MarkerLesson exercise,int goal,const char *message) {
+            if(lesson!=exercise || !form.enabled() || value==goal)
+                return form.combo(label,value,items,reset);
+            bool picked=false;
+            if(form.beginCombo(label,items.at(value))) {
+                for(int i=0;i<int(items.size());++i) {
+                    auto row=g().popupContent().takeTop(22);
+                    row.y=g().menuCursor();
+                    if(form.option(items[i],value==i)){value=i;picked=true;}
+                    if(i==goal)guideMarkerCue(row,message,true);
+                }
+                form.endCombo();
+            }
+            return picked;
+        };
         bool enter = false;
         if(section) {
             constexpr auto field = "marker-text";
@@ -255,7 +299,12 @@ void AppShell::markerEditorPanel() {
                 draft.focusText = false;
             }
             const bool enterPressed = g().keyDownAny(gui::Key::Enter) && !g().ctrl() && !g().alt();
-            const bool finished = g().textField(field, row.rest(), marker.label, {}, open, true);
+            const auto nameBox=row.rest();
+            const bool finished = g().textField(field, nameBox, marker.label, {}, open, true);
+            if(sectionGuide) {
+                guideApply=marker.label.find_first_not_of(" \t")!=std::string::npos;
+                if(!guideApply)guideMarkerCue(nameBox,"Click the text box and type a short name such as Intro. It will appear above the clips.");
+            }
             enter = enterPressed && finished;
         } else if (meter) {
             markerMeterFields(form, marker.numerator, marker.denominator, draft.customNumerator, draft.customDenominator);
@@ -282,6 +331,17 @@ void AppShell::markerEditorPanel() {
                 g().requestRedraw();
             };
             form.stretchNumericFields();
+            const auto &recipe=marker.scaleBuildSource;
+            const bool edt=lesson==MarkerLesson::Edt;
+            const bool exercise=edt || lesson==MarkerLesson::Meantone || lesson==MarkerLesson::Build;
+            if(exercise && !draft.scaleBuilder.open && recipe && marker.scaleGrid) {
+                const auto &v=recipe->inputs;
+                guideApply=edt ? recipe->method=="Equal temperament" && marker.scaleGrid->edo==12 &&
+                    scalePeriod(marker.scaleGrid->scale).token=="3/1" :
+                    lesson==MarkerLesson::Meantone && recipe->method=="Historical temperament" &&
+                    v.size()>=3 && v[0]=="3/2" && v[1]=="81/80" && v[2]=="-1/4";
+            }
+            const bool findBuilder=exercise && !draft.scaleBuilder.open && !guideApply;
             form.heading(L("Tuning system"));
             if(form.beginCombo(L("Preset scales"), preview, popupWidth)) {
                 if(form.option(currentLabel, !building && marker.scaleId == currentTuning)) {
@@ -302,17 +362,25 @@ void AppShell::markerEditorPanel() {
                 g().menuSeparator();
                 PatternPitchGrid preset = marker.scaleGrid.value_or(PatternPitchGrid{TuningScale{}, document_.edo});
                 preset.scale.rootCents = markerRootCents(marker);
+                gui::Rect buildChoice{};
+                // The notice normally floats above this list. The guided
+                // exercise has its own prompt and needs unobstructed choices.
+                if(guided)draft.presetNoticeShown=true;
                 if(tuningPresetOptions(form, preset.scale, language_, draft.presetNoticeShown,
-                                       draft.expandedHistoricalGroup, draft.scaleBuilder, marker.scaleId == tuningPreset)) {
+                                       draft.expandedHistoricalGroup, draft.scaleBuilder, marker.scaleId == tuningPreset,&buildChoice)) {
                     marker.scaleId = tuningPreset;
                     marker.scaleGrid = std::move(preset);
                     resetScaleView();
                 }
+                if(findBuilder && !buildChoice.empty())
+                    guideMarkerCue(buildChoice,"Click Build scale at the bottom of the list.",true);
                 form.endCombo();
             } else {
                 draft.presetNoticeShown = false;
                 draft.expandedScaleFamily = mode ? std::optional{mode->family} : std::nullopt;
             }
+            if(findBuilder)guideMarkerCue(form.lastRect().cutLeft(form.labelWidth()),
+                "Click Preset scales, then scroll down the list to Build scale.");
             if (const auto *selected = findMarkerScale(marker.scaleId)) {
                 const auto *temperament = findMarkerTemperament(marker.scaleTemperament);
                 const auto preview = L(temperament ? temperament->name.c_str() : "12-EDO");
@@ -390,10 +458,22 @@ void AppShell::markerEditorPanel() {
             const int oldRoot = marker.scaleRoot, oldOctave=marker.scaleRootOctave;
             const double oldOffset = marker.scaleRootOffsetCents;
             form.pushDisabled(!custom && bool(marker.scaleGrid->scale.keyboardMapping));
-            const bool rootChanged = form.combo(L("Starting note"), marker.scaleRoot, pitchClassChoices());
+            const bool teachOrigin = lesson==MarkerLesson::Origin && !draft.scaleBuilder.open && form.enabled();
+            const bool rootChanged = markerCombo(L("Starting note"),marker.scaleRoot,pitchClassChoices(),{},
+                                                 MarkerLesson::Origin,0,"Select C at the top of the list.");
+            const auto rootRow=form.lastRect();
             const bool octaveChanged = form.integer(L("Starting octave"),marker.scaleRootOctave,0,10,0);
+            const auto octaveRow=form.lastRect();
             const bool offsetChanged = form.number(L("Root offset (cents)"), marker.scaleRootOffsetCents,
                 -100, 100, .1, "%+.4f", "cent", 0);
+            if(teachOrigin) {
+                const auto row=marker.scaleRoot!=0 ? rootRow : marker.scaleRootOctave!=4 ? octaveRow : form.lastRect();
+                guideApply=marker.scaleRoot==0 && marker.scaleRootOctave==4 && std::abs(marker.scaleRootOffsetCents-50.)<.0001;
+                if(!guideApply)guideMarkerCue(row.cutLeft(form.labelWidth()),marker.scaleRoot!=0 ?
+                    "Click Starting note and choose C." : marker.scaleRootOctave!=4 ?
+                    "Double-click Starting octave, type 4 and press Enter." :
+                    "Double-click Root offset, type 50 and press Enter.");
+            }
             form.popDisabled();
             if(!custom && (rootChanged || octaveChanged || offsetChanged)) {
                 if(const auto *selected = findMarkerScale(marker.scaleId))
@@ -450,6 +530,7 @@ void AppShell::markerEditorPanel() {
                         const bool mapped = bool(scale.keyboardMapping);
                         if(!mapped)scale.rootCents=markerRootCents(draft.value);
                         draft.value.scaleId = scalaScale;
+                        if(guide_.open && guide_.markerLesson==MarkerLesson::Scala)guide_.armed=true;
                         draft.value.scaleTemperament.clear();
                         draft.value.scaleGrid = PatternPitchGrid{std::move(scale), document_.edo};
                         draft.value.scaleBuildSource.reset();
@@ -465,6 +546,8 @@ void AppShell::markerEditorPanel() {
                 const auto grid = custom ? customMarkerScaleGrid(customPreset(marker, draft.customName)) : *marker.scaleGrid;
                 return serializeScala(grid.scale, grid.edo);
             };
+            if(lesson==MarkerLesson::Scala && (!guide_.armed || marker.scaleId!=scalaScale))
+                guideMarkerCue(form.lastRect(),"Click Import tuning file. Choose Practice scale in the file window to try Practice.scl.");
             form.sameLine();
             form.pushDisabled(!custom && !marker.scaleGrid->scale.periodic());
             if(form.button(L("Copy Scala scale"))) {
@@ -546,9 +629,12 @@ void AppShell::markerEditorPanel() {
         }
         if(scaleMarker) {
             int keyboard=int(marker.keyboardMode);
-            const bool picked=form.combo(L("Microtonal keyboard"),keyboard,
-                                         {L("Automatic"),L("Off"),L("Custom"),L("All white keys (degrees)")},0);
+            const bool picked=markerCombo(L("Microtonal keyboard"),keyboard,
+                {L("Automatic"),L("Off"),L("Custom"),L("All white keys (degrees)")},0,
+                MarkerLesson::Keys,3,"Click All white keys (degrees) at the bottom of the list.");
             if(picked)marker.keyboardMode=MarkerKeyboardMode(keyboard);
+            if(lesson==MarkerLesson::Keys && keyboard!=3)
+                guideMarkerCue(form.lastRect().cutLeft(form.labelWidth()),"Open Microtonal keyboard and select All white keys (degrees).");
             if(marker.keyboardMode==MarkerKeyboardMode::Custom) {
                 if(!marker.keyboardLayout) {
                     marker.keyboardLayout=rollKeyboard_;
@@ -578,7 +664,26 @@ void AppShell::markerEditorPanel() {
             g().textWrapped(content.takeBottom(70).takeTop(28), draft.error, g().theme().red, g().theme().smallFont);
         gui::Row buttons(footer.takeBottom(24), 8);
         if(g().button(L("Cancel"), buttons.fromRight(86), gui::ButtonStyle::Normal, open))open = false;
-        apply = open && (g().button(L("Apply"), buttons.fromRight(96), gui::ButtonStyle::Accent) || enter);
+        const auto applyBox=buttons.fromRight(96);
+        apply = open && (g().button(L("Apply"), applyBox, gui::ButtonStyle::Accent) || enter);
+        if(guided) {
+            if(!guide_.markerPrompt)guideMarkerCue(applyBox,
+                guideApply && lesson==MarkerLesson::Edt?"12 EDT is ready. Keep the origin unchanged and click Apply.":
+                guideApply && lesson==MarkerLesson::Meantone?"The meantone scale is ready. Click Apply to place the marker.":
+                lesson==MarkerLesson::Scala && guide_.armed?"Check the imported rows. Edit pitch names or colors if you like. Click Apply to keep this marker.":
+                "Click Apply to save this marker on the ruler.");
+            const auto spot=guide_.cue;
+            const bool atFooter=spot==applyBox;
+            if(!atFooter && !guide_.popupCue && !g().down() && !g().popupOpen() &&
+               guide_.lastMarkerPrompt!=guide_.markerPrompt &&
+               (spot.y<viewport.y || spot.bottom()>viewport.bottom())) {
+                draft.scaleFormScroll=std::clamp(draft.scaleFormScroll+spot.cy()-viewport.cy(),0.f,
+                                                std::max(0.f,draft.scaleFormHeight-viewport.h));
+                g().requestRedraw();
+            } else if(!g().down())guide_.lastMarkerPrompt=guide_.markerPrompt;
+            if(!guide_.popupCue && (atFooter || viewport.contains(spot.cx(),spot.cy())))markerGuideArrow(g(),spot);
+            g().textWrapped(tutorial.cutTop(27).cutBottom(5),L(guide_.markerPrompt),g().theme().text,g().theme().smallFont);
+        }
     }
     g().endModal();
     if(apply) {
@@ -618,6 +723,9 @@ void AppShell::markerEditorPanel() {
                 document_ = std::move(next);
                 changed(before);
             }
+            if(guided)guide_.observed=guideApply || guide_.markerLesson==MarkerLesson::Across ||
+                (guide_.markerLesson==MarkerLesson::Keys && int(marker.keyboardMode)==3) ||
+                (guide_.markerLesson==MarkerLesson::Scala && guide_.armed && marker.scaleId==scalaScale);
             open = false;
         } catch(const std::exception &e) {
             draft.error = L(e.what());
@@ -625,6 +733,8 @@ void AppShell::markerEditorPanel() {
         }
     }
     if(!open) {
+        if(guided)guide_.lastMarkerPrompt=nullptr;
+        if(guided && guide_.markerLesson==MarkerLesson::Scala)guide_.armed=false;
         markerDraft_.reset();
         g().requestRedraw();
     }

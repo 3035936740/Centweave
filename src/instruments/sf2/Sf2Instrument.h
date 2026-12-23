@@ -21,6 +21,7 @@ class Sf2Instrument final : public IInstrument {
     friend struct Sf2ExpressionTestAccess;
     friend class Sf2VoiceHandoff;
     friend class Sf2PreparedRestore;
+    friend class Sf2PreparedChord;
     struct Slot {
         std::uint64_t id = 0, age = 0;
         int key = 0;
@@ -50,6 +51,10 @@ class Sf2Instrument final : public IInstrument {
     std::atomic<bool> controllerError_{false};
     double sampleRate_;
     Sf2ToneSettings tone_;
+    std::array<std::atomic<double>,sf2ToneControls.size()> requestedTone_{};
+    std::atomic<std::uint64_t> toneRevision_{0};
+    std::uint64_t appliedToneRevision_=0;
+    void consumeTone() noexcept;
     void applyTone(int channel, int baseline = -1) noexcept;
     int soundFontId_=0,defaultBank_=0,defaultProgram_=0;
     std::vector<std::pair<int,int>> presets_;
@@ -164,6 +169,7 @@ class Sf2Instrument final : public IInstrument {
     // this note's next dry stereo quantum. Ambiguous/reused IDs are rejected.
     // Does not enable realtime reconstruction or alter edit capabilities.
     bool previewNoteQuantum(std::uint64_t id,std::span<float,128> output,std::uint64_t instance=0) noexcept;
+    void requestTone(const Sf2ToneSettings &) noexcept;
     bool noteOn(std::uint64_t id, double hz, double velocity) override;
     bool noteOnWithMidi(std::uint64_t,double,double,MidiControlAddress) override;
     bool startMidiNoteWithProgram(std::uint64_t id,double hz,double velocity,const NotePlaybackHistory &,MidiControlAddress address,MidiProgramSelection selected) override {return startNote(id,hz,velocity,address,selected);}
@@ -187,6 +193,7 @@ class Sf2Instrument final : public IInstrument {
         MidiControlAddress address);
     void endMidiControls(MidiControlAddress) override;
     void clearMidiControls(bool playbackOnly=false) override;
+    const auto &defaultMidiState() const noexcept {return defaultMidiState_;}
     std::vector<std::uint8_t> midiControlState(MidiControlAddress) const override;
     bool restoreMidiControlState(MidiControlAddress,std::span<const std::uint8_t>) override;
     bool supportsMidiControlRetarget() const override {return true;}

@@ -8,20 +8,24 @@
 #include "plugins/PluginHost.h"
 #include "plugins/RemoteInstrument.h"
 #include "core/Paths.h"
+#include "project/BundledAssets.h"
 #include "core/InstrumentNames.h"
 #include "core/EffectAutomationTarget.h"
 #include "instruments/BuiltinFactory.h"
 #include "instruments/sf2/Sf2Instrument.h"
 #include <utility>
 #include "ui/AppShell.h"
+#include "ui/FactoryPlugins.h"
+#include "gui/MenuAppearance.h"
 #include <algorithm>
 #include <cwctype>
 #include <iterator>
 namespace cw {
 using gui::Rect;
 namespace {
-constexpr std::string_view factoryPluginPlatform=CW_FACTORY_PLUGIN_PLATFORM;
-const auto factoryPluginDirectory=std::filesystem::path("resources/preset-plugins")/factoryPluginPlatform;
+bool isBuiltinPitchSynth(const Channel &channel) {
+    return channel.kind=="raster" || channel.kind=="additive";
+}
 // The 1.1.0 VSTs acknowledge the headless OSC selector without switching
 // the oscillator. Its saved state does switch it. Limit this to the known
 // three-position selector and an idle, manual edit, never live automation.
@@ -240,27 +244,29 @@ void AppShell::pollPluginProgramSelection(){
         else{pendingProgramSelection_->job->cancel();pendingProgramSelection_->cancelling=true;}
     }}
 }
-void AppShell::factoryPluginMenu(bool enabled, std::optional<std::size_t> bus, std::string_view replacement) {
-    if(factoryPluginPlatform.empty())return;
-    struct Preset {
-        const char *name, *file;
-        bool effect;
-    };
-    static constexpr Preset presets[]{
-        {"Chiptune Synth", "ChiptuneSynth.clap", false},
-        {"PlainOldSynth", "PlainOldSynth.clap", false},
-        {"Oiko Wow", "Oiko Wow.clap", true},
-        {"Oiko Weft", "Oiko Weft.vst3", true}
-    };
-    std::vector<const Preset *> available;
-    for(const auto &preset:presets) {
-        if(preset.effect!=bus.has_value())continue;
+bool AppShell::factoryPluginMenu(bool enabled, std::optional<std::size_t> bus, std::string_view replacement) {
+    const bool canReplace=!bus && !replacement.empty();
+    std::vector<const FactoryPlugin *> available;
+    for(const auto &preset:factoryPlugins) {
+        if(factoryPluginPlatform.empty() || preset.effect!=bus.has_value())continue;
         std::error_code error;
         if(std::filesystem::exists(base_/factoryPluginDirectory/preset.file,error))
             available.push_back(&preset);
     }
-    if(available.empty() || (!bus && !g().beginMenu(L(replacement.empty()?"Preset plugins":"Replace with preset plugin"),enabled,235)))return;
+    if(available.empty() && !canReplace)return false;
+    const bool practice=guide_.open && guide_.lesson=="add" && !guide_.observed &&
+        !bus && replacement.empty() && enabled;
+    const auto cue=[&](const char *prompt) {
+        auto row=g().popupContent().takeTop(gui::menuItemHeight);
+        row.y=g().menuCursor();
+        guidePopupCue(row,prompt,true);
+    };
+    if(practice && !g().isPopupOpen(L("Preset plugins")))
+        cue("Point to Preset plugins. A second menu opens beside it.");
+    if(!bus && !g().beginMenu(L(replacement.empty()?"Preset plugins":"Replace with preset plugin"),enabled,235))return false;
+    const bool raster=canReplace && g().menuItem("RasterTone",{},false,enabled,gui::Icon::Synth);
     for(const auto *preset:available) {
+        if(practice && preset==available.front())cue("Click the highlighted instrument. Wait for its name to appear in the rack.");
         if(g().menuItem(preset->name,{},false,enabled,gui::Icon::Plugin)) {
             try {
                 queuePluginImport({base_/factoryPluginDirectory/preset->file,
@@ -271,6 +277,7 @@ void AppShell::factoryPluginMenu(bool enabled, std::optional<std::size_t> bus, s
     }
     if(bus)g().menuSeparator();
     else g().endMenu();
+    return raster;
 }
 
 void AppShell::lastTweakedEffectMenu(bool direct) {
@@ -329,9 +336,8 @@ void AppShell::cancelPluginImports() {
 }
 
 std::string AppShell::insertScannedPlugin(const PluginImport &request,std::string initialEffectState) {
-    const auto relative = request.path.lexically_relative(std::filesystem::absolute(base_).lexically_normal());
-    const bool factoryAsset=!factoryPluginPlatform.empty() && relative.parent_path()==factoryPluginDirectory;
-    const auto asset = pathToUtf8(factoryAsset ? relative : request.path);
+    auto asset = pathToUtf8(request.path);
+    makeBundledAssetRelative(asset,base_);
     const std::string kind(pluginFileKind(request.path));
     if(kind.empty())throw std::invalid_argument("Unsupported plugin file format");
     const auto name = pathToUtf8(request.path.stem());
@@ -469,7 +475,13 @@ void AppShell::pollPluginImports() {
                 effectState=std::move(*initial.inputOrigin);
             auto id = insertScannedPlugin(request,std::move(effectState));
             if (!id.empty()) {
-                pendingPluginEditorId_ = id;
+                const bool practice=guide_.open && guide_.lesson=="add" && !guide_.observed &&
+                    request.destination==PluginDestination::Instrument;
+                if(practice)guide_.observed=true;
+                // Keep the guided rack exercise visible. The native editor is
+                // still available from the new channel after insertion.
+                if(!practice || request.path.parent_path()!=base_/factoryPluginDirectory)
+                    pendingPluginEditorId_ = id;
                 initial.id = std::move(id);
                 if (device_ && !playing_ && (addedAudioPending_ || request.destination == PluginDestination::Replacement)) {
                     addedAudioPending_ = true;
@@ -783,6 +795,7 @@ bool AppShell::pitchTestReady(std::size_t index) {
         pendingProgramSelection_ || playbackCompileTicket_ || engine_.playbackUpdatePending() ||
         (pluginPitchSession_ && pluginPitchSession_->work.valid())) return false;
     const auto &channel=document_.channels[index];
+    if (isBuiltinPitchSynth(channel)) return true;
     if (channel.kind=="sf2") {
         // SF2 sources are prepared lazily. An edited envelope or preset can
         // already be committed even when the playback engine still has the old one.
@@ -790,7 +803,7 @@ bool AppShell::pitchTestReady(std::size_t index) {
         if (window==channelSettingsWindows_.end()) return false;
         const auto &settings=window->second;
         if (settings.sf2CatalogPath!=sf2Path(index) ||
-            settings.assetDraft!=pathToUtf8(settings.sf2CatalogPath)) return false;
+            settings.assetDraft!=storeLibraryPath(settings.sf2CatalogPath,base_)) return false;
         return std::ranges::any_of(settings.sf2Catalog,[&](const auto &p) {
             return p.bank==channel.bank && p.program==channel.preset;
         });
@@ -803,9 +816,18 @@ bool AppShell::pitchTestButton(Form &f, std::size_t index) {
     const bool ready=pitchTestReady(index);
     f.pushDisabled(!ready);
     const auto help=ready ? "Measure the current sound against 12 EDO, 24 EDO, 19 EDO, just intonation and the active scale." :
+        isBuiltinPitchSynth(document_.channels[index]) ? "Stop playback before testing." :
         document_.channels[index].kind=="sf2" ? "Select a valid SoundFont preset and stop playback before testing." :
         "Load the plugin and stop playback before testing.";
     const bool clicked=f.button(L("Pitch accuracy test"),gui::ButtonStyle::Normal,0,L(help));
+    if(guide_.open && guide_.wanted=="run-pitch" && !guide_.observed &&
+       document_.channels[index].id==guide_.laneId && g().isWindowFront(channelSettingsKey(guide_.laneId))){
+        guide_.avoid=g().windowContent();
+        if(ready){
+            guideMark("run-pitch",f.lastRect());
+            if(guide_.layer)guide_.prompt="Click Pitch accuracy test. Leave the instrument settings unchanged while the test runs.";
+        }else guide_.prompt=help;
+    }
     f.popDisabled();
     if (clicked) startPitchTest(index);
     return clicked;
@@ -843,6 +865,15 @@ void AppShell::startPitchTest(std::size_t index) {
         stop();
         const auto &channel=document_.channels.at(index);
         if (channel.id!=id || !pitchTestReady(index)) throw std::runtime_error("The test sound has changed. Try again.");
+        if (isBuiltinPitchSynth(channel)) {
+            session.work=std::async(std::launch::async,
+                [source=channel,base=base_,test=std::move(test),&progress=session.progress]() mutable {
+                    auto receiver=makeBuiltinInstrument(source,base,pitchTest::sampleRate,true);
+                    pitchTest::run(*receiver,test,progress);
+                    return std::move(test);
+                });
+            return;
+        }
         const auto path=sf2Path(index);
         if (channel.kind=="sf2") {
             const auto &catalog=channelSettingsWindows_.at(id).sf2Catalog;
@@ -993,6 +1024,13 @@ void AppShell::pluginPitchTestPanel() {
     const auto &theme=ui.theme();
     bool apply=false,reset=false,measureKeys=false,clearKeys=false;
     auto form=dialog("pitch-test",L("Pitch accuracy test"),session.open,668);
+    if(form && guide_.open && guide_.lesson=="rack-test" && !guide_.observed &&
+       session.soundFont && session.soundFont->id==guide_.laneId && g().isWindowFront("pitch-test")){
+        guide_.avoid=g().windowContent();
+        if(session.report)guide_.observed=true;
+        else guide_.prompt=session.error.empty()?"Wait for the pitch test to finish. You can close the test to cancel.":
+            "Close the test window, check the selected sound and try again.";
+    }
     if (form) {
         const auto header=form->row(31);
         ui.icon(header.takeLeft(26).shrink(3),gui::Icon::Tuning,theme.accent);
@@ -1001,7 +1039,7 @@ void AppShell::pluginPitchTestPanel() {
         if (session.soundFont) {
             const auto &source=*session.soundFont;
             const auto file=pathToUtf8(pathFromUtf8(source.asset).filename());
-            form->wrapped("SF2   "+session.preset+"   ·   "+file,theme.textBright);
+            form->wrapped("SoundFont   "+session.preset+"   ·   "+file,theme.textBright);
             const auto &offset=source.sf2Tone.values;
             const auto value=[&](std::size_t i) {
                 char text[32];
@@ -1020,7 +1058,7 @@ void AppShell::pluginPitchTestPanel() {
             const auto stage=cancelled ? "Stopping test..." : session.measuringKeys ?
                 "Measuring and verifying individual keys..." : session.rechecking ?
                 "Rechecking the current sound..." : done==session.total && session.pluginSnapshot ?
-                "Checking bend response..." : done ? "Measuring plugin output..." : "Preparing the current sound...";
+                "Checking bend response..." : done ? (session.pluginSnapshot ? "Measuring plugin output..." : "Measuring instrument output...") : "Preparing the current sound...";
             const auto row=form->row(22);
             ui.label(row.cutRight(100),L(stage),theme.text);
             ui.label(row.takeRight(96),std::to_string(done)+" / "+std::to_string(session.total),theme.accent,14,gui::Align::Right);

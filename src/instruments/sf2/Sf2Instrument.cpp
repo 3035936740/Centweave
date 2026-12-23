@@ -151,11 +151,47 @@ Sf2Instrument::Sf2Instrument(const std::filesystem::path &path, double sampleRat
     restoreGateEdits_.resize(128);restoreTailEdits_.resize(128);restoreTailBytes_.resize(128*retargetScratch_.size());
     } catch(...) {deleteSf2Synth(synth_);delete_fluid_settings(settings_);synth_=nullptr;settings_=nullptr;throw;}
 }
-void Sf2Instrument::applyTone(int channel,int baseline) noexcept {
+namespace {
     constexpr std::array generators{GEN_VOLENVATTACK,GEN_VOLENVDECAY,GEN_VOLENVSUSTAIN,GEN_VOLENVRELEASE,
         GEN_VIBLFODELAY,GEN_VIBLFOTOPITCH,GEN_VIBLFOFREQ,GEN_FILTERFC,GEN_FILTERQ,GEN_REVERBSEND,GEN_CHORUSSEND};
     constexpr std::array multiplier{1.,1.,-10.,1.,1.,1.,1.,1.,10.,10.,10.};
     static_assert(generators.size()==sf2ToneControls.size() && generators.size()==multiplier.size());
+}
+void Sf2Instrument::requestTone(const Sf2ToneSettings &tone) noexcept {
+    // One control-thread writer. The audio thread never waits for a gesture.
+    static_assert(std::atomic<double>::is_always_lock_free);
+    ++toneRevision_;
+    for(std::size_t i=0;i<requestedTone_.size();++i)requestedTone_[i]=tone.values[i];
+    ++toneRevision_;
+}
+void Sf2Instrument::consumeTone() noexcept {
+    const auto revision=toneRevision_.load();
+    if(revision==appliedToneRevision_ || (revision&1))return;
+    Sf2ToneSettings next;
+    for(std::size_t i=0;i<requestedTone_.size();++i)next.values[i]=requestedTone_[i].load();
+    if(toneRevision_.load()!=revision)return;
+    appliedToneRevision_=revision;
+    for(auto i:{Sf2ToneSettings::reverb,Sf2ToneSettings::chorus}) {
+        const bool enabled=next.values[i]>0;
+        if(enabled!=(tone_.values[i]>0)) {
+            if(i==Sf2ToneSettings::reverb)fluid_synth_reverb_on(synth_,-1,enabled);
+            else fluid_synth_chorus_on(synth_,-1,enabled);
+        }
+    }
+    // Read the unmodified controller offset even when restoring a knob to
+    // zero. Repeated live changes must not accumulate on held notes.
+    for(std::size_t i=0;i<generators.size();++i) {
+        if(tone_.values[i]==next.values[i])continue;
+        for(std::size_t ch=0;ch<slots_.size();++ch) {
+            const auto &slot=slots_[ch];
+            if(!slot.id || slot.generation!=controllers_[slot.state].generation)continue;
+            const float base=fluid_synth_get_gen(synth_,128+int(slot.state),generators[i]);
+            fluid_synth_set_gen(synth_,int(ch),generators[i],base+float(next.values[i]*multiplier[i]));
+        }
+    }
+    tone_=next;
+}
+void Sf2Instrument::applyTone(int channel,int baseline) noexcept {
     for(std::size_t i=0;i<generators.size();++i) {
         if(tone_.values[i]==0)continue;
         const auto gen=generators[i];
@@ -170,15 +206,19 @@ Sf2Instrument::~Sf2Instrument() {
         delete_fluid_settings(settings_);
 }
 void Sf2Instrument::refreshSlots() {
+    // Only released notes can be reclaimed. Avoid a full FluidSynth voice
+    // scan for each member of a chord when nothing has been released.
+    if(std::none_of(slots_.begin(),slots_.end(),[](const Slot &s){return s.id && s.releasing;}))return;
     std::array<fluid_voice_t *, 512> voices{};
     std::array<bool, 128> active{};
     fluid_synth_get_voicelist(synth_, voices.data(), int(voices.size()), -1);
-    for (auto *v : voices)
-        if (v && fluid_voice_is_playing(v)) {
-            auto c = fluid_voice_get_channel(v);
-            if (c >= 0 && c < 128)
-                active[size_t(c)] = true;
-        }
+    // get_voicelist(-1) returns only playing voices, densely packed,
+    // with a null terminator unless all 512 entries are in use.
+    for (auto *v : voices) {
+        if (!v) break;
+        const auto c=fluid_voice_get_channel(v);
+        if (c >= 0 && c < 128) active[size_t(c)] = true;
+    }
     for (size_t c = 0; c < 128; ++c)
         if (slots_[c].id && slots_[c].releasing && !active[c])
             slots_[c] = {};
@@ -395,10 +435,18 @@ std::pair<float,float> Sf2Instrument::pitchGenerators(fluid_synth_t *synth,const
     return {float(coarse+fluid_synth_get_gen(synth,shadow,GEN_COARSETUNE)),
             float(cents-coarse*100+fluid_synth_get_gen(synth,shadow,GEN_FINETUNE))};
 }
+static void setVoicePitch(fluid_synth_t *synth,int channel,std::pair<float,float> pitch,bool idle) {
+    // Writes scan the whole voice pool. On a silent channel the copied
+    // generators are already authoritative. Always update held voices:
+    // a copied controller baseline can differ from their actual pitch.
+    const auto [coarse,fine]=pitch;
+    if(!idle || fluid_synth_get_gen(synth,channel,GEN_COARSETUNE)!=coarse)
+        fluid_synth_set_gen(synth,channel,GEN_COARSETUNE,coarse);
+    if(!idle || fluid_synth_get_gen(synth,channel,GEN_FINETUNE)!=fine)
+        fluid_synth_set_gen(synth,channel,GEN_FINETUNE,fine);
+}
 void Sf2Instrument::applyPitch(std::size_t channel) {
-    const auto [coarse,fine]=pitchGenerators(synth_,slots_[channel],slots_[channel].hz);
-    fluid_synth_set_gen(synth_,int(channel),GEN_COARSETUNE,coarse);
-    fluid_synth_set_gen(synth_,int(channel),GEN_FINETUNE,fine);
+    setVoicePitch(synth_,int(channel),pitchGenerators(synth_,slots_[channel],slots_[channel].hz),false);
 }
 void Sf2Instrument::releaseIfUnheld(std::size_t channel) {
     auto &slot=slots_[channel];
@@ -412,6 +460,7 @@ bool Sf2Instrument::noteOnWithMidi(std::uint64_t id,double hz,double velocity,Mi
 }
 bool Sf2Instrument::startNote(std::uint64_t id,double hz,double velocity,MidiControlAddress address,
                              std::optional<MidiProgramSelection> selected,std::optional<int> onsetKey) {
+    consumeTone();
     if(selected && (selected->bank>16383 || selected->program>127 || !hasPreset(int(selected->bank),int(selected->program)))){controllerError_=true;return false;}
 
     if (id == 0 || !std::isfinite(velocity) || velocity <= 0 || velocity > 1 ||
@@ -434,7 +483,8 @@ bool Sf2Instrument::startNote(std::uint64_t id,double hz,double velocity,MidiCon
             channel = c;
             break;
         }
-    if (channel == 128) {
+    const bool idle=channel!=128;
+    if (!idle) {
         channel = 0;
         for (size_t c = 1; c < 128; ++c)
             if ((slots_[c].releasing && !slots_[channel].releasing) ||
@@ -449,14 +499,20 @@ bool Sf2Instrument::startNote(std::uint64_t id,double hz,double velocity,MidiCon
     if(fluid_synth_program_select(synth_,int(channel),soundFontId_,selected?int(selected->bank):source.bank,selected?int(selected->program):source.program)!=FLUID_OK || cw_fluid_copy_midi_state(synth_,int(channel),128+int(state))!=FLUID_OK){controllerError_=true;return false;}
     // Holds are managed by releaseIfUnheld; copied pedal bytes must not make
     // FluidSynth re-interpret Note Off using its mutually exclusive statuses.
-    fluid_synth_cc(synth_,int(channel),64,0);fluid_synth_cc(synth_,int(channel),66,0);
+    // A redundant pedal-up only scans the voice pool on an idle channel.
+    // Still clear nonzero controller bytes and always flush a stolen slot.
+    for(const int cc:{64,66}){
+        int value=0;
+        if(!idle || fluid_synth_get_cc(synth_,int(channel),cc,&value)!=FLUID_OK || value!=0)
+            fluid_synth_cc(synth_,int(channel),cc,0);
+    }
     applyTone(int(channel));
     slots_[channel]={id,++clock_,key,false,state,controllers_[state].generation,hz};
     slots_[channel].midi=address;
     slots_[channel].pressure=combineExpression(-1,source.masterPressure,false);slots_[channel].brightness=combineExpression(-1,source.masterBrightness,true);
     if((slots_[channel].pressure>=0 && fluid_synth_channel_pressure(synth_,int(channel),slots_[channel].pressure)!=FLUID_OK) ||
        (slots_[channel].brightness>=0 && fluid_synth_cc(synth_,int(channel),74,slots_[channel].brightness)!=FLUID_OK)){slots_[channel]={};controllerError_=true;return false;}
-    applyPitch(channel);
+    setVoicePitch(synth_,int(channel),pitchGenerators(synth_,slots_[channel],hz),idle);
     const int vel = sf2OnsetVelocity(velocity);
     slots_[channel].onsetVelocity=vel;
     slots_[channel].onsetBank=selected?int(selected->bank):source.bank;
@@ -470,7 +526,10 @@ bool Sf2Instrument::startNote(std::uint64_t id,double hz,double velocity,MidiCon
     }
     std::array<fluid_voice_t *,512> onsetVoices{};
     fluid_synth_get_voicelist(synth_,onsetVoices.data(),int(onsetVoices.size()),-1);
-    for(auto *v:onsetVoices)if(v && fluid_voice_is_playing(v) && fluid_voice_get_channel(v)==int(channel))++slots_[channel].onsetVoiceCount;
+    for(auto *v:onsetVoices){
+        if(!v)break;
+        if(fluid_voice_get_channel(v)==int(channel))++slots_[channel].onsetVoiceCount;
+    }
     return true;
 }
 PitchRetargetReadiness Sf2Instrument::midiPitchRetargetReadiness(std::uint64_t id,double hz) const {
@@ -586,12 +645,15 @@ void Sf2Instrument::beginRecordingLoopIteration() noexcept {
 }
 void Sf2Instrument::silence() {
     restoreFadeOffset_=64;
-    for (int c = 0; c < 128; ++c)
-        fluid_synth_all_sounds_off(synth_, c);
+    // Only the first 128 channels produce voices. The rest are silent
+    // controller shadows. One global all-sounds-off visits the same
+    // sounding voices once, instead of scanning all 512 slots 128 times.
+    fluid_synth_all_sounds_off(synth_,-1);
     cw_fluid_reset_transport_audio(synth_);
     slots_ = {};
 }
 void Sf2Instrument::render(float *output, int frames) {
+    consumeTone();
     if (frames > 0){
         fluid_synth_write_float(synth_, frames, output, 0, 2, output, 1, 2);
         const auto fade=std::min<unsigned>(unsigned(frames),64-restoreFadeOffset_);

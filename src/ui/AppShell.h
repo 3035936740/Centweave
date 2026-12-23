@@ -64,9 +64,9 @@ enum class HistoricalTuningGroup;
 // panels; panels draw with the software interface toolkit in src/gui.
 class AppShell {
     friend struct UiTests;
+    friend struct GuideWalkthrough;
+    friend int runBeginnerGuideTest(const std::filesystem::path &,const std::filesystem::path &,Language);
     bool headlessAudio_ = false;
-    std::string rasterSfxChannel_;
-    std::vector<std::pair<std::string,std::string>> rasterSfxChoices_;
     Language language_ = Language::English;
     std::string uiLanguageChoice_ = "auto", systemLocale_, activeLocale_ = "en";
     std::vector<LanguagePack> languagePacks_;
@@ -125,7 +125,8 @@ class AppShell {
     double pluginImportRate_ = 0;
     bool pluginImportIsolated_ = false;
     void queuePluginImport(PluginImport);
-    void factoryPluginMenu(bool enabled, std::optional<std::size_t> bus = {}, std::string_view replacement = {});
+    // Returns true for an in-place RasterTone replacement after rack drawing.
+    bool factoryPluginMenu(bool enabled, std::optional<std::size_t> bus = {}, std::string_view replacement = {});
     void cancelPluginImports();
     void pollPluginImports();
     std::string insertScannedPlugin(const PluginImport &,std::string initialEffectState={});
@@ -171,6 +172,64 @@ class AppShell {
     void showPanel(std::string_view key,bool &open);
     void togglePanel(std::string_view key,bool &open);
     void menuBar(gui::Rect r);
+    enum class RollCue {
+        None, PickPattern, Draw, Place, Pan, LinkOff, SlideOff, Select, Marquee,
+        More, Quantizer, Apply, NoChanges, CancelEmpty, Palette, Swatch,
+        Move, Resize, Erase, Inspect, VelocityLane, Velocity
+    };
+    enum class MarkerLesson { None, Origin, Across, Keys, Build, Edt, Meantone, Scala };
+    enum class SettingsCue { Output, Input, ApplyAudio, RefreshMidi, MidiDevice, ConnectMidi, Theme, Locations, Close };
+    struct GuideState {
+        bool open = false, helpOpen = false, observed = false, position = false;
+        int section = 0, step = 0, tip = -1, sample = 0;
+        float scroll = 0;
+        gui::DrawList *layer = nullptr;
+        gui::Rect target{}, launcher{}, cue{}, avoid{};
+        std::uint64_t practiceProject=0;
+        std::string_view wanted;
+        bool armed = false;
+        RollCue rollCue=RollCue::None;
+        unsigned suggestedColor=10;
+        bool unchanged=false;
+        MarkerLesson markerLesson=MarkerLesson::None;
+        KeyPattern previousKeys=KeyPattern::Natural;
+        SettingsCue settings=SettingsCue::Output;
+        bool embedded=false, popupCue=false, menuCue=false;
+        std::string_view beforeRecording;
+        const char *markerPrompt=nullptr, *lastMarkerPrompt=nullptr;
+        std::string_view lesson;
+        std::string laneId;
+        std::string drawingPattern,drawingChannel,editNote;
+        std::size_t notesAtStart=0,notesAdded=0;
+        bool comparedThree=false, gainMenu=false, curvePoint=false;
+        bool needsLinkExample=false;
+        bool linkGestureLesson() const {
+            return open && (wanted=="roll-port" || wanted=="roll-create-link" ||
+                            wanted=="roll-linked" || wanted=="roll-link-cents");
+        }
+        const char *prompt=nullptr;
+        bool noteExercise() const {
+            return open && (wanted=="roll-place" || wanted=="roll-group" || wanted=="roll-quantize" || wanted=="roll-color" ||
+                wanted=="roll-move" || wanted=="roll-erase" || wanted=="roll-properties" || wanted=="roll-lane");
+        }
+    } guide_;
+    void guideRollCue(RollCue, gui::Rect);
+    void guideMarkerHeader(gui::Rect area,bool building);
+    void guideMarkerCue(gui::Rect area,const char *instruction,bool popup=false);
+    void guidePrepare();
+    void guideCloseButton(gui::Rect window);
+    void guidePopupCue(gui::Rect area,const char *instruction,bool nested=false);
+    bool shortcutsOpen_=false;
+    std::string shortcutsSearch_;
+    int shortcutsSection_=0;
+    float shortcutsScroll_=0;
+    void shortcutHelpPanel();
+    void guideClearRange(gui::Rect ruler,float start,float end);
+    void guideMenu();
+    void guideTip();
+    void guidePanel();
+    void guideGo(int section, int step);
+    void guideMark(std::string_view target, gui::Rect area);
     std::future<ReleaseCheck> releaseCheckJob_;
     std::optional<ReleaseCheck> releaseCheckResult_;
     void toolbar(gui::Rect r);
@@ -188,6 +247,7 @@ class AppShell {
     std::optional<std::uint64_t> processResidentBytes_;
     std::optional<std::string> tempoTextEdit_;
     std::optional<std::chrono::steady_clock::time_point> liveBaseTempoDeadline_;
+    std::chrono::steady_clock::time_point lastParameterPreview_{};
     void statusBar(gui::Rect r);
     void shortcuts();
     void channelRack();
@@ -240,7 +300,11 @@ class AppShell {
         gui::Id layer = 0;
         gui::Rect drop{};
         std::string asset, assetDraft;
-        int additivePartial = 0, rasterTable = 0;
+        int additivePartial = 0, rasterTable = 0, rasterPage = 0;
+        int rasterLineTable = -1;
+        bool rasterLineMoved = false;
+        float rasterScroll = 0;
+        std::string rasterSearch;
         bool sf2ToneExpanded = false;
         int generalPage = 0, generalFamily = -1, generalPreviewKey = -1;
         float generalScroll = 0, generalLicenseScroll = 0;
@@ -284,6 +348,7 @@ class AppShell {
     void loadSf2Catalog(std::size_t, ChannelSettingsWindow &);
     void sf2PresetControls(Form &, Channel &, ChannelSettingsWindow &);
     void generalInstrumentMenu(bool enabled);
+    void rasterTonePanel(Form &, bool busy, std::size_t, ChannelSettingsWindow &);
     void generalInstrumentPanel(Form &, bool busy, std::size_t, ChannelSettingsWindow &);
     void generalPreview(Form &, bool busy, std::size_t, ChannelSettingsWindow &);
     void rackChannelBatchMenu(gui::Rect row, bool editable, std::vector<std::string> &cloneTracks);
@@ -578,6 +643,7 @@ class AppShell {
     std::string latencyError_;
     void importRecordedTake(const std::filesystem::path &,double fallbackBeat);
     std::unique_ptr<AudioInputBridge> headlessInput_;
+    std::unique_ptr<OutputAudioTap> headlessOutput_;
     bool inputPanelOpen_=false,inputSession_=false,inputRunning_=false,monitorEnabled_=false,recordingReturnInput_=false;
     int monitorRoute_=0;
     double monitorDb_=-12;
@@ -747,7 +813,7 @@ class AppShell {
     std::optional<RestartResumePoint> restartResumePoint_;
     std::unique_ptr<MiniaudioBackend> device_, auditionDevice_;
     std::filesystem::path base_, user_;
-    RecoveryWriter recoveryWriter_;
+    RecoveryWriter recoveryWriter_{base_};
     std::string projectPath_, sfPath_;
     std::unordered_set<std::string> noteSelection_;
     std::vector<Note> noteClipboard_;
@@ -821,7 +887,7 @@ class AppShell {
     };
     std::optional<RollVelocityRamp> rollVelocityRamp_;
     bool rollRightAudition_=false;
-    float selectX_ = 0, selectY_ = 0;
+    double rollSelectionBeat_ = 0, rollSelectionRow_ = 0;
     std::unordered_set<std::string> rollSelectionBase_;
     struct RollTimeRange {std::string patternId;double start=0,end=0;bool wholePattern=false;};
     std::optional<RollTimeRange> rollTimeRange_, rollPreview_;
@@ -857,6 +923,7 @@ class AppShell {
     double keyboardEditBeat_=0.;
     void keyboardConfigMenu();
     void keyboardConfigPanel();
+    bool keyboardOriginFields(Form &,KeyboardOrigin &);
     void storeKeyboardConfig();
     KeyboardRows &keyboardRowsFor(const PatternPitchGrid *base,const Marker *marker);
     std::vector<Marker> rollKeyboardMarkers(const Pattern &,std::string_view channel);
@@ -905,9 +972,11 @@ class AppShell {
     gui::Vec2 rollPanSpeed_{}, rollArrowSpeed_{};
     double rollDragScrollTime_ = 0;
     float lowMidi_ = 59.5f, highMidi_ = 76.5f, beatWidth_ = 100, firstBeat_ = 0;
+    std::string fitRollOnOpen_;
     float playlistBeatWidth_ = 36, playlistFirstBeat_ = 0, playlistRowHeight_ = 46;
     EditorViewportNavigation playlistNavigation_, rollNavigation_;
-    static constexpr float playlistMinBeatWidth = 4, playlistMaxBeatWidth = 360;
+    static constexpr float playlistMinBeatWidth = 1, playlistMaxBeatWidth = 1440;
+    static constexpr float rollMinBeatWidth = 1.5f, rollMaxBeatWidth = 3200;
     unsigned rollNoteColor_ = 0;
     enum class RollTool {Draw, Paint, Delete, Select, Slice, Mute};
     RollTool rollTool_ = RollTool::Draw;
@@ -923,7 +992,18 @@ class AppShell {
     bool rollPitchLinkMode_ = false;
     bool rollPitchLinkLabelArrows_ = false;
     enum class LinkView { Classic, Adaptive, Elbows };
-    LinkView linkView_ = LinkView::Adaptive;
+    LinkView linkView_ = LinkView::Elbows;
+    // The bundled fifths lesson opens with the illustrated arrows. Keep its
+    // presentation local so a visit never writes over the user's View settings.
+    struct FifthsPresentation {
+        bool previousSlide,previousLink;
+        std::optional<LinkSnapCache> previousSnap;
+        bool arrows=true;
+        LinkView view=LinkView::Classic;
+    };
+    std::optional<FifthsPresentation> fifthsPresentation_;
+    LinkView &currentLinkView(){return fifthsPresentation_?fifthsPresentation_->view:linkView_;}
+    bool &currentLabelArrows(){return fifthsPresentation_?fifthsPresentation_->arrows:rollPitchLinkLabelArrows_;}
     bool rollDegreeNumbers_ = false;
     LinkSnapCache linkSnap_=buildLinkSnap({});
     LinkSnapSettings linkDraft_;
@@ -1065,6 +1145,7 @@ class AppShell {
     void rememberStoppedPlayback(std::uint64_t frame,double rate,const Document &rendered);
     void saveProjectAs();
     void openProject();
+    void saveCurrentProject();
     void collectResources();
     void openExportSettings();
     void startExport(const std::filesystem::path &path);
@@ -1168,6 +1249,15 @@ class AppShell {
     std::shared_ptr<const Document> preparedDocument_;
     std::shared_ptr<const Document> queuedScoreBefore_,queuedScoreAfter_;
     PlaybackCompiler playbackCompiler_;
+    struct StoppedSongPreparation {
+        std::shared_ptr<const Document> document;
+        std::uint64_t ticket=0,generation=0;
+        bool playWhenReady=false;
+    };
+    std::optional<StoppedSongPreparation> stoppedSong_;
+    bool prepareStoppedSong(bool playWhenReady);
+    void pollStoppedSong();
+    bool cancelPendingSongStart();
     std::string playbackCompileError_;
     std::unique_ptr<PlaybackCompiler::Result> playbackReady_;
     bool queuedPluginRoutesOnly_=false;
@@ -1290,7 +1380,7 @@ class AppShell {
     void restoreRollPitch(RollPitchRange range,Pattern &,const Note &target,const PitchLink &link);
     std::string rollRevealPitch_;
     bool editRollPitchLinks(RollPitchRange range,Pattern &,std::string_view channel,gui::Rect grid,
-                            std::size_t noteLayer,
+                            std::size_t noteLayer,const std::unordered_set<std::string_view> &linkedNotes,
                             std::span<const std::size_t> visible,
                             const std::function<gui::Vec2(const Note &,bool tail)> &point,
                             const std::function<std::pair<Note,float>(gui::Vec2)> &draftAt,
@@ -1305,7 +1395,7 @@ class AppShell {
     void seekRollPlayback(double localBeat, double songBeat);
     void rollNavigationShortcuts(float gridWidth);
     void rollSelectionShortcuts(double pointerBeat, double cursorBeat);
-    void selectRollNotesByColor();
+    void selectRollByColor();
     bool rollEditorActive() const;
     bool &rollPitchSnap();
     static gui::Rgba noteColor(unsigned index, const gui::Theme &theme);
@@ -1626,11 +1716,15 @@ class AppShell {
     void deleteMixerInsert(std::size_t bus);
     void updateMixerTopologyUi(const Document &before, std::optional<std::size_t> deletedBus = std::nullopt);
     void refreshBrowser();
+    void refreshResourceLibrary();
+    void showResourceLibrary(bool practice=false);
     void openBrowserDirectory(const std::filesystem::path &);
     struct BrowserTag {
         std::string name;
         std::vector<std::filesystem::path> assets;
     };
+    void useBrowserPlugin(const std::filesystem::path &, std::optional<std::size_t> replace = {},
+                          std::optional<std::size_t> bus = {});
     void loadBrowserPreferences();
     void saveBrowserPreferences(int historyLimit,std::span<const AssetEntry> favorites,std::span<const BrowserTag> tags) const;
     void drawEditHistory(gui::Rect);
@@ -1665,6 +1759,16 @@ class AppShell {
     std::array<float,3> browserScroll_{};
     bool historyFollowLatest_=true;
     std::vector<AssetEntry> browserEntries_,browserFavorites_;
+    struct BrowserResourceGroup {
+        std::string folder, title;
+        std::vector<AssetEntry> entries;
+        std::vector<BrowserResourceGroup> children;
+        std::size_t count=0;
+        bool expanded=false;
+    };
+    std::vector<BrowserResourceGroup> browserResources_;
+    float browserResourceScroll_=0;
+    bool browserResourcesOpen_=true, browserLocalOpen_=true;
     std::vector<BrowserTag> browserTags_;
     std::optional<AssetEntry> browserContext_,browserRecycle_;
     struct BrowserTagDraft {
@@ -1709,6 +1813,10 @@ class AppShell {
     gui::Vec2 scorePreviewViewPan_{};
     bool scorePreviewViewDragging_ = false;
     std::optional<double> scorePreviewScrub_;
+    enum class ScoreRangeDrag { None, Start, End, Move };
+    ScoreRangeDrag scoreRangeDrag_=ScoreRangeDrag::None;
+    ScorePreviewRange scoreRangeAnchor_;
+    double scoreRangeGrab_=0.;
     ScorePreviewExportPlayback scorePreviewExportPlayback_;
     bool scorePreviewResumeAfterScrub_ = false;
     std::optional<bool> scorePreviewArrowResume_;
@@ -1797,12 +1905,15 @@ class AppShell {
         std::shared_ptr<const ImportedMidi> midi;
         std::string name, channelId, patternId;
         int track = 0, source = 0;
+        std::optional<int> playlistRow;
+        Beat playlistStart;
         std::string error;
         std::array<bool,16> channels;
         bool tempo, meters, merge = true;
     };
     std::optional<MidiImportDraft> midiImportDraft_;
     void beginMidiImport(const std::filesystem::path &, std::optional<std::size_t>, bool fromRoll = false);
+    void beginPlaylistMidiImport(const std::filesystem::path &,gui::Vec2,std::optional<bool> bypassSnap={});
     void midiImportPanel();
     void applyMidiImport(const MidiImportDraft &);
     gui::Rect rollInstrumentDropRect_, rollDropRect_{}, rollGridRect_{}, playlistDropRect_{};

@@ -13,6 +13,7 @@ struct FrameworkPitchLabel {
 };
 
 struct EdoSpelling { int letter = -1, alteration = 0, micro = 0, octave = 0; };
+std::string fifthBaseName(int coordinate);
 
 // Part V of Alt-Tuner Manual and Primer uses Ups and Downs for equal
 // divisions and Color Notation for ratios. A grid carries its own tonic.
@@ -38,6 +39,7 @@ public:
     FrameworkNotation(const TuningScale &scale, int edo, double reference, bool flats,
                       std::optional<int> tonicMidi = {}, std::string_view wart = {});
     FrameworkPitchLabel label(double hz) const;
+    void setArrowBases(FifthRange range);
     // Steps from the marker tonic. A preferred base such as C, Db or B# selects an enharmonic spelling.
     std::string edoStepName(int step, std::string_view preferredNote = {}) const;
     EdoSpelling edoSpelling(int step, std::string_view preferredNote = {}) const;

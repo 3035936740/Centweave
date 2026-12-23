@@ -286,6 +286,23 @@ struct PatternPitchGrid {
     bool allowMarkerSnap = false;
     bool operator==(const PatternPitchGrid &) const = default;
 };
+// Keep the written tonic separate from its sounding pitch. With a large
+// cents offset, rounding the frequency can change the letter or even octave.
+struct KeyboardOrigin {
+    int note=0,octave=4;
+    double offsetCents=0;
+    bool operator==(const KeyboardOrigin &) const = default;
+    bool valid() const {
+        return note>=0 && note<12 && octave>=0 && octave<=10 && offsetCents>=-100. && offsetCents<=100.;
+    }
+    int tonic() const {return 12*(octave+1)+note;}
+    PatternPitchGrid grid(int edo) const {
+        PatternPitchGrid result;
+        result.edo=edo;
+        result.scale.rootCents=100.*(tonic()-69)+offsetCents;
+        return result;
+    }
+};
 // An imported part may have measured pitches without evidence for a fixed tuning.
 struct MidiTuningEstimate {
     std::optional<PatternPitchGrid> grid;
@@ -425,6 +442,13 @@ struct Pattern {
     std::optional<std::uint32_t> clipColor; // RGB, empty inherits the arrangement track.
     std::optional<AudioClipSettings> audioClip;
     std::optional<PatternPitchGrid> keyboardFallback;
+    // Absent for old projects, including their implicit C0 degree numbering.
+    std::optional<KeyboardOrigin> keyboardOrigin;
+    void setKeyboardFallback(int edo,std::optional<KeyboardOrigin> origin) {
+        keyboardOrigin=origin;
+        if(edo==12 && !origin)keyboardFallback.reset();
+        else keyboardFallback=origin.value_or(KeyboardOrigin{}).grid(edo);
+    }
     StoredScaleAppearance appearance;
     std::optional<ScaleBuildSource> scaleBuildSource;
     bool operator==(const Pattern &) const = default;
@@ -612,7 +636,7 @@ struct Document {
     std::optional<std::uint32_t> tempoAutomationColor;
     std::optional<int> tempoAutomationRow;
     std::vector<ArrangementTrackEntry> arrangementTracks; // Sorted by row.
-    std::optional<int> arrangementSoloRow;
+    std::vector<int> arrangementSoloRows; // Sorted, unique row indices.
     std::vector<AudioComp> audioComps;
     std::vector<MixerStrip> mixer = std::vector<MixerStrip>(9);
     std::vector<SpectralMaskEdit> spectralMasks;
@@ -643,7 +667,7 @@ inline void eraseArrangementTrack(Document &document,int row) {
     if(track!=document.arrangementTracks.end() && track->row==row)document.arrangementTracks.erase(track);
 }
 inline bool arrangementRowAudible(const Document &document, int row) {
-    if(document.arrangementSoloRow)return *document.arrangementSoloRow == row;
+    if(!document.arrangementSoloRows.empty())return std::ranges::binary_search(document.arrangementSoloRows,row);
     return !arrangementTrack(document,row).muted;
 }
 inline bool usesDefaultPitchSnapTuning(const Document &document, const PatternPitchGrid *grid = nullptr) {

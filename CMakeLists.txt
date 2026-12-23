@@ -1,13 +1,13 @@
 cmake_minimum_required(VERSION 3.26)
 project(Centweave VERSION 1.0.0 LANGUAGES C CXX)
-set(CW_APP_VERSION "${PROJECT_VERSION}f")
+set(CW_APP_VERSION "${PROJECT_VERSION}g")
 include(cmake/DetectMsvcPrefix.cmake)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(DEPS "${CMAKE_SOURCE_DIR}/third_party/sources")
-foreach(dep sdl stb miniaudio fluidsynth sndfile json miniz gcem kissfft samplerate signalsmith-basics signalsmith-dsp signalsmith-stretch signalsmith-linear clap vst3/pluginterfaces ebur128 lua libarchive xz zlib minih264/minih264e.h minimp4/minimp4.h vo-aacenc/aacenc/src/aacenc.c)
+foreach(dep sdl stb stb-vorbis/stb_vorbis.c miniaudio fluidsynth sndfile json miniz gcem kissfft samplerate signalsmith-basics signalsmith-dsp signalsmith-stretch signalsmith-linear clap vst3/pluginterfaces ebur128 lua libarchive xz zlib minih264/minih264e.h minimp4/minimp4.h vo-aacenc/aacenc/src/aacenc.c)
  if(NOT EXISTS "${DEPS}/${dep}")
   message(FATAL_ERROR "Missing ${dep}: run python tools/bootstrap.py")
  endif()
@@ -80,6 +80,7 @@ if(APPLE)
 endif()
 include(cmake/FluidSynthContinuousPitch.cmake)
 include(cmake/FluidSynthMidiState.cmake)
+include(cmake/FluidSynthSf3.cmake)
 if(NOT MSVC AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
  # FluidSynth compiles its own sources as C90. The local extensions use C99.
  set_property(SOURCE
@@ -142,7 +143,7 @@ else()
  set(CW_PLATFORM_APP_SOURCES src/platform/linux/DesktopIntegration.cpp)
  set(CW_PLATFORM_APP_LIBS "")
 endif()
-add_library(centweave_core STATIC src/project/AudioMastering.cpp src/plugins/NativeSourceStaging.cpp src/instruments/BuiltinFactory.cpp src/analysis/SpectralMask.cpp src/analysis/Spectrum.cpp src/analysis/HarmonicAnalysis.cpp src/analysis/SpectralTracking.cpp src/analysis/SpectralResynthesis.cpp src/plugins/RemoteInstrument.cpp src/plugins/PluginRenderPipeline.cpp src/plugins/PluginHost.cpp src/plugins/ClapHost.cpp src/plugins/Vst3Host.cpp third_party/sources/vst3/pluginterfaces/base/funknown.cpp third_party/sources/vst3/pluginterfaces/base/coreiids.cpp src/mixer/BusEffects.cpp src/project/Export.cpp reuse/lovely_dsp/adapted/SynthEngine.cpp src/core/Tuning.cpp src/core/Model.cpp src/core/AssetLibrary.cpp src/core/Localization.cpp src/core/LanguagePack.cpp src/project/ProjectIO.cpp src/project/ProjectResources.cpp src/project/ResourceRelink.cpp src/engine/AudioEngine.cpp src/engine/PlaybackCompiler.cpp src/engine/LatencyProfile.cpp src/engine/LatencyCalibration.cpp src/engine/AudioInputBridge.cpp src/engine/AudioRecorder.cpp src/engine/RecordingRecovery.cpp src/platform/Process.cpp src/instruments/sf2/Sf2Instrument.cpp src/instruments/sampler/SampleAsset.cpp src/instruments/sampler/StreamedSample.cpp src/instruments/sampler/SamplerInstrument.cpp src/instruments/sampler/SincVoice.cpp ${CW_PLATFORM_CORE_SOURCES})
+add_library(centweave_core STATIC src/project/AudioMastering.cpp src/plugins/NativeSourceStaging.cpp src/instruments/BuiltinFactory.cpp src/analysis/SpectralMask.cpp src/analysis/Spectrum.cpp src/analysis/HarmonicAnalysis.cpp src/analysis/SpectralTracking.cpp src/analysis/SpectralResynthesis.cpp src/plugins/RemoteInstrument.cpp src/plugins/PluginRenderPipeline.cpp src/plugins/PluginHost.cpp src/plugins/ClapHost.cpp src/plugins/Vst3Host.cpp third_party/sources/vst3/pluginterfaces/base/funknown.cpp third_party/sources/vst3/pluginterfaces/base/coreiids.cpp src/mixer/BusEffects.cpp src/project/Export.cpp src/instruments/rastertone/SynthEngine.cpp src/core/Tuning.cpp src/core/Model.cpp src/core/AssetLibrary.cpp src/core/Localization.cpp src/core/LanguagePack.cpp src/project/ProjectIO.cpp src/project/ProjectResources.cpp src/project/ResourceRelink.cpp src/engine/AudioEngine.cpp src/engine/PlaybackEvents.cpp src/engine/PlaybackCompiler.cpp src/engine/LatencyProfile.cpp src/engine/LatencyCalibration.cpp src/engine/AudioInputBridge.cpp src/engine/AudioRecorder.cpp src/engine/RecordingRecovery.cpp src/platform/Process.cpp src/instruments/sf2/Sf2Instrument.cpp src/instruments/sampler/SampleAsset.cpp src/instruments/sampler/StreamedSample.cpp src/instruments/sampler/SamplerInstrument.cpp src/instruments/sampler/SincVoice.cpp ${CW_PLATFORM_CORE_SOURCES})
 target_include_directories(centweave_core PUBLIC src "${DEPS}/json/include")
 target_sources(centweave_core PRIVATE src/core/FrameworkNotation.cpp src/core/WartNotation.cpp src/core/KeyboardRows.cpp)
 target_sources(centweave_core PRIVATE src/core/ExternalTuning.cpp src/core/ScaleBuilder.cpp src/core/JustScaleGenerator.cpp src/core/WorkshopPresets.cpp)
@@ -151,7 +152,7 @@ target_sources(centweave_core PRIVATE src/core/PianoNoteTools.cpp src/core/Pitch
 target_sources(centweave_core PRIVATE src/plugins/Vst2Host.cpp)
 set_property(SOURCE src/plugins/Vst2Host.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/reuse/openmpt_vst2")
 target_sources(centweave_core PRIVATE src/analysis/ChordDictionary.cpp src/analysis/ChordNotation.cpp src/analysis/MicrotonalChords.cpp)
-target_sources(centweave_core PRIVATE src/project/MidiTuning.cpp)
+target_sources(centweave_core PRIVATE src/project/MidiTuning.cpp src/project/MidiClipReader.cpp)
 target_sources(centweave_core PRIVATE src/core/AdditiveSettings.cpp src/instruments/additive/AdditiveInstrument.cpp)
 
 target_sources(centweave_core PRIVATE src/plugins/PluginProgramPreset.cpp)
@@ -185,7 +186,7 @@ set_property(SOURCE src/project/TimeStretch.cpp APPEND PROPERTY INCLUDE_DIRECTOR
 if(MSVC)
  set_property(SOURCE src/project/TimeStretch.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
 endif()
-target_include_directories(centweave_core PUBLIC "${CMAKE_SOURCE_DIR}/reuse/lovely_dsp/adapted" "${CMAKE_SOURCE_DIR}/third_party/sources/clap/include" "${CMAKE_SOURCE_DIR}/third_party/sources/vst3")
+target_include_directories(centweave_core PUBLIC "${CMAKE_SOURCE_DIR}/third_party/sources/clap/include" "${CMAKE_SOURCE_DIR}/third_party/sources/vst3")
 target_include_directories(centweave_core PRIVATE "${DEPS}/signalsmith-basics/include" "${DEPS}/signalsmith-dsp/include")
 target_link_libraries(centweave_core PUBLIC libfluidsynth sndfile miniz centweave_kissfft SampleRate::samplerate centweave_ebur128 Threads::Threads ${CW_PLATFORM_CORE_LIBS})
 target_compile_features(centweave_core PUBLIC cxx_std_20)
@@ -205,10 +206,10 @@ if(WIN32)
  target_link_libraries(centweave_core PRIVATE centweave_gui)
 endif()
 
-set(CW_UI_SOURCES src/ui/AudioCompPanel.cpp src/ui/AppShell.cpp src/ui/Workspace.cpp src/ui/ChannelRack.cpp src/ui/PluginPanel.cpp src/ui/PianoRoll.cpp src/ui/ExtensionRoll.cpp src/ui/TuningPanel.cpp src/ui/QuantizePanel.cpp src/ui/PlaylistPanel.cpp src/ui/ArrangementColor.cpp src/ui/PlaylistSlice.cpp src/ui/MixerPanel.cpp src/ui/BuiltinEffectsPanel.cpp src/ui/AssetBrowser.cpp src/ui/AutomationPanel.cpp src/ui/TempoPanel.cpp src/ui/TimelineMarkers.cpp src/ui/AudioSettingsPanel.cpp src/ui/LatencyCalibrationPanel.cpp src/ui/InputMonitoringPanel.cpp src/ui/RecordingPanel.cpp src/ui/RecordingRecoveryPanel.cpp src/ui/ResourcePanel.cpp src/ui/ExportMasteringPanel.cpp src/ui/SpectrumPanel.cpp src/ui/SpectralRegionPanel.cpp src/ui/SpectralMaskPanel.cpp src/ui/ExpressionEditor.cpp src/ui/MidiPanel.cpp src/ui/MidiImportPanel.cpp src/ui/MidiRecordingPanel.cpp src/ui/MidiEventPanel.cpp src/ui/PluginAutomationRecording.cpp src/ui/PlaybackUpdates.cpp src/ui/TuningImport.cpp src/ui/FileDialog.cpp src/ui/Form.cpp)
-add_executable(Centweave src/app/Main.cpp src/app/UiTests.cpp src/app/PresentationProbe.cpp ${CW_UI_SOURCES} src/platform/MiniaudioBackend.cpp ${CW_PLATFORM_APP_SOURCES})
-target_sources(Centweave PRIVATE src/ui/PianoRollPitchLinks.cpp src/ui/AdaptiveRoll.cpp)
-target_sources(Centweave PRIVATE src/ui/PianoToolsPanel.cpp src/ui/RollKeyboard.cpp)
+set(CW_UI_SOURCES src/ui/AudioCompPanel.cpp src/ui/AppShell.cpp src/ui/Workspace.cpp src/ui/ChannelRack.cpp src/ui/RasterTonePanel.cpp src/ui/PluginPanel.cpp src/ui/PianoRoll.cpp src/ui/ExtensionRoll.cpp src/ui/TuningPanel.cpp src/ui/QuantizePanel.cpp src/ui/PlaylistPanel.cpp src/ui/ArrangementColor.cpp src/ui/PlaylistSlice.cpp src/ui/MixerPanel.cpp src/ui/BuiltinEffectsPanel.cpp src/ui/AssetBrowser.cpp src/ui/AutomationPanel.cpp src/ui/TempoPanel.cpp src/ui/TimelineMarkers.cpp src/ui/AudioSettingsPanel.cpp src/ui/LatencyCalibrationPanel.cpp src/ui/InputMonitoringPanel.cpp src/ui/RecordingPanel.cpp src/ui/RecordingRecoveryPanel.cpp src/ui/ResourcePanel.cpp src/ui/ExportMasteringPanel.cpp src/ui/SpectrumPanel.cpp src/ui/SpectralRegionPanel.cpp src/ui/SpectralMaskPanel.cpp src/ui/ExpressionEditor.cpp src/ui/MidiPanel.cpp src/ui/MidiImportPanel.cpp src/ui/MidiRecordingPanel.cpp src/ui/MidiEventPanel.cpp src/ui/PluginAutomationRecording.cpp src/ui/PlaybackUpdates.cpp src/ui/TuningImport.cpp src/ui/FileDialog.cpp src/ui/Form.cpp)
+add_executable(Centweave src/app/Main.cpp src/app/UiTests.cpp src/app/GuideUiTests.cpp src/app/PresentationProbe.cpp ${CW_UI_SOURCES} src/platform/MiniaudioBackend.cpp ${CW_PLATFORM_APP_SOURCES})
+target_sources(Centweave PRIVATE src/ui/PianoRollPitchLinks.cpp src/ui/AdaptiveRoll.cpp src/ui/BeginnerGuide.cpp src/ui/ShortcutHelp.cpp)
+target_sources(Centweave PRIVATE src/ui/PianoToolsPanel.cpp src/ui/RollKeyboard.cpp src/app/GuideWalkthrough.cpp)
 target_sources(Centweave PRIVATE src/ui/TuningBuildControls.cpp)
 target_compile_definitions(Centweave PRIVATE "CW_APP_VERSION=\"${CW_APP_VERSION}\"")
 target_sources(Centweave PRIVATE src/platform/ReleaseCheck.cpp)
@@ -270,7 +271,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND cw_plugin_processor MATCHES "^(amd64|x86_64|x
   set(CW_FACTORY_PLUGIN_PLATFORM "linux-x64")
  endif()
 endif()
-set_property(SOURCE src/ui/PluginPanel.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+set_property(SOURCE src/ui/PluginPanel.cpp src/ui/AssetBrowser.cpp APPEND PROPERTY COMPILE_DEFINITIONS
  "CW_FACTORY_PLUGIN_PLATFORM=\"${CW_FACTORY_PLUGIN_PLATFORM}\"")
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -307,7 +308,23 @@ set(CW_RUNTIME_GUIDES
 if(APPLE)
  list(APPEND CW_RUNTIME_LIBRARIES $<TARGET_SONAME_FILE:libfluidsynth> $<TARGET_SONAME_FILE:sndfile>)
 endif()
+set(CW_EXAMPLE_PROJECTS
+ "${CMAKE_SOURCE_DIR}/example/Practice.scl"
+ "${CMAKE_SOURCE_DIR}/example/False-Testament.mid"
+ "${CMAKE_SOURCE_DIR}/example/example.cwv"
+ "${CMAKE_SOURCE_DIR}/example/False-Testament.cwv"
+ "${CMAKE_SOURCE_DIR}/example/Overclocked-Reason.cwv"
+ "${CMAKE_SOURCE_DIR}/example/Bach-BWV846-JI.cwv"
+ "${CMAKE_SOURCE_DIR}/example/Liszt-S140-4b-JI.cwv"
+ "${CMAKE_SOURCE_DIR}/example/Flight-of-the-Bumblebee-22EDO-zhenlige.cwv"
+ "${CMAKE_SOURCE_DIR}/example/Audio-Clips.cwv"
+ "${CMAKE_SOURCE_DIR}/example/Pitch-Links.cwv")
+if(EXISTS "${CMAKE_SOURCE_DIR}/example/False-Testament-Clear.cwv")
+ list(APPEND CW_EXAMPLE_PROJECTS "${CMAKE_SOURCE_DIR}/example/False-Testament-Clear.cwv")
+endif()
 add_custom_target(centweave_runtime
+ COMMAND ${CMAKE_COMMAND} -E make_directory "${CENTWEAVE_RUNTIME_DIR}/example"
+ COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CW_EXAMPLE_PROJECTS} "${CENTWEAVE_RUNTIME_DIR}/example"
  COMMAND ${CMAKE_COMMAND} -E make_directory "${CENTWEAVE_RUNTIME_DIR}"
  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CW_RUNTIME_LIBRARIES} "${CENTWEAVE_RUNTIME_DIR}"
  COMMAND ${CMAKE_COMMAND} "-DCW_RESOURCE_SOURCE=${CMAKE_SOURCE_DIR}/resources"
@@ -371,6 +388,7 @@ endif()
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources" DESTINATION . COMPONENT CentweaveRuntime
  PATTERN "preset-plugins" EXCLUDE)
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/LICENSES" DESTINATION . COMPONENT CentweaveRuntime)
+install(FILES ${CW_EXAMPLE_PROJECTS} DESTINATION example COMPONENT CentweaveRuntime)
 install(CODE "
  include(\"${CMAKE_SOURCE_DIR}/cmake/StageRuntimeResources.cmake\")
  cw_remove_foreign_factory_plugins(\"${CW_FACTORY_PLUGIN_SOURCE}\"
@@ -466,7 +484,24 @@ add_executable(centweave_raster_tuning_tests tests/RasterTuningTests.cpp)
 target_link_libraries(centweave_raster_tuning_tests PRIVATE centweave_core)
 add_test(NAME raster_native_tuning COMMAND centweave_raster_tuning_tests "${CMAKE_BINARY_DIR}/test-output/raster-tuning")
 set_tests_properties(raster_native_tuning PROPERTIES LABELS centweave TIMEOUT 90)
-foreach(cw_raster_language IN ITEMS en zh)
+add_test(NAME gui_rack_switch COMMAND Centweave --ui-test rack-switch "${CMAKE_BINARY_DIR}/test-output/ui/rack-switch")
+add_test(NAME gui_marker_stack COMMAND Centweave --ui-test marker-stack "${CMAKE_BINARY_DIR}/test-output/ui/marker-stack" --language zh)
+set_tests_properties(gui_marker_stack PROPERTIES LABELS centweave TIMEOUT 45)
+add_test(NAME gui_playback_editing COMMAND Centweave --ui-test playback-editing "${CMAKE_BINARY_DIR}/test-output/ui/playback-editing" --language zh)
+set_tests_properties(gui_playback_editing PROPERTIES LABELS centweave TIMEOUT 90)
+add_test(NAME gui_timeline_zoom COMMAND Centweave --ui-test timeline-zoom "${CMAKE_BINARY_DIR}/test-output/ui/timeline-zoom" --language zh)
+add_test(NAME gui_sf3_drop COMMAND Centweave --ui-test sf3-drop "${CMAKE_BINARY_DIR}/test-output/ui/sf3-drop" --language zh --fixture "${DEPS}/fluidsynth/sf2/VintageDreamsWaves-v2.sf3")
+set_tests_properties(gui_sf3_drop PROPERTIES LABELS centweave TIMEOUT 60)
+add_test(NAME gui_midi_drops COMMAND Centweave --ui-test midi-drops "${CMAKE_BINARY_DIR}/test-output/ui/midi-drops" --language zh)
+add_test(NAME gui_browser_settings COMMAND Centweave --ui-test browser-settings "${CMAKE_BINARY_DIR}/test-output/ui/browser-settings" --language zh)
+set_tests_properties(gui_timeline_zoom gui_midi_drops gui_browser_settings PROPERTIES LABELS centweave TIMEOUT 90)
+foreach(cw_guide_language IN ITEMS en zh ja)
+ add_test(NAME gui_guide_${cw_guide_language} COMMAND Centweave --ui-test beginner-guide "${CMAKE_BINARY_DIR}/test-output/ui/guide-${cw_guide_language}" --language ${cw_guide_language})
+ set_tests_properties(gui_guide_${cw_guide_language} PROPERTIES LABELS centweave TIMEOUT 60)
+ add_test(NAME gui_walkthrough_${cw_guide_language} COMMAND Centweave --ui-test guide-walkthrough "${CMAKE_BINARY_DIR}/test-output/ui/walkthrough-${cw_guide_language}" --language ${cw_guide_language})
+ set_tests_properties(gui_walkthrough_${cw_guide_language} PROPERTIES LABELS centweave TIMEOUT 240)
+endforeach()
+foreach(cw_raster_language IN ITEMS en zh ja)
  add_test(NAME gui_raster_tuning_${cw_raster_language} COMMAND Centweave --ui-test raster-tuning "${CMAKE_BINARY_DIR}/test-output/ui/raster-tuning-${cw_raster_language}" --language ${cw_raster_language})
  set_tests_properties(gui_raster_tuning_${cw_raster_language} PROPERTIES LABELS centweave TIMEOUT 45)
  add_test(NAME gui_raster_sfx_${cw_raster_language} COMMAND Centweave --ui-test raster-sfx "${CMAKE_BINARY_DIR}/test-output/ui/raster-sfx-${cw_raster_language}" --language ${cw_raster_language})
@@ -565,6 +600,11 @@ add_custom_command(OUTPUT "${cw_program_fixture}"
  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/generate_program_sf2.py" "${cw_program_fixture}"
  DEPENDS "${CMAKE_SOURCE_DIR}/tools/generate_program_sf2.py" VERBATIM)
 add_custom_target(centweave_program_fixture DEPENDS "${cw_program_fixture}")
+add_executable(centweave_sf3_tests tests/Sf3Tests.cpp)
+target_link_libraries(centweave_sf3_tests PRIVATE centweave_core)
+add_dependencies(centweave_sf3_tests centweave_runtime)
+add_test(NAME sf3_audio COMMAND centweave_sf3_tests "${DEPS}/fluidsynth/sf2/VintageDreamsWaves-v2.sf3" "${CMAKE_BINARY_DIR}/test-output/sf3")
+set_tests_properties(sf3_audio PROPERTIES LABELS centweave TIMEOUT 120)
 add_executable(centweave_sf2_program_tests tests/Sf2ProgramTests.cpp)
 target_link_libraries(centweave_sf2_program_tests PRIVATE centweave_core)
 add_dependencies(centweave_sf2_program_tests centweave_program_fixture centweave_runtime)
@@ -708,7 +748,7 @@ endforeach()
 
 if(MSVC AND CW_ADDITIVE_ASAN)
  target_link_options(Centweave PRIVATE /DEBUG /INCREMENTAL:NO)
- set_property(SOURCE src/app/UiTests.cpp src/ui/ChannelRack.cpp src/ui/Form.cpp src/gui/Gui.cpp src/gui/GuiWidgets.cpp src/instruments/additive/AdditiveInstrument.cpp src/instruments/sampler/SamplerInstrument.cpp src/instruments/sampler/SamplerTempo.cpp src/engine/TempoWarp.cpp src/engine/AudioEngine.cpp APPEND PROPERTY COMPILE_OPTIONS /fsanitize=address /Zi /D_DISABLE_VECTOR_ANNOTATION /D_DISABLE_STRING_ANNOTATION)
+ set_property(SOURCE src/app/UiTests.cpp src/ui/ChannelRack.cpp src/ui/RasterTonePanel.cpp src/ui/Form.cpp src/gui/Gui.cpp src/gui/GuiWidgets.cpp src/instruments/additive/AdditiveInstrument.cpp src/instruments/sampler/SamplerInstrument.cpp src/instruments/sampler/SamplerTempo.cpp src/engine/TempoWarp.cpp src/engine/AudioEngine.cpp APPEND PROPERTY COMPILE_OPTIONS /fsanitize=address /Zi /D_DISABLE_VECTOR_ANNOTATION /D_DISABLE_STRING_ANNOTATION)
 endif()
 
 target_sources(centweave_core PRIVATE src/engine/TempoWarp.cpp)

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "gui/Gui.h"
+#include "gui/FaderGeometry.h"
 #include "gui/MenuAppearance.h"
 #include <algorithm>
 #include <cmath>
@@ -334,13 +335,11 @@ bool Gui::sliderInt(std::string_view key, Rect r, int &value, int lo, int hi, bo
 bool Gui::fader(std::string_view key, Rect r, double &value, double lo, double hi, double defaultValue, std::string_view hintText, bool *createAutomation) {
     if (!placeControl(key, r)) return false;
     const Id fid = id(key);
-    const float capH = 18;
+    const float capH = faderCapHeight;
     bool changed = dragValue(fid, r, value, lo, hi, (hi - lo) / std::max(20.f, r.h - capH), defaultValue, true);
     if (controlResetMenu(fid, r, true, createAutomation)) {value = std::clamp(defaultValue, lo, hi);changed = true;}
     const auto &t = theme_;
     const float travel = r.h - capH;
-    const float n = hi > lo ? float((value - lo) / (hi - lo)) : 0;
-    const float y = r.y + travel * (1 - std::clamp(n, 0.f, 1.f));
     const Rect groove{std::round(r.cx() - 2), r.y + capH * .5f, 4, travel};
     dl().fill(groove, t.panelInset);
     dl().stroke(groove.grow(1), t.border);
@@ -349,7 +348,7 @@ bool Gui::fader(std::string_view key, Rect r, double &value, double lo, double h
         dl().hline(r.x + 2, groove.x - 3, ty, withAlpha(t.textDim, k % 5 ? .35f : .7f));
         dl().hline(groove.right() + 3, r.right() - 2, ty, withAlpha(t.textDim, k % 5 ? .35f : .7f));
     }
-    const Rect cap{std::round(r.cx() - r.w * .34f), std::round(y), std::round(r.w * .68f), capH};
+    const auto cap=faderCap(r,value,lo,hi);
     dl().fill({cap.x + 2, cap.y + 2, cap.w, cap.h}, t.shadow);
     dl().roundGradient(cap, 2, t.dark ? rgba(170, 180, 186) : rgba(250, 251, 252), t.dark ? rgba(112, 122, 128) : rgba(206, 212, 216));
     dl().roundStroke(cap, 2, t.border);

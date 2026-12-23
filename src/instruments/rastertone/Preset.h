@@ -1,3 +1,4 @@
+// Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 
 #include <array>
@@ -6,7 +7,7 @@
 #include <memory>
 #include <vector>
 
-namespace lovely
+namespace cw::rastertone
 {
 enum class PresetKind { instrument, factorySfx, userSfx, importedSfx };
 
@@ -37,7 +38,7 @@ struct CustomToneSettings
     int volumeSpeed = 16;
     int volumeDepth = 12;
     bool volumeOneShot = false;
-    int volumeCurveType = 0; // 0 = logarithmic, 1 = linear (matches LC2)
+    int volumeCurveType = 0; // 0 = logarithmic, 1 = linear
 };
 
 using CustomToneBank = std::array<CustomToneSettings, 4>;
@@ -63,4 +64,4 @@ struct Preset
     float customVolumeGain = 1.f;
 };
 
-} // namespace lovely
+} // namespace cw::rastertone

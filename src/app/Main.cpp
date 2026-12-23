@@ -3,6 +3,7 @@
 // CPU-raster interface with reusable SDL texture/surface presentation.
 #include "../../tests/RecordingCrashFixture.h"
 #include "core/Paths.h"
+#include "core/LanguagePack.h"
 #include "engine/AudioEngine.h"
 #include "gui/Png.h"
 #include "gui/ParallelRenderer.h"
@@ -409,10 +410,9 @@ SDL_SystemCursor systemCursor(cw::gui::Cursor cursor) {
 } // namespace
 int runApp(int argc, char **argv) {
     try {
-        auto base = std::filesystem::absolute(cw::pathFromUtf8(argv[0])).parent_path();
-#ifdef __APPLE__
-        if(const auto executable=cw::currentExecutable();!executable.empty())base=executable.parent_path();
-#endif
+        // A launch through PATH or a shortcut need not include the install directory in argv[0].
+        const auto executable=cw::currentExecutable();
+        const auto base=(executable.empty()?std::filesystem::absolute(cw::pathFromUtf8(argv[0])):executable).parent_path();
 #ifdef _WIN32
         if(argc>1 && std::strcmp(argv[1],"--mpe-input-measure")==0){
             if(argc<6 || argc>7)
@@ -719,10 +719,13 @@ int runApp(int argc, char **argv) {
             auto count=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(module,"cw_test_lifecycle"));
             if(!count)throw std::runtime_error("CLAP lifecycle fixture unavailable");
             const auto wrong=count(3);float peak=0;
-            for(int cycle=0;cycle<2;++cycle){
+            for(int cycle=0;cycle<4;++cycle){
                 const auto before=engine.position();device.start();
                 for(int i=0;i<4;++i){std::this_thread::sleep_for(std::chrono::milliseconds(40));peak=std::max(peak,engine.peak());}
-                if(!device.stop())throw std::runtime_error("Audio-thread stop handshake timed out");
+                // Exercise a normal stop, back-to-back transport restarts and
+                // the final join. The plugin must always release on its worker.
+                if(!(cycle==1 || cycle==2 ? device.stopForTransport() : device.stop()) || device.running())
+                    throw std::runtime_error("Audio-thread stop handshake timed out");
                 if(engine.position()<=before || count(3)!=wrong)throw std::runtime_error("CLAP stopped on wrong thread or failed resume");
             }
             if(peak<=1e-5)throw std::runtime_error("CLAP device output silent");
@@ -888,7 +891,7 @@ int runApp(int argc, char **argv) {
             const bool test = std::strcmp(argv[1], "--ui-test") == 0;
             const int outputIndex = test ? 3 : 2;
             if(argc <= outputIndex)throw std::runtime_error("UI command requires an output directory (and --ui-test requires a case name)");
-            auto language = cw::Language::English;
+            cw::Language language = cw::Language::English;
             bool light = false;
             bool texturePresent=false;
             std::filesystem::path fixture;
@@ -896,7 +899,14 @@ int runApp(int argc, char **argv) {
                 if(std::strcmp(argv[i],"--texture-present")==0){texturePresent=true;continue;}
                 if(std::strcmp(argv[i],"--software-present")==0){texturePresent=false;continue;}
                 if(i + 1 >= argc)throw std::runtime_error("Missing UI option value");
-                if (std::strcmp(argv[i], "--language") == 0) language = std::strcmp(argv[++i], "zh") == 0 ? cw::Language::Chinese : cw::Language::English;
+                if (std::strcmp(argv[i], "--language") == 0) {
+                    const std::string_view locale=argv[++i];
+                    if(test && locale=="ja" && (std::string_view(argv[2]).starts_with("raster-") ||
+                       std::string_view(argv[2])=="beginner-guide" ||
+                       std::string_view(argv[2])=="guide-walkthrough" || std::string_view(argv[2])=="timeline-zoom"))
+                        language=cw::Language(cw::readLanguagePack(base/"resources/language-packs/ja.json").translations);
+                    else language=locale=="zh"?cw::Language::Chinese:cw::Language::English;
+                }
                 else if (std::strcmp(argv[i], "--theme") == 0) light = std::strcmp(argv[++i], "light") == 0;
                 else if (std::strcmp(argv[i], "--fixture") == 0 || std::strcmp(argv[i], "--plugin-fixture") == 0)
                     fixture = cw::pathFromUtf8(argv[++i]);

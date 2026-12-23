@@ -712,7 +712,8 @@ void AppShell::midiTick() {
                        (midiLoop_?engine_.capturePosition():engine_.position()) - midiRecordFrame_ >=
                            std::uint64_t((device_ ? device_->sampleRate() : 48000) * 600))))
         finishMidiRecording(true);
-    if ((midiMonitor_!=MidiMonitor::Waiting && midiTarget_ != document_.channels[channelIndex_].id) || recordingOpen_)
+    if ((midiMonitor_!=MidiMonitor::Waiting && midiTarget_ != document_.channels[channelIndex_].id &&
+         (midiAudioEngine_ || midiPerformance_.voices())) || recordingOpen_)
         releaseMidiNotes();
     if(midiTake_ && midiLoop_ && midiRecordingBeat()>=midiLoop_->limit(midiTake_->origin()))finishMidiRecording(true);
     if (!midiInput_){updateMidiLoopPlayback();return;}
@@ -737,7 +738,16 @@ void AppShell::midiTick() {
         if (midiInput_->takeFailure())
             throw std::runtime_error("MIDI input overflow or driver error");
         updateMidiLoopPlayback();
-        refreshMidiAudio();
+        // Rack selection detaches the old receiver immediately. While idle, share
+        // the keyboard's single in-flight SF2 load instead of building a second
+        // FluidSynth on the UI thread. Incoming input was drained above and
+        // retains the immediate path, as do transport and recording transitions.
+        const bool switchingFont = midiMonitoring() && !midiAudioEngine_ && !midiTarget_.empty() &&
+            midiTarget_ != document_.channels[channelIndex_].id && !midiPerformance_.voices() &&
+            !recorder_ && !midiTake_ && !recordingOpen_ && !rollPreview_ && !pluginFailure_ &&
+            keyboardNeedsSf2();
+        if(!switchingFont || (keyboardSf2PendingChannel_.empty() && keyboardSf2Ready()))
+            refreshMidiAudio();
         if (midiOutputFailed_)
             throw std::runtime_error("MIDI audition queue overflow");
     } catch (const std::exception &e) {
@@ -938,9 +948,32 @@ void AppShell::drawMidiSettings(Form &form) {
     if (midiDevices_.empty())
         form.warning(L("No MIDI input devices found"));
     const auto names=midiPortLabels(midiDevices_);
+    const bool guided=guide_.open && guide_.wanted=="settings-panel" && guide_.lesson=="settings-midi" && !guide_.observed;
+    if(guided && !midiConnectedName_.empty())guide_.settings=SettingsCue::Close;
+    // Declining a detected port is different from connecting to it. A user
+    // may have only a virtual port and want the included MIDI exercise.
+    if(guided && guide_.settings==SettingsCue::ConnectMidi && g().keyDownAny(gui::Key::Escape))
+        guide_.settings=SettingsCue::Close;
     form.pushDisabled(measuring);
-    if(!names.empty())form.combo(L("Input device"),midiDeviceIndex_,names);
-    if(form.button(L("Refresh devices")))prepareMidiSettings();
+    if(!names.empty()){
+        form.combo(L("Input device"),midiDeviceIndex_,names);
+        if(guided && guide_.settings==SettingsCue::MidiDevice){
+            guideMark("settings-panel",form.lastRect().cutLeft(form.labelWidth()));
+            if(guide_.layer)guide_.prompt="Open Input device and choose your keyboard. Check its name before connecting.";
+            if(g().isPopupOpen(L("Input device")))guide_.settings=SettingsCue::ConnectMidi;
+        }
+    }
+    const bool refresh=form.button(L("Refresh devices"));
+    if(guided && (guide_.settings==SettingsCue::RefreshMidi || (names.empty() && guide_.settings!=SettingsCue::Close))){
+        guideMark("settings-panel",form.lastRect());
+        if(guide_.layer)guide_.prompt=guide_.settings==SettingsCue::RefreshMidi?
+            "Plug in a MIDI keyboard and click Refresh devices. No keyboard? You can go straight to Next step.":
+            "No MIDI input was found. Reconnect the keyboard and refresh, or click Next step to try a MIDI file without a keyboard.";
+    }
+    if(refresh){
+        prepareMidiSettings();
+        if(guided)guide_.settings=midiDevices_.empty()?SettingsCue::Close:SettingsCue::MidiDevice;
+    }
     form.popDisabled();
     form.pushDisabled(measuring || midiTake_ || midiDeviceIndex_ < 0 || midiDeviceIndex_ >= int(midiDevices_.size()));
     if (form.button(L("Connect MIDI"), gui::ButtonStyle::Accent)) {
@@ -949,6 +982,10 @@ void AppShell::drawMidiSettings(Form &form) {
         } catch (const std::exception &e) {
             midiError_ = e.what();
         }
+    }
+    if(guided && !names.empty() && guide_.settings==SettingsCue::ConnectMidi){
+        guideMark("settings-panel",form.lastRect());
+        if(guide_.layer)guide_.prompt="Check the selected name. Click Connect MIDI, then look for Connected below.";
     }
     form.popDisabled();
     form.sameLine();

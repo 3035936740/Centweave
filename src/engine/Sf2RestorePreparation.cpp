@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/Sf2RestorePreparation.h"
+#include "engine/PlaybackNotePatch.h"
 #include "engine/Sf2PreparedRestore.h"
 #include "engine/MidiGateTimeline.h"
 #include "instruments/BuiltinFactory.h"
@@ -21,7 +22,7 @@ bool consumedAt(const RenderPlan &plan,std::uint64_t frame){
 bool replaceHistory(const PlaybackPlanUpdate::Delta &delta,std::uint64_t frame,bool consumed){
     const auto &a=delta.before.on,&b=delta.after.on;
     auto changedExpression=[&](unsigned lane){
-        const auto &x=delta.before.values[lane],&y=delta.after.values[lane];
+        const auto &x=delta.before.expression(lane),&y=delta.after.expression(lane);
         auto end=[&](const auto &events){return consumed?std::upper_bound(events.begin(),events.end(),frame,[](auto at,const auto &event){return at<event.frame;}):std::lower_bound(events.begin(),events.end(),frame,[](const auto &event,auto at){return event.frame<at;});};
         return !std::equal(x.begin(),end(x),y.begin(),end(y));
     };
@@ -124,9 +125,18 @@ void prepareBuiltinSourceReplacement(PlaybackPlanUpdate &update,const Document &
         throw std::runtime_error("Source history is unavailable at this playback cursor");
     const auto anchor=*observed;
     const auto fade=std::uint64_t(update.sourceWarmFrames)+256;
-    if(anchor.loop && (anchor.loopEnd<=anchor.loopStart || anchor.loopEnd-anchor.loopStart<=fade+257))
+    if(anchor.loop && (anchor.loopEnd<=anchor.loopStart || anchor.loopEnd-anchor.loopStart<=fade+257 ||
+       (update.retimeAtPlayhead && (update.plan.loopEnd<=update.plan.loopStart ||
+        update.plan.loopEnd-update.plan.loopStart<=fade+257))))
         throw std::runtime_error("Playback loop is too short for the source transition. Stop and play to apply it.");
     const auto original=compilePlayback(before,context.rate,cancel);
+    // The pending switch is scheduled on the playing clock. A time-stretched
+    // voice must be rendered up to the same musical beat on the incoming clock.
+    const auto incomingFrame=[&](std::uint64_t frame) {
+        if(!update.retimeAtPlayhead)return frame;
+        const auto beat=original.tempo.beatAt(double(frame)/context.rate);
+        return std::uint64_t(std::llround(update.plan.tempo.secondsAt(beat)*context.rate));
+    };
     std::array<std::unique_ptr<BuiltinHistoryReplay>,32> replays;
     for(auto &source:update.sources)if(mask&(std::uint32_t(1)<<source.channel)){
         cancel.check();
@@ -165,7 +175,7 @@ void prepareBuiltinSourceReplacement(PlaybackPlanUpdate &update,const Document &
                 std::move(source.instrument),context.rate,cancel,Sf2ReplayMode::EngineTimeline,anchor.transportIteration);
         }
         if(anchor.replayOrigin!=Sf2ReplayOrigin::Linear)
-            replay->startAt(anchor.replayFrame,anchor.replayOrigin==Sf2ReplayOrigin::Seek,cancel);
+            replay->startAt(incomingFrame(anchor.replayFrame),anchor.replayOrigin==Sf2ReplayOrigin::Seek,cancel);
         else if(anchor.replayFrame)throw std::runtime_error("Invalid linear source origin");
         replays[source.channel]=std::move(replay);
     }
@@ -177,7 +187,7 @@ void prepareBuiltinSourceReplacement(PlaybackPlanUpdate &update,const Document &
     auto current=anchor;
     for(unsigned attempt=0;attempt<4;++attempt){
         cancel.check();
-        const auto preferred=std::uint64_t(std::ceil(context.rate*.2));
+        const auto preferred=std::uint64_t(std::ceil(context.rate*(update.retimeAtPlayhead?.05:.2)));
         const auto window=anchor.loop?std::min(preferred,(anchor.loopEnd-anchor.loopStart)/4):preferred;
         auto lead=std::max<std::uint64_t>(window,std::uint64_t(current.callbackFrames)*4);
         const auto margin=std::max<std::uint64_t>(256,std::uint64_t(current.callbackFrames)*2);
@@ -199,7 +209,7 @@ void prepareBuiltinSourceReplacement(PlaybackPlanUpdate &update,const Document &
         auto frame=current.frame+lead;
         // Both plans leave this sample empty. The normal note/control cursors
         // can then advance without replaying or dropping a boundary event.
-        while(occupied(original,frame) || occupied(update.plan,frame)){
+        while(occupied(original,frame) || occupied(update.plan,incomingFrame(frame))){
             cancel.check();++frame;
             if(frame>=std::uint64_t(INT64_MAX)-fade)throw std::runtime_error("Source replacement exceeds timeline limits");
             if(frame>=update.safeUntil)throw PlaybackCompileStale{};
@@ -207,7 +217,23 @@ void prepareBuiltinSourceReplacement(PlaybackPlanUpdate &update,const Document &
         }
         if(frame>=update.safeUntil || (anchor.loop && (frame>=anchor.loopEnd || fade>=anchor.loopEnd-frame)))
             throw PlaybackCompileStale{};
-        for(auto &replay:replays)if(replay)replay->advanceTo(frame,cancel,false);
+        const auto target=incomingFrame(frame);
+        if(update.retimeAtPlayhead) {
+            const auto end=anchor.loop?update.plan.loopEnd:update.plan.length;
+            if(target>=end || fade>=end-target) {
+                if(anchor.loop)throw SourceLoopWindowMiss{current};
+                throw std::runtime_error("Not enough time left for the tempo transition");
+            }
+            // Rounding the two clocks must not change which MIDI events have
+            // been consumed. Delay the handoff if it straddles a controller.
+            const auto consumed=[](const RenderPlan &plan,std::uint64_t position) {
+                const auto &list=plan.midiEvents;
+                return std::lower_bound(list.begin(),list.end(),position,
+                    [](const auto &event,auto at){return event.frame<at;})-list.begin();
+            };
+            if(consumed(original,frame)!=consumed(update.plan,target))throw PlaybackCompileStale{};
+        }
+        for(auto &replay:replays)if(replay)replay->advanceTo(target,cancel,false);
         const auto latest=context.renderCursor->read();
         if(!latest || !sameClock(anchor,*latest,mask,0))throw PlaybackCompileStale{};
         const auto latestMargin=std::max<std::uint64_t>(256,std::uint64_t(latest->callbackFrames)*2);
@@ -220,7 +246,7 @@ void prepareBuiltinSourceReplacement(PlaybackPlanUpdate &update,const Document &
             throw PlaybackCompileStale{};
         for(auto &source:update.sources)if(replays[source.channel]){
             source.instrument=replays[source.channel]->takeInstrument();
-            source.replayFrame=frame;
+            source.replayFrame=target;
         }
         update.adoptionTime=PlaybackPlanUpdate::AdoptionTime{anchor,frame};
         return;
@@ -265,6 +291,13 @@ bool prepareAutomaticSf2Restore(PlaybackPlanUpdate &update,const Document &befor
     const auto changedCurrentControls=currentOnlyMask&update.sf2ControlHistoryMask;
     bool needed=linear || jointSwap || (mask&update.requiredSf2RepeatRestore)!=0 || changedCurrentControls;
     for(const auto &d:update.deltas)if(d.after.on.id && (mask&(std::uint32_t(1)<<d.after.on.channel))){
+        // A seek starts with held notes only. A gate that ended before it
+        // on both scores could not leave a tail on this pass. Keep its new
+        // events for the next loop, without synthesizing an unheard history.
+        if(anchor.replayOrigin==Sf2ReplayOrigin::Seek && update.plan.events.paged() &&
+           update.plan.midiEvents.empty() && !update.sf2ControlHistoryMask &&
+           d.after.end<anchor.replayFrame && (!d.before.on.id || d.before.end<anchor.replayFrame))
+            continue;
         const auto a=midiGateAt(d.before.gates,anchor.frame,anchor.consumed),b=midiGateAt(d.after.gates,anchor.frame,anchor.consumed);
         needed|=b.active && (!a.active || a.killed || replaceHistory(d,anchor.frame,anchor.consumed));
         needed|=!b.active && !b.killed && d.after.on.frame<=anchor.frame && replaceTail(d,anchor.frame,anchor.consumed);
@@ -274,7 +307,11 @@ bool prepareAutomaticSf2Restore(PlaybackPlanUpdate &update,const Document &befor
     unsigned cache=255;for(unsigned ch=0;ch<32;++ch)if(mask&(std::uint32_t(1)<<ch)){
         if(anchor.cachedFrames[ch]>=64)return unavailable();if(cache==255)cache=anchor.cachedFrames[ch];else if(cache!=anchor.cachedFrames[ch])return unavailable();
     }
-    const auto old=linear?RenderPlan{}:compilePlayback(before,context.rate,cancel);
+    // The event at the handoff decides whether this frame was consumed.
+    // An exact snapshot avoids rebuilding the entire outgoing pitch sweep.
+    const auto *saved=linear?nullptr:PlaybackNoteSnapshot::find(before,context);
+    const auto fallback=linear || saved?RenderPlan{}:compilePlayback(before,context.rate,cancel);
+    const auto &old=saved?*saved:fallback;
     std::array<std::unique_ptr<Sf2HistoryReplay>,32> replays;
     for(std::size_t ch=0;ch<after.channels.size();++ch)if(mask&(std::uint32_t(1)<<ch)){
         cancel.check();const auto &channel=after.channels[ch];const auto overrideFile=channel.asset==context.overrideAsset && channel.kind==context.overrideKind?context.sourceOverride:std::filesystem::path{};

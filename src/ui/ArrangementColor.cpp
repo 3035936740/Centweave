@@ -46,8 +46,10 @@ void AppShell::setArrangementTrack(int row, ArrangementTrack track) {
 
 void AppShell::toggleArrangementSolo(int row) {
     const auto before=document_;
-    if(document_.arrangementSoloRow==row)document_.arrangementSoloRow.reset();
-    else document_.arrangementSoloRow=row;
+    auto &solos=document_.arrangementSoloRows;
+    const auto at=std::ranges::lower_bound(solos,row);
+    if(at!=solos.end() && *at==row)solos.erase(at);
+    else solos.insert(at,row);
     changed(before);
     g().requestRedraw();
 }

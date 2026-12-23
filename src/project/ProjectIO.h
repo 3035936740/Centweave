@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <nlohmann/json_fwd.hpp>
 namespace cw {
-void saveProject(const Document &, const std::filesystem::path &);
+void saveProject(const Document &, const std::filesystem::path &, const std::filesystem::path &resourceBase = {});
 // Creates a new portable folder; never overwrites an existing destination.
 std::filesystem::path collectProject(const Document &, const std::filesystem::path &folder,
                                      const std::filesystem::path &resourceBase,

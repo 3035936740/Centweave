@@ -11,9 +11,7 @@ inline bool hasChannelSolo(const Document &document) {
     return std::ranges::any_of(document.channels, &Channel::solo);
 }
 
-inline void toggleChannelSolo(Document &document, Channel &selected) {
-    const bool enable = !selected.solo;
-    for (auto &channel : document.channels)
-        channel.solo = enable && &channel == &selected;
+inline void toggleChannelSolo(Channel &selected) {
+    selected.solo = !selected.solo;
 }
 }

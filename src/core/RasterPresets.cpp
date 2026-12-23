@@ -1,6 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
-// Named instrument definitions and envelope metadata adapted from the user's
-// read-only lovely-vst/src/PresetLibrary.cpp; no factory SFX assets copied.
+// Built-in oscillator presets use stable IDs in project files.
 #include "core/RasterPresets.h"
 #include "core/Paths.h"
 #include <nlohmann/json.hpp>
@@ -45,8 +44,7 @@ constexpr InstrumentDef instruments[] = {
 
 int envelopeForInstrument(int id)
 {
-    // Sixth field of LC2's canonical VOICE_STR_LIST. Doxel uses these values
-    // to distinguish ordinary, decaying and extendable preset families.
+    // Preserve the envelope metadata of ordinary, decaying and extendable presets.
     switch (id)
     {
         case 4: case 5: case 6: case 17: case 21:
@@ -87,6 +85,14 @@ RasterSfxPreset parseOne(const json &j,std::string_view name,int ordinal){
 }
 const std::vector<RasterNamedPreset> &rasterNamedPresets(){static const auto list=[] {std::vector<RasterNamedPreset> result;for(const auto &d:instruments)result.push_back({d.id,d.name,codeIndex("TSPNAIFULDOH=><WXYZ",d.tone),d.volume,codeIndex("NSVFIDHTAWOP*-+E",d.effect),envelopeForInstrument(d.id)});return result;}();return list;}
 void applyRasterNamedPreset(RasterSettings &settings,int &tone,int id){for(const auto &preset:rasterNamedPresets())if(preset.id==id){settings.namedPreset=id;settings.sequence.reset();settings.volume=preset.volume;settings.effect=preset.effect;settings.envelope=preset.envelope;tone=preset.tone;if(tone>=15 && !settings.customTones)settings.customTones=defaultRasterToneBank();return;}invalid();}
+RasterSettings initialRasterSettings(int &tone) {
+    RasterSettings settings;
+    applyRasterNamedPreset(settings,tone,rasterFirstCustomPreset);
+    settings.volume=RasterSettings::defaultVolume;
+    settings.internalRate=48000;
+    settings.extension=1; // Extension line. Empty legacy states retain their original gate.
+    return settings;
+}
 std::vector<RasterSfxPreset> parseRasterSfx(std::string_view text,std::string_view name){
     if(text.empty() || text.size()>8*1024*1024)invalid();try{auto j=json::parse(text,nullptr,false);if(j.is_discarded()){std::istringstream stream{std::string(text)};std::string line;bool found=false;while(std::getline(stream,line))if(line.find("\"__LCMusic__\"")!=line.npos){auto item=json::parse(line);if(item.value("__LCMusic__",false)){if(found)invalid();j=std::move(item);found=true;}}if(!found)invalid();}
         std::vector<RasterSfxPreset> result;if(j.contains("presets")){const auto &items=j.at("presets");if(!j.is_object() || !j.contains("version") || integer(j.at("version"))!=1 || !items.is_array() || items.empty() || items.size()>512)invalid();for(unsigned i=0;i<items.size();++i)result.push_back(parseOne(items[i],name,int(i)));}else result.push_back(parseOne(j,name,0));std::set<std::string> names;for(const auto &p:result)if(!names.insert(p.sequence.name).second)invalid();return result;

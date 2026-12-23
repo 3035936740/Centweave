@@ -7,6 +7,14 @@
 namespace cw {
 inline constexpr float editorNavigationSize = 14.f;
 
+// Keep the middle of the slider useful across several orders of magnitude.
+inline void timeZoomSlider(gui::Gui &ui, std::string_view key, gui::Rect rect,
+                           float &width, float lo, float hi, double reset) {
+    double value = width;
+    if (ui.slider(key, rect, value, lo, hi, "%.4g", true, true, {reset}))
+        width = float(value);
+}
+
 struct ViewportRange {
     double start, size;
 };

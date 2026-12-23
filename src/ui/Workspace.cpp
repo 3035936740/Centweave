@@ -2,7 +2,9 @@
 // Workspace chrome: menu bar, transport toolbar, hint/status bars, floating
 // window layout, shared dialog frame and project/export flows.
 #include "ui/AppShell.h"
+#include "ui/ExampleProjects.h"
 #include "ui/MuseScoreGeneral.h"
+#include "gui/MenuAppearance.h"
 #include "core/Paths.h"
 #include "core/PatternEdit.h"
 #include "core/PluginFormat.h"
@@ -139,6 +141,12 @@ Rect &AppShell::dialogRect(const std::string &key, float width, float height) {
     if(inserted || it->second.w <= 0) {
         const Rect area = workspace_.w > 0 ? workspace_ : g().screen();
         it->second = {std::round(area.cx() - width * .5f), std::round(area.y + std::max(10.f, (area.h - height) * .3f)), width, height};
+        // The browser offsets the workspace. Keep the first opening of a large
+        // panel (in particular the preview inspector and its transport) on screen.
+        // Manual placement on subsequent frames is still up to the user.
+        auto &r=it->second;
+        r.x=std::clamp(r.x,0.f,std::max(0.f,g().width()-r.w));
+        r.y=std::clamp(r.y,0.f,std::max(0.f,g().height()-r.h));
     }
     return it->second;
 }
@@ -215,11 +223,39 @@ void AppShell::basicSettingsPanel() {
     auto &rect=dialogRect("basic-settings",640,550);
     if(g().beginWindow("basic-settings",L("Basic settings"),rect,&basicSettingsOpen_)) {
         const auto content=g().windowContent();
+        const bool guided=guide_.open && guide_.wanted=="settings-panel" && !guide_.observed;
+        const auto guidedPage=guide_.lesson=="settings-midi"?SettingsSection::Midi:
+            guide_.lesson=="settings-audio"?SettingsSection::Audio:
+            guide_.settings==SettingsCue::Theme?SettingsSection::Theme:SettingsSection::Locations;
+        if(guided){
+            guide_.avoid=rect;
+            if(guide_.lesson=="settings-workspace"){
+                if(settingsSection_==SettingsSection::Theme)guide_.settings=SettingsCue::Locations;
+                if(guide_.settings==SettingsCue::Locations && settingsSection_==SettingsSection::Locations)
+                    guide_.settings=SettingsCue::Close;
+            }
+            if(guide_.settings==SettingsCue::Close && !g().popupOpen()){
+                guideCloseButton(rect);
+                guide_.prompt=guide_.lesson=="settings-audio"?
+                    "Close Basic settings with the X. To change the output or buffer, click Apply at the bottom first. Applying stops playback.":
+                    guide_.lesson=="settings-midi"?(midiConnectedName_.empty()?
+                        "No MIDI keyboard connected. Refresh to try again or click the X to continue with a practice file.":
+                        "The keyboard is connected. Close Basic settings with the X before you play."):
+                    "Check the folder locations without changing them. Close Basic settings with the X.";
+            }
+        }
         gui::Row tabs(content.shrink(12,0).cutTop(8).takeTop(26));
         const auto tabWidth=std::max(1.f,(tabs.area.w-tabs.gap*float(pages.size()-1))/float(pages.size()));
         for(const auto &page:pages) {
             const gui::Gui::Scope scope(g(),page.key);
-            if(g().button(L(page.label),tabs.next(tabWidth),
+            const auto cell=tabs.next(tabWidth);
+            if(guided && guide_.settings!=SettingsCue::Close && page.section==guidedPage && settingsSection_!=guidedPage){
+                guideMark("settings-panel",cell);
+                guide_.prompt=guidedPage==SettingsSection::Theme?"Click Theme to see the available appearances. You can leave the current theme selected.":
+                    guidedPage==SettingsSection::Locations?"Click File locations to see where projects, samples and recordings are stored.":
+                    guidedPage==SettingsSection::Midi?"Click the MIDI tab to find keyboard inputs.":"Click the Audio tab to find your output and recording devices.";
+            }
+            if(g().button(L(page.label),cell,
                           settingsSection_==page.section ? gui::ButtonStyle::Accent : gui::ButtonStyle::Normal))
                 openBasicSettings(page.section);
         }
@@ -275,9 +311,22 @@ void AppShell::drawGeneralSettings(Form &form) {
 }
 
 // ---------------------------------------------------------------- project flows
+void AppShell::saveCurrentProject() {
+    const auto path=pathFromUtf8(projectPath_);
+    if(!savedDocument_ || path.empty() || !std::filesystem::exists(path) ||
+       path.parent_path().lexically_normal()==(base_/"example").lexically_normal()) {
+        saveProjectAs();
+        return;
+    }
+    try {saveTo(path);status_ = "Project saved.";} catch(const std::exception &e) {status_ = e.what();}
+}
 void AppShell::saveProjectAs() {
     requestFile(FileDialogKind::ProjectSave, [this](const std::filesystem::path &path) {
-        try {saveTo(path);status_ = "Project saved.";} catch(const std::exception &e) {status_ = e.what();}
+        try {
+            saveTo(path);
+            status_ = "Project saved.";
+            if(guide_.open && guide_.lesson=="save-copy")guide_.observed=true;
+        } catch(const std::exception &e) {status_ = e.what();}
     });
 }
 void AppShell::openProject() {
@@ -421,6 +470,10 @@ void AppShell::startExport(const std::filesystem::path &path) {
         });
         exportRenderActive_ = true;
         exportMidiActive_ = midi;
+        if(guide_.open && guide_.lesson.starts_with("export-")) {
+            guide_.armed=(guide_.lesson=="export-midi"?midi:format==ExportFormat::Wav) &&
+                         (scope==ExportScope::Song || guide_.lesson!="export-loop");
+        }
         status_ = midi ? "Writing MIDI..." : "Rendering audio...";
     } catch(const std::exception &e) {
         exportMessage_ = status_ = e.what();
@@ -429,6 +482,10 @@ void AppShell::startExport(const std::filesystem::path &path) {
 void AppShell::pollExport() {
     if(!exportFuture_.valid() || exportFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)return;
     status_ = exportFuture_.get();
+    if(scorePreviewExporting_ && guide_.open && guide_.lesson=="score-export" && guide_.armed){
+        guide_.observed=status_=="Export completed.";
+        guide_.armed=false;
+    }
     scorePreviewExporting_ = false;
     if(partStretchJob_){
         const auto job=std::move(*partStretchJob_);partStretchJob_.reset();collectingResources_=false;
@@ -447,6 +504,10 @@ void AppShell::pollExport() {
     }
     if (std::exchange(exportRenderActive_, false)) {
         if (exportProgress_.load(std::memory_order_relaxed) >= 1.f) completedExport_ = exportOutput_;
+        if(guide_.open && guide_.lesson.starts_with("export-") && guide_.armed) {
+            guide_.armed=false;
+            guide_.observed=exportMidiActive_?exportMidiReport_.completed:!completedExport_.empty();
+        }
         appendMasteringResult();
         if(exportMidiReport_.completed){
             char message[512];std::snprintf(message,sizeof(message),L("MIDI exported: %zu ports, %zu peak voices, maximum pitch error %.3f cents."),exportMidiReport_.ports,exportMidiReport_.peakVoices,exportMidiReport_.maximumPitchErrorCents);status_=message;
@@ -555,8 +616,21 @@ void AppShell::exportPanel() {
         if (f->button(L("Run in background"))) exportSettingsOpen_ = false;
     } else if (f) {
         f->heading(L("Output format"));
-        exportFormatIndex_ = g().segmented("export-format", f->row(27), exportFormatNames, exportFormatIndex_);
+        const auto formats=f->row(27);
+        exportFormatIndex_ = g().segmented("export-format", formats, exportFormatNames, exportFormatIndex_);
         const auto format = static_cast<ExportFormat>(exportFormatIndex_);
+        const bool guiding=guide_.open && guide_.wanted=="export-options" && !guide_.observed;
+        const bool guideMidi=guide_.lesson=="export-midi";
+        const bool chooseFormat=guiding && format!=(guideMidi?ExportFormat::Midi:ExportFormat::Wav);
+        if(guiding)guide_.avoid=g().windowContent();
+        if(chooseFormat){
+            const auto w=formats.w/float(exportFormatNames.size());
+            guideMark("export-options",guideMidi?formats.takeRight(w):formats.takeLeft(w));
+            guide_.prompt=guide_.layer?(guideMidi?
+                "Click MIDI in the top row. This saves the notes and controls. It does not include the instrument sound.":
+                "Click WAV in the top row. A WAV file plays the sound without needing Centweave."):
+                "Scroll to the top of Export to choose the format.";
+        }
         const bool midi = format == ExportFormat::Midi;
         const bool lossless = format == ExportFormat::Wav || format == ExportFormat::Flac;
         const bool canRange = !midi && document_.loopRange;
@@ -564,7 +638,26 @@ void AppShell::exportPanel() {
         f->heading(L("Render source"));
         std::vector<std::string> scopes{L("Entire arrangement"), L("Current pattern")};
         if (canRange) scopes.emplace_back(L("Playlist loop range"));
-        f->combo(L("Export range"), exportScopeIndex_, scopes);
+        const bool chooseSong=guiding && !chooseFormat && guide_.lesson=="export-loop" &&
+                              exportScopeIndex_!=int(ExportScope::Song);
+        if(chooseSong){
+            if(f->beginCombo(L("Export range"),scopes[exportScopeIndex_])){
+                for(std::size_t i=0;i<scopes.size();++i){
+                    const auto row=g().menuRow(22);
+                    if(g().selectable(scopes[i],row,int(i)==exportScopeIndex_)){
+                        exportScopeIndex_=int(i);
+                        g().closePopup();
+                    }
+                    if(!i)guidePopupCue(row,"Click Entire arrangement to include both bars.");
+                }
+                g().endCombo();
+            }
+            if(!guide_.popupCue){
+                guideMark("export-options",f->lastRect().cutLeft(f->labelWidth()));
+                guide_.prompt=guide_.layer?"Open Export range. Select Entire arrangement so you hear both bars.":
+                    "Scroll to the top of Export to choose the format.";
+            }
+        } else f->combo(L("Export range"), exportScopeIndex_, scopes);
         const auto scope = static_cast<ExportScope>(exportScopeIndex_);
         const auto &pattern = document_.patterns[activeUserPatternIndex()];
         const bool emptyPattern = scope == ExportScope::Pattern && !patternHasEvents(pattern);
@@ -695,6 +788,16 @@ void AppShell::exportPanel() {
             requestFile(kind, [this](const std::filesystem::path &path) { startExport(path); });
         }
         f->popDisabled();
+        if(guiding && !chooseFormat && !chooseSong){
+            if(emptyPattern){
+                guide_.prompt="This pattern is empty. Choose Entire arrangement above or switch to a pattern with notes.";
+            }else{
+                guideMark("export-options",f->lastRect());
+                if(guide_.layer)guide_.prompt=guideMidi?
+                    "Check Export range and the MIDI version, then click Choose output. Use MIDI 1.0 compatible for a .mid practice file.":
+                    "Check Export range and Source length. Click Choose output to name your WAV. Cancel returns here.";
+            }
+        }
         f->sameLine();
         if (f->button(L("Close"))) exportSettingsOpen_ = false;
     }
@@ -744,13 +847,18 @@ void AppShell::timeGridControl(Rect box) {
             g().requestRedraw();
         }
         g().menuSeparator();
-        for(const auto division:divisions)
+        for(const auto division:divisions){
+            auto item=g().popupContent().takeTop(gui::menuItemHeight);
+            item.y=g().menuCursor();
             if(g().menuItem("1/"+std::to_string(division),{},timeGridMode_==TimeGridMode::Fraction && !custom && snapDivision_==division)){
                 timeGridMode_=TimeGridMode::Fraction;
                 snapNumerator_=1;
                 snapDivision_=division;
                 g().requestRedraw();
             }
+            if(division==16 && guide_.open && (guide_.wanted=="roll-grid-size" || guide_.wanted=="roll-first") &&
+               g().isWindowFront("roll"))guidePopupCue(item,"Click 1/16 in this list. A checkmark shows the current grid.");
+        }
         g().menuSeparator();
         if(g().menuItem(L("Custom..."),{},custom && timeGridMode_==TimeGridMode::Fraction)){
             gridNumeratorDraft_=custom?snapNumerator_:4;
@@ -883,25 +991,31 @@ void AppShell::menuBar(Rect r) {
     g().dl().hline(r.x, r.right(), r.bottom() - 1, t.toolbarLine);
     g().label({r.x + 10, r.y, 90, r.h}, "CENTWEAVE", t.accent, t.smallFont);
     float x = r.x + 92;
-    auto top = [&](const char *key, const char *label) {
+    auto top = [&](const char *key, const char *label, float width = 250) {
         const float w = std::max(46.f, g().font().measure(label, t.smallFont) + 18);
         const Rect item{x, r.y + 1, w, r.h - 2};
         x += w;
         const bool open = g().menuBarItem(key, label, item);
-        return open && g().beginPopup(key, item, 250);
+        guideMark(key, item);
+        return open && g().beginPopup(key, item, width);
     };
     const bool busy = recorder_ || midiTake_ || exportFuture_.valid();
     if(top("file", L("FILE"))) {
         if(g().menuItem(L("New empty"), "Ctrl+N", false, true, Icon::New))requestProjectAction(ProjectAction::New);
         if(g().menuItem(L("Open .cwv"), "Ctrl+O", false, true, Icon::Open))openProject();
+        if(g().beginMenu(L("Example songs"),!busy,320)) {
+            for(const auto name:examples::songs)
+                if(g().menuItem(name))requestProjectAction(ProjectAction::Open,base_/"example"/name);
+            g().endMenu();
+        }
         g().menuSeparator();
         if(g().menuItem(L("Save .cwv"), "Ctrl+S", false, true, Icon::Save)) {
-            if(savedDocument_ && !projectPath_.empty() && std::filesystem::exists(pathFromUtf8(projectPath_))) {
-                try {saveTo(pathFromUtf8(projectPath_));status_ = "Project saved.";} catch(const std::exception &e) {status_ = e.what();}
-            } else saveProjectAs();
+            saveCurrentProject();
         }
+        if(guide_.open)guideMark("menu/Save as...",{});
         if(g().menuItem(L("Save as..."), "Ctrl+Shift+S"))saveProjectAs();
         g().menuSeparator();
+        if(guide_.open)guideMark("menu/Export",{});
         if(g().menuItem(L("Export"), "Ctrl+R", false, !exportFuture_.valid() || exportRenderActive_, Icon::Export))openExportSettings();
         if(exportFuture_.valid() && g().menuItem(L(collectingResources_ ? "Cancel collection" : "Cancel export")))exportCancel_ = true;
         g().menuSeparator();
@@ -916,7 +1030,7 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Undo"), "Ctrl+Z", false, !busy, Icon::Undo))restoreHistory(false);
         if(g().menuItem(L("Redo"), "Ctrl+Shift+Z", false, !busy, Icon::Redo))restoreHistory(true);
         g().menuSeparator();
-        if(g().menuItem(L("Quantize selected"), "Ctrl+Q", false, true, Icon::Quantize))openQuantize();
+        if(g().menuItem(L("Quantize selected"), "Alt+Q", false, true, Icon::Quantize))openQuantize();
         if(g().menuItem(L("Transpose selected"), {}, false, true, Icon::Transpose)) {transposeSemitones_ = 0;transposeCents_ = 0;showPanel("transpose",transposeOpen_);}
         if(g().menuItem(L("Adjust selected velocity"), {}, false, true, Icon::Velocity)) {velocityAdjustMode_ = 0;velocityAdjustPercent_ = 75;showPanel("velocity",velocityAdjustOpen_);}
         if(g().menuItem(L("Transform selected time"), {}, false, true, Icon::TimeStretch))showPanel("note-time",noteTimeOpen_);
@@ -929,9 +1043,19 @@ void AppShell::menuBar(Rect r) {
         const bool full = document_.channels.size() >= 32 || busy;
         factorySoundFontMenu(!full);
         factoryPluginMenu(!full);
-        if(g().menuItem(L("Add SF2"), {}, false, !full, Icon::SoundFont))addChannel("sf2");
+        if(g().menuItem(L("Add SF2/SF3"), {}, false, !full, Icon::SoundFont))addChannel("sf2");
         if(g().menuItem(L("Add sampler"), {}, false, !full, Icon::AudioFile))addChannel("sampler");
-        if(g().menuItem("RasterTone", {}, false, !full, Icon::Synth))addChannel("raster");
+        const bool synthLesson=guide_.open && guide_.lesson=="add" && !guide_.observed;
+        if(synthLesson && !guide_.popupCue && !full){
+            auto row=g().popupContent().takeTop(gui::menuItemHeight);
+            row.y=g().menuCursor();
+            guidePopupCue(row,"No bundled plug-in here. Click RasterTone to add the built-in synth.");
+        }
+        if(g().menuItem("RasterTone", {}, false, !full, Icon::Synth)){
+            const auto count=document_.channels.size();
+            addChannel("raster");
+            if(synthLesson && document_.channels.size()>count)guide_.observed=true;
+        }
         if(g().menuItem(L("Add plugin"), {}, false, !full, Icon::Plugin))addPlugin();
         if(g().menuItem(L("VST3 folder"), {}, false, !full, Icon::Folder))
             requestFile(FileDialogKind::Folder, [this](const std::filesystem::path &path) {
@@ -942,9 +1066,14 @@ void AppShell::menuBar(Rect r) {
             });
         g().menuSeparator();
         lastTweakedEffectMenu(true);
+        if(guide_.open)guideMark("menu/Import audio clip",{});
         if(g().menuItem(L("Import audio clip"), {}, false, !full, Icon::Wave))
             requestFile(FileDialogKind::AudioClip, [this](const std::filesystem::path &file) {
-                try {importAudioClip(file, seekBeat_, 0);showPlaylist();} catch(const std::exception &e) {status_ = e.what();}
+                try {
+                    importAudioClip(file,seekBeat_,0);
+                    if(guide_.open && guide_.lesson=="import-wave")guide_.observed=true;
+                    showPlaylist();
+                }catch(const std::exception &e){status_=e.what();}
             });
         if(g().menuItem(L("Add insert"), {}, false, document_.mixer.size() < 33, Icon::Mixer)) {
             stop();
@@ -970,11 +1099,13 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Playlist"), "F5", playlistWin_.open, true))playlistWin_.open && g().isWindowFront("playlist") ? (void)(playlistWin_.open = false) : showPlaylist();
         if(g().menuItem(L("Channel rack"), "F6", rackWin_.open, true))togglePanel("rack",rackWin_.open);
         if(g().menuItem(L("Piano roll"), "F7", rollWin_.open, true))rollWin_.open && g().isWindowFront("roll") ? (void)(rollWin_.open = false) : showPianoRoll();
+        if(guide_.open)guideMark("menu/Browser",{});
         if(g().menuItem(L("Browser"), "F8", browserVisible_, true))browserVisible_ = !browserVisible_;
         if(g().menuItem(L("Mixer"), "F9", mixerWin_.open, true))togglePanel("mixer",mixerWin_.open);
         if(g().menuItem(L("Reset window layout")))resetWindowLayout_ = true;
         g().menuSeparator();
         if(g().menuItem(L("Automation"), {}, automationVisible_))automationVisible_ = !automationVisible_;
+        if(guide_.open)guideMark("menu/Tempo map",{});
         if(g().menuItem(L("Tempo map"), {}, tempoOpen_)) {tempoEditBeat_=playbackBeat();tempoEdit_=TempoMap(document_).bpmAt(tempoEditBeat_);togglePanel("tempo",tempoOpen_);}
         g().menuSeparator();
         if(g().menuItem(L("Frequency view"), {}, frequencyView()))toggleFrequencyView();
@@ -984,9 +1115,12 @@ void AppShell::menuBar(Rect r) {
         g().endPopup();
     }
     if(top("options", L("OPTIONS"))) {
+        if(guide_.open)guideMark("menu/Basic settings",{});
         if(g().menuItem(L("Basic settings"), {}, false, true, Icon::Gear))openBasicSettings();
         if(g().menuItem(L("Workspace extensions")))openBasicSettings(SettingsSection::Extensions);
+        if(guide_.open)guideMark("menu/Audio settings",{});
         if(g().menuItem(L("Audio settings"), {}, false, true, Icon::Speaker))openAudioSettings();
+        if(guide_.open)guideMark("menu/MIDI input",{});
         if(g().menuItem(L("MIDI input"), {}, false, true, Icon::Midi))openMidiPanel();
         g().menuSeparator();
         if(g().menuItem(L("Metronome"), {}, metronome_, true, Icon::Metronome)) setMetronomeEnabled(!metronome_);
@@ -1005,14 +1139,18 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Score Preview"), {}, scorePreviewOpen_, true, Icon::Monitor)) openScorePreview();
         if(g().menuItem(L("Detect audio tempo..."), {}, false, !audioTempoJob_.valid(), Icon::Wave))
             requestFile(FileDialogKind::AudioFile, [this](const std::filesystem::path &file) { startAudioTempo(file, nullptr, false); });
+        if(guide_.open)guideMark("menu/Record audio",{});
         if(g().menuItem(L("Record audio"), {}, false, true, Icon::Microphone))openRecording();
         if(g().menuItem(L("Take Comping"), {}, false, true, Icon::Wave))showPanel("audio-comp",compOpen_);
         if(g().menuItem(L("Input monitoring..."), {}, false, true, Icon::Headphones))showPanel("input-monitor",inputPanelOpen_);
         if(g().menuItem(L("Latency calibration"), {}, false, !recorder_, Icon::Tempo))showPanel("latency",latencyPanelOpen_);
         g().menuSeparator();
+        if(guide_.open)guideMark("menu/Tuning",{});
         if(g().menuItem(L("Tuning"), {}, false, true, Icon::Tuning))showPanel("tuning",tuningOpen_);
+        if(guide_.open)guideMark("menu/Oscilloscope",{});
         if(g().menuItem(L("Oscilloscope"), {}, oscilloscopeOpen_, true, Icon::Wave))
             showPanel("oscilloscope",oscilloscopeOpen_);
+        if(guide_.open)guideMark("menu/Spectrum analysis",{});
         if(g().menuItem(L("Spectrum analysis"), {}, false, true, Icon::Spectrum)) {
             showPanel("spectrum",spectrumOpen_);
             if(!document_.channels.empty() && document_.channels[channelIndex_].kind == "sampler")spectrumPath_ = sf2Path();
@@ -1048,12 +1186,24 @@ void AppShell::menuBar(Rect r) {
             openProjectLink(g(),centweaveReleases);
         g().endPopup();
     }
-    if(top("help", L("HELP"))) {
-        if(g().menuItem(L("About"), {}, false, true, Icon::Info))openBasicSettings(SettingsSection::About);
-        g().menuSeparator();
-        g().menuLabel(L("Space play/stop | F5-F9 windows | Ctrl+S save"));
+    if(top("guide", L("Beginner guide"), 304)) {
+        guideMenu();
         g().endPopup();
     }
+    const bool help = top("help", L("HELP"), 330);
+    if(help) {
+        if(g().menuItem(L("About"), {}, false, true, Icon::Info))openBasicSettings(SettingsSection::About);
+        if(g().menuItem(L("Keyboard and mouse shortcuts"))) {
+            shortcutsSearch_.clear();
+            shortcutsSection_=0;
+            shortcutsScroll_=0;
+            showPanel("shortcut-help",shortcutsOpen_);
+        }
+        g().menuSeparator();
+        guideTip();
+        g().endPopup();
+    }
+    guide_.helpOpen = help;
     // Project name at the right, FL style.
     auto name = savedDocument_ ? pathToUtf8(pathFromUtf8(projectPath_).filename()) : std::string{};
     if(name.empty())name = "Untitled";
@@ -1189,6 +1339,7 @@ void AppShell::toolbar(Rect r) {
         g().requestRedraw();
     }
     const Rect modes = modeSwitch.shrink(2);
+    guideMark("mode", modeSwitch);
     const auto modeRow = [&](Rect row, bool selected, const char *label) {
         if (selected) {
             const auto tint = gui::mix(modeSurface, t.accent, modeEditable ? .32f : .1f);
@@ -1202,12 +1353,14 @@ void AppShell::toolbar(Rect r) {
     x = modeSwitch.right() + 6;
     const bool recording=recorder_ || midiTake_;
     const bool transportPlaying=playing_ || (rollPreview_ && auditioning_);
+    guideMark("play", {x,transportY,tb,tb});
     if(g().iconButton("play",recording?Icon::Stop:transportPlaying?Icon::Pause:Icon::Play,{x,transportY,tb,tb},
                       transportPlaying,L(recording?"Stop":transportPlaying?"Pause":"Play"),!recordingOpen_ || recording,t.green)){
         try {toggleToolbarPlayback();} catch(const std::exception &e) {status_ = e.what();}
         g().requestRedraw();
     }
     x += tb + 2;
+    guideMark("stop", {x,transportY,tb,tb});
     if(g().iconButton("stop", Icon::Stop, {x, transportY, tb, tb}, false, L("Stop"))) {
         stopAtPlaybackAnchor();
         g().requestRedraw();
@@ -1221,11 +1374,14 @@ void AppShell::toolbar(Rect r) {
     {
         const bool loop = loop_ || loopRangeActivation_;
         const Rect loopControl{x, smallControlY, 26, 26};
+        if(guide_.open && guide_.wanted=="list-unloop" && !document_.loopRange && loop)
+            guideMark("list-unloop",loopControl);
         const bool loopEditable = !pluginTake_ && !recorder_;
         if (g().iconButton("loop", Icon::Loop, loopControl, loop, L("Loop"), loopEditable)) toggleLoop();
         if (g().controlResetMenu("loop", loopControl, loopEditable) && loop) toggleLoop();
         x += 28;
         const Rect click{x, smallControlY, 26, 26};
+        guideMark("click", click);
         if (g().iconButton("metronome", Icon::Metronome, click, metronome_, L("Metronome")))
             setMetronomeEnabled(!metronome_);
         if (g().controlResetMenu("metronome", click)) setMetronomeEnabled(false);
@@ -1243,6 +1399,7 @@ void AppShell::toolbar(Rect r) {
     // Tempo LCD: drag vertically or double-click for precise input.
     {
         const Rect tempo{x, y, 114, h};
+        guideMark("tempo", tempo);
         constexpr auto editKey="tempo-text";
         const auto editId=g().id(editKey);
         const bool editable=!recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid();
@@ -1297,7 +1454,8 @@ void AppShell::toolbar(Rect r) {
     }
     // Song position: bar : beat : tick plus clock time.
     {
-        const bool patternPlaying = rollPreview_ && rollPreview_->wholePattern && auditionGraph_;
+        // Both PAT and a piano-roll range use a local preview timeline.
+        const bool patternPlaying = rollPreview_ && auditionGraph_;
         const auto &timeline = patternPlaying ? *auditionGraph_->score :
             playing_ || paused_ ? renderedTimeline() : document_;
         const TempoMap clock(timeline);
@@ -1330,7 +1488,9 @@ void AppShell::toolbar(Rect r) {
             g().hint(L("Click to switch between bars and elapsed time"));
         x += position.w + 6;
         // Time signature and A4 reference.
-        const auto current = meterAt(document_, seekBeat_);
+        // Read the same beat and meter as the adjacent position display. The
+        // edit cursor stays at the playback anchor while audio advances.
+        const auto current = playing_ || paused_ || patternPlaying ? meter : meterAt(document_, seekBeat_);
         char meterTitle[24];
         std::snprintf(meterTitle, sizeof(meterTitle), "%d/%d", current.numerator, current.denominator);
         constexpr float parameterCaption = 14;
@@ -1344,8 +1504,10 @@ void AppShell::toolbar(Rect r) {
         const Rect meterBox = parameterValue(std::max(58.f, std::ceil(g().font().measure(meterCaption, 10)) + 4.f), meterCaption);
         const bool meterEditable = !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid();
         if(g().button(std::string(meterTitle) + "##meter", meterBox, gui::ButtonStyle::Normal, meterEditable, L("Time signature"))) {
-            meterNumeratorText_ = std::to_string(current.numerator);
-            meterDenominatorText_ = std::to_string(current.denominator);
+            // "Apply at cursor" still edits the arrangement at the fixed cursor.
+            const auto editMeter = meterAt(document_, seekBeat_);
+            meterNumeratorText_ = std::to_string(editMeter.numerator);
+            meterDenominatorText_ = std::to_string(editMeter.denominator);
             g().openPopup("meter-popup");
         }
         if(g().beginPopup("meter-popup", meterBox, 290)) {
@@ -1381,6 +1543,10 @@ void AppShell::toolbar(Rect r) {
             g().endPopup();
         }
         const Rect referenceBox = parameterValue(70, L("A4 Hz"));
+        if(guide_.open && guide_.wanted=="reference-field"){
+            guideMark("reference-field",referenceBox);
+            if(g().hoverable(referenceBox) && !g().down())guide_.armed=true;
+        }
         bool automateReference = false;
         double reference = document_.referenceHz;
         if (playing_ || paused_) {
@@ -1440,14 +1606,13 @@ void AppShell::toolbar(Rect r) {
     // Undo / redo / save.
     {
         const bool busy = recorder_ || midiTake_;
+        guideMark("note-undo",{x,smallControlY,26,26});
         if(g().iconButton("undo", Icon::Undo, {x, smallControlY, 26, 26}, false, L("Undo"), !busy))restoreHistory(false);
         x += 28;
         if(g().iconButton("redo", Icon::Redo, {x, smallControlY, 26, 26}, false, L("Redo"), !busy))restoreHistory(true);
         x += 28;
         if(g().iconButton("save", Icon::Save, {x, smallControlY, 26, 26}, hasUnsavedChanges(), L("Save .cwv"), true, t.accent)) {
-            if(savedDocument_ && !projectPath_.empty() && std::filesystem::exists(pathFromUtf8(projectPath_))) {
-                try {saveTo(pathFromUtf8(projectPath_));status_ = "Project saved.";} catch(const std::exception &e) {status_ = e.what();}
-            } else saveProjectAs();
+            saveCurrentProject();
         }
         x += 36;
     }
@@ -1476,7 +1641,18 @@ void AppShell::toolbar(Rect r) {
     };
     for(const auto &toggle : toggles) {
         right -= 32;
-        if(g().iconButton(toggle.key, toggle.icon, {right, auxiliaryY + (h - 30) * .5f, 30, 30}, toggle.on, L(toggle.hint))) {
+        const Rect box{right, auxiliaryY + (h - 30) * .5f, 30, 30};
+        if(guide_.open) {
+            if(toggle.icon==Icon::Browser)guideMark("browser-show",box);
+            const auto target=guide_.wanted;
+            if((toggle.icon==Icon::Monitor && target.starts_with("score-")) ||
+               (toggle.icon==Icon::Playlist && target.starts_with("list-")) ||
+               (toggle.icon==Icon::ChannelRack && target.starts_with("rack-")) ||
+               (toggle.icon==Icon::PianoRoll && (target.starts_with("roll-") || target=="link-advanced")) ||
+               (toggle.icon==Icon::Mixer && target.starts_with("mix-")))
+                guide_.launcher=box.intersect(g().screen());
+        }
+        if(g().iconButton(toggle.key, toggle.icon, box, toggle.on, L(toggle.hint))) {
             switch(toggle.action) {
             case 0: if(playlistWin_.open && g().isWindowFront("playlist"))playlistWin_.open = false;else showPlaylist();break;
             case 1: togglePanel("rack",rackWin_.open);break;
@@ -1545,9 +1721,7 @@ void AppShell::shortcuts() {
     if(!recordingOpen_ && g().key(Key::F9, gui::ModNone, false)) {togglePanel("mixer",mixerWin_.open);}
     if(midiTake_ || recordingOpen_)return;
     if(g().key(Key::S, gui::ModCtrl, false)) {
-        if(savedDocument_ && !projectPath_.empty() && std::filesystem::exists(pathFromUtf8(projectPath_))) {
-            try {saveTo(pathFromUtf8(projectPath_));status_ = "Project saved.";} catch(const std::exception &e) {status_ = e.what();}
-        } else saveProjectAs();
+        saveCurrentProject();
     }
     if(g().key(Key::S, gui::ModCtrl | gui::ModShift, false))saveProjectAs();
     if(g().key(Key::O, gui::ModCtrl, false))openProject();

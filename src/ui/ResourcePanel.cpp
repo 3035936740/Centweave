@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "project/BundledAssets.h"
 #include "core/Paths.h"
 #include "platform/FileDialogs.h"
 #include <algorithm>
@@ -46,6 +47,7 @@ void AppShell::applyReadyResources(){
     if(recorder_ || recordingOpen_ || recordingFuture_.valid() || midiTake_ || pluginTake_ || exportFuture_.valid())throw std::runtime_error(L("Finish recording or export before relocating resources."));
     stop();capturePluginStates();auto before=document_;
     applyResourceRelinks(document_,resourcePlans_);
+    normalizeBundledAssets(document_,base_);
     engine_.releasePrepared();auditionEngine_.releasePrepared();preparedDocument_.reset();pluginFailure_=false;
     invalidateWaveforms();
     sfPath_=pathToUtf8(sf2Path());

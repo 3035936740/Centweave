@@ -8,10 +8,14 @@
 
 namespace cw {
 std::pair<float,float> keyboardLayerWidthRange(KeyPattern pattern,KeyFace face);
+nlohmann::json keyboardOriginData(const KeyboardOrigin &);
+KeyboardOrigin parseKeyboardOrigin(const nlohmann::json &);
 nlohmann::json keyboardLayoutData(const KeyboardLayout &);
 KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &);
-void writeKeyboardLayout(const std::filesystem::path &,const KeyboardLayout &);
-KeyboardLayout readKeyboardLayout(const std::filesystem::path &);
+// Explicitly saved keyboard presets can carry a pattern's tonic. The
+// application preference file remains independent of the active project.
+void writeKeyboardLayout(const std::filesystem::path &,const KeyboardLayout &,const Pattern *source=nullptr);
+KeyboardLayout readKeyboardLayout(const std::filesystem::path &,Pattern *target=nullptr);
 
 // Default staff only. Explicit warts and Ups and Downs retain the fifth chain.
 enum class KeyboardStaff { FifthChain, WholeTone, QuarterToneSubset, Mosh, Smitonic, Archaeotonic, Melodic };
@@ -74,7 +78,7 @@ private:
     bool flats_;
     std::optional<int> tonic_;
     int size_,octaveEdo_=0,referenceEdo_,activeReferenceEdo_=0;
-    std::unique_ptr<RowNotationEngine> backend_,ratioBackend_;
+    std::unique_ptr<RowNotationEngine> backend_,ratioBackend_,arrowBackend_;
     const char *warning_=nullptr,*layoutWarning_=nullptr;
     struct KeyGroup {KeyFace face;int shade;float widthFactor;};
     std::vector<KeyFace> naturalFaces_;
