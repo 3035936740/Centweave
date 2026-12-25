@@ -835,7 +835,9 @@ public:
         if(bus>=outputBusCount() || frames<0 || frames>lastFrames_)return false;
         std::copy_n(rendered_[bus].data(),frames*2,output);return true;
     }
+#ifdef _WIN32
     bool editorVisible() const noexcept override{return editor_.visible();}
+#endif
     bool showEditor() override{return openEditor(true);}
     bool openEditor([[maybe_unused]] bool visible){
 #ifdef _WIN32
