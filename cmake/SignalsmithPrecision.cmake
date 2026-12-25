@@ -323,6 +323,14 @@ set(cw_shared_analysis [=[
     void analyseInputStep(size_t step, size_t past=0) {
         // DynamicSTFT here uses an unsplit FFT, so one step is one channel.
         auto *spectrum = stft.spectrum(step);
+        if (silentPort(step)) {
+            std::fill_n(spectrum, bands, Complex{});
+            return;
+        }
+        if (duplicateRight(step)) {
+            std::copy_n(stft.spectrum(step-1), bands, spectrum);
+            return;
+        }
         if (identicalInputChannels && step > 0) {
             std::copy_n(stft.spectrum(0), bands, spectrum);
             return;
@@ -763,7 +771,7 @@ int synthesisBias = 0;
 			for (int analysis = 0; analysis < (blockProcess.reanalysePrev ? 2 : 1); ++analysis) {
 				// One unsplit analysis step per channel. Identical inputs share FFT work.
 				for (size_t c = 0; c < stft.analyseSteps(); ++c)
-					append(1, identicalInputChannels && c > 0 ? 1 : fastMapped ? 16 : 8);
+					append(1, (identicalInputChannels && c > 0) || sharedPortWork(c) ? 1 : fastMapped ? 16 : 8);
 				append(1, 2); // Analysis copy to Band objects
 			}
 			append(channels, fastMapped ? 5 : 4); // Phase rotation
@@ -776,7 +784,7 @@ int synthesisBias = 0;
 		for (int c = 0; c < channels; ++c) {
 			// Mapped bins can perform angle recovery and complex resynthesis.
 			const size_t weight = !blockProcess.mappedFrequencies ? 4
-				: identicalInputChannels && c > 0 ? 4 : fastMapped ? 13 : 18;
+				: sharedPortWork(c) ? 1 : identicalInputChannels && c > 0 ? 4 : fastMapped ? 13 : 18;
 			append(blockProcess.preliminaryPieces, weight);
 		}
 		append(splitMainPrediction, heavyPrediction ? 11 : 8);
@@ -784,8 +792,8 @@ int synthesisBias = 0;
 		append(1, 2); // Copy predicted output to the spectrum
 		append(1, fastMapped ? 3 : 2); // Gain normalization for the output ring
 		for (int c = 0; c < channels; ++c) {
-			append(1, fastMapped ? 13 : 9); // Inverse transform
-			append(1, fastMapped ? 5 : 4); // Windowed overlap-add
+			append(1, sharedPortWork(c) ? 1 : fastMapped ? 13 : 9); // Inverse transform
+			append(1, silentPort(c) ? 1 : fastMapped ? 5 : 4); // Windowed overlap-add
 		}
 		assert(step == blockProcess.steps);
 		const auto interval = stft.defaultInterval();
@@ -816,6 +824,39 @@ function(cw_half_replace old new)
  string(REPLACE "${old}" "${new}" cw_stretch_header "${cw_stretch_header}")
  set(cw_stretch_header "${cw_stretch_header}" PARENT_SCOPE)
 endfunction()
+# A plugin can start with bit-identical L/R, then develop a stereo tail.
+# Keep both channels' input histories. Retire shared analysis only at the
+# start of a spectral frame so a split transform never changes lanes midway.
+cw_half_replace("bool identicalInputChannels = false;" [=[
+bool identicalInputChannels = false;
+	bool stereoInputPending = false, linkedOutputPorts = false;
+	std::uint32_t pairedPorts = 0, quietPorts = 0, nextPaired = 0, nextQuiet = 0;
+	bool silentPort(size_t c) const { return quietPorts && ((quietPorts >> (c/2)) & 1u); }
+	bool duplicateRight(size_t c) const { return pairedPorts && (c&1) && ((pairedPorts >> (c/2)) & 1u); }
+	bool sharedPortWork(size_t c) const { return silentPort(c) || duplicateRight(c); }]=])
+cw_half_replace("void setIdenticalInputChannels(bool value) { identicalInputChannels = value && channels > 1; }" [=[
+void setIdenticalInputChannels(bool value) {
+		identicalInputChannels = value && channels > 1;
+		stereoInputPending = false;
+	}
+	void separateInputChannelsNextBlock() noexcept { stereoInputPending = true; }
+	void setLinkedOutputPorts(bool enabled) noexcept { linkedOutputPorts = enabled; }
+	// The caller tracks exact histories since reset, one bit per stereo pair.
+	// All channels still advance their own input and output rings.
+	void setLinkedPortHistory(std::uint32_t paired, std::uint32_t quiet) noexcept {
+		nextPaired = linkedOutputPorts && channels <= 64 ? paired : 0;
+		nextQuiet = quiet & nextPaired;
+	}]=])
+cw_half_replace("if (newBlock) {" [=[
+if (newBlock) {
+				if (stereoInputPending) {
+					identicalInputChannels = stereoInputPending = false;
+				}
+				if (pairedPorts != nextPaired || quietPorts != nextQuiet) {
+					pairedPorts = nextPaired;
+					quietPorts = nextQuiet;
+					blockProcess.deadlineShape = 0;
+				}]=])
 cw_half_replace("int intervalSamples, bool splitComputation=false) {"
  "int intervalSamples, bool splitComputation=false, bool reuseHalfRateAnalysis=false) {")
 cw_half_replace("channelPredictions.resize(channels*bands);" [=[
@@ -923,7 +964,16 @@ set(cw_schedule_synth_old [=[
 ]=])
 set(cw_schedule_synth_new [=[
 				if (step < (_splitComputation ? stft.scheduledSynthesisSteps() : stft.synthesiseSteps())) {
-					if (_splitComputation) stft.scheduledSynthesisStep(step);
+					if (_splitComputation) {
+						// A pair's two inverse transforms and overlap-adds are
+						// consecutive. Reuse the left transform in the right
+						// overlap-add, keeping both overlap histories current.
+						if (step && pairedPorts) {
+							const size_t c = (step-1)/2;
+							if (silentPort(c) || ((step&1) && duplicateRight(c))) continue;
+						}
+						stft.scheduledSynthesisStep(step);
+					}
 					else stft.synthesiseStep(step);
 					continue;
 				}
@@ -946,7 +996,7 @@ set(cw_inverse_copy_done [=[
 ]=])
 set(cw_inverse_queue [=[
 #ifdef CW_TEMPO_INVERSE_WORKER
-					if (_splitComputation) stft.queueInverseTransforms();
+					if (_splitComputation && !pairedPorts) stft.queueInverseTransforms();
 #endif
 					continue;
 				}
@@ -1131,8 +1181,12 @@ bool copyOnsetStateFrom(const SignalsmithStretch &other, size_t inputAdvance = S
 # Other channels' preliminary outputs are overwritten without being read.
 # Copy their input and energy predictions, and still synthesise their own PCM.
 cw_half_replace("\t\t\tif (blockProcess.initialZeroOutput) {" [=[
-			if (identicalInputChannels && c > 0 && !customFreqMap && !blockProcess.processFormants) {
-				const auto *reference = predictionsForChannel(0);
+			if (silentPort(c)) {
+				std::fill_n(predictions + startB, endB - startB, Prediction{});
+				return;
+			}
+			if (duplicateRight(c) || (identicalInputChannels && c > 0 && !customFreqMap && !blockProcess.processFormants)) {
+				const auto *reference = predictionsForChannel(duplicateRight(c) ? c-1 : 0);
 				std::copy_n(reference + startB, endB - startB, predictions + startB);
 				return;
 			}
@@ -1166,7 +1220,7 @@ cw_half_replace([=[
 ]=] [=[
 				// The phase-lock pass replaces secondary outputs, and
 				// preliminary prediction reads channel zero in this mode.
-				if (channel > 0 && identicalInputChannels && !customFreqMap && !blockProcess.processFormants)
+				if (sharedPortWork(channel) || (channel > 0 && identicalInputChannels && !customFreqMap && !blockProcess.processFormants))
 					return;
 				for (int b = 0; b < bands; ++b) {
 					auto &bin = bins[b];
@@ -1187,7 +1241,18 @@ cw_half_replace([=[
 			const auto lockBin = [&](int c, int b, const Prediction &dominant, const Complex &phase) {
 				auto &secondary = predictionsForChannel(c)[b];
 				const auto twist = _impl::mul<true>(secondary.input, dominant.input);
-				bandsForChannel(c)[b].output = secondary.makeOutput(_impl::mul(phase, twist));
+				const auto direction = _impl::mul(phase, twist);
+				if (linkedOutputPorts) {
+					// This product contains THREE spectral amplitudes. The
+					// single-bin noise floor makes quiet sends fall back to
+					// input phase much earlier than the main output.
+					const auto power = _impl::norm(direction);
+					if (power > Sample(1e-30) && power <= noiseFloor) {
+						bandsForChannel(c)[b].output = direction*std::sqrt(secondary.energy/power);
+						return;
+					}
+				}
+				bandsForChannel(c)[b].output = secondary.makeOutput(direction);
 			};
 			for (int b = startB; b < endB; ++b) {
 ]=])
@@ -1207,8 +1272,11 @@ cw_half_replace([=[
 			if (validTwistSpan && identicalInputChannels) predictBands.template operator()<true, true>();
 ]=] [=[
 				if constexpr (!BatchStereo) {
-					for (int c = 0; c < channels; ++c)
-						if (c != maxChannel) lockBin(c, b, prediction, outputBin.output);
+					for (int c = 0; c < channels; ++c) {
+						if (c == maxChannel || silentPort(c)) continue;
+						if (duplicateRight(c)) bandsForChannel(c)[b].output = bandsForChannel(c-1)[b].output;
+						else lockBin(c, b, prediction, outputBin.output);
+					}
 				}
 			}
 #if defined(_M_X64) || defined(__SSE2__)

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/AssetLibrary.h"
+#include "core/DrumKit.h"
 #include "core/Model.h"
 #include "core/Paths.h"
 #include <algorithm>
@@ -85,7 +86,12 @@ inline bool makeBundledAssetRelative(std::string &asset, const std::filesystem::
 }
 
 inline void normalizeBundledAssets(Document &doc,const std::filesystem::path &base,bool repairMissing=false) {
-    for(auto &channel:doc.channels)makeBundledAssetRelative(channel.asset,base,repairMissing);
+    for(auto &channel:doc.channels){
+        makeBundledAssetRelative(channel.asset,base,repairMissing);
+        if(channel.kind=="drumpad")forEachDrumAsset(channel.pluginState,[&](std::string &asset){
+            makeBundledAssetRelative(asset,base,repairMissing);
+        });
+    }
     for(auto &pattern:doc.patterns)for(auto &state:pattern.pluginInputStates)
         makeBundledAssetRelative(state.sourceAsset,base,repairMissing);
     for(auto &comp:doc.audioComps)for(auto &take:comp.takes)

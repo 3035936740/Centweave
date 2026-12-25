@@ -96,6 +96,19 @@ class LatencyDelay {
         fadeLength_ = fadeRemaining_ = fadeFrames;
         return true;
     }
+    // A stable tap at least one block behind the write cursor is independent
+    // of this block's input. Pair readAhead() with remember() of the same size.
+    bool canReadAhead(unsigned frames) const noexcept {
+        return frames && !fadeRemaining_ && delay_>=frames;
+    }
+    void readAhead(float *stereo,unsigned frames) const noexcept {
+        const auto size=ring_.size();
+        const auto tap=(write_+size-std::size_t(delay_)*2)%size;
+        const auto length=std::size_t(frames)*2;
+        const auto first=std::min(length,size-tap);
+        std::copy_n(ring_.data()+tap,first,stereo);
+        std::copy_n(ring_.data(),length-first,stereo+first);
+    }
     // Record unprocessed input in a standby ring while the active tap keeps playing.
     void remember(const float *stereo, int frames) noexcept {
         if(ring_.empty() || frames<=0)return;

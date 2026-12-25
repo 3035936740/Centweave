@@ -169,7 +169,7 @@ def write_project(music, path):
             song["clips"].append(dict(id=f"clip-{pid}", patternId=pid, row=row, start=beat(clip_start(j)),
                                       length=length, repeat=False, channelId="", muted=False,
                                       audioSource=False, loopLength=length, sourceOffset=beat(0)))
-    manifest = dict(application="Centweave", formatVersion=song["formatVersion"], version="1.0.0g")
+    manifest = dict(application="Centweave", formatVersion=song["formatVersion"], version="1.0.0h")
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, payload in (("manifest.json", manifest), ("document.json", song)):
             archive.writestr(zipfile.ZipInfo(name), json.dumps(payload, separators=(",", ":")),

@@ -14,6 +14,7 @@
 #include "platform/FileDialogs.h"
 #include "project/BundledAssets.h"
 #include "ui/AppShell.h"
+#include "ui/WaveformColumns.h"
 #include "ui/TimelineRuler.h"
 #include "ui/ExampleProjects.h"
 #include "ui/AutomationCurveDrawing.h"
@@ -581,7 +582,11 @@ void AppShell::playlist() {
             document_.loopRange = false;
     }
     auto editor = content.cutTop(toolbarHeight);
-    if(playlistPickerOpen_ && editor.w >= 420.f) {
+    const bool pickerFits=editor.w>=420.f;
+    if(guide_.open && (guide_.wanted=="list-new-pattern" || guide_.wanted=="list-picker") &&
+       (!pickerFits || editor.h<96.f))
+        guide_.prompt="Click Playlist below to make room for the pattern list and tracks.";
+    if(playlistPickerOpen_ && pickerFits) {
         const float automatic = std::clamp(editor.w * .19f, language_ == Language::Chinese ? 170.f : 208.f, 222.f);
         const float pickerWidth = resizeSidePane(editor, "playlist-picker-divider", playlistPickerWidth_,
                                                  automatic, 140.f, std::min(550.f, editor.w - 205.f));
@@ -1790,6 +1795,16 @@ void AppShell::playlistEditor(Rect area, bool front) {
     const Rect headers{area.x, area.y + ruler, header, area.h - ruler};
     const Rect grid{area.x + header, area.y + ruler, area.w - header, area.h - ruler};
     playlistDropRect_ = grid;
+    // The first loop lesson starts at the right resize handle of the new
+    // project's two-bar clip. Fit it once on entry, including on narrow grids.
+    if(guide_.open && guide_.position && guide_.wanted=="list-repeat" &&
+       guide_.practiceProject==midiInputProject_ && !document_.clips.empty() && grid.w>24) {
+        const auto &clip=document_.clips.front();
+        if(clip.start==Beat{} && clip.length==Beat{8} && clip.length.value()*playlistBeatWidth_>grid.w-12){
+            playlistFirstBeat_=0;
+            playlistBeatWidth_=std::clamp((grid.w-12)/float(clip.length.value()),playlistMinBeatWidth,playlistMaxBeatWidth);
+        }
+    }
     const auto mouse = g().mouse();
     const float dragX = std::clamp(mouse.x, grid.x, std::max(grid.x, grid.right() - 1.f));
     const bool recordingRange = recordingOwnsTimeline();
@@ -2757,16 +2772,14 @@ void AppShell::playlistEditor(Rect area, bool front) {
                     const float center = (box.y + captionHeight + box.bottom()) * .5f;
                     const float amplitude = std::max(0.f, (box.h - captionHeight - 4) * .5f);
                     for (const auto &instance : preview) {
-                        const float from = left + float(instance.start) * playlistBeatWidth_;
-                        const float to = left + float(instance.end) * playlistBeatWidth_;
-                        const double duration = instance.note->duration.value();
-                        for (float px = std::max(from + 1, grid.x); px < std::min(to, grid.right()); px += 2) {
-                            const double fraction = std::clamp((instance.elapsed + (px - from) / playlistBeatWidth_) / duration, 0., 1.);
-                            const double position = source->sampler.reverse ? 1 - fraction : fraction;
-                            const auto bin = std::min(peaks->size() - 1, std::size_t(position * peaks->size()));
-                            const float height = std::max(.5f, amplitude * std::min(1.f, (*peaks)[bin]));
-                            dl.vline(px, center - height, center + height, color, 1.5f);
-                        }
+                        const double zoom=playlistBeatWidth_;
+                        const double from=grid.x+(clip.start.value()+instance.start-playlistFirstBeat_)*zoom;
+                        waveformColumns(*peaks,from,(instance.end-instance.start)*zoom,instance.elapsed*zoom,
+                                        instance.note->duration.value()*zoom,grid.x,grid.right(),
+                                        source->sampler.reverse,[&](double px,double width,float peak){
+                            const float height=std::max(.5f,amplitude*peak);
+                            dl.vline(float(px),center-height,center+height,color,float(width));
+                        });
                     }
                 }
             } else if (!preview.empty()) {
@@ -3613,6 +3626,14 @@ void AppShell::playlistEditor(Rect area, bool front) {
         if (g().ctrl()) {
             const double anchor = playlistFirstBeat_ + (mouse.x - grid.x) / playlistBeatWidth_;
             zoomTime(playlistBeatWidth_ * float(std::pow(1.15, wheel)), anchor, mouse.x - grid.x);
+            // At minimum zoom a narrow ruler can fit the loop, but not the
+            // intro as well. Keep both drag handles reachable in this lesson.
+            if(bgmLesson && wheel<0 && playlistBeatWidth_==playlistMinBeatWidth) {
+                const float span=grid.w/playlistBeatWidth_;
+                if(span>examples::testamentLoopEnd-examples::testamentLoopStart+2 &&
+                   (playlistFirstBeat_>examples::testamentLoopStart || playlistFirstBeat_+span<=examples::testamentLoopEnd+1))
+                    playlistFirstBeat_=std::max(0.f,(examples::testamentLoopStart+examples::testamentLoopEnd-span)*.5f);
+            }
         } else if(g().shift() && !g().alt()) {
             playlistFirstBeat_=std::max(0.f,playlistFirstBeat_-wheel*160.f/playlistBeatWidth_);
         } else if(!g().alt()) {

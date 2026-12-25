@@ -13,6 +13,16 @@ namespace cw {
 class PluginWorkerAudioClient {
     struct Impl;
  public:
+    // Only while editing a stopped graph on the control thread. Each worker
+    // continues its own shutdown after we release our side of the IPC handles.
+    class GraphExitScope {
+    public:
+        GraphExitScope() noexcept;
+        ~GraphExitScope();
+        GraphExitScope(const GraphExitScope &)=delete;
+        GraphExitScope &operator=(const GraphExitScope &)=delete;
+        static std::size_t pending() noexcept;
+    };
     enum class Result {Pending,Ready,Failed};
     enum class Failure {None,ProcessExit,TransportError,PluginError,Timeout};
     class Standby {
@@ -72,6 +82,7 @@ class PluginWorkerAudioClient {
     bool requestParameter(std::uint32_t,double,std::uint64_t serial); // GUI; publishes optimistic value until acknowledged.
     std::string saveProjectState(bool restarting=false,bool activateLatency=false);
     void beginProjectStateCapture(bool restarting,bool activateLatency=false);
+    std::optional<std::string> pollProjectStateCapture(bool wait=false);
     std::string finishProjectStateCapture();
     std::optional<std::uint32_t> announcedRestartLatency() const;
     void loadProjectState(const std::string &state);
@@ -79,6 +90,9 @@ class PluginWorkerAudioClient {
     void setOfflineRender(bool); // Owner thread, rendering externally suspended.
     bool supportsPedalPitchReserve() const;
     void preparePedalPitchReserve();
+    void preparePitchOffline(unsigned);
+    HostPitchStats pitchStats() const noexcept;
+    const HostPitchVoices &pitchVoices() const noexcept; // Sole render owner.
     bool configureProjectMidiSource(unsigned,bool allDialects=false);
     PluginEditorOpenResult requestEditorOpen() noexcept; // GUI owner, independent of audio.
     PluginEditorOpenResult pollEditorOpen() noexcept;

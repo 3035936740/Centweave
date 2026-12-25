@@ -9,6 +9,9 @@ namespace {
     throw std::runtime_error("Isolated plugin hosting is not available on this platform yet");
 }
 }
+PluginWorkerAudioClient::GraphExitScope::GraphExitScope() noexcept=default;
+PluginWorkerAudioClient::GraphExitScope::~GraphExitScope()=default;
+std::size_t PluginWorkerAudioClient::GraphExitScope::pending() noexcept{return 0;}
 struct PluginWorkerAudioClient::Impl {
     std::vector<PluginOutputBus> buses;
 };
@@ -42,6 +45,7 @@ bool PluginWorkerAudioClient::requestParameter(std::uint32_t, double, std::uint6
 std::vector<MidiParameterValue> PluginWorkerAudioClient::pendingParameterValues() const {unavailable();}
 std::string PluginWorkerAudioClient::saveProjectState(bool,bool) {unavailable();}
 void PluginWorkerAudioClient::beginProjectStateCapture(bool,bool) {unavailable();}
+std::optional<std::string> PluginWorkerAudioClient::pollProjectStateCapture(bool) {unavailable();}
 std::string PluginWorkerAudioClient::finishProjectStateCapture() {unavailable();}
 std::optional<std::uint32_t> PluginWorkerAudioClient::announcedRestartLatency() const {return {};}
 void PluginWorkerAudioClient::loadProjectState(const std::string &) {unavailable();}
@@ -49,6 +53,12 @@ void PluginWorkerAudioClient::stopRemoteProcessing() {}
 void PluginWorkerAudioClient::setOfflineRender(bool) {unavailable();}
 bool PluginWorkerAudioClient::supportsPedalPitchReserve() const {return false;}
 void PluginWorkerAudioClient::preparePedalPitchReserve() {unavailable();}
+void PluginWorkerAudioClient::preparePitchOffline(unsigned) {unavailable();}
+HostPitchStats PluginWorkerAudioClient::pitchStats() const noexcept {return {};}
+const HostPitchVoices &PluginWorkerAudioClient::pitchVoices() const noexcept {
+    static const HostPitchVoices empty;
+    return empty;
+}
 bool PluginWorkerAudioClient::configureProjectMidiSource(unsigned,bool) {unavailable();}
 PluginEditorOpenResult PluginWorkerAudioClient::requestEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}
 PluginEditorOpenResult PluginWorkerAudioClient::pollEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}

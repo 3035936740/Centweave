@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include "plugins/HostPitch.h"
 #include "instruments/MpeOutput.h"
 #include <algorithm>
 #include <array>
@@ -54,11 +55,16 @@ struct PluginPitchAdjustment {
         if (clapMidi2 || mts)return !mappedVst3 && up==1 && down==1 && centreLossCents==0;
         return validGain(up) && validGain(down);
     }
-    double offset(double semitones) const noexcept {
+    // Rounded frequencies (e.g. 587.329536 Hz) must not trigger an entire
+    // centre trim. Keep the scaled offset itself, even below this threshold.
+    static constexpr double centreTolerance=1.e-6; // 0.0001 cent
+    double offsetForMotion(double semitones,double motion) const noexcept {
         const double scaled=semitones*(semitones<0?down:up);
-        // Preserve the unbent MIDI key, including Hz round-trip noise.
-        if(centreLossCents==0 || std::abs(semitones)<1.e-9)return scaled;
-        return scaled+std::copysign(centreLossCents/100,semitones);
+        if(centreLossCents==0 || std::abs(motion)<=centreTolerance)return scaled;
+        return scaled+std::copysign(centreLossCents/100,motion);
+    }
+    double offset(double semitones) const noexcept {
+        return offsetForMotion(semitones,semitones);
     }
     int wheel(int value) const noexcept {
         if(up==1 && down==1 && centreLossCents==0)return value;
@@ -74,9 +80,15 @@ class PluginPitchReceiver {
     friend void restorePluginState(IInstrument &,const std::string &);
   protected:
     PluginPitchAdjustment pitchAdjustment_;
-    ~PluginPitchReceiver()=default;
+    std::optional<HostPitchConfig> hostPitch_;
+    bool unbentKeys_=false; // Private voice. No automatic range/zone setup.
+    virtual ~PluginPitchReceiver()=default;
   public:
     PluginPitchAdjustment pitchAdjustment() const noexcept {return pitchAdjustment_;}
+    void useUnbentKeys() noexcept {unbentKeys_=true;}
+    const std::optional<HostPitchConfig> &hostPitchConfig() const noexcept {return hostPitch_;}
+    virtual HostPitchStats pitchStats() const noexcept {return {};}
+    virtual void preparePitchOffline(unsigned) {}
 };
 
 PluginPitchAdjustment pluginPitchAdjustment(const std::string &state);

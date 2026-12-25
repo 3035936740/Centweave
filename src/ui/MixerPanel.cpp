@@ -88,14 +88,41 @@ bool AppShell::canDeleteMixerInsert(std::size_t bus) const {
            !engine_.programOriginRestartPending();
 }
 
+void AppShell::addMixerInsert() {
+    if(document_.mixer.size()>=33)return;
+    beginAudioGraphEdit(L("Adding mixer insert..."),std::to_string(document_.mixer.size()),[this]{
+        if(document_.mixer.size()>=33)return;
+        auto before=document_;
+        document_.mixer.emplace_back();
+        changed(std::move(before));
+    });
+}
+
+void AppShell::removeMixerEffect(std::size_t bus,std::size_t slot) {
+    if(bus>=document_.mixer.size() || slot>=document_.mixer[bus].effects.size())return;
+    const auto &effect=document_.mixer[bus].effects[slot];
+    beginAudioGraphEdit(L("Removing mixer effect..."),pathToUtf8(pathFromUtf8(effect.asset).stem()),
+        [this,bus,id=effect.id]{
+            if(bus>=document_.mixer.size())return;
+            auto &chain=document_.mixer[bus].effects;
+            const auto found=std::ranges::find(chain,id,&PluginSlot::id);
+            if(found==chain.end())return;
+            auto before=document_;
+            chain.erase(found);
+            std::erase_if(document_.automation,[&](const auto &lane){return lane.channelId==id;});
+            changed(std::move(before));
+        });
+}
+
 void AppShell::deleteMixerInsert(std::size_t bus) {
     if (!canDeleteMixerInsert(bus)) return;
+    beginAudioGraphEdit(L("Removing mixer insert..."),std::to_string(bus),[this,bus]{applyDeleteMixerInsert(bus);});
+}
+
+void AppShell::applyDeleteMixerInsert(std::size_t bus) {
+    if (!canDeleteMixerInsert(bus)) return;
     try {
-        if (playing_ || paused_) seekBeat_ = playbackBeat();
-        stop();
         auto before = document_;
-        engine_.captureStates(before, false, nullptr, true);
-        if(auditionStateEditable())auditionEngine_.captureStates(before, false, nullptr, true);
 
         auto next = before;
         const auto &removedEffects = before.mixer[bus].effects;
@@ -145,10 +172,6 @@ void AppShell::deleteMixerInsert(std::size_t bus) {
         updateMixerTopologyUi(before, bus);
         if (engine_.takePluginStateDirty()) pluginStateUnsaved_ = true;
         if (auditionEngine_.takePluginStateDirty() && auditionStateEditable()) pluginStateUnsaved_ = true;
-        engine_.releasePrepared();
-        auditionEngine_.releasePrepared();
-        auditionGraph_.reset();
-        preparedDocument_.reset();
         changed(std::move(before));
     } catch (const std::exception &error) {
         status_ = error.what();
@@ -447,10 +470,7 @@ void AppShell::mixerPanel() {
         const float sx = origin.x + 12 + float(document_.mixer.size()) * (stripW + gap);
         const Rect add{sx, origin.y + 4, 28, 28};
         if (g().iconButton("add-insert", gui::Icon::Plus, add, false, L("Add insert"), document_.mixer.size() < 33)) {
-            stop();
-            const auto before = document_;
-            document_.mixer.push_back(MixerStrip{});
-            changed(before);
+            addMixerInsert();
         }
     }
     g().endScroll();
@@ -475,29 +495,55 @@ void AppShell::mixerInsertPanel(Rect area) {
         char title[64];
         if (bus == 0) std::snprintf(title, sizeof(title), "%s", L("Master"));
         else std::snprintf(title, sizeof(title), L("Insert %d"), int(bus));
-        f.heading(title);
+        const auto banner=f.row(28);
+        dl.gradient(banner,t.toolbarTop,t.toolbarBottom);
+        gui::drawSkin(dl,banner,t,gui::SkinSurface::Toolbar);
+        dl.stroke(banner,t.border);
+        dl.fill(banner.takeLeft(3),t.accent);
+        const auto info=banner.shrink(10,0);
+        g().label(info.takeLeft(info.w*.44f),title,t.textBright,t.titleFont+1);
+        g().label(info.takeRight(info.w*.56f),L(bus?"Output: Master":"Output: Audio device"),t.textDim,t.smallFont,gui::Align::Right);
     }
     {
         std::string inputs;
-        for (const auto &channel : document_.channels)
-            if (channel.mixer == int(bus)) inputs += (inputs.empty() ? "" : ", ") + channel.name;
-        f.valueRow(L("Inputs"), inputs.empty() ? std::string("-") : inputs);
-        f.valueRow(L("Output"), L(bus ? "Output: Master" : "Output: Audio device"));
-        if (!document_.channels.empty()) {
-            auto &channel = document_.channels[channelIndex_];
-            int route = channel.mixer;
-            if (f.integer((std::string(L("Route selected channel")) + "##route").c_str(),
-                          route, 0, int(document_.mixer.size()) - 1, Channel::defaultMixer)) {
-                if (!mixBefore_) mixBefore_ = document_;
-                channel.mixer = route;
-                mixEdited_ = true;
+        for(const auto &channel:document_.channels)
+            if(channel.mixer==int(bus))inputs+=(inputs.empty()?"":", ")+channel.name;
+        // A single selected input is already identified by the routing row.
+        if(document_.channels.empty() || document_.channels[channelIndex_].mixer!=int(bus) ||
+           inputs!=document_.channels[channelIndex_].name){
+            const auto row=f.row(19);
+            g().label(row.takeLeft(74),L("Inputs"),t.textDim,t.smallFont);
+            g().label(row.cutLeft(76),inputs.empty()?"—":inputs,t.text,t.smallFont,gui::Align::Right);
+            if(g().hoverable(row) && !inputs.empty())g().tooltip(inputs);
+        }
+        if(!document_.channels.empty()){
+            auto &channel=document_.channels[channelIndex_];
+            int route=channel.mixer;
+            const auto routing=f.row(24);
+            const auto field=routing.takeRight(60);
+            const auto label=routing.cutRight(68);
+            const float width=std::min(label.w*.55f,g().font().measure(L("Route selected channel"),t.smallFont)+8);
+            g().label(label.takeLeft(width),L("Route selected channel"),t.textDim,t.smallFont);
+            g().label(label.cutLeft(width),channel.name,t.text,t.smallFont,gui::Align::Right);
+            if(g().hoverable(label))g().tooltip(channel.name+"  ·  "+L("Drag a channel button onto a strip to route it."));
+            if(g().integer("route",field,route,0,int(document_.mixer.size())-1,true,{},{Channel::defaultMixer})){
+                if(!mixBefore_)mixBefore_=document_;
+                channel.mixer=route;
+                mixEdited_=true;
             }
-            f.dim(channel.name + "  |  " + L("Drag a channel button onto a strip to route it."));
         }
     }
-    // ----- plugin effect slots
-    f.heading(L("Effects"));
-    if(f.button(L("Add plugin effect")))g().openPopup("mixer-add-effect");
+    // Keep controls on a shared grid, including when duplicate names are used.
+    const auto caption=std::string(L("Effects"))+"  "+std::to_string(document_.mixer[bus].effects.size())+"/8";
+    const float captionW=g().font().measure(caption,t.smallFont)+10;
+    const float actionW=std::max(g().font().measure(L("Add plugin effect"),t.fontSize),
+                                 g().font().measure(L("Built-in effects..."),t.fontSize))+14;
+    const bool compact=captionW+actionW*2+6<=f.width();
+    const auto section=f.row(compact?24:18);
+    g().label(section.takeLeft(compact?captionW:section.w),caption,t.accent,t.smallFont);
+    const auto actions=compact?section.cutLeft(captionW):f.row(24);
+    const float actionWidth=std::floor((actions.w-6)*.5f);
+    if(g().button(L("Add plugin effect"),actions.takeLeft(actionWidth)))g().openPopup("mixer-add-effect");
     if(g().beginPopup("mixer-add-effect",{g().mouse().x,g().mouse().y,1,1},218,0,gui::Side::Cursor)) {
         const bool canAdd=document_.mixer[bus].effects.size()<8 && !recordingOwnsTimeline() && !exportFuture_.valid();
         factoryPluginMenu(canAdd,bus);
@@ -509,16 +555,15 @@ void AppShell::mixerInsertPanel(Rect area) {
             });
         g().endPopup();
     }
-    f.sameLine();
-    if (f.button(L("Built-in effects..."))) showPanel("builtin-effects",builtinEffectsOpen_);
+    const auto button=actions.cutLeft(actionWidth+6);
+    if(g().button(L("Built-in effects..."),button))showPanel("builtin-effects",builtinEffectsOpen_);
     if(guide_.open && guide_.wanted=="mix-effect" && !guide_.observed && !guide_.layer){
-        const auto button=f.lastRect();
         if(button.y<area.y || button.bottom()>area.bottom()){
             effectsScroll_=std::max(0.f,effectsScroll_+button.cy()-area.cy());
             g().requestRedraw();
         }
     }
-    guideMark("mix-effect",f.lastRect());
+    guideMark("mix-effect",button);
     std::optional<std::tuple<std::string, std::uint32_t, double, std::string>> selectAutomation;
     std::optional<std::size_t> removeEffect;
     std::optional<std::pair<std::size_t,std::vector<PluginInputRoute>>> inputChange;
@@ -527,29 +572,42 @@ void AppShell::mixerInsertPanel(Rect area) {
         const auto stableId = effect.id;
         const PresetTarget preset{PresetTarget::Kind::PluginEffect, stableId};
         gui::Gui::Scope scope(g(), stableId);
-        const Rect row = f.row(24);
-        g().checkbox("##enabled", {row.x, row.y + 1, 22, 22}, effect.enabled);
-        auto title = pathToUtf8(pathFromUtf8(effect.asset).stem());
-        if (const auto name = presetName(preset); !name.empty()) title += " · " + name;
-        if (g().button(title + "##open", {row.x + 26, row.y, row.w - 108, 24}, gui::ButtonStyle::Normal, true, L("Open plugin"))) {
-            pendingPluginEditorId_ = stableId;
-        }
-        const Rect options{row.right() - 78, row.y, 24, 24};
-        if (presetMenu(preset, options, g().iconButton("presets", gui::Icon::MoreVertical, options, false, L("Presets")), true)) {
+        const bool expanded=effectsExpanded_.contains(stableId);
+        const Rect row=f.row(26);
+        dl.fill(row,expanded?t.panelLight:t.panelAlt);
+        dl.stroke(row,t.border);
+        dl.fill(row.takeLeft(3),!effect.enabled?t.border:expanded?t.accent:t.green);
+        const auto inner=row.shrink(4,2);
+        g().checkbox("##enabled",inner.takeLeft(21),effect.enabled);
+        const auto open=inner.cutLeft(22).cutRight(78);
+        const auto name=pathToUtf8(pathFromUtf8(effect.asset).stem());
+        auto title=name;
+        if(const auto presetTitle=presetName(preset);!presetTitle.empty())title+=" · "+presetTitle;
+        if(g().button("##open",open,gui::ButtonStyle::Normal,true,std::string(L("Open plugin"))+" · "+title))
+            pendingPluginEditorId_=stableId;
+        g().label(open.takeLeft(28),"0"+std::to_string(slot+1),effect.enabled?t.accent:t.textDisabled,t.smallFont,gui::Align::Center);
+        g().label(open.cutLeft(30).cutRight(5),title,effect.enabled?t.textBright:t.textDisabled,t.fontSize);
+        const auto options=inner.takeRight(76).takeLeft(24);
+        if(presetMenu(preset,options,g().iconButton("presets",gui::Icon::MoreVertical,options,false,L("Presets")),true)){
             g().endScroll();
             return;
         }
-        const bool expanded = effectsExpanded_.contains(stableId);
-        if (g().iconButton("expand", expanded ? gui::Icon::ChevronDown : gui::Icon::ChevronRight, {row.right() - 52, row.y, 24, 24}, expanded, L("Effect parameters"))) {
-            if (expanded) effectsExpanded_.erase(stableId);
+        if(g().iconButton("expand",expanded?gui::Icon::ChevronDown:gui::Icon::ChevronRight,
+                          inner.takeRight(50).takeLeft(24),expanded,L("Effect parameters"))){
+            if(expanded)effectsExpanded_.erase(stableId);
             else effectsExpanded_.insert(stableId);
         }
-        if (g().iconButton("remove", gui::Icon::Trash, {row.right() - 24, row.y, 24, 24}, false, L("Remove"))) removeEffect = slot;
+        if(g().iconButton("remove",gui::Icon::Trash,inner.takeRight(24),false,L("Remove")))removeEffect=slot;
         if (!expanded) continue;
         try {
-            ensurePluginPreview();
+            // Drawing an expanded slot must not stop a paused transport or
+            // start the audio device again immediately after Space.
+            if(!preparedDocument_ || !engine_.effectMatches(bus,slot,effect) || !engine_.effect(bus,slot)){
+                if(playing_ || enginePreviewing_ || paused_ || exportFuture_.valid())continue;
+                ensurePluginPreview();
+            }
             auto *plugin = engine_.effect(bus, slot);
-            if (!plugin) continue;
+            if (!plugin || !engine_.effectMatches(bus,slot,effect)) continue;
             f.indent(12);
             const auto inputPorts=plugin->inputBusInfo();
             const bool hasAuxiliary=inputPorts.size()>1 &&
@@ -621,19 +679,22 @@ void AppShell::mixerInsertPanel(Rect area) {
                 bool automate = false;
                 const bool canAutomate = !pluginTake_ && !pluginLoopPreview_ && plugin->supportsParameterAutomation(parameter.id);
                 const bool edited = g().slider("value", slider, value, 0, 1, "%.3f", live, false,
-                    {pluginTake_ ? std::nullopt : parameter.defaultValue, canAutomate ? &automate : nullptr});
+                    {pluginTake_ ? std::nullopt : parameter.defaultValue, canAutomate ? &automate : nullptr,false,{},!processing});
                 if (g().activated("value")) captureEffectAutomation(bus, slot, PluginEditKind::Begin, parameter.id);
                 if (edited) {
                     captureEffectAutomation(bus, slot, PluginEditKind::Value, parameter.id, value);
                     try {
                         const bool capturing = pluginTake_ && eqTakeBus_==SIZE_MAX && !pluginTakeOutput_ && pluginTakeBus_==bus && pluginTakeSlot_==slot;
                         const bool liveMixerEdit = playing_ && !pluginTake_ && !pluginLoopPreview_;
-                        if (processing && !(liveMixerEdit ? engine_.editLiveEffectParameter(bus,slot,parameter,value) :
-                                                           plugin->setLiveParameter(parameter.id,value))) {
+                    const auto idleEdit=processing ? std::optional<double>{} : plugin->applyProjectParameter(parameter.id,value);
+                    const bool accepted=!processing ? idleEdit.has_value() :
+                        liveMixerEdit ? engine_.editLiveEffectParameter(bus,slot,parameter,value) :
+                                        plugin->setLiveParameter(parameter.id,value);
+                    if (!accepted) {
                             status_ = "Plugin control queue full or parameter unavailable";
                             if (pluginTake_) pluginTake_->invalidate();
                         } else {
-                            if (!processing) plugin->setParameter(parameter.id, value);
+                        if(idleEdit)value=*idleEdit;
                             pendingPatternSync_.insert(plugin);
                             if (!liveMixerEdit && !capturing) engine_.rememberEffectManualParameter(bus,slot,parameter.id,value);
                             rememberEffectTweak(bus,slot,parameter.id,value);
@@ -650,15 +711,7 @@ void AppShell::mixerInsertPanel(Rect area) {
         } catch (const std::exception &e) {status_ = e.what();}
     }
     if(inputChange && !removeEffect)try{setEffectInputRoutes(bus,inputChange->first,std::move(inputChange->second));}catch(const std::exception &e){status_=e.what();}
-    if (removeEffect) {
-        stop();
-        const auto before = document_;
-        auto &effects = document_.mixer[bus].effects;
-        const auto targetId = effects[*removeEffect].id;
-        effects.erase(effects.begin() + std::ptrdiff_t(*removeEffect));
-        document_.automation.erase(std::remove_if(document_.automation.begin(), document_.automation.end(), [&](const auto &a) {return a.channelId == targetId;}), document_.automation.end());
-        changed(before);
-    }
+    if (removeEffect)removeMixerEffect(bus,*removeEffect);
     if (selectAutomation && !removeEffect) {
         const auto &[id,parameter,value,name]=*selectAutomation;
         try {selectEffectAutomation(id,parameter,value,name);} catch (const std::exception &e) {status_ = e.what();}

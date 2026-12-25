@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <variant>
 namespace cw {
-enum class ResourceTarget { Instrument, Effect, CompTake, SpectralMask };
+enum class ResourceTarget { Instrument, Effect, CompTake, SpectralMask, DrumSample };
 enum class ResourceStatus { Found, Missing, Unavailable };
 struct ProjectResource {
     ResourceTarget target=ResourceTarget::Instrument;

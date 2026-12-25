@@ -458,6 +458,7 @@ public:
         width=rect.right-rect.left;height=rect.bottom-rect.top;
         return true;
     }
+    bool visible() const noexcept {return window_ && IsWindowVisible(window_);}
     bool hasVisibleEmbeddedChild() const noexcept {
         if(!window_ || !IsWindowVisible(window_))return false;
         for(auto child=GetWindow(window_,GW_CHILD);child;child=GetWindow(child,GW_HWNDNEXT)){
@@ -508,6 +509,7 @@ public:
     bool clientSize(int &,int &) const {return false;}
     void hide(){}
     bool show(){return false;}
+    bool visible() const noexcept {return false;}
     void setAppearance(const PluginEditorAppearance &) noexcept {}
     PluginPresetAction takePresetMenuRequest() noexcept{return PluginPresetAction::None;}
 };

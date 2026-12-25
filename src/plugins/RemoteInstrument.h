@@ -23,6 +23,29 @@ struct RestartStateCapture {
 // Control owner, on distinct suspended sources. Collects all submitted replies.
 void captureRestartingPluginStates(std::span<RestartStateCapture>);
 std::string captureSuspendedProjectPluginState(IInstrument &); // Audio callbacks must be suspended.
+// A stopped graph stays alive and unmodified until its snapshots have been
+// collected. Each worker has its own control pipe and can save concurrently.
+class StoppedGraphCapture {
+    struct Entry {
+        IInstrument *source;
+        std::optional<std::string> state;
+        bool pending=false;
+    };
+    std::vector<Entry> entries_;
+    std::size_t completed_=0;
+public:
+    StoppedGraphCapture()=default;
+    StoppedGraphCapture(const StoppedGraphCapture &)=delete;
+    StoppedGraphCapture &operator=(const StoppedGraphCapture &)=delete;
+    ~StoppedGraphCapture();
+    void add(IInstrument &);
+    bool poll();
+    std::string take(IInstrument &);
+    std::size_t completed() const {return completed_;}
+    std::size_t size() const {return entries_.size();}
+};
+// Host transport latency only, excluding the plug-in's own DSP latency.
+std::uint32_t remoteBridgeLatency(const IInstrument &) noexcept;
 bool remoteEditorVisible(const IInstrument &) noexcept; // UI owner only.
 void closeLegacyEditorBeforeAudioStops(IInstrument &);
 void discardStoppedRemoteAudio(IInstrument &) noexcept;

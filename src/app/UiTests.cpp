@@ -39,6 +39,7 @@
 #include "instruments/BuiltinFactory.h"
 #include "instruments/sampler/SamplerInstrument.h"
 #include "plugins/PluginHost.h"
+#include "plugins/HostPitch.h"
 #include "plugins/OutputRouting.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/RemoteInstrument.h"
@@ -94,6 +95,9 @@ namespace cw {
 void sendMidiIdentityRequest(const MidiDevice &output);
 #endif
 int runBeginnerGuideTest(const std::filesystem::path &,const std::filesystem::path &,Language);
+int runAutoPitchUiTest(const std::filesystem::path &,const std::filesystem::path &,Language,const std::filesystem::path &);
+int runAudioGraphEditTest(const std::filesystem::path &,const std::filesystem::path &,Language,const std::filesystem::path &);
+int runChannelPanelTest(const std::filesystem::path &,const std::filesystem::path &,Language,std::string_view);
 int runPlaybackEditing(const std::filesystem::path &,const std::filesystem::path &,Language);
 int runDevicePlaybackEditing(const std::filesystem::path &,const std::filesystem::path &,Language);
 int runTimelineZoom(const std::filesystem::path &,const std::filesystem::path &,Language);
@@ -862,7 +866,7 @@ struct UiTests {
     }
 #include "../../tests/AudioExportParityUiCase.h"
     static int checkTuningWorkshop(const std::filesystem::path &base,const std::filesystem::path &output,
-                                   Language language,bool light) {
+                                   Language language,bool light,bool fifthsOnly=false) {
         const auto methods=scaleBuilderSpecs();
         require(methods.size()==17,"Missing scale builder");
         for(std::size_t i=0;i<methods.size();++i){
@@ -909,11 +913,12 @@ struct UiTests {
         std::ofstream(swi)<<"\"Absolute test\"\n1 = [1 1>@Hz.432\n[-2 0 1>\n[-1 1>\n[1>\n";
 
         gui::Font font;
-        font.load(base/"resources/fonts/CentweaveSansSC-Regular.ttf");
+        font.load(base/"resources/fonts"/(language.external()?"CentweaveSansJP-Regular.ttf":"CentweaveSansSC-Regular.ttf"));
         gui::Gui gui(font);
         auto owner=std::make_unique<AppShell>(base,output/"user-data",false);
         auto &app=*owner;
         app.configureUi(language,light,false);
+        if(language.external())app.setUiLanguage("ja",false);
         app.document_=Document{};
         require(app.rollNotation_==PitchNotation::Automatic && !app.rollKeyboard_.tuning &&
                 app.rollKeyboard_.pattern==KeyPattern::Natural,"Incorrect default keyboard preset");
@@ -957,6 +962,62 @@ struct UiTests {
             renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
             gui::writePng(surface,output/name);
         };
+        if(fifthsOnly) {
+            auto &pattern=app.document_.patterns.front();
+            pattern.setKeyboardFallback(22,KeyboardOrigin{});
+            app.rollKeyboard_.tuning=true;
+            app.rollNotation_=PitchNotation::Kud;
+            app.keyboardConfigOpen_=true;
+            const auto rows=[&]() -> KeyboardRows & {return app.keyboardRowsFor(app.rollKeyboardBase(pattern),nullptr);};
+            const auto toggle=[&] {click(findText(l("Limit arrow bases on the fifth chain")));frame();};
+            const auto changePreference=[&](const char *target) {
+                auto field=findText(l("Enharmonic preference"));field.x+=180;
+                click(field);click(findText(l(target)));frame();
+            };
+            frame();frame();frame();
+            require(!app.rollKeyboard_.arrowBases,"Fifth-chain customization should be opt-in");
+            shot("automatic-22.png");
+            const auto automatic=rows().row(2).name;
+            toggle();
+            auto &range=app.rollKeyboard_.arrowBases;
+            require(range==FifthRange{} && rows().row(2).name=="C♯v4","22 EDO sharp-side spelling");
+            shot("sharp-22.png");
+            gui::Input wheel;
+            wheel.mouse=findText(l("Plain notes"));wheel.mouse.x+=180;wheel.wheel.y=1;
+            frame(wheel);frame();
+            require(range->length()==13,"Plain-note count did not change");
+            click(findText(l("Sharp / flat origin")));
+            click(findText("F#"));frame();
+            require(range->origin==6 && range->up==12 && rows().row(12).name=="F♯4",
+                    "Sharp origin must be six ascending fifths");
+            shot("fs-22.png");
+            changePreference("Prefer flats");
+            require(range->origin==-6 && range->down==12 && rows().row(10).name=="G♭4",
+                    "Flat origin must be six descending fifths");
+            findText("Gb");shot("gb-22.png");
+            changePreference("Show enharmonic names");
+            findText("Gb/F#");shot("paired-22.png");
+            require(readKeyboardLayout(output/"user-data"/"roll-keyboard.json")==app.rollKeyboard_,
+                    "Custom origin and dual preference did not survive saving");
+            changePreference("Prefer sharps");
+            toggle();
+            require(!range && rows().row(2).name==automatic,"Automatic spelling did not return");
+            for(int n:{19,10,25,31}) {
+                pattern.setKeyboardFallback(n,KeyboardOrigin{});
+                frame();frame();
+                const auto original=rows().row(n/2).name;
+                toggle();
+                require(range && rows().fifthChain()->resolve(*range,false).length()==(n==19?19:std::min(n,12)),
+                        "The range did not follow the active EDO");
+                shot(("sharp-"+std::to_string(n)+".png").c_str());
+                toggle();
+                require(!range && rows().row(n/2).name==original,"A disabled range still changed the keyboard");
+            }
+            click(findText(l("About")));frame();frame();
+            findText(l("Custom fifth chain"));
+            shot("about-31.png");
+            return 0;
+        }
         app.tuningOpen_=true;
         frame();frame();frame();
         findText(l("Default"));
@@ -1729,7 +1790,7 @@ struct UiTests {
                     app.rollNotation_==originalNotation && activeKeyboard()==13,"Fifth-chain switch changed the grid or was not saved");
             shot("keyboard-fifths-13.png");
             click(findText(l("Limit arrow bases on the fifth chain")));frame();
-            require(app.rollKeyboard_.arrowBases==FifthRange{},"Missing natural fifth range");
+            require(app.rollKeyboard_.arrowBases==FifthRange{0,1,10},"Missing twelve-note fifth range");
             const auto checkCounts=[&](int down,int up) {
                 const auto label=findText(l("Fifths down / up"));
                 std::vector<std::string> values;
@@ -1742,17 +1803,19 @@ struct UiTests {
                         "Displayed counts did not follow the fifth shift");
             };
             click(findText(l("Up a fifth")));frame();
-            checkCounts(0,6);
-            require(readKeyboardLayout(output/"user-data"/"roll-keyboard.json").arrowBases==FifthRange{0,0,6}
+            checkCounts(0,11);
+            require(readKeyboardLayout(output/"user-data"/"roll-keyboard.json").arrowBases==FifthRange{0,0,11}
                     && currentSharp()==-3,"Shifting the base range changed the wart or failed to persist");
             shot("keyboard-fifths-bases.png");
             click(findText(l("Down a fifth")));frame();
             require(app.rollKeyboard_.arrowBases==FifthRange{},"Could not shift the bases down one fifth");
-            checkCounts(1,5);
+            checkCounts(1,10);
             click(findText(l("Down a fifth")));frame();
-            checkCounts(2,4);
+            checkCounts(1,10); // F is the last natural before the flat side.
+            click(findText(l("Up a fifth")));frame();
+            checkCounts(0,11);
             click(findText(l("Reset to default")));frame();
-            checkCounts(1,5);
+            checkCounts(1,10);
             require(app.rollKeyboard_.arrowBases==FifthRange{} && currentSharp()==-3 &&
                     app.rollKeyboard_.fifthChain,"Resetting the range changed the keyboard");
             click(findText(l("Limit arrow bases on the fifth chain")));frame();
@@ -7238,6 +7301,10 @@ struct UiTests {
 #endif
 
     static int run(const std::filesystem::path &base, const std::filesystem::path &output, Language language, bool light, std::string_view test,const std::filesystem::path &fixture={},bool texturePresent=false) {
+        if(test=="plugin-auto-pitch")return runAutoPitchUiTest(base,output,language,fixture);
+        if(test=="audio-graph-edit")return runAudioGraphEditTest(base,output,language,fixture);
+        if(test=="channel-panels" || test.starts_with("insert-replay") || test=="drum-pads")
+            return runChannelPanelTest(base,output,language,test);
 #ifdef _WIN32
         if (test == "edit-playback" || test == "edit-playback-direct")
             return checkEditPlayback(base, output, fixture, test == "edit-playback");
@@ -7432,7 +7499,7 @@ struct UiTests {
         if(vst3Restart)test="plugin-restart-latency";
         else if(nativeRestart)test.remove_suffix(7);
         const bool staleMpeOutput=test=="plugin-mpe-output-stale" || test=="plugin-mpe-output-stale-isolated";
-        require(test=="musescore-general" || test=="pedal-automation" || test=="browser-settings" || test=="arrangement-tools" || test=="delete-shortcuts" || test=="history-reset" || test=="note-colors" || test=="form-columns" || staleMpeOutput || steppeHotLayout || clapAudioLayoutCase || ordrumboxProgramCase || test == "effect-loop-edge" || test == "effect-loop-edge-isolated" || test == "effect-loop-native" || test == "effect-loop-native-isolated" || test == "effect-loop-take" || test == "effect-loop-take-isolated" || test == "eq-loop-take" || test == "plugin-loop-native-parameter-short-isolated" || test == "plugin-loop-parameter-clock" || test == "plugin-loop-parameter-clock-isolated" || test == "plugin-loop-parameter-write" || test == "plugin-loop-parameter-write-isolated" || test == "plugin-clap-native-parameter" || test == "plugin-clap-native-parameter-isolated" || test == "plugin-loop-native-parameter" || test == "plugin-loop-native-parameter-isolated" || test == "plugin-native-parameter" || test == "plugin-native-parameter-isolated" || test == "plugin-timeline-parameter" || test == "plugin-timeline-parameter-isolated" || test == "plugin-loop-first" || test == "plugin-loop-first-isolated" || test == "plugin-loop-history" || test == "plugin-loop-history-isolated" || test == "plugin-input-edit-loss" || test == "plugin-input-edit-loss-isolated" || test == "plugin-mpe-output" || test == "plugin-mpe-output-isolated" || test == "workflow-interactions" || test == "plugin-midi-cc-realtime" || test == "transport-feedback" || test == "responsive-workspace" || test == "responsive-panels" || test == "responsive-toolbar" || test == "future-cc-update" || test == "future-cc-update-isolated" || test == "future-cc-device" || test == "future-cc-device-isolated" || test == "future-cc-device-add" || test == "future-cc-device-add-isolated" || test == "future-cc-device-first" || test == "future-cc-device-first-isolated" || test == "future-cc-device-first-late-isolated" || test == "future-cc-device-first-loop" || test == "future-cc-device-first-loop-isolated" || test == "future-cc-device-first-loop-history" || test == "future-cc-device-first-loop-history-isolated" || test == "future-cc-deadline" || test == "sysex-note-update" || test == "sysex-note-update-isolated" || test == "shortcut-focus" || test == "tempo-sampler" || (test == "tempo-sampler-device" || test == "tempo-sampler-device-half" || test == "tempo-sampler-device-half-trace" || test == "tempo-sampler-device-normal" || test == "tempo-sampler-device-double" || test == "tempo-sampler-device-double-unison" || test == "tempo-sampler-device-double-transposed" || test == "tempo-sampler-device-double-transposed-trace" || test == "tempo-sampler-device-burst") || test == "additive" || test == "spectral-mask" || test == "harmonics" || test == "plugin-input-parameter" || test == "plugin-input-parameter-isolated" || test == "plugin-midi-repair" || test == "plugin-midi-repair-isolated" || test == "plugin-midi-bank" || test == "plugin-midi-bank-isolated" || test == "plugin-midi-history" || test == "plugin-midi-history-isolated" || test == "midi-sysex-recording" || test == "midi-sysex" || test == "plugin-program-preset" || test == "plugin-program-preset-isolated" || test == "plugin-program-preset-dexed" || test == "plugin-program-preset-dexed-isolated" || test == "plugin-program-preset-dexed-bank-cc" || test == "plugin-program-preset-dexed-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap" || test == "plugin-program-preset-dexed-clap-isolated" || test == "plugin-program-preset-dexed-clap-bank" || test == "plugin-program-preset-dexed-clap-bank-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc" || test == "plugin-program-preset-dexed-clap-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc-learn" || test == "plugin-program-preset-dexed-clap-bank-cc-learn-isolated" || test == "plugin-program-preset-dynamic" || test == "plugin-program-preset-dynamic-isolated" || test == "plugin-program-preset-dynamic-ports" || test == "plugin-program-preset-dynamic-ports-isolated" || test == "plugin-program-preset-dynamic-latency" || test == "sf2-deadline-retry" || test == "sf2-ended-restore" || test == "sf2-limiter-bypass-live" || test == "sf2-limiter-lookahead-rebuild" || test == "sf2-reverb-predelay-live" || test == "sf2-pitch-live-ui" || test == "sf2-pressure-live-ui" || test == "sf2-brightness-live-ui" || test == "sf2-note-loop-undo" || test == "sf2-note-undo" || test == "sf2-automatic-restore" || test == "sf2-expression-reset" || test == "sf2-control-history" || test == "playback-registry" || test == "sampler-control-history" || test == "midi-gate-edit" || test == "midi-held-pitch" || test == "midi-note-update" || test == "audio-comp" || test == "audio-punch" || test == "audio-loop" || test == "midi-realtime" || test == "midi-events" || test == "midi-program" || test == "performance-window" || test == "performance-1080p" || test == "plugin-midi-cc-isolated" || test == "plugin-midi-cc" || test == "raster-tuning" || test == "raster-sfx" || test == "raster-import" || test == "raster-custom" || test == "raster-params" || test == "sampler-cc" || test == "midi-cc" || test == "midi-export" || test == "midi-mpe" || test == "time-stretch" || test == "plugin-sidechain" || test == "plugin-restart-latency" || test == "plugin-restart-layout" || test == "plugin-restart" || test == "plugin-failure" || test == "performance-unique" || test == "performance" || test == "smoke" || test == "layout" || test == "transport" || test == "roll" || test == "playlist" || test.starts_with("playlist-plugin-history") || test == "playlist-sf2-linear" || test == "mixer" || test == "dialogs", "Unknown GUI test case");
+        require(test=="musescore-general" || test=="pedal-automation" || test=="browser-settings" || test=="hidpi-workspace" || test=="arrangement-tools" || test=="delete-shortcuts" || test=="history-reset" || test=="note-colors" || test=="form-columns" || staleMpeOutput || steppeHotLayout || clapAudioLayoutCase || ordrumboxProgramCase || test == "effect-loop-edge" || test == "effect-loop-edge-isolated" || test == "effect-loop-native" || test == "effect-loop-native-isolated" || test == "effect-loop-take" || test == "effect-loop-take-isolated" || test == "eq-loop-take" || test == "plugin-loop-native-parameter-short-isolated" || test == "plugin-loop-parameter-clock" || test == "plugin-loop-parameter-clock-isolated" || test == "plugin-loop-parameter-write" || test == "plugin-loop-parameter-write-isolated" || test == "plugin-clap-native-parameter" || test == "plugin-clap-native-parameter-isolated" || test == "plugin-loop-native-parameter" || test == "plugin-loop-native-parameter-isolated" || test == "plugin-native-parameter" || test == "plugin-native-parameter-isolated" || test == "plugin-timeline-parameter" || test == "plugin-timeline-parameter-isolated" || test == "plugin-loop-first" || test == "plugin-loop-first-isolated" || test == "plugin-loop-history" || test == "plugin-loop-history-isolated" || test == "plugin-input-edit-loss" || test == "plugin-input-edit-loss-isolated" || test == "plugin-mpe-output" || test == "plugin-mpe-output-isolated" || test == "workflow-interactions" || test == "plugin-midi-cc-realtime" || test == "transport-feedback" || test == "responsive-workspace" || test == "responsive-panels" || test == "responsive-toolbar" || test == "future-cc-update" || test == "future-cc-update-isolated" || test == "future-cc-device" || test == "future-cc-device-isolated" || test == "future-cc-device-add" || test == "future-cc-device-add-isolated" || test == "future-cc-device-first" || test == "future-cc-device-first-isolated" || test == "future-cc-device-first-late-isolated" || test == "future-cc-device-first-loop" || test == "future-cc-device-first-loop-isolated" || test == "future-cc-device-first-loop-history" || test == "future-cc-device-first-loop-history-isolated" || test == "future-cc-deadline" || test == "sysex-note-update" || test == "sysex-note-update-isolated" || test == "shortcut-focus" || test == "tempo-sampler" || (test == "tempo-sampler-device" || test == "tempo-sampler-device-half" || test == "tempo-sampler-device-half-trace" || test == "tempo-sampler-device-normal" || test == "tempo-sampler-device-double" || test == "tempo-sampler-device-double-unison" || test == "tempo-sampler-device-double-transposed" || test == "tempo-sampler-device-double-transposed-trace" || test == "tempo-sampler-device-burst") || test == "additive" || test == "spectral-mask" || test == "harmonics" || test == "plugin-input-parameter" || test == "plugin-input-parameter-isolated" || test == "plugin-midi-repair" || test == "plugin-midi-repair-isolated" || test == "plugin-midi-bank" || test == "plugin-midi-bank-isolated" || test == "plugin-midi-history" || test == "plugin-midi-history-isolated" || test == "midi-sysex-recording" || test == "midi-sysex" || test == "plugin-program-preset" || test == "plugin-program-preset-isolated" || test == "plugin-program-preset-host-pitch" || test == "plugin-program-preset-host-pitch-isolated" || test == "plugin-program-preset-dexed" || test == "plugin-program-preset-dexed-isolated" || test == "plugin-program-preset-dexed-bank-cc" || test == "plugin-program-preset-dexed-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap" || test == "plugin-program-preset-dexed-clap-isolated" || test == "plugin-program-preset-dexed-clap-bank" || test == "plugin-program-preset-dexed-clap-bank-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc" || test == "plugin-program-preset-dexed-clap-bank-cc-isolated" || test == "plugin-program-preset-dexed-clap-bank-cc-learn" || test == "plugin-program-preset-dexed-clap-bank-cc-learn-isolated" || test == "plugin-program-preset-dynamic" || test == "plugin-program-preset-dynamic-isolated" || test == "plugin-program-preset-dynamic-ports" || test == "plugin-program-preset-dynamic-ports-isolated" || test == "plugin-program-preset-dynamic-latency" || test == "sf2-deadline-retry" || test == "sf2-ended-restore" || test == "sf2-limiter-bypass-live" || test == "sf2-limiter-lookahead-rebuild" || test == "sf2-reverb-predelay-live" || test == "sf2-pitch-live-ui" || test == "sf2-pressure-live-ui" || test == "sf2-brightness-live-ui" || test == "sf2-note-loop-undo" || test == "sf2-note-undo" || test == "sf2-automatic-restore" || test == "sf2-expression-reset" || test == "sf2-control-history" || test == "playback-registry" || test == "sampler-control-history" || test == "midi-gate-edit" || test == "midi-held-pitch" || test == "midi-note-update" || test == "audio-comp" || test == "audio-punch" || test == "audio-loop" || test == "midi-realtime" || test == "midi-events" || test == "midi-program" || test == "performance-window" || test == "performance-1080p" || test == "plugin-midi-cc-isolated" || test == "plugin-midi-cc" || test == "raster-tuning" || test == "raster-sfx" || test == "raster-import" || test == "raster-custom" || test == "raster-params" || test == "sampler-cc" || test == "midi-cc" || test == "midi-export" || test == "midi-mpe" || test == "time-stretch" || test == "plugin-sidechain" || test == "plugin-restart-latency" || test == "plugin-restart-layout" || test == "plugin-restart" || test == "plugin-failure" || test == "performance-unique" || test == "performance" || test == "smoke" || test == "layout" || test == "transport" || test == "roll" || test == "playlist" || test.starts_with("playlist-plugin-history") || test == "playlist-sf2-linear" || test == "mixer" || test == "dialogs", "Unknown GUI test case");
         std::filesystem::create_directories(output);
         const auto user = test=="browser-settings"
             ? output/("browser-settings-user-"+newId()) : output/"user-data";
@@ -7541,6 +7608,43 @@ struct UiTests {
         auto key = [&](gui::Key key, unsigned mods = 0) {
             gui::Input input;input.mods = mods;input.keys.push_back({key, mods, false});frame(input);frame();
         };
+        if(test=="hidpi-workspace"){
+            namespace bar=gui::windowTitle;
+            surface.resize(3840,2160);
+            for(const auto *theme:{"dark","frutiger-aero"}){
+                if(std::string_view(theme)!="dark" &&
+                   std::ranges::find(app.themePacks_,theme,&ThemePack::id)==app.themePacks_.end())continue;
+                app.setUiTheme(theme,false);
+                for(float scale:{2.f,2.25f,2.5f,3.f,1.5f}){
+                    const gui::Viewport viewport(surface.width,surface.height,3840,2160,scale);
+                    width=viewport.width();height=viewport.height();
+                    frame();frame();
+                    app.openBasicSettings(AppShell::SettingsSection::Theme);
+                    frame();frame();
+                    const auto panel=app.dialogRects_.at("basic-settings");
+                    const float x=panel.right()-bar::frame-bar::closeRight-bar::closeSize*.5f;
+                    const float y=panel.y+bar::frame+bar::closeY+bar::closeSize*.5f;
+                    const auto close=viewport.toWindow({x,y,1,1});
+                    rasterizer.render(surface,gui.drawOrder(),scale,gui.theme().desktop);
+                    if(scale==2.5f)
+                        gui::writePng(surface,output/(std::string(theme)+"-4k-250.png"));
+                    // The old clipping bug left a working but invisible close button.
+                    // Check ink against the title bar *before* the hover highlight.
+                    const int cx=int(close.x),cy=int(close.y);
+                    require(cx>=0 && cx+int(6*scale)<surface.width && cy>=0 && cy<surface.height,
+                            "Settings close button moved off screen after a DPI change");
+                    const auto *row=surface.pixels.data()+std::size_t(cy)*surface.width;
+                    const auto ink=row[cx],bg=row[cx+int(6*scale)];
+                    const int contrast=std::abs(gui::red(ink)-gui::red(bg))+std::abs(gui::green(ink)-gui::green(bg))+
+                                       std::abs(gui::blue(ink)-gui::blue(bg));
+                    require(contrast>80,"Settings close icon disappeared at high DPI");
+                    click(viewport.fromWindow({float(cx),float(cy)}));
+                    require(!app.basicSettingsOpen_,"Visible settings close button missed the mouse");
+                }
+                std::cout<<"PASS 4K workspace, settings chrome and mouse after DPI changes: "<<theme<<'\n';
+            }
+            return 0;
+        }
         const auto toolbarPoint=[&](const char *hint){
             for(float x=8.f;x<width-8.f;x+=4.f){
                 gui::Input input;input.mouse={x,50.f};frame(input);
@@ -9558,16 +9662,126 @@ struct UiTests {
         }
         if(test.starts_with("plugin-program-preset")){
             const bool realDexed=test.starts_with("plugin-program-preset-dexed");
-            require(realDexed?std::filesystem::exists(fixture):std::filesystem::is_regular_file(fixture),
+            const bool pitchCase=test.starts_with("plugin-program-preset-host-pitch");
+            require((realDexed || pitchCase)?std::filesystem::exists(fixture):std::filesystem::is_regular_file(fixture),
                 "Program preset UI fixture missing");
             const bool isolated=test.ends_with("-isolated"),vst3=fixture.extension()==".vst3";
             app.document_=demoDocument();app.document_.channels.resize(1);app.document_.patterns.resize(1);app.document_.clips.resize(1);
-            auto &channel=app.document_.channels[0];channel.kind=vst3?"vst3":"clap";channel.name="Program preset receiver";channel.asset=pathToUtf8(std::filesystem::absolute(fixture));
+            auto &channel=app.document_.channels[0];channel.kind=pluginFileKind(fixture);channel.name="Program preset receiver";channel.asset=pathToUtf8(std::filesystem::absolute(fixture));
             auto seed=makePlugin(fixture,48000,0,{});channel.pluginState=capturePluginState(*seed);seed.reset();
             require(!app.document_.patterns[0].notes.empty(),"Preset UI needs microtonal notes");app.document_.patterns[0].notes[0].pitch={PitchBinding::AbsoluteHz,564.707394928,{}};
             app.isolatePlugins_=isolated;app.isolatePluginsDraft_=isolated;app.headlessAudio_=true;app.openChannelSettings();
             if(!test.starts_with("plugin-program-preset-dynamic"))app.ensurePluginPreview();
             const auto original=app.document_;
+            if(pitchCase){
+                app.dialogRects_[app.channelSettingsKey()]={420,24,675,840};
+                frame();gui.bringToFront(app.channelSettingsKey());frame();
+                auto label=[&](const char *s){return textPoint(localized(s,language));};
+                const auto waitForTest=[&]{
+                    require(bool(app.pluginPitchSession_),"Pitch test did not start");
+                    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(75);
+                    while(!app.pitchTestReady(0) && std::chrono::steady_clock::now()<deadline) {
+                        frame();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    require(app.pitchTestReady(0),"Pitch test did not finish");
+                    frame();frame();
+                };
+                require(app.pitchTestReady(0),"Missing test receiver");
+                click(label("Pitch and MPE"));
+                label("Per-note tuning");
+                click(label("Plugin native"));
+                const bool keepTime=language.external();
+                const auto mode=keepTime?HostPitchMode::KeepTime:HostPitchMode::Resample;
+                const auto title=keepTime?"Host pitch · Preserve duration":"Host pitch · Low latency";
+                click(label(title));
+                const auto voiceLabel=label("Realtime voices");
+                const unsigned voices=pluginFileKind(fixture)=="vst2" ? (isolated?1u:2u) : 8u;
+                if(voices!=8){
+                    click({app.dialogRects_.at(app.channelSettingsKey()).x+220,voiceLabel.y},2);
+                    gui::Input edit;edit.text=std::to_string(voices);frame(edit);
+                    key(gui::Key::Enter);frame();
+                    require(app.channelSettingsState().pitchVoices==int(voices),"Realtime voice entry was clamped");
+                }
+                shot("host-pitch-channel");
+                click(label("Test selected tuning"));
+                waitForTest();
+                shot("host-pitch-verified");
+                label("Verified independent host pitch");
+                const auto saved=[&](){return pluginHostPitch(app.document_.channels.at(0).pluginState);};
+                require(!saved() && !app.playing_,"Measuring changed the project or started playback");
+                click(label("Apply verified correction"));
+                waitForTest();
+                shot("host-pitch-applied");
+                label("Host pitch active");
+                const auto applied=saved();
+                require(applied && applied->mode==mode && applied->voices==voices &&
+                        activeHostPitch(*app.engine_.instrument(0))==applied,
+                        "Host tuning was not installed in the playing receiver");
+                app.pluginPitchSession_.reset();
+                frame();frame();
+                shot("host-pitch-active");
+                label("Active route");
+                click(label(title));
+                click(label("Plugin native"));
+                click(label("Restore plugin tuning"));
+                require(!saved() && !activeHostPitch(*app.engine_.instrument(0)),"Native tuning was not restored");
+                const auto checkInstalled=[&](const std::optional<HostPitchConfig>& expected){
+                    app.ensurePluginPreview();
+                    auto *s=app.engine_.instrument(0);
+                    require(s && activeHostPitch(*s)==expected,"Playback tuning disagrees with history");
+                };
+                app.restoreHistory(false);
+                require(saved()==applied,"Undo did not restore host tuning");
+                checkInstalled(applied);
+                app.restoreHistory(true);
+                require(!saved(),"Redo did not restore native tuning");
+                checkInstalled({});
+                app.restoreHistory(false);
+                checkInstalled(applied);
+                // Exercise the live source exchange used by the SONG/PAT switch.
+                app.setPatternTransport(false);
+                app.seekBeat_=0.;
+                app.play();
+                for(bool pat:{false,true,false}){
+                    app.setPatternTransport(pat);
+                    const auto started=[&]{return pat?app.auditioning_:app.playing_;};
+                    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+                    while(!started() && std::chrono::steady_clock::now()<deadline){
+                        app.pollProjectAudioLoad();
+                        app.pollPatternWarmups();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    require(started(),pat?"PAT did not start":"SONG did not start");
+                    auto &engine=pat?app.auditionEngine_:app.engine_;
+                    auto *source=engine.instrument(0);
+                    require(source && activeHostPitch(*source)==applied,"Tuning changed across SONG/PAT switch");
+                    std::array<float,1024> frames{};
+                    float peak=0.f;
+                    for(unsigned i=0;i<24;++i){
+                        engine.process(frames.data(),512);
+                        for(float f:frames){
+                            require(std::isfinite(f),"Non-finite sample across SONG/PAT switch");
+                            peak=std::max(peak,std::abs(f));
+                        }
+                        if(isolatedDiagnostics(*source))std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                    }
+                    const auto stats=hostPitchStats(*source);
+                    require(stats.starts && !stats.faults && !stats.rejected && peak>1e-6f,
+                            pat?"PAT missed its tuned attack":"SONG missed its tuned attack");
+                }
+                app.stop();
+                checkInstalled(applied);
+                const auto id=app.document_.channels.front().id;
+                app.cloneInstrumentTracks(std::array{id});
+                require(app.document_.channels.size()==2 && app.document_.channels.back().id!=id &&
+                        pluginHostPitch(app.document_.channels.back().pluginState)==applied,"Clone lost host tuning");
+                checkInstalled(applied);
+                auto *copy=app.engine_.instrument(1);
+                require(copy && copy!=app.engine_.instrument(0) && activeHostPitch(*copy)==applied,
+                        "Clone failed to create a separate tuned playback instance");
+                return 0;
+            }
             if(realDexed){
                 app.dialogRects_[app.channelSettingsKey()]={470,30,610,850};
                 frame();gui.bringToFront(app.channelSettingsKey());frame();
@@ -11395,7 +11609,9 @@ struct UiTests {
             boundaryDifference=0;for(std::size_t i=0;i<adopted.size();++i)
                 boundaryDifference=std::max(boundaryDifference,std::abs(double(adopted[i])-secondReference[i]));
             require(boundaryDifference<1e-6 && !boundaryEngine->takePluginProcessingError(),"Second sampler loop controls failed PCM reference");
-            app.openChannelSettings();shot("sampler-cc-mapping");textPoint(localized("MIDI controllers",language));textPoint(localized("CC 7: volume; 10: stereo balance; 11: expression.",language));
+            app.openChannelSettings();frame();frame();
+            click(textPoint(localized("Channel mix",language)));
+            shot("sampler-cc-mapping");textPoint(localized("MIDI controllers",language));textPoint(localized("CC 7: volume; 10: stereo balance; 11: expression.",language));
             require(app.dialogRects_.at(app.channelSettingsKey()).y>=0 && app.dialogRects_.at(app.channelSettingsKey()).bottom()<=height,"Sampler settings grew beyond the visible screen");
             std::cout<<"PASS sampler CC UI: MIDI input, mute/expression/pan/sustain, actual Keep, source/lifetime, undo/redo, save/reopen and replay audio\n";return 0;
         }
@@ -12258,6 +12474,7 @@ struct UiTests {
                 clock+=1./30;gui.beginFrame(input,width,height,clock);
                 gui::Rect window{10,10,600,880};
                 if(gui.beginWindow("clap-audio-layout-settings","CLAP",window)){
+                    app.channelSettingsState().pluginPage=2;
                     Form form(gui,{20,40,550,830});app.pluginPanel(form);
                 }
                 gui.endWindow();gui.endFrame();
@@ -12318,6 +12535,7 @@ struct UiTests {
             app.document_.channels[0].kind="clap";app.document_.channels[0].asset=pathToUtf8(std::filesystem::absolute(fixture));
             app.document_.patterns[0].notes={{newId(),Beat{},Beat(8),Pitch{PitchBinding::AbsoluteHz,431},1,app.document_.channels[0].id}};app.document_.clips[0].length=Beat(8);
             std::string currentPreset;
+            app.channelSettingsState().pluginPage=1;
             if(staleMpeOutput){
                 auto native=makePlugin(std::filesystem::absolute(fixture),48000,0,{});
                 const MpeOutputConfig unavailable{false,15,48,true};
@@ -12424,7 +12642,8 @@ struct UiTests {
             auto togglePreparedEffect=[&]{
                 const auto label=textPoint(pathToUtf8(fixture.stem()));std::optional<gui::Vec2> toggle;
                 for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
-                    if(cmd.type==gui::DrawCmd::RoundGradient && cmd.rect.h==24 && cmd.rect.w>100 && cmd.rect.contains(label))toggle=gui::Vec2{cmd.rect.x-15,cmd.rect.cy()};
+                    if(cmd.type==gui::DrawCmd::RoundGradient && cmd.rect.w>100 && cmd.rect.contains(label))
+                        toggle=gui::Vec2{cmd.rect.x-15,cmd.rect.cy()};
                 require(toggle.has_value(),"Effect enable checkbox geometry not found");click(*toggle);
             };
             auto settleBypass=[&]{const auto at=app.engine_.position();settleLiveRoute();require(app.engine_.instrument(0)==heldSource && app.engine_.latencyFrames()==heldPdc && app.engine_.position()>at,"Effect bypass replaced source/PDC or stopped musical time");};
@@ -12476,7 +12695,8 @@ struct UiTests {
                 clock+=1./30;gui.beginFrame(input,width,height,clock);
                 gui::Rect window{10,10,600,700};
                 if(gui.beginWindow("output-routing-settings","Output routing",window)){
-                    Form form(gui,{20,40,550,640});app.pluginPanel(form);
+                app.channelSettingsState().pluginPage=2;
+                Form form(gui,{20,40,550,640});app.pluginPanel(form);
                 }
                 gui.endWindow();gui.endFrame();
             };
@@ -21797,6 +22017,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
     if (test == "score-pitch-collection") return UiTests::checkScorePitchCollection(base,output);
     if (test == "audio-export-parity") return UiTests::checkAudioExportParity(base,output,fixture);
     if (test == "tuning-workshop") return UiTests::checkTuningWorkshop(base,output,language,light);
+    if (test == "keyboard-fifths") return UiTests::checkTuningWorkshop(base,output,language,light,true);
     const bool diagramEditTest=test=="chord-diagram-resave-edits";
     const bool diagramDeleteTest=test=="chord-diagram-delete-root";
     const bool diagramTest=diagramEditTest || diagramDeleteTest || test=="chord-diagram-playthrough";

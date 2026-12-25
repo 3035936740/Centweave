@@ -63,7 +63,7 @@ const Chapter chapters[] = {
         {"rack-file",Gesture::Left,"Load your own sounds",
          "Click + and choose Add sampler. Choose the practice WAV or your own sound. Click Open. The new channel plays from the piano roll."},
         {"add",Gesture::Left,"Load a plug-in or synth",
-         "Click Add, then point to Preset plugins. Choose the highlighted instrument. For an external .clap, .vst3 or VST .dll, use Add plugin.","Add plugin"},
+         "Click Add, then point to Preset plugins. Choose the highlighted instrument. For .clap, .vst3 or VST2 (.dll, .vst), choose Add plugin.","Add plugin"},
         {"rack-copy",Gesture::Right,"Clone or replace",
          "Right-click a name. Clone keeps the original for comparison. Replace instrument changes its sound source. Play the same notes again to check the result."},
     }},

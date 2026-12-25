@@ -14,8 +14,10 @@
 #include "app/WindowTextInput.h"
 #include "app/PluginRestartWake.h"
 #include "app/PluginPitchProbe.h"
+#include "app/AutoPluginPitch.h"
 #include "core/PluginFormat.h"
 #include "plugins/PluginHost.h"
+#include "plugins/HostPitch.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/PluginWorker.h"
 #include "plugins/RemoteInstrument.h"
@@ -516,6 +518,8 @@ int runApp(int argc, char **argv) {
 #endif
         if(argc>2 && std::strcmp(argv[1],"--presentation-probe")==0)return cw::runPresentationProbe(cw::pathFromUtf8(argv[2]));
         if(argc>2 && std::strcmp(argv[1],"--recording-crash-fixture")==0)return cw::recordingCrashFixture(cw::pathFromUtf8(argv[2]));
+        if(argc==6 && std::strcmp(argv[1],"--auto-plugin-pitch")==0)
+            return cw::pitchTest::automaticPitchChild(cw::pathFromUtf8(argv[2]),argv[3],std::stoull(argv[4]),std::stoi(argv[5]));
         if(argc>2 && std::strcmp(argv[1],"--plugin-worker")==0)return cw::runPluginWorker(cw::pathFromUtf8(argv[2]));
         if(argc>2 && std::strcmp(argv[1],"--plugin-worker-main-stall-probe")==0){cw::probePluginWorkerMainStall(std::filesystem::absolute(cw::pathFromUtf8(argv[0])),cw::pathFromUtf8(argv[2]));return 0;}
         if(argc>2 && std::strcmp(argv[1],"--plugin-worker-timeout-probe")==0){cw::probePluginWorkerTimeout(std::filesystem::absolute(cw::pathFromUtf8(argv[0])),cw::pathFromUtf8(argv[2]));return 0;}
@@ -553,9 +557,20 @@ int runApp(int argc, char **argv) {
                 report["hostingMode"]=isolated?"isolated worker":"in-process probe";
                 report["latencyIncludesBridge"]=isolated;
                 const auto path=cw::pathFromUtf8(argv[2]);
+                std::optional<cw::HostPitchConfig> hostPitch;
+                for(int i=4;i<argc;++i)if(std::strcmp(argv[i],"--host-pitch")==0){
+                    if(++i==argc)throw std::runtime_error("Missing host pitch mode");
+                    hostPitch.emplace();
+                    if(std::strcmp(argv[i],"time")==0)hostPitch->mode=cw::HostPitchMode::KeepTime;
+                    else if(std::strcmp(argv[i],"resample")!=0)throw std::runtime_error("Invalid host pitch mode");
+                    report["hostPitch"]=argv[i];
+                    // Allow a full chord, its release and the next chord.
+                    hostPitch->voices=6;
+                }
                 auto create=[&](const std::string &initial=std::string{}){
-                    auto source=isolated?cw::makeRemotePlugin(cw::currentExecutable(),path,48000,0,initial)
-                                        :cw::makePlugin(path,48000,0,initial);
+                    const auto settings=hostPitch && initial.empty() ? cw::pluginStateWithHostPitch(initial,hostPitch) : initial;
+                    auto source=isolated?cw::makeRemotePlugin(cw::currentExecutable(),path,48000,0,settings)
+                                        :cw::makePlugin(path,48000,0,settings);
                     // Match the playback graph. CLAP can publish a port or
                     // latency change on activation, before rendering starts.
                     if(cw::pluginFileKind(path)=="clap" && source->processingSuspendedForRestart()){
@@ -599,11 +614,13 @@ int runApp(int argc, char **argv) {
                     if(found==applied.end() || std::abs(found->value-value)>1e-5)throw std::runtime_error("Probe parameter value not applied");
                     report["parameterEdits"].push_back({{"id",id},{"value",value},{"observed",found->value}});
                 }
-                const bool projectSnapshot=std::any_of(argv,argv+argc,[](const char *arg){return std::strcmp(arg,"--project-state-roundtrip")==0;});
+                const bool projectSnapshot=hostPitch || std::any_of(argv,argv+argc,[](const char *arg){return std::strcmp(arg,"--project-state-roundtrip")==0;});
                 const auto state=plugin->saveState();report["stateBytes"]=state.size();
                 // Capture both restore paths before processing: the reference and
                 // restored instances must begin at the same point in the probe.
                 const auto projectState=projectSnapshot?cw::capturePluginState(*plugin):std::string{};
+                if(hostPitch && cw::pluginHostPitch(projectState)!=hostPitch)
+                    throw std::runtime_error("Host pitch setting lost on project state capture");
                 const auto parameters=plugin->parameters();
                 report["stateCapturePoint"]="before note and reference rendering";
                 report["noteHz"]=frequency;report["noteAccepted"]=plugin->noteOn(1,frequency,.8);
@@ -625,6 +642,8 @@ int runApp(int argc, char **argv) {
                 report["stateRestoreMode"]=projectSnapshot ? "project native state plus parameter snapshot" : "native state only";
                 report["stateRestoreLifecycle"]=projectSnapshot?"factory initial state before publication":"existing instance state load";
                 auto restored=create(projectState);
+                if(hostPitch && cw::activeHostPitch(*restored)!=hostPitch)
+                    throw std::runtime_error("Host pitch setting lost on project state reload");
                 if(!projectSnapshot)restored->loadState(state);
                 report["restoredInputBusCount"]=restored->inputBusCount();
                 const auto restoredParameters=restored->parameters();
@@ -654,6 +673,14 @@ int runApp(int argc, char **argv) {
                 if(error>1e-5)throw std::runtime_error("State parameter roundtrip differs");
                 if(std::any_of(argv,argv+argc,[](const char *arg){return std::strcmp(arg,"--pitch-chords")==0;}))
                     report["pitchProbe"]=cw::probePluginPitch(*restored);
+                if(hostPitch){
+                    if(cw::activeHostPitch(*restored)!=hostPitch)
+                        throw std::runtime_error("Restored host pitch settings differ");
+                    const auto stats=cw::hostPitchStats(*restored);
+                    report["voicePool"]={{"starts",stats.starts},{"stolen",stats.stolen},{"rejected",stats.rejected},
+                        {"faults",stats.faults},{"capacity",stats.capacity},{"peak",stats.peak}};
+                    if(stats.faults || stats.rejected || stats.stolen)throw std::runtime_error("Host pitch voice loss during probe");
+                }
                 report["ok"]=true;
             }catch(const std::exception &e){report["error"]=e.what();}
             std::ofstream file(cw::pathFromUtf8(argv[3]));if(!file)throw std::runtime_error("Cannot write plugin probe report");file<<report.dump(2);
@@ -902,7 +929,11 @@ int runApp(int argc, char **argv) {
                 if (std::strcmp(argv[i], "--language") == 0) {
                     const std::string_view locale=argv[++i];
                     if(test && locale=="ja" && (std::string_view(argv[2]).starts_with("raster-") ||
-                       std::string_view(argv[2])=="beginner-guide" ||
+                       std::string_view(argv[2])=="drum-pads" || std::string_view(argv[2])=="channel-panels" ||
+                       std::string_view(argv[2])=="audio-graph-edit" ||
+                       std::string_view(argv[2])=="plugin-auto-pitch" ||
+                       std::string_view(argv[2]).starts_with("plugin-program-preset-host-pitch") ||
+                       std::string_view(argv[2])=="beginner-guide" || std::string_view(argv[2])=="keyboard-fifths" ||
                        std::string_view(argv[2])=="guide-walkthrough" || std::string_view(argv[2])=="timeline-zoom"))
                         language=cw::Language(cw::readLanguagePack(base/"resources/language-packs/ja.json").translations);
                     else language=locale=="zh"?cw::Language::Chinese:cw::Language::English;

@@ -14,6 +14,22 @@ struct FrameworkPitchLabel {
 
 struct EdoSpelling { int letter = -1, alteration = 0, micro = 0, octave = 0; };
 std::string fifthBaseName(int coordinate);
+// The enharmonic pair at a 12-key selector is not a pair of equivalent
+// coordinates. In particular F sharp is +6, G flat is -6.
+int fifthCoordinate(int pitchClass,bool flats);
+int fifthPitchClass(int coordinate);
+
+struct FifthChain {
+    int edo, fifth;
+    int sharpSteps() const {return 7*fifth-4*edo;}
+    bool singleStep() const {return std::abs(sharpSteps())==1;}
+    int cycle() const;
+    int maxLength() const;
+    FifthRange defaults(bool flats) const;
+    // Resolve a saved window against the active EDO without truncating the
+    // user's original range when a different marker temporarily takes over.
+    FifthRange resolve(FifthRange requested,bool flats) const;
+};
 
 // Part V of Alt-Tuner Manual and Primer uses Ups and Downs for equal
 // divisions and Color Notation for ratios. A grid carries its own tonic.

@@ -1,4 +1,5 @@
 #include "core/AdditiveSettings.h"
+#include "core/DrumKit.h"
 #include "core/RasterSettings.h"
 #include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
@@ -369,7 +370,11 @@ void validate(const Document &d) {
         }
         if(c.kind=="additive"){readAdditiveSettings(c.pluginState);if(!c.asset.empty() || c.bank || c.preset)throw std::invalid_argument("Additive instrument has no external asset or MIDI preset");}
         if(c.kind=="raster"){const auto settings=readRasterSettings(c.pluginState);if(c.preset>18 || (c.preset>=15 && !settings.customTones))throw std::invalid_argument("RasterTone custom oscillator requires a tone bank");}
-        if (c.kind != "sf2" && c.kind != "sampler" && c.kind != "raster" && !isPluginKind(c.kind) && c.kind != "additive")
+        if(c.kind=="drumpad"){
+            (void)drumKitView(c.pluginState);
+            if(!c.asset.empty() || c.bank || c.preset)throw std::invalid_argument("Drum samples belong to pad layers");
+        }
+        if (c.kind != "sf2" && c.kind != "sampler" && c.kind != "raster" && !isPluginKind(c.kind) && c.kind != "additive" && c.kind!="drumpad")
             throw std::invalid_argument("Unsupported instrument kind");
         if (c.mixer < 0 || std::size_t(c.mixer) >= d.mixer.size())
             throw std::invalid_argument("Invalid mixer route");
@@ -660,6 +665,7 @@ void validate(const Document &d) {
             if(const auto &layout=m.keyboardLayout) {
                 const auto validColor=[](const std::string &color){return color.empty() || appearanceColor(color).has_value();};
                 if(layout->keys.empty() || layout->keys.size()>maxTuningDegrees ||
+                   (layout->arrowBases && !layout->arrowBases->valid()) ||
                    std::ranges::any_of(layout->layers,[&](const auto &l){return !validColor(l.color);}) ||
                    std::ranges::any_of(layout->keys,[&](const auto &key){
                        return !validColor(key.background) || key.name.size()>256 ||

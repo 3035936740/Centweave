@@ -30,6 +30,9 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     }
     case FileDialogKind::PluginFile: {
         FileDialogSpec spec{false, false, {".clap", ".vst3"}, {}};
+#if defined(_WIN32) || defined(__linux__)
+        spec.extensions.push_back(".vst");
+#endif
 #if defined(_WIN32)
         spec.extensions.push_back(".dll");
 #elif defined(__linux__)
@@ -51,6 +54,9 @@ FileDialogSpec fileDialogSpec(FileDialogKind kind) {
     case FileDialogKind::ScaleExport: return {true, false, {".scl"}, ".scl"};
     case FileDialogKind::KeyboardMappingExport: return {true, false, {".kbm"}, ".kbm"};
     case FileDialogKind::AdditivePresetOpen: return {false, false, {".cwa"}, {}};
+    case FileDialogKind::DrumKitOpen: return {false, false, {".cwkit"}, {}};
+    case FileDialogKind::DrumKitExport:
+    case FileDialogKind::DrumKitSave: return {true, false, {".cwkit"}, ".cwkit"};
     case FileDialogKind::AdditivePresetSave: return {true, false, {".cwa"}, ".cwa"};
     case FileDialogKind::CustomScaleOpen: return {false, false, {".cws"}, {}};
     case FileDialogKind::LinkSnapOpen:
@@ -115,6 +121,9 @@ const char *dialogTitle(FileDialogKind kind) {
     case FileDialogKind::ScaleExport: return "Export Scala .scl";
     case FileDialogKind::KeyboardMappingExport: return "Export Scala .kbm";
     case FileDialogKind::AdditivePresetOpen: return "Import additive preset";
+    case FileDialogKind::DrumKitOpen: return "Load drum kit";
+    case FileDialogKind::DrumKitSave: return "Save drum kit";
+    case FileDialogKind::DrumKitExport: return "Export drum kit";
     case FileDialogKind::AdditivePresetSave: return "Export additive preset";
     case FileDialogKind::CustomScaleOpen: return "Load custom scale...";
     case FileDialogKind::LinkSnapOpen: return "Import snap preset...";
@@ -179,6 +188,9 @@ static std::filesystem::path directoryHistory(const std::filesystem::path &user,
     case FileDialogKind::ScaleExport: return user / "file-dialog-history" / "scale-export";
     case FileDialogKind::KeyboardMappingExport: return user / "file-dialog-history" / "keyboard-mapping-export";
     case FileDialogKind::AdditivePresetOpen: return user / "file-dialog-history" / "additive-preset-open";
+    case FileDialogKind::DrumKitOpen: return user / "file-dialog-history" / "drum-kit-open";
+    case FileDialogKind::DrumKitExport:
+    case FileDialogKind::DrumKitSave: return user / "file-dialog-history" / "drum-kit-save";
     case FileDialogKind::AdditivePresetSave: return user / "file-dialog-history" / "additive-preset-save";
     case FileDialogKind::CustomScaleOpen: return user / "file-dialog-history" / "custom-scale-open";
     case FileDialogKind::CustomScaleSave: return user / "file-dialog-history" / "custom-scale-save";

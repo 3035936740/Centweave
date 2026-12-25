@@ -104,6 +104,10 @@ std::filesystem::path collectProject(const Document &document, const std::filesy
     for (auto &channel : portable.channels) {
         checkCancel(cancel);
         const auto previousAsset=channel.asset;
+        if(channel.kind=="drumpad"){
+            forEachDrumAsset(channel.pluginState,[&](std::string &asset){checkCancel(cancel);collectAsset(asset,channel.name);});
+            continue;
+        }
         if(channel.kind=="sampler" && channel.asset.empty())continue; // An intentional silent placeholder has no resource to collect.
         if (channel.kind == "sampler" || channel.kind == "sf2") {
             collectAsset(channel.asset,channel.name);
@@ -138,6 +142,12 @@ std::filesystem::path collectProject(const Document &document, const std::filesy
         throw std::runtime_error("Cannot write resource manifest");
     saveProject(portable, staging / "Project.cwv");
     auto loaded = loadProject(staging / "Project.cwv");
+    for(const auto &channel:loaded.channels)if(channel.kind=="drumpad"){
+        const auto kit=readDrumKit(channel.pluginState);
+        for(const auto &pad:kit.pads)for(const auto &layer:pad.layers)
+            if(!layer.asset.empty() && !std::filesystem::is_regular_file(pathFromUtf8(layer.asset)))
+                throw std::runtime_error("Collected drum sample validation failed");
+    }
     for (auto &channel : loaded.channels)
         if ((channel.kind == "sf2" || (channel.kind == "sampler" && !channel.asset.empty())) &&
             !std::filesystem::is_regular_file(pathFromUtf8(channel.asset)))

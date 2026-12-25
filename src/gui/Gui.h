@@ -76,6 +76,9 @@ struct ControlMenu {
     bool *createAutomation = nullptr;
     bool beginTyping = false;
     std::span<const int> allowedValues{};
+    // Draw a drag locally, but report a single edit when the pointer is released.
+    // Useful for stopped receivers without an audio thread draining their queue.
+    bool commitDragOnRelease = false;
 };
 
 // Row/column helpers for explicit layouts.
@@ -121,6 +124,10 @@ class Gui {
     int fontSize() const {return theme_.fontSize;}
     // Layers in compositing order.
     std::vector<const DrawList *> drawOrder() const;
+    // Preserve the last complete workspace behind a short, blocking overlay.
+    // Only snapshot on request. Never run live panel callbacks on a partial graph.
+    std::vector<DrawList> snapshotWorkspace() const;
+    void drawBackdrop(std::span<const DrawList> lists) {backdropLists_=lists;}
     DrawList &dl();
     std::uint64_t contentHash() const;
 
@@ -382,6 +389,7 @@ class Gui {
     Cursor cursor_ = Cursor::Arrow;
     double redrawDelay_ = 1e9;
     std::vector<std::unique_ptr<Layer>> layers_;
+    std::span<const DrawList> backdropLists_;
     std::vector<Layer *> stack_;
     Id hoveredLayer_ = 0;
     struct EnterButton {Id control, layer; Rect hit;};

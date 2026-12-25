@@ -102,7 +102,7 @@ public:
         const int step=row.index*stride_;
         addUnique(row.aliases,row.spelling.name);
         addUnique(row.aliases,alternate_->edoStepName(step+alternateOffset_));
-        if(limited_)return; // Do not reintroduce out-of-range bases via aliases.
+        if(limited_)return; // Both labels must come from the selected chains.
         std::string oppositeArrow;
         for(char letter:std::string_view("CDEFGAB"))for(auto accidental:{"","#","b"}) {
             const auto base=std::string(1,letter)+accidental;
@@ -238,7 +238,8 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
         const KeyboardLayout &layout,PitchNotation request,bool flats,std::optional<int> tonic,const PatternPitchGrid *marked,
         std::unique_ptr<RowNotationEngine> backend,int referenceEdo)
     :grid(doc,&pitch),pitch_(pitch),appearance_(appearance),names_(pitch,doc.referenceHz),layout_(layout),
-     request_(request),resolved_(request),reference_(doc.referenceHz),flats_(flats),tonic_(tonic),size_(grid.rowCount(pitch.edo)),referenceEdo_(referenceEdo) {
+     request_(request),resolved_(request),reference_(doc.referenceHz),flats_(layout.preferFlats.value_or(flats)),tonic_(tonic),size_(grid.rowCount(pitch.edo)),referenceEdo_(referenceEdo) {
+    flats=flats_;
     if(layout.pattern==KeyPattern::WhiteDegrees) {
         resolved_=request=PitchNotation::Degree;
         referenceEdo=0;
@@ -278,7 +279,9 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
     if(activeReferenceEdo_ && supportsRatioNotation(pitch.scale) &&
        (resolved_==PitchNotation::Color || (appearance.frameworkBackground && appearance.backgroundEnabled)))
         ratioBackend_=std::make_unique<FrameworkRowEngine>(pitch.scale,0,reference_,flats,tonic);
-    if(layout.arrowBases && resolved_==PitchNotation::Kud && staff==KeyboardStaff::FifthChain)
+    if(val && octaveEdo_>=8 && resolved_==PitchNotation::Kud && staff==KeyboardStaff::FifthChain)
+        fifthChain_=FifthChain{octaveEdo_,val->fifth()};
+    if(layout.arrowBases && fifthChain_)
         arrowBackend_=std::make_unique<FrameworkRowEngine>(pitch.scale,size_,reference_,flats,tonic,wart,
                                                            activeReferenceEdo_,1,layout.arrowBases);
     // Diatonic and chromatic semitone sizes in EDO steps.
@@ -389,7 +392,8 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
 }
 bool KeyboardRows::matches(const PatternPitchGrid &p,const ScaleAppearance &a,const KeyboardLayout &layout,double ref,PitchNotation mode,
                            bool flats,std::optional<int> tonic,const PatternPitchGrid *marked,int referenceEdo) const {
-    return referenceEdo_==referenceEdo && reference_==ref && request_==mode && flats_==flats && tonic_==tonic && pitch_==p && appearance_==a && layout_==layout &&
+    return referenceEdo_==referenceEdo && reference_==ref && request_==mode && flats_==layout.preferFlats.value_or(flats) &&
+           tonic_==tonic && pitch_==p && appearance_==a && layout_==layout &&
            (marked?markedPitch_ && *markedPitch_==*marked:!markedPitch_);
 }
 int KeyboardRows::compatibleReferenceEdo() const {
@@ -427,7 +431,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
         arrowBackend_->spell(r,true);
         // Dual labels keep the conventional enharmonic reading as a second
         // reference. It must never displace the user's primary chain.
-        if(layout_.bothNames && r.aliases.size()==1 && conventional.size()>1)
+        if(layout_.bothNames && !fifthChain_->singleStep() && r.aliases.size()==1 && conventional.size()>1)
             for(const auto &alias:conventional)if(alias!=r.spelling.name) {
                 addUnique(r.aliases,alias);
                 break;
@@ -585,6 +589,7 @@ nlohmann::json keyboardLayoutData(const KeyboardLayout &layout) {
     nlohmann::json data={{"tuning",layout.tuning},{"bothNames",layout.bothNames},{"pattern",int(layout.pattern)},
                          {"layers",std::move(layers)},{"keys",std::move(keys)}};
     if(layout.fifthChain)data["fifthChain"]=true;
+    if(layout.preferFlats)data["preferFlats"]=*layout.preferFlats;
     if(layout.arrowBases) {
         if(!layout.arrowBases->valid())throw std::invalid_argument("Invalid keyboard layout preset.");
         data["arrowBases"]={{"origin",layout.arrowBases->origin},{"down",layout.arrowBases->down},{"up",layout.arrowBases->up}};
@@ -600,6 +605,7 @@ KeyboardLayout parseKeyboardLayoutData(const nlohmann::json &j) {
     layout.pattern=KeyPattern(ordinal(j.at("pattern"),int(KeyPattern::WhiteDegrees)));
     layout.tuning=j.at("tuning").get<bool>();layout.bothNames=j.at("bothNames").get<bool>();
     layout.fifthChain=j.value("fifthChain",false);
+    if(j.contains("preferFlats"))layout.preferFlats=j.at("preferFlats").get<bool>();
     if(j.contains("arrowBases")) {
         const auto &range=j.at("arrowBases");
         const auto &origin=range.at("origin");

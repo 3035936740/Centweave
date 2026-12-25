@@ -16,7 +16,7 @@
 #endif
 
 namespace cw::pitchTest {
-// Only the isolated calibration worker touches this directory. Never put
+// Only background calibration work touches this directory. Never put
 // native state, parameter values, project names or plugin paths on disk.
 class PitchCache {
     std::filesystem::path file_;
@@ -45,27 +45,48 @@ class PitchCache {
             return encodePluginState({data.begin(),data.end()});
         }
     };
+#else
+    // A portable, non-security checksum for stale file detection. The
+    // reader separately checks the format and limits of every route.
+    struct Digest {
+        std::array<std::uint64_t,4> h{14695981039346656037ull,0x53a9b48db46261c5ull,
+                                     0x84cc51279a493e27ull,0x9e3779b97f4a7c15ull};
+        void add(std::string_view bytes){
+            for(unsigned char c:bytes){
+                h[0]=(h[0]^c)*1099511628211ull;
+                h[1]=(h[1]+c)*0x9e3779b97f4a7c15ull;
+                h[2]=(h[2]^(h[0]>>32))*1099511628211ull;
+                h[3]=(h[3]+(h[1]>>32))*0x9e3779b97f4a7c15ull;
+            }
+        }
+        std::string finish() const {
+            const auto *data=reinterpret_cast<const std::uint8_t *>(h.data());
+            return encodePluginState({data,data+sizeof(h)});
+        }
+    };
+#endif
     std::string checksum(std::string_view record) const {
         Digest d;
         d.add(key_);
         d.add(record);
         return d.finish();
     }
-#endif
 public:
     PitchCache(const std::filesystem::path &root,const std::filesystem::path &path,int index,
-               const std::string &state,const Test &test,bool keys,const Progress &progress) noexcept {
-#ifdef _WIN32
+               const std::string &state,const Test &test,bool keys,const Progress &progress,
+               double automaticRate=0) noexcept {
         try {
             if(root.empty() || !pluginStateHasParameterSnapshot(state) || test.readings.empty() ||
-               state.find("\"native\":\"")==state.npos || state.find("\"native\":\"\"")!=state.npos ||
+               state.find("\"native\":\"")==state.npos || (!automaticRate && state.find("\"native\":\"\"")!=state.npos) ||
                state.find("\"pending\":true")!=state.npos)return;
             const auto module=pluginModuleSignature(path);
             if(!module || !module->size)return;
             std::ifstream input(module->binary,std::ios::binary);
             if(!input)return;
             Digest d;
-            d.add(keys?"keys-v2:":"route-v1:");
+            if(automaticRate)d.add("auto-v2:"+std::to_string(automaticRate)+":"+
+                std::to_string(module->time.time_since_epoch().count())+":");
+            else d.add(keys?"keys-v2:":"route-v2:");
             d.add(std::string(pluginFileKind(path))+":"+std::to_string(index)+":"+std::to_string(sampleRate)+":");
             d.add(pathToUtf8(module->binary));
             d.add(":"+std::to_string(module->size)+":");
@@ -81,12 +102,10 @@ public:
             d.add(state);
             for(const auto &r:test.readings)d.add({reinterpret_cast<const char *>(&r.targetHz),sizeof(r.targetHz)});
             key_=d.finish();
-            if(!key_.empty())file_=root/"pitch-v1"/(key_+".cal");
+            if(!key_.empty())file_=root/(automaticRate?"pitch-auto-v1":"pitch-v1")/(key_+".cal");
         }catch(const std::exception &){file_.clear();}
-#endif
     }
     std::string read() const noexcept {
-#ifdef _WIN32
         try {
             if(file_.empty())return {};
             std::ifstream in(file_,std::ios::binary|std::ios::ate);
@@ -97,18 +116,17 @@ public:
             auto record=bytes.substr(64);
             if(checksum(record)==bytes.substr(0,64))return record;
         }catch(const std::exception &){}
-#endif
         return {};
     }
     void write(const std::string &record) const noexcept {
-#ifdef _WIN32
         try {
             if(file_.empty() || record.empty() || record.size()>16320)return;
             auto sum=checksum(record);
             if(sum.empty())return;
             std::filesystem::create_directories(file_.parent_path());
-            auto temp=file_;
-            temp+="."+newId()+".tmp";
+            // Keep staging paths shorter than the final cache entry. Appending
+            // another id to the digest can silently exceed MAX_PATH on Windows.
+            const auto temp=file_.parent_path()/(newId()+".tmp");
             std::ofstream out(temp,std::ios::binary);
             if(!out)return;
             out<<sum<<record;
@@ -117,7 +135,6 @@ public:
             if(out)std::filesystem::rename(temp,file_,ec);
             if(!out || ec)std::filesystem::remove(temp,ec);
         }catch(const std::exception &){}
-#endif
     }
 };
 } // namespace cw::pitchTest

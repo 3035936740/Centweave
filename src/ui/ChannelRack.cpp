@@ -1,4 +1,5 @@
 #include "core/AdditiveSettings.h"
+#include "core/DrumKit.h"
 #include "core/AudioLoopRecording.h"
 #include "core/AssetLibrary.h"
 #include "project/BundledAssets.h"
@@ -19,6 +20,7 @@
 #include "core/ArrangementRows.h"
 #include "core/PedalAutomation.h"
 #include "ui/AppShell.h"
+#include "ui/WaveformColumns.h"
 #include "ui/BeginnerGuide.h"
 #include "ui/MuseScoreGeneral.h"
 #include <SDL3/SDL_misc.h>
@@ -104,8 +106,11 @@ void drawRasterEnvelope(gui::Gui &ui,Rect area,const SamplerSettings &s) {
 }
 
 float settingsWidth(const Channel &channel, const std::filesystem::path &root) {
-    if(channel.kind=="raster")return 756.f;
-    return general::matches(channel,root) ? 686.f : channel.kind == "additive" ? 756.f : 470.f;
+    if(channel.kind=="drumpad")return 812.f;
+    if(channel.kind=="raster" || channel.kind=="additive")return 756.f;
+    if(isPluginKind(channel.kind))return 704.f;
+    if(general::matches(channel,root))return 686.f;
+    return channel.kind=="sf2" || channel.kind=="sampler" ? 616.f : 470.f;
 }
 void changeSampleSpeed(Document &document, std::size_t index, double speed) {
     auto &channel=document.channels.at(index);
@@ -144,12 +149,14 @@ void changeSampleSpeed(Document &document, std::size_t index, double speed) {
 Icon kindIcon(const std::string &kind) {
     if(kind == "sf2")return Icon::SoundFont;
     if(kind == "raster" || kind == "additive")return Icon::Synth;
+    if(kind == "drumpad")return Icon::ChannelRack;
     if(isPluginKind(kind))return Icon::Plugin;
     return Icon::AudioFile;
 }
 const char *kindLabel(const std::string &kind) {
     if(kind == "sf2")return "SoundFont";
     if(kind == "additive")return "Additive synthesizer";
+    if(kind == "drumpad")return "Drum Pads";
     if(kind == "raster")return "RasterTone";
     if(kind == "clap")return "CLAP";
     if(kind == "vst3")return "VST3";
@@ -540,6 +547,9 @@ void AppShell::addChannel(const std::string &kind) {
     if(kind == "raster") {
         channel.name = "RasterTone";
         channel.pluginState=writeRasterSettings(initialRasterSettings(channel.preset));
+    } else if(kind=="drumpad") {
+        channel.name=L("Drum Pads");
+        channel.pluginState=writeDrumKit(exampleDrumKit());
     } else {
         channel.name = "Additive";
         channel.pluginState=writeAdditiveSettings(harmonicSeries());
@@ -548,6 +558,7 @@ void AppShell::addChannel(const std::string &kind) {
     document_.channels.push_back(std::move(channel));
     changed(before);
     selectChannel(document_.channels.size() - 1);
+    if(kind=="drumpad")openChannelSettings(channelIndex_);
 }
 
 void AppShell::cloneInstrumentTracks(std::span<const std::string> ids) {
@@ -929,9 +940,7 @@ void AppShell::channelRack() {
                 if(g().menuItem(L("Rename"), {}, false, !busy, Icon::Pencil))
                     channelRenameDraft_ = ChannelRenameDraft{channel.id, channel.name};
                 if(guide_.open && guide_.wanted=="rack-copy"){
-                    auto box=g().popupContent().takeTop(gui::menuItemHeight);
-                    box.y=g().menuCursor();
-                    guidePopupCue(box,"Click Clone to add another channel with the same sound. Replace instrument would change the original.");
+                    guideMenuChoice("Click Clone to add another channel with the same sound. Replace instrument would change the original.");
                 }
                 if(g().menuItem(L("Clone"), {}, false,
                     !busy && presetEditAllowed() && document_.channels.size() < 32, Icon::Duplicate))
@@ -1104,23 +1113,21 @@ void AppShell::channelRack() {
     if(g().beginPopup("add-channel", instrumentSlot, 200)) {
         factorySoundFontMenu(!busy && document_.channels.size()<32);
         factoryPluginMenu(!busy && document_.channels.size()<32);
-        auto choice=g().popupContent().takeTop(gui::menuItemHeight);
         g().menuSeparator();
-        choice.y=g().menuCursor();
+        if(adding && guide_.wanted=="rack-add")guideMenuChoice(
+            "Click RasterTone. This built-in instrument needs no file or plug-in.");
         if(g().menuItem("RasterTone", {}, false, true, Icon::Synth)){
             const auto count=document_.channels.size();
             addChannel("raster");
             if(adding && guide_.wanted=="rack-add" && document_.channels.size()>count)guide_.observed=true;
         }
-        if(adding && guide_.wanted=="rack-add")guidePopupCue(choice,
-            "Click RasterTone. This built-in instrument needs no file or plug-in.");
         if(g().menuItem(L("Add additive synthesizer"), {}, false, true, Icon::Synth))addChannel("additive");
+        if(g().menuItem(L("Add drum sampler"), {}, false, !busy && document_.channels.size()<32, Icon::ChannelRack))addChannel("drumpad");
         g().menuSeparator();
         if(g().menuItem(L("Add SF2/SF3"), {}, false, true, Icon::SoundFont))addChannel("sf2");
-        choice.y=g().menuCursor();
-        if(g().menuItem(L("Add sampler"), {}, false, true, Icon::AudioFile))addChannel("sampler");
-        if(adding && guide_.wanted=="rack-file")guidePopupCue(choice,
+        if(adding && guide_.wanted=="rack-file")guideMenuChoice(
             "Choose Add sampler for a WAV. Add SF2/SF3 opens a SoundFont instead.");
+        if(g().menuItem(L("Add sampler"), {}, false, true, Icon::AudioFile))addChannel("sampler");
         if(g().menuItem(L("Add plugin"), {}, false, true, Icon::Plugin))addPlugin();
         generalInstrumentMenu(!busy && document_.channels.size()<32);
         g().endPopup();
@@ -1407,6 +1414,7 @@ void AppShell::channelSettingsPanel() {
     });
     for (auto &[id, state] : channelSettingsWindows_) {
         state.layer = 0;
+        state.drumTargets={};
         if (state.generalPreviewId && (!state.open || !g().down(0) || g().focusLost())) {
             if (keyboardId_ == state.generalPreviewId) keyboardOff();
             state.generalPreviewId = 0;
@@ -1429,8 +1437,10 @@ void AppShell::channelSettingsPanel() {
             rect.w = width;
         }
         state.layer = g().id(key);
-        if (state.asset != channel->asset) {
-            state.asset = channel->asset;
+        if(state.asset!=channel->asset) {
+            state.soundFontPage=state.pluginPage=state.samplerPage=0;
+            state.parameterSearch.clear();
+            state.asset=channel->asset;
             state.assetDraft = storeLibraryPath(sf2Path(index),base_);
         }
         gui::WindowTitleButton presetButton{Icon::MoreVertical, L("Presets")};
@@ -1445,7 +1455,8 @@ void AppShell::channelSettingsPanel() {
                     guide_.prompt="Release the mouse, then click the X in the sound window to return to the rack.";
                 }
             }
-            if (!busy && state.open && index < document_.channels.size() && document_.channels[index].id == id)
+            if (!busy && state.open && index < document_.channels.size() && document_.channels[index].id == id &&
+                document_.channels[index].kind!="drumpad")
                 assetDropTarget(state.drop, index);
         }
         endDialog(key.c_str(), form);
@@ -1453,6 +1464,10 @@ void AppShell::channelSettingsPanel() {
 }
 
 void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSettingsWindow &window) {
+    if(document_.channels[index].kind=="drumpad"){
+        drumPadPanel(f,busy,index,window);
+        if(window.drumPage!=2)return;
+    }
     if(document_.channels[index].kind=="raster"){
         rasterTonePanel(f,busy,index,window);
         if(window.rasterPage!=2)return;
@@ -1470,16 +1485,72 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
         if(!mixBefore_)mixBefore_ = document_;
         mixEdited_ = true;
     };
-    if(!generalBank && channel.kind!="raster" && channel.kind!="additive") {
-        const Rect top = f.row(30);
-        const Rect slot{top.right() - 174, top.y + 2, 174, 26};
-        g().icon({top.x, top.y + 5, 20, 20}, kindIcon(channel.kind), t.accent);
-        g().label({top.x + 28, top.y, slot.x - top.x - 34, 30}, L(kindLabel(channel.kind)), t.textDim);
-        g().dl().roundFill(slot, 3, t.panelInset);
-        g().dl().roundStroke(slot, 3, t.border);
-        g().label(slot, L("Drop audio or SF2/SF3 here"), busy ? t.textDim : t.accent,
-                  t.smallFont, gui::Align::Center);
-        window.drop = slot.intersect(g().clip());
+    const bool pluginChannel=isPluginKind(channel.kind);
+    const bool soundFont=channel.kind=="sf2" && !generalBank;
+    const bool sampler=channel.kind=="sampler";
+    if(soundFont || pluginChannel || sampler) {
+        auto &ui=g();
+        auto &dl=ui.dl();
+        const auto banner=f.row(58);
+        window.drop=banner.intersect(ui.clip());
+        dl.gradient(banner,t.toolbarTop,t.toolbarBottom);
+        gui::drawSkin(dl,banner,t,gui::SkinSurface::Toolbar);
+        dl.stroke(banner,t.border);
+        const auto display=banner.shrink(8,7);
+        const auto emblem=display.takeLeft(44);
+        ui.inset(emblem);
+        ui.icon(emblem.centered(29,29),kindIcon(channel.kind),t.accent);
+        auto info=display.cutLeft(54);
+        const auto action=[&](const char *label){
+            const float width=std::max(70.f,ui.font().measure(L(label),t.fontSize)+24);
+            const Rect r=info.takeRight(width).centered(width,26);
+            info=info.cutRight(width+6);
+            return r;
+        };
+        if(!sampler){
+            Form tools(ui,action("Pitch accuracy test"));
+            tools.pushDisabled(busy);
+            const bool testing=pitchTestButton(tools,index);
+            tools.popDisabled();
+            if(testing)return;
+        }
+        if(pluginChannel){
+            if(ui.button(L("Open plugin"),action("Open plugin"),gui::ButtonStyle::Accent))
+                pendingPluginEditorId_=channel.id;
+        }else if(ui.button(L("Choose file..."),action("Choose file..."),gui::ButtonStyle::Normal,!busy)){
+            requestFile(FileDialogKind::AudioFile,[this,id=channel.id](const std::filesystem::path &file){
+                const auto track=std::ranges::find(document_.channels,id,&Channel::id);
+                if(track!=document_.channels.end())useAsset(file,std::size_t(track-document_.channels.begin()));
+            });
+            return;
+        }
+        std::string title=channel.name;
+        std::string subtitle=L(kindLabel(channel.kind));
+        if(soundFont){
+            const auto found=std::ranges::find_if(window.sf2Catalog,[&](const auto &p){
+                return p.bank==channel.bank && p.program==channel.preset;
+            });
+            if(found!=window.sf2Catalog.end())title=found->name;
+            subtitle+="   /   "+std::to_string(channel.bank)+":"+std::to_string(channel.preset);
+        }
+        if(!channel.asset.empty())subtitle+="   ·   "+pathToUtf8(pathFromUtf8(channel.asset).filename());
+        ui.label(info.takeTop(24),title,t.textBright,t.titleFont+3);
+        ui.label(info.takeBottom(17),subtitle,t.textDim,t.smallFont);
+        if(info.contains(ui.mouse()))ui.tooltip(L("Drag a file here to replace the sound and keep the notes."));
+        const auto tabs=f.row(28);
+        if(soundFont){
+            const std::string_view pages[]{L("Sound and preset"),L("Sound parameters"),L("Channel mix")};
+            window.soundFontPage=ui.segmented("sf-page",tabs,pages,window.soundFontPage);
+        }else if(pluginChannel){
+            const std::string_view pages[]{L("Programs"),L("Pitch and MPE"),L("Output routing"),
+                                           L("Parameters"),L("Channel mix")};
+            window.pluginPage=ui.segmented("plugin-page",tabs,pages,window.pluginPage);
+        }else{
+            const std::string_view pages[]{L("Playback and pitch"),L("Sample and region"),
+                                           L("Processing and envelope"),L("Channel mix")};
+            window.samplerPage=ui.segmented("sampler-page",tabs,pages,window.samplerPage);
+            if(guide_.open && guide_.wanted=="sample-speed" && guide_.laneId==channel.id)window.samplerPage=0;
+        }
     }
     auto drawTone = [&] {
         constexpr const char *shortLabels[]{"Attack","Decay","Sustain","Release","LFO Delay","LFO Depth","LFO Rate",
@@ -1487,15 +1558,14 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
         constexpr const char *units[]{"tc","tc","dB","tc","tc","¢","¢","¢","dB","%","%"};
         static_assert(std::size(shortLabels)==sf2ToneControls.size() && std::size(units)==sf2ToneControls.size());
         auto card=[&](Rect panel,const char *title,std::size_t first,std::size_t count){
-            if(generalBank) {
-                g().dl().fill(panel,t.panelAlt);
-                gui::drawSkin(g().dl(),panel,t,gui::SkinSurface::Panel);
-                g().dl().stroke(panel,t.border);
-            } else {
-                g().dl().roundFill(panel,6,t.panelAlt);
-                g().dl().roundStroke(panel,6,t.border);
-            }
-            g().label(panel.shrink(12,0).takeTop(23),L(title),t.textBright,t.smallFont);
+            auto &dl=g().dl();
+            dl.fill(panel,t.panelAlt);
+            gui::drawSkin(dl,panel,t,gui::SkinSurface::Panel);
+            dl.stroke(panel,t.border);
+            const auto heading=panel.shrink(10,0).takeTop(22);
+            g().label(heading,L(title),t.accent,t.smallFont);
+            const auto lineX=heading.x+g().font().measure(L(title),t.smallFont)+8;
+            dl.hline(lineX,heading.right(),heading.cy(),t.separator);
             const auto body=panel.cutTop(23).shrink(5,0);
             const float width=body.w/float(count);
             for(std::size_t column=0;column<count;++column) {
@@ -1552,7 +1622,7 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
             g().label({toggles.x, toggles.y + 30, 70, 22}, L("Insert"), t.textDim);
             int mixer = channel.mixer;
             if(g().integer("route", {toggles.x + 74, toggles.y + 30, 70, 22}, mixer, 0, std::max(0, int(document_.mixer.size()) - 1), true, {}, {Channel::defaultMixer})) {mixEdit();channel.mixer = mixer;}
-            if((channel.kind=="raster" || channel.kind=="additive") && cells.remaining()>130) {
+            if((channel.kind=="raster" || channel.kind=="additive" || channel.kind=="drumpad" || pluginChannel || sampler || soundFont) && cells.remaining()>130) {
                 float peak=playing_ || (enginePreviewing_ && !paused_)?channelSignal(engine_,renderedTimeline(),channel.id):0.f;
                 if(auditioning_ && auditionGraph_)
                     peak=std::max(peak,channelSignal(auditionEngine_,*auditionGraph_->score,channel.id));
@@ -1560,17 +1630,21 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
             }
         }
     };
-    if(channel.kind!="additive")channelMix();
-    if(isPluginKind(channel.kind)) {
-        f.heading(L("Plugin"));
-        f.wrapped(channel.asset, t.textDim);
-        f.pushDisabled(busy);
-        if(f.button(L("Replace plugin...")))
-            requestFile(FileDialogKind::PluginFile, [this, id = channel.id](const std::filesystem::path &path) {
-                if (!path.empty() && std::ranges::find(document_.channels, id, &Channel::id) != document_.channels.end())
-                    queuePluginImport({path, PluginDestination::Replacement, id});
-            });
-        f.popDisabled();
+    const bool mixPage=(soundFont && window.soundFontPage==2) || (sampler && window.samplerPage==3) ||
+                       (pluginChannel && window.pluginPage==4);
+    if(mixPage || generalBank || channel.kind=="raster" || channel.kind=="drumpad")channelMix();
+    if(pluginChannel && !mixPage) {
+        if(window.pluginPage==0) {
+            f.heading(L("Plugin"));
+            f.wrapped(channel.asset,t.textDim);
+            f.pushDisabled(busy);
+            if(f.button(L("Replace plugin..."),gui::ButtonStyle::Normal,0,L("Drag a file here to replace the sound and keep the notes.")))
+                requestFile(FileDialogKind::PluginFile,[this,id=channel.id](const std::filesystem::path &path){
+                    if(!path.empty() && std::ranges::find(document_.channels,id,&Channel::id)!=document_.channels.end())
+                        queuePluginImport({path,PluginDestination::Replacement,id});
+                });
+            f.popDisabled();
+        }
         // Plugin operations use the active engine channel. Scope that index to this panel.
         struct RestoreIndex {
             std::size_t &index, previous;
@@ -1578,6 +1652,7 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
         } restore{channelIndex_, channelIndex_};
         channelIndex_ = index;
         pluginPanel(f);
+        return;
     } else if(channel.kind == "additive") {
         auto settings=readAdditiveSettings(channel.pluginState);bool edited=false;
         auto &ui=g();
@@ -1813,153 +1888,161 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
         generalPreview(f,busy,index,window);
         f.separator();
         channelMix();
-    } else if(channel.kind != "raster") {
-        f.heading(L(channel.kind == "sf2" ? "SoundFont" : "Sample"));
-        f.textField(L("Audio asset"), window.assetDraft);
+    }
+    if((soundFont && window.soundFontPage==0) || (sampler && window.samplerPage==1)){
+        if(soundFont) {
+            f.heading(L("Sound and preset"));
+            f.pushDisabled(busy);
+            sf2PresetControls(f,channel,window);
+            f.popDisabled();
+        }else f.heading(L("Sample and region"));
+        f.textField(L("Audio asset"),window.assetDraft);
         f.pushDisabled(busy);
-        const bool applyAsset = f.button(L("Apply asset"));
-        f.sameLine();
-        const bool chooseAsset = f.button(L("Choose file..."));
+        const bool applyAsset=f.button(L("Apply asset"));
         f.popDisabled();
         if (applyAsset) {
             const auto typed=pathFromUtf8(window.assetDraft);
             useAsset(isLibraryPath(typed)?base_/typed:typed,index);
             return;
         }
-        if (chooseAsset) {
-            requestFile(FileDialogKind::AudioFile, [this, id = channel.id](const std::filesystem::path &file) {
-                const auto track = std::ranges::find(document_.channels, id, &Channel::id);
-                if (track != document_.channels.end())
-                    useAsset(file, std::size_t(track - document_.channels.begin()));
-            });
-            return;
-        }
-        if(channel.kind=="sampler")channelAudioClipRollButton(f,channel,busy);
-        f.dim(L("Drop WAV / SF2/SF3 on a channel button to replace its sound; notes are preserved."));
-        if(channel.kind == "sf2" && !generalBank) {
+        f.dim(L("Drag a file here to replace the sound and keep the notes."));
+    }
+    if(soundFont && !mixPage) {
+        if(window.soundFontPage==1){
             f.pushDisabled(busy);
-            sf2PresetControls(f,channel,window);
-            f.checkbox(L("SoundFont tone controls"),window.sf2ToneExpanded, false);
+            drawTone();
+            f.popDisabled();
+        }
+        generalPreview(f,busy,index,window);
+        return;
+    }
+    if(sampler) {
+        auto &settings=channel.sampler;
+        if(mixPage) {
+            f.heading(L("MIDI controllers"));
+            f.dim(L("CC 7: volume; 10: stereo balance; 11: expression."));
+            f.dim(L("CC 64/66: sustain/sostenuto; 120/121/123: sound off/reset/notes off."));
+            f.dim(L("Other controllers are retained in the take but are not applied by this sampler."));
+        } else if(window.samplerPage==1) {
+            f.stretchNumericFields();
+            f.number(L("Start seconds"), settings.startSeconds, 0, 1e6, .01, "%.3f", "s", SamplerSettings{}.startSeconds);
+            f.number(L("End seconds (0=full)"), settings.endSeconds, 0, 1e6, .01, "%.3f", "s", SamplerSettings{}.endSeconds);
+            f.checkbox(L("Loop sample"), settings.loop, SamplerSettings{}.loop);
             f.sameLine();
-            if(pitchTestButton(f,index)) {
+            f.checkbox(L("Reverse"), settings.reverse, SamplerSettings{}.reverse);
+            if(channel.recordedTakes){
+                const auto &takes=*channel.recordedTakes;std::vector<std::string> names;
+                for(const auto &pass:takes.regions){
+                    char label[96];std::snprintf(label,sizeof(label),"%s %llu | %.3f s",L("Take"),static_cast<unsigned long long>(pass.pass+1),double(pass.frames)/takes.rate);names.push_back(label);
+                }
+                int chosen=int(takes.selected);f.heading(L("Recorded loop takes"));
+                f.pushDisabled(busy || recordingFuture_.valid());
+                if(f.combo(L("Active take"),chosen,names)){
+                    try{selectRecordedAudioTake(document_,index,unsigned(chosen));status_="Recorded take selected; other passes and the original WAV are retained.";}catch(const std::exception &e){status_=e.what();}
+                    f.popDisabled();return;
+                }
+                f.pushDisabled(takes.regions.size()<2);
+                if(f.button(L("Remove selected pass"))){
+                    try{
+                        removeRecordedAudioTake(document_,index);status_="Pass removed from the take list; original WAV retained. Undo restores it.";
+                    }catch(const std::exception &e){status_=e.what();}
+                    f.popDisabled();f.popDisabled();return;
+                }
+                f.popDisabled();f.popDisabled();
+                f.dim(L("Take selection and removal can be undone. The continuous WAV is never rewritten."));
+                f.pushDisabled(busy || compFuture_.valid());
+                if(f.button(L("Create comp from takes"))){try{newCompFromTakes(index);}catch(const std::exception &e){status_=e.what();}}
                 f.popDisabled();
-                return;
             }
-            if(window.sf2ToneExpanded) {
-                drawTone();
+            return;
+        } else if(window.samplerPage==0) {
+            f.stretchNumericFields();
+            const auto *peaks = waveformAsset_ == channel.asset && !waveform_.empty() ? &waveform_ :
+                (channel.asset.empty() ? nullptr : playlistWaveform(channel.asset));
+            const auto heading=f.row(23);
+            const bool loading=waveformFuture_.valid();
+            const auto action=L(loading?"Cancel waveform loading":peaks && !peaks->empty()?"Refresh waveform":"Load waveform preview");
+            const auto reload=heading.takeRight(std::min(heading.w*.55f,std::max(104.f,g().font().measure(action,t.fontSize)+18)));
+            g().label(heading.cutRight(reload.w+8),L("Waveform"),t.accent,t.fontSize);
+            if(g().button(action,reload,gui::ButtonStyle::Normal,loading || !channel.asset.empty())){
+                if(loading)waveformCancel_->store(true);
+                else try {startWaveform(index);} catch(const std::exception &error) {status_ = error.what();}
             }
+            // Reserve the preview while decoding so controls below it stay under the cursor.
+            if (!channel.asset.empty() && (!peaks || !peaks->empty())) {
+                const Rect box=f.row(96);
+                auto &dl=g().dl();
+                dl.fill(box,t.lcd);
+                dl.stroke(box,t.border);
+                dl.hline(box.x+1,box.right()-1,box.cy(),t.separator);
+                if(peaks){
+                    const auto wave=box.shrink(4);
+                    waveformColumns(*peaks,wave.x,wave.w,0,wave.w,wave.x,wave.right(),settings.reverse,
+                        [&](double x,double width,float peak){
+                            const float height=std::max(.5f,peak*wave.h*.5f);
+                            dl.vline(float(x),wave.cy()-height,wave.cy()+height,t.lcdText,float(width));
+                        });
+                }
+            }
+            channelAudioClipRollButton(f,channel,busy);
+            double speed=settings.playbackRate;
+            f.pushDisabled(busy);
+            const bool speedChanged=f.number(L("Playback speed"),speed,SamplerSettings::minPlaybackRate,
+                                             SamplerSettings::maxPlaybackRate,.01,"%.5f","×",1.);
+            const bool guideSpeed=guide_.open && guide_.wanted=="sample-speed" && guide_.laneId==channel.id;
+            if(guideSpeed)guideMark("sample-speed",f.lastRect().cutLeft(f.labelWidth()));
+            f.popDisabled();
+            if(speedChanged && speed!=settings.playbackRate){
+                try {
+                    // Stage clip and note resizes together. The frame's pointer
+                    // transaction commits history and playback once on release.
+                    auto next=document_;
+                    changeSampleSpeed(next,index,speed);
+                    document_=std::move(next);
+                    if(guideSpeed)guide_.observed=true;
+                    return;
+                }catch(const std::exception &error){status_=L(error.what());}
+            }
+            const auto width=std::floor((f.width()-6)*.5f);
+            if(f.button(L("Detect tempo..."), gui::ButtonStyle::Normal, width)) startAudioTempo(sf2Path(index), &channel, false);
+            f.sameLine();
+            if(f.button(L("Fit to tempo..."), gui::ButtonStyle::Normal, width)) startAudioTempo(sf2Path(index), &channel, true);
+            f.checkbox(L("Follow project Tempo"),settings.tempoSync, SamplerSettings{}.tempoSync);
+            if(settings.tempoSync){
+                f.number(L("Source BPM"),settings.sourceBpm,20,999,.1,"%.3f",{},SamplerSettings{}.sourceBpm);
+                int voices=int(settings.tempoVoices);if(f.integer(L("Tempo voices"),voices,1,32,int(SamplerSettings{}.tempoVoices)))settings.tempoVoices=unsigned(voices);
+                f.dim(L("Pitch is preserved. Prepared PCM: up to 33554432 frames; tempo/pitch factors 0.25 to 4."));
+            }else{
+                f.dim(L("Long audio uses a 16 MiB disk cache; short samples stay in memory."));
+                f.combo(L("Resampling quality"), settings.resamplingQuality, {L("Linear (legacy)"), L("Band-limited sinc")}, SamplerSettings{}.resamplingQuality);
+                if(settings.resamplingQuality)f.dim(L("Sinc: source step 1/256 to 256. Higher CPU and memory use."));
+            }
+            f.number(L("Root Hz"), settings.rootHz, .001, 192000, 1, "%.3f", "Hz", SamplerSettings{}.rootHz);
+            f.number(L("Fine cents"), settings.fineCents, -9600, 9600, 1, "%.2f", {}, SamplerSettings{}.fineCents);
+            return;
+        } else {
+            f.heading(L("Sample processing"));
+            f.pushDisabled(busy);
+            f.checkbox(L("Remove DC offset"),settings.processing.removeDc,false);
+            f.sameLine();
+            f.checkbox(L("Normalize sample"),settings.processing.normalize,false);
+            f.checkbox(L("Invert polarity"),settings.processing.invertPolarity,false);
+            f.sameLine();
+            f.checkbox(L("Swap left and right"),settings.processing.swapStereo,false);
             f.popDisabled();
         }
     }
-    if(channel.kind == "sampler") {
-        if(channel.recordedTakes){
-            const auto &takes=*channel.recordedTakes;std::vector<std::string> names;
-            for(const auto &pass:takes.regions){
-                char label[96];std::snprintf(label,sizeof(label),"%s %llu | %.3f s",L("Take"),static_cast<unsigned long long>(pass.pass+1),double(pass.frames)/takes.rate);names.push_back(label);
-            }
-            int chosen=int(takes.selected);f.heading(L("Recorded loop takes"));
-            f.pushDisabled(busy || recordingFuture_.valid());
-            if(f.combo(L("Active take"),chosen,names)){
-                try{selectRecordedAudioTake(document_,index,unsigned(chosen));status_="Recorded take selected; other passes and the original WAV are retained.";}catch(const std::exception &e){status_=e.what();}
-                f.popDisabled();return;
-            }
-            f.pushDisabled(takes.regions.size()<2);
-            if(f.button(L("Remove selected pass"))){
-                try{
-                    removeRecordedAudioTake(document_,index);status_="Pass removed from the take list; original WAV retained. Undo restores it.";
-                }catch(const std::exception &e){status_=e.what();}
-                f.popDisabled();f.popDisabled();return;
-            }
-            f.popDisabled();f.popDisabled();
-            f.dim(L("Take selection and removal can be undone. The continuous WAV is never rewritten."));
-            f.pushDisabled(busy || compFuture_.valid());
-            if(f.button(L("Create comp from takes"))){try{newCompFromTakes(index);}catch(const std::exception &e){status_=e.what();}}
-            f.popDisabled();
-        }
-        auto &settings = channel.sampler;
-        f.heading(L("MIDI controllers"));
-        f.dim(L("CC 7: volume; 10: stereo balance; 11: expression."));
-        f.dim(L("CC 64/66: sustain/sostenuto; 120/121/123: sound off/reset/notes off."));
-        f.dim(L("Other controllers are retained in the take but are not applied by this sampler."));
-        f.heading(L("Waveform"));
-        if(waveformFuture_.valid()) {
-            if(f.button(L("Cancel waveform loading")))waveformCancel_->store(true);
-        } else if(f.button(L("Load waveform preview"))) {
-            try {startWaveform(index);} catch(const std::exception &error) {status_ = error.what();}
-        }
-        const auto *peaks = waveformAsset_ == channel.asset && !waveform_.empty() ? &waveform_ :
-            (channel.asset.empty() ? nullptr : playlistWaveform(channel.asset));
-        // Reserve the preview while decoding so controls below it stay under the cursor.
-        if (!channel.asset.empty() && (!peaks || !peaks->empty())) {
-            const Rect box = f.row(64);
-            g().dl().fill(box, t.lcd);
-            g().dl().stroke(box, t.border);
-            const auto bins = peaks ? peaks->size() : 0;
-            const float step = bins ? box.w / float(bins) : 0.f;
-            for (std::size_t i = 0; i < bins; ++i) {
-                const float h = std::clamp((*peaks)[i], 0.f, 1.f) * (box.h - 6) * .5f;
-                g().dl().fill({box.x + float(i) * step, box.cy() - h, std::max(1.f, step - .5f), std::max(1.f, h * 2)}, t.lcdText);
-            }
-        }
-        double speed=settings.playbackRate;
-        f.pushDisabled(busy);
-        const bool speedChanged=f.number(L("Playback speed"),speed,SamplerSettings::minPlaybackRate,
-                                         SamplerSettings::maxPlaybackRate,.01,"%.5f","×",1.);
-        const bool guideSpeed=guide_.open && guide_.wanted=="sample-speed" && guide_.laneId==channel.id;
-        if(guideSpeed)guideMark("sample-speed",f.lastRect().cutLeft(f.labelWidth()));
-        f.popDisabled();
-        if(speedChanged && speed!=settings.playbackRate){
-            try {
-                // Stage clip and note resizes together. The frame's pointer
-                // transaction commits history and playback once on release.
-                auto next=document_;
-                changeSampleSpeed(next,index,speed);
-                document_=std::move(next);
-                if(guideSpeed)guide_.observed=true;
-                return;
-            }catch(const std::exception &error){status_=L(error.what());}
-        }
-        if(f.button(L("Detect tempo..."), gui::ButtonStyle::Normal, 132)) startAudioTempo(sf2Path(index), &channel, false);
-        f.sameLine();
-        if(f.button(L("Fit to tempo..."), gui::ButtonStyle::Normal, 132)) startAudioTempo(sf2Path(index), &channel, true);
-        f.checkbox(L("Follow project Tempo"),settings.tempoSync, SamplerSettings{}.tempoSync);
-        if(settings.tempoSync){
-            f.number(L("Source BPM"),settings.sourceBpm,20,999,.1,"%.3f",{},SamplerSettings{}.sourceBpm);
-            int voices=int(settings.tempoVoices);if(f.integer(L("Tempo voices"),voices,1,32,int(SamplerSettings{}.tempoVoices)))settings.tempoVoices=unsigned(voices);
-            f.dim(L("Pitch is preserved. Prepared PCM: up to 33554432 frames; tempo/pitch factors 0.25 to 4."));
-        }else{
-            f.dim(L("Long audio uses a 16 MiB disk cache; short samples stay in memory."));
-            f.combo(L("Resampling quality"), settings.resamplingQuality, {L("Linear (legacy)"), L("Band-limited sinc")}, SamplerSettings{}.resamplingQuality);
-            if(settings.resamplingQuality)f.dim(L("Sinc: source step 1/256 to 256. Higher CPU and memory use."));
-        }
-        f.number(L("Root Hz"), settings.rootHz, .001, 192000, 1, "%.3f", "Hz", SamplerSettings{}.rootHz);
-        f.number(L("Start seconds"), settings.startSeconds, 0, 1e6, .01, "%.3f", "s", SamplerSettings{}.startSeconds);
-        f.number(L("End seconds (0=full)"), settings.endSeconds, 0, 1e6, .01, "%.3f", "s", SamplerSettings{}.endSeconds);
-        f.number(L("Fine cents"), settings.fineCents, -9600, 9600, 1, "%.2f", {}, SamplerSettings{}.fineCents);
-        f.checkbox(L("Loop sample"), settings.loop, SamplerSettings{}.loop);
-        f.sameLine();
-        f.checkbox(L("Reverse"), settings.reverse, SamplerSettings{}.reverse);
-        f.heading(L("Sample processing"));
-        f.pushDisabled(busy);
-        f.checkbox(L("Remove DC offset"),settings.processing.removeDc,false);
-        f.sameLine();
-        f.checkbox(L("Normalize sample"),settings.processing.normalize,false);
-        f.checkbox(L("Invert polarity"),settings.processing.invertPolarity,false);
-        f.sameLine();
-        f.checkbox(L("Swap left and right"),settings.processing.swapStereo,false);
-        f.popDisabled();
-    }
-    if(channel.kind == "sampler" || channel.kind == "raster") {
+    if((sampler && window.samplerPage==2) || channel.kind=="raster") {
         auto &settings = channel.sampler;
         f.heading(L("Envelope"));
         const bool raster=channel.kind=="raster";
-        const Rect strip = f.row(raster?105:58);
+        const Rect strip=f.row(100);
         gui::Row cells(strip, 10);
         struct Stage {const char *key, *label;double *value, lo, hi, def;};
         const Stage stages[] = {{"attack", "Attack", &settings.attack, 0, 60, .005}, {"decay", "Decay", &settings.decay, 0, 60, .1},
                                 {"sustain", "Sustain", &settings.sustain, 0, 1, 1}, {"release", "Release", &settings.release, 0, 60, .05}};
         for(const auto &stage : stages) {
-            const Rect cell = cells.next(raster?std::min(98.f,strip.w*.14f):56.f);
+            const Rect cell=cells.next(std::min(98.f,strip.w*.14f));
             // Time stages use a square-law knob so short times get most of the travel.
             const bool time = stage.hi > 1;
             double shown = time ? std::sqrt(*stage.value / stage.hi) : *stage.value;
@@ -1967,14 +2050,13 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
             std::snprintf(text, sizeof(text), time ? "%s: %.3f s" : "%s: %.2f", L(stage.label), *stage.value);
             if(g().knob(stage.key, cell.takeTop(38).centered(36, 36), shown, 0, 1, time ? std::sqrt(stage.def / stage.hi) : stage.def, text, gui::KnobStyle::Unipolar, ""))
                 *stage.value = time ? shown * shown * stage.hi : shown;
-            if(raster) {
-                gui::Gui::Scope scope(g(),stage.key);
-                g().label(cell.cutTop(41).takeTop(24),L(stage.label),t.text,t.smallFont,gui::Align::Center);
-                g().number("value",cell.cutTop(69).takeTop(22),*stage.value,stage.lo,stage.hi,.001,
-                           "%.3f",!busy,time?"s":"",{stage.def});
-            } else g().label(cell.takeBottom(16), L(stage.label), t.textDim, t.smallFont, gui::Align::Center);
+            gui::Gui::Scope scope(g(),stage.key);
+            g().label(cell.cutTop(41).takeTop(24),L(stage.label),t.text,t.smallFont,gui::Align::Center);
+            g().number("value",cell.cutTop(69).takeTop(22),*stage.value,stage.lo,stage.hi,.001,
+                       "%.3f",!busy,time?"s":"",{stage.def});
         }
-        if(raster && cells.remaining()>70)drawRasterEnvelope(g(),cells.rest(),settings);
+        if(cells.remaining()>70)drawRasterEnvelope(g(),cells.rest(),settings);
+        if(!raster)return;
     }
     if(channel.kind=="raster")generalPreview(f,busy,index,window);
     f.separator();

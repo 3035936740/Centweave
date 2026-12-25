@@ -12,6 +12,7 @@
 #include "gui/Font.h"
 #include "gui/Png.h"
 #include "gui/ParallelRenderer.h"
+#include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_timer.h>
 #include <algorithm>
 #include <chrono>
@@ -35,6 +36,7 @@ struct GuideWalkthrough {
     gui::Gui ui;
     gui::ParallelRenderer renderer;
     gui::Surface surface;
+    float displayScale=1;
     std::ofstream log;
     double time=0;
     Vec mouse{};
@@ -57,8 +59,11 @@ struct GuideWalkthrough {
         log<<"step\tinput\tx\ty\ttarget\tprompt\n";
     }
     auto &guide(){return app.guide_;}
+    void resizeView(int w,int h) {
+        surface.resize(int(std::lround(w*displayScale)),int(std::lround(h*displayScale)));
+    }
     void picture(const std::string &name) {
-        renderer.render(surface,ui.drawOrder(),1,ui.theme().desktop);
+        renderer.render(surface,ui.drawOrder(),displayScale,ui.theme().desktop);
         gui::writePng(surface,out/(name+".png"));
     }
     void trace(std::string_view input,Vec p={}) {
@@ -96,7 +101,7 @@ struct GuideWalkthrough {
         if(!app.headlessAudio_){deviceFrame(in);return;}
         audio(3);
         app.tick();
-        ui.beginFrame(in,surface.width,surface.height,time+=1./60.);
+        ui.beginFrame(in,surface.width/displayScale,surface.height/displayScale,time+=1./60.);
         app.draw(ui);
         ui.endFrame();
     }
@@ -124,6 +129,22 @@ struct GuideWalkthrough {
     // triangles, including the compact pointers inside menus and modal forms.
     bool pointerAt(Rect r) {
         const auto near=[](float x,float y){return std::abs(x-y)<=1.f;};
+        // A later window or menu item can cover an otherwise correct pointer.
+        // Check the composited pixels inside its tip, away from antialiased edges.
+        bool rendered=false;
+        auto visible=[&](const Vec *p,gui::Rgba ink) {
+            if(!rendered) {
+                renderer.render(surface,ui.drawOrder(),displayScale,ui.theme().desktop);
+                rendered=true;
+            }
+            const int x=int((p[0].x+p[1].x+p[2].x)*displayScale/3);
+            const int y=int((p[0].y+p[1].y+p[2].y)*displayScale/3);
+            if(x<0 || y<0 || x>=surface.width || y>=surface.height)return false;
+            const auto pixel=surface.pixels[std::size_t(y)*surface.width+x];
+            return std::abs(gui::red(pixel)-gui::red(ink))<=8 &&
+                   std::abs(gui::green(pixel)-gui::green(ink))<=8 &&
+                   std::abs(gui::blue(pixel)-gui::blue(ink))<=8;
+        };
         for(const auto *layer:ui.drawOrder())for(const auto &cmd:layer->commands()) {
             if(cmd.type!=gui::DrawCmd::Triangle || !cmd.rect.overlaps(r.grow(28)) ||
                !cmd.clip.contains(cmd.rect.cx(),cmd.rect.cy()))continue;
@@ -134,15 +155,16 @@ struct GuideWalkthrough {
                     ((tip.x<r.x && r.x-tip.x<=12) || (tip.x>r.right() && tip.x-r.right()<=12));
                 const bool vertical=near(tip.x,r.cx()) && near(p[1].y,p[2].y) &&
                     ((tip.y<r.y && r.y-tip.y<=12) || (tip.y>r.bottom() && tip.y-r.bottom()<=12));
-                if(horizontal || vertical)return true;
+                if((horizontal || vertical) && visible(p,cmd.c0))return true;
             }
-            if(guide().menuCue && cmd.c0==ui.theme().accent && near(p[2].y,r.cy()) &&
-               std::abs(tip.x-r.x)<6 && near(std::abs(tip.y-p[1].y),12))return true;
+            if((guide().menuCue || guide().rollCue==RollCue::Quantizer) && near(p[2].y,r.cy()) &&
+               std::abs(tip.x-r.x)<6 && near(std::abs(tip.y-p[1].y),12) && visible(p,cmd.c0))return true;
             if(guide().embedded || ui.popupOpen() || guide().popupCue) {
                 if(near(tip.y,r.cy()) && near(std::abs(p[1].y-p[2].y),12) &&
-                   (std::abs(tip.x-r.x)<8 || std::abs(tip.x-r.right())<8))return true;
-                if(near(p[2].y,r.cy()) && near(std::abs(tip.y-p[1].y),10) && std::abs(tip.x-r.right())<8)return true;
-                if(cmd.c0==gui::rgba(255,196,66) && near(tip.x,r.cx()) && r.contains(tip))return true;
+                   (std::abs(tip.x-r.x)<8 || std::abs(tip.x-r.right())<8) && visible(p,cmd.c0))return true;
+                if(near(p[2].y,r.cy()) && near(std::abs(tip.y-p[1].y),10) && std::abs(tip.x-r.right())<8 &&
+                   visible(p,cmd.c0))return true;
+                if(cmd.c0==gui::rgba(255,196,66) && near(tip.x,r.cx()) && r.contains(tip) && visible(p,cmd.c0))return true;
             }
         }
         return false;
@@ -158,11 +180,17 @@ struct GuideWalkthrough {
         return center(r);
     }
     bool at(const char *key){return !label(key).empty() && guide().cue.contains(center(label(key)));}
-    bool done(){return at("Next step") || at("Finish lesson");}
+    bool done(){return !ui.popupOpen() && !guide().embedded && (at("Next step") || at("Finish lesson"));}
     void hover(Vec p) {trace("hover",p);gui::Input in;in.mouse=p;frame(in);frame(in);}
     void click(Vec p,int button=0,int count=1,int mods=0,int hold=0) {
         trace(button==1?"right":count==2?"double":mods==gui::ModShift?"shift-click":hold?"hold":"click",p);
         gui::Input in;in.mouse=p;in.mods=mods;frame(in);
+        if(ui.popupOpen() && (guide().menuCue || guide().popupCue || guide().rollCue==RollCue::Quantizer) &&
+           guide().cue.contains(p) && !pointerAt(guide().cue)) {
+            const auto error="pointer-hover-"+std::to_string(++missingPointers);
+            trace(error,p);
+            picture(error);
+        }
         in.clickCount[button]=count;in.buttons[button]=true;in.presses[button]=1;frame(in);
         in.presses[button]=0;
         for(int k=0;k<hold;k++)frame(in);
@@ -258,7 +286,11 @@ struct GuideWalkthrough {
         check(fs::exists(file) && fs::file_size(file)>64,"empty export or wrong path");
     }
     void exportAs(const char *extension) {
-        for(int k=0;k<9 && !app.fileRequest_;k++)hit();
+        for(int k=0;k<9 && !app.fileRequest_;k++){
+            if(guide().wanted=="export-options" && guide().target.empty() && !guide().avoid.empty())
+                scroll(guide().cue.cy()>guide().avoid.cy()?-5:5);
+            else hit();
+        }
         writeFile(extension);
     }
     void firstSession(){
@@ -300,6 +332,7 @@ struct GuideWalkthrough {
         check(app.document_.loopRange && guide().wanted=="list-bgm-clear" && !done(),"saved range bypassed loop practice");
         click(aim(),0,1,gui::ModShift);
         check(!app.document_.loopRange && guide().wanted=="list-bgm","saved range not cleared");
+        reveal();
         if(guide().prompt)scroll(-6,gui::ModCtrl);
         picture("bgm-start");
         auto start=aim();
@@ -376,7 +409,10 @@ struct GuideWalkthrough {
         step("roll-group");if(guide().rollCue==RollCue::Select)hit();
         const auto r=guide().cue.shrink(1);
         drag({r.x,r.y},{r.right(),r.bottom()});check(app.noteSelection_.size()>=2,"no group");next();
-        step("roll-quantize");hit();hit();picture("quantizer");check(app.quantizePopupOpen_,"quantizer not open");hit();next();
+        step("roll-quantize");hit();hit();picture("quantizer");check(app.quantizePopupOpen_,"quantizer not open");
+        if(guide().target.empty())scroll(-4);
+        check(!guide().target.empty(),"quantizer buttons out of reach");
+        hit();next();
         step("roll-color");hit();picture("palette");const auto color=guide().suggestedColor;hit();
         check(std::ranges::count_if(app.document_.patterns[app.patternIndex_].notes,
             [&](const Note &n){return n.noteColor==color;})>=2,"group not recolored");
@@ -439,13 +475,31 @@ struct GuideWalkthrough {
         const auto &notes=app.document_.patterns[app.patternIndex_].notes;
         check(notes.size()==count+2 && notes.back().pitch!=notes[count].pitch,"snap did not span the marker");next();
         step("list-ruler");ruler();hit();check(!app.markerDraft_,"playlist scale not applied");next();
+        // Reopen a populated keyboard dialog as a returning learner. Extra
+        // fifth-chain rows move both Key pattern and the preview down.
+        const auto savedKeyboard=app.rollKeyboard_;
+        const auto savedNotation=app.rollNotation_;
+        if(displayScale>1){
+            app.keyboardConfigPage_=3;
+            app.rollKeyboard_.tuning=false;
+            app.rollKeyboard_.fifthChain=true;
+            app.rollKeyboard_.arrowBases=FifthRange{};
+            app.rollNotation_=AppShell::RollNotation::Kud;
+        }
         step("roll-menu");reveal();for(int k=0;k<6 && !done();k++)hit();
         check(app.keyboardConfigOpen_ && app.rollKeyboard_.tuning,"tuning keyboard not enabled");next();
         step("keyboard");
         for(int k=0;k<4 && app.rollKeyboard_.pattern!=KeyPattern::WhiteDegrees;k++)hit();
+        if(displayScale>1)picture("keyboard-expanded");
         hover(aim());
         if(app.rollKeyboard_.pattern!=guide().previousKeys){hit();hit();}
         hit();check(!app.keyboardConfigOpen_ && app.rollKeyboard_.pattern==KeyPattern::Natural,"keyboard preview left open or global layout changed");next();
+        if(displayScale>1){
+            app.rollKeyboard_.fifthChain=savedKeyboard.fifthChain;
+            app.rollKeyboard_.arrowBases=savedKeyboard.arrowBases;
+            app.rollNotation_=savedNotation;
+            idle();
+        }
         step("marker-keys");ruler();if(!at("Apply")){marker("Open Microtonal keyboard");marker("Click All white keys");}
         marker("Click Apply");next(true);
     }
@@ -548,14 +602,15 @@ struct GuideWalkthrough {
             named("FILE");hover(center(label("Example songs")));idle(3);
             named(name);cleanPrompt();
         };
-        surface.resize(1280,800);idle();
+        const auto previousWidth=surface.width,previousHeight=surface.height;
+        resizeView(1280,800);idle();
         reopen("Pitch-Links.cwv");
         picture("chain-compact");checkChainLabels();
-        surface.resize(1920,1080);idle();
+        resizeView(1920,1080);idle();
         reopen("Pitch-Links.cwv");
         picture("chain-wide");checkChainLabels();
         check(app.manualLinkMode() && app.currentLabelArrows(),"chain hidden when returning to the example");
-        surface.resize(width,height);idle();
+        surface.resize(previousWidth,previousHeight);idle();
         reopen("example.cwv");
         check(!app.fifthsPresentation_ && app.linkSnap_.settings==snap,"saved link preferences not restored");
     }
@@ -621,8 +676,11 @@ struct GuideWalkthrough {
         step("record-take");hit();hit();
         check(app.recordingOpen_ && guide().wanted=="record-start" && app.headlessAudio_,"recording not in test mode");
         const auto n=app.document_.clips.size();
+        if(guide().target.empty())scroll(-5);
         hit();check(app.recorder_ && app.headlessInput_,"recording did not start");
-        audio(390);idle();check(guide().wanted=="record-stop","no stop arrow");hit();
+        audio(390);idle();check(guide().wanted=="record-stop","no stop arrow");
+        if(guide().target.empty())scroll(-5);
+        hit();
         waitFor([&]{return !app.recordingFuture_.valid() && !app.addedAudioPending_;},"recording finalization");
         check(app.document_.clips.size()>n,"take not added");picture("record-close");hit();
         check(!app.recordingOpen_ && !app.recorder_,"recording still blocks transport");next();
@@ -710,9 +768,23 @@ struct GuideWalkthrough {
         step("export-midi");exportAs(".mid");next();
         step("browser-history");
         const auto doc=app.document_;
-        for(int k=0;k<4 && !guide().armed;k++)hit();
+        auto historyAction=[&]{
+            for(int k=0;k<5;k++){
+                const auto p=aim();
+                const auto layer=ui.fileDropLayerAt(p);
+                if(layer==gui::Id{0}){click(p);return;}
+                bool close=false;
+                for(const auto *key:{"score-preview","oscilloscope","spectrum","pitch-test"})
+                    if(layer==ui.id(key) && app.dialogRects_.contains(key) && guide().avoid==app.dialogRects_.at(key))close=true;
+                check(close,"history arrow points through a window");
+                click(p);
+                check(ui.fileDropLayerAt(p)!=layer,"highlighted window did not close");
+            }
+            check(false,"history is still covered");
+        };
+        for(int k=0;k<4 && !guide().armed;k++)historyAction();
         check(app.document_!=doc && app.history_.canRedo(),"no edit undone");
-        hit();check(app.document_==doc,"redo did not restore project");next();
+        historyAction();check(app.document_==doc,"redo did not restore project");next();
         step("settings-workspace");for(int k=0;k<6 && !done();k++)hit();
         check(!app.basicSettingsOpen_,"preferences still open");next(true);
     }
@@ -785,7 +857,7 @@ struct GuideWalkthrough {
         // value before mouse-up. Neither preview should add an undo step.
         app.openChannelSettings(0);
         auto &settings=app.channelSettingsWindows_.at(score.channels.front().id);
-        settings.sf2ToneExpanded=true;
+        settings.soundFontPage=1;
         idle(4);
         const auto attack=label("Attack");
         check(!attack.empty(),"no SoundFont attack knob");
@@ -1441,6 +1513,14 @@ struct GuideWalkthrough {
         return 0;
     }
     int run(){
+        if(const char *profile=SDL_getenv("CENTWEAVE_TEST_GUIDE_VIEW")){
+            const std::string_view view(profile);
+            if(view=="compact"){displayScale=1.5f;surface.resize(1920,1080);}
+            else if(view=="hidpi"){displayScale=2.5f;surface.resize(3840,2160);}
+            else if(view=="laptop"){displayScale=1.25f;surface.resize(1366,768);}
+            else if(view=="minimum")surface.resize(800,500);
+            else if(!view.empty())throw std::runtime_error("Unknown guide test viewport");
+        }
         idle(3);
         firstSession();
         firstLoop();

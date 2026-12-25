@@ -303,7 +303,8 @@ bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double 
             // Quantize the change so an entered fraction survives a drag.
             value=std::clamp(dragStartValue_+std::trunc(delta/dragStep)*dragStep,lo,hi);
         }
-    }else if(isActive(sid) && p.held && enabled){
+    }else if(enabled && ((isActive(sid) && p.held) ||
+                        (menu.commitDragOnRelease && p.released && released(0)))){
         value=fromNorm(double((input_.mouse.x-r.x-2)/trackWidth));
     }
     if(p.hovered && enabled && wheel().y != 0 && !ctrl()) {value = fromNorm(toNorm(value) + wheel().y * (shift() ? .002 : .02));consumeWheel();}
@@ -318,7 +319,8 @@ bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double 
     dl().fill({fill.right() - 2, r.y + 1, 2, r.h - 2}, enabled ? t.accent : t.textDisabled);
     dl().stroke(r, p.hovered ? t.borderLight : t.fieldBorder);
     dl().textIn(font_, r.shrink(4, 0), format(fmt, value), enabled ? t.textBright : t.textDisabled, t.smallFont, Align::Center);
-    return value != before;
+    const bool preview=menu.commitDragOnRelease && p.held && !p.released && isActive(sid);
+    return !preview && value != before;
 }
 bool Gui::slider(std::string_view key, Rect r, float &value, float lo, float hi, const char *fmt, bool enabled, ControlMenu menu) {
     double v = value;

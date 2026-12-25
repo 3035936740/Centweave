@@ -247,6 +247,11 @@ void AppShell::runPresetAction(PresetTarget target, PresetAction action, bool re
                     auto before = std::exchange(document_, std::move(draft));
                     changed(std::move(before));
                 }
+                if(plugin && target.kind==Kind::Channel){
+                    const auto ch=std::ranges::find(document_.channels,target.id,&Channel::id);
+                    if(ch!=document_.channels.end() && ch->autoPluginPitch)
+                        trackPluginPitch(ch->id,&ch->pluginState);
+                }
                 if (plugin && reopenEditor) pendingPluginEditorId_ = target.id;
                 presetNames_[target] = pathToUtf8(path.stem());
                 status_ = L("Preset loaded.");

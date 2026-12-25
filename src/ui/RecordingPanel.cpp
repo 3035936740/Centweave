@@ -150,6 +150,15 @@ void AppShell::recordingPanel() {
         finishRecording();
     auto f = dialog("recording", L("Record audio"), recordingOpen_, 540);
     if (f) {
+    const auto guideAction=[&](std::string_view action) {
+        if(!guide_.open || guide_.wanted!=action)return;
+        const auto button=f->lastRect();
+        if(button.intersect(g().clip()).h>=button.h-1)guideMark(action,button);
+        else if(button.bottom()>g().clip().bottom()) {
+            guide_.avoid=g().windowContent();
+            guide_.prompt="Scroll down in Record audio to see the recording controls.";
+        }
+    };
     if(!recorder_)f->warning(L("Close this window before using Play, Space or PAT / SONG."));
     if(guide_.open && guide_.lesson!="record-take") {
         guide_.beforeRecording=guide_.wanted;
@@ -265,7 +274,7 @@ void AppShell::recordingPanel() {
         recordingLoopRangeControls(*f);
         if (f->button(L(recordingPostroll_?"Stop immediately; keep partial WAV":"Stop and add take"), gui::ButtonStyle::Danger))
             finishRecording(recordingPostroll_);
-        if(guide_.open)guideMark("record-stop",f->lastRect());
+        guideAction("record-stop");
     } else if (recordingFuture_.valid()) {
         f->text(L("Finishing recording..."), t.accent);
     } else {
@@ -380,10 +389,18 @@ void AppShell::recordingPanel() {
         }
         f->popDisabled();
         f->sameLine();
-        if(guide_.open)guideMark("record-start",f->lastRect());
+        guideAction("record-start");
         if (f->button(L("Close")))
             recordingOpen_ = false;
-        if(guide_.open)guideMark("record-close",f->lastRect());
+        if(guide_.open && guide_.wanted=="record-close"){
+            // The saved take and recovery actions can push Close below the fold.
+            const auto close=f->lastRect();
+            if(close.intersect(g().clip()).h>=close.h-1)guideMark("record-close",close);
+            else {
+                guideCloseButton(dialogRects_.at("recording"));
+                guide_.prompt="Close this window before using Play, Space or PAT / SONG.";
+            }
+        }
     }
     }
     endDialog("recording", f);

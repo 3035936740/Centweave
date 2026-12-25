@@ -216,11 +216,31 @@ static void pluginPitchTests() {
         auto fixed=pitchTest::probeResponse(synth,progress);
         check(fixed.matched(),"Compensation did not restore both directions");
         near(fixed.probes[0].centreHz,standardHz(69.18),.01,"Preset detuning was overwritten");
+        // A repeatable 2% slope error is smaller than the coarse 1.75c
+        // tolerance. Exercise the rendered audio, including unequal directions.
+        synth.adjustment={.49,2.04};
+        const auto slight=pitchTest::probeResponse(synth,progress);
+        check(slight.matched(),"Fine tilt should retain the native route");
+        const auto factors=slight.fineScales();
+        near(factors[0],1/.98,.0001,"Fine upward bend gain");
+        near(factors[1],1/1.02,.0001,"Fine downward bend gain");
+        synth.adjustment.up*=factors[0];
+        synth.adjustment.down*=factors[1];
+        const auto tuned=pitchTest::probeResponse(synth,progress);
+        for(std::size_t i=0;i<pitchTest::offsets.size();++i)
+            near(tuned.mean(i).value(),pitchTest::offsets[i],.02,"Fine trim missed target");
+        near(tuned.probes[0].centreHz,standardHz(69.18),.01,"Fine trim moved the preset centre");
+        check(tuned.fineScales()==std::array{1.,1.},"Clean bend must not be corrected again");
+        auto unstable=slight;
+        unstable.probes[1].cents[4]=25.;
+        check(unstable.fineScales()[0]==1 && unstable.fineScales()[1]!=1,"Attack drift changed the wrong direction");
+        synth.adjustment={measured.up,measured.down};
         auto deadZone=fixed;
         for(auto &probe:deadZone.probes)
             for(auto &value:probe.cents)*value-=std::copysign(.96,*value);
         deadZone.classify();
         near(deadZone.centreLoss(),.96,.02,"Fixed centre loss not detected");
+        check(deadZone.fineScales()==std::array{1.,1.},"Centre loss misidentified as gain");
         deadZone.probes[1].cents[4]=25.;
         check(!deadZone.centreLoss(),"Unstable centre loss mistaken for dead zone");
         check(pitchTest::verifiesSmallBends(synth,fixed,progress),"Small inversions failed after gain correction");
@@ -537,6 +557,13 @@ static void pluginPitchTests() {
         for(auto &r:corrected.readings)r.measuredHz=r.targetHz;
         corrected.finish();
         check(verifiedKeyTrim(before,corrected),"Verified improvement rejected");
+        auto mild=before;
+        mild.summary.p95=1.44;
+        mild.summary.rms=.81;
+        mild.summary.worst=-2.6;
+        check(warrantsKeySweep(mild),"Repeatable moderate errors should qualify for verification");
+        mild.summary.p95=.3;
+        check(!warrantsKeySweep(mild),"An isolated outlier should not trigger a sweep");
         corrected.readings.back().measuredHz*=std::exp2(4./1200);
         corrected.finish();
         check(!verifiedKeyTrim(before,corrected),"Lower RMS hid a mistuned chord");
@@ -593,6 +620,9 @@ static void pluginPitchTests() {
         check(pluginPitchAdjustment(trimmed)==trim && pluginStateWithoutPitchAdjustment(trimmed)==state,
               "Lost wheel centre compensation");
         near(trim.offset(0),0,1.e-12,"Wheel centre shifted");
+        const double rounded=69.+12.*std::log2(587.329536/440.)-74.;
+        near(trim.offset(rounded),rounded,1.e-12,"Rounded Hz triggered a whole centre trim");
+        near(trim.offset(-rounded),-rounded,1.e-12,"Rounded Hz below centre triggered a trim");
         near(trim.offset(.5),.5096,1.e-12,"Upward centre loss");
         near(trim.offset(-.5),-.5096,1.e-12,"Downward centre loss");
         check(trim.wheel(8192)==8192 && trim.wheel(10240)==10279,"Wrong wheel units for centre loss");

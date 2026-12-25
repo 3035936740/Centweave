@@ -130,6 +130,7 @@ void Gui::beginFrame(const Input &input, float width, float height, double secon
         input_.keys.clear();input_.presses={};input_.buttons={};input_.wheel={};
         cancelPointerCapture();
     }
+    backdropLists_={};
     width_ = width;height_ = height;time_ = seconds;++frame_;
     wheelConsumed_ = false;
     consumedKeys_.assign(input_.keys.size(), false);
@@ -230,11 +231,22 @@ void Gui::drawTooltip() {
     float y = r.y + 4;
     for(auto line : lines) {overlay.list.text(font_, r.x + 6, y, line, theme_.tooltipText, size);y += lh;}
 }
+std::vector<DrawList> Gui::snapshotWorkspace() const {
+    std::vector<const Layer *> layers;
+    for(const auto &l:layers_)if(l->frame==frame_ && (l->kind==Layer::Base || l->kind==Layer::Window))
+        layers.push_back(l.get());
+    std::stable_sort(layers.begin(),layers.end(),[](auto *a,auto *b){return a->z<b->z;});
+    std::vector<DrawList> result;
+    result.reserve(layers.size());
+    for(const auto *l:layers)result.push_back(l->list);
+    return result;
+}
 std::vector<const DrawList *> Gui::drawOrder() const {
     std::vector<const Layer *> used;
     for(auto &l : layers_)if(l->frame == frame_)used.push_back(l.get());
     std::stable_sort(used.begin(), used.end(), [](const Layer *a, const Layer *b) {return a->z < b->z;});
     std::vector<const DrawList *> lists;
+    for(const auto &list:backdropLists_)lists.push_back(&list);
     for(auto *l : used)lists.push_back(&l->list);
     return lists;
 }

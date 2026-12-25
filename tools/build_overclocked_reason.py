@@ -151,7 +151,7 @@ def build(music, output):
                     song["clips"].append(dict(id=f"c-{pid}-{i}", row=row, patternId=pid, channelId="",
                                               start=beat(a), length=beat(b-a), sourceOffset=beat(a-start),
                                               loopLength=beat(end-start), repeat=False, muted=False, audioSource=False))
-    manifest = dict(application="Centweave", formatVersion=song["formatVersion"], version="1.0.0g")
+    manifest = dict(application="Centweave", formatVersion=song["formatVersion"], version="1.0.0h")
     with zipfile.ZipFile(output, "w") as archive:
         for name, data in (("manifest.json",manifest), ("document.json",song)):
             archive.writestr(zipfile.ZipInfo(name), json.dumps(data, separators=(",", ":")),

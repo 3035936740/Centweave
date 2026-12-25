@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/PluginAutomationTarget.h"
+#include "core/PluginFormat.h"
+#include "plugins/HostPitch.h"
 #include "core/EffectAutomationTarget.h"
 #include "core/BuiltinEffectAutomation.h"
 #include "core/EqAutomationTarget.h"
@@ -475,7 +477,9 @@ static constexpr int scaleSettingsProjectVersion=93;
 static constexpr int adaptiveProjectVersion=94;
 static constexpr int adaptiveBaseVersion=95;
 static constexpr int keyboardOriginProjectVersion=96;
-static constexpr int newestProjectVersion=keyboardOriginProjectVersion;
+static constexpr int hostPitchProjectVersion=97;
+static constexpr int drumKitProjectVersion=98;
+static constexpr int newestProjectVersion=drumKitProjectVersion;
 static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
                               const std::optional<ScaleBuildSource> &source) {
     if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
@@ -503,6 +507,10 @@ static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if(std::ranges::any_of(d.channels,[](const Channel &c){return c.kind=="drumpad";}))
+        return drumKitProjectVersion;
+    if(std::ranges::any_of(d.channels,[](const Channel &c){return isPluginKind(c.kind) && hasHostPitch(c.pluginState);}))
+        return hostPitchProjectVersion;
     if(std::ranges::any_of(d.patterns,[](const Pattern &p){return p.keyboardOrigin.has_value();}))
         return keyboardOriginProjectVersion;
     bool adaptive=false;
@@ -815,6 +823,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                                    {"reverse", c.sampler.reverse},
                                    {"resamplingQuality", c.sampler.resamplingQuality},{"tempoSync",c.sampler.tempoSync},{"sourceBpm",c.sampler.sourceBpm},{"tempoVoices",c.sampler.tempoVoices}}}});
         if(!c.rackGroup.empty())j["channels"].back()["rackGroup"]=c.rackGroup;
+        if(isPluginKind(c.kind) && c.autoPluginPitch)j["channels"].back()["autoPluginPitch"]=true;
         if (!c.keyLabels.empty()) j["channels"].back()["keyLabels"] = keyLabelsJson(c.keyLabels);
         if (!c.tunedKeyLabels.empty()) j["channels"].back()["tunedKeyLabels"] = keyLabelsJson(c.tunedKeyLabels);
         if(c.arrangementColor)j["channels"].back()["arrangementColor"] = c.arrangementColor;
@@ -1238,6 +1247,12 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             d.channels.back().tunedKeyLabels=parseKeyLabels(*saved,true,-maxTunedKeyLabelPitch,maxTunedKeyLabelPitch);
         }
         d.channels.back().pluginState = x.value("pluginState", std::string{});
+        d.channels.back().autoPluginPitch = isPluginKind(d.channels.back().kind) && x.value("autoPluginPitch",false);
+        if(hasHostPitch(d.channels.back().pluginState)){
+            if(version<hostPitchProjectVersion || !isPluginKind(d.channels.back().kind))
+                throw std::runtime_error("Host pitch requires a plugin channel and project format 97");
+            (void)pluginHostPitch(d.channels.back().pluginState);
+        }
         if(x.contains("sf2Tone")) {
             const auto &tone=x.at("sf2Tone");
             auto &values=d.channels.back().sf2Tone.values;
@@ -1253,6 +1268,8 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             d.channels.back().arrangementColor=color.get<unsigned>();
         }
         if(version<40 && d.channels.back().kind=="additive")throw std::runtime_error("Additive instrument requires project format 40");
+        if(version<drumKitProjectVersion && d.channels.back().kind=="drumpad")
+            throw std::runtime_error("Drum Pads requires project format 98");
         if(d.channels.back().kind=="raster"){
             const auto &state=d.channels.back().pluginState;
             const auto settings=readRasterSettings(state);
@@ -1822,6 +1839,12 @@ Document loadProject(const std::filesystem::path &path) {
             bindAudioClipChannel(pattern,source->second->id);
     }
     for (auto &channel : d.channels) {
+        if(channel.kind=="drumpad")forEachDrumAsset(channel.pluginState,[&](std::string &ref){
+            const auto sample=pathFromUtf8(ref);
+            if(!collectedPath(sample))return;
+            for(const auto &part:sample)if(part=="..")throw std::runtime_error("Invalid collected resource path");
+            ref=pathToUtf8(std::filesystem::absolute(path.parent_path()/sample).lexically_normal());
+        });
         auto asset = pathFromUtf8(channel.asset);
         if ((channel.kind == "sampler" || channel.kind == "sf2") && collectedPath(asset)) {
             for (auto &part : asset)
@@ -1862,6 +1885,12 @@ void saveProject(const Document &d, const std::filesystem::path &path, const std
     if (!resourceBase.empty()) normalizeBundledAssets(stored, resourceBase);
     const auto root = std::filesystem::absolute(path.parent_path()).lexically_normal();
     for (auto &channel : stored.channels) {
+        if(channel.kind=="drumpad")forEachDrumAsset(channel.pluginState,[&](std::string &ref){
+            const auto sample=pathFromUtf8(ref);
+            if(!sample.is_absolute())return;
+            const auto relative=sample.lexically_normal().lexically_relative(root);
+            if(collectedPath(relative))ref=pathToUtf8(relative);
+        });
         auto asset = pathFromUtf8(channel.asset);
         if ((channel.kind == "sampler" || channel.kind == "sf2") && asset.is_absolute()) {
             auto relative = asset.lexically_normal().lexically_relative(root);

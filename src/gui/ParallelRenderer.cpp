@@ -99,9 +99,9 @@ unsigned ParallelRenderer::render(Surface &surface,std::span<const DrawList *con
         for(std::size_t commandIndex=0;commandIndex<list->commands().size();++commandIndex){
             const auto &command=list->commands()[commandIndex];if(command.type!=DrawCmd::Text)continue;
             auto &run=layout.runs[commandIndex];run={layout.glyphs.size(),0};
-            const Rect clip{command.clip.x*scale,command.clip.y*scale,command.clip.w*scale,command.clip.h*scale};
-            const int left=std::max(0,int(std::lround(clip.x))),right=std::min(surface.width,int(std::lround(clip.right())));
-            const int top=std::max(0,int(std::lround(clip.y))),bottom=std::min(surface.height,int(std::lround(clip.bottom())));
+            const Rect &clip=geometry.commands[commandIndex].draw.clip;
+            const int left=rasterClipEdge(clip.x),right=std::min(surface.width,rasterClipEdge(clip.right()));
+            const int top=rasterClipEdge(clip.y),bottom=std::min(surface.height,rasterClipEdge(clip.bottom()));
             if(left>=right || top>=bottom)continue;
             const int size=int(std::clamp(std::round(command.fontSize*scale),1.f,4095.f));float pen=command.p0*scale;
             const int baseline=int(std::lround(command.p1*scale));

@@ -2,6 +2,7 @@
 // Piano roll window: FL-style tool strip, keyboard, microtonal note grid with
 // ghost notes and glides, velocity lane, and the note inspector dialog.
 #include "core/NotePaste.h"
+#include "core/DrumKit.h"
 #include "core/NoteCopy.h"
 #include "engine/PatternSourceSlot.h"
 #include "core/NoteCurveEdit.h"
@@ -107,7 +108,7 @@ float rollMinimumPitchSpan(const Document &document,const PatternPitchGrid *grid
     return std::clamp(float(spacing*rollMinPitchSpan/100.),.0001f,rollMinPitchSpan);
 }
 bool generalDrums(const Channel &channel, const std::filesystem::path &base) {
-    return isGmDrumKit(channel) && general::matches(channel,base);
+    return channel.kind=="drumpad" || (isGmDrumKit(channel) && general::matches(channel,base));
 }
 float rollPitchStart(float desired, float span, const Channel &channel, const std::filesystem::path &base) {
     // OldMarchingBass also uses MIDI 1 and 2, below the normal C0 floor.
@@ -583,8 +584,12 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
     const bool alreadyReset=!(shared & ~pluginMask) && (retained || (shared && (!worker.empty() || shared==pluginMask)));
     patternSourceMask_=shared;
     engine_.exchangeStoppedSources(auditionEngine_,shared);
+    const bool restore=audioGraphEdit_ && audioGraphEdit_->stage==AudioGraphEdit::Stage::Resume && audioGraphEdit_->pattern;
+    const bool held=restore && audioGraphEdit_->patternPaused;
     try{
-        auditionEngine_.seek(std::uint64_t(std::llround(TempoMap(preview).secondsAt(resumeBeat)*rate)),
+        const auto frame=restore && audioGraphEdit_->rate==rate?audioGraphEdit_->frame:
+            std::uint64_t(std::llround(TempoMap(preview).secondsAt(resumeBeat)*rate));
+        auditionEngine_.seek(frame,
                             auditionDevice_?auditionDevice_->playbackServiceFrames():audioSettings_.bufferFrames,
                             alreadyReset?AudioEngine::SeekState::AlreadyReset:AudioEngine::SeekState::Reset);
         auditionGraph_=AuditionGraph{std::make_shared<const Document>(std::move(preview)),base_,worker,
@@ -592,7 +597,7 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
         auditionEngine_.setMetronome(metronome_ && range.wholePattern);
         rollPreview_=range;
         if(auditionDevice_){
-            auditionDevice_->holdPlayback(false);
+            auditionDevice_->holdPlayback(held);
             if(inputSession_ || midiMonitoring() || recordingOwnsTimeline())auditionDevice_->start();
             else auditionDevice_->startTransport();
         }
@@ -603,7 +608,8 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
         auditionGraph_.reset();
         throw;
     }
-    auditioning_=true;
+    auditioning_=!held;
+    if(held){status_="Paused at the current position.";return;}
     status_=range.wholePattern ? "Playing the current pattern." :
         repeat ? "Looping the roll time range. Space stops." : "Playing selected notes.";
 }
@@ -641,6 +647,15 @@ void AppShell::roll() {
     }
     rollWin_.rect.w=std::max(380.f,rollWin_.rect.w);
     rollWin_.rect.h=std::max(240.f,rollWin_.rect.h);
+    // Fit all fourteen labels on the first opening of the tutorial chain.
+    // A narrow docked roll otherwise collapses the ratios into the handles.
+    if(guide_.open && guide_.lesson=="roll-link" && fifthsPresentation_ && fitRollOnOpen_==examples::chainId) {
+        auto &r=rollWin_.rect;
+        r.w=std::max(r.w,std::min(780.f,g().width()-8));
+        r.h=std::max(r.h,std::min(380.f,g().height()-8));
+        r.x=std::clamp(r.x,0.f,std::max(0.f,g().width()-r.w-4));
+        r.y=std::clamp(r.y,0.f,std::max(0.f,g().height()-r.h-4));
+    }
     const auto &channel = document_.channels[channelIndex_];
     const auto title = std::string(L(frequencyView() ? "Frequency roll" : "Piano roll")) + " - " + document_.patterns[patternIndex_].name + " - " + channel.name;
     if(!g().beginWindow("roll", title, rollWin_.rect, &rollWin_.open, gui::WindowCanMaximize, Icon::PianoRoll,{380,240})) {
@@ -941,6 +956,7 @@ void AppShell::roll() {
             firstBeat_=0;
             beatWidth_=100;
             lowMidi_=59.5f;
+            rollDrumChannel_.clear();
             highMidi_=lowMidi_+rollDefaultPitchSpan;
             rollPanSpeed_={};
             g().requestRedraw();
@@ -1478,6 +1494,37 @@ void AppShell::rollEditor(Rect area) {
     auto &notes = pattern.notes;
     const auto &channel = document_.channels[channelIndex_];
     const bool drumKeys = generalDrums(channel,base_);
+    // A newly selected kit normally lives an octave or two below the
+    // melodic view. Only reframe on entry or when requested from a pad.
+    if(channel.kind=="drumpad"){
+        const bool entering=rollDrumChannel_!=channel.id;
+        if(!melodicRollRange_)melodicRollRange_={{lowMidi_,highMidi_}};
+        if(entering || drumRollTarget_>=0){
+            const auto &kit=drumKitView(channel.pluginState);
+            int low=128,high=-1;
+            for(const auto &p:kit.pads)if(p.assigned()){
+                low=std::min(low,p.key);
+                high=std::max(high,p.key);
+            }
+            const int target=drumRollTarget_>=0?drumRollTarget_:low<=high?low:36;
+            const float span=entering?rollDefaultPitchSpan:highMidi_-lowMidi_;
+            const float center=low<=high && high-low+4<=span && target>=low && target<=high ?
+                               float(low+high)*.5f:float(target);
+            if(entering || target<lowMidi_+.5f || target>highMidi_-.5f){
+                lowMidi_=rollPitchStart(std::floor(center-span*.5f+.5f)-.5f,span,channel,base_);
+                highMidi_=lowMidi_+span;
+                rollPanSpeed_.y=0;
+            }
+            drumRollTarget_=-1;
+            rollDrumChannel_=channel.id;
+        }
+    }else if(melodicRollRange_){
+        lowMidi_=melodicRollRange_->first;
+        highMidi_=melodicRollRange_->second;
+        melodicRollRange_.reset();
+        rollDrumChannel_.clear();
+        drumRollTarget_=-1;
+    }
     const float firstKey = drumKeys ? 0.f : rollLowestKey;
     // Keep the existing file format for manual labels below C0. The tuned
     // label table already covers these pitches, referenced to MIDI A4.
@@ -1488,8 +1535,18 @@ void AppShell::rollEditor(Rect area) {
     };
     // SF2 percussion zones are addressed by MIDI key, even in an EDO or KBM project.
     const double rowReference = drumKeys ? 440. : document_.referenceHz;
+    std::array<std::string,128> padNames;
+    if(channel.kind=="drumpad"){
+        const auto &kit=drumKitView(channel.pluginState);
+        for(const auto &pad:kit.pads)if(pad.assigned()){
+            auto &name=padNames[pad.key];
+            name=pad.name;
+            if(name.empty())name=pathToUtf8(pathFromUtf8(pad.layers[pad.layerFor(127)].asset).stem());
+        }
+    }
     const auto drumName = [&](int key) -> std::string_view {
         if (!drumKeys) return {};
+        if(channel.kind=="drumpad")return key>=0 && key<128?std::string_view(padNames[key]):std::string_view{};
         const auto *name = general::drum(channel.preset,key);
         return *name ? L(name) : "";
     };
@@ -1610,7 +1667,7 @@ void AppShell::rollEditor(Rect area) {
     // Measure after layout. A fresh window has no previous grid and a
     // translated or resized keyboard can change the width on this frame.
     if(!fitRollOnOpen_.empty() && grid.w>0){
-        if(fitRollOnOpen_==pattern.id && !notes.empty()){
+        if(fitRollOnOpen_==pattern.id && !notes.empty() && channel.kind!="drumpad"){
             double lo=1e9,hi=-1e9,end=0;
             // This lesson asks the user to inspect the imported melody. Fitting an
             // entire multi-track score here makes each note only a pixel wide.
@@ -2166,7 +2223,7 @@ void AppShell::rollEditor(Rect area) {
         const bool marked = !name.empty();
         const bool blackKeyName = black && !frequencyView();
         const bool showPitch = keyHeight > (blackKeyName ? 11 : 8) && showPitchLabel(key) &&
-                               !silent && !(mark && mark->hidePitchName);
+                               (!silent || channel.kind=="drumpad") && !(mark && mark->hidePitchName);
         const int fontSize = int(std::clamp(keyHeight - 2, 8.f, float(t.smallFont)));
         std::string pitch;
         if (showPitch) {
@@ -2885,7 +2942,9 @@ void AppShell::rollEditor(Rect area) {
                     const bool high=i && noteHz>notes[i-1].pitch.hz(document_.referenceHz);
                     if(r.h<9)compact=std::string(name)+" "+compact;
                     const Rect offset{r.x,high?r.y-17:r.bottom()+1,r.w,16};
-                    dl.textIn(g().font(),offset,compact,t.textBright,10,gui::Align::Center);
+                    int offsetSize=10;
+                    while(offsetSize>8 && g().font().measure(compact,offsetSize)>offset.w)--offsetSize;
+                    dl.textIn(g().font(),offset,compact,t.textBright,offsetSize,gui::Align::Center);
                     text=r.h<9?std::string_view{}:name;
                 } else {
                     compact.insert(0,name);

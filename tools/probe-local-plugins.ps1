@@ -8,6 +8,7 @@ param(
     [ValidateRange(0,127)][int]$NoteKey = 69,
     [switch]$SineInput,
     [switch]$PitchChords,
+    [ValidateSet('native','resample','time')][string]$HostPitch = 'native',
     [Nullable[uint32]]$ParameterId,
     [ValidateRange(0.0,1.0)][double]$ParameterValue = 0.5,
     [string[]]$PluginPaths = @(
@@ -35,6 +36,7 @@ foreach($pluginPath in $PluginPaths){
     if($ProjectStateRoundTrip){$arguments+=' --project-state-roundtrip'}
     if($SineInput){$arguments+=' --sine-input'}
     if($PitchChords){$arguments+=' --pitch-chords'}
+    if($HostPitch -ne 'native'){$arguments+=' --host-pitch '+$HostPitch}
     if($null -ne $ParameterId){$arguments+=' --parameter '+$ParameterId+' '+$ParameterValue.ToString([Globalization.CultureInfo]::InvariantCulture)}
     $stdout=Join-Path $ReportDirectory "plugin-$ordinal.stdout.log"
     $stderr=Join-Path $ReportDirectory "plugin-$ordinal.stderr.log"

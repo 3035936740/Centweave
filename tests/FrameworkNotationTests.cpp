@@ -333,18 +333,24 @@ void checkKeyboardRows() {
         require(lower.row(2).name=="Dv4" && lower.row(2).frequency==shifted.row(2).frequency,
                 "Shifting the plain-note range failed to respell C sharp as down D");
         custom.arrowBases=FifthRange{0,5,5};
-        KeyboardRows flat(doc,pitch,{},custom,PitchNotation::Kud,false,60);
+        KeyboardRows flat(doc,pitch,{},custom,PitchNotation::Kud,true,60);
         require(flat.row(1).name=="D♭4" && flat.row(2).name=="Dv4","Flat-side fifth range ignored");
         for(int n=5;n<=72;++n) {
             const PatternPitchGrid grid{TuningScale{},n};
-            KeyboardRows standard(doc,grid,{},layout,PitchNotation::Kud,false,60);
-            KeyboardRows limited(doc,grid,{},custom,PitchNotation::Kud,false,60);
+            KeyboardRows standard(doc,grid,{},layout,PitchNotation::Kud,true,60);
+            KeyboardRows limited(doc,grid,{},custom,PitchNotation::Kud,true,60);
+            require(bool(limited.fifthChain())==(n>=8),"Wrong lower limit on custom fifth chains");
             for(int i=-n;i<=n;++i) {
                 const auto &a=standard.row(i),&b=limited.row(i);
                 require(a.frequency==b.frequency && a.face==b.face,"Changing names moved a key");
+                if(n<8) {
+                    require(a.name==b.name && a.aliases==b.aliases,"Custom range changed a small EDO");
+                    continue;
+                }
                 const auto &s=b.spelling;
                 const int base=int(std::string_view("FCGDAEB").find(s.nominal))-1+s.alteration*7;
-                require(base>=-5 && base<=5 && (base*((limited.sharpSteps()+4*n)/7)+s.arrows-i)%n==0,
+                const int count=std::abs(limited.sharpSteps())==1?n:std::min(11,n);
+                require(base>=6-count && base<=5 && (base*((limited.sharpSteps()+4*n)/7)+s.arrows-i)%n==0,
                         "A restricted arrow label is outside the chain or identifies the wrong EDO step");
             }
         }
@@ -1070,6 +1076,60 @@ int main() try {
     auto fifthLayout=parallel;
     fifthLayout.fifthChain=true;
     require(parseKeyboardLayoutData(keyboardLayoutData(fifthLayout))==fifthLayout,"Fifth spelling layout round trip");
+    require(!oldLayout.contains("arrowBases") && !oldLayout.contains("preferFlats") &&
+            !parseKeyboardLayoutData(oldLayout).preferFlats,"Legacy layouts must inherit automatic spelling");
+    require(fifthCoordinate(6,false)==6 && fifthCoordinate(6,true)==-6 &&
+            fifthBaseName(-6)=="G♭","F sharp and G flat must be on opposite sides of C");
+    for(bool flats:{false,true}) {
+        for(int pc=0;pc<12;++pc)
+            require(fifthPitchClass(fifthCoordinate(pc,flats))==pc,"Pitch selector changed the starting letter");
+        auto settings=fifthLayout;
+        settings.preferFlats=flats;
+        settings.arrowBases=FifthRange{};
+        require(parseKeyboardLayoutData(keyboardLayoutData(settings))==settings,"Lost a local spelling preference");
+        const auto spell=[&](int edo,int degree) {
+            return KeyboardRows(keyboardDocument,{equal,edo},{},settings,PitchNotation::Kud,!flats,60)
+                .row(degree).spelling.name;
+        };
+        require(spell(22,2)==(flats?"D♭^4":"C♯v4"),"22 EDO needs one arrow back from an accidental");
+        require(spell(17,1)==(flats?"D♭4":"C^4") && spell(17,2)==(flats?"Dv4":"C♯4"),
+                "17 EDO must distinguish an accidental from an arrow");
+        require(spell(19,flats?9:10)==(flats?"G♭♭4":"Fx4"),"The last fifths need double accidentals");
+        for(int n=8;n<=72;++n) {
+            const int g=edoNotationVal(n,defaultKeyboardWart(n))->fifth();
+            const FifthChain chain{n,g};
+            const int sharp=7*g-4*n;
+            const auto span=chain.defaults(flats);
+            require(span.length()==(!sharp?7:std::abs(sharp)==1?n:std::min(12,n)) &&
+                    span.first()<=-1 && span.last()>=5 && chain.resolve(FifthRange{},flats)==span,
+                    "Incorrect default plain-note span");
+            const PatternPitchGrid pitch{equal,n};
+            KeyboardRows ordinary(keyboardDocument,pitch,{},fifthLayout,PitchNotation::Kud,flats,60);
+            for(auto window:{FifthRange{},FifthRange{6,0,11},FifthRange{-6,11,0},FifthRange{0,0,0},FifthRange{2,60,61}}) {
+                settings.arrowBases=window;
+                const auto range=chain.resolve(window,flats);
+                require(range.first()<=range.origin && range.origin<=range.last() &&
+                        (flats?range.last()<=5:range.first()>=-1) && range.length()<=n,
+                        "Chain crossed its accidental boundary or lost the pivot");
+                KeyboardRows custom(keyboardDocument,pitch,{},settings,PitchNotation::Kud,!flats,60);
+                for(int i=-1;i<=n;++i) {
+                    const auto &row=custom.row(i);
+                    const auto &s=row.spelling;
+                    const int k=int(std::string_view("FCGDAEB").find(s.nominal))-1+s.alteration*7;
+                    require(k>=range.first() && k<=range.last() && (flats?s.alteration<=0:s.alteration>=0),
+                            "Directional keyboard introduced an accidental outside the selected window");
+                    require(row.frequency==ordinary.row(i).frequency && row.face==ordinary.row(i).face,
+                            "A spelling change moved the key or changed its face");
+                    for(const auto &alias:row.aliases) {
+                        require(std::abs(sharp)!=1 || alias.find_first_of("^v")==alias.npos,
+                                "A one-step chain added an arrow to a dual spelling");
+                        if(readStep(alias,n,g)!=i)
+                            throw std::runtime_error("Custom chain changed pitch in "+std::to_string(n)+" EDO at "+row.name);
+                    }
+                }
+            }
+        }
+    }
     for(int edo=5;edo<=72;++edo) {
         const KeyboardRows automatic(keyboardDocument,{equal,edo},{},parallel,PitchNotation::Automatic,false);
         require(automatic.automaticKeyboardEdo()==edo && automatic.resolved()==PitchNotation::Kud,

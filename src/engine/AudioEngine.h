@@ -34,6 +34,7 @@ inline constexpr std::uint32_t directVst3PlaybackProtectionFrames=4096;
 inline constexpr std::uint32_t directVst3PlaybackProtectionShortFrames=3072;
 class MainThreadTasks;
 class EngineProgramSources;
+class DirectSourceRender;
 class Sf2PreparedChord;
 class PreparedProgramPosition;
 class MixerBusObserver {
@@ -50,6 +51,8 @@ public:
     virtual void beforePrimedSourceRestartPublication(std::uint64_t) noexcept {}
 };
 class Sf2Instrument;
+class StoppedGraphCapture;
+using RetiringPlugins=std::vector<std::unique_ptr<IInstrument>>;
 class EngineProgramSourcesUpdate;
 class EngineProgramLoopUpdate;
 struct CompiledPluginSysEx;
@@ -514,7 +517,8 @@ class AudioEngine {
     std::uint32_t programSourceMask()const noexcept;
     std::vector<Channel> preparedChannels_;
     void captureStatesImpl(Document &, bool preserveRestartRoutes, const PluginRestartRequests *,
-                           bool requireStableGraph, std::uint32_t *changedLayouts, bool updatePrepared);
+                           bool requireStableGraph, std::uint32_t *changedLayouts, bool updatePrepared,
+                           StoppedGraphCapture *staged=nullptr);
     auto audioSources() noexcept {return std::span(audioInstruments_.data(),instruments_.size());}
     std::array<std::vector<int>,32> audioRoutes_;
     std::array<std::vector<Vst3OutputIdentity>,32> additionalOutputPorts_,audioAdditionalOutputPorts_;
@@ -600,12 +604,17 @@ class AudioEngine {
         const IInstrument *projectEditOwner=nullptr;
         std::uint64_t projectEditSerial=0;
     } effectControlEdit_; // Control owner.
+    // Only one insert at a time needs to fade to dry. Pending gestures stay
+    // on the control thread and never allocate or acquire locks in render().
+    std::vector<EffectControlEdit> queuedEffectEdits_;
     // Low nine bits address a mixer slot. The serial prevents an old audio
     // block from acknowledging a new edit of the same slot.
     static constexpr std::uint64_t effectControlSlotMask=511;
     std::uint64_t effectControlSerial_=0;
     std::atomic<std::uint64_t> effectControlToken_{0},effectControlDry_{0};
     void clearEffectControlEdit() noexcept;
+    void advanceEffectControlEdit() noexcept;
+    bool settleOneEffectControlEdit(bool deviceStopped);
     bool stageEffectControlEdit(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value);
     std::atomic<int> requestedEffectQuiescence_{-1}, acknowledgedEffectQuiescence_{-1}, drainedEffectQuiescence_{-1};
     int audioQuiescedEffect_=-1;
@@ -647,6 +656,9 @@ class AudioEngine {
     }
     void reclaimEffectReplacement(bool stopped=false);
     void adoptEffectReplacement() noexcept;
+    static constexpr unsigned maxDirectWorkers=4;
+    std::array<std::unique_ptr<DirectSourceRender>,maxDirectWorkers> directWorkers_;
+    unsigned directWorkerCount_=0;
     struct PreparedEffectBypasses;
     std::unique_ptr<PreparedEffectBypasses> effectBypasses_;
     std::array<std::array<std::atomic<bool>,8>,33> effectEnabled_{};
@@ -982,7 +994,7 @@ class AudioEngine {
                  std::uint32_t directVst3ProtectionFrames=directVst3PlaybackProtectionFrames,
                  bool deferDirectVst3RestartOpening=false,
                  std::unique_ptr<IInstrument> preloadedSf2 = {}, InitialGraphPlugin initialPlugin = {},
-                 std::span<InitialGraphPlugin> projectSources = {});
+                 std::span<InitialGraphPlugin> projectSources = {},RetiringPlugins *retiring=nullptr);
     void prepareInputOrigins(); // Control owner, with the device stopped.
     void process(float *, std::uint32_t frames) noexcept;
     // Single audio owner. Input remains valid only for this call; dry capture is upstream.
@@ -1033,7 +1045,7 @@ class AudioEngine {
     // A matching id without a new receiver in projectSources requests reuse
     // on the stopped control owner. prepare() rechecks before moving anything.
     IInstrument *retainedInsertSource(const Document &,const std::string &id,
-        const std::filesystem::path &root,const std::filesystem::path &worker) const;
+        const std::filesystem::path &root,const std::filesystem::path &worker,bool allowMoved=false) const;
     // Only on a discarded PAT graph, immediately before prepare().
     bool reuseStoppedPatternEffect(const Document &before,std::size_t bus,std::size_t slot,const PluginSlot &next,
                                    const std::filesystem::path &root,const std::filesystem::path &worker);
@@ -1052,12 +1064,13 @@ class AudioEngine {
     bool updateSoundFontTone(std::size_t index,const Channel &before,const Channel &after);
     std::vector<ProgramRestartEdits> captureProgramRestartEdits() const; // Device stopped, before reset.
     void restoreProgramRestartEdits(std::span<const ProgramRestartEdits>); // Device stopped, after seek.
-    void releasePrepared(); // Owner thread, audio device stopped; retain document state externally.
+    void releasePrepared(RetiringPlugins *retiring=nullptr); // Owner thread, audio device stopped; retain document state externally.
     enum class SeekState { Reset, AlreadyReset };
     void seek(std::uint64_t frame,unsigned openingFrames=256,SeekState state=SeekState::Reset); // Device must be stopped.
     void updateMix(const Document &);
+    void beginStoppedGraphCapture(const Document &,StoppedGraphCapture &);
     void captureStates(Document &,bool preserveRestartRoutes=false,const PluginRestartRequests *requests=nullptr,
-                       bool requireStableGraph=false,std::uint32_t *changedLayouts=nullptr);
+                       bool requireStableGraph=false,std::uint32_t *changedLayouts=nullptr,StoppedGraphCapture *staged=nullptr);
     // Both devices stopped. An offline snapshot must not re-key the live receivers.
     void captureExportStates(Document &snapshot);
     void captureUnchangedStates(Document &,const Document &baseline);
@@ -1122,7 +1135,7 @@ class AudioEngine {
     bool editLiveEffectParameter(std::size_t bus,std::size_t slot,const PluginParameter &,double value);
     bool settleEffectControlEdit(bool deviceStopped=false);
     bool queueEffectEditorParameter(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value,bool deviceStopped);
-    bool effectControlEditPending() const noexcept {return effectControlEdit_.pending;}
+    bool effectControlEditPending() const noexcept {return effectControlEdit_.pending || !queuedEffectEdits_.empty();}
     void rememberEffectManualParameter(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value) noexcept;
     bool restoreEffectManualLive(std::size_t bus,std::size_t slot,std::uint32_t parameter);
     bool setParameterAutomationRead(std::size_t channel, std::uint32_t parameter, bool enabled);
@@ -1135,6 +1148,11 @@ class AudioEngine {
     const std::string &processingErrorReason() const {return processingErrorReason_;}
     IInstrument *instrument(std::size_t i) {
         return i < instruments_.size() ? instruments_[i].get() : nullptr;
+    }
+    bool effectMatches(std::size_t bus,std::size_t slot,const PluginSlot &wanted) const noexcept {
+        if(bus>=preparedEffects_.size() || slot>=preparedEffects_[bus].size())return false;
+        const auto &prepared=preparedEffects_[bus][slot];
+        return prepared.id==wanted.id && prepared.asset==wanted.asset && prepared.index==wanted.index;
     }
     IInstrument *effect(std::size_t bus, std::size_t slot) {
         return bus < effects_.size() && slot < effects_[bus].size() ? effects_[bus][slot].get()

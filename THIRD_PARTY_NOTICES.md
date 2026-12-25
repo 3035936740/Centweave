@@ -73,6 +73,11 @@ separate envelopes and copy the required DSP history when their paths diverge.
 
 The generated patch optionally shares input FFT spectra and input frequency twists when every input channel is bit-identical. Centweave detects this property once in the immutable source analysis. Both synthesis channels and their independent output histories, energy sums and phase locking are retained. The feature defaults to disabled for other consumers.
 
+The duration-preserving host pitch processor also tracks silence and exact
+left/right equality for each plugin output pair. The patch skips transforms
+for silent pairs and reuses matching channel work while their histories agree.
+These optimizations are opt-in and do not change the downloaded headers.
+
 During faster playback with a small pitch shift, the generated Stretch patch can
 batch mapped phase recovery, input interpolation and phase mixing for four
 bands on SSE2. The

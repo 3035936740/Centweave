@@ -323,8 +323,11 @@ static std::string captureState(IInstrument &plugin,const std::vector<std::uint8
         auto &entry=saved["parameters"].emplace_back(nlohmann::json{{"id",parameter.id},{"value",parameter.value}});
         if(std::find(pending.begin(),pending.end(),parameter.id)!=pending.end())entry["pending"]=true;
     }
-    if (const auto *receiver=dynamic_cast<const PluginPitchReceiver *>(&plugin))
+    if (const auto *receiver=dynamic_cast<const PluginPitchReceiver *>(&plugin)) {
         setSnapshotPitchAdjustment(saved,receiver->pitchAdjustment());
+        if(const auto &pitch=receiver->hostPitchConfig())
+            return pluginStateWithHostPitch(encodeSnapshot(saved),pitch);
+    }
     return encodeSnapshot(saved);
 }
 std::string capturePluginState(IInstrument &plugin){return captureState(plugin,plugin.saveState(),false);}
@@ -428,7 +431,68 @@ std::string pluginStateWithAudioConfiguration(const std::string &state,std::uint
     return encodeSnapshot(saved);
 }
 bool pluginStateHasParameterSnapshot(std::string_view state) noexcept{return state.starts_with(snapshotPrefix);}
+std::optional<HostPitchConfig> pluginHostPitch(const std::string &state) {
+    if(!hasHostPitch(state))return {};
+    const auto saved=parsePluginSnapshot(state);
+    (void)snapshotVersion(saved);
+    const auto &data=saved.at("hostPitch");
+    HostPitchConfig config;
+    const auto &mode=data.at("mode");
+    if(mode=="time")config.mode=HostPitchMode::KeepTime;
+    else if(mode!="resample")throw std::runtime_error("Unknown host pitch mode");
+    const auto &voices=data.at("voices");
+    if(!voices.is_number_unsigned() || voices>HostPitchConfig::maxRealtimeVoices)
+        throw std::runtime_error("Invalid host pitch capacity");
+    config.voices=voices.get<unsigned>();
+    config.centre=data.at("centre").get<double>();
+    if(const auto keys=data.find("keys");keys!=data.end()){
+        if(!keys->is_array() || keys->size()!=config.keyOffsets.size())
+            throw std::runtime_error("Invalid host pitch table");
+        keys->get_to(config.keyOffsets);
+    }
+    if(!config.valid())throw std::runtime_error("Invalid host pitch settings");
+    return config;
+}
+std::string pluginStateWithHostPitch(const std::string &state,std::optional<HostPitchConfig> config) {
+    if(!config && !hasHostPitch(state))return state;
+    auto saved=state.starts_with(snapshotPrefix)?parsePluginSnapshot(state):
+        nlohmann::json{{"version",1},{"native",state},{"parameters",nlohmann::json::array()}};
+    (void)snapshotVersion(saved);
+    if(config) {
+        if(!config->valid())throw std::runtime_error("Invalid host pitch settings");
+        auto &data=saved["hostPitch"];
+        const bool legacy=!state.starts_with(snapshotPrefix) || (data.is_object() && data.value("legacyNative",false));
+        data={{"mode",config->mode==HostPitchMode::Resample?"resample":"time"},
+              {"voices",config->voices},{"centre",config->centre}};
+        if(legacy)data["legacyNative"]=true;
+        if(std::ranges::any_of(config->keyOffsets,[](double value){return value!=0;}))data["keys"]=config->keyOffsets;
+    }else{
+        // Preserve the difference between raw legacy chunks and genuine
+        // snapshots from plugins with no published parameters or state.
+        const bool legacy=saved.at("hostPitch").value("legacyNative",false);
+        saved.erase("hostPitch");
+        if(legacy && saved.size()==3 && saved.at("version")==1 &&
+           saved.at("parameters").is_array() && saved.at("parameters").empty())
+            return saved.at("native").get<std::string>();
+    }
+    return encodeSnapshot(saved);
+}
+std::optional<HostPitchConfig> activeHostPitch(const IInstrument &plugin) noexcept {
+    if(const auto *p=dynamic_cast<const PluginPitchReceiver *>(&plugin))return p->hostPitchConfig();
+    return {};
+}
+HostPitchStats hostPitchStats(const IInstrument &plugin) noexcept {
+    if(const auto *p=dynamic_cast<const PluginPitchReceiver *>(&plugin))return p->pitchStats();
+    return {};
+}
+void prepareHostPitchOffline(IInstrument &plugin,unsigned count) {
+    if(auto *p=dynamic_cast<PluginPitchReceiver *>(&plugin);p && p->hostPitchConfig())p->preparePitchOffline(count);
+}
 void restorePluginState(IInstrument &plugin,const std::string &state) {
+    // A stopped graph must rebuild the pool when a host route is enabled.
+    // A plain adapter silently ignoring the field would play out of tune.
+    if(hasHostPitch(state) && pluginHostPitch(state)!=activeHostPitch(plugin))
+        throw std::runtime_error("Host pitch requires a prepared plugin instance");
     auto *receiver=dynamic_cast<PluginPitchReceiver *>(&plugin);
     if(!pluginStateHasParameterSnapshot(state)){
         const auto native=decodePluginState(state);
@@ -505,7 +569,6 @@ std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &pat
     const auto kind=pluginFileKind(path);
 #ifdef CW_VST2_X86_WORKER
     if(kind!="vst2")throw std::runtime_error("This worker only loads 32-bit VST2 modules");
-    auto instrument=makeVst2FromState(path,sr,index,state);
 #else
 #ifdef _WIN32
     if(kind=="vst2"){
@@ -513,6 +576,19 @@ std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &pat
         if(pluginWorkerExecutableFor(host,path)!=host)return makeRemotePlugin(host,path,sr,index,state,bridgeFrames);
     }
 #endif
+#endif
+    if(auto config=pluginHostPitch(state)){
+        // Send an unbent key to each private copy. Never compound the old
+        // wheel/scale/MTS adjustments with the audio-domain correction.
+        auto dry=pluginStateWithoutMpeOutput(pluginStateWithHostPitch(state,{}));
+        return makeHostPitchInstrument(sr,*config,[path,sr,index,dry=std::move(dry),bridgeFrames]{
+            if(pluginFileKind(path)=="vst2")return makeVst2FromState(path,sr,index,dry,true);
+            return makePlaybackPlugin(path,sr,index,dry,bridgeFrames);
+        },state);
+    }
+#ifdef CW_VST2_X86_WORKER
+    auto instrument=makeVst2FromState(path,sr,index,state);
+#else
     auto instrument=kind=="vst2"?makeVst2FromState(path,sr,index,state):kind=="clap"?makeClap(path,sr,index):makeVst3(path,sr,index);
     if (kind!="vst2" && !state.empty())
         restorePluginState(*instrument,state);

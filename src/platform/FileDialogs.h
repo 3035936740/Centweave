@@ -8,6 +8,7 @@ namespace cw {
 enum class FileDialogKind {
     AudioFile, PluginFile, InstrumentFile, LanguagePack, ThemePack, ScaleFile, KeyboardMappingFile, ScaleExport, KeyboardMappingExport,
     AdditivePresetOpen, AdditivePresetSave, CustomScaleOpen, CustomScaleSave, ProjectOpen, ProjectSave, ExportFile, SpectralWav, SysExSave, Folder,
+    DrumKitOpen, DrumKitSave, DrumKitExport,
     InstrumentKeyLabelsOpen, InstrumentKeyLabelsSave, PresetOpen, PresetSave,
     ScaleAppearanceOpen, ScaleAppearanceSave,
     ExportWav, ExportFlac, ExportOgg, ExportMp3, ExportM4a, ExportMidi, ExportMidi2, WorkspaceExtension, AudioClip,

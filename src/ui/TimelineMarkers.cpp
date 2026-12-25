@@ -459,7 +459,10 @@ void AppShell::markerEditorPanel() {
             const double oldOffset = marker.scaleRootOffsetCents;
             form.pushDisabled(!custom && bool(marker.scaleGrid->scale.keyboardMapping));
             const bool teachOrigin = lesson==MarkerLesson::Origin && !draft.scaleBuilder.open && form.enabled();
-            const bool rootChanged = markerCombo(L("Starting note"),marker.scaleRoot,pitchClassChoices(),{},
+            const auto *keyboard=marker.keyboardMode==MarkerKeyboardMode::Custom && marker.keyboardLayout?
+                                  &*marker.keyboardLayout:&rollKeyboard_;
+            const bool rootChanged = markerCombo(L("Starting note"),marker.scaleRoot,
+                                                 pitchClassChoices(keyboard->preferFlats.value_or(flatNames_)),{},
                                                  MarkerLesson::Origin,0,"Select C at the top of the list.");
             const auto rootRow=form.lastRect();
             const bool octaveChanged = form.integer(L("Starting octave"),marker.scaleRootOctave,0,10,0);
@@ -700,7 +703,9 @@ void AppShell::markerEditorPanel() {
                     replacement.scaleGrid->scale.mode == "edo" ? equalDivisionName(replacement.scaleGrid->scale,replacement.scaleGrid->edo) :
                     L(replacement.scaleGrid->scale.name.c_str());
                 if(!replacement.scaleGrid->scale.keyboardMapping) {
-                    replacement.label += " · " + pitchClassChoices()[std::size_t(replacement.scaleRoot)];
+                    const bool flats=replacement.keyboardMode==MarkerKeyboardMode::Custom && replacement.keyboardLayout?
+                        replacement.keyboardLayout->preferFlats.value_or(flatNames_):flatNames_;
+                    replacement.label += " · " + pitchClassChoices(flats)[std::size_t(replacement.scaleRoot)];
                     replacement.label += std::to_string(replacement.scaleRootOctave);
                     if(replacement.scaleRootOffsetCents != 0) {
                         char offset[48];
@@ -780,10 +785,16 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
             }
         } else form.warning(L("Enter a wart for this EDO with the same octave mapping."));
     }
-    if (supported && active && validMapping)
+    if (supported && active && validMapping) {
+        const auto &layout=target==AppearanceTarget::Marker && markerDraft_ &&
+            markerDraft_->value.keyboardMode==MarkerKeyboardMode::Custom && markerDraft_->value.keyboardLayout?
+            *markerDraft_->value.keyboardLayout:rollKeyboard_;
         degreeNotation.emplace(notationGrid->scale,notationGrid->scale.mode=="edo"?notationGrid->edo:0,
-                               document_.referenceHz,flatNames_,69+int(std::lround(
+                               document_.referenceHz,layout.preferFlats.value_or(flatNames_),69+int(std::lround(
                                    (grid.scale.rootCents-rootOffset)/100.)),appearance.wart);
+        if(edoNotation && notationGrid->edo>=8 && notationGrid->edo<=72 && layout.arrowBases)
+            degreeNotation->setArrowBases(*layout.arrowBases);
+    }
     form.spacing(4);
     tuningDegreeTable(form,grid.scale,grid.edo,document_.referenceHz,scroll,148,language_,
                       &appearance,degreeNotation?&*degreeNotation:nullptr);

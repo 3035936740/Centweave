@@ -6,7 +6,9 @@
 #include <array>
 #include <charconv>
 #include <cstdio>
+#include <numeric>
 #include <ranges>
+#include <tuple>
 
 namespace cw {
 namespace {
@@ -173,7 +175,9 @@ EdoSpelling fifthBase(int coordinate) {
     return {letter,alteration};
 }
 
-std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats, std::optional<FifthRange> range={}) {
+// The ordinary keyboard keeps its conventional enharmonics. Only a
+// user-defined window restricts which side of the chain is available.
+std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats) {
     const int alteration = flats ? -1 : 1;
     const int sharpSteps = 7 * fifth - 4 * edo;
     struct Anchor { int step, letter, alteration; };
@@ -189,34 +193,6 @@ std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats, std::optio
         slot = {base.letter, base.alteration, arrows, -quotient(absoluteStep, edo)};
         --remaining;
     };
-    if(range) {
-        // Plain notes form a consecutive chain of fifths. An arrow is one
-        // EDO step, independent of the size and sign of the sharp.
-        // https://en.xen.wiki/w/Ups_and_downs_notation
-        std::vector<Anchor> bases;
-        // Moving by edo fifths gives the same degree. Keep only the
-        // representatives closest to the natural block, including ties.
-        const int first=std::max(range->first(),std::min(-1,range->last())-edo);
-        const int last=std::min(range->last(),std::max(5,range->first())+edo);
-        for(int k=first;k<=last;++k) {
-            const auto base=fifthBase(k);
-            bases.push_back({naturals[base.letter].step+base.alteration*sharpSteps,
-                             base.letter,base.alteration});
-        }
-        // Prefer fewer arrows, then simpler accidentals, then the user's
-        // sharp/flat preference. Keep the octave carry from the chosen base.
-        std::stable_sort(bases.begin(),bases.end(),[&](const Anchor &a,const Anchor &b) {
-            if(std::abs(a.alteration)!=std::abs(b.alteration))
-                return std::abs(a.alteration)<std::abs(b.alteration);
-            return alteration*a.alteration>alteration*b.alteration;
-        });
-        for(int distance=0;remaining && distance<=edo/2;++distance)
-            for(const auto &base:bases) {
-                insert(base,alteration*distance);
-                if(distance)insert(base,-alteration*distance);
-            }
-        return result;
-    }
     for (const auto &base : naturals) insert(base, 0);
     // Sharp-1 and flat-1 need no arrows. Use the fewest accidentals and
     // break ties by preference, including when a sharp lowers the pitch.
@@ -261,6 +237,49 @@ std::vector<EdoSpelling> edoSpellings(int edo, int fifth, bool flats, std::optio
         addArrows(naturals, distance);
         addArrows(preferred, distance);
     }
+    return result;
+}
+
+std::vector<EdoSpelling> chainSpellings(int edo,int fifth,bool flats,FifthRange range) {
+    // Plain notes form a chain of fifths. Seven fifths minus four octaves
+    // is a signed accidental, whereas each arrow is always one EDO step.
+    // https://en.xen.wiki/w/Ups_and_downs_notation
+    const FifthChain chain{edo,fifth};
+    const auto window=chain.resolve(range,flats);
+    struct Anchor {int step,letter,alteration;};
+    std::vector<Anchor> bases;
+    for(int k=window.first();k<=window.last();++k) {
+        const auto base=fifthBase(k);
+        bases.push_back({naturalStep(base.letter,edo,fifth)+base.alteration*chain.sharpSteps(),
+                         base.letter,base.alteration});
+    }
+    // When a cycle repeats early, keep the simplest representative. An
+    // explicitly selected origin wins at its own degree (e.g. 25 EDO).
+    const auto origin=fifthBase(window.origin);
+    std::stable_sort(bases.begin(),bases.end(),[&](const Anchor &a,const Anchor &b) {
+        const auto rank=[&](const Anchor &base) {
+            const bool chosen=base.letter==origin.letter && base.alteration==origin.alteration;
+            return std::tuple{!chosen,std::abs(base.alteration),base.letter};
+        };
+        return rank(a)<rank(b);
+    });
+    std::vector<EdoSpelling> result(edo);
+    int remaining=edo;
+    const auto insert=[&](const Anchor &base,int arrows) {
+        const int step=base.step+arrows;
+        auto &slot=result[wrap(step,edo)];
+        if(slot.letter>=0)return;
+        slot={base.letter,base.alteration,arrows,-quotient(step,edo)};
+        --remaining;
+    };
+    // Fill exact notes first, then residual steps. This keeps x / bb on
+    // extended chains and uses e.g. #v for one step below a sharp. A
+    // one-step sharp or flat fills the entire octave in the first pass.
+    for(int distance=0;remaining && distance<=edo/2;++distance)
+        for(const auto &base:bases) {
+            insert(base,distance);
+            if(distance)insert(base,-distance);
+        }
     return result;
 }
 
@@ -345,9 +364,52 @@ std::string fifthBaseName(int coordinate) {
     const auto base=fifthBase(coordinate);
     return baseName(base.letter,base.alteration);
 }
+int fifthCoordinate(int pitchClass,bool flats) {
+    // The twelve selectable spellings run F..A# or B..Gb. Do not fold
+    // the signed coordinate modulo 12 when applying an EDO's fifth.
+    const int first=flats?-6:-1;
+    return first+wrap(wrap(pitchClass,12)*7-first,12);
+}
+int fifthPitchClass(int coordinate) {
+    return wrap(coordinate,12)*7%12;
+}
+FifthRange FifthRange::oriented(bool flats) const {
+    if(!valid())throw std::invalid_argument("Invalid fifth-chain range");
+    // The selector pairs F# and Gb, etc. Reversing its direction should
+    // also reverse its span, without treating the pair as a single pitch.
+    if(flats?origin>5:origin<-1)
+        return {fifthCoordinate(fifthPitchClass(origin),flats),up,down};
+    return *this;
+}
+int FifthChain::cycle() const {return edo/std::gcd(edo,fifth);}
+int FifthChain::maxLength() const {
+    // A null sharp reduces every accidental back to its natural letter.
+    return sharpSteps()?edo:7;
+}
+FifthRange FifthChain::defaults(bool flats) const {
+    if(edo<8 || !sharpSteps())return {0,1,5};
+    const int count=singleStep()?edo:std::min(12,edo);
+    return flats?FifthRange{0,count-6,5}:FifthRange{0,1,count-2};
+}
+FifthRange FifthChain::resolve(FifthRange requested,bool flats) const {
+    requested=requested.oriented(flats);
+    if(edo<8)return defaults(flats);
+    int origin=requested.origin;
+    if(!sharpSteps())origin=wrap(origin+1,7)-1;
+    const int length=singleStep()?edo:std::min(requested.length(),maxLength());
+    // Keep the pivot inside the window. Shrink or extend the outer end
+    // first, never crossing F towards flats or B towards sharps.
+    const int down=flats?length-1-std::min({requested.up,5-origin,length-1})
+                        :std::min({requested.down,origin+1,length-1});
+    if(!sharpSteps()) {
+        const int naturalDown=std::clamp(down,std::max(0,length-1-(5-origin)),origin+1);
+        return {origin,naturalDown,length-1-naturalDown};
+    }
+    return {origin,down,length-1-down};
+}
 void FrameworkNotation::setArrowBases(FifthRange range) {
     if(!range.valid() || spellings_.empty())throw std::invalid_argument("Invalid fifth-chain range");
-    spellings_=edoSpellings(edo_,fifthSteps_,flats_,range);
+    if(edo_>=8)spellings_=chainSpellings(edo_,fifthSteps_,flats_,range);
 }
 
 EdoSpelling FrameworkNotation::edoSpelling(int step, std::string_view preferredNote) const {

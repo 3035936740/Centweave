@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginProgramPreset.h"
+#include "core/PluginFormat.h"
 #include "plugins/PluginHost.h"
 #include "plugins/RemoteInstrument.h"
 #include <algorithm>
@@ -23,7 +24,7 @@ bool validateRequest(const std::filesystem::path &path,double rate,int index,std
     auto extension=path.extension().string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return char(std::tolower(c));});
     // Only replay raw CCs into a retained VST2 instance. This does not
     // authorize native preset reloads, Program Change or SysEx histories.
-    if(preserveControls && extension==".dll" && std::ranges::all_of(history,[](const auto &e){
+    if(preserveControls && pluginFileKind(path)=="vst2" && std::ranges::all_of(history,[](const auto &e){
         return std::holds_alternative<MidiCCMessage>(e);
     }))return false;
     if(extension!=".clap" && extension!=".vst3")throw std::runtime_error("Unsupported plugin program format");

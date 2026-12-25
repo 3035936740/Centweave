@@ -529,7 +529,10 @@ if(test=="plugin-timeline-parameter" || test=="plugin-timeline-parameter-isolate
     auto &pattern=baseline.patterns[0];pattern.notes.clear();pattern.midiControls.clear();Note n;n.id="manual-ui-note";n.channelId=baseline.channels[0].id;n.midiChannel=2;n.start=Beat{};n.duration=Beat(2);n.pitch.value=431;n.velocity=1;pattern.notes.push_back(n);
     MidiControlEvent program;program.id="manual-ui-program";program.channelId=n.channelId;program.midiChannel=2;program.kind=MidiControlKind::ProgramChange;program.controller=127;program.at=Beat(100,24000);pattern.midiControls.push_back(program);baseline.clips[0].length=Beat(2);
     AutomationLane lane;lane.id="manual-ui-gain";lane.channelId=n.channelId;lane.parameter="plugin:0";lane.step=true;lane.points={{newId(),Beat{},.5},{newId(),Beat(3000,24000),.75}};baseline.automation={lane};
-    auto panelFrame=[&](gui::Input input={}){clock+=1./30;gui.beginFrame(input,width,height,clock);gui::Rect window{10,10,600,880};if(gui.beginWindow("timeline-parameter","Plugin timeline",window)){Form form(gui,{20,40,550,830});app.pluginPanel(form);}gui.endWindow();gui.endFrame();};
+    auto panelFrame=[&](gui::Input input={}){clock+=1./30;gui.beginFrame(input,width,height,clock);gui::Rect window{10,10,600,880};if(gui.beginWindow("timeline-parameter","Plugin timeline",window)){
+        app.channelSettingsState().pluginPage=3;
+        Form form(gui,{20,40,550,830});app.pluginPanel(form);
+    }gui.endWindow();gui.endFrame();};
     for(int mode:{0,1}){
         app.document_=baseline;app.channelIndex_=app.patternIndex_=0;app.history_=History{};app.loop_=false;app.pluginWriteMode_=mode;app.pluginRecordOutput_=native;app.isolatePlugins_=app.isolatePluginsDraft_=isolated;
         const auto worker=isolated?currentExecutable():std::filesystem::path{};app.engine_.setLoop(false);app.engine_.prepare(baseline,base,48000,false,worker,512);app.playing_=app.enginePreviewing_=true;app.preparedDocument_=std::make_shared<const Document>(baseline);
@@ -1029,7 +1032,10 @@ if(test=="plugin-input-parameter" || test=="plugin-input-parameter-isolated"){
     std::array<double,128> keys{};keys[69]=431;app.engine_.configureMidiInput(0,keys,MidiPerformance{},0);
     require(app.engine_.previewNote(99,0,431,1,true,2),"UI private note setup failed");
     std::vector<float> samples(4096);app.engine_.process(samples.data(),512);
-    auto panelFrame=[&](gui::Input input={}){clock+=1./30;gui.beginFrame(input,width,height,clock);gui::Rect window{10,10,600,880};if(gui.beginWindow("input-parameter","Plugin input",window)){Form form(gui,{20,40,550,830});app.pluginPanel(form);}gui.endWindow();gui.endFrame();};
+    auto panelFrame=[&](gui::Input input={}){clock+=1./30;gui.beginFrame(input,width,height,clock);gui::Rect window{10,10,600,880};if(gui.beginWindow("input-parameter","Plugin input",window)){
+        app.channelSettingsState().pluginPage=3;
+        Form form(gui,{20,40,550,830});app.pluginPanel(form);
+    }gui.endWindow();gui.endFrame();};
     panelFrame();panelFrame();
     const auto gain=textPoint("Gain");
     // Parameter labels have width 144; the actual value slider starts 150 px after label x.

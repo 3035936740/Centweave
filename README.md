@@ -74,7 +74,7 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | --- | --- |
 | **Notes and tuning** | The Piano Roll shows note names and cents, and the Frequency Roll shows Hz. Use per-note slides and expression, ghost notes, separate time and pitch snap, just intonation, historical temperaments, world tuning presets, and Scala `.scl` / `.kbm`. Each pattern can have its own pitch grid. |
 | **Arrangement and projects** | Arrange patterns and audio clips in the Playlist. Set loop regions, time signatures, mode markers, and tempo changes. Undo, project recovery, and asset collection are built in. |
-| **Instruments** | Assign the bundled CC0 piano, an SF2 or SF3 SoundFont, a WAV sampler, RasterTone, the additive synthesizer, or a third-party plugin to each instrument track. Exchange additive presets as `.cwa` files. |
+| **Instruments** | Assign the bundled CC0 piano, an SF2 or SF3 SoundFont, a WAV sampler, Drum Pads, RasterTone, the additive synthesizer, or a third-party plugin to each instrument track. Exchange additive presets as `.cwa` files and drum kits as `.cwkit` files. |
 | **Mixing and plugins** | Use dB faders, pan, buses, EQ, sidechain compression, delay, reverb, limiting, and effect chains. Host VST3 and CLAP instruments and effects, and record and edit parameter automation. Per-note tuning depends on the plugin's expression support. |
 | **Recording and analysis** | Monitor audio input, record loop takes and multiple punch regions, and comp takes. Record MIDI and per-note expression, and edit MIDI events. Spectral tools cover FFT and STFT, fundamental and harmonic analysis, time–frequency masking, and WAV reconstruction. |
 | **Time stretching and exports** | Tempo Sync follows project tempo while preserving pitch. Export WAV and microtonal MIDI, or encode OGG and MP3 with FFmpeg. |
@@ -84,7 +84,11 @@ Microtonal MIDI uses separate channels and pitch bend. The receiving host needs 
 
 With Magical 8bit Plug 2 and RasterTone VST3 0.1.23, Centweave uses separate MIDI channels for independently tuned notes. Keep Magical’s **Bend Range** above zero. For a CLAP instrument that accepts ordinary MIDI only, set the plugin’s up and down bend ranges to two semitones. Notes sharing that bend can sound together. For independent bends in a chord, use the instrument’s native per-note tuning or MIDI-MPE mode.
 
-**Pitch accuracy.** Pitch accuracy varies by sound source, plugin and preset. Some plugins round notes to semitones or share one pitch bend across a chord. Where available, apply the correction suggested by the pitch test to reduce deviations. Even after calibration, some notes or chords may still be noticeably out of tune during playback or export. Stop playback and open **Channel settings → Pitch accuracy test** to measure the current plugin or SoundFont. Retest after changing presets or bend range, and compare the rendered audio with playback.
+**Automatic pitch checks.** **Options → Basic settings → General → Automatically correct pitch when loading plugins** is on by default. After adding a VST2, VST3 or CLAP instrument, look for its name and the check’s progress in the lower-left corner, for example `57% · Serum`. The percentage follows the tests completed. A cached result skips the measurements. With the transport idle, a background process tests a copy of the sound and checks individual keys if it detects stable pitch drift across the keyboard. It tries native tuning, host corrections to note messages and, if needed, per-note audio processing. It leaves the plugin's own controls alone. Playback and export use the last applied settings. They can start before a new check finishes.
+
+Changing the patch or editing a control schedules another check. Close the plugin editor and stop playback to let Centweave verify and apply the result. It reuses results for the same plugin build, patch and sample rate. Inconclusive measurements leave the current sound in place. Manually selected routes and older projects without the automatic flag stay under manual control. For the actual project tuning, stop playback and use **Channel settings → Pitch accuracy test**. Compare notes and chords with the rendered audio, particularly for noisy, detuned or monophonic sounds.
+
+**Per-note tuning.** To choose a mode manually, stop playback and open **Channel settings → Pitch and MPE → Per-note tuning**. Test the selected mode before applying it. Host pitch uses separate plugin instances for independently tuned notes. Low-latency resampling changes envelope and echo timing. **Preserve duration** keeps that timing at the cost of more latency and CPU time. Shared effects and legato inside the plugin can sound different across instances.
 
 ### Plugin-specific handling
 
@@ -92,7 +96,15 @@ With Magical 8bit Plug 2 and RasterTone VST3 0.1.23, Centweave uses separate MID
 
 ### Preset sound library
 
-Choose **Add → Preset Sound Library** for the MIT MuseScore General bank (272 melodic presets and 37 percussion presets) or the CC0 FreePats Upright Piano KW. Select presets by name in the SoundFont channel settings. Expand **SoundFont tone controls** for envelope, vibrato, filter, reverb and chorus offsets. Settings are saved per track. The General bank adds about 206 MiB to the runtime, and the build fetches it from the pinned source if needed. See [third-party notices](THIRD_PARTY_NOTICES.md) for credits.
+Choose **Add → Preset Sound Library** for the MIT MuseScore General bank (272 melodic presets and 37 percussion presets) or the CC0 FreePats Upright Piano KW. Select presets by name in the SoundFont channel settings. Open the **Sound parameters** tab for envelope, vibrato, filter, reverb and chorus offsets. Settings are saved per track. The General bank adds about 206 MiB to the runtime, and the build fetches it from the pinned source if needed. See [third-party notices](THIRD_PARTY_NOTICES.md) for credits.
+
+### Drum Pads
+
+In the channel rack choose **Add instrument → Add drum sampler**. The **Example** kit uses five bundled one-shots from `resources/samples/One-Shots`. Kick, Snare, Clap, Closed Hat and Open Hat start on MIDI keys 36, 38, 39, 42 and 46. Click a pad to hear it. Open the piano roll with **F7** to draw hits on the named rows. Changing the project's A4 or tuning grid leaves the drum mapping intact.
+
+Banks A and B each contain 16 pads. Drop WAV files onto pads or assign up to four layers per pad and set their starting velocities. Pads can play to the end or follow note length. Assign the same choke group to sounds that should cut each other off, such as the two hats.
+
+The project keeps the kit settings. **Save drum kit** writes a reusable `.cwkit` referencing your files. **Export drum kit** copies external samples into an adjacent `.samples` folder. Keep that folder with the kit when moving it. Built-in samples use relative paths in both cases. Choose **Load drum kit** on a new channel to reuse it.
 
 ### Browser and patterns
 

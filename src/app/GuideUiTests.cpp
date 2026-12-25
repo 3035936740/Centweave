@@ -23,7 +23,7 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     std::filesystem::create_directories(output);
     // Check the actual antialiased pixels. A vertical line with its left edge
     // at the tip looks off-center even when the logical coordinates agree.
-    for(float scale:{1.f,1.25f,1.35f,1.5f,1.75f,2.f})for(float phase:{-1.f,0.f,1.f}){
+    for(float scale:{1.f,1.25f,1.35f,1.5f,1.75f,2.f,2.25f,2.5f,3.f})for(float phase:{-1.f,0.f,1.f}){
         gui::Surface image;
         image.resize(int(76*scale),int(40*scale));
         gui::Renderer renderer(image);

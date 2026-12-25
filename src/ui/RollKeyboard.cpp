@@ -13,6 +13,147 @@ constexpr const char *patterns[]{"Natural notes","Layered keyboard","5n + 7m lay
 constexpr gui::Rgba grey(int level) {return gui::rgba(level,level,level);}
 gui::Rgba greyKey(const gui::Theme &theme) {return gui::mix(theme.keyWhite,theme.keyBlack,.48f);}
 
+std::string fifthSigns(int sharp) {
+    const auto steps=[](int n) {return (n>0?"+":"")+std::to_string(n);};
+    auto text="♯ "+steps(sharp)+"     ♭ "+steps(-sharp);
+    if(std::abs(sharp)!=1)text+="      ^ +1     v -1";
+    return text;
+}
+
+bool fifthControls(Form &form,const Language &language,FifthChain chain,bool flats,
+                   const std::vector<std::string> &names,std::optional<FifthRange> &saved) {
+    auto &ui=form.gui();
+    const auto l=[&](const char *key){return localized(key,language);};
+    auto &font=ui.font();
+    const auto width=[&](std::string_view s){return font.measure(s,ui.fontSize());};
+    gui::Gui::Scope scope(ui,"arrow-base-range");
+    bool enabled=saved.has_value();
+    const auto heading=form.row(23);
+    const auto signs=enabled?fifthSigns(chain.sharpSteps()):std::string{};
+    const float signWidth=enabled?width(signs)+6:0;
+    const auto label=l("Limit arrow bases on the fifth chain");
+    bool edited=ui.checkbox(label,heading.cutRight(signWidth+6),enabled);
+    if(signWidth)ui.label(heading.takeRight(signWidth),signs,ui.theme().accent,ui.fontSize(),gui::Align::Right);
+    if(edited) {
+        // Keep the usual twelve-note window available when moving back
+        // from a small EDO or a one-step cycle to a larger grid.
+        if(enabled)saved=flats?FifthRange{0,6,5}:FifthRange{};
+        else saved.reset();
+    }
+    if(!saved)return edited;
+    const auto defaults=chain.defaults(flats);
+    auto range=chain.resolve(*saved,flats);
+    bool changed=false;
+    const auto origin=form.row(25);
+    ui.label(origin.takeLeft(form.labelWidth()-8),l("Fifth-chain origin"));
+    auto keys=origin.cutLeft(form.labelWidth());
+    const auto chooseOrigin=[&](int coordinate) {
+        const int size=range.length();
+        // A sharp or flat is the first note in its chosen direction.
+        // Returning to a natural restores the natural part of the chain.
+        if(coordinate<-1 || coordinate>5)
+            range={coordinate,flats?size-1:0,flats?0:size-1};
+        else {
+            const int down=std::clamp(flats?size-1-(5-coordinate):coordinate+1,0,size-1);
+            range={coordinate,down,size-1-down};
+        }
+        changed=true;
+    };
+    const auto pitchClass=fifthPitchClass(range.origin);
+    const bool accidental=range.origin<-1 || range.origin>5;
+    if(chain.sharpSteps()) {
+        const auto title=l("Sharp / flat origin");
+        const float w=std::max(98.f,width(title)+30);
+        if(ui.beginCombo("base-accidental",keys.takeRight(w),accidental?names[pitchClass]:title,0,true,title)) {
+            for(int pc:{1,3,6,8,10})if(ui.selectable(names[pc],ui.menuRow(22),accidental && pc==pitchClass)) {
+                chooseOrigin(fifthCoordinate(pc,flats));
+                ui.closePopup();
+            }
+            ui.endCombo();
+        }
+        keys=keys.cutRight(w+6);
+    }
+    constexpr std::array<std::string_view,7> letters{"C","D","E","F","G","A","B"};
+    constexpr int fifths[]{0,2,4,-1,1,3,5};
+    const int prior=accidental?-1:(range.origin+7)*4%7;
+    const int choice=ui.segmented("base-origin",keys,letters,prior);
+    if(choice!=prior)chooseOrigin(fifths[choice]);
+
+    const auto lengthRow=form.row(25);
+    ui.label(lengthRow.takeLeft(form.labelWidth()-8),l("Plain notes"));
+    const auto reset=l("Reset to default");
+    const auto lengthArea=lengthRow.cutLeft(form.labelWidth());
+    const auto resetWidth=std::max(88.f,width(reset)+20);
+    const auto countField=lengthArea.cutRight(resetWidth+6);
+    if(ui.button(reset,lengthArea.takeRight(resetWidth))) {
+        range=defaults;
+        changed=true;
+    }
+    int size=range.length();
+    if(chain.singleStep()) {
+        ui.inset(countField);
+        ui.label(countField.shrink(6,0),std::to_string(size)+"  ·  "+l("Full fifth cycle"),ui.theme().accent);
+    } else if(ui.integer("base-length",countField,size,1,chain.maxLength(),true,
+                         "/ "+std::to_string(chain.maxLength()),{double(defaults.length())})) {
+        const auto down=flats?size-1-std::min(range.up,size-1):std::min(range.down,size-1);
+        range=chain.resolve({range.origin,down,size-1-down},flats);
+        changed=true;
+    }
+    if(ui.hoverable(countField))ui.tooltip(l(chain.singleStep()?
+        "One step per accidental. The full cycle needs no arrows.":
+        "Includes the origin. The two fifth counts add up to one less than this length."));
+
+    const auto counts=form.row(25);
+    ui.label(counts.takeLeft(form.labelWidth()-8),l("Fifths down / up"));
+    const auto fields=counts.cutLeft(form.labelWidth());
+    const auto downText=l("Down a fifth"),upText=l("Up a fifth");
+    const float button=std::max(70.f,std::max(width(downText),width(upText))+16);
+    const auto shift=fields.takeRight(2*button+5);
+    const float w=(fields.w-shift.w-12)*.5f;
+    const auto lo=flats || !chain.sharpSteps()?std::max(0,size-1-(5-range.origin)):0;
+    const auto hi=!flats || !chain.sharpSteps()?std::min(size-1,range.origin+1):size-1;
+    if(ui.button(downText,shift.takeLeft(button),gui::ButtonStyle::Normal,range.down<hi)) {
+        ++range.down; --range.up; changed=true;
+    }
+    if(ui.button(upText,shift.takeRight(button),gui::ButtonStyle::Normal,range.down>lo)) {
+        --range.down; ++range.up; changed=true;
+    }
+    if(ui.hoverable(shift))ui.tooltip(l("Shift both endpoints by one fifth"));
+    const int resetDown=std::clamp(defaults.down,lo,hi);
+    if(ui.integer("base-down",fields.takeLeft(w),range.down,lo,hi,lo<hi,{}, {double(resetDown)})) {
+        range.up=size-1-range.down;
+        changed=true;
+    }
+    if(ui.integer("base-up",fields.cutLeft(w+6).takeLeft(w),range.up,size-1-hi,size-1-lo,lo<hi,{},
+                  {double(size-1-resetDown)})) {
+        range.down=size-1-range.up;
+        changed=true;
+    }
+    if(changed)*saved=range;
+    // List the written direction; a narrow fifth may make a sharp lower
+    // the actual pitch. Show the pivot and endpoints even for long chains.
+    std::string line;
+    bool skipped=false;
+    for(int i=0;i<size;++i) {
+        const auto k=flats?range.last()-i:range.first()+i;
+        if(size>16 && i>=4 && i<size-4 && std::abs(k-range.origin)>2) {
+            if(!skipped)line+="  …";
+            skipped=true;
+            continue;
+        }
+        skipped=false;
+        if(!line.empty())line+="  ·  ";
+        auto name=fifthBaseName(k);
+        if(font.hasPitchSymbols())name=pitchSymbols(name);
+        line+=k==range.origin?"["+name+"]":name;
+    }
+    form.wrapped(line,ui.theme().textBright);
+    if(chain.cycle()<size)
+        form.dim(std::string(l("One cycle covers"))+"  "+std::to_string(chain.cycle())+" / "+std::to_string(chain.edo)+
+                 "    ·    "+l("One arrow moves one step to a neighboring cycle of fifths."));
+    return edited || changed;
+}
+
 // A read-only illustration of the default C keyboard. Its rows never enter
 // the piano-roll cache or the document's pitch grid.
 void keyboardGuide(Form &form,int &edo,std::optional<KeyboardRows> &preview,const Document &doc,const Language &language) {
@@ -87,7 +228,7 @@ void keyboardGuide(Form &form,int &edo,std::optional<KeyboardRows> &preview,cons
     else {
         const int sharp=rows.sharpSteps();
         char signs[72];
-        if(sharp)std::snprintf(signs,sizeof(signs),"♯  +%d     ♭  -%d      (+%.3f ¢)",sharp,sharp,1200.*sharp/edo);
+        if(sharp)std::snprintf(signs,sizeof(signs),"♯  %+d     ♭  %+d      (%+.3f ¢)",sharp,-sharp,1200.*sharp/edo);
         else std::snprintf(signs,sizeof(signs),"♯  0      ♭  0");
         form.valueRow(l("Sharp size"),signs);
         if(!chain)form.dim(l("The sharp raises one step and the flat lowers one. Two spellings between the same white keys name the same pitch."));
@@ -115,6 +256,16 @@ void keyboardGuide(Form &form,int &edo,std::optional<KeyboardRows> &preview,cons
     std::string formula="7 × "+std::to_string(fifth)+"  −  4 × "+std::to_string(edo)+"  =  "+std::to_string(black);
     if(!wart.empty())formula+="    ("+std::string(wart)+")";
     form.valueRow(l("Fifth chain"),formula);
+    if(edo>=8) {
+        const FifthChain mapping{edo,fifth};
+        form.valueRow(l("Custom fifth chain"),fifthSigns(black));
+        form.wrapped(l("Leave the range unchecked for automatic spelling. With a custom range, Prefer sharps uses only sharps along ascending fifths. Prefer flats uses only flats along descending fifths."));
+        form.wrapped(l("F# lies six fifths above C and Gb six below. They can differ in pitch. Dual labels always name the same key."));
+        form.wrapped(l("Plain notes have no arrows. Start with 12 notes, or 8–11 for smaller EDOs. Each ^ or v moves one step."));
+        if(!black)form.dim(l("Sharps and flats coincide with naturals here. Only the seven letters and arrows are needed."));
+        else if(mapping.singleStep())form.dim(l("One step per accidental. The full cycle needs no arrows."));
+        else form.dim(l("Exact chain notes come first, including double sharps or flats. Otherwise add arrows to the nearest plain note."));
+    }
     if(staff==KeyboardStaff::Melodic)form.dim(l("Melodic notation reverses the sign of this result, so the sharp always raises the pitch."));
     if(edo==52)form.dim(l("From C, the 30-step fifth reaches only even degrees. One arrow reaches the odd degrees. The alternative 31-step fifth (52b) reaches all 52 degrees and gives a nine-step sharp."));
     else if(cycles>1)form.dim(l("One arrow moves one step to a neighboring cycle of fifths."));
@@ -172,7 +323,7 @@ void AppShell::storeKeyboardConfig() {
     rollRows_.clear();
     try {writeKeyboardLayout(user_/"roll-keyboard.json",rollKeyboard_);}
     catch(const std::exception &e) {status_=e.what();}
-    g().requestRedraw();
+    if(g_)g().requestRedraw();
 }
 KeyboardRows &AppShell::keyboardRowsFor(const PatternPitchGrid *base,const Marker *marker) {
     const auto *active=marker?&*marker->scaleGrid:base;
@@ -278,7 +429,7 @@ void AppShell::keyboardConfigMenu() {
     if(g().menuItem(L("Keyboard configuration...")))showPanel("roll-keyboard-config",keyboardConfigOpen_);
 }
 bool AppShell::keyboardOriginFields(Form &form,KeyboardOrigin &origin) {
-    const bool note=form.combo(L("Starting note"),origin.note,pitchClassChoices(),0);
+    const bool note=form.combo(L("Starting note"),origin.note,pitchClassChoices(flatNames_,rollKeyboard_.bothNames),0);
     const bool octave=form.integer(L("Starting octave"),origin.octave,0,10,4);
     const bool offset=form.number(L("Root offset (cents)"),origin.offsetCents,-100.,100.,.1,"%+.4f","cent",0.);
     return note || octave || offset;
@@ -389,6 +540,16 @@ void AppShell::keyboardConfigPanel() {
             if(draft)draft->value.keyboardNotation=rollNotationOptions_[notation].mode;
             else setRollNotation(rollNotationOptions_[notation].mode);
         }
+        int spelling=layoutSettings.bothNames?2:int(layoutSettings.preferFlats.value_or(flatNames_));
+        if(f->combo(L("Enharmonic preference"),spelling,
+                    {L("Prefer sharps"),L("Prefer flats"),L("Show enharmonic names")},0)) {
+            if(draft) {
+                layoutSettings.preferFlats=spelling==2?layoutSettings.preferFlats.value_or(flatNames_):spelling==1;
+                layoutSettings.bothNames=spelling==2;
+                if(auto &range=layoutSettings.arrowBases)range=range->oriented(*layoutSettings.preferFlats);
+                edited=true;
+            } else setEnharmonicPreference(spelling);
+        }
         auto &patternData=document_.patterns[patternIndex_];
         const auto markers=rollKeyboardMarkers(patternData,document_.channels[channelIndex_].id);
         const auto *base=rollKeyboardBase(patternData);
@@ -460,70 +621,10 @@ void AppShell::keyboardConfigPanel() {
         }
         if((draft || !marker || marker->keyboardMode!=MarkerKeyboardMode::Custom) &&
            (draft || tuningKeyboardFor(base,marker))) {
-            const auto &model=keyboardRowsFor(base,marker);
-            if(model.resolved()==PitchNotation::Kud &&
-               (!model.hasSpellingChoice() || layoutSettings.fifthChain || mode==RollNotation::Kud)) {
-                auto &bases=layoutSettings.arrowBases;
-                bool enabled=bases.has_value();
-                if(f->checkbox(L("Limit arrow bases on the fifth chain"),enabled)) {
-                    if(enabled)bases.emplace();
-                    else bases.reset();
-                    edited=true;
-                }
-                if(bases) {
-                    gui::Gui::Scope scope(g(),"arrow-base-range");
-                    const auto line=f->row(25);
-                    g().label(line.takeLeft(f->labelWidth()-8),L("Fifth-chain origin"));
-                    const auto controls=line.cutLeft(f->labelWidth());
-                    const auto resetRange=L("Reset to default");
-                    const float resetWidth=std::max(76.f,g().font().measure(resetRange,g().fontSize())+20);
-                    if(g().button(resetRange,controls.takeRight(resetWidth))) {
-                        *bases=FifthRange{};
-                        edited=true;
-                    }
-                    constexpr std::array<std::string_view,7> letters{"C","D","E","F","G","A","B"};
-                    constexpr int fifths[]{0,2,4,-1,1,3,5};
-                    const int prior=((bases->origin%7+7)*4)%7;
-                    const int choice=g().segmented("base-origin",controls.cutRight(resetWidth+6),letters,prior);
-                    if(choice!=prior) {
-                        bases->origin=fifths[choice];
-                        edited=true;
-                    }
-                    const auto range=f->row(25);
-                    g().label(range.takeLeft(f->labelWidth()-8),L("Fifths down / up"));
-                    const auto fields=range.cutLeft(f->labelWidth());
-                    const float w=(fields.w-158.f)*.5f;
-                    // Translate both ends while keeping the chosen origin inside the range.
-                    const auto shift=fields.takeRight(146);
-                    if(g().button(L("Down a fifth"),shift.takeLeft(71),gui::ButtonStyle::Normal,
-                                  bases->up>0 && bases->down<FifthRange::maxSteps)) {
-                        ++bases->down;
-                        --bases->up;
-                        edited=true;
-                    }
-                    if(g().button(L("Up a fifth"),shift.takeRight(71),gui::ButtonStyle::Normal,
-                                  bases->down>0 && bases->up<FifthRange::maxSteps)) {
-                        --bases->down;
-                        ++bases->up;
-                        edited=true;
-                    }
-                    edited|=g().integer("base-down",fields.takeLeft(w),bases->down,0,FifthRange::maxSteps,true,{}, {1.});
-                    edited|=g().integer("base-up",fields.cutLeft(w+6).takeLeft(w),bases->up,0,FifthRange::maxSteps,true,{}, {5.});
-                    if(g().hoverable(shift))g().tooltip(L("Shift both endpoints by one fifth"));
-                    std::string chain;
-                    for(int k=bases->first();k<=bases->last();++k) {
-                        if(k>bases->first()+4 && k<bases->origin-4) {
-                            chain+="  …";k=bases->origin-5;continue;
-                        }
-                        if(k>bases->origin+4 && k<bases->last()-4) {
-                            chain+="  …";k=bases->last()-5;continue;
-                        }
-                        if(!chain.empty())chain+="  ·  ";
-                        const auto name=fifthBaseName(k);
-                        chain+=k==bases->origin?"["+name+"]":name;
-                    }
-                    f->wrapped(chain);
-                }
+            if(const auto chain=keyboardRowsFor(base,marker).fifthChain()) {
+                const bool flats=layoutSettings.preferFlats.value_or(flatNames_);
+                edited|=fifthControls(*f,language_,*chain,flats,pitchClassChoices(flats,layoutSettings.bothNames),
+                                      layoutSettings.arrowBases);
                 if(edited && draft)previewMarker->keyboardLayout=layoutSettings;
             }
         }
@@ -598,6 +699,27 @@ void AppShell::keyboardConfigPanel() {
             const float keyWidth=g().font().measure(label,theme.smallFont)+10.f;
             shown=std::clamp(int(strip.w/keyWidth),1,shown);
         }
+        // A repeated accidental or a second spelling can be wider than a
+        // 1/16 key. Fit the visible range, keeping the selected key in view.
+        const bool showChain=layoutSettings.arrowBases && rows.fifthChain();
+        if(showChain) {
+            float required=0;
+            const int start=std::clamp(keyboardDegree_-shown/2,0,rows.count()-shown);
+            for(int i=0;i<shown;++i) {
+                const auto &row=rows.row(start+i);
+                const auto label=displayPitch(g().font(),row,row.name);
+                const std::string_view s=label;
+                const auto split=s.find(" / ");
+                const auto fit=[&](std::string_view part) {
+                    required=std::max(required,g().font().measure(part,theme.smallFont)+9.f);
+                };
+                if(split!=s.npos && (row.layer>=0?41:58)*row.width>=30) {
+                    fit(s.substr(0,split));
+                    fit(s.substr(split+3));
+                } else fit(s);
+            }
+            if(required)shown=std::clamp(int(strip.w/required),1,shown);
+        }
         const int first=std::clamp(keyboardDegree_-shown/2,0,rows.count()-shown);
         for(int i=0;i<shown;++i) {
             const int degree=i+first;
@@ -614,7 +736,11 @@ void AppShell::keyboardConfigPanel() {
                 0xff171922u:0xfff7f7f7u;
             const auto text=displayPitch(g().font(),row,row.name);
             const auto offset=text.find_last_of("+-");
-            if(rows.resolved()==PitchNotation::Reference && body.h>=34 && text.ends_with(" cent") &&
+            if(const auto split=text.find(" / ");showChain && split!=text.npos && body.h>=30) {
+                const auto box=body.shrink(2,(body.h-30)*.5f);
+                g().label(box.takeTop(15),text.substr(0,split),ink,theme.smallFont,gui::Align::Center);
+                g().label(box.takeBottom(15),text.substr(split+3),ink,theme.smallFont,gui::Align::Center);
+            } else if(rows.resolved()==PitchNotation::Reference && body.h>=34 && text.ends_with(" cent") &&
                offset!=text.npos && offset>0 && text[offset-1]==' ' && g().font().measure(text,theme.smallFont)>body.w-4) {
                 const auto box=body.shrink(2,(body.h-34)*.5f);
                 g().label(box.takeTop(17),text.substr(0,offset-1),ink,theme.smallFont,gui::Align::Center);
@@ -720,6 +846,10 @@ void AppShell::keyboardConfigPanel() {
                 auto before=document_;
                 auto &pattern=document_.patterns.at(patternIndex_);
                 rollKeyboard_=readKeyboardLayout(p,&pattern);
+                if(rollKeyboard_.preferFlats && flatNames_!=*rollKeyboard_.preferFlats) {
+                    flatNames_=*rollKeyboard_.preferFlats;
+                    savePreferences();
+                }
                 if(before.patterns[patternIndex_].keyboardOrigin!=pattern.keyboardOrigin ||
                    before.patterns[patternIndex_].keyboardFallback!=pattern.keyboardFallback)changed(std::move(before));
                 storeKeyboardConfig();
@@ -727,7 +857,11 @@ void AppShell::keyboardConfigPanel() {
             catch(const std::exception &e){status_=e.what();}
         });
         if(g().button(save,files.takeRight(saveWidth),gui::ButtonStyle::Accent))requestFile(FileDialogKind::KeyboardLayoutSave,[this](const auto &p){
-            try {writeKeyboardLayout(p,rollKeyboard_,&document_.patterns.at(patternIndex_));}
+            try {
+                auto saved=rollKeyboard_;
+                saved.preferFlats=flatNames_;
+                writeKeyboardLayout(p,saved,&document_.patterns.at(patternIndex_));
+            }
             catch(const std::exception &e){status_=e.what();}
         });
     }

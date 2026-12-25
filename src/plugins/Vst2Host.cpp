@@ -58,7 +58,12 @@ std::vector<std::uint8_t> serumMpeState(std::span<const std::uint8_t> state,unsi
 
 class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
     static constexpr int pianoteq9Id=0x50743971;
-    struct Voice { unsigned channel,key; double pitch; unsigned wheel; };
+    struct Voice {
+        unsigned channel,key;
+        double pitch;
+        unsigned wheel;
+        MpeBendMotion motion{};
+    };
     SharedLibrary module_;
     AEffect *effect_=nullptr;
     double rate_;
@@ -101,6 +106,10 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
     std::atomic_flag writingEdit_=ATOMIC_FLAG_INIT;
     VstTimeInfo time_{};
     std::unordered_map<std::uint64_t,Voice> voices_;
+    // A host-pitch copy is strictly monophonic. Keep its one lease inline
+    // instead of allocating/freeing unordered_map nodes on the audio owner.
+    std::uint64_t privateId_=0;
+    unsigned privateChannel_=0,privateKey_=0;
     std::array<VstMidiEvent,VstEvents::MAX_EVENTS> midi_{};
     VstEvents events_{};
     // VST reads both pointers during effProcessEvents, after noteOn returns.
@@ -201,8 +210,7 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
         for(const auto &[id,voice]:voices_)result|=1u<<voice.channel;
         return result;
     }
-    unsigned channelWheel(double pitch,unsigned key) const noexcept {
-        const auto offset=pitchAdjustment_.offset(pitch+masterCents_/100.-key);
+    unsigned channelWheel(double offset) const noexcept {
         const double range=magical8bit()?magicalRange_.load(std::memory_order_relaxed):
             pianoteqPitch_?(offset<0?bendDown_:bendUp_):double(pitchZone_.bendSemitones);
         if(!range)return 8192;
@@ -215,7 +223,17 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
         return queue(0xe0|channel,value&127,value>>7);
     }
     void retuneMember(Voice &voice) {
-        const auto wheel=channelWheel(voice.pitch,voice.key);
+        const double request=voice.pitch+masterCents_/100.-voice.key;
+        if(serumMpe_ && pitchAdjustment_.centreLossCents>0){
+            auto motion=voice.motion;
+            if(!motion.advance(request,pitchZone_.bendSemitones))return;
+            const auto wheel=channelWheel(pitchAdjustment_.offsetForMotion(request,motion.direction));
+            if(wheel!=voice.wheel && !queueWheel(voice.channel,wheel))return;
+            voice.wheel=wheel;
+            voice.motion=motion;
+            return;
+        }
+        const auto wheel=channelWheel(pitchAdjustment_.offset(request));
         if(wheel!=voice.wheel && queueWheel(voice.channel,wheel))voice.wheel=wheel;
     }
     void renderPianoteqBends() {
@@ -245,7 +263,7 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
                 wideChannels|=bit;
                 continue;
             }
-            const auto wheel=channelWheel(voice.pitch,voice.key);
+            const auto wheel=channelWheel(pitchAdjustment_.offset(voice.pitch+masterCents_/100.-voice.key));
             if((changed || (pianoteqWideChannels_&bit) || wheel!=voice.wheel) &&
                queueWheel(voice.channel,wheel))voice.wheel=wheel;
         }
@@ -353,7 +371,9 @@ class LegacyInstrument final : public IInstrument, public PluginPitchReceiver {
     }
 #endif
 public:
-    LegacyInstrument(const std::filesystem::path &path,double rate,int index,const std::string &initial):module_(path),rate_(rate){
+    LegacyInstrument(const std::filesystem::path &path,double rate,int index,const std::string &initial,
+                     bool unbentKeys):module_(path),rate_(rate){
+        unbentKeys_=unbentKeys;
         if(index!=0)throw std::runtime_error("VST2 module only exposes one plugin");
         auto entry=reinterpret_cast<MainProc>(module_.symbol("VSTPluginMain"));
         if(!entry)entry=reinterpret_cast<MainProc>(module_.symbol("main"));
@@ -376,10 +396,12 @@ public:
             call(effSetSampleRate,0,0,nullptr,static_cast<float>(rate_));
             call(effSetBlockSize,0,blockSize);
             const auto version=call(effGetVendorVersion);
-            pianoteqPitch_=effect_->uniqueID==0x50743671 && version==0x60700 &&
+            // Private host-pitch copies must not rewrite Serum's chunk or
+            // Pianoteq 6's global pitch parameter, even on first activation.
+            pianoteqPitch_=!unbentKeys && effect_->uniqueID==0x50743671 && version==0x60700 &&
                            effect_->numParams>2 && effect_->setParameter;
             char mpe[]="MPE";
-            serumMpe_=effect_->uniqueID==0x58667358 && version==1301 && call(effCanDo,0,0,mpe)>0;
+            serumMpe_=!unbentKeys && effect_->uniqueID==0x58667358 && version==1301 && call(effCanDo,0,0,mpe)>0;
             // Pianoteq 9.0.2 accepts independent MIDI wheels, but parameter 2
             // is Main.Volume. Never use the v6 global pitch parameter here.
             const bool pianoteq9=effect_->uniqueID==pianoteq9Id && version==0x9000200;
@@ -414,7 +436,7 @@ public:
             // Unknown instruments keep the original shared wheel. Only the
             // isolated pitch check may propose assigning one channel per note.
             optionalChannelPitch_=!perChannelPitch_ && !serumMpe_ && (effect_->flags&effFlagsIsSynth);
-            voices_.reserve(256);
+            if(!unbentKeys_)voices_.reserve(256);
             for(int p=0;p<maxPorts;++p){inputPointers_[p]=input_[p].data();outputPointers_[p]=output_[p].data();}
 #ifdef _WIN32
             editor_.setIconModule(path);
@@ -448,7 +470,7 @@ public:
             // measuring, using the same silent buffers as the bend-range probe.
             if(pianoteqPitch_)silence();
             readPianoteqBendRange();
-            readMagicalBendRange();
+            if(!unbentKeys_)readMagicalBendRange();
 #ifdef _WIN32
             // Magical 8bit Plug 2 clears sounding voices on effEditOpen.
             // Attach once, hidden, before this playback worker receives notes.
@@ -610,6 +632,13 @@ public:
         if(!id || voices_.contains(id) || channel>=16 || !(hz>0 && hz<rate_/2.) ||
            !(velocity>0 && velocity<=1) || availableEvents()<2)return false;
         auto pitch=midiPitch(hz);
+        if(unbentKeys_){
+            const auto key=std::round(pitch);
+            if(privateId_ || !(key>=0 && key<=127) ||
+               !queue(0x90|channel,unsigned(key),unsigned(std::max(1l,std::lround(velocity*127)))))return false;
+            privateId_=id;privateChannel_=channel;privateKey_=unsigned(key);
+            return true;
+        }
         if(pitchAdjustment_.mts){
             if(perChannelPitch_ || !mts::pitchValue(pitch))return false;
             std::array<bool,128> used{};
@@ -624,13 +653,14 @@ public:
             const auto member=pitchMembers_.acquire(pitchZone_,activeMembers()|pedalMembers_.reserved);
             if(!member)return false;
             pitch+=pitchAdjustment_.keyOffset(*key);
-            const auto wheel=channelWheel(pitch,unsigned(*key));
+            const double request=pitch+masterCents_/100.-*key;
+            const auto wheel=channelWheel(pitchAdjustment_.offset(request));
             // Magical 8bit 1.0.0 discards bends sent before Note On.
             const bool bendAfterNote=magicalBuild_==MagicalBuild::V100 || pitchAdjustment_.reverseBendOrder;
             if(!bendAfterNote)queueWheel(*member,wheel);
             queue(0x90|*member,unsigned(*key),unsigned(std::max(1l,std::lround(velocity*127))));
             if(bendAfterNote)queueWheel(*member,wheel);
-            voices_.emplace(id,Voice{*member,unsigned(*key),pitch,wheel});
+            voices_.emplace(id,Voice{*member,unsigned(*key),pitch,wheel,MpeBendMotion::attack(request,wheel)});
             if(serumMpe_)serumVelocity_.noteOn(*member,velocity);
         }else{
             const auto note=sharedPitch_.note(channel,pitch,velocity);
@@ -647,7 +677,7 @@ public:
         }
         return true;
     }
-    bool isNoteHeld(std::uint64_t id) const override{return voices_.contains(id);}
+    bool isNoteHeld(std::uint64_t id) const override{return unbentKeys_ ? (id && id==privateId_) : voices_.contains(id);}
     void setPitch(std::uint64_t id,double hz) override {
         if(!(hz>0 && hz<rate_/2.))return;
         const auto it=voices_.find(id);
@@ -663,6 +693,10 @@ public:
             sharedPitch_.setBend(voice.channel,*wheel);
     }
     void noteOff(std::uint64_t id) override{
+        if(unbentKeys_){
+            if(id && privateId_==id && queue(0x80|privateChannel_,privateKey_))privateId_=0;
+            return;
+        }
         if(const auto it=voices_.find(id);it!=voices_.end() && queue(0x80|it->second.channel,it->second.key)){
             if(perChannelPitch_)pedalMembers_.release(it->second.channel);
             else if(!pitchAdjustment_.mts)sharedPitch_.noteOff(it->second.channel,it->second.key);
@@ -670,11 +704,22 @@ public:
         }
     }
     void releaseAllNotes(std::uint64_t through) override{
+        if(privateId_ && privateId_<=through)noteOff(privateId_);
         for(auto it=voices_.begin();it!=voices_.end();)if(it->first<=through){
             const auto id=it->first;++it;noteOff(id);
         }else ++it;
     }
     void silence() override{
+        if(unbentKeys_){
+            // Keep the queued Note Off when a just-released voice is stolen.
+            events_.numEvents=0;
+            queue(0xb0|privateChannel_,64);
+            queue(0x80|privateChannel_,privateKey_);
+            queue(0xb0|privateChannel_,120);
+            queue(0xb0|privateChannel_,123);
+            privateId_=0;
+            return;
+        }
         events_.numEvents=0;
         // Legacy instruments may ignore All Notes Off. Release tracked keys
         // on their original channels, including individually allocated MPE voices.
@@ -712,7 +757,7 @@ public:
         }
         silence();
     }
-    std::size_t logicalVoices() const override{return voices_.size();}
+    std::size_t logicalVoices() const override{return privateId_ ? 1 : voices_.size();}
     bool sendMidiCCBatch(std::span<const MidiCCMessage> messages) override{
         if(std::ranges::any_of(messages,[](const auto &m){return !m.validForPlayback();}))return false;
         if(perChannelPitch_)return sendChannelPitchCC(messages);
@@ -790,6 +835,7 @@ public:
         if(bus>=outputBusCount() || frames<0 || frames>lastFrames_)return false;
         std::copy_n(rendered_[bus].data(),frames*2,output);return true;
     }
+    bool editorVisible() const noexcept override{return editor_.visible();}
     bool showEditor() override{return openEditor(true);}
     bool openEditor([[maybe_unused]] bool visible){
 #ifdef _WIN32
@@ -869,8 +915,8 @@ void silencePluginAfterTransportStop(IInstrument &plugin){
     if(auto *vst2=dynamic_cast<LegacyInstrument *>(&plugin))vst2->silenceAfterTransportStop();
     else plugin.silence();
 }
-std::unique_ptr<IInstrument> makeVst2FromState(const std::filesystem::path &path,double rate,int index,const std::string &state){
-    auto plugin=std::make_unique<LegacyInstrument>(path,rate,index,state);
+std::unique_ptr<IInstrument> makeVst2FromState(const std::filesystem::path &path,double rate,int index,const std::string &state,bool unbentKeys){
+    auto plugin=std::make_unique<LegacyInstrument>(path,rate,index,state,unbentKeys);
     if(!state.empty() && !plugin->restoresStateBeforeActivation())restorePluginState(*plugin,state);
     return plugin;
 }

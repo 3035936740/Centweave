@@ -34,7 +34,7 @@ std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &,double sampl
 std::unique_ptr<IInstrument> makeVst3(const std::filesystem::path &, double sampleRate,int index);
 std::unique_ptr<IInstrument> makeVst2(const std::filesystem::path &, double sampleRate,int index);
 std::unique_ptr<IInstrument> makeVst2FromState(const std::filesystem::path &,double sampleRate,int index,
-                                                const std::string &state);
+                                                const std::string &state,bool unbentKeys=false);
 void silencePluginAfterTransportStop(IInstrument &);
 std::filesystem::path pluginWorkerExecutableFor(const std::filesystem::path &host,const std::filesystem::path &plugin);
 // Inspect only while playback is stopped, before handing the DSP to the device.

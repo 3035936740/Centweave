@@ -32,7 +32,7 @@ void AppShell::startResourceValidation(){
     stop();capturePluginStates();resourcePlans_.clear();resourceError_.clear();resourceNotice_.clear();
     const auto replacement=pathFromUtf8(resourceReplacement_);const auto &selected=resourceRows_[std::size_t(resourceRow_)];
     std::vector<ResourceRelinkPlan> plans;
-    for(const auto &r:resourceRows_)if(r.ownerId==selected.ownerId || (resourceAllUses_ && r.kind==selected.kind && r.resolved==selected.resolved))
+    for(const auto &r:resourceRows_)if((&r==&selected) || (resourceAllUses_ && r.kind==selected.kind && r.resolved==selected.resolved))
         plans.push_back(planResourceRelink(document_,r,replacement));
     auto executable=pluginWorkerExecutable(true);
     resourceCancel_=std::make_shared<std::atomic<bool>>(false);auto cancel=resourceCancel_;

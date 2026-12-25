@@ -2308,6 +2308,19 @@ static void verifyMixerLatencyEditRelease(const std::filesystem::path &path){
     for(unsigned block=0;block<8;++block)advance();
     compare(frames-1,dry,"The mixer change re-enabled a bypassed Insert or altered its parallel mix");
     graph->stopProcessing();
+    // Different controls can arrive before the first dry acknowledgement.
+    // Coalesce each control independently, and drain both on immediate Stop.
+    const PluginParameter second{1002,"OS Quality",.75};
+    submit(.6875);
+    for(unsigned i=0;i<256;++i)
+        check(graph->editLiveEffectParameter(bus,0,second,(i+1)/512.),
+              "An overlapping mixer control was refused");
+    check(graph->settleEffectControlEdit(true) && !graph->effectControlEditPending(),
+          "Immediate Stop left pending insert controls");
+    const auto applied=effect->parameters();
+    const auto updated=std::find_if(applied.begin(),applied.end(),[&](const auto &v){return v.id==second.id;});
+    check(updated!=applied.end() && std::abs(updated->value-.5)<1e-7,
+          "A rapid mixer gesture did not retain the final value");
     std::cout<<"PASS mixer latency edit warmFrames=128 wetFadeFrames=64 comparedFrames=256; late notification window, coalesced edit and bypass\n";
 }
 static float verifyDirectRestartOverlap(const std::filesystem::path &path,bool lateEdit=false){

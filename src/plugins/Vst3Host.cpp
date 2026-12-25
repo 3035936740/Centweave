@@ -676,7 +676,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         if(mappedNotePitch() && channel && cc!=64 && cc!=66 && cc!=121)
             explicitPitchChannels_|=1u<<channel;
     }
-    bool mappedNotePitch() const noexcept {return magical8bit110_ || rasterToneMemberPitch_ || pianoteq9_ || pitchAdjustment_.mappedVst3;}
+    bool mappedNotePitch() const noexcept {return !unbentKeys_ && (magical8bit110_ || rasterToneMemberPitch_ || pianoteq9_ || pitchAdjustment_.mappedVst3);}
     bool foreignPitchMember(unsigned channel) const noexcept {
         // Channel zero is never lent to another source. Its own release
         // must not block a pedal-up arriving at that same sample.
@@ -960,6 +960,10 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     unsigned projectEditCount_=0;
     std::array<Change, 128> changes_{};
     std::atomic<unsigned> read_{0}, write_{0};
+    // Protect only replacement of an *already published* tail during a
+    // long editor gesture. The audio thread never waits or calls a plugin
+    // under this flag. Ordinary SPSC appends don't need it.
+    std::atomic_flag copyingEdits_=ATOMIC_FLAG_INIT;
     std::vector<AudioBusBuffers> inputs_, outputs_;
     std::vector<PluginOutputBus> inputInfo_, outputInfo_;
     std::vector<std::optional<SpeakerArrangement>> inputArrangements_, outputArrangements_;
@@ -1648,7 +1652,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
                 }
         }
         midi+=pitchAdjustment_.keyOffset(key);
-        const double offset=pitchAdjustment_.mts?0:pitchAdjustment_.offset(midi-key);
+        const double offset=unbentKeys_ || pitchAdjustment_.mts?0:pitchAdjustment_.offset(midi-key);
         const auto cents = float(offset * 100);
         const auto tuning = .5 + offset / 240;
         const auto &route = noteExpressions_[channel].tuning;
@@ -2573,15 +2577,18 @@ public:
         parameters_.count = 0;parameters_.maximumOffset=frames-1;
         auto read = read_.load(std::memory_order_relaxed),
              write = write_.load(std::memory_order_acquire);
-        while (read != write) {
-            auto change = changes_[read];
-            int32 index=0,point=0;
-            if(auto *queue=obsoleteParameter(change.id)?nullptr:parameters_.addParameterData(change.id,index);
-               queue && queue->addPoint(0,change.value,point)==kResultOk)
-                parameters_.values[index].authoredSerial=change.serial;
-            read = (read + 1) % 128;
+        if(read!=write && !copyingEdits_.test_and_set(std::memory_order_acquire)){
+            while (read != write) {
+                auto change = changes_[read];
+                int32 index=0,point=0;
+                if(auto *queue=obsoleteParameter(change.id)?nullptr:parameters_.addParameterData(change.id,index);
+                   queue && queue->addPoint(0,change.value,point)==kResultOk)
+                    parameters_.values[index].authoredSerial=change.serial;
+                read = (read + 1) % 128;
+            }
+            read_.store(read, std::memory_order_release);
+            copyingEdits_.clear(std::memory_order_release);
         }
-        read_.store(read, std::memory_order_release);
         for(int32 i=0;i<automationParameters_.count;++i){
             int32 index=0;const auto &change=automationParameters_.values[i];
             if(obsoleteParameter(change.id))continue;
@@ -2838,10 +2845,27 @@ public:
         // processor consumes the change. Keep the submitted value in that
         // case; an explicit processor reply still wins in settleProjectEdits.
         const bool unchanged=info.stepCount==0 && accepted==previous && value!=previous;
-        *edit={id,!unchanged && std::isfinite(accepted) && accepted>=0 && accepted<=1?accepted:value,++nextProjectEditSerial_};
-        changes_[write] = {id,value,edit->serial};
+        // Without a running audio callback, native editors can produce
+        // hundreds of moves. Adjacent changes to one continuous control
+        // would collapse to the same point at offset zero in ParamQueue.
+        // Keep the pending point's serial: the restart handoff requires a
+        // contiguous sequence. Never fold across a restart or a program.
+        bool folded=false;
+        if((write+128-read_.load(std::memory_order_acquire))%128>=16 &&
+           !info.stepCount && !(info.flags & ParameterInfo::kIsProgramChange) &&
+           !restart_.load(std::memory_order_acquire) && !restartEditRoute_.load(std::memory_order_acquire) &&
+           !processingSuspendedForRestart() && !copyingEdits_.test_and_set(std::memory_order_acquire)){
+            auto &tail=changes_[(write+127)%128];
+            if(read_.load(std::memory_order_acquire)!=write && tail.id==id && tail.serial==nextProjectEditSerial_){
+                tail.value=value;
+                folded=true;
+            }
+            copyingEdits_.clear(std::memory_order_release);
+        }
+        if(!folded)changes_[write]={id,value,++nextProjectEditSerial_};
+        *edit={id,!unchanged && std::isfinite(accepted) && accepted>=0 && accepted<=1?accepted:value,nextProjectEditSerial_};
         shadowEditRevision_.fetch_add(1,std::memory_order_release);
-        write_.store(next, std::memory_order_release);
+        if(!folded)write_.store(next,std::memory_order_release);
         stateDirty_.store(true);
         const auto result=edit->value;
         if(magical8bit110_)cacheMagicalParameter(id,result);
@@ -3138,6 +3162,7 @@ public:
             }
         }
     }
+    bool editorVisible() const noexcept override{return editor_.visible();}
     void hideEditor() override{editor_.hide();}
     void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {editor_.setAppearance(appearance);}
     PluginPresetAction takePresetMenuRequest() noexcept override{return editor_.takePresetMenuRequest();}

@@ -239,7 +239,7 @@
       "localModifications": [
         {
           "file": "cmake/SignalsmithPrecision.cmake",
-          "sha256": "400fc7b9ed3861768dd1cde3dc91025ea850056490778ec4ef4790c82daaa773",
+          "sha256": "e813d39857f3dc5ce482b87d6b1ff48098f8b0e440b6a1a9e354e4bbdb9982e6",
           "upstreamSource": "signalsmith-stretch.h",
           "upstreamSourceSha256": "1188667959ac19dd40c0a6abbce694e44705615ec4f0e8db8af0f1cfb4c5dea7",
           "license": "MIT"

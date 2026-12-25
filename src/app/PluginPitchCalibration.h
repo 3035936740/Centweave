@@ -7,7 +7,17 @@
 #include "plugins/RemoteInstrument.h"
 
 namespace cw::pitchTest {
-enum class Repair { None, Scale, Centre, Range, Vst2Channels, MidiMpe, Midi2, Pitch79, Mts, MappedVst3, PerKey, BendOrder, NoteTuning };
+// Run on the owner of a disposable measurement receiver. A mono or duo
+// performance limit must not steal a note from the three-note probes.
+inline void prepareMeasurementReceiver(IInstrument &instrument) {
+    instrument.setOfflineRender(true);
+    if(const auto cfg=activeHostPitch(instrument); cfg && cfg->voices<tonic.size())
+        prepareHostPitchOffline(instrument,static_cast<unsigned>(tonic.size()));
+}
+
+// Preserve the old cache ordinals. Range, MidiMpe, Pitch79 and Mts are
+// legacy values, never new calibration trials or eligible cached proposals.
+enum class Repair { None, Scale, Centre, Range, Vst2Channels, MidiMpe, Midi2, Pitch79, Mts, MappedVst3, PerKey, BendOrder, NoteTuning, Host };
 
 struct ControlResponse {
     // Measured change in dB. A missing value means there was no valid pair.
@@ -52,6 +62,10 @@ struct Calibration {
     Repair repair=Repair::None;
     bool cacheVerified=false;
     bool shared=false,collapsed=false,orderSensitive=false;
+    bool dynamicConflict=false,hostAttempted=false;
+    std::optional<HostPitchConfig> hostProposal;
+    std::uint32_t latency=0;
+    std::string hostError;
     PluginPitchAdjustment previous,proposed;
     std::string proposal;
     std::optional<Test> comparison;
@@ -62,8 +76,7 @@ struct RangeEdit {
     double target=0;
 };
 
-// Only consider empty, writable, unambiguous bend range controls. Do not
-// touch ordinary tuning, modulation depth or a user's non-zero range.
+// Read-only diagnostic. A zero bend range is not permission to change it.
 inline std::optional<RangeEdit> disabledBendRange(std::span<const PluginParameter> parameters,
                                                   std::string_view /*kind*/) {
     std::optional<RangeEdit> edit;
@@ -199,6 +212,26 @@ inline bool reverseCadences(IInstrument &plugin,const Test &test,Progress &progr
     return true;
 }
 
+// A successful sequence of attacks can hide a channel-wide wheel. Move
+// just the middle voice while the two neighbours remain held. Repeat with
+// reverse event order and the opposite bend, using the actual audio.
+inline bool independentHeld(IInstrument &plugin,Progress &progress){
+    if(!plugin.supportsLivePitch())return false;
+    Renderer renderer(plugin,&progress.cancel);
+    const Frequencies start{standardHz(60),standardHz(64),standardHz(67)};
+    for(const auto reverse:{false,true}){
+        auto held=start;
+        held[1]*=std::exp2((reverse?-35.:35.)/1200.);
+        std::array<Reading,3> readings{};
+        for(unsigned i=0;i<3;++i)readings[i].targetHz=held[i];
+        const auto &sound=renderer.capture(start,0,reverse,held,true);
+        measure(sound,readings,renderer.accepted);
+        for(const auto &v:readings)
+            if(v.status!=Reading::Status::Measured || !(std::abs(v.cents()-readings[0].cents())<=3))return false;
+    }
+    return true;
+}
+
 // Keep the three simultaneous cadence checks independent of the calibration
 // sweep. Compare absolute errors against the original project frequencies.
 inline bool verifiedKeyTrim(const Test &before,const Test &after) {
@@ -228,7 +261,7 @@ inline std::optional<Test> verifyPitchRepair(IInstrument &plugin,const Test &bas
         note.modulated=false;
     }
     run(plugin,compare,progress,count,completedBefore);
-    if(!verifiedChords(compare) || !reverseCadences(plugin,compare,progress)){
+    if(!verifiedChords(compare) || !reverseCadences(plugin,compare,progress) || !independentHeld(plugin,progress)){
         plugin.stopProcessing();
         return {};
     }
@@ -241,6 +274,17 @@ inline std::optional<Test> verifyPitchRepair(IInstrument &plugin,const Test &bas
         if(controls)*controls=observed;
     }
     plugin.stopProcessing();
+    if(repair==Repair::Host){
+        // Relative intervals can pass even when an entire keyboard zone is
+        // flat. Require absolute accuracy as well as retaining coverage.
+        if(compare.summary.valid<baseline.summary.valid || !(compare.summary.p95<=1.75) ||
+           !(std::abs(compare.summary.worst)<=3.))return {};
+        for(std::size_t i=0;i<baseline.readings.size();++i)if(baseline.readings[i].status==Reading::Status::Measured &&
+           compare.readings[i].status!=Reading::Status::Measured)return {};
+        const auto stats=hostPitchStats(plugin);
+        if(!stats.starts || stats.faults || stats.stolen || stats.rejected)return {};
+        return compare;
+    }
     if(repair==Repair::PerKey){
         if(!verifiedKeyTrim(baseline,compare))return {};
         return compare;
@@ -290,7 +334,9 @@ inline KeyReadings keySweep(IInstrument &receiver,Progress &progress,bool descen
     for(std::size_t i=0;i<trimKeyCount;++i){
         const auto index=descending ? trimKeyCount-1-i : i;
         readings[index]=readTrimKey(audio,firstTrimKey+unsigned(index));
-        progress.completed.store((descending?trimKeyCount:0)+i+1,std::memory_order_relaxed);
+        const auto completed=(descending?trimKeyCount:0)+i+1;
+        progress.completed.store(completed,std::memory_order_relaxed);
+        progress.report(67+unsigned(17*completed/keyCalibrationCount));
     }
     return readings;
 }
@@ -354,6 +400,7 @@ inline PluginPitchAdjustment verifiedTrims(IInstrument &receiver,Progress &progr
             if(c && (!extendedOnly || std::abs(c)>PluginPitchAdjustment::normalLimit) &&
                !trimImproves(reading,c))c=0;
             progress.completed.store(++completedBefore,std::memory_order_relaxed);
+            progress.report(67+unsigned(17*completedBefore/keyCalibrationCount));
         }
     };
     verify(firstTrimKey,1.,false);
@@ -363,7 +410,8 @@ inline PluginPitchAdjustment verifiedTrims(IInstrument &receiver,Progress &progr
 
 // Encode only host settings with the same validation as project snapshots.
 inline std::string cacheRecord(Repair repair,const std::string &proposal) {
-    if(repair==Repair::Range || proposal.empty())return {};
+    if(repair==Repair::Range || repair==Repair::MidiMpe || repair==Repair::Pitch79 ||
+       repair==Repair::Mts || repair==Repair::Host || proposal.empty() || hasHostPitch(proposal))return {};
     auto empty=pluginStateWithPitchAdjustment("",{});
     if(auto mpe=pluginMpeOutputState(proposal))empty=pluginStateWithMpeOutput(empty,*mpe);
     return char('A'+int(repair))+pluginStateWithPitchAdjustment(empty,pluginPitchAdjustment(proposal));
@@ -373,12 +421,13 @@ inline std::optional<std::pair<Repair,std::string>> cachedProposal(const std::st
                                                                  const std::string &state,bool keys) {
     if(record.empty() || record.front()<'A' || record.front()>'A'+int(Repair::NoteTuning))return {};
     const auto repair=Repair(record.front()-'A');
-    if(repair==Repair::Range || keys!=(repair==Repair::PerKey))return {};
+    if(repair==Repair::Range || repair==Repair::MidiMpe || repair==Repair::Pitch79 ||
+       repair==Repair::Mts || keys!=(repair==Repair::PerKey) || hasHostPitch(state))return {};
     try {
         const auto data=record.substr(1);
         if(!pluginStateHasParameterSnapshot(data))return {};
         auto trim=pluginPitchAdjustment(data);
-        if(trim.hasKeyTrim()!=keys)return {};
+        if(trim.hasKeyTrim()!=keys || trim.mts || trim.pitch79)return {};
         auto mpe=pluginMpeOutputState(data);
         if(keys){
             auto base=trim;
@@ -390,14 +439,24 @@ inline std::optional<std::pair<Repair,std::string>> cachedProposal(const std::st
     }catch(const std::exception &){return {};}
 }
 
+// Only the disposable command-line probe constructs and services local SDK
+// instances itself. Manual tests still use the normal isolated workers or
+// copies supplied by the GUI owner.
+inline std::unique_ptr<IInstrument> measurementCopy(const std::filesystem::path &worker,
+        const std::filesystem::path &path,int index,const std::string &state) {
+    return worker.empty() ? makePlaybackPlugin(path,sampleRate,index,state,512) :
+                            makeRemotePlugin(worker,path,sampleRate,index,state);
+}
+
 inline Test measureKeyTrim(Calibration &cal,const Test &baseline,Progress &progress,
                            const std::filesystem::path &worker,const std::filesystem::path &path,
-                           int preset,const std::string &state,const std::filesystem::path &root={}) {
+                           int preset,const std::string &state,const std::filesystem::path &root={},
+                           bool disposableProcess=false) {
     cal.cacheVerified=false;
-    if(worker.empty() || cal.shared || !cal.current.matched() || cal.previous.hasKeyTrim())return {};
+    if((worker.empty() && !disposableProcess) || cal.shared || !cal.current.matched() || cal.previous.hasKeyTrim())return {};
     auto open=[&](const std::string &snapshot){
         if(progress.cancel.load())throw Cancelled{};
-        auto plugin=makeRemotePlugin(worker,path,sampleRate,preset,snapshot);
+        auto plugin=measurementCopy(worker,path,preset,snapshot);
         plugin->setOfflineRender(true);
         return plugin;
     };
@@ -408,6 +467,7 @@ inline Test measureKeyTrim(Calibration &cal,const Test &baseline,Progress &progr
     const auto compare=[&](std::string snapshot,const PluginPitchAdjustment &table,bool cached){
         auto plugin=open(snapshot);
         const auto response=probeResponse(*plugin,progress);
+        progress.beginSweep(84,94);
         auto verified=verifyPitchRepair(*plugin,baseline,progress,Repair::PerKey,response,true,
                                         keyCalibrationCount,&cal.controls,&cal.verifiedControls);
         if(verified){
@@ -456,38 +516,124 @@ inline Test measureKeyTrim(Calibration &cal,const Test &baseline,Progress &progr
     return result ? std::move(*result) : Test{};
 }
 
+// Do not infer the base frequency from a detuned target or a requested
+// bend. Only accept consistent unbent measurements on two different keys.
+inline std::optional<double> hostCentre(const BendResponse &measured) {
+    std::array<double,probeKeys.size()> cents{};
+    for(unsigned k=0;k<cents.size();++k){
+        cents[k]=1200*std::log2(measured.probes[k].centreHz/standardHz(probeKeys[k]));
+        if(!(std::abs(cents[k])<=100) || std::abs(cents[k]-cents[0])>1.75)return {};
+    }
+    const auto average=(cents[0]+cents[1])*.5;
+    return std::abs(average)<.25?0.:average;
+}
+
+inline bool needsHostPitch(const Calibration &c,const Test &baseline) {
+    if(!baseline.summary.valid || c.current.kind==ResponseKind::Inconclusive)return false;
+    if(!c.current.matched() || c.orderSensitive || c.dynamicConflict || !verifiedChords(baseline))return true;
+    // A preset change can move both reference keys by the same amount.
+    // All relative bends and even the chord checks still pass in that case.
+    const auto centre=hostCentre(c.current);
+    return centre && std::abs(*centre)>1.75 && baseline.summary.p95>1.75;
+}
+
+inline void checkHostPitch(Calibration &result,const Test &baseline,Progress &progress,
+                           const std::filesystem::path &worker,const std::filesystem::path &path,
+                           int index,const std::string &state,HostPitchConfig cfg,IInstrument *direct=nullptr) {
+    result.hostAttempted=true;
+    progress.report(76);
+    if(progress.cancel.load())throw Cancelled{};
+    if(!baseline.summary.valid || result.current.kind==ResponseKind::Inconclusive)return;
+    if(!direct && worker.empty() && path.empty())return;
+    auto candidate=pluginStateWithHostPitch(state,cfg);
+    auto remote=direct ? nullptr : measurementCopy(worker,path,index,candidate);
+    auto *copy=direct ? direct : remote.get();
+    if(activeHostPitch(*copy)!=cfg)return;
+    if(remote)prepareMeasurementReceiver(*copy);
+    // The native receiver might compensate the centre itself, or may have
+    // an old pitch correction. Measure the *actual* unbent host route. On
+    // workerless platforms, keep the UI-owned sacrificial instance.
+    BendResponse raw;
+    {
+        Renderer renderer(*copy,&progress.cancel);
+        for(std::size_t i=0;i<probeKeys.size();++i)
+            raw.probes[i].centreHz=measureProbe(renderer,standardHz(probeKeys[i]),0,true);
+    }
+    const auto residual=hostCentre(raw);
+    progress.report(78);
+    if(!residual){copy->stopProcessing();return;}
+    if(*residual!=0){
+        copy->stopProcessing();
+        cfg.centre+=*residual;
+        if(!cfg.valid())return;
+        candidate=pluginStateWithHostPitch(state,cfg);
+        if(direct){
+            if(!setOfflineHostPitchCentre(*direct,cfg.centre))return;
+        }else{
+            remote.reset();
+            remote=measurementCopy(worker,path,index,candidate);
+            prepareMeasurementReceiver(*remote);
+            copy=remote.get();
+        }
+        if(activeHostPitch(*copy)!=cfg)return;
+    }
+    auto &plugin=*copy;
+    result.latency=plugin.latencyFrames();
+    const auto measured=probeResponse(plugin,progress);
+    const auto finalCentre=hostCentre(measured);
+    if(!finalCentre || std::abs(*finalCentre)>1.75){plugin.stopProcessing();return;}
+    ControlResponse controls;
+    progress.beginSweep(80,96);
+    auto checked=verifyPitchRepair(plugin,baseline,progress,Repair::Host,measured,
+        true,baseline.readings.size(),&result.controls,&controls);
+    if(!checked)return;
+    result.proposal=std::move(candidate);
+    result.proposed=pluginPitchAdjustment(state);
+    result.hostProposal=cfg;
+    result.repair=Repair::Host;
+    result.verified=measured;
+    result.verifiedControls=controls;
+    result.comparison=std::move(checked);
+}
+
 // Test copies use the same factories and project snapshots as offline export.
 // No active editor, live receiver, project note or MIDI exporter is mutated.
 inline void findPitchRepair(Calibration &result,const Test &baseline,Progress &progress,
                             const std::filesystem::path &worker,const std::filesystem::path &path,
-                            int index,const std::string &state,std::optional<RangeEdit> range,
+                            int index,const std::string &state,
                             const std::filesystem::path &root={}) {
     using Kind=ResponseKind;
     const auto kind=pluginFileKind(path);
     const auto response=result.current.kind;
     result.collapsed=collapsedChordBends(baseline);
-    if(worker.empty() || response==Kind::Inconclusive)return;
-    const bool tryIndependent=result.collapsed || result.orderSensitive ||
+    if(response==Kind::Inconclusive || hasHostPitch(state))return;
+    const bool tryIndependent=result.collapsed || result.orderSensitive || result.dynamicConflict ||
         (result.shared && (!verifiedChords(baseline) || !result.current.matched()));
     const double loss=result.current.centreLoss();
+    const auto fine=result.current.fineScales();
+    const bool fineTrial=(fine[0]!=1 || fine[1]!=1) && !tryIndependent &&
+        !result.previous.centreLossCents && !result.previous.clapMidi2 && !result.previous.mts &&
+        !std::ranges::any_of(baseline.readings,[](const auto &r){return r.modulated;});
     const bool needsRepair=response!=Kind::Matched || tryIndependent || loss>0;
     // Keep the established route if both attack orders and relative pitch
     // shifts work. A piano's native stretch is handled by the optional sweep.
-    if(!needsRepair && verifiedChords(baseline) &&
+    if(!needsRepair && !fineTrial && verifiedChords(baseline) &&
        (baseline.summary.p95<=.25 || maximumCadenceResponseError(baseline).value_or(1.)<.1))return;
+    unsigned nextTrial=60;
     const auto trial=[&](Repair repair,std::string candidate) {
         try {
             // At most one measured refinement per route. A plugin can ignore
             // MPE range messages even if its individual channels work.
             for(int step=0;step<2;++step) {
                 if(progress.cancel.load())throw Cancelled{};
-                auto plugin=makeRemotePlugin(worker,path,sampleRate,index,candidate);
+                // The number of usable MIDI dialects depends on the plugin.
+                // Reserve the remaining quarter for an optional host check.
+                const auto first=nextTrial;
+                nextTrial+=std::max(1u,(75-first)/3);
+                nextTrial=std::min(nextTrial,75u);
+                progress.beginSweep(first,nextTrial);
+                auto plugin=measurementCopy(worker,path,index,candidate);
                 plugin->setOfflineRender(true);
-                if(repair==Repair::Range) {
-                    const auto values=plugin->parameters();
-                    const auto param=std::ranges::find(values,range->id,&PluginParameter::id);
-                    if(param==values.end() || param->readOnly || !(param->value>0))return false;
-                }
                 const auto measured=probeResponse(*plugin,progress);
                 if(!centresPreserved(result.current,measured))return false;
                 if(step==0 && repair!=Repair::Scale && repair!=Repair::Midi2 && repair!=Repair::Pitch79 &&
@@ -499,9 +645,19 @@ inline void findPitchRepair(Calibration &result,const Test &baseline,Progress &p
                     plugin->stopProcessing();
                     continue;
                 }
+                if(fineTrial && repair==Repair::Scale){
+                    if(!measured.matched())return false;
+                    for(const auto &probe:measured.probes)
+                        for(unsigned i=0;i<offsets.size();++i)
+                            if(fine[i%2]!=1 && std::abs(*probe.cents[i]-offsets[i])>.3)return false;
+                    if(!verifiesSmallBends(*plugin,measured,progress))return false;
+                }
                 ControlResponse controls;
                 auto comparison=verifyPitchRepair(*plugin,baseline,progress,repair,measured,false,0,
                                                   &result.controls,&controls);
+                if(fineTrial && repair==Repair::Scale && comparison &&
+                   (comparison->summary.rms>=baseline.summary.rms ||
+                    std::abs(comparison->summary.worst)>std::abs(baseline.summary.worst)+.1))return false;
                 if(!comparison || !preferMeasuredRoute(result.comparison ? *result.comparison : baseline,
                                                         *comparison,result.comparison || (result.current.matched() && !result.orderSensitive)))return false;
                 result.proposed=pluginPitchAdjustment(candidate);
@@ -523,6 +679,16 @@ inline void findPitchRepair(Calibration &result,const Test &baseline,Progress &p
     if(auto hit=cachedProposal(cache.read(),state,false);hit && trial(hit->first,std::move(hit->second))){
         result.cacheVerified=true;
         return;
+    }
+    if(fineTrial){
+        auto trim=result.previous;
+        trim.up*=fine[0];
+        trim.down*=fine[1];
+        if(trim.valid() && trial(Repair::Scale,pluginStateWithPitchAdjustment(state,trim))){
+            cache.write(cacheRecord(result.repair,result.proposal));
+            return;
+        }
+        if(verifiedChords(baseline) && !needsRepair)return;
     }
     if(response==Kind::Matched && loss>0 && !result.previous.centreLossCents && !result.previous.clapMidi2 && !result.previous.mts) {
         auto trim=result.previous;
@@ -554,45 +720,125 @@ inline void findPitchRepair(Calibration &result,const Test &baseline,Progress &p
             trial(Repair::BendOrder,pluginStateWithPitchAdjustment(state,route));
         }
     }
-    if(range && response==Kind::Unresponsive && !result.comparison){
-        const std::array values{range->target,2./24,2./12,2./48};
-        for(auto it=values.begin();it!=values.end();++it){
-            if(std::find(values.begin(),it,*it)!=it)continue;
-            if(trial(Repair::Range,pluginStateWithBendRange(state,range->id,*it)))break;
-        }
-    }
     const auto plain=pluginStateWithoutMpeOutput(state);
     if(kind=="clap") {
         auto config=pluginMpeOutputState(state).value_or(MpeOutputConfig{});
         PluginPitchAdjustment route;
         route.originalMpe=result.previous.originalMpe.value_or(config);
-        config.useMidiMpe=!config.useMidiMpe;
-        const auto alternate=pluginStateWithMpeOutput(state,config);
-        if(needsRepair && !trial(Repair::MidiMpe,pluginStateWithPitchAdjustment(alternate,route)) && config.useMidiMpe){
-            auto reordered=route;
-            reordered.reverseBendOrder=true;
-            trial(Repair::MidiMpe,pluginStateWithPitchAdjustment(alternate,reordered));
-        }
         // The receiver rejects this snapshot before processing any event
         // unless the selected input explicitly accepts the MIDI 2.0 dialect.
         route.clapMidi2=true;
         if(!result.previous.clapMidi2 || result.previous.pitch79)
             trial(Repair::Midi2,pluginStateWithPitchAdjustment(plain,route));
-        route.pitch79=true;
-        if(!result.previous.pitch79)
-            trial(Repair::Pitch79,pluginStateWithPitchAdjustment(plain,route));
     } else if(kind=="vst3" && !result.previous.mappedVst3) {
         trial(Repair::MappedVst3,pluginStateWithPitchAdjustment(plain,{1,1,true}));
-    }
-    if(!result.previous.mts && (kind=="clap" || kind=="vst2" || kind=="vst3")){
-        PluginPitchAdjustment route;
-        route.mts=true;
-        route.originalMpe=result.previous.originalMpe ? result.previous.originalMpe : pluginMpeOutputState(state);
-        trial(Repair::Mts,pluginStateWithPitchAdjustment(plain,route));
     }
     // An old adjustment may itself be the reason the current patch is off.
     if(result.previous!=PluginPitchAdjustment{})
         trial(Repair::None,pluginStateWithoutPitchAdjustment(state));
     if(result.comparison && !progress.cancel.load())cache.write(cacheRecord(result.repair,result.proposal));
+}
+
+// Channel settings and the standalone acceptance probe share this exact
+// selection path. Never experiment on the receiver that is making sound.
+// Limit automatic key sweeps to stable, independently bendable patches.
+// A split keyboard, deliberate vibrato or a collapsed bend is not stretch.
+inline bool warrantsKeySweep(const Test &baseline) {
+    const auto &s=baseline.summary;
+    return s.p95>1.75 || (s.p95>1.2 && std::abs(s.worst)>2. && s.rms>.65);
+}
+inline bool needsAutomaticKeyTrim(const Calibration &c,const Test &baseline) {
+    if(c.shared || c.orderSensitive || c.dynamicConflict || c.collapsed || !c.current.matched() ||
+       c.previous.hasKeyTrim() || c.comparison || baseline.summary.valid!=baseline.readings.size() ||
+       !(warrantsKeySweep(baseline) && std::abs(baseline.summary.worst)<=PluginPitchAdjustment::normalLimit) ||
+       std::ranges::any_of(baseline.readings,[](const auto &r){return r.modulated;}))return false;
+    const auto response=maximumCadenceResponseError(baseline);
+    if(!response || *response>3.)return false;
+    // A uniform centre error should use the ordinary route.
+    const auto octave=std::ranges::find(baseline.groups,"12 EDO",&Group::name);
+    if(octave==baseline.groups.end() || octave->count!=12)return false;
+    const auto first=baseline.readings.begin()+octave->first;
+    const auto [low,high]=std::minmax_element(first,first+12,
+        [](const auto &a,const auto &b){return a.cents()<b.cents();});
+    return high->cents()-low->cents()>1.75;
+}
+
+inline Test calibrate(Test test, Calibration &calibration, Progress &progress,
+                      const std::filesystem::path &worker,const std::filesystem::path &path,
+                      int index,const std::string &state,const std::filesystem::path &root,
+                      HostPitchConfig wanted,bool requestHost,
+                      IInstrument *direct=nullptr,IInstrument *host=nullptr,bool automaticKeys=false) {
+    if (progress.cancel.load()) throw Cancelled{};
+    std::unique_ptr<IInstrument> remote;
+    if (!direct) {
+        remote=measurementCopy(worker,path,index,state);
+        prepareMeasurementReceiver(*remote);
+    }
+    auto *receiver=direct ? direct : remote.get();
+    calibration.previous=pluginPitchAdjustment(state);
+    calibration.shared=receiver->usesSharedMidiPitchBend() || receiver->usesGlobalPitchBendOnly();
+    try {
+        // A verified native route can finish immediately after the held
+        // notes. Give the sweep and chord checks their share of the first
+        // 60% even when there is no separate controller or repair pass.
+        progress.beginSweep(3,50);
+        run(*receiver,test,progress);
+        if (test.summary.valid) {
+            calibration.current=probeResponse(*receiver,progress);
+            progress.report(54);
+            calibration.orderSensitive=verifiedChords(test) &&
+                !reverseCadences(*receiver,test,progress);
+            progress.report(57);
+            calibration.dynamicConflict=calibration.current.matched() &&
+                !independentHeld(*receiver,progress);
+            progress.report(59);
+            if(remote){
+                try {calibration.controls=probeControls(*receiver,progress);}
+                catch(const Cancelled &){throw;}
+                catch(const std::exception &){/* Optional CC probes must not discard the pitch report. */}
+            }
+        }
+    } catch (...) {
+        receiver->stopProcessing();
+        throw;
+    }
+    receiver->stopProcessing();
+    remote.reset();
+    progress.report(60);
+    try {
+        if(!requestHost && !direct && !hasHostPitch(state) && !calibration.previous.hasKeyTrim()){
+            findPitchRepair(calibration,test,progress,worker,path,index,state,root);
+            if(automaticKeys && needsAutomaticKeyTrim(calibration,test)){
+                auto candidate=calibration;
+                auto verified=measureKeyTrim(candidate,test,progress,worker,path,index,state,{},true);
+                // For an already usable native route require a clear gain across the distribution.
+                const bool improved=test.summary.p95>1.75 ||
+                    (verified.summary.rms<test.summary.rms*.8 && verified.summary.p95+.1<test.summary.p95 &&
+                     std::abs(verified.summary.worst)<=std::abs(test.summary.worst));
+                if(improved && verified.summary.valid==test.readings.size() && verified.summary.p95<=1.75 &&
+                   std::abs(verified.summary.worst)<=3. && verifiedChords(verified)){
+                    candidate.comparison=std::move(verified);
+                    calibration=std::move(candidate);
+                }
+            }
+        }
+    } catch (const Cancelled &) {throw;}
+      catch (const std::exception &) {
+          // The original reading remains valid if a fallback cannot be prepared.
+      }
+    const auto active=pluginHostPitch(state);
+    if(requestHost || (!calibration.comparison && (!direct || active) && needsHostPitch(calibration,test))){
+        // A normal retest on an already enabled channel must retain its
+        // algorithm and capacity. Only touch the stopped measurement copy.
+        if(!requestHost && active){
+            wanted=*active;
+            if(direct)host=direct;
+        }
+        try{checkHostPitch(calibration,test,progress,worker,path,index,state,wanted,host);}
+        catch(const Cancelled &){throw;}
+        catch(const std::exception &e){calibration.hostError=e.what();}
+    }
+    progress.report(97);
+    return test;
 }
 } // namespace cw::pitchTest

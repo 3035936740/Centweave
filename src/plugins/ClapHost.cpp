@@ -144,6 +144,8 @@ bool isObtuseGlobalBendV011(const std::filesystem::path &module,std::string_view
 class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     SharedPitchParts<ClapInstrument> parts_;
     bool sharedTuning_=false;
+    bool surgeInitRescan_=false;
+    std::atomic<bool> settlingParameters_{false};
     std::uint64_t mainThread_ = currentThreadId();
     inline static thread_local const ClapInstrument *audioThreadOwner_ = nullptr;
     struct AudioThreadScope {
@@ -428,6 +430,13 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         std::uint16_t attack79=0;
     };
     std::array<Voice, 128> voices_{};
+    // Surge XT 1.3.4 keeps its native note gates across reset(). Remember
+    // the last successful process, not the events still waiting for it.
+    struct DeliveredNotes {
+        std::array<Voice,128> voices{};
+        bool release=false,changed=false;
+    };
+    std::unique_ptr<DeliveredNotes> delivered_;
     union Event {
         clap_event_header_t header;
         clap_event_note_t note;
@@ -521,9 +530,10 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         processingError_.store(true);return false;
     }
     bool needsMpeZoneSetup() const {
-        return mpeNotes_ && !nativeNotes_ && !mpeZoneConfigured_ && !defersMpeNoteOffForPedals();
+        return !unbentKeys_ && mpeNotes_ && !nativeNotes_ && !mpeZoneConfigured_ && !defersMpeNoteOffForPedals();
     }
     void configureMpeZone() {
+        if(unbentKeys_)return;
         if(defersMpeNoteOffForPedals()){mpeZoneConfigured_=true;return;}
         if(!mpeZoneConfigured_){
             const auto before=eventCount_;
@@ -546,6 +556,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         }
     }
     void configureMpeChannel(int channel) {
+        if(unbentKeys_)return;
         configureMpeZone();
         if(defersMpeNoteOffForPedals())return;
         midiEvent(0xb0|channel,101,0);midiEvent(0xb0|channel,100,0);
@@ -569,6 +580,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             e.midi.data[2] = on ? std::uint8_t(std::clamp(std::lround(velocity * 127), 1l, 127l)) : 0;
             if(!add(e)){processingError_.store(true);return false;}return true;
         }
+        if(delivered_)delivered_->changed=true;
         e.note.header = {sizeof(clap_event_note_t), 0, CLAP_CORE_EVENT_SPACE_ID,
                          std::uint16_t(on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF), 0};
         e.note.note_id = v.noteId;
@@ -596,6 +608,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     static constexpr unsigned pitch79Range=48;
     bool pitchEvent(const Voice &v, double hz) {
+        if(unbentKeys_)return true;
         if(pitchAdjustment_.mts)return hz<rate_/2 && tuneKey(v.key,69+12*std::log2(hz/440)+pitchAdjustment_.keyOffset(v.key));
         if(pitchAdjustment_.pitch79){
             const auto bend=clapMidi2::bend(v.channel,v.key,69+12*std::log2(hz/440)+pitchAdjustment_.keyOffset(v.key)-v.attack79/512.,pitch79Range);
@@ -949,6 +962,8 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             const auto *desc = factory->get_plugin_descriptor(factory, index);
             if(!desc || !desc->id)throw std::runtime_error("CLAP descriptor unavailable");
             const std::string_view pluginId=desc->id;
+            surgeInitRescan_=pluginId=="org.surge-synth-team.surge-xt" && desc->version &&
+                             std::string_view(desc->version)=="1.3.4";
             // This version accepts CLAP tuning events, but the last event
             // retunes the whole oscillator bank even across MIDI channels.
             sharedTuning_=pluginId=="com.chiptunesynth.osc" && desc->version &&
@@ -1042,6 +1057,10 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
                         // represent an opaque preset, so retains the history barrier.
                         if(self.activating_ && (flags&CLAP_PARAM_RESCAN_ALL))self.activationRescan_=true;
                         if(self.activated_ && (flags & ~presentation)){
+                            // Only within the silent preparation below. Never
+                            // discard a live preset, latency or layout change.
+                            if(flags==(CLAP_PARAM_RESCAN_VALUES|presentation) &&
+                               self.settlingParameters_.load(std::memory_order_acquire))return;
                             // A values rescan can represent a preset change,
                             // even when it does not alter the port metadata.
                             self.allowDeferredRestart_.store(false,std::memory_order_release);
@@ -1165,6 +1184,8 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             outEvents_.try_push = [](const clap_output_events_t *out, const clap_event_header_t *header) {
                 return static_cast<ClapInstrument *>(out->ctx)->acceptOutput(header);
             };
+            if(surgeInitRescan_ && nativeNotes_)delivered_=std::make_unique<DeliveredNotes>();
+            settleInitialParameters();
         } catch (...) {
             cleanup();
             throw;
@@ -1176,6 +1197,25 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     ~ClapInstrument() override {
         cleanup();
+    }
+    // 1.3.4 publishes its initial patch values from process() after about
+    // 3072 frames. Finish that notification before publishing the receiver.
+    // Verify the values on the stopped owner; do not special-case real edits.
+    void settleInitialParameters(){
+        if(!surgeInitRescan_ || guiCreated_ || processing_ || metadataSuspended() || restart_)return;
+        const auto before=parameters();
+        const auto started=renderStarted_;
+        std::array<float,512> discard{};
+        settlingParameters_.store(true,std::memory_order_release);
+        for(int i=0;i<32 && !restart_ && !processingError_;++i)render(discard.data(),256);
+        settlingParameters_.store(false,std::memory_order_release);
+        stopProcessing();
+        renderStarted_=started;
+        if(processingError_ || restart_)throw std::runtime_error("CLAP changed during initial processing");
+        const auto after=parameters();
+        if(before.size()!=after.size() || !std::equal(before.begin(),before.end(),after.begin(),[](auto &a,auto &b){
+               return a.id==b.id && (a.readOnly || std::abs(a.value-b.value)<=1.e-6);
+           }))throw std::runtime_error("CLAP patch values changed during initial processing");
     }
     void stopProcessing() override {
         for(auto &part:parts_)part->stopProcessing();
@@ -1537,7 +1577,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             midi2Event(clapMidi2::sensitivity(channel,pitch79Range));
             midi2Event(clapMidi2::note79(channel,key,velocity,next.attack79));
         }else{
-            midi2Event(clapMidi2::pitch(channel,key,*pitch));
+            if(!unbentKeys_)midi2Event(clapMidi2::pitch(channel,key,*pitch));
             noteEvent(next,velocity,true);
         }
         slot=next;
@@ -1610,7 +1650,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             if(!pitchAfterNote)pitchEvent(*it,hz);
         }
         if(sharedNote){
-            if(midiPitch_.needsBend(unsigned(channel),sharedNote->bend))
+            if(!unbentKeys_ && midiPitch_.needsBend(unsigned(channel),sharedNote->bend))
                 midiEvent(0xe0|channel,sharedNote->bend&127,sharedNote->bend>>7);
             midiPitch_.noteOn(unsigned(channel),*sharedNote);
         }
@@ -1769,6 +1809,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     void silence() override {
         parts_.silence();
+        if(delivered_)delivered_->release=true;
         renderedOutputFrames_=0;
         clear();
         voices_ = {};
@@ -1943,6 +1984,15 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             for(std::uint32_t ch=0;ch<std::uint32_t(inputs_[bus].channel_count);++ch)
                 for(int i=0;i<frames;++i)
                     inputs_[bus].data32[ch][i]=inputs_[bus].channel_count==1 ? .5f*(source[2*i]+source[2*i+1]) : source[2*i+std::min(ch,1u)];
+        if(delivered_ && delivered_->release && nativeNotes_){
+            // Preserve order across multiple stops, even when a new attack
+            // on the same key is already queued for this block.
+            const auto pending=eventCount_;
+            for(const auto &v:delivered_->voices)if(v.id && !noteEvent(v,0,false))return;
+            std::rotate(events_.begin(),events_.begin()+pending,events_.begin()+eventCount_);
+            for(unsigned i=0;i<automationCount_;++i)automationPositions_[i]+=eventCount_-pending;
+            delivered_->release=false;
+        }
         auto read = paramRead_.load(std::memory_order_relaxed),
              write = paramWrite_.load(std::memory_order_acquire);
         const auto guiCount=(write+128-read)%128;
@@ -2010,6 +2060,10 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             }
         }
         if (plugin_->process(plugin_, &process) != CLAP_PROCESS_ERROR) {
+            if(delivered_ && delivered_->changed){
+                delivered_->voices=voices_;
+                delivered_->changed=false;
+            }
             if(!parts_.empty() && !parts_.mix(outputs_[0].data32,outputs_[0].channel_count,frames))
                 processingError_.store(true);
             renderedOutputFrames_=frames;
@@ -2267,6 +2321,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             activated_ = false;
         }
         // State replacement invalidates pending playback events and voices.
+        if(delivered_)*delivered_={};
         eventCount_=0;mpeZoneSetupQueued_=0;sysex_.clear();
         automationCount_=0;
         voices_={};
@@ -2319,7 +2374,9 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
 #endif
         audioConfiguration_=configuration;
         stateRestoreFault_=false;
+        settleInitialParameters();
     }
+    bool editorVisible() const noexcept override{return editor_.visible();}
     void hideEditor() override{if(guiCreated_ && gui_ && gui_->hide)gui_->hide(plugin_);editor_.hide();}
     void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {editor_.setAppearance(appearance);}
     PluginPresetAction takePresetMenuRequest() noexcept override{return editor_.takePresetMenuRequest();}

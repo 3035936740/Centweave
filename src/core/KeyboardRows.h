@@ -62,6 +62,7 @@ public:
         return names_.mapped()?0:octaveEdo_;
     }
     bool hasSpellingChoice() const;
+    std::optional<FifthChain> fifthChain() const {return fifthChain_;}
     int sharpSteps() const;
     const char *warning() const {return warning_;}
     const char *layoutWarning() const {return layoutWarning_;}
@@ -78,6 +79,7 @@ private:
     bool flats_;
     std::optional<int> tonic_;
     int size_,octaveEdo_=0,referenceEdo_,activeReferenceEdo_=0;
+    std::optional<FifthChain> fifthChain_;
     std::unique_ptr<RowNotationEngine> backend_,ratioBackend_,arrowBackend_;
     const char *warning_=nullptr,*layoutWarning_=nullptr;
     struct KeyGroup {KeyFace face;int shade;float widthFactor;};

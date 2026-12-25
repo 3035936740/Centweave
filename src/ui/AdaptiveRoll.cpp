@@ -574,13 +574,13 @@ void AppShell::adaptivePanel() {
     }
     std::string info;
     if(a.shared)info=L("Shared pattern. Only pattern markers are used. Changes affect every occurrence.");
-    if(isPluginKind(channel.kind) || isGmDrumKit(channel)) {
+    if(isPluginKind(channel.kind) || isPercussion(channel)) {
         if(!info.empty())info+="  ·  ";
         // Inspect only a ready, matching receiver. Never initialize a plugin
         // or send a test note as a side effect of opening the preview.
         const auto *plugin=isPluginKind(channel.kind) && pitchTestReady(channelIndex_)?
             engine_.instrument(channelIndex_):nullptr;
-        if(isGmDrumKit(channel))
+        if(isPercussion(channel))
             info+=L("Drum keys select sounds. Their pitches may not follow the tuning.");
         else if(plugin && plugin->usesGlobalPitchBendOnly())
             info+=L("Ordinary MIDI notes available in 12-tone equal temperament. Pitch bend is disabled for this plugin build.");

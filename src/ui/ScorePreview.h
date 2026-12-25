@@ -188,6 +188,8 @@ struct ScorePreviewScene {
         if(look.range.selected())return look.range.within(look.intro+contentSeconds(look.offset));
         return {0.,fullExportSeconds(look)};
     }
+    // A negative value keeps the normal end of the mix and its release.
+    double audioExportEndBeat(const ScorePreviewSettings &look) const;
     double exportSeconds(const ScorePreviewSettings &look) const {
         return exportRange(look).length();
     }

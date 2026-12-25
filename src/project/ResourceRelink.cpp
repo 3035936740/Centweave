@@ -1,4 +1,5 @@
 #include "instruments/sampler/SampleAsset.h"
+#include "instruments/drumpads/DrumPadInstrument.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/ResourceRelink.h"
 #include "analysis/SpectralSource.h"
@@ -38,7 +39,16 @@ std::vector<ProjectResource> projectResourceReferences(const Document &d,const s
     auto append=[&](ResourceTarget target,const std::string &id,const std::string &name,const std::string &kind,const std::string &reference){
         const auto path=pathFromUtf8(reference);result.push_back({target,id,name,kind,reference,(path.is_absolute()?path:base/path).lexically_normal()});
     };
-    for(const auto &channel:d.channels)if(channel.kind!="raster" && channel.kind!="additive" && !(channel.kind=="sampler" && channel.asset.empty()))append(ResourceTarget::Instrument,channel.id,channel.name,channel.kind,channel.asset);
+    for(const auto &channel:d.channels){
+        if(channel.kind=="drumpad"){
+            std::unordered_set<std::string> seen;
+            const auto kit=readDrumKit(channel.pluginState);
+            for(const auto &pad:kit.pads)for(const auto &l:pad.layers)
+                if(!l.asset.empty() && seen.insert(l.asset).second)
+                    append(ResourceTarget::DrumSample,channel.id,channel.name+" / "+pad.name,"sampler",l.asset);
+        }else if(channel.kind!="raster" && channel.kind!="additive" && !(channel.kind=="sampler" && channel.asset.empty()))
+            append(ResourceTarget::Instrument,channel.id,channel.name,channel.kind,channel.asset);
+    }
     for(const auto &comp:d.audioComps)for(const auto &take:comp.takes)append(ResourceTarget::CompTake,take.id,comp.name+" / "+take.name,"sampler",take.asset);
     for(const auto &mask:d.spectralMasks)append(ResourceTarget::SpectralMask,mask.id,"Spectral mask","sampler",mask.asset);
     for(std::size_t i=0;i<d.mixer.size();++i)for(const auto &effect:d.mixer[i].effects){
@@ -78,6 +88,16 @@ ResourceRelinkPlan planResourceRelink(const Document &d,const ProjectResource &r
     if(replacement.empty() || !replacement.is_absolute())throw std::invalid_argument("Choose an absolute replacement path");
     ResourceRelinkPlan plan;plan.resource=r;plan.replacement=replacement.lexically_normal();
     if(r.target==ResourceTarget::Instrument){const auto *owner=channelFor(d,r.ownerId);if(!owner || owner->asset!=r.reference || owner->kind!=r.kind)throw std::runtime_error("Resource owner changed; refresh the list");plan.expected=*owner;}
+    else if(r.target==ResourceTarget::DrumSample){
+        const auto *owner=channelFor(d,r.ownerId);
+        bool found=false;
+        if(owner && owner->kind=="drumpad" && !r.reference.empty()){
+            const auto kit=readDrumKit(owner->pluginState);
+            for(const auto &pad:kit.pads)for(const auto &l:pad.layers)found|=l.asset==r.reference;
+        }
+        if(!found)throw std::runtime_error("Drum sample changed; refresh the list");
+        plan.expected=*owner;
+    }
     else if(r.target==ResourceTarget::CompTake){const auto *owner=compTakeFor(d,r.ownerId);if(!owner || owner->asset!=r.reference)throw std::runtime_error("Resource owner changed; refresh the list");plan.expected=*owner;}
     else if(r.target==ResourceTarget::SpectralMask){const auto *owner=maskFor(d,r.ownerId);if(!owner || owner->asset!=r.reference)throw std::runtime_error("Resource owner changed; refresh the list");plan.expected=*owner;}
     else {const auto *owner=effectFor(d,r.ownerId);if(!owner || owner->asset!=r.reference)throw std::runtime_error("Resource owner changed; refresh the list");plan.expected=*owner;}
@@ -93,6 +113,7 @@ void validateResourceRelink(const ResourceRelinkPlan &plan,const std::filesystem
             throw std::runtime_error("Replacement spectral source content differs");
     }
     else if(r.target==ResourceTarget::CompTake){const auto &owner=std::get<CompTake>(plan.expected);const auto info=SampleAsset::inspect(plan.replacement);if(info.sampleRate!=owner.rate || owner.firstFrame>info.frames || owner.frames>info.frames-owner.firstFrame)throw std::runtime_error("Replacement comp source range differs");}
+    else if(r.target==ResourceTarget::DrumSample){drumSampleFrames(plan.replacement);}
     else if(r.target==ResourceTarget::Instrument && r.kind=="sampler"){
         const auto &owner=std::get<Channel>(plan.expected);SamplerInstrument sample(plan.replacement,48000,owner.sampler);
     }else if(r.target==ResourceTarget::Instrument && r.kind=="sf2"){
@@ -124,14 +145,28 @@ void applyResourceRelinks(Document &d,const std::vector<ResourceRelinkPlan> &pla
     if(plans.empty() || plans.size()>1024)throw std::invalid_argument("Invalid resource relocation batch");
     std::unordered_set<std::string> owners;
     for(const auto &plan:plans){
-        if(!owners.insert(plan.resource.ownerId).second || !plan.replacement.is_absolute())throw std::invalid_argument("Duplicate owner or invalid replacement path");
-        if(plan.resource.target==ResourceTarget::Instrument){const auto *owner=channelFor(d,plan.resource.ownerId);if(!owner || !sameOwner(*owner,std::get<Channel>(plan.expected)))throw std::runtime_error("Resource owner changed; validate again");}
+        auto identity=plan.resource.ownerId;
+        if(plan.resource.target==ResourceTarget::DrumSample){
+            identity.push_back('\0');identity+=plan.resource.reference;
+        }
+        if(!owners.insert(identity).second || !plan.replacement.is_absolute())throw std::invalid_argument("Duplicate owner or invalid replacement path");
+        if(plan.resource.target==ResourceTarget::Instrument || plan.resource.target==ResourceTarget::DrumSample){
+            const auto *owner=channelFor(d,plan.resource.ownerId);
+            if(!owner || !sameOwner(*owner,std::get<Channel>(plan.expected)))throw std::runtime_error("Resource owner changed; validate again");
+        }
         else if(plan.resource.target==ResourceTarget::CompTake){const auto *owner=compTakeFor(d,plan.resource.ownerId);if(!owner || *owner!=std::get<CompTake>(plan.expected))throw std::runtime_error("Resource owner changed; validate again");}
         else if(plan.resource.target==ResourceTarget::SpectralMask){const auto *owner=maskFor(d,plan.resource.ownerId);if(!owner || *owner!=std::get<SpectralMaskEdit>(plan.expected))throw std::runtime_error("Resource owner changed; validate again");}
         else {const auto *owner=effectFor(d,plan.resource.ownerId);if(!owner || !sameOwner(*owner,std::get<PluginSlot>(plan.expected)))throw std::runtime_error("Resource owner changed; validate again");}
     }
     auto next=d;
     for(const auto &plan:plans)if(plan.resource.target==ResourceTarget::Instrument){for(auto &owner:next.channels)if(owner.id==plan.resource.ownerId)owner.asset=pathToUtf8(plan.replacement);}
+    else if(plan.resource.target==ResourceTarget::DrumSample){
+        for(auto &owner:next.channels)if(owner.id==plan.resource.ownerId){
+            forEachDrumAsset(owner.pluginState,[&](std::string &asset){
+                if(asset==plan.resource.reference)asset=pathToUtf8(plan.replacement);
+            });
+        }
+    }
         else if(plan.resource.target==ResourceTarget::CompTake){for(auto &comp:next.audioComps)for(auto &take:comp.takes)if(take.id==plan.resource.ownerId)take.asset=pathToUtf8(plan.replacement);}
         else if(plan.resource.target==ResourceTarget::SpectralMask){for(auto &mask:next.spectralMasks)if(mask.id==plan.resource.ownerId)mask.asset=pathToUtf8(plan.replacement);}
         else for(auto &bus:next.mixer)for(auto &owner:bus.effects)if(owner.id==plan.resource.ownerId)owner.asset=pathToUtf8(plan.replacement);

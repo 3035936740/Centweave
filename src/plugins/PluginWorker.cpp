@@ -5,6 +5,7 @@
 #include <windows.h>
 #include "platform/windows/WindowOwner.h"
 #include <objbase.h>
+#include <optional>
 #include "plugins/PluginWorker.h"
 #include "plugins/PluginWorkerProtocol.h"
 #include "plugins/PluginHost.h"
@@ -82,25 +83,27 @@ namespace {
 // Cold plugin initialization can take longer than a control or render request
 // (e.g. Pianoteq 6). Use the state-restore budget for all startup paths.
 constexpr DWORD pluginStartupTimeoutMs=15000;
-// A detached MIDI receiver has no editor and owns the worker side of all
-// its IPC handles. Only the process handle is needed after sending Quit.
+// Workers own the other side of all IPC handles. Only the process handle
+// is needed after sending Quit. Do not move a live SDK object across threads.
 // Poll on the same control thread. A burst beyond capacity uses normal teardown.
-struct InputExits {
+template<std::size_t Capacity> struct WorkerExits {
     struct Pending {Handle process{nullptr};ULONGLONG deadline=0;};
-    std::array<Pending,16> entries{};
-    void collect(bool drain=false) noexcept {
+    std::array<Pending,Capacity> entries{};
+    std::size_t collect(bool drain=false) noexcept {
+        std::size_t pending=0;
         for(auto &item:entries){
             auto &process=item.process.value;
             if(!process)continue;
             const auto now=GetTickCount64();
             const auto wait=drain && now<item.deadline?DWORD(item.deadline-now):0;
             if(WaitForSingleObject(process,wait)==WAIT_TIMEOUT){
-                if(!drain && now<item.deadline)continue;
+                if(!drain && now<item.deadline){++pending;continue;}
                 TerminateProcess(process,1);
                 if(drain)WaitForSingleObject(process,1000);
             }
             CloseHandle(std::exchange(process,nullptr));
         }
+        return pending;
     }
     bool add(HANDLE &process) noexcept {
         collect();
@@ -111,10 +114,15 @@ struct InputExits {
         }
         return false;
     }
-    ~InputExits(){collect(true);}
+    ~WorkerExits(){collect(true);}
 };
-thread_local InputExits inputExits;
+thread_local WorkerExits<16> inputExits;
+thread_local WorkerExits<128> graphExits;
+thread_local unsigned graphExitDepth=0;
 }
+PluginWorkerAudioClient::GraphExitScope::GraphExitScope() noexcept{++graphExitDepth;}
+PluginWorkerAudioClient::GraphExitScope::~GraphExitScope(){--graphExitDepth;}
+std::size_t PluginWorkerAudioClient::GraphExitScope::pending() noexcept{return graphExits.collect();}
 struct PluginWorkerAudioClient::Impl {
     using Clock=std::chrono::steady_clock;
     struct PreparedLoad {
@@ -127,10 +135,15 @@ struct PluginWorkerAudioClient::Impl {
         bool initialized=false;
     };
     std::optional<PreparedLoad> preparedLoad;
+    std::atomic<std::uint64_t> pitchStarts{0},pitchStolen{0},pitchRejected{0},pitchFaults{0};
+    std::atomic<unsigned> pitchCapacity{0},pitchPeak{0};
+    HostPitchVoices pitchVoices;
     bool deferInputExit=false;
     const std::atomic<bool> *insertCancel=nullptr;
     ULONGLONG startupDeadline=0;
     std::uint64_t projectStateCaptureDeadline=0;
+    std::uint32_t projectStateBytes=0;
+    std::string projectStateBuffer;
     ULONGLONG editorOpenDeadline=0; // GUI owner only.
     std::array<char,256> editorOpenError{};
     Handle mapping{nullptr},request{nullptr},response{nullptr},process{nullptr},directAudio{nullptr},editorRequest{nullptr};
@@ -162,7 +175,13 @@ struct PluginWorkerAudioClient::Impl {
         }
     }
     void readMidiParameters(){const auto &w=*view.value;mpeOutput=w.mpeOutput?MpeOutputConfig::unpack(w.mpeOutput):std::nullopt;require(!w.mpeOutput || mpeOutput.has_value(),"Invalid worker MPE output metadata");require(w.midiSysEx<=1,"Invalid worker SysEx metadata");midiSysEx=w.midiSysEx!=0;require(w.midiPrograms.valid(),"Invalid worker Program Change capabilities");midiPrograms=w.midiPrograms;require(w.midiParameterModel<=1,"Invalid worker MIDI parameter model");midiParameters.reset();if(!w.midiParameterModel)return;
-        for(unsigned c=0;c<16;++c)for(unsigned cc=0;cc<128;++cc){const auto &v=w.midiParameters[c][cc];require(std::isfinite(v.value) && v.value>=0 && v.value<=1 && (v.id!=UINT32_MAX || v.value==0) && (v.id!=UINT32_MAX)==w.midiCC.supports(c,cc),"Invalid worker MIDI parameter mapping");}
+        for(unsigned c=0;c<16;++c)for(unsigned cc=0;cc<128;++cc){
+            const auto &v=w.midiParameters[c][cc];
+            const bool gate=w.pitchStats.capacity && hostPitchGate(cc);
+            require(std::isfinite(v.value) && v.value>=0 && v.value<=1 &&
+                    (v.id!=UINT32_MAX || v.value==0) && (v.id!=UINT32_MAX || gate)==w.midiCC.supports(c,cc),
+                    "Invalid worker MIDI parameter mapping");
+        }
         midiParameters=w.midiParameters;
     }
     std::atomic<std::uint64_t> tail{0};std::vector<PluginOutputBus> buses;std::vector<PluginInputBus> inputs;std::vector<std::uint32_t> automatable;
@@ -282,7 +301,7 @@ struct PluginWorkerAudioClient::Impl {
         view.value->command=command;MemoryBarrier();
         if(!SetEvent(request.value)){failed=true;resultFrames=0;reason=Failure::TransportError;edits.markOverflow();gestureCount=0;throw std::runtime_error("Worker control signal failed");}
     }
-    void finishControl(DWORD timeoutMs){
+    bool finishControl(DWORD timeoutMs,bool polling=false){
         if(insertCancel){
             try{waitForInsertReply();}catch(...){failed=true;throw;}
         }else{
@@ -292,11 +311,14 @@ struct PluginWorkerAudioClient::Impl {
                 const auto now=GetTickCount64();
                 timeoutMs=now<startupDeadline?DWORD(startupDeadline-now):0;
             }
-            HANDLE waits[]{process.value,response.value};const auto result=waitControlHandles(waits,2,timeoutMs);
+            HANDLE waits[]{process.value,response.value};
+            const auto result=polling?WaitForMultipleObjects(2,waits,FALSE,0):waitControlHandles(waits,2,timeoutMs);
+            if(polling && result==WAIT_TIMEOUT)return false;
             if(result!=WAIT_OBJECT_0+1){failed=true;resultFrames=0;reason=result==WAIT_OBJECT_0?Failure::ProcessExit:(result==WAIT_TIMEOUT?Failure::Timeout:Failure::TransportError);edits.markOverflow();gestureCount=0;throw std::runtime_error("Worker control exited or timed out (command "+std::to_string(view.value->command)+")");}
         }
         MemoryBarrier();if(!receiveFeedback()){failed=true;reason=Failure::TransportError;resultFrames=0;edits.markOverflow();throw std::runtime_error("Invalid worker feedback");}
         if(view.value->status!=1)edits.markOverflow();require(view.value->status==1,view.value->error.data());
+        return true;
     }
     void control(unsigned command,DWORD timeoutMs=5000){
         checkControl();sendControl(command);finishControl(timeoutMs);
@@ -309,8 +331,11 @@ struct PluginWorkerAudioClient::Impl {
         if(!pending && !projectStateCaptureDeadline && !failed && view.value){
             view.value->command=4;MemoryBarrier();
             const bool sent=SetEvent(request.value)!=0;
-            if(sent && deferInputExit && std::this_thread::get_id()==owner && inputExits.add(process.value))return;
+            if(sent && !graphExitDepth && deferInputExit && std::this_thread::get_id()==owner && inputExits.add(process.value))return;
         }
+        // A stalled or failed worker may not accept Quit. Apply the same exit
+        // deadline without making the user interface wait for it here.
+        if(graphExitDepth && graphExits.add(process.value))return;
         const HANDLE handles[]{process.value};
         const auto waitForExit=[&]{return std::this_thread::get_id()==owner?
             waitControlHandles(handles,1,1000):WaitForSingleObject(process.value,1000);};
@@ -376,7 +401,7 @@ bool PluginWorkerAudioClient::Impl::sendLoad(const std::filesystem::path &plugin
     vst3=extension==L".vst3";
     // Small VST2 patches can be applied at activation, like VST3 snapshots.
     // Larger banks still use the chunked restore after startup.
-    const bool inlineState=(vst3 || extension==L".dll") && !state.empty() && state.size()<=wire.stateChunk.size();
+    const bool inlineState=(vst3 || extension==L".dll" || extension==L".vst") && !state.empty() && state.size()<=wire.stateChunk.size();
     if(inlineState){
         wire.initialState=1;
         wire.stateBytes=static_cast<std::uint32_t>(state.size());
@@ -646,6 +671,17 @@ PluginWorkerAudioClient::Result PluginWorkerAudioClient::wait(float *stereo,std:
     const auto &firstBuses=two?wire.replayFirstBuses:wire.busAudio;
     if(stereo)std::memcpy(stereo,first.data(),sampleBytes);
     activeNotes=wire.activeNotes;
+    if(wire.pitchStats.capacity){
+        p.pitchVoices=wire.pitchVoices;
+        p.pitchVoices.count=std::min<unsigned>(p.pitchVoices.count,p.pitchVoices.held.size());
+        const auto &s=wire.pitchStats;
+        p.pitchStarts.store(s.starts,std::memory_order_relaxed);
+        p.pitchStolen.store(s.stolen,std::memory_order_relaxed);
+        p.pitchRejected.store(s.rejected,std::memory_order_relaxed);
+        p.pitchFaults.store(s.faults,std::memory_order_relaxed);
+        p.pitchCapacity.store(s.capacity,std::memory_order_relaxed);
+        p.pitchPeak.store(s.peak,std::memory_order_relaxed);
+    }
     const auto outputs=outputBuses.empty()?std::span(p.audio).first(p.buses.size()):outputBuses;
     for(std::size_t i=0;i<outputs.size();++i)
         std::memcpy(outputs[i].data(),firstBuses[i].data(),sampleBytes);
@@ -758,7 +794,13 @@ double PluginWorkerAudioClient::setParameter(std::uint32_t id,double value){
     p.drainPresentation();
     const auto slot=std::lower_bound(p.parameterSlots.begin(),p.parameterSlots.end(),id,
                                     [](const auto &entry,auto key){return entry.first<key;});
-    if(slot!=p.parameterSlots.end() && slot->first==id)p.idleDisplayValues[slot->second]=wire.parameterValue;
+    if(slot!=p.parameterSlots.end() && slot->first==id){
+        // Command 6 is an acknowledged edit, not an idle presentation sample.
+        // A CLAP plugin need not echo a host edit. Preserve the accepted step
+        // when playback discards the idle cache, without masking newer requests.
+        p.idleDisplayValues[slot->second]=wire.parameterValue;
+        p.acknowledge(id,wire.parameterValue);
+    }
     return wire.parameterValue;
 }
 std::string PluginWorkerAudioClient::saveProjectState(bool restarting,bool activateLatency){
@@ -772,39 +814,63 @@ void PluginWorkerAudioClient::beginProjectStateCapture(bool restarting,bool acti
     require(!activateLatency || restarting,"Latency activation requires a restart snapshot");
     wire.restartSnapshot=activateLatency?worker::activatedLatencySnapshot:std::uint32_t(restarting);
     p.announcedRestartLatency.reset();
+    p.projectStateBytes=0;
     p.sendControl(7);
     p.projectStateCaptureDeadline=GetTickCount64()+5000;
 }
 std::string PluginWorkerAudioClient::finishProjectStateCapture(){
+    return std::move(*pollProjectStateCapture(true));
+}
+std::optional<std::string> PluginWorkerAudioClient::pollProjectStateCapture(bool wait){
     auto &p=*impl_;
     require(std::this_thread::get_id()==p.owner && p.projectStateCaptureDeadline,
             "Worker state capture requires a pending request on the owner thread");
-    const auto now=GetTickCount64();
-    const auto remaining=now<p.projectStateCaptureDeadline?DWORD(p.projectStateCaptureDeadline-now):0;
-    try{p.finishControl(remaining);}
-    catch(...){p.projectStateCaptureDeadline=0;throw;}
-    p.projectStateCaptureDeadline=0;
     auto &wire=*p.view.value;
-    if(wire.restartSnapshot && wire.announcedRestartLatency!=UINT32_MAX)
-        p.announcedRestartLatency=wire.announcedRestartLatency;
-    const auto bytes=wire.stateBytes;
-    require(bytes>0 && bytes<=128u*1024*1024,"Invalid worker state response size");
     const auto capacity=static_cast<std::uint32_t>(wire.stateChunk.size());
-    const auto first=std::min(bytes,capacity);
-    require(wire.stateOffset==0 && wire.chunkBytes==first,"Invalid worker snapshot prefix");
-    std::string state(wire.stateChunk.data(),first);
-    if(first==bytes)return state;
-    state.resize(bytes);
-    for(auto offset=first;offset<bytes;){
-        const auto count=std::min(capacity,bytes-offset);
-        wire.stateOffset=offset;
-        wire.chunkBytes=count;
-        p.control(8);
-        require(wire.stateOffset==offset && wire.chunkBytes==count,"Invalid worker snapshot continuation");
-        std::memcpy(state.data()+offset,wire.stateChunk.data(),count);
-        offset+=count;
+    const auto slice=std::chrono::steady_clock::now()+std::chrono::microseconds(750);
+    try{
+        for(;;){
+            const auto now=GetTickCount64();
+            const auto remaining=now<p.projectStateCaptureDeadline?DWORD(p.projectStateCaptureDeadline-now):0;
+            if(!p.finishControl(remaining,!wait && remaining)){
+                // The initial save runs arbitrary plugin code. Never wait for
+                // it. Continuations only copy 64 KiB of already captured data.
+                // Batch those copies so large presets don't cost a UI frame
+                // for every chunk, even at a low display refresh rate.
+                if(p.projectStateBytes && std::chrono::steady_clock::now()<slice){
+                    std::this_thread::yield();
+                    continue;
+                }
+                return std::nullopt;
+            }
+            if(!p.projectStateBytes){
+                if(wire.restartSnapshot && wire.announcedRestartLatency!=UINT32_MAX)
+                    p.announcedRestartLatency=wire.announcedRestartLatency;
+                p.projectStateBytes=wire.stateBytes;
+                require(p.projectStateBytes>0 && p.projectStateBytes<=128u*1024*1024,"Invalid worker state response size");
+                p.projectStateBuffer.reserve(p.projectStateBytes);
+            }
+            auto offset=static_cast<std::uint32_t>(p.projectStateBuffer.size());
+            const auto count=std::min(capacity,p.projectStateBytes-offset);
+            require(wire.stateBytes==p.projectStateBytes && wire.stateOffset==offset && wire.chunkBytes==count,
+                    offset?"Invalid worker snapshot continuation":"Invalid worker snapshot prefix");
+            p.projectStateBuffer.append(wire.stateChunk.data(),count);
+            offset+=count;
+            if(offset==p.projectStateBytes){
+                p.projectStateCaptureDeadline=0;
+                return std::exchange(p.projectStateBuffer,std::string{});
+            }
+            wire.stateOffset=offset;
+            wire.chunkBytes=std::min(capacity,p.projectStateBytes-offset);
+            p.sendControl(8);
+            p.projectStateCaptureDeadline=GetTickCount64()+5000;
+            if(!wait && std::chrono::steady_clock::now()>=slice)return std::nullopt;
+        }
+    }catch(...){
+        p.projectStateCaptureDeadline=0;
+        std::string{}.swap(p.projectStateBuffer);
+        throw;
     }
-    return state;
 }
 void PluginWorkerAudioClient::loadProjectState(const std::string &state){
     auto &p=*impl_;
@@ -983,6 +1049,28 @@ void PluginWorkerAudioClient::preparePedalPitchReserve(){
     auto &p=*impl_;
     p.checkControl();
     p.control(worker::preparePedalPitchReserve);
+}
+void PluginWorkerAudioClient::preparePitchOffline(unsigned count){
+    auto &p=*impl_;
+    p.checkControl();
+    require(count<=HostPitchConfig::maxOfflineVoices,"Worker pitch reserve exceeds the offline voice limit");
+    // A large chord plus release tails can require dozens of independent
+    // plugin instances. Acknowledge bounded batches on the stopped owner so
+    // progress doesn't trip the control watchdog. Never truncate the pool
+    // or extend the timeout for a stuck plugin or the realtime audio path.
+    constexpr unsigned batch=8;
+    unsigned reserved=std::min(count,p.view.value->pitchStats.capacity);
+    do{
+        reserved=std::min(count,reserved+batch);
+        p.view.value->pitchReserve=reserved;
+        p.control(worker::preparePitchOffline);
+    }while(reserved<count);
+}
+const HostPitchVoices &PluginWorkerAudioClient::pitchVoices() const noexcept {return impl_->pitchVoices;}
+HostPitchStats PluginWorkerAudioClient::pitchStats() const noexcept {
+    const auto &p=*impl_;
+    return {p.pitchStarts.load(),p.pitchStolen.load(),p.pitchRejected.load(),p.pitchFaults.load(),
+            p.pitchCapacity.load(),p.pitchPeak.load()};
 }
 void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t id){
     auto &p=*impl_;p.checkControl();
@@ -1217,6 +1305,10 @@ int runPluginWorker(const std::filesystem::path &name){
     require(audioRequest.value && audioDone.value,"Worker audio events failed");
     std::atomic<bool> finish=false;std::function<void()> job;std::exception_ptr failure;
     std::unique_ptr<IInstrument> plugin;
+    std::filesystem::path loadedPath;
+    double loadedRate=0;
+    int loadedIndex=0;
+    bool pitched=false;
     std::string savedState,pendingState;std::uint32_t expectedStateBytes=0;bool uploading=false,stateFault=false;std::vector<std::uint32_t> parameterIds;
     bool restartPending=false,restartReported=false,deferredRestartReported=false;
     bool rendered=false,initialStateUsed=false,initialStateRestore=false;
@@ -1384,7 +1476,10 @@ int runPluginWorker(const std::filesystem::path &name){
                         remainingCC=std::size_t(event.serial);
                     }
                     if(remainingCC)--remainingCC;
-                    require(event.type>=1 && event.type<=worker::notePanEvent && event.offset<wire.frames && (!i || event.offset>=wire.events[i-1].offset),"Invalid worker event type or offset");
+                    require(event.type>=1 && event.type<=worker::restoreHostGateEvent && event.offset<wire.frames && (!i || event.offset>=wire.events[i-1].offset),"Invalid worker event type or offset");
+                    if(event.type==worker::restoreHostGateEvent)
+                        require(pitched && (event.hz==0 || event.hz==1) && (event.velocity==0 || event.velocity==1),
+                                "Invalid worker host pitch gate");
                     require(event.type==4 || event.type==5 || event.type==8 || event.type==9 || event.type==11 || event.type==12 || event.type==13 || event.type==14 || event.type==15 || event.type==16 || event.id!=0,"Invalid worker note ID");
                     if(event.type==15 || event.type==16)require(event.id==0 && event.velocity==0 && std::isfinite(event.hz) && event.hz>=0 && event.hz<=1,"Invalid worker MPE manager expression");
                     if(event.type==14)require(event.id==0 && event.velocity==0 && validMpeMasterPitch(event.hz,true),"Invalid worker MPE master pitch");
@@ -1443,11 +1538,21 @@ int runPluginWorker(const std::filesystem::path &name){
                     while(cursor<wire.frames){
                         while(index<wire.eventCount && wire.events[index].offset==cursor){
                             const auto &event=wire.events[index++];
-                            if(stoppedRelease!=StoppedRelease::Native && (event.type==1 || event.type==10))transportSound.play();
-                            if(event.type==1)require(plugin->noteOn(event.id,event.hz,event.velocity),"Worker note rejected");
-                            else if(event.type==10 && event.serial==worker::fixedPitchSource)
-                                require(plugin->noteOnFixedPitch(event.id,event.hz,event.velocity,{UINT64_MAX,0}),"Worker fixed-pitch note rejected");
-                            else if(event.type==10)require(plugin->noteOnMidiChannel(event.id,event.hz,event.velocity,unsigned(event.serial)),"Worker channel note rejected");
+                            if(event.type==1 || event.type==10){
+                                if(stoppedRelease!=StoppedRelease::Native)transportSound.play();
+                                const bool accepted=event.type==1 ? plugin->noteOn(event.id,event.hz,event.velocity) :
+                                    event.serial==worker::fixedPitchSource ?
+                                    plugin->noteOnFixedPitch(event.id,event.hz,event.velocity,{UINT64_MAX,0}) :
+                                    plugin->noteOnMidiChannel(event.id,event.hz,event.velocity,unsigned(event.serial));
+                                // A live pool rejection is reported in pitchStats and must not
+                                // silence unrelated voices. Incomplete exports always fail.
+                                require(accepted || (pitched && !wire.offlineMode),"Worker note rejected");
+                                if(pitched)wire.pitchVoices.through=event.id;
+                            }
+                            else if(event.type==worker::restoreHostGateEvent){
+                                const bool restored=plugin->restoreMidiNoteState(event.id,event.hz!=0,event.velocity!=0);
+                                require(restored || !wire.offlineMode,"Worker could not restore a host pitch gate");
+                            }
                             else if(event.type==2)plugin->noteOff(event.id);
                             else if(event.type==3)plugin->setPitch(event.id,event.hz);
                             else if(event.type==worker::notePanEvent){
@@ -1542,6 +1647,10 @@ int runPluginWorker(const std::filesystem::path &name){
                     }
                     wire.gestureSnapshot=1;
                     wire.activeNotes=static_cast<std::uint32_t>(plugin->logicalVoices());
+                    if(pitched){
+                        wire.pitchStats=hostPitchStats(*plugin);
+                        collectHostPitchVoices(*plugin,wire.pitchVoices);
+                    }
                     require(!plugin->takeProcessingError(),"Worker plugin processing failed");
                     for(std::size_t i=0;i<wire.frames*2;++i)require(std::isfinite(wire.output[i]),"Worker nonfinite audio");
     };
@@ -1549,8 +1658,8 @@ int runPluginWorker(const std::filesystem::path &name){
     // Audio RPCs bypass the normal-priority GUI message loop. One parent RPC is
     // in flight; control requests are externally quiescent and still run on GUI.
     std::thread audio([&]{
-        RealtimeScheduling scheduling;
-        audioScheduling.store(scheduling.flags(),std::memory_order_release);
+        std::optional<RealtimeScheduling> scheduling(std::in_place);
+        audioScheduling.store(scheduling->flags(),std::memory_order_release);
         audioScheduling.notify_one();
         HANDLE signals[]{audioRequest.value,directAudio.value};
         for(;;){
@@ -1559,6 +1668,14 @@ int runPluginWorker(const std::filesystem::path &name){
             MemoryBarrier();if(finish.load())break;
             InterlockedExchange(reinterpret_cast<volatile LONG *>(&wire.processingPhase),1);
             if(event==WAIT_OBJECT_0){
+                // The render-mode control stops processing on this thread
+                // before switching the SDK. Offline renders must not share
+                // the device's MMCSS priority. Rejoin on the same thread
+                // before returning to playback, outside the render callback.
+                if(wire.command==19){
+                    if(wire.offlineMode)scheduling.reset();
+                    else if(!scheduling)scheduling.emplace();
+                }
                 try{job();}catch(...){failure=std::current_exception();}
                 InterlockedExchange(reinterpret_cast<volatile LONG *>(&wire.processingPhase),2);MemoryBarrier();SetEvent(audioDone.value);
             }else{
@@ -1700,6 +1817,11 @@ int runPluginWorker(const std::filesystem::path &name){
                 using Clock=std::chrono::steady_clock;
                 const auto startPlugin=Clock::now();
                 plugin=makePlugin(pluginPath,wire.rate,int(wire.index),initial);
+                loadedPath=pluginPath;
+                loadedRate=wire.rate;
+                loadedIndex=int(wire.index);
+                pitched=hasHostPitch(initial);
+                wire.pitchStats=hostPitchStats(*plugin);
                 const auto pluginReady=Clock::now();
                 stoppedRelease=StoppedRelease::Native;
                 if(legacyVst2)stoppedRelease=vst2StoppedRelease(*plugin);
@@ -1800,7 +1922,18 @@ int runPluginWorker(const std::filesystem::path &name){
                 // The temporary owns the completed upload so even a failed
                 // SDK restore releases that storage before the next command.
                 const auto restoreState=std::exchange(pendingState,std::string{});
-                try{restorePluginState(*plugin,restoreState);auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});
+                try{
+                    // CLAP and large snapshots arrive in chunks after the SDK
+                    // is opened. Build the same graph as an inline snapshot,
+                    // on the stopped worker owner, never on the audio thread.
+                    if(pitched || hasHostPitch(restoreState)){
+                        auto next=makePlugin(loadedPath,loadedRate,loadedIndex,restoreState);
+                        if(wire.offlineMode)next->setOfflineRender(true);
+                        plugin=std::move(next);
+                        pitched=hasHostPitch(restoreState);
+                        wire.pitchStats=hostPitchStats(*plugin);
+                    }else restorePluginState(*plugin,restoreState);
+                    auto buses=plugin->outputBusInfo();if(buses.empty() && plugin->outputBusCount()==1)buses.push_back({0,"Main",2,true,false});
                     const auto inputs=plugin->inputBusInfo();
                     if(initialStateRestore)require(buses.size()==plugin->outputBusCount() && inputs.size()==plugin->inputBusCount() && writeWorkerLayouts(wire,inputs,buses),"Invalid initial restored I/O layout");
                     else{require(plugin->outputBusCount()==wire.busCount && matchesWorkerOutputLayout(wire,buses),"Worker restored output layout changed");require(plugin->inputBusCount()==wire.inputBusCount && matchesWorkerInputLayout(wire,inputs),"Worker restored input layout changed");}
@@ -1852,6 +1985,12 @@ int runPluginWorker(const std::filesystem::path &name){
             else if(wire.command==23){const auto config=MpeOutputConfig::unpack(wire.parameterId);require(plugin && !uploading && !stateFault && !restartPending && config.has_value(),"Worker MPE configuration unavailable");stop();require(plugin->configureMpeOutput(*config),"Worker rejected MPE output configuration");publishMidiParameters();
                 wire.midiNoteChannels=plugin->midiNoteChannelMask();wire.midiCC=plugin->midiCCCapabilities();
                 wire.expressionMask=expressionFlags(*plugin);
+            }
+            else if(wire.command==worker::preparePitchOffline){
+                require(plugin && pitched && !uploading && !stateFault && !restartPending &&
+                        wire.pitchReserve<=HostPitchConfig::maxOfflineVoices,"Worker pitch reserve unavailable");
+                stop();
+                prepareHostPitchOffline(*plugin,wire.pitchReserve);
             }
             else if(wire.command==worker::preparePedalPitchReserve){
                 require(plugin && !uploading && !stateFault && !restartPending,"Worker pitch reserve unavailable");

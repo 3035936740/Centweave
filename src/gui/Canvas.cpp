@@ -304,27 +304,27 @@ std::uint64_t DrawList::hash() const {
 
 // ---------------------------------------------------------------- Renderer
 Renderer::Box Renderer::bounds(const Rect &r, const Rect &clip) const {
-    Box b;
+    const auto clipPixels=[&]{
+        return Box{rasterClipEdge(clip.x),rasterClipEdge(clip.y),
+                   rasterClipEdge(clip.right()),rasterClipEdge(clip.bottom())};
+    };
+    Box edges;
     if(optimized_){
         // Only raw clip conversion is shared on this raster thread. Surface
         // dimensions and row ownership can differ between Renderer instances.
         struct ClipCache {Rect rect{};Box box{};bool valid=false;};
         static thread_local ClipCache cached;
         if(!cached.valid || cached.rect!=clip){
-            cached.box={int(std::lround(clip.x)),int(std::lround(clip.y)),int(std::lround(clip.right())),int(std::lround(clip.bottom()))};
+            cached.box=clipPixels();
             cached.rect=clip;cached.valid=true;
         }
-        b.x0=std::max({0,int(std::floor(r.x)),cached.box.x0});
-        b.y0=std::max({0,firstRow_,int(std::floor(r.y)),cached.box.y0});
-        b.x1=std::min({s_.width,int(std::ceil(r.right())),cached.box.x1});
-        b.y1=std::min({s_.height,lastRow_,int(std::ceil(r.bottom())),cached.box.y1});
-    }else{
-        b.x0 = std::max({0, int(std::floor(r.x)), int(std::lround(clip.x))});
-        b.y0 = std::max({0, firstRow_, int(std::floor(r.y)), int(std::lround(clip.y))});
-        b.x1 = std::min({s_.width, int(std::ceil(r.right())), int(std::lround(clip.right()))});
-        b.y1 = std::min({s_.height, lastRow_, int(std::ceil(r.bottom())), int(std::lround(clip.bottom()))});
-    }
-    b.y0=firstOwnedRow(b.y0);
+        edges=cached.box;
+    }else edges=clipPixels();
+    Box b{std::max(int(std::floor(r.x)),edges.x0),
+          std::max({firstRow_,int(std::floor(r.y)),edges.y0}),
+          std::min({s_.width,int(std::ceil(r.right())),edges.x1}),
+          std::min({s_.height,lastRow_,int(std::ceil(r.bottom())),edges.y1})};
+    if(b.y0<b.y1)b.y0=firstOwnedRow(b.y0);
     return b;
 }
 void Renderer::blendPixel(int x, int y, Rgba c, float coverage) {

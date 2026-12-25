@@ -1,7 +1,9 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "instruments/MpeOutput.h"
+#include "plugins/PluginPitchAdjustment.h"
 #include <array>
+#include <cmath>
 
 namespace cw {
 // Reusing a member on the same sample as its Note Off can let the old
@@ -19,6 +21,28 @@ public:
             return channel;
         }
         return {};
+    }
+};
+
+// A smoothed wheel can stop short in the direction of travel, even when
+// the target is back at the original key. Use this only for a receiver
+// verified to exhibit that behaviour and with a measured loss on this patch.
+struct MpeBendMotion {
+    double target=0; // Uncompensated member + master bend in semitones.
+    int direction=0;
+    static MpeBendMotion attack(double request,unsigned wheel) noexcept {
+        return {request,wheel==8192 ? 0 : (wheel<8192 ? -1 : 1)};
+    }
+    bool advance(double request,unsigned range) noexcept {
+        const double delta=request-target;
+        // A plateau must keep the prior correction. On reversal, wait for
+        // half a wheel step to avoid flipping the whole trim on tiny jitter.
+        // Leave target alone so consecutive small movements accumulate.
+        if(std::abs(delta)<=PluginPitchAdjustment::centreTolerance ||
+           (delta*direction<=0 && std::abs(delta)<range/16384.))return false;
+        target=request;
+        direction=delta<0?-1:1;
+        return true;
     }
 };
 

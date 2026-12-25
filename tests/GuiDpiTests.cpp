@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "gui/Viewport.h"
 #include "gui/Font.h"
+#include "gui/ParallelRenderer.h"
 #include "gui/Png.h"
 #include <iostream>
 #include <stdexcept>
@@ -17,7 +18,8 @@ int main(int argc,char **argv) {
             check(actual==rgba(reference(x,y),reference(255-x,255-y),reference(y,x),reference(255-y,255-x)),"Color interpolation differs from lround reference");
         }
         std::filesystem::create_directories(argv[2]);
-        for(float scale : {1.f,1.25f,1.5f,2.f}) {
+        ParallelRenderer parallel(3,0);
+        for(float scale : {1.f,1.25f,1.5f,1.75f,2.f,2.125f,2.25f,2.5f,2.75f,3.f,3.5f,4.f,5.f}) {
             // Windows: window event coordinates follow physical pixels.
             // macOS/Wayland: event coordinates can already be logical points.
             for(float density : {1.f,scale}) {
@@ -28,16 +30,23 @@ int main(int argc,char **argv) {
                 check(std::abs(ime.x-80*scale/density)<.001f && std::abs(ime.w-100*scale/density)<.001f,"IME rectangle drift");
                 check(v.width()==320 && v.height()==160,"logical extent drift");
             }
-            DrawList list;list.pushClip({0,0,320,160});
             const auto red=rgba(255,0,0),green=rgba(0,255,0),white=rgba(255,255,255);
-            list.fill({10,10,30,20},red);
-            list.pushClip({50,10,10,10});list.fill({40,0,50,40},green);list.popClip();
-            list.circle({100,20},8,white);
-            const Vec2 line[]={{120,10},{140,30}};list.polyline(line,2,red,2);
-            list.triangle({160,10},{180,10},{170,30},green);
-            const std::uint32_t tile[]={red,green,green,red};list.image({200,10,20,20},tile,2,2);
-            const std::uint8_t mask[]={255,255,255,255};list.mask({240,10,20,20},mask,2,2,white);
-            list.text(font,10,60,"Centweave 440 Hz",white,16);
+            const std::uint32_t tile[]={red,green,green,red};
+            const std::uint8_t mask[]={255,255,255,255};
+            auto draw=[&](DrawList &list){
+                list.fill({10,10,30,20},red);
+                list.pushClip({50,10,10,10});list.fill({40,0,50,40},green);list.popClip();
+                list.circle({100,20},8,white);
+                const Vec2 line[]={{120,10},{140,30}};list.polyline(line,2,red,2);
+                list.triangle({160,10},{180,10},{170,30},green);
+                list.image({200,10,20,20},tile,2,2);
+                list.mask({240,10,20,20},mask,2,2,white);
+                list.text(font,10,60,"Centweave 440 Hz",white,16);
+                list.roundGradient({5,98,310,54},5,rgba(100,110,120),rgba(23,34,45));
+                list.roundStroke({5,98,310,54},5,white);
+                list.pushClip({15,105,160,28});list.fill({0,0,320,160},red);list.popClip();
+            };
+            DrawList list,root;list.pushClip({0,0,320,160});draw(list);list.popClip();draw(root);
             Surface surface;surface.resize(int(320*scale),int(160*scale));
             Renderer renderer(surface);renderer.clear(rgba(0,0,0));renderer.render(list,scale);
             auto pixel=[&](float x,float y){return surface.pixels[std::size_t(int(y*scale))*surface.width+int(x*scale)] & 0xffffff;};
@@ -52,6 +61,21 @@ int main(int argc,char **argv) {
             for(int y=int(60*scale);y<int(90*scale);++y)
                 for(int x=0;x<int(200*scale);++x)ink+=(surface.pixels[std::size_t(y)*surface.width+x]&0xffffff)!=0;
             check(ink>40*scale*scale,"font rasterization missing");
+            // Window chrome is drawn before a window pushes its content clip.
+            // An implicit root clip must render identically to the full viewport.
+            Surface actual;actual.resize(surface.width,surface.height);
+            const auto background=rgba(0,0,0);
+            for(bool optimized:{true,false}){
+                Renderer bounded(surface,optimized),unbounded(actual,optimized);
+                bounded.clear(background);bounded.render(list,scale);
+                unbounded.clear(background);unbounded.render(root,scale);
+                if(actual.pixels!=surface.pixels)
+                    throw std::runtime_error("root clip lost window pixels at scale "+std::to_string(scale));
+            }
+            const DrawList *layers[]={&root};
+            check(parallel.render(actual,layers,scale,background)>1,"parallel DPI test fell back to serial");
+            renderer.clear(background);renderer.render(list,scale);
+            check(actual.pixels==surface.pixels,"parallel root clip lost geometry or glyphs");
             writePng(surface,std::filesystem::path(argv[2])/(std::to_string(int(scale*100))+".png"));
         }
         check(Viewport(320,160,320,160,NAN).scale==1,"invalid DPI fallback");
@@ -112,7 +136,7 @@ int main(int argc,char **argv) {
             fast.render(list,scale);reference.render(list,scale);
             check(actual.pixels==expected.pixels,"Solid rectangle or circle span differs from original kernel");
         }
-        std::cout<<"PASS DPI rendering, pointer/drop and IME at 100/125/150/200 percent\n";
+        std::cout<<"PASS serial and parallel DPI rendering, pointer/drop and IME from 100 to 500 percent\n";
         return 0;
     } catch(const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}
 }

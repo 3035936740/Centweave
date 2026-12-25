@@ -4,6 +4,10 @@
 #include "mixer/PluginBypass.h"
 #include "mixer/BusEffects.h"
 #include "engine/AudioEngine.h"
+#include "engine/DirectSourceRender.h"
+#include <chrono>
+#include <string_view>
+#include "instruments/sampler/SampleAsset.h"
 #include "plugins/PluginHost.h"
 #include "project/ProjectIO.h"
 #include "core/Paths.h"
@@ -111,6 +115,334 @@ static void compressorDetectorGraph(const std::filesystem::path &sample){
         "Requested compressor detector differs from the pre-compression reference");
     std::cout<<"PASS compressor detector routes: "<<samples<<" samples, shared/self/dynamic/empty sources, max error="<<maxError<<'\n';
 }
+// A time-varying insert must not free-run through the host's bridge
+// silence. Compare real cascaded processors, not just their delay counters.
+static void modulatedBridgeGraphs(const std::filesystem::path &host,const std::filesystem::path &sample){
+#if defined(_WIN64)
+    const auto path=host.parent_path()/"resources/preset-plugins/windows-x64/Oiko Wow.clap";
+    check(std::filesystem::exists(path),"Missing bundled modulation test effect");
+    Document doc;
+    doc.masterGain=.25;
+    auto &channel=doc.channels.front();
+    channel.kind="sampler";
+    channel.asset=pathToUtf8(sample);
+    channel.mixer=1;
+    doc.patterns[0].notes={{newId(),Beat{},Beat(8),Pitch{PitchBinding::AbsoluteHz,440},1,channel.id}};
+    doc.clips[0].length=Beat(8);
+    doc.mixer[1].effects.push_back({newId(),pathToUtf8(path)});
+    constexpr unsigned frames=32000;
+    const auto bounce=[&](unsigned bridge){
+        auto engine=std::make_unique<AudioEngine>();
+        engine->prepare(doc,host.parent_path(),48000,true,bridge?host:std::filesystem::path{},bridge?bridge:512u);
+        const auto delay=engine->latencyFrames();
+        std::vector<float> audio((frames+delay)*2);
+        // Cut the split chain between bridge packets and drain its tails.
+        const auto cut=doc.mixer[0].effects.empty()?frames+delay:12345u;
+        for(unsigned at=0;at<frames+delay;){
+            if(at==cut)engine->beginPostroll();
+            const auto count=std::min(512u,(at<cut?cut:frames+delay)-at);
+            engine->process(audio.data()+2*at,int(count));
+            check(!engine->takePluginProcessingError(),"Time-dependent insert render failed");
+            at+=count;
+        }
+        audio.erase(audio.begin(),audio.begin()+2*delay);
+        return std::pair{delay,std::move(audio)};
+    };
+    for(unsigned downstream:{1u,0u}){
+        doc.mixer[downstream].effects.push_back({newId(),pathToUtf8(path)});
+        const auto [latency,reference]=bounce(0);
+        check(std::ranges::any_of(reference,[](float x){return std::abs(x)>.0001;}),"Silent modulation reference");
+        for(auto bridge:{512u,2304u}){
+            const auto [total,actual]=bounce(bridge);
+            check(total==latency+2*bridge,"Unexpected insert bridge budget");
+            double error=0;
+            for(std::size_t i=0;i<reference.size();++i){
+                check(std::isfinite(actual[i]) && std::isfinite(reference[i]),"Non-finite modulation signal");
+                error=std::max(error,std::abs(double(actual[i])-reference[i]));
+            }
+            std::cout<<"Modulation bus="<<downstream<<" bridge="<<bridge<<" max error="<<error<<'\n';
+            check(error<1.e-6,"Upstream bridge changed a later insert's phase");
+        }
+        if(downstream==0){
+            // A cut through a held note must include both inserts' modulation
+            // history, even when neither edge is on a plugin block boundary.
+            doc.bpm=120;
+            const auto writeRange=[&](unsigned start){
+                const auto file=sample.parent_path()/(newId()+".wav");
+                exportWav(doc,host.parent_path(),file,48000,nullptr,0,WavEncoding::Float32,
+                          false,-100,.5,nullptr,host,start/24000.,31573/24000.);
+                auto result=SampleAsset::load(file).stereo;
+                std::filesystem::remove(file);
+                return result;
+            };
+            const auto full=writeRange(0),cut=writeRange(12345);
+            check(full.size()==31573*2 && cut.size()==(31573-12345)*2,"Wrong range length");
+            check(std::equal(cut.begin(),cut.end(),full.begin()+12345*2),
+                  "Range export lost insert state before the cut");
+        }
+        doc.mixer[downstream].effects.pop_back();
+    }
+#else
+    (void)host;(void)sample;
+#endif
+}
+// Compare a split PDC read/write with the regular in-place path, including
+// startup zeroes, a full-capacity delay, wraparound, and a retarget mid-block.
+static void splitSourceHistory(){
+    for(unsigned reserve:{0u,451u}){
+        LatencyDelay serial,split;
+        serial.prepare(256,reserve);
+        split.prepare(256,reserve);
+        check(!split.canReadAhead(0) && !split.canReadAhead(257),"Invalid independent read");
+        unsigned cursor=0;
+        for(unsigned pass=0;pass<4;++pass){
+            if(pass==1){
+                check(serial.setDelay(128,67) && split.setDelay(128,67),"Cannot retarget history");
+                check(!split.canReadAhead(1),"Independent read during crossfade");
+            }
+            if(pass==3){serial.reset();split.reset();}
+            for(unsigned n:{13u,58u,193u,127u,1u,128u,256u,79u}){
+                std::array<float,512> raw{},actual{};
+                for(unsigned i=0;i<2*n;++i)raw[i]=float(++cursor);
+                auto expected=raw;
+                serial.process(expected.data(),n);
+                if(split.canReadAhead(n)){
+                    split.readAhead(actual.data(),n);
+                    split.remember(raw.data(),n);
+                }else{
+                    actual=raw;
+                    split.process(actual.data(),n);
+                }
+                check(actual==expected && split.hasPreparedHistory()==serial.hasPreparedHistory(),
+                      "Split source history changed PCM or PDC availability");
+            }
+            check(split.canReadAhead(split.delayFrames()),"Independent read never resumed");
+        }
+    }
+}
+static void directSourceHandoff(){
+    static_assert(DirectSourceRender::overlapFrames(3,2,64,4096,4160)==256);
+    static_assert(!DirectSourceRender::overlapFrames(2,2,0,8192,8192));
+    static_assert(!DirectSourceRender::overlapFrames(3,1,0,8192,8192));
+    static_assert(!DirectSourceRender::overlapFrames(3,2,256,8192,8448));
+    static_assert(!DirectSourceRender::overlapFrames(3,2,0,4095,4095));
+    static_assert(!DirectSourceRender::overlapFrames(3,2,0,8192,479999));
+    struct Source final:IInstrument {
+        std::atomic<unsigned> calls{0};
+        bool fail=false;
+        bool noteOn(std::uint64_t,double,double) override{return false;}
+        void noteOff(std::uint64_t) override{}
+        void releaseAllNotes(std::uint64_t) override{}
+        void silence() override{}
+        std::size_t logicalVoices() const override{return 0;}
+        void render(float *out,int count) override{
+            const auto sequence=++calls;
+            if(fail)throw std::runtime_error("receiver failure");
+            for(int i=0;i<2*count;++i)out[i]=float(sequence*1024+i);
+        }
+    } source;
+    DirectSourceRender lane;
+    std::array<float,512> output{};
+    auto run=[&](int count,bool waitForWorker){
+        DirectSourceRender::Block block;
+        const auto before=source.calls.load();
+        block.begin(lane,source,count);
+        if(waitForWorker){
+            const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            while(source.calls.load()==before && std::chrono::steady_clock::now()<end)std::this_thread::yield();
+            check(source.calls.load()!=before,"Worker missed a posted direct source");
+        }
+        block.collect(output.data());
+        check(!block && source.calls==before+1,"Repeated or skipped direct receiver");
+        for(int i=0;i<2*count;++i)check(output[i]==float((before+1)*1024+i),"Stale source result");
+    };
+    run(256,true);
+    for(int n=0;n<512;++n)run(1+n%256,false);
+    source.fail=true;
+    bool caught=false;
+    try{run(111,true);}catch(const std::runtime_error &e){caught=std::string_view(e.what())=="receiver failure";}
+    check(caught,"Direct receiver failure not propagated");
+    {DirectSourceRender::Block canceled;canceled.begin(lane,source,256);}
+    source.fail=false;
+    run(145,true);
+}
+// Exercise the same microtonal CLAP receiver, channel automation and insert
+// graph with and without parallel rendering. Sub-64-frame blocks take the
+// serial path, with exactly the same compensation and plugin parameters.
+static void directSourceGraph(const std::filesystem::path &host,const std::array<std::filesystem::path,2> &plugins){
+    Document doc;
+    doc.bpm=120;
+    auto &channel=doc.channels.front();
+    channel.kind="clap";
+    channel.asset=pathToUtf8(plugins[0]);
+    channel.mixer=1;
+    doc.patterns[0].notes={{newId(),Beat{},Beat(2),Pitch{PitchBinding::AbsoluteHz,445.5},.85,channel.id}};
+    doc.clips[0].length=Beat(2);
+    doc.automation.push_back({newId(),channel.id,"gainDb",true,false,{{newId(),Beat{},-6},{newId(),Beat(1),-2}}});
+    doc.mixer[1].effects.push_back({newId(),pathToUtf8(plugins[0])});
+    doc.mixer[0].effects.push_back({newId(),pathToUtf8(plugins[0])});
+    // Keep ordinary VST3 protection active. The MIDI-CC test module is silent
+    // until a controller is sent, so only the tuned receiver reaches the mix.
+    auto &protectedChannel=doc.channels.emplace_back();
+    protectedChannel.id=newId();
+    protectedChannel.kind="vst3";
+    protectedChannel.asset=pathToUtf8(plugins[1]);
+    const auto render=[&](bool serialBlocks,bool offline=false,bool isolated=false,bool protect=true){
+        struct BlockProbe final : MixerBusObserver {
+            unsigned widest=0;
+            void capture(std::uint64_t,unsigned frames,std::span<const std::array<float,512>>) noexcept override {
+                widest=std::max(widest,frames);
+            }
+        } blocks;
+        auto engine=std::make_unique<AudioEngine>();
+        engine->prepare(doc,host.parent_path(),48000,offline,isolated?host:std::filesystem::path{},512,protect);
+        engine->attachMixerBusObserver(&blocks);
+        if(doc.loopRange)engine->setLoop(true);
+        const auto latency=engine->latencyFrames();
+        if(protect && !offline && !isolated)check(latency>=directVst3PlaybackProtectionFrames,"Missing protected graph delay");
+        const unsigned frames=latency+12000;
+        std::vector<float> pcm(2*frames);
+        constexpr std::array sizes{256u,129u,61u,208u,1u,64u};
+        probe::Allocations trace;
+        for(unsigned at=0,index=0;at<frames;++index){
+            const auto count=std::min(frames-at,serialBlocks?32u:sizes[index%sizes.size()]);
+            probe::enter(&trace);
+            engine->process(pcm.data()+2*at,count);
+            probe::leave();
+            check(!engine->takePluginProcessingError(),"Direct insert graph processing failed");
+            at+=count;
+        }
+        if(!isolated)check(!trace.allocations && !trace.deallocations,"Direct graph allocated in the callback");
+        if(!serialBlocks)check(blocks.widest>32,"Mixer control rate fragmented the entire insert graph");
+        engine->stopProcessing();
+        pcm.erase(pcm.begin(),pcm.begin()+2*latency);
+        return pcm;
+    };
+    const auto reference=render(true), parallel=render(false);
+    check(std::ranges::any_of(reference,[](float x){return std::abs(x)>.0001f;}),"Silent direct graph");
+    check(parallel==reference,"Source overlap changed signal, automation or latency");
+    double first=0,last=0;
+    unsigned crossings=0;
+    for(std::size_t i=2;i<parallel.size();i+=2){
+        const double a=parallel[i-2],b=parallel[i];
+        if(a<0 && b>=0){
+            last=double(i/2)-1-a/(b-a);
+            if(!crossings++)first=last;
+        }
+    }
+    check(crossings>100 && last>first,"Not enough cycles in the microtonal test");
+    const double hz=48000.*(crossings-1)/(last-first);
+    std::cout<<"Direct insert graph measured "<<std::to_string(hz)<<" Hz\n";
+    check(std::abs(hz-445.5)<.001,"Direct insert graph changed the tuning");
+    // Exercise two EQ stages, a linear ramp and a step at 1,500 frames
+    // (not a multiple of the control quantum). Also compare to the regular
+    // offline path with its independent delay compensation.
+    doc.mixer[1].eqEnabled=doc.mixer[0].eqEnabled=true;
+    doc.mixer[1].eq[1]={445.5,0,.707};
+    doc.mixer[0].eq[1]={780,0,.707};
+    doc.automation.push_back({newId(),"","eq:1:1:db",true,false,
+        {{newId(),Beat{},0},{newId(),Beat(1,7),6},{newId(),Beat(1,3),-1}}});
+    doc.automation.push_back({newId(),"","eq:0:1:db",true,true,
+        {{newId(),Beat{},0},{newId(),Beat(1,16),-3},{newId(),Beat(1,5),4}}});
+    const auto eq=render(false);
+    check(eq!=reference && eq==render(true),"Local EQ scheduling changed the automation curve");
+    check(eq==render(false,true),"Direct and offline EQ differed after latency alignment");
+    const auto isolated=render(false,true,true);
+    check(isolated==render(true,true,true),"Isolated export changed with the callback size");
+    check(eq==isolated,"Isolated export changed EQ, tuning or alignment");
+    doc.automation.resize(1);
+    check(reference==render(false,true,true),"Isolated export changed the dry instrument");
+    // More simultaneous delayed receivers than available lanes. Mix the
+    // worker and serial paths, including a reassignment at short blocks.
+    for(unsigned i=0;i<5;++i){
+        auto voice=doc.channels.front();
+        voice.id=newId();
+        voice.gain=.1+.02*i;
+        voice.pan=i%2?.4:-.3;
+        doc.channels.push_back(voice);
+        doc.patterns[0].notes.push_back({newId(),Beat(i+1,37),Beat(1),Pitch{PitchBinding::AbsoluteHz,231.75+19.2*i},.5,voice.id});
+    }
+    const auto multi=render(false);
+    check(multi!=reference && multi==render(true),"Parallel sources changed the serial mix");
+    check(multi==render(false,true),"Parallel sources differed from offline export");
+    check(multi==render(false,false,false,false),"Immediate sources changed the processed mix");
+    doc.mixer[0].effects.clear();
+    doc.mixer[1].effects.clear();
+    const auto dry=render(false,false,false,false);
+    check(dry==render(true,false,false,false) && dry==render(false,true),
+          "Direct sources without inserts changed summation order or latency");
+    // Several independent strips, a serial insert and the master. Workers
+    // used for immediate sources must be joined before another use.
+    for(std::size_t ch=2;ch<doc.channels.size();++ch)doc.channels[ch].mixer=int(ch);
+    for(unsigned bus=0;bus<=6;++bus)doc.mixer[bus].effects.push_back({newId(),pathToUtf8(plugins[0])});
+    doc.mixer[2].effects.push_back({newId(),pathToUtf8(plugins[0])});
+    const auto strips=render(false,false,false,false);
+    check(strips==render(true,false,false,false) && strips==render(false,true),
+          "Parallel mixer inserts changed gain, routing or latency");
+
+    // The two controls on strip 2 share a worker, but use different
+    // delayed inputs. Also automate a parallel strip and the master.
+    // The knots and the loop length deliberately miss the 32-frame grid.
+    const auto automate=[&](unsigned bus,unsigned slot,bool step){
+        doc.automation.push_back({newId(),doc.mixer[bus].effects[slot].id,"plugin:0",true,step,
+            {{newId(),Beat{},.83},{newId(),Beat(1,16),.28},{newId(),Beat(1,7),.92},{newId(),Beat(2,5),.56}}});
+    };
+    automate(2,0,false);
+    automate(2,1,true);
+    automate(3,0,true);
+    automate(0,0,false);
+    const auto modulated=render(false,false,false,false);
+    check(modulated!=strips && modulated==render(true,false,false,false),
+          "Local insert controls changed values or missed a knot");
+    check(modulated==render(false,true),"Offline insert automation changed the direct mix");
+    check(render(false)==render(true),"Protected insert automation changed across callback sizes");
+    check(render(false,true,true)==render(true,true,true),"Isolated insert automation changed across callback sizes");
+    doc.mixer[2].eqEnabled=true;
+    doc.automation.push_back({newId(),"","eq:2:1:db",true,false,
+        {{newId(),Beat{},-1},{newId(),Beat(1,11),3},{newId(),Beat(1,4),-2}}});
+    const auto combined=render(false,false,false,false);
+    check(combined!=modulated && combined==render(true,false,false,false),
+          "Combining EQ and insert automation shifted the control grid");
+    check(combined==render(false,true),"Combined EQ and inserts changed during export");
+    doc.mixer[2].effects[1].inputRoutes.push_back({1,1,false});
+    const auto sidechain=render(false,false,false,false);
+    check(sidechain!=combined && sidechain==render(true,false,false,false),
+          "Local insert controls shifted an auxiliary input");
+    doc.loopRange=true;
+    doc.loopStart=Beat(1,16);
+    doc.loopEnd=Beat(2,7);
+    check(render(false)==render(true),"Looped insert control grid lost its delayed clock");
+    doc.loopRange=false;
+    // A built-in lane must not force the entire plugin graph into short
+    // calls either. The compressor detector is on a different bus. Cover
+    // both sides of a fader, variable lookahead and a non-grid step.
+    const auto builtin=[&](std::string key,double a,double b,bool step=false){
+        doc.automation.push_back({newId(),"",std::move(key),true,step,
+            {{newId(),Beat{},a},{newId(),Beat(1,13),b},{newId(),Beat(1,4),a}}});
+    };
+    auto &strip=doc.mixer[2];
+    strip.compressorEnabled=strip.delayEnabled=strip.reverbEnabled=true;
+    strip.sidechain=1;
+    strip.delayMs=8;
+    strip.reverbDetune=0;
+    doc.mixer[0].limiterEnabled=true;
+    builtin("builtin-fx:2:compressor-threshold",-40,-28);
+    builtin("builtin-fx:2:delay-wet",3,28);
+    builtin("builtin-fx:2:wet",5,15,true);
+    builtin("builtin-fx:0:drive",0,-2);
+    builtin("builtin-fx:0:lookahead",5,9,true);
+    const auto hybrid=render(false,false,false,false);
+    check(hybrid!=sidechain && hybrid==render(true,false,false,false),
+          "Built-in and external insert controls lost their shared timing");
+    check(hybrid==render(false,true),"Offline built-in processing changed the mixed graph");
+    check(render(false,true,true)==render(true,true,true),"Isolated mixed graph changed with block size");
+    doc.loopRange=true;
+    check(render(false)==render(true),"Looped built-in controls lost their delayed clock");
+    doc.loopRange=false;
+    for(auto &bus:doc.mixer)bus.effects.clear();
+    std::erase_if(doc.automation,[](const auto &lane){return lane.parameter.starts_with("plugin:");});
+    check(render(false)==render(true),"Instrument-only plugin graph changed built-in automation");
+}
 static void pluginBypassGraphs(const std::filesystem::path &host,const std::array<std::filesystem::path,2> &plugins,const std::filesystem::path &root){
     std::filesystem::create_directories(root);const auto sample=root/"bypass-input.wav";
     SF_INFO info{};info.samplerate=48000;info.channels=2;info.format=SF_FORMAT_WAV|SF_FORMAT_FLOAT;
@@ -118,6 +450,8 @@ static void pluginBypassGraphs(const std::filesystem::path &host,const std::arra
     std::vector<float> waveform(32768*2);for(unsigned frame=0;frame<32768;++frame)for(unsigned side=0;side<2;++side)waveform[2*frame+side]=inputAt(frame,side)*.03f;
     const auto written=sf_writef_float(file,waveform.data(),32768);const auto closed=sf_close(file);check(written==32768 && !closed,"Bypass sample fixture incomplete");
     compressorDetectorGraph(sample);
+    modulatedBridgeGraphs(host,sample);
+    directSourceGraph(host,plugins);
     for(const auto &plugin:plugins)for(bool isolated:{false,true})for(unsigned bus:{0u,1u}){
         Document enabled;enabled.bpm=120;enabled.masterGain=1;auto &channel=enabled.channels[0];channel.kind="sampler";channel.asset=pathToUtf8(sample);channel.gain=1;channel.mixer=1;
         enabled.patterns[0].notes.clear();enabled.patterns[0].notes.push_back({newId(),Beat{},Beat(8),Pitch{PitchBinding::AbsoluteHz,440},1,channel.id});enabled.clips[0].length=Beat(8);
@@ -576,6 +910,8 @@ static void restartBypassKeepsWetPrefix(){
             26+combined*55/64.f,27+combined*54/64.f});
 }
 int main(int argc,char **argv){try{
+    splitSourceHistory();
+    directSourceHandoff();
     restartBypassKeepsWetPrefix();
     if(argc==5)pluginBypassGraphs(std::filesystem::absolute(pathFromUtf8(argv[1])),{std::filesystem::absolute(pathFromUtf8(argv[2])),std::filesystem::absolute(pathFromUtf8(argv[3]))},std::filesystem::absolute(pathFromUtf8(argv[4])));
     liveLimiterBypass();

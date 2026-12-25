@@ -221,12 +221,17 @@ struct Channel {
     static constexpr std::size_t maxKeyLabelBytes = 256;
     std::map<int, InstrumentKeyLabel> keyLabels;
     TunedKeyLabels tunedKeyLabels;
+    // Existing projects and manually chosen routes remain opt-out.
+    bool autoPluginPitch = false;
     static bool validKeyLabel(std::string_view label) noexcept;
     bool operator==(const Channel &) const = default;
 };
 enum class MidiControlKind : std::uint8_t {Controller,ProgramChange};
 inline bool isGmDrumKit(const Channel &channel) {
     return channel.kind=="sf2" && channel.bank==128;
+}
+inline bool isPercussion(const Channel &channel) {
+    return channel.kind=="drumpad" || isGmDrumKit(channel);
 }
 struct MidiControlCommand {
     unsigned controller=0,value=0;MidiControlKind kind=MidiControlKind::Controller;

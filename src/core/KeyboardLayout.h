@@ -24,9 +24,11 @@ struct KeyboardLayer {
 // Coordinates on ... Bb F C G D A E B F# ... with C at zero.
 struct FifthRange {
     static constexpr int maxSteps=1000000; // numeric input guard, independent of EDO
-    int origin=0,down=1,up=5;
+    int origin=0,down=1,up=10;
+    int length() const {return down+1+up;}
     int first() const {return origin-down;}
     int last() const {return origin+up;}
+    FifthRange oriented(bool flats) const;
     bool valid() const {
         return origin>=-maxSteps && origin<=maxSteps && down>=0 && down<=maxSteps && up>=0 && up<=maxSteps;
     }
@@ -38,6 +40,9 @@ struct KeyboardLayout {
     std::array<KeyboardLayer,3> layers{{{1,.9f,{}},{.8f,.5f,{}},{.62f,.1f,{}}}};
     std::vector<KeyboardKey> keys=std::vector<KeyboardKey>(12);
     std::optional<FifthRange> arrowBases;
+    // A marker or saved layout can retain its own leading spelling. Old
+    // layouts inherit the application preference until explicitly edited.
+    std::optional<bool> preferFlats;
     bool operator==(const KeyboardLayout &) const = default;
 };
 enum class MarkerKeyboardMode { Automatic, Off, Custom, WhiteDegrees };

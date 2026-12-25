@@ -12,6 +12,7 @@ extern "C" {
 
 void cw_mp4_trim_audio(MP4E_mux_t *, int track, unsigned skip, unsigned duration);
 void cw_mp4_discard(MP4E_mux_t *);
+void cw_aac_input_shift(void *handle, int shift);
 }
 
 #include <algorithm>
@@ -155,6 +156,34 @@ void convertToYuv(std::span<const std::uint32_t> pixels, int width, int height,
         const auto &b = *static_cast<const Band *>(data);
         convertRows(b.pixels, b.width, b.first, b.end, *b.frame);
     }, jobs.data(), count);
+}
+
+// The fixed-point encoder would round very quiet mixes to zero. Look at
+// just the selected audio, stopping early for ordinary levels. Never
+// normalize playback or change the scale between AAC analysis windows.
+int quietInputShift(SNDFILE *wave, std::uint64_t start, std::uint64_t frames, const std::atomic<bool> &cancel) {
+    if (!frames) return 0;
+    constexpr float threshold = 1.f / 128;
+    std::array<float, 4096 * audioChannels> buffer;
+    float peak = 0;
+    while (frames && peak < threshold) {
+        if (cancel.load()) throw std::runtime_error("Export cancelled");
+        const auto count = static_cast<sf_count_t>(std::min<std::uint64_t>(frames, buffer.size() / audioChannels));
+        if (sf_readf_float(wave, buffer.data(), count) != count)
+            throw std::runtime_error(audioError);
+        for (sf_count_t i = 0; i < count * audioChannels; ++i)
+            peak = std::max(peak, std::abs(buffer[i]));
+        frames -= count;
+    }
+    if (sf_seek(wave, sf_count_t(start), SEEK_SET) != sf_count_t(start))
+        throw std::runtime_error(audioError);
+    if (peak == 0 || peak >= threshold) return 0;
+    int shift = 0;
+    while (shift < 8 && peak <= .25f) {
+        peak *= 2;
+        ++shift;
+    }
+    return shift;
 }
 
 struct AacEncoder {
@@ -311,6 +340,9 @@ void writeScoreMp4(const std::filesystem::path &output, const std::filesystem::p
         throw std::runtime_error(audioError);
     // A fractional final video frame must never leak audio past the out point.
     const auto audioEnd=std::min({audioFrames,frameAt(range.end)-firstFrame,silenceFrames+available-std::min(skip,available)});
+    const auto shift = quietInputShift(wav.get(), skip, audioEnd - std::min(audioEnd, silenceFrames), cancel);
+    cw_aac_input_shift(aac.handle, shift);
+    const double inputScale = 1u << shift;
     const double outro = settings.outroFadeLength(contentSeconds);
     std::uint64_t audioCursor = 0;
     const auto writeAudioThrough = [&](std::uint64_t target) {
@@ -331,8 +363,8 @@ void writeScoreMp4(const std::filesystem::path &output, const std::filesystem::p
                         gain *= std::clamp((contentSeconds - seconds) / outro, 0., 1.);
                     const auto dst = (first - audioCursor + i) * audioChannels;
                     for (int ch = 0; ch < audioChannels; ++ch)
-                        pcm[dst + ch] = std::int16_t(std::lround(std::clamp(samples[i * audioChannels + ch] * gain,
-                                                                          -1., 1.) * 32767.));
+                        pcm[dst + ch] = std::int16_t(std::lround(std::clamp(
+                            samples[i * audioChannels + ch] * gain * inputScale, -1., 1.) * 32767.));
                 }
             }
             aac.write(mux.get(), audioTrackId, pcm);

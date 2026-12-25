@@ -9,6 +9,7 @@
 #include "plugins/MainThreadTasks.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "engine/AudioEngine.h"
+#include "engine/DirectSourceRender.h"
 #include "engine/PatternSourceSlot.h"
 #include <ranges>
 #include "mixer/LatencyLayout.h"
@@ -43,6 +44,7 @@
 #include "instruments/sampler/SamplerTempo.h"
 #include "instruments/sf2/Sf2Instrument.h"
 #include "plugins/PluginHost.h"
+#include "plugins/HostPitch.h"
 #include "plugins/PluginStopPolicy.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/MidiParameterState.h"
@@ -123,6 +125,10 @@ static std::uint64_t finiteTail(const IInstrument *source){
     return frames && *frames!=UINT32_MAX?*frames:0;
 }
 struct AudioEngine::PreparedEffectBypasses {
+    // Time spent upstream in host buffers, not in the musical signal.
+    std::array<std::array<std::uint32_t,8>,33> bridgeLead{};
+    std::vector<std::uint32_t> leadBoundaries;
+    std::uint64_t postrollStart=0;
     // Control owner only. Serial slots on parallel strips feed the master.
     std::array<std::array<std::uint64_t,8>,33> tails{};
     std::uint64_t totalTail=0;
@@ -521,6 +527,11 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
         return id;
     };
     auto programChannels=pluginProgramChannels(d,cancel);programChannels.insert(independent.begin(),independent.end());
+    // Fixed-pitch allocation is specific to native VST3 pitch wheel leases.
+    // Avoid inspecting a large plugin state for every note in the score.
+    std::array<bool,32> nativeVst3{};
+    for(std::size_t i=0;i<d.channels.size();++i)
+        nativeVst3[i]=d.channels[i].kind=="vst3" && !hasHostPitch(d.channels[i].pluginState);
     const auto pitchBudget=playbackPitchBudget(sr);
     std::uint64_t pitchHistoryWork=0;
     std::size_t pitchCount=0;
@@ -579,7 +590,7 @@ static RenderPlan compilePlaybackImpl(const Document &d,double sr,const Playback
                     onset.midi={(d.channels[channel].kind=="vst3" || controlled.contains({d.channels[channel].id,n.midiChannel}) ||
                         programChannels.contains(d.channels[channel].id))?midiClipContext(clip.id,occurrence.repeatIndex):UINT64_MAX,n.midiChannel};
                     onset.mpeMember=n.mpeMember;
-                    onset.fixedPitch=d.channels[channel].kind=="vst3" && !n.midiChannel &&
+                    onset.fixedPitch=nativeVst3[channel] && !n.midiChannel &&
                         !n.mpeMember && !occurrence.elapsed && history.points.size()==1;
                     onset.midiReleased=occurrence.midiReleased;onset.midiSostenuto=occurrence.midiSostenuto;
                     onset.midiProgram=programTimeline.at(d.channels[channel].id,n);
@@ -1322,14 +1333,20 @@ static bool compatibleGraph(const Document &before,const Document &after,bool so
         }
     }
     // Atomic mix controls can change while a worker holds the last published note snapshot.
-    const bool nativeLanes=sources && native && !loopBoundary && before.automation!=after.automation &&
-        std::ranges::all_of(after.channels,[](const Channel &c){
-            return c.kind=="sf2" || (c.kind=="sampler" && !c.sampler.tempoSync);
-        });
+    const bool changingLanes=sources && native && !loopBoundary && before.automation!=after.automation;
+    const auto nativeLane=[](const Channel &c){
+        return c.kind=="sf2" || (c.kind=="sampler" && !c.sampler.tempoSync);
+    };
+    const bool nativeLanes=changingLanes && std::ranges::all_of(after.channels,nativeLane);
+    // A4 changes only the per-note targets. The host pitch pool can retune
+    // held keys, but does not implement native pedal history replacement.
+    const bool pitchLanes=nativeLanes || (changingLanes && std::ranges::all_of(after.channels,[&](const Channel &c){
+        return nativeLane(c) || (isPluginKind(c.kind) && hasHostPitch(c.pluginState));
+    }));
     if(before.channels.size()!=after.channels.size() || before.mixer.size()!=after.mixer.size() ||
        before.bpm!=after.bpm || before.tempo!=after.tempo || before.tempoAutomationEnabled!=after.tempoAutomationEnabled || before.tempoOutsideArrangement!=after.tempoOutsideArrangement || !samePlaybackMeters(before,after) ||
        (loopBoundary ? before.automation!=after.automation && !loopAutomationChangeMask(before,after)
-                     : !reusableAutomation(before,after,nativeLanes,nativeLanes,sources && native)) ||
+                     : !reusableAutomation(before,after,pitchLanes,nativeLanes,sources && native)) ||
        before.loopRange!=after.loopRange || before.loopStart!=after.loopStart || before.loopEnd!=after.loopEnd)return false;
     for(std::size_t i=0;i<before.channels.size();++i){const auto &a=before.channels[i],&b=after.channels[i];
         if(a.id!=b.id)return false;
@@ -3612,12 +3629,15 @@ bool AudioEngine::canExchangeStoppedSource(const AudioEngine &other, std::size_t
               interchangeableReceivers(*instruments_[channel],*other.instruments_[channel],true));
 }
 IInstrument *AudioEngine::retainedInsertSource(const Document &d,const std::string &id,
-        const std::filesystem::path &root,const std::filesystem::path &worker) const {
+        const std::filesystem::path &root,const std::filesystem::path &worker,bool allowMoved) const {
     if(offline_ || !sourceOverride_.empty() || worker!=sourceWorkerExecutable_ ||
        playbackUpdatePending() || pendingPluginRestarts_ || sourceRoot_!=std::filesystem::absolute(root))return nullptr;
-    for(std::size_t i=0;i<d.channels.size();++i){
-        const auto &channel=d.channels[i];
+    for(std::size_t index=0;index<d.channels.size();++index){
+        const auto &channel=d.channels[index];
         if(channel.id!=id)continue;
+        // Deleting an earlier row changes the index but not the receiver.
+        // Check the *old* slot for automation, program and restart ownership.
+        const auto i=allowMoved?std::size_t(std::ranges::find(preparedChannels_,id,&Channel::id)-preparedChannels_.begin()):index;
         // An unchanged SoundFont is also independent of the score timeline.
         // Samplers can hold a document-specific streaming plan and stay excluded.
         if((!isPluginKind(channel.kind) && channel.kind!="sf2") || !movableStoppedSource(i) ||
@@ -3625,12 +3645,21 @@ IInstrument *AudioEngine::retainedInsertSource(const Document &d,const std::stri
            instruments_[i]->processingSuspendedForRestart())return nullptr;
         return instruments_[i].get();
     }
-    for(std::size_t b=0;b<d.mixer.size() && b<preparedEffects_.size();++b){
-        const auto &chain=d.mixer[b].effects;
-        for(std::size_t s=0;s<chain.size() && s<preparedEffects_[b].size();++s){
-            if(chain[s].id!=id)continue;
+    for(std::size_t bus=0;bus<d.mixer.size();++bus){
+        const auto &chain=d.mixer[bus].effects;
+        for(std::size_t slot=0;slot<chain.size();++slot){
+            if(chain[slot].id!=id)continue;
+            std::size_t b=bus,s=slot;
+            if(allowMoved){
+                for(b=0;b<preparedEffects_.size();++b){
+                    const auto &old=preparedEffects_[b];
+                    const auto it=std::ranges::find(old,id,&PluginSlot::id);
+                    if(it!=old.end()){s=std::size_t(it-old.begin());break;}
+                }
+            }
+            if(b>=preparedEffects_.size() || s>=preparedEffects_[b].size())return nullptr;
             auto *fx=s<effects_[b].size()?effects_[b][s].get():nullptr;
-            if(!fx || !chain[s].enabled || chain[s]!=preparedEffects_[b][s] ||
+            if(!fx || !chain[slot].enabled || chain[slot]!=preparedEffects_[b][s] ||
                audioEffects_[b][s]!=fx || fx->processingSuspendedForRestart() ||
                std::ranges::any_of(plan_.pluginAutomation,[&](const auto &lane){
                    return lane.isEffect() && lane.bus==b && lane.slot==s;
@@ -3703,6 +3732,58 @@ static void preparePitchReserve(const RenderPlan &plan,const std::vector<std::un
         if(receiver && needsPedalPitchReserve(plan,i,receiver->pitchAdjustment()))
             instruments[i]->preparePedalPitchReserve();
     }
+}
+// Offline must never borrow the realtime victim policy. Estimate the maximum
+// number of independent SDK receivers from pedal-aware gate ends, including
+// processor lookahead and the draining release. Unknown tails may outlast the
+// reserve. The receiver will then report an error instead of dropping a note.
+static void prepareOfflinePitchPools(const RenderPlan &plan,const Document &document,
+                                   const std::vector<std::unique_ptr<IInstrument>> &instruments,double rate){
+    struct Pool {
+        std::vector<std::uint64_t> ends;
+        std::uint64_t guard=0;
+        unsigned peak=0;
+    };
+    std::vector<Pool> pools;
+    for(std::size_t i=0;i<instruments.size();++i)if(activeHostPitch(*instruments[i])){
+        if(pools.empty())pools.resize(instruments.size());
+        const auto &source=*instruments[i];
+        const auto tail=source.tailFrames();
+        const auto release=tail && *tail!=UINT32_MAX ? std::min<std::uint64_t>(*tail,std::uint64_t(rate*8)):
+            std::uint64_t(rate)+source.latencyFrames();
+        pools[i].guard=std::max<std::uint64_t>(release,source.latencyFrames())+
+                       std::uint64_t(rate*.025)+256;
+    }
+    if(pools.empty())return;
+    const auto onset=[&](const PlaybackEvent &e){return e.on && !e.pitch && !e.expression && pools[e.channel].guard;};
+    std::vector<std::uint64_t> ids;
+    for(const auto &e:plan.events)if(onset(e))ids.push_back(e.id);
+    const auto gates=compileMidiGateTimelines(plan,ids);
+    for(const auto &e:plan.events)if(onset(e)){
+        auto &pool=pools[e.channel];
+        std::erase_if(pool.ends,[&](auto end){return end<=e.frame;});
+        std::uint64_t end=UINT64_MAX;
+        if(auto it=gates.find(e.id);it!=gates.end()){
+            for(const auto &point:it->second)if(point.frame>=e.frame && !point.state.active){
+                end=point.frame+std::min(UINT64_MAX-point.frame,pool.guard);
+                break;
+            }
+        }
+        pool.ends.push_back(end);
+        pool.peak=std::max(pool.peak,unsigned(pool.ends.size()));
+        if(pool.peak>HostPitchConfig::maxOfflineVoices)
+            throw std::runtime_error("Offline host pitch voice limit exceeded on "+document.channels[e.channel].name+
+                                     " at frame "+std::to_string(e.frame));
+    }
+    for(std::size_t i=0;i<instruments.size();++i)if(pools[i].peak)
+        try{prepareHostPitchOffline(*instruments[i],pools[i].peak);}
+        catch(const std::exception &e){
+            throw std::runtime_error("Offline host pitch on "+document.channels[i].name+": "+e.what());
+        }
+}
+static bool failedHostPitchStart(const IInstrument &instrument){
+    auto *receiver=dynamic_cast<const PluginPitchReceiver *>(&instrument);
+    return receiver && receiver->hostPitchConfig().has_value();
 }
 bool AudioEngine::updateSoundFontTone(std::size_t i,const Channel &before,const Channel &after){
     if(before.kind!="sf2" || !movableStoppedSource(i) || !sourceMatches(i,before))return false;
@@ -3855,24 +3936,40 @@ bool AudioEngine::refreshStoppedPlayback(const Document &before,const Document &
     prepareSf2Opening();
     return true;
 }
+namespace {
+// Only the stopped UI-owned graph requests deferred destruction. Isolated
+// receivers send Quit immediately, so their SDK teardown can run in parallel.
+void retireLocalPlugins(RetiringPlugins &owners,RetiringPlugins &retiring,const std::vector<Channel> *channels=nullptr){
+    for(std::size_t i=0;i<owners.size();++i){
+        auto &source=owners[i];
+        if(!source || (channels && (i>=channels->size() || !isPluginKind((*channels)[i].kind))))continue;
+        if(!isPatternSourceSlot(source.get()) && !isolatedSchedulingFlags(*source))
+            retiring.push_back(std::move(source));
+    }
+}
+}
 void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
                           double sampleRate,bool offline,const std::filesystem::path &workerExecutable,
                           std::uint32_t bridgeFrames,bool protectDirectVst3Playback,
                           std::uint32_t directVst3ProtectionFrames,bool deferDirectVst3RestartOpening,
                           std::unique_ptr<IInstrument> preloadedSf2, InitialGraphPlugin initialPlugin,
-                          std::span<InitialGraphPlugin> projectSources) {
+                          std::span<InitialGraphPlugin> projectSources,RetiringPlugins *retiring) {
     if (preloadedSf2 && (d.channels.size() != 1 || d.channels.front().kind != "sf2"))
         throw std::invalid_argument("Preloaded SoundFont requires one SF2 channel");
     // Only a stopped, matching graph may lend receivers. Keep the old graph
     // intact until all replacements and automation bindings have validated.
-    std::unordered_set<IInstrument *> retained;
+    std::unordered_map<std::string_view,std::unique_ptr<IInstrument> *> retained;
     if(!offline && !projectSources.empty() && playbackTimingMatches(sampleRate,bridgeFrames)){
         for(auto &entry:projectSources)if(!entry.source && !entry.id.empty()){
-            auto *receiver=retainedInsertSource(d,entry.id,asset,workerExecutable);
+            auto *receiver=retainedInsertSource(d,entry.id,asset,workerExecutable,true);
             if(!receiver)continue;
-            retained.insert(receiver);
-            for(std::size_t i=0;i<d.channels.size();++i)
-                if(d.channels[i].id==entry.id)entry.inputOrigin=liveProgramOrigins_[i];
+            for(std::size_t i=0;i<instruments_.size();++i)if(instruments_[i].get()==receiver){
+                retained.emplace(entry.id,&instruments_[i]);
+                entry.inputOrigin=liveProgramOrigins_[i];
+                break;
+            }
+            if(!retained.contains(entry.id))for(auto &chain:effects_)for(auto &fx:chain)
+                if(fx.get()==receiver)retained.emplace(entry.id,&fx);
         }
     }
     directVst3ShadowGraphEligible_=directVst3ShadowPristine_=false;
@@ -3951,8 +4048,8 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
         ~InsertRollback(){for(auto [from,to]:moves)*from=std::move(*to);}
     } rollback, effectRollback;
     for (auto &channel : d.channels) {
-        if(instruments.size()<instruments_.size() && retained.contains(instruments_[instruments.size()].get())){
-            rollback.retain(instruments_[instruments.size()],instruments);
+        if(auto it=retained.find(channel.id);it!=retained.end() && *it->second){
+            rollback.retain(*it->second,instruments);
             continue;
         }
         auto path = overrideFile ? asset : cw::pathFromUtf8(channel.asset);
@@ -3965,7 +4062,10 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     }
 
     preparePitchReserve(plan,instruments);
-    if(offline)for(auto &source:instruments)source->setOfflineRender(true);
+    if(offline){
+        for(auto &source:instruments)source->setOfflineRender(true);
+        prepareOfflinePitchPools(plan,d,instruments,sampleRate);
+    }
     std::shared_ptr<EngineProgramSources> programs;
     const bool directVst3=!offline && workerExecutable.empty() &&
         std::ranges::any_of(d.channels,[](const auto &channel){return channel.kind=="vst3";});
@@ -3988,8 +4088,8 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     for (std::size_t bus = 0; bus < d.mixer.size(); ++bus) {
         effects[bus].reserve(d.mixer[bus].effects.size());
         for (auto &fx : d.mixer[bus].effects) {
-            if(effects[bus].size()<effects_[bus].size() && retained.contains(effects_[bus][effects[bus].size()].get())){
-                effectRollback.retain(effects_[bus][effects[bus].size()],effects[bus]);
+            if(auto it=retained.find(fx.id);it!=retained.end() && *it->second){
+                effectRollback.retain(*it->second,effects[bus]);
                 continue;
             }
             auto path = cw::pathFromUtf8(fx.asset);
@@ -4011,6 +4111,12 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
         for(const auto &e:plan.events){if(e.frame>std::uint64_t(sampleRate*.05))break;if(e.on && !e.pitch && !e.expression)instruments[e.channel]->prefetchNoteWithHistory(e.hz,e.historyAt(e.frame,sampleRate),true);}
         for(const auto &e:plan.loopHeld)instruments[e.channel]->prefetchNoteWithHistory(e.hz,e.historyAt(plan.loopStart,sampleRate),true);
     }
+    if(retiring){
+        std::size_t count=instruments_.size();
+        for(const auto &chain:effects_)count+=chain.size();
+        retiring->reserve(retiring->size()+count);
+        for(auto &chain:effects_)retireLocalPlugins(chain,*retiring);
+    }
     effectRollback.moves.clear();
     effects_ = std::move(effects);
     for(std::size_t bus=0;bus<effects_.size();++bus)
@@ -4019,7 +4125,6 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     preparedEffects_.clear();
     for (auto &m : d.mixer)
         preparedEffects_.push_back(m.effects);
-    preparedChannels_ = d.channels;
     auto reads = std::make_unique<std::atomic<bool>[]>(plan.pluginAutomation.size());
     for(std::size_t i=0;i<plan.pluginAutomation.size();++i)reads[i].store(true,std::memory_order_relaxed);
     for(auto &guard:nativeTouchReads_)guard.store(false,std::memory_order_relaxed);
@@ -4029,7 +4134,9 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     clickTrack_.prepare(d, sampleRate);
     for(auto &input:tempoAudition_){if(input)input->cancel(renderedFrames_);input.reset();}
     rollback.moves.clear();
+    if(retiring)retireLocalPlugins(instruments_,*retiring,&preparedChannels_);
     instruments_ = std::move(instruments);
+    preparedChannels_ = d.channels;
     for(auto &ports:additionalOutputPorts_)ports.clear();
     for(auto &ports:audioAdditionalOutputPorts_)ports.clear();
     if(!offline)for(std::size_t i=0;i<instruments_.size();++i)
@@ -4061,6 +4168,26 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
     }
     // Ordinary VST3 tracks need mixer delay even alongside a short prepared loop.
     auto latencyLayout=planLatency(sourceLatencies,latencyBuses,hasOrdinaryVst3?protection:0u);
+    // Real-time isolation already has a nonblocking bridge. Offline
+    // clients wait for each reply, so independent requests can overlap.
+    // Keep one owner per receiver and never add export latency.
+    const auto directLimit=offline || workerExecutable.empty()?
+        std::min(maxDirectWorkers,std::thread::hardware_concurrency()/2):0u;
+    unsigned insertStrips=0;
+    std::uint32_t directSources=0;
+    if(directLimit){
+        for(std::size_t i=0;i<d.channels.size();++i)
+            if(isPluginKind(d.channels[i].kind) && !independent[i] && (offline || !remoteBridgeLatency(*instruments_[i])))
+                directSources|=std::uint32_t{1}<<i;
+        for(std::size_t bus=1;bus<effects_.size();++bus)
+            if(auto *first=audioEffects_[bus][0];first && (offline || !remoteBridgeLatency(*first)))++insertStrips;
+        const auto lead=DirectSourceRender::overlapFrames(std::popcount(directSources),insertStrips,
+            latencyLayout.sourceBudget,latencyLayout.insertBudget,latencyLayout.total);
+        // Account for the exact lead in the existing PDC, automation and
+        // effect start boundaries. Do not advance a free-running LFO through
+        // extra silence or change any processor's reported latency.
+        if(lead && !offline)latencyLayout=planLatency(sourceLatencies,latencyBuses,latencyLayout.sourceBudget+lead);
+    }
     // Fold the post-chain compensation into the last active Insert. No
     // downstream Insert or sidechain tap sees a timing change, and both the
     // dry path and the output of this bus retain a fixed total delay.
@@ -4100,10 +4227,55 @@ void AudioEngine::prepare(const Document &d, const std::filesystem::path &asset,
         bypassBytes+=bytes;hasEffects=true;
     }
     auto bypasses=hasEffects?std::make_unique<PreparedEffectBypasses>():nullptr;
+    if(bypasses){
+        // An isolated insert receives real input later than an in-process
+        // insert. Running its LFO through that extra silence changes the
+        // sound even after PDC trims the final output. Compare the two path
+        // budgets (including parallel strips) and retain all native latency.
+        auto nativeSources=sourceLatencies;
+        auto nativeBuses=latencyBuses;
+        // A scheduled program receiver uses the same bridge as its
+        // editable source. Subtract it once from that receiver's budget.
+        for(std::size_t i=0;i<nativeSources.size();++i)
+            if(instruments_[i])
+                nativeSources[i]-=std::min(nativeSources[i],remoteBridgeLatency(*instruments_[i]));
+        for(std::size_t bus=0;bus<nativeBuses.size();++bus)
+            for(std::size_t slot=0;slot<effects_[bus].size();++slot)
+                if(auto &fx=effects_[bus][slot])nativeBuses[bus].effects[slot]-=remoteBridgeLatency(*fx);
+        const auto native=planLatency(nativeSources,nativeBuses);
+        auto &boundaries=bypasses->leadBoundaries;
+        for(std::size_t bus=0;bus<nativeBuses.size();++bus)
+            for(std::size_t slot=0;slot<effects_[bus].size();++slot)if(effects_[bus][slot]){
+                const auto lead=latencyLayout.effectInputs[bus][slot]-native.effectInputs[bus][slot];
+                bypasses->bridgeLead[bus][slot]=lead;
+                if(lead)boundaries.push_back(lead);
+            }
+        std::sort(boundaries.begin(),boundaries.end());
+        boundaries.erase(std::unique(boundaries.begin(),boundaries.end()),boundaries.end());
+    }
     for(std::size_t bus=0;bus<effectEnabled_.size();++bus)for(unsigned slot=0;slot<8;++slot){
         const bool prepared=slot<effects_[bus].size() && effects_[bus][slot];
         effectEnabled_[bus][slot].store(prepared,std::memory_order_relaxed);
         if(prepared)bypasses->slots[bus][slot].prepare(latencyBuses[bus].effects[slot],insertBudgets[bus][slot],insertCapacities[bus][slot]);
+    }
+    // One uncompensated source stays on the audio owner. Other sources
+    // can overlap it, or the insert chain if their PDC taps permit it.
+    directWorkerCount_=0;
+    for(auto &worker:directWorkers_)worker.reset();
+    if(directLimit){
+        unsigned buffered=0,immediate=0;
+        for(auto mask=directSources;mask;mask&=mask-1){
+            if(latencyLayout.sourceDelays[std::countr_zero(mask)]>=64)++buffered;
+            else ++immediate;
+        }
+        // Immediate renders and insert renders use the same workers in
+        // different stages. A buffered render may span both stages.
+        const auto wanted=buffered+std::max({1u,immediate,insertStrips})-1;
+        while(directWorkerCount_<std::min(directLimit,wanted)){
+            try{directWorkers_[directWorkerCount_]=std::make_unique<DirectSourceRender>(!offline);}
+            catch(const std::system_error &){break;} // Keep the remaining sources on the audio owner.
+            ++directWorkerCount_;
+        }
     }
     effectBypasses_=std::move(bypasses);
     const auto sourceLatency=latencyLayout.sourceBudget,total=latencyLayout.total;
@@ -4307,8 +4479,18 @@ bool AudioEngine::setEffectParameterAutomationRead(std::size_t bus,std::size_t s
     return true;
 }
 void AudioEngine::clearEffectControlEdit() noexcept {
+    queuedEffectEdits_.clear();
     effectControlToken_.store(0,std::memory_order_release);
     effectControlEdit_={};
+}
+void AudioEngine::advanceEffectControlEdit() noexcept {
+    if(queuedEffectEdits_.empty()){
+        clearEffectControlEdit();
+        return;
+    }
+    effectControlEdit_=queuedEffectEdits_.front();
+    queuedEffectEdits_.erase(queuedEffectEdits_.begin());
+    effectControlToken_.store(effectControlEdit_.token,std::memory_order_release);
 }
 bool AudioEngine::editLiveEffectParameter(std::size_t bus,std::size_t slot,const PluginParameter &parameter,double value) {
     auto *plugin=effect(bus,slot);
@@ -4331,18 +4513,34 @@ bool AudioEngine::queueEffectEditorParameter(std::size_t bus,std::size_t slot,st
 }
 bool AudioEngine::stageEffectControlEdit(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value){
     auto &edit=effectControlEdit_;
-    if(edit.token){
-        if(edit.bus!=bus || edit.slot!=slot || edit.parameter!=parameter)return false;
+    const auto matches=[&](const EffectControlEdit &e){return e.bus==bus && e.slot==slot && e.parameter==parameter;};
+    if(edit.token && matches(edit)){
         edit.value=value;
         edit.pending=true;
         return true;
     }
+    for(auto &next:queuedEffectEdits_)if(matches(next)){
+        next.value=value;
+        return true;
+    }
+    if(queuedEffectEdits_.size()>=128)return false;
     const auto token=(++effectControlSerial_<<9) | (bus*8+slot+1);
+    if(edit.token){
+        queuedEffectEdits_.push_back({bus,slot,parameter,value,token,0,true});
+        return true;
+    }
     edit={bus,slot,parameter,value,token,0,true};
     effectControlToken_.store(token,std::memory_order_release);
     return true;
 }
 bool AudioEngine::settleEffectControlEdit(bool deviceStopped) {
+    bool ok=true;
+    do {
+        if(!settleOneEffectControlEdit(deviceStopped))ok=false;
+    } while(deviceStopped && effectControlEdit_.token);
+    return ok;
+}
+bool AudioEngine::settleOneEffectControlEdit(bool deviceStopped) {
     auto &edit=effectControlEdit_;
     if(!edit.token)return true;
     // Stop can land after the audio owner has installed a replacement and
@@ -4361,9 +4559,9 @@ bool AudioEngine::settleEffectControlEdit(bool deviceStopped) {
                 edit.projectEditOwner=edit.projectEditSerial?plugin:nullptr;
             }
         }
-        catch(...){clearEffectControlEdit();return false;}
+        catch(...){advanceEffectControlEdit();return false;}
         if(!accepted){
-            clearEffectControlEdit();
+            advanceEffectControlEdit();
             return false;
         }
         rememberEffectManualParameter(edit.bus,edit.slot,edit.parameter,edit.value);
@@ -4373,7 +4571,7 @@ bool AudioEngine::settleEffectControlEdit(bool deviceStopped) {
         const auto bridge=sourceWorkerExecutable_.empty()?0u:sourceBridgeFrames_;
         edit.settleFrame=capturePosition()+std::max<std::uint64_t>(2048,std::uint64_t(bridge)+512);
     }
-    if(deviceStopped || capturePosition()>=edit.settleFrame)clearEffectControlEdit();
+    if(deviceStopped || capturePosition()>=edit.settleFrame)advanceEffectControlEdit();
     return true;
 }
 void AudioEngine::rememberEffectManualParameter(std::size_t bus,std::size_t slot,std::uint32_t parameter,double value) noexcept {
@@ -6003,7 +6201,7 @@ void AudioEngine::reclaimEffectReplacement(bool stopped){
         // The adopted effect now owns the warm-up and wet fade. A newer
         // slider value still needs the dry guard before it can reach DSP.
         if(update->confirmedControlEdit && effectControlEdit_.token==update->confirmedControlEdit &&
-           !effectControlEdit_.pending)clearEffectControlEdit();
+           !effectControlEdit_.pending)advanceEffectControlEdit();
         effectReplacement_.reset();
         if(!stopped && !restartStandby_ && !offline_ && !sourceWorkerExecutable_.empty())
             replenishRestartStandby();
@@ -6272,15 +6470,37 @@ void AudioEngine::captureUnchangedStates(Document &document,const Document &base
     // Capture every required state before changing the document; failure leaves all targets intact.
     for(auto &state:states)*state.target=std::move(state.value);
 }
+void AudioEngine::beginStoppedGraphCapture(const Document &d,StoppedGraphCapture &staged){
+    if(observePluginRestartRequests())
+        throw std::runtime_error("Plugin ports or latency are being rebuilt. Retry saving after the restart.");
+    for(std::size_t i=0;i<preparedChannels_.size();++i){
+        const auto &original=preparedChannels_[i];
+        if(!isPluginKind(original.kind) || isPatternSourceSlot(instruments_[i].get()))continue;
+        const auto current=std::ranges::find(d.channels,original.id,&Channel::id);
+        if(current==d.channels.end() || !sameInstrumentSource(*current,original))continue;
+        if(!stopReleasedNativeRestartSource(i))throw std::runtime_error("VST3 could not stop for state capture");
+        staged.add(*instruments_[i]);
+    }
+    for(std::size_t bus=0;bus<std::min(d.mixer.size(),preparedEffects_.size());++bus){
+        const auto &chain=d.mixer[bus].effects;
+        for(std::size_t slot=0;slot<preparedEffects_[bus].size();++slot){
+            if(!effects_[bus][slot])continue;
+            const auto &original=preparedEffects_[bus][slot];
+            const auto current=std::ranges::find(chain,original.id,&PluginSlot::id);
+            if(current!=chain.end() && current->asset==original.asset && current->index==original.index)
+                staged.add(*effects_[bus][slot]);
+        }
+    }
+}
 void AudioEngine::captureStates(Document &d,bool preserveRestartRoutes,const PluginRestartRequests *requests,
-                                bool requireStableGraph,std::uint32_t *changedLayouts) {
-    captureStatesImpl(d,preserveRestartRoutes,requests,requireStableGraph,changedLayouts,true);
+                                bool requireStableGraph,std::uint32_t *changedLayouts,StoppedGraphCapture *staged) {
+    captureStatesImpl(d,preserveRestartRoutes,requests,requireStableGraph,changedLayouts,true,staged);
 }
 void AudioEngine::captureExportStates(Document &snapshot) {
     captureStatesImpl(snapshot,false,nullptr,true,nullptr,false);
 }
 void AudioEngine::captureStatesImpl(Document &d,bool preserveRestartRoutes,const PluginRestartRequests *requests,
-                                    bool requireStableGraph,std::uint32_t *changedLayouts,bool updatePrepared) {
+                                    bool requireStableGraph,std::uint32_t *changedLayouts,bool updatePrepared,StoppedGraphCapture *staged) {
     std::uint32_t changed=0;
     const auto checkStableGraph=[&] {
         if(requireStableGraph && observePluginRestartRequests())
@@ -6311,7 +6531,7 @@ void AudioEngine::captureStatesImpl(Document &d,bool preserveRestartRoutes,const
                 const bool restarting=preserveRestartRoutes && requests && (requests->sources&(std::uint32_t(1)<<i));
                 if(!stopReleasedNativeRestartSource(i))throw std::runtime_error("VST3 could not stop for state capture");
                 auto &source=*instruments_[i];
-                auto state=restarting?captureRestartingPluginState(source):
+                auto state=staged?staged->take(source):restarting?captureRestartingPluginState(source):
                     requireStableGraph?captureSuspendedProjectPluginState(source):capturePluginState(source);
                 const bool checkRoutes=preserveRestartRoutes &&
                     (!requests || restarting || state!=current.pluginState);
@@ -6358,7 +6578,7 @@ void AudioEngine::captureStatesImpl(Document &d,bool preserveRestartRoutes,const
                         current.index == preparedEffects_[bus][slot].index){
                         const bool restarting=preserveRestartRoutes && requests && (requests->effects[bus]&(std::uint32_t(1)<<slot));
                         auto &effect=*effects_[bus][slot];
-                        auto state=restarting?captureRestartingPluginState(effect):
+                        auto state=staged?staged->take(effect):restarting?captureRestartingPluginState(effect):
                             requireStableGraph?captureSuspendedProjectPluginState(effect):capturePluginState(effect);
                         const bool checkRoutes=preserveRestartRoutes &&
                             (!requests || restarting || state!=current.state);
@@ -6535,7 +6755,8 @@ void AudioEngine::seek(std::uint64_t frame,unsigned openingFrames,SeekState stat
     plan_.events.chasePrefix(event_,[&](const PlaybackEvent &e){chaseNoteEvent(held,e);});
     consumeChasedNotes(plan_,position_,held,[&](const PlaybackEvent &e){
         instruments_[e.channel]->prefetchNoteWithHistory(e.hz,e.historyAt(position_,sampleRate_),true);
-        restorePlaybackNote(*instruments_[e.channel],e,position_,sampleRate_,loopOffset_);
+        if(!restorePlaybackNote(*instruments_[e.channel],e,position_,sampleRate_,loopOffset_) &&
+           offline_ && failedHostPitchStart(*instruments_[e.channel]))sourceProcessingError_=true;
         restoreExpressions(*instruments_[e.channel],e);
     });
     finishSeek();
@@ -6698,7 +6919,7 @@ void AudioEngine::reset() {
         peak.store(0, std::memory_order_relaxed);
     publishRenderCursor(0,false);
 }
-void AudioEngine::releasePrepared() {
+void AudioEngine::releasePrepared(RetiringPlugins *retiring) {
     directVst3ShadowGraphEligible_=directVst3ShadowPristine_=false;
     directVst3RestartReserve_.reset();
     restartStandbyBuild_={};
@@ -6714,6 +6935,10 @@ void AudioEngine::releasePrepared() {
     pendingPluginRestarts_={};
     // reset() cancelled the auditions while their borrowed samplers were alive.
     tempoAudition_={};
+    if(retiring){
+        retireLocalPlugins(instruments_,*retiring,&preparedChannels_);
+        for(auto &chain:effects_)retireLocalPlugins(chain,*retiring);
+    }
     instruments_.clear();audioInstruments_.fill(nullptr);for(auto &routes:audioRoutes_)routes.clear();
     historyReplayMask_=sf2NoteReplayMask_=0;
     liveProgramOrigins_.fill(std::nullopt);
@@ -6725,6 +6950,8 @@ void AudioEngine::releasePrepared() {
     for(auto &bus:effectAutomationReads_)for(auto &slot:bus)slot={};
     auxiliaryInputs_.reset();auxiliaryInputError_.store(false,std::memory_order_relaxed);
     preparedChannels_.clear();preparedEffects_.clear();effectBypasses_.reset();
+    directWorkerCount_=0;
+    for(auto &worker:directWorkers_)worker.reset();
     playbackBindings_.reset();setPlaybackMidi({});
     for(auto &source:sourceDelays_)for(auto &delay:source)delay=LatencyDelay{};
     for(auto &delay:busDelays_)delay=LatencyDelay{};
@@ -6852,9 +7079,35 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             gain = 0;
         return stereoGain(gain,pan);
     };
-    const bool hasParameterCurves=!plan_.pluginAutomation.empty() || !plan_.eqAutomation.empty() ||
+    // Splitting upstream instruments at every 32-frame mixer tick can
+    // trigger CPU protection even offline. Only the affected stages
+    // need the fine grid. Keep every musical event and automation
+    // knot as an outer boundary, and use the shared clock for transitions,
+    // latency-changing parameters and instrument automation.
+    const bool hasMixerOrPluginCurves=!plan_.pluginAutomation.empty() || !plan_.eqAutomation.empty() ||
         !plan_.builtinEffectAutomation.empty() ||
         (automationTransition_ && !automationTransition_->plan.builtinEffectAutomation.empty());
+    std::array<std::uint8_t,33> localSlots{};
+    const bool localMixer=hasMixerOrPluginCurves && timeline && !sourceTransition_ &&
+        !automationTransition_ && !livePrograms_ && !callbackInput_ &&
+        (effectBypasses_ || (plan_.pluginAutomation.empty() &&
+            std::ranges::any_of(preparedChannels_,[](const auto &source){return isPluginKind(source.kind);}))) &&
+        std::ranges::all_of(plan_.pluginAutomation,[&](const auto &curve){
+            if(!curve.isEffect())return false;
+            const auto *state=effectAutomationParameter(curve.bus,curve.slot,curve.parameter);
+            if(!state || state->latencyControl)return false;
+            localSlots[curve.bus]|=std::uint8_t(1u<<curve.slot);
+            return true;
+        });
+    std::uint64_t localEqBuses=0,localBuiltinBuses=0;
+    if(localMixer){
+        for(const auto &curve:plan_.eqAutomation)localEqBuses|=std::uint64_t{1}<<curve.target.bus;
+        for(const auto &curve:plan_.builtinEffectAutomation)localBuiltinBuses|=std::uint64_t{1}<<curve.target.bus;
+    }
+    const bool separateEqKnots=localEqBuses && !localBuiltinBuses && plan_.pluginAutomation.empty() &&
+        !postroll_ && !loopOffset_ && !automationClock_.retimed() &&
+        plan_.tempoFrames.empty() && plan_.meters.size()<=1;
+    const bool hasParameterCurves=hasMixerOrPluginCurves && !localMixer;
     const int quantum=hasParameterCurves?32:256;
     for (int offset = 0; offset < frames;) {
         int count = std::min(!hasParameterCurves?256:quantum-int((position_+offset)%quantum), frames-offset);
@@ -6914,22 +7167,41 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
         const bool wrappedAutomationClock=loopOffset_ && looping && plan_.loopEnd>plan_.loopStart;
         // Even an ordinary wrap changes the phase of audio already in PDC.
         const bool delayedScoreClock=automationClock_.retimed() || loopOffset_!=0;
-        auto delayedAutomationFrame=[&](const CompiledAutomation &curve,std::uint32_t latency){
+        if(timeline && effectBypasses_){
+            const auto &leads=effectBypasses_->leadBoundaries;
+            const auto limitToBoundary=[&](std::uint64_t elapsed){
+                if(leads.empty() || elapsed>=leads.back())return;
+                const auto first=std::upper_bound(leads.begin(),leads.end(),elapsed);
+                count=int(std::min<std::uint64_t>(count,*first-elapsed));
+            };
+            limitToBoundary(renderedFrames_);
+            if(postroll_)limitToBoundary(renderedFrames_-effectBypasses_->postrollStart);
+            if(delayedScoreClock)for(auto lead:leads){
+                if(renderedFrames_<lead)break;
+                const auto cursor=automationClock_.delayed(renderedFrames_,lead);
+                count=int(std::min<std::uint64_t>(count,cursor.untilDiscontinuity));
+            }
+        }
+        auto automationAt=[&](const CompiledAutomation &curve,std::uint32_t latency,int at,int &limit){
             if(automationClock_.retimed() && latency){
-                const auto cursor=automationClock_.delayed(renderedFrames_,latency);
+                const auto cursor=automationClock_.delayed(renderedFrames_+at,latency);
                 const auto input=cursor.frame;
                 auto sample=std::max(input-input%32,cursor.quantumFloor);
                 const auto next=std::upper_bound(curve.points.begin(),curve.points.end(),double(input),
                     [](double position,const auto &point){return position<point.frame;});
                 if(next!=curve.points.begin())sample=std::max(sample,std::uint64_t(std::ceil(std::prev(next)->frame)));
-                if(next!=curve.points.end())count=int(std::min<std::uint64_t>(count,std::uint64_t(std::ceil(next->frame))-input));
-                count=int(std::min<std::uint64_t>(count,std::min(32-input%32,cursor.untilDiscontinuity)));
+                if(next!=curve.points.end())limit=int(std::min<std::uint64_t>(limit,std::uint64_t(std::ceil(next->frame))-input));
+                limit=int(std::min<std::uint64_t>(limit,std::min(32-input%32,cursor.untilDiscontinuity)));
                 return double(sample);
             }
-            if(!wrappedAutomationClock || !latency)return double(controlFrame)-latency;
-            const auto unfolded=frame+loopOffset_;
+            if(!wrappedAutomationClock || !latency){
+                // The enclosing block stops at each knot. Within the
+                // block only the next 32-frame tick can advance the value.
+                return double(std::max(controlFrame,frame+at-(frame+at)%32))-latency;
+            }
+            const auto unfolded=frame+at+loopOffset_;
             if(unfolded<latency){
-                count=int(std::min<std::uint64_t>(count,latency-unfolded));
+                limit=int(std::min<std::uint64_t>(limit,latency-unfolded));
                 return 0.;
             }
             // Delay the monotonic clock before folding it. The old pass
@@ -6942,8 +7214,8 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             const auto next=std::upper_bound(curve.points.begin(),curve.points.end(),double(input),
                 [](double position,const auto &point){return position<point.frame;});
             if(next!=curve.points.begin())sample=std::max(sample,std::uint64_t(std::ceil(std::prev(next)->frame)));
-            if(next!=curve.points.end())count=int(std::min<std::uint64_t>(count,std::uint64_t(std::ceil(next->frame))-input));
-            count=int(std::min<std::uint64_t>(count,std::min(32-input%32,plan_.loopEnd-input)));
+            if(next!=curve.points.end())limit=int(std::min<std::uint64_t>(limit,std::uint64_t(std::ceil(next->frame))-input));
+            limit=int(std::min<std::uint64_t>(limit,std::min(32-input%32,plan_.loopEnd-input)));
             return double(sample);
         };
         auto fromOutgoingPlan=[&](std::uint32_t latency){
@@ -6953,32 +7225,51 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             count=int(std::min<std::uint64_t>(count,latency-elapsed));
             return true;
         };
-        auto applyEq=[&](const RenderPlan &plan,bool outgoing){
+        auto applyEqBands=[&](const RenderPlan &plan,bool outgoing,int at,int &limit,std::size_t bus=SIZE_MAX){
             for(const auto &curve:plan.eqAutomation){
                 const auto &target=curve.target;
+                if(bus!=SIZE_MAX && bus!=target.bus)continue;
                 if(curve.curve.points.empty() || !eqAutomationReads_[target.bus][target.band*3+std::size_t(target.parameter)].load(std::memory_order_relaxed))continue;
                 if(fromOutgoingPlan(curve.latencyOffset)!=outgoing)continue;
-                const auto eqFrame=delayedAutomationFrame(curve.curve,curve.latencyOffset);
+                auto eqFrame=automationAt(curve.curve,curve.latencyOffset,at,limit);
+                if(separateEqKnots && !at && controlFrame%32 && plan.eqAutomation.size()>1){
+                    // A knot on another bus can split this block, but must not
+                    // advance this ramp. The buses can have different bridge
+                    // delays, so that would give isolation a different sound.
+                    const auto &points=curve.curve.points;
+                    const auto next=std::ranges::upper_bound(points,eqFrame,{},&CompiledAutomation::Point::frame);
+                    eqFrame=double(frame-frame%32)-curve.latencyOffset;
+                    if(next!=points.begin())eqFrame=std::max(eqFrame,std::ceil(std::prev(next)->frame));
+                }
                 if(!busEffects_[target.bus].setEqAutomation(target.band,target.parameter,curve.curve.valueAt(eqFrame,0)))automationError_.store(true);
             }
+        };
+        const auto applyBuiltin=[&](const RenderPlan &plan,bool outgoing,int at,int &limit,std::size_t bus=SIZE_MAX){
             for(const auto &curve:plan.builtinEffectAutomation) {
+                if(bus!=SIZE_MAX && curve.target.bus!=bus)continue;
                 if(fromOutgoingPlan(curve.latencyOffset)!=outgoing)continue;
-                const auto input=delayedAutomationFrame(curve.curve,curve.latencyOffset);
+                const auto input=automationAt(curve.curve,curve.latencyOffset,at,limit);
                 busEffects_[curve.target.bus].setBuiltinAutomation(curve.target.parameter,curve.curve.valueAt(input,0));
             }
         };
+        auto applyEq=[&](const RenderPlan &plan,bool outgoing){
+            applyEqBands(plan,outgoing,0,count);
+            applyBuiltin(plan,outgoing,0,count);
+        };
         std::array<std::uint8_t,33> effectAutomationDry{};
-        auto applyEffects=[&](const RenderPlan &plan,bool outgoing){
+        auto applyEffects=[&](const RenderPlan &plan,bool outgoing,int at,int &limit,
+                              std::size_t bus=SIZE_MAX,std::size_t slot=SIZE_MAX){
             for(std::size_t i=0;i<plan.pluginAutomation.size();++i){
                 const auto &curve=plan.pluginAutomation[i];
                 if(!curve.isEffect() || curve.curve.points.empty())continue;
+                if(bus!=SIZE_MAX && (curve.bus!=bus || curve.slot!=slot))continue;
                 auto *state=effectAutomationParameter(curve.bus,curve.slot,curve.parameter);
                 if(!state || !state->read.load(std::memory_order_relaxed))continue;
                 auto *effect=audioEffects_[curve.bus][curve.slot];
                 if(!effect || effectQuiesced(curve.bus,curve.slot) || effect->processingSuspendedForRestart() ||
                    (effectTouchReads_[curve.bus][curve.slot].load(std::memory_order_relaxed) && effect->parameterGestureActive(curve.parameter)))continue;
                 if(fromOutgoingPlan(curve.latencyOffset)!=outgoing)continue;
-                const auto input=delayedAutomationFrame(curve.curve,curve.latencyOffset);
+                const auto input=automationAt(curve.curve,curve.latencyOffset,at,limit);
                 const auto value=curve.curve.valueAt(input,0);
                 if(state->latencyControl && !offline_){
                     const auto manual=state->manual.load(std::memory_order_relaxed);
@@ -7008,39 +7299,63 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                    !effect->processingSuspendedForRestart())automationError_.store(true);
             }
         };
-        if(timeline){
+        if(timeline && !localMixer){
             if(automationTransition_){
                 applyEq(automationTransition_->plan,true);
-                applyEffects(automationTransition_->plan,true);
+                applyEffects(automationTransition_->plan,true,0,count);
                 for(auto &restore:automationTransition_->effectRestores)
                     if(restore.pending && !fromOutgoingPlan(restore.binding.latency))restoreEffectAutomationParameter(restore);
             }
             applyEq(plan_,false);
-            applyEffects(plan_,false);
+            applyEffects(plan_,false,0,count);
         }
-        const double beat=plan_.tempo.beatAt(double(frame)/sampleRate_);
-        int num = 4, den = 4;
-        for (auto &meter : plan_.meters) {
-            if (meter.at.value() > beat)
-                break;
-            num = meter.numerator;
-            den = meter.denominator;
-        }
-        const auto bpm=plan_.tempo.bpmAt(beat);
-        const auto lastBeat=count>1?plan_.tempo.beatAt(double(frame+count-1)/sampleRate_):beat;
-        // Match BPM at the first and last sample of this quantum.
-        const auto increment=count>1?(plan_.tempo.bpmAt(lastBeat)-bpm)/(count-1):0.;
+        struct PluginClock {
+            double bpm,beat,increment;
+            int numerator=4,denominator=4;
+        };
+        const auto clockAt=[&](std::uint64_t at,int size){
+            const auto beat=plan_.tempo.beatAt(double(at)/sampleRate_);
+            const auto bpm=plan_.tempo.bpmAt(beat);
+            // Match BPM at the first and last sample of this quantum.
+            const auto last=size>1?plan_.tempo.beatAt(double(at+size-1)/sampleRate_):beat;
+            PluginClock clock{bpm,beat,size>1?(plan_.tempo.bpmAt(last)-bpm)/(size-1):0.};
+            const auto next=std::upper_bound(plan_.meters.begin(),plan_.meters.end(),beat,
+                [](double b,const auto &meter){return b<meter.at.value();});
+            if(next!=plan_.meters.begin()){
+                clock.numerator=std::prev(next)->numerator;
+                clock.denominator=std::prev(next)->denominator;
+            }
+            return clock;
+        };
+        const auto current=clockAt(frame,count);
         const auto loopStartBeat=plan_.tempo.beatAt(double(plan_.loopStart)/sampleRate_);
         const auto loopEndBeat=plan_.tempo.beatAt(double(plan_.loopEnd)/sampleRate_);
         const bool transportPlaying=timeline && !postroll_;
         const auto transportLoopToken=loopModeToken();
         const bool transportLooping=transportLoopToken&1u;
-        auto transport = [&](IInstrument &plugin) {
-            plugin.setEventProjectFrame(timeline?std::int64_t(frame):-1);
-            plugin.setTransportSamplePosition(std::int64_t(frame));
-            plugin.setTransportLoopOffset(loopOffset_);
-            plugin.setTransport(bpm,beat,num,den,transportPlaying,transportLooping,loopStartBeat,loopEndBeat);
-            plugin.setTempoIncrement(increment);
+        std::uint64_t delayedFrame=frame;
+        auto delayed=current;
+        const auto transport=[&](IInstrument &plugin,std::uint32_t lead=0,int start=0,int size=0){
+            if(renderedFrames_+start<lead)return;
+            // Feedback stays on the recording clock. Musical transport,
+            // including the transition to tails, follows the input audio.
+            auto at=frame+start,offsetAt=loopOffset_;
+            bool playing=transportPlaying;
+            if(lead){
+                at=automationClock_.delayed(renderedFrames_+start,lead).frame;
+                const auto folded=frame+start+loopOffset_;
+                offsetAt=folded>=lead && folded-lead>=at?folded-lead-at:0;
+                if(postroll_)playing=renderedFrames_+start-effectBypasses_->postrollStart<lead;
+                // Only the owner updates this cache. A parallel insert
+                // computes its own sub-block clock without reading it.
+                if(!size && at!=delayedFrame){delayedFrame=at;delayed=clockAt(at,count);}
+            }
+            const auto clock=size?clockAt(at,size):(lead?delayed:current);
+            plugin.setEventProjectFrame(timeline?std::int64_t(frame+start):-1);
+            plugin.setTransportSamplePosition(std::int64_t(at));
+            plugin.setTransportLoopOffset(offsetAt);
+            plugin.setTransport(clock.bpm,clock.beat,clock.numerator,clock.denominator,playing,transportLooping,loopStartBeat,loopEndBeat);
+            plugin.setTempoIncrement(clock.increment);
         };
         for (std::size_t channel=0;channel<instruments_.size();++channel){
             if(audioSourceQuiesced(channel))continue;
@@ -7051,13 +7366,15 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             if(timeline && transportLooping && preparedChannels_[channel].kind=="clap")
                 audioInstruments_[channel]->setEventProjectFrame(std::int64_t(frame+loopOffset_));
         }
-        if(livePrograms_)livePrograms_->setTransport(bpm,beat,num,den,transportPlaying,transportLooping,loopStartBeat,loopEndBeat,0,std::int64_t(frame));
+        if(livePrograms_)livePrograms_->setTransport(current.bpm,current.beat,current.numerator,current.denominator,
+            transportPlaying,transportLooping,loopStartBeat,loopEndBeat,0,std::int64_t(frame));
         for (std::size_t bus=0;bus<effects_.size();++bus)
             for (std::size_t slot=0;slot<effects_[bus].size();++slot)
                 if (audioEffects_[bus][slot] && !effectQuiesced(bus,slot)){
+                    if(localMixer && (localSlots[bus]&(1u<<slot)))continue;
                     auto &effect=*audioEffects_[bus][slot];
                     effect.setParameterTouchGuard(effectTouchReads_[bus][slot].load(std::memory_order_relaxed));
-                    transport(effect);
+                    transport(effect,timeline?effectBypasses_->bridgeLead[bus][slot]:0u);
                     if(timeline && transportLooping)
                         effect.setEventProjectFrame(std::int64_t(frame+loopOffset_));
                 }
@@ -7079,7 +7396,36 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 else if(programSources_)programSources_->observeManualParameter(curve.channel,curve.parameter,value);
             }
         }
-        if(!inputOnly_.load(std::memory_order_relaxed) && !countInRender_)for(std::size_t channel=0;channel<instruments_.size();++channel){
+        // All note, transport and parameter events for this segment have
+        // now been issued. Keep the original channel order for summation.
+        struct PendingSource { DirectSourceRender::Block block; std::size_t channel; };
+        std::array<PendingSource,maxDirectWorkers> pending;
+        unsigned pendingCount=0;
+        // Keep short tails of a split block parallel on busy buffered
+        // graphs. Very short calls and light graphs stay on the owner.
+        const int minParallel=directWorkerCount_>=3 && sourceLatencyBudget_>=256?16:64;
+        const auto lanes=timeline && count>=minParallel && !sourceTransition_ && !livePrograms_?directWorkerCount_:0u;
+        const auto eligible=[&](std::size_t channel){
+            return isPluginKind(preparedChannels_[channel].kind) &&
+                !sourceRestartFades_[channel].incomingWarm && !sourceRestartFades_[channel].incomingFade &&
+                !(outputRouteFadeMask_.load(std::memory_order_relaxed)&(1u<<channel)) &&
+                (offline_ || !remoteBridgeLatency(*audioInstruments_[channel]));
+        };
+        const auto buffered=[&](std::size_t channel){
+            const auto outputs=std::max(std::size_t(1),audioRoutes_[channel].size());
+            const auto &delays=sourceDelays_[channel];
+            return outputs<=delays.size() && std::all_of(delays.begin(),delays.begin()+outputs,
+                [&](const LatencyDelay &delay){return delay.canReadAhead(count);});
+        };
+        const auto dispatch=[&](std::size_t channel){
+            auto &job=pending[pendingCount];
+            job.channel=channel;
+            job.block.begin(*directWorkers_[pendingCount],*audioInstruments_[channel],count);
+            ++pendingCount;
+        };
+        enum class SourcePass { Normal, Rendered, CommitDelay };
+        const auto renderChannel=[&](std::size_t channel,SourcePass pass){
+            const bool collecting=pass==SourcePass::CommitDelay;
             auto &instrument=timeline && programSources_ && programSources_->source(channel)?*programSources_->source(channel):*audioInstruments_[channel];
             if(timeline && programSources_ && programSources_->source(channel)){
                 instrument.setEventProjectFrame(std::int64_t(frame));
@@ -7090,8 +7436,92 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             const bool changing=sourceTransition_ && old!=sourceTransition_->sources.end() && old->previous;
             const bool ordinary=&instrument==audioInstruments_[channel];
             const bool quiesced=ordinary && audioSourceQuiesced(channel);
-            const bool restarting=quiesced || (ordinary && instrument.processingSuspendedForRestart());
+            const bool restarting=pass==SourcePass::Normal && (quiesced || (ordinary && instrument.processingSuspendedForRestart()));
             if(!restarting)renderingTracks_|=std::uint32_t(1)<<channel;
+            auto &channelPeak=callbackChannelPeaks_[channel];
+            const auto addToBus=[&](float *destination,int sample,float left,float right){
+                destination[2*sample]+=left;
+                destination[2*sample+1]+=right;
+                channelPeak=std::max(channelPeak,std::max(std::abs(left),std::abs(right)));
+            };
+            const auto &strip=channelMix_[channel];
+            const auto stripGain=strip.gain.load(std::memory_order_relaxed);
+            const auto stripPan=strip.pan.load(std::memory_order_relaxed);
+            bool rowMuted=false;
+            if(mutedRows[0] || mutedRows[1]){
+                // Note onsets already split render segments. Lookup also works
+                // after a seek, a loop wrap or a new plan adoption.
+                const auto &rows=plan_.rowStarts[channel];
+                const auto next=std::ranges::upper_bound(rows,frame,{},&RenderPlan::RowStart::first);
+                if(next!=rows.begin()){
+                    const auto row=std::prev(next)->second;
+                    rowMuted=(mutedRows[row/64]&(std::uint64_t(1)<<(row%64)))!=0;
+                }
+            }
+            const bool stripMuted=rowMuted || channelMutedByMix(strip.muted.load(std::memory_order_relaxed),
+                strip.solo.load(std::memory_order_relaxed), channelSolo);
+            const auto fixedGains=stereoGain(stripMuted?0.f:stripGain,stripPan);
+            const auto channelRoute=strip.route.load(std::memory_order_relaxed);
+            const auto &curves=plan_.automation[channel];
+            const auto hasCurve=[](const auto &set) {
+                return std::ranges::any_of(set,[](const auto &curve){return !curve.points.empty();});
+            };
+            const bool automated=timeline && (hasCurve(curves) ||
+                (outgoingTempo && hasCurve(outgoingTempo->automation[channel])));
+            const bool hasNotePan=automated && (!curves[4].points.empty() ||
+                (outgoingTempo && !outgoingTempo->automation[channel][4].points.empty()));
+            const bool nativePan=hasNotePan && instrument.supportsNotePan();
+            const auto gainAt=[&](int i){
+                if(!automated)return fixedGains;
+                const auto rendered=renderedFrames_+unsigned(i);
+                const auto musicalFrame=delayedScoreClock && automationLatency_?
+                    double(automationClock_.delayed(rendered,automationLatency_).frame):
+                    std::max(0.,double(frame+i)-automationLatency_);
+                const auto &score=outgoingTempo && rendered-automationTransitionStart_<automationLatency_?
+                    *outgoingTempo:plan_;
+                const auto &audioCurves=score.automation[channel];
+                const auto gain=audioCurves[0].points.empty()?stripGain:
+                    float(std::pow(10.,audioCurves[0].valueAt(musicalFrame,0)/20));
+                const auto pan=audioCurves[1].points.empty()?stripPan:float(audioCurves[1].valueAt(musicalFrame,0));
+                const auto soft=float(audioCurves[2].valueAt(musicalFrame,1.));
+                const auto volume=float(audioCurves[3].valueAt(musicalFrame,1.));
+                auto gains=stereoGain(stripMuted?0.f:gain*soft*volume,pan>1?stripPan:pan);
+                if(hasNotePan && (!nativePan || (score.sharedNotePanMask&(1u<<channel)))){
+                    const auto balance=stereoGain(1.f,float(audioCurves[4].valueAt(musicalFrame,0.)));
+                    gains.first*=balance.first;
+                    gains.second*=balance.second;
+                }
+                return gains;
+            };
+            const auto destinationFor=[channelRoute](int route){return route==followChannelMixer?channelRoute:route;};
+            const auto audible=[&](int target){return target>=0 && std::size_t(target)<busCount_ && !(target==0 && busSolo);};
+            const auto mixSteady=[&](int route,float instrumentGain){
+                auto &destination=buses[route];
+                const float left=fixedGains.first*instrumentGain,right=fixedGains.second*instrumentGain;
+                for(int i=0;i<count;++i)
+                    addToBus(destination.data(),i,previousSource[2*i]*left,previousSource[2*i+1]*right);
+            };
+            if(pendingCount<lanes && pass==SourcePass::Normal && ordinary && !restarting &&
+               eligible(channel) && buffered(channel)){
+                // The entire current output is already in the delay rings.
+                // Only commit the newly rendered input after the inserts.
+                const auto &routes=audioRoutes_[channel];
+                const auto outputs=std::max(std::size_t(1),routes.size());
+                const auto &delays=sourceDelays_[channel];
+                dispatch(channel);
+                for(std::size_t output=0;output<outputs;++output){
+                    const int route=destinationFor(routes.empty()?followChannelMixer:routes[output]);
+                    if(!audible(route))continue;
+                    delays[output].readAhead(previousSource.data(),count);
+                    const auto gain=float(Note::velocityPlaybackGain);
+                    if(!automated)mixSteady(route,gain);
+                    else for(int i=0;i<count;++i){
+                        auto [left,right]=gainAt(i);
+                        addToBus(buses[route].data(),i,previousSource[2*i]*(left*gain),previousSource[2*i+1]*(right*gain));
+                    }
+                }
+                return;
+            }
             const bool carryAudition=changing && old->tempoAuditionCarry && ordinary && !restarting;
             std::array<float,512> carriedAudition;
             const auto addCarriedAudition=[&]{
@@ -7101,7 +7531,7 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 static_cast<SamplerInstrument &>(instrument).renderTempoBuses(
                     scratch.data(),carriedAudition.data(),count,tempoAudition_[channel]->scope());
                 addCarriedAudition();
-            }else if(!restarting)instrument.render(scratch.data(),count);
+            }else if(!restarting && pass==SourcePass::Normal)instrument.render(scratch.data(),count);
             const bool suspended=restarting || (ordinary && instrument.processingSuspendedForRestart());
             if(timeline && !offline_ && audioQuiescedSource_!=int(channel)){
                 if(ordinary && suspended)suspendedOrdinarySources_|=std::uint32_t(1)<<channel;
@@ -7189,63 +7619,6 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 liveProgramDelays_[port].process(liveBus.data(),count);
             };
             if(changing && (instrument.takeProcessingError() || (old->native && old->native->phase.load(std::memory_order_acquire)!=PreparedPluginSource::Phase::Ready)))sourceProcessingError_.store(true,std::memory_order_release);
-            auto &channelPeak=callbackChannelPeaks_[channel];
-            const auto addToBus=[&](float *destination,int sample,float left,float right){
-                destination[2*sample]+=left;
-                destination[2*sample+1]+=right;
-                channelPeak=std::max(channelPeak,std::max(std::abs(left),std::abs(right)));
-            };
-            const auto &strip=channelMix_[channel];
-            const auto stripGain=strip.gain.load(std::memory_order_relaxed);
-            const auto stripPan=strip.pan.load(std::memory_order_relaxed);
-            bool rowMuted=false;
-            if(mutedRows[0] || mutedRows[1]){
-                // Note onsets already split render segments. Lookup also works
-                // after a seek, a loop wrap or a new plan adoption.
-                const auto &rows=plan_.rowStarts[channel];
-                const auto next=std::ranges::upper_bound(rows,frame,{},&RenderPlan::RowStart::first);
-                if(next!=rows.begin()){
-                    const auto row=std::prev(next)->second;
-                    rowMuted=(mutedRows[row/64]&(std::uint64_t(1)<<(row%64)))!=0;
-                }
-            }
-            const bool stripMuted=rowMuted || channelMutedByMix(strip.muted.load(std::memory_order_relaxed),
-                strip.solo.load(std::memory_order_relaxed), channelSolo);
-            const auto fixedGains=stereoGain(stripMuted?0.f:stripGain,stripPan);
-            const auto channelRoute=strip.route.load(std::memory_order_relaxed);
-            const auto &curves=plan_.automation[channel];
-            const auto hasCurve=[](const auto &set) {
-                return std::ranges::any_of(set,[](const auto &curve){return !curve.points.empty();});
-            };
-            const bool automated=timeline && (hasCurve(curves) ||
-                (outgoingTempo && hasCurve(outgoingTempo->automation[channel])));
-            const bool hasNotePan=automated && (!curves[4].points.empty() ||
-                (outgoingTempo && !outgoingTempo->automation[channel][4].points.empty()));
-            const bool nativePan=hasNotePan && instrument.supportsNotePan();
-            const auto gainAt=[&](int i){
-                if(!automated)return fixedGains;
-                const auto rendered=renderedFrames_+unsigned(i);
-                const auto musicalFrame=delayedScoreClock && automationLatency_?
-                    double(automationClock_.delayed(rendered,automationLatency_).frame):
-                    std::max(0.,double(frame+i)-automationLatency_);
-                const auto &score=outgoingTempo && rendered-automationTransitionStart_<automationLatency_?
-                    *outgoingTempo:plan_;
-                const auto &audioCurves=score.automation[channel];
-                const auto gain=audioCurves[0].points.empty()?stripGain:
-                    float(std::pow(10.,audioCurves[0].valueAt(musicalFrame,0)/20));
-                const auto pan=audioCurves[1].points.empty()?stripPan:float(audioCurves[1].valueAt(musicalFrame,0));
-                const auto soft=float(audioCurves[2].valueAt(musicalFrame,1.));
-                const auto volume=float(audioCurves[3].valueAt(musicalFrame,1.));
-                auto gains=stereoGain(stripMuted?0.f:gain*soft*volume,pan>1?stripPan:pan);
-                if(hasNotePan && (!nativePan || (score.sharedNotePanMask&(1u<<channel)))){
-                    const auto balance=stereoGain(1.f,float(audioCurves[4].valueAt(musicalFrame,0.)));
-                    gains.first*=balance.first;
-                    gains.second*=balance.second;
-                }
-                return gains;
-            };
-            const auto destinationFor=[channelRoute](int route){return route==followChannelMixer?channelRoute:route;};
-            const auto audible=[&](int target){return target>=0 && std::size_t(target)<busCount_ && !(target==0 && busSolo);};
             auto mixSource=[&](IInstrument &source,const auto &routes,auto &delays,const float *aggregate,bool previous,bool failed){
                 // Sampler note gain is applied per voice so waveform clips
                 // sharing the same source keep their own playback level.
@@ -7359,6 +7732,12 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                     // receiver. Its restart fade must not attenuate audition.
                     if(historyGrowth && !previous)
                         if(auto *mirror=historyGrowth->sources[channel][output])mirror->remember(previousSource.data(),count);
+                    if(collecting){
+                        // The old tap was already mixed. Preserve this receiver's
+                        // fresh output, including its normal restart envelope.
+                        delays[output].remember(previousSource.data(),count);
+                        continue;
+                    }
                     delays[output].process(previousSource.data(),count);
                     if(!ordinary && !previous && !extra && !failed){
                         const auto preview=programSources_->compensatedOriginPreview(channel,output,count);
@@ -7380,10 +7759,7 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                     const bool routeAudible=audible(route);
                     if(!fading && !routeAudible)continue;
                     if(!automated && !changing && !fading && !fadeIn){
-                        auto &destination=buses[route];
-                        const float left=fixedGains.first*instrumentGain,right=fixedGains.second*instrumentGain;
-                        for(int i=0;i<count;++i)
-                            addToBus(destination.data(),i,previousSource[2*i]*left,previousSource[2*i+1]*right);
+                        mixSteady(route,instrumentGain);
                         continue;
                     }
                     const int oldRoute=destinationFor(routeFade.previous);
@@ -7468,6 +7844,29 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             // Both mixes have finished reading before we release this interval.
             if(shadow && shadow->valid && shadow->through>=shadow->historyFrames)
                 shadow->opening->consumeThrough(shadow->through-shadow->historyFrames);
+        };
+        const bool renderSources=!inputOnly_.load(std::memory_order_relaxed) && !countInRender_;
+        if(renderSources && lanes){
+            // For short/zero delays we must join before reading the current
+            // output. Launch later channels first, leaving the first one to
+            // overlap them on this thread without adding latency.
+            bool inlineSource=false;
+            for(std::size_t ch=0;ch<instruments_.size() && pendingCount<lanes;++ch){
+                if((programSources_ && programSources_->source(ch)) || audioSourceQuiesced(ch) ||
+                   !eligible(ch) || buffered(ch) || audioInstruments_[ch]->processingSuspendedForRestart())continue;
+                if(!inlineSource){inlineSource=true;continue;}
+                dispatch(ch);
+            }
+        }
+        const auto immediate=pendingCount;
+        if(renderSources){
+            unsigned next=0;
+            for(std::size_t channel=0;channel<instruments_.size();++channel){
+                if(next<immediate && pending[next].channel==channel){
+                    pending[next++].block.collect(scratch.data());
+                    renderChannel(channel,SourcePass::Rendered);
+                }else renderChannel(channel,SourcePass::Normal);
+            }
         }
         if(auto mask=outputRouteFadeMask_.load(std::memory_order_relaxed)){
             for(std::size_t channel=0;channel<instruments_.size();++channel)if(mask&(std::uint32_t(1)<<channel)){
@@ -7501,25 +7900,33 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 if(busMix_[bus].muted.load(std::memory_order_relaxed) || (busSolo && !busMix_[bus].solo.load(std::memory_order_relaxed)))std::fill_n(tap.begin(),count*2,0.f);
                 else std::copy_n(buses[bus].begin(),count*2,tap.begin());
                 auto write=aux.writeFrame;
-                for(int frame=0;frame<count;++frame){aux.history[bus][2*write]=tap[2*frame];aux.history[bus][2*write+1]=tap[2*frame+1];if(++write==aux.historyFrames)write=0;}
+                for(int i=0;i<count;++i){aux.history[bus][2*write]=tap[2*i];aux.history[bus][2*write+1]=tap[2*i+1];if(++write==aux.historyFrames)write=0;}
             }
             aux.writeFrame=(aux.writeFrame+std::size_t(count))%aux.historyFrames;
             aux.historyWindow.advance(std::uint32_t(count));
         }
-        auto renderEffect=[&](std::size_t bus,std::size_t slot){
+        auto renderEffectPart=[&](std::size_t bus,std::size_t slot,std::array<float,512> &wet,int start,int length){
+            auto *audio=buses[bus].data()+2*start;
             auto *fx=audioEffects_[bus][slot];if(!fx)return;
-            std::array<float,512> dry{};std::copy_n(buses[bus].begin(),count*2,dry.begin());
+            if(timeline && renderedFrames_+start<effectBypasses_->bridgeLead[bus][slot]){
+                std::fill_n(audio,length*2,0.f);
+                return;
+            }
+            std::array<float,512> dry{};std::copy_n(audio,length*2,dry.begin());
             auto &bypass=effectBypasses_->slots[bus][slot];
             const bool suspended=effectQuiesced(bus,slot) || fx->processingSuspendedForRestart();
-            if(!suspended)fx->setAudioInput(buses[bus].data());
+            if(!suspended)fx->setAudioInput(audio);
             bool valid=true;
             if(auxiliaryInputs_)for(auto &route:auxiliaryInputs_->routes[bus][slot]){
                 const auto &aux=*auxiliaryInputs_;
-                auto read=(aux.writeFrame+aux.historyFrames-std::size_t(count)-route.delay.delayFrames())%aux.historyFrames;
-                auto oldRead=route.delay.transitioning()?(aux.writeFrame+aux.historyFrames-std::size_t(count)-route.delay.previousFrames())%aux.historyFrames:read;
+                // Input taps have advanced by the entire enclosing block.
+                // Read this slice at the same offset as the main input.
+                const auto first=aux.writeFrame+aux.historyFrames-std::size_t(count-start);
+                auto read=(first-route.delay.delayFrames())%aux.historyFrames;
+                auto oldRead=route.delay.transitioning()?(first-route.delay.previousFrames())%aux.historyFrames:read;
                 const float *next=route.source?aux.history[route.source].data():nullptr;
                 const float *prior=route.previousSource?aux.history[route.previousSource].data():nullptr;
-                for(int frame=0;frame<count;++frame){
+                for(int frame=0;frame<length;++frame){
                     const float blend=route.waitRemaining?0.f:route.fadeRemaining?float(65-route.fadeRemaining)/64.f:1.f;
                     for(unsigned side=0;side<2;++side){const auto at=2*read+side;
                         auto sample=[&](const float *source){if(!source)return 0.f;const float value=source[at];return route.delay.transitioning()?source[2*oldRead+side]+(value-source[2*oldRead+side])*route.delay.mix():value;};
@@ -7539,7 +7946,7 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             const auto control=effectControlToken_.load(std::memory_order_acquire);
             const bool controlDry=(control&effectControlSlotMask)==bus*8+slot+1;
             const bool automationDry=(effectAutomationDry[bus]&(1u<<slot)) ||
-                renderedFrames_<effectBypasses_->automationDryUntil[bus][slot];
+                renderedFrames_+start<effectBypasses_->automationDryUntil[bus][slot];
             const bool enabled=!controlDry && !automationDry && effectEnabled_[bus][slot].load(std::memory_order_relaxed);
             auto acknowledgeDry=[&]{
                 if(controlDry && bypass.fullyDry() && effectControlDry_.load(std::memory_order_relaxed)!=control)
@@ -7547,29 +7954,98 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             };
             if(suspended){
                 const bool ownsBridge=!sourceWorkerExecutable_.empty() && !bypass.restartBridgeExhausted();
-                const auto prefix=ownsBridge?fx->takeRestartAudio(buses[bus].data(),unsigned(count)):0u;
-                bypass.renderRestart(dry.data(),buses[bus].data(),count,prefix,enabled);
+                const auto prefix=ownsBridge?fx->takeRestartAudio(audio,unsigned(length)):0u;
+                bypass.renderRestart(dry.data(),audio,length,prefix,enabled);
                 acknowledgeDry();
                 return;
             }
-            if(valid)fx->render(scratch.data(),count);else{auxiliaryInputError_.store(true,std::memory_order_release);std::fill_n(scratch.begin(),count*2,0.f);}
+            if(!valid){
+                auxiliaryInputError_.store(true,std::memory_order_release);
+                std::fill_n(wet.begin(),length*2,0.f);
+            }else fx->render(wet.data(),length);
             if(fx->processingSuspendedForRestart()){
-                const auto prefix=valid?std::min(unsigned(count),fx->restartRenderPrefix()):0u;
+                const auto prefix=valid?std::min(unsigned(length),fx->restartRenderPrefix()):0u;
                 const auto completed=valid && fx->completedAudioBeforeRestart();
-                bypass.renderRestart(dry.data(),scratch.data(),count,completed?unsigned(count):prefix,enabled);
-            }else bypass.process(dry.data(),scratch.data(),count,enabled);
-            std::copy_n(scratch.begin(),count*2,buses[bus].begin());
+                bypass.renderRestart(dry.data(),wet.data(),length,completed?unsigned(length):prefix,enabled);
+            }else bypass.process(dry.data(),wet.data(),length,enabled);
+            std::copy_n(wet.begin(),length*2,audio);
             acknowledgeDry();
         };
-        const auto tap = mixerTap_.source();
-        const auto captureMixerTap = [&](MixerTapPoint point, std::size_t bus) {
-            if (tap.bus == bus && tap.point == point) mixerTap_.write(tap, buses[bus].data(), count);
+        auto renderEffect=[&](std::size_t bus,std::size_t slot,std::array<float,512> &wet){
+            if(!localMixer || !(localSlots[bus]&(1u<<slot))){
+                renderEffectPart(bus,slot,wet,0,count);
+                return;
+            }
+            for(int start=0;start<count;){
+                int length=std::min(count-start,32-int((frame+start)%32));
+                // PDC may put this slot on the other side of a loop
+                // boundary. Keep its limit local to the current worker.
+                applyEffects(plan_,false,start,length,bus,slot);
+                if(auto *fx=audioEffects_[bus][slot];fx && !effectQuiesced(bus,slot)){
+                    fx->setParameterTouchGuard(effectTouchReads_[bus][slot].load(std::memory_order_relaxed));
+                    transport(*fx,effectBypasses_->bridgeLead[bus][slot],start,length);
+                    if(transportLooping)fx->setEventProjectFrame(std::int64_t(frame+start+loopOffset_));
+                }
+                renderEffectPart(bus,slot,wet,start,length);
+                start+=length;
+            }
         };
+        const auto renderEq=[&](std::size_t bus){
+            auto &processor=busEffects_[bus];
+            auto *audio=buses[bus].data();
+            if(!(localEqBuses&(std::uint64_t{1}<<bus))){
+                processor.eq(audio,count);
+                return;
+            }
+            for(int at=0;at<count;){
+                int block=std::min(count-at,32-int((frame+at)%32));
+                if(at)processor.clearEqAutomation();
+                applyEqBands(plan_,false,at,block,bus);
+                processor.eq(audio+at*2,block);
+                at+=block;
+            }
+        };
+        const auto tap = mixerTap_.source();
+        const auto captureMixerTap = [&](MixerTapPoint point, std::size_t bus, int first, int length) {
+            if (tap.bus == bus && tap.point == point) mixerTap_.write(tap, buses[bus].data()+2*first, length);
+        };
+        // Every strip now has its final input. Parallelize only independent
+        // direct chains, keeping the order inside each chain, sidechain
+        // processing, metering and summation unchanged.
+        auto renderInserts=[&](std::size_t bus,std::array<float,512> &wet){
+            for(std::size_t slot=0;slot<effects_[bus].size();++slot)renderEffect(bus,slot,wet);
+        };
+        struct PendingInsert { DirectSourceRender::Block block; std::size_t bus; };
+        std::array<PendingInsert,maxDirectWorkers> inserts;
+        unsigned insertCount=0;
+        if(lanes && effectBypasses_ && !auxiliaryInputs_){
+            unsigned lane=0;
+            bool inlineInsert=false;
+            for(std::size_t bus=1;bus<busCount_;++bus){
+                if(lane==immediate)lane=pendingCount; // skip unfinished delay writes
+                if(lane==lanes)break;
+                if(!audioEffects_[bus][0])continue;
+                bool independent=true;
+                for(std::size_t slot=0;slot<effects_[bus].size();++slot)
+                    if(auto *fx=audioEffects_[bus][slot];fx && (effectQuiesced(bus,slot) ||
+                        (!offline_ && remoteBridgeLatency(*fx)) || fx->processingSuspendedForRestart())){
+                        independent=false;
+                        break;
+                    }
+                if(!independent)continue;
+                if(!inlineInsert){inlineInsert=true;continue;}
+                auto &job=inserts[insertCount++];
+                job.bus=bus;
+                job.block.beginInsert(*directWorkers_[lane++],renderInserts,bus);
+            }
+        }
+        unsigned nextInsert=0;
         for (std::size_t bus = 1; bus < busCount_; ++bus) {
-            for(std::size_t slot=0;slot<effects_[bus].size();++slot)renderEffect(bus,slot);
+            if(nextInsert<insertCount && inserts[nextInsert].bus==bus)inserts[nextInsert++].block.collect();
+            else renderInserts(bus,scratch);
             busDelays_[bus].process(buses[bus].data(), count);
-            busEffects_[bus].eq(buses[bus].data(), count);
-            captureMixerTap(MixerTapPoint::Eq, bus);
+            renderEq(bus);
+            captureMixerTap(MixerTapPoint::Eq, bus, 0, count);
         }
         busDelays_[0].process(buses[0].data(), count);
         // Capture every requested detector before any insert compressor
@@ -7587,17 +8063,33 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
                 detector[bus][i] =
                     std::max(std::abs(buses[bus][2 * i]), std::abs(buses[bus][2 * i + 1]));
         }
-        for (std::size_t bus = 1; bus < busCount_; ++bus) {
+        // Detector taps are now immutable. Keep the compressor, delay,
+        // reverb, fader and limiter on one clock per strip. A control on
+        // one bus must not force every upstream instrument into 32-frame
+        // calls. Pass the same slice to its sidechain and metering tap.
+        const auto processStrip=[&](std::size_t bus,const auto &fader){
+            auto &processor=busEffects_[bus];
             const auto source=detectorSource[bus];
-            busEffects_[bus].processCompression(
-                buses[bus].data(), count,
-                source>=0 ? detector[source].data() : nullptr);
-            captureMixerTap(MixerTapPoint::Compressor, bus);
-            busEffects_[bus].delay(buses[bus].data(), count);
-            captureMixerTap(MixerTapPoint::Delay, bus);
-            busEffects_[bus].reverb(buses[bus].data(), count);
-            captureMixerTap(MixerTapPoint::Reverb, bus);
-        }
+            const bool local=localBuiltinBuses&(std::uint64_t{1}<<bus);
+            for(int at=0;at<count;){
+                int length=count-at;
+                if(local){
+                    length=std::min(length,32-int((frame+at)%32));
+                    if(at)processor.clearBuiltinAutomation();
+                    applyBuiltin(plan_,false,at,length,bus);
+                }
+                auto *audio=buses[bus].data()+2*at;
+                processor.processCompression(audio,length,source>=0?detector[source].data()+at:nullptr);
+                captureMixerTap(MixerTapPoint::Compressor,bus,at,length);
+                processor.delay(audio,length);
+                captureMixerTap(MixerTapPoint::Delay,bus,at,length);
+                processor.reverb(audio,length);
+                captureMixerTap(MixerTapPoint::Reverb,bus,at,length);
+                fader(at,at+length);
+                processor.limit(audio,length);
+                at+=length;
+            }
+        };
         auto busControl = [&](std::size_t bus, bool solo, std::uint32_t latency, int sample) {
             const auto &mix = busMix_[bus];
             if (mix.muted.load(std::memory_order_relaxed) || (solo && !mix.solo.load(std::memory_order_relaxed)))
@@ -7618,64 +8110,57 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
             const auto &curves = plan_.mixerAutomation[bus];
             const bool automated = timeline && (outgoingTempo || !curves[0].points.empty() || !curves[1].points.empty());
             const auto fixed = control(busMix_[bus], busSolo);
-            for (int i = 0; i < count; ++i) {
-                auto [left, right] = automated ? busControl(bus, busSolo, eqInputLatency_[bus], i) : fixed;
-                buses[bus][2*i]*=left;buses[bus][2*i+1]*=right;
-            }
-            busEffects_[bus].limit(buses[bus].data(),count);
+            processStrip(bus,[&](int first,int end){
+                for (int i = first; i < end; ++i) {
+                    auto [left, right] = automated ? busControl(bus, busSolo, eqInputLatency_[bus], i) : fixed;
+                    buses[bus][2*i]*=left;buses[bus][2*i+1]*=right;
+                }
+            });
             limiterDelays_[bus].process(buses[bus].data(),count);
             for(int i=0;i<count;++i){const auto l=buses[bus][2*i],r=buses[bus][2*i+1];
                 peaks[bus]=std::max({peaks[bus],std::abs(l),std::abs(r)});
                 buses[0][2*i]+=l;buses[0][2*i+1]+=r;
             }
         }
-        for(std::size_t slot=0;slot<effects_[0].size();++slot)renderEffect(0,slot);
-        busEffects_[0].eq(buses[0].data(), count);
-        captureMixerTap(MixerTapPoint::Eq, 0);
-        const auto source=detectorSource[0];
-        busEffects_[0].processCompression(
-            buses[0].data(), count,
-            source>=0 ? detector[source].data() : nullptr);
-        captureMixerTap(MixerTapPoint::Compressor, 0);
-        busEffects_[0].delay(buses[0].data(), count);
-        captureMixerTap(MixerTapPoint::Delay, 0);
-        busEffects_[0].reverb(buses[0].data(), count);
-        captureMixerTap(MixerTapPoint::Reverb, 0);
+        renderInserts(0,scratch);
+        renderEq(0);
+        captureMixerTap(MixerTapPoint::Eq, 0, 0, count);
         const auto fixedMaster = control(busMix_[0], false);
         const bool automatedMasterPan = timeline && (outgoingTempo || !plan_.mixerAutomation[0][1].points.empty());
         auto master = masterGain_.load(std::memory_order_relaxed);
         const auto upstream=latency_-masterLimiterLatency_;
         const bool clickEnabled=timeline && !postroll_ && metronome_.load(std::memory_order_relaxed);
-        for (int i = 0; i < count; ++i) {
-            auto gain = master;
-            const auto rendered=renderedFrames_+unsigned(i);
-            if(timeline && !plan_.masterAutomation.points.empty()){
-                const auto delayedFrame=delayedScoreClock && upstream?
-                    double(automationClock_.delayed(rendered,upstream).frame):
-                    std::max(0.,double(frame+i)-upstream);
-                const auto &curve=outgoingTempo && rendered-automationTransitionStart_<upstream?
-                    outgoingTempo->masterAutomation:plan_.masterAutomation;
-                gain=float(std::pow(10.,curve.valueAt(delayedFrame,0)/20));
+        processStrip(0,[&](int first,int end){
+            for (int i = first; i < end; ++i) {
+                auto gain = master;
+                const auto rendered=renderedFrames_+unsigned(i);
+                if(timeline && !plan_.masterAutomation.points.empty()){
+                    const auto delayedFrame=delayedScoreClock && upstream?
+                        double(automationClock_.delayed(rendered,upstream).frame):
+                        std::max(0.,double(frame+i)-upstream);
+                    const auto &curve=outgoingTempo && rendered-automationTransitionStart_<upstream?
+                        outgoingTempo->masterAutomation:plan_.masterAutomation;
+                    gain=float(std::pow(10.,curve.valueAt(delayedFrame,0)/20));
+                }
+                auto [left, right] = automatedMasterPan ? busControl(0, false, upstream, i) : fixedMaster;
+                auto l = buses[0][2 * i] * left * gain, r = buses[0][2 * i + 1] * right * gain;
+                if(clickEnabled && rendered>=upstream){
+                    const auto clock=upstream?automationClock_.delayed(rendered,upstream).frame:frame+i;
+                    auto &track=automationTransition_ && automationTransition_->retimedClick &&
+                        rendered-automationTransitionStart_<upstream?*automationTransition_->retimedClick:clickTrack_;
+                    const float click=track.sample(clock);
+                    // Transfer after the final delayed sample. The old plan can
+                    // retire at this block boundary before the next sample runs.
+                    if(&track!=&clickTrack_ && automationTransition_->retimeAtPlayhead &&
+                       rendered-automationTransitionStart_+1==upstream &&
+                       (!looping || clock+1<automationTransition_->plan.loopEnd))
+                        clickTrack_.continuePulse(track,clock+1,automationClock_.delayed(rendered+1,upstream).frame);
+                    l+=click;r+=click;
+                }
+                if(countInRender_){const auto click=countIn_.sample();l+=click;r+=click;}
+                buses[0][2*i]=l;buses[0][2*i+1]=r;
             }
-            auto [left, right] = automatedMasterPan ? busControl(0, false, upstream, i) : fixedMaster;
-            auto l = buses[0][2 * i] * left * gain, r = buses[0][2 * i + 1] * right * gain;
-            if(clickEnabled && rendered>=upstream){
-                const auto clock=upstream?automationClock_.delayed(rendered,upstream).frame:frame+i;
-                auto &track=automationTransition_ && automationTransition_->retimedClick &&
-                    rendered-automationTransitionStart_<upstream?*automationTransition_->retimedClick:clickTrack_;
-                const float click=track.sample(clock);
-                // Transfer after the final delayed sample. The old plan can
-                // retire at this block boundary before the next sample runs.
-                if(&track!=&clickTrack_ && automationTransition_->retimeAtPlayhead &&
-                   rendered-automationTransitionStart_+1==upstream &&
-                   (!looping || clock+1<automationTransition_->plan.loopEnd))
-                    clickTrack_.continuePulse(track,clock+1,automationClock_.delayed(rendered+1,upstream).frame);
-                l+=click;r+=click;
-            }
-            if(countInRender_){const auto click=countIn_.sample();l+=click;r+=click;}
-            buses[0][2*i]=l;buses[0][2*i+1]=r;
-        }
-        busEffects_[0].limit(buses[0].data(),count);
+        });
         const bool mutedOutput = auditionOutputMuted_.load(std::memory_order_relaxed);
         const auto fadeEnd = auditionFadeEnd_.load(std::memory_order_relaxed);
         const auto fadeInFrames = auditionFadeIn_.load(std::memory_order_relaxed);
@@ -7697,6 +8182,10 @@ void AudioEngine::renderSegment(float *output, int frames, std::uint32_t stagedA
         if(mixerBusObserver_ && timeline)
             mixerBusObserver_->capture(position_+loopOffset_+offset,unsigned(count),std::span(buses).first(busCount_));
         for(int i=0;i<count;++i)peaks[0]=std::max({peaks[0],std::abs(buses[0][2*i]),std::abs(buses[0][2*i+1])});
+        for(unsigned i=immediate;i<pendingCount;++i){
+            pending[i].block.collect(scratch.data());
+            renderChannel(pending[i].channel,SourcePass::CommitDelay);
+        }
 #ifdef CW_TEMPO_STAGE_TRACE
         busMixTimer.finish();
 #endif
@@ -8629,6 +9118,7 @@ void AudioEngine::prefetchSources(unsigned callbackFrames){
 void AudioEngine::beginPostroll() noexcept {
     if(postroll_)return;
     postroll_=true;livePreview_->fill({});
+    if(effectBypasses_)effectBypasses_->postrollStart=renderedFrames_;
     if(programSources_)programSources_->postroll();
     if(sourceTransition_)for(auto &source:sourceTransition_->sources)if(source.previous && !source.previousQuiesced)source.previous->releaseAllNotes();
     loopMode_.fetch_and(~std::uint64_t{1},std::memory_order_relaxed);
@@ -8685,6 +9175,7 @@ void AudioEngine::dispatchPlaybackEvent(const PlaybackEvent &e){
     else if(e.pitch)dispatchSamplerTempoPitch(instrument,e,sampleRate_,loopOffset_);
     else if(!e.on)instrument.noteOff(e.id);
     else {const bool started=restorePlaybackNote(instrument,e,e.frame,sampleRate_,loopOffset_);
+        if(!started && offline_ && failedHostPitchStart(instrument))sourceProcessingError_=true;
         // A one-shot may have naturally finished before the source trim. There
         // is no newly created voice to hold; instrument processing errors remain
         // reported through takeProcessingError(), as for ordinary Note On.
@@ -8707,7 +9198,9 @@ void AudioEngine::restoreMidiNotes(const std::vector<PlaybackEvent> &notes,const
     // first; then press the pedal and restore notes played after the original press.
     for(const auto &context:contexts)if(!skip(context.channel) && context.sostenuto>=64)audioInstruments_[context.channel]->controlChange(context.address,66,0);
     auto start=[&](const PlaybackEvent &event){if(skip(event.channel))return;auto &instrument=*audioInstruments_[event.channel];
-        restorePlaybackNote(instrument,event,at,sampleRate_,loopOffset_);restoreExpressions(instrument,event);
+        if(!restorePlaybackNote(instrument,event,at,sampleRate_,loopOffset_) &&
+           offline_ && failedHostPitchStart(instrument))sourceProcessingError_=true;
+        restoreExpressions(instrument,event);
     };
     for(const auto &event:notes)if(event.midiSostenuto)start(event);
     for(const auto &context:contexts)if(!skip(context.channel) && context.sostenuto>=64)audioInstruments_[context.channel]->controlChange(context.address,66,context.sostenuto);
@@ -10376,7 +10869,6 @@ bool exportWav(const Document &d, const std::filesystem::path &sf2,
     const auto first=std::uint64_t(std::llround(plan.tempo.secondsAt(fromBeat)*sr));
     const auto last=toBeat==-1?plan.length:std::uint64_t(std::llround(plan.tempo.secondsAt(toBeat)*sr));
     if(first>=last || first>=plan.length)throw std::invalid_argument("Export beat range is outside arrangement");
-    if(first)mainCall([&]{e.seek(first);});
     const auto bodyFrames=last-first;
     auto minimumEnd=bodyFrames+std::uint64_t(std::llround(sr*tailSeconds));
     auto remaining = bodyFrames + std::uint64_t(std::llround(sr * (automaticTail ? 120. : tailSeconds)));
@@ -10421,39 +10913,41 @@ bool exportWav(const Document &d, const std::filesystem::path &sf2,
             throw std::runtime_error("Plugin requested restart during offline export; render aborted");
     };
     checkPluginRequests(true);
-    // Trim latency at the file boundary. Priming with a short block shifts all
-// following plugin blocks relative to playback (e.g. 240 frames of lookahead
-// at 48 kHz), changing instruments that smooth controls per processing block.
-auto latencyToSkip = std::uint64_t(e.latencyFrames());
-while (remaining) {
-    if (cancel && cancel->load())
-        throw std::runtime_error("Export cancelled");
-    const auto count = std::uint32_t(std::min<std::uint64_t>(block.size()/2, remaining + latencyToSkip));
-    e.process(block.data(), count);
-    checkPluginRequests();
-    const auto skip = std::uint32_t(std::min<std::uint64_t>(count, latencyToSkip));
-    latencyToSkip -= skip;
-    const auto frames = count - skip;
-    if (!frames) continue;
-    auto *samples = block.data() + 2 * skip;
-    if (outputChannels == 1)
-        for (std::uint32_t frame = 0; frame < frames; ++frame)
-            samples[frame] = .5f * samples[frame * 2] + .5f * samples[frame * 2 + 1];
-    if (sf_writef_float(file, samples, frames) != frames)
-        throw std::runtime_error("WAV write failed; check available disk space");
-    if(automaticTail){
-        for(std::uint32_t frame=0;frame<frames;++frame){
-            const auto left=samples[frame*outputChannels],right=samples[frame*outputChannels+outputChannels-1];
-if(!std::isfinite(left) || !std::isfinite(right))throw std::runtime_error("Nonfinite export audio");
+    // A seek can chase notes but cannot reconstruct LFOs, delay lines or
+    // compressor history. Process the same blocks as a full bounce, discarding
+    // the prefix and PDC at the output so the cut does not shift block boundaries.
+    const auto preroll = first + std::uint64_t(e.latencyFrames());
+    auto discard = preroll;
+    while (remaining) {
+        if (cancel && cancel->load())
+            throw std::runtime_error("Export cancelled");
+        const auto count = std::uint32_t(std::min<std::uint64_t>(block.size()/2, remaining + discard));
+        e.process(block.data(), count);
+        checkPluginRequests();
+        const auto skip = std::uint32_t(std::min<std::uint64_t>(count, discard));
+        discard -= skip;
+        const auto frames = count - skip;
+        if (progress) {
+            const auto planned = automaticTail ? std::max(minimumEnd, bodyFrames + silenceFrames) : written + remaining;
+            const auto done = preroll - discard + std::min(written + frames, planned);
+            const auto fraction = .85f * float(done) / float(preroll + planned);
+            progress->store(std::max(progress->load(std::memory_order_relaxed), fraction), std::memory_order_relaxed);
+        }
+        if (!frames) continue;
+        auto *samples = block.data() + 2 * skip;
+        if (outputChannels == 1)
+            for (std::uint32_t frame = 0; frame < frames; ++frame)
+                samples[frame] = .5f * samples[frame * 2] + .5f * samples[frame * 2 + 1];
+        if (sf_writef_float(file, samples, frames) != frames)
+            throw std::runtime_error("WAV write failed; check available disk space");
+        if(automaticTail){
+            for(std::uint32_t frame=0;frame<frames;++frame){
+                const auto left=samples[frame*outputChannels],right=samples[frame*outputChannels+outputChannels-1];
+                if(!std::isfinite(left) || !std::isfinite(right))throw std::runtime_error("Nonfinite export audio");
                 if(written+frame>=bodyFrames && std::max(std::abs(left),std::abs(right))<silenceThreshold)++quiet;else quiet=0;
             }
         }
         written+=frames;remaining-=frames;
-        if (progress) {
-            const auto planned = automaticTail ? std::max(minimumEnd, bodyFrames + silenceFrames) : written + remaining;
-            const auto fraction = .85f * float(std::min(written, planned)) / float(planned);
-            progress->store(std::max(progress->load(std::memory_order_relaxed), fraction), std::memory_order_relaxed);
-        }
         if(automaticTail && remaining>0 && written>=minimumEnd && quiet>=silenceFrames){
             // Re-query before committing the endpoint, even inside a maintenance batch.
             checkPluginRequests(true);

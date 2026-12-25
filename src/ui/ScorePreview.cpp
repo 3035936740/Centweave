@@ -185,7 +185,7 @@ void visitChordNotes(const ScorePreviewScene &scene, const ScorePreviewLayers &l
         const auto [patternIndex, channelIndex] = scene.groupSources[note.group];
         const auto &channel = scene.score->channels[channelIndex];
         if (channel.muted || (!look.soloInstruments.empty() && !look.soloInstruments.contains(channel.id))) continue;
-        if (look.chordTracks.empty() && isGmDrumKit(channel)) continue;
+        if (look.chordTracks.empty() && isPercussion(channel)) continue;
         if (!look.chordTracks.empty()) {
             const auto group = look.chordTracks.find(scene.score->patterns[patternIndex].id);
             if (group == look.chordTracks.end() || !group->second.contains(channel.id)) continue;
@@ -1628,6 +1628,24 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     output.popClip();
 }
 
+double ScorePreviewScene::audioExportEndBeat(const ScorePreviewSettings &look) const {
+    if (soundtrack || !score) return -1.;
+    // Only the MP4 muxer cuts the prefix, preserving pedal, delay and LFO
+    // history. Keep one sample for independent intro / out-point rounding.
+    const auto cutoff = std::max(0., exportRange(look).end - look.intro) + 1. / scoreMp4SampleRate;
+    if (cutoff < duration) return tempo.beatAt(cutoff);
+
+    // The ordinary audio export may run past the last visible clip because
+    // of an automation point. Keep those points for interpolation, but stop
+    // rendering when the video has consumed its full tail.
+    const auto *reference = referenceAutomation(*score);
+    for (const auto &lane : score->automation)
+        if (&lane != reference && lane.enabled && !lane.outsideArrangement && !lane.points.empty() &&
+            tempo.secondsAt(lane.points.back().at.value()) > cutoff)
+            return tempo.beatAt(cutoff);
+    return -1.;
+}
+
 void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettings &settings,
                         const std::filesystem::path &base, const std::filesystem::path &output,
                         const std::atomic<bool> &cancel, std::atomic<float> &progress,
@@ -1651,6 +1669,8 @@ void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettin
         options.tailSeconds = scorePreviewAudioTail;
         options.sampleRate = scoreMp4SampleRate;
         options.audioChannels = 2;
+        options.fromBeat = 0.;
+        options.toBeat = scene.audioExportEndBeat(settings);
         // Only hosted plugins need the UI thread for preparation and periodic servicing.
         if (options.mainThreadTasks && std::ranges::all_of(scene.score->channels, isBuiltinInstrument) &&
             std::ranges::all_of(scene.score->mixer, [](const MixerStrip &strip) { return strip.effects.empty(); }))

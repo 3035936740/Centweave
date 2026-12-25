@@ -243,6 +243,7 @@ void AppShell::pluginAutomationTick(bool finalizing){
         if(!plugin)return;
         const bool overflow=plugin->takePluginEditOverflow();
         if(plugin->takeStateDirty() || overflow){
+            if(channel!=SIZE_MAX)pluginPitchEdited(channel);
             pendingPatternSync_.insert(plugin);
             pluginStateUnsaved_=true;
         }
@@ -264,8 +265,10 @@ void AppShell::pluginAutomationTick(bool finalizing){
                 event=pendingPluginEdit_->event;
                 if(pluginTake_->failed())pendingPluginEdit_.reset();
             }else if(!plugin->popPluginEdit(event))break;
-            if(event.kind==PluginEditKind::Value || event.kind==PluginEditKind::DeferredValue)
+            if(event.kind==PluginEditKind::Value || event.kind==PluginEditKind::DeferredValue){
                 pendingPatternSync_.insert(plugin);
+                if(channel!=SIZE_MAX)pluginPitchEdited(channel);
+            }
             if(event.kind==PluginEditKind::DeferredValue){
                 const bool stopped=!playing_ && !enginePreviewing_ && !inputRunning_;
                 if(bus>=document_.mixer.size() || !engine_.queueEffectEditorParameter(bus,slot,event.parameter,event.value,stopped)){

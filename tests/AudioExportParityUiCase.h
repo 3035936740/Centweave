@@ -99,25 +99,57 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             require(frames && frames<=48000*120,"Unexpected test length");
             // Align every path to the first audible frame, accounting for
             // both the plugin bridge and effect lookahead on that engine.
-            const auto capture=[&](AudioEngine &source,bool preview) {
+            const auto capture=[&](AudioEngine &source,bool tickSource,std::size_t lead=0) {
                 const auto delay=source.latencyFrames();
-                std::vector<float> samples(2*(frames+delay));
-                for(std::size_t pos=0;pos<frames+delay;) {
-                    const auto count=unsigned(std::min<std::size_t>(block,frames+delay-pos));
+                const auto total=lead+frames+delay;
+                std::vector<float> samples(2*total);
+                for(std::size_t pos=0;pos<total;) {
+                    const auto count=unsigned(std::min<std::size_t>(block,total-pos));
                     source.processInputAt(nullptr,0,samples.data()+2*pos,count,1'000'000'000ull+pos*1'000'000'000ull/48000);
                     if(source.takePluginProcessingError())throw std::runtime_error(source.processingErrorReason());
                     pos+=count;
                     if(!plugins)continue;
-                    if(pos<frames && pos%(2*block)==0) {
-                        if(preview)source.mainThreadTick();
+                    if(pos<lead+frames && pos%(2*block)==0) {
+                        if(tickSource)source.mainThreadTick();
                         else app.tick();
                     }
                     // Even direct 32-bit VST2 uses the real-time bridge.
                     std::this_thread::sleep_for(std::chrono::duration<double>(double(count)/48000));
                 }
+                if(lead)samples.erase(samples.begin(),samples.begin()+2*lead);
                 return std::pair{delay,std::move(samples)};
             };
-            const auto [latency,live]=capture(engine,false);
+            auto [latency,live]=capture(engine,false);
+            if(scope==Scope::Range) {
+                const auto first=std::size_t(std::llround(TempoMap(score).secondsAt(score.loopStart.value())*48000));
+                // A transport jump resets voices and effects. Check it against a fresh
+                // engine at the same position before checking continuous playback.
+                app.stop();
+                auto fresh=std::make_unique<AudioEngine>();
+                fresh->setLoop(false);
+                fresh->prepare(score,base,48000,false,app.pluginWorkerExecutable(),512);
+                fresh->seek(first,app.audioSettings_.bufferFrames);
+                const auto [offset,expected]=capture(*fresh,true);
+                fresh->stopProcessing();
+                fresh.reset();
+                double peak=0,error=0;
+                for(std::size_t i=0;i<frames*2;++i) {
+                    const double x=live[2*latency+i],y=expected[2*offset+i];
+                    require(std::isfinite(x) && std::isfinite(y),"Non-finite audio after seek");
+                    peak=std::max(peak,std::abs(x));
+                    error=std::max(error,std::abs(x-y));
+                }
+                require(peak>=1.e-6 && error<=1.e-6,"Range seek differs from a fresh transport");
+                // A range export retains pre-range phase, tails and dynamics. Capture
+                // the same history on the transport and trim it at the sample boundary.
+                app.seekBeat_=0;
+                app.play();
+                require(app.playing_,"Continuous transport failed to start");
+                if(plugins)app.tick();
+                auto aligned=capture(engine,false,first);
+                latency=aligned.first;
+                live=std::move(aligned.second);
+            }
             const auto startPreview=[&] {
                 app.playScorePreview(0);
                 waitPreview(app);
@@ -182,10 +214,33 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             const auto [delay,samples]=capture(app.scorePreviewAudio_->engine,true);
             app.pauseScorePreview();
             compare(true,delay,samples);
-            if(edit!=Edit::None || name=="expression" || name=="instrument" || name=="insert") {
+            // A .cwv fixture may include multiple inserts, sends and master effects.
+            // Exercise the actual MP4 bounce in both playback modes as well as
+            // capturing the preview. A successful preview alone does not test muxing.
+            if(edit!=Edit::None || name=="expression" || name=="quiet-aac" || name=="instrument" || name=="insert" ||
+               fixture.extension()==".cwv") {
                 auto &look=app.scorePreviewSettings_;
                 look.width=480;look.height=270;look.fps=12;
                 render(app,dir/(name+".mp4"));
+                if(name=="quiet-aac") {
+                    // The peak is below half a signed 16-bit step. A direct
+                    // float -> PCM16 conversion would encode total silence.
+                    const auto decoded=dir/"quiet-decoded.wav";
+                    const auto decode=runProcess(findExecutable("ffmpeg"),{"-nostdin","-v","error","-n",
+                        "-i",pathToUtf8(dir/(name+".mp4")),"-map","0:a:0","-c:a","pcm_f32le",pathToUtf8(decoded)},30000);
+                    require(decode.started && !decode.timedOut && decode.exitCode==0,"Cannot decode quiet video mix");
+                    const auto aac=SampleAsset::load(decoded);
+                    require(aac.sampleRate==wav.sampleRate && aac.frames()>=frames,"Incomplete quiet video mix");
+                    double peak=0,power=0,decodedPower=0,cross=0;
+                    for(std::size_t i=0;i<frames*2;++i){
+                        const double x=wav.stereo[i],y=aac.stereo[i];
+                        peak=std::max(peak,std::abs(x));
+                        power+=x*x;decodedPower+=y*y;cross+=x*y;
+                    }
+                    require(peak>1.e-6 && peak<.5/32767,"Quiet fixture does not exercise the PCM16 threshold");
+                    require(decodedPower>.95*power && decodedPower<1.05*power &&
+                            cross>.985*std::sqrt(power*decodedPower),"AAC lost the quiet mix or changed its gain");
+                }
                 if(name=="expression") {
                     // Check the actual presentation defaults as well as the dry comparison.
                     const ScorePreviewSettings defaults;
@@ -204,6 +259,26 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
                                     "Score presentation changed more than the requested outro fade");
                     }
                     render(app,dir/"presentation.mp4");
+                    // Seven frames at 30 fps are exactly 11200 audio samples,
+                    // but not a whole number of milliseconds. Check the actual
+                    // AAC edit length in movie ticks, not the encoded padding.
+                    look.intro=0;
+                    look.fps=30;
+                    look.range={.125,.35};
+                    const auto cut=dir/"fractional-cut.mp4";
+                    render(app,cut);
+                    std::ifstream stream(cut,std::ios::binary);
+                    const std::string bytes(std::istreambuf_iterator<char>{stream},{});
+                    const auto field=[&](std::string_view atom,std::size_t offset){
+                        const auto pos=bytes.rfind(atom);
+                        require(pos!=std::string::npos && bytes.size()-pos>=offset+4 &&
+                                bytes[pos+4]==0,"Missing version-zero movie header or edit list");
+                        std::uint64_t result=0;
+                        for(unsigned i=0;i<4;++i)result=result*256+static_cast<unsigned char>(bytes[pos+offset+i]);
+                        return result;
+                    };
+                    const auto scale=field("mvhd",16);
+                    require(scale && field("elst",12)*30==7*scale,"AAC edit list truncated the last video frame");
                 }
             }
         } catch(const std::exception &e) {
@@ -232,6 +307,27 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
     if(fixture.empty()) {
         check("dry",dry);
         check("expression",express);
+        {
+            ScorePreviewSettings look;
+            look.intro=.125;
+            look.offset=0.;
+            const auto natural=makeScorePreview(express,{},look);
+            require(natural->audioExportEndBeat(look)==-1.,"A normal video must keep the release tail");
+            auto longMix=express;
+            longMix.automation.push_back(ramp("piano","gainDb",0,-8));
+            longMix.automation.back().points.back().at=Beat(258);
+            const auto bounded=makeScorePreview(longMix,{},look);
+            const auto checkCutoff=[&]{
+                const auto seconds=bounded->tempo.secondsAt(bounded->audioExportEndBeat(look));
+                const auto guard=(seconds+look.intro-bounded->exportRange(look).end)*48000.;
+                require(std::abs(guard-1.)<.001,"Video mix skipped the tail or rendered beyond its last sample");
+            };
+            checkCutoff();
+            look.range={.25,look.intro+bounded->duration+.25};
+            checkCutoff();
+            look.range={.25,.825};
+            checkCutoff();
+        }
         auto changedBank=express;
         changedBank.channels[0].asset="resources/soundfonts/MuseScore_General.sf2";
         changedBank.channels[0].preset=40;
@@ -243,7 +339,12 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
         check("pcm16",express,Scope::Song,512,false,Output::Pcm16);
         check("pcm24",express,Scope::Song,512,false,Output::Pcm24);
         check("mono",express,Scope::Song,512,false,Output::Mono);
-        if(!findExecutable("ffmpeg").empty())check("flac",express,Scope::Song,512,false,Output::Flac);
+        if(!findExecutable("ffmpeg").empty()){
+            check("flac",express,Scope::Song,512,false,Output::Flac);
+            auto quiet=express;
+            quiet.masterGain=.00001;
+            check("quiet-aac",quiet);
+        }
         auto mix=express;
         mix.channels[0].pan=.36;
         mix.channels[0].gain=.6;

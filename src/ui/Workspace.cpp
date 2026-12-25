@@ -38,6 +38,11 @@ using gui::Key;
 using gui::Rect;
 using gui::darken;
 namespace {
+void fitDialogPosition(Rect &r,float width,float height) {
+    r.x=std::clamp(r.x,0.f,std::max(0.f,width-r.w));
+    r.y=std::clamp(r.y,0.f,std::max(0.f,height-r.h));
+}
+
 void openProjectLink(gui::Gui &gui, const char *url) {
     if (!SDL_OpenURL(url)) gui.setClipboard(url);
 }
@@ -90,6 +95,12 @@ void AppShell::layoutWindows(bool force) {
         }
     }
     if(resized){
+        // A DPI increase can shrink the logical client even on the same 4K
+        // framebuffer. Keep cached dialogs (including closed ones) reachable
+        // without overriding a user's position on normal drag frames.
+        if(lastWorkspace_.right()>w.right()+.5f || lastWorkspace_.bottom()>w.bottom()+.5f){
+            for(auto &[key,rect]:dialogRects_)fitDialogPosition(rect,g().width(),g().height());
+        }
         const std::pair<PanelWindow *,gui::Vec2> panels[]={{&playlistWin_,{260,160}},{&rackWin_,{230,150}},{&mixerWin_,{260,180}},{&rollWin_,{380,240}}};
         for(const auto &[panel,minimum]:panels){auto &r=panel->rect;
             r.w=std::clamp(r.w,minimum.x,std::max(minimum.x,w.w-8));r.h=std::clamp(r.h,minimum.y,std::max(minimum.y,w.h-8));
@@ -144,9 +155,7 @@ Rect &AppShell::dialogRect(const std::string &key, float width, float height) {
         // The browser offsets the workspace. Keep the first opening of a large
         // panel (in particular the preview inspector and its transport) on screen.
         // Manual placement on subsequent frames is still up to the user.
-        auto &r=it->second;
-        r.x=std::clamp(r.x,0.f,std::max(0.f,g().width()-r.w));
-        r.y=std::clamp(r.y,0.f,std::max(0.f,g().height()-r.h));
+        fitDialogPosition(it->second,g().width(),g().height());
     }
     return it->second;
 }
@@ -294,6 +303,11 @@ void AppShell::drawGeneralSettings(Form &form) {
     if(form.checkbox(L("White key note labels"),whiteLabels,true))setShowNoteLabels(false,whiteLabels);
     if(form.checkbox(L("Show degree numbers"),rollDegreeNumbers_,false))savePreferences();
     drawLanguageSettings(form);
+    form.heading(L("Plugins"));
+    bool autoPitch=autoPluginPitch_;
+    if(form.checkbox(L("Automatically correct pitch when loading plugins"),autoPitch,true))
+        setAutoPluginPitch(autoPitch);
+    form.wrapped(L("Checks new instruments in the background and remembers verified tuning. Manual choices take priority."),g().theme().textDim);
     form.heading(L("Arrangement"));
     bool crossTrackNotes = rollCrossTrackNotes_;
     if(form.checkbox(L("Show notes from other arrangement tracks"),crossTrackNotes,true))
@@ -1047,9 +1061,7 @@ void AppShell::menuBar(Rect r) {
         if(g().menuItem(L("Add sampler"), {}, false, !full, Icon::AudioFile))addChannel("sampler");
         const bool synthLesson=guide_.open && guide_.lesson=="add" && !guide_.observed;
         if(synthLesson && !guide_.popupCue && !full){
-            auto row=g().popupContent().takeTop(gui::menuItemHeight);
-            row.y=g().menuCursor();
-            guidePopupCue(row,"No bundled plug-in here. Click RasterTone to add the built-in synth.");
+            guideMenuChoice("No bundled plug-in here. Click RasterTone to add the built-in synth.");
         }
         if(g().menuItem("RasterTone", {}, false, !full, Icon::Synth)){
             const auto count=document_.channels.size();
@@ -1076,10 +1088,7 @@ void AppShell::menuBar(Rect r) {
                 }catch(const std::exception &e){status_=e.what();}
             });
         if(g().menuItem(L("Add insert"), {}, false, document_.mixer.size() < 33, Icon::Mixer)) {
-            stop();
-            const auto before = document_;
-            document_.mixer.push_back(MixerStrip{});
-            changed(before);
+            addMixerInsert();
         }
         generalInstrumentMenu(!full);
         g().endPopup();
@@ -1693,7 +1702,10 @@ void AppShell::statusBar(Rect r) {
         g().icon({row.x, r.y + 4, 14, 14}, Icon::Export, t.accent);
         row.next(16);
     }
-    const std::string message = (playbackCompileTicket_ || engine_.playbackUpdatePending()) ? L("Preparing playback update...") : L(status_.c_str());
+    const auto pitch=autoPitch_ && !pluginFailure_ && !exportFuture_.valid() && playbackCompileError_.empty()
+        ? autoPitchStatus() : std::string{};
+    const std::string message = (playbackCompileTicket_ || engine_.playbackUpdatePending()) ? L("Preparing playback update...") :
+        !pitch.empty() ? pitch : L(status_.c_str());
     const Rect text = row.rest();
     g().label(text, message, t.text, t.smallFont);
     if(!playbackCompileError_.empty() && g().hoverable(text))g().tooltip(playbackCompileError_);

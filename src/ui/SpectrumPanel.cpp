@@ -214,7 +214,10 @@ void AppShell::spectrumPanel(){
         endDialog("spectral-regions",regions);
     }
     spectralMaskPanel();
-    auto f=dialog("spectrum",L("Spectrum analysis"),spectrumOpen_,700,720);
+    // Keep the main menu reachable on shorter workspaces. The spectrum form
+    // already scrolls, so its initial height need not fill the whole window.
+    const float spectrumHeight=std::clamp(g().height()-48.f,120.f,720.f);
+    auto f=dialog("spectrum",L("Spectrum analysis"),spectrumOpen_,700,spectrumHeight);
     if(!f){endDialog("spectrum",f,720);return;}
     f->stretchNumericFields();
     const auto &t=g().theme();

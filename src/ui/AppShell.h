@@ -64,8 +64,11 @@ enum class HistoricalTuningGroup;
 // panels; panels draw with the software interface toolkit in src/gui.
 class AppShell {
     friend struct UiTests;
+    friend struct ChannelPanelTests;
     friend struct GuideWalkthrough;
     friend int runBeginnerGuideTest(const std::filesystem::path &,const std::filesystem::path &,Language);
+    friend int runAutoPitchUiTest(const std::filesystem::path &,const std::filesystem::path &,Language,const std::filesystem::path &);
+    friend int runAudioGraphEditTest(const std::filesystem::path &,const std::filesystem::path &,Language,const std::filesystem::path &);
     bool headlessAudio_ = false;
     Language language_ = Language::English;
     std::string uiLanguageChoice_ = "auto", systemLocale_, activeLocale_ = "en";
@@ -219,6 +222,7 @@ class AppShell {
     void guidePrepare();
     void guideCloseButton(gui::Rect window);
     void guidePopupCue(gui::Rect area,const char *instruction,bool nested=false);
+    void guideMenuChoice(const char *instruction,bool nested=false);
     bool shortcutsOpen_=false;
     std::string shortcutsSearch_;
     int shortcutsSection_=0;
@@ -305,7 +309,10 @@ class AppShell {
         bool rasterLineMoved = false;
         float rasterScroll = 0;
         std::string rasterSearch;
-        bool sf2ToneExpanded = false;
+        int soundFontPage = 0, samplerPage = 0, pluginPage = 0;
+        int drumPage=0,drumBank=0,drumPad=0,drumLayer=0;
+        std::array<gui::Rect,16> drumTargets{};
+        std::string parameterSearch;
         int generalPage = 0, generalFamily = -1, generalPreviewKey = -1;
         float generalScroll = 0, generalLicenseScroll = 0;
         std::string generalSearch;
@@ -314,6 +321,7 @@ class AppShell {
         std::filesystem::file_time_type sf2CatalogTime{};
         std::vector<Sf2PresetEntry> sf2Catalog;
         std::string mpeState;
+        int pitchMode=-1,pitchVoices=8,lastPitchMode=-1,lastPitchVoices=0;
         MpeOutputConfig mpeDraft{}, mpeSaved{};
         int programChannel = 1, programNumber = 1, bankMsb = 0, bankLsb = 0;
         bool selectBank = false;
@@ -349,6 +357,9 @@ class AppShell {
     void sf2PresetControls(Form &, Channel &, ChannelSettingsWindow &);
     void generalInstrumentMenu(bool enabled);
     void rasterTonePanel(Form &, bool busy, std::size_t, ChannelSettingsWindow &);
+    void drumPadPanel(Form &,bool,std::size_t,ChannelSettingsWindow &);
+    void assignDrumFile(const std::string &,int,int,const std::filesystem::path &);
+    bool dropOnDrumPad(std::span<const gui::FileDrop>);
     void generalInstrumentPanel(Form &, bool busy, std::size_t, ChannelSettingsWindow &);
     void generalPreview(Form &, bool busy, std::size_t, ChannelSettingsWindow &);
     void rackChannelBatchMenu(gui::Rect row, bool editable, std::vector<std::string> &cloneTracks);
@@ -422,6 +433,7 @@ class AppShell {
     void setShowNoteLabels(bool black, bool visible);
     void noteLabelMenuItems();
     const std::vector<std::string> &pitchClassChoices() const;
+    static const std::vector<std::string> &pitchClassChoices(bool flats,bool paired=false);
     enum class SettingsSection {General, Midi, Audio, Theme, Locations, Extensions, About};
     std::unique_ptr<extensions::WorkspaceExtensions> extensions_;
     std::string extensionMessage_, extensionRemoveId_;
@@ -899,6 +911,33 @@ class AppShell {
         std::string channel;
     };
     std::optional<PendingPatternStart> pendingPatternStart_;
+    // Only the UI owns this transaction. Audio callbacks never see a half
+    // edited document, and the saved transport belongs to this edit alone.
+    struct AudioGraphEdit {
+        enum class Stage { Pause, Apply, Load, Retire, Resume };
+        Stage stage=Stage::Pause;
+        std::string title, item;
+        std::function<void()> apply;
+        std::vector<gui::DrawList> backdrop;
+        std::shared_ptr<StoppedGraphCapture> captures;
+        RetiringPlugins retiring;
+        std::size_t retireCount=0;
+        std::optional<PendingPatternStart> pattern;
+        std::optional<double> anchor;
+        std::uint64_t frame=0;
+        double rate=0;
+        bool presented=false, song=false, paused=false, toolbarPaused=false;
+        bool patternPaused=false, modified=false, failed=false, closeRequested=false;
+    };
+    std::optional<AudioGraphEdit> audioGraphEdit_;
+    bool beginAudioGraphEdit(std::string title,std::string item,std::function<void()> apply={});
+    void pollAudioGraphEdit();
+    void drawAudioGraphEdit();
+    void restoreAudioGraphTransport(const AudioGraphEdit &);
+    void applyDeleteInstrumentTracks(std::span<const std::string>);
+    void addMixerInsert();
+    void removeMixerEffect(std::size_t bus,std::size_t slot);
+    void applyDeleteMixerInsert(std::size_t bus);
     struct PatternPlaybackCursor { std::string patternId; double beat; };
     std::optional<PatternPlaybackCursor> patternPlaybackCursor_;
     double rollRangeAnchor_ = 0;
@@ -972,6 +1011,9 @@ class AppShell {
     gui::Vec2 rollPanSpeed_{}, rollArrowSpeed_{};
     double rollDragScrollTime_ = 0;
     float lowMidi_ = 59.5f, highMidi_ = 76.5f, beatWidth_ = 100, firstBeat_ = 0;
+    std::string rollDrumChannel_;
+    std::optional<std::pair<float,float>> melodicRollRange_;
+    int drumRollTarget_=-1;
     std::string fitRollOnOpen_;
     float playlistBeatWidth_ = 36, playlistFirstBeat_ = 0, playlistRowHeight_ = 46;
     EditorViewportNavigation playlistNavigation_, rollNavigation_;
@@ -1297,9 +1339,22 @@ class AppShell {
     void pluginPanel(Form &form);
     struct PluginPitchSession;
     std::shared_ptr<PluginPitchSession> pluginPitchSession_;
+    // Newly inserted instruments are tracked by id, never by rack position.
+    // At most one isolated measurement/preparation job owns CPU at a time.
+    struct AutoPitch;
+    bool autoPluginPitch_=true;
+    std::shared_ptr<AutoPitch> autoPitch_;
+    void setAutoPluginPitch(bool);
+    void trackPluginPitch(const std::string &id,const std::string *origin=nullptr);
+    void pluginPitchEdited(std::size_t channel,bool editorOpened=false);
+    void cancelAutoPitch(std::string_view id={});
+    void pollAutoPitch();
+    std::string autoPitchStatus() const;
     bool pitchTestReady(std::size_t channel);
     bool pitchTestButton(Form &form, std::size_t channel);
-    void startPitchTest(std::size_t channel);
+    void startPitchTest(std::size_t channel,int hostMode=0,unsigned voices=8);
+    void installPitchRoute(std::size_t channel,const std::string &state,
+                           std::unique_ptr<IInstrument> prepared={},const std::string *automaticOrigin=nullptr);
     void cancelRunningPitchTest();
     void pluginPitchTestPanel();
     void startPluginAutomationTake(std::size_t effectBus=SIZE_MAX,std::size_t effectSlot=SIZE_MAX);

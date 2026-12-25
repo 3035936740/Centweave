@@ -42,7 +42,7 @@ void collectPitches(std::vector<double> &values, const Note &note, double refere
 
 std::vector<double> pitchClasses(const Document &doc, std::span<const Pattern> parts) {
     std::set<std::string_view> drums;
-    for (const auto &ch : doc.channels) if (isGmDrumKit(ch)) drums.insert(ch.id);
+    for (const auto &ch : doc.channels) if (isPercussion(ch)) drums.insert(ch.id);
     std::vector<double> values;
     for (const auto &part : parts) {
         std::map<std::pair<std::string_view,unsigned>,std::vector<const Pattern::MasterPitchEvent*>> lanes;

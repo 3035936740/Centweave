@@ -42,9 +42,7 @@ std::optional<AppShell::AutomationPointAction> AppShell::automationPointMenu(
     for (unsigned i = tempo ? 1 : 0; i < std::size(shapeLabels); ++i) {
         if(!tempo && guide_.open && guide_.lesson=="auto-shape" && guide_.curvePoint &&
            i==unsigned(shape==AutomationShape::Smooth?AutomationShape::Linear:AutomationShape::Smooth)) {
-            auto item=g().popupContent().takeTop(gui::menuItemHeight);
-            item.y=g().menuCursor();
-            guidePopupCue(item,"Click the highlighted shape. It changes the segment after this point.");
+            guideMenuChoice("Click the highlighted shape. It changes the segment after this point.");
         }
         if (g().menuItem(L(shapeLabels[i]), {}, i == unsigned(shape), editable))
             result = AutomationPointAction{Kind::SetShape, static_cast<AutomationShape>(i)};

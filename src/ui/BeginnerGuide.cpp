@@ -73,9 +73,26 @@ void guideArrow(gui::Gui &ui,gui::DrawList &d,Rect target,Rect guide,Gesture ges
     const auto gold=gui::rgba(255,188,72);
     const auto accent=gui::mix(gold,white,.32f*pulse);
     const Rect focus=target.grow(2);
-    d.roundStroke(focus.grow(1),3,dark,3);
-    d.roundStroke(focus,2,accent,2);
-    d.roundStroke(focus.grow(1+6*phase),3,gui::withAlpha(gold,.65f*(1-phase)),2);
+    // On a very small work area a wide preview may have to extend under the
+    // guide. Never draw its pulse on top of the guide's own controls.
+    const auto outline=[&] {
+        d.roundStroke(focus.grow(1),3,dark,3);
+        d.roundStroke(focus,2,accent,2);
+        d.roundStroke(focus.grow(1+6*phase),3,gui::withAlpha(gold,.65f*(1-phase)),2);
+    };
+    if(!local && focus.grow(8).overlaps(guide)) {
+        // Subtract exactly the guide rectangle, including when only a
+        // corner of the outer pulse reaches it.
+        const auto screen=ui.screen();
+        const Rect band{0,guide.y,screen.w,guide.h};
+        for(auto visible:{screen.takeTop(guide.y),screen.cutTop(guide.bottom()),
+                          band.takeLeft(guide.x),band.cutLeft(guide.right())}) {
+            if(!visible.overlaps(focus.grow(8)))continue;
+            d.pushClip(visible);
+            outline();
+            d.popClip();
+        }
+    } else outline();
     // A short pointer for controls within the guide, a labeled one elsewhere.
     const float width=local?0.f:ui.font().measure(caption,theme.fontSize)+44.f;
     const float distance=local?37.f:52.f;
@@ -521,6 +538,18 @@ void AppShell::guidePopupCue(Rect area,const char *instruction,bool nested) {
     guidePopupArrow(g(),area);
 }
 
+void AppShell::guideMenuChoice(const char *instruction,bool nested) {
+    auto &s=guide_;
+    if(!s.open || s.observed || (s.popupCue && !nested))return;
+    auto &ui=g();
+    auto row=ui.popupContent().takeTop(gui::menuItemHeight);
+    row.y=ui.menuCursor();
+    s.menuCue=s.popupCue=true;
+    s.target=row.intersect(ui.clip());
+    s.layer=&ui.dl();
+    s.prompt=instruction;
+}
+
 void AppShell::guideMenu() {
     for(int i=0;i<int(std::size(chapters));++i) {
         if(i==2 || i==6 || i==9)g().menuSeparator();
@@ -600,9 +629,10 @@ void AppShell::guideRollCue(RollCue cue,Rect area) {
         area.y=ui.menuCursor();
     }
     guide_.target=area.intersect(ui.clip()).intersect(ui.screen());
+    if((cue==RollCue::Apply || cue==RollCue::NoChanges || cue==RollCue::CancelEmpty) &&
+       guide_.target.h<area.h-1)guide_.target={};
     guide_.layer=&ui.dl();
-    if(cue!=RollCue::Quantizer && cue!=RollCue::Swatch)return;
-    guidePopupArrow(ui,area);
+    if(cue==RollCue::Swatch)guidePopupArrow(ui,area);
 }
 
 // Called at the real control, in its own layer and clipping context. No duplicate
@@ -629,16 +659,10 @@ void AppShell::guideMark(std::string_view name, Rect area) {
            state.lesson!="roll-menu" && !state.lesson.starts_with("export-") &&
            !state.lesson.starts_with("settings-"))
             state.observed=true;
-        const auto glow=.5f+.5f*std::sin(float(std::fmod(ui.time(),1.25))*5.02655f);
-        auto &draw=ui.dl();
-        draw.fill(row,gui::withAlpha(ui.theme().accent,.10f+.13f*glow));
-        draw.stroke(row,ui.theme().accent,1);
-        const auto x=row.x+1.f+3.f*glow;
-        draw.triangle({x,row.cy()-6},{x,row.cy()+6},{x+6,row.cy()},ui.theme().accent);
-        ui.requestRedraw(1./30);
         return;
     }
     if(state.wanted!=name || state.layer)return;
+    if(name=="export-options" && area.intersect(ui.clip()).h<area.h-1)return;
     area=area.intersect(ui.clip()).intersect(ui.screen());
     if(area.w<2 || area.h<2)return;
     state.target=area;
@@ -688,6 +712,21 @@ void AppShell::guidePanel() {
     if(!state.open || state.embedded || fileRequest_)return;
     auto &ui=g();
     const auto &t=ui.theme();
+    // Menu targets are registered before menuItem paints its hover background,
+    // icon and shortcut. Finish the cue on that same layer, in the left gutter.
+    if(state.layer && ui.popupOpen() && (state.menuCue || state.rollCue==RollCue::Quantizer) &&
+       state.target.h>=12) {
+        auto &draw=*state.layer;
+        const auto row=state.target;
+        const auto glow=.5f+.5f*std::sin(float(std::fmod(ui.time(),1.25))*5.02655f);
+        const auto ink=gui::mix(t.accent,gui::rgba(255,252,243),glow*.45f);
+        draw.fill(row,gui::withAlpha(t.accent,.08f+.09f*glow));
+        draw.stroke(row,ink,1);
+        const float x=row.x-1,y=row.cy();
+        draw.triangle({x-1,y-8},{x-1,y+8},{x+7,y},gui::rgba(22,19,17));
+        draw.triangle({x,y-6},{x,y+6},{x+6,y},ink);
+        ui.requestRedraw(1./30);
+    }
     const auto &chapter=chapters[state.section];
     const auto &step=chapter.steps[state.step];
     const auto target=state.wanted;
@@ -722,6 +761,14 @@ void AppShell::guidePanel() {
     std::string message=L(step.description);
     std::string status=L("Follow the arrow");
     std::string caption;
+    // Match the scrollbar in Gui::endScroll. A wheel gesture on the bar
+    // can't accidentally change a hidden field or a control under the cue.
+    auto scrollCue=[&](bool down) {
+        const auto track=state.avoid.shrink(1).takeRight(9);
+        spot=down?track.takeBottom(36):track.takeTop(36);
+        gesture=Gesture::Wheel;
+        caption.clear();
+    };
     auto success=[&](const char *reason){
         cue=Cue::Next;
         if(reason)message=L(reason);
@@ -746,15 +793,19 @@ void AppShell::guidePanel() {
         message=L(recorder_?"Click Stop and add take when you are finished. Close the recording window before playing the result.":
             recordingFuture_.valid()?"Finishing recording...":
             target=="record-start"?"Check the input and click Start recording. To skip recording, click Close. Play and PAT / SONG work again after you close this window.":
+            target=="record-close" && state.prompt?state.prompt:
             "Click Close at the bottom of Record audio. Play, Space and PAT / SONG are disabled until this window closes.");
-        if(spot.empty()){cue=Cue::None;status=L("Record audio");}
+        if(spot.empty() && state.prompt && !state.avoid.empty() && (target=="record-start" || target=="record-stop")) {
+            scrollCue(true);
+            message=L(state.prompt);
+        } else if(spot.empty()){cue=Cue::None;status=L("Record audio");}
     } else if(state.lesson=="add"){
         if(state.observed)success("The new instrument has its own channel. Double-click the name to open its settings.");
         else if(!pluginImports_.empty() || busy){
             cue=Cue::None;
             message=L("Wait for the instruments to load. You do not need to click again.");
         } else if(state.popupCue && state.prompt)message=L(state.prompt);
-    } else if(state.menuCue && ui.popupOpen()) {
+    } else if(state.menuCue && !state.popupCue && ui.popupOpen()) {
         gesture=Gesture::Left;
         status=L("Follow the arrow");
         if(state.lesson=="project-tuning")message=L("Click Tuning to open the project grid.");
@@ -949,10 +1000,29 @@ void AppShell::guidePanel() {
             }
         }
     } else if(state.lesson.starts_with("browser-")){
+        // The previous chapters can leave several floating analysis windows
+        // over the sidebar. Only point to the topmost one blocking this step.
+        const auto covering=ui.fileDropLayerAt({spot.cx(),spot.cy()});
+        const char *blockingPanel=nullptr;
+        if(!spot.empty())for(const auto *key:{"score-preview","oscilloscope","spectrum","pitch-test"}) {
+            if(covering==ui.id(key) && dialogRects_.contains(key)){blockingPanel=key;break;}
+        }
         if(state.observed)success(browseSample?
             "Preview stopped. The project is unchanged. Next, import a waveform into the playlist.":
             "The edit is back. The latest edit is at the bottom. Last reset returns to the state when you opened the project.");
         else if(target=="browser-show")message=L("Click the folder in the top toolbar or press F8 to show the sidebar.");
+        else if(blockingPanel) {
+            guideCloseButton(dialogRects_.at(blockingPanel));
+            spot=state.target;
+            // The close button itself may be behind another window.
+            if(!ui.down() && !ui.popupOpen() && ui.fileDropLayerAt({spot.cx(),spot.cy()})!=covering) {
+                ui.bringToFront(blockingPanel);
+                ui.requestRedraw();
+            }
+            gesture=Gesture::Left;
+            caption.clear();
+            message=L("Click the highlighted X to reveal the browser on the left.");
+        }
         else if(target=="browser-samples"){
             gesture=Gesture::Left;
             message=L("Click Samples to show the sample folders.");
@@ -1105,11 +1175,11 @@ void AppShell::guidePanel() {
             message=L("Keep the project open while the file is being written. Wait for the output filename.");
         }else if(target=="file")
             message=L("Click File and choose Export, or press Ctrl+R. The export window opens before you choose a file.");
-        else if(state.prompt)message=L(state.prompt);
-        else if(spot.empty()){
-            gesture=Gesture::Wheel;
-            message=L("Scroll down in Export to find Choose output.");
-        }
+        else if(spot.empty() && !state.avoid.empty()){
+            // Format and range are at the top, Choose output at the bottom.
+            scrollCue(!state.prompt);
+            message=L(state.prompt?state.prompt:"Scroll down in Export to find Choose output.");
+        }else if(state.prompt)message=L(state.prompt);
     } else if(state.lesson=="save-copy") {
         if(state.observed && savedDocument_ && !hasUnsavedChanges())success("Your copy is saved. Check its name in the title bar. Ctrl+S now saves changes to that copy.");
         else if(scratch)cue=Cue::Project;
@@ -1343,10 +1413,19 @@ void AppShell::guidePanel() {
         success("You tried a key. Auditioning does not add a note. Click in the grid to write one.");
     else if(target=="roll-keys" && state.prompt)message=L(state.prompt);
 
-    if(cue==Cue::Control && spot.empty()) {
-        if(quantizing) {
-            cue=Cue::None;
-            gesture=Gesture::Wheel;
+    // A narrow playlist hides the picker even when its toggle is on. Use
+    // the guide's panel button to expand it only on an explicit click.
+    const bool fitPicker=(target=="list-new-pattern" || target=="list-picker") && state.prompt;
+    const bool fitLoop=target=="list-bgm" && state.prompt &&
+        playlistDropRect_.w<=(examples::testamentLoopEnd-examples::testamentLoopStart+2)*playlistMinBeatWidth;
+    if(cue==Cue::Control && (fitPicker || fitLoop)) {
+        cue=Cue::Panel;
+        message=L(fitPicker?state.prompt:"Click Playlist below to show both ends of the loop.");
+    } else if(cue==Cue::Control && spot.empty()) {
+        if(quantizing && front && !state.avoid.empty()) {
+            // Point at the scrollable body, never the invisible Apply button.
+            // The next frame picks up the actual button once it scrolls in.
+            scrollCue(true);
             message=L("Scroll to the bottom of the Quantizer window to see the preview and buttons.");
         } else if(target=="keyboard" && front) {
             cue=Cue::None;
@@ -1406,16 +1485,24 @@ void AppShell::guidePanel() {
     // editing panel's size and position separately from this shorter view.
     const bool overview=done && (midi || (target=="roll-link" && patternIndex_<document_.patterns.size() &&
                         document_.patterns[patternIndex_].id==examples::chainId));
-    auto &win=overview?dialogRect("guide-fifths",438,240):dialogRect(guideKey,438,336);
+    const float defaultWidth=std::clamp(ui.width()*.5f-22,378.f,438.f);
+    auto &win=overview?dialogRect("guide-fifths",defaultWidth,240):dialogRect(guideKey,defaultWidth,336);
     const auto avoid=overview?rollGridRect_:state.avoid;
     const bool obstructs=(!local || overview) && !avoid.empty() && win.overlaps(avoid);
     // Keep related settings and preview values visible as well as the actual
     // button. A single step can open several different panels.
-    if(!ui.down() && !ui.popupOpen() && (state.position || obstructs)) {
-        if((state.position && state.step==0) || (!spot.empty() && win.overlaps(spot)) || obstructs) {
+    // A marquee starts in a corner. Keep the entire gesture outside the
+    // floating window, including its draggable resize border.
+    const auto clearance=spot.grow(5);
+    const bool coversTarget=!local && !spot.empty() && win.overlaps(clearance);
+    // A drag has two distinct cues. Avoid the destination too, even while the
+    // mouse is held by the ruler or clip, but never fight a drag of this panel.
+    const bool draggingTarget=ui.down(0) && coversTarget && !win.contains(ui.pressPosition(0));
+    if((!ui.down() || draggingTarget) && !ui.popupOpen() && (state.position || obstructs || coversTarget)) {
+        if((state.position && state.step==0) || coversTarget || obstructs) {
             auto cost=[&](gui::Rect r) {
                 const auto overlap=r.intersect(avoid);
-                return (spot.empty() || !r.overlaps(spot)?0.f:1e8f) +
+                return (spot.empty() || !r.overlaps(clearance)?0.f:r.contains(spot.cx(),spot.cy())?2e8f:1e8f) +
                     (overlap.empty()?0.f:overlap.w*overlap.h);
             };
             const float right=std::max(0.f,ui.width()-win.w-12);
@@ -1427,6 +1514,16 @@ void AppShell::guidePanel() {
             for(float x:{12.f,right})for(float y:{top,bottom}) {
                 gui::Rect candidate{x,y,win.w,win.h};
                 if(cost(candidate)<cost(best))best=candidate;
+            }
+            // A wide keyboard or waveform can leave no room on either side.
+            // Use the full height only when the normal margins hide the cue.
+            if((!spot.empty() && best.overlaps(clearance)) || (overview && best.overlaps(avoid))) {
+                for(float x:{0.f,std::max(0.f,ui.width()-win.w)}) {
+                    for(float y:{top,bottom,0.f,std::max(0.f,ui.height()-win.h)}) {
+                        gui::Rect candidate{x,y,win.w,win.h};
+                        if(cost(candidate)<cost(best))best=candidate;
+                    }
+                }
             }
             if(state.position || cost(best)<cost(win))win=best;
         }
@@ -1511,13 +1608,13 @@ void AppShell::guidePanel() {
     if(cue==Cue::Project && !busy)spot=openBox;
     if(cue==Cue::Previous)spot=previousBox;
     if((cue==Cue::Panel || restart) && !busy)spot=center;
+    if(cue==Cue::Panel)state.launcher=spot;
     if(done)spot=nextBox;
     state.cue=spot;
     if(!local && !ui.popupOpen() && win.contains(spot.cx(),spot.cy()) && !spot.empty()) {
         // The window is movable. Don't point through it at an obscured control.
         if(!ui.down())state.position=true;
     } else if(!ui.modalOpen()) {
-        guideArrow(ui,overlay,spot,win,gesture,caption,local,done,spot==state.target?state.layer:nullptr);
         if(target=="list-cut" && cue==Cue::Control && !spot.empty() && !ui.popupOpen() && !ui.down()){
             const auto u=std::clamp(float(std::fmod(ui.time(),1.50)/1.15),0.f,1.f);
             const auto y=spot.y+u*spot.h;
@@ -1541,6 +1638,9 @@ void AppShell::guidePanel() {
             overlay.stroke(box,stroke,1);
             overlay.circle({box.right(),box.bottom()},3,stroke);
         }
+        // The moving drag demo can cross the pointer, particularly on short
+        // notes. Keep the tip on top throughout the animation.
+        guideArrow(ui,overlay,spot,win,gesture,caption,local,done,spot==state.target?state.layer:nullptr);
     }
     if(next && done && state.lesson.starts_with("export-") && ui.isWindowFront("export"))
         exportSettingsOpen_=false;
@@ -1564,7 +1664,16 @@ void AppShell::guidePanel() {
         if(target.starts_with("roll-") || target=="link-advanced")showPianoRoll();
         else if(target.starts_with("rack-"))showPanel("rack",rackWin_.open);
         else if(step.target.starts_with("mix-"))showPanel("mixer",mixerWin_.open);
-        else if(target.starts_with("list-"))showPlaylist();
+        else if(target.starts_with("list-")) {
+            if(fitPicker || fitLoop) {
+                auto &r=playlistWin_.rect;
+                r.w=std::max(r.w,std::min(ui.width()-8,620.f));
+                r.h=std::max(r.h,std::min(ui.height()-8,320.f));
+                r.x=std::clamp(r.x,0.f,std::max(0.f,ui.width()-r.w-4));
+                r.y=std::clamp(r.y,0.f,std::max(0.f,ui.height()-r.h-4));
+            }
+            showPlaylist();
+        }
         else if(step.target=="keyboard")showPanel("roll-keyboard-config",keyboardConfigOpen_);
         else if(step.target.starts_with("score-"))openScorePreview();
         state.position=true;

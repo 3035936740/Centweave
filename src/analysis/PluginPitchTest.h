@@ -139,10 +139,14 @@ class Renderer {
         for (std::size_t i=0; i<capture_.stereo.size(); i+=512) block(capture_.stereo.data()+i);
         for (std::size_t n=0; n<notes.size(); ++n)
             if (accepted[index(n)]) instrument_.noteOff(first+n);
-        // Reset between independent panel tests, but retain the CLI's release
-        // sequence for the reverse-order and held-note comparison.
-        if (resetBetween) instrument_.silence();
-        skip(94);
+        // Render the queued note-offs before the hard reset. Some CLAP
+        // instruments keep their held keys on reset, and both the direct
+        // and bridged queues discard unprocessed events on silence().
+        if (resetBetween) {
+            skip(4);
+            instrument_.silence();
+            skip(90);
+        } else skip(94);
         return capture_;
     }
 };
@@ -457,6 +461,20 @@ inline void measure(const SampleAsset &audio, std::span<Reading> voices, std::ar
 struct Progress {
     std::atomic<bool> cancel{false};
     std::atomic<std::size_t> completed{0};
+    // Only the disposable automatic probe publishes weighted milestones.
+    // The manual test continues to count individual readings in completed.
+    std::atomic_uint *meter=nullptr;
+    unsigned sweepStart=0,sweepEnd=0;
+    void report(unsigned value) const {
+        // One writer. Optional routes can be skipped or retried.
+        if(meter && value>meter->load(std::memory_order_relaxed))
+            meter->store(std::min(value,99u),std::memory_order_relaxed);
+    }
+    void beginSweep(unsigned first,unsigned last) {
+        sweepStart=first;
+        sweepEnd=last;
+        report(first);
+    }
 };
 inline void run(IInstrument &instrument, Test &test, Progress &progress, bool count=true, std::size_t completedBefore=0) {
     Renderer renderer(instrument,&progress.cancel);
@@ -476,6 +494,9 @@ inline void run(IInstrument &instrument, Test &test, Progress &progress, bool co
             for (auto &voice:voices) voice.status=Reading::Status::OutOfRange;
         }
         if(count) progress.completed.store(completedBefore+attack.first+attack.count,std::memory_order_relaxed);
+        if(progress.meter && progress.sweepEnd>progress.sweepStart)
+            progress.report(progress.sweepStart+unsigned((progress.sweepEnd-progress.sweepStart)*
+                            (attack.first+attack.count)/test.readings.size()));
     }
     test.finish();
 }

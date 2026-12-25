@@ -3053,6 +3053,29 @@ int main(int argc, char **argv) {
             plugin->stopProcessing();
         }
     });
+    test("Calibrated MPE bends follow each held member through a reversal", [&] {
+        PluginPitchAdjustment trim;
+        trim.centreLossCents=.96;
+        trim.up=1.01;trim.down=.99;
+        auto high=MpeBendMotion::attack(.43,8267),low=MpeBendMotion::attack(-.31,8137);
+        auto fresh=MpeBendMotion::attack(0,8192);
+        check(!fresh.advance(.00018,48) && fresh.direction==0,"Fresh key inherited a trim");
+        auto move=[&](MpeBendMotion &member,double target) {
+            check(member.advance(target,48),"Member ignored a new pitch");
+            return trim.offsetForMotion(target,member.direction);
+        };
+        near(move(high,.17),.17*1.01-.0096,1.e-12,"Falling bend above the key");
+        near(move(low,-.17),-.17*.99+.0096,1.e-12,"Rising bend below the key");
+        near(move(high,0),-.0096,1.e-12,"Return from above");
+        near(move(low,0),.0096,1.e-12,"Return from below");
+        check(!high.advance(1.e-8,48) && !low.advance(0,48),"Hold reset the correction");
+        check(!high.advance(.001,48) && !high.advance(.002,48),"Tiny jitter reversed the trim");
+        near(move(high,.003),.003*1.01+.0096,1.e-12,"Small steps did not accumulate");
+        check(low.target==0 && low.direction==1,"Another voice changed the bend history");
+        check(low.advance(-.001,2),"Ignored a resolvable step at a narrower wheel range");
+        trim.centreLossCents=0;
+        near(trim.offsetForMotion(-.15,1),-.15*.99,1.e-12,"Uncalibrated bend acquired a trim");
+    });
     test("Serum velocity follows the sounding chord without scaling modulated patches", [&] {
         SerumVelocityGain gain;
         auto level=[&](unsigned members,bool unmodulated,int frames=64){

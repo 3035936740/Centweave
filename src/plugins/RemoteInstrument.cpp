@@ -3,6 +3,7 @@
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginPitchAdjustment.h"
+#include "plugins/HostPitchDsp.h"
 #include "plugins/ClapMidiPitch.h"
 #include "plugins/Vst2Mpe.h"
 #include "plugins/PluginEventClock.h"
@@ -35,6 +36,14 @@ class RemoteInstrument final:public IInstrument, public PluginPitchReceiver {
     PluginRenderPipeline pipeline_;
     std::unique_ptr<worker::Wire> request_=std::make_unique<worker::Wire>();
     std::array<std::uint64_t,512> notes_{};
+    struct PitchTracking {
+        std::uint64_t serial=0,acknowledged=0;
+        unsigned previousCount=0;
+        std::array<std::uint64_t,512> tokens{};
+        std::array<double,512> base{};
+        std::array<unsigned,16> holds{};
+    };
+    std::unique_ptr<PitchTracking> pitchTracking_;
     std::array<MidiControlAddress,512> noteOwners_{};
     std::array<unsigned,512> mpeMembers_{};
     std::array<int,512> standardMidiKeys_{};
@@ -82,7 +91,12 @@ class RemoteInstrument final:public IInstrument, public PluginPitchReceiver {
     bool failed_=false,offline_=false,processedAudio_=false;
     bool legacyVst2_=false;
     bool clap_=false;
+    bool bridgedVst2_=false;
     bool legacySerumEditor_=false;
+    // A 32-bit VST2 always goes through the playback bridge. Some receivers
+    // smooth per process call. Preserve the same packet boundaries on bounce,
+    // even when MIDI for an unrelated track divides a render block.
+    bool immediateOffline() const noexcept {return offline_ && !bridgedVst2_;}
     bool preparing_=false,replayAhead_=false;std::stop_token preparationCancel_;
     enum class Failure {None,Processing,Events,Exit,Timeout,Transport,Plugin,Deadline,Block,Drain};
     std::atomic<Failure> failure_{Failure::None};
@@ -120,7 +134,29 @@ class RemoteInstrument final:public IInstrument, public PluginPitchReceiver {
         addRawMpeEvents(cost);
         return true;
     }
-    bool appendNoteEvent(worker::NoteEvent event,unsigned channel){
+    void acknowledgePitchVoices(){
+        auto &t=*pitchTracking_;
+        const auto &ack=client_.pitchVoices();
+        if(t.acknowledged==ack.through && t.previousCount==ack.count)return;
+        t.acknowledged=ack.through;
+        t.previousCount=ack.count;
+        const auto end=ack.held.begin()+ack.count;
+        for(std::size_t i=0;i<notes_.size();++i){
+            // The pipeline can be several blocks behind the sending thread.
+            if(notes_[i] && t.tokens[i]<=ack.through &&
+               std::find(ack.held.begin(),end,t.tokens[i])==end)notes_[i]=0;
+        }
+    }
+    bool appendNoteEvent(worker::NoteEvent event,unsigned channel,std::size_t slot){
+        if(pitchTracking_){
+            auto &t=*pitchTracking_;
+            if(event.type==1 || event.type==10){
+                if(!++t.serial)++t.serial;
+                t.tokens[slot]=t.serial;
+                t.base[slot]=HostPitchKey(event.hz,*hostPitch_).base;
+            }
+            event.id=t.tokens[slot];
+        }
         if(!append(event))return false;
         pendingNoteChannels_|=1u<<channel;
         return true;
@@ -195,10 +231,12 @@ public:
                      PluginRenderStandby *renderStandby)
         :client_(exe,plugin,rate,index,5000,state,standby),pipeline_(client_,bridgeFrames,renderStandby),rate_(rate),
          legacyVst2_(pluginFileKind(plugin)=="vst2"),clap_(pluginFileKind(plugin)=="clap"),
-         legacySerumEditor_(pluginWorkerExecutableFor(exe,plugin).filename()=="CentweaveVST2-x86.exe" &&
-                            plugin.stem()=="Serum"){
+         bridgedVst2_(pluginWorkerExecutableFor(exe,plugin).filename()=="CentweaveVST2-x86.exe"),
+         legacySerumEditor_(bridgedVst2_ && plugin.stem()=="Serum"){
         // Keep the setting in host snapshots. Only the worker translates events.
         pitchAdjustment_=pluginPitchAdjustment(state);
+        hostPitch_=pluginHostPitch(state);
+        if(hostPitch_)pitchTracking_=std::make_unique<PitchTracking>();
         adoptMidiMap();
         for(std::size_t bus=0;bus<=client_.outputBusInfo().size();++bus)
             offlineDelays_[bus].prepare(pipeline_.latencyFrames());
@@ -259,7 +297,7 @@ public:
         return true;
     }
     std::atomic<bool> editorEventProcessing_{false};
-    bool editorVisible() const noexcept{return requiresIdleEventProcessing() && client_.editorVisible();}
+    bool editorVisible() const noexcept override{return requiresIdleEventProcessing() && client_.editorVisible();}
     bool requiresIdleEventProcessing() const noexcept override{return editorEventProcessing_.load(std::memory_order_acquire);}
     PluginEditorOpenResult requestEditorOpen() noexcept override{return client_.requestEditorOpen();}
     PluginEditorOpenResult pollEditorOpen() noexcept override{
@@ -387,17 +425,23 @@ public:
         timing.bridgePreallocated=pipeline_.usedStandby();
         return timing;
     }
-    std::uint32_t latencyFrames() const override{return client_.latencyFrames()+pipeline_.latencyFrames();}
+    std::uint32_t bridgeLatency() const noexcept{return pipeline_.latencyFrames();}
+    std::uint32_t latencyFrames() const override{return client_.latencyFrames()+bridgeLatency();}
     std::optional<std::uint32_t> tailFrames() const override{return client_.tailFrames();}
     std::size_t outputBusCount() const override{return client_.outputBusInfo().size();}
     std::vector<PluginOutputBus> outputBusInfo() const override{return client_.portInfoWithNames(false);}
     bool copyOutputBus(std::size_t bus,float *out,int frames) const override{
-        if(!offline_)return !failed_ && pipeline_.copyOutputBus(bus,out,frames);
+        if(!immediateOffline())return !failed_ && pipeline_.copyOutputBus(bus,out,frames);
         if(failed_ || !out || bus>=outputBusCount() || frames<1 || unsigned(frames)>offlineFrames_)return false;std::copy_n(offlineBuses_[bus].begin(),frames*2,out);return true;
     }
     bool usesGlobalPitchBendOnly() const override{return !failed_ && client_.usesGlobalPitchBendOnly();}
     bool usesSharedMidiPitchBend() const override{return !failed_ && client_.usesSharedMidiPitchBend();}
+    HostPitchStats pitchStats() const noexcept override {return client_.pitchStats();}
+    void preparePitchOffline(unsigned count) override {
+        if(hostPitch_){control();client_.preparePitchOffline(count);}
+    }
     const char *pitchSupport() const override{
+        if(hostPitch_)return hostPitch_->description();
         if(pitchAdjustment_.mts)return "MIDI Tuning Standard (single-note tuning)";
         if(legacyVst2_)return supportsMpeMasterPitch()?
             "VST2 per-channel pitch bend":
@@ -446,7 +490,7 @@ public:
             if(!key)return false;
             standardMidiKeys_[free-notes_.begin()]=*key;
         }
-        if(!appendNoteEvent({id,1,0,hz,velocity},0))return false;
+        if(!appendNoteEvent({id,1,0,hz,velocity},0,free-notes_.begin()))return false;
         if(sharedNote){
             standardMidiKeys_[free-notes_.begin()]=sharedNote->key;
             midiPitch_.noteOn(pitchChannel(channel),*sharedNote);
@@ -473,7 +517,7 @@ public:
             if(!key)return false;
             standardMidiKeys_[free-notes_.begin()]=*key;
         }
-        if(!appendNoteEvent({id,10,0,hz,velocity,fixedPitch?worker::fixedPitchSource:channel},channel))return false;
+        if(!appendNoteEvent({id,10,0,hz,velocity,fixedPitch?worker::fixedPitchSource:channel},channel,free-notes_.begin()))return false;
         if(sharedNote){
             standardMidiKeys_[free-notes_.begin()]=sharedNote->key;
             midiPitch_.noteOn(pitchChannel(channel),*sharedNote);
@@ -489,7 +533,8 @@ public:
     void releaseNote(std::size_t index){
         auto &id=notes_[index];
         if(!hasRawMpeRoom(1)){fail(Failure::Events);return;}
-        if(!appendNoteEvent({id,2,0,0,0},noteOwners_[index].channel))return;
+        if(!appendNoteEvent({id,2,0,0,0},noteOwners_[index].channel,index))return;
+        if(pitchTracking_ && pitchTracking_->holds[noteOwners_[index].channel])return;
         if(usesSharedMidiPitchBend())midiPitch_.noteOff(pitchChannel(noteOwners_[index].channel),standardMidiKeys_[index]);
         if(defersMpeNoteOffForPedals() && !deferredPedals_.release(1u<<mpeMembers_[index]))return;
         mpeDamper_.release(mpeMembers_[index]);
@@ -509,7 +554,7 @@ public:
         if(usesSharedMidiPitchBend()){
             const auto channel=pitchChannel(noteOwners_[index].channel);
             const auto bend=midiPitch_.retune(channel,standardMidiKeys_[index],69+12*std::log2(hz/440));
-            if(bend && midiPitch_.needsBend(channel,*bend) && appendNoteEvent({id,3,0,hz,0},noteOwners_[index].channel))
+            if(bend && midiPitch_.needsBend(channel,*bend) && appendNoteEvent({id,3,0,hz,0},noteOwners_[index].channel,index))
                 midiPitch_.setBend(channel,*bend);
             return;
         }
@@ -518,9 +563,18 @@ public:
             if(!zone || std::abs(69+12*std::log2(hz/440)-standardMidiKeys_[index])>zone->bendSemitones ||
                request_->eventCount==request_->events.size())return;
         }
-        appendNoteEvent({id,3,0,hz,0},noteOwners_[index].channel);
+        appendNoteEvent({id,3,0,hz,0},noteOwners_[index].channel,index);
     }
     // Success acknowledges bounded enqueue; unsupported SDK expressions surface as processing errors.
+    bool supportsMidiPitchRetarget() const override {return bool(pitchTracking_);}
+    PitchRetargetReadiness midiPitchRetargetReadiness(std::uint64_t id,double hz) const override {
+        if(!pitchTracking_)return PitchRetargetReadiness::Unsupported;
+        const auto slot=std::find(notes_.begin(),notes_.end(),id);
+        if(!id || slot==notes_.end() || failed_)return PitchRetargetReadiness::Inactive;
+        const auto ratio=hz/pitchTracking_->base[slot-notes_.begin()];
+        return hz<rate_*.5 && ratio>=HostPitchDsp::minRatio && ratio<=HostPitchDsp::maxRatio ?
+            PitchRetargetReadiness::Ready : PitchRetargetReadiness::Unsupported;
+    }
     bool isNoteHeld(std::uint64_t id) const override{return id && !failed_ && std::find(notes_.begin(),notes_.end(),id)!=notes_.end();}
     bool supportsLivePitch() const override{return !failed_ && client_.supportsLivePitch();}
     bool supportsMpeMasterPitch() const override{return !failed_ && client_.supportsMpeMasterPitch();}
@@ -568,7 +622,9 @@ public:
     bool supportsMidiParameter(std::uint32_t id) const override{if(!mappedMidi_ || !client_.midiMetadataValid() || id==UINT32_MAX)return false;for(const auto &channel:midiControls_.mapping())for(const auto &entry:channel)if(entry.id==id)return true;return false;}
     bool sendMidiParameterBatch(std::span<const MidiParameterValue> values) override{return enqueueMapped(values);}
     void setMidiControlPreparation(bool enabled) override{if(enabled){control();client_.refreshMidiParameterMap();adoptMidiMap();}midiControls_.preparation(enabled);}
-    bool supportsMidiController(unsigned cc) const override{return mappedMidi_ && client_.midiMetadataValid() && midiControls_.supports(cc);}
+    bool supportsMidiController(unsigned cc) const override{
+        return (hostPitch_ && hostPitchGate(cc)) || (mappedMidi_ && client_.midiMetadataValid() && midiControls_.supports(cc));
+    }
     bool beginMidiControls(MidiControlAddress address) override{
         if(midiAddressAvailable(address) && midiControls_.begin(address))return true;
         return rejectMappedMidi();
@@ -576,6 +632,8 @@ public:
     bool canAcceptMidiContext(MidiControlAddress address) const override {return !mappedMidi_ || midiAddressAvailable(address);}
     bool controlChange(MidiControlAddress address,unsigned cc,unsigned value) override{
         if(!MidiCCMessage{address.channel,cc,value}.validForPlayback()){error_=true;return false;}
+        if(hostPitch_ && (hostPitchGate(cc) || !mappedMidi_ || !midiControls_.supports(cc)))
+            return sendMidiCC({address.channel,cc,value});
         if(midiAddressAvailable(address)){
             if(cc==123){
                 if(midiControls_.change(address,cc,value,[&](auto){return sendMidiCC({address.channel,cc,value});}))return true;
@@ -619,11 +677,16 @@ public:
         noteOwners_[std::find(notes_.begin(),notes_.end(),id)-notes_.begin()]=address;return true;
     }
     bool restoreMidiNoteState(std::uint64_t id,bool released,bool sostenuto) override {
+        if(pitchTracking_ && isNoteHeld(id)){
+            const auto i=std::find(notes_.begin(),notes_.end(),id)-notes_.begin();
+            return appendNoteEvent({id,worker::restoreHostGateEvent,0,double(released),double(sostenuto)},
+                                   noteOwners_[i].channel,i);
+        }
         if(!mappedMidi_ || sostenuto || !isNoteHeld(id))return false;
         if(!released)return true;
         const auto found=std::find(notes_.begin(),notes_.end(),id);
         const auto channel=noteOwners_[found-notes_.begin()].channel;
-        if(request_->eventCount==request_->events.size() || !appendNoteEvent({id,2,0,0,0},channel))return false;
+        if(request_->eventCount==request_->events.size() || !appendNoteEvent({id,2,0,0,0},channel,found-notes_.begin()))return false;
         *found=0;
         return true;
     }
@@ -671,7 +734,7 @@ public:
             for(const auto &message:messages){
                 if(!addressed(message))continue;
                 if(message.controller==120)pending&=~(1u<<message.channel);
-                else if(message.controller>=123 && pending){
+                else if(message.controller>=123 && pending && !(pitchTracking_ && message.controller==123)){
                     midiControlOrderRejected_=true;
                     return false;
                 }
@@ -725,6 +788,14 @@ public:
                 request_->events[request_->eventCount++]={release.packed(),9,0,0,0,remaining--};
             }
             request_->events[request_->eventCount++]={message.packed(),9,0,0,0,remaining--};
+            if(pitchTracking_){
+                auto &holds=pitchTracking_->holds[message.channel];
+                if(message.controller==121)holds=0;
+                if(message.controller==64 || message.controller==66){
+                    const unsigned bit=message.controller==64?1:2;
+                    holds=message.value>=64 ? (holds|bit) : (holds&~bit);
+                }
+            }
             // VST3 All Sound Off removes queued note events for this channel.
             // Keep the host's preflight in sync for the next submitted batch.
             if(message.controller==120)pendingNoteChannels_&=~(1u<<message.channel);
@@ -767,6 +838,7 @@ public:
                                   message.controller,message.value,trackSostenuto,active);
             }
             if(message.controller!=120 && message.controller<123)continue;
+            if(pitchTracking_ && message.controller==123 && pitchTracking_->holds[message.channel])continue;
             const bool wholeZone=zone && (scoped || message.channel==zone->manager());
             for(std::size_t i=0;i<notes_.size();++i){
                 const auto channel=zone?mpeMembers_[i]:noteOwners_[i].channel;
@@ -782,12 +854,13 @@ public:
         if(!id || !std::isfinite(value) || value<0 || value>1)return false;
         if(budgetsRawMpe() && request_->eventCount==request_->events.size())return false;
         const auto found=std::find(notes_.begin(),notes_.end(),id);
-        return found!=notes_.end() && appendNoteEvent({id,type,0,value,0},noteOwners_[found-notes_.begin()].channel);
+        return found!=notes_.end() && appendNoteEvent({id,type,0,value,0},noteOwners_[found-notes_.begin()].channel,found-notes_.begin());
     }
     void releaseAllNotes(std::uint64_t throughId=UINT64_MAX) override{
         for(std::size_t i=0;i<notes_.size();++i)if(notes_[i] && notes_[i]<=throughId)releaseNote(i);
     }
     void silence() override{
+        if(pitchTracking_)pitchTracking_->holds={};
         notes_.fill(0);midiPitch_.reset();mpeDamper_={};vst2Members_={};deferredPedals_={};deferredPedalMasterCents_=0;clearPendingEvents();
         append({0,4,0,0,0});
     }
@@ -810,7 +883,7 @@ public:
         if(!out || frames<=0)return;
         std::fill_n(out,std::size_t(frames)*2,0.f);
         if(failed_)return;if(frames>256){fail(Failure::Block);return;}
-        if(offline_ && client_.restartPending()){
+        if(immediateOffline() && client_.restartPending()){
             // The old worker cannot process another request. Advance only the
             // host delay lines containing the last successful reply.
             offlineRestartPrefix_=takeRestartAudio(out,unsigned(frames));
@@ -829,7 +902,7 @@ public:
         if(inputSources_[0])std::copy_n(inputSources_[0],frames*2,w.input.begin());else std::fill_n(w.input.begin(),frames*2,0.f);
         for(std::size_t bus=1;bus<inputBusCount();++bus){auto &target=w.auxiliaryInputs[bus-1];if(inputSources_[bus])std::copy_n(inputSources_[bus],frames*2,target.begin());else std::fill_n(target.begin(),frames*2,0.f);}
         inputSources_.fill(nullptr);
-        if(offline_){
+        if(immediateOffline()){
             offlineFrames_=0;if(!client_.submit(w)){fail();return;}
             std::uint32_t voices=0;
             // Offline rendering owns the client and may wait. Reuse the bounded
@@ -841,7 +914,10 @@ public:
                 offlineRestartRemaining_=pipeline_.latencyFrames()+client_.renderedFrames();
             offlineRestartPrefix_=offlineRestartRemaining_?std::min(unsigned(frames),*offlineRestartRemaining_):unsigned(frames);
             if(offlineRestartRemaining_)*offlineRestartRemaining_-=offlineRestartPrefix_;
-        }else if(!(preparing_?pipeline_.processPreparing(w,out,preparationCancel_,5000,replayAhead_,loopOffset):pipeline_.process(w,out,loopOffset)))fail();
+        }else if(offline_ || preparing_){
+            if(!pipeline_.processPreparing(w,out,preparationCancel_,5000, !offline_ && replayAhead_,loopOffset))fail();
+        }else if(!pipeline_.process(w,out,loopOffset))fail();
+        if(pitchTracking_ && !failed_)acknowledgePitchVoices();
         clearPendingEvents();
     }
     // Audio-thread lifecycle hook is intentionally nonblocking; owner-thread controls drain later.
@@ -859,11 +935,11 @@ public:
         if(offline_)for(auto &delay:offlineDelays_)delay.reset();
     }
     unsigned restartRenderPrefix() const noexcept override {
-        return failed_?0:offline_?offlineRestartPrefix_:pipeline_.lastRenderPrefix();
+        return failed_?0:immediateOffline()?offlineRestartPrefix_:pipeline_.lastRenderPrefix();
     }
     unsigned takeRestartAudio(float *output,unsigned frames) noexcept override {
         if(failed_ || frames>256)return 0;
-        if(!offline_)return pipeline_.takeRestartAudio(output,frames);
+        if(!immediateOffline())return pipeline_.takeRestartAudio(output,frames);
         // A GUI control can request a restart between render replies. In
         // that case the bridge contains only previously completed PCM.
         if(!offlineRestartRemaining_ && processedAudio_ && client_.restartPending())
@@ -922,16 +998,26 @@ public:
     }
     void loadState(const std::vector<std::uint8_t> &state) override{control(true);notes_.fill(0);midiPitch_.reset();mpeDamper_={};vst2Members_={};deferredPedals_={};mpeSelector_={};deferredPedalMasterCents_=0;for(auto &delay:offlineDelays_)delay.reset();offlineBuses_={};offlineFrames_=offlineRestartPrefix_=0;offlineRestartRemaining_.reset();
         const auto native=encodePluginState(state);
-        client_.loadProjectState(pitchAdjustment_==PluginPitchAdjustment{}?native:pluginStateWithPitchAdjustment(native,pitchAdjustment_));
+        auto snapshot=pitchAdjustment_==PluginPitchAdjustment{}?native:pluginStateWithPitchAdjustment(native,pitchAdjustment_);
+        client_.loadProjectState(pluginStateWithHostPitch(snapshot,hostPitch_));
         adoptMidiMap();
     }
     std::string captureSuspendedProjectState(){
+        beginSuspendedState();
+        return projectSnapshot(client_.finishProjectStateCapture());
+    }
+    void beginSuspendedState(){
         // Keep unsent events for the first resumed audio block. A dummy
         // render here would advance the plugin delay without the bridge.
         // Explicit UI edits are already stored in the project parameter
         // overlay and reapplied when the snapshot is restored.
         if(!pipeline_.drainForSnapshot()){fail();throw std::runtime_error("Remote plugin snapshot drain failed");}
-        return projectSnapshot(client_.saveProjectState());
+        client_.beginProjectStateCapture(false);
+    }
+    std::optional<std::string> pollSuspendedState(){
+        auto state=client_.pollProjectStateCapture();
+        if(!state)return std::nullopt;
+        return projectSnapshot(std::move(*state));
     }
     std::string captureRestartState(bool preserveBridge,bool activateLatency){
         // The worker snapshot pairs native state with the plugin's own project
@@ -944,7 +1030,7 @@ public:
         waitForRestartState();
         client_.beginProjectStateCapture(true);
     }
-    std::string finishRestartStateCapture(){
+    std::string finishStateCapture(){
         return projectSnapshot(client_.finishProjectStateCapture());
     }
 private:
@@ -990,6 +1076,10 @@ std::string captureRestartingPluginState(IInstrument &source,bool preserveBridge
     if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))return remote->captureRestartState(preserveBridge,activateLatency);
     return capturePluginRestartState(source,activateLatency);
 }
+std::uint32_t remoteBridgeLatency(const IInstrument &source) noexcept{
+    const auto *remote=dynamic_cast<const RemoteInstrument *>(&source);
+    return remote?remote->bridgeLatency():0u;
+}
 bool remoteEditorVisible(const IInstrument &source) noexcept{
     const auto *remote=dynamic_cast<const RemoteInstrument *>(&source);
     return remote && remote->editorVisible();
@@ -1016,13 +1106,56 @@ void captureRestartingPluginStates(std::span<RestartStateCapture> captures){
         }catch(const std::exception &){ /* This source can recover separately. */ }
     }
     for(std::size_t i=0;i<captures.size();++i)if(auto *remote=pending[i]){
-        try{captures[i].state=remote->finishRestartStateCapture();}
+        try{captures[i].state=remote->finishStateCapture();}
         catch(const std::exception &){ /* Take the remaining replies even if one failed. */ }
     }
 }
 std::string captureSuspendedProjectPluginState(IInstrument &source){
     if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))return remote->captureSuspendedProjectState();
     return capturePluginState(source);
+}
+StoppedGraphCapture::~StoppedGraphCapture(){
+    // An aborted transaction must not leave outstanding commands on a receiver
+    // which will be restored to the audio thread.
+    for(auto &entry:entries_)if(entry.pending){
+        try{static_cast<RemoteInstrument *>(entry.source)->finishStateCapture();}
+        catch(...){}
+    }
+}
+void StoppedGraphCapture::add(IInstrument &source){
+    if(std::ranges::find(entries_,&source,&Entry::source)!=entries_.end())return;
+    auto &entry=entries_.emplace_back(Entry{&source,{}});
+    if(auto *remote=dynamic_cast<RemoteInstrument *>(&source)){
+        remote->beginSuspendedState();
+        entry.pending=true;
+    }
+}
+bool StoppedGraphCapture::poll(){
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
+    for(auto &entry:entries_){
+        if(entry.state)continue;
+        if(entry.pending){
+            entry.pending=false;
+            entry.state=static_cast<RemoteInstrument *>(entry.source)->pollSuspendedState();
+            if(!entry.state){
+                entry.pending=true;
+                if(std::chrono::steady_clock::now()>=deadline)break;
+                continue;
+            }
+        }else{
+            // Direct plugins can require the host main thread. Yield between
+            // expensive calls instead of accumulating their costs in one frame.
+            entry.state=capturePluginState(*entry.source);
+        }
+        ++completed_;
+        if(std::chrono::steady_clock::now()>=deadline)break;
+    }
+    return completed_==entries_.size();
+}
+std::string StoppedGraphCapture::take(IInstrument &source){
+    auto entry=std::ranges::find(entries_,&source,&Entry::source);
+    if(entry==entries_.end() || !entry->state)throw std::logic_error("Plugin snapshot not ready");
+    return std::move(*entry->state);
 }
 std::optional<std::uint32_t> isolatedSchedulingFlags(const IInstrument &source){if(const auto *remote=dynamic_cast<const RemoteInstrument *>(&source))return remote->schedulingFlags();return {};}
 std::optional<IsolatedDiagnostics> isolatedDiagnostics(const IInstrument &source){if(const auto *remote=dynamic_cast<const RemoteInstrument *>(&source))return remote->diagnostics();return {};}

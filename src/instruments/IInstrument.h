@@ -117,6 +117,8 @@ class IInstrument {
     virtual PluginEditorOpenResult pollEditorOpen() noexcept {return PluginEditorOpenResult::Unsupported;}
     virtual void cancelEditorOpen() noexcept {}
     virtual bool showEditor() {return false;}
+    // Control owner only. Automatic maintenance must never dismiss an editor.
+    virtual bool editorVisible() const noexcept {return false;}
     virtual void setEditorAppearance(const PluginEditorAppearance &) noexcept {}
     virtual PluginPresetAction takePresetMenuRequest() noexcept {return PluginPresetAction::None;}
     virtual std::string_view editorOpenError() const noexcept {return {};}

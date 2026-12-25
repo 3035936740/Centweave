@@ -47,6 +47,27 @@ struct BendResponse {
         }
         return maximum-minimum<=.5 && total>=.65 ? total : 0;
     }
+    // A small gain error can sit inside the normal drift tolerance. Fit each
+    // direction through zero, with equal weight for each key and magnitude.
+    // Keep this a trial only: an exact centre, a fixed dead zone, or a
+    // disagreement between attacks and held bends must not induce a trim.
+    std::array<double,2> fineScales() const {
+        std::array<double,2> scale{1.,1.};
+        if(!matched())return scale;
+        for(unsigned side=0;side<2;++side){
+            double ratio=0;
+            for(const auto &probe:probes)
+                for(unsigned i=side;i<offsets.size();i+=2)
+                    ratio+=probe.cents[i].value_or(0)/offsets[i]*(i<2?.5:.25)/probes.size();
+            if(!(std::abs(ratio-1)>=.012 && std::abs(ratio-1)<=.035))continue;
+            bool consistent=true;
+            for(const auto &probe:probes)
+                for(unsigned i=side;i<offsets.size();i+=2)
+                    consistent&=std::abs(probe.cents[i].value_or(0)-offsets[i]*ratio)<=.09;
+            if(consistent)scale[side]=1./ratio;
+        }
+        return scale;
+    }
     void classify() {
         up=down=1;
         kind=ResponseKind::Inconclusive;

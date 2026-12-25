@@ -16,9 +16,9 @@ inline std::string_view pluginFileKind(const std::filesystem::path &path) {
     if (extension == ".clap") return "clap";
     if (extension == ".vst3") return "vst3";
 #ifdef _WIN32
-    if (extension == ".dll") return "vst2";
+    if (extension == ".dll" || extension == ".vst") return "vst2";
 #elif defined(__linux__)
-    if (extension == ".so") return "vst2";
+    if (extension == ".so" || extension == ".vst") return "vst2";
 #endif
     return {};
 }
