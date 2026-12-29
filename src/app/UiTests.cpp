@@ -21077,7 +21077,9 @@ struct UiTests {
                 app.document_=saved;app.rollKeyboard_={};app.rollRows_.clear();app.rollNotation_=PitchNotation::TwelveTone;
                 frame();
             }
-            shot("roll");return 0;
+            shot("roll");
+#include "../../tests/RollReferenceUiCase.h"
+            return 0;
         }
         if(test=="playlist-sf2-linear"){
             app.stop();

@@ -620,6 +620,12 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
 }
 
 void AppShell::roll() {
+    // A new gesture takes ownership immediately, without snapping to the old target.
+    if(rollReferencePan_ && (!rollWin_.open || document_.channels.empty() || g().focusLost() ||
+        g().modalOpen() || g().popupOpen() || g().pressed(0) || g().pressed(1) || g().pressed(2) ||
+        g().wheel().x || g().wheel().y || g().keyDownAny(Key::Escape) || g().keyDownAny(Key::Z) ||
+        g().keyDownAny(Key::PageUp) || g().keyDownAny(Key::PageDown)))
+        rollReferencePan_.reset();
     if(!rollWin_.open || document_.channels.empty() || g().focusLost() || g().modalOpen())
         rollPitchLinkGesture_={};
     if(document_.channels.empty()) {
@@ -1707,6 +1713,57 @@ void AppShell::rollEditor(Rect area) {
     const float height = grid.h, width = grid.w;
     const auto mouse = g().mouse();
     const bool overKeys = g().hoverable(keys), overRuler = g().hoverable(rulerRect);
+    const auto referenceLog=std::log2(rowReference);
+    const auto positionOf=[&](double hz,const TuningSnapGrid *axis) {
+        const double pitch=std::log2(hz);
+        return axis?axis->equalRowLog2(pitch):pitch;
+    };
+    // Resolve the target on the destination's first layout. Both the keyboard
+    // width and the pitch projection may change when switching instruments.
+    if(rollReferencePan_ && (selected_!=rollReferencePan_->noteId || !rollRevealPitch_.empty() || grid.empty()))
+        rollReferencePan_.reset();
+    if(!rollRevealPitch_.empty() || (rollReferencePan_ && !rollReferencePan_->duration)) {
+        const auto &id=rollReferencePan_?rollReferencePan_->noteId:rollRevealPitch_;
+        const auto note=std::ranges::find(notes,id,&Note::id);
+        rollRevealPitch_.clear();
+        if(note==notes.end() || note->channelId!=channelId) {
+            rollReferencePan_.reset();
+        } else {
+            const auto *axis=axisAt(note->start.value());
+            const double hz=note->pitch.hz(document_.referenceHz);
+            const float midi=float(69.+12.*(positionOf(hz,axis)-referenceLog));
+            const float span=highMidi_-lowMidi_;
+            const float margin=std::min(span*.2f,std::max(.5f,span*14.f/height));
+            const auto low=rollPitchStart(std::clamp(lowMidi_,midi+margin-span,midi-margin),span,channel,base_);
+            if(rollReferencePan_) {
+                auto &pan=*rollReferencePan_;
+                const float inset=std::min(12.f,width*.25f);
+                const float x=std::clamp(pan.screenX-grid.x,inset,width-inset);
+                pan.from={firstBeat_,lowMidi_};
+                pan.to={float(std::max(0.,pan.sourceBeat-double(x)/beatWidth_)),low};
+                const float screens=std::max(std::abs(pan.to.x-firstBeat_)*beatWidth_/width,
+                                             std::abs(low-lowMidi_)/span);
+                pan.duration=.14+.06*std::min(2.f,screens);
+                keyboardEditBeat_=note->start.value();
+                if(screens*std::max(width,height)<.5f)rollReferencePan_.reset();
+            } else {
+                lowMidi_=low;
+                highMidi_=lowMidi_+span;
+            }
+        }
+    }
+    const bool revealingReference=rollReferencePan_.has_value();
+    if(rollReferencePan_) {
+        const auto &pan=*rollReferencePan_;
+        const float span=highMidi_-lowMidi_;
+        const float remaining=std::clamp(1.f-float((g().time()-pan.startedAt)/pan.duration),0.f,1.f);
+        const float eased=1.f-remaining*remaining*remaining;
+        firstBeat_=std::lerp(pan.from.x,pan.to.x,eased);
+        lowMidi_=std::lerp(pan.from.y,pan.to.y,eased);
+        highMidi_=lowMidi_+span;
+        if(remaining>0.f)g().requestRedraw(1./60);
+        else rollReferencePan_.reset();
+    }
     if (!grid.empty()) {
         const auto scrollHint = L("Drag the center to scroll or the edges to zoom.");
         const auto cornerHint = L("Drag horizontally or vertically to zoom that axis.");
@@ -1744,6 +1801,7 @@ void AppShell::rollEditor(Rect area) {
     using ViewDrag = EditorViewDrag::Kind;
     const bool wheelPan=g().wheel().x!=0 || g().wheel().y!=0;
     const auto arrowPan=updateRollViewDrag(grid,overEditor,overKeys,overRuler,minPitchSpan,true);
+    if(arrowPan.x || arrowPan.y)rollReferencePan_.reset();
     const bool zoomDragging = rollViewDrag_ && rollViewDrag_->kind != ViewDrag::Pan;
     const float pitchMouseY = std::clamp(mouse.y, grid.y, grid.bottom());
     const float timeMouseX = std::clamp(mouse.x, grid.x, grid.right());
@@ -1876,16 +1934,11 @@ void AppShell::rollEditor(Rect area) {
         zoomRollTime(beatWidth_, visualBeat, rollScrollAnchor_ * width);
         if(firstBeat_>0)lockedX=grid.x+rollScrollAnchor_*width;
         g().requestRedraw(1. / 60);
-    } else if (running && !rulerInteracting && !timeDrag && !rollVelocityStroke_ && !rollViewDrag_ &&
+    } else if (running && !revealingReference && !rulerInteracting && !timeDrag && !rollVelocityStroke_ && !rollViewDrag_ &&
                !rollNavigation_.horizontalActive() &&
                rollPanSpeed_.x == 0.f && rollPanSpeed_.y == 0.f && !arrowPan.x && !arrowPan.y)
         lockedX=followPlaybackCursor(firstBeat_, grid, beatWidth_, visualBeat, rollScrollAnchor_);
 
-    const auto referenceLog=std::log2(rowReference);
-    const auto positionOf=[&](double hz,const TuningSnapGrid *axis) {
-        const double pitch=std::log2(hz);
-        return axis?axis->equalRowLog2(pitch):pitch;
-    };
     const auto pitchAt=[&](double position,const TuningSnapGrid *axis) {
         return std::exp2(axis?axis->pitchLog2AtEqualRow(position):position);
     };
@@ -1893,21 +1946,6 @@ void AppShell::rollEditor(Rect area) {
         const double midi=69+12*(positionOf(hz,axis)-referenceLog);
         return grid.y + float((highMidi_ - midi) / (highMidi_ - lowMidi_)) * height;
     };
-    // Defer until the next frame so the note and keyboard use the same marker projection.
-    if(!rollRevealPitch_.empty()) {
-        const auto note=std::ranges::find(notes,rollRevealPitch_,&Note::id);
-        rollRevealPitch_.clear();
-        if(note!=notes.end() && note->channelId==channelId) {
-            const auto *axis=axisAt(note->start.value());
-            const double hz=note->pitch.hz(document_.referenceHz);
-            const float midi=float(69.+12.*(positionOf(hz,axis)-referenceLog));
-            const float span=highMidi_-lowMidi_;
-            const float margin=std::min(span*.2f,std::max(.5f,span*14.f/height));
-            const auto low=std::clamp(lowMidi_,midi+margin-span,midi-margin);
-            lowMidi_=rollPitchStart(low,span,channel,base_);
-            highMidi_=lowMidi_+span;
-        }
-    }
     const auto yOf=[&](double hz) {return projectY(hz,baseAxis?&*baseAxis:nullptr);};
     const auto yAt=[&](double hz,double beat) {return projectY(hz,axisAt(beat));};
     auto xOf = [&](double beat) {return grid.x + float(beat - firstBeat_) * beatWidth_;};
@@ -3007,7 +3045,12 @@ void AppShell::rollEditor(Rect area) {
         if(ghost && distance<=nearestGhost) {ghostHit=int(i);nearestGhost=distance;}
     };
     for(const auto i : visibleNotes)if(notes[i].channelId != channelId)drawNote(notes[i],i);
-    struct CrossTrackHit {const Clip *clip=nullptr; const Pattern *pattern=nullptr; const Note *note=nullptr;};
+    struct CrossTrackHit {
+        const Clip *clip=nullptr;
+        const Pattern *pattern=nullptr;
+        const Note *note=nullptr;
+        double sourceBeat=0;
+    };
     CrossTrackHit crossHit;
     if(rollCrossTrackNotes_) {
         if(const auto *anchor = placement) {
@@ -3060,7 +3103,10 @@ void AppShell::rollEditor(Rect area) {
                         const float distance = std::abs(mouse.y - py);
                         if(box.contains(mouse) && distance <= closest) {
                             closest = distance;
-                            crossHit = {&clip,&part,&note};
+                            // Invert this exact occurrence, including a trimmed
+                            // beginning or a partial first cycle of a split loop.
+                            const double songBeat=viewStart+double(mouse.x-grid.x)/beatWidth_;
+                            crossHit = {&clip,&part,&note,offset+(std::clamp(songBeat,a,b)-base)};
                         }
                     }
                 }
@@ -4127,33 +4173,32 @@ void AppShell::rollEditor(Rect area) {
         }
     } else if (rollSlideMode_ && rightPress) rollLinks_={};
     if (slideClick) return;
-    if(inside && hit<0 && crossHit.note) {
-        const auto source = std::ranges::find(document_.channels,crossHit.note->channelId,&Channel::id);
-        if(source != document_.channels.end()) {
-            g().tooltip(std::string(L("Track")) + " " + std::to_string(crossHit.clip->row + 1) + "  /  " +
-                crossHit.pattern->name + "  /  " + source->name + "\n" + L("Double-right-click to open the source note."));
+    const bool openReference=plainRight && g().doubleClicked(1);
+    if(inside && hit<0 && (crossHit.note || (openReference && ghostHit>=0))) {
+        const auto &reference=crossHit.note?*crossHit.note:notes[std::size_t(ghostHit)];
+        const auto source=std::ranges::find(document_.channels,reference.channelId,&Channel::id);
+        if(source!=document_.channels.end()) {
+            if(crossHit.note)
+                g().tooltip(std::string(L("Track")) + " " + std::to_string(crossHit.clip->row + 1) + "  /  " +
+                    crossHit.pattern->name + "  /  " + source->name + "\n" + L("Double-right-click to open the source note."));
             if(plainRight) {
-                if(!g().doubleClicked(1) || recordingOwnsTimeline() || exportFuture_.valid())return;
-                selectChannel(std::size_t(source - document_.channels.begin()),false);
-                patternIndex_ = std::size_t(crossHit.pattern - document_.patterns.data());
-                if(!crossHit.pattern->arrangementOnly)rackPatternId_ = crossHit.pattern->id;
-                clipSelection_ = crossHit.clip->id;
-                playlistClipSelection_ = {clipSelection_};
-                selected_ = crossHit.note->id;
-                noteSelection_ = {selected_};
+                if(!openReference || recordingOwnsTimeline() || exportFuture_.valid())return;
+                selectChannel(std::size_t(source-document_.channels.begin()),false);
+                if(crossHit.note) {
+                    patternIndex_=std::size_t(crossHit.pattern-document_.patterns.data());
+                    if(!crossHit.pattern->arrangementOnly)rackPatternId_=crossHit.pattern->id;
+                    clipSelection_=crossHit.clip->id;
+                    playlistClipSelection_={clipSelection_};
+                }
+                selected_=reference.id;
+                noteSelection_={selected_};
+                rollPanSpeed_=rollArrowSpeed_={};
+                rollRevealPitch_.clear();
+                const double beat=crossHit.note?crossHit.sourceBeat:firstBeat_+double(mouse.x-grid.x)/beatWidth_;
+                rollReferencePan_=RollReferencePan{selected_,beat,mouse.x,g().time()};
                 g().requestRedraw();
                 return;
             }
-        }
-    }
-    if(plainRight && g().doubleClicked(1) && hit<0 && ghostHit>=0) {
-        const auto track=std::ranges::find(document_.channels,notes[std::size_t(ghostHit)].channelId,&Channel::id);
-        if(track!=document_.channels.end()) {
-            const auto previousPattern=patternIndex_;
-            selectChannel(std::size_t(track-document_.channels.begin()));
-            patternIndex_=previousPattern;
-            g().requestRedraw();
-            return;
         }
     }
     if(plainRight && hit<0 && ghostHit<0 && !crossHit.note && (!noteSelection_.empty() || !selected_.empty())) {

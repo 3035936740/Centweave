@@ -133,7 +133,7 @@ Use **P** to draw a clip, **B** to paint, **D** to delete, **E** to select, **C*
 - **Shift + ↑ / ↓** follows the active pitch grid, and **Ctrl + ↑ / ↓** moves an octave. **Right Alt + right drag** quantizes note starts to the time grid. **Shift + left drag** on an empty cell draws a note with the dragged length.
 - Choose one of 16 note colors before drawing or apply it to selected notes. Colors are saved with the notes and leave MIDI routing and playback intact. **Ctrl + T** toggles monophonic computer-keyboard audition and gives its keys priority over single-letter shortcuts.
 - In Draw or Paint, press on an empty cell and drag to place the note. Release to commit. Hold **Shift** to set its length or use **Alt + drag** with Paint to repeat notes. On an existing note, hold **Left Shift** before dragging to clone the selection, or press **Shift** during a move to keep its pitch.
-- In the note grid, **Left Shift + right-drag** pans, **Left Alt + right-click** auditions a note, and **Ctrl + right-click** fits the selection into view. Hold the middle button and right-click to open the tool menu. Double right-click a ghost note to edit its track.
+- In the note grid, **Left Shift + right-drag** pans, **Left Alt + right-click** auditions a note, and **Ctrl + right-click** fits the selection into view. Hold the middle button and right-click to open the tool menu. Double-right-click a ghost note to open its source pattern and instrument. The view pans to the selected note, even in a trimmed or looping clip.
 - **Right Shift + left-click** splits a note. **Right Shift + right-click** splits and removes the shorter piece. **Ctrl + Left Alt + wheel** adjusts the velocity of the note under the pointer.
 
 #### Pitch Linking

@@ -1630,6 +1630,15 @@ class AppShell {
     RollPitchRange rollPitchRange(bool drums) const;
     void restoreRollPitch(RollPitchRange range,Pattern &,const Note &target,const PitchLink &link);
     std::string rollRevealPitch_;
+    struct RollReferencePan {
+        std::string noteId;
+        double sourceBeat;
+        float screenX;
+        double startedAt;
+        double duration=0;
+        gui::Vec2 from{},to{}; // first beat and lowest pitch, at unchanged magnification
+    };
+    std::optional<RollReferencePan> rollReferencePan_;
     bool editRollPitchLinks(RollPitchRange range,Pattern &,std::string_view channel,gui::Rect grid,
                             std::size_t noteLayer,const std::unordered_set<std::string_view> &linkedNotes,
                             std::span<const std::size_t> visible,
