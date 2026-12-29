@@ -5,15 +5,36 @@
 #include <signalsmith-basics/reverb.h>
 #include <signalsmith-basics/limiter.h>
 #include <algorithm>
+#include <limits>
 #include <numbers>
 namespace cw {
 using P = BuiltinEffectParameter;
+static bool prepareLimiter(const MixerStrip &m,std::uint32_t automation) {
+    return m.limiterEnabled || (automation & (builtinEffectBit(P::LimiterEnabled) | builtinEffectBit(P::Lookahead)));
+}
+static double limiterBudget(const MixerStrip &m,std::uint32_t automation,double retainedMs=0) {
+    if(automation & builtinEffectBit(P::Lookahead))return builtinEffectControl(P::Lookahead).maximum;
+    return retainedMs>0 ? retainedMs : m.limiterLookaheadMs;
+}
+std::uint32_t BusEffects::plannedLatency(double rate,const MixerStrip &m,std::uint32_t automation) {
+    return prepareLimiter(m,automation) ? std::uint32_t(std::ceil(limiterBudget(m,automation)*.001*rate)) : 0;
+}
 struct BusEffects::Spatial {
     // The detector advances within a fixed output delay. The same envelope
     // as the static limiter follows the variable lookahead without retiming PCM.
     struct VariableLimiter {
         signalsmith::basics::LimiterFloat::ChannelEnvelope envelope;
-        std::vector<std::array<float, 2>> history;
+        // Both taps need the drive at input time. Keep it separate from PCM
+        // to preserve the original multiplication order for constant drive.
+        struct Frame {
+            std::array<float, 2> samples{};
+            float drive = 1;
+            float maxGain(float ceiling) const {
+                const float peak = drive * std::max(std::abs(samples[0]), std::abs(samples[1]));
+                return ceiling / std::max(ceiling, peak);
+            }
+        };
+        std::vector<Frame> history;
         std::size_t write = 0;
         std::array<float, 512> pcm{};
         VariableLimiter(std::size_t delay) : history(delay + 1) {
@@ -23,18 +44,30 @@ struct BusEffects::Spatial {
         }
         void process(const float *const *input, int count, std::size_t lookahead,
                      float drive, float ceiling, double releaseSamples) {
-            envelope.peakHold.set(int(lookahead));
+            const auto oldLookahead = std::size_t(envelope.peakHold.size());
+            if (lookahead < oldLookahead) envelope.peakHold.set(int(lookahead));
             envelope.smoother1.set(int(lookahead) + 1);
             constexpr double ln2 = .6931471805599453;
             envelope.releaseSlew = float(ln2 / (releaseSamples + ln2));
+            const auto size = history.size();
+            // The detector leads the fixed output tap by at most size - 1.
+            // At maximum lookahead it reads the sample we just wrote.
+            auto detector = write + 1 + std::min(oldLookahead, lookahead);
+            if (detector >= size) detector -= size;
+            // Grow at the detector end in time order. Only the peak window
+            // advances over skipped frames, not release or attack smoothing.
+            for (auto ahead = oldLookahead; ahead < lookahead; ++ahead) {
+                envelope.peakHold.push(-history[detector].maxGain(ceiling));
+                if (++detector == size) detector = 0;
+            }
             for(int i = 0; i < count; ++i) {
-                history[write] = {input[0][i], input[1][i]};
-                const auto &future = history[(write + 1 + lookahead) % history.size()];
-                const auto &output = history[(write + 1) % history.size()];
-                const float peak = drive * std::max(std::abs(future[0]), std::abs(future[1]));
-                const float gain = drive * envelope(ceiling / std::max(ceiling, peak));
-                for(unsigned ch = 0; ch < 2; ++ch)pcm[2 * i + ch] = output[ch] * gain;
-                if(++write == history.size())write = 0;
+                history[write] = {{input[0][i], input[1][i]}, drive};
+                if (++write == size) write = 0;
+                const auto &future = history[detector];
+                const auto &output = history[write];
+                const float gain = output.drive * envelope(future.maxGain(ceiling));
+                for(unsigned ch = 0; ch < 2; ++ch)pcm[2 * i + ch] = output.samples[ch] * gain;
+                if (++detector == size) detector = 0;
             }
         }
     };
@@ -108,20 +141,19 @@ struct BusEffects::Spatial {
     std::array<std::array<float,256>,2> input{},output{};
     std::array<float,512> dry{};
     double wet=0,wetTarget=0,wetStep=0;unsigned wetFade=0;
+    bool reverbStarted=false;
     double limiterWet=1,limiterWetTarget=1,limiterWetStep=0;unsigned limiterWetFade=0;
     std::array<float,512> bypass{};
     explicit Spatial(double rate, const MixerStrip &m, std::uint32_t automation,
                      bool keepLimiter = false, double budgetMs = 0)
-        : configuredLookaheadMs(automation & builtinEffectBit(P::Lookahead) ? builtinEffectControl(P::Lookahead).maximum :
-                               budgetMs > 0 ? budgetMs : m.limiterLookaheadMs) {
-        wet = wetTarget = m.reverbEnabled ? m.reverbMix : 0;
+        : configuredLookaheadMs(limiterBudget(m,automation,budgetMs)) {
         limiterWet = limiterWetTarget = m.limiterEnabled ? 1 : 0;
         if(m.reverbEnabled || (automation & builtinEffectBit(P::ReverbEnabled))) {
             reverb = std::make_unique<signalsmith::basics::ReverbFloat>(200);
             preDelay.prepare(std::uint32_t(std::ceil(m.reverbPreDelayMs * .001 * rate)),
                              std::uint32_t(std::min(480000., std::ceil(.5 * rate))));
         }
-        if(m.limiterEnabled || keepLimiter || (automation & (builtinEffectBit(P::LimiterEnabled) | builtinEffectBit(P::Lookahead)))) {
+        if(keepLimiter || prepareLimiter(m,automation)) {
             configuredLatency = std::uint32_t(std::ceil(configuredLookaheadMs * .001 * rate));
             if(automation & builtinEffectBit(P::Lookahead))variableLimiter = std::make_unique<VariableLimiter>(configuredLatency);
             else {
@@ -196,6 +228,7 @@ BusEffects::~BusEffects()=default;
 void BusEffects::releasePrepared() noexcept {
     spatial_.reset();
     std::vector<float>().swap(delayBuffer_);
+    delayWrite_=delayHistory_=0;
     // A later stopped reset must not rebuild the discarded graph.
     preparedAutomation_=0;
     lastSettings_={};
@@ -204,24 +237,22 @@ void BusEffects::prepare(double sr,const MixerStrip &initial,std::uint32_t autom
     preparedAutomation_ = automation;
     clearBuiltinAutomation();
     sampleRate_ = sr;
-    delayBuffer_.assign(std::size_t(std::ceil(sr * 2) + 1) * 2, 0);
-    delayWrite_ = 0;
+    delayBuffer_.resize(std::size_t(std::ceil(sr * 2) + 1) * 2);
+    delayWrite_ = delayHistory_ = 0;
     envelope_ = 0;
     clearEqAutomation();
-    for (auto &b : bands_) {
-        b.z1 = {};
-        b.z2 = {};
-        b.oldFrequency = -1;
-        b.smoothingLeft = 0;
-    }
+    clearEqHistory();
     copyBuiltinEffects(initial,lastSettings_);
     spatial_=(initial.reverbEnabled || initial.limiterEnabled || preparedAutomation_)?
         std::make_unique<Spatial>(sr,initial,preparedAutomation_):nullptr;
     update(initial);limiterReduction_=0;
 }
 void BusEffects::reset(){
-    std::fill(delayBuffer_.begin(),delayBuffer_.end(),0);delayWrite_=0;envelope_=0;reduction_=0;limiterReduction_=0;clearEqAutomation();clearBuiltinAutomation();
-    for(auto &band:bands_){band.z1={};band.z2={};band.oldFrequency=-1;band.smoothingLeft=0;}
+    // Invalidate by cursor. Clearing two seconds of stereo per bus on every
+    // stop/seek can touch tens of MiB even for a short preview.
+    delayWrite_=delayHistory_=0;
+    envelope_=0;reduction_=0;limiterReduction_=0;clearEqAutomation();clearBuiltinAutomation();
+    clearEqHistory();
     // Upstream reverb reset omits delay4; fresh construction also resets fade/LFO history.
     const bool keepLimiter=hasPreparedLimiter();
     // Seek/loop reset must not discard a bypassed prepared limiter while the
@@ -241,7 +272,7 @@ bool BusEffects::hasPreparedLimiter() const noexcept {return spatial_ && spatial
 bool BusEffects::canUpdateLimiterLookahead(double ms) const noexcept {return hasPreparedLimiter() && std::isfinite(ms) && ms>=1 && ms<=20 && std::ceil(ms*.001*sampleRate_)<=spatial_->configuredLatency;}
 double BusEffects::activeLimiterLookaheadMs()const noexcept{return spatial_?spatial_->activeLookahead.load(std::memory_order_acquire):0;}
 void BusEffects::reclaimLimiterUpdates(){if(spatial_)spatial_->reclaimLimiters();}
-void BusEffects::update(const MixerStrip &m) {
+void BusEffects::update(const MixerStrip &m, const EqReadFlags *eqReads) {
     const bool lookaheadChanged=m.limiterLookaheadMs!=lastSettings_.limiterLookaheadMs;
     // Preparation is the only throwing stage. Do not change the target cache,
     // bypass flags or ordinary parameter payload before it has succeeded.
@@ -268,9 +299,13 @@ void BusEffects::update(const MixerStrip &m) {
     release_ = m.releaseMs;
     sidechain_ = m.sidechain;
     for (unsigned i = 0; i < maxEqBands; ++i) {
-        bands_[i].frequency = m.eq[i].hz;
-        bands_[i].gain = m.eq[i].gainDb;
-        bands_[i].q = m.eq[i].q;
+        // A recording gesture owns only its held controls until reads resume.
+        const auto read = [&](EqParameter parameter) {
+            return !eqReads || (*eqReads)[i * 3 + std::size_t(parameter)].load(std::memory_order_relaxed);
+        };
+        if (read(EqParameter::Frequency)) bands_[i].frequency = m.eq[i].hz;
+        if (read(EqParameter::GainDb)) bands_[i].gain = m.eq[i].gainDb;
+        if (read(EqParameter::Q)) bands_[i].q = m.eq[i].q;
     }
     eqBandCount_.store(m.eqBandCount, std::memory_order_release);
 }
@@ -279,12 +314,18 @@ void BusEffects::setBuiltinAutomation(BuiltinEffectParameter parameter,double va
     builtinAutomationMask_ |= builtinEffectBit(parameter);
 }
 void BusEffects::reverb(float *data,int frames){
-    if(!spatial_ || !spatial_->reverb)return;
+    if(frames<=0 || !spatial_ || !spatial_->reverb)return;
     auto &s=*spatial_;
     s.applyDesired(sampleRate_, builtinAutomationMask_, builtinAutomation_);
     const double target=s.value(P::ReverbEnabled)>=.5 ? s.value(P::WetMix)*.01 : 0.;
     const auto preDelay=std::uint32_t(std::ceil(s.value(P::PreDelay)*.001*sampleRate_));
-    if(target!=s.wetTarget){s.wetTarget=target;s.wetStep=(target-s.wet)/64;s.wetFade=64;}
+    if(!s.reverbStarted){
+        // The first automation values arrive after prepare/reset. The ring
+        // still contains only padding, so the initial tap needs no history.
+        s.wet=s.wetTarget=target;
+        if(preDelay<=s.preDelay.capacityFrames())s.preDelay.retargetPrepared(preDelay,0);
+        s.reverbStarted=true;
+    }else if(target!=s.wetTarget){s.wetTarget=target;s.wetStep=(target-s.wet)/64;s.wetFade=64;}
     for(int at=0;at<frames;at+=256){const auto count=std::min(256,frames-at);std::copy_n(data+at*2,count*2,s.dry.data());(void)s.preDelay.setDelay(preDelay);s.preDelay.process(s.dry.data(),count);
         for(int i=0;i<count;++i)for(int ch=0;ch<2;++ch)s.input[ch][i]=s.dry[2*i+ch];
         const float *input[]{s.input[0].data(),s.input[1].data()};float *output[]{s.output[0].data(),s.output[1].data()};s.reverb->process(input,output,count);
@@ -298,7 +339,9 @@ void BusEffects::limit(float *data,int frames){
     s.applyDesired(sampleRate_, builtinAutomationMask_, builtinAutomation_);
     const auto ceiling=float(s.ceiling);
     const auto drive=s.drive;
-    double reduction=0;
+    // Maximum attenuation is the smallest wet/reference ratio. Convert to
+    // dB once per meter publication, keeping the delayed reference and fade.
+    double minimumRatio=1;
     const double wetTarget=s.value(P::LimiterEnabled)>=.5 ? 1. : 0.;
     if(wetTarget!=s.limiterWetTarget){s.limiterWetTarget=wetTarget;s.limiterWetStep=(wetTarget-s.limiterWet)/64;s.limiterWetFade=64;}
     for(int at=0;at<frames;at+=256){const auto count=std::min(256,frames-at);
@@ -325,10 +368,18 @@ void BusEffects::limit(float *data,int frames){
             if(s.limiterWetFade){s.limiterWet+=s.limiterWetStep;if(!--s.limiterWetFade)s.limiterWet=s.limiterWetTarget;}
             const auto peak=std::max(std::abs(s.output[0][i]),std::abs(s.output[1][i]));
             const auto safety=peak>ceiling?double(ceiling)/peak:1.;
-            for(int ch=0;ch<2;++ch){const auto limited=float(s.output[ch][i]*safety);const auto value=s.limiterWet>=1?limited:s.limiterWet<=0?s.bypass[2*i+ch]:float(s.bypass[2*i+ch]*(1-s.limiterWet)+limited*s.limiterWet);data[2*(at+i)+ch]=value;const auto reference=std::abs(s.dry[2*i+ch]);if(s.limiterWet>0 && reference>1e-6)reduction=std::max(reduction,-20*std::log10(double(std::max(1e-9f,std::abs(value)))/reference));}
+            for(int ch=0;ch<2;++ch){
+                const auto limited=float(s.output[ch][i]*safety);
+                const auto value=s.limiterWet>=1?limited:s.limiterWet<=0?s.bypass[2*i+ch]:float(s.bypass[2*i+ch]*(1-s.limiterWet)+limited*s.limiterWet);
+                data[2*(at+i)+ch]=value;
+                const auto reference=std::abs(s.dry[2*i+ch]);
+                if(s.limiterWet>0 && reference>1e-6)
+                    minimumRatio=std::min(minimumRatio,double(std::max(1e-9f,std::abs(value)))/reference);
+            }
         }
         s.finishLimiterUpdate();
-    }limiterReduction_=float(std::max(0.,reduction));
+    }
+    limiterReduction_=minimumRatio<1?float(-20*std::log10(minimumRatio)):0.f;
 }
 bool BusEffects::setEqManualParameter(std::size_t band,EqParameter parameter,double value) noexcept {
     if(band>=bands_.size() || !validEqAutomationValue(parameter,value))return false;
@@ -344,37 +395,85 @@ bool BusEffects::setEqAutomation(std::size_t band,EqParameter parameter,double v
     if(band>=bands_.size() || !validEqAutomationValue(parameter,value))return false;
     auto &target=bands_[band];
     const auto index=std::size_t(parameter);target.automation[index]=value;target.automationMask|=1u<<index;
+    eqAutomationActive_=true;
     return true;
 }
 void BusEffects::delay(float *data, int frames) {
-    if (delayBuffer_.empty())
+    if (delayBuffer_.empty() || frames <= 0)
         return;
-    auto size = delayBuffer_.size() / 2;
-    const auto ms = builtinValue(P::DelayTime, delayMs_.load(std::memory_order_relaxed));
-    const auto offset = std::clamp<std::size_t>(std::size_t(std::llround(ms * sampleRate_ / 1000)), 1, size - 1);
+    const auto size = delayBuffer_.size() / 2;
+    const auto history = delayHistory_;
+    delayHistory_ = std::min(size, history + std::size_t(frames));
     const bool enabled = builtinValue(P::DelayEnabled, delayEnabled_.load(std::memory_order_relaxed)) >= .5;
     const double feedback = enabled ? builtinValue(P::DelayFeedback, delayFeedback_.load(std::memory_order_relaxed) * 100) * .01 : 0;
     const double mix = enabled ? builtinValue(P::DelayMix, delayMix_.load(std::memory_order_relaxed) * 100) * .01 : 0;
+    const auto ms = builtinValue(P::DelayTime, delayMs_.load(std::memory_order_relaxed));
+    const auto offset = std::clamp<std::size_t>(std::size_t(std::llround(ms * sampleRate_ / 1000)), 1, size - 1);
+    if (mix == 0 && feedback == 0) {
+        // The bypassed span is still audible if the delay is enabled later.
+        // Only negative zero needs a tap to preserve the exact sign of
+        // input + echo * 0 in both the ring and floating-point exports.
+        auto available = history;
+        while (frames > 0) {
+            const auto count = std::min(std::size_t(frames), size - delayWrite_);
+            auto *write = delayBuffer_.data() + 2 * delayWrite_;
+            for (std::size_t i = 0; i < 2 * count; ++i) {
+                auto input = data[i];
+                float zero = 0.f;
+                if (input == 0.f && std::signbit(input) && available + i / 2 >= offset) {
+                    const auto position = delayWrite_ + i / 2;
+                    const auto tap = position >= offset ? position - offset : position + size - offset;
+                    zero = std::copysign(0.f, delayBuffer_[2 * tap + i % 2]);
+                }
+                write[i] = data[i] = input + zero;
+            }
+            available += count;
+            data += 2 * count;
+            frames -= int(count);
+            delayWrite_ += count;
+            if (delayWrite_ == size) delayWrite_ = 0;
+        }
+        return;
+    }
+    // Before the first wrap, any tap preceding the latest reset reads
+    // silence. Split just the missing prefix, keeping the steady loop intact.
+    if (history < offset) {
+        const auto missing = std::min(offset - history, std::size_t(frames));
+        auto *write = delayBuffer_.data() + 2 * delayWrite_;
+        for (std::size_t i = 0; i < 2 * missing; ++i) {
+            const auto input = data[i];
+            write[i] = float(input + 0.f * feedback);
+            data[i] = float(input * (1 - mix) + 0.f * mix);
+        }
+        delayWrite_ += missing; // never beyond offset, and offset < size
+        data += 2 * missing;
+        frames -= int(missing);
+    }
+    auto read = delayWrite_ >= offset ? delayWrite_ - offset : delayWrite_ + size - offset;
     for (int i = 0; i < frames; ++i) {
-        auto read = (delayWrite_ + size - offset) % size;
         for (int ch = 0; ch < 2; ++ch) {
             float input = data[2 * i + ch], echo = delayBuffer_[2 * read + ch];
             delayBuffer_[2 * delayWrite_ + ch] = float(input + echo * feedback);
             data[2 * i + ch] = float(input * (1 - mix) + echo * mix);
         }
-        delayWrite_ = (delayWrite_ + 1) % size;
+        if (++read == size) read = 0;
+        if (++delayWrite_ == size) delayWrite_ = 0;
     }
 }
-void BusEffects::eq(float *data, int frames) {
-    if (!eq_.load(std::memory_order_relaxed)) {
-        for (auto &b : bands_) {
-            b.z1 = {};
-            b.z2 = {};
-            b.oldFrequency = -1;
-            b.smoothingLeft = 0;
-        }
-        return;
+void BusEffects::clearEqHistory() noexcept {
+    for (auto &b : bands_) {
+        b.z1 = {};
+        b.z2 = {};
+        b.oldFrequency = -1;
+        b.smoothingLeft = 0;
     }
+    eqHistoryActive_ = false;
+}
+void BusEffects::eq(float *data, int frames) {
+    if (beginEq()) processEnabledEq(data, frames);
+}
+void BusEffects::processEnabledEq(float *data, int frames) {
+    eqHistoryActive_ = true;
     const auto count = eqBandCount_.load(std::memory_order_acquire);
     for (unsigned i = count; i < maxEqBands; ++i) {
         bands_[i].oldFrequency = -1;
@@ -431,18 +530,30 @@ void BusEffects::processCompression(float *data, int frames, const float *detect
     const double releaseMs = builtinValue(P::CompressorRelease, release_.load(std::memory_order_relaxed));
     const double attack = std::exp(-1 / (sampleRate_ * attackMs * .001));
     const double release = std::exp(-1 / (sampleRate_ * releaseMs * .001));
+    // Allow for rounding in the inverse dB conversion. Around the knee use
+    // the original dB test, including its exact result for the meter.
+    const double belowThreshold = ratio == 1. ? std::numeric_limits<double>::infinity()
+        : std::pow(10., threshold / 20) * (1 - 64 * std::numeric_limits<double>::epsilon());
+    const double slope = 1 - 1 / ratio;
+    double envelope = envelope_;
     double reduction = 0;
     for (int i = 0; i < frames; ++i) {
-        double peak =
+        const double peak =
             detector ? detector[i] : std::max(std::abs(data[2 * i]), std::abs(data[2 * i + 1]));
-        double coefficient = peak > envelope_ ? attack : release;
-        envelope_ = coefficient * envelope_ + (1 - coefficient) * peak;
-        double db = 20 * std::log10(std::max(envelope_, 1e-9));
-        reduction = std::max(0., db - threshold) * (1 - 1 / ratio);
-        float gain = float(std::pow(10., -reduction / 20));
+        const double coefficient = peak > envelope ? attack : release;
+        envelope = coefficient * envelope + (1 - coefficient) * peak;
+        // Even at 1:1 the detector must keep tracking the sidechain.
+        if (envelope < belowThreshold) {
+            reduction = 0;
+            continue;
+        }
+        const double db = 20 * std::log10(std::max(envelope, 1e-9));
+        reduction = std::max(0., db - threshold) * slope;
+        const float gain = float(std::pow(10., -reduction / 20));
         data[2 * i] *= gain;
         data[2 * i + 1] *= gain;
     }
+    envelope_ = envelope;
     reduction_ = float(reduction);
 }
 } // namespace cw

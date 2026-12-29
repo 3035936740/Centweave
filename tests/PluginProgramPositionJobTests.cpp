@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include "engine/PluginProgramPosition.h"
+#include "plugins/PluginLoadBatch.h"
 #include "plugins/PluginHost.h"
 #include "core/Paths.h"
 #include "../tools/RealtimeAllocationTrace.h"
@@ -16,6 +17,34 @@
 #include <thread>
 using namespace cw;
 static void check(bool b,const char *m){if(!b)throw std::runtime_error(m);}
+static void verifyBatchCancellation(){
+    using namespace std::chrono;
+    std::atomic<bool> external{true};
+    unsigned started=0;
+    loadIsolatedBatch(1,&external,[&](std::size_t,const auto &){++started;});
+    check(!started,"Cancelled load launched a child");
+    external=false;
+    if(isolatedLoadWidth()<2)return;
+    for(bool withExternal:{false,true}){
+        std::atomic<bool> entered{false},stopped{false};
+        std::string error;
+        const auto limit=steady_clock::now()+seconds(3);
+        try{
+            loadIsolatedBatch(2,withExternal?&external:nullptr,[&](std::size_t i,const PluginLoadStop &stop){
+                if(i){
+                    while(!entered && steady_clock::now()<limit)std::this_thread::yield();
+                    throw std::runtime_error("sample initialization failure");
+                }
+                entered=true;
+                while(!stop.load() && steady_clock::now()<limit)std::this_thread::sleep_for(milliseconds(1));
+                stopped=stop.load();
+                throw std::runtime_error("Plugin loading cancelled");
+            });
+        }catch(const std::runtime_error &e){error=e.what();}
+        check(stopped && !external && error=="sample initialization failure",
+              "Load batch timed out, changed caller cancellation or masked the first error");
+    }
+}
 using Job=PluginProgramPositionJob;
 static void finish(Job &job){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(15);
     while(job.status().phase==Job::Phase::Replaying){check(std::chrono::steady_clock::now()<until,"Position job did not finish within test deadline");job.pump();std::this_thread::sleep_for(std::chrono::milliseconds(1));}}
@@ -276,6 +305,7 @@ static void verifySharedModeRestart(const Document &source,const std::filesystem
     }
 }
 int main(int argc,char **argv){try{
+    verifyBatchCancellation();
     if(argc==4 && std::string_view(argv[3])=="shared-mode-restart"){
         verifySharedModeRestart(document(std::filesystem::absolute(pathFromUtf8(argv[2]))),
                                 std::filesystem::absolute(pathFromUtf8(argv[1])));

@@ -109,6 +109,7 @@ public:
     bool takeDirty() {return dirty_.exchange(false);}
     std::uint64_t dirtyRevision() const noexcept {return dirtyRevision_.load(std::memory_order_acquire);}
     // Defer native window creation to the host main thread; repeated requests coalesce.
+    bool editorRequestPending() const noexcept {return editorRequested_.load(std::memory_order_acquire);}
     bool takeEditorRequest() {return editorRequested_.exchange(false);}
     Steinberg::tresult PLUGIN_API requestOpenEditor(Steinberg::FIDString name) override {
         if(name && std::strcmp(name,"editor")) return Steinberg::kInvalidArgument;

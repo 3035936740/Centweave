@@ -1,10 +1,13 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Paths.h"
 #include "plugins/NativeEditor.h"
+#include "plugins/DirectPluginReceiver.h"
 #include "plugins/ClapMidiPitch.h"
+#include "plugins/PluginStopPolicy.h"
 #include "plugins/ClapMidi2.h"
 #include "core/MidiTuning.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginAutomationOrigin.h"
 #include "plugins/PluginPitchAdjustment.h"
 #include "plugins/SharedPitchParts.h"
 #include "platform/Process.h"
@@ -141,7 +144,7 @@ bool isObtuseGlobalBendV011(const std::filesystem::path &module,std::string_view
 }
 #endif
 }
-class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
+class ClapInstrument : public IInstrument, public PluginPitchReceiver {
     SharedPitchParts<ClapInstrument> parts_;
     bool sharedTuning_=false;
     bool surgeInitRescan_=false;
@@ -188,6 +191,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     void publishActivatedLatency() {
         preparedLatency_.store(activatedLatency(),std::memory_order_release);
     }
+    enum GuiRequest : std::uint32_t { ShowGui=1,HideGui,ClosedGui };
     std::atomic<std::uint64_t> guiResize_{0},guiVisibility_{0},guiHints_{0},guiDestroyed_{0};
     std::atomic<std::uint32_t> guiGeneration_{0}; // Odd: creating/live; even: no GUI. Never wrap.
     bool guiSizing_=false; // Main-thread SDK size transaction; reentrant requests are queued.
@@ -218,6 +222,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         if(generation&1)guiGeneration_.store(generation+1,std::memory_order_release);
         guiScale_=pendingGuiScale_=0;pendingGuiScaleGeneration_=0;
         const bool created=guiCreated_;guiCreated_=false;guiFloating_=false;
+        floatingWindow_=FloatingWindow::Hidden;
         editor_.clearCallbacks();
         if(created && gui_)gui_->destroy(plugin_);
         editor_.destroy();
@@ -323,8 +328,14 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     const clap_plugin_t *plugin_ = nullptr;
     clap_host_t host_{};
     const clap_plugin_params_t *params_ = nullptr;
-    std::vector<clap_param_info_t> automatable_;
-    struct OutputParameter {clap_param_info_t info;bool editing=false;};
+    struct OutputParameter {
+        clap_param_info_t info;
+        bool editing=false;
+        std::uint32_t latch=0;
+        double lastValue=0.;
+        std::uint64_t curveBlock=0;
+        unsigned curveEvent=0;
+    };
     std::vector<OutputParameter> outputParameters_;
     PluginEditEvents edits_;
     bool acceptingOutput_=false;
@@ -360,6 +371,19 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         if(found==outputParameters_.end() || found->info.id!=id)return false;
         if(kind==PluginEditKind::Value){
             if(value<found->info.min_value || value>found->info.max_value)return false;
+            if(isLatchGuard(parameterTouchGuard_) && !(header->flags&CLAP_EVENT_DONT_RECORD)){
+                // A plugin may read input after emitting a native edit. If a
+                // previous correction itself races a newer gesture, carry
+                // only the last value forward, once per parameter and block.
+                if(outputFrames_ && found->curveBlock==latchBlock_ &&
+                   events_[found->curveEvent].param.value!=value){
+                    if(latchRestoreCount_==latchRestore_.size())return false;
+                    latchRestore_[latchRestoreCount_++]=unsigned(found-outputParameters_.begin());
+                    found->curveBlock=0;
+                }
+                found->lastValue=value;
+                found->latch=parameterTouchGuard_;
+            }
             value=(value-found->info.min_value)/(found->info.max_value-found->info.min_value);stateDirty_.store(true);
             if(audioThreadOwner_==this && !(header->flags&CLAP_EVENT_DONT_RECORD))
                 for(auto &part:parts_)part->setAutomationParameter(id,value);
@@ -375,7 +399,26 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     std::array<clap_event_param_value_t,512> automationValues_{};
     std::array<unsigned,512> automationPositions_{};
     unsigned automationCount_=0;
-    bool parameterTouchGuard_=false;
+    std::uint32_t parameterTouchGuard_=0;
+    // At most one restore for each distinct queued automation parameter.
+    std::array<unsigned,512> latchRestore_{};
+    unsigned latchRestoreCount_=0;
+    std::uint64_t latchBlock_=0;
+    void markLatchInputs() {
+        // Inspect the actual post-filter queue, including restored values.
+        // A later GUI or manual value wins. No scan outside native Latch.
+        for(unsigned i=0;i<eventCount_;++i){
+            const auto &event=events_[i];
+            if(event.header.space_id!=CLAP_CORE_EVENT_SPACE_ID || event.header.type!=CLAP_EVENT_PARAM_VALUE)continue;
+            const auto id=event.param.param_id;
+            auto p=std::lower_bound(outputParameters_.begin(),outputParameters_.end(),id,
+                [](const auto &entry,clap_id target){return entry.info.id<target;});
+            if(p==outputParameters_.end() || p->info.id!=id)continue;
+            const auto flags=event.header.flags;
+            p->curveBlock=(flags&CLAP_EVENT_DONT_RECORD) && !(flags&CLAP_EVENT_IS_LIVE)?latchBlock_:0;
+            p->curveEvent=i;
+        }
+    }
     const clap_plugin_state_t *state_ = nullptr;
     const clap_plugin_tail_t *tail_ = nullptr;
     const clap_plugin_gui_t *gui_ = nullptr;
@@ -388,8 +431,9 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     };
     std::array<Timer,32> timers_{};
     clap_id nextTimerId_=1;
-    unsigned registeredTimers_=0;
+    std::atomic<unsigned> registeredTimers_{0};
     std::atomic<bool> callback_{false}, restart_{false}, flushRequested_{false}, stateDirty_{false}, tailChanged_{false};
+    std::atomic<bool> flushSupported_{false};
     std::atomic<bool> metadataReactivation_{false}, latencyRefresh_{false};
     std::atomic<bool> allowDeferredRestart_{false},deferredRestart_{false};
     bool metadataSuspended() const noexcept {
@@ -406,6 +450,10 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     std::vector<DisplayParameter> displayCatalog_;
     bool stateRestoreFault_=false;
     bool guiFloating_=false;
+    // Floating GUIs have no NativeEditor HWND. Only the SDK owner changes
+    // this state and destroyGui clears it before a new generation can open.
+    enum class FloatingWindow { Hidden,Visible,Suspended };
+    FloatingWindow floatingWindow_=FloatingWindow::Hidden;
     bool activating_=false, activationRescan_=false; // Main-thread CLAP activation and rescan callbacks.
     bool stateResetPending_ = false;
     bool renderStarted_ = false;
@@ -471,15 +519,15 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     std::vector<AudioPortConfiguration> inputPortConfiguration_, outputPortConfiguration_;
     std::vector<PluginAudioConfiguration> audioConfigurations_;
     std::optional<std::uint32_t> audioConfiguration_;
-    std::atomic<bool> portNamesPending_{false};
-    bool portNamesChanged_=false; // Plugin main thread.
+    std::atomic<bool> portNamesPending_{false},portNamesChanged_{false};
+    mutable std::mutex portNamesMutex_; // GUI copies while the SDK owner publishes names.
     std::array<std::array<float, 256>, 128> audio_{};
     std::array<float *, 128> pointers_{};
     NativeEditor editor_;
 #ifdef _WIN32
     const char *pluginTitle_="Centweave - Plugin";
 #endif
-    const char *editorFailure_ = "";
+    std::atomic<const char *> editorFailure_{""};
     bool editorFailed(const char *reason) noexcept {editorFailure_ = reason;return false;}
     clap_input_events_t inEvents_{};
     clap_output_events_t outEvents_{};
@@ -668,21 +716,21 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter metadata requires owner thread");
         const auto revision=displayParameterRevision_.fetch_add(1,std::memory_order_acq_rel)+1;
         const auto count=parameterCount();
-        std::vector<OutputParameter> outputs;std::vector<clap_param_info_t> automatable;
+        std::vector<OutputParameter> outputs;
         std::vector<DisplayParameter> catalog;catalog.reserve(count);
-        std::vector<clap_id> ids;outputs.reserve(count);automatable.reserve(count);ids.reserve(count);
+        std::vector<clap_id> ids;outputs.reserve(count);ids.reserve(count);
         for(std::uint32_t i=0;i<count;++i){
             const auto info=parameterInfo(i);ids.push_back(info.id);
             if(info.max_value==info.min_value)continue; // Constant parameters cannot be normalized.
             outputs.push_back({info,false});
             catalog.push_back({describedParameter(info),info.min_value,info.max_value});
-            if((info.flags&CLAP_PARAM_IS_AUTOMATABLE) && !(info.flags&CLAP_PARAM_IS_READONLY))automatable.push_back(info);
         }
         std::sort(ids.begin(),ids.end());
         if(std::adjacent_find(ids.begin(),ids.end())!=ids.end())throw std::runtime_error("CLAP duplicate parameter ID");
         std::sort(outputs.begin(),outputs.end(),[](const auto &a,const auto &b){return a.info.id<b.info.id;});
         // Retain the prepared tables if any SDK query or allocation fails.
-        outputParameters_.swap(outputs);automatable_.swap(automatable);
+        outputParameters_.swap(outputs);
+        latchRestoreCount_=0;
         displayCatalog_.swap(catalog);displayCatalogRevision_=revision;
     }
     // Keep the established order for existing ports. Use MIDI 2.0 by
@@ -1119,9 +1167,9 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
                         }
                         return self.queueGuiRequest(self.guiResize_,(width<<16)|height,generation);
                     },
-                    [](const clap_host_t *h){auto &self=*static_cast<ClapInstrument *>(h->host_data);return self.queueGuiRequest(self.guiVisibility_,1,self.guiGeneration_.load(std::memory_order_acquire));},
-                    [](const clap_host_t *h){auto &self=*static_cast<ClapInstrument *>(h->host_data);return self.queueGuiRequest(self.guiVisibility_,2,self.guiGeneration_.load(std::memory_order_acquire));},
-                    [](const clap_host_t *h,bool destroyed){auto &self=*static_cast<ClapInstrument *>(h->host_data);const auto generation=self.guiGeneration_.load(std::memory_order_acquire);if(destroyed)self.queueGuiRequest(self.guiDestroyed_,1,generation);self.queueGuiRequest(self.guiVisibility_,2,generation);}
+                    [](const clap_host_t *h){auto &self=*static_cast<ClapInstrument *>(h->host_data);return self.queueGuiRequest(self.guiVisibility_,ShowGui,self.guiGeneration_.load(std::memory_order_acquire));},
+                    [](const clap_host_t *h){auto &self=*static_cast<ClapInstrument *>(h->host_data);return self.queueGuiRequest(self.guiVisibility_,HideGui,self.guiGeneration_.load(std::memory_order_acquire));},
+                    [](const clap_host_t *h,bool destroyed){auto &self=*static_cast<ClapInstrument *>(h->host_data);const auto generation=self.guiGeneration_.load(std::memory_order_acquire);if(destroyed)self.queueGuiRequest(self.guiDestroyed_,1,generation);self.queueGuiRequest(self.guiVisibility_,ClosedGui,generation);}
                 };
                 if(std::strcmp(id,CLAP_EXT_GUI)==0)return &hostGui;
                 static const clap_host_state_t hostState{[](const clap_host_t *h) {
@@ -1164,6 +1212,8 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             scanAudioConfigurations();
             params_ = static_cast<const clap_plugin_params_t *>(
                 plugin_->get_extension(plugin_, CLAP_EXT_PARAMS));
+            // request_flush may arrive during init, before the extension is known.
+            flushSupported_.store(params_ && params_->flush,std::memory_order_release);
             state_ = static_cast<const clap_plugin_state_t *>(
                 plugin_->get_extension(plugin_, CLAP_EXT_STATE));
             gui_ = static_cast<const clap_plugin_gui_t *>(
@@ -1259,6 +1309,16 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     std::atomic<bool> processingError_{false};
     bool takeProcessingError() override {return processingError_.exchange(false);}
     bool takeStateDirty() override {return stateDirty_.exchange(false);}
+    bool requiresIdleEventProcessing() const noexcept override {
+        return flushRequested_.load(std::memory_order_acquire) && flushSupported_.load(std::memory_order_acquire);
+    }
+    bool resetStoppedInsert() noexcept {
+        // Do not call silence(): pending editor events and the restored value
+        // of a lane removed at the end of playback belong to the next block.
+        if(!renderStarted_ || !inputBusCount())return false;
+        stateResetPending_=true;
+        return true;
+    }
     void allowDeferredRestart() noexcept {allowDeferredRestart_.store(true,std::memory_order_release);}
     bool canRenderDeferredRestart() const noexcept {
         return deferredRestart_.load(std::memory_order_acquire) &&
@@ -1281,9 +1341,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     bool processingSuspendedForRestart() const noexcept override {return metadataSuspended();}
     bool takeParameterPresentationChange() override {return presentationChanged_.exchange(false,std::memory_order_acq_rel);}
     bool takeAudioPortNameChange() override {
-        const bool changed=portNamesChanged_;
-        portNamesChanged_=false;
-        return changed;
+        return portNamesChanged_.exchange(false,std::memory_order_acq_rel);
     }
     bool refreshStoppedMetadata(bool keepPorts) override {
         if(keepPorts)return false;
@@ -1691,6 +1749,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     bool isNoteHeld(std::uint64_t id) const override{return parts_.owner(id) || id && std::any_of(voices_.begin(),voices_.end(),[&](const auto &v){return v.id==id;});}
     bool supportsLivePitch() const override{return pitchAdjustment_.mts || nativeNotes_ || midi2Notes_ || mpeNotes_ || usesSharedMidiPitchBend();}
     bool usesSharedMidiPitchBend() const override{return !pitchAdjustment_.mts && midiNotes_ && !globalPitchBendOnly_;}
+    bool usesMidi2NotePitch() const override{return midi2Notes_;}
     bool supportsMpeMasterPitch() const override{return mpeNotes_ && !nativeNotes_;}
     bool reservesMpeDamperMembers() const override{
         return (sixSines121_ || dsynth010_ || polyphone273_) && supportsMpeMasterPitch();
@@ -1831,7 +1890,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     bool takeAudioTailChange(std::optional<std::uint32_t> &frames) noexcept override {
         if(!takeTailChange())return false;
         AudioThreadScope scope(this);
-        frames=tailFrames();
+        frames=ClapInstrument::tailFrames(); // Audio-thread CLAP tail notification.
         return true;
     }
     std::optional<std::uint32_t> tailFrames() const override {
@@ -1880,7 +1939,10 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     void setAudioInput(const float *input) override {setAudioInputBus(0,input);}
     std::size_t inputBusCount() const override {return inputs_.size();}
-    std::vector<PluginInputBus> inputBusInfo() const override {return inputInfo_;}
+    std::vector<PluginInputBus> inputBusInfo() const override {
+        std::lock_guard lock(portNamesMutex_);
+        return inputInfo_;
+    }
     bool setAudioInputBus(std::size_t bus,const float *input) override {
         if(bus>=inputs_.size())return false;
         inputSources_[bus]=input;return true;
@@ -1892,6 +1954,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     // silent host bus without adding audio ports to the CLAP process call.
     std::size_t outputBusCount() const override {return std::max<std::size_t>(1, outputs_.size());}
     std::vector<PluginOutputBus> outputBusInfo() const override {
+        std::lock_guard lock(portNamesMutex_);
         if (outputInfo_.empty()) return {{0, "Note events (silent)", 2, true, false}};
         return outputInfo_;
     }
@@ -2024,9 +2087,29 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         if(parameterTouchGuard_ && automationCount_){
             const auto end=std::remove_if(events_.begin(),events_.begin()+eventCount_,[this](const Event &event){
                 return event.header.space_id==CLAP_CORE_EVENT_SPACE_ID && event.header.type==CLAP_EVENT_PARAM_VALUE &&
-                       (event.header.flags&CLAP_EVENT_DONT_RECORD) && parameterGestureActive(event.param.param_id);
+                       (event.header.flags&CLAP_EVENT_DONT_RECORD) && !(event.header.flags&CLAP_EVENT_IS_LIVE) &&
+                       automationReadHeld(event.param.param_id,parameterTouchGuard_);
             });
             eventCount_=unsigned(end-events_.begin());
+        }
+        const auto restores=latchRestoreCount_;
+        if(restores){
+            // Keep later GUI, MIDI and explicit user changes in their original
+            // order. Never leak a value into a different recording or playback.
+            const auto count=std::exchange(latchRestoreCount_,0u);
+            if(isLatchGuard(parameterTouchGuard_)){
+                if(count>availableEvents()){processingError_.store(true);clear();inputSources_.fill(nullptr);return;}
+                std::move_backward(events_.begin(),events_.begin()+eventCount_,events_.begin()+eventCount_+count);
+                eventCount_+=count;
+                for(unsigned i=0;i<count;++i){
+                    const auto &p=outputParameters_[latchRestore_[i]];
+                    events_[i]=automationEvent(p.info,p.lastValue);
+                }
+            }
+        }
+        if(isLatchGuard(parameterTouchGuard_)){
+            ++latchBlock_;
+            if(automationCount_ || restores)markLatchInputs();
         }
         clap_process_t process{};
         process.steady_time = steady_;
@@ -2082,7 +2165,14 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         clear();
         inputSources_.fill(nullptr);
     }
-    void setParameterTouchGuard(bool enabled) override {parameterTouchGuard_=enabled;}
+    void setParameterTouchGuard(std::uint32_t guard) override {
+        if(parameterTouchGuard_!=guard)latchRestoreCount_=0;
+        parameterTouchGuard_=guard;
+    }
+    bool parameterLatched(std::uint32_t id,std::uint32_t guard) const override {
+        const auto found=std::lower_bound(outputParameters_.begin(),outputParameters_.end(),id,[](const auto &p,clap_id target){return p.info.id<target;});
+        return isLatchGuard(guard) && found!=outputParameters_.end() && found->info.id==id && found->latch==guard;
+    }
     bool parameterGestureActive(std::uint32_t id) const override {
         const auto found=std::lower_bound(outputParameters_.begin(),outputParameters_.end(),id,[](const auto &p,clap_id target){return p.info.id<target;});
         return found!=outputParameters_.end() && found->info.id==id && found->editing;
@@ -2093,9 +2183,32 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     bool popPluginEdit(PluginEditEvent &event) override {return edits_.pop(event);}
     bool takePluginEditOverflow() override {return edits_.takeOverflow();}
+    // Direct receivers can skip an empty round trip to the SDK owner.
+    // A live GUI still pumps scale, resize and close even if it is hidden.
+    bool pendingEditorControl() const noexcept {
+        return (guiGeneration_.load(std::memory_order_acquire)&1u) ||
+            guiVisibility_.load(std::memory_order_acquire) ||
+            guiDestroyed_.load(std::memory_order_acquire) ||
+            guiResize_.load(std::memory_order_acquire) ||
+            guiHints_.load(std::memory_order_acquire) ||
+            portNamesPending_.load(std::memory_order_acquire);
+    }
+    bool needsEditorIdle() const noexcept {
+        return pendingEditorControl() || callback_.load(std::memory_order_acquire) ||
+            registeredTimers_.load(std::memory_order_acquire) ||
+            std::ranges::any_of(parts_,[](const auto &part){return part->needsEditorIdle();});
+    }
+    bool feedbackOnly() const noexcept {return parts_.empty() && !pendingEditorControl();}
+    void pumpFeedback() {
+        if(callback_.exchange(false))plugin_->on_main_thread(plugin_);
+        tickTimers();
+    }
+    void acknowledgeGuiDestruction(){
+        if(const auto closed=guiDestroyed_.exchange(0);currentGuiRequest(closed) && guiCreated_)destroyGui();
+    }
     void mainThreadTick() override {
         for(auto &part:parts_)part->mainThreadTick();
-        if(const auto closed=guiDestroyed_.exchange(0);currentGuiRequest(closed) && guiCreated_)destroyGui();
+        acknowledgeGuiDestruction();
         if(const auto hints=guiHints_.exchange(0);currentGuiRequest(hints) && guiCreated_ && !guiFloating_)editor_.setUserResizable(canUserResizeGui(),canMaximizeGui());
         if(pendingGuiScale_ && guiCreated_ && pendingGuiScaleGeneration_==guiGeneration_.load(std::memory_order_acquire)){
             const auto scale=pendingGuiScale_;pendingGuiScale_=0;pendingGuiScaleGeneration_=0;updateGuiScale(scale);
@@ -2103,10 +2216,19 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         if(const auto size=guiResize_.exchange(0);currentGuiRequest(size) && guiCreated_ && !guiFloating_){
             if(!editor_.resizeClient(int((size>>16)&65535),int(size&65535))){int width=0,height=0;if(editor_.clientSize(width,height) && gui_->set_size)gui_->set_size(plugin_,width,height);}
         }
-        const auto visibility=guiVisibility_.exchange(0);if(currentGuiRequest(visibility)){if(std::uint32_t(visibility)==1)showEditor();else if(std::uint32_t(visibility)==2)hideEditor();}
-        if (callback_.exchange(false))
-            plugin_->on_main_thread(plugin_);
-        tickTimers();
+        const auto visibility=guiVisibility_.exchange(0);
+        if(currentGuiRequest(visibility)){
+            if(std::uint32_t(visibility)==ShowGui)showEditor();
+            else if(guiFloating_ && std::uint32_t(visibility)==ClosedGui)floatingWindow_=FloatingWindow::Hidden;
+            else hideEditor();
+        }
+#ifdef _WIN32
+        // An explicit hide/close takes precedence over restoring a retained
+        // editor. The guard can also outlive the snapshot on a worker.
+        if(floatingWindow_==FloatingWindow::Suspended && !pluginGraphInputBlocked() && !pluginEditorModalBlocked())
+            showEditor();
+#endif
+        pumpFeedback();
         if(portNamesPending_.exchange(false,std::memory_order_acq_rel) && !metadataSuspended()){
             auto *ports=static_cast<const clap_plugin_audio_ports_t *>(plugin_->get_extension(plugin_,CLAP_EXT_AUDIO_PORTS));
             auto queryNames=[&](bool input,const auto &layout,const auto &configuration,auto &names){
@@ -2130,6 +2252,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
                !queryNames(false,outputInfo_,outputPortConfiguration_,outputs)){
                 metadataReactivation_.store(true);restart_.store(true);
             }else{
+                std::lock_guard lock(portNamesMutex_);
                 for(std::size_t i=0;i<inputInfo_.size();++i)inputInfo_[i].name.swap(inputs[i]);
                 for(std::size_t i=0;i<outputInfo_.size();++i)outputInfo_[i].name.swap(outputs[i]);
                 portNamesChanged_=true;
@@ -2156,7 +2279,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     std::vector<PluginParameter> displayParameters(bool,const KeepHiddenPluginParameter &keepHidden) override {
         return readParameters(false,keepHidden);
     }
-    std::vector<PluginParameter> readParameters(bool includeHidden,const KeepHiddenPluginParameter &keepHidden) {
+    void refreshDisplayCatalog() {
         if(currentThreadId()!=mainThread_)throw std::runtime_error("CLAP parameter query requires owner thread");
         const auto revision=displayParameterRevision_.load(std::memory_order_acquire);
         if(displayCatalogRevision_!=revision){
@@ -2174,6 +2297,26 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             displayCatalog_=std::move(catalog);
             displayCatalogRevision_=revision;
         }
+    }
+    std::vector<std::uint32_t> playbackParameterIds() override {
+        refreshDisplayCatalog();
+        std::vector<std::uint32_t> ids;
+        ids.reserve(displayCatalog_.size());
+        for(const auto &entry:displayCatalog_)ids.push_back(entry.parameter.id);
+        return ids;
+    }
+    std::vector<PlaybackParameterValue> playbackParameterValues() override {
+        refreshDisplayCatalog();
+        std::vector<PlaybackParameterValue> values;
+        values.reserve(displayCatalog_.size());
+        for(const auto &entry:displayCatalog_){
+            const auto id=entry.parameter.id;
+            values.push_back({id,parameterValue(id,entry.minimum,entry.maximum),entry.parameter.programSelector});
+        }
+        return values;
+    }
+    std::vector<PluginParameter> readParameters(bool includeHidden,const KeepHiddenPluginParameter &keepHidden) {
+        refreshDisplayCatalog();
         std::vector<PluginParameter> values;
         values.reserve(displayCatalog_.size());
         for(const auto &entry:displayCatalog_){
@@ -2184,16 +2327,37 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         }
         return values;
     }
-    bool supportsParameterAutomation(std::uint32_t id) const override {
-        return std::any_of(automatable_.begin(),automatable_.end(),[&](const auto &p){return p.id==id;});
+    const clap_param_info_t *automationInfo(std::uint32_t id) const noexcept {
+        // The output catalog is already sorted. A full linear scan per
+        // parameter made every seek quadratic for large instruments.
+        const auto found=std::lower_bound(outputParameters_.begin(),outputParameters_.end(),id,
+            [](const auto &p,clap_id key){return p.info.id<key;});
+        if(found==outputParameters_.end() || found->info.id!=id)return nullptr;
+        const auto flags=found->info.flags;
+        return (flags&CLAP_PARAM_IS_AUTOMATABLE) && !(flags&CLAP_PARAM_IS_READONLY)?&found->info:nullptr;
     }
-    bool setAutomationParameter(std::uint32_t id,double value) override {
+    bool canPrimeAutomation(std::uint32_t id) const noexcept {
+        const auto *info=automationInfo(id);
+        return params_ && params_->flush && info && !(info->flags&CLAP_PARAM_REQUIRES_PROCESS);
+    }
+    bool supportsParameterAutomation(std::uint32_t id) const override {
+        return automationInfo(id)!=nullptr;
+    }
+    static Event automationEvent(const clap_param_info_t &info,double plain){
+        Event e{};e.param.header={sizeof(clap_event_param_value_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_PARAM_VALUE,CLAP_EVENT_DONT_RECORD};
+        e.param.param_id=info.id;e.param.cookie=info.cookie;
+        e.param.note_id=-1;e.param.port_index=-1;e.param.channel=-1;e.param.key=-1;
+        e.param.value=plain;
+        return e;
+    }
+    bool setAutomationParameter(std::uint32_t id,double value) override {return queueParameter(id,value,false);}
+    bool setManualAutomationParameter(std::uint32_t id,double value) override {return queueParameter(id,value,true);}
+    bool queueParameter(std::uint32_t id,double value,bool manual) {
         if(!std::isfinite(value) || value<0 || value>1)return false;
-        for(const auto &info:automatable_)if(info.id==id){
-            Event e{};e.param.header={sizeof(clap_event_param_value_t),0,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_PARAM_VALUE,CLAP_EVENT_DONT_RECORD};
-            e.param.param_id=id;e.param.cookie=info.cookie;
-            e.param.note_id=-1;e.param.port_index=-1;e.param.channel=-1;e.param.key=-1;
-            e.param.value=info.min_value+value*(info.max_value-info.min_value);
+        if(const auto *parameter=automationInfo(id)){
+            const auto &info=*parameter;
+            Event e=automationEvent(info,info.min_value+value*(info.max_value-info.min_value));
+            if(manual && parameterTouchGuard_)e.param.header.flags|=CLAP_EVENT_IS_LIVE;
             if(info.flags&CLAP_PARAM_IS_STEPPED)e.param.value=std::clamp(std::round(e.param.value),info.min_value,info.max_value);
             for(unsigned i=0;i<automationCount_;++i)if(automationValues_[i].param_id==id){
                 if(automationPositions_[i]+1==eventCount_){events_[automationPositions_[i]]=e;automationValues_[i]=e.param;return true;}
@@ -2236,7 +2400,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         auto read = paramRead_.load(std::memory_order_relaxed);
         const auto write = paramWrite_.load(std::memory_order_acquire);
         for(auto &part:parts_)part->flushBeforeSave();
-        if (read == write && !flushRequested_.load()) return;
+        if (read == write && !requiresIdleEventProcessing()) return;
         if (!params_ || !params_->flush) throw std::runtime_error("CLAP pending parameters cannot be flushed before save");
         std::array<clap_event_param_value_t,128> values{};
         std::uint32_t count=0;
@@ -2272,6 +2436,22 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
     void flushRestoredParameterEdits() override {flushBeforeSave();}
     std::vector<std::uint8_t> saveState() override {
+#ifdef _WIN32
+        // A floating window can refuse set_transient and has no host input
+        // hook. Hide just this receiver before flushing any final GUI edits.
+        if(guiFloating_ && pluginGraphInputBlocked()){
+            acknowledgeGuiDestruction();
+            const auto pending=guiVisibility_.load(std::memory_order_acquire);
+            if(currentGuiRequest(pending) && std::uint32_t(pending)==ClosedGui)
+                floatingWindow_=FloatingWindow::Hidden;
+            if(floatingWindow_==FloatingWindow::Visible){
+                hideEditor();
+                if(floatingWindow_==FloatingWindow::Visible)
+                    throw std::runtime_error("Close the floating CLAP editor before changing the audio graph.");
+                floatingWindow_=FloatingWindow::Suspended;
+            }
+        }
+#endif
         flushBeforeSave();
         std::vector<std::uint8_t> bytes;
         if (state_) {
@@ -2376,11 +2556,19 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
         stateRestoreFault_=false;
         settleInitialParameters();
     }
-    bool editorVisible() const noexcept override{return editor_.visible();}
-    void hideEditor() override{if(guiCreated_ && gui_ && gui_->hide)gui_->hide(plugin_);editor_.hide();}
+    bool editorVisible() const noexcept override{return guiFloating_?floatingWindow_==FloatingWindow::Visible:editor_.visible();}
+    void hideEditor() override{
+        if(guiFloating_){
+            if(floatingWindow_==FloatingWindow::Visible && (!gui_->hide || !gui_->hide(plugin_)))return;
+            floatingWindow_=FloatingWindow::Hidden;
+            return;
+        }
+        if(guiCreated_ && gui_ && gui_->hide)gui_->hide(plugin_);
+        editor_.hide();
+    }
     void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {editor_.setAppearance(appearance);}
     PluginPresetAction takePresetMenuRequest() noexcept override{return editor_.takePresetMenuRequest();}
-    std::string_view editorOpenError() const noexcept override{return editorFailure_;}
+    std::string_view editorOpenError() const noexcept override{return editorFailure_.load(std::memory_order_acquire);}
     bool showEditor() override {
         editorFailure_ = "";
         if(offlineRender_)return editorFailed("CLAP editor is unavailable during offline rendering.");
@@ -2392,7 +2580,7 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             return editorFailed("The plugin does not provide a complete CLAP GUI extension.");
         if (pluginEditorModalBlocked()) return editorFailed("A native dialog is currently blocking the plugin editor.");
         if (guiCreated_) {
-            if (guiFloating_) return gui_->show(plugin_) || editorFailed("CLAP floating GUI show failed.");
+            if (guiFloating_) return showFloatingWindow();
             return showEmbeddedEditor();
         }
         const char *preferredApi = nullptr;
@@ -2406,12 +2594,22 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             return true;
         if (useDefaultFloatingApi && showFloatingEditor("")) return true;
         if (canFloat && showFloatingEditor(CLAP_WINDOW_API_WIN32)) return true;
-        if (!*editorFailure_) editorFailed("The plugin does not support a Win32 CLAP GUI.");
+        if (!*editorFailure_.load(std::memory_order_relaxed)) editorFailed("The plugin does not support a Win32 CLAP GUI.");
         return false;
 #endif
     }
 #ifdef _WIN32
+    bool showFloatingWindow(){
+        if(pluginGraphInputBlocked())return editorFailed("The audio graph is being updated.");
+        // Retry a suspended editor once, even if the plugin refuses to show.
+        if(floatingWindow_==FloatingWindow::Suspended)floatingWindow_=FloatingWindow::Hidden;
+        if(!gui_->show(plugin_))return editorFailed("CLAP floating GUI show failed.");
+        floatingWindow_=FloatingWindow::Visible;
+        editorFailure_="";
+        return true;
+    }
     bool showFloatingEditor(const char *api) {
+        if(pluginGraphInputBlocked())return editorFailed("The audio graph is being updated.");
         if (!beginGuiGeneration()) return editorFailed("Cannot begin a CLAP GUI session.");
         if (!gui_->create(plugin_, api, true)) {destroyGui();return editorFailed("CLAP floating GUI create failed.");}
         guiCreated_ = guiFloating_ = true;
@@ -2424,9 +2622,9 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
             }
         }
         if (gui_->suggest_title) gui_->suggest_title(plugin_, pluginTitle_);
-        if (gui_->show(plugin_)) {editorFailure_="";return true;}
+        if (showFloatingWindow())return true;
         destroyGui();
-        return editorFailed("CLAP floating GUI show failed.");
+        return false;
     }
     bool showEmbeddedEditor() {
         dexedRestoreFeedbackPending_.store(false,std::memory_order_release);
@@ -2483,8 +2681,17 @@ class ClapInstrument final : public IInstrument, public PluginPitchReceiver {
     }
 #endif
 };
+bool canPrimeClapAutomation(const IInstrument &plugin,std::uint32_t id) noexcept {
+    auto *clap=dynamic_cast<const ClapInstrument *>(&plugin);
+    return !clap || clap->canPrimeAutomation(id);
+}
 void deactivateClapForRestartCapture(IInstrument &source) {
-    if(auto *clap=dynamic_cast<ClapInstrument *>(&source))clap->deactivateForRestartCapture();
+    if(auto *clap=dynamic_cast<ClapInstrument *>(&source))
+        invokePluginControl(source,[&]{clap->deactivateForRestartCapture();});
+}
+bool resetStoppedClapInsert(IInstrument &source) noexcept {
+    auto *clap=dynamic_cast<ClapInstrument *>(&source);
+    return clap && clap->resetStoppedInsert();
 }
 void allowDeferredClapRestart(IInstrument &source) noexcept {
     if(auto *clap=dynamic_cast<ClapInstrument *>(&source))clap->allowDeferredRestart();
@@ -2494,12 +2701,12 @@ bool canRenderDeferredClapRestart(const IInstrument &source) noexcept {
     return clap && clap->canRenderDeferredRestart();
 }
 std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &path, double rate, int index) {
-    auto host=std::make_unique<ClapInstrument>(path,rate,index);
+    auto host=makeNativeReceiver<ClapInstrument>(path,rate,index);
     host->preparePitchParts(path,rate,index);
     return host;
 }
 std::unique_ptr<IInstrument> makeClap(const std::filesystem::path &path,double rate,int index,ClapNotePortScan &scan) {
-    auto host=std::make_unique<ClapInstrument>(path,rate,index,&scan);
+    auto host=makeNativeReceiver<ClapInstrument>(path,rate,index,&scan);
     host->preparePitchParts(path,rate,index);
     return host;
 }

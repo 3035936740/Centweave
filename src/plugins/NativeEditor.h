@@ -196,7 +196,14 @@ class NativeEditor {
             const bool wheel=message.message==WM_MOUSEWHEEL;
             const bool pointer=PluginModalInputFilter::pointerInput(message.message);
             if(down || up || pointer || PluginModalInputFilter::textInput(message))if(auto *self=messageOwner(message.hwnd)){
-                    if(!IsWindowEnabled(self->window_) || pluginEditorModalBlocked()){
+                    // Don't start a new edit on the outgoing instance. Allow
+                    // releases to finish keys and captures that predate the
+                    // snapshot, and leave owned plugin dialogs interactive.
+                    const bool release=up || message.message==WM_LBUTTONUP || message.message==WM_RBUTTONUP ||
+                        message.message==WM_MBUTTONUP || message.message==WM_XBUTTONUP ||
+                        message.message==WM_POINTERUP || message.message==WM_NCPOINTERUP;
+                    if(!IsWindowEnabled(self->window_) || pluginEditorModalBlocked() ||
+                       (!release && GetAncestor(message.hwnd,GA_ROOT)==self->window_ && pluginGraphInputBlocked())){
                         message.message=WM_NULL;message.wParam=0;message.lParam=0;
                     }else if((down || up) && self->chrome_.menuKey(message.wParam,down)){
                         message.message=WM_NULL;message.wParam=0;message.lParam=0;

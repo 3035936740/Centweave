@@ -1,6 +1,9 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 // Independent SDK-level CC receiver with audible channel-specific calibration.
 #include <clap/clap.h>
+#ifdef CW_OUTPUT_CONFIGURATION_TEST
+#include <clap/ext/audio-ports-config.h>
+#endif
 #if defined(_WIN32) && (defined(CW_NATIVE_GESTURE_TEST) || defined(CW_PROGRAM_VOICES_TEST))
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -37,14 +40,18 @@ std::atomic<const clap_plugin_t *> restartCallbackOwner{nullptr};
 std::atomic<bool> rescanFromRestartCallbackOwner{false};
 #endif
 #ifdef CW_PROGRAM_MULTIBUS_TEST
-constexpr unsigned outputCount=2;
 std::atomic<const clap_host_t *> loopPrerollHost{nullptr};
-#else
-constexpr unsigned outputCount=1;
 #endif
 const char *features[]={CLAP_PLUGIN_FEATURE_INSTRUMENT,nullptr};
 const clap_plugin_descriptor_t descriptor={CLAP_VERSION,"centweave.test.midi-cc","CC calibration","BingAlpha","","","","1","",features};
 struct Instance {
+#ifdef CW_OUTPUT_CONFIGURATION_TEST
+    unsigned outputs=17;
+#elif defined(CW_PROGRAM_MULTIBUS_TEST)
+    static constexpr unsigned outputs=2;
+#else
+    static constexpr unsigned outputs=1;
+#endif
     const unsigned releaseLength=std::getenv("CENTWEAVE_TEST_RECORDING_TAIL")?10000u:64u;
     const bool releaseGap=[]{
         const auto *mode=std::getenv("CENTWEAVE_TEST_RECORDING_TAIL");
@@ -147,6 +154,10 @@ struct Instance {
     static Instance &self(const clap_plugin_t *p){return *static_cast<Instance *>(p->plugin_data);}
     explicit Instance(const clap_host_t *h):host(h){
         if(nativeOnly)values.fill(1);
+#ifdef CW_OUTPUT_CONFIGURATION_TEST
+        // Unlike the CC tests, a newly loaded layout must sound without CC7.
+        values.fill(1);
+#endif
 #ifdef CW_PROGRAM_VOICES_TEST
         if(persistentModes)values.fill(1);
 #endif
@@ -233,7 +244,14 @@ struct Instance {
            data->transport->song_pos_beats>=data->transport->loop_end_beats)
             return CLAP_PROCESS_ERROR;
 #endif
+        const auto outputCount=self(p).outputs;
         if(data->audio_outputs_count!=outputCount)return CLAP_PROCESS_ERROR;
+#ifdef CW_OUTPUT_CONFIGURATION_TEST
+        for(unsigned bus=1;bus<outputCount;++bus){
+            if(data->audio_outputs[bus].channel_count!=2)return CLAP_PROCESS_ERROR;
+            for(unsigned c=0;c<2;++c)std::fill_n(data->audio_outputs[bus].data32[c],data->frames_count,0.f);
+        }
+#endif
         for(unsigned b=0;b<outputCount;++b)if(data->audio_outputs[b].channel_count!=2)return CLAP_PROCESS_ERROR;
         auto &s=self(p);uint32_t at=0;
 #ifdef CW_NATIVE_GESTURE_TEST
@@ -434,7 +452,13 @@ struct Instance {
 #else
             const float value=float(s.values[2]*.1+s.values[11]*.2+programValue+noteValue);
 #endif
+#ifdef CW_OUTPUT_CONFIGURATION_TEST
+            // Exercise the restored aux route on the 17-port layout and the
+            // main route on stereo. Only a real note produces a signal.
+            for(unsigned c=0;c<2;++c)data->audio_outputs[outputCount-1].data32[c][frame]=value;
+#else
             for(unsigned c=0;c<2;++c)data->audio_outputs[0].data32[c][frame]=value+float(s.sysexSignal);
+#endif
 #ifdef CW_PROGRAM_MULTIBUS_TEST
             const bool looping=data->transport && (data->transport->flags&CLAP_TRANSPORT_IS_LOOP_ACTIVE);
             data->audio_outputs[1].data32[0][frame]=(looping?.75f:.5f)*value;
@@ -548,10 +572,30 @@ struct Instance {
                 if(index && !self(p).nativeOnly)info->supported_dialects|=CLAP_NOTE_DIALECT_MIDI;
                 info->preferred_dialect=index?CLAP_NOTE_DIALECT_CLAP:CLAP_NOTE_DIALECT_MIDI2;return true;
             }};
+#ifdef CW_OUTPUT_CONFIGURATION_TEST
+        static const clap_plugin_audio_ports_config_t configs={
+            [](const clap_plugin_t*)->uint32_t{return 2;},
+            [](const clap_plugin_t*,uint32_t n,clap_audio_ports_config_t *info)->bool{
+                if(n>=2)return false;
+                *info={};info->id=n?17:1;
+                std::strcpy(info->name,n?"Separate outputs":"Stereo");
+                info->output_port_count=info->id;
+                info->has_main_output=true;
+                info->main_output_channel_count=2;
+                info->main_output_port_type=CLAP_PORT_STEREO;
+                return true;
+            },
+            [](const clap_plugin_t *p,clap_id id)->bool{
+                if(id!=1 && id!=17)return false;
+                self(p).outputs=id;
+                return true;
+            }};
+        if(!std::strcmp(id,CLAP_EXT_AUDIO_PORTS_CONFIG))return &configs;
+#endif
         static const clap_plugin_audio_ports_t audio={
-            [](const clap_plugin_t*,bool input)->uint32_t{return input?0:outputCount;},
-            [](const clap_plugin_t*,uint32_t index,bool input,clap_audio_port_info_t *info)->bool{
-                if(input || index>=outputCount)return false;*info={};info->id=index;std::strcpy(info->name,index?"Aux":"Main");info->flags=index?0:CLAP_AUDIO_PORT_IS_MAIN;info->channel_count=2;info->port_type=CLAP_PORT_STEREO;info->in_place_pair=CLAP_INVALID_ID;return true;
+            [](const clap_plugin_t *p,bool input)->uint32_t{return input?0:self(p).outputs;},
+            [](const clap_plugin_t *p,uint32_t index,bool input,clap_audio_port_info_t *info)->bool{
+                if(input || index>=self(p).outputs)return false;*info={};info->id=index;std::strcpy(info->name,index?"Aux":"Main");info->flags=index?0:CLAP_AUDIO_PORT_IS_MAIN;info->channel_count=2;info->port_type=CLAP_PORT_STEREO;info->in_place_pair=CLAP_INVALID_ID;return true;
             }};
         static const clap_plugin_state_t state={
 #ifdef CW_PROGRAM_BANK_TEST

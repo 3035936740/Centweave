@@ -60,6 +60,7 @@ std::uint32_t expressionFlags(const IInstrument &plugin) {
            (plugin.reservesMpeSostenutoMembers()?worker::mpeSostenutoMembersFlag:0u)|
            (plugin.usesGlobalPitchBendOnly()?worker::globalPitchBendOnlyFlag:0u)|
            (plugin.usesSharedMidiPitchBend()?worker::sharedMidiPitchBendFlag:0u)|
+           (plugin.usesMidi2NotePitch()?worker::midi2NotePitchFlag:0u)|
            (plugin.supportsNotePan()?worker::notePanFlag:0u)|
            (plugin.supportsPedalPitchReserve()?worker::pedalPitchReserveFlag:0u)|
            (std::string_view(plugin.pitchSupport())==rasterToneLegacyPitchStatus?worker::rasterToneLegacyPitchFlag:0u);
@@ -139,7 +140,7 @@ struct PluginWorkerAudioClient::Impl {
     std::atomic<unsigned> pitchCapacity{0},pitchPeak{0};
     HostPitchVoices pitchVoices;
     bool deferInputExit=false;
-    const std::atomic<bool> *insertCancel=nullptr;
+    const PluginLoadStop *insertCancel=nullptr;
     ULONGLONG startupDeadline=0;
     std::uint64_t projectStateCaptureDeadline=0;
     std::uint32_t projectStateBytes=0;
@@ -239,6 +240,11 @@ struct PluginWorkerAudioClient::Impl {
     std::vector<std::pair<std::uint32_t,std::size_t>> parameterSlots;
     std::array<std::atomic<double>,pluginParameterCapacity> actualValues{},requestedValues{};
     std::array<std::atomic<std::uint64_t>,pluginParameterCapacity> requestedSerials{},acknowledgedSerials{};
+    double snapshotValue(std::size_t i) const noexcept {
+        const auto requested=requestedSerials[i].load(std::memory_order_acquire);
+        const auto ack=acknowledgedSerials[i].load(std::memory_order_acquire);
+        return (requested>ack?requestedValues[i]:actualValues[i]).load(std::memory_order_relaxed);
+    }
     void acknowledge(std::uint32_t id,double value,std::uint64_t serial=0){
         const auto slot=std::lower_bound(parameterSlots.begin(),parameterSlots.end(),id,[](const auto &a,auto id){return a.first<id;});
         if(slot==parameterSlots.end() || slot->first!=id)return;const auto i=slot->second;
@@ -396,6 +402,7 @@ bool PluginWorkerAudioClient::Impl::sendLoad(const std::filesystem::path &plugin
     require(path.size()<wire.path.size(),"Worker client path too long");
     wire.rate=rate;wire.index=static_cast<std::uint32_t>(index);
     wire.editorOwner=reinterpret_cast<std::uintptr_t>(editorOwner);
+    std::atomic_ref(wire.editorReadGuard).store(0,std::memory_order_release);
     std::memcpy(wire.path.data(),path.c_str(),path.size()+1);
     const auto extension=lowerExtension(plugin);
     vst3=extension==L".vst3";
@@ -431,12 +438,12 @@ void PluginWorkerAudioClient::Standby::loadForInsert(const std::filesystem::path
     loadPlugin(plugin,rate,0,{},cancel);
 }
 void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &plugin,double rate,int index,
-                                                  const std::string &state,const std::atomic<bool> &cancel,
+                                                  const std::string &state,const PluginLoadStop &cancel,
                                                   std::string *inputOrigin){
     loadPlaybackPlugin(plugin,rate,index,state,cancel,inputOrigin,0);
 }
 void PluginWorkerAudioClient::Standby::loadPlaybackPlugin(const std::filesystem::path &plugin,double rate,int index,
-        const std::string &state,const std::atomic<bool> &cancel,std::string *inputOrigin,std::uintptr_t editorOwner){
+        const std::string &state,const PluginLoadStop &cancel,std::string *inputOrigin,std::uintptr_t editorOwner){
     const auto extension=lowerExtension(plugin);
     require(impl_ && !impl_->preparedLoad && !impl_->pending && !impl_->failed &&
             !pluginFileKind(plugin).empty() &&
@@ -649,7 +656,7 @@ PluginWorkerAudioClient::Result PluginWorkerAudioClient::poll(float *stereo,std:
 PluginWorkerAudioClient::Result PluginWorkerAudioClient::wait(float *stereo,std::uint32_t &activeNotes,std::uint32_t waitMs,
                                                              RestartNotification *restartReply,std::span<std::array<float,512>> outputBuses,
                                                              ReplaySuccessor *replaySuccessor){
-    auto &p=*impl_;auto fail=[&](Failure reason){p.failed=true;p.pending=false;p.resultFrames=0;p.reason=reason;p.edits.markOverflow();p.gestureCount=0;activeNotes=0;if(stereo)std::fill_n(stereo,p.frames*2,0.f);return Result::Failed;};
+    auto &p=*impl_;auto fail=[&](Failure reason){p.failed=true;p.pending=false;p.resultFrames=0;p.validFrames=0;p.reason=reason;p.edits.markOverflow();p.gestureCount=0;activeNotes=0;if(stereo)std::fill_n(stereo,p.frames*2,0.f);return Result::Failed;};
     if(p.failed)return fail(p.reason.load());if(!p.pending)return Result::Pending;
     if((!outputBuses.empty() && outputBuses.size()!=p.buses.size()) ||
        (p.pairedReplay && (!replaySuccessor || replaySuccessor->outputBuses.size()!=p.buses.size())))
@@ -738,8 +745,17 @@ std::vector<PluginParameter> PluginWorkerAudioClient::parameters(){
 }
 std::vector<PluginParameter> PluginWorkerAudioClient::parameterSnapshot() const {
     auto &p=*impl_;require(std::this_thread::get_id()==p.owner,"Worker snapshot requires owner thread");p.drainPresentation();auto values=p.cachedParameters;
-    for(std::size_t i=0;i<values.size();++i){const auto requested=p.requestedSerials[i].load(std::memory_order_acquire),ack=p.acknowledgedSerials[i].load(std::memory_order_acquire);
-        values[i].value=requested>ack?p.requestedValues[i].load(std::memory_order_relaxed):p.actualValues[i].load(std::memory_order_relaxed);}
+    for(std::size_t i=0;i<values.size();++i)values[i].value=p.snapshotValue(i);
+    return values;
+}
+std::vector<PlaybackParameterValue> PluginWorkerAudioClient::playbackParameterValues() const {
+    auto &p=*impl_;
+    require(std::this_thread::get_id()==p.owner,"Worker snapshot requires owner thread");
+    p.drainPresentation();
+    std::vector<PlaybackParameterValue> values;
+    values.reserve(p.cachedParameters.size());
+    for(const auto &parameter:p.cachedParameters)
+        values.push_back({parameter.id,p.snapshotValue(values.size()),parameter.programSelector});
     return values;
 }
 std::vector<PluginParameter> PluginWorkerAudioClient::displayParameters(bool processing,
@@ -1077,9 +1093,17 @@ void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t id){
     p.view.value->parameterId=id;
     p.control(worker::deferEditorParameter);
 }
+void PluginWorkerAudioClient::setEditorReadGuard(std::uint32_t guard) noexcept {
+    std::atomic_ref(impl_->view.value->editorReadGuard).store(guard,std::memory_order_release);
+}
 bool PluginWorkerAudioClient::popPluginEdit(PluginEditEvent &event){return impl_->edits.pop(event);}
 bool PluginWorkerAudioClient::takePluginEditOverflow(){return impl_->edits.takeOverflow();}
-bool PluginWorkerAudioClient::takeStateDirty(){return impl_->dirty.exchange(false);}
+bool PluginWorkerAudioClient::takeStateDirty(){
+    const bool fromReply=impl_->dirty.exchange(false);
+    auto *wire=impl_->view.value;
+    const bool fromEditor=wire && std::atomic_ref(wire->editorStateDirty).exchange(0,std::memory_order_acquire);
+    return fromReply || fromEditor;
+}
 void PluginWorkerAudioClient::publishRestart(RestartNotification reply) noexcept{impl_->publishRestart(reply);}
 bool PluginWorkerAudioClient::confirmReplayControls(std::uint32_t timeoutMs){
     impl_->control(worker::confirmReplayControls,timeoutMs);
@@ -1128,6 +1152,7 @@ bool PluginWorkerAudioClient::supportsParameterAutomation(std::uint32_t id) cons
 bool PluginWorkerAudioClient::supportsLivePitch() const{return !impl_->failed && (impl_->expressionMask&4)!=0;}
 bool PluginWorkerAudioClient::usesGlobalPitchBendOnly() const{return !impl_->failed && (impl_->expressionMask&worker::globalPitchBendOnlyFlag)!=0;}
 bool PluginWorkerAudioClient::usesSharedMidiPitchBend() const{return !impl_->failed && (impl_->expressionMask&worker::sharedMidiPitchBendFlag)!=0;}
+bool PluginWorkerAudioClient::usesMidi2NotePitch() const{return !impl_->failed && (impl_->expressionMask&worker::midi2NotePitchFlag)!=0;}
 bool PluginWorkerAudioClient::rasterToneNeedsPitchUpgrade() const{return !impl_->failed && (impl_->expressionMask&worker::rasterToneLegacyPitchFlag)!=0;}
 bool PluginWorkerAudioClient::supportsMpeMasterPitch() const{return !impl_->failed && !impl_->programMetadataInvalid && (impl_->expressionMask&8)!=0;}
 bool PluginWorkerAudioClient::reservesMpeDamperMembers() const {
@@ -1439,7 +1464,7 @@ int runPluginWorker(const std::filesystem::path &name){
         restartPending=true;
         return true;
     };
-    auto collectFeedback=[&](bool audioOwner=false){
+    auto collectFeedback=[&](bool audioOwner){
         if(plugin){
             observeRestart();
             std::optional<std::uint32_t> tail;
@@ -1454,6 +1479,26 @@ int runPluginWorker(const std::filesystem::path &name){
             wire.editOverflow=wire.editOverflow || plugin->takePluginEditOverflow();wire.stateDirty=plugin->takeStateDirty();
         }
     };
+    const auto failReply=[&](const char *message) noexcept {
+        // Preserve the original command error if feedback also fails.
+        if(wire.status!=2)std::snprintf(wire.error.data(),wire.error.size(),"%s",message);
+        wire.status=2;
+        wire.renderedFrames=0;
+    };
+    const auto finishReply=[&](bool audioOwner) noexcept {
+        // Even rejected controls can carry restart or tail notifications.
+        // Only publish success after all plugin callbacks have returned.
+        try{
+            collectFeedback(audioOwner);
+            if(wire.status==0)wire.status=1;
+            return;
+        }catch(const std::exception &e){failReply(e.what());}
+        catch(...){failReply("Unknown worker feedback error");}
+        // finishControl reads feedback before status. Discard the incomplete
+        // edit batch so the parent cannot acknowledge only part of a gesture.
+        wire.editCount=0;
+        wire.editOverflow=1;
+    };
     auto renderPacket=[&]{
                 require(!uploading,"Worker state upload in progress");
                 require(!stateFault,"Worker state fault; restore valid state or reload plugin");
@@ -1463,7 +1508,9 @@ int runPluginWorker(const std::filesystem::path &name){
                 require(wire.eventCount<=wire.events.size(),"Invalid worker event count");
                 require(validSysExPayload(wire),"Invalid worker SysEx payload");
                 require(std::isfinite(wire.bpm) && wire.bpm>0 && std::isfinite(wire.beat) && std::isfinite(wire.tempoIncrement) && wire.bpm+wire.tempoIncrement*wire.frames>0 && std::isfinite(wire.bpm+wire.tempoIncrement*wire.frames),"Invalid worker tempo");
-                require(wire.numerator>0 && wire.numerator<=65535 && wire.denominator>0 && wire.denominator<=65535 && wire.playing<=1 && wire.looping<=1 && wire.touchGuard<=1,"Invalid worker meter or flags");
+                require(wire.numerator>0 && wire.numerator<=65535 && wire.denominator>0 && wire.denominator<=65535 && wire.playing<=1 && wire.looping<=1 &&
+                        worker::validReadGuard(wire.touchGuard) && worker::validReadGuard(std::atomic_ref(wire.editorReadGuard).load(std::memory_order_acquire)),
+                        "Invalid worker meter or flags");
                 require(std::abs(wire.beat)<=1e9 && std::abs(wire.loopBegin)<=1e9 && std::abs(wire.loopEnd)<=1e9 && wire.bpm<=1e6 && wire.bpm+wire.tempoIncrement*wire.frames<=1e6,"Worker transport outside supported range");
                 require(std::isfinite(wire.loopBegin) && std::isfinite(wire.loopEnd) && (!wire.looping || wire.loopEnd>wire.loopBegin) && wire.projectFrame>=0 && wire.projectFrame<=INT64_MAX-wire.frames && wire.transportSample<=INT64_MAX-wire.frames,"Invalid worker timeline");
                 std::size_t remainingCC=0;
@@ -1529,15 +1576,31 @@ int runPluginWorker(const std::filesystem::path &name){
                             case 15: case 16: supported=plugin->supportsMpeMasterExpression(event.type==16);break;
                         }
                     }
+                    // A controller may replace its parameter, expression or CC
+                    // mappings between packet preflight and any event offset.
+                    // Keep completed sub-blocks and defer only unrendered edits.
+                    // A rejected event with valid mappings is still an error.
+                    std::uint32_t cursor=0,index=0;
+                    const auto acceptEvent=[&](bool accepted,const char *failure){
+                        if(accepted)return true;
+                        if(!restartPending && !observeRestart() && !plugin->restartInvalidatedEvents())
+                            throw std::runtime_error(failure);
+                        stoppedMetadataNeedsPublication=false;
+                        restartPending=true;
+                        muteForRestart(cursor);
+                        return false;
+                    };
                     observeRestart();
-                    if(restartPending){muteForRestart();return;}
-                    require(supported,"Worker event unsupported by current plugin capabilities");
+                    if(!acceptEvent(supported && !restartPending,"Worker event unsupported by current plugin capabilities"))return;
                     plugin->publishUiEventClock(wire.clockFrame,wire.clockFrames,wire.clockRate,wire.clockStamp);
                     plugin->setParameterTouchGuard(wire.touchGuard);
-                    std::uint32_t cursor=0,index=0;
                     while(cursor<wire.frames){
                         while(index<wire.eventCount && wire.events[index].offset==cursor){
                             const auto &event=wire.events[index++];
+#ifndef CW_VST2_X86_WORKER
+                            if((event.type==5 || event.type==8) && event.velocity==worker::resetBeforeParameter)
+                                resetStoppedClapInsert(*plugin);
+#endif
                             if(event.type==1 || event.type==10){
                                 if(stoppedRelease!=StoppedRelease::Native)transportSound.play();
                                 const bool accepted=event.type==1 ? plugin->noteOn(event.id,event.hz,event.velocity) :
@@ -1546,7 +1609,7 @@ int runPluginWorker(const std::filesystem::path &name){
                                     plugin->noteOnMidiChannel(event.id,event.hz,event.velocity,unsigned(event.serial));
                                 // A live pool rejection is reported in pitchStats and must not
                                 // silence unrelated voices. Incomplete exports always fail.
-                                require(accepted || (pitched && !wire.offlineMode),"Worker note rejected");
+                                if(!acceptEvent(accepted || (pitched && !wire.offlineMode),"Worker note rejected"))return;
                                 if(pitched)wire.pitchVoices.through=event.id;
                             }
                             else if(event.type==worker::restoreHostGateEvent){
@@ -1558,8 +1621,12 @@ int runPluginWorker(const std::filesystem::path &name){
                             else if(event.type==worker::notePanEvent){
                                 if(plugin->supportsNotePan())plugin->setNotePan(event.id,2.*event.hz-1.);
                             }
-                            else if(event.type==15 || event.type==16)require(plugin->setMpeMasterExpression(event.hz,event.type==16),"Worker MPE manager expression rejected");
-                            else if(event.type==14)require(plugin->setMpeMasterPitch(event.hz),"Worker MPE master pitch rejected");
+                            else if(event.type==15 || event.type==16){
+                                if(!acceptEvent(plugin->setMpeMasterExpression(event.hz,event.type==16),"Worker MPE manager expression rejected"))return;
+                            }
+                            else if(event.type==14){
+                                if(!acceptEvent(plugin->setMpeMasterPitch(event.hz),"Worker MPE master pitch rejected"))return;
+                            }
                             else if(event.type==4){
                                 if(event.serial==worker::stoppedTransportPanic){
                                     if(stoppedRelease!=StoppedRelease::Native && transportSound.stopIfPlaying()){
@@ -1573,21 +1640,17 @@ int runPluginWorker(const std::filesystem::path &name){
                             else if(event.type==6 || event.type==7){
                                 const bool accepted=event.type==6?plugin->setPressure(event.id,event.hz)
                                                                  :plugin->setBrightness(event.id,event.hz);
-                                if(!accepted && observeRestart()){
-                                    // A controller may invalidate its expression IDs after preflight.
-                                    restartPending=true;muteForRestart(cursor);return;
-                                }
-                                require(accepted,event.type==6?"Worker pressure rejected":"Worker brightness rejected");
+                                if(!acceptEvent(accepted,event.type==6?"Worker pressure rejected":"Worker brightness rejected"))return;
                             }
                             else if(event.type==13){
                                 std::array<MidiSysExView,maxMidiSysExBatchMessages> batch{};std::size_t count=1;batch[0]=sysExView(wire,event);
                                 while(index<wire.eventCount && wire.events[index].offset==cursor && wire.events[index].type==13){require(count<batch.size(),"Worker SysEx batch overflow");batch[count++]=sysExView(wire,wire.events[index++]);}
-                                require(plugin->sendMidiSysExBatch({batch.data(),count}),"Worker SysEx batch rejected");
+                                if(!acceptEvent(plugin->sendMidiSysExBatch({batch.data(),count}),"Worker SysEx batch rejected"))return;
                             }
                             else if(event.type==11){
                                 std::array<MidiParameterValue,maxMidiCCBatch> batch{};std::size_t count=1;batch[0]={std::uint32_t(event.id),event.hz};
                                 while(index<wire.eventCount && wire.events[index].offset==cursor && wire.events[index].type==11){const auto &next=wire.events[index++];batch[count++]={std::uint32_t(next.id),next.hz};}
-                                require(plugin->sendMidiParameterBatch({batch.data(),count}),"Worker normalized MIDI batch rejected");
+                                if(!acceptEvent(plugin->sendMidiParameterBatch({batch.data(),count}),"Worker normalized MIDI batch rejected"))return;
                             }
                             else if(event.type==12){
                                 std::array<MidiProgramMessage,maxMidiCCBatch> batch{};std::size_t count=1;
@@ -1595,7 +1658,7 @@ int runPluginWorker(const std::filesystem::path &name){
                                 while(index<wire.eventCount && wire.events[index].offset==cursor && wire.events[index].type==12){
                                     require(count<batch.size() && MidiProgramMessage::unpack(wire.events[index++].id,batch[count]),"Invalid worker Program Change batch");++count;
                                 }
-                                require(plugin->sendMidiProgramBatch({batch.data(),count}),"Worker Program Change batch rejected");
+                                if(!acceptEvent(plugin->sendMidiProgramBatch({batch.data(),count}),"Worker Program Change batch rejected"))return;
                             }
                             else if(event.type==9){
                                 std::array<MidiCCMessage,maxMidiCCBatch> batch{};
@@ -1603,10 +1666,21 @@ int runPluginWorker(const std::filesystem::path &name){
                                 require(MidiCCMessage::unpack(event.id,batch[0]),"Invalid worker CC");
                                 for(std::size_t i=1;i<count;++i)
                                     require(MidiCCMessage::unpack(wire.events[index++].id,batch[i]),"Invalid worker CC batch");
-                                require(plugin->sendMidiCCBatch({batch.data(),count}),"Worker CC batch rejected");
+                                if(!acceptEvent(plugin->sendMidiCCBatch({batch.data(),count}),"Worker CC batch rejected"))return;
                             }
-                            else if(event.type==8 || !(wire.touchGuard && plugin->parameterGestureActive(static_cast<std::uint32_t>(event.id)))){
-                                require(plugin->setAutomationParameter(static_cast<std::uint32_t>(event.id),event.hz),"Worker automation rejected");
+                            else {
+                                const auto id=static_cast<std::uint32_t>(event.id);
+                                if(plugin->isAutomationMirror(id))continue;
+                                if(event.type!=8){
+                                    if(plugin->automationReadHeld(id,wire.touchGuard))continue;
+                                    // A VST editor may already own this control in the next
+                                    // take. Do not acknowledge an older, suppressed curve.
+                                    const auto editor=std::atomic_ref(wire.editorReadGuard).load(std::memory_order_acquire);
+                                    if(editor!=wire.touchGuard && isLatchGuard(editor) && plugin->parameterLatched(id,editor))continue;
+                                }
+                                const bool accepted=event.type==8?plugin->setManualAutomationParameter(id,event.hz):
+                                                                  plugin->setAutomationParameter(id,event.hz);
+                                if(!acceptEvent(accepted,"Worker automation rejected"))return;
                                 wire.parameterApplied[(index-1)/64]|=std::uint64_t(1)<<((index-1)%64);
                             }
                         }
@@ -1681,9 +1755,10 @@ int runPluginWorker(const std::filesystem::path &name){
             }else{
                 auto renderReply=[&]{
                     resetReply();
-                    try{renderPacket();wire.status=1;}
-                    catch(const std::exception &e){wire.status=2;std::snprintf(wire.error.data(),wire.error.size(),"%s",e.what());}
-                    collectFeedback(true);
+                    try{renderPacket();}
+                    catch(const std::exception &e){failReply(e.what());}
+                    catch(...){failReply("Unknown worker render error");}
+                    finishReply(true);
                 };
                 wire.replayBlocks=1;
                 if(wire.command!=2 || wire.pairedReplay>1 ||
@@ -1740,6 +1815,7 @@ int runPluginWorker(const std::filesystem::path &name){
     };
     static_assert(std::atomic_ref<EditorOpenState>::is_always_lock_free);
     std::atomic_ref editorState(wire.editorOpenState);
+    bool editorWasOpened=false;
     const auto closeAsyncEditor=[&]() noexcept {if(plugin)try{plugin->hideEditor();}catch(...){} };
     const auto openEditor=[&](std::uint64_t owner){
         wire.editorOpenError.front()=0;
@@ -1753,6 +1829,7 @@ int runPluginWorker(const std::filesystem::path &name){
         }
         syncEditorAppearance();
         const bool opened=plugin->showEditor();
+        editorWasOpened|=opened;
         recordEditorOpenError(wire.editorOpenError,plugin->editorOpenError());
         return opened;
     };
@@ -1785,7 +1862,14 @@ int runPluginWorker(const std::filesystem::path &name){
         if(waitCount==3 && event==WAIT_OBJECT_0+2){serviceEditorRequest();continue;}
         if(event==WAIT_OBJECT_0+waitCount || event==WAIT_TIMEOUT){
             if(!dispatchOwnerMessages()){stop();return 0;}
-            tickPlugin();continue;
+            tickPlugin();
+            // The user may be editing a stopped instrument for minutes without
+            // sending a render/control packet. Forward just the dirty bit now.
+            // Leave all timestamped edits for the normal reply path.
+            // A preset dialog may already have closed in dispatchOwnerMessages.
+            if(editorWasOpened && plugin && plugin->takeStateDirty())
+                std::atomic_ref(wire.editorStateDirty).store(1,std::memory_order_release);
+            continue;
         }
         require(event==WAIT_OBJECT_0+1,"Worker request wait failed");MemoryBarrier();
         resetReply();
@@ -1817,6 +1901,7 @@ int runPluginWorker(const std::filesystem::path &name){
                 using Clock=std::chrono::steady_clock;
                 const auto startPlugin=Clock::now();
                 plugin=makePlugin(pluginPath,wire.rate,int(wire.index),initial);
+                plugin->bindEditorReadGuard(&wire.editorReadGuard);
                 loadedPath=pluginPath;
                 loadedRate=wire.rate;
                 loadedIndex=int(wire.index);
@@ -1928,6 +2013,7 @@ int runPluginWorker(const std::filesystem::path &name){
                     // on the stopped worker owner, never on the audio thread.
                     if(pitched || hasHostPitch(restoreState)){
                         auto next=makePlugin(loadedPath,loadedRate,loadedIndex,restoreState);
+                        next->bindEditorReadGuard(&wire.editorReadGuard);
                         if(wire.offlineMode)next->setOfflineRender(true);
                         plugin=std::move(next);
                         pitched=hasHostPitch(restoreState);
@@ -2018,9 +2104,9 @@ int runPluginWorker(const std::filesystem::path &name){
 
             else if(wire.command==4){stop();plugin.reset();wire.status=1;MemoryBarrier();SetEvent(response.value);return 0;}
             else throw std::runtime_error("Unknown worker command");
-            wire.status=1;
-        }catch(const std::exception &e){wire.status=2;std::snprintf(wire.error.data(),wire.error.size(),"%s",e.what());}
-        collectFeedback();
+        }catch(const std::exception &e){failReply(e.what());}
+        catch(...){failReply("Unknown worker command error");}
+        finishReply(false);
         MemoryBarrier();SetEvent(response.value);
     }
 }

@@ -13,10 +13,106 @@
 #include <thread>
 #include <semaphore>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <string_view>
 #include "../tools/RealtimeAllocationTrace.h"
 using namespace cw;
 static void check(bool value,const char *message){if(!value)throw std::runtime_error(message);}
+static void splitWorkerPacket(const char *host,const char *path){
+    // Exercise the existing reset-on-stop filename fallback with a private
+    // copy of the test DLL. This gives the fixture a synchronous SDK callback
+    // after preflight, between a completed segment and the next mapped event.
+    const auto folder=std::filesystem::temp_directory_path()/pathFromUtf8("centweave-split-"+newId());
+    check(std::filesystem::create_directory(folder),"Cannot create split packet fixture directory");
+    const auto fixture=folder/"Pianoteq 9.vst3";
+    struct Cleanup {
+        std::filesystem::path file;
+        bool changed=false;
+        ~Cleanup(){
+            if(changed)_putenv_s("CENTWEAVE_TEST_VST3_SPLIT_PACKET","");
+            std::error_code error;
+            std::filesystem::remove(file,error);
+            std::filesystem::remove(file.parent_path(),error);
+        }
+    } cleanup{fixture};
+    std::filesystem::copy_file(path,fixture);
+    if(!std::getenv("CENTWEAVE_TEST_VST3_SPLIT_PACKET")){
+        check(!_putenv_s("CENTWEAVE_TEST_VST3_SPLIT_PACKET","1"),"Cannot enable split packet fixture");
+        cleanup.changed=true;
+    }
+    using Client=PluginWorkerAudioClient;
+    constexpr unsigned cut=192;
+    const auto run=[&](worker::NoteEvent event,unsigned fill=0){
+        const bool restart=fill==0;
+        Client client(host,fixture);
+        check(client.outputBusInfo().size()==2 && client.latencyFrames()==128 &&
+              client.supportsParameterAutomation(1011) && client.midiProgramCapabilities().supports(2,3),
+              "Split packet fixture has unexpected buses, latency or mappings");
+        auto packet=std::make_unique<worker::RenderRequest>();
+        packet->frames=256;
+        const auto add=[&](worker::NoteEvent e){packet->events[packet->eventCount++]=e;};
+        check(client.requestParameter(1002,.5,1) && client.requestParameter(2004,.625,2),
+              "Could not stage edits on both sides of the split");
+        add({1,1,0,440,.8});
+        add({1002,8,0,.5,0,1});
+        if(restart)add({1005,5,0,.875,0});
+        add({0,4,cut,0,0,worker::stoppedTransportPanic});
+        add({2004,8,cut,.625,0,2}); // Unmapped, accepted but not rendered on restart.
+        if(fill){
+            // No restart. Use the 510 inert IDs after the dynamic fixture's
+            // special index 176, plus the GUI edit above and one optional slot.
+            for(unsigned id=3017;id<=3526;++id)add({id,5,cut,.25,0});
+            if(fill==512)add({2030,5,cut,.25,0});
+        }
+        add(event);
+        check(client.submit(*packet),"Could not submit split worker packet");
+        std::array<float,512> audio{};
+        std::uint32_t voices=0;
+        auto notice=worker::RestartNotification::None;
+        auto result=Client::Result::Pending;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        while(result==Client::Result::Pending && std::chrono::steady_clock::now()<deadline)
+            result=client.wait(audio.data(),voices,5,&notice);
+        if(fill==512){
+            check(result==Client::Result::Failed && client.failureReason()==Client::Failure::PluginError &&
+                  notice==worker::RestartNotification::None && !client.takeRestartRequest(),
+                  "Automation queue overflow without a restart did not fail processing");
+            return;
+        }
+        check(result==Client::Result::Ready && client.failureReason()==Client::Failure::None,
+              "A preflighted split worker packet failed processing");
+        if(!restart){
+            check(notice==worker::RestartNotification::None && client.renderedFrames()==256 &&
+                  client.pendingParameterValues().empty(),"Last free automation slot was rejected");
+            return;
+        }
+        check(notice==worker::RestartNotification::Suspend && !voices && client.renderedFrames()==cut,
+              "Split packet lost its exact restart boundary");
+        client.publishRestart(notice);
+        check(client.takeRestartRequest() && !client.takeRestartRequest() && !client.midiMetadataValid(),
+              "Split packet did not suspend the stale mapping exactly once");
+        const auto pending=client.pendingParameterValues();
+        check(pending.size()==1 && pending.front().id==2004 && pending.front().value==.625,
+              "Split packet lost a completed edit or acknowledged an unrendered edit");
+        std::array<float,512> main{},aux{};
+        check(client.copyOutputBus(0,main.data(),256) && client.copyOutputBus(1,aux.data(),256),
+              "Missing split worker output bus");
+        for(unsigned i=0;i<audio.size();++i){
+            const float expected=i>=2*128 && i<2*cut?.05f:0.f;
+            check(std::abs(main[i]-expected)<1e-7f && std::abs(aux[i]+.25f*expected)<1e-7f &&
+                  std::abs(audio[i]-.75f*expected)<1e-7f,"Split packet damaged the prefix or leaked the suffix");
+        }
+    };
+    const worker::NoteEvent automation{1011,5,cut,.75,0};
+    run(automation);
+    run({MidiCCMessage{11,7,96}.packed(),9,cut,0,0,1});
+    run({1011,11,cut,.75,0});
+    run({MidiProgramMessage{2,3}.packed(),12,cut,0,0});
+    run(automation,511);
+    run(automation,512);
+    std::cout<<"PASS split worker restart preserves both buses and pending edits, genuine queue rejection fails\n";
+}
 static void staleWorkerPacket(const char *host,const char *path){
     PluginWorkerAudioClient worker(host,path);
     worker.setParameter(2002,1);
@@ -89,6 +185,34 @@ static void stoppedWorkerRefreshPublication(const char *host,const char *path){
     check(std::all_of(audio.begin(),audio.end(),[](float sample){return std::abs(sample-.2f)<2e-7;}),
           "Recovered worker sent the CC to the wrong parameter");
     std::cout<<"PASS stopped worker refresh publishes parameter metadata and MIDI mapping together\n";
+}
+static void liveMappingChange(const char *path){
+    Document project;
+    auto &track=project.channels.front();
+    track.kind="vst3";
+    const auto asset=std::filesystem::absolute(pathFromUtf8(path));
+    track.asset=pathToUtf8(asset);
+    project.patterns.front().notes={{newId(),Beat{},Beat(4),Pitch{PitchBinding::AbsoluteHz,440},.8,track.id}};
+    project.clips.front().length=Beat(4);
+    project.automation.push_back({newId(),track.id,"plugin:1011",true,false,
+                                 {{newId(),Beat{},.2},{newId(),Beat(2),.6}}});
+    auto engine=std::make_unique<AudioEngine>();
+    engine->setLoop(false);
+    engine->prepare(project,asset.parent_path(),48000,false);
+    std::array<float,512> pcm{};
+    engine->process(pcm.data(),256);
+    auto *source=engine->instrument(0);
+    check(source && !source->restartInvalidatedEvents() && !engine->takePluginProcessingError() &&
+          !engine->takePluginRestartRequest(),"Direct CC remap setup failed");
+    source->setParameter(2002,.5); // Soft MIDI remap, not a DSP suspension.
+    check(source->restartInvalidatedEvents() && !source->processingSuspendedForRestart() &&
+          !source->setAutomationParameter(1011,.3),"Expected stale CC automation mapping");
+    const auto before=engine->position();
+    engine->process(pcm.data(),256);
+    check(!engine->takePluginProcessingError(),"A soft CC remap turned direct automation into a processing failure");
+    check(engine->position()==before+256 && engine->takePluginRestartRequests().sources==1,
+          "A soft CC remap interrupted playback or lost the restart request");
+    std::cout<<"PASS direct CC remap keeps automation playback alive and reports restart\n";
 }
 static void dynamicCcMapping(const char *host,const char *path){
     for(bool isolated:{false,true})for(bool drain:{false,true}){
@@ -255,7 +379,38 @@ static void presentationUpdates(const char *host,const char *path){
               "Project edit addressed the wrong parameter after an index reorder");
         source->stopProcessing();
     }
-    std::cout<<"PASS VST3 presentation classifier: live titles, structural guards and relocated parameter indices\n";
+    // A foreign SDK notification cannot safely query the controller.
+    // Validate on the next owner tick without interrupting a held key.
+    for(unsigned trigger:{2018u,2019u,2020u}){
+        auto source=makePlugin(path,48000,0,{});
+        check(source->sendMidiCC({2,7,127}) && source->noteOnMidiChannel(903,440,1,2),"Foreign title voice rejected");
+        std::array<float,512> sounding{};
+        check(source->setAutomationParameter(1000,.375),"Could not queue title-change feedback");
+        source->render(sounding.data(),256);
+        source->setParameter(trigger,.75);
+        if(trigger==2020){
+            check(source->takeRestartRequest() && !source->midiParameterMap(),"Compound notification lost its mapping barrier");
+        }else{
+            check(!source->takeRestartRequest() && !source->processingSuspendedForRestart(),"Off-owner title notification preempted validation");
+            source->mainThreadTick();
+            // 2018 only hides ID 1000. 2019 changes its step count, so the
+            // old continuous value must not be written to the new control.
+            const auto snapshot=source->parameterSnapshot();
+            const auto volume=std::ranges::find(snapshot,1000u,&PluginParameter::id);
+            check(volume!=snapshot.end() && volume->value==(trigger==2018?.375:0.),
+                  "Controller feedback crossed a structural title change or missed a display-only change");
+            if(trigger==2018){
+                check(source->takeParameterPresentationChange() && !source->takeRestartRequest() &&
+                    !source->processingSuspendedForRestart() && source->midiParameterMap(),"Display-only title change interrupted playback");
+                source->render(sounding.data(),256);
+                check(!source->takeProcessingError() && std::ranges::all_of(sounding,[](float s){return std::abs(s-.11f)<1e-7f;}),
+                      "Foreign title notification broke the held note");
+            }else check(source->takeRestartRequest() && source->processingSuspendedForRestart() &&
+                       !source->midiParameterMap(),"Owner did not detect a structural parameter change");
+        }
+        source->stopProcessing();
+    }
+    std::cout<<"PASS VST3 presentation classifier: live titles, foreign notifications, structural guards and relocated parameter indices\n";
 }
 static void monkSynthMappingRestore(const char *host,const char *path,const std::filesystem::path &output){
     auto seed=makePlugin(path,48000,0,{});
@@ -340,8 +495,14 @@ int main(int argc,char **argv){try{
         stoppedWorkerRefreshPublication(argv[1],argv[2]);
         return 0;
     }
+    if(argc==4 && std::string_view(argv[3])=="--split-packet"){
+        splitWorkerPacket(argv[1],argv[2]);
+        return 0;
+    }
     check(argc==3,"Application and VST3 fixture required");
+    liveMappingChange(argv[2]);
     stoppedWorkerRefreshPublication(argv[1],argv[2]);
+    splitWorkerPacket(argv[1],argv[2]);
     staleWorkerPacket(argv[1],argv[2]);
     dynamicCcMapping(argv[1],argv[2]);
     presentationUpdates(argv[1],argv[2]);

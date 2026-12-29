@@ -9,7 +9,8 @@
 #include <cstdint>
 #include <type_traits>
 namespace cw::worker {
-inline constexpr std::uint32_t protocolVersion=81; // Host pitch pool, gate recovery and attack acknowledgements.
+inline constexpr std::uint32_t protocolVersion=85; // Editor dirty notifications while the transport is stopped.
+constexpr bool validReadGuard(std::uint32_t guard) noexcept {return guard<=1 || isLatchGuard(guard);}
 inline constexpr std::uint64_t fixedPitchSource=16; // Type 10 serial. Ordinary MIDI channels remain 0..15.
 inline constexpr std::uint32_t activatedLatencySnapshot=2;
 inline constexpr std::int64_t unsetTransportSample=INT64_MIN;
@@ -19,7 +20,8 @@ constexpr std::int64_t transportSampleAt(std::int64_t start,unsigned offset) noe
 inline constexpr std::uint32_t mpeDamperMembersFlag=64, mpeDeferredPedalsFlag=128;
 inline constexpr std::uint32_t mpeSostenutoMembersFlag=256, globalPitchBendOnlyFlag=512,
                                sharedMidiPitchBendFlag=1024, rasterToneLegacyPitchFlag=2048,
-                               notePanFlag=4096, pedalPitchReserveFlag=8192, allExpressionFlags=16383;
+                               notePanFlag=4096, pedalPitchReserveFlag=8192,
+                               midi2NotePitchFlag=16384, allExpressionFlags=32767;
 inline constexpr std::uint32_t notePanEvent=17; // Normalized balance in hz, addressed by note ID.
 inline constexpr std::uint32_t restoreHostGateEvent=18; // Released and sostenuto-captured flags.
 inline constexpr std::uint32_t restoreInlineState=24,enableDeferredClapRestart=25,confirmReplayControls=26,deferEditorParameter=29;
@@ -39,6 +41,10 @@ inline constexpr std::size_t maxOutputBuses=32;
 // 14 additive MPE zone master pitch (cents in hz, id/velocity/serial zero).
 // 15/16 manager pressure/brightness (normalized value in hz, id/velocity/serial zero).
 inline constexpr std::uint64_t stoppedTransportPanic=1;
+// An insert can already have a full packet of parameter updates on seek.
+// Types 5 and 8 carry the value in hz. Reserve their unused velocity field
+// for a reset before the parameter, without consuming an event or GUI serial.
+inline constexpr double resetBeforeParameter=-1;
 struct NoteEvent {std::uint64_t id=0;std::uint32_t type=0,offset=0;double hz=440,velocity=.8;std::uint64_t serial=0;};
 struct Parameter {std::uint32_t id=0;double value=0,defaultValue=-1;std::array<char,256> name{};std::uint32_t automation=0;}; // Bits 0-3: automatable, program selector, hidden, read-only.
 struct ParameterPresentation {
@@ -122,6 +128,11 @@ struct Wire {
     // Parent GUI and worker GUI only. A release-store of Requested publishes
     // the HWND before the worker claims the request. Audio never reads this.
     alignas(4) EditorOpenState editorOpenState=EditorOpenState::Idle;
+    // Independent of touchGuard, which belongs to a queued audio packet.
+    // The parent publishes the current take directly to SDK edit callbacks.
+    alignas(4) std::uint32_t editorReadGuard=0;
+    // Per receiver. Independent of render replies and the automation event queue.
+    alignas(4) std::uint32_t editorStateDirty=0;
     std::uint64_t asyncEditorOwner=0;
     alignas(4) std::uint32_t editorPresetMenu=0;
     alignas(4) std::uint32_t editorAppearancePending=0;

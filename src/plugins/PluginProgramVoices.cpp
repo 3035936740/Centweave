@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginProgramVoices.h"
+#include "engine/DirectSourceRender.h"
+#include "plugins/DirectPluginThread.h"
 #include "plugins/OutputRouting.h"
 #include "plugins/RemoteInstrument.h"
 #include <algorithm>
@@ -210,7 +212,8 @@ bool PluginProgramVoices::fail(float *output,int frames)noexcept{
     failed_=true;error_.store(true);rendered_=0;if(output && frames>0 && frames<=256)std::fill_n(output,frames*2,0.f);return false;
 }
 bool PluginProgramVoices::render(float *output,int frames,std::uint64_t projectFrame,bool keepOtherReceivers,
-                                 bool continueHealthyDuringRestart,const PluginProgramVoices *recoverFrom){
+                                 bool continueHealthyDuringRestart,const PluginProgramVoices *recoverFrom,
+                                 MonitorWorkers workers){
     if(failed_){if(output && frames>0 && frames<=256)std::fill_n(output,frames*2,0.f);return false;}
     if(!output || frames<1 || frames>256)return fail(output,frames);
     restartRenderPrefix_=unsigned(frames);
@@ -223,8 +226,28 @@ bool PluginProgramVoices::render(float *output,int frames,std::uint64_t projectF
     }
     unsigned latestPrefix=0;
     try{
+        std::array<DirectSourceRender::Block,maxMonitorWorkers> jobs;
+        std::size_t firstJob=0,endJobs=0;
+        if(frames<32 || continueHealthyDuringRestart || recoverFrom || receiverOutputTap_)workers={};
         for(auto &s:slots_)if(s.instrument && s.active && !s.finished){
-            refreshTail(s);
+            const auto index=std::size_t(&s-slots_.data());
+            if(!workers.empty() && index>=endJobs){
+                // Keep this slot on the caller, launch only consecutive live
+                // siblings that are certain to need exactly the same block.
+                // Don't touch a dispatched receiver again before its join.
+                firstJob=endJobs=index+1;
+                while(endJobs<slots_.size() && endJobs-firstJob<std::min(workers.size(),jobs.size())){
+                    auto &next=slots_[endJobs];
+                    if(!next.instrument || !next.active || next.finished || next.retired ||
+                       next.tailStarted || next.restartQueueEnded)break;
+                    const auto lane=endJobs-firstJob;
+                    refreshTail(next);
+                    jobs[lane].begin(*workers[lane],*next.instrument,frames);
+                    ++endJobs;
+                }
+            }
+            auto *job=index>=firstJob && index<endJobs?&jobs[index-firstJob]:nullptr;
+            if(!job)refreshTail(s);
             beginTail(s);if(s.finished)continue;
             // A dynamic-tail receiver may report a longer tail during this block.
             // Render through it before applying the current output boundary.
@@ -243,7 +266,9 @@ bool PluginProgramVoices::render(float *output,int frames,std::uint64_t projectF
                 if(drainSuspended){
                     valid=std::min(unsigned(count),s.instrument->takeRestartAudio(scratch_.data(),unsigned(count)));
                 }else{
-                    stopped_=false;s.instrument->render(scratch_.data(),count);
+                    stopped_=false;
+                    if(job)job->collect(scratch_.data());
+                    else s.instrument->render(scratch_.data(),count);
                     if(s.instrument->takeProcessingError()){
                         recordFailure(s.key,s.instrument->processingErrorReason(),isolatedDiagnostics(*s.instrument));
                         return fail(output,frames);
@@ -481,6 +506,35 @@ void PluginProgramVoices::silence(){
     voices_={};rendered_=0;restartDrainEnded_=false;
 }
 void PluginProgramVoices::stopProcessing(){for(auto &s:slots_)if(s.instrument)s.instrument->stopProcessing();stopped_=true;}
+#ifdef _WIN64
+namespace {
+void retireDirectInput(DirectPluginPool &pool,std::unique_ptr<IInstrument> &source) noexcept {
+    if(!source)return;
+    auto *owner=directPluginOwner(*source);
+    if(!owner)return;
+    // Serialize closes with private MIDI activation, including on other SDK loops.
+    try{
+        pool.submitMidiTask(*owner,true,[p=std::move(source)](std::promise<void> *done) mutable {
+            p.reset();
+            done->set_value();
+        });
+    }catch(...){/* Native deleters preserve affinity if queuing fails. */}
+}
+}
+PluginProgramVoices::PreparedReceiver::~PreparedReceiver(){
+    // Stop can leave the last submission in the queue without another callback.
+    // After adoption this slot may instead hold an outgoing, still processing DSP.
+    if(retirementPool_ && !adopted_ && std::this_thread::get_id()==owner_)
+        retireDirectInput(*retirementPool_,slot_.instrument);
+}
+void PluginProgramVoices::retireDirectInputs(DirectPluginPool &pool) noexcept {
+    if(!stopped_ || std::this_thread::get_id()!=owner_)return;
+    // Mixed banks also contain instances that must close here. Keep the
+    // original synchronous order instead of racing their module teardown.
+    for(const auto &s:slots_)if(s.instrument && !directPluginOwner(*s.instrument))return;
+    for(auto &s:slots_)retireDirectInput(pool,s.instrument);
+}
+#endif
 std::unique_ptr<IInstrument> PluginProgramVoices::extractFinished(std::uint64_t key){
     if(std::this_thread::get_id()!=owner_ || !stopped_)throw std::runtime_error("Program receiver reclaim requires its quiescent control owner");
     const auto i=find(key);if(i==slots_.size() || !slots_[i].finished || slots_[i].held)return {};return std::move(slots_[i].instrument);

@@ -53,7 +53,7 @@ public:
     EngineProgramSources(const Document &,const RenderPlan &,std::span<const std::unique_ptr<IInstrument>>,
         const std::filesystem::path &asset,double rate,bool offline,std::atomic<std::uint64_t> &loopMode,
         const std::filesystem::path &worker,
-        std::uint32_t bridgeFrames,std::uint32_t directVst3Protection=0);
+        std::uint32_t bridgeFrames,std::uint32_t directVst3Protection=0,std::uint32_t deferredMirrors=0);
     ~EngineProgramSources();
     std::uint32_t mask()const noexcept;
     IInstrument *source(std::size_t)const noexcept;
@@ -81,7 +81,8 @@ public:
     void panic()noexcept;
     bool setAutomationRead(std::size_t,std::uint32_t,bool);
     // Metadata is published on the control owner; clock/values on audio owner.
-    void refreshManualMirrors(std::span<const Channel>,std::span<const std::unique_ptr<IInstrument>>);
+    void refreshManualMirrors(std::span<const Channel>,std::span<const std::unique_ptr<IInstrument>>,
+                              std::uint32_t deferredMirrors=0);
     void swapManualMirror(std::size_t,std::shared_ptr<PreparedProgramPosition> &)noexcept;
     bool inheritOrdinaryRestartMirror(std::size_t,PreparedProgramPosition &,IInstrument &,const RenderPlan &,
                                       std::uint64_t frame) noexcept;

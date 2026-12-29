@@ -8,6 +8,7 @@ namespace cw {
 class BusEffects {
     friend class AudioEngine;
     friend struct PlaybackCursorEngineTestAccess;
+    static std::uint32_t plannedLatency(double rate,const MixerStrip &,std::uint32_t automation);
     void releasePrepared() noexcept;
     struct Spatial;
     std::unique_ptr<Spatial> spatial_;
@@ -31,11 +32,20 @@ class BusEffects {
     std::array<Band, maxEqBands> bands_;
     std::atomic<unsigned> eqBandCount_{defaultEqBands};
     std::vector<float> delayBuffer_;
-    std::size_t delayWrite_ = 0;
+    std::size_t delayWrite_ = 0, delayHistory_ = 0;
     std::atomic<bool> delayEnabled_{false};
     std::atomic<double> delayMs_{375}, delayFeedback_{.3}, delayMix_{.2};
     double sampleRate_ = 48000, envelope_ = 0;
     std::atomic<bool> eq_{false}, comp_{false};
+    // Render owner only. A bypass transition discards filter history once.
+    bool eqHistoryActive_ = false, eqAutomationActive_ = false;
+    void clearEqHistory() noexcept;
+    bool beginEq() noexcept {
+        if (eq_.load(std::memory_order_relaxed)) return true;
+        if (eqHistoryActive_) clearEqHistory();
+        return false;
+    }
+    void processEnabledEq(float *stereo, int frames);
     std::atomic<double> threshold_{-18}, ratio_{4}, attack_{10}, release_{150};
     std::atomic<int> sidechain_{-1};
     std::atomic<float> reduction_{0};
@@ -47,10 +57,15 @@ class BusEffects {
     void setBuiltinAutomation(BuiltinEffectParameter parameter,double value) noexcept;
     void clearBuiltinAutomation() noexcept {builtinAutomationMask_=0;}
     void reset(); // Device stopped; recreates optional DSP to clear every upstream buffer.
-    void update(const MixerStrip &);
+    using EqReadFlags = std::array<std::atomic<bool>, maxEqBands * 3>;
+    void update(const MixerStrip &, const EqReadFlags *eqReads = nullptr);
     bool setEqAutomation(std::size_t band,EqParameter parameter,double value) noexcept;
     bool setEqManualParameter(std::size_t band,EqParameter parameter,double value) noexcept;
-    void clearEqAutomation() noexcept {for(auto &band:bands_)band.automationMask=0;}
+    void clearEqAutomation() noexcept {
+        if (!eqAutomationActive_) return;
+        for (auto &band : bands_) band.automationMask = 0;
+        eqAutomationActive_ = false;
+    }
     void eq(float *stereo, int frames);
     void delay(float *stereo, int frames);
     void processCompression(float *stereo, int frames, const float *detector);

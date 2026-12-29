@@ -12,7 +12,8 @@ namespace cw {
 class Vst3PlugFrame final : public Steinberg::IPlugFrame {
     bool resizing_=false,scaling_=false;
     Steinberg::ViewRect resizingRect_{};
-    float pendingScale_=0,lastScale_=0;
+    std::atomic<float> pendingScale_{0};
+    float lastScale_=0;
 public:
     std::atomic<Steinberg::uint32> refs{1};
     Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID id,void **out) override {
@@ -40,9 +41,10 @@ public:
         // same factor. Cache only the scale actually accepted by the view.
         if(accepted)lastScale_=factor;
     }
+    bool scalePending() const noexcept {return pendingScale_.load(std::memory_order_acquire)!=0;}
     void pumpScale(){
-        if(currentThreadId()!=thread || resizing_ || scaling_ || !pendingScale_)return;
-        const auto factor=pendingScale_;pendingScale_=0;updateScale(factor);
+        if(currentThreadId()!=thread || resizing_ || scaling_ || !scalePending())return;
+        updateScale(pendingScale_.exchange(0));
     }
     bool constrainUserSize(int &width,int &height) {
         if(currentThreadId()!=thread || !view)return false;

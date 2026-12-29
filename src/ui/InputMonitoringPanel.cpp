@@ -7,13 +7,11 @@ void AppShell::startInputSession(AudioRecorder *recorder,bool song,bool start){
     detachMidiAudio();
     const auto cursor=playbackBeat();
     stop();seekBeat_=cursor;
+    if(takeRestorePending())throw std::runtime_error("Plugin control queue full or parameter unavailable");
     auto replacement=headlessAudio_?nullptr:std::make_unique<MiniaudioBackend>(engine_,audioSettings_,AudioInputSettings{inputId_,unsigned(recordingChannels_)});
     const auto rate=replacement?replacement->sampleRate():audioSettings_.sampleRate;
     const auto bridgeFrames=replacement?replacement->pluginBridgeFrames():512;
-    const auto context=engine_.playbackCompileContext();
-    if(!preparedDocument_ || *preparedDocument_!=document_ || context.rate!=rate || context.bridgeFrames!=bridgeFrames){
-        prepareMainAudio(rate,bridgeFrames);
-    }
+    prepareStoppedMainAudio(rate,bridgeFrames);
     engine_.reset();engine_.setLoop(song && loop_);engine_.setMetronome(song && metronome_);
     if(song)engine_.seek(std::uint64_t(TempoMap(document_).secondsAt(seekBeat_)*rate),
                          replacement?replacement->playbackServiceFrames():audioSettings_.bufferFrames);

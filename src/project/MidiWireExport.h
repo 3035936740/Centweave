@@ -11,6 +11,7 @@ namespace cw {
 // apply VST3 parameter-queue ordering restrictions. Never use as an audio plan.
 RenderPlan compileMidiWirePlayback(const Document &,double,const PlaybackCancellation & = {});
 struct MidiExportReport;
+struct MidiTuningPlan;
 
 enum class MidiFileFormat { Compatible, Mts, Pitch79, MtsBulk };
 
@@ -27,7 +28,7 @@ struct MidiBendRange {
         if (fixedSemitones<0 || fixedSemitones>127)
             throw std::invalid_argument("Invalid MIDI pitch bend range");
     }
-    int forTrajectory(int key,double low,double high) const {
+    int forTrajectory(double key,double low,double high) const {
         const double down=key-low, up=high-key;
         if (fixedSemitones) {
             if (std::max(down,up)>fixedSemitones+1.e-9)
@@ -67,5 +68,5 @@ std::vector<std::vector<unsigned char>> compileMidiWireTracks(const Document &,c
     std::set<std::string> *requiredPreRoll=nullptr,std::atomic<float> *progress=nullptr);
 std::vector<std::vector<unsigned char>> compileMidiWireTracks(const Document &,const RenderPlan &,
     MidiExportReport &,const std::atomic<bool> *cancel,std::set<std::string> *requiredPreRoll,
-    std::atomic<float> *progress,MidiBendRange);
+    std::atomic<float> *progress,MidiBendRange,MidiTuningPlan *tunings=nullptr);
 }

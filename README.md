@@ -241,6 +241,7 @@ The Workbench is a bundled Lua extension. Manage it from **Basic settings → Ex
 
 - [World tunings and pattern grids](docs/WORLD_TUNING.md) · Historical temperaments, world tuning presets, and the pitch models they use
 - [MusicBoxDesigner offline conversion](docs/MUSICBOX_INTERCHANGE.md) · MIDI, EMID, and FMP interchange and format limits
+- [MIDI 与律制文件](docs/midi-tunings.zh-CN.md) · MIDI key mapping and tuning ZIP export
 - [Development checklist](DEVELOPMENT_CHECKLIST.md) · Delivery and verification status
 - [Documentation and release notes](docs/README.md)
 - [Example song credits and licensing](example/README.md) · Original music by BingAlpha, the 22 EDO arrangement by 真理哥 and four CC0 projects

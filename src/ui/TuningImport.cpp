@@ -79,10 +79,10 @@ void AppShell::importTuningFile(const std::filesystem::path &path, const std::st
     changed(before);
     status_ = L("Tuning imported; existing notes unchanged.");
 }
-void AppShell::auditionKey(int key) {
+void AppShell::auditionKey(int key, double velocity) {
     if (!frequencyView() && document_.tuning.keyboardMapping) {
         if (auto hz = mappedKeyHz(document_.tuning, key)) {
-            keyboardOn(*hz);
+            keyboardOn(*hz,velocity,true);
             activeKey_ = keyboardId_ ? key : -1;
             if (keyboardId_) {
                 char message[100];
@@ -95,7 +95,7 @@ void AppShell::auditionKey(int key) {
             status_ = L("Unmapped keyboard key; no sound.");
         }
     } else {
-        keyboardOn(document_.referenceHz * std::exp2((key - 69) / 12.));
+        keyboardOn(document_.referenceHz * std::exp2((key - 69) / 12.),velocity,true);
         activeKey_ = keyboardId_ ? key : -1;
     }
 }

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/HostPitch.h"
+#include "plugins/DirectPluginReceiver.h"
 #include "plugins/HostPitchDsp.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginPitchAdjustment.h"
@@ -18,6 +19,7 @@ struct Part {
     std::uint64_t id=0,serial=0,tailAge=0,quiet=0;
     unsigned channel=0,fade=0;
     bool down=false,captured=false,releasing=false,pending=false;
+    std::uint64_t appliedRevision=0;
     double base=0,target=0;
     float level=0;
     bool active() const {return id || fade;}
@@ -41,7 +43,7 @@ struct Transport {
     }
 };
 
-class HostPitchInstrument final : public IInstrument, public PluginPitchReceiver {
+class HostPitchInstrument : public IInstrument, public PluginPitchReceiver {
     const double rate_;
     const unsigned fadeFrames_;
     HostPitchFactory factory_;
@@ -58,6 +60,23 @@ class HostPitchInstrument final : public IInstrument, public PluginPitchReceiver
     std::atomic<std::uint64_t> starts_{0},stolen_{0},rejected_{0},faults_{0};
     std::atomic<unsigned> peak_{0},capacity_{0};
     std::atomic<bool> error_{false},syncPending_{false};
+    // User gestures remain intact in the primary's event stream. Only the
+    // current value of each writable control is needed to align the private
+    // copies before their next block. The feedback thread owns neither the
+    // controller (CLAP/VST3) nor, for a local GUI, the audio input queues.
+    struct Mirror {
+        std::uint32_t id;
+        bool controller;
+        std::atomic<std::uint64_t> revision{0},cancelledThrough{0};
+        std::atomic<double> pending{-1.}; // Normalised values are in [0,1].
+        // Audio owner only. All private voices see the same block snapshot.
+        std::uint64_t blockRevision=0;
+        double blockValue=-1.;
+    };
+    std::vector<Mirror> mirrors_;
+    std::atomic<std::uint64_t> mirrorRevision_{0};
+    std::uint64_t blockRevision_=0;
+    std::atomic<bool> pendingController_{false};
     bool offline_=false;
     std::optional<unsigned> origin_;
     bool allDialects_=false;
@@ -72,6 +91,86 @@ class HostPitchInstrument final : public IInstrument, public PluginPitchReceiver
         ++faults_;
         error_.store(true,std::memory_order_release);
         return false;
+    }
+    // Rebuild only on the stopped SDK owner. Meters must never fill the
+    // fan-out queue, or be sent back to the plugin as parameter changes.
+    void prepareMirrors(){
+        auto ids=primary().playbackParameterIds();
+        // In particular VST2 indices are contiguous. Never force a title
+        // query on a cold instrument just to discover writable controls.
+        if(std::ranges::any_of(ids,[&](auto id){return !supportsParameterAutomation(id);})){
+            auto catalog=primary().parameterSnapshot();
+            ids.clear();
+            for(const auto &p:catalog)if(!p.readOnly)ids.push_back(p.id);
+        }
+        std::ranges::sort(ids);
+        mirrors_=std::vector<Mirror>(ids.size());
+        for(std::size_t i=0;i<ids.size();++i){
+            mirrors_[i].id=ids[i];
+            mirrors_[i].controller=!supportsParameterAutomation(ids[i]);
+        }
+        mirrorRevision_=blockRevision_=0;
+        for(auto &part:parts_)part.appliedRevision=0;
+        pendingController_=false;
+    }
+    Mirror *mirror(std::uint32_t id){
+        auto it=std::ranges::lower_bound(mirrors_,id,{},&Mirror::id);
+        return it!=mirrors_.end() && it->id==id?&*it:nullptr;
+    }
+    void supersede(std::uint32_t id){
+        const auto published=mirrorRevision_.load(std::memory_order_acquire);
+        if(!published && !pendingController_.load(std::memory_order_acquire))return;
+        if(auto *slot=mirror(id)){
+            if(slot->controller)slot->pending.store(-1.,std::memory_order_release);
+            // A live host edit is already delivered to every copy. Cancel
+            // older snapshots, even if another native edit follows this one
+            // in the same block and replaces the pending value again.
+            else slot->cancelledThrough.store(published,std::memory_order_release);
+        }
+    }
+    void applyControllerMirrors(){
+        if(!pendingController_.load(std::memory_order_acquire) || !pendingController_.exchange(false))return;
+        for(auto &slot:mirrors_){
+            if(!slot.controller || slot.pending.load(std::memory_order_relaxed)<0.)continue;
+            const auto value=slot.pending.exchange(-1.);
+            if(value<0.)continue;
+            for(std::size_t i=1;i<parts_.size();++i)
+                if(!parts_[i].source->setLiveParameter(slot.id,value))fail();
+            syncPending_=true;
+        }
+    }
+    void snapshotDspMirrors(){
+        const auto next=mirrorRevision_.load(std::memory_order_acquire);
+        if(next==blockRevision_)return;
+        blockRevision_=next;
+        for(auto &slot:mirrors_){
+            if(slot.controller)continue;
+            // The producer tags the slot before publishing its value, then
+            // commits the global revision. Reading in reverse order ensures
+            // a racing newer value also exposes its newer tag. Never wait.
+            slot.blockValue=slot.pending.load(std::memory_order_acquire);
+            slot.blockRevision=slot.revision.load(std::memory_order_relaxed);
+        }
+    }
+    // Commit only immediately before a real source render. A tiny output
+    // slice may need no resampled frames. A CC120 or voice steal could
+    // then discard a queued event before that replica ever consumed it.
+    void applyDspMirrors(Part &p){
+        if(p.appliedRevision==blockRevision_ || &p==&parts_.front())return;
+        for(const auto &slot:mirrors_){
+            if(slot.blockRevision<=p.appliedRevision || slot.blockRevision>blockRevision_)continue;
+            if(slot.blockRevision<=slot.cancelledThrough.load(std::memory_order_acquire))continue;
+            if(slot.blockValue>=0. && !p.source->setManualAutomationParameter(slot.id,slot.blockValue))fail();
+        }
+        p.appliedRevision=blockRevision_;
+    }
+    void discardPreviousPatchEdits(){
+        // Patch replacement is exclusive. Discard pre-load feedback as well
+        // as any values already collected, never events from the new patch.
+        PluginEditEvent edit;
+        while(primary().popPluginEdit(edit)){}
+        for(auto &slot:mirrors_){slot.pending=-1.;slot.blockValue=-1.;}
+        pendingController_=syncPending_=false;
     }
     bool reject() {
         ++rejected_;
@@ -90,13 +189,20 @@ class HostPitchInstrument final : public IInstrument, public PluginPitchReceiver
         part.dsp=std::make_unique<HostPitchDsp>(rate_,hostPitch_->mode,unsigned(mix_.size()),nativeLatency_);
         latency_=part.dsp->latency();
     }
-    void grow(unsigned n) {
+    static void checkCancelled(const std::atomic<bool> *stop) {
+        if(stop && stop->load(std::memory_order_acquire))throw std::runtime_error("Plugin loading cancelled");
+    }
+    // Borrow the flag only for initial construction. The retained factory
+    // and any later offline growth outlive the original loading job.
+    void grow(unsigned n,const std::atomic<bool> *stop=nullptr) {
         // Stopped control owner only. The extra realtime slot lets the old
         // voice fade while the replacement attacks without waiting.
         parts_.reserve(n);
         while(parts_.size()<n){
             Part part;
+            checkCancelled(stop);
             part.source=factory_();
+            checkCancelled(stop);
             if(!part.source)throw std::runtime_error("Cannot create independent plugin voices");
             auto &s=*part.source;
             if(auto *adapter=dynamic_cast<PluginPitchReceiver *>(&s))adapter->useUnbentKeys();
@@ -110,6 +216,7 @@ class HostPitchInstrument final : public IInstrument, public PluginPitchReceiver
             // while the pool is still owned by the stopped control thread.
             s.render(scratch_.data(),quantum);
             s.stopProcessing();
+            checkCancelled(stop);
             if(s.takeProcessingError() || s.processingSuspendedForRestart())
                 throw std::runtime_error("Independent plugin voice failed to initialise");
             if(parts_.empty()){
@@ -210,6 +317,7 @@ class HostPitchInstrument final : public IInstrument, public PluginPitchReceiver
         if(requested<0)return fail();
         auto &s=*p.source;
         const double speed=hostPitch_->mode==HostPitchMode::Resample?ratio:1.;
+        if(requested)applyDspMirrors(p);
         for(unsigned offset=0;offset<unsigned(requested);){
             const unsigned n=std::min(quantum,unsigned(requested)-offset);
             transport_.apply(s,offset/speed,speed,rate_);
@@ -255,14 +363,16 @@ class HostPitchInstrument final : public IInstrument, public PluginPitchReceiver
         return true;
     }
 public:
-    HostPitchInstrument(double rate,HostPitchConfig config,HostPitchFactory create,const std::string &state)
+    HostPitchInstrument(double rate,HostPitchConfig config,HostPitchFactory create,const std::string &state,
+                        const std::atomic<bool> *stop)
         :rate_(rate),fadeFrames_(unsigned(std::clamp(rate*.003,16.,512.))),factory_(std::move(create)) {
         if(!config.valid() || !(rate>=8000 && rate<=384000) || !factory_)
             throw std::runtime_error("Invalid host pitch preparation");
         hostPitch_=config;
         pitchAdjustment_=pluginPitchAdjustment(state);
         originalMpe_=pluginMpeOutputState(state);
-        grow(config.voices+1);
+        grow(config.voices+1,stop);
+        prepareMirrors();
     }
     HostPitchStats pitchStats() const noexcept override {
         return {starts_.load(),stolen_.load(),rejected_.load(),faults_.load(),capacity_.load(),peak_.load()};
@@ -343,10 +453,13 @@ public:
         if(frames>int(quantum)){fail();return;}
         for(auto &bus:mix_)std::fill_n(bus.begin(),frames*2,0.f);
         const bool sync=syncPending_.exchange(false);
+        snapshotDspMirrors();
         for(auto &p:parts_){
             if(p.active()){
                 if(!renderPart(p,unsigned(frames)))return;
-            }else if(p.pending || sync || (&p==&parts_.front() && p.source->requiresIdleEventProcessing())){
+            }else if(p.pending || sync || (&p!=&parts_.front() && p.appliedRevision!=blockRevision_) ||
+                     (&p==&parts_.front() && p.source->requiresIdleEventProcessing())){
+                applyDspMirrors(p);
                 // Flush pending edits/CC on idle parts too. Do not advance
                 // their note clocks or leak residual audio into the mix.
                 transport_.apply(*p.source,0,1.,rate_);
@@ -489,17 +602,37 @@ public:
     std::vector<PluginParameter> parameters() override {return primary().parameters();}
     std::vector<PluginParameter> projectParameters() override {return primary().projectParameters();}
     std::vector<PluginParameter> parameterSnapshot() override {return primary().parameterSnapshot();}
+    std::vector<std::uint32_t> playbackParameterIds() override {return primary().playbackParameterIds();}
+    std::vector<PlaybackParameterValue> playbackParameterValues() override {return primary().playbackParameterValues();}
     std::vector<PluginParameter> displayParameters(bool processing,const KeepHiddenPluginParameter &keep) override {
         return primary().displayParameters(processing,keep);
     }
     bool takeParameterPresentationChange() override {return primary().takeParameterPresentationChange();}
     bool takeAudioPortNameChange() override {return primary().takeAudioPortNameChange();}
     bool supportsLiveParameter(std::uint32_t id) const override {return primary().supportsLiveParameter(id);}
+    // Only the primary instance has editor metadata for a new, unsaved patch.
+    // Do not send a wheel receipt to any of the private voices.
+    void prepareAutomationParameter(std::uint32_t id) override {primary().prepareAutomationParameter(id);}
+    bool isAutomationMirror(std::uint32_t id) const noexcept override {return primary().isAutomationMirror(id);}
     bool supportsParameterAutomation(std::uint32_t id) const override {return primary().supportsParameterAutomation(id);}
     bool parameterGestureActive(std::uint32_t id) const override {return primary().parameterGestureActive(id);}
-    void setParameterTouchGuard(bool guard) override {for(auto &p:parts_)p.source->setParameterTouchGuard(guard);}
-    void setParameter(std::uint32_t id,double v) override {for(auto &p:parts_)p.source->setParameter(id,v);}
+    bool parameterLatched(std::uint32_t id,std::uint32_t guard) const override {return primary().parameterLatched(id,guard);}
+    void setEditorReadGuard(std::uint32_t guard) noexcept override {for(auto &p:parts_)p.source->setEditorReadGuard(guard);}
+    void bindEditorReadGuard(std::uint32_t *guard) noexcept override {for(auto &p:parts_)p.source->bindEditorReadGuard(guard);}
+    bool finishPluginEditCapture() override {return primary().finishPluginEditCapture();}
+    bool setManualAutomationParameter(std::uint32_t id,double value) override {
+        if(isAutomationMirror(id))return std::isfinite(value);
+        supersede(id);
+        return send([&](auto &s){return s.setManualAutomationParameter(id,value);});
+    }
+    void setParameterTouchGuard(std::uint32_t guard) override {for(auto &p:parts_)p.source->setParameterTouchGuard(guard);}
+    void setParameter(std::uint32_t id,double v) override {
+        if(isAutomationMirror(id))return;
+        supersede(id);
+        for(auto &p:parts_)p.source->setParameter(id,v);
+    }
     std::optional<double> applyProjectParameter(std::uint32_t id,double v) override {
+        supersede(id);
         auto result=primary().applyProjectParameter(id,v);
         if(!result)return {};
         for(std::size_t i=1;i<parts_.size();++i){
@@ -510,18 +643,29 @@ public:
     }
     void flushRestoredParameterEdits() override {for(auto &p:parts_)p.source->flushRestoredParameterEdits();}
     bool setLiveParameter(std::uint32_t id,double v) override {
+        if(isAutomationMirror(id))return false;
+        supersede(id);
         const bool ok=each([&](auto &s){return s.setLiveParameter(id,v);});
         syncPending_=true;
         return ok;
     }
     bool setAutomationParameter(std::uint32_t id,double v) override {
-        if(primary().parameterGestureActive(id))return true;
+        if(isAutomationMirror(id))return std::isfinite(v);
+        // The engine (or remote packet consumer) already checked this
+        // take's mode. A Begin by itself does not suspend Latch or playback.
+        supersede(id);
         return send([&](auto &s){return s.setAutomationParameter(id,v);});
     }
     std::vector<std::uint8_t> saveState() override {return primary().saveState();}
-    void loadState(const std::vector<std::uint8_t> &v) override {for(auto &p:parts_)p.source->loadState(v);}
+    void loadState(const std::vector<std::uint8_t> &v) override {
+        discardPreviousPatchEdits();
+        for(auto &p:parts_)p.source->loadState(v);
+        prepareMirrors();
+    }
     void loadStateWithAudioConfiguration(const std::vector<std::uint8_t> &v,std::uint32_t c) override {
+        discardPreviousPatchEdits();
         for(auto &p:parts_)p.source->loadStateWithAudioConfiguration(v,c);
+        prepareMirrors();
     }
     bool requiresIdleEventProcessing() const noexcept override {return syncPending_ || primary().requiresIdleEventProcessing();}
     PluginEditorOpenResult requestEditorOpen() noexcept override {return primary().requestEditorOpen();}
@@ -533,14 +677,27 @@ public:
     std::string_view editorOpenError() const noexcept override {return primary().editorOpenError();}
     void setEditorAppearance(const PluginEditorAppearance &a) noexcept override {primary().setEditorAppearance(a);}
     PluginPresetAction takePresetMenuRequest() noexcept override {return primary().takePresetMenuRequest();}
-    void mainThreadTick() override {for(auto &p:parts_)p.source->mainThreadTick();}
+    void mainThreadTick() override {
+        applyControllerMirrors();
+        for(auto &p:parts_)p.source->mainThreadTick();
+    }
     void deferEditorParameter(std::uint32_t id) override {primary().deferEditorParameter(id);}
     bool popPluginEdit(PluginEditEvent &event) override {
         if(!primary().popPluginEdit(event))return false;
-        if(event.kind==PluginEditKind::Value){
-            for(std::size_t i=1;i<parts_.size();++i)
-                if(!parts_[i].source->setLiveParameter(event.parameter,event.value))fail();
-            syncPending_=true;
+        if(event.kind==PluginEditKind::Value && event.value>=0. && event.value<=1. && !isAutomationMirror(event.parameter)){
+            if(auto *slot=mirror(event.parameter)){
+                if(slot->controller){
+                    slot->pending.store(event.value,std::memory_order_release);
+                    pendingController_.store(true,std::memory_order_release);
+                }else {
+                    // The primary edit stream has one serialized consumer.
+                    const auto next=mirrorRevision_.load(std::memory_order_relaxed)+1;
+                    slot->revision.store(next,std::memory_order_relaxed);
+                    slot->pending.store(event.value,std::memory_order_release);
+                    mirrorRevision_.store(next,std::memory_order_release);
+                    syncPending_=true;
+                }
+            }
         }
         return true;
     }
@@ -554,9 +711,13 @@ public:
     bool processingSuspendedForRestart() const noexcept override {
         return std::ranges::any_of(parts_,[](auto &p){return p.source->processingSuspendedForRestart();});
     }
+    bool restartInvalidatedEvents() const noexcept override {
+        return std::ranges::any_of(parts_,[](auto &p){return p.source->restartInvalidatedEvents();});
+    }
     bool refreshStoppedMetadata(bool keep) override {
         for(auto &p:parts_)if(p.source->processingSuspendedForRestart() && !p.source->refreshStoppedMetadata(keep))return false;
         if(primary().outputBusCount()!=mix_.size())return false;
+        prepareMirrors();
         nativeLatency_=primary().latencyFrames();tail_=primary().tailFrames();
         for(auto &p:parts_)prepareDsp(p);
         return true;
@@ -575,7 +736,7 @@ bool setOfflineHostPitchCentre(IInstrument &plugin,double cents) noexcept {
 }
 
 std::unique_ptr<IInstrument> makeHostPitchInstrument(double rate,const HostPitchConfig &config,
-        HostPitchFactory create,const std::string &originalState){
-    return std::make_unique<HostPitchInstrument>(rate,config,std::move(create),originalState);
+        HostPitchFactory create,const std::string &originalState,const std::atomic<bool> *stop){
+    return makeNativeReceiver<HostPitchInstrument>(rate,config,std::move(create),originalState,stop);
 }
 } // namespace cw

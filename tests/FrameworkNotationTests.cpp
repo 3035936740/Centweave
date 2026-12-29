@@ -12,11 +12,51 @@
 #include "core/ScaleAppearance.h"
 #include "project/ProjectIO.h"
 #include <array>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 
 namespace {
 void require(bool passed, const char *message) {
     if (!passed) throw std::runtime_error(message);
+}
+void checkScalaRecognition() {
+    using namespace cw;
+    const Document doc;
+    const auto rounded=[](int n,int precision,bool triple=false) {
+        std::ostringstream file;
+        // A misleading name must not influence the classifier.
+        file<<"custom scale\n"<<n<<'\n'<<std::fixed<<std::setprecision(precision);
+        const double period=triple?1200.*std::log2(3.):1200.;
+        for(int i=1;i<n;++i)file<<period*i/n<<'\n';
+        file<<(triple?"3/1":"2/1")<<'\n';
+        return parseScala(file.str());
+    };
+    for(int n=5;n<=72;++n)for(int digits:{2,6}) {
+        const auto scale=rounded(n,digits);
+        const auto grid=importedScaleGrid(scale,12);
+        const auto appearance=frameworkAppearanceGrid(grid);
+        KeyboardRows rows(doc,grid,{},{},PitchNotation::Automatic,false);
+        require(grid.edo==n && rows.automaticKeyboardEdo()==n && appearance && appearance->edo==n &&
+                tuningDisplayName(scale,12)==std::to_string(n)+" EDO","Rounded EDO disagrees across views");
+        require(grid.scale==scale && parseScala(serializeScala(grid.scale,n))==scale,
+                "Recognizing a Scala keyboard rewrote its source intervals");
+    }
+    const auto tritave=rounded(13,2,true);
+    KeyboardRows lambda(doc,importedScaleGrid(tritave,12),{},{},PitchNotation::Automatic,false);
+    require(lambda.resolved()==PitchNotation::Lambda && !lambda.automaticKeyboardEdo() &&
+            tuningDisplayName(tritave,12)=="13 EDT","Tritave mistaken for octave");
+    auto unequal=rounded(17,6);
+    unequal.name="17 equal divisions of 2/1";
+    unequal.intervals[0]="70.588255";
+    const auto custom=importedScaleGrid(unequal,31);
+    require(custom.edo==31 && tuningDisplayName(unequal,31)==unequal.name && !frameworkAppearanceGrid(custom) &&
+            !KeyboardRows(doc,custom,{},{},PitchNotation::Automatic,false).automaticKeyboardEdo(),
+            "Intentional fine tuning was overridden by the name or a coarse tolerance");
+    auto mapped=rounded(17,6);
+    mapped.keyboardMapping=KeyboardMapping{};
+    require(tuningDisplayName(mapped,12)==mapped.name && importedScaleGrid(mapped,12).scale==mapped &&
+            !frameworkAppearanceGrid({mapped,12}),"Keyboard mapping was lost during recognition");
 }
 void checkScalePeriods() {
     using namespace cw;
@@ -881,6 +921,7 @@ void checkJustGenerator() {
 
 int main() try {
     using namespace cw;
+    checkScalaRecognition();
     checkScalePeriods();
     checkAdvancedScales();
     checkJustGenerator();

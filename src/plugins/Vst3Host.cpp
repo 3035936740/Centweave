@@ -3,6 +3,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginEventClock.h"
 #include "plugins/NativeEditor.h"
+#include "plugins/DirectPluginReceiver.h"
 #include "platform/Process.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginStopPolicy.h"
@@ -424,12 +425,37 @@ class Vst3Module {
 
         ModuleBinary binary;
         IPluginFactory *factory = nullptr;
+#ifdef _WIN64
+        // SDK loops share this factory. Allow same-thread reentry from native messages.
+        std::recursive_mutex factoryMutex;
+#endif
         std::size_t leases = 0;
         bool entered = false;
     };
     struct Registry {
         std::mutex mutex;
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        // Instance loops can disappear in any order. The binary, its shared
+        // factory and the final ExitDll need a single, longer-lived owner.
+        // A standalone worker already provides its own SDK message loop.
+        std::unique_ptr<DirectPluginThread> loader;
+        Registry(){
+            if(!PluginLocalContext::workerOwner){
+                loader=std::make_unique<DirectPluginThread>();
+                loader->start();
+            }
+        }
+#endif
         std::map<void *, Entry> modules;
+        void edit(auto &&task){
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+            // Do not hold the registry mutex while waiting for another STA.
+            // This loop never dispatches back to the individual SDK queues.
+            if(loader){loader->invoke(task);return;}
+#endif
+            std::lock_guard lock(mutex);
+            task();
+        }
     };
     static Registry &registry() {
         static Registry registry;
@@ -440,7 +466,10 @@ class Vst3Module {
 public:
     explicit Vst3Module(const std::filesystem::path &path) {
         auto &state = registry();
-        std::lock_guard lock(state.mutex);
+        state.edit([&]{load(state,path);});
+    }
+private:
+    void load(Registry &state,const std::filesystem::path &path) {
         ModuleBinary binary(path);
 #ifdef __APPLE__
         if (!binary.bundle()) throw std::runtime_error("Cannot load macOS VST3 bundle");
@@ -459,22 +488,71 @@ public:
         entry_ = &position->second;
         ++entry_->leases;
     }
+public:
     Vst3Module(const Vst3Module &) = delete;
     Vst3Module &operator=(const Vst3Module &) = delete;
     ~Vst3Module() { reset(); }
 
-    IPluginFactory *factory() const noexcept { return entry_->factory; }
+    // The lease keeps Entry alive. Never hold the registry lock or dispatch
+    // to another owner here. Component and controller setup run after return.
+    int findAudioClass(int index,PClassInfo &info) const {
+#ifdef _WIN64
+        std::lock_guard lock(entry_->factoryMutex);
+#endif
+        auto *factory=entry_->factory;
+        int audioIndex=0;
+        for(int i=0;i<factory->countClasses();++i){
+            PClassInfo candidate{};
+            factory->getClassInfo(i,&candidate);
+            if(std::strcmp(candidate.category,"Audio Module Class")==0 && audioIndex++==index){
+                info=candidate;
+                return i;
+            }
+        }
+        throw std::runtime_error("VST3 audio class unavailable");
+    }
+    bool classInfo(int index,PClassInfo2 &detail) const {
+#ifdef _WIN64
+        std::lock_guard lock(entry_->factoryMutex);
+#endif
+        IPluginFactory2 *factory=nullptr;
+        if(entry_->factory->queryInterface(IPluginFactory2_iid,reinterpret_cast<void **>(&factory))!=kResultOk ||
+           !factory)return false;
+        const auto result=factory->getClassInfo2(index,&detail);
+        factory->release();
+        return result==kResultOk;
+    }
+#ifdef _WIN32
+    bool classInfo(int index,PClassInfoW &detail) const {
+#ifdef _WIN64
+        std::lock_guard lock(entry_->factoryMutex);
+#endif
+        IPluginFactory3 *factory=nullptr;
+        if(entry_->factory->queryInterface(IPluginFactory3_iid,reinterpret_cast<void **>(&factory))!=kResultOk ||
+           !factory)return false;
+        const auto result=factory->getClassInfoUnicode(index,&detail);
+        factory->release();
+        return result==kResultOk;
+    }
+#endif
+    tresult createInstance(FIDString cid,FIDString iid,void **out) const {
+#ifdef _WIN64
+        std::lock_guard lock(entry_->factoryMutex);
+#endif
+        return entry_->factory->createInstance(cid,iid,out);
+    }
 
     void reset() {
         if (!entry_) return;
         auto &state = registry();
-        std::lock_guard lock(state.mutex);
-        if (--entry_->leases == 0) state.modules.erase(entry_->binary.handle());
+        state.edit([&]{
+            if (--entry_->leases == 0) state.modules.erase(entry_->binary.handle());
+        });
         entry_ = nullptr;
     }
 };
 } // namespace
-class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
+class Vst3Instrument : public IInstrument, public PluginPitchReceiver {
     SharedPitchParts<Vst3Instrument> parts_;
     bool sharedWheel_=false;
     struct PianoSource {
@@ -536,7 +614,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     };
     std::vector<ParameterShape> parameterShapes_; // Metadata owner only, never read on audio.
     bool parameterShapesValid_=false,classifyingTitles_=false;
-    std::atomic<bool> presentationChanged_{false};
+    std::atomic<bool> presentationChanged_{false},pendingTitleCheck_{false};
     std::atomic<std::uint64_t> displayParameterRevision_{1};
     std::uint64_t displayCatalogRevision_=0;
     std::vector<PluginParameter> displayCatalog_;
@@ -621,11 +699,33 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     std::atomic<bool> controllerError_{false};
     bool midiControlOrderRejected_=false;
     PluginEventClock eventClock_;
-    std::unique_ptr<std::atomic<bool>[]> gestures_;
+    struct Gesture {
+        std::atomic<bool> active{false};
+        std::atomic<std::uint32_t> latched{0};
+    };
+    std::unique_ptr<Gesture[]> gestures_;
+    std::atomic<std::uint32_t> editorReadGuard_{0};
+    std::atomic<std::uint32_t *> sharedEditorGuard_{nullptr};
+    std::uint32_t curveGuard() const noexcept {
+        // Insert automation can arrive before the next block's guard. Honor
+        // the current editor token, including release and a switch to Touch.
+        if(auto *shared=sharedEditorGuard_.load(std::memory_order_acquire))
+            return std::atomic_ref(*shared).load(std::memory_order_acquire);
+        return editorReadGuard_.load(std::memory_order_acquire);
+    }
+    Gesture *gestureFor(ParamID id) const noexcept {
+        if(!gestures_)return nullptr;
+        const auto parameter=std::lower_bound(automatable_.begin(),automatable_.end(),id);
+        return parameter!=automatable_.end() && *parameter==id?&gestures_[parameter-automatable_.begin()]:nullptr;
+    }
     Parameters automationParameters_{0};
+    // At offset zero a curve can supersede MIDI or a manual edit in the same
+    // slot. Keep that earlier point until the audio owner has copied GUI edits.
+    std::array<std::optional<double>,512> curveOverrides_{};
     // Action-mapped CCs are commands, not a last-value parameter curve.
     // Retain repeats and cross-parameter order until the next audio render.
     std::array<MidiParameterValue,maxMidiCCBatch> orderedMidiParameters_{};
+    std::array<bool,maxMidiCCBatch> orderedCurves_{};
     std::size_t orderedMidiCount_=0;
     ParameterFeedback feedback_;
     std::atomic<bool> parameterFeedbackPending_{false};
@@ -866,11 +966,17 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     bool damperDownQueued(int channel) const noexcept {
         if(!sixSines121_ || !midiMappingValid() || !midiCC_.supports(channel,64))return false;
         const auto id=midiCCMapping_[channel][64];
+        const auto guard=curveGuard();
         for(auto index=orderedMidiCount_;index>0;--index)
-            if(orderedMidiParameters_[index-1].id==id)return orderedMidiParameters_[index-1].value>=.5;
+            if(orderedMidiParameters_[index-1].id==id &&
+               (!orderedCurves_[index-1] || !parameterLatched(id,guard)))
+                return orderedMidiParameters_[index-1].value>=.5;
         const auto end=automationParameters_.values.begin()+automationParameters_.count;
         const auto found=std::find_if(automationParameters_.values.begin(),end,[id](const auto &queue){return queue.id==id;});
-        return found!=end && found->pointCount && found->points[0].offset==0 && found->points[0].value>=.5;
+        if(found==end)return false;
+        const auto curve=curveOverrides_[found-automationParameters_.values.begin()];
+        if(curve && !parameterLatched(id,guard))return *curve>=.5;
+        return found->pointCount && found->points[0].offset==0 && found->points[0].value>=.5;
     }
     void submitDamperNoteOffs(std::size_t count,int offset) noexcept {
         if(!count)return;
@@ -958,6 +1064,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     std::atomic<Vst3RestartEditRoute *> restartEditRoute_{nullptr};
     std::array<Change,pluginParameterCapacity> projectEdits_{};
     unsigned projectEditCount_=0;
+    unsigned reservedProjectEdits_=0; // Controller owner only, including nested performEdit.
     std::array<Change, 128> changes_{};
     std::atomic<unsigned> read_{0}, write_{0};
     // Protect only replacement of an *already published* tail during a
@@ -967,8 +1074,8 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
     std::vector<AudioBusBuffers> inputs_, outputs_;
     std::vector<PluginOutputBus> inputInfo_, outputInfo_;
     std::vector<std::optional<SpeakerArrangement>> inputArrangements_, outputArrangements_;
-    std::atomic<bool> portNamesPending_{false};
-    bool portNamesChanged_=false; // Component owner only.
+    std::atomic<bool> portNamesPending_{false},portNamesChanged_{false};
+    mutable std::mutex portNamesMutex_; // GUI copies while the SDK owner publishes names.
     std::array<std::array<float, 256>, 128> audio_{};
     std::array<float *, 128> pointers_{};
     std::size_t boundAudioChannels_=0;
@@ -1003,6 +1110,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         if(!query(kInput,inputInfo_,inputArrangements_,inputs) ||
            !query(kOutput,outputInfo_,outputArrangements_,outputs))return false;
         if(!adoptNames)return true;
+        std::lock_guard lock(portNamesMutex_);
         for(std::size_t i=0;i<inputInfo_.size();++i)inputInfo_[i].name.swap(inputs[i]);
         for(std::size_t i=0;i<outputInfo_.size();++i)outputInfo_[i].name.swap(outputs[i]);
         return true;
@@ -1128,7 +1236,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             throw std::runtime_error("VST3 parameter count "+std::to_string(parameterCount)+
                 " is outside the supported range 0-"+std::to_string(pluginParameterCapacity));
         // Allocate each fixed audio queue at its final size before rendering.
-        const auto capacity=std::clamp(std::size_t(parameterCount),std::size_t(128),std::size_t(512));
+        const auto capacity=std::clamp(std::size_t(parameterCount),std::size_t(128),curveOverrides_.size());
         automationParameters_.reserve(capacity);parameters_.reserve(capacity);outputParameters_.reserve(capacity);
         if(!controller_)return;
         std::vector<ParamID> feedbackIds,writable;
@@ -1165,8 +1273,7 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         feedback_.prepare(feedbackIds);
         parameterFeedbackPending_.store(false,std::memory_order_relaxed);
         std::sort(automatable_.begin(),automatable_.end());
-        gestures_=std::make_unique<std::atomic<bool>[]>(automatable_.size());
-        for(std::size_t i=0;i<automatable_.size();++i)gestures_[i].store(false,std::memory_order_relaxed);
+        gestures_=std::make_unique<Gesture[]>(automatable_.size());
         // IMidiMapping is a UI-thread interface. Cache assignments here and only
         // enqueue parameter changes from the audio owner.
         if(component_->getBusCount(kEvent,kInput)<=0)return;
@@ -1284,35 +1391,17 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
 #endif
         try {
             Vst3PreparationStep objects(&Vst3RestartPreparationTiming::objectsMs);
-            auto *factory = module_.factory();
             PClassInfo info{};
-            bool found = false;
-            int selectedFactoryClass=-1;
-            int audioIndex=0;
-            for (int i = 0; i < factory->countClasses(); ++i) {
-                PClassInfo candidate{};
-                factory->getClassInfo(i, &candidate);
-                if (std::strcmp(candidate.category, "Audio Module Class") == 0) {
-                    if (audioIndex++ == index) {
-                        info = candidate;
-                        selectedFactoryClass=i;
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if (!found)
-                throw std::runtime_error("VST3 audio class unavailable");
+            const int selectedFactoryClass=module_.findAudioClass(index,info);
             const auto bounded=[](const auto &text) {
                 return std::string_view(text,std::find(std::begin(text),std::end(text),'\0')-std::begin(text));
             };
 #ifdef _WIN32
             editor_.setPluginTitle(bounded(info.name));
 #endif
-            IPluginFactory2 *factory2=nullptr;
-            if(factory->queryInterface(IPluginFactory2_iid,reinterpret_cast<void **>(&factory2))==kResultOk && factory2){
+            {
                 PClassInfo2 detail{};
-                if(factory2->getClassInfo2(selectedFactoryClass,&detail)==kResultOk){
+                if(module_.classInfo(selectedFactoryClass,detail)){
 #ifdef _WIN32
                     editor_.setPluginTitle(bounded(detail.name));
 #endif
@@ -1345,22 +1434,18 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
                         bounded(detail.name)=="Note Expression Synth With UI" && bounded(detail.version)=="3.8.0.0";
 #endif
                 }
-                factory2->release();
             }
 #ifdef _WIN32
-            IPluginFactory3 *factory3=nullptr;
-            if(factory->queryInterface(IPluginFactory3_iid,reinterpret_cast<void **>(&factory3))==kResultOk && factory3){
+            {
                 PClassInfoW detail{};
-                const auto result=factory3->getClassInfoUnicode(selectedFactoryClass,&detail);
-                factory3->release();
-                if(result==kResultOk){
+                if(module_.classInfo(selectedFactoryClass,detail)){
                     const auto end=std::find(std::begin(detail.name),std::end(detail.name),u'\0');
                     editor_.setPluginTitle(std::wstring(std::begin(detail.name),end));
                 }
             }
 #endif
-            if (factory->createInstance(info.cid, IComponent_iid,
-                                         reinterpret_cast<void **>(&component_)) != kResultOk ||
+            if (module_.createInstance(info.cid, IComponent_iid,
+                                       reinterpret_cast<void **>(&component_)) != kResultOk ||
                 !component_)
                 throw std::runtime_error("VST3 component creation failed");
             if (component_->initialize(&host_) != kResultOk)
@@ -1374,9 +1459,8 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
                                            reinterpret_cast<void **>(&controller_)) != kResultOk) {
                 TUID cid{};
                 if (component_->getControllerClassId(cid) == kResultOk &&
-                    factory->createInstance(cid, IEditController_iid,
-                                             reinterpret_cast<void **>(&controller_)) ==
-                        kResultOk &&
+                    module_.createInstance(cid, IEditController_iid,
+                                           reinterpret_cast<void **>(&controller_)) == kResultOk &&
                     controller_) {
                     if (controller_->initialize(&host_) != kResultOk)
                         throw std::runtime_error("VST3 controller initialization failed");
@@ -1407,12 +1491,12 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             handler_.eventProjectFrame=[](void *owner,std::uint64_t stamp){return static_cast<Vst3Instrument *>(owner)->eventClock_.frameAt(stamp);};
             handler_.gestureChanged=[](void *owner,ParamID id,bool active){
                 auto &self=*static_cast<Vst3Instrument *>(owner);
-                if(!self.gestures_)return;
-                const auto parameter=std::lower_bound(self.automatable_.begin(),self.automatable_.end(),id);
-                if(parameter!=self.automatable_.end() && *parameter==id)
-                    self.gestures_[parameter-self.automatable_.begin()].store(active,std::memory_order_relaxed);
+                if(auto *gesture=self.gestureFor(id))gesture->active.store(active,std::memory_order_relaxed);
             };
-            handler_.parameterEdit = [](void *owner,ParamID id,ParamValue value) -> tresult {return static_cast<Vst3Instrument *>(owner)->applyProjectParameter(id,value) ? kResultOk : kResultFalse;};
+            handler_.parameterEdit=[](void *owner,ParamID id,ParamValue value) -> tresult {
+                auto &self=*static_cast<Vst3Instrument *>(owner);
+                return self.applyParameterEdit(id,value,self.curveGuard())?kResultOk:kResultFalse;
+            };
             handler_.deferParameterEdit=[](void *owner,ParamID id){
                 const auto &parameters=static_cast<Vst3Instrument *>(owner)->deferredEditorParameters_;
                 return std::ranges::find(parameters,id)!=parameters.end();
@@ -1625,14 +1709,11 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         if (it == voices_.end())
             return false;
         double midi=69+12*std::log2(hz/440);
-        if(!std::isfinite(midi))
-            return false;
         // Keep an exact +50 cent tie on its lower key despite log2 rounding.
         // The per-note offset still carries the original, unrounded pitch.
-        const double nearest=Vst3PianoWheels::nearestKey(midi);
-        if(nearest<0 || nearest>127)
-            return false;
-        int key=int(nearest);
+        const auto nearest=Vst3PianoWheels::noteKey(midi);
+        if(!nearest)return false;
+        int key=*nearest;
         if(pitchAdjustment_.mts){
             if(events_.available()<2)return false;
             std::array<bool,128> used{};
@@ -2048,7 +2129,31 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         }
         return true;
     }
-    bool enqueueMidiParameters(std::span<const MidiParameterValue> messages) {
+    bool queuePerformancePoint(ParamID id,double value,bool curve) {
+        int32 index=0;
+        auto *queue=automationParameters_.addParameterData(id,index);
+        if(!queue)return false;
+        if(curve){
+            curveOverrides_[index]=value;
+            return true;
+        }
+        curveOverrides_[index].reset();
+        return queue->addPoint(0,value,index)==kResultOk;
+    }
+    template<class Keep>
+    void filterOrderedParameters(Keep keep) {
+        std::size_t kept=0;
+        for(std::size_t i=0;i<orderedMidiCount_;++i){
+            if(!keep(orderedMidiParameters_[i].id,orderedCurves_[i]))continue;
+            if(kept!=i){
+                orderedMidiParameters_[kept]=orderedMidiParameters_[i];
+                orderedCurves_[kept]=orderedCurves_[i];
+            }
+            ++kept;
+        }
+        orderedMidiCount_=kept;
+    }
+    bool enqueueMidiParameters(std::span<const MidiParameterValue> messages,bool curve=false) {
         if(commandFlushFault_.load(std::memory_order_acquire) || messages.size()>maxMidiCCBatch)return false;
         const bool ordered=orderedMidiCount_ || std::any_of(messages.begin(),messages.end(),[&](const auto &message){
             return std::binary_search(midiOrderedIds_.begin(),midiOrderedIds_.end(),message.id);
@@ -2069,21 +2174,31 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
             }
         }
         if(ordered){
-            for(const auto &message:messages)orderedMidiParameters_[orderedMidiCount_++]=message;
+            for(const auto &message:messages){
+                orderedCurves_[orderedMidiCount_]=curve;
+                orderedMidiParameters_[orderedMidiCount_++]=message;
+            }
             return true;
         }
-        for(const auto &message:messages){
-            int32 index=0;auto *queue=automationParameters_.addParameterData(message.id,index);
-            queue->addPoint(0,message.value,index); // Capacity/value checked above.
-        }
+        for(const auto &message:messages)queuePerformancePoint(message.id,message.value,curve); // Preflighted above.
         return true;
     }
     void publishUiEventClock(std::int64_t frame,std::uint32_t frames,double rate,std::uint64_t stamp) override {eventClock_.publish(frame,frames,rate,stamp);}
     std::int64_t uiEventFrameAt(std::uint64_t stamp) const override {return eventClock_.frameAt(stamp);}
+    void setEditorReadGuard(std::uint32_t guard) noexcept override {
+        editorReadGuard_.store(guard,std::memory_order_release);
+    }
+    void bindEditorReadGuard(std::uint32_t *token) noexcept override {
+        sharedEditorGuard_.store(token,std::memory_order_release);
+    }
     bool parameterGestureActive(std::uint32_t id) const override {
-        const auto parameter=std::lower_bound(automatable_.begin(),automatable_.end(),id);
-        return parameter!=automatable_.end() && *parameter==id &&
-            gestures_[parameter-automatable_.begin()].load(std::memory_order_relaxed);
+        const auto *gesture=gestureFor(id);
+        return gesture && gesture->active.load(std::memory_order_relaxed);
+    }
+    bool parameterLatched(std::uint32_t id,std::uint32_t guard) const override {
+        if(!isLatchGuard(guard))return false;
+        const auto *gesture=gestureFor(id);
+        return gesture && gesture->latched.load(std::memory_order_acquire)==guard;
     }
     void deferEditorParameter(std::uint32_t id) override {
         if(!supportsParameterAutomation(id) || std::ranges::find(deferredEditorParameters_,id)!=deferredEditorParameters_.end())
@@ -2192,16 +2307,38 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         return serial && currentThreadId()==metadataThread_ && !processing_ &&
             processingSuspendedForRestart() && projectEditSerial(id)==serial && feedback_.processedAuthoredEdit(id,serial);
     }
-    bool syncParameterFeedback() {
+    void checkPendingTitles() {
+        if(pendingTitleCheck_.load(std::memory_order_acquire) && currentThreadId()==metadataThread_ &&
+           pendingTitleCheck_.exchange(false,std::memory_order_acq_rel))
+            requestRestart(kParamTitlesChanged);
+    }
+    bool syncParameterFeedback(bool obsoleteTitles=false) {
         parameterFeedbackPending_.exchange(false,std::memory_order_acq_rel);
         struct PendingOnFailure {
             std::atomic<bool> &pending;
             bool drained=false;
             ~PendingOnFailure(){if(!drained)pending.store(true,std::memory_order_release);}
         } pending{parameterFeedbackPending_};
-        pending.drained=feedback_.drain([&](std::uint32_t id,double value){return obsoleteParameter(id) || (controller_ && controller_->setParamNormalized(id,value)==kResultOk);});
+        pending.drained=feedback_.drain([&](std::uint32_t id,double value){
+            // A foreign title notice can also arrive inside the previous setter.
+            // Classify it before sending another value from the old parameter list.
+            checkPendingTitles();
+            return obsoleteTitles || obsoleteParameter(id) || (controller_ && controller_->setParamNormalized(id,value)==kResultOk);
+        });
+        checkPendingTitles(); // Empty drain or a notice from the last setter.
         return pending.drained;
     }
+    bool pendingEditorControl() const noexcept {
+        return frame_.scalePending() || handler_.editorRequestPending() ||
+            pendingTitleCheck_.load(std::memory_order_acquire) ||
+            portNamesPending_.load(std::memory_order_acquire);
+    }
+    bool needsEditorIdle() const noexcept {
+        return pendingEditorControl() || parameterFeedbackPending_.load(std::memory_order_acquire) ||
+            std::ranges::any_of(parts_,[](const auto &part){return part->needsEditorIdle();});
+    }
+    bool feedbackOnly() const noexcept {return parts_.empty() && !pendingEditorControl();}
+    void pumpFeedback() {syncParameterFeedback();}
     void mainThreadTick() override {
         for(auto &part:parts_)part->mainThreadTick();
         frame_.pumpScale();
@@ -2218,10 +2355,11 @@ class Vst3Instrument final : public IInstrument, public PluginPitchReceiver {
         return (metadataReasons_.load(std::memory_order_acquire) &
                 (kReloadComponent|kIoChanged|kLatencyChanged|kParamTitlesChanged))!=0;
     }
+    bool restartInvalidatedEvents() const noexcept override {
+        return !programMetadataValid() || !noteExpressionMappingValid() || processingSuspendedForRestart();
+    }
     bool takeAudioPortNameChange() override {
-        const bool changed=portNamesChanged_;
-        portNamesChanged_=false;
-        return changed;
+        return portNamesChanged_.exchange(false,std::memory_order_acq_rel);
     }
     bool takeParameterPresentationChange() override {return presentationChanged_.exchange(false,std::memory_order_acq_rel);}
     std::optional<std::uint32_t> announcedRestartLatency() const override {
@@ -2266,6 +2404,7 @@ public:
         // but discard obsolete mapped controls before replacing their cache.
         // An isolated latency notification preserves parameter identities.
         // Keep its accepted GUI edits queued until the processor is active.
+        checkPendingTitles(); // Validate before entering the stopped metadata rescan.
         const auto pendingReasons=metadataReasons_.load(std::memory_order_acquire);
         const bool mappingOnly=!(pendingReasons & ~kMidiCCAssignmentChanged) && !midiMappingValid();
         const bool queuedPerformance=automationParameters_.count || orderedMidiCount_;
@@ -2286,14 +2425,11 @@ public:
             while(cursor!=end){if(!obsoleteParameter(changes_[cursor].id)){changes_[kept]=changes_[cursor];kept=(kept+1)%128;}cursor=(cursor+1)%128;}
             write_.store(kept,std::memory_order_release);
             int32 count=0;for(int32 i=0;i<automationParameters_.count;++i)if(!obsoleteParameter(automationParameters_.values[i].id)){
-                if(count!=i){auto &to=automationParameters_.values[count];const auto &from=automationParameters_.values[i];to.id=from.id;to.points=from.points;to.pointCount=from.pointCount;to.maximumOffset=from.maximumOffset;to.value=from.value;}
+                if(count!=i){auto &to=automationParameters_.values[count];const auto &from=automationParameters_.values[i];to.id=from.id;to.points=from.points;to.pointCount=from.pointCount;to.maximumOffset=from.maximumOffset;to.value=from.value;curveOverrides_[count]=curveOverrides_[i];}
                 ++count;
             }
             automationParameters_.count=count;
-            std::size_t keptMidi=0;
-            for(std::size_t i=0;i<orderedMidiCount_;++i)if(!obsoleteParameter(orderedMidiParameters_[i].id))
-                orderedMidiParameters_[keptMidi++]=orderedMidiParameters_[i];
-            orderedMidiCount_=keptMidi;
+            filterOrderedParameters([&](ParamID id,bool){return !obsoleteParameter(id);});
         }
         restart_.store(false,std::memory_order_release);
         const bool previous=refreshingMetadata_;refreshingMetadata_=true;
@@ -2314,7 +2450,7 @@ public:
         // old list, depending on whether a GUI tick happened before stopping.
         // Actual prior invalidations keep their existing stale-feedback guard.
         try {
-            if(!syncParameterFeedback())throw std::runtime_error("VST3 metadata feedback synchronization failed");
+            if(!syncParameterFeedback((flags&kParamTitlesChanged)!=0))throw std::runtime_error("VST3 metadata feedback synchronization failed");
         } catch(...) {programsInvalid_.store(true,std::memory_order_release);throw;}
         programsInvalid_.store(true,std::memory_order_release);
         const auto mappingRevision=midiMappingRevision_.fetch_add(1,std::memory_order_acq_rel)+1;
@@ -2335,12 +2471,20 @@ public:
             flags &= ~kLatencyChanged;
             if (!flags) return kResultOk;
         }
-        if(flags&kParamTitlesChanged)displayParameterRevision_.fetch_add(1,std::memory_order_release);
         if(flags&kIoTitlesChanged){
             if(!(flags&(kReloadComponent|kIoChanged)))portNamesPending_.store(true,std::memory_order_release);
             flags&=~kIoTitlesChanged;
             if(!flags)return kResultOk;
         }
+        // Some controllers publish presentation changes from their own
+        // worker after state restore. Only the metadata owner can query the
+        // controller or read its shape cache. Coalesce title-only notices
+        // until that tick; never defer a latency, mapping or layout barrier.
+        if(flags==kParamTitlesChanged && currentThreadId()!=metadataThread_){
+            if(!pendingTitleCheck_.exchange(true,std::memory_order_release))notifyPluginRestartOwner();
+            return kResultOk;
+        }
+        if(flags&kParamTitlesChanged)displayParameterRevision_.fetch_add(1,std::memory_order_release);
         // State setters on the metadata owner may report changes that the
         // mandatory post-restore scan has yet to read. A later request (even
         // during that scan) and any structural flags still need their own handling.
@@ -2352,7 +2496,7 @@ public:
         if(flags & (kReloadComponent | kIoChanged | kMidiCCAssignmentChanged))midiMappingRevision_.fetch_add(1,std::memory_order_release);
         // Initialization/state restore already performs a complete owner-thread
         // rescan. A controller may notify while attaching or loading its state.
-        const bool consumedTitles=refreshingMetadata_ && (flags&kParamTitlesChanged);
+        const bool consumedTitles=(flags&kParamTitlesChanged) && currentThreadId()==metadataThread_ && refreshingMetadata_;
         if(consumedTitles)flags&=~kParamTitlesChanged;
         if(consumedTitles && !flags)return kResultOk;
         // A display-only update must not turn a latency notification into
@@ -2411,7 +2555,10 @@ public:
     }
     void setAudioInput(const float *input) override {setAudioInputBus(0,input);}
     std::size_t inputBusCount() const override {return inputs_.size();}
-    std::vector<PluginInputBus> inputBusInfo() const override {return inputInfo_;}
+    std::vector<PluginInputBus> inputBusInfo() const override {
+        std::lock_guard lock(portNamesMutex_);
+        return inputInfo_;
+    }
     bool setAudioInputBus(std::size_t bus,const float *input) override {
         if(bus>=inputs_.size())return false;
         inputSources_[bus]=input;return true;
@@ -2434,7 +2581,10 @@ public:
     bool completedAudio_=false;
     bool completedAudioBeforeRestart() const noexcept override {return completedAudio_;}
     std::size_t outputBusCount() const override {return outputs_.size();}
-    std::vector<PluginOutputBus> outputBusInfo() const override {return outputInfo_;}
+    std::vector<PluginOutputBus> outputBusInfo() const override {
+        std::lock_guard lock(portNamesMutex_);
+        return outputInfo_;
+    }
     bool copyOutputBus(std::size_t index,float *out,int frames) const override {
         if(!out || index>=outputs_.size() || frames<1 || frames>renderedOutputFrames_)return false;
         const auto &bus=outputs_[index];
@@ -2589,9 +2739,14 @@ public:
             read_.store(read, std::memory_order_release);
             copyingEdits_.clear(std::memory_order_release);
         }
+        const auto guard=curveGuard();
         for(int32 i=0;i<automationParameters_.count;++i){
-            int32 index=0;const auto &change=automationParameters_.values[i];
+            int32 index=0;auto &change=automationParameters_.values[i];
             if(obsoleteParameter(change.id))continue;
+            // The SDK callback may have completed after the curve was queued.
+            if(const auto curve=curveOverrides_[i];curve && !parameterLatched(change.id,guard))
+                if(change.addPoint(0,*curve,index)!=kResultOk)processingError_.store(true);
+            if(!change.pointCount)continue;
             if(auto *queue=parameters_.addParameterData(change.id,index)){
                 parameters_.values[index].authoredSerial=0;
                 for(int32 point=0;point<change.pointCount;++point)
@@ -2600,6 +2755,8 @@ public:
             else processingError_.store(true);
         }
         automationParameters_.count=0;
+        if(isLatchGuard(guard) && orderedMidiCount_)
+            filterOrderedParameters([&](ParamID id,bool curve){return !curve || !parameterLatched(id,guard);});
         if(auto *part=pianoReserve()){
             part->eventProjectFrame_=projectFrame;
             part->transportSamplePosition_=transportFrame;
@@ -2788,12 +2945,35 @@ public:
         return list;
     }
     std::vector<PluginParameter> parameters() override {return readParameterList(true);}
-    std::vector<PluginParameter> displayParameters(bool,const KeepHiddenPluginParameter &keepHidden) override {
+    void refreshDisplayCatalog() {
         const auto revision=displayParameterRevision_.load(std::memory_order_acquire);
         if(displayCatalogRevision_!=revision){
             displayCatalog_=readParameterList(false);
             displayCatalogRevision_=revision;
         }
+    }
+    void refreshPlaybackCatalog() {
+        if(controller_->getParameterCount()!=int(displayCatalog_.size()))displayCatalogRevision_=0;
+        refreshDisplayCatalog();
+    }
+    std::vector<std::uint32_t> playbackParameterIds() override {
+        if(!controller_)return {};
+        refreshPlaybackCatalog();
+        std::vector<std::uint32_t> ids;
+        ids.reserve(displayCatalog_.size());
+        for(const auto &p:displayCatalog_)ids.push_back(p.id);
+        return ids;
+    }
+    std::vector<PlaybackParameterValue> playbackParameterValues() override {
+        if(!controller_)return {};
+        refreshPlaybackCatalog();
+        std::vector<PlaybackParameterValue> values;
+        values.reserve(displayCatalog_.size());
+        for(const auto &p:displayCatalog_)values.push_back({p.id,controller_->getParamNormalized(p.id),p.programSelector});
+        return values;
+    }
+    std::vector<PluginParameter> displayParameters(bool,const KeepHiddenPluginParameter &keepHidden) override {
+        refreshDisplayCatalog();
         std::vector<PluginParameter> values;
         for(const auto &parameter:displayCatalog_){
             if(parameter.hidden && (!keepHidden || !keepHidden(parameter.id)))continue;
@@ -2813,6 +2993,9 @@ public:
         return list;
     }
     std::optional<double> applyProjectParameter(std::uint32_t id,double value) override {
+        return applyParameterEdit(id,value,0);
+    }
+    std::optional<double> applyParameterEdit(std::uint32_t id,double value,std::uint32_t editorGuard) {
         if (commandFlushFault_.load(std::memory_order_acquire) || !controller_ || obsoleteParameter(id) || !std::isfinite(value) || value < 0 || value > 1) return {};
         const auto count=controller_->getParameterCount();
         ParameterInfo info{};
@@ -2830,21 +3013,40 @@ public:
         for(int32 i=0;!found && i<count;++i)
             found=controller_->getParameterInfo(i,info)==kResultOk && info.id==id;
         if(!found || (info.flags & ParameterInfo::kIsReadOnly) || obsoleteParameter(id) ||
-           nextProjectEditSerial_==UINT64_MAX)return {};
-        auto write = write_.load(), next = (write + 1) % 128;
-        if (next == read_.load(std::memory_order_acquire)) return {};
-        auto edit=std::find_if(projectEdits_.begin(),projectEdits_.begin()+projectEditCount_,[&](const auto &entry){return entry.id==id;});
-        if(edit==projectEdits_.begin()+projectEditCount_ && projectEditCount_==projectEdits_.size())return {};
-        const auto previous=controller_->getParamNormalized(id);
-        if(controller_->setParamNormalized(id,value)!=kResultOk) return {};
+           nextProjectEditSerial_>=UINT64_MAX-reservedProjectEdits_)return {};
+        // A controller call can synchronously perform another edit. Reserve
+        // capacity, never a slot: the inner call may publish it to audio.
+        const auto queued=(write_.load(std::memory_order_relaxed)+128-read_.load(std::memory_order_acquire))%128;
+        if(queued+reservedProjectEdits_>=changes_.size()-1)return {};
+        const auto findEdit=[&]{
+            return std::find_if(projectEdits_.begin(),projectEdits_.begin()+projectEditCount_,
+                                [&](const auto &entry){return entry.id==id;});
+        };
+        if(projectEditCount_+reservedProjectEdits_>=projectEdits_.size() &&
+           findEdit()==projectEdits_.begin()+projectEditCount_)return {};
+        double previous,accepted;
+        {
+            struct Reservation {
+                unsigned &count;
+                explicit Reservation(unsigned &n):count(n){++count;}
+                ~Reservation(){--count;}
+            } reservation(reservedProjectEdits_);
+            previous=controller_->getParamNormalized(id);
+            if(controller_->setParamNormalized(id,value)!=kResultOk)return {};
+            // Preserve the actual accepted value for quantizing controllers.
+            accepted=controller_->getParamNormalized(id);
+        }
+        const auto write=write_.load(std::memory_order_relaxed),next=(write+1)%128;
+        auto edit=findEdit();
         if(edit==projectEdits_.begin()+projectEditCount_)++projectEditCount_;
-        // Some controllers quantize even normalized values. Record the value
-        // they accepted before render feedback can move the same parameter.
-        const auto accepted=controller_->getParamNormalized(id);
         // A continuous parameter can still report its old value until the
         // processor consumes the change. Keep the submitted value in that
         // case; an explicit processor reply still wins in settleProjectEdits.
         const bool unchanged=info.stepCount==0 && accepted==previous && value!=previous;
+        // Only an accepted performEdit owns a latch. Publish before either
+        // the SPSC append or a folded tail becomes visible to the processor.
+        if(isLatchGuard(editorGuard))
+            if(auto *gesture=gestureFor(id))gesture->latched.store(editorGuard,std::memory_order_release);
         // Without a running audio callback, native editors can produce
         // hundreds of moves. Adjacent changes to one continuous control
         // would collapse to the same point at offset zero in ParamQueue.
@@ -2892,15 +3094,16 @@ public:
         return std::binary_search(automatable_.begin(),automatable_.end(),id);
     }
     bool setAutomationParameter(std::uint32_t id,double value) override {
+        return setPerformanceParameter(id,value,true);
+    }
+    bool setManualAutomationParameter(std::uint32_t id,double value) override {
+        return setPerformanceParameter(id,value,false);
+    }
+    bool setPerformanceParameter(std::uint32_t id,double value,bool curve) {
         if(commandFlushFault_.load(std::memory_order_acquire) || obsoleteParameter(id) || !supportsParameterAutomation(id) || !std::isfinite(value) || value<0 || value>1)return false;
-        if(orderedMidiCount_){
-            const MidiParameterValue change{id,value};
-            const bool accepted=enqueueMidiParameters({&change,1});
-            if(accepted && magical8bit110_)cacheMagicalParameter(id,value);
-            return accepted;
-        }
-        int32 index=0;auto *queue=automationParameters_.addParameterData(id,index);
-        const bool accepted=queue && queue->addPoint(0,value,index)==kResultOk;
+        if(curve && parameterLatched(id,curveGuard()))return true;
+        const MidiParameterValue change{id,value};
+        const bool accepted=orderedMidiCount_?enqueueMidiParameters({&change,1},curve):queuePerformancePoint(id,value,curve);
         if(accepted && magical8bit110_)cacheMagicalParameter(id,value);
         return accepted;
     }
@@ -3228,20 +3431,22 @@ public:
 };
 std::optional<std::vector<std::uint8_t>> captureSuspendedVst3State(IInstrument &source,std::vector<std::uint32_t> &pending) {
     auto *vst3=dynamic_cast<Vst3Instrument *>(&source);
-    if(vst3 && vst3->processingSuspendedForRestart())return vst3->saveSuspendedState(pending);
+    if(vst3 && vst3->processingSuspendedForRestart())
+        return invokePluginControl(source,[&]{return vst3->saveSuspendedState(pending);});
     return std::nullopt;
 }
 std::optional<std::vector<std::uint8_t>> captureStoppedDirectVst3ShadowNativeState(IInstrument &source) {
-    if(auto *vst3=dynamic_cast<Vst3Instrument *>(&source))return vst3->captureStoppedShadowNativeState();
+    if(auto *vst3=dynamic_cast<Vst3Instrument *>(&source))
+        return invokePluginControl(source,[&]{return vst3->captureStoppedShadowNativeState();});
     return {};
 }
 bool activateSuspendedVst3LatencyForSnapshot(IInstrument &source) {
     auto *vst3=dynamic_cast<Vst3Instrument *>(&source);
-    return vst3 && vst3->activateLatencyForSnapshot();
+    return vst3 && invokePluginControl(source,[&]{return vst3->activateLatencyForSnapshot();});
 }
 bool directVst3CanDeferRestartRetirement(const IInstrument &source) noexcept {
     const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source);
-    return vst3 && vst3->canDeferRestartRetirement();
+    return vst3 && invokePluginControl(source,[&]{return vst3->canDeferRestartRetirement();});
 }
 std::optional<DirectVst3ShadowState> directVst3ShadowState(const IInstrument &source) noexcept {
     if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))return vst3->shadowState();
@@ -3252,11 +3457,13 @@ std::optional<std::uint64_t> directVst3RestartTransportCut(const IInstrument &so
     return std::nullopt;
 }
 std::optional<std::span<const std::uint32_t>> directVst3RestartAutomationIds(const IInstrument &source) noexcept {
-    if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))return vst3->restartAutomationIds();
+    if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))
+        return invokePluginControl(source,[&]{return vst3->restartAutomationIds();});
     return std::nullopt;
 }
 std::optional<std::uint64_t> directVst3ProjectEditWatermark(const IInstrument &source) noexcept {
-    if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))return vst3->projectEditWatermark();
+    if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))
+        return invokePluginControl(source,[&]{return vst3->projectEditWatermark();});
     return std::nullopt;
 }
 void publishDirectVst3RestartEditRoute(IInstrument &outgoing,IInstrument &incoming,Vst3RestartEditRoute &route) noexcept {
@@ -3271,18 +3478,18 @@ void clearDirectVst3RestartEditRoute(IInstrument &outgoing,Vst3RestartEditRoute 
 bool forwardDirectVst3RestartEdits(const IInstrument &outgoing,IInstrument &incoming,std::uint64_t &watermark) {
     const auto *old=dynamic_cast<const Vst3Instrument *>(&outgoing);
     auto *next=dynamic_cast<Vst3Instrument *>(&incoming);
-    return old && next && old->forwardRestartEdits(*next,watermark);
+    return old && next && invokePluginControl(outgoing,[&]{return old->forwardRestartEdits(*next,watermark);});
 }
 std::uint64_t directVst3ProjectEditSerial(const IInstrument &source,std::uint32_t parameter) noexcept {
     const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source);
-    return vst3?vst3->projectEditSerial(parameter):0;
+    return vst3?invokePluginControl(source,[&]{return vst3->projectEditSerial(parameter);}):0;
 }
 bool directVst3ProcessedProjectEdit(const IInstrument &source,std::uint32_t parameter,std::uint64_t serial) noexcept {
     const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source);
-    return vst3 && vst3->processedProjectEdit(parameter,serial);
+    return vst3 && invokePluginControl(source,[&]{return vst3->processedProjectEdit(parameter,serial);});
 }
 std::unique_ptr<IInstrument> makeVst3(const std::filesystem::path &path, double sr, int index) {
-    auto host=std::make_unique<Vst3Instrument>(path,sr,index);
+    auto host=makeNativeReceiver<Vst3Instrument>(path,sr,index);
     host->preparePitchParts(path,index);
     host->preparePlaybackEditor();
     return host;
@@ -3292,7 +3499,11 @@ void discardStoppedVst3Audio(IInstrument &source) noexcept {
 }
 bool canShareDirectVst3Transport(const IInstrument &source) noexcept {
     const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source);
-    return vst3 && vst3->canShareTransport();
+    return vst3 && invokePluginControl(source,[&]{return vst3->canShareTransport();});
+}
+bool needsDirectVst3ControlGrid(const IInstrument &source) noexcept {
+    const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source);
+    return vst3 && vst3->isDirectFamisynth();
 }
 bool needsDirectVst3Prefill(const IInstrument &source) noexcept {
     const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source);
@@ -3303,7 +3514,8 @@ StoppedRelease vst3StoppedRelease(const IInstrument &source) noexcept {
     return StoppedRelease::Native;
 }
 std::array<std::optional<std::uint32_t>,16> vst3PitchBendAssignments(const IInstrument &source) {
-    if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))return vst3->pitchBendAssignments();
+    if(const auto *vst3=dynamic_cast<const Vst3Instrument *>(&source))
+        return invokePluginControl(source,[&]{return vst3->pitchBendAssignments();});
     return {};
 }
 std::unique_ptr<IInstrument> makeVst3ForLatencyRestart(const std::filesystem::path &path,double sr,int index,
@@ -3311,7 +3523,7 @@ std::unique_ptr<IInstrument> makeVst3ForLatencyRestart(const std::filesystem::pa
     Vst3RestartMeasurement measurement(timing);
     if(timing)++timing->constructionAttempts;
     try{
-        auto host=std::make_unique<Vst3Instrument>(path,sr,index,state);
+        auto host=makeNativeReceiver<Vst3Instrument>(path,sr,index,state);
 #ifdef CW_WIN64_PLUGIN_CONTEXT
         if(!PluginLocalContext::workerOwner)host->preparePitchParts(path,index,state);
 #endif
@@ -3325,20 +3537,22 @@ std::unique_ptr<IInstrument> makeVst3ForLatencyRestart(const std::filesystem::pa
 }
 std::unique_ptr<IInstrument> makeInactiveDirectVst3RestartReceiver(const std::filesystem::path &path,double sr,int index) {
     Vst3RestartMeasurement unmeasured(nullptr);
-    return std::make_unique<Vst3Instrument>(path,sr,index,std::string{},Vst3Instrument::Startup::AwaitRestartState);
+    return makeNativeReceiver<Vst3Instrument>(path,sr,index,std::string{},Vst3Instrument::Startup::AwaitRestartState);
 }
 void reserveInactiveDirectVst3RestartParameters(IInstrument &receiver,const IInstrument &origin) {
     auto *standby=dynamic_cast<Vst3Instrument *>(&receiver);
     const auto *source=dynamic_cast<const Vst3Instrument *>(&origin);
     if(!standby || !source)throw std::runtime_error("VST3 restart parameter reserve requires direct receivers");
-    standby->reserveInactiveRestartParameters(*source);
+    invokePluginControl(receiver,[&]{standby->reserveInactiveRestartParameters(*source);});
 }
 void restoreInactiveDirectVst3RestartReceiver(IInstrument &instrument,const std::string &state,
                                               Vst3RestartPreparationTiming *timing) {
     auto *vst3=dynamic_cast<Vst3Instrument *>(&instrument);
     if(!vst3)throw std::runtime_error("VST3 restart receiver is unavailable");
-    Vst3RestartMeasurement measurement(timing);
-    vst3->restoreInactiveRestartReceiver(state);
+    invokePluginControl(instrument,[&]{
+        Vst3RestartMeasurement measurement(timing);
+        vst3->restoreInactiveRestartReceiver(state);
+    });
 }
 void restoreVst3RestartState(IInstrument &instrument,const std::string &state,Vst3RestartPreparationTiming &timing) {
     Vst3RestartMeasurement measurement(&timing);

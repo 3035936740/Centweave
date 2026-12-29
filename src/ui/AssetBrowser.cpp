@@ -539,7 +539,8 @@ std::optional<std::size_t> AppShell::reusableKeyboardChannel(double rate,std::ui
     return {};
 }
 void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2,
-                                      std::span<InitialGraphPlugin> sources,std::unique_ptr<IInstrument> midiSeed) {
+                                      std::span<InitialGraphPlugin> sources,std::unique_ptr<IInstrument> midiSeed,
+                                      bool deferHeldKey) {
     if (document_.channels.empty()) throw std::runtime_error(L("No instrument track"));
     const auto &source = document_.channels[channelIndex_];
     // The stopped song graph already owns this plugin. Starting its preview
@@ -569,6 +570,12 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
         return;
     }
     if (!keyboardMain_) {
+        if(deferHeldKey && !headlessAudio_ && waitingForPreviewDevice()){
+            // Only a still-held on-screen key can wait. The main graph
+            // above and external MIDI keep their existing event timing.
+            previewOpen_.heldChannel=source.id;
+            return;
+        }
         if (!auditionDevice_ && !headlessAudio_)
             auditionDevice_ = std::make_unique<MiniaudioBackend>(auditionEngine_, audioSettings_);
         if(auditioning_ && auditionChannel_==source.id){keyboardChannel_=auditionChannelIndex_;return;}
@@ -668,7 +675,7 @@ bool AppShell::keyboardSf2Ready() {
     return false;
 }
 
-void AppShell::sendKeyboardNote(double velocity) {
+void AppShell::sendKeyboardNote() {
     std::unique_ptr<IInstrument> preloaded;
     if (!keyboardSf2PendingChannel_.empty()) {
         keyboardSf2PendingChannel_.clear();
@@ -676,16 +683,27 @@ void AppShell::sendKeyboardNote(double velocity) {
         keyboardSf2Load_.reset();
         preloaded = load.future.get();
     }
-    prepareKeyboardAudition(std::move(preloaded));
+    prepareKeyboardAudition(std::move(preloaded),{},{},true);
+    if(!previewOpen_.heldChannel.empty())return;
     if (!(keyboardMain_ ? engine_ : auditionEngine_)
-            .previewNote(keyboardId_, keyboardChannel_, keyboardHz_, velocity, true))
+            .previewNote(keyboardId_, keyboardChannel_, keyboardHz_, keyboardVelocity_, true))
         throw std::runtime_error("Audition queue is full");
     status_ = "Keyboard audition; release to stop the note.";
 }
 
 void AppShell::pollKeyboardSf2() {
-    if(!rollWin_.open && keyboardSf2PendingChannel_.empty())return;
+    if(!rollWin_.open && keyboardSf2PendingChannel_.empty() && previewOpen_.heldChannel.empty())return;
     try {
+        if(!previewOpen_.heldChannel.empty()){
+            if(!keyboardId_ || channelIndex_>=document_.channels.size() ||
+               document_.channels[channelIndex_].id!=previewOpen_.heldChannel || playing_ || rollPreview_){
+                keyboardOff();
+            }else if(!waitingForPreviewDevice()){
+                previewOpen_.heldChannel.clear();
+                sendKeyboardNote();
+            }
+            return;
+        }
         const bool needsLoad=keyboardNeedsSf2();
         if(!keyboardSf2PendingChannel_.empty() &&
            (!needsLoad || document_.channels[channelIndex_].id!=keyboardSf2PendingChannel_)){
@@ -693,7 +711,7 @@ void AppShell::pollKeyboardSf2() {
             return;
         }
         if(!needsLoad)return;
-        if (keyboardSf2Ready() && !keyboardSf2PendingChannel_.empty()) sendKeyboardNote();
+        if (keyboardSf2Ready() && !keyboardSf2PendingChannel_.empty() && !waitingForPreviewDevice())sendKeyboardNote();
     } catch (const std::exception &error) {
         keyboardSf2PendingChannel_.clear();
         keyboardId_ = 0;
@@ -704,25 +722,46 @@ void AppShell::pollKeyboardSf2() {
     }
 }
 
-void AppShell::keyboardOn(double hz, double velocity) {
+void AppShell::keyboardOn(double hz, double velocity, bool rollKey) {
     if(audioExportActive() || latencyProbe_ || (rollPreview_ && !auditioning_))return;
     try {
+        // Only join successive hits from the piano roll's key strip. Typing,
+        // note editing, MIDI input and timeline playback use independent gates.
+        if(rollKey && keyboardId_ && keyboardHz_!=hz && velocity>0. && typingPianoKey_==gui::Key::None &&
+           !playing_ && !rollPreview_ && !inputSession_ && !pluginFailure_ &&
+           channelIndex_<document_.channels.size() && isPluginKind(document_.channels[channelIndex_].kind) &&
+           (keyboardMain_ ? enginePreviewing_ && !paused_ && keyboardChannel_==channelIndex_
+                          : auditioning_ && auditionChannel_==document_.channels[channelIndex_].id)){
+            const auto *output=keyboardMain_?device_.get():auditionDevice_.get();
+            const auto id=AudioEngine::keyboardPreviewBit | previewCounter_++;
+            // Leave room for the release tails of keys already crossed.
+            // The audio owner also requires back-to-back slides on short blocks.
+            const auto load=output && !output->duplex()?output->callbackLoadPercent():0.;
+            if(!(keyboardMain_?engine_:auditionEngine_).previewKeyboardSlide(
+                   keyboardId_,id,keyboardChannel_,hz,velocity,load))
+                throw std::runtime_error("Audition queue is full");
+            keyboardId_=id;
+            keyboardHz_=hz;
+            keyboardVelocity_=velocity;
+            return;
+        }
         keyboardOff();
         if (velocity <= 0.) return;
         if (!device_ && !headlessAudio_)
             throw std::runtime_error("No audio device. WAV export is available.");
         keyboardId_ = AudioEngine::keyboardPreviewBit | previewCounter_++;
         keyboardHz_ = hz;
+        keyboardVelocity_ = velocity;
         if (keyboardNeedsSf2()) {
-            if (!auditionDevice_ && !headlessAudio_)
+            if (!auditionDevice_ && !headlessAudio_ && !waitingForPreviewDevice())
                 auditionDevice_ = std::make_unique<MiniaudioBackend>(auditionEngine_, audioSettings_);
             keyboardSf2PendingChannel_ = document_.channels[channelIndex_].id;
-            if (!keyboardSf2Ready()) {
+            if (!keyboardSf2Ready() || waitingForPreviewDevice()) {
                 status_ = L("Loading SoundFont for audition...");
                 return;
             }
         }
-        sendKeyboardNote(velocity);
+        sendKeyboardNote();
     } catch (const std::exception &error) {
         keyboardSf2PendingChannel_.clear();
         keyboardId_ = 0;
@@ -732,7 +771,8 @@ void AppShell::keyboardOn(double hz, double velocity) {
 }
 void AppShell::keyboardOff() {
     typingPianoKey_ = gui::Key::None;
-    if (!keyboardSf2PendingChannel_.empty()) {
+    if (!keyboardSf2PendingChannel_.empty() || !previewOpen_.heldChannel.empty()) {
+        previewOpen_.heldChannel.clear();
         keyboardSf2PendingChannel_.clear();
         keyboardId_ = 0;
         if(status_==L("Loading SoundFont for audition..."))status_="Keyboard key released.";

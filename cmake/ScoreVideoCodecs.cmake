@@ -60,12 +60,13 @@ string(REPLACE "  WriteBitstream(aacEnc->hBitStream," [=[
     int ch;
     for (ch = 0; ch < elInfo->nChannelsInEl; ++ch) {
       QC_OUT_CHANNEL *qc = &aacEnc->qcOut.qcChannel[elInfo->ChannelIndex[ch]];
-      /* Mirror the 8-bit global gain floor in bitenc.c. The quantizer
+      /* Respect both limits of the 8-bit global gain in bitenc.c. The quantizer
          regenerates globalGain and all scale factors for every frame. */
       const int floorGain = qc->scf[qc->sectionData.firstScf] - 100
                           + 4 * (LOG_NORM_PCM - (qc->mdctScale + 1));
       const int scaled = qc->globalGain - 4 * aacEnc->cwInputShift;
-      qc->globalGain = (Word16)(scaled < floorGain ? floorGain : scaled);
+      qc->globalGain = (Word16)(scaled < floorGain ? floorGain :
+                                scaled > floorGain + 255 ? floorGain + 255 : scaled);
     }
   }
   WriteBitstream(aacEnc->hBitStream,]=] score_core "${score_core}")

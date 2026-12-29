@@ -18,9 +18,9 @@ struct PluginWorkerAudioClient::Impl {
 PluginWorkerAudioClient::Standby::Standby(const std::filesystem::path &,bool){unavailable();}
 void PluginWorkerAudioClient::Standby::loadForInsert(const std::filesystem::path &,double,const std::atomic<bool> &){unavailable();}
 void PluginWorkerAudioClient::Standby::loadPlugin(const std::filesystem::path &,double,int,const std::string &,
-                                                  const std::atomic<bool> &,std::string *){unavailable();}
+                                                  const PluginLoadStop &,std::string *){unavailable();}
 void PluginWorkerAudioClient::Standby::loadPlaybackPlugin(const std::filesystem::path &,double,int,const std::string &,
-                                                          const std::atomic<bool> &,std::string *,std::uintptr_t){unavailable();}
+                                                          const PluginLoadStop &,std::string *,std::uintptr_t){unavailable();}
 bool PluginWorkerAudioClient::Standby::beginVst3Load(const std::filesystem::path &,double,int,const std::string &){return false;}
 PluginWorkerAudioClient::Result PluginWorkerAudioClient::Standby::pollVst3Load() noexcept{return Result::Failed;}
 PluginWorkerAudioClient::Standby::~Standby()=default;
@@ -40,6 +40,7 @@ std::uint32_t PluginWorkerAudioClient::workerProcessId() const {return 0;}
 std::vector<PluginParameter> PluginWorkerAudioClient::parameters() {unavailable();}
 double PluginWorkerAudioClient::setParameter(std::uint32_t, double) {unavailable();}
 std::vector<PluginParameter> PluginWorkerAudioClient::parameterSnapshot() const {return {};}
+std::vector<PlaybackParameterValue> PluginWorkerAudioClient::playbackParameterValues() const {return {};}
 std::vector<PluginParameter> PluginWorkerAudioClient::displayParameters(bool,const KeepHiddenPluginParameter &) {return {};}
 bool PluginWorkerAudioClient::requestParameter(std::uint32_t, double, std::uint64_t) {return false;}
 std::vector<MidiParameterValue> PluginWorkerAudioClient::pendingParameterValues() const {unavailable();}
@@ -71,6 +72,7 @@ void PluginWorkerAudioClient::hideEditor() {}
 bool PluginWorkerAudioClient::editorVisible() const noexcept{return false;}
 bool PluginWorkerAudioClient::closeEditorWhileRendering(){return false;}
 void PluginWorkerAudioClient::deferEditorParameter(std::uint32_t){unavailable();}
+void PluginWorkerAudioClient::setEditorReadGuard(std::uint32_t) noexcept {}
 bool PluginWorkerAudioClient::popPluginEdit(PluginEditEvent &) {return false;}
 bool PluginWorkerAudioClient::takePluginEditOverflow() {return false;}
 bool PluginWorkerAudioClient::takeStateDirty() {return false;}
@@ -87,6 +89,7 @@ bool PluginWorkerAudioClient::supportsParameterAutomation(std::uint32_t) const {
 bool PluginWorkerAudioClient::supportsLivePitch() const {return false;}
 bool PluginWorkerAudioClient::usesGlobalPitchBendOnly() const {return false;}
 bool PluginWorkerAudioClient::usesSharedMidiPitchBend() const {return false;}
+bool PluginWorkerAudioClient::usesMidi2NotePitch() const {return false;}
 bool PluginWorkerAudioClient::rasterToneNeedsPitchUpgrade() const {return false;}
 bool PluginWorkerAudioClient::supportsMpeMasterPitch() const {return false;}
 bool PluginWorkerAudioClient::reservesMpeDamperMembers() const {return false;}

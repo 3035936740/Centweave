@@ -3,9 +3,14 @@
 #include "project/MidiClipWriter.h"
 #include "project/MidiTuning.h"
 #include "project/Export.h"
+#include "project/MidiTuningBundle.h"
+#include "project/KeyboardMappingFile.h"
+#include <miniz.h>
 #include "core/NotePitchCurve.h"
+#include "core/ExternalTuning.h"
 #include "core/TuningPresets.h"
 #include <iostream>
+#include <sstream>
 
 using namespace cw;
 static void check(bool condition,const char *message) {
@@ -37,6 +42,246 @@ static ImportedMidi fileWithTracks(const std::filesystem::path &root,
     return readMidiFile(path);
 }
 
+static std::map<std::string,std::string> readBundle(const std::filesystem::path &path){
+    std::ifstream stream(path,std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(stream)),{});
+    mz_zip_archive zip{};
+    check(mz_zip_reader_init_mem(&zip,bytes.data(),bytes.size(),0),"invalid MIDI zip");
+    struct Close {mz_zip_archive *zip;~Close(){mz_zip_reader_end(zip);}} close{&zip};
+    std::map<std::string,std::string> entries;
+    for(unsigned i=0;i<mz_zip_reader_get_num_files(&zip);++i){
+        mz_zip_archive_file_stat stat{};
+        check(mz_zip_reader_file_stat(&zip,i,&stat) && stat.m_uncomp_size<1048576,"bad ZIP entry");
+        auto &text=entries[stat.m_filename];
+        text.resize(std::size_t(stat.m_uncomp_size));
+        check(mz_zip_reader_extract_to_mem(&zip,i,text.data(),text.size(),0),"bad ZIP entry CRC");
+    }
+    return entries;
+}
+static ImportedMidi bundledScore(const std::filesystem::path &root,const std::map<std::string,std::string> &files){
+    const auto path=root/(newId()+".mid");
+    std::ofstream(path,std::ios::binary)<<files.at("score.mid");
+    return readMidiFile(path);
+}
+static void testTuningBends(const std::filesystem::path &root){
+    Document d;
+    d.edo=17;
+    d.clips.front().length=Beat(7);
+    auto &p=d.patterns.front();
+    constexpr double step=1200./17.;
+    for(int i=0;i<7;++i){
+        const auto cents=-900.+(i==1?17:1)*step+(i==2?15.:0.);
+        p.notes.push_back({newId(),Beat(i),Beat(1),Pitch::relative(cents),.6,"piano"});
+    }
+    p.notes[3].pitchCurve={{Beat{},90.},{Beat(1,2),-50.}};
+    p.notes[4].glideCents=350.;p.notes[4].glideBeats=.5;
+    p.notes[5].slide=NoteSlide{p.notes[6].id,AutomationShape::Linear};
+    p.notes[6].pitch=Pitch::relative(-900.+5.*step);
+    const auto plain=root/(newId()+".mid");
+    exportMidi(d,plain);
+    const auto ordinary=readMidiFile(plain);
+    const auto normal=notes(ordinary);
+    check(normal.size()==6 && std::abs(normal[0].pitch.value*1200.+900.-step)<.03,
+          "standalone MIDI lost its tuning");
+    for(bool preserve:{false,true}){
+        if(preserve)p.midiControls.push_back({newId(),Beat{}, "piano",0,122,127,false});
+        const auto path=root/(newId()+".zip");
+        MidiExportReport report;
+        exportMidiBundle(d,path,{},{},&report);
+        const auto entries=readBundle(path);
+        auto scale=parseScala(entries.at("1.scl"));
+        scale.keyboardMapping=parseKeyboardMapping(entries.at("1.kbm"));
+        const midi_import::KeyTuning tuning(scale);
+        const auto score=bundledScore(root,entries);
+        check(report.sourceChannelsPreserved==preserve && report.maximumPitchErrorCents<.03,
+              "incorrect mapped bend range or pitch error");
+        std::map<unsigned,ImportedMidi::Note> starts;
+        for(const auto &track:score.tracks)for(const auto &n:track.notes)
+            starts.emplace(unsigned(n.start/score.division),n);
+        check(starts.size()==6 && report.notes==6,"slide retriggered or lost notes");
+        for(unsigned i=0;i<6;++i){
+            const auto &n=starts.at(i);
+            check(n.key==(i==1?77:61),"mapped attack key changed with trajectory");
+            const double initial=i==2?15.:i==3?90.:0.;
+            check(std::abs(n.cents-initial)<.03,"static tuning was doubled or a performance bend was lost");
+            const auto restored=importedMidiNote(n,score.division,"piano",true,&tuning);
+            const auto delta=1200.*std::log2(restored.pitch.hz(440.)/p.notes[i].pitch.hz(440.));
+            check(!restored.muted && std::abs(delta-(i==3?90.:0.))<.03,"mapped pitch did not round trip");
+            const double end=i==3?-50.:i==4?350.:i==5?4.*step:initial;
+            check(std::abs(n.cents+notePitchCurveAt(restored,restored.duration.value())-end)<.05,
+                  "mapped MIDI changed the end of a bend or slide");
+        }
+    }
+    const auto fixed=root/(newId()+".zip");
+    bool refused=false;
+    try{exportMidiBundle(d,fixed,{2},{});}catch(const std::runtime_error &){refused=true;}
+    check(refused && !std::filesystem::exists(fixed),"clipped a slide to a fixed bend range");
+
+    // Both notes are sounding after the marker. The first must keep
+    // its original 17-EDO key while the second uses the new 5/4 degree.
+    p.midiControls.clear();
+    p.notes={{newId(),Beat{},Beat(3),Pitch::relative(-900.+step),.6,"piano"},
+             {newId(),Beat(1),Beat(1),Pitch::relative(-900.+1200.*std::log2(1.25)),.6,"piano"}};
+    p.notes.front().pitchCurve={{Beat{},0.},{Beat(1),0.},{Beat(2),25.}};
+    Marker change;
+    change.id=newId();change.type="scale";change.scaleId="scala";change.at=Beat(1);
+    change.midiUnisonKey=48;
+    change.scaleGrid=PatternPitchGrid{parseScala("Two steps\n2\n5/4\n2/1\n"),12};
+    d.markers.push_back(change);
+    const auto held=root/(newId()+".zip");
+    exportMidiBundle(d,held,{},{});
+    const auto files=readBundle(held);
+    const auto score=bundledScore(root,files);
+    unsigned attacks=0;
+    for(const auto &track:score.tracks)for(const auto &n:track.notes){
+        ++attacks;
+        check(n.cents==0.,"a change of tuning altered a mapped onset");
+        if(n.start==0)
+            check(n.key==61 && n.end==3*score.division && !n.pitch.empty() &&
+                  std::abs(n.pitch.back().cents-25.)<.03,"held note lost its original tuning or later bend");
+        else
+            check(n.key==49 && n.start==score.division && n.pitch.empty(),"new tuning not used at the marker");
+    }
+    check(attacks==2 && files.contains("2.kbm"),"held note retriggered or scale switch lost");
+}
+static void testTuningBundle(const std::filesystem::path &root){
+    Document d;
+    d.channels.push_back(d.channels.front());d.channels.back().id="other";d.channels.back().name="Second";
+    auto &p=d.patterns.front();
+    p.notes={{newId(),Beat(1),Beat(1,2),Pitch::relative(-900.),.6,"piano"},
+             {newId(),Beat(2),Beat(1,2),Pitch::relative(-600.),.6,"other"}};
+    auto &clip=d.clips.front();clip.length=Beat(5);clip.repeat=true;clip.loopLength=Beat(3);clip.sourceOffset=Beat(1);
+    Marker a;
+    a.id=newId();a.type="scale";a.scaleId="scala";a.label="Global \u5f8b\u5236";
+    a.scaleGrid=PatternPitchGrid{parseScala("Four notes\n4\n15/16\n5/4\n7/4\n2/1\n"),12};
+    a.midiUnisonKey=55;
+    d.markers.push_back(a);
+    a.id=newId();a.at=Beat(1);a.scaleGrid->scale=parseScala("Major\n3\n5/4\n3/2\n2/1\n");
+    a.midiUnisonKey.reset();
+    a.scaleGrid->scale.keyboardMapping=parseKeyboardMapping("3\n3\n121\n60\n60\n256\n3\n0\nx\n2\n");
+    d.markers.push_back(a);
+    a.id=newId();a.label="Local";a.patternId=p.id;a.channelId="piano";a.at=Beat(1,2);
+    d.markers.push_back(a);
+    a.id=newId();a.at=Beat(3);a.scaleGrid->scale=parseScala("Alternate\n2\n3/2\n3/1\n");
+    d.markers.push_back(a);
+    auto additional=p;additional.id=newId();additional.name="Pattern 2";
+    for(auto &note:additional.notes)note.id=newId();
+    additional.pitchGrid=PatternPitchGrid{TuningScale{},17};
+    auto scoped=clip;scoped.id=newId();scoped.patternId=additional.id;scoped.channelScoped=true;
+    scoped.channelId="other";scoped.start=Beat(5);scoped.repeat=false;scoped.length=Beat(3);
+    d.patterns.push_back(additional);d.clips.push_back(scoped);
+    const auto original=d;
+    const auto midi=root/(newId()+".mid");
+    exportMidi(d,midi);
+    std::ifstream stream(midi,std::ios::binary);
+    const std::string reference((std::istreambuf_iterator<char>(stream)),{});
+    for(auto format:{MidiTuningFormat::Scala,MidiTuningFormat::SonicWeave,MidiTuningFormat::AnaMark}){
+        auto path=root/(newId()+".zip");MidiExportReport report;
+        exportMidiBundle(d,path,{},{format,true},&report);
+        auto entries=readBundle(path);
+        check(d==original && report.completed && entries.at("score.mid")!=reference,"archive used standalone MIDI keys");
+        auto &txt=entries.at("timing.txt");
+        check(std::ranges::all_of(txt,[](unsigned char c){return c<128;}) &&
+              txt.find("Global \\u5f8b\\u5236")!=std::string::npos,"timing.txt must use English and escape non-ASCII names");
+        check(entries.size()==8 && txt.find("0\t2\t0\t1920\t")!=std::string::npos &&
+             txt.find("3\t5\t2880\t4800\t")!=std::string::npos && txt.find("Pattern 2\tSecond")!=std::string::npos &&
+             txt.find("Pattern 2\tUpright")==std::string::npos,"wrong trimmed, repeated or scoped tuning intervals");
+        std::map<std::string,TuningScale> scales;
+        for(int i=1;i<=3;++i){
+            const auto name=std::to_string(i);
+            auto scale=format==MidiTuningFormat::Scala?parseScala(entries.at(name+".scl")):
+                format==MidiTuningFormat::AnaMark?parseAnaMarkTun(entries.at(name+".tun")):
+                                                  parseSonicWeaveInterchange(entries.at(name+".swi"));
+            scale.keyboardMapping=parseKeyboardMapping(entries.at(name+".kbm"));
+            if(i==1)check(std::abs(*mappedKeyHz(scale,60)-440.*std::exp2(-900./1200.)*2.*15./16.)<1.e-7,"degree/octave anchor lost");
+            if(i==2)check(!mappedKeyHz(scale,61) && !mappedKeyHz(scale,122) &&
+                          std::abs(*mappedKeyHz(scale,62)-384.)<1.e-8,"mapped keys or holes changed");
+            if(i==3)check(std::abs(*mappedKeyHz(scale,62)-440.*std::exp2(-900./1200.)*3.)<1.e-7,"non-octave period lost");
+            scales.emplace(name+".kbm",std::move(scale));
+        }
+        const auto score=bundledScore(root,entries);
+        std::map<std::tuple<std::uint64_t,unsigned,unsigned,unsigned>,std::string> routes;
+        std::istringstream rows(txt.substr(txt.find("[Note mappings]")));
+        std::string line;
+        std::getline(rows,line);std::getline(rows,line);
+        while(std::getline(rows,line) && !line.empty()){
+            std::istringstream row(line);
+            std::uint64_t tick;unsigned port,channel,key,index;std::string file,kbm;
+            check(bool(row>>tick>>port>>channel>>key>>file>>kbm>>index),"malformed MIDI tuning route");
+            routes.emplace(std::tuple{tick,port,channel,key},kbm);
+        }
+        check(routes.size()==5 && report.notes==5,"missing or extraneous note mappings");
+        for(const auto &track:score.tracks)for(const auto &n:track.notes){
+            const auto &kbm=routes.at({n.start,n.port,n.channel+1,n.key});
+            const auto hz=mappedKeyHz(scales.at(kbm),n.key);
+            const bool piano=n.start==0 || n.start==3*score.division;
+            const double expected=piano?-900.:-600.;
+            check(hz && std::abs(1200.*std::log2(*hz/440.)+n.cents-expected)<.05,
+                  "MIDI note and matching keyboard file disagree");
+        }
+        bool refused=false;
+        try{exportMidiBundle(d,path,{},{});}catch(const std::exception &){refused=true;}
+        check(refused && readBundle(path)==entries,"overwrote existing ZIP");
+    }
+    auto noKbm=root/(newId()+".zip");
+    exportMidiBundle(d,noKbm,{},{MidiTuningFormat::Scala,false});
+    check(readBundle(noKbm).size()==5,"unexpected KBM when disabled");
+    for(auto mode:{MidiFileFormat::Mts,MidiFileFormat::MtsBulk}){
+        const auto path=root/(newId()+".zip");
+        exportMidiBundle(d,path,{0,mode},{});
+        auto zip=readBundle(path);
+        check(zip.at("score.mid")==readBundle(noKbm).at("score.mid") &&
+              zip.at("timing.txt").find("No MTS tuning")!=std::string::npos,
+              "MTS overrode an external tuning or KBM option changed MIDI keys");
+    }
+    Document inferred;
+    inferred.patterns.front().notes={{newId(),Beat{},Beat(1),Pitch::relative(25.),.6,"piano"}};
+    inferred.patterns.front().pitchGrid=PatternPitchGrid{TuningScale{},17};
+    auto preset=root/(newId()+".zip");
+    exportMidiBundle(inferred,preset,{},{});
+    auto presetFiles=readBundle(preset);
+    check(parseScala(presetFiles.at("1.scl")).intervals.size()==17 && presetFiles.size()==4,"missing default Pattern tuning");
+    std::atomic<bool> stop{true};
+    auto cancelled=root/(newId()+".zip");MidiExportReport report;
+    try{exportMidiBundle(d,cancelled,{},{},&report,&stop);}catch(const std::exception &){}
+    check(!report.completed && !std::filesystem::exists(cancelled),"cancelled archive was published");
+}
+static void testKeyTuning(){
+    check(parseMappingFile(R"({"keyboardMapping":{"size":2,"firstKey":0,"lastKey":127,"middleKey":60,"referenceKey":60,"referenceHz":256,"formalOctave":2,"degrees":[0,null]}})")==parseKeyboardMapping("2\n0\n127\n60\n60\n256\n2\n0\nx\n"),"JSON and KBM mappings disagree");
+    // Deliberately non-octave with a negative degree and a bent onset.
+    auto scale=parseScala("Three steps\n3\n5/4\n3/2\n3/1\n");
+    const midi_import::KeyTuning keys(scale,57);
+    ImportedMidi::Note source{0,480,3,56,101};
+    source.cents=35.;
+    source.pitch={{240,-20.}};
+    for(bool fold:{false,true}){
+        const auto note=importedMidiNote(source,480,"piano",fold,&keys);
+        const auto cents=note.pitch.value*1200.;
+        check(std::abs(cents+notePitchCurveAt(note,0)-(-900.-1200.+35.))<1e-8 &&
+              std::abs(cents+notePitchCurveAt(note,.5)-(-900.-1200.+15.))<1e-8,
+              "Scale remap lost a bend or used the wrong period below the middle key");
+    }
+    // Key 62 is degree 2 at 333 Hz. The reference is not the unison.
+    scale.keyboardMapping=parseKeyboardMapping("3\n55\n70\n60\n62\n333.0\n3\n0\nx\n2\n");
+    const midi_import::KeyTuning kbm(scale);
+    check(std::abs(kbm.pitch(60,0)->hz(442.)-222.)<1e-8 &&
+          std::abs(kbm.pitch(62,0)->hz(432.)-333.)<1e-8 &&
+          std::abs(kbm.pitch(63,0)->hz(432.)-666.)<1e-8,"KBM slots, reference or formal octave ignored");
+    for(unsigned key:{54u,61u,71u}){
+        source.key=key;
+        const auto note=importedMidiNote(source,480,"piano",true,&kbm);
+        check(note.muted && note.duration==Beat(1) && note.pitchCurve.size()==2,
+              "A KBM gap must preserve the original note silently");
+    }
+    source.key=62;
+    const auto mapped=importedMidiNote(source,480,"piano",true,&kbm);
+    check(!mapped.muted && std::abs(mapped.pitch.hz(445.)-333.*std::exp2(35./1200.))<1e-8,
+          "A mapped key lost its absolute pitch or pitch bend");
+    const midi_import::KeyTuning tun(parseAnaMarkTun("[Functional Tuning]\nInitEqual = (69, 432.0)\n"));
+    check(std::abs(tun.pitch(69,0)->hz(450.)-432.)<1e-7,"AnaMark reference ignored");
+    const midi_import::KeyTuning swi(parseSonicWeaveInterchange("\"Ratio test\"\n1 = [1 8>@Hz.2\n[-1 1>\n[1>\n"));
+    check(std::abs(swi.pitch(61,0)->hz(450.)-384.)<1e-7,"SWI absolute unison ignored");
+}
 static void testMidiClip(const std::filesystem::path &root) {
     const auto path=root/(newId()+".midi2");
     MidiClipWriter writer;
@@ -218,6 +463,7 @@ static void testTuningInference() {
     check(inferred && inferred->edo==17,"Stepped manager pitch was omitted from tuning evidence");
 }
 int main(int argc,char **argv) try {
+    testKeyTuning();
     testTuningInference();
     using Group=HistoricalTuningGroup;
     const auto historical=[&](const char *name,Group group) {
@@ -247,6 +493,8 @@ int main(int argc,char **argv) try {
     check(argc>=2,"Output directory required");
     const auto root=std::filesystem::path(argv[1]);
     std::filesystem::create_directories(root);
+    testTuningBundle(root);
+    testTuningBends(root);
     testInitialBend(root);
     testMidiClip(root);
     testPortPairing(root);

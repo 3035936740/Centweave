@@ -20,7 +20,10 @@ if(test=="transport-feedback"){
             app.playlistBeatWidth_=36;
             app.playlistPickerOpen_=false;
             app.rollKeyboardWidth_.preferred=100;
-            gui.bringToFront(panel);frame();frame();
+            // Newly opened windows enter the stack during layout. Let them
+            // register before picking which ruler receives the click.
+            frame();gui.bringToFront(panel);frame();frame();
+            require(gui.isWindowFront(panel),"Transport panel did not take focus");
             if(std::string_view(panel)=="roll"){
                 const auto area=app.rollDropRect_;
                 click({area.x+100+2*app.beatWidth_,area.y+8});

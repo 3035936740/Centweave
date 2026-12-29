@@ -438,7 +438,16 @@ void AppShell::fileDialogPanel() {
         if(g().iconButton("resources", Icon::SoundFont, top.next(24), false, L("Bundled resources")))navigate(base_ / "resources");
         if (!fileRequest_->shortcutDirectory.empty() &&
             g().iconButton("dialog-location-shortcut", Icon::FolderOpen, top.next(24), false,
-                           pathToUtf8(fileRequest_->shortcutDirectory))) navigate(fileRequest_->shortcutDirectory);
+                           pathToUtf8(fileRequest_->shortcutDirectory))) {
+            const auto &shortcut = fileRequest_->shortcutDirectory;
+            std::error_code error;
+            if (fileRequest_->kind == FileDialogKind::PresetOpen || fileRequest_->kind == FileDialogKind::PresetSave)
+                std::filesystem::create_directories(shortcut, error);
+            // Keep the current folder and filename usable if the configured
+            // preset drive is missing or read-only.
+            if (error) fileError_ = error.message();
+            else navigate(shortcut);
+        }
 #ifdef _WIN32
         const auto currentDrive = pathToUtf8(fileDirectory_.root_name());
         const auto driveLabel = currentDrive.size() == 2 && currentDrive.back() == ':' ? currentDrive : L("Drives");

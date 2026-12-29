@@ -18,6 +18,9 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#ifdef CW_DYNAMIC_PROGRAM_TEST
+#include <thread>
+#endif
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +50,13 @@ constexpr TUID controllerId=INLINE_UID(0x43575653,0x54335052,0x45534554,0x435452
 bool same(const void *a,const void *b){return std::memcmp(a,b,16)==0;}
 #if defined(CW_RUNTIME_LATENCY_TEST) && defined(_WIN32)
 std::atomic<bool> moduleActive{false};
+#ifdef _WIN64
+std::atomic<DWORD> moduleInitCalls{0},moduleExitCalls{0},moduleInitThread{0},moduleExitThread{0};
+// Installed before the two SDK owner tasks start and cleared after they join.
+using LoadProbe=void (*)(void *,bool);
+LoadProbe loadProbe=nullptr;
+void *loadProbeContext=nullptr;
+#endif
 #endif
 
 class Calibration final : public IComponent,public IAudioProcessor
@@ -191,6 +201,7 @@ class Calibration final : public IComponent,public IAudioProcessor
 #endif
 #ifdef CW_DYNAMIC_PROGRAM_TEST
     bool compactPrograms_=false;
+    bool splitPacket_=false;
     unsigned presentation_=0,parameterShapeChange_=0;bool titleReentry_=false,titleQueryFailure_=false;
     bool reversedParameterIndices_=false;
     bool remappedMidi_=false;
@@ -338,6 +349,9 @@ public:
     uint32 PLUGIN_API release() override{const auto left=--refs_;if(!left)delete this;return left;}
     tresult PLUGIN_API initialize(FUnknown *context) override{
         if(initialized_)return kResultFalse;
+#if defined(CW_RUNTIME_LATENCY_TEST) && defined(_WIN64)
+        if(loadProbe)loadProbe(loadProbeContext,false);
+#endif
 #ifdef CW_EDITOR_VST3_TEST
         IHostApplication *host=nullptr;
         if(!context || context->queryInterface(IHostApplication_iid,reinterpret_cast<void **>(&host))!=kResultOk ||
@@ -383,6 +397,10 @@ public:
 #endif
 #if defined(_WIN32) && defined(CW_MIDI_CC_TEST)
         expandedParameterCapacity_=std::getenv("CENTWEAVE_TEST_VST3_CC_CAPACITY")!=nullptr;
+#ifdef CW_DYNAMIC_PROGRAM_TEST
+        splitPacket_=std::getenv("CENTWEAVE_TEST_VST3_SPLIT_PACKET")!=nullptr;
+        if(splitPacket_)extended_=expandedParameterCapacity_=true;
+#endif
 #endif
 #if defined(CW_RUNTIME_LATENCY_TEST) && defined(_WIN32)
         // The desktop probe can sweep the established PDC of its muted
@@ -689,6 +707,14 @@ public:
     }
     // Deliberately exercise the SDK's optional default notification behavior.
     tresult PLUGIN_API setProcessing(TBool [[maybe_unused]] state) override{
+#ifdef CW_DYNAMIC_PROGRAM_TEST
+        // A transport panic can stop processing between two segments of one
+        // worker packet. Invalidate the mapping before its next mapped edit.
+        if(!state && splitPacket_ && cc_[5]==.875){
+            cc_[5]=.5;
+            return hostHandler_?hostHandler_->restartComponent(kIoChanged):kResultFalse;
+        }
+#endif
 #ifdef CW_RUNTIME_LATENCY_TEST
         if(state && resetDelayOnProcessingStart_){delay_={};cursor_=0;}
 #ifdef _WIN32
@@ -1220,6 +1246,16 @@ public:
         if(id==2005){malformedMidiBaseline_=value>=.5;return kResultOk;}
         if(id==2016){malformedRefreshPresentation_=value>=.5;return kResultOk;}
         if(id==2017){reversedParameterIndices_=value>=.5;return kResultOk;}
+        if(id==2018 || id==2019 || id==2020){
+            if(!hostHandler_)return kResultFalse;
+            if(id==2019)parameterShapeChange_=1;
+            else presentation_=value>=.5?1:2;
+            const int32 flags=kParamTitlesChanged|(id==2020?kMidiCCAssignmentChanged:0);
+            tresult reply=kResultFalse;
+            std::thread notifier([&]{reply=hostHandler_->restartComponent(flags);});
+            notifier.join();
+            return reply;
+        }
 #endif
 #ifdef CW_RUNTIME_LATENCY_TEST
         if(id==2030){pendingGuiValue_=value;return kResultOk;}
@@ -1381,6 +1417,9 @@ public:
         info->cardinality=PClassInfo::kManyInstances;std::strcpy(info->category,"Audio Module Class");std::strcpy(info->name,"Centweave VST3 Calibration");return kResultOk;
     }
     tresult PLUGIN_API createInstance(FIDString cid,FIDString iid,void **out) override{
+#if defined(CW_RUNTIME_LATENCY_TEST) && defined(_WIN64)
+        if(loadProbe)loadProbe(loadProbeContext,true);
+#endif
 #ifdef CW_PROGRAM_PRESET_TEST
         if(out && cid && iid && same(cid,controllerId)){
             *out=nullptr;auto *instance=new Calibration(true);const auto result=instance->queryInterface(iid,out);instance->release();return result;
@@ -1402,8 +1441,25 @@ public:
 Factory factory;
 }
 extern "C" __declspec(dllexport) Steinberg::IPluginFactory *PLUGIN_API GetPluginFactory(){factory.addRef();return &factory;}
+#if defined(CW_RUNTIME_LATENCY_TEST) && defined(_WIN64)
+extern "C" __declspec(dllexport) void SetTestVst3LoadProbe(LoadProbe probe,void *context){
+    loadProbeContext=context;
+    loadProbe=probe;
+}
+extern "C" __declspec(dllexport) void ReadTestVst3ModuleLifetime(DWORD *inits,DWORD *exits,
+                                                                 DWORD *initThread,DWORD *exitThread){
+    *inits=moduleInitCalls.load();
+    *exits=moduleExitCalls.load();
+    *initThread=moduleInitThread.load();
+    *exitThread=moduleExitThread.load();
+}
+#endif
 extern "C" __declspec(dllexport) bool InitDll(){
 #if defined(CW_RUNTIME_LATENCY_TEST) && defined(_WIN32)
+#ifdef _WIN64
+    moduleInitThread=GetCurrentThreadId();
+    ++moduleInitCalls;
+#endif
     wchar_t mode[8]{};
     const auto length=GetEnvironmentVariableW(L"CENTWEAVE_TEST_VST3_MODULE_LIFETIME",mode,8);
     // Diagnostic mode isolates premature exit from duplicate initialization.
@@ -1414,6 +1470,10 @@ extern "C" __declspec(dllexport) bool InitDll(){
 }
 extern "C" __declspec(dllexport) bool ExitDll(){
 #if defined(CW_RUNTIME_LATENCY_TEST) && defined(_WIN32)
+#ifdef _WIN64
+    moduleExitThread=GetCurrentThreadId();
+    ++moduleExitCalls;
+#endif
     moduleActive.store(false,std::memory_order_release);
 #endif
     return true;

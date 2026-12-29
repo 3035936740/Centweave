@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginHost.h"
+#include "plugins/DirectPluginThread.h"
+#include "platform/Process.h"
 #include "plugins/Vst3ParameterChanges.h"
 #include "plugins/RemoteInstrument.h"
 #include "plugins/PreparedProgramInstrument.h"
@@ -17,6 +19,8 @@
 #include <array>
 #include <barrier>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -1041,6 +1045,14 @@ static void verifyNamedOutputCover(const std::filesystem::path &plugin,const std
         shortLoop.loopRange=true;
         shortLoop.loopStart=Beat{};
         shortLoop.loopEnd=Beat(1,32); // 750 samples at 120 BPM and 48 kHz.
+        {
+            PluginProgramPositionJob start(std::make_shared<const RenderPlan>(compilePlayback(shortLoop,rate)),
+                0,shortLoop.channels.front(),plugin.parent_path(),rate,0,42,{},512,{},false,true);
+            check(start.finished() && !start.take(42),"Empty VST3 replay waited on a worker or skipped publication");
+            start.pump();
+            auto origin=start.take(42);
+            check(origin && origin->frame()==0,"Empty VST3 replay lost the loop origin");
+        }
         auto shortEngine=std::make_unique<AudioEngine>();
         shortEngine->setLoop(true);
         shortEngine->prepare(shortLoop,plugin.parent_path(),rate,false,{},512,true);
@@ -1079,7 +1091,10 @@ static void verifyNamedOutputCover(const std::filesystem::path &plugin,const std
                 mixed->process(audio.data()+offset,128);
                 mixed->mainThreadTick();
             }
-            check(!mixed->takePluginProcessingError(),"Mixed short loop stopped during capture");
+            if(mixed->takePluginProcessingError())
+                throw std::runtime_error(std::string("Mixed short loop stopped during ")+
+                    (protect?"protected":"low-latency")+" capture at "+std::to_string(mixed->capturePosition())+
+                    " frames: "+mixed->processingErrorReason());
             mixed->stopProcessing();
             return audio;
         };
@@ -2112,6 +2127,17 @@ static void verifyInsertReusesLiveBusPadding(const std::filesystem::path &path,
     for(const auto bus:{0u,1u,2u})
         document.mixer[bus].effects={{newId(),pathToUtf8(path),initialState,0,true,{}}};
     document.mixer[0].effects[0].inputRoutes={{1,int(monitorBus),false}};
+    constexpr unsigned step=8192;
+    document.automation.push_back({newId(),"","fader:3:db",true,true,
+        {{newId(),Beat{},-60},{newId(),Beat(step,24000),0}}});
+    struct MonitorStep final:MixerBusObserver {
+        std::uint64_t firstLoud=UINT64_MAX;
+        void capture(std::uint64_t first,unsigned count,std::span<const std::array<float,512>> buses) noexcept override {
+            // The monitor input spans [16,268]/4096. Its -60 dB and unity ranges never overlap.
+            for(unsigned i=0;i<count && firstLoud==UINT64_MAX;++i)
+                if(buses[monitorBus][2*i]>1e-3f)firstLoud=first+i;
+        }
+    } monitor;
 
     const auto isolated=!worker.empty();
     auto graph=std::make_unique<AudioEngine>();
@@ -2121,14 +2147,14 @@ static void verifyInsertReusesLiveBusPadding(const std::filesystem::path &path,
     const auto initialMasterInput=graph->effectInputLatencyFrames(0,0);
     const auto generation=graph->playbackGeneration();
     std::array<float,2*frames> pcm{},referencePcm{};
-    const auto render=[&](AudioEngine &engine,auto &output){
+    const auto render=[&](AudioEngine &engine,auto &output,bool tick=true){
         const auto position=engine.position();
         std::array<float,2*frames> input{};
         for(unsigned frame=0;frame<frames;++frame)
             for(unsigned side=0;side<2;++side)
                 input[2*frame+side]=float(16+((position+frame)*37+side*29)%253)/4096.f;
         engine.processInputAt(input.data(),2,output.data(),frames,0);
-        engine.mainThreadTick();
+        if(tick)engine.mainThreadTick();
         check(engine.position()==position+frames && !engine.takePluginProcessingError(),
               "Parallel Insert fixture interrupted playback");
     };
@@ -2155,6 +2181,17 @@ static void verifyInsertReusesLiveBusPadding(const std::filesystem::path &path,
         slot.state=captureRestartingPluginState(*effect,true);
         check(graph->queueEffectReplacement(bus,0,slot,nullptr,true,true),
               "Cannot queue the parallel Insert replacement");
+        if(bus==firstBus){
+            // The audio owner adopts the extra 64 frames before the GUI reclaims the old Insert.
+            const auto expected=step+graph->eqInputLatencyFrames(monitorBus)+64;
+            check(graph->position()<expected-64,"Parallel Insert fixture missed the fader step");
+            graph->attachMixerBusObserver(&monitor);
+            while(graph->position()<=expected)render(*graph,pcm,false);
+            graph->attachMixerBusObserver(nullptr);
+            check(graph->latencyFrames()==initialBudget+64 && graph->effectReplacementPending() &&
+                  monitor.firstLoud==expected,"Sibling fader did not follow live PDC before Insert reclamation");
+            graph->mainThreadTick();
+        }
         settle();
         check(graph->effect(bus,0)->latencyFrames()==oldLatency+64 && !graph->effectReplacementPending(),
               "Parallel Insert did not adopt its new native latency");
@@ -3830,7 +3867,140 @@ static void verifyStoppedPendingStateCapture(const std::filesystem::path &path){
 }
 #endif
 
+#ifdef _WIN64
+static void verifyDirectVst3ModuleLifetime(const std::filesystem::path &plugin){
+    // A plain loader reference keeps the counters readable after the last SDK lease.
+    SharedLibrary fixture(plugin);
+    const auto read=reinterpret_cast<void (*)(DWORD *,DWORD *,DWORD *,DWORD *)>(
+        fixture.symbol("ReadTestVst3ModuleLifetime"));
+    check(read!=nullptr,"Missing VST3 module lifetime probe");
+    const auto snapshot=[&]{
+        struct Lifetime {DWORD inits,exits,initThread,exitThread;} result{};
+        read(&result.inits,&result.exits,&result.initThread,&result.exitThread);
+        return result;
+    };
+    const auto before=snapshot();
+    using SetProbe=void (*)(void (*)(void *,bool),void *);
+    const auto setProbe=reinterpret_cast<SetProbe>(fixture.symbol("SetTestVst3LoadProbe"));
+    check(setProbe!=nullptr,"Missing VST3 factory concurrency probe");
+    struct LoadProbe {
+        std::mutex mutex;
+        std::condition_variable changed;
+        unsigned creates=0,initializes=0;
+        bool factoryOverlap=false,componentOverlap=false;
+        void enter(bool factory){
+            std::unique_lock lock(mutex);
+            auto &calls=factory?creates:initializes;
+            ++calls;
+            changed.notify_all();
+            if(calls!=1)return;
+            // Hold the first factory call open for a competing owner. Once
+            // it returns both components must be free to initialize together.
+            if(factory)factoryOverlap=changed.wait_for(lock,std::chrono::milliseconds(250),[&]{return creates>=2;});
+            else componentOverlap=changed.wait_for(lock,std::chrono::seconds(3),[&]{return initializes>=2;});
+        }
+    } probe;
+    struct ClearProbe {
+        SetProbe set;
+        ~ClearProbe(){set(nullptr,nullptr);}
+    } clear{setProbe};
+    setProbe([](void *context,bool factory){static_cast<LoadProbe *>(context)->enter(factory);},&probe);
+    DirectPluginThread firstOwner,secondOwner;
+    firstOwner.start();
+    secondOwner.start();
+    const auto open=[&]{return makeVst3(plugin,48000,0);};
+    auto opening=firstOwner.submit(open);
+    {
+        std::unique_lock lock(probe.mutex);
+        check(probe.changed.wait_for(lock,std::chrono::seconds(3),[&]{return probe.creates>0;}),
+              "First SDK owner did not reach VST3 createInstance");
+    }
+    auto second=secondOwner.invoke(open);
+    auto first=opening.get();
+    check(probe.creates==2 && probe.initializes==2,"Missing VST3 factory or component load callbacks");
+    check(!probe.factoryOverlap,"Two SDK owners entered the shared VST3 factory concurrently");
+    check(probe.componentOverlap,"VST3 factory lock serialized independent component initialization");
+    check(directPluginOwner(*first)==&firstOwner && directPluginOwner(*second)==&secondOwner,
+          "VST3 instances did not use distinct SDK owners");
+    const auto both=snapshot();
+    check(both.inits==before.inits+1 && both.exits==before.exits && both.initThread,
+          "Overlapping VST3 owners did not share one module initialization");
+    // Release the original instance first. Its SDK loop stays alive.
+    first.reset();
+    const auto remaining=snapshot();
+    check(remaining.inits==both.inits && remaining.exits==both.exits,
+          "VST3 module lifetime ended while a second owner still held a lease");
+    second.reset();
+    const auto after=snapshot();
+    check(after.inits==both.inits && after.exits==both.exits+1,
+          "Final VST3 lease did not produce exactly one ExitDll");
+    check(after.exitThread==both.initThread,"VST3 ExitDll ran on a different thread than InitDll");
+    std::cout<<"PASS direct VST3 module shared by two SDK owners, serialized factory, parallel initialization, InitDll and ExitDll on thread "
+             <<both.initThread<<'\n';
+}
+#endif
+
+static void verifyPausedInsertRestartPrefix(const std::filesystem::path &path,
+                                             const std::filesystem::path &worker){
+    Document project;
+    project.masterGain=1;
+    project.channels.front().kind="sampler";
+    project.channels.front().asset.clear();
+    project.patterns.front().notes.clear();
+    auto seed=makePlugin(path,48000,0,{});
+    seed->setParameter(1002,.75); // Fixed 64-frame delay, three outputs.
+    seed->setParameter(1006,.6875);
+    project.mixer[1].effects={{newId(),pathToUtf8(path),capturePluginState(*seed),0,true,{}}};
+    auto graph=std::make_unique<AudioEngine>();
+    graph->prepare(project,path.parent_path(),48000,false,worker,512);
+    graph->setInputMonitor(true,1,0);
+    auto *fx=graph->effect(1,0);
+    check(fx && graph->latencyFrames()==576,"Missing 512+64 frame Insert delay");
+    std::array<float,512> input{},pcm{};
+    const auto render=[&](unsigned frames){
+        graph->processInputAt(input.data(),2,pcm.data(),frames,0);
+        check(!graph->takePluginProcessingError(),"Isolated Insert restart processing failed");
+    };
+    // Wait for completed replies without switching the bridge to offline mode.
+    graph->beginPausedInputMonitoring();
+    fx->setPlaybackPreparation(true);
+    input.fill(.125f);
+    for(unsigned block=0;block<3;++block)render(256);
+    check(std::abs(pcm.back()-.28125f)<1e-6f,"Paused Insert did not retain the monitor input");
+    graph->stopProcessing();
+    fx->setPlaybackPreparation(false);
+    // Settling the stopped bridge clears its discard clock, but setProcessing
+    // leaves the fixture's last 64 samples in the native delay line.
+    graph->resumePausedPlayback(256);
+    fx->setPlaybackPreparation(true);
+    input.fill(.25f);
+    check(fx->setAutomationParameter(1005,.9375),"Cannot trigger first-block Insert restart");
+    render(256);
+    check(fx->processingSuspendedForRestart(),"The first resumed reply did not suspend the Insert");
+    render(256); // The suspended drain consumes the remaining bridge padding.
+    render(97);  // The triggering reply straddles the native delay boundary.
+    for(unsigned i=0;i<2*64;++i)
+        check(pcm[i]==0.f,"Suspended Insert replayed the paused monitor input");
+    // All three outputs include half the input. Their generated gains sum to 1.25.
+    for(unsigned i=2*64;i<2*97;++i)
+        check(std::abs(pcm[i]-(1.5f*.25f+1.25f*.075f))<1e-6f,
+              "Suspended Insert lost or shifted its first valid wet samples");
+    graph->stopProcessing();
+    fx->setPlaybackPreparation(false);
+    std::cout<<"PASS paused Insert restart drains only fresh wet audio\n";
+}
 int main(int argc,char **argv){try{
+    if(argc==4 && std::string_view(argv[3])=="paused-insert-restart-prefix"){
+        verifyPausedInsertRestartPrefix(std::filesystem::absolute(pathFromUtf8(argv[1])),
+                                        std::filesystem::absolute(pathFromUtf8(argv[2])));
+        return 0;
+    }
+#ifdef _WIN64
+    if(argc==4 && std::string_view(argv[3])=="direct-vst3-module-lifetime"){
+        verifyDirectVst3ModuleLifetime(std::filesystem::absolute(pathFromUtf8(argv[1])));
+        return 0;
+    }
+#endif
     if(argc==4 && std::string_view(argv[3])=="direct-vst3-repeat-silence"){
         verifyRepeatedNativeVst3Silence(std::filesystem::absolute(pathFromUtf8(argv[1])));
         return 0;
@@ -4214,6 +4384,9 @@ int main(int argc,char **argv){try{
         }
     }
     check(argc==3,"Runtime-latency VST3 fixture and worker executable required");
+#ifdef _WIN64
+    verifyDirectVst3ModuleLifetime(std::filesystem::absolute(pathFromUtf8(argv[1])));
+#endif
 #ifdef _WIN32
     verifyStoppedPendingStateCapture(std::filesystem::absolute(pathFromUtf8(argv[1])));
 #endif
@@ -4276,6 +4449,7 @@ int main(int argc,char **argv){try{
     const auto path=std::filesystem::absolute(pathFromUtf8(argv[1]));
     const auto worker=std::filesystem::absolute(pathFromUtf8(argv[2]));
     verifyExpiredVst3Receiver(path,state);
+    verifyPausedInsertRestartPrefix(path,worker);
     const auto verifyPendingValue=[&](const std::string &snapshot,double value){
         auto replacement=makePlugin(path,48000,0,snapshot);
         replacement->render(pcm.data(),256);

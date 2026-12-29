@@ -7,6 +7,52 @@ inline void playbackCompilerTests(const std::filesystem::path &plugin){
     auto base=[] {auto d=demoDocument();d.channels[0].kind="raster";for(auto &p:d.patterns)p.notes.clear();return d;};
     auto wait=[](PlaybackCompiler &compiler,std::uint64_t ticket){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(8);
         for(;;){if(auto result=compiler.take()){check(result->ticket==ticket,"Superseded playback result leaked");return result;}check(std::chrono::steady_clock::now()<until,"Playback compiler result timed out");std::this_thread::sleep_for(std::chrono::milliseconds(1));}};
+    test("Initial graph score respects cancellation, device rate and document changes",[&]{
+        auto d=base();
+        d.channels[0].mixer=1;
+        d.patterns[0].notes={{newId(),Beat(1,7),Beat(1),Pitch{PitchBinding::AbsoluteHz,438.75},.65}};
+        d.mixer[0].compressorEnabled=true;
+        d.automation.push_back({newId(),"","builtin-fx:0:compressor-threshold",true,false,
+            {{newId(),Beat{},-40},{newId(),Beat(1,5),-15}}});
+        const auto snapshot=std::make_shared<const Document>(d);
+        auto stage=[&](bool cancel){
+            InitialGraphScore input;
+            input.start(snapshot,48000,std::make_shared<std::atomic<bool>>(cancel));
+            const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            while(!input.ready()){
+                check(std::chrono::steady_clock::now()<until,"Initial score did not complete");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return input;
+        };
+        auto render=[&](const Document &score,double rate,InitialGraphScore *initial=nullptr,bool offline=false){
+            auto engine=std::make_unique<AudioEngine>();
+            engine->enableLiveArrangementMix();
+            engine->prepare(score,std::filesystem::path(CW_SOURCE_DIR),rate,offline,{},512,false,
+                            directVst3PlaybackProtectionFrames,false,{},{},{},nullptr,nullptr,initial);
+            std::vector<float> pcm(2*8192);
+            for(int i=0;i<8192;i+=256)engine->process(pcm.data()+2*i,256);
+            return pcm;
+        };
+        const auto reference=render(d,48000);
+        auto opened=stage(false);
+        check(std::ranges::any_of(reference,[](float x){return x!=0;}) && render(d,48000,&opened)==reference,
+              "Staged microtonal note or mixer automation changed PCM");
+        auto cancelled=stage(true);
+        bool rejected=false;
+        try{render(d,48000,&cancelled);}catch(const PlaybackCompileCancelled &){rejected=true;}
+        check(rejected,"Opening task was ignored or its cancellation was lost");
+        auto stale=stage(false);
+        auto later=d;
+        later.patterns[0].notes.front().start=Beat(1,4);
+        auto changed=render(later,48000);
+        check(changed!=reference && render(later,48000,&stale)==changed,"A newer score used a stale opening");
+        auto otherRate=render(d,44100);
+        check(otherRate!=reference && render(d,44100,&stale)==otherRate,"A new sample rate used the old event frames");
+        auto exportOnly=stage(true);
+        check(render(d,48000,&exportOnly,true)==render(d,48000,nullptr,true),
+              "Offline rendering consumed an unrelated live task");
+    });
     test("Playback updates compile on a worker and preserve the synchronous event plan",[&]{
         auto before=std::make_shared<const Document>(base());auto after=std::make_shared<Document>(*before);after->patterns[0].notes={{newId(),Beat(6),Beat(1),Pitch{PitchBinding::AbsoluteHz,431},.8}};
         after->patterns[0].notes[0].pitchCurve={{Beat(0),32},{Beat(1,2),57}};after->patterns[0].notes[0].pressureCurve={{Beat(0),.25},{Beat(1,2),.75}};
@@ -90,6 +136,55 @@ inline void playbackCompilerTests(const std::filesystem::path &plugin){
         check(engine->queueCompiledPlayback(late->update,late->generation)==PlaybackQueueResult::Queued,"Late plan was not scheduled for current-state reconciliation");engine->process(audio.data(),256);check(!engine->takePlanRejection() && engine->position()==768,"Late plan reset transport");
         auto invalid=std::make_shared<Document>(*next);invalid->patterns[0].notes[0].pitch.value=std::numeric_limits<double>::quiet_NaN();auto error=wait(compiler,compiler.submit(next,invalid,engine->playbackCompileContext()));check(!error->error.empty() && !error->update,"Invalid model did not return worker error");
         auto recovered=wait(compiler,compiler.submit(next,next,engine->playbackCompileContext()));check(recovered->error.empty() && recovered->update,"Compiler did not recover after an error");
+    });
+    test("Builtin mixer automation binds and releases without rebuilding the graph",[&]{
+        auto before=std::make_shared<Document>(base());
+        before->channels[0].mixer=1;
+        before->mixer[0].compressorEnabled=true;
+        before->mixer[0].ratio=6.;
+        before->mixer[2].limiterEnabled=true;
+        before->mixer[2].limiterLookaheadMs=1;
+        before->patterns[0].notes={{newId(),Beat{},Beat(2),Pitch{PitchBinding::AbsoluteHz,445.5},.9}};
+        auto after=std::make_shared<Document>(*before);
+        after->automation.push_back({newId(),"","builtin-fx:0:compressor-threshold",true,false,
+            {{newId(),Beat{},-50},{newId(),Beat(1,7),-30}}});
+        const auto canReuse=[](const Document &a,const Document &b){
+            return compatiblePlaybackUpdate(a,b,true) && AudioEngine::canRefreshStoppedPlayback(a,b);
+        };
+        check(canReuse(*before,*after) && canReuse(*after,*before),"Creating or deleting a threshold lane required a new graph");
+        auto cold=*after;
+        cold.automation.back().parameter="builtin-fx:1:lookahead";
+        for(auto &point:cold.automation.back().points)point.value=5;
+        check(!compatiblePlaybackUpdate(*before,cold,true) && !AudioEngine::canRefreshStoppedPlayback(*before,cold),
+              "An unprepared lookahead lane bypassed the latency budget");
+        auto engine=std::make_unique<AudioEngine>(),reference=std::make_unique<AudioEngine>();
+        engine->prepare(*before,std::filesystem::path(CW_SOURCE_DIR),48000);
+        reference->prepare(*after,std::filesystem::path(CW_SOURCE_DIR),48000);
+        const auto *source=engine->instrument(0);
+        const auto latency=engine->latencyFrames();
+        PlaybackCompiler compiler;
+        const auto publish=[&](const auto &a,const auto &b,std::size_t lanes){
+            auto compiled=wait(compiler,compiler.submit(a,b,engine->playbackCompileContext()));
+            check(compiled->error.empty() && compiled->update &&
+                  compiled->update->plan.builtinEffectAutomation.size()==lanes,"Lost the updated built-in control plan");
+            if(lanes)check(engine->eqInputLatencyFrames(0)==48 &&
+                           compiled->update->plan.builtinEffectAutomation[0].latencyOffset==engine->eqInputLatencyFrames(0),
+                           "Built-in control ignored the compensated bus clock");
+            check(engine->queueCompiledPlayback(compiled->update,compiled->generation)==PlaybackQueueResult::Queued,
+                  "Could not apply the built-in control plan");
+        };
+        publish(before,after,1);
+        std::array<float,512> x{},y{};double peak=0;
+        for(int i=0;i<48;++i){
+            engine->process(x.data(),256);reference->process(y.data(),256);
+            check(x==y,"Live threshold control and cold playback differ");
+            for(float v:x)peak=std::max(peak,std::abs(double(v)));
+        }
+        check(peak>1e-5,"Silent threshold test source");
+        publish(after,before,0);
+        for(int i=0;i<8;++i)engine->process(x.data(),256);
+        check(!engine->takePlanRejection() && engine->instrument(0)==source && engine->latencyFrames()==latency &&
+              engine->position()==56*256,"Releasing a control changed the graph, PDC or transport");
     });
     test("Background automation retains graph latency bindings and sample-identical audio",[&]{
         auto document=base();document.channels[0].kind="clap";document.channels[0].asset=pathToUtf8(plugin);document.mixer[1].effects.push_back({newId(),pathToUtf8(plugin),{},0,true});document.mixer[1].eqEnabled=true;

@@ -355,23 +355,29 @@ std::uint32_t PluginRenderPipeline::latencyForDevice(std::uint32_t requested,std
     if(frames>32768)throw std::invalid_argument("Bridge device timing exceeds supported budget");
     return static_cast<std::uint32_t>(frames);
 }
-bool PluginRenderPipeline::waitForDrain(std::uint32_t timeoutMs){
+static auto drainDeadline(std::uint32_t timeoutMs){
+    if(timeoutMs<10 || timeoutMs>60000)throw std::runtime_error("Invalid pipeline drain timeout");
+    return std::chrono::steady_clock::now()+std::chrono::milliseconds(timeoutMs);
+}
+PluginRenderPipeline::DrainStatus PluginRenderPipeline::advanceDrain(DrainMode mode,std::chrono::steady_clock::time_point deadline){
     auto &p=*impl_;
     if(std::this_thread::get_id()!=p.owner)throw std::runtime_error("Pipeline drain requires owner thread");
-    if(timeoutMs<10 || timeoutMs>60000)throw std::runtime_error("Invalid pipeline drain timeout");
     struct Capture {Impl &p;~Capture(){p.captureFailure();}} capture{p};
-    p.lastFrames=0;if(p.failure!=Failure::None)return false;
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeoutMs);
-    Impl::CompletionWait waiting(p);
-    p.flushPartial();if(p.failure!=Failure::None)return false;
+    p.lastFrames=0;if(p.failure!=Failure::None)return DrainStatus::Failed;
+    std::optional<Impl::CompletionWait> waiting;
+    if(mode!=DrainMode::PollSnapshot)waiting.emplace(p);
+    // The suspended producer cannot refill the partial packet between polls.
+    p.flushPartial();if(p.failure!=Failure::None)return DrainStatus::Failed;
     const auto end=p.written.load(std::memory_order_acquire);
     for(auto observed=p.settled.load(std::memory_order_acquire);observed!=end;
         observed=p.settled.load(std::memory_order_acquire)){
-        if(p.workerFailed.load(std::memory_order_acquire)){p.failure=Failure::WorkerFailure;return false;}
-        if(std::chrono::steady_clock::now()>=deadline){p.failure=Failure::DrainTimeout;return false;}
-        waiting.waitBriefly(observed);
+        if(p.workerFailed.load(std::memory_order_acquire)){p.failure=Failure::WorkerFailure;return DrainStatus::Failed;}
+        if(std::chrono::steady_clock::now()>=deadline){p.failure=Failure::DrainTimeout;return DrainStatus::Failed;}
+        if(!waiting)return DrainStatus::Pending;
+        waiting->waitBriefly(observed);
     }
-    return true;
+    if(mode!=DrainMode::Reset)p.pump();
+    return p.failure==Failure::None?DrainStatus::Ready:DrainStatus::Failed;
 }
 bool PluginRenderPipeline::waitForRestartSnapshot(std::uint32_t timeoutMs){
     auto &p=*impl_;
@@ -390,15 +396,14 @@ bool PluginRenderPipeline::waitForRestartSnapshot(std::uint32_t timeoutMs){
     return !p.workerFailed.load(std::memory_order_acquire);
 }
 bool PluginRenderPipeline::drainForSnapshot(std::uint32_t timeoutMs){
-    auto &p=*impl_;
-    if(!waitForDrain(timeoutMs))return false;
-    p.pump();
-    p.captureFailure();
-    return p.failure==Failure::None;
+    return advanceDrain(DrainMode::Snapshot,drainDeadline(timeoutMs))==DrainStatus::Ready;
+}
+PluginRenderPipeline::DrainStatus PluginRenderPipeline::pollSnapshotDrain(std::chrono::steady_clock::time_point deadline){
+    return advanceDrain(DrainMode::PollSnapshot,deadline);
 }
 bool PluginRenderPipeline::drainAndReset(std::uint32_t timeoutMs){
     auto &p=*impl_;
-    if(!waitForDrain(timeoutMs))return false;
+    if(advanceDrain(DrainMode::Reset,drainDeadline(timeoutMs))!=DrainStatus::Ready)return false;
     p.consumed.store(p.completed.load(std::memory_order_acquire),std::memory_order_release);
     try{p.client.stopRemoteProcessing();}catch(...){p.failure=Failure::WorkerFailure;p.captureFailure();throw;}
     p.clock=p.discardOutputBefore=0;p.restartAudioExhausted=false;p.restartReplySeen.store(false,std::memory_order_release);

@@ -1,6 +1,8 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginProgramInputEpoch.h"
 #include "plugins/PluginHost.h"
+#include "core/PluginFormat.h"
+#include "plugins/DirectPluginThread.h"
 #include <stdexcept>
 namespace cw {
 PluginProgramInputEpoch::Preload::Preload(Config config,std::unique_ptr<Preload> retired)
@@ -44,17 +46,79 @@ struct PluginProgramInputEpoch::Impl {
     std::size_t completed=0,total=0;unsigned refreshes=0;std::string reason;
     bool accepted=false,pumping=false; // Control owner.
     bool admitted=false;std::uint64_t frame=0; // Processing owner.
-    // Only the isolated child starts off-thread. The owning control thread
-    // adopts its reply and creates the receiver and its admission envelope.
+    // The bank's control owner is the only one that may submit a receiver.
+    // Neither type of asynchronous preparation holds a reference to the bank.
     using Standby=PluginWorkerAudioClient::Standby;
     std::vector<PluginPresetControl> pendingHistory;
     std::unique_ptr<Preload> standby;
-    void prepare(std::span<const PluginPresetControl> history,Standby *loaded=nullptr){
-        job=std::make_unique<PluginPresetPreparationJob>(config.plugin,config.rate,config.index,config.origin,
-            history,request.ticket.generation,config.worker,config.bridgeFrames,std::stop_token{},
-            PluginPresetPreparationJob::UnavailablePolicy::Fail,PluginPresetPreparationJob::ReceiverMode::PreserveControls,
-            config.offline,config.projectMidiSource,false,loaded);
+    using Job=PluginPresetPreparationJob;
+    static auto makeJob(const Config &c,std::uint64_t generation,std::span<const PluginPresetControl> history,
+                        std::stop_token stop,Standby *loaded=nullptr){
+        return std::make_unique<Job>(c.plugin,c.rate,c.index,c.origin,history,generation,c.worker,c.bridgeFrames,stop,
+            Job::UnavailablePolicy::Fail,Job::ReceiverMode::PreserveControls,c.offline,c.projectMidiSource,false,loaded);
     }
+    void prepare(std::span<const PluginPresetControl> history,Standby *loaded=nullptr){
+        job=makeJob(config,request.ticket.generation,history,{},loaded);
+    }
+#ifdef _WIN64
+    // First input on a private MIDI channel can open a second large DLL.
+    // Use the seed's SDK loop for legacy DLLs that share hidden windows.
+    // Other private instances can use a spare STA. DSP remains independent.
+    // The audio owner queues the dated note edges just as for a worker.
+    struct DirectLoad {
+        struct Result {std::unique_ptr<IInstrument> receiver;unsigned refreshes=0;};
+        DirectPluginThread &owner;
+        std::stop_source cancel;
+        std::future<Result> future;
+        DirectLoad(const Config &c,std::uint64_t generation,std::span<const PluginPresetControl> history)
+            :owner(c.legacyOwner ? *c.legacyOwner : c.directPool->forLoad(c.plugin)){
+            const auto stop=cancel.get_token();
+            // Some DLLs share mutable state across simultaneous effOpen /
+            // activation calls. Serialize construction, never live DSP,
+            // controller replay, or the message loops of ready receivers.
+            auto loaded=c.directPool->submitMidiTask(owner,pluginFileKind(c.plugin)=="vst2",
+                [config=c,controls=std::vector<PluginPresetControl>(history.begin(),history.end()),
+                 generation,stop](std::promise<void> *opened)->Result{
+                if(stop.stop_requested())return {};
+                auto job=makeJob(config,generation,controls,stop);
+                if(opened)opened->set_value();
+                std::size_t completed=0;
+                unsigned idle=0;
+                for(;;){
+                    DirectPluginThread::dispatchMessages();
+                    job->pump();
+                    const auto status=job->status();
+                    if(status.phase==Job::Phase::Ready){
+                        if(auto result=job->takeReceiver(generation))
+                            return {std::move(result->instrument),status.metadataRefreshes};
+                    }else if(status.phase==Job::Phase::Failed)throw std::runtime_error(status.error);
+                    else if(status.phase==Job::Phase::Cancelled)return {};
+                    // A controller can hold the processing thread for many
+                    // milliseconds. Keep the message pump responsive without
+                    // busy-polling one core per pending channel.
+                    if(completed!=status.completed){completed=status.completed;idle=0;}
+                    if(status.settlingMs || idle>=4)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    else{++idle;std::this_thread::yield();}
+                }
+            });
+            // One native message pass after restoration, before the first
+            // stopped tail query on the control owner.
+            future=owner.submit([loaded=std::move(loaded),stop]() mutable ->Result{
+                auto result=loaded.get();
+                if(stop.stop_requested())return {};
+                return result;
+            });
+        }
+        ~DirectLoad(){
+            if(!future.valid())return;
+            cancel.request_stop();
+            // No join on the UI when closing/replacing the session. FIFO also
+            // retires an already completed but unclaimed instance on its STA.
+            try{owner.submit([discard=std::move(future)]() mutable { (void)discard.get(); });}catch(...){}
+        }
+    };
+    std::unique_ptr<DirectLoad> direct;
+#endif
     Impl(PluginProgramVoices &b,Config c,Request r):bank(b),config(std::move(c)),request(r){}
     void control()const{if(std::this_thread::get_id()!=owner)throw std::logic_error("Program input epoch requires its control owner");}
     void publish()noexcept{queued.store(input->queued(),std::memory_order_relaxed);held.store(input->held(),std::memory_order_relaxed);delay.store(input->delayFrames(),std::memory_order_relaxed);}
@@ -80,6 +144,9 @@ struct PluginProgramInputEpoch::Impl {
         PluginProgramVoices::Receiver receiver{config.receiverKey,std::move(instrument)};
         receiver.followTailChanges=true;
         auto envelope=bank.prepareReceiver(std::move(receiver),true);
+#ifdef _WIN64
+        if(config.directPool)envelope->deferUnadoptedClose(*config.directPool);
+#endif
         submitted=queue.submit(envelope,request.address,request.program.value_or(0));
         if(!submitted)throw std::runtime_error("Program input admission queue is full");
         preparation.store(Preparation::Submitted,std::memory_order_release);
@@ -99,6 +166,11 @@ bool PluginProgramInputEpoch::start(std::span<const PluginPresetControl> history
         if(!s.config.worker.empty() && !s.config.offline && !s.request.program){
             s.pendingHistory.assign(history.begin(),history.end());
             s.standby=preload && preload->matches(s.config)?std::move(preload):std::make_unique<Preload>(s.config,std::move(preload));
+#ifdef _WIN64
+        }else if(s.config.directPool && s.config.worker.empty() && !s.config.offline &&
+                 s.config.projectMidiSource && !s.request.program){
+            s.direct=std::make_unique<Impl::DirectLoad>(s.config,s.request.ticket.generation,history);
+#endif
         }else s.prepare(history);
         s.total=history.size();s.preparation.store(Preparation::Loading,std::memory_order_release);return true;
     }catch(const std::exception &e){s.fail(e.what());return false;}
@@ -110,7 +182,8 @@ bool PluginProgramInputEpoch::startPrepared(std::unique_ptr<IInstrument> instrum
         if(s.config.projectMidiSource){
             // A prepared origin must get the same zone and channel binding
             // as a freshly restored PluginPresetPreparationJob receiver.
-            if(const auto mpe=pluginMpeOutputState(s.config.origin);mpe && !instrument->configureMpeOutput(*mpe))
+            const auto mpe=s.config.preparedMpe?s.config.preparedMpe:pluginMpeOutputState(s.config.origin);
+            if(mpe && !instrument->configureMpeOutput(*mpe))
                 throw std::runtime_error("Preset receiver rejected MPE output configuration");
             if(!instrument->configureProjectMidiSource(*s.config.projectMidiSource))
                 throw std::runtime_error("Plugin rejected project MIDI source binding");
@@ -124,6 +197,21 @@ void PluginProgramInputEpoch::pump(){
     auto &s=*impl_;s.control();if(s.pumping)return;s.pumping=true;struct Guard {bool &v;~Guard(){v=false;}} guard{s.pumping};
     try{
         const bool cancelled=s.cancelled.load(std::memory_order_acquire);
+#ifdef _WIN64
+        if(s.direct){
+            if(cancelled){
+                s.direct.reset();
+                s.preparation.store(Preparation::Cancelled,std::memory_order_release);
+                return;
+            }
+            if(s.direct->future.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+            auto loading=std::move(s.direct);
+            auto ready=loading->future.get();
+            if(!ready.receiver)throw std::runtime_error("Direct MIDI receiver preparation was interrupted");
+            s.completed=s.total;s.refreshes=ready.refreshes;
+            s.submitReceiver(std::move(ready.receiver));
+        }
+#endif
         if(s.standby){
             if(cancelled){
                 s.standby->cancel();

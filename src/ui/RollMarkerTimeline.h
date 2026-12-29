@@ -3,10 +3,18 @@
 #include "core/MarkerScales.h"
 #include "gui/Gui.h"
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <string_view>
 namespace cw {
+inline void syncMarkerRoot(Marker &marker) {
+    const double cents = marker.scaleGrid->scale.rootCents;
+    const int semitones = int(std::lround((cents + 900) / 100));
+    marker.scaleRoot = (semitones % 12 + 12) % 12;
+    marker.scaleRootOctave = 4 + (semitones-marker.scaleRoot)/12;
+    marker.scaleRootOffsetCents = cents - (semitones * 100 - 900);
+}
 // Keep the selected occurrence while editing. During SONG playback follow
 // another sounding instance of the pattern when the cursor reaches it.
 inline const Clip *rollArrangementClip(const Document &document, std::string_view pattern,

@@ -330,8 +330,11 @@ void AppShell::applyQueuedRecordingLoopRange(){
     if(!nextRecordingLoopRange_)return;
     const auto range=*nextRecordingLoopRange_;
     nextRecordingLoopRange_.reset();
+    // changed() also writes transport feedback. Keep a take failure or
+    // detached-clip warning visible while committing this separate edit.
+    const auto takeStatus=status_;
     commitPlaylistLoopRange(range);
-    status_="Queued loop range applied.";
+    status_=range.preserveTakeStatus?takeStatus:"Queued loop range applied.";
 }
 void AppShell::commitPlaylistLoopRange(PlaylistLoopRange range){
     const auto before=document_;
@@ -2637,8 +2640,23 @@ void AppShell::playlistEditor(Rect area, bool front) {
         dl.pushClip(visible);
         if(captionHeight >= 10)g().label(title.shrink(5, 0), label, t.textBright, t.smallFont);
         const auto drawCurve = [&](const auto &points, auto value, auto shape) {
-            const auto [low,high] = std::ranges::minmax_element(points,{},value);
-            const auto lowValue = std::invoke(value,*low), highValue = std::invoke(value,*high);
+            double lowValue = std::invoke(value, points.front()), highValue = lowValue;
+            const auto include = [&](double level) {
+                lowValue = std::min(lowValue, level);
+                highValue = std::max(highValue, level);
+            };
+            for (std::size_t i = 1; i < points.size(); ++i) {
+                include(std::invoke(value, points[i]));
+                if constexpr (std::is_same_v<std::remove_cvref_t<decltype(points[i])>, AutomationPoint>) {
+                    // Only these shapes can retain a peak outside both new knots.
+                    const auto &a = points[i - 1];
+                    if (a.shape != AutomationShape::Pulse && a.shape != AutomationShape::Wave) continue;
+                    if (const auto *section = a.sectionTo(points[i]))
+                        visitAutomationInterior(a.shape, section, [&](double, double level) {
+                            include(std::lerp(section->from, section->to, level));
+                        });
+                }
+            }
             const auto mid = (lowValue + highValue) * .5;
             const auto range = std::max(1e-8,highValue - lowValue);
             const auto curveY = [&](double v) {return title.bottom() + 1 + float(.5 - (v - mid) / range * .82) * std::max(1.f, box.h - captionHeight - 4);};
@@ -2653,7 +2671,9 @@ void AppShell::playlistEditor(Rect area, bool front) {
             while(previous.x<visible.right() && std::next(it)!=points.end()){
                 const auto mode=shape(*it);
                 const auto next=pos(*++it);
-                visitAutomationSegment(previous,next,mode,line);
+                if constexpr(std::is_same_v<std::remove_cvref_t<decltype(*it)>,AutomationPoint>)
+                    visitAutomationPointSegment(previous,next,*std::prev(it),*it,mode,curveY,line);
+                else visitAutomationSegment(previous,next,mode,line);
                 previous=next;
             }
             if(previous.x<visible.right())line(previous,{visible.right(),previous.y});

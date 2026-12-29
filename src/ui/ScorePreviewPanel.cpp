@@ -298,9 +298,8 @@ void AppShell::startScorePreviewExport(std::filesystem::path output) {
         if (ext != ".mp4") throw std::invalid_argument("Choose an MP4 filename.");
         pauseScorePreview();
         if (scorePreviewDuration() <= 0) return;
-        std::optional<Document> project;
+        completedExport_.clear();
         if (scorePreviewMidi_) stopForAudioExport();
-        else project = audioExportSnapshot();
         const auto source = scorePreviewScene_;
         auto settings = scorePreviewSettings_;
         settings.keys = scoreKeyboardStyle(g().theme());
@@ -321,8 +320,8 @@ void AppShell::startScorePreviewExport(std::filesystem::path output) {
         exportMidiReport_ = {};
         exportMessage_.clear();
         scorePreviewError_.clear();
-        exportFuture_ = std::async(std::launch::async, [this, source, project = std::move(project), excluded = scorePreviewExcluded_,
-                                                       settings, midiNames = scoreMidiChordAnnotations_, root = base_, output, options]() mutable {
+        auto render = [this, source, excluded = scorePreviewExcluded_, settings,
+                       midiNames = scoreMidiChordAnnotations_, root = base_, output, options](std::optional<Document> project) {
             try {
                 const auto scene = project ? makeScorePreview(std::move(*project), excluded, settings) : source;
                 if (scene->contentSeconds(settings.offset) <= 0) return std::string("Select a Pattern or open a MIDI file.");
@@ -332,7 +331,9 @@ void AppShell::startScorePreviewExport(std::filesystem::path output) {
             } catch (const std::exception &error) {
                 return std::string(error.what());
             }
-        });
+        };
+        if(scorePreviewMidi_)exportFuture_=std::async(std::launch::async,std::move(render),std::nullopt);
+        else startProjectAudioExport(std::move(render));
         scorePreviewExporting_ = exportRenderActive_ = true;
         if(guide_.open && guide_.lesson=="score-export")guide_.armed=true;
         exportMidiActive_ = false;
@@ -1266,7 +1267,8 @@ void AppShell::scorePreviewPanel() {
             form.checkbox(L("Rounded notes"), look.rounded);
             form.slider(L("MIDI width"), look.noteWidth, 8., 400., "%.0f%%");
             form.slider(L("MIDI depth"), look.depth, 0., 100., "%.0f");
-            if (form.combo(L("Color mode"), look.colors, {L("Instrument palette"), L("Pattern palette"), L("Project colors"), L("Single color")}))
+            if (form.combo(L("Color mode"), look.colors, {L("Instrument palette"), L("Pattern palette"),
+                           L("Project colors"), L("Single color"), L("Piano roll note colors")}))
                 scorePreviewLayers_.reset();
             if (form.textField(L("All track color"), look.accent, "#70DCCE", true)) {
                 look.colors = 3;

@@ -11,10 +11,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -372,6 +375,9 @@ struct Marker {
     std::optional<KeyboardLayout> keyboardLayout;
     PitchNotation keyboardNotation=PitchNotation::Automatic;
     int keyboardReferenceEdo=0;
+    // Virtual MIDI key of degree zero for a relative scale. It can be
+    // outside the keyboard when an arbitrary degree/period is anchored.
+    std::optional<int> midiUnisonKey;
     bool arrangementGlobal() const noexcept { return patternId.empty() && channelId.empty(); }
     bool operator==(const Marker &) const = default;
 };
@@ -535,12 +541,39 @@ TuningScale justScale();
 std::vector<double> scaleCents(const TuningScale &scale);
 double automationShapeFraction(AutomationShape shape, double fraction) noexcept;
 bool continuousAutomationShape(AutomationShape shape) noexcept;
+// A punch-in can leave only part of a nonlinear segment. Keep its original
+// scale and phase instead of restarting the easing curve at a guard point.
+struct AutomationSection {
+    double begin=0,end=1,from=0,to=0;
+    double valueAt(AutomationShape,double fraction) const noexcept;
+    bool operator==(const AutomationSection &) const = default;
+};
+// Subtracting a large beat origin can lose more than a few ulps of a
+// short segment's fraction. Compare quarter edges in beat units, including
+// the original phase range of a punched segment. Leave smooth curves alone.
+inline double automationBeatFraction(AutomationShape shape,double beat,double first,double last,
+                                     const AutomationSection *section) noexcept {
+    const double fraction=(beat-first)/(last-first);
+    if(shape!=AutomationShape::Stairs && shape!=AutomationShape::Pulse)return fraction;
+    const double begin=section?section->begin:0.,end=section?section->end:1.;
+    const double phase=section?std::lerp(begin,end,fraction):fraction;
+    const double edge=std::round(phase*4)*.25;
+    if(edge>begin && edge<end && std::abs(phase-edge)*(last-first)<=
+       4*std::numeric_limits<double>::epsilon()*last*(end-begin))
+        return section?(edge-begin)/(end-begin):edge;
+    return fraction;
+}
 struct AutomationPoint {
     std::string id;
     Beat at;
     double value = 0; // gainDb: [-60,12], pan: [-1,1].
     AutomationShape shape = AutomationShape::Inherit;
-    bool operator==(const AutomationPoint &) const = default;
+    std::shared_ptr<const AutomationSection> section;
+    const AutomationSection *sectionTo(const AutomationPoint &next) const noexcept;
+    bool operator==(const AutomationPoint &p) const {
+        return id==p.id && at==p.at && value==p.value && shape==p.shape &&
+            (section==p.section || (section && p.section && *section==*p.section));
+    }
 };
 struct AutomationLane {
     std::string id, channelId, parameter = "gainDb"; // Empty targets Master gain; plugin parameters can target stable Channel or PluginSlot ID.
@@ -761,14 +794,18 @@ class History {
     };
 
   private:
-    std::vector<Document> undo_, redo_;
+    std::deque<Document> undo_;
+    std::vector<Document> redo_;
     // The project as opened is independent of both Save and the rolling undo budget.
     std::shared_ptr<const Document> resetDocument_;
-    std::size_t firstRedoAfterReset_=0;
-    // The visible log is lightweight. Its limit does not change the undo snapshot budget.
+    // A reset or a smaller limit can leave the cursor before the retained window.
+    std::size_t firstRedoAfterGap_=0;
+    // A hidden log (limit 0) still supports keyboard undo and redo.
+    static constexpr std::size_t hiddenUndoDepth_=128;
     std::vector<Action> actions_;
     std::size_t actionLimit_=200, firstAction_=0, position_=0;
     bool lastUndo_=false;
+    void trimSnapshots();
     void commitEntry(Document &&before, const Document &after);
 
   public:
@@ -781,7 +818,7 @@ class History {
     bool redo(Document &, std::size_t steps=1);
     bool canUndo() const noexcept {return !undo_.empty();}
     bool canRedo() const noexcept {return !redo_.empty();}
-    std::span<const Document> undoSnapshots() const noexcept {return undo_;}
+    auto undoSnapshots() const noexcept {return std::ranges::subrange(undo_);}
     void setActionLimit(std::size_t limit);
     std::span<const Action> actions() const noexcept {return actions_;}
     bool actionApplied(std::size_t index) const noexcept {return firstAction_+index<position_;}

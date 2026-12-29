@@ -319,7 +319,7 @@ bool PreparedProgramPosition::applyAutomationAt(std::uint64_t controlFrame,bool 
         if(curve.curve.points.empty() ||
            !automationReads_[i].load(std::memory_order_relaxed) || manualReads_[i].held)continue;
         if(!program_->applyAutomationParameter(curve.parameter,
-               curve.curve.valueAt(double(controlFrame)-curve.latencyOffset,0),healthyOnly))
+               curve.controlValueAt(controlFrame),healthyOnly))
             return false;
     }
     automationApplied_=true;
@@ -572,13 +572,14 @@ void PreparedProgramPosition::expireManualValues()noexcept{
 }
 std::unique_ptr<PreparedProgramPosition> PreparedProgramPosition::manualMirror(std::size_t channel,IInstrument &origin,double rate){
     if(channel>=32 || !std::isfinite(rate) || rate<8000 || rate>384000)throw std::invalid_argument("Invalid manual mirror configuration");
-    auto snapshot=origin.parameterSnapshot();
+    auto snapshot=origin.playbackParameterValues();
     if(snapshot.size()>pluginParameterCapacity)throw std::invalid_argument("Manual mirror parameter limit exceeded");
     auto result=std::unique_ptr<PreparedProgramPosition>(new PreparedProgramPosition);
     static std::atomic<std::uint64_t> nextEpoch{1};
     result->mirrorEpoch_=nextEpoch.fetch_add(1,std::memory_order_relaxed);
     result->mirrorOnly_=true;result->channel_=channel;result->rate_=rate;
     result->plan_=std::make_shared<const RenderPlan>();
+    result->mirrorParameters_.reserve(snapshot.size());
     for(const auto &p:snapshot){
         if(p.id==UINT32_MAX || p.programSelector || !origin.supportsParameterAutomation(p.id))continue;
         result->mirrorParameters_.push_back({p.id,p.value,std::isfinite(p.value) && p.value>=0 && p.value<=1});
@@ -1199,6 +1200,15 @@ void PluginProgramPositionJob::startReplay(){
     };
     s.done.store(false,std::memory_order_relaxed);
     s.phase=Phase::Replaying;
+    // A direct VST3 wrap to frame zero has no DSP, no parked checkpoint
+    // and no stopProcessing call. Finish its bookkeeping on the control
+    // owner. A newly scheduled thread could miss the next short loop even
+    // though it would not render a single sample. pump() still publishes it.
+    if(s.keepVst3Processing && !s.parkFrame && !s.target.load(std::memory_order_relaxed) &&
+       !s.position->frame_){
+        replay();
+        return;
+    }
     try { s.processing=std::thread(std::move(replay)); }
     catch(...){
         // A retry can fail after the preceding worker was joined. Leave no
@@ -1297,7 +1307,8 @@ void PluginProgramPositionJob::pump(){
         tick();
         if(!s.done.load(std::memory_order_acquire))return;
     }
-    s.processing.join();tick();
+    if(s.processing.joinable())s.processing.join();
+    tick();
     if(s.stale){s.phase=Phase::Cancelled;s.error="Stale plugin program position request";}
     else if(!s.error.empty())s.phase=Phase::Failed;
     else if(s.failure){
@@ -1458,10 +1469,11 @@ std::unique_ptr<OrdinaryVst3RestartOpening> prepareOrdinaryVst3RestartOpeningAud
                             (*originMapping)[event.address.channel][event.controller].id))return false;
                     return dispatchMidiPlayback(*instrument,plan,event);
                 };
+                std::uint64_t loopOffset=0;
                 const auto applyAutomation=[&](std::uint64_t control){
                     return std::ranges::all_of(lanes,[&](const auto *lane){
                         return instrument->setAutomationParameter(lane->parameter,
-                            lane->curve.valueAt(double(control)-lane->latencyOffset,0));
+                            lane->controlValueAt(control,loopOffset?plan.loopStart:0));
                     });
                 };
                 const auto loopStart=plan.tempo.beatAt(double(plan.loopStart)/rate);
@@ -1473,7 +1485,6 @@ std::unique_ptr<OrdinaryVst3RestartOpening> prepareOrdinaryVst3RestartOpeningAud
                     [](const auto &event,std::uint64_t frame){return event.frame<frame;});
                 const auto loopNote=std::lower_bound(note,plan.events.end(),plan.loopStart,
                     [](const auto &event,std::uint64_t frame){return event.frame<frame;});
-                std::uint64_t loopOffset=0;
                 const auto restoreHeld=[&](const PlaybackEvent &held,std::uint64_t frame){
                     if(!restorePlaybackNote(*instrument,held,frame,rate,loopOffset))return false;
                     restoreExpressions(*instrument,held);
@@ -1539,7 +1550,8 @@ std::unique_ptr<OrdinaryVst3RestartOpening> prepareOrdinaryVst3RestartOpeningAud
                 std::array<float,512> pcm;
                 for(std::uint64_t transportFrame=startFrame;transportFrame<endFrame;){
                     if(stopped())return false;
-                    if(looping && transportFrame-loopOffset==plan.loopEnd){
+                    const bool wrap=looping && transportFrame-loopOffset==plan.loopEnd;
+                    if(wrap){
                         // Match the ordinary wrap without resetting the native DSP or its delay.
                         instrument->silence();
                         instrument->clearMidiControls(true);
@@ -1548,10 +1560,6 @@ std::unique_ptr<OrdinaryVst3RestartOpening> prepareOrdinaryVst3RestartOpeningAud
                             instrument->setMidiExpressionResets(state.address,state.pressureReset,state.brightnessReset);
                         }
                         loopOffset+=loopSpan;
-                        for(const auto &held:plan.loopHeld)
-                            if(held.channel==channel && !restoreHeld(held,plan.loopStart))return false;
-                        for(const auto &held:plan.loopHeld)
-                            if(held.channel==channel && held.midiReleased)instrument->noteOff(held.id);
                         midi=loopMidi;note=loopNote;
                     }
                     const auto frame=transportFrame-loopOffset;
@@ -1559,8 +1567,14 @@ std::unique_ptr<OrdinaryVst3RestartOpening> prepareOrdinaryVst3RestartOpeningAud
                     auto control=(frame/32)*32;
                     if(automation!=plan.pluginAutomationFrames.begin())control=std::max(control,*std::prev(automation));
                     // Match ordinary playback's Read → MIDI → notes → Read order.
-                    if(((midi!=plan.midiEvents.end() && midi->frame==frame) ||
+                    if(((wrap && !plan.loopHeld.empty()) || (midi!=plan.midiEvents.end() && midi->frame==frame) ||
                         (note!=plan.events.end() && note->frame==frame)) && !applyAutomation(control))return false;
+                    if(wrap){
+                        for(const auto &held:plan.loopHeld)
+                            if(held.channel==channel && !restoreHeld(held,plan.loopStart))return false;
+                        for(const auto &held:plan.loopHeld)
+                            if(held.channel==channel && held.midiReleased)instrument->noteOff(held.id);
+                    }
                     for(;midi!=plan.midiEvents.end() && midi->frame==frame;++midi)
                         if(!dispatchControl(*midi))return false;
                     for(;note!=plan.events.end() && note->frame==frame;++note){

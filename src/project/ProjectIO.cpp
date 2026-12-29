@@ -24,6 +24,7 @@
 #include <memory>
 #include <numeric>
 #include <miniz.h>
+#include "project/KeyboardMappingFile.h"
 #include <nlohmann/json.hpp>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -368,6 +369,41 @@ static json scaleJson(const TuningScale &scale) {
     }
     return result;
 }
+static KeyboardMapping readMapping(const json &v) {
+    for (auto field : {"size", "firstKey", "lastKey", "middleKey", "referenceKey", "formalOctave"})
+        if (!v.at(field).is_number_integer() || v.at(field).get<double>() < -1000000 ||
+            v.at(field).get<double>() > 1000000)
+            throw std::runtime_error("Invalid keyboard mapping integer");
+    KeyboardMapping m;
+    m.size = v.at("size");
+    m.firstKey = v.at("firstKey");
+    m.lastKey = v.at("lastKey");
+    m.middleKey = v.at("middleKey");
+    m.referenceKey = v.at("referenceKey");
+    m.referenceHz = v.at("referenceHz");
+    m.formalOctave = v.at("formalOctave");
+    if (!v.at("degrees").is_array() || v.at("degrees").size() > 4096)
+        throw std::runtime_error("Invalid keyboard mapping entries");
+    for (const auto &degree : v.at("degrees")) {
+        if (!degree.is_null() &&
+            (!degree.is_number_integer() || degree.get<double>() < -1000000 ||
+             degree.get<double>() > 1000000))
+            throw std::runtime_error("Invalid keyboard mapping integer");
+        m.degrees.push_back(degree.is_null() ? std::nullopt : std::optional<int>(degree.get<int>()));
+    }
+    return m;
+}
+KeyboardMapping parseMappingFile(const std::string &text) {
+    if(text.size()>1024*1024)throw std::runtime_error("Tuning file exceeds 1 MiB");
+    const auto start=text.find_first_not_of(" \t\r\n",text.starts_with("\xef\xbb\xbf")?3:0);
+    if(start==std::string::npos || text[start]!='{')return parseKeyboardMapping(text);
+    try{
+        const auto value=json::parse(text);
+        auto result=readMapping(value.contains("keyboardMapping")?value.at("keyboardMapping"):value);
+        validateKeyboardMapping(result);
+        return result;
+    }catch(const json::exception &){throw std::runtime_error("Invalid Scala keyboard mapping");}
+}
 static TuningScale readScale(const json &scale, bool allowKeyboardMapping) {
     TuningScale result{scale.at("mode"), scale.at("name"), scale.at("intervals").get<std::vector<std::string>>(),
                        scale.at("rootCents")};
@@ -395,29 +431,7 @@ static TuningScale readScale(const json &scale, bool allowKeyboardMapping) {
         result.originalRatioIntervals=original.get<std::vector<std::string>>();
     }
     if (allowKeyboardMapping && scale.contains("keyboardMapping")) {
-        const auto &v = scale.at("keyboardMapping");
-        for (auto field : {"size", "firstKey", "lastKey", "middleKey", "referenceKey", "formalOctave"})
-            if (!v.at(field).is_number_integer() || v.at(field).get<double>() < -1000000 ||
-                v.at(field).get<double>() > 1000000)
-                throw std::runtime_error("Invalid keyboard mapping integer");
-        KeyboardMapping m;
-        m.size = v.at("size");
-        m.firstKey = v.at("firstKey");
-        m.lastKey = v.at("lastKey");
-        m.middleKey = v.at("middleKey");
-        m.referenceKey = v.at("referenceKey");
-        m.referenceHz = v.at("referenceHz");
-        m.formalOctave = v.at("formalOctave");
-        if (!v.at("degrees").is_array() || v.at("degrees").size() > 4096)
-            throw std::runtime_error("Invalid keyboard mapping entries");
-        for (const auto &degree : v.at("degrees")) {
-            if (!degree.is_null() &&
-                (!degree.is_number_integer() || degree.get<double>() < -1000000 ||
-                 degree.get<double>() > 1000000))
-                throw std::runtime_error("Invalid keyboard mapping integer");
-            m.degrees.push_back(degree.is_null() ? std::nullopt : std::optional<int>(degree.get<int>()));
-        }
-        result.keyboardMapping = std::move(m);
+        result.keyboardMapping = readMapping(scale.at("keyboardMapping"));
     }
     return result;
 }
@@ -479,7 +493,8 @@ static constexpr int adaptiveBaseVersion=95;
 static constexpr int keyboardOriginProjectVersion=96;
 static constexpr int hostPitchProjectVersion=97;
 static constexpr int drumKitProjectVersion=98;
-static constexpr int newestProjectVersion=drumKitProjectVersion;
+static constexpr int automationSectionProjectVersion=99;
+static constexpr int newestProjectVersion=automationSectionProjectVersion;
 static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
                               const std::optional<ScaleBuildSource> &source) {
     if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
@@ -507,6 +522,9 @@ static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    for(const auto &lane:d.automation)
+        if(std::ranges::any_of(lane.points,[](const auto &point){return bool(point.section);}))
+            return automationSectionProjectVersion;
     if(std::ranges::any_of(d.channels,[](const Channel &c){return c.kind=="drumpad";}))
         return drumKitProjectVersion;
     if(std::ranges::any_of(d.channels,[](const Channel &c){return isPluginKind(c.kind) && hasHostPitch(c.pluginState);}))
@@ -722,6 +740,10 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
         for (auto &p : lane.points) {
             json entry{{"id", p.id}, {"at", beatJson(p.at)}, {"value", p.value}};
             if (p.shape != AutomationShape::Inherit) entry["shape"] = unsigned(p.shape);
+            if (p.section) {
+                const auto &s=*p.section;
+                entry["shapeSection"]={s.begin,s.end,s.from,s.to};
+            }
             points.push_back(std::move(entry));
         }
         j["automation"].push_back({{"id", lane.id},
@@ -990,6 +1012,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             saved["scaleRoot"] = m.scaleRoot;
             saved["scaleRootOffsetCents"] = m.scaleRootOffsetCents;
             if(m.scaleRootOctave!=4)saved["scaleRootOctave"]=m.scaleRootOctave;
+            if(m.midiUnisonKey)saved["midiUnisonKey"]=*m.midiUnisonKey;
             saved["scaleFold"] = m.scaleFold;
             if(m.scaleSnap)saved["scaleSnap"]=true;
             saved["scaleGrid"] = {{"scale", scaleJson(m.scaleGrid->scale)}, {"edo", m.scaleGrid->edo}};
@@ -1208,9 +1231,17 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             if(version<14 && pluginAutomationId(lane.parameter))throw std::runtime_error("Plugin automation requires project format 14");
             if (version < 13 && lane.channelId.empty())
                 throw std::runtime_error("Master automation requires project format 13");
-            for (auto &point : v.at("points"))
+            for (auto &point : v.at("points")) {
                 lane.points.push_back(
                     {point.at("id"), readBeat(point.at("at")), point.at("value"), readShape(point)});
+                if(point.contains("shapeSection")){
+                    const auto &s=point.at("shapeSection");
+                    if(version<automationSectionProjectVersion || !s.is_array() || s.size()!=4)
+                        throw std::runtime_error("Invalid automation section");
+                    lane.points.back().section=std::make_shared<const AutomationSection>(
+                        AutomationSection{s.at(0),s.at(1),s.at(2),s.at(3)});
+                }
+            }
             d.automation.push_back(std::move(lane));
         }
     d.timeSnap = j.at("timeSnap");
@@ -1655,6 +1686,12 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             if (x.contains("scaleRoot")) m.scaleRoot = metric("scaleRoot", 0, 11);
             m.scaleRootOffsetCents = x.value("scaleRootOffsetCents", 0.);
             m.scaleRootOctave = x.value("scaleRootOctave", 4);
+            if(x.contains("midiUnisonKey")){
+                const auto &key=x.at("midiUnisonKey");
+                if(!key.is_number_integer() || std::abs(key.get<double>())>1000000.)
+                    throw std::runtime_error("Invalid scale MIDI anchor");
+                m.midiUnisonKey=key.get<int>();
+            }
             m.scaleFold = x.value("scaleFold", false);
             if (x.contains("scaleGrid")) m.scaleGrid = readPitchGrid(x.at("scaleGrid"), true);
             if (x.contains("scaleAppearance") || x.contains("scaleBuildSource"))

@@ -105,7 +105,7 @@ static bool sameStoppedPitchInput(const Document &a,const Document &b){
            a.clips.size()==b.clips.size() && a.patterns.size()==b.patterns.size();
 }
 bool AppShell::prepareStoppedSong(bool playWhenReady){
-    if(headlessAudio_ || !device_ || device_->running() || !preparedDocument_ || playing_ ||
+    if(headlessAudio_ || !device_ || device_->running() || !preparedDocument_ || playing_ || takeRestorePending() ||
        paused_ || enginePreviewing_ || projectAudioLoad_ || addedAudioPending_ || closeApproved_ ||
        patternTransport_ || rollPreview_ || pendingPatternStart_ || auditioning_ || assetPreview_ ||
        recordingOwnsTimeline() || recordingOpen_ || inputSession_ || midiMonitoring() || latencyProbe_ ||

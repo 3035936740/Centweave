@@ -1,6 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 // Deterministic protocol fixture, not a user-facing instrument.
-#if defined(CW_WORKER_CRASH_TEST) || defined(CW_WORKER_HANG_TEST) || defined(CW_WORKER_GUI_TEST) || defined(CW_WORKER_MAIN_STALL_TEST)
+#if defined(CW_WORKER_CRASH_TEST) || defined(CW_WORKER_HANG_TEST) || defined(CW_WORKER_GUI_TEST) || defined(CW_WORKER_MAIN_STALL_TEST) || (defined(CW_WORKER_MULTIINPUT_TEST) && defined(_WIN64))
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -26,6 +26,23 @@ extern "C" CLAP_EXPORT unsigned cw_test_parameter_metadata(unsigned fault,unsign
     return query<=3?parameterMetadataCalls[query-1]:0;
 }
 #endif
+#if defined(CW_WORKER_MULTIINPUT_TEST) && defined(_WIN64)
+#include <string>
+// Only the isolated suspended-graph test arms this fixture. Bound both
+// waits so a blocking owner fails the test instead of deadlocking it.
+static bool stoppedCaptureGate(const wchar_t *phase){
+    wchar_t name[96]{};
+    const auto length=GetEnvironmentVariableW(L"CENTWEAVE_TEST_CLAP_CAPTURE_GATE",name,96);
+    if(!length)return true;
+    if(length>=96)return false;
+    const auto entered=OpenEventW(EVENT_MODIFY_STATE,FALSE,(std::wstring(name)+phase).c_str());
+    const auto release=OpenEventW(SYNCHRONIZE,FALSE,name);
+    const bool ok=entered && release && SetEvent(entered) && WaitForSingleObject(release,3000)==WAIT_OBJECT_0;
+    if(release)CloseHandle(release);
+    if(entered)CloseHandle(entered);
+    return ok;
+}
+#endif
 static const clap_host_t *testHost = nullptr;
 static std::atomic<unsigned> liveInstances{0},mainThreadDestructions{0},wrongThreadDestructions{0},wrongThreadStops{0};
 static std::atomic<bool> renderGateArmed{false},renderGateEntered{false},renderGateReleased{true};
@@ -36,10 +53,26 @@ extern "C" CLAP_EXPORT unsigned cw_test_render_gate(unsigned action){
     if(action==2){renderGateReleased.store(true);renderGateArmed.store(false);}
     return renderGateEntered.load()?1u:0u;
 }
+// Arm one state save (1) or load (6), observe entry (2), release it (3) or fail it (4).
+// A blocked host eventually receives an error instead of hanging the suite.
+static std::atomic<unsigned> stateGate{0};
+static bool waitForStateGate(unsigned armed){
+    if(!stateGate.compare_exchange_strong(armed,2))return true;
+    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    while(stateGate.load()==2){
+        if(std::chrono::steady_clock::now()>=until){stateGate.store(5);return false;}
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return stateGate.load()==3;
+}
+extern "C" CLAP_EXPORT unsigned cw_test_state_gate(unsigned action){
+    if(action)stateGate.store(action);
+    return stateGate.load();
+}
 extern "C" CLAP_EXPORT unsigned cw_test_lifecycle(unsigned index){
     return index==0?liveInstances.load():index==1?mainThreadDestructions.load():index==2?wrongThreadDestructions.load():wrongThreadStops.load();
 }
-static bool processThreadValid = false;
+static std::atomic<bool> processThreadValid{false};
 #if defined(CW_WORKER_MULTIINPUT_TEST)
 static unsigned renderPolicy = 536870912, renderMode = CLAP_RENDER_REALTIME;
 #elif defined(CW_WORKER_INPUT_STATE_TEST)
@@ -98,8 +131,8 @@ extern "C" CLAP_EXPORT bool cw_test_restart(bool latency) {
     return true;
 }
 static unsigned flushCount = 0;
-static std::array<double,4> observedTransport{};
-extern "C" CLAP_EXPORT double cw_test_transport(unsigned i){return i<4?observedTransport[i]:-1;}
+static std::array<std::atomic<double>,4> observedTransport{};
+extern "C" CLAP_EXPORT double cw_test_transport(unsigned i){return i<4?observedTransport[i].load(std::memory_order_relaxed):-1;}
 static std::array<double,16> observedMpeHz{};
 static std::array<double,16> observedBrightness{};
 extern "C" CLAP_EXPORT double cw_test_brightness(unsigned index){return index<16?observedBrightness[index]:-1;}
@@ -188,6 +221,9 @@ struct TestPlugin {
 #endif
 #ifdef CW_WORKER_GUI_TEST
     HWND guiWindow=nullptr,guiParent=nullptr;std::uint32_t guiWidth=640,guiHeight=320;bool guiResizeOkay=false,guiHideSeen=false;
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+    unsigned guiShows=0,guiHides=0;
+#endif
     static LRESULT CALLBACK guiProc(HWND window,UINT message,WPARAM w,LPARAM l){
         auto *instance=reinterpret_cast<TestPlugin *>(GetWindowLongPtrW(window,GWLP_USERDATA));
         if(message==WM_NCCREATE){instance=static_cast<TestPlugin *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams);SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(instance));}
@@ -210,6 +246,9 @@ struct TestPlugin {
     static void auditGuiThread(const clap_plugin_t *p){auto &s=self(p);auto *threads=static_cast<const clap_host_thread_check_t *>(s.host->get_extension(s.host,CLAP_EXT_THREAD_CHECK));if(!threads || !threads->is_main_thread(s.host))++editor_fixture::clapWrongThread;}
 #endif
     static clap_process_status process(const clap_plugin_t *p, const clap_process_t *data) {
+#if defined(CW_WORKER_MULTIINPUT_TEST) && defined(_WIN64)
+        if(data->frames_count==17 && !stoppedCaptureGate(L"-render"))return CLAP_PROCESS_ERROR;
+#endif
         if(renderGateArmed.exchange(false)){renderGateEntered.store(true);while(!renderGateReleased.load())std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         auto &s = self(p);
 #ifdef CW_WORKER_DYNAMIC_MPE_SOURCE_TEST
@@ -243,7 +282,13 @@ struct TestPlugin {
             if(!tail)return CLAP_PROCESS_ERROR;
             tail->changed(s.host);
         }
-        if(data->transport)observedTransport={data->transport->tempo,data->transport->tempo_inc,double(data->transport->song_pos_beats)/CLAP_BEATTIME_FACTOR,double(data->frames_count)};
+        if(data->transport){
+            const auto &t=*data->transport;
+            observedTransport[0].store(t.tempo,std::memory_order_relaxed);
+            observedTransport[1].store(t.tempo_inc,std::memory_order_relaxed);
+            observedTransport[2].store(double(t.song_pos_beats)/CLAP_BEATTIME_FACTOR,std::memory_order_relaxed);
+            observedTransport[3].store(data->frames_count,std::memory_order_relaxed);
+        }
         if (renderPolicy & 256) s.host->request_restart(s.host);
         if (renderPolicy & 64) return CLAP_PROCESS_ERROR;
         if ((renderPolicy & 4) && !s.restartSent && (!(renderPolicy & 16) || s.processCount >= 2)) {
@@ -293,8 +338,9 @@ struct TestPlugin {
             if(data->out_events->try_push(data->out_events,&gesture.header))return CLAP_PROCESS_ERROR;
         }
         auto *check = static_cast<const clap_host_thread_check_t *>(s.host->get_extension(s.host,CLAP_EXT_THREAD_CHECK));
-        processThreadValid = check && check->is_audio_thread(s.host);
-        if (!processThreadValid) return CLAP_PROCESS_ERROR;
+        const bool onAudioThread = check && check->is_audio_thread(s.host);
+        processThreadValid.store(onAudioThread, std::memory_order_relaxed);
+        if (!onAudioThread) return CLAP_PROCESS_ERROR;
         int pendingNote=-1;
         double pendingHz=0;
         for (std::uint32_t e = 0; e < data->in_events->size(data->in_events); ++e) {
@@ -741,11 +787,16 @@ struct TestPlugin {
             }};
         static const clap_plugin_state_t state{
             [](const clap_plugin_t *p, const clap_ostream_t *s) {
+#if defined(CW_WORKER_MULTIINPUT_TEST) && defined(_WIN64)
+                if(!stoppedCaptureGate(L"-save"))return false;
+#endif
+                if(!waitForStateGate(1))return false;
                 if ((renderPolicy & 32) && self(p).gain > .7) return false;
                 auto gain = self(p).gain;
                 return s->write(s, &gain, sizeof(gain)) == sizeof(gain);
             },
             [](const clap_plugin_t *p, const clap_istream_t *s) {
+                if(!waitForStateGate(6))return false;
                 double gain = 0;
                 if (s->read(s, &gain, sizeof(gain)) != sizeof(gain) || !std::isfinite(gain) || gain < 0 || gain > 1)
                     return false;
@@ -761,14 +812,29 @@ struct TestPlugin {
             }};
 #ifdef CW_WORKER_GUI_TEST
         static const clap_plugin_gui_t gui{
-            [](const clap_plugin_t *,const char *api,bool floating){return api && !std::strcmp(api,CLAP_WINDOW_API_WIN32) && !floating;},
+            [](const clap_plugin_t *,const char *api,bool floating){
+                if(!api || std::strcmp(api,CLAP_WINDOW_API_WIN32))return false;
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                return floating==bool(editor_fixture::clapMode&8192);
+#else
+                return !floating;
+#endif
+            },
             [](const clap_plugin_t *,const char **api,bool *floating){*api=CLAP_WINDOW_API_WIN32;*floating=false;return true;},
-            [](const clap_plugin_t *p,const char *,bool){
+            [](const clap_plugin_t *p,const char *,[[maybe_unused]] bool floating){
 #ifdef CW_EDITOR_LIFECYCLE_TEST
                 auditGuiThread(p);
                 if(editor_fixture::fault==5){auto &s=self(p);auto *g=static_cast<const clap_host_gui_t *>(s.host->get_extension(s.host,CLAP_EXT_GUI));g->request_resize(s.host,900,500);g->request_hide(s.host);g->closed(s.host,true);return false;}
                 self(p).guiWidth=640;self(p).guiHeight=320;
-                if(editor_fixture::fault==1)return false;++editor_fixture::created;
+                if(editor_fixture::fault==1)return false;
+                if(floating){
+                    // Refuse set_transient below. There is deliberately no
+                    // host parent or embedded HWND to intercept input.
+                    self(p).guiWindow=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"Floating CLAP fixture",
+                        WS_POPUP,0,0,120,48,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+                    if(!self(p).guiWindow)return false;
+                }
+                ++editor_fixture::created;
 #endif
                 return true;},
             [](const clap_plugin_t *p){auto &s=self(p);if(s.guiWindow)DestroyWindow(s.guiWindow);s.guiWindow=nullptr;s.guiParent=nullptr;
@@ -826,14 +892,20 @@ struct TestPlugin {
             [](const clap_plugin_t *,const char *){},
             [](const clap_plugin_t *p){auto &s=self(p);if(!s.guiWindow)return false;
 #ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);++s.guiShows;
                 // A visible child is a supported fallback even when show() returns false.
                 if(editor_fixture::fault==4){ShowWindow(s.guiWindow,SW_HIDE);return false;}
-                ShowWindow(s.guiWindow,SW_SHOW);return true;
+                ShowWindow(s.guiWindow,s.guiParent?SW_SHOW:SW_SHOWNOACTIVATE);return true;
 #else
                 ShowWindow(s.guiWindow,SW_SHOW);return SetTimer(s.guiWindow,1,50,nullptr)!=0;
 #endif
             },
-            [](const clap_plugin_t *p){auto &s=self(p);s.guiHideSeen=true;if(s.guiWindow){KillTimer(s.guiWindow,1);ShowWindow(s.guiWindow,SW_HIDE);}return true;}
+            [](const clap_plugin_t *p){auto &s=self(p);
+#ifdef CW_EDITOR_LIFECYCLE_TEST
+                auditGuiThread(p);++s.guiHides;
+                if(editor_fixture::fault==6)return false;
+#endif
+                s.guiHideSeen=true;if(s.guiWindow){KillTimer(s.guiWindow,1);ShowWindow(s.guiWindow,SW_HIDE);}return true;}
         };
         if(!std::strcmp(id,CLAP_EXT_GUI))return &gui;
 #endif
@@ -883,6 +955,9 @@ struct TestPlugin {
                     case 27:return editor_fixture::clapSetCalls;case 28:return editor_fixture::clapScaleCalls;case 29:return editor_fixture::clapAcceptedScale;case 30:return editor_fixture::clapDestroyAccept;case 32:return editor_fixture::clapWrongThread;
                     // Producer-only path: do not mutate the fixture GUI model.
                     case 34:return g->request_resize(s.host,value&65535,value>>16);
+                    case 35:return reinterpret_cast<std::uintptr_t>(s.guiWindow);
+                    case 36:return s.guiShows;
+                    case 37:return s.guiHides;
                     default:return 0;}
             };
 #endif

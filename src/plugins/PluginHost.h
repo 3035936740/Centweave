@@ -8,7 +8,6 @@
 #include <span>
 #include <string_view>
 namespace cw {
-inline constexpr std::size_t pluginParameterCapacity=8192;
 inline constexpr char globalPitchBendOnlyStatus[]="CLAP MIDI notes only: this build uses global pitch bend";
 inline constexpr char rasterToneLegacyPitchStatus[]="RasterTone VST3 0.1.22 uses MIDI key pitch. For independent tuning, update to 0.1.23 or use Centweave's built-in RasterTone.";
 inline std::optional<int> standardMidiKeyForPitch(double semitones) noexcept {
@@ -37,8 +36,12 @@ std::unique_ptr<IInstrument> makeVst2FromState(const std::filesystem::path &,dou
                                                 const std::string &state,bool unbentKeys=false);
 void silencePluginAfterTransportStop(IInstrument &);
 std::filesystem::path pluginWorkerExecutableFor(const std::filesystem::path &host,const std::filesystem::path &plugin);
+// Immutable after activation. Keep the native processing cadence of sources
+// whose modulation depends on process call boundaries.
+bool needsDirectVst3ControlGrid(const IInstrument &) noexcept;
 // Inspect only while playback is stopped, before handing the DSP to the device.
 bool needsDirectVst3Prefill(const IInstrument &) noexcept;
+bool canShareDirectVst2Transport(const IInstrument &) noexcept;
 bool canShareDirectVst3Transport(const IInstrument &) noexcept;
 // Query the native VST3 controller on its metadata thread. A declaration
 // alone does not establish that the processor applies pitch bend per channel.
@@ -60,7 +63,8 @@ void warmVst3ParameterFlushThread() noexcept;
 std::unique_ptr<IInstrument> makePlugin(const std::filesystem::path &,double sampleRate,int index,const std::string &state);
 // Automatic x86 bridging needs the same latency budget as explicit isolation.
 std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &,double sampleRate,int index,
-                                                const std::string &state,std::uint32_t bridgeFrames);
+                                                const std::string &state,std::uint32_t bridgeFrames,
+                                                const std::atomic<bool> *stop=nullptr);
 std::string capturePluginState(IInstrument &);
 // Capture native state and pending edits after a plugin has closed its audio gate.
 std::string capturePluginRestartState(IInstrument &,bool activateLatency=false);

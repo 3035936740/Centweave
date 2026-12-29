@@ -16,6 +16,7 @@
 #include "core/ScaleAppearance.h"
 #include "core/PatternEdit.h"
 #include "ui/AppShell.h"
+#include "ui/NoteColors.h"
 #include "ui/TimelineRuler.h"
 #include "ui/ExampleProjects.h"
 #include "ui/FirstBarGuide.h"
@@ -177,16 +178,9 @@ std::optional<FrameworkPitchLabel> appearanceLabel(const Marker &marker,const Ap
     if (label.name.empty() && !label.rgb) return {};
     return label;
 }
-constexpr std::array<Rgba, Note::colorCount> noteColors{
-    gui::rgba(241, 129, 126), gui::rgba(245, 165, 108), gui::rgba(241, 197, 101), gui::rgba(231, 221, 119),
-    gui::rgba(198, 218, 121), gui::rgba(143, 210, 121), gui::rgba(110, 210, 168), gui::rgba(110, 210, 201),
-    gui::rgba(110, 197, 230), gui::rgba(124, 165, 239), gui::rgba(147, 149, 237), gui::rgba(178, 146, 230),
-    gui::rgba(209, 143, 226), gui::rgba(233, 140, 199), gui::rgba(237, 168, 187), gui::rgba(189, 199, 214)
-};
-
 std::optional<std::uint32_t> linkSwatch(unsigned index) {
-    if(!index || index>noteColors.size())return std::nullopt;
-    return noteColors[index-1] & 0xffffffu;
+    if(!index || index>rollNoteSwatches.size())return std::nullopt;
+    return rollNoteSwatches[index-1] & 0xffffffu;
 }
 
 bool blackKey(int key) {
@@ -197,7 +191,7 @@ bool blackKey(int key) {
 } // namespace
 
 gui::Rgba AppShell::noteColor(unsigned index, const gui::Theme &theme) {
-    return index > 0 && index <= noteColors.size() ? noteColors[index - 1] : theme.note;
+    return rollNoteColor(index,theme.note);
 }
 
 void AppShell::openAudioClipRoll(const Pattern &pattern,const Channel &channel,const Clip *placement) {
@@ -379,14 +373,15 @@ void AppShell::playCurrentPattern() {
 }
 
 void AppShell::playRollRange(const RollTimeRange &range, bool repeat, const std::unordered_set<std::string> *selection,
-                            std::optional<double> startBeat) {
+                            std::optional<double> startBeat,bool continuing) {
     if(audioExportActive())return;
+    if(takeRestorePending()){status_="Plugin control queue full or parameter unavailable";return;}
     if(recordingOwnsTimeline() || latencyProbe_){
         status_=L("Finish the active take or calibration before roll playback.");
         return;
     }
     if(!device_ && !headlessAudio_)throw std::runtime_error("No audio device");
-    if(patternWarmupPending() && channelIndex_<document_.channels.size()){
+    if((patternWarmupPending() || waitingForPreviewDevice()) && channelIndex_<document_.channels.size()){
         stop(nullptr,StopReason::PlaybackTransition);
         pendingPatternStart_=PendingPatternStart{range,repeat,selection?std::optional(*selection):std::nullopt,
                                                  startBeat,document_.channels[channelIndex_].id};
@@ -432,11 +427,15 @@ void AppShell::playRollRange(const RollTimeRange &range, bool repeat, const std:
     const double requestedStart = Beat::fromDouble(startBeat.value_or(start.value())).value();
     const double playbackStart = requestedStart >= start.value() && requestedStart < end.value()
         ? requestedStart : start.value();
-    startRollPreview(std::move(preview),range,repeat,playbackStart);
+    startRollPreview(std::move(preview),range,repeat,playbackStart,selection,continuing);
 }
 
-void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bool repeat, double resumeBeat) {
+void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bool repeat, double resumeBeat,
+                                const std::unordered_set<std::string> *selection,bool continuing) {
     stop(nullptr,StopReason::PlaybackTransition);
+    // Warmups complete before the normal edit drain in tick(). Include edits
+    // that arrived on the final loading frame before adopting its receiver.
+    if(continuing)pluginAutomationTick();
     updatePatternPluginSnapshot(preview);
     if(!auditionDevice_ && !headlessAudio_)
         auditionDevice_=std::make_unique<MiniaudioBackend>(auditionEngine_,audioSettings_);
@@ -453,7 +452,7 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
         owners[i]=patternSourceOwner(preview,preview.channels[i],rate,bridge,worker);
         if(owners[i])planned|=std::uint32_t(1)<<i;
     }
-    syncPatternPluginStates(preview,planned);
+    syncPatternPluginStates(preview,planned,continuing);
     bool retained=false;
     std::uint32_t cachedStateMask=0;
     bool sameGraph=auditionGraphMatches(rate,bridge,worker);
@@ -494,7 +493,6 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
         cachedStateMask=0;
         const bool reuseParked=sameGraph && auditionGraph_->range && !midiMonitoring();
         const auto parked=reuseParked?auditionGraph_->score:nullptr;
-        auditionGraph_.reset();
         std::vector<InitialGraphPlugin> preloaded;
         if(parked){
             for(std::size_t bus=0;bus<preview.mixer.size();++bus){
@@ -544,13 +542,19 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
                         preloaded.push_back(std::move(entry));
                 }
             }
-            preparedRollPlugins_.reset();
+            setPreparedRollPlugins();
         }
         for(std::size_t i=0;i<preview.channels.size() && i<owners.size();++i){
             const auto &id=preview.channels[i].id;
             if(owners[i] && std::ranges::find(preloaded,id,&InitialGraphPlugin::id)==preloaded.end())
                 preloaded.push_back({id,std::make_unique<PatternSourceSlot>(*owners[i])});
         }
+#ifdef _WIN64
+        if(deferPatternLoad(preview,rate,bridge,worker,preloaded,range,repeat,resumeBeat,selection))return;
+#else
+        (void)selection;
+#endif
+        auditionGraph_.reset();
         auditionEngine_.prepare(preview,base_,rate,false,worker,bridge,false,directVst3PlaybackProtectionFrames,
                                 false,{},{},preloaded);
     }
@@ -571,7 +575,7 @@ void AppShell::startRollPreview(Document preview, const RollTimeRange &range, bo
     // Never play the cached state if the new plan cannot use its live owner.
     const bool restoreSnapshot=(cachedStateMask & ~shared)!=0;
     if(restoreSnapshot)updatePatternPluginSnapshot(preview);
-    if(((planned & ~shared) && syncPatternPluginStates(preview,shared)) || restoreSnapshot){
+    if(((planned & ~shared) && syncPatternPluginStates(preview,shared,true)) || restoreSnapshot){
         auditionGraph_.reset();
         auditionEngine_.prepare(preview,base_,rate,false,worker,bridge);
         shared=compatibleSources();
@@ -1201,7 +1205,7 @@ void AppShell::convertRollNoteTuning() {
             const auto snapshots = history_.undoSnapshots();
             // Use the last distinct temperament of the same marker. A change
             // in tonic or offset ends the search and uses nearest-pitch conversion.
-            for (auto state = snapshots.rbegin(); state != snapshots.rend(); ++state) {
+            for (auto state = std::ranges::rbegin(snapshots); state != std::ranges::rend(snapshots); ++state) {
                 const auto source = std::ranges::find(state->markers, target.id, &Marker::id);
                 if (source == state->markers.end() || source->scaleId != target.scaleId ||
                     source->scaleRoot != target.scaleRoot || source->scaleRootOctave != target.scaleRootOctave ||
@@ -2026,11 +2030,11 @@ void AppShell::rollEditor(Rect area) {
             rightKeyGlow = feedback.level * feedback.level * (3.f - 2.f * feedback.level);
         } else rollKeyLabelFeedback_.reset();
     }
-    auto auditionNote = [&](double hz, const Note *note = nullptr) {
+    auto auditionNote = [&](double hz, const Note *note = nullptr, double velocity = .8) {
         if(note && adaptiveCurve(*note))hz*=std::exp2(adaptiveOffset(*note,0.)/1200.);
-        const double velocity = note && isPluginKind(channel.kind) ? note->velocity : .8;
+        if(note && isPluginKind(channel.kind))velocity=note->velocity;
         if (velocity > 0. && keyboardId_ && keyboardHz_ == hz) return;
-        keyboardOn(hz, velocity);
+        keyboardOn(hz, velocity, !note);
         activeKey_ = keyboardId_ ? keyForHz(hz) : -1;
     };
     auto nextMeter=[&](double start,double end){
@@ -3224,11 +3228,12 @@ void AppShell::rollEditor(Rect area) {
     if(tuningKeys) {
         const auto *marker=keyboardMarkerAt(keyBeat);
         const auto &current=marker?marker->scaleGrid->scale:keyboardBase?keyboardBase->scale:scale;
-        const auto tuningName=current.mode=="edo"?equalDivisionName(current,keyRows->count()):current.name;
+        const auto tuningName=tuningDisplayName(current,keyRows->count());
         const auto tuningHeader=navigationRow.takeLeft(keyboard);
         dl.fill(tuningHeader,t.panelDark);
         g().label(tuningHeader.cutLeft(3).cutRight(3),tuningName,t.accent,t.smallFont);
-        if(!tuningName.empty() && g().hoverable(tuningHeader))g().tooltip(tuningName);
+        if(!tuningName.empty() && g().hoverable(tuningHeader))
+            g().tooltip(current.mode=="scala" && current.name!=tuningName?tuningName+" · "+current.name:tuningName);
         for(int i:soundingRows) {
             const auto &row=keyRows->row(i);
             const auto below=projectY(row.lower,keyAxis),above=projectY(row.upper,keyAxis);
@@ -3913,18 +3918,25 @@ void AppShell::rollEditor(Rect area) {
                             : "Shift-drag matches the first note. Right-drag makes a ramp. Shift keeps it level."));
     }
 
-    // Keyboard audition.
-    if(drumKeys && (keyButton.pressed || keyButton.held)) {
-        const int key=keyAt(mouse.y);
-        if(!drumName(key).empty())auditionNote(standardHz(key));
-        else if(keyboardId_)keyboardOff();
-    } else if(tuningKeys && (keyButton.pressed || keyButton.held)) {
-        const double hz=frequencyAt(mouse.y,keyAxis);
-        const auto &row=keyRows->at(hz);
-        if(hz>=row.lower && hz<=row.upper)auditionNote(row.frequency);
-        else if(keyboardId_)keyboardOff();
-    } else if(keyButton.pressed)auditionKey(keyAt(mouse.y));
-    else if(keyButton.held && activeKey_ >= 0 && keyAt(mouse.y) != activeKey_)auditionKey(keyAt(mouse.y));
+    // Use the full hit strip for every key so a vertical glide keeps its
+    // dynamics across different key widths. Only a new attack reads X.
+    if(keyButton.pressed || keyButton.held) {
+        const double x=std::clamp(double(mouse.x-keys.x)/std::max(1.f,keys.w-1.f),0.,1.);
+        const double velocity=(1.+126.*x)/127.;
+        if(drumKeys) {
+            const int key=keyAt(mouse.y);
+            if(!drumName(key).empty())auditionNote(standardHz(key),nullptr,velocity);
+            else if(keyboardId_)keyboardOff();
+        } else if(tuningKeys) {
+            const double hz=frequencyAt(mouse.y,keyAxis);
+            const auto &row=keyRows->at(hz);
+            if(hz>=row.lower && hz<=row.upper)auditionNote(row.frequency,nullptr,velocity);
+            else if(keyboardId_)keyboardOff();
+        } else {
+            const int key=keyAt(mouse.y);
+            if(keyButton.pressed || (activeKey_>=0 && key!=activeKey_))auditionKey(key,velocity);
+        }
+    }
     if(keyboardId_ && typingPianoKey_ == Key::None && !keyButton.held && !g().down(0) && !rollRightAudition_)keyboardOff();
 
     const bool rightPress=inside && g().pressed(1) && !dragging_ && !selecting_ && !erasing_ && !slicing;

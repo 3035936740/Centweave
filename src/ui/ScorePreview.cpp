@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/MidiTuning.h"
 #include "ui/ScorePreview.h"
+#include "ui/NoteColors.h"
 #include "ui/PitchSymbols.h"
 #include "analysis/ChordDictionary.h"
 
@@ -9,7 +10,6 @@
 #include "core/Paths.h"
 #include "core/MarkerScales.h"
 #include "gui/Font.h"
-#include "instruments/BuiltinFactory.h"
 #include "project/MidiImport.h"
 #include "ui/ThemePack.h"
 #include "ui/ScoreMp4.h"
@@ -1007,7 +1007,12 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     const float pitchCenter = track ? plot.cy() + viewPan.y * plot.h : plot.cx() + viewPan.x * plot.w;
     const auto drawNote = [&](std::size_t i, const ScorePreviewLayers::Style &style, float timeScale, float pitchScale) {
         const auto &note = scene.notes[i];
-        const auto color = grade(style.useNoteColor && note.rgb ? note.rgb | 0xff000000u : style.color);
+        // A manual piano roll mark wins over the group swatch. Unmarked
+        // notes retain their instrument color, including any user override.
+        const auto baseColor = look.colors == 4 && note.source
+            ? rollNoteColor(note.source->noteColor, style.color)
+            : (style.useNoteColor && note.rgb ? note.rgb | 0xff000000u : style.color);
+        const auto color = grade(baseColor);
         const double age = seconds - note.start;
         const double duration = note.end - note.start;
         const bool active = age >= 0 && age < duration;
@@ -1225,7 +1230,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
         const auto keyRect = [&](float a, float b, float fraction) {
             const float start = std::min(a, b), size = std::abs(a - b);
             if (track) return Rect{keyboard.x, start, keyboard.w * fraction, size};
-            return Rect{start, rising ? keyboard.bottom() - keyboard.h * fraction : keyboard.y, size, keyboard.h * fraction};
+            return Rect{start, rising ? keyboard.y : keyboard.bottom() - keyboard.h * fraction, size, keyboard.h * fraction};
         };
         auto &rows=layers.keyboardRows;
         const ScaleAppearance appearance;
@@ -1668,13 +1673,11 @@ void exportScorePreview(const ScorePreviewScene &scene, const ScorePreviewSettin
     if (!scene.soundtrack) {
         options.tailSeconds = scorePreviewAudioTail;
         options.sampleRate = scoreMp4SampleRate;
+        // Keep the intermediate mix unclipped regardless of the last WAV export.
+        options.wavEncoding = WavEncoding::Float32;
         options.audioChannels = 2;
         options.fromBeat = 0.;
         options.toBeat = scene.audioExportEndBeat(settings);
-        // Only hosted plugins need the UI thread for preparation and periodic servicing.
-        if (options.mainThreadTasks && std::ranges::all_of(scene.score->channels, isBuiltinInstrument) &&
-            std::ranges::all_of(scene.score->mixer, [](const MixerStrip &strip) { return strip.effects.empty(); }))
-            options.mainThreadTasks = nullptr;
         exportProject(*scene.score, base, audio, &cancel, options);
     }
     checkScoreExport(cancel);

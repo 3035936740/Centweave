@@ -16,6 +16,11 @@ struct Vst3PianoWheels {
         const double lower=std::floor(midi);
         return midi-lower>.5+1e-9?lower+1:lower;
     }
+    static std::optional<int> noteKey(double midi) noexcept {
+        const auto key=nearestKey(midi);
+        if(!(key>=0 && key<=127))return {};
+        return int(key);
+    }
     static std::optional<unsigned> wheel(double semitones,unsigned range) noexcept {
         if(!range || !std::isfinite(semitones) || std::abs(semitones)>range+1e-9)return {};
         return unsigned(std::clamp(std::lround(8192+8192*semitones/range),0l,16383l));

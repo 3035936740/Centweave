@@ -44,8 +44,8 @@ inline bool tuningPrimeLimitField(Form &form,TuningScale &scale,Language languag
 }
 
 inline std::string tuningScaleLabel(const TuningScale &scale, int edo, Language language) {
-    if(scale.mode == "edo")return equalDivisionName(scale,edo);
-    return bilingualLabel(scale.name, localized(scale.name.c_str(), language));
+    const auto name=tuningDisplayName(scale,edo);
+    return bilingualLabel(name, localized(name.c_str(), language));
 }
 
 inline gui::Rect tuningMenuRow(gui::Gui &g, float height, int depth) {

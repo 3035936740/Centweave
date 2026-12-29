@@ -4,8 +4,12 @@
 #include "app/AutoPluginPitch.h"
 #include "plugins/HostPitchDsp.h"
 #include "plugins/PluginHost.h"
+#include "plugins/DirectPluginThread.h"
 #include "plugins/RemoteInstrument.h"
+#include "plugins/MainThreadTasks.h"
 #include "plugins/PluginPitchAdjustment.h"
+#include "platform/Process.h"
+#include "../reuse/openmpt_vst2/VstDefinitions.h"
 #include "project/ProjectIO.h"
 #include "engine/AudioEngine.h"
 #include "engine/PlaybackCompiler.h"
@@ -17,7 +21,12 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <future>
 #include <iostream>
 #include <numbers>
 #include <stdexcept>
@@ -38,12 +47,12 @@ template<class F> void mustFail(F f){
 struct Audit {
     unsigned instances=0,on=0,off=0,bends=0,writes=0;
     double detune=0;
-    bool reject=false;
+    bool reject=false,touching=false;
 };
 // A deliberately pitch-deaf, monophonic instrument. No pitch reference
 // reaches its output except a 12-EDO key. Separate L/R for two *identical*
 // onsets, so a frequency check can distinguish the voices even at unison.
-struct Reference final : IInstrument {
+struct Reference : IInstrument {
     double rate,hz=0,phase=0;
     unsigned side=0;
     std::uint64_t held=0;
@@ -58,6 +67,7 @@ struct Reference final : IInstrument {
     }
     void setPitch(std::uint64_t,double) override {++log.bends;}
     void setParameter(std::uint32_t,double) override {++log.writes;}
+    bool parameterGestureActive(std::uint32_t id) const override {return id==5 && log.touching;}
     bool setAutomationParameter(std::uint32_t,double) override {++log.writes;return true;}
     void noteOff(std::uint64_t id) override {if(held==id){++log.off;held=0;}}
     MidiCCCapabilities midiCCCapabilities() const override {
@@ -138,8 +148,126 @@ void independent(HostPitchMode mode,double r,unsigned block) {
     s->noteOff(99);
     require(audit.on==2 && audit.off==2 && !audit.writes && !audit.bends,"Retrigger, lost note-off, or plugin mutation");
     require(s->setAutomationParameter(5,.23) && audit.writes==audit.instances,"Automation did not reach all parts");
+    audit.touching=true; // Begin only. No native value has been submitted.
+    constexpr auto latch=latchGuardBit|1u;
+    s->setEditorReadGuard(latch);
+    s->setParameterTouchGuard(latch);
+    require(s->automationReadHeld(5,1) && !s->automationReadHeld(5,latch) &&
+            s->setAutomationParameter(5,.5) && audit.writes==2*audit.instances,
+            "Host pitch suppressed Latch automation before the first edit");
+    s->setEditorReadGuard(0);
+    s->setParameterTouchGuard(0);
+    require(s->setAutomationParameter(5,.75) && audit.writes==3*audit.instances,
+            "Host pitch suppressed ordinary playback during a gesture");
     std::cout<<s->pitchSupport()<<" "<<r<<" Hz block "<<block<<" latency "<<s->latencyFrames()
              <<" max stable error "<<worst<<" cents\n";
+}
+void voiceEdits(HostPitchMode mode,bool automatable){
+    struct Patch final : Reference {
+        using Reference::Reference;
+        double value=0;
+        bool automate=false,edited=false;
+        std::optional<double> manual;
+        std::function<void()> afterRender;
+        std::vector<PluginParameter> parameters() override {return {{0,"Gain",value}};}
+        bool supportsParameterAutomation(std::uint32_t id) const override {return id==0 && automate;}
+        void setParameter(std::uint32_t id,double v) override {if(!id)value=v;}
+        bool setManualAutomationParameter(std::uint32_t id,double v) override {
+            if(!supportsParameterAutomation(id))return false;
+            manual=v;return true;
+        }
+        bool popPluginEdit(PluginEditEvent &e) override {
+            if(!edited)return false;
+            edited=false;e={PluginEditKind::Value,0,value};return true;
+        }
+        void loadState(const std::vector<std::uint8_t> &v) override {value=v.at(0)/10.;manual.reset();}
+        // Native processors can discard unconsumed performance events on reset.
+        void silence() override {Reference::silence();manual.reset();}
+        void render(float *out,int n) override {
+            if(manual){value=*manual;manual.reset();}
+            Reference::render(out,n);
+            if(afterRender)afterRender();
+        }
+    };
+    Audit audit;
+    std::vector<Patch *> parts;
+    auto s=makeHostPitchInstrument(48000,{mode,2},[&]{
+        auto p=std::make_unique<Patch>(48000,audit);
+        p->automate=automatable;parts.push_back(p.get());return p;
+    });
+    require(parts.size()==3,"Missing host pitch voice or spare");
+    auto nativeEdit=[&](double value=.8){
+        parts.front()->value=value;parts.front()->edited=true;
+        PluginEditEvent e;
+        require(s->popPluginEdit(e) && e.kind==PluginEditKind::Value && !e.parameter && e.value==value,
+                "Host pitch lost the primary editor event");
+    };
+    Audio a;
+    auto check=[&](double expected,const char *what){
+        s->mainThreadTick();render(*s,a,256);
+        for(auto *p:parts)require(p->value==expected,what);
+    };
+    nativeEdit();
+    check(.8,"Native editor missed an idle pitch copy");
+    nativeEdit();
+    require(s->setLiveParameter(0,.2),"Host pitch rejected a live edit");
+    check(.2,"Pending native edit overrode a later live edit");
+    s->stopProcessing();
+    nativeEdit();
+    s->loadState({4});
+    check(.4,"Pending native edit overrode the restored patch");
+    if(!automatable)return;
+    // Simulate the UI draining another editor event during the primary
+    // render, then between the two private copies. No timing or threads needed.
+    for(unsigned during:{0u,1u}){
+        nativeEdit(.8);
+        parts[during]->afterRender=[&]{nativeEdit(.6);};
+        render(*s,a,256);
+        parts[during]->afterRender={};
+        require(parts[0]->value==.6 && parts[1]->value==.8 && parts[2]->value==.8,
+                "A mid-block native edit changed the current pitch copy snapshot");
+        require(s->requiresIdleEventProcessing(),"Mid-block native edit lost the next idle flush");
+        check(.6,"Mid-block native edit missed the next pitch copy render");
+        for(bool editAgain:{false,true}){
+            nativeEdit(.8);
+            parts[during]->afterRender=[&]{
+                require(s->setLiveParameter(0,.3),"Mid-block manual override failed");
+                if(editAgain)nativeEdit(.7);
+            };
+            render(*s,a,256);
+            parts[during]->afterRender={};
+            require(parts[1]->value==.3 && parts[2]->value==.3,
+                    "Stale native snapshot overwrote a newer host edit");
+            check(editAgain?.7:.3,"Wrong pitch copy value after a manual override");
+        }
+    }
+    nativeEdit();
+    require(s->noteOn(1,440.,.5) && s->noteOn(2,442.,.5) &&
+            s->sendMidiCC({0,120,0}) && !s->logicalVoices() &&
+            s->noteOn(3,440.,.5) && s->noteOn(4,442.,.5),"Pitch voice reuse after All Sound Off");
+    check(.8,"All Sound Off lost the patch on a reused pitch voice");
+    if(mode!=HostPitchMode::Resample)return;
+    s->silence();
+    require(s->noteOn(5,440.,.5) && s->noteOn(6,429.6875,.5),"Resampled pitch voice pair");
+    // At 125/128 speed both 42 and 43 output frames need 42 source frames.
+    render(*s,a,42);
+    const auto phase=parts[1]->phase;
+    nativeEdit(.6);
+    render(*s,a,1);
+    require(parts[1]->held && phase>0 && parts[1]->phase==phase && parts[1]->value==.8,
+            "Expected an active pitch copy with no source frames on the edit");
+    require(s->sendMidiCC({0,120,0}) && !s->logicalVoices() &&
+            s->noteOn(7,440.,.5) && s->noteOn(8,429.6875,.5) && parts[1]->held,
+            "Resampled pitch copy was not reused after All Sound Off");
+    check(.6,"All Sound Off lost a native edit made on a zero-source-frame slice");
+    s->silence();
+    require(s->noteOn(9,440.,.5) && s->noteOn(10,429.6875,.5),"Resampled pitch pair for live edit");
+    render(*s,a,42);
+    nativeEdit(.7);
+    render(*s,a,1);
+    require(parts[1]->value==.6 && parts[2]->value==.7,"Expected a deferred pitch copy edit");
+    require(s->setLiveParameter(0,.3),"Live edit while a pitch copy had no source frames");
+    check(.3,"A deferred pitch copy snapshot overrode a later live edit");
 }
 void origins(HostPitchMode mode) {
     Audit audit;
@@ -500,6 +628,19 @@ void clockTest(HostPitchMode mode) {
         require(dsp.sourceFrames()==0 && dsp.begin(5,0)<0 && dsp.begin(257,1)<0,"DSP input guards");
     }
 }
+void cancelPoolCreation() {
+    Audit audit;
+    std::atomic<bool> cancel{false};
+    bool cancelled=false;
+    try{
+        makeHostPitchInstrument(48000,{HostPitchMode::Resample,8},[&]{
+            auto voice=std::make_unique<Reference>(48000,audit);
+            if(audit.instances==2)cancel.store(true);
+            return voice;
+        },{},&cancel);
+    }catch(const std::runtime_error &){cancelled=true;}
+    require(cancelled && audit.instances==2,"Host pitch cancellation did not stop at the second clone");
+}
 void persistence() {
     const auto state=pluginStateWithAudioConfiguration(encodePluginState({0,255,121}),7);
     HostPitchConfig a,b{HostPitchMode::KeepTime,4};a.centre=-8.;b.keyOffsets[33]=.12;
@@ -545,9 +686,338 @@ void offline(HostPitchMode mode) {
     require(!p->noteOn(9,440.,.4) && p->takeProcessingError(),"Native rejection hidden");
     mustFail([&]{prepareHostPitchOffline(*p,HostPitchConfig::maxOfflineVoices+1);});
 }
+void keyboardSweep(const std::filesystem::path &worker,const std::filesystem::path &path,int edo){
+    auto instrument=makeRemotePlugin(worker,path,48000,0);
+    instrument->setPlaybackPreparation(true,{},false);
+    std::array<float,512> block{};
+    double peak=0;
+    auto process=[&](){
+        block.fill(0);
+        instrument->render(block.data(),256);
+        if(instrument->takeProcessingError())throw std::runtime_error(instrument->processingErrorReason());
+        for(float x:block){
+            require(std::isfinite(x),"Nonfinite output during keyboard sweep");
+            peak=std::max(peak,std::abs(double(x)));
+        }
+    };
+    unsigned played=0,skipped=0;
+    if(pluginFileKind(path)=="vst3"){
+        const auto hz=[](double key){return 440.*std::exp2((key-69.)/12.);};
+        require(!instrument->noteOn(900,hz(127.51),.55) &&
+                !instrument->noteOnMidiChannel(900,hz(-.51),.55,0) && !instrument->logicalVoices(),
+                "Out-of-range keys reserved a VST3 voice");
+        require(instrument->noteOn(900,hz(127.5),.55),"Lost the valid upper half-step tie");
+        process();
+        instrument->noteOff(900);
+        process();
+    }
+    // Include pitches above MIDI key 127 but below Nyquist, then return to A4.
+    for(int step=6*edo;step>=0;--step){
+        const double hz=440.*std::exp2(double(step)/edo);
+        const auto id=1+played+skipped;
+        if(instrument->noteOn(id,hz,.4))++played;
+        else ++skipped;
+        process();
+        instrument->noteOff(id);
+    }
+    require(instrument->noteOn(1024,440.,.55),"A4 rejected after keyboard sweep");
+    peak=0;
+    for(int i=0;i<64;++i)process();
+    instrument->noteOff(1024);
+    for(int i=0;i<8;++i)process();
+    instrument->setPlaybackPreparation(false,{},false);
+    instrument->stopProcessing();
+    std::cout<<path.filename().string()<<" "<<edo<<" EDO played "<<played<<" skipped "<<skipped<<" A4 peak "<<peak<<std::endl;
+    require(peak>1e-6,"Silent after keyboard sweep");
+}
+
+void vst2MemberReuse(IInstrument &plugin){
+    // Distinct 64-bit note IDs with identical low words, all on the same key.
+    constexpr auto id=[](unsigned i){return (std::uint64_t(i)<<32)|7;};
+    const auto exercise=[&]{
+        for(unsigned pass=0;pass<4;++pass){
+            for(unsigned i=0;i<15;++i)
+                if(!plugin.noteOn(id(i),440.+i*.1,.75))return false;
+            if(plugin.noteOn(id(15),440.,.75) || plugin.logicalVoices()!=15 ||
+               !plugin.sendMidiCC({0,64,127}))return false;
+            plugin.noteOff(id(0));
+            // The note ID is free, but the damper still holds member 1.
+            if(plugin.isNoteHeld(id(0)) || plugin.noteOn(id(0),442.,.5) ||
+               !plugin.sendMidiCC({0,64,0}) || plugin.noteOn(id(1),442.,.5) ||
+               !plugin.noteOn(id(0),442.,.5))return false;
+            plugin.setPitch(id(0),439.);
+            if(!plugin.setMpeMasterPitch(25.) || !plugin.sendMidiCC({1,123,0}) ||
+               plugin.isNoteHeld(id(0)) || !plugin.noteOn(id(0),440.,.6))return false;
+            plugin.releaseAllNotes(id(7));
+            if(plugin.logicalVoices()!=7 || plugin.isNoteHeld(id(7)) || !plugin.isNoteHeld(id(8)))return false;
+            if(pass%2 && (!plugin.sendMidiCC({0,120,0}) || plugin.logicalVoices()))return false;
+            plugin.silence();
+        }
+        return !plugin.logicalVoices();
+    };
+#ifdef CW_HOST_PITCH_TRACE
+    cw::probe::Allocations trace;cw::probe::enter(&trace);
+#endif
+    const bool ok=exercise();
+#ifdef CW_HOST_PITCH_TRACE
+    cw::probe::leave();
+    require(!trace.allocations && !trace.deallocations,"Heap traffic in VST2 member note handling");
+#endif
+    require(ok,"VST2 member capacity, pedal reservation or note identity changed on reuse");
+}
+
+void vst2WheelAutomation(const std::filesystem::path &path,const std::filesystem::path &worker){
+#ifdef _WIN32
+    require(_putenv_s("CENTWEAVE_TEST_VST2_WHEELS","1")==0,"Cannot configure VST2 wheel fixture");
+    struct Reset {~Reset(){_putenv_s("CENTWEAVE_TEST_VST2_WHEELS","");}} reset;
+#else
+    require(setenv("CENTWEAVE_TEST_VST2_WHEELS","1",1)==0,"Cannot configure VST2 wheel fixture");
+    struct Reset {~Reset(){unsetenv("CENTWEAVE_TEST_VST2_WHEELS");}} reset;
+#endif
+    SharedLibrary module(path);
+    auto stats=reinterpret_cast<unsigned(*)(bool)>(module.symbol("cw_test_vst2_wheel_stats"));
+    auto edit=reinterpret_cast<intptr_t(*)(Vst::VstOpcodeToHost,Vst::int32,float)>(module.symbol("cw_test_vst2_edit"));
+    require(stats && edit,"Missing VST2 wheel fixture");
+    const auto writes=stats(true);
+    {
+        // Neither lane is compiled at load. A later Read toggle or placement
+        // must not require opening a parameter panel to protect the wheels.
+        Document d;
+        auto &channel=d.channels.front();
+        channel.kind=pluginFileKind(path);channel.asset=pathToUtf8(path);
+        d.automation={{newId(),channel.id,"plugin:2",false,false,{{newId(),Beat{},.125}}},
+                      {newId(),channel.id,"plugin:3",true,false,{{newId(),Beat{},.875}}}};
+        d.automation.back().outsideArrangement=true;
+        auto engine=std::make_unique<AudioEngine>();
+        engine->prepare(d,path.parent_path(),48000);
+        auto *plugin=engine->instrument(0);
+        require(plugin && plugin->isAutomationMirror(2) && plugin->isAutomationMirror(3) &&
+                plugin->setAutomationParameter(2,.125) && plugin->setAutomationParameter(3,.875) &&
+                stats(true)==writes,"Dormant VST2 lanes lost their read-only metadata at load");
+    }
+#ifdef _WIN64
+    {
+        DirectPluginThread owner;
+        owner.start();
+        auto plugin=owner.submit([&]{return makeVst2(path,48000,0);}).get();
+        const auto titles=stats(false);
+        // Simulate an SDK thread inside a modal window. A synchronous query
+        // in popPluginEdit times out this fixture instead of hanging the test.
+        std::promise<void> entered,release;
+        auto ready=entered.get_future();
+        auto stall=owner.submit([started=std::move(entered),resume=release.get_future()]()mutable{
+            started.set_value();
+            return resume.wait_for(std::chrono::seconds(2))==std::future_status::ready;
+        });
+        require(ready.wait_for(std::chrono::seconds(2))==std::future_status::ready,"VST2 SDK thread did not start");
+        edit(Vst::audioMasterAutomate,2,.125f);
+        edit(Vst::audioMasterBeginEdit,1,0);
+        edit(Vst::audioMasterAutomate,1,.75f);
+        edit(Vst::audioMasterEndEdit,1,0);
+        PluginEditEvent event;
+        const bool early=plugin->popPluginEdit(event);
+        release.set_value();
+        require(stall.get() && !early && stats(false)==titles,"VST2 feedback waited for a modal SDK window");
+        plugin->mainThreadTick();
+        require(!plugin->popPluginEdit(event) && plugin->isAutomationMirror(2),"VST2 wheel passed the deferred editor queue");
+        plugin->mainThreadTick();
+        for(auto kind:{PluginEditKind::Begin,PluginEditKind::Value,PluginEditKind::End})
+            require(plugin->popPluginEdit(event) && event.kind==kind && event.parameter==1 &&
+                    (kind!=PluginEditKind::Value || event.value==.75),"VST2 deferred gesture changed order or value");
+        require(!plugin->popPluginEdit(event) && stats(false)==titles+2,"VST2 deferred editor repeated a query or event");
+    }
+#endif
+    for(bool pitched:{false,true}){
+        const auto titles=stats(false);
+        auto plugin=pitched?makeHostPitchInstrument(48000,HostPitchConfig{HostPitchMode::Resample,2},
+            [&]{return makeVst2(path,48000,0);}):makeVst2(path,48000,0);
+        require(plugin->playbackParameterIds().size()==4 && plugin->playbackParameterValues().size()==4 &&
+                stats(false)==titles,"VST2 preparation enumerated wheel titles");
+        // No snapshot or editor. An old lane must resolve only its own ID.
+        plugin->prepareAutomationParameter(2);
+        plugin->prepareAutomationParameter(2);
+        require(plugin->supportsParameterAutomation(2) && plugin->isAutomationMirror(2) &&
+                plugin->setAutomationParameter(2,.875) && plugin->setManualAutomationParameter(2,.125) &&
+                !plugin->applyProjectParameter(2,.25) && !plugin->setLiveParameter(2,.25) &&
+                stats(true)==writes && stats(false)==titles+1,"A cold VST2 curve wrote a member wheel or queried extra titles");
+        const auto params=plugin->parameterSnapshot();
+        require(!params.at(0).readOnly && !params.at(1).readOnly && params.at(2).readOnly && params.at(3).readOnly,
+                "VST2 member or master wheel classification");
+        plugin->setParameter(3,.125);
+        require(plugin->setAutomationParameter(3,.75) && plugin->setAutomationParameter(1,.75) &&
+                plugin->playbackParameterValues().at(1).value==.75 && stats(true)==writes,
+                "VST2 member wheel reached a voice or the master wheel was disabled");
+        if(!pitched){
+            vst2MemberReuse(*plugin);
+            const auto guard=latchGuardBit|17u;
+            plugin->setEditorReadGuard(guard);
+            edit(Vst::audioMasterBeginEdit,2,0);
+            edit(Vst::audioMasterAutomate,2,.75f);
+            edit(Vst::audioMasterEndEdit,2,0);
+            PluginEditEvent event;
+            require(!plugin->popPluginEdit(event) && !plugin->parameterLatched(2,guard) &&
+                    !plugin->takeStateDirty(),"VST2 member wheel leaked into an automation take");
+        }
+    }
+    if(!worker.empty()){
+        auto plugin=makeRemotePlugin(worker,path,48000,0);
+        plugin->setOfflineRender(true);
+        require(plugin->parameterSnapshot().at(2).readOnly && plugin->setAutomationParameter(2,.875) &&
+                plugin->setAutomationParameter(1,.75),"Remote VST2 lost wheel metadata or rejected a legacy lane");
+        std::array<float,128> block{};
+        plugin->render(block.data(),64);
+        plugin->stopProcessing();
+        const auto params=plugin->parameters();
+        require(!plugin->takeProcessingError() && params.at(2).value==.5 && params.at(1).value==.75,
+                "Remote VST2 member or master wheel mismatch");
+    }
+}
+
+void vst2Automation(const std::filesystem::path &path,const std::filesystem::path &worker={}){
+    vst2WheelAutomation(path,worker);
+    SharedLibrary module(path);
+    auto edit=reinterpret_cast<intptr_t(*)(Vst::VstOpcodeToHost,Vst::int32,float)>(module.symbol("cw_test_vst2_edit"));
+    auto concurrentEdit=reinterpret_cast<bool(*)(float)>(module.symbol("cw_test_vst2_edit_in_setter"));
+    require(edit && concurrentEdit,"Missing VST2 automation fixture");
+#ifdef _WIN64
+    {
+        auto reentry=reinterpret_cast<intptr_t(*)(bool)>(module.symbol("cw_test_vst2_reentry"));
+        DirectPluginPool pool;
+        pool.forLoad(path).invoke([&]{
+            auto first=makeVst2(path,96000,0);
+            require(reentry && reentry(true),"Cannot arm same-DLL VST2 callbacks");
+            auto second=makeVst2(path,44100,0);
+            require(reentry(false)==44100,"VST2 entry read a stale host pointer or lost its sample rate");
+            PluginEditEvent event;
+            const auto edited=[&](double value){
+                return first->popPluginEdit(event) && event.kind==PluginEditKind::Value &&
+                       !event.parameter && event.value==value;
+            };
+            require(edited(.25),"VST2 entry captured a sibling editor callback");
+            require(edited(.75),"VST2 effOpen retained entry context or lost a sibling edit");
+            require(!first->popPluginEdit(event) && first->takeStateDirty() &&
+                    !second->popPluginEdit(event) && !second->takeStateDirty(),"VST2 edit leaked across instances");
+            first.reset(); // Retire the older receiver first.
+        });
+    }
+#endif
+    alignas(std::atomic_ref<std::uint32_t>::required_alignment) std::uint32_t sharedGuard=latchGuardBit|3u;
+    auto p=makeVst2(path,48000,0);
+    auto stats=reinterpret_cast<unsigned(*)(bool)>(module.symbol("cw_test_vst2_wheel_stats"));
+    require(stats,"Missing VST2 title counter");
+    const auto titles=stats(false);
+    p->prepareAutomationParameter(0);
+    require(stats(false)==titles,"Ordinary VST2 lane added a title request");
+    {
+        const auto first=p->displayParameters(false,{});
+        const auto fetched=stats(false);
+        require(first.size()==1 && first.front().name=="Gain" && fetched==titles+1,"Missing VST2 parameter label");
+        p->setParameter(0,.25);
+        const auto live=p->displayParameters(true,{});
+        p->setParameter(0,first.front().value);
+        require(stats(false)==fetched && live.size()==1 && live[0].value==.25 &&
+                live[0].name==first.front().name,"VST2 display cached a control value or re-read a stable title");
+        edit(Vst::audioMasterUpdateDisplay,0,0);
+        require(p->displayParameters(true,{}).size()==1 && stats(false)==fetched+1,
+                "VST2 display ignored the plugin's request to refresh its titles");
+    }
+    constexpr auto first=latchGuardBit|1u,second=latchGuardBit|2u;
+    const auto stamp=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    p->publishUiEventClock(1000,48000,48000,stamp);
+    require(p->uiEventFrameAt(stamp+1000000)==1048,"VST2 editor clock mapping");
+    p->setEditorReadGuard(first);
+    p->setParameterTouchGuard(1); // A previous audio block must not disarm the editor.
+    require(edit(Vst::audioMasterBeginEdit,0,0)==1 && p->parameterGestureActive(0) &&
+            !p->parameterLatched(0,first),"VST2 Begin latched without a value");
+    edit(Vst::audioMasterAutomate,0,.75f);
+    edit(Vst::audioMasterEndEdit,0,0);
+    require(!p->parameterGestureActive(0) && p->parameterLatched(0,first) &&
+            !p->parameterLatched(0,second) && !p->parameterLatched(0,1) &&
+            !p->parameterLatched(0,0),"VST2 short gesture lost its take before UI polling");
+    PluginEditEvent event;
+    for(auto kind:{PluginEditKind::Begin,PluginEditKind::Value,PluginEditKind::End}){
+        require(p->popPluginEdit(event) && event.kind==kind && !event.parameter &&
+                event.timestampNs>=stamp && event.projectFrame>=1000 &&
+                event.projectFrame==p->uiEventFrameAt(event.timestampNs),"VST2 untimed or missing edit");
+        if(kind==PluginEditKind::Value)require(event.value==.75,"VST2 edit value");
+    }
+    require(p->takeStateDirty(),"VST2 editor change was not saved");
+    p->setEditorReadGuard(second);
+    p->setParameterTouchGuard(second);
+    edit(Vst::audioMasterBeginEdit,1,0);
+    edit(Vst::audioMasterAutomate,1,.5f);
+    edit(Vst::audioMasterAutomate,0,-1.f);
+    require(!p->parameterGestureActive(1) && !p->parameterLatched(1,second) &&
+            !p->parameterLatched(0,second) && !p->popPluginEdit(event),"VST2 invalid parameter edit");
+    std::array<float,128> block{};
+    require(p->setAutomationParameter(0,.25),"VST2 host automation rejected");
+    p->render(block.data(),64);
+    require(p->sendMidiCC({0,7,64}),"VST2 MIDI control rejected");
+    p->render(block.data(),64);
+    require(!p->popPluginEdit(event) && !p->parameterLatched(0,second) &&
+            !p->parameterGestureActive(0) && !p->takePluginEditOverflow(),"VST2 host input echoed as an editor move");
+    edit(Vst::audioMasterAutomate,0,.5f);
+    require(p->parameterLatched(0,second) && !p->parameterGestureActive(0) &&
+            p->popPluginEdit(event) && event.kind==PluginEditKind::Value && event.value==.5,
+            "VST2 ungrouped edit did not latch");
+    // Simulate a curve whose engine-side read check preceded the editor callback.
+    require(p->setAutomationParameter(0,.25) && p->parameters().at(0).value==.5,
+            "An in-flight VST2 curve overwrote the latched value");
+    require(p->setManualAutomationParameter(0,.75) && p->parameters().at(0).value==.75,
+            "VST2 Latch swallowed a manual edit");
+    p->setEditorReadGuard(0);
+    require(p->setAutomationParameter(0,.25) && p->parameters().at(0).value==.25,
+            "VST2 failed to resume the curve after Latch");
+    p->render(block.data(),64);
+    require(!p->popPluginEdit(event),"VST2 manual or resumed automation echoed as an editor move");
+    // The shared editor is already armed when an older packet enters the
+    // setter. Its synchronous echoes must not replace the concurrent edit.
+    p->bindEditorReadGuard(&sharedGuard);
+    p->setParameterTouchGuard(0);
+    require(concurrentEdit(.625f),"Cannot arm the concurrent VST2 editor");
+    const bool accepted=p->setAutomationParameter(0,.125);
+    require(concurrentEdit(-1),"VST2 editor callback blocked inside the setter");
+    p->render(block.data(),64);
+    require(accepted && p->parameterLatched(0,latchGuardBit|3u) && p->parameters().at(0).value==.625 &&
+            p->popPluginEdit(event) && event.kind==PluginEditKind::Value && event.value==.625 &&
+            !p->popPluginEdit(event),"VST2 lost or echoed an edit during the setter");
+    require(p->setManualAutomationParameter(0,.875) && p->setAutomationParameter(0,.125) &&
+            p->parameters().at(0).value==.875,"VST2 replayed a latch over a later manual change");
+    std::atomic_ref(sharedGuard).store(1,std::memory_order_release);
+    require(p->setAutomationParameter(0,.125) && p->parameters().at(0).value==.125,
+            "VST2 failed to resume the curve on switching to Touch");
+    p->stopProcessing();
+}
+
 void testModule(const char *workerPath,const char *modulePath){
     const auto worker=std::filesystem::absolute(workerPath),path=std::filesystem::absolute(modulePath);
+    if(pluginFileKind(path)=="vst2" && pluginWorkerExecutableFor(worker,path)==worker)vst2Automation(path,worker);
+    keyboardSweep(worker,path,31);
     constexpr int rate=48000;
+    if(pluginFileKind(path)=="vst3"){
+        // VST3 can address key zero with negative note tuning, but MTS
+        // requires a non-negative absolute pitch after key compensation.
+        PluginPitchAdjustment trim;
+        trim.mts=true;
+        trim.keyCents[0]=-2.;
+        const auto preset=capturePluginState(*makeRemotePlugin(worker,path,rate,0));
+        auto s=makeRemotePlugin(worker,path,rate,0,pluginStateWithPitchAdjustment(preset,trim));
+        s->setOfflineRender(true);
+        const auto hz=[](double key){return 440.*std::exp2((key-69.)/12.);};
+        require(!s->noteOn(1,hz(-.25),.5) && !s->noteOnMidiChannel(2,hz(.01),.5,0) &&
+                !s->logicalVoices(),"An unencodable MTS pitch reached the worker");
+        require(s->noteOn(1,hz(.1),.5) && s->noteOnMidiChannel(2,hz(.01),.5,0),
+                "The overlapping MTS note should use the next free key without trim");
+        std::array<float,512> block{};
+        s->render(block.data(),256);
+        require(!s->takeProcessingError(),"MTS onset rejected by the worker");
+        s->noteOff(1);
+        require(!s->noteOn(3,hz(.01),.5),"MTS key was not released for reuse");
+        s->noteOff(2);
+        s->render(block.data(),256);
+        require(!s->takeProcessingError() && !s->logicalVoices(),"MTS overlap left a held note");
+    }
     for(auto mode:{HostPitchMode::Resample,HostPitchMode::KeepTime}){
         HostPitchConfig cfg{mode,3};
         Audio reference;
@@ -556,10 +1026,24 @@ void testModule(const char *workerPath,const char *modulePath){
             auto state=pluginStateWithHostPitch({},cfg);
             auto s=isolated?makeRemotePlugin(worker,path,rate,0,state):makePlaybackPlugin(path,rate,0,state,512);
             require(activeHostPitch(*s)==cfg,"Host mode lost in module loader");
+            if(isolated)
+                require(!s->noteOn(1,1.,.5) && !s->noteOnMidiChannel(2,440.,0.,0) &&
+                        !s->logicalVoices(),"An out-of-range host attack reached the worker");
             const bool bridged=bool(isolatedDiagnostics(*s));
             // A 32-bit module always crosses a bridge, even when requested
             // from the direct factory. Drive bridge timing in offline mode.
             s->setOfflineRender(offline || bridged);
+            const auto guiValues=s->parameterSnapshot();
+            const auto liveIds=s->playbackParameterIds();
+            const auto seekValues=s->playbackParameterValues();
+            require(liveIds.size()==seekValues.size(),"Monitor lost playback parameters");
+            require(guiValues.size()==seekValues.size(),"Seek snapshot changed parameter count");
+            for(std::size_t i=0;i<seekValues.size();++i){
+                const auto &a=guiValues[i];const auto &b=seekValues[i];
+                require(liveIds[i]==b.id,"Monitor remapped a playback parameter");
+                require(a.id==b.id && a.value==b.value && a.programSelector==b.programSelector,
+                        "Seek snapshot changed the playback parameter mapping");
+            }
             const auto snapshot=capturePluginState(*s);
             require(pluginHostPitch(snapshot)==cfg,"Host setting lost on capture");
             // Cross multiple worker control batches, including a partial last batch.
@@ -711,7 +1195,8 @@ void autoPitchProbe(const char *exe,const char *module,const char *decision,cons
 }
 // Opt-in probe, using the same non-destructive test as Channel settings.
 // Arguments are the worker executable, plugin path, and requested route.
-void calibratePlugin(const char *exe,const char *module,const std::string &route) {
+void calibratePlugin(const char *exe,const char *module,const std::string &requested) {
+    const auto route=requested=="direct-load"?std::string("load"):requested;
     const auto worker=std::filesystem::absolute(exe),path=std::filesystem::absolute(module);
     auto source=makeRemotePlugin(worker,path,pitchTest::sampleRate,0);
     const auto state=capturePluginState(*source);
@@ -739,7 +1224,12 @@ void calibratePlugin(const char *exe,const char *module,const std::string &route
         if(corrected.summary.valid)c.comparison=std::move(corrected);
         std::cout<<"key count="<<std::ranges::count_if(c.proposed.keyCents,[](double v){return v!=0;})
                  <<" progress="<<progress.completed.load()<<" shared="<<c.shared<<"\n";
-    }else original=pitchTest::calibrate(test,c,progress,worker,path,0,state,{},cfg,route!="auto");
+    }else{
+        // Channel retest ("auto") and the first-load policy ("load") differ
+        // in whether a verified per-key correction can be tried automatically.
+        original=pitchTest::calibrate(test,c,progress,worker,path,0,state,{},cfg,
+                                      route!="auto" && route!="load",nullptr,nullptr,route=="load");
+    }
     const auto printTest=[](const char *label,const auto &t){
         std::vector<double> absolute;
         unsigned modulated=0;
@@ -753,6 +1243,8 @@ void calibratePlugin(const char *exe,const char *module,const std::string &route
         if(!absolute.empty())std::cout<<" median="<<.5*(absolute[absolute.size()/2]+absolute[(absolute.size()-1)/2]);
         std::cout<<" rms="<<t.summary.rms<<" p95="<<t.summary.p95<<" max="<<std::abs(t.summary.worst)
             <<" chords="<<pitchTest::verifiedChords(t)<<"\n";
+        if(const auto response=pitchTest::maximumCadenceResponseError(t))
+            std::cout<<"max_interval_response_error="<<*response<<" cents\n";
     };
     printTest("native",original);
     std::cout<<"response="<<int(c.current.kind)<<" order="<<c.orderSensitive<<" heldConflict="<<c.dynamicConflict
@@ -768,11 +1260,56 @@ void calibratePlugin(const char *exe,const char *module,const std::string &route
         auto loaded=makeRemotePlugin(worker,path,pitchTest::sampleRate,0,c.proposal);
         require(activeHostPitch(*loaded)==c.hostProposal && pluginHostPitch(capturePluginState(*loaded))==c.hostProposal,
                 "Applied state did not survive reload");
-    }else if(route=="keys"){
+    }else if(route=="keys" || c.repair==pitchTest::Repair::PerKey){
         require(c.comparison && c.repair==pitchTest::Repair::PerKey,"No verified key table");
         require(pluginStateWithoutPitchAdjustment(c.proposal)==pluginStateWithoutPitchAdjustment(state),
                 "The key sweep changed the original plugin state");
-    }else require(route=="auto","Requested route was not verified");
+    }else require(route=="auto" || route=="load","Requested route was not verified");
+    if(route=="load"){
+        const auto &checked=c.comparison?*c.comparison:original;
+        require(checked.summary.valid==checked.readings.size() && checked.summary.p95<=1.75 &&
+                std::abs(checked.summary.worst)<=3.,"First-load accuracy requirements failed");
+        if(requested=="direct-load"){
+#ifdef _WIN64
+            // Use the same route as a direct import, including automatic
+            // x86 bridging. Render from another thread, as during playback.
+            DirectPluginThread owner;
+            owner.start();
+            const bool bridged=pluginFileKind(path)=="vst2" && pluginWorkerExecutableFor(worker,path)!=worker;
+            auto open=[&]{
+                auto p=makePlaybackPlugin(path,pitchTest::sampleRate,0,c.comparison?c.proposal:state,512);
+                if(bridged)require(!directPluginOwner(*p) && remoteBridgeLatency(*p),"Missing x86 bridge");
+                else require(directPluginOwner(*p)==&owner,"Direct import did not use the SDK owner");
+                pitchTest::prepareMeasurementReceiver(*p);
+                return p;
+            };
+            // The x86 SDK lives in a worker. Its client, like the one handed
+            // off by the import dialog, belongs to the control thread.
+            auto direct=bridged ? open() : owner.submit(open).get();
+            // Exercise the monitor's ID-only lookup through the actual owner
+            // and worker paths, including any controls hidden from the GUI.
+            const auto ids=direct->playbackParameterIds();
+            const auto values=direct->playbackParameterValues();
+            require(ids.size()==values.size(),"Direct monitor lost playback parameters");
+            for(std::size_t i=0;i<values.size();++i)
+                require(ids[i]==values[i].id,"Direct monitor remapped a playback parameter");
+            auto loaded=test;
+            for(int edo:{22,31}){
+                loaded.beginGroup(std::to_string(edo)+" EDO at A443");
+                for(int i=0;i<edo;++i)
+                    loaded.add(std::to_string(i),443.*std::exp2(double(i)/edo-.75));
+            }
+            pitchTest::Progress directProgress;
+            pitchTest::run(*direct,loaded,directProgress);
+            printTest(bridged?"direct-x86":"direct",loaded);
+            require(loaded.summary.valid==loaded.readings.size() && loaded.summary.p95<=1.75 &&
+                    std::abs(loaded.summary.worst)<=3. && pitchTest::verifiedChords(loaded),
+                    "Direct import accuracy requirements failed");
+#else
+            throw std::runtime_error("Direct load probe requires a Win64 host");
+#endif
+        }
+    }
     require(c.comparison ? c.verified.matched() && pitchTest::verifiedChords(*c.comparison)
         : (c.current.matched() && !c.orderSensitive && !c.dynamicConflict && pitchTest::verifiedChords(original)),
         "No verified route");
@@ -856,6 +1393,82 @@ void pitchTransport(const char *workerPath,const char *modulePath){
         d.clips[0].length=Beat(8);
         validate(d);
         auto engine=std::make_unique<AudioEngine>();
+        if(!remote && mode==HostPitchMode::Resample){
+            engine->prepare(d,path.parent_path(),48000,false,worker);
+            engine->setAuditionOnly(true);
+            const auto key=AudioEngine::keyboardPreviewBit;
+            const auto block=[&](unsigned expected){
+                pitchRender(*engine,256);
+                require(hostPitchStats(*engine->instrument(0)).starts==expected,
+                        "Wrong attack count during piano-roll pointer slide");
+            };
+            const auto slide=[&](unsigned i,double load=40.){
+                require(engine->previewKeyboardSlide(key+i-1,key+i,0,440.+i*11,.7,load),"Slide queue full");
+            };
+            require(engine->previewNote(key,0,440,.65,true),"Key down rejected");
+            block(1);
+            slide(1,0.);block(2);
+            slide(2);block(2); // Under load the previous attack lasts one extra block.
+            slide(3);block(3); // Key 2 was superseded before its first sample.
+            slide(4);block(3);
+            block(4); // Without another move, key 4 still starts on the next block.
+            slide(5);
+            require(engine->previewNote(key+5,0,495,0,false),"Pointer release rejected");
+            block(5); // A release is never held back.
+            require(engine->previewNote(key+6,0,440,.5,true) && engine->previewNote(key+6,0,440,0,false) &&
+                    engine->previewNote(key+7,0,550,.5,true),"Independent click rejected");
+            block(7);
+            slide(8,75.);block(8);
+            slide(9,60.);block(8);
+            slide(10,10.);block(8); // Avoid retriggering on a single lighter block.
+            slide(11);block(8);
+            slide(12,92.);block(9); // At 48 kHz, three deferred blocks are the 16 ms limit.
+            slide(13,90.);block(9);
+            block(10); // No further movement, play the destination now.
+            slide(14,90.);block(10);
+            require(engine->previewNote(key+14,0,594,0,false),"Final release rejected");
+            block(11);
+            pitchRender(*engine,8192);
+            require(!engine->instrument(0)->logicalVoices() && !engine->droppedPreviewEvents(),"Stuck preview key");
+            // The sound card can be almost idle while an isolated instrument
+            // accumulates release tails. Only a sustained drag gets the guard.
+            require(engine->previewNote(key+15,0,440,.65,true),"New pointer gesture rejected");
+            block(12);
+            for(unsigned i=16;i<=21;++i){slide(i,0.);block(i-3);}
+            slide(22,0.);block(18);
+            slide(23,0.);block(18);
+            slide(24,0.);block(18);
+            slide(25,0.);block(19);
+            slide(26,0.);block(19);
+            block(20); // Stationary destination, no additional movement required.
+            require(engine->instrument(0)->isNoteHeld(key+26),"Fast pointer missed its destination");
+            require(engine->previewNote(key+26,0,726,0,false) &&
+                    engine->previewNote(key+27,0,440,.65,true),"Following click rejected");
+            slide(28,0.);block(21); // Click 27 and the first movement arrive together.
+            slide(29,0.);
+            pitchRender(*engine,256);
+            const bool fresh=engine->instrument(0)->isNoteHeld(key+29);
+            require(engine->previewNote(key+29,0,759,0,false),"Following release rejected");
+            pitchRender(*engine,8192);
+            // A drag can start above both MIDI and Nyquist. Rejected
+            // attacks must not hold back the first playable destination.
+            require(engine->previewNote(key+30,0,28000,.7,true),"High click not queued");
+            pitchRender(*engine,256);
+            for(unsigned i=31;i<=36;++i){
+                require(engine->previewKeyboardSlide(key+i-1,key+i,0,27000.-(i-31)*100.,.7,0.),"High slide not queued");
+                pitchRender(*engine,256);
+            }
+            require(engine->previewKeyboardSlide(key+36,key+37,0,440.,.7,0.),"Valid destination not queued");
+            pitchRender(*engine,256);
+            const bool valid=engine->instrument(0)->isNoteHeld(key+37);
+            std::cout<<"Fast pointer: fresh="<<fresh<<" first playable="<<valid<<std::endl;
+            require(fresh && valid,"A new pointer gesture or out-of-range slide delayed a valid note");
+            require(engine->previewNote(key+37,0,440.,0,false),"Destination release rejected");
+            pitchRender(*engine,8192);
+            require(!engine->instrument(0)->logicalVoices() && !engine->droppedPreviewEvents(),"Dense drag left notes");
+            engine->stopProcessing();
+            engine=std::make_unique<AudioEngine>();
+        }
         engine->prepare(d,path.parent_path(),48000,true,worker);
         const auto delay=engine->latencyFrames();
         const auto first=delay+6500;
@@ -989,8 +1602,12 @@ void pitchEngineTest(const char *workerPath,const char *modulePath,const char *o
             engine->stopProcessing();
             engine.reset();
             const auto file=folder/"export.wav";
+            // An isolated offline graph owns all plugin lifecycle calls,
+            // even when the UI is unavailable for the entire render.
+            MainThreadTasks ui;
+            if(remote)ui.close();
             exportWav(d,path.parent_path(),file,48000,nullptr,0,WavEncoding::Float32,
-                      false,-100,.5,nullptr,worker,0,4);
+                      false,-100,.5,&ui,worker,0,4);
             auto exported=SampleAsset::load(file);
             fs::remove(file);
             require(exported.frames()==96000,"Export length differs from arrangement");
@@ -1063,6 +1680,9 @@ int main(int argc,char **argv) try {
         pitchTransport(argv[2],argv[3]);return 0;
     }
     if(argc==3 && std::string(argv[1])=="--reset"){probeReset(argv[2]);return 0;}
+    if((argc==3 || argc==4) && std::string_view(argv[1])=="--vst2-automation"){
+        vst2Automation(std::filesystem::absolute(argv[2]),argc==4?std::filesystem::absolute(argv[3]):std::filesystem::path{});return 0;
+    }
     if(argc==5 && std::string(argv[1])=="--engine"){
         pitchEngineTest(argv[2],argv[3],argv[4]);return 0;
     }
@@ -1071,6 +1691,10 @@ int main(int argc,char **argv) try {
         return cw::probe::benchPitch(argv[2],argv[3],argv[4],std::stoul(argv[5]),std::stoul(argv[6]),
             std::stoul(argv[7]),std::string_view(argv[8])=="isolated",std::string_view(argv[1])=="--device-triad");
 #endif
+    if(argc==4 && std::string(argv[1])=="--keyboard-sweep"){
+        for(int edo:{31,22,12})keyboardSweep(std::filesystem::absolute(argv[2]),std::filesystem::absolute(argv[3]),edo);
+        return 0;
+    }
     if(argc==4 && std::string(argv[1])=="--module"){
         testModule(argv[2],argv[3]);return 0;
     }
@@ -1079,9 +1703,12 @@ int main(int argc,char **argv) try {
     }
     require(argc==2,"Choose a test");
     const std::string test=argv[1];
-    if(test=="state"){persistence();return 0;}
+    if(test=="state"){persistence();cancelPoolCreation();return 0;}
     for(auto mode:{HostPitchMode::Resample,HostPitchMode::KeepTime}){
-        if(test=="same_key"){independent(mode,48000,256);independent(mode,44100,127);}
+        if(test=="same_key"){
+            independent(mode,48000,256);independent(mode,44100,127);
+            voiceEdits(mode,true);voiceEdits(mode,false);
+        }
         else if(test=="unresponsive")origins(mode);
         else if(test=="calibration")verifyDirectCentre(mode);
         else if(test=="pressure")stress(mode);

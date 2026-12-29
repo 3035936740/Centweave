@@ -31,14 +31,35 @@ static void isolatedLiveControlsTests(const std::filesystem::path &plugin){
         for(int block=0;block<4;++block)render(.5f);
         const auto old=audio.back();
         check(old>0,"Test insert did not process its input");
-        discardStoppedRemoteAudio(*insert);
-        for(unsigned block=0;block<3;++block){
-            render(.25f);
-            for(unsigned i=0;i<audio.size();++i){
-                const auto frame=block*256+i/2;
-                near(audio[i],frame<576?0.:old*.5,1.e-6,"Stop leaked an old sample or cut a new sample");
+        const auto restart=[&](double expected){
+            discardStoppedRemoteAudio(*insert);
+            for(unsigned block=0;block<3;++block){
+                render(.25f);
+                for(unsigned i=0;i<audio.size();++i){
+                    const auto frame=block*256+i/2;
+                    near(audio[i],frame<576?0.:expected,1.e-6,"Stop leaked old audio or lost the new insert gain");
+                }
             }
-        }
+        };
+        restart(old*.5);
+        // A held voice outlasts the bridge's 576-frame mute. Only an SDK reset
+        // can clear it when a removed lane already queued its gain restore.
+        check(insert->noteOn(1,440,.75),"Cannot seed persistent CLAP output");
+        for(int block=0;block<3;++block)render(0.f);
+        check(std::any_of(audio.begin()+128,audio.end(),[](float x){return std::abs(x)>.001f;}),
+              "Missing sustained CLAP voice before stop");
+        check(insert->setAutomationParameter(0,.625),"Cannot queue pending gain restore");
+        restart(.25*.625);
+        check(insert->setAutomationParameter(0,.5) && insert->setAutomationParameter(0,.375),
+              "Cannot queue successive insert restores");
+        restart(.25*.375);
+        check(insert->setAutomationParameter(0,.5) && insert->setLiveParameter(0,.75),
+              "Cannot queue a GUI edit after the restore");
+        restart(.25*.75);
+        // The optimistic GUI value hides later automation until its serial is acknowledged.
+        check(insert->setAutomationParameter(0,.25),"Cannot resume automation after the GUI edit");
+        render(.25f);
+        near(insert->parameterSnapshot().at(0).value,.25,1.e-12,"Stopped GUI edit remained unacknowledged");
         insert->setPlaybackPreparation(false);
         insert->stopProcessing();
     });

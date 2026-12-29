@@ -36,6 +36,7 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
         if(!app.scorePreviewError_.empty())throw std::runtime_error(app.scorePreviewError_);
         require(!app.scorePreviewLoad_ && app.scorePreviewScene_,"Score preview preparation timed out");
     };
+    constexpr double effectPreset=.375,manualGain=.625;
     enum class Edit { None, ReplaceSource, Instrument, Insert, DuringPlayback };
     bool passed=true;
     const auto check=[&](std::string name,const Document &score,Scope scope=AppShell::ExportScope::Song,
@@ -79,6 +80,17 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             auto &engine=pat?app.auditionEngine_:app.engine_;
             const bool plugins=hasPlugins(score);
             if(plugins)app.tick();
+            const bool automatedEffect=name=="effect-automation" || name=="effect-automation-isolated";
+            if(automatedEffect) {
+                auto *target=engine.effect(0,0);
+                require(target && std::abs(target->parameterSnapshot().at(0).value-effectPreset)<1.e-6,
+                        "Automated insert did not start from its preset gain");
+                // TestClap exposes one gain. Edit a second instance on the same
+                // bus so reusing the whole saved chain cannot pass this check.
+                auto *insert=engine.effect(0,1);
+                require(insert && engine.editLiveEffectParameter(0,1,insert->parameterSnapshot().at(0),manualGain),
+                        "Manual insert gain was rejected");
+            }
             // Native editor state can change while the document still holds
             // the original preset. Force a different audible gain on the fixture.
             if(edit==Edit::Instrument || edit==Edit::Insert || edit==Edit::DuringPlayback) {
@@ -165,6 +177,48 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             } else app.stop();
             // Let stopped plugins publish pending port/latency changes as on the UI thread.
             app.tick();
+            const auto checkEffectSnapshot=[&](const Document &snapshot,double expectedGain) {
+                const auto gain=[&](std::size_t slot) {
+                    const auto &effect=snapshot.mixer.at(0).effects.at(slot);
+                    auto restored=makePlugin(std::filesystem::absolute(fixture),48000,effect.index,effect.state);
+                    return restored->parameters().at(0).value;
+                };
+                require(std::abs(gain(0)-expectedGain)<1.e-6,expectedGain==effectPreset ?
+                        "Effect automation overwrote the preset gain" : "Inactive automation overwrote the stopped gain");
+                require(std::abs(gain(1)-manualGain)<1.e-6,"Effect snapshot lost the manual insert edit");
+            };
+            if(automatedEffect) {
+                // The first process call immediately applies the curve, masking
+                // a stale initial gain in TestClap's otherwise identical PCM.
+                const auto captureSnapshot=[&](bool mixerAutomation) {
+                    const auto before=app.document_;
+                    auto snapshot=std::make_shared<Document>();
+                    app.startProjectAudioExport([snapshot](Document input) {
+                        *snapshot=std::move(input);
+                        return std::string{};
+                    },mixerAutomation?std::string{}:before.patterns.at(0).id);
+                    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+                    while(app.exportCapture_ && std::chrono::steady_clock::now()<deadline) {
+                        app.pluginMainTasks_.pump();
+                        app.pollExportCapture();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    require(!app.exportCapture_,"Effect export snapshot timed out");
+                    if(auto error=app.exportFuture_.get();!error.empty())throw std::runtime_error(error);
+                    require(app.document_==before,"Effect export snapshot changed the project");
+                    return std::move(*snapshot);
+                };
+                checkEffectSnapshot(captureSnapshot(true),effectPreset);
+                // The stopped SONG plan still has the lane. PAT and a SONG
+                // with Read disabled must keep the actual stopped setting.
+                const auto stoppedState=captureSuspendedProjectPluginState(*engine.effect(0,0));
+                const auto stoppedGain=makePlugin(std::filesystem::absolute(fixture),48000,0,stoppedState)->parameters().at(0).value;
+                require(std::abs(stoppedGain-effectPreset)>1.e-6,"Fixture did not retain the played gain");
+                checkEffectSnapshot(captureSnapshot(false),stoppedGain);
+                app.document_.automation.at(0).enabled=false;
+                checkEffectSnapshot(captureSnapshot(true),stoppedGain);
+                app.document_.automation.at(0).enabled=true;
+            }
             const auto path=dir/(name+(format==Output::Flac?".flac":".wav"));
             if(format==Output::Flac)app.exportFormatIndex_=int(AppShell::ExportFormat::Flac);
             if(format==Output::Pcm16)app.exportEncodingIndex_=int(WavEncoding::Pcm16);
@@ -175,6 +229,36 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             if(format==Output::Tail) {
                 app.exportTailIndex_=int(AppShell::ExportTail::Fixed);
                 app.exportTailSeconds_=1.;
+            }
+            // Cancel between staging the worker commands and consuming replies.
+            // The real exports below reuse the same live instances immediately.
+            if(name=="playing-plugin" || name=="changed-insert"){
+                const auto before=app.document_;
+                auto *owner=app.engine_.instrument(0);
+                auto *insert=app.engine_.effect(1,0);
+                for(const bool video:{false,true}){
+                    const auto cancelled=dir/(name+(video?"-cancel.mp4":"-cancel.wav"));
+                    auto temp=cancelled;
+                    temp+=".tmp";
+                    if(video)app.startScorePreviewExport(cancelled);
+                    else app.startExport(cancelled);
+                    require(app.audioExportActive() && app.exportCapture_ && app.exportFuture_.valid(),
+                            "Project export did not stage plugin capture");
+                    app.pollExport();
+                    require(app.exportCapture_ && app.audioExportActive(),"Export bypassed its stopped graph");
+                    app.exportCancel_=true;
+                    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+                    while(app.exportFuture_.valid() && std::chrono::steady_clock::now()<deadline){
+                        app.pluginMainTasks_.pump();
+                        app.pollExport();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    require(!app.exportFuture_.valid() && !app.audioExportActive() && !app.exportCapture_ &&
+                            app.status_=="Export cancelled" && app.completedExport_.empty() &&
+                            !std::filesystem::exists(cancelled) && !std::filesystem::exists(temp) &&
+                            app.document_==before && app.engine_.instrument(0)==owner && app.engine_.effect(1,0)==insert,
+                            "Snapshot cancellation wrote a file, left a pending job or changed live plugin ownership");
+                }
             }
             render(app,path);
             const auto wav=SampleAsset::load(path);
@@ -209,6 +293,10 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             if(edit==Edit::None)openPreview();
             const auto prepared=app.scorePreviewProject_;
             startPreview();
+            if(automatedEffect) {
+                require(bool(app.scorePreviewProject_),"Missing effect preview snapshot");
+                checkEffectSnapshot(*app.scorePreviewProject_,effectPreset);
+            }
             if(edit==Edit::DuringPlayback || (edit==Edit::None && !plugins))
                 require(prepared==app.scorePreviewProject_,"Unchanged preview needlessly rebuilt its input");
             const auto [delay,samples]=capture(app.scorePreviewAudio_->engine,true);
@@ -217,29 +305,33 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             // A .cwv fixture may include multiple inserts, sends and master effects.
             // Exercise the actual MP4 bounce in both playback modes as well as
             // capturing the preview. A successful preview alone does not test muxing.
-            if(edit!=Edit::None || name=="expression" || name=="quiet-aac" || name=="instrument" || name=="insert" ||
+            if(edit!=Edit::None || name=="expression" || name=="quiet-aac" || name=="hot-aac" || name=="instrument" || name=="insert" ||
                fixture.extension()==".cwv") {
                 auto &look=app.scorePreviewSettings_;
                 look.width=480;look.height=270;look.fps=12;
                 render(app,dir/(name+".mp4"));
-                if(name=="quiet-aac") {
-                    // The peak is below half a signed 16-bit step. A direct
-                    // float -> PCM16 conversion would encode total silence.
-                    const auto decoded=dir/"quiet-decoded.wav";
+                if(name=="quiet-aac" || name=="hot-aac") {
+                    // Both ends of the floating-point range would be lost
+                    // to a direct PCM16 conversion. Decode to float, too.
+                    const auto decoded=dir/(name+"-decoded.wav");
                     const auto decode=runProcess(findExecutable("ffmpeg"),{"-nostdin","-v","error","-n",
                         "-i",pathToUtf8(dir/(name+".mp4")),"-map","0:a:0","-c:a","pcm_f32le",pathToUtf8(decoded)},30000);
-                    require(decode.started && !decode.timedOut && decode.exitCode==0,"Cannot decode quiet video mix");
+                    require(decode.started && !decode.timedOut && decode.exitCode==0,"Cannot decode video mix");
                     const auto aac=SampleAsset::load(decoded);
-                    require(aac.sampleRate==wav.sampleRate && aac.frames()>=frames,"Incomplete quiet video mix");
-                    double peak=0,power=0,decodedPower=0,cross=0;
+                    require(aac.sampleRate==wav.sampleRate && aac.frames()>=frames,"Incomplete video mix");
+                    double peak=0,decodedPeak=0,power=0,decodedPower=0,cross=0;
                     for(std::size_t i=0;i<frames*2;++i){
                         const double x=wav.stereo[i],y=aac.stereo[i];
                         peak=std::max(peak,std::abs(x));
+                        decodedPeak=std::max(decodedPeak,std::abs(y));
                         power+=x*x;decodedPower+=y*y;cross+=x*y;
                     }
-                    require(peak>1.e-6 && peak<.5/32767,"Quiet fixture does not exercise the PCM16 threshold");
+                    if(name=="quiet-aac")
+                        require(peak>1.e-6 && peak<.5/32767,"Quiet fixture does not exercise the PCM16 threshold");
+                    else
+                        require(peak>2 && decodedPeak>1.5,"Loud video mix was clipped at the PCM16 input");
                     require(decodedPower>.95*power && decodedPower<1.05*power &&
-                            cross>.985*std::sqrt(power*decodedPower),"AAC lost the quiet mix or changed its gain");
+                            cross>.985*std::sqrt(power*decodedPower),"AAC lost the mix or changed its gain");
                 }
                 if(name=="expression") {
                     // Check the actual presentation defaults as well as the dry comparison.
@@ -344,6 +436,9 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
             auto quiet=express;
             quiet.masterGain=.00001;
             check("quiet-aac",quiet);
+            auto hot=express;
+            hot.masterGain=3;
+            check("hot-aac",hot);
         }
         auto mix=express;
         mix.channels[0].pan=.36;
@@ -553,6 +648,11 @@ static int checkAudioExportParity(const std::filesystem::path &base,const std::f
                 check("changed-insert",fx,Scope::Song,512,false,Output::Float,Edit::Insert);
                 fx.mixer[0].effects=std::move(fx.mixer[1].effects);
                 check("master",fx);
+                auto seed=makePlugin(std::filesystem::absolute(fixture),48000,0,{});
+                seed->setParameter(0,effectPreset);
+                fx.mixer[0].effects[0].state=capturePluginState(*seed);
+                seed.reset();
+                fx.mixer[0].effects.push_back({newId(),asset});
                 fx.automation={ramp(fx.mixer[0].effects[0].id,"plugin:0",.21,.81)};
                 check("effect-automation",fx);
                 check("effect-automation-isolated",fx,Scope::Song,512,true);

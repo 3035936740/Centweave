@@ -42,6 +42,7 @@ public:
     bool physicalRelease(std::uint64_t id,std::uint64_t frame)noexcept;
     bool owns(std::uint64_t id)const noexcept;
     bool selected(unsigned channel)const noexcept;
+    unsigned takeRejectedNotes() noexcept; // Processing owner only.
     bool canAuditionOnOrigin()const noexcept; // Processing owner only.
     void process(std::uint64_t frame)noexcept;
     std::optional<std::uint64_t> nextFrame()const noexcept;

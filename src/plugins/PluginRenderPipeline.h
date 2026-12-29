@@ -2,6 +2,7 @@
 #pragma once
 #include "plugins/PluginWorker.h"
 #include "plugins/IsolatedDiagnostics.h"
+#include <chrono>
 #include <stop_token>
 namespace cw {
 // Optional process-local UI notification. Its callback must be audio-thread safe.
@@ -35,6 +36,9 @@ public:
     void discardStoppedOutput() noexcept;
     // Same suspended owner contract. Retain output already due after resume.
     bool drainForSnapshot(std::uint32_t timeoutMs=5000);
+    // Poll from the suspended owner with the same deadline until terminal.
+    enum class DrainStatus {Pending,Ready,Failed};
+    DrainStatus pollSnapshotDrain(std::chrono::steady_clock::time_point deadline);
     // Audio owner has stopped submitting. Wait for RPCs only; it may still
     // consume already published output from the ring.
     bool waitForRestartSnapshot(std::uint32_t timeoutMs=5000);
@@ -63,7 +67,8 @@ public:
     static std::uint32_t latencyForDevice(std::uint32_t requestedFrames,std::uint32_t nativeFrames,double nativeRate,double engineRate);
 private:
     bool processImpl(const worker::Wire &,float *,std::uint32_t,std::stop_token,bool replayAhead,std::uint64_t loopOffset);
-    bool waitForDrain(std::uint32_t timeoutMs);
+    enum class DrainMode {Reset,Snapshot,PollSnapshot};
+    DrainStatus advanceDrain(DrainMode,std::chrono::steady_clock::time_point deadline);
     struct Impl;std::unique_ptr<Impl> impl_;
     double setupMs_=0;
     bool usedStandby_=false;

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/LivePluginProgramInput.h"
+#include "plugins/DirectPluginThread.h"
 #include "plugins/PluginInputContinuation.h"
 #include "plugins/PluginHost.h"
 #include "plugins/RemoteInstrument.h"
@@ -23,10 +24,14 @@ int main(int argc,char **argv){try{
  check(argc==3 || argc==4,"host MPE fixture [isolated] required");const auto plugin=std::filesystem::absolute(pathFromUtf8(argv[2]));const auto worker=argc==4?std::filesystem::absolute(pathFromUtf8(argv[1])):std::filesystem::path{};
  auto make=[&]{auto p=worker.empty()?makePlugin(plugin,48000,0,{}):makeRemotePlugin(worker,plugin,48000,0,{});p->setOfflineRender(true);return p;};
  auto budget=make();const auto origin=capturePluginState(*budget);PluginProgramInputEpoch::Config config{plugin,worker,48000,0,origin,512,0,true};
- if(!worker.empty()){
+ {
   auto streaming=config;
   streaming.offline=false;
-  auto seed=makeRemotePlugin(worker,plugin,48000,0,origin);
+#ifdef _WIN64
+  DirectPluginPool pool;
+  if(worker.empty())streaming.directPool=&pool;
+#endif
+  auto seed=worker.empty()?makePlaybackPlugin(plugin,48000,0,origin,512):makeRemotePlugin(worker,plugin,48000,0,origin);
   LivePluginProgramInput session(streaming,std::move(seed));
   PluginInputContinuation baseline;
   baseline.origin=origin;
@@ -36,8 +41,11 @@ int main(int argc,char **argv){try{
   for(unsigned ch=0;ch<16;++ch)check(session.selected(ch),"An idle MIDI source cannot accept its first note");
   probe::Allocations realtime;
   probe::enter(&realtime);
+  // Release a key on the unmuted source before its first admission.
+  // A missed note-off would make 431 Hz audible in the first block below.
   const bool queued=session.controller(2,7,0,0,1) && session.noteOn(10,2,431,1,0) &&
-      session.noteOn(11,2,445,1,0) && session.noteOn(12,11,567,1,0);
+      session.noteOn(11,2,445,1,0) && session.noteOn(12,11,567,1,0) &&
+      session.noteOn(13,11,431,1,0) && session.noteOff(13,0);
   probe::leave();
   check(queued && session.status().preparing==2,"Distinct sources did not reserve separate pending receivers");
   const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(12);
@@ -51,7 +59,7 @@ int main(int argc,char **argv){try{
    std::this_thread::sleep_for(std::chrono::milliseconds(1));
    time+=128;
   }while(session.status().preparing);
-  check(session.status().active==3 && session.owns(10) && session.owns(11) && session.owns(12),
+  check(session.status().active==3 && session.owns(10) && session.owns(11) && session.owns(12) && !session.owns(13),
         "First MPE chord lost ownership or spawned unused channels");
   const auto history=session.captureContinuation();
   check(!history.failed && history.controls.size()==1 && history.inputOrders==std::vector<std::uint64_t>{1}
@@ -86,6 +94,12 @@ int main(int argc,char **argv){try{
   session.pump();
   session.cancel();
   session.pump();
+  if(worker.empty()){
+   streaming.directPool=nullptr;
+   LivePluginProgramInput restored(streaming,makePlaybackPlugin(plugin,48000,0,origin,512));
+   restored.prime(history,0);
+   check(restored.status().active==16,"Direct input history was deferred during restoration");
+  }
  }
  LivePluginProgramInput live(config,std::move(budget));live.prime(0);
  std::uint64_t frame=0;probe::Allocations trace;

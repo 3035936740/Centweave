@@ -4,6 +4,7 @@
 #include "plugins/IsolatedDiagnostics.h"
 #include "plugins/PluginWorker.h"
 #include <filesystem>
+#include <future>
 #include <chrono>
 namespace cw {
 class PluginRenderStandby;
@@ -22,15 +23,21 @@ struct RestartStateCapture {
 };
 // Control owner, on distinct suspended sources. Collects all submitted replies.
 void captureRestartingPluginStates(std::span<RestartStateCapture>);
-std::string captureSuspendedProjectPluginState(IInstrument &); // Audio callbacks must be suspended.
+// Audio callbacks must be suspended. Only a project save acknowledges each
+// receiver's notifications and retains them on the GUI until the file commits.
+std::string captureSuspendedProjectPluginState(IInstrument &,bool *capturedDirty=nullptr);
 // A stopped graph stays alive and unmodified until its snapshots have been
 // collected. Each worker has its own control pipe and can save concurrently.
 class StoppedGraphCapture {
+    enum class RemoteStage {Local,Draining,Saving,Finished};
     struct Entry {
         IInstrument *source;
         std::optional<std::string> state;
-        bool pending=false;
+        RemoteStage remote=RemoteStage::Local;
+        std::chrono::steady_clock::time_point deadline{};
+        std::future<std::string> native;
     };
+    static bool pollRemote(Entry &,bool discard);
     std::vector<Entry> entries_;
     std::size_t completed_=0;
 public:
@@ -40,6 +47,8 @@ public:
     ~StoppedGraphCapture();
     void add(IInstrument &);
     bool poll();
+    // Terminal poll for an abandoned capture. Never start another SDK call.
+    bool drain() noexcept;
     std::string take(IInstrument &);
     std::size_t completed() const {return completed_;}
     std::size_t size() const {return entries_.size();}
@@ -48,6 +57,9 @@ public:
 std::uint32_t remoteBridgeLatency(const IInstrument &) noexcept;
 bool remoteEditorVisible(const IInstrument &) noexcept; // UI owner only.
 void closeLegacyEditorBeforeAudioStops(IInstrument &);
+// After joining callbacks, hide a bridge editor without applying pending
+// musical/control events to a fabricated audio frame. False for local sources.
+bool hideStoppedRemoteEditor(IInstrument &);
 void discardStoppedRemoteAudio(IInstrument &) noexcept;
 void settleStoppedRemoteAudio(IInstrument &);
 // Explicit factory until editor/automation transport and DAW recovery are integrated.

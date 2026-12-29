@@ -158,27 +158,41 @@ void convertToYuv(std::span<const std::uint32_t> pixels, int width, int height,
     }, jobs.data(), count);
 }
 
-// The fixed-point encoder would round very quiet mixes to zero. Look at
-// just the selected audio, stopping early for ordinary levels. Never
-// normalize playback or change the scale between AAC analysis windows.
-int quietInputShift(SNDFILE *wave, std::uint64_t start, std::uint64_t frames, const std::atomic<bool> &cancel) {
+// A plugin mix can exceed full scale in the floating-point intermediate.
+// Choose one reversible scale for both channels and all AAC windows. The
+// encoder restores the level in the bitstream, including for quiet mixes.
+int aacInputShift(SNDFILE *wave, std::uint64_t start, std::uint64_t frames,
+                  std::uint64_t available, const std::atomic<bool> &cancel) {
     if (!frames) return 0;
-    constexpr float threshold = 1.f / 128;
+    constexpr double threshold = 1. / 128;
     std::array<float, 4096 * audioChannels> buffer;
-    float peak = 0;
-    while (frames && peak < threshold) {
+    double filePeak = 0;
+    const bool known = sf_command(wave, SFC_GET_SIGNAL_MAX, &filePeak, sizeof filePeak) == SF_TRUE &&
+                       std::isfinite(filePeak) && filePeak > 0;
+    // A full-file peak bounds a selection, but a loud passage outside it
+    // must never reduce the precision of the selected passage.
+    double peak = 0;
+    if (known && !start && frames == available) {
+        peak = filePeak;
+        frames = 0;
+    }
+    while (frames && !(known && filePeak <= 1 && peak >= threshold)) {
         if (cancel.load()) throw std::runtime_error("Export cancelled");
         const auto count = static_cast<sf_count_t>(std::min<std::uint64_t>(frames, buffer.size() / audioChannels));
         if (sf_readf_float(wave, buffer.data(), count) != count)
             throw std::runtime_error(audioError);
         for (sf_count_t i = 0; i < count * audioChannels; ++i)
-            peak = std::max(peak, std::abs(buffer[i]));
+            peak = std::max(peak, double(std::abs(buffer[i])));
         frames -= count;
     }
     if (sf_seek(wave, sf_count_t(start), SEEK_SET) != sf_count_t(start))
         throw std::runtime_error(audioError);
-    if (peak == 0 || peak >= threshold) return 0;
     int shift = 0;
+    while (peak > 1 && shift > -8) {
+        peak *= .5;
+        --shift;
+    }
+    if (peak == 0 || peak >= threshold) return shift;
     while (shift < 8 && peak <= .25f) {
         peak *= 2;
         ++shift;
@@ -340,9 +354,9 @@ void writeScoreMp4(const std::filesystem::path &output, const std::filesystem::p
         throw std::runtime_error(audioError);
     // A fractional final video frame must never leak audio past the out point.
     const auto audioEnd=std::min({audioFrames,frameAt(range.end)-firstFrame,silenceFrames+available-std::min(skip,available)});
-    const auto shift = quietInputShift(wav.get(), skip, audioEnd - std::min(audioEnd, silenceFrames), cancel);
+    const auto shift = aacInputShift(wav.get(), skip, audioEnd - std::min(audioEnd, silenceFrames), available, cancel);
     cw_aac_input_shift(aac.handle, shift);
-    const double inputScale = 1u << shift;
+    const double inputScale = std::ldexp(1., shift);
     const double outro = settings.outroFadeLength(contentSeconds);
     std::uint64_t audioCursor = 0;
     const auto writeAudioThrough = [&](std::uint64_t target) {

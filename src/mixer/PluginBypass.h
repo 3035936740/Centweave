@@ -11,6 +11,8 @@ class PluginBypass {
     float wet_=1;
     std::uint32_t warmRemaining_=0, queuedWetFrames_=0;
     bool restartBridgeExhausted_=false,restartDryStarted_=false;
+    bool rendered_=false;
+    std::uint32_t staleWet_=0;
     static constexpr unsigned transitionFrames=64;
     std::array<float,2> lastDifference_{},restartDifference_{};
     unsigned restartFadeRemaining_=0;
@@ -24,12 +26,18 @@ class PluginBypass {
         }
     }
 public:
-    void prepare(std::uint32_t latency,std::uint32_t budget,std::uint32_t capacity){
+    bool rendered() const noexcept {return rendered_;}
+    void prepare(std::uint32_t latency,std::uint32_t budget,std::uint32_t capacity,bool retainedAudio=false){
+        rendered_=retainedAudio;
         dry_.prepare(budget,capacity);
         wetPadding_.prepare(budget-latency);
         reset(true);
     }
-    void reset(bool enabled) noexcept {
+    void reset(bool enabled,bool discardDelay=false) noexcept {
+        // A stopped VST insert may retain its own delay across stopProcessing.
+        // This prefix contains no new input. Exclude downstream padding and
+        // retain the very first frame of new audio without fading the attack.
+        staleWet_=discardDelay && rendered_?dry_.delayFrames()-wetPadding_.delayFrames():0;
         dry_.reset();wetPadding_.reset();wet_=enabled?1.f:0.f;
         warmRemaining_=queuedWetFrames_=restartFadeRemaining_=0;
         restartBridgeExhausted_=restartDryStarted_=false;
@@ -38,7 +46,38 @@ public:
     std::uint32_t latencyBudget() const noexcept {return dry_.delayFrames();}
     std::uint32_t latencyCapacity() const noexcept {return dry_.capacityFrames();}
     bool fullyDry() const noexcept {return wet_==0.f && !restartFadeRemaining_;}
-    void resumeWithFreshEffect(LatencyDelay &padding,std::uint32_t budget) noexcept {
+    // A compensated insert can already hold its entire next audible block.
+    // Only peek a settled wet mix. Normal processing must still run once on
+    // the real input before this segment ends (including during a restart).
+    bool canReadAhead(unsigned frames) const noexcept {
+        return wet_==1.f && !warmRemaining_ && !restartFadeRemaining_ && !restartBridgeExhausted_ &&
+            queuedWetFrames_>=frames && dry_.canReadAhead(frames) && wetPadding_.canReadAhead(frames);
+    }
+    // An opening block can overlap another processor even before there
+    // is recorded wet history. This does not authorize early delivery:
+    // a first-block restart may take the dry route, so *both* tap windows
+    // must still contain only reset padding. Always join before returning.
+    bool startsWithPadding(unsigned frames) const noexcept {
+        return wet_==1.f && !warmRemaining_ && !restartFadeRemaining_ && !restartBridgeExhausted_ &&
+            dry_.startsWithPadding(frames) && wetPadding_.startsWithPadding(frames);
+    }
+    void readAhead(float *output,float *dry,unsigned frames) const noexcept {
+        dry_.readAhead(dry,frames);
+        wetPadding_.readAhead(output,frames);
+        // Match process(), including its floating-point rounding at unity.
+        for(unsigned i=0;i<2*frames;++i)output[i]=dry[i]+(output[i]-dry[i])*wet_;
+    }
+    void renderedWet(float *wet,unsigned frames) noexcept {
+        rendered_=true;
+        if(staleWet_){
+            const auto discard=std::min(staleWet_,frames);
+            std::fill_n(wet,2*discard,0.f);
+            staleWet_-=discard;
+        }
+    }
+    void resumeWithFreshEffect(LatencyDelay &padding,std::uint32_t budget,bool replacement=true) noexcept {
+        if(replacement)rendered_=false;
+        staleWet_=0;
         dry_.retargetPrepared(budget,64);
         std::swap(wetPadding_,padding);
         wet_=0;
@@ -91,7 +130,10 @@ public:
         queuedWetFrames_=wetPadding_.delayFrames();
         restartBridgeExhausted_=false;
         dry_.process(dry,frames);
-        for(int frame=0;frame<frames;++frame){
+        if(enabled && wet_==1.f && !warmRemaining_){
+            // Preserve the rounding used by the crossfade and readAhead.
+            for(int i=0;i<2*frames;++i)wet[i]=dry[i]+(wet[i]-dry[i]);
+        }else for(int frame=0;frame<frames;++frame){
             const float target=enabled && !warmRemaining_?1.f:0.f;
             if(warmRemaining_)--warmRemaining_;
             wet_+=std::clamp(target-wet_,-1.f/64,1.f/64);

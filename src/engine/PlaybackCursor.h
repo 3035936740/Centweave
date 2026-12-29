@@ -10,7 +10,7 @@ namespace cw {
 // Audio-owner history for automation applied downstream of plugin delay.
 class PlaybackAutomationClock {
     struct Segment {
-        std::uint64_t renderStart=0, firstFrame=0, loopStart=0, loopEnd=0;
+        std::uint64_t renderStart=0, firstFrame=0, loopStart=0, loopEnd=0, quantumFloor=0;
     };
     static constexpr std::size_t capacity=512;
     std::array<Segment,capacity> history_{};
@@ -20,7 +20,8 @@ public:
     struct Position {
         std::uint64_t frame=0, untilDiscontinuity=UINT64_MAX, quantumFloor=0;
     };
-    void observe(std::uint64_t rendered,std::uint64_t frame,std::uint64_t loopStart,std::uint64_t loopEnd) noexcept;
+    // Return the same control floor as delayed(rendered,0), without a history lookup.
+    std::uint64_t observe(std::uint64_t rendered,std::uint64_t frame,std::uint64_t loopStart,std::uint64_t loopEnd) noexcept;
     Position delayed(std::uint64_t rendered,std::uint64_t delay) const noexcept;
     void markRetime() noexcept {retimed_=true;}
     bool retimed() const noexcept {return retimed_;}

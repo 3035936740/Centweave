@@ -62,10 +62,12 @@ public:
         }
     }
     // WASAPI delivers start and stop on its audio thread, outside the data
-    // callback. Never convert a thread owned by an existing fiber scheduler.
-    static void deviceStarted() noexcept {
+    // callback. A persistent thread can take a different graph without a
+    // second start notification. Prepare its caller fiber even if the first
+    // graph has no private context. Leave an existing fiber scheduler alone.
+    static void deviceStarted(bool persistent=false) noexcept {
         deviceRunning_=true;
-        if(preparedAudio_.load() && !IsThreadAFiber())
+        if((persistent || preparedAudio_.load()) && !IsThreadAFiber())
             deviceFiber_=ConvertThreadToFiberEx(nullptr,FIBER_FLAG_FLOAT_SWITCH);
     }
     static void deviceStopped() noexcept {

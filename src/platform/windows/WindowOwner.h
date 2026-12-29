@@ -26,6 +26,7 @@ inline HWND applicationWindowOwner() noexcept {
     return thread==GetCurrentThreadId() && process==GetCurrentProcessId()?window:nullptr;
 }
 struct ExternalEditorOwner {HWND window=nullptr;DWORD process=0;};
+inline ExternalEditorOwner &directEditorOwner() noexcept {static thread_local ExternalEditorOwner owner;return owner;}
 inline ExternalEditorOwner &externalEditorOwnerSlot() noexcept {static ExternalEditorOwner owner;return owner;}
 inline bool validExternalEditorOwner(HWND window,DWORD parentProcess) noexcept {
     if(!window)return true;
@@ -39,9 +40,34 @@ inline bool setExternalEditorWindowOwner(HWND window,DWORD parentProcess) noexce
     externalEditorOwnerSlot()={window,parentProcess};return true;
 }
 inline HWND pluginEditorWindowOwner() noexcept {
+    if(const auto direct=directEditorOwner();direct.process)
+        return validExternalEditorOwner(direct.window,direct.process)?direct.window:nullptr;
     if(const auto local=applicationWindowOwner())return local;
     const auto owner=externalEditorOwnerSlot();
     return validExternalEditorOwner(owner.window,owner.process)?owner.window:nullptr;
+}
+// During a graph replacement the old editors can still receive input
+// after their state was captured. Mark just this host window for its
+// direct and isolated editor threads. Keep SDK dialogs and the message
+// pump independent of the application's real modal depth.
+inline constexpr wchar_t pluginSnapshotProperty[]=L"Centweave.PluginSnapshot";
+class PluginGraphInputGuard {
+    HWND window_=applicationWindowOwner();
+public:
+    PluginGraphInputGuard() noexcept {
+        if(window_ && !GetPropW(window_,pluginSnapshotProperty))
+            SetPropW(window_,pluginSnapshotProperty,static_cast<HANDLE>(this));
+    }
+    ~PluginGraphInputGuard(){
+        if(window_ && GetPropW(window_,pluginSnapshotProperty)==static_cast<HANDLE>(this))
+            RemovePropW(window_,pluginSnapshotProperty);
+    }
+    PluginGraphInputGuard(const PluginGraphInputGuard &)=delete;
+    PluginGraphInputGuard &operator=(const PluginGraphInputGuard &)=delete;
+};
+inline bool pluginGraphInputBlocked() noexcept {
+    const auto owner=pluginEditorWindowOwner();
+    return owner && GetPropW(owner,pluginSnapshotProperty)!=nullptr;
 }
 inline bool pluginEditorModalBlocked() noexcept {
     const auto owner=pluginEditorWindowOwner();

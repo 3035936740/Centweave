@@ -2,6 +2,7 @@
 // Workspace chrome: menu bar, transport toolbar, hint/status bars, floating
 // window layout, shared dialog frame and project/export flows.
 #include "ui/AppShell.h"
+#include "project/MidiTuningBundle.h"
 #include "ui/ExampleProjects.h"
 #include "ui/MuseScoreGeneral.h"
 #include "gui/MenuAppearance.h"
@@ -332,13 +333,12 @@ void AppShell::saveCurrentProject() {
         saveProjectAs();
         return;
     }
-    try {saveTo(path);status_ = "Project saved.";} catch(const std::exception &e) {status_ = e.what();}
+    try {saveTo(path);} catch(const std::exception &e) {status_ = e.what();}
 }
 void AppShell::saveProjectAs() {
     requestFile(FileDialogKind::ProjectSave, [this](const std::filesystem::path &path) {
         try {
             saveTo(path);
-            status_ = "Project saved.";
             if(guide_.open && guide_.lesson=="save-copy")guide_.observed=true;
         } catch(const std::exception &e) {status_ = e.what();}
     });
@@ -346,9 +346,13 @@ void AppShell::saveProjectAs() {
 void AppShell::openProject() {
     requestFile(FileDialogKind::ProjectOpen, [this](const std::filesystem::path &path) {requestProjectAction(ProjectAction::Open, path);});
 }
+bool AppShell::canCollectResources() const {
+    return !exportFuture_.valid() && !recordingOwnsTimeline() && !recordingOpen_ && !projectAudioLoad_;
+}
 void AppShell::collectResources() {
-    if(exportFuture_.valid())return;
+    if(!canCollectResources())return;
     requestFile(FileDialogKind::Folder, [this](const std::filesystem::path &parent) {
+        if(!canCollectResources())return;
         try {
             capturePluginStates();
             auto snapshot = document_;
@@ -401,7 +405,9 @@ void AppShell::startExport(const std::filesystem::path &path) {
     try {
         completedExport_.clear();
         const auto format = static_cast<ExportFormat>(exportFormatIndex_);
-        const auto spec = fileDialogSpec(format==ExportFormat::Midi &&
+        const bool bundle = format==ExportFormat::Midi && exportMidiTunings_ &&
+                            exportMidiFormatIndex_==int(MidiFileFormat::Compatible);
+        const auto spec = bundle ? FileDialogSpec{true,false,{".zip"},".zip"} : fileDialogSpec(format==ExportFormat::Midi &&
             exportMidiFormatIndex_==int(MidiFileFormat::Pitch79) ? FileDialogKind::ExportMidi2 : exportFileKinds[exportFormatIndex_]);
         auto extension = pathToUtf8(path.extension());
         std::ranges::transform(extension, extension.begin(), [](unsigned char letter) { return char(std::tolower(letter)); });
@@ -424,7 +430,6 @@ void AppShell::startExport(const std::filesystem::path &path) {
             options.fromBeat = document_.loopStart.value();
             options.toBeat = document_.loopEnd.value();
         }
-        auto snapshot = midi ? document_ : audioExportSnapshot();
         options.sampleRate = exportRates[lossy ? exportLossyRateIndex_ : exportRateIndex_];
         options.audioChannels = exportAudioChannelIndex_ == 0 ? 2u : 1u;
         options.tailSeconds = tail == ExportTail::Trim ? 0. : exportTailSeconds_;
@@ -455,24 +460,30 @@ void AppShell::startExport(const std::filesystem::path &path) {
         const auto root = base_;
         const auto mode=static_cast<MidiFileFormat>(exportMidiFormatIndex_);
         const MidiBendRange bendRange{mode==MidiFileFormat::Compatible && exportFixedMidiBend_ ? exportMidiBendSemitones_ : 0,mode};
-        exportFuture_ = std::async(std::launch::async,
-            [this, snapshot = std::move(snapshot), root, output, options, midi, bendRange, patternId = std::move(patternId)]() mutable {
+        const MidiTuningBundle tuningFiles{static_cast<MidiTuningFormat>(exportMidiTuningFormat_),exportMidiMappings_};
+        auto render = [this, root, output, options, midi, bendRange, patternId, bundle, tuningFiles](Document snapshot) {
             try {
                 if(!patternId.empty()) {
                     const auto pattern=std::ranges::find(snapshot.patterns,patternId,&Pattern::id);
                     const auto length=Beat::fromDouble(patternPlaybackLength(snapshot,*pattern));
                     std::erase_if(snapshot.patterns,[&](const Pattern &entry){return entry.id!=patternId;});
-                    // Match whole-pattern playback. MIDI retains its separate event export policy.
-                    isolatePatternPlaybackSettings(snapshot,patternId,!midi);
+                    // Audio already applied the pattern scope before capturing its mixer.
+                    std::vector<Marker> scales;
+                    if(bundle)for(const auto &marker:snapshot.markers)
+                        if(marker.type=="scale" && marker.patternId==patternId)scales.push_back(marker);
+                    if(midi)isolatePatternPlaybackSettings(snapshot,patternId);
                     for(auto &marker:snapshot.markers) {
                         marker.patternId.clear();
                         marker.channelId.clear();
                     }
+                    snapshot.markers.insert(snapshot.markers.end(),scales.begin(),scales.end());
                     snapshot.clips={Clip{.id=newId(),.patternId=patternId,.length=length}};
                     snapshot.audioComps.clear();
                 }
                 if (midi) {
-                    exportMidiForReceiver(snapshot,output,bendRange,options.midiReport,&exportCancel_,
+                    if(bundle) exportMidiBundle(snapshot,output,bendRange,tuningFiles,options.midiReport,&exportCancel_,
+                                                options.audibleMidiPreRoll,options.progress);
+                    else exportMidiForReceiver(snapshot,output,bendRange,options.midiReport,&exportCancel_,
                                           options.audibleMidiPreRoll,options.progress);
                     return std::string("Export completed.");
                 }
@@ -481,7 +492,9 @@ void AppShell::startExport(const std::filesystem::path &path) {
             } catch(const std::exception &e) {
                 return std::string(e.what());
             }
-        });
+        };
+        if(midi)exportFuture_=std::async(std::launch::async,std::move(render),document_);
+        else startProjectAudioExport(std::move(render),patternId);
         exportRenderActive_ = true;
         exportMidiActive_ = midi;
         if(guide_.open && guide_.lesson.starts_with("export-")) {
@@ -494,6 +507,7 @@ void AppShell::startExport(const std::filesystem::path &path) {
     }
 }
 void AppShell::pollExport() {
+    if(exportCapture_)pollExportCapture();
     if(!exportFuture_.valid() || exportFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)return;
     status_ = exportFuture_.get();
     if(scorePreviewExporting_ && guide_.open && guide_.lesson=="score-export" && guide_.armed){
@@ -517,6 +531,7 @@ void AppShell::pollExport() {
         return;
     }
     if (std::exchange(exportRenderActive_, false)) {
+        exportBackdrop_={};
         if (exportProgress_.load(std::memory_order_relaxed) >= 1.f) completedExport_ = exportOutput_;
         if(guide_.open && guide_.lesson.starts_with("export-") && guide_.armed) {
             guide_.armed=false;
@@ -573,6 +588,7 @@ void AppShell::audioExportModal() {
             else if (rendered > 0.f) stage = "Encoding video...";
         } else if (rendered >= .92f) stage = "Encoding audio...";
         else if (rendered >= .87f) stage = "Applying mastering...";
+        if(exportCapture_)stage="Saving plugin states...";
         const bool cancelling = exportCancel_.load(std::memory_order_relaxed);
         std::string details;
         if (scorePreviewExporting_) {
@@ -611,7 +627,7 @@ void AppShell::audioExportModal() {
             exportCancel_ = true;
     }
     ui.endModal();
-    ui.requestRedraw(.1);
+    ui.requestRedraw(exportCapture_ ? .01 : .1);
 }
 void AppShell::exportPanel() {
     if (audioExportActive()) return;
@@ -694,6 +710,9 @@ void AppShell::exportPanel() {
                 L("MIDI 1.0 · MTS real-time (.mid)"), "MIDI 2.0 · Pitch 7.9 (.midi2)",
                 L("MIDI 1.0 · MTS bulk dump (.mid)")});
             const auto mode=static_cast<MidiFileFormat>(exportMidiFormatIndex_);
+            // The external scale supplies the tuning. An embedded MTS table
+            // would override it, so explicitly switching to MTS leaves ZIP mode.
+            if(mode!=MidiFileFormat::Compatible)exportMidiTunings_=false;
             if(mode==MidiFileFormat::Mts)
                 f->dim(L("Requires MTS real-time single-note tuning on program 0. This changes the receiver's tuning table."));
             else if(mode==MidiFileFormat::MtsBulk)
@@ -711,6 +730,15 @@ void AppShell::exportPanel() {
                 f->checkbox(L("Include audible pre-roll in MIDI"), exportAudibleMidiPreRoll_);
                 if (exportAudibleMidiPreRoll_)
                     f->dim(L("Includes trimmed notes and controls when needed. May add a lead-in before the arrangement."));
+            }
+            if(mode!=MidiFileFormat::Pitch79){
+                f->checkbox(L("Export tuning files with MIDI (.zip)"),exportMidiTunings_);
+                if(exportMidiTunings_){
+                    exportMidiFormatIndex_=int(MidiFileFormat::Compatible);
+                    f->combo(L("Scale file format"),exportMidiTuningFormat_,{"Scala (.scl)","AnaMark (.tun)","SonicWeave (.swi)"});
+                    f->checkbox(L("Include keyboard mappings (.kbm)"),exportMidiMappings_);
+                    f->dim(L("Load the matching tuning for each part. MIDI retains bends, slides and extra pitch offsets."));
+                }
             }
             f->dim(L("MIDI may use multiple device ports for independent microtones; the receiver must preserve port routing."));
         } else {
@@ -799,7 +827,9 @@ void AppShell::exportPanel() {
         if (f->button(L("Choose output..."), gui::ButtonStyle::Accent)) {
             const auto kind = midi && exportMidiFormatIndex_==int(MidiFileFormat::Pitch79)
                 ? FileDialogKind::ExportMidi2 : exportFileKinds[exportFormatIndex_];
-            requestFile(kind, [this](const std::filesystem::path &path) { startExport(path); });
+            std::optional<FileDialogSpec> spec;
+            if(kind==FileDialogKind::ExportMidi && exportMidiTunings_)spec=FileDialogSpec{true,false,{".zip"},".zip"};
+            requestFile(kind, [this](const std::filesystem::path &path) { startExport(path); },{},std::move(spec));
         }
         f->popDisabled();
         if(guiding && !chooseFormat && !chooseSong){
@@ -1034,7 +1064,7 @@ void AppShell::menuBar(Rect r) {
         if(exportFuture_.valid() && g().menuItem(L(collectingResources_ ? "Cancel collection" : "Cancel export")))exportCancel_ = true;
         g().menuSeparator();
         if(g().menuItem(L("Project resources...")))  {showPanel("resources",resourceOpen_);refreshResources();}
-        if(g().menuItem(L("Collect resources..."), {}, false, !exportFuture_.valid()))collectResources();
+        if(g().menuItem(L("Collect resources..."), {}, false, canCollectResources()))collectResources();
         if(g().menuItem(L("Recover recordings..."), {}, false, true, Icon::Recovery)) {showPanel("recording-recovery",recordingRecoveryOpen_);refreshRecordingRecovery();}
         g().menuSeparator();
         if(g().menuItem(L("Exit")))requestClose();
@@ -1635,7 +1665,7 @@ void AppShell::toolbar(Rect r) {
         g().meter(meter, peak, peak, false);
         std::string device = device_ ? printf1("%.0f Hz", device_->sampleRate()) + " / " + std::to_string(device_->period()) : std::string(L("No audio device"));
         g().label({right - 140, auxiliaryY + 18, 140, 14}, device, t.textDim, 10, gui::Align::Right);
-        std::string tuning = document_.tuning.mode == "edo" ? equalDivisionName(document_.tuning,document_.edo) : document_.tuning.name;
+        const auto tuning=tuningDisplayName(document_.tuning,document_.edo);
         g().label({right - 140, auxiliaryY + 30, 140, 14}, tuning, t.textDim, 10, gui::Align::Right);
         right -= 150;
     }

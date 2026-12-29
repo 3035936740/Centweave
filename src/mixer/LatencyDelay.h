@@ -65,7 +65,8 @@ class LatencyDelay {
         history_ = fadeRemaining_ = fadeLength_ = 0;
     }
     void reset() {
-        std::fill(ring_.begin(), ring_.end(), 0.f);
+        // Until the first wrap only the prefix has ever been overwritten.
+        std::fill_n(ring_.begin(), std::min(ring_.size(), 2 * std::size_t(history_)), 0.f);
         write_ = 0;
         oldDelay_ = delay_;
         history_ = fadeRemaining_ = fadeLength_ = 0;
@@ -100,6 +101,11 @@ class LatencyDelay {
     // of this block's input. Pair readAhead() with remember() of the same size.
     bool canReadAhead(unsigned frames) const noexcept {
         return frames && !fadeRemaining_ && delay_>=frames;
+    }
+    // Distinct from recorded history. Before the first write both taps
+    // can only return the zero padding installed by prepare() or reset().
+    bool startsWithPadding(unsigned frames) const noexcept {
+        return history_==0 && canReadAhead(frames);
     }
     void readAhead(float *stereo,unsigned frames) const noexcept {
         const auto size=ring_.size();

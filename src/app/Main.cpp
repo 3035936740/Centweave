@@ -930,7 +930,7 @@ int runApp(int argc, char **argv) {
                     const std::string_view locale=argv[++i];
                     if(test && locale=="ja" && (std::string_view(argv[2]).starts_with("raster-") ||
                        std::string_view(argv[2])=="drum-pads" || std::string_view(argv[2])=="channel-panels" ||
-                       std::string_view(argv[2])=="audio-graph-edit" ||
+                       std::string_view(argv[2])=="audio-graph-edit" || std::string_view(argv[2])=="midi-drops" ||
                        std::string_view(argv[2])=="plugin-auto-pitch" ||
                        std::string_view(argv[2]).starts_with("plugin-program-preset-host-pitch") ||
                        std::string_view(argv[2])=="beginner-guide" || std::string_view(argv[2])=="keyboard-fifths" ||
@@ -998,7 +998,8 @@ int runApp(int argc, char **argv) {
             // Keep the controller and its two audio engines off the Windows
             // main-thread stack; native dialogs and audio probes need headroom.
             cw::PluginRestartWake pluginRestartWake;
-            auto appOwner = std::make_unique<cw::AppShell>(base, user, true, suspendExtensions);
+            auto appOwner = std::make_unique<cw::AppShell>(base, user, true, suspendExtensions,
+                                                           /*shareGuiVst2Owner=*/true);
             auto &app = *appOwner;
 #ifdef _WIN32
             std::unique_ptr<cw::ModalPluginWindows> modalPluginWindows;

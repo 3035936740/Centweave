@@ -6,23 +6,30 @@
 namespace cw {
 PlaybackAutomationClock::Position PlaybackAutomationClock::locate(const Segment &segment,std::uint64_t elapsed) noexcept {
     const auto first=segment.firstFrame,loopStart=segment.loopStart,loopEnd=segment.loopEnd;
-    if(loopEnd<=loopStart || first>=loopEnd)return {first+elapsed,UINT64_MAX,0};
+    if(loopEnd<=loopStart || first>=loopEnd)return {first+elapsed,UINT64_MAX,segment.quantumFloor};
     const auto toWrap=loopEnd-first;
-    if(elapsed<toWrap)return {first+elapsed,toWrap-elapsed,first==loopStart?loopStart:0};
+    if(elapsed<toWrap)return {first+elapsed,toWrap-elapsed,segment.quantumFloor};
     const auto within=(elapsed-toWrap)%(loopEnd-loopStart);
     return {loopStart+within,loopEnd-loopStart-within,loopStart};
 }
-void PlaybackAutomationClock::observe(std::uint64_t rendered,std::uint64_t frame,std::uint64_t loopStart,
-    std::uint64_t loopEnd) noexcept {
+std::uint64_t PlaybackAutomationClock::observe(std::uint64_t rendered,std::uint64_t frame,
+    std::uint64_t loopStart,std::uint64_t loopEnd) noexcept {
+    Segment next{rendered,frame,loopStart,loopEnd};
     if(count_){
         auto &last=history_[(first_+count_-1)%capacity];
-        if(last.loopStart==loopStart && last.loopEnd==loopEnd &&
-           locate(last,rendered-last.renderStart).frame==frame)return;
-        if(last.renderStart==rendered){last={rendered,frame,loopStart,loopEnd};return;}
+        const auto current=locate(last,rendered-last.renderStart);
+        // A continuous loop toggle neither starts a quantum nor cancels the
+        // one begun at the last wrap. A jump to a new loop start does.
+        if(current.frame==frame){
+            if(last.loopStart==loopStart && last.loopEnd==loopEnd)return current.quantumFloor;
+            next.quantumFloor=current.quantumFloor;
+        }else if(frame==loopStart)next.quantumFloor=loopStart;
+        if(last.renderStart==rendered){last=next;return next.quantumFloor;}
     }
     if(count_==capacity){first_=(first_+1)%capacity;--count_;}
-    history_[(first_+count_)%capacity]={rendered,frame,loopStart,loopEnd};
+    history_[(first_+count_)%capacity]=next;
     ++count_;
+    return next.quantumFloor;
 }
 PlaybackAutomationClock::Position PlaybackAutomationClock::delayed(std::uint64_t rendered,std::uint64_t delay) const noexcept {
     if(!count_)return {};

@@ -5,12 +5,29 @@
 #include "plugins/DeferredProgramInput.h"
 #include <future>
 namespace cw {
+class DirectPluginPool;
+class DirectPluginThread;
 // One request/epoch. Construct/start/pump/destroy on the bank's control owner;
 // publish to one processing owner before append/process/finish. Detach that
 // owner before teardown. The bank outlives all epochs and is rendered by host.
 class PluginProgramInputEpoch {
 public:
-    struct Config {std::filesystem::path plugin,worker;double rate=48000;int index=0;std::string origin;std::uint32_t bridgeFrames=512;std::uint64_t receiverKey=0;bool offline=false;std::optional<unsigned> projectMidiSource;};
+    struct Config {
+        std::filesystem::path plugin,worker;
+        double rate=48000;
+        int index=0;
+        std::string origin;
+        std::uint32_t bridgeFrames=512;
+        std::uint64_t receiverKey=0;
+        bool offline=false;
+        std::optional<unsigned> projectMidiSource;
+        // Only startPrepared may reuse the zone of the restored seed.
+        std::optional<MpeOutputConfig> preparedMpe;
+        // Borrowed only by the live device control owner for new MIDI sources.
+        DirectPluginPool *directPool=nullptr;
+        // A VST2 DLL can share a message window across all MIDI instances.
+        DirectPluginThread *legacyOwner=nullptr;
+    };
     // A spare is never audible until the control owner adopts the matching
     // state. Its preparation time does not belong to the input event clock.
     class Preload {
@@ -65,8 +82,8 @@ public:
     // The retirement callback must clear every old routing reference before
     // the explicit ack. Initializer restores host-owned gates if needed. Sink
     // routes notes/expressions through the bank and CC to this private source.
-    template<class Retire,class Initialize,class Sink>
-    void process(std::uint64_t frame,Retire &&retire,Initialize &&initialize,Sink &&sink)noexcept{
+    template<class Retire,class Initialize,class Sink,class Reject=std::nullptr_t>
+    void process(std::uint64_t frame,Retire &&retire,Initialize &&initialize,Sink &&sink,Reject reject=nullptr)noexcept{
         static_assert(std::is_nothrow_invocable_v<Retire &,std::uint64_t>);
         static_assert(std::is_nothrow_invocable_r_v<bool,Initialize &,const ReceiverView &,std::uint64_t>);
         static_assert(std::is_nothrow_invocable_r_v<bool,Sink &,const DeferredProgramInput::Event &,std::uint64_t,const ReceiverView &,std::uint64_t>);
@@ -77,7 +94,16 @@ public:
             acknowledge(result->token);
         }
         if(!beforeDispatch(frame))return;
-        pending().dispatchDue(frame,[&](const DeferredProgramInput::Event &event,std::uint64_t at)noexcept{return sink(event,at,receiver(),key);});
+        const auto send=[&](const DeferredProgramInput::Event &event,std::uint64_t at)noexcept{
+            return sink(event,at,receiver(),key);
+        };
+        if constexpr(std::is_same_v<Reject,std::nullptr_t>)pending().dispatchDue(frame,send);
+        else{
+            static_assert(std::is_nothrow_invocable_r_v<bool,Reject &,const DeferredProgramInput::Event &,const ReceiverView &>);
+            pending().dispatchDue(frame,send,DeferredProgramInput::capacity,[&](const auto &event)noexcept{
+                return reject(event,receiver());
+            });
+        }
         afterDispatch(frame);
     }
     // Processing owner. Complete only once all queued/held keys are finished

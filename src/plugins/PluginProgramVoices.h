@@ -9,13 +9,15 @@
 #include <thread>
 namespace cw {
 class PluginProgramAdmissionQueue;
+class DirectSourceRender;
+class DirectPluginPool;
 // Audio kernel for separately prepared preset receivers. The scheduler owns
 // preset/context selection and pedal retention; this class never loads state.
 // Receivers have fixed prepared bus/latency/tail metadata. The enclosing host
 // must stop/rebuild the group if a plugin invalidates that metadata.
 class PluginProgramVoices {
 public:
-    static constexpr unsigned maxReceivers=64,maxVoices=4096;
+    static constexpr unsigned maxReceivers=64,maxVoices=4096,maxMonitorWorkers=3;
     using ReceiverOutputTap=void(*)(void *,std::uint64_t,unsigned,std::uint64_t,std::span<const float>)noexcept;
     struct ReceiverFailure {
         std::uint64_t receiverKey=0;
@@ -77,10 +79,18 @@ public:
         bool adopted_=false;
         std::uint64_t receiverKey_=0;
         std::optional<std::uint64_t> retiredKey_;
+#ifdef _WIN64
+        DirectPluginPool *retirementPool_=nullptr;
+#endif
         explicit PreparedReceiver(std::uint64_t identity):identity_(identity),owner_(std::this_thread::get_id()){}
     public:
         PreparedReceiver(const PreparedReceiver &)=delete;
         PreparedReceiver &operator=(const PreparedReceiver &)=delete;
+#ifdef _WIN64
+        // Live input only. The pool outlives the epoch and its admission queue.
+        void deferUnadoptedClose(DirectPluginPool &pool) noexcept {retirementPool_=&pool;}
+        ~PreparedReceiver();
+#endif
         std::unique_ptr<IInstrument> takeRetired();
         std::uint64_t receiverKey()const noexcept{return receiverKey_;}
         // Processing owner after adoption, or control owner after acknowledgement.
@@ -127,8 +137,12 @@ public:
     // independently for explicit routing. Bus zero is never the aggregate.
     // Pass the source-plan frame when using audibleAt; zero keeps the legacy
     // ungated receiver API unchanged. Muting never skips DSP or delay processing.
+    // The device monitor may offer idle lanes for independent, private
+    // receivers. Only DSP is delegated. Routing and summation stay in slot order.
+    using MonitorWorkers=std::span<const std::unique_ptr<DirectSourceRender>>;
     bool render(float *output,int frames,std::uint64_t projectFrame=0,bool keepOtherReceivers=false,
-                bool continueHealthyDuringRestart=false,const PluginProgramVoices *recoverFrom=nullptr);
+                bool continueHealthyDuringRestart=false,const PluginProgramVoices *recoverFrom=nullptr,
+                MonitorWorkers workers={});
     // Private replay only. The tap receives the post-compensation contribution of each bus.
     void setReceiverOutputTap(ReceiverOutputTap tap,void *state) noexcept {
         receiverOutputTap_=tap;
@@ -164,5 +178,9 @@ public:
     void stopProcessing(); // Processing owner after the last render, outside the callback.
     // Quiescent creating control owner only; never reclaims from render().
     std::unique_ptr<IInstrument> extractFinished(std::uint64_t key);
+#ifdef _WIN64
+    // Final, stopped MIDI monitor teardown. Never used by arrangement or export.
+    void retireDirectInputs(DirectPluginPool &) noexcept;
+#endif
 };
 }

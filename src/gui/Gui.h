@@ -79,6 +79,8 @@ struct ControlMenu {
     // Draw a drag locally, but report a single edit when the pointer is released.
     // Useful for stopped receivers without an audio thread draining their queue.
     bool commitDragOnRelease = false;
+    // Live sliders keep reporting while held and include a final pointer move.
+    bool sampleDragEnd = false;
 };
 
 // Row/column helpers for explicit layouts.

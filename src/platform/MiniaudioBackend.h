@@ -1,6 +1,9 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include <memory>
+#ifdef _WIN64
+#include <future>
+#endif
 #include "engine/RecordingWindow.h"
 #include "engine/MixerAudioTap.h"
 #include "engine/LatencyProfile.h"
@@ -11,6 +14,9 @@
 #include <vector>
 namespace cw {
 class AudioEngine;
+#ifdef _WIN64
+class DirectPluginThread;
+#endif
 class AudioRecorder;
 class AudioInputBridge;
 class LatencyCalibration;
@@ -55,6 +61,12 @@ class MiniaudioBackend {
 
   public:
     explicit MiniaudioBackend(AudioEngine &, const AudioDeviceSettings & = {},const std::optional<AudioInputSettings> & = {});
+#ifdef _WIN64
+    // The control loop and engine must outlive the opening and the returned
+    // device. The device stays stopped until the normal preview starts it.
+    static std::future<std::unique_ptr<MiniaudioBackend>> preparePreview(
+        DirectPluginThread &owner,AudioEngine &engine,AudioDeviceSettings settings);
+#endif
     static std::vector<AudioOutputDevice> outputs();
     static std::vector<AudioOutputDevice> inputs();
     unsigned nativeSampleRate() const;
@@ -68,11 +80,13 @@ class MiniaudioBackend {
     void previewMetronomeClick(bool accent);
     void stopMetronomePreview();
     bool running() const;
+    // Last completed block, from callback entry through both delivery and DSP.
     double callbackLoadPercent() const noexcept;
     bool stop(); // False if the handshake or device stop failed.
-    // Stop all callbacks now. Playback-only WASAPI can finish draining
-    // already rendered output in parallel. start(), stop() and destruction join it.
+    // Quiesce the engine on the audio owner. A short playback-only WASAPI
+    // transition can leave the endpoint streaming silence until the next start.
     bool stopForTransport();
+    void releaseIdleTransport(); // Control owner, once per UI tick.
     double sampleRate() const;
     OutputAudioTap &outputTap() noexcept;
     unsigned period() const;
@@ -89,7 +103,16 @@ class MiniaudioBackend {
     unsigned nativeInputSampleRate() const;
     std::optional<LatencyDeviceKey> recordingLatencyKey() const;
     void enableTiming(bool); // Device stopped; previous samples remain available.
+    // Device callback through PCM delivery, including any prior DSP spill.
     CallbackTiming::Snapshot callbackTiming() const noexcept;
+    struct MixTiming {
+        // Worker blocks only. Full work ends at the later of delivery and
+        // DSP completion. It can exceed a period while PCM arrives on time.
+        std::uint64_t blocks=0,early=0,fullWorkOverBudget=0,maxFullWorkNs=0;
+        bool deviceUsesBasePriority=false; // Shared WASAPI without MMCSS.
+        unsigned deadlineThreadLimit=0; // Zero unless both handoff threads opted in.
+    };
+    MixTiming mixTiming() const noexcept;
     AudioDeviceEvents::Snapshot deviceEvents() const noexcept;
 #ifdef CW_WASAPI_PADDING_PROBE
     std::array<unsigned,2> nativeDuplexChannels() const noexcept;
@@ -102,7 +125,11 @@ class MiniaudioBackend {
     std::optional<bool> wasapiCallbackMmcss() const noexcept;
     WasapiRenderPaddingSnapshot renderPadding() const noexcept;
 #endif
-    void attachObserver(AudioCallbackObserver *); // Device stopped; non-owning, observer outlives backend.
+    // Attach while stopped. The observer outlives the backend. By default
+    // leave() sees the completed engine block. PcmOnly allows leave() to
+    // inspect or silence the output while the mixer finishes its DSP work.
+    enum class ObserverScope { Engine, PcmOnly };
+    void attachObserver(AudioCallbackObserver *,ObserverScope=ObserverScope::Engine);
 };
 class MiniaudioCapture {
     struct Impl;

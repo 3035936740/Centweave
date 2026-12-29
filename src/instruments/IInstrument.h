@@ -31,6 +31,7 @@ struct PluginAudioConfiguration {
     std::uint32_t inputs=0,outputs=0;
 };
 struct PluginParameter { std::uint32_t id=0; std::string name; double value=0; bool programSelector=false,hidden=false,readOnly=false; std::optional<double> defaultValue{}; };
+struct PlaybackParameterValue { std::uint32_t id; double value; bool programSelector; };
 using KeepHiddenPluginParameter = std::function<bool(std::uint32_t)>;
 enum class NoteReadiness {Ready,Pending,Failed};
 enum class PluginEditorOpenResult {Unsupported,Pending,Opened,Failed};
@@ -84,6 +85,24 @@ class IInstrument {
     }
     // GUI owner: snapshots and queued edits may be used while processing continues.
     virtual std::vector<PluginParameter> parameterSnapshot() {return parameters();}
+    // Stopped control owner. Input admission needs the same IDs as playback
+    // (including hidden controls) without a per-parameter value round trip.
+    virtual std::vector<std::uint32_t> playbackParameterIds() {
+        const auto values=playbackParameterValues();
+        std::vector<std::uint32_t> ids;
+        ids.reserve(values.size());
+        for(const auto &p:values)ids.push_back(p.id);
+        return ids;
+    }
+    // Stopped control owner. Seek needs current values, not display strings.
+    // This is deliberately separate from the editor and saved-state snapshots.
+    virtual std::vector<PlaybackParameterValue> playbackParameterValues() {
+        const auto snapshot=parameterSnapshot();
+        std::vector<PlaybackParameterValue> values;
+        values.reserve(snapshot.size());
+        for(const auto &p:snapshot)values.push_back({p.id,p.value,p.programSelector});
+        return values;
+    }
     virtual std::vector<PluginParameter> displayParameters(bool processing,const KeepHiddenPluginParameter &keepHidden) {
         auto values=processing?parameterSnapshot():parameters();
         std::erase_if(values,[&](const auto &parameter){
@@ -95,12 +114,32 @@ class IInstrument {
     virtual bool takeParameterPresentationChange() {return false;}
     virtual bool takeAudioPortNameChange() {return false;}
     virtual bool supportsLiveParameter(std::uint32_t) const {return true;}
-    virtual bool setLiveParameter(std::uint32_t id,double value) {setParameter(id,value);return true;}
-    virtual void setParameterTouchGuard(bool) {} // Audio thread; guard queued remote automation at execution.
+    virtual bool setLiveParameter(std::uint32_t id,double value) {return applyProjectParameter(id,value).has_value();}
+    virtual void setParameterTouchGuard(std::uint32_t) {} // Audio owner, including queued remote packets.
+    // Update the native editor immediately, even between two callbacks.
+    virtual void setEditorReadGuard(std::uint32_t) noexcept {}
+    // The worker binds a shared, atomically accessed editor token for the
+    // lifetime of this instance. Queued audio blocks carry separate tokens.
+    virtual void bindEditorReadGuard(std::uint32_t *) noexcept {}
+    // Exclusive control owner after stopping audio. Deliver any remaining
+    // native edits from submitted blocks before the take is finalized.
+    virtual bool finishPluginEditCapture() {return true;}
+    virtual bool parameterLatched(std::uint32_t,std::uint32_t) const {return false;}
+    bool automationReadHeld(std::uint32_t id,std::uint32_t guard) const {
+        return guard && (isLatchGuard(guard)?parameterLatched(id,guard):parameterGestureActive(id));
+    }
     virtual bool parameterGestureActive(std::uint32_t) const {return false;} // Audio thread only.
+    // Stopped control owner. Resolve metadata needed by an existing lane
+    // even when a native-only preset has never opened a parameter panel.
+    virtual void prepareAutomationParameter(std::uint32_t) {}
+    // Read-only feedback once exposed as a writable parameter. Keep old
+    // lanes loadable, but never forward their values to the processor.
+    virtual bool isAutomationMirror(std::uint32_t) const noexcept {return false;}
     virtual bool supportsParameterAutomation(std::uint32_t) const {return false;}
     // Audio-thread only; normalized value, applied before the next render block.
     virtual bool setAutomationParameter(std::uint32_t,double) {return false;}
+    // An explicit user edit is not a read from the recorded curve.
+    virtual bool setManualAutomationParameter(std::uint32_t id,double value) {return setAutomationParameter(id,value);}
     virtual std::vector<std::uint8_t> saveState() {return {};}
     // Exclusive non-audio owner during snapshot restore. Legacy adapters may
     // use state capture to flush queued edits.
@@ -138,6 +177,9 @@ class IInstrument {
     virtual bool takeStateDirty() {return false;}
     virtual bool takeRestartRequest() {return false;}
     virtual bool processingSuspendedForRestart() const noexcept {return false;}
+    // On an event rejection only. A controller can invalidate its mappings
+    // just before it publishes the one-shot restart notification.
+    virtual bool restartInvalidatedEvents() const noexcept {return processingSuspendedForRestart();}
     virtual bool completedAudioBeforeRestart() const noexcept {return false;}
     virtual unsigned takeRestartAudio(float *,unsigned) noexcept {return 0;}
     // Valid prefix of the render call that just raised a restart.
@@ -283,6 +325,7 @@ class IInstrument {
     virtual void setPitch(std::uint64_t, double) {}
     virtual bool supportsLivePitch() const {return false;}
     virtual bool usesSharedMidiPitchBend() const {return false;}
+    virtual bool usesMidi2NotePitch() const {return false;}
     // Audio owner: additive MPE zone transpose, including released pedal tails.
     // Separate from per-note target Hz; fixed manager sensitivity is +/-200 cents.
     virtual bool supportsMpeMasterPitch() const {return false;}

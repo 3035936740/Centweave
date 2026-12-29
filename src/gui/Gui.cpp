@@ -46,6 +46,11 @@ struct Gui::Layer {
     int z = 0;
     std::uint64_t frame = 0;
     bool visibleLastFrame = false;
+    // A snapshot carries window order only. Keep frame and hit testing live-only.
+    std::uint64_t backdropFrame = 0;
+    bool inPreviousWorkspace(std::uint64_t now) const {
+        return visibleLastFrame || (backdropFrame && backdropFrame + 1 == now);
+    }
     Rect content;
     Vec2 grab{};
     Rect startRect{}, modalRect{};
@@ -181,6 +186,9 @@ void Gui::beginFrame(const Input &input, float width, float height, double secon
     dragDropped_ = false;
 }
 void Gui::endFrame() {
+    // Extend only windows in the snapshot, and only over consecutive backdrop frames.
+    if(!backdropLists_.empty())for(auto &l : layers_)
+        if(l->backdropFrame && l->backdropFrame + 1 == frame_)l->backdropFrame = frame_;
     // Controls that disappeared while held or focused release their capture.
     if(active_ && !activeSeen_)active_ = 0;
     if(focused_ && !focusSeen_)focused_ = 0;
@@ -233,8 +241,10 @@ void Gui::drawTooltip() {
 }
 std::vector<DrawList> Gui::snapshotWorkspace() const {
     std::vector<const Layer *> layers;
-    for(const auto &l:layers_)if(l->frame==frame_ && (l->kind==Layer::Base || l->kind==Layer::Window))
+    for(const auto &l:layers_)if(l->frame==frame_ && (l->kind==Layer::Base || l->kind==Layer::Window)) {
+        if(l->kind==Layer::Window)l->backdropFrame=frame_;
         layers.push_back(l.get());
+    }
     std::stable_sort(layers.begin(),layers.end(),[](auto *a,auto *b){return a->z<b->z;});
     std::vector<DrawList> result;
     result.reserve(layers.size());
@@ -345,7 +355,7 @@ void Gui::drawWindowFrame(Layer &l, std::string_view title, unsigned flags, bool
     const auto &t = theme_;
     const bool front = [&] {
         int best = -1;Id bestId = 0;
-        for(auto &other : layers_)if(other->kind == Layer::Window && other->visibleLastFrame && other->z != zTool && other->z > best) {best = other->z;bestId = other->id;}
+        for(auto &other : layers_)if(other->kind == Layer::Window && other->inPreviousWorkspace(frame_) && other->z != zTool && other->z > best) {best = other->z;bestId = other->id;}
         return bestId == l.id || l.kind == Layer::Modal;
     }();
     const auto pane = rect.shrink(1);
@@ -423,7 +433,7 @@ bool Gui::beginWindow(std::string_view key, std::string_view title, Rect &rect, 
     idStack_.push_back(wid);
     if(open && !*open)return false;
     // A window that reappears (dialog opened, panel toggled on) comes to the front.
-    if(l.frame + 1 < frame_)l.z = ++zCounter_;
+    if(l.frame + 1 < frame_ && !l.inPreviousWorkspace(frame_))l.z = ++zCounter_;
     l.frame = frame_;
     const bool hovered = hoveredLayer_ == wid;
     if(hovered && (pressed(0) || pressed(1)))l.z = ++zCounter_;
@@ -517,7 +527,7 @@ void Gui::bringToFront(std::string_view key) {
 bool Gui::isWindowFront(std::string_view key) const {
     const Id wid = mixId(idStack_.front(), key.data(), key.size());
     int best = -1;Id bestId = 0;
-    for(auto &l : layers_)if(l->kind == Layer::Window && (l->frame == frame_ || l->visibleLastFrame) && l->z != zTool && l->z > best) {best = l->z;bestId = l->id;}
+    for(auto &l : layers_)if(l->kind == Layer::Window && (l->frame == frame_ || l->inPreviousWorkspace(frame_)) && l->z != zTool && l->z > best) {best = l->z;bestId = l->id;}
     return bestId == wid;
 }
 

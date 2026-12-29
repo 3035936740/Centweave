@@ -2,13 +2,17 @@
 #include "ui/AppShell.h"
 #include "ui/BeginnerGuide.h"
 #include "ui/ExampleProjects.h"
+#include "ui/RollMarkerTimeline.h"
 #include "core/ArrangementRows.h"
 #include "core/BeatMath.h"
+#include "core/EqualDivision.h"
 #include "core/Paths.h"
 #include "core/InstrumentNames.h"
 #include "project/MidiImport.h"
+#include "project/KeyboardMappingFile.h"
 #include "project/MidiTuning.h"
 #include <cmath>
+#include <cstdio>
 
 namespace cw {
 namespace {
@@ -42,6 +46,16 @@ void AppShell::beginMidiImport(const std::filesystem::path &path, std::optional<
             draft.channelId = document_.channels[*channel].id;
             const auto pattern = fromRoll && patternIndex_ < document_.patterns.size() ? patternIndex_ : activeUserPatternIndex();
             draft.patternId = document_.patterns[pattern].id;
+            const ImportedMidi::Note *first=nullptr;
+            for(const auto &track:draft.midi->tracks){
+                if(track.notes.empty())continue;
+                if(first){draft.multipleParts=true;break;}
+                first=&track.notes.front();
+                draft.multipleParts=std::ranges::any_of(track.notes,[&](const auto &n){
+                    return n.channel!=first->channel || n.port!=first->port;
+                });
+                if(draft.multipleParts)break;
+            }
         }
         midiImportDraft_ = std::move(draft);
         g().requestRedraw();
@@ -66,6 +80,57 @@ void AppShell::beginPlaylistMidiImport(const std::filesystem::path &path, gui::V
     }
 }
 
+void AppShell::setMidiImportTuning(const std::filesystem::path &path) {
+    if(!midiImportDraft_)return;
+    auto &draft=*midiImportDraft_;
+    draft.error.clear();
+    draft.tuning.reset();
+    draft.tuningLabel.clear();
+    draft.mapping.reset();
+    draft.mappingFile.clear();
+    draft.rootNote=draft.anchorDegree=0;
+    draft.rootOctave=draft.anchorOctave=4;
+    draft.rootOffset=0.;
+    draft.anchorKey=60;
+    draft.degreeLabels.clear();
+    draft.degrees.clear();
+    draft.tuningFile=pathToUtf8(path.filename());
+    if(!path.empty()){
+        try {
+            auto scale=readTuningScale(path);
+            if(scale.name.empty())scale.name=pathToUtf8(path.stem());
+            if(!scale.keyboardMapping){
+                // Scala omits 1/1. Its final interval is the repeat, not
+                // another degree in the same period. Keep the file order.
+                draft.degrees=scaleCents(scale);
+                draft.degreeLabels.emplace_back("1/1");
+                for(std::size_t i=1;i<scale.intervals.size();++i)
+                    draft.degreeLabels.push_back(scale.intervals[i-1]);
+            }
+            draft.tuningLabel=tuningDisplayName(scale,document_.edo);
+            draft.tuning=std::move(scale);
+        }catch(const std::exception &error){draft.error=L(error.what());}
+    }
+    g().requestRedraw();
+}
+
+void AppShell::setMidiImportMapping(const std::filesystem::path &path) {
+    if(!midiImportDraft_ || !midiImportDraft_->tuning)return;
+    auto &draft=*midiImportDraft_;
+    draft.mappingFile=pathToUtf8(path.filename());
+    draft.mapping.reset();
+    draft.error.clear();
+    if(!path.empty()){
+        try {
+            auto scale=*draft.tuning;
+            scale.keyboardMapping=parseMappingFile(readScalaFile(path));
+            if(mappedKeyFrequencies(scale).empty())throw std::runtime_error("Keyboard mapping has no playable keys");
+            draft.mapping=std::move(scale.keyboardMapping);
+        }catch(const std::exception &error){draft.error=L(error.what());}
+    }
+    g().requestRedraw();
+}
+
 void AppShell::midiImportPanel() {
     if(!midiImportDraft_)return;
     auto &draft = *midiImportDraft_;
@@ -78,53 +143,183 @@ void AppShell::midiImportPanel() {
     }
     bool open = true, apply = false;
     const bool teaching=guide_.open && guide_.lesson=="midi-import";
-    if(g().beginModal("midi-file-import", L("Import MIDI data"), 492, teaching?382:312, &open)) {
-        auto content = g().windowContent().shrink(12);
+    const bool splitOption=targeted && draft.multipleParts && draft.tuning.has_value();
+    const bool manual=draft.tuning && !draft.tuning->keyboardMapping && draft.mappingFile.empty();
+    const bool hasMeters=!draft.midi->meters.empty();
+    const bool hasMapping=draft.tuning && (draft.mapping || draft.tuning->keyboardMapping);
+    const float errorHeight=draft.error.empty()?0.f:g().wrappedHeight(570,draft.error)+12.f;
+    // Match Form's five-pixel gaps. Keep the actions fixed when the window is short.
+    const float sourceHeight=31.f+27+54+(targeted?0:27)+27+(splitOption?27:0);
+    const float tuningHeight=28.f+30+(draft.tuning?30:0)+(manual?121:hasMapping?59:0);
+    const float bodyHeight=(teaching?70:0)+sourceHeight+tuningHeight+errorHeight;
+    if(g().beginModal("midi-file-import", L("Import MIDI data"), 648, bodyHeight+88, &open)) {
+        const auto &theme=g().theme();
+        const auto content=g().windowContent().shrink(12);
+        const auto view=content.cutBottom(39);
+        const auto origin=g().beginScroll("midi-import-settings",view,bodyHeight,draft.scroll);
+        const auto textWidth=[&](const char *key){return std::ceil(g().font().measure(L(key),g().fontSize()));};
+        const float labelWidth=std::min(188.f,std::max({150.f,textWidth("Import tuning file...")+20,
+            textWidth("Import mapping file...")+20,2*std::max(textWidth("Select all"),textWidth("Select none"))+32}));
+        Form form(g(),{origin.x,origin.y,view.w-(view.h<bodyHeight?14.f:0.f),bodyHeight},labelWidth);
         if(teaching) {
             guide_.embedded=true;
-            g().textWrapped(content.takeTop(64),L(!targeted && draft.name + ".mid" == examples::practiceMidi?
+            g().textWrapped(form.row(65),L(!targeted && draft.name + ".mid" == examples::practiceMidi?
                 "Keep All MIDI tracks and all channels on for the full song. Channel 1 plays the lead, 2 plays chords and 10 plays drums. Click Import MIDI to confirm.":
-                "Select the tracks and channels you want to hear, then click Import MIDI. Cancel leaves the project untouched."),g().theme().accent);
-            content=content.cutTop(70);
+                "Select the tracks and channels you want to hear, then click Import MIDI. Cancel leaves the project untouched."),theme.accent);
         }
-        Form form(g(), content.cutBottom(35), 132);
-        form.dim(targeted ? draft.name + "  /  " + channel->name + "  /  " + pattern->name :
-            draft.playlistRow ? draft.name + "  /  " + L("Track") + " " + std::to_string(*draft.playlistRow + 1) : draft.name);
+        const auto caption=[&](gui::Rect box,const std::string &text,gui::Rgba color,gui::Align align=gui::Align::Left) {
+            g().label(box,text,color,0,align);
+            if(g().hoverable(box) && g().font().measure(text,g().fontSize())>box.w)g().tooltip(text);
+        };
+        const auto header=form.row(26);
+        g().icon(header.takeLeft(18).centered(16,16),gui::Icon::Midi,theme.accent);
+        const auto destination=targeted?channel->name+"  /  "+pattern->name:
+            draft.playlistRow?std::string(L("Track"))+" "+std::to_string(*draft.playlistRow+1):std::string{};
+        const float destW=destination.empty()?0.f:std::min(header.w*.55f,g().font().measure(destination,g().fontSize())+4.f);
+        caption(header.cutLeft(24).cutRight(destW+8),draft.name,theme.textBright);
+        if(destW>0)caption(header.takeRight(destW),destination,theme.textDim,gui::Align::Right);
         std::vector<std::string> tracks{L("All MIDI tracks")};
-        for(std::size_t i = 0; i < draft.midi->tracks.size(); ++i)
-            tracks.push_back(std::to_string(i + 1) + "  " + trackName(draft.midi->tracks[i], i));
-        form.combo(L("MIDI tracks"), draft.track, tracks);
-        const auto grid = form.row(54);
-        g().label(grid.takeLeft(132).takeTop(23), L("MIDI channels"));
-        const auto buttons = grid.cutLeft(132);
-        const float width = buttons.w / 8.f;
-        for(int i = 0; i < 16; ++i) {
-            gui::Gui::Scope scope(g(), std::uint64_t(i));
-            const gui::Rect box{buttons.x + (i % 8) * width, buttons.y + (i / 8) * 24, width - 3, 22};
-            if(g().button(std::to_string(i + 1), box, draft.channels[i] ? gui::ButtonStyle::Accent : gui::ButtonStyle::Normal))
-                draft.channels[i] = !draft.channels[i];
+        for(std::size_t i=0;i<draft.midi->tracks.size();++i)
+            tracks.push_back(std::to_string(i+1)+"  "+trackName(draft.midi->tracks[i],i));
+        form.combo(L("MIDI tracks"),draft.track,tracks);
+        const auto grid=form.row(49);
+        const auto channelLabel=grid.takeLeft(labelWidth-8);
+        g().label(channelLabel.takeTop(23),L("MIDI channels"));
+        gui::Row choose(channelLabel.takeBottom(21),4);
+        if(g().button(L("Select all"),choose.next(std::floor((channelLabel.w-4)/2))))draft.channels.fill(true);
+        if(g().button(L("Select none"),choose.rest()))draft.channels.fill(false);
+        const auto buttons=grid.cutLeft(labelWidth);
+        const float width=(buttons.w+4)/8.f;
+        for(int i=0;i<16;++i) {
+            gui::Gui::Scope scope(g(),std::uint64_t(i));
+            const float left=std::round((i%8)*width);
+            const float right=std::round((i%8+1)*width);
+            const gui::Rect box{buttons.x+left,buttons.y+(i/8)*26,right-left-4,23};
+            g().toggle(std::to_string(i+1),box,draft.channels[i]);
         }
-        if(targeted)form.checkbox(L("Merge with existing notes"), draft.merge);
-        else {
+        if(!targeted) {
             if(std::ranges::any_of(draft.midi->tracks,midi_import::namesDancePiano))
-                form.combo(L("SoundFont"), draft.source, {"MuseScore General", "Upright Piano KW", "Release Cut VCSL + MuseScore General"});
-            else form.combo(L("SoundFont"), draft.source, {"MuseScore General", "Upright Piano KW"});
-            form.checkbox(L("Import tempo"), draft.tempo);
+                form.combo(L("SoundFont"),draft.source,{"MuseScore General","Upright Piano KW","Release Cut VCSL + MuseScore General"});
+            else form.combo(L("SoundFont"),draft.source,{"MuseScore General","Upright Piano KW"});
         }
-        if(!draft.midi->meters.empty())form.checkbox(L("Import time signatures"), draft.meters);
+        const auto options=form.controlRow(22);
+        const auto firstOption=options.takeLeft(options.w*.5f);
+        if(targeted)g().checkbox(L("Merge with existing notes"),firstOption,draft.merge);
+        else g().checkbox(L("Import tempo"),firstOption,draft.tempo);
+        if(hasMeters)g().checkbox(L("Import time signatures"),options.cutLeft(firstOption.w),draft.meters);
+        if(splitOption)g().checkbox(L("Create instruments for additional MIDI parts"),form.controlRow(22),draft.splitParts);
+
+        const auto heading=form.row(23);
+        g().icon(heading.takeLeft(18).centered(16,16),gui::Icon::Tuning,theme.accent);
+        g().label(heading.cutLeft(24).takeLeft(214),L("Tuning and key mapping"),theme.accent);
+        if(draft.tuning)caption(heading.cutLeft(240),draft.tuningLabel,theme.accent,gui::Align::Right);
+        g().dl().hline(heading.x,heading.right(),heading.bottom()-1,theme.separator);
+        const auto fileRow=[&](const char *title,const std::string &file,const char *placeholder,auto chooseFile,auto clearFile){
+            const auto row=form.row(25);
+            if(g().button(title,row.takeLeft(labelWidth-8)))chooseFile();
+            const auto field=row.cutLeft(labelWidth);
+            g().inset(field);
+            const auto text=field.shrink(8,0);
+            if(file.empty())g().label(text,placeholder,theme.textDim);
+            else {
+                caption(text.cutRight(64),file,theme.text);
+                if(g().button(L("Clear"),field.takeRight(62).shrink(2),gui::ButtonStyle::Flat))clearFile();
+            }
+        };
+        fileRow(L("Import tuning file..."),draft.tuningFile,".scl  /  .tun  /  .swi",[&]{
+            requestFile(FileDialogKind::ScaleFile,[this](const auto &path){setMidiImportTuning(path);});
+        },[&]{setMidiImportTuning({});});
+        if(draft.tuning){
+            gui::Gui::Scope scope(g(),"midi-key-mapping");
+            const auto mappingHint=draft.tuning->keyboardMapping?std::string(L("Embedded key mapping")):
+                std::string(L("Optional key mapping"))+"  ·  .kbm  /  .map  /  .txt  /  .json";
+            fileRow(L("Import mapping file..."),draft.mappingFile,
+                mappingHint.c_str(),[&]{
+                requestFile(FileDialogKind::KeyboardMappingFile,[this](const auto &path){setMidiImportMapping(path);},
+                            {},FileDialogSpec{false,false,{".kbm",".map",".txt",".json"},{}});
+            },[&]{setMidiImportMapping({});});
+            const auto &mapping=draft.mapping?draft.mapping:draft.tuning->keyboardMapping;
+            if(mapping){
+                const auto area=form.row(54);
+                g().panel(area,theme.panelAlt,theme.border,3);
+                char info[180];
+                std::snprintf(info,sizeof(info),L("KBM: keys %d-%d; reference key %d = %.4f Hz"),
+                              mapping->firstKey,mapping->lastKey,mapping->referenceKey,mapping->referenceHz);
+                g().label(area.shrink(10,5).takeTop(22),info,theme.textBright);
+                g().label(area.shrink(10,5).takeBottom(22),L("Notes on unmapped keys are kept muted."),theme.textDim);
+            }else if(draft.mappingFile.empty()){
+                const auto &names=pitchClassChoices(rollKeyboard_.preferFlats.value_or(flatNames_));
+                const auto area=form.row(116);
+                const float half=std::floor((area.w-8)/2);
+                const auto column=[&](gui::Rect box,const char *title) {
+                    g().panel(box,theme.panelAlt,theme.border,3);
+                    const auto inner=box.shrink(10,8);
+                    g().label(inner.takeTop(18),title,theme.accent);
+                    return inner;
+                };
+                const auto root=column(area.takeLeft(half),L("Tuning root (1/1)"));
+                const auto midi=column(area.cutLeft(half+8),L("MIDI starting degree"));
+                const auto pitchRow=[&](gui::Rect col,const char *label,const char *key,int &index,
+                                        const auto &items,const char *octaveKey,int &octave) {
+                    gui::Row row(col.cutTop(23).takeTop(23));
+                    g().label(row.next(66),label);
+                    const auto oct=row.fromRight(46);
+                    const auto octLabel=row.fromRight(std::max(52.f,textWidth("Octave")));
+                    g().combo(key,row.rest(),index,items,true,{},0);
+                    g().label(octLabel,L("Octave"),theme.textDim,0,gui::Align::Right);
+                    g().integer(octaveKey,oct,octave,-1,10);
+                };
+                const int oldOctave=draft.rootOctave;
+                pitchRow(root,L("Note name"),"root-note",draft.rootNote,names,"root-octave",draft.rootOctave);
+                if(draft.anchorOctave==oldOctave)draft.anchorOctave=draft.rootOctave;
+                gui::Row offset(root.cutTop(51).takeTop(23));
+                g().label(offset.next(66),L("Offset"));
+                g().number("root-offset",offset.rest(),draft.rootOffset,-100.,100.,.01,"%+.4f",true," cent",{0.});
+
+                pitchRow(midi,L("Degree"),"start-degree",draft.anchorDegree,draft.degreeLabels,"degree-octave",draft.anchorOctave);
+                gui::Row anchor(midi.cutTop(51).takeTop(23));
+                g().label(anchor.next(66),L("Anchor key"));
+                g().integer("anchor-key",anchor.next(62),draft.anchorKey,0,127,true,{},{60.});
+                if(g().button(L("Use first note"),anchor.rest())){
+                    const ImportedMidi::Note *first=nullptr;
+                    for(std::size_t i=0;i<draft.midi->tracks.size();++i){
+                        if(draft.track && std::size_t(draft.track)!=i+1)continue;
+                        for(const auto &n:draft.midi->tracks[i].notes)
+                            if(draft.channels[n.channel] && (!first || n.start<first->start ||
+                                (n.start==first->start && n.order<first->order)))first=&n;
+                    }
+                    if(first)draft.anchorKey=int(first->key);
+                }
+                const auto frequency=[&](gui::Rect col,const std::string &key,double cents) {
+                    auto readout=col.takeBottom(21);
+                    char hz[64];
+                    std::snprintf(hz,sizeof(hz),"%.6f Hz",document_.referenceHz*std::exp2(cents/1200.));
+                    g().label(readout.takeLeft(120),key,theme.textDim);
+                    g().label(readout.cutLeft(120),hz,theme.textBright,0,gui::Align::Right);
+                };
+                frequency(root,"1/1  ·  "+names[draft.rootNote]+std::to_string(draft.rootOctave),draft.rootCents());
+                const auto anchorName=names[draft.anchorKey%12]+std::to_string(draft.anchorKey/12-1);
+                frequency(midi,"MIDI "+std::to_string(draft.anchorKey)+"  ·  "+anchorName,
+                    draft.rootCents()+draft.degrees[draft.anchorDegree]+(draft.anchorOctave-draft.rootOctave)*draft.degrees.back());
+            }
+        }
         if(!draft.error.empty())form.warning(draft.error);
+        g().endScroll(true);
+        g().separator(content.takeBottom(37).takeTop(2));
         gui::Row actions(content.takeBottom(25));
         if(g().button(L("Cancel"), actions.fromRight(90)))open = false;
-        if(g().key(gui::Key::Escape))open = false;
+        if(!fileRequest_ && g().key(gui::Key::Escape))open = false;
         const bool allowed = !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid() &&
+            !fileRequest_ && (draft.tuningFile.empty() || draft.tuning) && (draft.mappingFile.empty() || draft.mapping) &&
             std::ranges::any_of(draft.channels, [](bool channelEnabled) {return channelEnabled;});
         const auto submit=actions.fromRight(128);
         const bool clicked = g().button(L("Import MIDI"), submit, gui::ButtonStyle::Accent, allowed);
         if(teaching) {
-            guide_.cue=!allowed?buttons.takeLeft(width-3).takeTop(22):submit;
+            guide_.cue=!allowed?buttons.takeLeft(std::round(width)-4).takeTop(23):submit;
             markerGuideArrow(g(),guide_.cue);
         }
-        apply = open && allowed && (clicked || g().key(gui::Key::Enter, gui::ModNone, false));
+        apply = open && allowed && (clicked || (!g().textEntryActive() && !g().popupOpen() &&
+                                                     g().key(gui::Key::Enter, gui::ModNone, false)));
     }
     g().endModal();
     if(apply) {
@@ -142,6 +337,8 @@ void AppShell::midiImportPanel() {
 }
 
 void AppShell::applyMidiImport(const MidiImportDraft &draft) {
+    if(!draft.tuningFile.empty() && !draft.tuning)throw std::runtime_error("Invalid tuning scale");
+    if(!draft.mappingFile.empty() && !draft.mapping)throw std::runtime_error("Invalid Scala keyboard mapping");
     auto next = document_;
     const auto &midi = *draft.midi;
     const auto beat = [&](ImportedMidi::Tick tick) {return Beat(static_cast<std::int64_t>(tick), midi.division);};
@@ -164,13 +361,33 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
         imported.id = newId();
         imported.name = draft.name;
     }
-    const auto group = targeted ? std::string{} : uniqueGroupName(next, draft.name);
-    const bool usePrograms = !targeted && draft.source != 1;
+    const bool split=targeted && draft.tuning && draft.multipleParts && draft.splitParts;
+    const auto current=std::ranges::find(next.channels,draft.channelId,&Channel::id);
+    if(targeted && current==next.channels.end())return;
+    const auto group = targeted ? current->rackGroup : uniqueGroupName(next, draft.name);
+    const bool usePrograms = (!targeted && draft.source != 1) || split;
     const std::string bankAsset = usePrograms ? "resources/soundfonts/MuseScore_General.sf2" : Channel{}.asset;
-    if(!targeted && !std::filesystem::is_regular_file(base_ / pathFromUtf8(bankAsset)))
-        throw std::runtime_error("Bundled SoundFont missing. Rebuild or repair the installation.");
-    const auto lanes=midi_import::lanes(midi,draft.track,draft.channels,targeted,usePrograms);
+    auto lanes=midi_import::lanes(midi,draft.track,draft.channels,targeted && !split,usePrograms);
+    if(split){
+        // Keep the selected patch on the first musical part. Controller-only
+        // lanes must not take its place or import a new bank into it.
+        auto first=std::ranges::find_if(lanes,[](const auto &l){return !l.notes.empty();});
+        if(first!=lanes.end())std::rotate(lanes.begin(),first,first+1);
+        if(!lanes.empty())std::erase_if(lanes.front().controls,[](const auto *c){
+            return c->program || c->number==0 || c->number==32;
+        });
+        std::erase_if(lanes,[](const auto &l){return l.notes.empty() && l.controls.empty();});
+    }
     if(lanes.empty())throw std::runtime_error("The selected MIDI tracks and channels contain no notes or controllers.");
+    if((!targeted || (split && lanes.size()>1)) && !std::filesystem::is_regular_file(base_ / pathFromUtf8(bankAsset)))
+        throw std::runtime_error("Bundled SoundFont missing. Rebuild or repair the installation.");
+    auto scale=draft.tuning;
+    std::optional<midi_import::KeyTuning> tuning;
+    if(scale){
+        if(draft.mapping)scale->keyboardMapping=draft.mapping;
+        if(!scale->keyboardMapping)scale->rootCents=draft.rootCents();
+        tuning.emplace(*scale,draft.unisonKey());
+    }
     std::vector<unsigned> counts(midi.tracks.size());
     std::array<bool,16> reserved{},assigned{};
     for(const auto &lane:lanes){
@@ -182,7 +399,7 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
     for(const auto &lane:lanes){
         auto midiChannel=lane.channel;
         auto target=draft.channelId;
-        if(targeted){
+        if(targeted && (!split || &lane==&lanes.front())){
             // One destination instrument has only sixteen controller states.
             // Remap port collisions to unused slots without stealing a later channel.
             if(assigned[midiChannel]){
@@ -211,11 +428,43 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
             target = channel.id;
             next.channels.push_back(std::move(channel));
         }
-        midi_import::appendLane(imported,lane,midi.division,target,midiChannel,order,foldMidiInitialBend_);
+        midi_import::appendLane(imported,lane,midi.division,target,midiChannel,order,foldMidiInitialBend_,
+                                tuning ? &*tuning : nullptr);
+        if(scale && (!targeted || split || &lane==&lanes.front())){
+            Marker marker;
+            marker.id=newId();
+            marker.type="scale";
+            marker.patternId=imported.id;
+            marker.channelId=target;
+            marker.scaleId="scala";
+            marker.scaleGrid=importedScaleGrid(*scale,next.edo);
+            marker.label=tuningDisplayName(*scale,marker.scaleGrid->edo);
+            if(scale->keyboardMapping)syncMarkerRoot(marker);
+            else{
+                marker.scaleRoot=draft.rootNote;
+                marker.midiUnisonKey=draft.unisonKey();
+                marker.scaleRootOctave=draft.rootOctave;
+                marker.scaleRootOffsetCents=draft.rootOffset;
+                marker.label+=" · "+pitchClassChoices(rollKeyboard_.preferFlats.value_or(flatNames_))[marker.scaleRoot]+
+                              std::to_string(marker.scaleRootOctave);
+                if(draft.rootOffset!=0.){
+                    char offset[40];
+                    std::snprintf(offset,sizeof(offset)," %+.6g¢",draft.rootOffset);
+                    marker.label+=offset;
+                }
+            }
+            std::erase_if(next.markers,[&](const Marker &existing){
+                return existing.type=="scale" && existing.at==Beat{} &&
+                    existing.patternId==imported.id && existing.channelId==target;
+            });
+            next.markers.push_back(std::move(marker));
+        }
         hasNewNotes|=!lane.notes.empty();
     }
     midi_import::sortEvents(imported);
-    if (hasNewNotes) imported.midiTuning=inferMidiTuning(next,std::span(&imported,1),midi,draft.track);
+    // A supplied scale belongs to the destination instrument(s). Do not
+    // overwrite the grid inferred for unrelated instruments in this pattern.
+    if (hasNewNotes && !draft.tuning) imported.midiTuning=inferMidiTuning(next,std::span(&imported,1),midi,draft.track);
     std::ranges::stable_sort(imported.masterPitch, {}, [](const Pattern::MasterPitchEvent &event) {return event.at.value();});
     const auto songBeat = [&](ImportedMidi::Tick tick) {return combineBeat(draft.playlistStart,beat(tick),1);};
     if(!targeted && draft.tempo && draft.playlistStart != Beat{} && !midi.tempo.empty()) {
@@ -266,6 +515,36 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
     const auto id = imported.id;
     const auto firstNewChannel = document_.channels.size();
     if(targeted) {
+        // When only individual instruments have been placed, the newly
+        // imported lanes otherwise never reach the arrangement. Mirror the
+        // destination's placements, preserving offsets, loops and mutes.
+        if(split && firstNewChannel<next.channels.size() &&
+           !std::ranges::any_of(next.clips,[&](const Clip &c){return c.patternId==id && c.channelId.empty();})){
+            std::vector<Clip> placements;
+            for(auto &clip:next.clips){
+                if(clip.patternId!=id || clip.channelId!=draft.channelId)continue;
+                if(!clip.channelScoped){
+                    const auto &old=*std::ranges::find(document_.patterns,id,&Pattern::id);
+                    if(!std::ranges::all_of(old.notes,[&](const Note &n){return n.channelId==draft.channelId;}))continue;
+                    clip.channelScoped=true;
+                }
+                placements.push_back(clip);
+            }
+            for(std::size_t i=firstNewChannel;i<next.channels.size();++i){
+                const auto row=firstFreeArrangementRow(next);
+                for(auto clip:placements){
+                    clip.id=newId();clip.channelId=next.channels[i].id;
+                    clip.row=row;clip.sliceGroup.clear();
+                    if(clip.start==Beat{} && clip.sourceOffset==Beat{} && !clip.repeat){
+                        double end=clip.length.value();
+                        for(const auto &note:imported.notes)if(note.channelId==clip.channelId)
+                            end=std::max(end,note.start.value()+note.duration.value());
+                        if(end>clip.length.value())clip.length=Beat::fromDouble(end);
+                    }
+                    next.clips.push_back(std::move(clip));
+                }
+            }
+        }
         *std::ranges::find(next.patterns, id, &Pattern::id) = std::move(imported);
     } else {
         next.rackGroups.push_back(group);

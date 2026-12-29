@@ -341,12 +341,12 @@ void AppShell::primeMidiControls(AudioEngine &engine,std::size_t channel,std::un
         const auto invalidations=midiInputHistory_.invalidations();
         if(auto cached=midiInputHistory_.get(source,base_,midiControlInput_.generation())){
             const auto merged=mergePluginInputDeviceHistory(*cached,midiControlInput_.generation(),deviceHistory);
-            engine.primePluginInputContinuation(channel,merged);status_="Plugin input history restored for this track";
+            engine.primePluginInputContinuation(channel,merged,inputPluginPool());status_="Plugin input history restored for this track";
         }else if(midiMonitor_==MidiMonitor::Automatic && deviceHistory.empty() && !prepared &&
                  engine.startAutomaticPluginInput(channel,midiControlInput_.generation(),std::move(midiPreload_),
                     pendingPatternSync_.contains(instrument) || remoteEditorVisible(*instrument))){
             return;
-        }else if(engine.primePluginInputDeviceHistory(channel,deviceHistory,midiControlInput_.generation(),std::move(prepared)))midiError_="Unavailable historical plugin controls skipped; previous valid sound retained";
+        }else if(engine.primePluginInputDeviceHistory(channel,deviceHistory,midiControlInput_.generation(),std::move(prepared),inputPluginPool()))midiError_="Unavailable historical plugin controls skipped; previous valid sound retained";
         if(midiInputHistory_.invalidations()!=invalidations)midiError_="Plugin input cache invalidated; source or device session changed";
         return;
     }
@@ -517,7 +517,7 @@ void AppShell::releaseMidiNotes(bool resetControllers) {
                 if(selected)accepted=std::find(selected->inputOrders.begin(),selected->inputOrders.end(),entry.inputOrder)!=selected->inputOrders.end();
                 if(accepted && controls)controls->capture(entry.message,std::max(midiRecordingBeat(),controls->latestBeat()),false);
             }
-            if(selected && engine.pluginInputSourceMatches(channel,document_.channels[channelIndex_]))engine.primePluginInputContinuation(channel,*selected);
+            if(selected && engine.pluginInputSourceMatches(channel,document_.channels[channelIndex_]))engine.primePluginInputContinuation(channel,*selected,inputPluginPool());
             else if(auto *instrument=engine.instrument(channel))for(std::size_t i=midiControlInput_.history().size();i<next.history().size();++i){const auto &m=next.history()[i].message;
                 if(instrument->supportsMidiController(m.key) && !engine.previewControlChange(channel,m.status&15,m.key,m.value))midiOutputFailed_=true;
             }

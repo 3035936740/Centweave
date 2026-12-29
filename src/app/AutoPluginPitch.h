@@ -16,6 +16,8 @@ struct AutoResult {
     bool cached=false;
     std::string state;
     bool serumPadding=false;
+    // Manual replacements have no automatic probe. Inspect the module on the load worker.
+    void identifyPatchFormat(const std::filesystem::path &plugin);
     bool samePatch(const std::string &tested,const std::string &live) const;
 };
 // Only call from a background job. The returned snapshot always uses the

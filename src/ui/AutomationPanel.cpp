@@ -26,6 +26,14 @@ constexpr const char *shapeLabels[]{
 };
 static_assert(std::size(shapeLabels) == unsigned(AutomationShape::Wave) + 1);
 
+// Recording guards can be a single tick apart. Preserve their existing
+// positions even when there is no room for the normal edit margin.
+auto automationPointLimits(const AutomationLane &lane, std::vector<AutomationPoint>::const_iterator point) {
+    const double at = point->at.value();
+    const double low = point == lane.points.begin() ? 0. : std::min(at, std::prev(point)->at.value() + .00001);
+    const double high = std::next(point) == lane.points.end() ? 1000000. : std::max(at, std::next(point)->at.value() - .00001);
+    return std::pair{low, high};
+}
 
 }
 
@@ -175,6 +183,8 @@ void AppShell::automationValueEditPanel() {
     if(!automationValueDraft_)return;
     auto &draft = *automationValueDraft_;
     double *target = nullptr;
+    AutomationLane *targetLane = nullptr;
+    std::vector<AutomationPoint>::iterator targetPoint{};
     if(draft.noteCurveAt) {
         const auto pattern = std::ranges::find(document_.patterns, draft.lane, &Pattern::id);
         if(pattern != document_.patterns.end()) {
@@ -195,7 +205,11 @@ void AppShell::automationValueEditPanel() {
         const auto lane = std::ranges::find(document_.automation, draft.lane, &AutomationLane::id);
         if(lane != document_.automation.end()) {
             const auto point = std::ranges::find(lane->points, draft.point, &AutomationPoint::id);
-            if(point != lane->points.end())target = &point->value;
+            if(point != lane->points.end()) {
+                target = &point->value;
+                targetLane = &*lane;
+                targetPoint = point;
+            }
         }
     }
     if(!target || pendingProjectPopup_ || recordingOwnsTimeline() || exportFuture_.valid()) {
@@ -229,7 +243,8 @@ void AppShell::automationValueEditPanel() {
     if(draft.noteCurveVolume)value /= 100.;
     if(applied && *target != value) {
         auto before = document_;
-        *target = value;
+        if(targetLane) setAutomationPointValue(*targetLane, targetPoint, value);
+        else *target = value;
         changed(std::move(before));
     }
     if(applied || !open) {
@@ -618,8 +633,6 @@ void AppShell::automationPanel(gui::Rect area) {
     using gui::Vec2;
     const auto &t = g().theme();
     auto &dl = g().dl();
-    if (!g().down(0))
-        finishAutomationDrag();
     dl.fill(area, t.panelDark);
     dl.hline(area.x, area.right(), area.y, t.border, 2);
     if (g().layerHovered() && (g().pressed(0) || g().pressed(1)))
@@ -834,7 +847,7 @@ void AppShell::automationPanel(gui::Rect area) {
     if (deletePoints) {
         auto before = document_;
         if (automationAll_ || selected == lane->points.end()) lane->points.clear();
-        else lane->points.erase(selected);
+        else eraseAutomationPoint(*lane, selected);
         automationAll_ = false;
         automationPoint_.clear();
         changed(before);
@@ -842,13 +855,12 @@ void AppShell::automationPanel(gui::Rect area) {
     }
     if (selected != lane->points.end() && tools.remaining() > 200) {
         double at = selected->at.value(), value = selected->value;
-        const double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
-        const double high = selected + 1 == lane->points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
+        const auto [low, high] = automationPointLimits(*lane, selected);
         g().label(tools.next(34), L("Beat"), t.textDim, t.smallFont);
-        if (g().number("point-beat", tools.next(84), at, low, std::max(low, high), .25, "%.3f"))
+        if (g().number("point-beat", tools.next(84), at, low, high, .25, "%.3f", low < high) && low < high)
             selected->at = Beat::fromDouble(std::clamp(at, low, high));
         if (g().number("point-value", tools.next(84), value, minimum, maximum, reference ? .1 : (maximum - minimum) / 200, "%.2f", true, unit))
-            selected->value = value;
+            setAutomationPointValue(*lane, selected, value);
     }
     {
         char text[160];
@@ -945,7 +957,9 @@ void AppShell::automationPanel(gui::Rect area) {
             if (i) {
                 auto shape = lane->points[i - 1].shape;
                 if (shape == AutomationShape::Inherit) shape = lane->step ? AutomationShape::Hold : AutomationShape::Linear;
-                drawAutomationSegment(dl, plot, previous, here, shape, t.lcdText);
+                if(here.x>=plot.x && previous.x<=plot.right())
+                    visitAutomationPointSegment(previous,here,lane->points[i-1],p,shape,y,
+                        [&](Vec2 a,Vec2 b){dl.line(a,b,t.lcdText,2);});
             }
             const bool on = automationAll_ || p.id == automationPoint_;
             dl.circle(here, on ? 5.f : 4.f, on ? t.accent : t.lcdText);
@@ -1026,10 +1040,11 @@ void AppShell::automationPanel(gui::Rect area) {
     if (const auto action = automationPointMenu(plot, selected != lane->points.end() ? selected->shape : AutomationShape::Inherit,
                                                 false, editable && selected != lane->points.end())) {
         auto before = document_;
-        if (action->kind == AutomationPointAction::Kind::Delete) { lane->points.erase(selected); automationPoint_.clear(); }
+        if (action->kind == AutomationPointAction::Kind::Delete) { eraseAutomationPoint(*lane, selected); automationPoint_.clear(); }
         else {
             if(guide_.open && guide_.lesson=="auto-shape" && guide_.laneId==lane->id &&
                std::next(selected)!=lane->points.end() && selected->shape!=action->shape)guide_.observed=true;
+            if (selected->shape != action->shape) selected->section.reset();
             selected->shape = action->shape;
         }
         changed(before);
@@ -1054,28 +1069,25 @@ void AppShell::automationPanel(gui::Rect area) {
             auto existing = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return std::abs(p.at.value() - beat->value()) < 1e-6; });
             if (existing != lane->points.end())
                 automationPoint_ = existing->id;
-            else {
-                lane->points.push_back({newId(), *beat, valueAt()});
-                automationPoint_ = lane->points.back().id;
-                std::sort(lane->points.begin(), lane->points.end(), [](auto &a, auto &b) { return a.at.value() < b.at.value(); });
-            }
+            else automationPoint_ = insertAutomationPoint(*lane, *beat, valueAt())->id;
         } else if (hit >= 0)
             automationPoint_ = lane->points[std::size_t(hit)].id;
         automationDragging_ = !automationPoint_.empty();
         automationDragWidget_ = automationDragging_ ? widget : 0;
         selected = std::find_if(lane->points.begin(), lane->points.end(), [&](auto &p) { return p.id == automationPoint_; });
     }
-    if (editable && automationDragWidget_ == widget && press.held && selected != lane->points.end() &&
+    const bool finalMove=press.released && g().released(0) &&
+        (g().mouseDelta().x!=0 || g().mouseDelta().y!=0);
+    if (editable && automationDragWidget_ == widget && (press.held || finalMove) && selected != lane->points.end() &&
         (std::abs(mouse.x - automationPointPress_.x) > 2 || std::abs(mouse.y - automationPointPress_.y) > 2)) {
-        const double low = selected == lane->points.begin() ? 0 : (selected - 1)->at.value() + .00001;
-        const double high = selected + 1 == lane->points.end() ? 1000000 : (selected + 1)->at.value() - .00001;
+        const auto [low, high] = automationPointLimits(*lane, selected);
         if (const auto beat = automationEditBeat(beatAt(), low, high)) {
             selected->at = *beat;
             const float px = x(beat->value());
             if (document_.timeSnap && !g().alt() && px >= plot.x && px <= plot.right())
                 dl.vline(std::floor(px), plot.y, plot.bottom(), t.selectionBorder);
         }
-        selected->value = valueAt();
+        setAutomationPointValue(*lane, selected, valueAt());
     }
 }
 void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
@@ -1299,7 +1311,9 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
         automationDragging_ = true;
         automationDragWidget_ = widget;
     }
-    if (editable && automationDragWidget_ == widget && press.held && selected != points.end() &&
+    const bool finalMove=press.released && g().released(0) &&
+        (g().mouseDelta().x!=0 || g().mouseDelta().y!=0);
+    if (editable && automationDragWidget_ == widget && (press.held || finalMove) && selected != points.end() &&
         (std::abs(mouse.x - automationPointPress_.x) > 2 || std::abs(mouse.y - automationPointPress_.y) > 2)) {
         const double left = selected == points.begin() ? 0 : (selected - 1)->at.value() + .00001;
         const double right = selected + 1 == points.end() ? 1000000 : (selected + 1)->at.value() - .00001;

@@ -566,6 +566,7 @@ void AppShell::mixerInsertPanel(Rect area) {
     guideMark("mix-effect",button);
     std::optional<std::tuple<std::string, std::uint32_t, double, std::string>> selectAutomation;
     std::optional<std::size_t> removeEffect;
+    std::optional<bool> finishEffectTake;
     std::optional<std::pair<std::size_t,std::vector<PluginInputRoute>>> inputChange;
     for (std::size_t slot = 0; slot < document_.mixer[bus].effects.size(); ++slot) {
         auto &effect = document_.mixer[bus].effects[slot];
@@ -578,7 +579,12 @@ void AppShell::mixerInsertPanel(Rect area) {
         dl.stroke(row,t.border);
         dl.fill(row.takeLeft(3),!effect.enabled?t.border:expanded?t.accent:t.green);
         const auto inner=row.shrink(4,2);
-        g().checkbox("##enabled",inner.takeLeft(21),effect.enabled);
+        // Changing the recorded slot's enabled state invalidates the entire take.
+        const bool lockBypass = (pluginTake_ || pluginLoopFinalizing_) && pluginTakeBus_ == bus && pluginTakeSlot_ == slot;
+        const auto toggle = inner.takeLeft(21);
+        g().checkbox("##enabled",toggle,effect.enabled,!lockBypass);
+        if (lockBypass && pluginTake_ && g().hoverable(toggle))
+            g().tooltip(L("Space ends recording and adds the take."));
         const auto open=inner.cutLeft(22).cutRight(78);
         const auto name=pathToUtf8(pathFromUtf8(effect.asset).stem());
         auto title=name;
@@ -603,7 +609,7 @@ void AppShell::mixerInsertPanel(Rect area) {
             // Drawing an expanded slot must not stop a paused transport or
             // start the audio device again immediately after Space.
             if(!preparedDocument_ || !engine_.effectMatches(bus,slot,effect) || !engine_.effect(bus,slot)){
-                if(playing_ || enginePreviewing_ || paused_ || exportFuture_.valid())continue;
+                if(!effect.enabled || playing_ || enginePreviewing_ || paused_ || exportFuture_.valid() || takeRestorePending())continue;
                 ensurePluginPreview();
             }
             auto *plugin = engine_.effect(bus, slot);
@@ -642,12 +648,12 @@ void AppShell::mixerInsertPanel(Rect area) {
             }
             if (pluginTake_) {
                 if (pluginTakeBus_ == bus && pluginTakeSlot_ == slot) {
-                    if (f.button(L("Keep automation take"), gui::ButtonStyle::Accent)) finishPluginAutomationTake(true);
+                    if (f.button(L("Keep automation take"), gui::ButtonStyle::Accent)) finishEffectTake = true;
                     f.sameLine();
-                    if (f.button(L("Discard automation take"))) finishPluginAutomationTake(false);
+                    if (f.button(L("Discard automation take"))) finishEffectTake = false;
                 }
             } else {
-                f.combo(L("Automation write mode"), pluginWriteMode_, {"Touch", "Write"});
+                f.combo(L("Automation write mode"), pluginWriteMode_, {L("Touch"), L("Write"), L("Latch")});
                 f.pushDisabled(!playing_ || pluginLoopPreview_ || recorder_ || midiTake_ || exportFuture_.valid());
                 f.checkbox(L("Use plugin edit events"), pluginRecordOutput_);
                 if (f.button(L(pluginRecordOutput_ ? "Record plugin edit events" : "Record parameter controls"))) startPluginAutomationTake(bus, slot);
@@ -657,50 +663,53 @@ void AppShell::mixerInsertPanel(Rect area) {
             if(!processing)g().requestRedraw(.25);
             const auto interactingWithParameter=[&]{
                 const auto valueId=g().id("value"),automationId=g().id("automate");
-                return g().isActive(valueId) || g().wasActive(valueId) ||
+                return g().isActive(valueId) || g().wasActive(valueId) || g().focused()==valueId ||
                        g().isActive(automationId) || g().wasActive(automationId);
             };
             KeepHiddenPluginParameter keepHidden;
-            if(g().anyActive() || g().hadActive())keepHidden=[&](std::uint32_t parameter){
+            if(g().anyActive() || g().hadActive() || g().focused())keepHidden=[&](std::uint32_t parameter){
                 gui::Gui::Scope scope(g(), std::uint64_t(parameter) + 0x51ed27u);
                 return interactingWithParameter();
             };
-            for (const auto &parameter : plugin->displayParameters(processing,keepHidden)) {
+            const PluginParameterDisplay display(*plugin,processing,keepHidden,panelCommitPending(*plugin));
+            if(!display.fresh)g().requestRedraw(.05);
+            for (const auto &parameter : display.values) {
                 gui::Gui::Scope parameterScope(g(), std::uint64_t(parameter.id) + 0x51ed27u);
                 const Rect pr = f.row(20);
                 if(!pr.overlaps(g().clip()) && !interactingWithParameter())continue;
                 const bool takeTarget = pluginTakeBus_==bus && pluginTakeSlot_==slot;
-                const bool ownedByEditor = takeTarget && (pluginLoopFinalizing_ || (pluginTake_ && pluginTakeOutput_));
-                const bool live = !parameter.readOnly && !ownedByEditor && (!processing || plugin->supportsLiveParameter(parameter.id));
+                const bool ownedByEditor = takeTarget && pluginTake_ && pluginTakeOutput_;
+                const bool armed = !takeTarget || !pluginTake_ || (!pluginTake_->failed() && pluginTake_->armedParameter(parameter.id));
+                const bool live = display.fresh && !parameter.readOnly && armed && !ownedByEditor && !(takeTarget && pluginLoopFinalizing_) && (!processing || plugin->supportsLiveParameter(parameter.id));
                 const float labelW = std::min(110.f, pr.w * .4f);
                 g().label({pr.x, pr.y, labelW - 4, pr.h}, parameter.name, live ? t.text : t.textDisabled, t.smallFont);
                 double value = parameter.value;
                 const Rect slider{pr.x + labelW, pr.y, pr.w - labelW - 24, pr.h};
                 bool automate = false;
-                const bool canAutomate = !pluginTake_ && !pluginLoopPreview_ && plugin->supportsParameterAutomation(parameter.id);
-                const bool edited = g().slider("value", slider, value, 0, 1, "%.3f", live, false,
-                    {pluginTake_ ? std::nullopt : parameter.defaultValue, canAutomate ? &automate : nullptr,false,{},!processing});
+                const bool canAutomate = display.fresh && !parameter.readOnly && !pluginTake_ && !pluginLoopPreview_ && plugin->supportsParameterAutomation(parameter.id);
+                const bool edited = parameterSlider(display,*plugin,parameter,slider,live,processing,canAutomate,automate,value,bus,slot);
                 if (g().activated("value")) captureEffectAutomation(bus, slot, PluginEditKind::Begin, parameter.id);
-                if (edited) {
-                    captureEffectAutomation(bus, slot, PluginEditKind::Value, parameter.id, value);
+                if (ownedByEditor && !parameter.readOnly && g().hoverable(slider))
+                    g().tooltip(L("Use the plugin editor while recording plugin events."));
+                if (edited && live && captureEffectAutomation(bus, slot, PluginEditKind::Value, parameter.id, value)) {
                     try {
                         const bool capturing = pluginTake_ && eqTakeBus_==SIZE_MAX && !pluginTakeOutput_ && pluginTakeBus_==bus && pluginTakeSlot_==slot;
-                        const bool liveMixerEdit = playing_ && !pluginTake_ && !pluginLoopPreview_;
-                    const auto idleEdit=processing ? std::optional<double>{} : plugin->applyProjectParameter(parameter.id,value);
-                    const bool accepted=!processing ? idleEdit.has_value() :
-                        liveMixerEdit ? engine_.editLiveEffectParameter(bus,slot,parameter,value) :
-                                        plugin->setLiveParameter(parameter.id,value);
-                    if (!accepted) {
+                        const bool liveMixerEdit = playing_ && (capturing || (!pluginTake_ && !pluginLoopPreview_));
+                        const auto idleEdit=processing ? std::optional<double>{} : plugin->applyProjectParameter(parameter.id,value);
+                        const bool accepted=!processing ? idleEdit.has_value() :
+                            liveMixerEdit ? engine_.editLiveEffectParameter(bus,slot,parameter,value,capturing) :
+                                            plugin->setLiveParameter(parameter.id,value);
+                        if (!accepted) {
                             status_ = "Plugin control queue full or parameter unavailable";
                             if (pluginTake_) pluginTake_->invalidate();
                         } else {
-                        if(idleEdit)value=*idleEdit;
+                            if(idleEdit)value=*idleEdit;
+                            pluginStateUnsaved_ = true;
                             pendingPatternSync_.insert(plugin);
                             if (!liveMixerEdit && !capturing) engine_.rememberEffectManualParameter(bus,slot,parameter.id,value);
                             rememberEffectTweak(bus,slot,parameter.id,value);
                         }
                     } catch (const std::exception &e) {status_ = e.what();if (pluginTake_) pluginTake_->invalidate();}
-                    pluginStateUnsaved_ = true;
                 }
                 if (g().deactivated("value")) captureEffectAutomation(bus, slot, PluginEditKind::End, parameter.id);
                 if (g().iconButton("automate", gui::Icon::Automation, {pr.right() - 20, pr.y, 20, 20}, false, L("Parameter automation"), canAutomate) ||
@@ -719,6 +728,8 @@ void AppShell::mixerInsertPanel(Rect area) {
     const float used = f.used() + 20;
     if (std::abs(stored - used) > .5f) {stored = used;g().requestRedraw(0);}
     g().endScroll();
+    // Publishing a take can replace the graph. Finish after the last access to the slot.
+    if (finishEffectTake) finishPluginAutomationTake(*finishEffectTake,true);
 }
 
 void AppShell::builtinEqPanel(Form &f, std::size_t bus, bool editable) {
@@ -733,7 +744,7 @@ void AppShell::builtinEqPanel(Form &f, std::size_t bus, bool editable) {
         f.sameLine();
         if (f.button(L("Discard automation take"))) finishEqTake = false;
     } else if (!pluginTake_ && !pluginLoopPreview_) {
-        f.combo(L("Automation write mode"), pluginWriteMode_, {"Touch", "Write"});
+        f.combo(L("Automation write mode"), pluginWriteMode_, {L("Touch"), L("Write"), L("Latch")});
         f.pushDisabled(!playing_ || recorder_ || midiTake_ || exportFuture_.valid() || !fx.eqEnabled);
         if (f.button(L("Record EQ controls"))) {try {startEqAutomationTake(bus);} catch (const std::exception &e) {status_ = e.what();}}
         f.popDisabled();
@@ -793,10 +804,23 @@ void AppShell::builtinEqPanel(Form &f, std::size_t bus, bool editable) {
             eqDragBus_ = int(bus);
             if (eqDragBand_ >= 0) {captureEqAutomation(target(EqParameter::Frequency), PluginEditKind::Begin);captureEqAutomation(target(EqParameter::GainDb), PluginEditKind::Begin);}
         }
-        if (eqDragBand_ >= 0 && eqDragBus_ == int(bus) && press.held) {
+        // A final move and button-up can arrive in the same GUI frame.
+        // Sample it before End, but never sample a cancelled drag.
+        const auto delta = g().mouseDelta();
+        const bool movedOnRelease = press.released && g().released(0) && !press.pressed &&
+                                    (delta.x != 0 || delta.y != 0);
+        if (eqDragBand_ >= 0 && eqDragBus_ == int(bus) && (press.held || movedOnRelease)) {
             const double hz = std::clamp(20 * std::pow(1000., (mouse.x - graph.x) / graph.w), 20., 20000.);
             const double db = std::clamp(double((graph.cy() - mouse.y) * 48 / graph.h), -24., 24.);
-            if (recordingEq) {captureEqAutomation(target(EqParameter::Frequency), PluginEditKind::Value, hz);captureEqAutomation(target(EqParameter::GainDb), PluginEditKind::Value, db);}
+            if (recordingEq) {
+                // The press frame's delta includes motion toward the point.
+                // Only a later drag edits an axis in Touch and Latch.
+                const bool write=pluginWriteMode_==int(AutomationWriteMode::Write);
+                if(write || (!press.pressed && delta.x!=0))
+                    captureEqAutomation(target(EqParameter::Frequency),PluginEditKind::Value,hz);
+                if(write || (!press.pressed && delta.y!=0))
+                    captureEqAutomation(target(EqParameter::GainDb),PluginEditKind::Value,db);
+            }
             else {fx.eq[std::size_t(eqDragBand_)].hz = hz;fx.eq[std::size_t(eqDragBand_)].gainDb = db;fxEdited = true;}
         }
         if (eqDragBand_ >= 0 && !g().down(0)) {
@@ -889,7 +913,7 @@ void AppShell::builtinEqPanel(Form &f, std::size_t bus, bool editable) {
         document_.mixer[bus].eqEnabled = fx.eqEnabled;
         mixEdited_ = true;
     }
-    if (finishEqTake) finishPluginAutomationTake(*finishEqTake);
+    if (finishEqTake) finishPluginAutomationTake(*finishEqTake,true);
     if (selectEq) {try {selectEqAutomation(*selectEq);} catch (const std::exception &e) {status_ = e.what();}}
 }
 } // namespace cw

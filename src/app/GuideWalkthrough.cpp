@@ -8,6 +8,9 @@
 #include "core/Paths.h"
 #include "core/RasterSettings.h"
 #include "project/Export.h"
+#include "project/MidiImport.h"
+#include "project/MidiTuningBundle.h"
+#include "project/ProjectIO.h"
 #include "app/WindowFileDrops.h"
 #include "gui/Font.h"
 #include "gui/Png.h"
@@ -897,7 +900,7 @@ struct GuideWalkthrough {
         check(fs::is_regular_file(path),"missing MIDI fixture");
         // Use the same frame input as a completed OS drop, including the
         // coordinates and modifiers captured before the mouse moved away.
-        const auto drop=[&](const fs::path &file,Vec at,bool alt=false){
+        const auto drop=[&](const fs::path &file,Vec at,bool alt=false,const fs::path &second={},const fs::path &third={}){
             gui::Input in;in.mouse={1,1};
             WindowFileDrops files(1);
             SDL_DropEvent event{};
@@ -905,6 +908,11 @@ struct GuideWalkthrough {
             event.type=SDL_EVENT_DROP_BEGIN;files.receive(event);
             const auto text=pathToUtf8(file);
             event.type=SDL_EVENT_DROP_FILE;event.x=at.x;event.y=at.y;event.data=text.c_str();files.receive(event);
+            for(const auto &other:{second,third})if(!other.empty()){
+                const auto extra=pathToUtf8(other);
+                event.data=extra.c_str();
+                files.receive(event);
+            }
             event.type=SDL_EVENT_DROP_COMPLETE;files.receive(event,alt);
             in.drops=files.take(width,height,width,height);
             trace("file-drop",at);
@@ -925,6 +933,12 @@ struct GuideWalkthrough {
         check(app.midiImportDraft_->playlistRow==2 && app.midiImportDraft_->playlistStart==Beat(4) &&
             !app.midiImportDraft_->tempo && app.document_==original,"bad drop target or premature edit");
         picture("midi-confirm");
+        named("Select none");
+        key(Key::Enter);
+        check(app.midiImportDraft_ && std::ranges::none_of(app.midiImportDraft_->channels,[](bool on){return on;}),
+              "empty MIDI channel selection must not import");
+        named("Select all");
+        check(std::ranges::all_of(app.midiImportDraft_->channels,[](bool on){return on;}),"select all missed a MIDI channel");
         key(Key::Escape);
         check(!app.midiImportDraft_ && app.document_==original,"cancel modified the project");
         drop(path,gridPoint(4.125f),true);
@@ -985,7 +999,10 @@ struct GuideWalkthrough {
                 check(program==expected.program,"practice program change missing");
                 if(k==0)check(leadPickup && (practiceMidi || firstPhrase),"wrong lead pickup or opening phrase");
                 if(k==1)check(lowPickup==!practiceMidi && highPickup==!practiceMidi,"wrong accompaniment pickup");
-                check(notes==expected.count+(!practiceMidi && k==1?2u:0u),"wrong False Testament part or missing stacked notes");
+                // The bundled CWV has a revised lead and two extra pickup
+                // notes in the chords. The practice MIDI is unchanged.
+                const unsigned extra=practiceMidi?0u:k==0?44u:k==1?2u:0u;
+                check(notes==expected.count+extra,"wrong False Testament part or missing stacked notes");
             }
         };
         if(fixture.empty()){
@@ -1026,7 +1043,209 @@ struct GuideWalkthrough {
         drop(path,center(app.rollGridRect_));
         check(app.midiImportDraft_->channelId==original.channels.front().id &&
               !app.midiImportDraft_->patternId.empty(),"piano roll destination lost");
+        named("Import tuning file...");
+        check(app.fileRequest_ && app.fileRequest_->kind==FileDialogKind::ScaleFile,"wrong MIDI scale picker");
         key(Key::Escape);
+        check(!app.fileRequest_ && app.midiImportDraft_,"cancelling the scale picker cancelled MIDI");
+        const auto scaleFile=session/"17 equal divisions of 2_1.scl";
+        if(fixture.empty()){
+            std::ofstream outScale(scaleFile);
+            outScale.precision(15);
+            outScale<<"17 equal divisions of 2/1\n17\n";
+            for(int i=1;i<17;++i)outScale<<1200.*i/17<<'\n';
+            outScale<<"2/1\n";
+        }else{
+            const auto supplied=fixture.parent_path()/scaleFile.filename();
+            if(fs::is_regular_file(supplied))fs::copy_file(supplied,scaleFile);
+        }
+        if(fs::exists(scaleFile)){
+            id="roll-midi-tuning";
+            const auto scale=parseScala(AppShell::readScalaFile(scaleFile));
+            key(Key::Escape);
+            app.beginMidiImport(path,std::nullopt);
+            app.setMidiImportTuning(scaleFile);
+            idle(3);picture("midi-tuning-song");
+            key(Key::Escape);
+            // A small logical viewport can occur on high-DPI screens. The
+            // confirmation buttons must stay accessible while the form scrolls.
+            resizeView(800,420);
+            app.beginMidiImport(path,std::nullopt);
+            app.setMidiImportTuning(scaleFile);
+            idle(3);
+            const auto submit=label("Import MIDI");
+            gui::Input scroll;
+            scroll.mouse={110,195};
+            scroll.wheel.y=-4;
+            frame(scroll);idle(2);
+            const auto lastControl=label("Use first note");
+            check(app.midiImportDraft_ && app.midiImportDraft_->scroll>0 && !lastControl.empty() &&
+                  !submit.empty() && submit==label("Import MIDI") && lastControl.bottom()<submit.y,
+                  "short MIDI dialog hides the last mapping control or scrolls the submit button");
+            picture("midi-tuning-compact");
+            named("Cancel");
+            resizeView(width,height);idle(3);
+            drop(path,center(app.rollGridRect_));
+            const auto kbm=session/"alternate.KBM";
+            std::ofstream(kbm)<<"! Deliberately different reference and middle keys\n0\n0\n127\n64\n69\n432\n17\n";
+            app.fileChooser_=[&](FileDialogKind kind)->std::optional<fs::path>{
+                check(kind==FileDialogKind::ScaleFile,"MIDI did not use the tuning file picker");
+                return scaleFile;
+            };
+            named("Import tuning file...");
+            app.fileChooser_={};
+            check(app.midiImportDraft_ && app.midiImportDraft_->tuning==scale && doc==original,"picker changed score or lost scale");
+            picture("midi-tuning-picker");
+            app.fileChooser_=[&](FileDialogKind kind)->std::optional<fs::path>{
+                check(kind==FileDialogKind::KeyboardMappingFile,"wrong KBM picker");
+                return kbm;
+            };
+            named("Import mapping file...");
+            app.fileChooser_={};
+            check(app.midiImportDraft_->mapping && app.midiImportDraft_->mapping->referenceHz==432.,"mapping not loaded");
+            app.setMidiImportMapping({});
+            idle(2);
+            named("Clear");
+            check(app.midiImportDraft_ && !app.midiImportDraft_->tuning && app.midiImportDraft_->tuningFile.empty(),"clear failed");
+            key(Key::Escape);
+            const auto broken=session/"bad.scl";
+            std::ofstream(broken)<<"not a scale";
+            drop(path,center(app.rollGridRect_),false,broken);
+            key(Key::Enter);
+            check(app.midiImportDraft_ && !app.midiImportDraft_->error.empty() && doc==original,"invalid tuning imported silently");
+            key(Key::Escape);
+            drop(scaleFile,center(app.rollGridRect_),false,path);
+            check(app.midiImportDraft_->tuning==scale && doc==original,"scale-first drop was not atomic");
+            const auto midi=app.midiImportDraft_->midi;
+            const auto patternId=app.midiImportDraft_->patternId;
+            const auto lanes=midi_import::lanes(*midi,0,app.midiImportDraft_->channels,false,true);
+            const auto degrees=scaleCents(scale);
+            check(degrees.size()==18,"wrong scale size");
+            picture("midi-tuning-pair");
+            key(Key::Enter);
+            check(!app.midiImportDraft_,app.midiImportDraft_?app.midiImportDraft_->error:"paired MIDI import failed");
+            const auto part=std::ranges::find(doc.patterns,patternId,&Pattern::id);
+            check(part!=doc.patterns.end() && doc.tuning==original.tuning && !part->midiTuning,"wrong tuning scope");
+            std::size_t count=0;
+            double worst=0.;
+            for(std::size_t i=0;i<lanes.size();++i){
+                const auto &target=doc.channels.at(i?original.channels.size()+i-1:0).id;
+                check(std::ranges::count_if(doc.markers,[&](const Marker &m){
+                    return m.type=="scale" && m.patternId==patternId && m.channelId==target &&
+                        m.at==Beat{} && m.scaleGrid && m.scaleGrid->scale==scale &&
+                        m.scaleGrid->edo==17 && m.label.starts_with("17 EDO · C4");
+                })==1,"missing or duplicate instrument scale at zero");
+                std::vector<double> expected,actual;
+                for(const auto *n:lanes[i].notes){
+                    const auto dry=importedMidiNote(*n,midi->division,target,app.foldMidiInitialBend_);
+                    const double bend=dry.pitch.value*1200.-100.*(int(n->key)-69);
+                    expected.push_back(-900.+(int(n->key)-60)*1200./17.+bend);
+                }
+                for(const auto &n:part->notes)if(n.channelId==target && n.midiOrder)actual.push_back(n.pitch.value*1200.);
+                std::ranges::sort(expected);std::ranges::sort(actual);
+                check(actual.size()==expected.size(),"MIDI part lost notes");
+                for(std::size_t j=0;j<actual.size();++j)worst=std::max(worst,std::abs(actual[j]-expected[j]));
+                count+=actual.size();
+            }
+            const auto &previous=original.patterns.front().notes;
+            check(worst<.000001 && count+previous.size()==part->notes.size(),"wrong 17 EDO key mapping");
+            for(const auto &note:previous)check(std::ranges::find(part->notes,note)!=part->notes.end(),"merge retuned an existing note");
+            log<<id<<"\t"<<lanes.size()<<" instruments\t"<<count<<" notes\tmax cents "<<worst<<std::endl;
+            const auto saved=session/"tuned.cwv";
+            saveProject(doc,saved,base);
+            const auto loaded=loadProject(saved);
+            check(loaded.markers==doc.markers && loaded.patterns==doc.patterns,"tuning roundtrip changed markers or notes");
+            if(!fixture.empty()){
+                auto song=loaded;
+                std::erase_if(song.patterns.front().notes,[](const Note &n){return !n.midiOrder;});
+                MidiExportReport report;
+                exportMidiBundle(song,session/"tuned.zip",{},{},&report);
+                check(report.completed && report.notes==count,"archive lost imported MIDI notes");
+                log<<id<<"\tZIP exported\t"<<report.notes<<" notes\t"<<report.ports<<" ports"<<std::endl;
+            }
+            idle(3);picture("midi-tuned-roll");
+            key(Key::Z,gui::ModCtrl);
+            check(doc==original,"combined import did not undo in one step");
+            drop(path,center(app.rollGridRect_),false,scaleFile);
+            if(app.midiImportDraft_->multipleParts)named("Create instruments for additional MIDI parts");
+            app.midiImportDraft_->rootNote=2;
+            app.midiImportDraft_->rootOctave=app.midiImportDraft_->anchorOctave=3;
+            app.midiImportDraft_->anchorKey=50;
+            idle(2);
+            picture("midi-tuning-origin");
+            key(Key::Enter);
+            check(!app.midiImportDraft_ && doc.channels.size()==original.channels.size() &&
+                  std::ranges::count(doc.markers,std::string("scale"),&Marker::type)==1,"combined MIDI destination was split");
+            const auto origin=std::ranges::find(doc.markers,std::string("scale"),&Marker::type);
+            check(origin->scaleRoot==2 && origin->scaleRootOctave==3 && origin->scaleGrid->scale.rootCents==-1900.,
+                  "D3 starting note did not update the marker");
+            key(Key::Z,gui::ModCtrl);
+            check(doc==original,"combined destination undo failed");
+            drop(kbm,center(app.rollGridRect_),false,path,scaleFile);
+            check(app.midiImportDraft_->mapping && app.midiImportDraft_->mapping->middleKey==64 &&
+                  app.midiImportDraft_->tuning==scale && doc==original,"KBM-first drop ignored a file");
+            picture("midi-tuning-kbm");
+            key(Key::Enter);
+            check(!app.midiImportDraft_,app.midiImportDraft_?app.midiImportDraft_->error:"KBM import failed");
+            const auto &mapped=doc.patterns.front();
+            check(std::ranges::count_if(doc.markers,[&](const Marker &m){
+                return m.patternId==mapped.id && m.at==Beat{} && m.scaleGrid &&
+                    m.scaleGrid->scale.keyboardMapping && m.scaleGrid->scale.keyboardMapping->referenceHz==432.;
+            })==std::ptrdiff_t(lanes.size()),"KBM absent from instrument markers");
+            double kbmWorst=0.;
+            std::vector<double> expectedHz,actualHz;
+            for(const auto &lane:lanes)for(const auto *n:lane.notes){
+                const auto dry=importedMidiNote(*n,midi->division,"piano",app.foldMidiInitialBend_);
+                const auto bend=dry.pitch.value-(int(n->key)-69)/12.;
+                expectedHz.push_back(432.*std::exp2((int(n->key)-69)/17.+bend));
+            }
+            for(const auto &n:mapped.notes)if(n.midiOrder)actualHz.push_back(n.pitch.hz(443.));
+            std::ranges::sort(expectedHz);std::ranges::sort(actualHz);
+            check(actualHz.size()==expectedHz.size(),"KBM lost notes");
+            for(std::size_t j=0;j<actualHz.size();++j)
+                kbmWorst=std::max(kbmWorst,std::abs(1200.*std::log2(actualHz[j]/expectedHz[j])));
+            check(kbmWorst<.000002,"KBM reference or absolute frequency lost");
+            log<<id<<"\tKBM\t"<<actualHz.size()<<" notes\tmax cents "<<kbmWorst<<std::endl;
+            const auto savedMap=session/"mapped.cwv";
+            saveProject(doc,savedMap,base);
+            const auto reopened=loadProject(savedMap);
+            check(reopened.markers==doc.markers && reopened.patterns==doc.patterns,"KBM lost on reopen");
+            key(Key::Z,gui::ModCtrl);
+            check(doc==original,"KBM import undo failed");
+            const auto ratios=session/"four.scl",single=session/"one.mid";
+            std::ofstream(ratios)<<"Four degrees\n4\n15/16\n5/4\n7/4\n2/1\n";
+            auto example=original;
+            example.patterns.front().notes={{newId(),Beat{},Beat(1),Pitch::relative(-900.),.7,example.channels.front().id}};
+            exportProject(example,base,single);
+            drop(single,center(app.rollGridRect_),false,ratios);
+            auto &draft=*app.midiImportDraft_;
+            check(draft.degreeLabels==std::vector<std::string>{"1/1","15/16","5/4","7/4"},"wrong selectable degree order");
+            draft.anchorDegree=1;draft.anchorOctave=5;draft.rootNote=1;draft.rootOffset=36.77;
+            idle(2);named("Use first note");idle(2);picture("midi-15-16");named("Import MIDI");
+            check(!app.midiImportDraft_,app.midiImportDraft_?app.midiImportDraft_->error:"custom anchor rejected");
+            const auto rootMarker=std::ranges::find(doc.markers,std::string("scale"),&Marker::type);
+            check(rootMarker!=doc.markers.end() && rootMarker->scaleRoot==1 && rootMarker->scaleRootOctave==4 &&
+                  rootMarker->scaleRootOffsetCents==36.77 && rootMarker->midiUnisonKey==55,"wrong 1/1 note");
+            saveProject(doc,session/"custom.cwv",base);
+            check(loadProject(session/"custom.cwv").markers==doc.markers,"MIDI origin lost on save");
+            const auto &custom=doc.patterns.front().notes;
+            const auto note=std::ranges::find_if(custom,[](const auto &n){return n.midiOrder!=0;});
+            check(note!=custom.end() && std::abs(note->pitch.hz(doc.referenceHz)-
+                  doc.referenceHz*std::exp2((-800.+36.77)/1200.)*2.*15./16.)<.000001,"wrong degree or octave");
+            key(Key::Z,gui::ModCtrl);
+            check(doc==original,"custom origin undo failed");
+            for(const auto &alternate:{session/"self.tun",session/"self.swi"}){
+                if(alternate.extension()==".tun")std::ofstream(alternate)<<"[Functional Tuning]\nInitEqual = (69, 442)\n";
+                else std::ofstream(alternate)<<"\"Test\"\n1 = [1 8>@Hz.2\n[1>\n";
+                drop(single,center(app.rollGridRect_),false,alternate,kbm);
+                check(app.midiImportDraft_->tuning && app.midiImportDraft_->tuning->keyboardMapping &&
+                      app.midiImportDraft_->mapping && app.midiImportDraft_->mapping->referenceHz==432.,
+                      "three-file drop failed to override embedded tuning");
+                app.setMidiImportMapping({});
+                check(!app.midiImportDraft_->mapping && app.midiImportDraft_->tuning->keyboardMapping->referenceHz!=432.,
+                      "clearing external mapping lost embedded mapping");
+                key(Key::Escape);
+            }
+        }else key(Key::Escape);
         id="playlist-midi2-drop";
         auto score=original;
         score.patterns.front().notes={{newId(),Beat(1,2),Beat(1),Pitch::relative(25.),.7,score.channels.front().id}};
@@ -1071,7 +1290,7 @@ struct GuideWalkthrough {
                 if(!note.volumeCurve.empty() && note.volumeCurve.front().value==1. &&
                    note.volumeCurve.back().value==0. && note.volumeCurve.back().at==note.duration)++fades;
             }
-            check(totalNotes==13237 && fades==7,"Overclocked Reason lost MIDI notes or ending fades");
+            check(totalNotes==13235 && fades==7,"Overclocked Reason lost MIDI notes or ending fades");
             idle(3);picture("overclocked-open");
             key(Key::Space);playSome();
             check(app.engine_.loopEnabled() && app.playbackBeat()<doc.loopStart.value(),

@@ -562,8 +562,8 @@ void AppShell::keyboardConfigPanel() {
             auto &model=keyboardRowsFor(base,marker);
             const auto *grid=marker?&*marker->scaleGrid:base;
             const auto &scale=grid?grid->scale:document_.tuning;
-            const auto tuningName=scale.mode=="edo"?equalDivisionName(scale,model.count()):L(scale.name.c_str());
-            f->valueRow(L(marker?"Marker tuning":"Current tuning"),tuningName);
+            const auto tuningName=tuningDisplayName(scale,model.count());
+            f->valueRow(L(marker?"Marker tuning":"Current tuning"),L(tuningName.c_str()));
             const int available=marker?model.compatibleReferenceEdo():0;
             if(available) {
                 int pick=model.activeReferenceEdo()?1:0;
@@ -675,8 +675,8 @@ void AppShell::keyboardConfigPanel() {
         if(tuningKeyboard && !draft) {
             // The active marker can override the layout selected above.
             const auto &scale=marker?marker->scaleGrid->scale:base?base->scale:document_.tuning;
-            const auto name=scale.mode=="edo"?equalDivisionName(scale,rows.count()):L(scale.name.c_str());
-            f->valueRow(L("Keyboard preview"),std::string(L("Tuning keyboard"))+" · "+name);
+            const auto name=tuningDisplayName(scale,rows.count());
+            f->valueRow(L("Keyboard preview"),std::string(L("Tuning keyboard"))+" · "+L(name.c_str()));
         } else f->heading(L("Keyboard preview"));
         const auto tray=f->row(68);
         if(guided && !findLayout && !guide_.popupCue &&

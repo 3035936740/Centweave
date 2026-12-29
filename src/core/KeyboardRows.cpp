@@ -15,12 +15,6 @@ bool octavePeriod(const TuningScale &scale,const AppearancePitchGrid &layout) {
     if(scale.mode=="edo")return scale.equalPeriod.empty();
     return std::abs(layout.positions().back()-1200.)<1e-7;
 }
-bool equalDivision(const AppearancePitchGrid &layout,double period) {
-    if(layout.mapped() || std::abs(layout.positions().back()-period)>matchTolerance)return false;
-    for(int i=0;i<layout.size();++i)
-        if(std::abs(layout.positions()[i]-double(i)*period/layout.size())>matchTolerance)return false;
-    return true;
-}
 // The 5|3 Lambda mode and EDT examples are tabulated at
 // https://en.xen.wiki/w/Lambda_ups_and_downs_notation .
 constexpr std::string_view lambdaLetters="CDEFGHJAB";
@@ -244,7 +238,8 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
         resolved_=request=PitchNotation::Degree;
         referenceEdo=0;
     }
-    const bool uniformOctave=octavePeriod(pitch.scale,names_) && equalDivision(names_,1200.);
+    const auto division=divisionKind(pitch.scale,names_.positions());
+    const bool uniformOctave=division==DivisionKind::Octave;
     if(referenceEdo && referenceEdo==compatibleReferenceEdo())activeReferenceEdo_=referenceEdo_;
     octaveEdo_=activeReferenceEdo_?activeReferenceEdo_:uniformOctave?size_:0;
     const std::string_view wart=appearance.wart.empty()?defaultKeyboardWart(size_):appearance.wart;
@@ -252,10 +247,9 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
     const auto val=automaticKeyboardEdo() && octaveEdo_<=72
         ?edoNotationVal(octaveEdo_,wart):std::nullopt;
     const bool kud=octaveEdo_>=5 && val.has_value();
-    const bool lambda=(size_==9 || size_==13 || size_==18) && equalDivision(names_,1200.*std::log2(3.));
+    const bool lambda=(size_==9 || size_==13 || size_==18) && division==DivisionKind::Tritave;
     if(request==PitchNotation::Automatic || request==PitchNotation::TwelveTone) {
-        const bool equalSteps=automaticKeyboardEdo() ||
-            (!names_.mapped() && equalDivision(names_,names_.positions().back()));
+        const bool equalSteps=automaticKeyboardEdo() || division!=DivisionKind::Unequal;
         resolved_=kud?PitchNotation::Kud:lambda?PitchNotation::Lambda:
                   equalSteps?PitchNotation::Degree:PitchNotation::Reference;
     }

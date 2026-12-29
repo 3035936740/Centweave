@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "core/PluginFormat.h"
 #include <fstream>
 #include <cstdio>
 #include <iomanip>
@@ -35,7 +36,7 @@ void AppShell::pollSystemAudioOutput() {
             } else {
                 const auto timeline=preparedDocument_;
                 std::uint64_t frame=0;
-                stop(&frame);
+                stop(&frame,StopReason::ProjectSnapshot);
                 if(resumeSong || wasPaused)rememberStoppedPlayback(frame,oldRate,timeline?*timeline:document_);
                 engine_.captureStates(document_,false,nullptr,true);
                 preparedDocument_.reset();
@@ -60,7 +61,7 @@ void AppShell::pollSystemAudioOutput() {
                 catch(...) {auditionDevice_->start();throw;}
             } else if(!stopped || !sameTiming) {
                 if(!stopped)auditionDevice_.reset(); // Join before returning a borrowed source.
-                if(patternSourceMask_)stop();
+                if(patternSourceMask_ || !patternPluginEditors_.empty())stop(nullptr,StopReason::ProjectSnapshot);
                 else{
                     if(midiAudioEngine_==&auditionEngine_)detachMidiAudio();
                     if(!keyboardMain_)keyboardOff();
@@ -142,6 +143,30 @@ void AppShell::audioSettingsPanel() {
         if (f->button(L("Cancel"))) audioSettingsOpen_ = false;
     }
     endDialog("audio-settings", f);
+}
+
+void AppShell::commitAudioSettings(std::unique_ptr<MiniaudioBackend> replacement,double cursor,bool guided){
+    auditionDevice_.reset();
+    device_ = std::move(replacement);
+    headlessInput_.reset();
+    inputSession_ = inputRunning_ = false;
+    audioSettings_ = audioDraft_;
+    isolatePlugins_ = isolatePluginsDraft_;
+    protectDirectVst3Playback_ = protectDirectVst3PlaybackDraft_;
+    coverDirectVst3OpeningRestarts_ = coverDirectVst3OpeningRestartsDraft_;
+    directVst3ProtectionFrames_ = directVst3ProtectionFramesDraft_;
+    seekBeat_ = cursor;
+    preparedDocument_.reset();
+    std::ofstream file(user_ / "audio-settings.txt");
+    file << audioSettings_.sampleRate << ' ' << audioSettings_.bufferFrames << ' ' << std::quoted(audioSettings_.outputId) << ' ' << (isolatePlugins_ ? 1 : 0)
+         << ' ' << (protectDirectVst3Playback_ ? 1 : 0) << ' ' << directVst3ProtectionFrames_
+         << ' ' << (coverDirectVst3OpeningRestarts_ ? 1 : 0);
+    status_ = L("Audio settings applied. Press Space to resume.");
+    if (!file)
+        status_ = L("Audio settings applied; preferences could not be saved.");
+    audioError_.clear();
+    audioSettingsOpen_ = false;
+    if(guided && guide_.settings==SettingsCue::ApplyAudio)guide_.settings=SettingsCue::Close;
 }
 
 void AppShell::drawAudioSettings(Form &form) {
@@ -253,30 +278,27 @@ void AppShell::drawAudioSettings(Form &form) {
         try {
             // Prepare stopped device first; failure leaves current playback and device intact.
             auto replacement = headlessAudio_ ? nullptr : std::make_unique<MiniaudioBackend>(engine_, audioDraft_);
-            capturePluginStates();
-            const double cursor = playbackBeat();
-            stop();
-            auditionDevice_.reset();
-            device_ = std::move(replacement);
-            headlessInput_.reset();
-            inputSession_ = inputRunning_ = false;
-            audioSettings_ = audioDraft_;
-            isolatePlugins_ = isolatePluginsDraft_;
-            protectDirectVst3Playback_ = protectDirectVst3PlaybackDraft_;
-            coverDirectVst3OpeningRestarts_ = coverDirectVst3OpeningRestartsDraft_;
-            directVst3ProtectionFrames_ = directVst3ProtectionFramesDraft_;
-            seekBeat_ = cursor;
-            preparedDocument_.reset();
-            std::ofstream file(user_ / "audio-settings.txt");
-            file << audioSettings_.sampleRate << ' ' << audioSettings_.bufferFrames << ' ' << std::quoted(audioSettings_.outputId) << ' ' << (isolatePlugins_ ? 1 : 0)
-                 << ' ' << (protectDirectVst3Playback_ ? 1 : 0) << ' ' << directVst3ProtectionFrames_
-                 << ' ' << (coverDirectVst3OpeningRestarts_ ? 1 : 0);
-            status_ = L("Audio settings applied. Press Space to resume.");
-            if (!file)
-                status_ = L("Audio settings applied; preferences could not be saved.");
-            audioError_.clear();
-            audioSettingsOpen_ = false;
-            if(guided && guide_.settings==SettingsCue::ApplyAudio)guide_.settings=SettingsCue::Close;
+            const double cursor=playbackBeat();
+            const bool plugins=std::ranges::any_of(document_.channels,[](const Channel &c){return isPluginKind(c.kind);}) ||
+                std::ranges::any_of(document_.mixer,[](const auto &bus){return !bus.effects.empty();});
+            if(replacement && plugins && !document_.channels.empty()){
+                // An applied device or bridge change invalidates the old prepared
+                // graph. Stage the entire chain now so the next Space can reuse it.
+                if(isolatePluginsDraft_)pluginWorkerExecutable(true);
+                if(!beginAudioGraphEdit(L("Audio settings"),L("Preparing audio"),[this,cursor,guided]{
+                    auto &edit=*audioGraphEdit_;
+                    commitAudioSettings(std::move(edit.replacementDevice),cursor,guided);
+                    edit.modified=true;
+                    edit.song=false;
+                    edit.pattern.reset();
+                    edit.appliedStatus=status_;
+                }))throw std::runtime_error("Finish the active operation before applying audio settings.");
+                audioGraphEdit_->replacementDevice=std::move(replacement);
+            }else{
+                capturePluginStates();
+                stop();
+                commitAudioSettings(std::move(replacement),cursor,guided);
+            }
         } catch (const std::exception &e) {
             audioError_ = L(e.what());
         }

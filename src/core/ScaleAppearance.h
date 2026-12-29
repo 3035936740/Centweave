@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/FrameworkNotation.h"
+#include "core/EqualDivision.h"
 #include "core/TuningRatio.h"
 #include "core/WartNotation.h"
 #include <algorithm>
@@ -177,7 +178,7 @@ inline std::optional<PatternPitchGrid> frameworkAppearanceGrid(const PatternPitc
     const AppearancePitchGrid layout(grid,440.);
     PatternPitchGrid equal;
     equal.edo=layout.size();
-    if (equal.edo>=5 && equal.edo<=72 && sameAppearanceLayout(layout,AppearancePitchGrid(equal,440.))) {
+    if (equal.edo>=5 && equal.edo<=72 && divisionKind(grid.scale,layout.positions())==DivisionKind::Octave) {
         equal.scale.rootCents=grid.scale.rootCents;
         return equal;
     }

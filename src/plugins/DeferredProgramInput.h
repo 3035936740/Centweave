@@ -22,6 +22,8 @@ public:
         bool translatedPedal=false; // Interpreter-owned performance state; not a raw device receipt.
         double memberValue=-1; // -1: combined-only input; otherwise raw member expression [0,1].
         bool mpeMember=false;
+        // Identifies this press even if the client reuses an ID after a queued Note Off.
+        unsigned press=0;
     };
 private:
     std::array<Event,capacity> events_{};
@@ -44,7 +46,8 @@ public:
     bool waitForPreparation(Ticket,std::uint64_t frame,bool controlsReleased)noexcept;
     std::optional<std::uint64_t> nextFrame()const noexcept;
     const Event *front()const noexcept{return count_?&events_[read_]:nullptr;} // Owner only; do not retain across dispatch.
-    template<class Sink> unsigned dispatchDue(std::uint64_t frame,Sink &&sink,unsigned limit=capacity)noexcept{
+    template<class Sink,class Reject=std::nullptr_t>
+    unsigned dispatchDue(std::uint64_t frame,Sink &&sink,unsigned limit=capacity,Reject reject=nullptr)noexcept{
         static_assert(std::is_nothrow_invocable_r_v<bool,Sink &,const Event &,std::uint64_t>);
         if(phase_!=Phase::Playing)return 0;
         if(frame<clock_){fail(Error::InvalidTiming);return 0;}clock_=frame;unsigned delivered=0;
@@ -53,6 +56,13 @@ public:
             auto key=std::find(keys_.begin(),keys_.end(),event.id);
             if(event.kind==Kind::NoteOn){
                 if(key!=keys_.end()){fail(Error::InvalidEvent);break;}
+                if constexpr(!std::is_same_v<Reject,std::nullptr_t>){
+                    static_assert(std::is_nothrow_invocable_r_v<bool,Reject &,const Event &>);
+                    if(reject(event)){
+                        if(!rejectPendingNoteOn(ticket_,event.id,frame)){fail(Error::InvalidEvent);break;}
+                        continue;
+                    }
+                }
                 key=std::find(keys_.begin(),keys_.end(),0);if(key==keys_.end()){fail(Error::VoiceLimit);break;}
             }else if((event.kind==Kind::NoteOff || event.kind==Kind::PhysicalRelease) && key==keys_.end()){fail(Error::InvalidEvent);break;}
             if(!sink(event,at)){fail(Error::SinkRejected);break;}

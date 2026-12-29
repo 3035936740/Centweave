@@ -4,6 +4,7 @@
 #include "core/Model.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -279,11 +280,38 @@ inline void resolvePitch(ImportedMidi &midi, std::vector<PitchEvent> events) {
         }
     }
 }
+// A plain Scala scale has no MIDI key numbers. Middle C is the default unison,
+// adjacent keys advance one degree, including below the starting key.
+// Files with an explicit keyboard map carry their own absolute reference.
+struct KeyTuning {
+    std::array<std::optional<double>,128> keys{};
+    bool absolute;
+    explicit KeyTuning(const TuningScale &scale,int unisonKey=60):absolute(scale.keyboardMapping.has_value()){
+        if(absolute){
+            for(const auto &[key,hz]:mappedKeyFrequencies(scale))keys.at(key)=hz;
+        }else{
+            const auto degrees=scaleCents(scale);
+            const int count=int(degrees.size())-1;
+            if(!scale.periodic() || count<1)throw std::runtime_error("Invalid tuning scale");
+            for(int key=0;key<128;++key){
+                const int step=key-unisonKey;
+                const int degree=(step%count+count)%count;
+                keys[key]=scale.rootCents+degrees[degree]+((step-degree)/count)*degrees.back();
+            }
+        }
+    }
+    std::optional<Pitch> pitch(unsigned key,double bend) const {
+        const auto &value=keys.at(key);
+        if(!value)return {};
+        if(absolute)return Pitch{PitchBinding::AbsoluteHz,*value*std::exp2(bend/1200.)};
+        return Pitch::relative(*value+bend);
+    }
+};
 } // namespace midi_import
 
 // Materialize the sounding onset and preserve subsequent channel bends as per-note steps.
 inline Note importedMidiNote(const ImportedMidi::Note &source, unsigned division, const std::string &channel,
-                             bool foldInitialBend=true) {
+                             bool foldInitialBend=true, const midi_import::KeyTuning *tuning=nullptr) {
     Note note;
     note.id=newId();
     note.channelId=channel;
@@ -295,6 +323,10 @@ inline Note importedMidiNote(const ImportedMidi::Note &source, unsigned division
     const double initial=source.cents+(atStart?source.pitch.front().cents:0.);
     const double base=foldInitialBend?initial:source.attributeCents;
     note.pitch=Pitch::relative((int(source.key)-69)*100.+base);
+    if(tuning){
+        if(auto pitch=tuning->pitch(source.key,base))note.pitch=*pitch;
+        else note.muted=true; // Keep timing and original MIDI pitch for unassigned KBM keys.
+    }
     note.velocity=source.normalizedVelocity>=0 ? source.normalizedVelocity : source.velocity/127.;
     note.pressureCurve=source.pressure;
     note.midiChannel=source.channel;
@@ -373,7 +405,7 @@ inline std::uint64_t lastOrder(const Pattern &pattern){
     return last;
 }
 inline void appendLane(Pattern &pattern,const Lane &lane,unsigned division,const std::string &target,
-                       unsigned channel,std::uint64_t &last,bool foldInitialBend=true){
+                       unsigned channel,std::uint64_t &last,bool foldInitialBend=true,const KeyTuning *tuning=nullptr){
     if(pattern.midiCaptureId.empty())pattern.midiCaptureId=newId();
     std::vector<std::uint64_t> orders;
     for(const auto *n:lane.notes){
@@ -387,7 +419,7 @@ inline void appendLane(Pattern &pattern,const Lane &lane,unsigned division,const
         return last+1+std::uint64_t(std::ranges::lower_bound(orders,original)-orders.begin());
     };
     for(const auto *source:lane.notes){
-        auto note=importedMidiNote(*source,division,target,foldInitialBend);
+        auto note=importedMidiNote(*source,division,target,foldInitialBend,tuning);
         note.midiChannel=channel;
         note.midiCaptureId=pattern.midiCaptureId;
         note.midiOrder=order(source->order);

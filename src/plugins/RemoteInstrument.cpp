@@ -1,15 +1,18 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/RemoteInstrument.h"
+#include "plugins/DirectPluginThread.h"
 #include "plugins/PluginRenderPipeline.h"
 #include "plugins/PluginHost.h"
 #include "plugins/PluginPitchAdjustment.h"
 #include "plugins/HostPitchDsp.h"
 #include "plugins/ClapMidiPitch.h"
 #include "plugins/Vst2Mpe.h"
+#include "plugins/Vst3PianoWheels.h"
 #include "plugins/PluginEventClock.h"
 #include "plugins/MidiParameterState.h"
 #include "plugins/OutputRouting.h"
 #include "engine/AudioEngine.h"
+#include "core/MidiTuning.h"
 #include "core/Paths.h"
 #include "core/PluginAutomationTake.h"
 #include "mixer/LatencyDelay.h"
@@ -106,7 +109,10 @@ class RemoteInstrument final:public IInstrument, public PluginPitchReceiver {
     PluginEventClock eventClock_;
     void drainControls(){
         auto read=controlRead_.load(std::memory_order_relaxed);const auto write=controlWrite_.load(std::memory_order_acquire);
-        while(read!=write){if(!append(controls_[read]))break;read=(read+1)%controls_.size();}
+        while(read!=write && request_->eventCount<request_->events.size()){
+            if(!append(controls_[read]))break;
+            read=(read+1)%controls_.size();
+        }
         controlRead_.store(read,std::memory_order_release);
     }
     std::array<LatencyDelay,worker::maxOutputBuses+1> offlineDelays_;
@@ -153,7 +159,6 @@ class RemoteInstrument final:public IInstrument, public PluginPitchReceiver {
             if(event.type==1 || event.type==10){
                 if(!++t.serial)++t.serial;
                 t.tokens[slot]=t.serial;
-                t.base[slot]=HostPitchKey(event.hz,*hostPitch_).base;
             }
             event.id=t.tokens[slot];
         }
@@ -299,7 +304,14 @@ public:
     std::atomic<bool> editorEventProcessing_{false};
     bool editorVisible() const noexcept override{return requiresIdleEventProcessing() && client_.editorVisible();}
     bool requiresIdleEventProcessing() const noexcept override{return editorEventProcessing_.load(std::memory_order_acquire);}
-    PluginEditorOpenResult requestEditorOpen() noexcept override{return client_.requestEditorOpen();}
+    // Owner only. An opened floating window may have no host HWND and
+    // a completed asynchronous open may still be waiting for its UI poll.
+    bool editorMayBeOpen_=false;
+    PluginEditorOpenResult requestEditorOpen() noexcept override{
+        const auto result=client_.requestEditorOpen();
+        if(result!=PluginEditorOpenResult::Failed)editorMayBeOpen_=true;
+        return result;
+    }
     PluginEditorOpenResult pollEditorOpen() noexcept override{
         const auto result=client_.pollEditorOpen();
         if(result==PluginEditorOpenResult::Opened)editorEventProcessing_.store(true,std::memory_order_release);
@@ -307,10 +319,21 @@ public:
     }
     void cancelEditorOpen() noexcept override{client_.cancelEditorOpen();}
     std::string_view editorOpenError() const noexcept override{return client_.editorOpenError();}
-    bool showEditor() override{control();const bool opened=client_.showEditor();if(opened)editorEventProcessing_.store(true,std::memory_order_release);return opened;}
+    bool showEditor() override{control();const bool opened=client_.showEditor();if(opened){editorMayBeOpen_=true;editorEventProcessing_.store(true,std::memory_order_release);}return opened;}
     void setEditorAppearance(const PluginEditorAppearance &appearance) noexcept override {client_.setEditorAppearance(appearance);}
     PluginPresetAction takePresetMenuRequest() noexcept override{return client_.takePresetMenuRequest();}
-    void hideEditor() override{control();client_.hideEditor();}
+    void hideEditor() override{control();client_.hideEditor();editorMayBeOpen_=false;}
+    void hideForSnapshot(){
+        if(!editorMayBeOpen_)return;
+        if(!snapshotOwner())throw std::runtime_error("Remote control requires owner thread");
+        cancelEditorOpen();
+        if(failed_)throw std::runtime_error("Remote plugin pipeline failed");
+        // Drain submitted audio only. The pending parameter overlay is
+        // part of the snapshot and the next real block still owns its events.
+        beginSuspendedState({},true);
+        client_.hideEditor();
+        editorMayBeOpen_=false;
+    }
     void closeLegacyEditorBeforeStopping(){
         if(!legacySerumEditor_ || !editorEventProcessing_.load(std::memory_order_acquire))return;
         if(!client_.closeEditorWhileRendering())
@@ -322,8 +345,20 @@ public:
         while(pipeline_.completedJobs()-last<48 && std::chrono::steady_clock::now()<deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         editorEventProcessing_.store(false,std::memory_order_release);
+        editorMayBeOpen_=false;
     }
     void deferEditorParameter(std::uint32_t id) override{control();client_.deferEditorParameter(id);}
+    bool finishPluginEditCapture() override {
+        // The device is stopped. Complete only the captured audio and retain
+        // the bridge delay for Resume. A VST editor can still have delivered
+        // an SDK callback after the last complete packet left the worker.
+        if(failed_ || std::this_thread::get_id()!=owner_)return false;
+        try{
+            if(!pipeline_.drainForSnapshot()){fail();return false;}
+            if(client_.restartPending())return false;
+            return clap_ || client_.confirmReplayControls(5000);
+        }catch(...){fail();return false;}
+    }
     bool popPluginEdit(PluginEditEvent &event) override{if(!client_.popPluginEdit(event))return false;if(event.kind==PluginEditKind::Value)rememberProjectEdit(event.parameter,event.value);return true;}
     bool takePluginEditOverflow() override{const bool lost=feedbackLost_.exchange(false);return client_.takePluginEditOverflow() || lost;}
     bool takeStateDirty() override{const bool gui=guiDirty_.exchange(false);return client_.takeStateDirty() || gui;}
@@ -397,6 +432,7 @@ public:
         return true;
     }
     std::vector<PluginParameter> parameterSnapshot() override{return client_.parameterSnapshot();}
+    std::vector<PlaybackParameterValue> playbackParameterValues() override{return client_.playbackParameterValues();}
     std::vector<PluginParameter> displayParameters(bool processing,const KeepHiddenPluginParameter &keepHidden) override{
         return client_.displayParameters(processing,keepHidden);
     }
@@ -412,7 +448,8 @@ public:
         eventClock_.publish(frame,frames,rate,stamp);request_->clockFrame=frame;request_->clockFrames=frames;request_->clockRate=rate;request_->clockStamp=stamp;
     }
     std::int64_t uiEventFrameAt(std::uint64_t stamp) const override{return eventClock_.frameAt(stamp);}
-    void setParameterTouchGuard(bool enabled) override{request_->touchGuard=enabled;}
+    void setParameterTouchGuard(std::uint32_t guard) override{request_->touchGuard=guard;}
+    void setEditorReadGuard(std::uint32_t guard) noexcept override{client_.setEditorReadGuard(guard);}
     bool parameterGestureActive(std::uint32_t id) const override{return client_.parameterGestureActive(id);}
     bool supportsParameterAutomation(std::uint32_t id) const override{return client_.supportsParameterAutomation(id);}
     bool setAutomationParameter(std::uint32_t id,double value) override{if(!client_.midiMetadataValid() || !supportsParameterAutomation(id) || !std::isfinite(value) || value<0 || value>1)return false;return append({id,5,0,value,0});}
@@ -436,6 +473,7 @@ public:
     }
     bool usesGlobalPitchBendOnly() const override{return !failed_ && client_.usesGlobalPitchBendOnly();}
     bool usesSharedMidiPitchBend() const override{return !failed_ && client_.usesSharedMidiPitchBend();}
+    bool usesMidi2NotePitch() const override{return !failed_ && client_.usesMidi2NotePitch();}
     HostPitchStats pitchStats() const noexcept override {return client_.pitchStats();}
     void preparePitchOffline(unsigned count) override {
         if(hostPitch_){control();client_.preparePitchOffline(count);}
@@ -462,14 +500,59 @@ public:
             if(notes_[i] && noteOwners_[i].channel==channel && standardMidiKeys_[i]==*key)return std::nullopt;
         return key;
     }
+    // Reject an unaddressable key before reserving a voice or posting a
+    // Note On. A worker rejection would stop the entire audio graph. MPE,
+    // shared wheels and host pitch have their own wider admission rules.
+    bool prepareAttack(std::size_t slot,unsigned channel,double hz,double velocity) {
+        if(!std::isfinite(hz) || hz<=0 || hz>=rate_/2 || !std::isfinite(velocity) || velocity<0 || velocity>1)return false;
+        if(hostPitch_){
+            // Match HostPitchInstrument::start even when the nearest source
+            // key is clamped or falls on the other side of Nyquist.
+            const auto [raw,base]=HostPitchKey(hz,*hostPitch_);
+            const double ratio=hz/base;
+            if(velocity<=0 || raw>=rate_/2 || ratio<HostPitchDsp::minRatio || ratio>HostPitchDsp::maxRatio)return false;
+            pitchTracking_->base[slot]=base;
+            return true;
+        }
+        const bool vst3=!legacyVst2_ && !clap_;
+        if(pitchAdjustment_.mts || (clap_ && usesMidi2NotePitch())){
+            const auto pitch=69+12*std::log2(hz/440);
+            // MTS uses one table across channels, MIDI 2.0 rotates keys
+            // per channel. An overlap can select a different key trim.
+            if(!vst3 && (velocity<=0 || pitch<0 || pitch>=128))return false;
+            const int preferred=vst3?Vst3PianoWheels::noteKey(pitch).value_or(-1):
+                std::min(127,int(std::round(pitch)));
+            if(preferred<0)return false;
+            std::array<bool,128> used{};
+            unsigned count=0;
+            for(std::size_t i=0;i<notes_.size();++i)if(notes_[i]){
+                if(++count>=128)return false;
+                if(pitchAdjustment_.mts || noteOwners_[i].channel==channel)used[standardMidiKeys_[i]]=true;
+            }
+            int key=preferred;
+            if(pitchAdjustment_.mts)key=mts::availableKey(preferred,used);
+            else while(used[key])key=(key+1)%128; // Fewer than 128 voices are held.
+            if(key<0)return false;
+            const auto corrected=pitch+pitchAdjustment_.keyOffset(key);
+            if(!(corrected>=0 && corrected<128))return false;
+            standardMidiKeys_[slot]=key;
+            return true;
+        }
+        if(vst3)return Vst3PianoWheels::noteKey(69+12*std::log2(hz/440)).has_value();
+        if(legacyVst2_ || supportsMpeMasterPitch() || usesSharedMidiPitchBend() || usesGlobalPitchBendOnly())return true;
+        const auto key=std::round(69+12*std::log2(hz/440));
+        return key>=0 && key<=127;
+    }
     bool noteOn(std::uint64_t id,double hz,double velocity) override{
         // A CLAP effect with no supported note port can still process audio.
         // Reject locally as ClapHost does. A rejected event sent to the
         // worker would fail the entire block, including its audio input.
         if(clap_ && !midiNoteChannelMask() && !supportsMpeMasterPitch())return false;
-        if(failed_ || request_->eventCount==request_->events.size() || !id || !std::isfinite(hz) || hz<=0 || hz>=rate_/2 || !std::isfinite(velocity) || velocity<0 || velocity>1)return false;
+        if(failed_ || request_->eventCount==request_->events.size() || !id)return false;
         if(std::find(notes_.begin(),notes_.end(),id)!=notes_.end())return false;
         const auto free=std::find(notes_.begin(),notes_.end(),0);if(free==notes_.end())return false;
+        const auto channel=privateAllDialects_?projectMidiSource_.value_or(0):0;
+        if(!prepareAttack(free-notes_.begin(),channel,hz,velocity))return false;
         if(supportsMpeMasterPitch()){
             const auto zone=mpeOutputConfiguration();
             if(!zone || velocity<=0 || !hasRawMpeRoom(mpeNoteOnAdmission))return false;
@@ -481,7 +564,6 @@ public:
             mpeMembers_[free-notes_.begin()]=*member;
             standardMidiKeys_[free-notes_.begin()]=*key;
         }
-        const auto channel=privateAllDialects_?projectMidiSource_.value_or(0):0;
         const bool sharedPitch=usesSharedMidiPitchBend();
         const auto sharedNote=sharedPitch?midiPitch_.note(pitchChannel(channel),69+12*std::log2(hz/440),velocity):std::nullopt;
         if(sharedPitch && !sharedNote)return false;
@@ -505,10 +587,10 @@ public:
     bool startChannelNote(std::uint64_t id,double hz,double velocity,unsigned channel,bool fixedPitch) {
         if(channel>15 || failed_ || request_->eventCount==request_->events.size() ||
            supportsMpeMasterPitch() || !(midiNoteChannelMask()&(1u<<channel)) ||
-           (privateAllDialects_ && projectMidiSource_!=channel) || !id || !std::isfinite(hz) || hz<=0 || hz>=rate_/2 ||
-           !std::isfinite(velocity) || velocity<0 || velocity>1)return false;
+           (privateAllDialects_ && projectMidiSource_!=channel) || !id)return false;
         if(std::find(notes_.begin(),notes_.end(),id)!=notes_.end())return false;
         const auto free=std::find(notes_.begin(),notes_.end(),0);if(free==notes_.end())return false;
+        if(!prepareAttack(free-notes_.begin(),channel,hz,velocity))return false;
         const bool sharedPitch=usesSharedMidiPitchBend();
         const auto sharedNote=sharedPitch?midiPitch_.note(pitchChannel(channel),69+12*std::log2(hz/440),velocity):std::nullopt;
         if(sharedPitch && !sharedNote)return false;
@@ -928,8 +1010,11 @@ public:
         // CLAP inserts can hold modulated delay or feedback beyond their
         // declared latency. Deliver reset on the worker's audio thread, just
         // like an instrument panic, without displacing queued parameter edits.
-        if(clap_ && !offline_ && processedAudio_ && inputBusCount() && !request_->eventCount)
-            append({0,4,0,0,0});
+        if(clap_ && !offline_ && processedAudio_ && inputBusCount()){
+            auto &first=request_->events.front();
+            if(!request_->eventCount)append({0,4,0,0,0});
+            else if(first.type==5 || first.type==8)first.velocity=worker::resetBeforeParameter;
+        }
         if(request_->eventCount && request_->events[0].type==4)
             request_->events[0].serial=worker::stoppedTransportPanic;
         if(offline_)for(auto &delay:offlineDelays_)delay.reset();
@@ -1002,21 +1087,28 @@ public:
         client_.loadProjectState(pluginStateWithHostPitch(snapshot,hostPitch_));
         adoptMidiMap();
     }
-    std::string captureSuspendedProjectState(){
-        beginSuspendedState();
-        return projectSnapshot(client_.finishProjectStateCapture());
-    }
-    void beginSuspendedState(){
+    bool snapshotOwner() const noexcept {return std::this_thread::get_id()==owner_;}
+    bool beginSuspendedState(std::optional<std::chrono::steady_clock::time_point> deadline={},bool discard=false){
+        if(!snapshotOwner())throw std::runtime_error("Remote control requires owner thread");
         // Keep unsent events for the first resumed audio block. A dummy
         // render here would advance the plugin delay without the bridge.
         // Explicit UI edits are already stored in the project parameter
         // overlay and reapplied when the snapshot is restored.
-        if(!pipeline_.drainForSnapshot()){fail();throw std::runtime_error("Remote plugin snapshot drain failed");}
-        client_.beginProjectStateCapture(false);
+        using Status=PluginRenderPipeline::DrainStatus;
+        const auto result=deadline?pipeline_.pollSnapshotDrain(*deadline):
+            (pipeline_.drainForSnapshot()?Status::Ready:Status::Failed);
+        if(result==Status::Pending)return false;
+        if(result==Status::Failed){fail();throw std::runtime_error("Remote plugin snapshot drain failed");}
+        if(!discard)client_.beginProjectStateCapture(false);
+        return true;
     }
-    std::optional<std::string> pollSuspendedState(){
-        auto state=client_.pollProjectStateCapture();
-        if(!state)return std::nullopt;
+    std::string captureSuspendedProjectState(){
+        beginSuspendedState();
+        return projectSnapshot(client_.finishProjectStateCapture());
+    }
+    std::optional<std::string> pollSuspendedState(bool discard,bool wait=false){
+        auto state=client_.pollProjectStateCapture(wait);
+        if(discard || !state)return state;
         return projectSnapshot(std::move(*state));
     }
     std::string captureRestartState(bool preserveBridge,bool activateLatency){
@@ -1087,6 +1179,12 @@ bool remoteEditorVisible(const IInstrument &source) noexcept{
 void closeLegacyEditorBeforeAudioStops(IInstrument &source){
     if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))remote->closeLegacyEditorBeforeStopping();
 }
+bool hideStoppedRemoteEditor(IInstrument &source){
+    auto *remote=dynamic_cast<RemoteInstrument *>(&source);
+    if(!remote)return false;
+    remote->hideForSnapshot();
+    return true;
+}
 void discardStoppedRemoteAudio(IInstrument &source) noexcept {
     if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))remote->discardStoppedAudio();
 }
@@ -1110,39 +1208,82 @@ void captureRestartingPluginStates(std::span<RestartStateCapture> captures){
         catch(const std::exception &){ /* Take the remaining replies even if one failed. */ }
     }
 }
-std::string captureSuspendedProjectPluginState(IInstrument &source){
-    if(auto *remote=dynamic_cast<RemoteInstrument *>(&source))return remote->captureSuspendedProjectState();
-    return capturePluginState(source);
+std::string captureSuspendedProjectPluginState(IInstrument &source,bool *capturedDirty){
+    // Native bytes, parameter values and acknowledgment belong to one SDK
+    // turn. A later edit can arrive while the next receiver is still saving.
+    bool dirty=false;
+    auto state=invokePluginControl(source,[&]{
+        auto *remote=dynamic_cast<RemoteInstrument *>(&source);
+        auto snapshot=remote?remote->captureSuspendedProjectState():capturePluginState(source);
+        if(capturedDirty)dirty=source.takeStateDirty();
+        return snapshot;
+    });
+    if(capturedDirty && dirty)*capturedDirty=true;
+    return state;
 }
 StoppedGraphCapture::~StoppedGraphCapture(){
     // An aborted transaction must not leave outstanding commands on a receiver
     // which will be restored to the audio thread.
-    for(auto &entry:entries_)if(entry.pending){
-        try{static_cast<RemoteInstrument *>(entry.source)->finishStateCapture();}
+    for(auto &entry:entries_){
+#ifdef _WIN64
+        if(entry.native.valid())DirectPluginThread::waitForSnapshot(entry.native);
+#endif
+        // A draining bridge still owns its ordinary render queue. Only a
+        // submitted control request must be collected before releasing it.
+        if(entry.remote!=RemoteStage::Saving)continue;
+        try{static_cast<RemoteInstrument *>(entry.source)->pollSuspendedState(true,true);}
         catch(...){}
     }
 }
 void StoppedGraphCapture::add(IInstrument &source){
     if(std::ranges::find(entries_,&source,&Entry::source)!=entries_.end())return;
-    auto &entry=entries_.emplace_back(Entry{&source,{}});
+    auto &entry=entries_.emplace_back();
+    entry.source=&source;
     if(auto *remote=dynamic_cast<RemoteInstrument *>(&source)){
-        remote->beginSuspendedState();
-        entry.pending=true;
+        entry.remote=RemoteStage::Finished;
+        entry.deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        entry.remote=remote->beginSuspendedState(entry.deadline)?RemoteStage::Saving:RemoteStage::Draining;
+    }
+}
+bool StoppedGraphCapture::pollRemote(Entry &entry,bool discard){
+    auto *remote=static_cast<RemoteInstrument *>(entry.source);
+    if(!remote->snapshotOwner())throw std::runtime_error("Remote control requires owner thread");
+    if(entry.remote==RemoteStage::Finished)throw std::logic_error("Remote snapshot already abandoned");
+    try{
+        if(entry.remote==RemoteStage::Draining){
+            if(!remote->beginSuspendedState(entry.deadline,discard))return false;
+            if(discard){entry.remote=RemoteStage::Finished;return true;}
+            entry.remote=RemoteStage::Saving;
+        }
+        auto state=remote->pollSuspendedState(discard);
+        if(!state)return false;
+        entry.remote=RemoteStage::Finished;
+        if(!discard)entry.state=std::move(state);
+        return true;
+    }catch(...){
+        entry.remote=RemoteStage::Finished;
+        throw;
     }
 }
 bool StoppedGraphCapture::poll(){
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
     for(auto &entry:entries_){
         if(entry.state)continue;
-        if(entry.pending){
-            entry.pending=false;
-            entry.state=static_cast<RemoteInstrument *>(entry.source)->pollSuspendedState();
-            if(!entry.state){
-                entry.pending=true;
+        if(entry.remote!=RemoteStage::Local){
+            if(!pollRemote(entry,false)){
                 if(std::chrono::steady_clock::now()>=deadline)break;
                 continue;
             }
-        }else{
+        }
+#ifdef _WIN64
+        else if(auto *thread=directPluginOwner(*entry.source)){
+            if(!entry.native.valid())
+                entry.native=thread->submit([source=entry.source]{return capturePluginState(*source);});
+            if(entry.native.wait_for(std::chrono::seconds(0))!=std::future_status::ready)continue;
+            entry.state=entry.native.get();
+        }
+#endif
+        else{
             // Direct plugins can require the host main thread. Yield between
             // expensive calls instead of accumulating their costs in one frame.
             entry.state=capturePluginState(*entry.source);
@@ -1151,6 +1292,23 @@ bool StoppedGraphCapture::poll(){
         if(std::chrono::steady_clock::now()>=deadline)break;
     }
     return completed_==entries_.size();
+}
+bool StoppedGraphCapture::drain() noexcept {
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
+    bool idle=true;
+    for(auto &entry:entries_){
+#ifdef _WIN64
+        if(entry.native.valid() && entry.native.wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+            idle=false;
+#endif
+        if(entry.remote==RemoteStage::Local || entry.remote==RemoteStage::Finished)continue;
+        // Retire queued renders without starting getState. If it was already
+        // submitted, consume its reply before permitting another control call.
+        try{if(!pollRemote(entry,true))idle=false;}
+        catch(...){if(entry.remote!=RemoteStage::Finished)idle=false;}
+        if(std::chrono::steady_clock::now()>=deadline)return false;
+    }
+    return idle;
 }
 std::string StoppedGraphCapture::take(IInstrument &source){
     auto entry=std::ranges::find(entries_,&source,&Entry::source);
@@ -1756,6 +1914,73 @@ void probeRemoteAutomation(const std::filesystem::path &exe,const std::filesyste
 namespace cw {
 void probeRemoteEdits(const std::filesystem::path &exe,const std::filesystem::path &plugin){
     auto check=[](bool value,const char *error){if(!value)throw std::runtime_error(error);};
+    if(plugin.extension()==L".vst3"){
+        auto source=makeRemotePlugin(exe,plugin,48000,0);
+        constexpr auto guard=latchGuardBit|1u;
+        source->setEditorReadGuard(guard);
+        // The fixture's inert controls issue real SDK callbacks before the
+        // first guarded packet has reached the worker.
+        source->setParameter(2007,0);
+        source->setParameter(2008,.375);
+        source->setParameter(2009,0);
+        source->setParameterTouchGuard(guard);
+        source->setPlaybackPreparation(true);
+        std::array<float,512> audio{},main{};
+        const auto attack=source->latencyFrames();
+        for(unsigned frame=0;frame<=attack;frame+=256){
+            source->setEventProjectFrame(frame);
+            source->setTransport(120,frame/24000.,4,4,true,false,0,8);
+            check(source->setAutomationParameter(1002,.75),"Remote VST3 curve rejected");
+            source->render(audio.data(),256);
+            check(!source->takeProcessingError() && source->copyOutputBus(0,main.data(),256),
+                  "Remote VST3 Latch render failed");
+        }
+        check(std::abs(main[2*(attack%256)]-.0375)<1e-7,
+              "Remote VST3 curve replaced the edit made before the first Latch packet");
+        source->setPlaybackPreparation(false);
+        std::cout<<"Remote VST3 Latch PASS: editor gesture before the first guarded packet\n";
+        return;
+    }
+    {
+        auto source=makeRemotePlugin(exe,plugin,48000,0);
+        source->setEditorReadGuard(latchGuardBit);
+        source->setParameterTouchGuard(latchGuardBit);
+        source->setEventProjectFrame(512);
+        source->setTransport(120,512./24000,4,4,true,false,0,8);
+        std::array<float,256> audio{};
+        source->render(audio.data(),128); // Only half a bridge packet before Pause.
+        source->stopProcessing();
+        check(!source->takeProcessingError() && source->finishPluginEditCapture(),"Remote Latch finalization failed");
+        PluginEditEvent event;
+        check(source->popPluginEdit(event) && event.kind==PluginEditKind::Begin && event.projectFrame==520 &&
+              source->popPluginEdit(event) && event.kind==PluginEditKind::Value && event.projectFrame==528 && event.value==.8 &&
+              source->popPluginEdit(event) && event.kind==PluginEditKind::End && event.projectFrame==536 &&
+              !source->popPluginEdit(event),"Remote Latch lost the final partial packet on Pause");
+        check(source->finishPluginEditCapture() && !source->popPluginEdit(event) && !source->takePluginEditOverflow(),
+              "A second stopped drain repeated the final CLAP gesture");
+    }
+    if(plugin.extension()==L".clap"){
+        auto source=makeRemotePlugin(exe,plugin,48000,0,pluginStateWithHostPitch("",HostPitchConfig{}));
+        check(source->noteOn(7,440,.8) && source->noteOn(8,442,.8),"Remote Host Pitch notes rejected");
+        std::array<float,512> audio{};
+        // Pool warm-up also emits .8. Require a fresh edit in each packet,
+        // including the one that processes the first edit on the copies.
+        for(int frame:{1024,1280}){
+            source->setEventProjectFrame(frame);
+            source->setTransport(120,frame/24000.,4,4,true,false,0,8);
+            source->render(audio.data(),256);
+            check(source->finishPluginEditCapture() && !source->takeProcessingError(),
+                  "Remote Host Pitch edit processing failed");
+            const auto stats=hostPitchStats(*source);
+            check(stats.starts==2 && !stats.faults,"Remote Host Pitch voices failed during edit feedback");
+            PluginEditEvent event;
+            bool received=false;
+            while(source->popPluginEdit(event))
+                if(event.kind==PluginEditKind::Value && event.parameter==0 && event.projectFrame==frame+16 &&
+                   event.value==.8)received=true;
+            check(received && !source->takePluginEditOverflow(),"Remote Host Pitch lost the current CLAP edit");
+        }
+    }
     auto remote=makeRemotePlugin(exe,plugin,48000,0);remote->noteOn(7,440,.8);std::array<float,512> audio{};
     auto document=demoDocument();document.channels[0].kind=plugin.extension()==L".vst3"?"vst3":"clap";document.channels[0].asset=pathToUtf8(plugin);
     PluginAutomationTake touch(document,document.channels[0].id,AutomationWriteMode::Touch,0,{{0,.5}}),write(document,document.channels[0].id,AutomationWriteMode::Write,0,{{0,.5}});
@@ -1778,7 +2003,29 @@ void probeRemoteEdits(const std::filesystem::path &exe,const std::filesystem::pa
     for(unsigned block=12;block<220;++block){remote->setEventProjectFrame(block*128);remote->setTransport(120,block*128./24000,4,4,true,false,0,8);std::this_thread::sleep_for(std::chrono::milliseconds(4));remote->render(audio.data(),128);check(!remote->takeProcessingError(),"Remote overflow audio failed");}
     check(remote->takePluginEditOverflow(),"Remote feedback loss was silent");
     PluginAutomationTake lost(document,document.channels[0].id,AutomationWriteMode::Touch,0,{{0,.5}});lost.invalidate();bool rejected=false;try{lost.finish(document,2);}catch(const std::exception &){rejected=true;}check(rejected,"Lost remote gesture take committed");
-    std::cout<<"Remote edits PASS: begin/value/end, exact project frames, dirty, Touch/Write take, explicit overflow\n";
+    // This fixture closes its gesture in every block. Queue automation
+    // ahead of it, with no UI consumer to change the read policy. The
+    // worker must hold the recorded value across packets and restore
+    // the curve when the take ends.
+    remote=makeRemotePlugin(exe,plugin,48000,0);
+    check(remote->noteOn(8,440,.8),"Remote latch note rejected");
+    for(unsigned block=0;block<72;++block){
+        const bool latch=block<36;
+        if(block%36==0)remote->setEditorReadGuard(latch?latchGuardBit:0u);
+        remote->setParameterTouchGuard(latch?latchGuardBit:0u);
+        remote->setEventProjectFrame(block*128);
+        remote->setTransport(120,block*128./24000,4,4,true,false,0,8);
+        check(remote->setAutomationParameter(0,0),"Remote latch automation rejected");
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        remote->render(audio.data(),128);
+        check(!remote->takeProcessingError(),"Remote latch worker failed");
+        if(block%36>=24){
+            const bool signal=std::any_of(audio.begin(),audio.begin()+256,[](float v){return std::abs(v)>1e-5f;});
+            check(signal==latch,"Remote Latch failed to hold a short edit or return to the curve");
+        }
+    }
+    check(!remote->parameterGestureActive(0) && !remote->takePluginEditOverflow(),"Latch leaked into the gesture snapshot");
+    std::cout<<"Remote edits PASS: begin/value/end, exact project frames, dirty, Touch/Write take, Latch across packets, explicit overflow\n";
 }
 }
 
@@ -1806,8 +2053,13 @@ void probeRemoteEditor(const std::filesystem::path &exe,const std::filesystem::p
     auto remote=makeRemotePlugin(exe,plugin,48000,0);
     check(remote->showEditor(),"Remote editor did not open");
     // No audio requests: WM_TIMER and on_main_thread must still run in the worker.
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));auto values=remote->parameters();
-    check(values.size()==1 && std::abs(values[0].value-.83)<1e-12,"Remote idle GUI timer/resize/callback did not run");check(remote->takeStateDirty(),"Remote GUI dirty notification missing");
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    while(!remote->takeStateDirty()){
+        check(std::chrono::steady_clock::now()<deadline,"Idle editor edit required an audio or parameter request");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    auto values=remote->parameters();
+    check(values.size()==1 && std::abs(values[0].value-.83)<1e-12,"Remote idle GUI timer/resize/callback did not run");
     remote->hideEditor();check(remote->showEditor(),"Remote editor did not reopen");std::this_thread::sleep_for(std::chrono::milliseconds(200));values=remote->parameters();check(std::abs(values[0].value-.83)<1e-12,"Remote reopened editor failed");
     remote->hideEditor();const auto state=capturePluginState(*remote);auto restored=makeRemotePlugin(exe,plugin,48000,0,state);check(std::abs(restored->parameters()[0].value-.83)<1e-12,"Remote GUI parameter not persisted");
     std::cout<<"Remote editor PASS: open/hide/reopen, idle messages, resize validation, main callback, state\n";

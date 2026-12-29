@@ -229,8 +229,11 @@ bool Gui::dragValue(Id cid, Rect r, double &value, double lo, double hi, double 
     const auto p = behavior(cid, r, enabled);
     const double before = value;
     if(p.pressed) {dragStartValue_ = value;dragStartMouse_ = input_.mouse;}
-    if(p.doubleClicked && enabled)value = defaultValue;
-    else if(isActive(cid) && p.held) {
+    // The last motion may share the mouse-up frame. Only sample an
+    // actual release from this control, never a cancelled or stationary drag.
+    const bool finalMove=p.released && released(0) && !p.pressed && mouseDelta().y!=0;
+    if(p.doubleClicked && enabled)dragStartValue_ = value = defaultValue;
+    else if(enabled && ((isActive(cid) && p.held) || finalMove)) {
         const double fine = shift() ? .1 : 1;
         value = std::clamp(dragStartValue_ + double(dragStartMouse_.y - input_.mouse.y) * unitsPerPixel * fine, lo, hi);
         setCursor(Cursor::ResizeV);
@@ -304,7 +307,7 @@ bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double 
             value=std::clamp(dragStartValue_+std::trunc(delta/dragStep)*dragStep,lo,hi);
         }
     }else if(enabled && ((isActive(sid) && p.held) ||
-                        (menu.commitDragOnRelease && p.released && released(0)))){
+                        ((menu.commitDragOnRelease || menu.sampleDragEnd) && p.released && released(0)))){
         value=fromNorm(double((input_.mouse.x-r.x-2)/trackWidth));
     }
     if(p.hovered && enabled && wheel().y != 0 && !ctrl()) {value = fromNorm(toNorm(value) + wheel().y * (shift() ? .002 : .02));consumeWheel();}
@@ -400,7 +403,8 @@ bool Gui::number(std::string_view key, Rect r, double &value, double lo, double 
         focus(nid);edit_.selectAllOnFocus = true;
         return false;
     }
-    if(isActive(nid) && p.held && enabled) {
+    const bool finalMove=p.released && released(0) && !p.pressed && mouseDelta().y!=0;
+    if(enabled && ((isActive(nid) && p.held) || finalMove)) {
         const double pixels = double(dragStartMouse_.y - input_.mouse.y);
         const double units = std::trunc(pixels / 4) * step * (shift() ? .1 : 1);
         value = moved(dragStartValue_,units);

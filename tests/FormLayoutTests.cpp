@@ -152,6 +152,61 @@ int main(int argc,char **argv){try{
         check(text=="A"+preedit+"Z\nlast" && editor.textEntryOwner()==owner,
               "Multiline IME confirmation changed the wrong text or inserted a newline");
     }
+    for(bool modal:{false,true}){
+        gui::Gui ui(font);
+        auto window=[&](std::string_view name){
+            gui::Rect area{20,20,320,200};
+            check(ui.beginWindow(name,name,area),"Backdrop test window closed");
+            auto *list=&ui.dl();
+            ui.endWindow();
+            return list;
+        };
+        ui.beginFrame({},500,300,0);
+        window("first");
+        window("last");
+        ui.bringToFront("first");
+        const auto backdrop=ui.snapshotWorkspace();
+        ui.endFrame();
+        for(int i=0;i<3;++i){
+            gui::Input input;
+            input.mouse={220,150};
+            input.keys.push_back({gui::Key::Enter,0,false});
+            ui.beginFrame(input,500,300,i+1);
+            ui.drawBackdrop(backdrop);
+            if(modal){
+                ui.deferInputToModal("export");
+                window("live");
+                check(!ui.key(gui::Key::Enter),"Modal key reached a background window");
+                check(ui.beginModal("export","Export",300,180) && ui.key(gui::Key::Enter),
+                      "Export modal lost keyboard input");
+                if(!i)ui.openPopup("format");
+                check(ui.beginPopup("format",{190,100,90,20},100,75) && (!i || ui.layerHovered()),
+                      "Export dropdown lost pointer input");
+                ui.endPopup();
+                ui.endModal();
+            }
+            ui.endFrame();
+            check(ui.drawOrder().size()==backdrop.size()+(modal?4:1),"Frozen windows were drawn twice");
+            if(!modal && i)check(ui.layerHovered(),"Frozen window intercepted pointer input");
+        }
+        ui.beginFrame({},500,300,4);
+        check(ui.isWindowFront(modal?"live":"first"),"Window order lost before workspace resumed");
+        if(modal)window("live");
+        auto *first=window("first");
+        auto *last=window("last");
+        ui.endFrame();
+        const auto lists=ui.drawOrder();
+        check(lists.size()==(modal?4:3) && lists[1]==last && lists[2]==first &&
+              ui.isWindowFront(modal?"live":"first"),"Resumed workspace reordered windows by submission order");
+        ui.beginFrame({},500,300,5);
+        window("first");
+        ui.endFrame();
+        ui.beginFrame({},500,300,6);
+        window("last");
+        window("first");
+        ui.endFrame();
+        check(ui.isWindowFront("last"),"Reopening a hidden window did not raise it");
+    }
     // Mixer rollback uses clearActive after drawing. Continue holding and
     // crossing another control: neither control may resume until a new press.
     unsigned cancelled=0;
@@ -184,6 +239,23 @@ int main(int argc,char **argv){try{
         input.presses[0]=0;input.mouse={100,100};draw(input);
         check(g.anyActive() && value!=50,"Fresh press after cancellation cannot edit");
         input.buttons[0]=false;input.releases[0]=1;draw(input);++cancelled;
+        if(kind!=1) {
+            // Pointer motion can reach the host in the same frame as mouse-up.
+            // Only the control that owned the gesture should see it.
+            input={};input.mouse={75,110};draw(input);
+            value=50;
+            input.buttons[0]=true;input.presses[0]=1;draw(input);
+            input.presses[0]=0;input.buttons[0]=false;input.releases[0]=1;
+            input.mouse={315,90};draw(input);
+            check(value>50 && other==50 && !g.anyActive(),"Final vertical drag movement was lost or sent to another control");
+            input={};input.mouse={75,110};draw(input);
+            const double initial=value;
+            input.buttons[0]=true;input.presses[0]=1;draw(input);
+            input.presses[0]=0;input.mouse.y-=20;draw(input);
+            check(value>initial,"Second vertical drag never started");
+            input.buttons[0]=false;input.releases[0]=1;input.mouse.y+=20;draw(input);
+            check(value==initial && !g.anyActive(),"A release at the original position left the intermediate value");
+        }
     }
     std::cout<<"PASS "<<cancelled<<" cancelled numeric/slider/knob/fader gestures, held motion/release, cross-control protection and fresh retry\n";
     std::cout<<"PASS "<<cases<<" wrapped-form language/theme/width cases, six row types, no clipped labels/ID leaks, actual numeric entry\n";return 0;

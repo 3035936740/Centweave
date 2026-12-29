@@ -180,6 +180,10 @@ AutoResult decode(const std::string &record,const std::string &origin){
 }
 } // namespace
 
+void AutoResult::identifyPatchFormat(const std::filesystem::path &plugin){
+    serumPadding=serum1301(plugin);
+}
+
 bool AutoResult::samePatch(const std::string &tested,const std::string &live) const {
     if(tested==live)return true;
     if(!serumPadding)return false;

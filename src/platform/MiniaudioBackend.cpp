@@ -10,18 +10,67 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <semaphore>
 #include <thread>
 #include <algorithm>
 #include <string_view>
 #include "platform/MiniaudioConfig.h"
 #include "plugins/PluginLocalContext.h"
+#ifdef _WIN64
+#include "plugins/DirectPluginThread.h"
+#endif
+#include "engine/ScopedDspDenormals.h"
+#include "platform/RealtimeScheduling.h"
 #ifdef CW_WASAPI_PADDING_PROBE
 #include <audioclient.h>
 #include <array>
 #endif
 #include <stdexcept>
 namespace cw {
+#if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+namespace {
+// Wall time until both branches finish. Overlapping DSP and delivery use
+// the same device period, including a wait for the preceding block.
+struct MixBudget {
+    std::uint64_t start;
+    unsigned frames;
+    constexpr std::uint64_t elapsed(std::uint64_t a,std::uint64_t b) const noexcept {
+        return (std::max)(a,b)-start;
+    }
+    constexpr bool exceeded(std::uint64_t elapsedNs,unsigned rate) const noexcept {
+        return elapsedNs>1000000000ull*frames/rate;
+    }
+};
+// At 48 kHz, 2 ms of carry-over and 4 ms of DSP exceed 256 frames even
+// when PCM was delivered at 3 ms. Either branch can finish last.
+constexpr MixBudget testPeriod{1000000,256};
+static_assert(testPeriod.exceeded(testPeriod.elapsed(4000000,7000000),48000));
+static_assert(testPeriod.elapsed(7000000,4000000)==6000000);
+static_assert(!testPeriod.exceeded(testPeriod.elapsed(4000000,6000000),48000));
+
+// MMCSS registration lasts until the endpoint actually stops. Remember
+// whether the device thread can also run at the mixer's base priority,
+// including when the first graph did not need a mixer.
+enum class WasapiThreadMode { FixedProAudio, ProAudio, ParallelMix };
+constexpr WasapiThreadMode threadModeFor(bool canPair,bool useMixWorker) noexcept {
+    if(!canPair)return WasapiThreadMode::FixedProAudio;
+    return useMixWorker?WasapiThreadMode::ParallelMix:WasapiThreadMode::ProAudio;
+}
+constexpr bool canKeepThreadMode(WasapiThreadMode mode,bool useMixWorker) noexcept {
+    return mode==threadModeFor(mode!=WasapiThreadMode::FixedProAudio,useMixWorker);
+}
+static_assert(canKeepThreadMode(threadModeFor(true,true),true));
+static_assert(canKeepThreadMode(threadModeFor(true,false),false));
+static_assert(!canKeepThreadMode(threadModeFor(true,false),true));
+static_assert(!canKeepThreadMode(threadModeFor(true,true),false));
+static_assert(canKeepThreadMode(threadModeFor(false,false),true));
+static_assert(canKeepThreadMode(threadModeFor(false,true),false));
+}
+#endif
 struct MiniaudioBackend::Impl {
+#ifdef _WIN64
+    DirectPluginThread *endpointOwner=nullptr;
+#endif
     OutputAudioTap outputTap;
     ma_context context{};
     ma_device device{};
@@ -32,6 +81,9 @@ struct MiniaudioBackend::Impl {
 #endif
         if (initialized)
             ma_device_uninit(&device);
+#if defined(MA_HAS_WASAPI)
+        if(quietEvent)CloseHandle(quietEvent);
+#endif
         if (contextInitialized)
             ma_context_uninit(&context);
     }
@@ -120,23 +172,134 @@ struct MiniaudioBackend::Impl {
         default:return;
         }
 #ifdef CW_WIN64_PLUGIN_CONTEXT
-        if(event==AudioDeviceEvent::Started)PluginLocalContext::deviceStarted();
+        if(event==AudioDeviceEvent::Started)PluginLocalContext::deviceStarted(!self.input);
         if(event==AudioDeviceEvent::Stopped)PluginLocalContext::deviceStopped();
 #endif
         self.deviceEvents.record(event,self.stopRequested.load(std::memory_order_acquire));
     }
     AudioCallbackObserver *observer=nullptr;
+    bool allowEarlyPcm=true;
     unsigned requestedBuffer=256;
     DevicePreviewClock previewClock;
     std::atomic<bool> clickOnly{false};
-    std::atomic<bool> playbackHeld{false};
+    // Claim the block and check Hold in one operation. A pause that wins
+    // this race cannot leave a callback about to advance the playhead.
+    static constexpr unsigned held=1,rendering=2;
+    std::atomic<unsigned> playbackGate{0};
+    std::counting_semaphore<> heldBlockDone{0};
+    bool beginBlock() noexcept {
+        unsigned open=0;
+        return playbackGate.compare_exchange_strong(open,rendering,std::memory_order_acq_rel);
+    }
+    void endBlock() noexcept {
+        if(playbackGate.fetch_and(~rendering,std::memory_order_acq_rel)&held)
+            heldBlockDone.release();
+    }
     std::atomic<std::uint32_t> playbackLeadInFrames{0};
     std::atomic<unsigned> requestedClick{0};
     ClickPulse previewClick;
     bool clickInProgress=false;
     std::uint64_t previewStallNs=50000000;
     static std::uint64_t now() noexcept {return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+    void recordWork(std::uint64_t elapsed,unsigned frames) noexcept {
+        const double load=double(elapsed)*device.sampleRate/(100000.*frames);
+        callbackLoadHundredths.store(unsigned((std::min)(load,99900.)),std::memory_order_relaxed);
+    }
 #if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+    // The device requests exactly its current block. Only that PCM may be
+    // handed back early, never future audio. The renderer retains the graph
+    // gate until delayed inputs and meters have finished. No queued MIDI,
+    // extra frames, dropped calls or duplicated DSP on a slow callback.
+    struct MixWorker {
+        Impl &owner;
+        enum class Job { Idle, Render, Quit };
+        alignas(64) std::atomic<Job> job{Job::Idle};
+        std::atomic<bool> initialized{false},ready{false};
+        unsigned frames=0;
+        std::uint64_t start=0;
+        PreviewClockBlock preview;
+        MixBudget budget{};
+        unsigned deadlineThreads=0;
+        std::atomic<unsigned> appliedLimit{0};
+        std::atomic<std::uint64_t> firstEnd{0};
+        bool releasedEarly=false;
+        alignas(64) std::array<float,8192*2> pcm{};
+        std::atomic<std::uint64_t> blocks{0},early{0},fullOver{0},maximum{0};
+        std::thread thread;
+        explicit MixWorker(Impl &backend):owner(backend),thread([this]{run();}){}
+        ~MixWorker(){
+            drain();
+            job.store(Job::Quit,std::memory_order_release);
+            job.notify_one();
+            thread.join();
+        }
+        void finishBranch(std::uint64_t end) noexcept {
+            // One call per branch. The second finisher publishes the load
+            // without making either thread wait. drain() precedes reuse.
+            const auto other=firstEnd.exchange(end,std::memory_order_acq_rel);
+            if(!other)return;
+            const auto work=budget.elapsed(end,other);
+            owner.recordWork(work,budget.frames);
+            if(owner.timingEnabled){
+                if(releasedEarly)early.fetch_add(1,std::memory_order_relaxed);
+                if(budget.exceeded(work,owner.device.sampleRate))fullOver.fetch_add(1,std::memory_order_relaxed);
+                maximum.store((std::max)(work,maximum.load(std::memory_order_relaxed)),std::memory_order_relaxed);
+                blocks.fetch_add(1,std::memory_order_release);
+            }
+        }
+        void run() noexcept {
+            MixThreadScheduling priority(true);
+            ScopedDspDenormals denormals;
+            PluginLocalContext::deviceStarted(true);
+            initialized.store(true,std::memory_order_release);
+            for(;;){
+                job.wait(Job::Idle,std::memory_order_acquire);
+                if(job.load(std::memory_order_acquire)==Job::Quit)break;
+                // An engine observer may read the cursor, meters or voices
+                // in leave(). Signal it only after processInputAt returns.
+                const bool paired=priority.shortPeriod(deadlineThreads>=2);
+                if(owner.timingEnabled)
+                    appliedLimit.store(paired?deadlineThreads:0,std::memory_order_relaxed);
+                owner.engine->processInputAt(nullptr,0,pcm.data(),frames,start,preview,
+                                             owner.allowEarlyPcm?&ready:nullptr,paired && deadlineThreads==4);
+                releasedEarly=ready.load(std::memory_order_relaxed);
+                finishBranch(Impl::now());
+                owner.endBlock();
+                if(!releasedEarly){
+                    ready.store(true,std::memory_order_release);
+                    ready.notify_one();
+                }
+                job.store(Job::Idle,std::memory_order_release);
+                job.notify_one();
+            }
+            PluginLocalContext::deviceStopped();
+        }
+        void drain() noexcept {job.wait(Job::Render,std::memory_order_acquire);}
+        void render(float *output,unsigned count,std::uint64_t time,PreviewClockBlock clock,MixBudget period) noexcept {
+            // The preceding call has drained. Only the render owner writes
+            // pcm, which stays immutable after release until the next call.
+            frames=count;
+            start=time;
+            preview=clock;
+            budget=period;
+            // Both sides of the handoff can otherwise wait behind a
+            // runnable plugin even when the PCM is already complete.
+            const bool eligible=owner.deadlineLimit &&
+                owner.threadMode.load(std::memory_order_relaxed)==WasapiThreadMode::ParallelMix;
+            deadlineThreads=owner.deviceDeadline.apply(eligible)?owner.deadlineLimit:0;
+            firstEnd.store(0,std::memory_order_relaxed);
+            ready.store(false,std::memory_order_relaxed);
+            job.store(Job::Render,std::memory_order_release);
+            job.notify_one();
+            ready.wait(false,std::memory_order_acquire);
+            std::copy_n(pcm.data(),2*count,output);
+        }
+    };
+    std::unique_ptr<MixWorker> mixWorker;
+    bool useMixWorker=false;
+    unsigned deadlineLimit=0;
+    PlaybackDeadline deviceDeadline; // WASAPI thread only, including stop.
+    std::atomic<WasapiThreadMode> threadMode{WasapiThreadMode::FixedProAudio};
     std::atomic<bool> prefillPending{false};
 
     // Run on miniaudio's device thread, while the endpoint is stopped. The
@@ -145,19 +308,27 @@ struct MiniaudioBackend::Impl {
     // even a single discarded warm-up sample changes this synth's state.
     static ma_result startWithOpeningAudio(ma_device *device) noexcept {
         auto &self=*static_cast<Impl *>(device->pUserData);
-        if(!self.prefillPending.exchange(false) || self.clickOnly.load() ||
-           self.playbackHeld.load() || self.playbackLeadInFrames.load() || self.stopRequested.load())
-            return ma_device_start__wasapi(device);
+        const bool prefill=self.prefillPending.exchange(false) && !self.clickOnly.load() &&
+            !(self.playbackGate.load()&held) && !self.playbackLeadInFrames.load() && !self.stopRequested.load();
 
         // Use the same endpoint guard as ma_device_start__wasapi. A reroute
         // must not replace the render client between GetBuffer and Start.
         auto &endpoint=device->wasapi;
         ma_mutex_lock(&endpoint.rerouteLock);
+        // A dedicated mixer already runs at THREAD_PRIORITY_HIGHEST. Joining
+        // a different scheduling class just to wait for its PCM can delay
+        // the device's wake even after the block is ready. Preserve Pro Audio
+        // for ordinary playback or if the base priority wasn't established.
+        const bool canPair=device->playback.shareMode==ma_share_mode_shared &&
+            GetThreadPriority(GetCurrentThread())==THREAD_PRIORITY_HIGHEST;
+        const auto mode=threadModeFor(canPair,self.useMixWorker);
+        endpoint.usage=mode==WasapiThreadMode::ParallelMix?ma_wasapi_usage_default:ma_wasapi_usage_pro_audio;
+        self.threadMode.store(mode,std::memory_order_relaxed);
         auto *client=static_cast<ma_IAudioRenderClient *>(endpoint.pRenderClient);
         const auto frames=endpoint.periodSizeInFramesPlayback;
         BYTE *data=nullptr;
         ma_result result=MA_SUCCESS;
-        const bool acquired=client && frames && !endpoint.pMappedBufferPlayback &&
+        const bool acquired=prefill && client && frames && !endpoint.pMappedBufferPlayback &&
             device->type==ma_device_type_playback && device->playback.shareMode==ma_share_mode_shared &&
             ma_IAudioRenderClient_GetBuffer(client,frames,&data)==S_OK;
         if(acquired){
@@ -171,6 +342,7 @@ struct MiniaudioBackend::Impl {
         // If no buffer was available the engine hasn't advanced. Once audio
         // was consumed, never silently retry playback past the first notes.
         if(result==MA_SUCCESS)result=ma_device_start__wasapi_nolock(device);
+        if(result!=MA_SUCCESS)self.deviceDeadline.apply(false);
         if(acquired && result!=MA_SUCCESS){
             ma_IAudioClient_Reset(static_cast<ma_IAudioClient *>(endpoint.pAudioClientPlayback));
             PluginLocalContext::deviceStopped();
@@ -179,8 +351,14 @@ struct MiniaudioBackend::Impl {
         return result;
     }
 #endif
+    void drainMix() noexcept {
+#if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+        if(useMixWorker)mixWorker->drain();
+#endif
+    }
     void acknowledgeStop() {
         if(stopAcknowledged.load(std::memory_order_relaxed))return;
+        drainMix();
         if(!clickOnly.load(std::memory_order_acquire))engine->stopProcessing();
         stopAcknowledged.store(true,std::memory_order_release);
     }
@@ -188,6 +366,23 @@ struct MiniaudioBackend::Impl {
     // Only the control thread owns the future. The worker releases the
     // engine after all callbacks, before WASAPI drains its queued samples.
     std::future<ma_result> transportStop;
+    // Short stop/restart pairs can reuse an already clocked shared endpoint.
+    // Quiet is a handoff: the callback must touch neither the graph nor the
+    // observer, timing buffers or taps until the control owner publishes Live.
+    enum class Transport { Live, RequestQuiet, Quiet, Closing };
+    std::atomic<Transport> transport{Transport::Live};
+    HANDLE quietEvent=nullptr;
+    std::chrono::steady_clock::time_point quietSince{};
+    void enterQuiet(){
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        deviceDeadline.apply(false);
+#endif
+        acknowledgeStop();
+        previousStart=0;
+        callbackLoadHundredths.store(0,std::memory_order_relaxed);
+        transport.store(Transport::Quiet,std::memory_order_release);
+        SetEvent(quietEvent);
+    }
     std::atomic<bool> workerReleased{false};
     void releaseWorker() noexcept {
         workerReleased.store(true,std::memory_order_release);
@@ -199,8 +394,18 @@ struct MiniaudioBackend::Impl {
     // the actual endpoint as usual, including the end of very short notes.
     static ma_result stopOnWorker(ma_device *device) {
         auto &self=*static_cast<Impl *>(device->pUserData);
+        // Endpoint loss can race a resume before miniaudio reports Stopped.
+        // Quiet already drained the graph. Either keep it with the control
+        // owner, or acquire the fully configured replacement published by Live.
+        auto state=Transport::Quiet;
+        const bool parked=self.transport.compare_exchange_strong(state,Transport::Closing,
+            std::memory_order_acq_rel) || state==Transport::Closing;
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        self.deviceDeadline.apply(false);
+#endif
+        if(!parked)self.drainMix();
         if(self.stopRequested.load(std::memory_order_acquire)){
-            self.acknowledgeStop();
+            if(!parked)self.acknowledgeStop();
             self.releaseWorker();
         }
         return ma_device_stop__wasapi(device);
@@ -208,17 +413,29 @@ struct MiniaudioBackend::Impl {
 #endif
     static void callback(ma_device *device,void *output,const void *input,ma_uint32 frames){
         auto &self=*static_cast<Impl *>(device->pUserData);
+#if defined(MA_HAS_WASAPI)
+        const auto state=self.transport.load(std::memory_order_acquire);
+        if(state!=Transport::Live){
+            std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
+            if(state==Transport::RequestQuiet)self.enterQuiet();
+            return;
+        }
+#endif
 #ifdef CW_WASAPI_PADDING_PROBE
         if(!self.callbackMmcss.load(std::memory_order_relaxed))
             self.callbackMmcss.store(device->wasapi.hAvrtHandle?2u:1u,std::memory_order_relaxed);
 #endif
-        const auto start=self.timingEnabled?now():0;
+        const auto start=now();
+        // Any work spilling into this period counts against this callback.
+        // Even a PCM-only observer starts its next block after the prior DSP.
+        self.drainMix();
         const bool clickOnly=self.clickOnly.load(std::memory_order_acquire);
+        bool processed=false,workerOwnsBlock=false;
         if(self.observer)self.observer->enter();
         if(self.stopRequested.load(std::memory_order_acquire)){
             self.acknowledgeStop();
             std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
-        } else if (self.playbackHeld.load(std::memory_order_acquire)) {
+        } else if (!self.beginBlock()) {
             std::fill_n(static_cast<float *>(output),std::size_t(frames)*2,0.f);
         }else{
             auto remaining = self.playbackLeadInFrames.load(std::memory_order_acquire);
@@ -228,6 +445,7 @@ struct MiniaudioBackend::Impl {
             auto *samples = static_cast<float *>(output);
             if (silence) std::fill_n(samples, std::size_t(silence) * 2, 0.f);
             if (const auto count = frames - silence; count) {
+                processed=true;
                 samples += std::size_t(silence) * 2;
                 const auto *capture = input ? static_cast<const float *>(input) +
                     std::size_t(silence) * device->capture.channels : nullptr;
@@ -237,6 +455,16 @@ struct MiniaudioBackend::Impl {
                 if(clickOnly)std::fill_n(samples,std::size_t(count)*2,0.f);
                 else if(self.input)self.input->process(capture,samples,
                     count,self.deviceEvents.streamDisrupted(),measured,preview);
+#if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+                // Thread activation (including the plugin calling context)
+                // may outlast the first device request. Until it is ready,
+                // render inline exactly as on an endpoint without a worker.
+                else if(self.useMixWorker && self.mixWorker->initialized.load(std::memory_order_acquire) &&
+                        count>=64 && count<=self.mixWorker->pcm.size()/2){
+                    workerOwnsBlock=true;
+                    self.mixWorker->render(samples,count,measured,preview,{start,frames});
+                }
+#endif
                 else self.engine->processInputAt(nullptr,0,samples,count,measured,preview);
                 if(const auto request=self.requestedClick.exchange(0,std::memory_order_relaxed)) {
                     self.previewClick.prepare(device->sampleRate);
@@ -251,19 +479,28 @@ struct MiniaudioBackend::Impl {
                     }
                     self.clickInProgress=self.previewClick.active();
                 }
-                const auto work=now()-measured;
-                const double load=double(work)*device->sampleRate/(100000.*count);
-                self.callbackLoadHundredths.store(unsigned((std::min)(load,99900.)),std::memory_order_relaxed);
             }
+            if(!workerOwnsBlock)self.endBlock();
         }
         // Independent of the mixer analyzer's selected insert. Tap the final stereo callback.
         const auto tap = self.outputTap.source();
         if (tap.bus == 0) self.outputTap.write(tap, static_cast<const float *>(output), frames);
         if(self.observer)self.observer->leave(static_cast<float *>(output),frames);
-        if(self.timingEnabled){self.timing.record(frames,device->sampleRate,now()-start,self.previousStart && start>=self.previousStart?start-self.previousStart:0);self.previousStart=start;}
+        const auto delivered=now();
+        if(processed){
+#if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+            if(workerOwnsBlock)self.mixWorker->finishBranch(delivered);
+            else
+#endif
+                self.recordWork(delivered-start,frames);
+        }
+        if(self.timingEnabled){self.timing.record(frames,device->sampleRate,delivered-start,self.previousStart && start>=self.previousStart?start-self.previousStart:0);self.previousStart=start;}
 #ifdef CW_WASAPI_PADDING_PROBE
         if(self.paddingEnabled.load(std::memory_order_acquire) && !self.stopRequested.load(std::memory_order_relaxed))
             self.sampleRenderPadding();
+#endif
+#if defined(MA_HAS_WASAPI)
+        if(self.transport.load(std::memory_order_acquire)==Transport::RequestQuiet)self.enterQuiet();
 #endif
     }
 };
@@ -338,8 +575,10 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
 #endif
 #if defined(MA_HAS_WASAPI)
     if(!input && impl_->context.callbacks.onDeviceStop==ma_device_stop__wasapi &&
-       !ma_context_is_backend_asynchronous(&impl_->context))
+       !ma_context_is_backend_asynchronous(&impl_->context)){
         impl_->context.callbacks.onDeviceStop=Impl::stopOnWorker;
+        impl_->quietEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    }
 #endif
     if(input && (input->channels<1 || input->channels>2))throw std::runtime_error("Invalid audio input format");
     auto config = ma_device_config_init(input?ma_device_type_duplex:ma_device_type_playback);
@@ -374,7 +613,24 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
         config.playback.pDeviceID = &selected;
     }
     // Resolve the current default to a concrete endpoint for calibration identity.
-    if(settings.outputId.empty() || (input && input->inputId.empty())){
+    // A playback-only WASAPI stream needs one concrete endpoint, not a
+    // list of every recording and playback device. Retain the enumerator
+    // fallback and the paired input/output selection for recording.
+#if defined(MA_HAS_WASAPI)
+    if(settings.outputId.empty() && !input && impl_->context.backend==ma_backend_wasapi){
+        auto *context=&impl_->context;
+        auto *id=ma_context_get_default_device_id__wasapi(context,ma_device_type_playback);
+        if(id){
+            const std::wstring_view endpoint(id);
+            if(!endpoint.empty() && endpoint.size()<std::size(selected.wasapi)){
+                std::copy(endpoint.begin(),endpoint.end(),selected.wasapi);
+                config.playback.pDeviceID=&selected;
+            }
+            ma_CoTaskMemFree(context,id);
+        }
+    }
+#endif
+    if(!config.playback.pDeviceID || (input && input->inputId.empty())){
         ma_device_info *outs=nullptr,*ins=nullptr;ma_uint32 outCount=0,inCount=0;
         if(ma_context_get_devices(&impl_->context,&outs,&outCount,&ins,&inCount)!=MA_SUCCESS)throw std::runtime_error("Audio device enumeration failed");
         if(settings.outputId.empty())for(ma_uint32 n=0;n<outCount;++n)if(outs[n].isDefault){selected=outs[n].id;config.playback.pDeviceID=&selected;break;}
@@ -385,7 +641,7 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
     config.sampleRate = settings.sampleRate;
     config.periodSizeInFrames = settings.bufferFrames;
 #ifdef _WIN32
-    // Let miniaudio register its own WASAPI worker as Pro Audio at start.
+    // Default for input and playback without a dedicated mix thread.
     config.wasapi.usage = ma_wasapi_usage_pro_audio;
 #endif
     config.dataCallback = Impl::callback;
@@ -411,8 +667,17 @@ MiniaudioBackend::MiniaudioBackend(AudioEngine &e, const AudioDeviceSettings &se
 #endif
     }
 }
-void MiniaudioBackend::enableTiming(bool value){if(ma_device_is_started(&impl_->device))throw std::runtime_error("Stop audio before configuring timing");impl_->timingEnabled=value;impl_->previousStart=0;}
+void MiniaudioBackend::enableTiming(bool value){if(running())throw std::runtime_error("Stop audio before configuring timing");impl_->timingEnabled=value;impl_->previousStart=0;}
 CallbackTiming::Snapshot MiniaudioBackend::callbackTiming() const noexcept {return impl_->timing.snapshot();}
+MiniaudioBackend::MixTiming MiniaudioBackend::mixTiming() const noexcept {
+#if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+    if(const auto &w=impl_->mixWorker)
+        return {w->blocks.load(),w->early.load(),w->fullOver.load(),w->maximum.load(),
+                impl_->threadMode.load(std::memory_order_relaxed)==WasapiThreadMode::ParallelMix,
+                w->appliedLimit.load(std::memory_order_relaxed)};
+#endif
+    return {};
+}
 AudioDeviceEvents::Snapshot MiniaudioBackend::deviceEvents() const noexcept {return impl_->deviceEvents.snapshot();}
 #ifdef CW_WASAPI_PADDING_PROBE
 std::array<unsigned,2> MiniaudioBackend::nativeDuplexChannels() const noexcept {
@@ -490,7 +755,11 @@ WasapiRenderPaddingSnapshot MiniaudioBackend::renderPadding() const noexcept {
         count?p.minPadding.load(std::memory_order_relaxed):0};
 }
 #endif
-void MiniaudioBackend::attachObserver(AudioCallbackObserver *observer){if(ma_device_is_started(&impl_->device))throw std::runtime_error("Stop audio before attaching observer");impl_->observer=observer;}
+void MiniaudioBackend::attachObserver(AudioCallbackObserver *observer,ObserverScope scope){
+    if(running())throw std::runtime_error("Stop audio before attaching observer");
+    impl_->observer=observer;
+    impl_->allowEarlyPcm=!observer || scope==ObserverScope::PcmOnly;
+}
 bool MiniaudioBackend::duplex() const {return bool(impl_->input);}
 AudioInputBridge *MiniaudioBackend::inputBridge() const {return impl_->input.get();}
 std::string MiniaudioBackend::inputName() const {return impl_->input?impl_->device.capture.name:"";}
@@ -502,6 +771,10 @@ void MiniaudioBackend::attachRecorder(AudioRecorder *recorder,const RecordingWin
 std::string MiniaudioBackend::inputEndpoint() const {return impl_->input?endpointKey(impl_->context.backend,impl_->device.capture.id):"";}
 std::string MiniaudioBackend::outputEndpoint() const {return endpointKey(impl_->context.backend,impl_->device.playback.id);}
 bool MiniaudioBackend::systemDefaultOutputChanged() const {
+#ifdef _WIN64
+    if(auto *owner=impl_->endpointOwner;owner && owner!=DirectPluginThread::current())
+        return owner->invoke([this]{return systemDefaultOutputChanged();});
+#endif
 #ifdef _WIN32
     if(impl_->context.backend!=ma_backend_wasapi)return false;
     auto *enumerator=static_cast<ma_IMMDeviceEnumerator *>(impl_->device.wasapi.pDeviceEnumerator);
@@ -525,7 +798,25 @@ void MiniaudioBackend::attachCalibration(LatencyCalibration *probe){
     if(ma_device_is_started(&impl_->device) || !impl_->input)throw std::runtime_error("Stop duplex audio before attaching calibration");
     impl_->input->attachCalibration(probe);
 }
-MiniaudioBackend::~MiniaudioBackend() {if(impl_->initialized)stop();}
+#ifdef _WIN64
+std::future<std::unique_ptr<MiniaudioBackend>> MiniaudioBackend::preparePreview(
+        DirectPluginThread &owner,AudioEngine &engine,AudioDeviceSettings settings) {
+    owner.start();
+    return owner.submit([&owner,&engine,settings=std::move(settings)] {
+        auto device=std::make_unique<MiniaudioBackend>(engine,settings);
+        device->impl_->endpointOwner=&owner;
+        return device;
+    });
+}
+#endif
+MiniaudioBackend::~MiniaudioBackend() {
+    if(impl_->initialized)stop();
+#ifdef _WIN64
+    // Device/context teardown includes COM releases on the creating apartment.
+    if(auto *owner=impl_->endpointOwner;owner && owner!=DirectPluginThread::current())
+        owner->invoke([this]{impl_.reset();});
+#endif
+}
 unsigned MiniaudioBackend::nativeSampleRate() const {
     return impl_->device.playback.internalSampleRate;
 }
@@ -547,7 +838,17 @@ std::uint32_t MiniaudioBackend::playbackLeadIn() const noexcept {
 }
 
 void MiniaudioBackend::holdPlayback(bool held) noexcept {
-    impl_->playbackHeld.store(held, std::memory_order_release);
+    auto &gate=impl_->playbackGate;
+    if(!held){
+        gate.fetch_and(~Impl::held,std::memory_order_release);
+        return;
+    }
+    if(!(gate.fetch_or(Impl::held,std::memory_order_acq_rel)&Impl::rendering))return;
+    // Only wait for a block already in progress. The callback never waits
+    // for the UI. A broken plugin must not keep the Pause button blocked.
+    const auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(12);
+    while(gate.load(std::memory_order_acquire)&Impl::rendering)
+        if(!impl_->heldBlockDone.try_acquire_until(until))break;
 }
 void MiniaudioBackend::previewMetronomeClick(bool accent) {
     impl_->requestedClick.store(accent?2u:1u,std::memory_order_relaxed);
@@ -562,14 +863,44 @@ void MiniaudioBackend::stopMetronomePreview() {
     if(running() && impl_->clickOnly.load(std::memory_order_acquire))stop();
 }
 void MiniaudioBackend::startPlayback(bool clickOnly,[[maybe_unused]] bool transport) {
+    bool resume=false;
 #if defined(MA_HAS_WASAPI)
     if(impl_->transportStop.valid() && !stop())
         throw std::runtime_error("Audio stop failed; check device connection.");
+    const auto state=impl_->transport.load(std::memory_order_acquire);
+    if(state==Impl::Transport::Quiet || state==Impl::Transport::Closing){
+        resume=state==Impl::Transport::Quiet && !clickOnly && ma_device_is_started(&impl_->device) &&
+               !impl_->deviceEvents.streamDisrupted();
+#ifdef CW_WIN64_PLUGIN_CONTEXT
+        if(transport && impl_->engine->needsPlaybackPrefill())resume=false;
+#endif
+        if(!resume && !stop())throw std::runtime_error("Audio stop failed; check device connection.");
+    }
 #endif
     impl_->clickOnly.store(clickOnly,std::memory_order_release);
-    const bool starting=!ma_device_is_started(&impl_->device);
-    if(starting){
+    bool starting=!ma_device_is_started(&impl_->device);
+    if(starting || resume){
 #if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
+        bool useMixWorker=!clickOnly && !impl_->input && impl_->context.callbacks.onDeviceStop==Impl::stopOnWorker &&
+                          impl_->engine->hasCompensatedDeviceWork();
+        if(useMixWorker && !impl_->mixWorker){
+            try{impl_->mixWorker=std::make_unique<Impl::MixWorker>(*impl_);}
+            catch(const std::system_error &){useMixWorker=false;}
+            catch(const std::bad_alloc &){useMixWorker=false;}
+        }
+        // Quiet already drained the old graph. Only restart if the prepared
+        // graph actually changes the WASAPI registration. In particular, a
+        // failed worker allocation may still leave an ordinary graph.
+        if(resume && !starting && !canKeepThreadMode(impl_->threadMode.load(std::memory_order_relaxed),useMixWorker)){
+            if(!stop())throw std::runtime_error("Audio stop failed; check device connection.");
+            resume=false;
+            starting=true;
+        }
+        if(!useMixWorker && impl_->useMixWorker)
+            impl_->mixWorker->appliedLimit.store(0,std::memory_order_relaxed);
+        impl_->useMixWorker=useMixWorker;
+        impl_->deadlineLimit=impl_->useMixWorker?
+            PlaybackDeadline::forEndpoint(impl_->requestedBuffer,impl_->device.sampleRate):0;
         impl_->prefillPending.store(transport && impl_->context.callbacks.onDeviceStart==Impl::startWithOpeningAudio &&
                                     impl_->engine->needsPlaybackPrefill());
 #endif
@@ -588,20 +919,55 @@ void MiniaudioBackend::startPlayback(bool clickOnly,[[maybe_unused]] bool transp
     }
     impl_->stopRequested.store(false,std::memory_order_release);
     impl_->stopAcknowledged.store(false,std::memory_order_release);
+#if defined(MA_HAS_WASAPI)
+    if(resume && !starting){
+        auto expected=Impl::Transport::Quiet;
+        if(!impl_->transport.compare_exchange_strong(expected,Impl::Transport::Live,std::memory_order_acq_rel)){
+            // The endpoint closed before it could take back the graph.
+            impl_->stopAcknowledged.store(true,std::memory_order_release);
+            throw std::runtime_error("Audio device stopped during resume; check device connection.");
+        }
+        return;
+    }
+    if(starting)impl_->transport.store(Impl::Transport::Live,std::memory_order_release);
+#endif
     if(starting)impl_->deviceEvents.expectStart();
     if (ma_device_start(&impl_->device) != MA_SUCCESS){
         if(starting)impl_->deviceEvents.cancelExpectedStart();
         throw std::runtime_error("Audio device start failed");
     }
 }
-bool MiniaudioBackend::running() const {return ma_device_is_started(&impl_->device)!=0;}
+bool MiniaudioBackend::running() const {
+#if defined(MA_HAS_WASAPI)
+    const auto state=impl_->transport.load(std::memory_order_acquire);
+    if(state==Impl::Transport::Quiet || state==Impl::Transport::Closing)return false;
+#endif
+    return ma_device_is_started(&impl_->device)!=0;
+}
 double MiniaudioBackend::callbackLoadPercent() const noexcept {
     return impl_->callbackLoadHundredths.load(std::memory_order_relaxed)/100.;
 }
 bool MiniaudioBackend::stopForTransport() {
 #if defined(MA_HAS_WASAPI)
     auto &s=*impl_;
+    const auto state=s.transport.load(std::memory_order_acquire);
+    if(state==Impl::Transport::Quiet || state==Impl::Transport::Closing)return true;
+    if(s.transportStop.valid())return stop();
     if(s.context.callbacks.onDeviceStop==Impl::stopOnWorker && ma_device_is_started(&s.device)){
+        // Never wait a long device period to quiesce. On a delayed callback
+        // or a disconnected endpoint fall back to the normal WASAPI stop hook.
+        if(s.quietEvent && !s.input && s.device.type==ma_device_type_playback && !s.clickOnly.load() &&
+           s.device.playback.shareMode==ma_share_mode_shared && period() && nativeSampleRate() &&
+           period()*1000ull<=nativeSampleRate()*11ull && !s.deviceEvents.streamDisrupted()){
+            ResetEvent(s.quietEvent);
+            s.transport.store(Impl::Transport::RequestQuiet,std::memory_order_release);
+            if(WaitForSingleObject(s.quietEvent,16)==WAIT_OBJECT_0 &&
+               s.transport.load(std::memory_order_acquire)==Impl::Transport::Quiet){
+                s.quietSince=std::chrono::steady_clock::now();
+                return true;
+            }
+            return stop();
+        }
         s.workerReleased.store(false,std::memory_order_relaxed);
         s.stopRequested.store(true,std::memory_order_release);
         try {
@@ -619,10 +985,34 @@ bool MiniaudioBackend::stopForTransport() {
 #endif
     return stop();
 }
+void MiniaudioBackend::releaseIdleTransport(){
+#if defined(MA_HAS_WASAPI)
+    auto &s=*impl_;
+    if(s.transport.load(std::memory_order_acquire)!=Impl::Transport::Quiet || s.transportStop.valid() ||
+       std::chrono::steady_clock::now()-s.quietSince<std::chrono::seconds(1))return;
+    // Already acknowledged by the device thread. Release the idle stream
+    // without making the GUI wait for WASAPI to drain its silence.
+    s.stopRequested.store(true,std::memory_order_release);
+    try {s.transportStop=std::async(std::launch::async,[&s]{return ma_device_stop(&s.device);});}
+    catch(...){stop();}
+#endif
+}
 bool MiniaudioBackend::stop() {
 #if defined(MA_HAS_WASAPI)
-    if(impl_->transportStop.valid())
-        return impl_->transportStop.get()==MA_SUCCESS && impl_->stopAcknowledged.load(std::memory_order_acquire);
+    if(impl_->transportStop.valid()){
+        const auto result=impl_->transportStop.get();
+        if(result==MA_SUCCESS)impl_->transport.store(Impl::Transport::Live,std::memory_order_release);
+        return result==MA_SUCCESS && impl_->stopAcknowledged.load(std::memory_order_acquire);
+    }
+    // An endpoint notification may already be stopping the device, before
+    // its worker has reached stopOnWorker. Join that stop before giving up
+    // the parked state or allowing the next start to reconfigure the worker.
+    const auto state=ma_device_get_state(&impl_->device);
+    if(state==ma_device_state_stopping || state==ma_device_state_starting){
+        if(ma_device_stop(&impl_->device)!=MA_SUCCESS)return false;
+    }
+    if(ma_device_get_state(&impl_->device)==ma_device_state_stopped)
+        impl_->transport.store(Impl::Transport::Live,std::memory_order_release);
 #endif
     if(!ma_device_is_started(&impl_->device))return impl_->stopAcknowledged.load(std::memory_order_acquire);
     impl_->stopRequested.store(true,std::memory_order_release);
@@ -636,6 +1026,9 @@ bool MiniaudioBackend::stop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto result=ma_device_stop(&impl_->device);
+#if defined(MA_HAS_WASAPI)
+    if(result==MA_SUCCESS)impl_->transport.store(Impl::Transport::Live,std::memory_order_release);
+#endif
     return result==MA_SUCCESS && impl_->stopAcknowledged.load(std::memory_order_acquire);
 }
 OutputAudioTap &MiniaudioBackend::outputTap() noexcept { return impl_->outputTap; }

@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginHost.h"
+#include "plugins/DirectPluginThread.h"
+#include "plugins/PluginAutomationOrigin.h"
 #include "plugins/PluginPitchAdjustment.h"
 #include "plugins/PluginModuleSignature.h"
 #include "core/Model.h"
@@ -165,6 +167,15 @@ void setSnapshotPitchAdjustment(nlohmann::json &saved,PluginPitchAdjustment valu
         if(value.centreLossCents)field["centreLossCents"]=value.centreLossCents;
     }
 }
+void setSnapshotHostPitch(nlohmann::json &saved,const HostPitchConfig &config,bool rawNative=false) {
+    if(!config.valid())throw std::runtime_error("Invalid host pitch settings");
+    auto &data=saved["hostPitch"];
+    const bool legacy=rawNative || (data.is_object() && data.value("legacyNative",false));
+    data={{"mode",config.mode==HostPitchMode::Resample?"resample":"time"},
+          {"voices",config.voices},{"centre",config.centre}};
+    if(legacy)data["legacyNative"]=true;
+    if(std::ranges::any_of(config.keyOffsets,[](double value){return value!=0;}))data["keys"]=config.keyOffsets;
+}
 std::string encodeSnapshot(const nlohmann::json &saved) {
     auto result=std::string(snapshotPrefix)+saved.dump();
     if(result.size()>128*1024*1024)throw std::runtime_error("Plugin snapshot too large");
@@ -325,8 +336,7 @@ static std::string captureState(IInstrument &plugin,const std::vector<std::uint8
     }
     if (const auto *receiver=dynamic_cast<const PluginPitchReceiver *>(&plugin)) {
         setSnapshotPitchAdjustment(saved,receiver->pitchAdjustment());
-        if(const auto &pitch=receiver->hostPitchConfig())
-            return pluginStateWithHostPitch(encodeSnapshot(saved),pitch);
+        if(const auto &pitch=receiver->hostPitchConfig())setSnapshotHostPitch(saved,*pitch);
     }
     return encodeSnapshot(saved);
 }
@@ -459,13 +469,7 @@ std::string pluginStateWithHostPitch(const std::string &state,std::optional<Host
         nlohmann::json{{"version",1},{"native",state},{"parameters",nlohmann::json::array()}};
     (void)snapshotVersion(saved);
     if(config) {
-        if(!config->valid())throw std::runtime_error("Invalid host pitch settings");
-        auto &data=saved["hostPitch"];
-        const bool legacy=!state.starts_with(snapshotPrefix) || (data.is_object() && data.value("legacyNative",false));
-        data={{"mode",config->mode==HostPitchMode::Resample?"resample":"time"},
-              {"voices",config->voices},{"centre",config->centre}};
-        if(legacy)data["legacyNative"]=true;
-        if(std::ranges::any_of(config->keyOffsets,[](double value){return value!=0;}))data["keys"]=config->keyOffsets;
+        setSnapshotHostPitch(saved,*config,!state.starts_with(snapshotPrefix));
     }else{
         // Preserve the difference between raw legacy chunks and genuine
         // snapshots from plugins with no published parameters or state.
@@ -486,8 +490,24 @@ HostPitchStats hostPitchStats(const IInstrument &plugin) noexcept {
     return {};
 }
 void prepareHostPitchOffline(IInstrument &plugin,unsigned count) {
-    if(auto *p=dynamic_cast<PluginPitchReceiver *>(&plugin);p && p->hostPitchConfig())p->preparePitchOffline(count);
+    // Growing the voice pool calls the retained native factory again.
+    if(auto *p=dynamic_cast<PluginPitchReceiver *>(&plugin);p && p->hostPitchConfig())
+        invokePluginControl(plugin,[&]{p->preparePitchOffline(count);});
 }
+void attachPluginAutomationOrigins(std::string &snapshot,std::span<const PluginAutomationOrigin> origins) {
+    if(origins.empty() || !pluginStateHasParameterSnapshot(snapshot))return;
+    // The host has just encoded this object. Append a small field without
+    // parsing/re-encoding the (potentially multi-MiB) native blob on the UI.
+    if(origins.size()>pluginParameterCapacity || snapshot.back()!='}')
+        throw std::runtime_error("Invalid mixer automation snapshot");
+    auto suffix=nlohmann::json(origins).dump();
+    constexpr std::string_view field=",\"mixOrigins\":";
+    if(snapshot.size()+field.size()+suffix.size()>128*1024*1024)
+        throw std::runtime_error("Plugin snapshot too large");
+    snapshot.pop_back();
+    snapshot.append(field).append(suffix).push_back('}');
+}
+
 void restorePluginState(IInstrument &plugin,const std::string &state) {
     // A stopped graph must rebuild the pool when a host route is enabled.
     // A plain adapter silently ignoring the field would play out of tune.
@@ -505,7 +525,7 @@ void restorePluginState(IInstrument &plugin,const std::string &state) {
     const auto configuration=snapshotAudioConfiguration(saved);
     if(mpe && !plugin.mpeOutputConfiguration())throw std::runtime_error("Plugin does not support saved MPE output configuration");
     if(!saved.at("parameters").is_array() || saved.at("parameters").size()>pluginParameterCapacity)throw std::runtime_error("Unsupported plugin snapshot");
-    struct SavedParameter {std::uint32_t id;double value;bool pending;};
+    struct SavedParameter {std::uint32_t id;double value;bool pending;bool waitForLane=false;};
     std::vector<SavedParameter> values;std::unordered_set<std::uint32_t> ids;
     for(const auto &entry:saved.at("parameters")) {
         if(!entry.at("id").is_number_integer())throw std::runtime_error("Invalid plugin snapshot parameter ID");
@@ -523,6 +543,35 @@ void restorePluginState(IInstrument &plugin,const std::string &state) {
     else plugin.loadState(native);
     const auto restored=plugin.parameters();
     const SnapshotParameterLookup restoredById{restored};
+    if(const auto origins=saved.find("mixOrigins");origins!=saved.end()){
+        if(!origins->is_array() || origins->size()>pluginParameterCapacity)
+            throw std::runtime_error("Invalid mixer automation origins");
+        std::unordered_map<std::uint32_t,double> baseline;
+        for(const auto &origin:*origins){
+            if(!origin.is_array() || origin.size()!=2 || !origin[0].is_number_unsigned() ||
+               origin[0].get<std::uint64_t>()>UINT32_MAX || !origin[1].is_number())
+                throw std::runtime_error("Invalid mixer automation origin");
+            const auto value=origin[1].get<double>();
+            if(!std::isfinite(value) || value<0 || value>1 ||
+               !baseline.emplace(origin[0].get<std::uint32_t>(),value).second)
+                throw std::runtime_error("Invalid mixer automation value");
+        }
+        for(auto &parameter:values){
+            const auto origin=baseline.find(parameter.id);
+            if(origin==baseline.end() || parameter.pending)continue;
+#ifndef CW_VST2_X86_WORKER
+            // A process-only CLAP parameter must receive its normal first
+            // render event. A silent dummy block would advance the effect.
+            if(!canPrimeClapAutomation(plugin,parameter.id)){
+                // The generic snapshot can contain the last read-back of the
+                // lane, even when the native chunk kept the original preset.
+                parameter.waitForLane=true;
+                continue;
+            }
+#endif
+            parameter.value=origin->second;
+        }
+    }
     bool applied=false;unsigned queued=0;
     for(auto &parameter:values) {
         const auto *found=restoredById.find(parameter.id);
@@ -534,6 +583,7 @@ void restorePluginState(IInstrument &plugin,const std::string &state) {
             continue;
         }
         if(!std::isfinite(found->value) || found->value<0 || found->value>1)throw std::runtime_error("Saved plugin parameter unavailable");
+        if(parameter.waitForLane)continue;
         if(parameter.pending || std::abs(found->value-parameter.value)>1e-5){
             const auto accepted=plugin.applyProjectParameter(parameter.id,parameter.value);
             if(!accepted || !std::isfinite(*accepted) || *accepted<0 || *accepted>1)
@@ -552,7 +602,7 @@ void restorePluginState(IInstrument &plugin,const std::string &state) {
         for(const auto &parameter:values) {
             const auto *found=currentById.find(parameter.id);
             if(!found || (!found->readOnly &&
-                (!std::isfinite(found->value) || std::abs(found->value-parameter.value)>1e-5)))
+                (!std::isfinite(found->value) || (!parameter.waitForLane && std::abs(found->value-parameter.value)>1e-5))))
                 throw std::runtime_error("Plugin parameter snapshot restore failed for ID "+std::to_string(parameter.id));
         }
     }
@@ -564,19 +614,9 @@ std::unique_ptr<IInstrument> makePlugin(const std::filesystem::path &path, doubl
                                         const std::string &state) {
     return makePlaybackPlugin(path,sr,index,state,512);
 }
-std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &path,double sr,int index,
-                                                const std::string &state,[[maybe_unused]] std::uint32_t bridgeFrames) {
-    const auto kind=pluginFileKind(path);
-#ifdef CW_VST2_X86_WORKER
-    if(kind!="vst2")throw std::runtime_error("This worker only loads 32-bit VST2 modules");
-#else
-#ifdef _WIN32
-    if(kind=="vst2"){
-        const auto host=currentExecutable();
-        if(pluginWorkerExecutableFor(host,path)!=host)return makeRemotePlugin(host,path,sr,index,state,bridgeFrames);
-    }
-#endif
-#endif
+static std::unique_ptr<IInstrument> makeNativePlaybackPlugin([[maybe_unused]] std::string_view kind,
+        const std::filesystem::path &path,double sr,int index,const std::string &state,
+        std::uint32_t bridgeFrames,const std::atomic<bool> *stop) {
     if(auto config=pluginHostPitch(state)){
         // Send an unbent key to each private copy. Never compound the old
         // wheel/scale/MTS adjustments with the audio-domain correction.
@@ -584,7 +624,7 @@ std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &pat
         return makeHostPitchInstrument(sr,*config,[path,sr,index,dry=std::move(dry),bridgeFrames]{
             if(pluginFileKind(path)=="vst2")return makeVst2FromState(path,sr,index,dry,true);
             return makePlaybackPlugin(path,sr,index,dry,bridgeFrames);
-        },state);
+        },state,stop);
     }
 #ifdef CW_VST2_X86_WORKER
     auto instrument=makeVst2FromState(path,sr,index,state);
@@ -596,5 +636,27 @@ std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &pat
     instrument->setMidiControlPreparation(true);
     instrument->setMidiControlPreparation(false);
     return instrument;
+}
+std::unique_ptr<IInstrument> makePlaybackPlugin(const std::filesystem::path &path,double sr,int index,
+                                                const std::string &state,std::uint32_t bridgeFrames,
+                                                const std::atomic<bool> *stop) {
+    const auto kind=pluginFileKind(path);
+#ifdef CW_VST2_X86_WORKER
+    if(kind!="vst2")throw std::runtime_error("This worker only loads 32-bit VST2 modules");
+#else
+#ifdef _WIN32
+    if(kind=="vst2"){
+        const auto host=currentExecutable();
+        if(pluginWorkerExecutableFor(host,path)!=host)return makeRemotePlugin(host,path,sr,index,state,bridgeFrames);
+#ifdef _WIN64
+        // Hold the reservation until all private voices and the wrapper
+        // have been built. The synchronous call only borrows the stop flag.
+        if(auto owner=GuiVst2Scope::legacyOwner(path))
+            return owner->invoke([&]{return makeNativePlaybackPlugin(kind,path,sr,index,state,bridgeFrames,stop);});
+#endif
+    }
+#endif
+#endif
+    return makeNativePlaybackPlugin(kind,path,sr,index,state,bridgeFrames,stop);
 }
 } // namespace cw

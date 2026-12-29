@@ -2,8 +2,15 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 namespace cw {
+inline constexpr std::size_t pluginParameterCapacity=8192;
+// A guard travels with its render packet. Touch follows the live gesture.
+// A Latch take owns the first recorded value through release, even when no
+// audio callback ran between disarming one take and arming the next.
+inline constexpr std::uint32_t latchGuardBit=1u<<31;
+constexpr bool isLatchGuard(std::uint32_t guard) noexcept {return (guard&latchGuardBit)!=0;}
 enum class PluginEditKind {Begin,Value,End,GroupBegin,GroupEnd,DeferredValue};
 struct PluginEditEvent {
     PluginEditKind kind=PluginEditKind::Value;

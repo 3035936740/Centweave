@@ -453,16 +453,17 @@
       "format": "VST3",
       "role": "effect",
       "file": "preset-plugins/windows-x64/Oiko Weft.vst3/Contents/x86_64-win/Oiko Weft.vst3",
-      "source": "https://github.com/oikoaudio/oikoaudio/tree/main/plugins/weft",
-      "sourceArchive": "https://oikoaudio.com/downloads/weft/latest/weft-windows-x86_64.zip",
-      "sourceArchiveSha256": "501cb0ae50ecbada0fd03109fb374ef1038c89e9aeea89e50785e6a647296d0b",
+      "source": "https://github.com/oikoaudio/oikoaudio/tree/125c246ca2fee15cf3576bf21a27f31cf415e632",
+      "build": "Windows x86_64-pc-windows-msvc, cargo build --locked --release --lib -p spectral-plugin. tools/prepare_weft_windows.py routes VST3 parameter repaint notifications to the existing shared editor flag. See docs/plugin-compatibility/README.md.",
+      "originalPackage": "https://oikoaudio.com/downloads/weft/latest/weft-windows-x86_64.zip",
+      "originalPackageSha256": "501cb0ae50ecbada0fd03109fb374ef1038c89e9aeea89e50785e6a647296d0b",
       "license": "MIT OR Apache-2.0",
       "licenseEvidence": [
         "../LICENSES/preset-plugins/Oiko-Weft-0.5.1.zip"
       ],
-      "modified": false,
-      "sha256": "87264bc38afc644ceedc6fb947186a21f5780e2e7f6441f279bfecce8cd24846",
-      "size": 8292864
+      "modified": true,
+      "sha256": "7965f16f7086af0a8a110fb6f451b12a41937cb98f6303f70906be7eabbd3c45",
+      "size": 8196096
     },
     {
       "name": "Release Cut VCSL",

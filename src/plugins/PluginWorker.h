@@ -4,10 +4,29 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <thread>
 #include "instruments/IInstrument.h"
 #include "plugins/PluginWorkerProtocol.h"
 #include "plugins/IsolatedDiagnostics.h"
 namespace cw {
+// Parallelise cold process startup only. Leave CPU for the UI and bound the
+// number of simultaneous DLL initialisers even on large workstation CPUs.
+inline unsigned isolatedLoadWidth() noexcept {
+    const auto cores=std::thread::hardware_concurrency();
+    return cores>=6?3u:cores>=4 || !cores?2u:1u;
+}
+// A stopped-graph load can be cancelled by the caller or by a failed sibling.
+// Both flags are observed from the existing IPC wait, without a watcher thread.
+class PluginLoadStop {
+    const std::atomic<bool> &stop_;
+    const std::atomic<bool> *external_;
+public:
+    PluginLoadStop(const std::atomic<bool> &stop,const std::atomic<bool> *external=nullptr) noexcept
+        :stop_(stop),external_(external){}
+    bool load(std::memory_order order=std::memory_order_acquire) const noexcept {
+        return stop_.load(order) || (external_ && external_->load(order));
+    }
+};
 // Construct/destroy on a non-audio thread. One request may be in flight.
 // submit/poll have no waits or heap allocation; caller is the sole render owner.
 class PluginWorkerAudioClient {
@@ -35,11 +54,11 @@ class PluginWorkerAudioClient {
         // Prepare a fresh child off the GUI thread, then transfer it to the control owner.
         void loadForInsert(const std::filesystem::path &plugin,double rate,const std::atomic<bool> &cancel);
         void loadPlugin(const std::filesystem::path &plugin,double rate,int index,const std::string &state,
-                        const std::atomic<bool> &cancel,std::string *inputOrigin=nullptr);
+                        const PluginLoadStop &cancel,std::string *inputOrigin=nullptr);
         // An editor-capable playback receiver inherits the GUI window sampled
         // by the caller. Input standbys and headless loads keep a null owner.
         void loadPlaybackPlugin(const std::filesystem::path &plugin,double rate,int index,const std::string &state,
-                                const std::atomic<bool> &cancel,std::string *inputOrigin,std::uintptr_t editorOwner);
+                                const PluginLoadStop &cancel,std::string *inputOrigin,std::uintptr_t editorOwner);
         // Submit a small VST3 state to this child. The control owner still
         // constructs its client from the completed reply.
         bool beginVst3Load(const std::filesystem::path &plugin,double rate,int index,const std::string &state);
@@ -77,6 +96,7 @@ class PluginWorkerAudioClient {
     std::vector<PluginParameter> parameters();
     double setParameter(std::uint32_t id,double normalized);
     std::vector<PluginParameter> parameterSnapshot() const; // GUI; cached atomics only, no IPC.
+    std::vector<PlaybackParameterValue> playbackParameterValues() const;
     std::vector<PluginParameter> displayParameters(bool processing,const KeepHiddenPluginParameter &keepHidden);
     std::vector<MidiParameterValue> pendingParameterValues() const; // Unacknowledged host edits at a stopped handoff.
     bool requestParameter(std::uint32_t,double,std::uint64_t serial); // GUI; publishes optimistic value until acknowledged.
@@ -105,6 +125,7 @@ class PluginWorkerAudioClient {
     bool editorVisible() const noexcept; // UI owner only.
     bool closeEditorWhileRendering();
     void deferEditorParameter(std::uint32_t);
+    void setEditorReadGuard(std::uint32_t) noexcept;
     bool popPluginEdit(PluginEditEvent &); // Main-thread consumer.
     bool takePluginEditOverflow();
     bool takeStateDirty();
@@ -121,6 +142,7 @@ class PluginWorkerAudioClient {
     bool supportsLivePitch() const;
     bool usesGlobalPitchBendOnly() const;
     bool usesSharedMidiPitchBend() const;
+    bool usesMidi2NotePitch() const;
     bool rasterToneNeedsPitchUpgrade() const;
     bool supportsMpeMasterPitch() const;
     bool reservesMpeDamperMembers() const;

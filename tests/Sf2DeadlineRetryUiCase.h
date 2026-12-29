@@ -3,7 +3,7 @@
           for(unsigned scenario=0;scenario<7;++scenario){
             require(std::filesystem::is_regular_file(fixture),"Deadline test CLAP fixture missing");
             app.stop();app.midiEventsOpen_=false;app.midiEventSelected_.clear();app.midiEventPage_=0;app.midiEventError_.clear();app.isolatePlugins_=false;app.document_=Document{};auto &d=app.document_;d.bpm=120;d.masterGain=1;
-            d.channels[0].kind="sf2";d.channels[0].asset=pathToUtf8(base/"resources/soundfonts/UprightPianoKW-small.sf2");
+            d.channels[0].kind="sf2";d.channels[0].asset="resources/soundfonts/UprightPianoKW-small.sf2";
             auto channel=d.channels[0];channel.id=newId();channel.kind="clap";channel.asset=pathToUtf8(fixture);channel.preset=0;d.channels.push_back(channel);
             d.patterns[0].notes={{newId(),Beat(0),Beat(64),{PitchBinding::AbsoluteHz,431},.6,d.channels[0].id},{newId(),Beat(0),Beat(64),{PitchBinding::AbsoluteHz,439},.3,d.channels[0].id}};
             d.patterns[0].midiControls={{newId(),Beat(1,2),d.channels[0].id,0,120,0,false}};d.clips[0].length=Beat(64);

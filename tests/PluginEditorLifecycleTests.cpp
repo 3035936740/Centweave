@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "plugins/PluginHost.h"
+#include "plugins/DirectPluginReceiver.h"
 #include "plugins/RemoteInstrument.h"
 #include "plugins/NativeEditor.h"
 #include "platform/Process.h"
@@ -9,6 +10,7 @@
 #include "platform/FileDialogs.h"
 #include "project/ProjectIO.h"
 #include <nlohmann/json.hpp>
+#include <commctrl.h>
 #include <objbase.h>
 #include <shobjidl.h>
 #include <chrono>
@@ -466,7 +468,8 @@ int main(int argc,char **argv){try{
                 std::filesystem::absolute(cw::pathFromUtf8(argv[4])),probe);
         }
     }
-    check(argc==2,"Expected lifecycle fixture");
+    const bool directOnly=argc==3 && std::string_view(argv[2])=="--direct-control";
+    check(argc==2 || directOnly,"Expected lifecycle fixture");
     const auto unscaledSkin=magicalSkinAdvancedPoint(640);
     const auto skinAt125Percent=magicalSkinAdvancedPoint(800);
     const auto skinAt150Percent=magicalSkinAdvancedPoint(960);
@@ -478,6 +481,315 @@ int main(int argc,char **argv){try{
     cw::SharedLibrary module(path);
     auto control=reinterpret_cast<std::uintptr_t(*)(unsigned,unsigned)>(module.symbol("cw_test_editor"));
     check(control,"Missing fixture control");const bool clap=path.extension()==".clap";
+#ifdef _WIN64
+    // A directly loaded editor lives on its SDK thread, but the top-level
+    // host window still belongs to the application on the calling thread.
+    if(directOnly){
+        using namespace std::chrono_literals;
+        using Result=cw::PluginEditorOpenResult;
+        struct Modal {
+            std::promise<void> entered,release;
+            bool timedOut=false;
+            static LRESULT CALLBACK proc(HWND window,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR ref){
+                if(message!=WM_APP+71)return DefSubclassProc(window,message,w,l);
+                RemoveWindowSubclass(window,proc,id);
+                auto &gate=*reinterpret_cast<Modal *>(ref);
+                gate.entered.set_value();
+                gate.timedOut=gate.release.get_future().wait_for(2s)!=std::future_status::ready;
+                return 0;
+            }
+        } modal;
+        const auto owner=CreateWindowExW(0,L"STATIC",L"Direct editor owner",WS_OVERLAPPEDWINDOW,
+                                        0,0,640,480,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        check(owner,"Cannot create direct editor owner");
+        struct Owner {HWND window;~Owner(){cw::setApplicationWindowOwner(nullptr);DestroyWindow(window);}} scope{owner};
+        cw::setApplicationWindowOwner(owner);
+        cw::DirectPluginThread thread;
+        thread.start();
+        {
+            // Post the burst on the owner itself so the loop can only start
+            // draining once every request is present. A steady supply of
+            // controller feedback must not overtake an editor-open request.
+            struct HiddenControl final : cw::DirectPluginOwner {
+                explicit HiddenControl(cw::DirectPluginThread &sdk):cw::DirectPluginOwner(sdk){}
+                void update(unsigned &value,unsigned next){
+                    queueFeedback([&value,next]{value=next;});
+                }
+            } a(thread),b(thread);
+            unsigned value=0;
+            std::future<unsigned> open,tail;
+            thread.invoke([&]{
+                a.update(value,1);
+                open=thread.submit([&]{return value;});
+                b.update(value,2);
+                tail=thread.submit([&]{return value;});
+            });
+            const auto atOpen=open.get();
+            const auto atTail=tail.get();
+            check(atOpen==1 && atTail==2,"Queued editor work overtaken by later parameter feedback");
+        }
+        struct Hidden : cw::IInstrument {
+            std::vector<cw::PluginParameter> parameters() override {
+                check(cw::DirectPluginThread::current(),"Parameter query escaped the SDK thread");
+                return {{1,"Visible",.25},{2,"Hidden",.5,false,true},{3,"Other",.75,false,true}};
+            }
+            bool noteOn(std::uint64_t,double,double) override{return false;}
+            void noteOff(std::uint64_t) override{}
+            void releaseAllNotes(std::uint64_t) override{}
+            void silence() override{}
+            void render(float *,int) override{}
+            std::size_t logicalVoices() const override{return 0;}
+        };
+        {
+            auto probe=thread.invoke([]{return cw::makeNativeReceiver<Hidden>();});
+            const auto gui=GetCurrentThreadId();
+            const auto visible=probe->displayParameters(false,[&](std::uint32_t id){
+                check(GetCurrentThreadId()==gui,"Hidden parameter interaction escaped the application GUI");
+                return id==2;
+            });
+            check(visible.size()==2 && visible.back().id==2,"Lost the active hidden parameter");
+        }
+        {
+            // Stall inside an already claimed editor tick, like a VST2
+            // effEditIdle that opens a modal window on the SDK thread.
+            struct SlowEditor : Hidden {
+                std::promise<void> entered,release;
+                unsigned ticks=0;
+                bool visible=false,timedOut=false;
+                bool needsEditorIdle() const noexcept {return true;}
+                bool showEditor() override {visible=true;return true;}
+                bool editorVisible() const noexcept override {return visible;}
+                void mainThreadTick() override {
+                    check(cw::DirectPluginThread::current(),"Idle callback escaped its SDK owner");
+                    if(++ticks==1){
+                        entered.set_value();
+                        timedOut=release.get_future().wait_for(3s)!=std::future_status::ready;
+                        visible=false;
+                    }else if(ticks==2)throw std::runtime_error("Idle callback failed");
+                }
+            };
+            auto probe=thread.invoke([]{return cw::makeNativeReceiver<SlowEditor>();});
+            check(probe->showEditor(),"Cannot open slow test editor");
+            cw::DirectEditorFrame frame;
+            const auto poll=[&]{frame.poll([&]{probe->mainThreadTick();});};
+            poll();
+            const auto started=probe->entered.get_future().wait_for(2s);
+            for(int i=0;i<32;++i)poll();
+            const auto visible=probe->editorVisible();
+            probe->release.set_value();
+            thread.submit([]{}).get();
+            check(started==std::future_status::ready && !probe->timedOut && probe->ticks==1 &&
+                  visible && !probe->editorVisible(),"Claimed editor idle blocked the GUI, piled up or lost a close");
+            poll();
+            bool reported=false;
+            try{probe->mainThreadTick();}
+            catch(const std::runtime_error &e){reported=std::string_view(e.what())=="Idle callback failed";}
+            check(reported && probe->ticks==2,"Explicit tick lost an earlier editor error");
+            probe->mainThreadTick();
+            check(probe->ticks==3,"Explicit tick failed to recover synchronously");
+        }
+        {
+            auto source=thread.invoke([&]{return cw::makePlaybackPlugin(path,48000,0,{},256);});
+            const auto gain=clap?0u:1002u;
+            check(!source->setLiveParameter(UINT32_MAX,.75),"Unknown live parameter reported success");
+            // No audio consumer yet. Alternate VST3 IDs so adjacent gesture
+            // points cannot coalesce. Both adapters have 127 usable entries.
+            for(unsigned i=0;i<127;++i){
+                const auto id=!clap && i%2 ? gain+1 : gain;
+                check(source->setLiveParameter(id,i%2 ? .5 : 0.),
+                      "A valid live edit was rejected before the queue filled");
+            }
+            check(!source->setLiveParameter(gain,.75),"Full live parameter queue reported success");
+            const auto displayed=[&](double value){
+                return std::ranges::any_of(source->displayParameters(true,{}),[&](const auto &p){
+                    return p.id==gain && p.value==value;
+                });
+            };
+            check(displayed(0.),"Rejected live value replaced the last accepted edit");
+            std::array<float,128> audio{};
+            source->render(audio.data(),64);
+            source->mainThreadTick();
+            check(!source->takeProcessingError() && displayed(0.) && source->setLiveParameter(gain,.25),
+                  "Direct parameter readback or retry failed after draining the queue");
+            source->render(audio.data(),64);
+            source->stopProcessing();
+            source->mainThreadTick();
+            check(!source->takeProcessingError() && displayed(.25),"Retried live edit did not reach the controller");
+        }
+        auto plugin=thread.invoke([&]{return cw::makePlaybackPlugin(path,48000,0,{},256);});
+        check(cw::directPluginOwner(*plugin)==&thread,"Plugin lost its SDK owner");
+        const auto awaitEditor=[&]{
+            const auto deadline=std::chrono::steady_clock::now()+3s;
+            while(std::chrono::steady_clock::now()<deadline){
+                MSG message{};
+                while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                const auto result=plugin->pollEditorOpen();
+                if(result!=Result::Pending)return result;
+                std::this_thread::sleep_for(1ms);
+            }
+            return Result::Pending;
+        };
+        control(0,1);
+        check(plugin->requestEditorOpen()==Result::Pending && awaitEditor()==Result::Failed && !plugin->editorVisible(),
+              "Direct editor creation failure was not reported");
+        control(0,0);
+        for(int repeat=0;repeat<3;++repeat){
+            if(repeat==0){
+                check(plugin->requestEditorOpen()==Result::Pending && awaitEditor()==Result::Opened,
+                      "Direct editor did not retry asynchronously");
+            }else check(plugin->showEditor(),"Direct editor would not open");
+            check(plugin->editorVisible(),"Direct editor visibility lagged behind the open result");
+            plugin->mainThreadTick();
+            const auto windows=ownedEditors(owner,true);
+            check(windows.size()==1 && plugin->editorVisible(),"Wrong owner or duplicate direct editor");
+            check(GetWindowThreadProcessId(windows.front(),nullptr)!=GetCurrentThreadId(),
+                  "Direct editor unexpectedly created on the application thread");
+            if(repeat==0){
+                thread.invoke([&]{SendMessageW(windows.front(),WM_CLOSE,0,0);});
+                plugin->mainThreadTick();
+                check(!plugin->editorVisible() && ownedEditors(owner,true).empty(),"Native close left a stale direct editor");
+            }else if(repeat==1){
+                plugin->hideEditor();
+                check(!plugin->editorVisible() && ownedEditors(owner,true).empty(),"Direct editor remained visible");
+            }
+        }
+        const auto window=ownedEditors(owner,true).front();
+        plugin->hideEditor();
+        std::optional<cw::PluginParameter> prior;
+        for(int attempt=0;!prior && attempt<10;++attempt){
+            const cw::PluginParameterDisplay display(*plugin,false,{});
+            if(display.fresh && !display.values.empty())prior=display.values.front();
+            else std::this_thread::sleep_for(1ms);
+        }
+        check(prior.has_value(),"Cannot seed the parameter panel before an editor stall");
+        {
+            struct ModalDisplay final : Hidden,cw::DirectPluginOwner {
+                explicit ModalDisplay(cw::DirectPluginThread &thread):cw::DirectPluginOwner(thread){}
+                unsigned reads=0;
+                std::vector<cw::PluginParameter> parameters() override {
+                    ++reads;
+                    return Hidden::parameters();
+                }
+            } deferred(thread);
+            // Hold the actual editor's window procedure, outside the task queue,
+            // just as a native menu or window drag would occupy its SDK loop.
+            check(thread.invoke([&]{return SetWindowSubclass(window,Modal::proc,1,reinterpret_cast<DWORD_PTR>(&modal));}) &&
+                  PostMessageW(window,WM_APP+71,0,0) && modal.entered.get_future().wait_for(2s)==std::future_status::ready,
+                  "Cannot hold the direct editor message loop");
+            const cw::PluginParameterDisplay unavailable(deferred,false,{});
+            unsigned callbacks=0;
+            const bool hiddenWhileBusy=!plugin->editorVisible();
+            for(int i=0;i<64;++i){
+                cw::DirectEditorFrame frame;
+                frame.poll([&]{
+                    thread.pollEditor([&]{++callbacks;});
+                    plugin->mainThreadTick();
+                    plugin->setEditorAppearance({});
+                    (void)plugin->takePresetMenuRequest();
+                });
+            }
+            const cw::PluginParameterDisplay held(*plugin,false,{});
+            const bool retained=!held.fresh && !held.values.empty() && held.values.front().id==prior->id &&
+                                held.values.front().value==prior->value;
+            const auto pending=plugin->requestEditorOpen();
+            const auto duplicate=plugin->requestEditorOpen();
+            const auto reply=plugin->pollEditorOpen();
+            plugin->cancelEditorOpen();
+            modal.release.set_value();
+            // A FIFO job runs after the cancelled open. No frame callback may
+            // survive its caller or cause a delayed redraw/open on the owner.
+            thread.submit([]{}).get();
+            check(!unavailable.fresh && !deferred.reads,"A timed-out parameter read ran after the native modal loop");
+            check(!modal.timedOut && hiddenWhileBusy && !callbacks && retained && pending==Result::Pending && duplicate==pending &&
+                  reply==pending && !plugin->editorVisible(),"Busy SDK blocked the UI or replayed a cancelled request");
+        }
+        check(plugin->requestEditorOpen()==Result::Pending && awaitEditor()==Result::Opened,
+              "Direct editor remained blocked after cancelling a queued open");
+        check(!clap || !control(32,0),"Direct CLAP editor escaped its SDK owner");
+        plugin.reset();
+        check(ownedEditors(owner,false).empty() && thread.idle(),"Direct editor leaked after removal");
+        // Destruction can overtake a queued open when retirement happens
+        // on the SDK owner itself. The queued task must not touch freed memory.
+        const auto created=control(1,0);
+        thread.invoke([&]{
+            auto retiring=cw::makePlaybackPlugin(path,48000,0,{},256);
+            check(retiring->requestEditorOpen()==Result::Pending,"Cannot queue a retiring editor");
+        });
+        thread.submit([]{}).get();
+        check(control(1,0)==created && ownedEditors(owner,false).empty(),"A retired editor was recreated");
+        if(clap){
+            auto other=thread.invoke([&]{return cw::makePlaybackPlugin(path,48000,0,{},256);});
+            control(26,8192); // Floating only. The plugin refuses set_transient.
+            check(other->showEditor(),"Cannot open the other floating CLAP instance");
+            const auto sibling=reinterpret_cast<HWND>(control(35,0));
+            auto source=thread.invoke([&]{return cw::makePlaybackPlugin(path,48000,0,{},256);});
+            check(source->showEditor() && source->editorVisible(),"Floating CLAP window was not reported open");
+            const auto window=reinterpret_cast<HWND>(control(35,0));
+            const auto capture=[&]{return thread.invoke([&]{return cw::capturePluginState(*source);});};
+            const auto original=capture();
+            check(IsWindowVisible(window) && !GetWindow(window,GW_OWNER) && !control(37,0),
+                  "An ordinary save hid the floating editor");
+            {
+                cw::PluginGraphInputGuard guard;
+                control(0,6);
+                bool refused=false;
+                try{(void)capture();}catch(const std::runtime_error &){refused=true;}
+                control(0,0);
+                check(refused && IsWindowVisible(window) && source->editorVisible(),
+                      "A rejected floating hide permitted capture or lost the editor");
+                check(capture()==original && !IsWindowVisible(window) && !source->editorVisible() &&
+                      IsWindowVisible(sibling),"Graph capture did not suspend just the selected floating editor");
+                check(control(21,0),"Cannot request show during graph capture");
+                source->mainThreadTick();
+                check(!IsWindowVisible(window) && control(36,0)==1,"Floating CLAP reopened during capture");
+            }
+            {
+                cw::ModalPluginWindows modal;
+                source->mainThreadTick();
+                check(!IsWindowVisible(window),"Floating CLAP reopened over an active dialog");
+            }
+            source->mainThreadTick();source->mainThreadTick();
+            check(IsWindowVisible(window) && source->editorVisible() && control(36,0)==2,
+                  "Retained floating CLAP did not resume exactly once");
+            {
+                cw::PluginGraphInputGuard guard;
+                (void)capture();
+            }
+            control(0,4); // Refuse the first show after graph resume.
+            source->mainThreadTick();source->mainThreadTick();
+            control(0,0);
+            check(control(36,0)==3 && !source->editorVisible() && source->showEditor(),
+                  "A refused floating resume retried automatically or blocked a manual retry");
+            for(unsigned action:{22u,23u}){
+                const auto shows=control(36,0);
+                {
+                    cw::PluginGraphInputGuard guard;
+                    (void)capture();
+                    check(control(action,0),"Cannot queue a floating hide or close");
+                }
+                source->mainThreadTick();
+                check(!source->editorVisible() && !IsWindowVisible(window) && control(36,0)==shows,
+                      "Floating hide or close reopened the suspended window");
+                check(source->showEditor(),"Manual reopen failed after a floating hide or close");
+            }
+            const auto destroys=control(2,0),hides=control(37,0);
+            {
+                cw::PluginGraphInputGuard guard;
+                check(control(23,1) && capture()==original,"Cannot capture after plugin-side destruction");
+            }
+            source->mainThreadTick();
+            check(!IsWindow(window) && !source->editorVisible() && control(2,0)==destroys+1 &&
+                  control(37,0)==hides && !control(32,0),"Destroyed floating GUI was reused or left its SDK owner");
+            control(26,0);
+        }
+        return 0;
+    }
+#else
+    check(!directOnly,"The direct editor probe requires a Win64 host");
+#endif
     for(unsigned fault:std::vector<unsigned>{3,2,1,4}){
         if(!clap && fault==4)continue; // VST3 has attached(), not a separate show().
         {
@@ -647,6 +959,14 @@ int main(int argc,char **argv){try{
         check(control(51,0)==1 && control(52,0)==1 && !control(57,0) && !control(58,0) && control(53,0)==Steinberg::KEY_F4,"Handled SDK key or paired release leaked to native child");
         control(50,0);post(WM_KEYDOWN,VK_F6);post(WM_KEYUP,VK_F6);drain();check(control(51,0)==1 && control(52,0)==1 && control(57,0)==1 && control(58,0)==1,"Unhandled SDK keyboard input did not fall back to native child");
         control(50,1);post(WM_KEYDOWN,VK_F4);drain();control(50,0);post(WM_KEYDOWN,VK_F4);post(WM_KEYUP,VK_F4);drain();check(control(51,0)==1 && control(52,0)==1 && !control(57,0) && !control(58,0),"Consumed key repeat/release lost pairing when SDK later refused it");
+        {
+            cw::PluginGraphInputGuard capture;
+            check(cw::pluginGraphInputBlocked() && !cw::pluginEditorModalBlocked() && IsWindowEnabled(parent),
+                  "Graph capture disabled the native window or started an SDK modal");
+            control(50,4);post(WM_MOUSEWHEEL,MAKEWPARAM(0,30),0);drain();
+            check(!control(55,0) && !control(60,0),"A captured editor accepted new wheel input");
+        }
+        check(!cw::pluginGraphInputBlocked(),"Graph capture leaked an editor input guard");
         control(50,4);post(WM_MOUSEWHEEL,MAKEWPARAM(0,30),0);drain();check(control(55,0)==1 && control(56,0)==250 && !control(60,0),"Fractional consumed wheel lost distance or leaked native input");
         control(50,0);post(WM_MOUSEWHEEL,MAKEWPARAM(0,short(-60)),0);drain();check(control(55,0)==1 && std::intptr_t(control(56,0))==-500 && control(60,0)==1,"Unconsumed fractional wheel did not fall back");
         control(50,0);post(WM_KEYDOWN,VK_PROCESSKEY);post(WM_KEYUP,VK_PROCESSKEY);post(WM_KEYDOWN,VK_PACKET);post(WM_KEYUP,VK_PACKET);post(WM_CHAR,0x4e2d);post(WM_IME_CHAR,0x6587);drain();check(!control(51,0) && !control(52,0) && control(57,0)==2 && control(58,0)==2 && control(59,0)>=1 && control(65,0)==1 && control(64,0)==0x6587,"IME/Unicode messages were intercepted by SDK shortcut translation");

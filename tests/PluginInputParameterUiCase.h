@@ -1,5 +1,143 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 // Included inside UiTests::run: exercises the actual host slider and AppShell forwarding.
+// Once a linear take ends, the mixer must match an unedited renderer.
+// A detached browser clip has no playback curve to reclaim the control.
+auto verifyLinearTakeRollback=[&](Document original){
+    const bool eq=original.mixer[0].eqEnabled,effect=!original.mixer[0].effects.empty();
+    const EqAutomationTarget gain{0,1,EqParameter::GainDb};
+    original.loopRange=false;
+    original.patterns[0].midiControls.clear();
+    original.automation.clear();
+    enum class LaneState {Missing,Active,Detached,Disabled};
+    for(auto lane:{LaneState::Missing,LaneState::Active,LaneState::Detached,LaneState::Disabled}){
+        if(!effect && lane==LaneState::Disabled)continue;
+        auto baseline=original;
+        if(lane!=LaneState::Missing){
+            baseline.automation={{newId(),eq?"":effect?baseline.mixer[0].effects[0].id:baseline.channels[0].id,
+                eq?eqAutomationKey(gain):"plugin:0",true,true,{{newId(),Beat{},eq?-6.:.65}}}};
+            baseline.automation.front().outsideArrangement=lane==LaneState::Detached;
+            baseline.automation.front().enabled=lane!=LaneState::Disabled;
+        }
+        app.stop();app.document_=baseline;app.history_=History{};app.channelIndex_=app.patternIndex_=0;
+        app.loop_=false;app.pluginRecordOutput_=false;
+        auto reference=std::make_unique<AudioEngine>();
+        for(auto *engine:{&app.engine_,reference.get()}){
+            engine->setLoop(false);engine->prepare(baseline,base,48000,false);
+            if(effect){
+                require(engine->effect(0,0)->setLiveParameter(0,.8),"Cannot seed manual effect gain");
+                engine->rememberEffectManualParameter(0,0,0,.8);
+            }
+        }
+        app.preparedDocument_=std::make_shared<const Document>(baseline);
+        app.playing_=app.enginePreviewing_=true;app.paused_=false;
+        if(!eq && !effect)require(!app.engine_.hasPreparedProgramSource(0),"Expected a direct instrument");
+        auto difference=[&]{
+            std::array<float,512> actual{},expected{};
+            for(int i=0;i<8;++i){
+                app.engine_.mainThreadTick();reference->mainThreadTick();
+                app.engine_.process(actual.data(),256);reference->process(expected.data(),256);
+                require(!app.engine_.takePluginProcessingError() && !reference->takePluginProcessingError(),"Linear take processing failed");
+            }
+            double peak=0;
+            for(std::size_t i=0;i<actual.size();++i)peak=std::max(peak,std::abs(double(actual[i])-expected[i]));
+            return peak;
+        };
+        require(difference()<4e-6,"Linear take reference did not match at start");
+        if(effect && lane==LaneState::Missing){
+            // Native Value reaches the receiver before its clock is validated.
+            // Replay the queue head with a valid gesture and with no clock.
+            app.pluginRecordOutput_=true;app.pluginWriteMode_=0;
+            for(bool reject:{false,true}){
+                app.startPluginAutomationTake(0,0);
+                auto feedback=[&](PluginEditKind kind){
+                    PluginEditEvent event{kind,0,.23,UINT64_MAX};
+                    event.projectFrame=reject?-1:std::int64_t(app.engine_.position());
+                    app.pendingPluginEdit_.emplace().event=event;
+                    app.pluginAutomationTick();
+                };
+                if(!reject)feedback(PluginEditKind::Begin);
+                require(app.engine_.effect(0,0)->setLiveParameter(0,.23) && difference()>1e-5,
+                        "Native effect feedback fixture did not change gain");
+                feedback(PluginEditKind::Value);
+                if(!reject)feedback(PluginEditKind::End);
+                require(app.pluginTake_->failed()==reject && difference()<4e-6,
+                        "Released or rejected native effect retained the temporary gain");
+                app.finishPluginAutomationTake(false);
+                require(app.document_==baseline,"Discarded native feedback changed the project");
+            }
+            app.pluginRecordOutput_=false;
+        }
+        auto exercise=[&](int mode,bool keep){
+            app.pluginWriteMode_=mode;
+            if(eq)app.startEqAutomationTake(0);
+            else if(effect)app.startPluginAutomationTake(0,0);
+            else app.startPluginAutomationTake();
+            auto gesture=[&](PluginEditKind kind){
+                const double value=eq?12.:.2;
+                if(eq)app.captureEqAutomation(gain,kind,value);
+                else if(effect){
+                    if(app.captureEffectAutomation(0,0,kind,0,value))
+                        require(app.engine_.editLiveEffectParameter(0,0,PluginParameter{0,"Gain",.8},value,true),
+                                "Cannot audition the linear effect take");
+                }else{
+                    app.capturePluginAutomation(0,kind,0,value);
+                    if(kind==PluginEditKind::Value){
+                        auto *plugin=app.engine_.instrument(0);
+                        require(plugin->setLiveParameter(0,value) && app.forwardPluginInputParameter(0,0,value),
+                                "Cannot audition the linear take");
+                    }
+                }
+                require(app.pluginTake_ && !app.pluginTake_->failed(),"Linear take gesture failed");
+            };
+            gesture(PluginEditKind::Begin);
+            if((eq || effect) && mode==0)require(difference()<4e-6,"An unmoved mixer Touch interrupted the current curve");
+            gesture(PluginEditKind::Value);
+            require(difference()>1e-5,"Linear gesture did not change audible gain");
+            gesture(PluginEditKind::End);
+            if((eq || effect) && mode==0){
+                require(difference()<4e-6,"Mixer Touch kept the temporary gain after release");
+                const auto at=app.pluginAutomationBeat();
+                gesture(PluginEditKind::Value); // A wheel edit has no matching Begin or End.
+                require(difference()<4e-6,"An isolated mixer Touch edit latched the manual gain");
+                if(effect && lane!=LaneState::Detached){
+                    const auto recorded=app.pluginTake_->finish(baseline,app.pluginAutomationBeat());
+                    require(std::abs(automationValueAtBeat(recorded.automation.at(0),at,-1)-.2)<1e-9,
+                            "Suppressing the live override dropped the wheel punch");
+                }
+            }
+            const bool reject=mode==1;
+            if(effect)require(!app.captureEffectAutomation(0,0,PluginEditKind::Value,UINT32_MAX,.3),
+                              "An unarmed effect parameter reached live dispatch");
+            if(reject){
+                app.pluginTake_->invalidate();
+                if(effect)require(!app.captureEffectAutomation(0,0,PluginEditKind::Value,0,.3),
+                                  "An invalid effect take accepted another live change");
+            }
+            const auto generation=app.engine_.playbackGeneration();
+            app.finishPluginAutomationTake(reject || keep,keep);
+            require(difference()<4e-6,"Linear take leaked a live gain edit after recording");
+            if(keep && lane!=LaneState::Detached){
+                require(app.document_.automation!=baseline.automation,"Linear mixer Keep did not record the gesture");
+                const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+                while(app.playbackCompileTicket_){
+                    app.pollPlaybackCompilation();
+                    require(std::chrono::steady_clock::now()<deadline,"Mixer Keep failed to publish automation");
+                    if(app.playbackCompileTicket_)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                require(difference()<4e-6 && app.playing_ && app.preparedDocument_ &&
+                        *app.preparedDocument_==app.document_ && !app.engine_.takePlanRejection() &&
+                        app.engine_.playbackGeneration()==generation,"Mixer Keep disrupted playback or used a stale plan");
+                require(app.history_.undo(app.document_) && app.document_==baseline,"Mixer Keep was not undoable");
+            }else{
+                if(keep)require(app.status_.starts_with("No automation recorded."),"Detached automation needs placement guidance");
+                require(app.document_==baseline && !app.history_.undo(app.document_),"Uncommitted linear take changed project history");
+            }
+        };
+        for(int mode:{0,1,2})exercise(mode,false);
+        if((eq || effect) && lane!=LaneState::Disabled)exercise(2,true);
+        reference->stopProcessing();app.stop();
+    }
+};
 if(test=="effect-loop-edge" || test=="effect-loop-edge-isolated"){
     const bool isolated=test.ends_with("-isolated"),vst=fixture.extension()==".vst3";
     const auto worker=isolated?currentExecutable():std::filesystem::path{};
@@ -77,7 +215,46 @@ if(test=="effect-loop-edge" || test=="effect-loop-edge-isolated"){
 if(test=="effect-loop-take" || test=="effect-loop-take-isolated"){
     const bool isolated=test.ends_with("-isolated");
     const auto worker=isolated?currentExecutable():std::filesystem::path{};
-    for(bool write:{false,true}){
+    if(!isolated){
+        Document d;
+        d.patterns[0].notes={{newId(),Beat{},Beat(4),Pitch{},1,d.channels[0].id}};
+        d.mixer[0].effects={{newId(),pathToUtf8(std::filesystem::absolute(fixture)),{},0,true}};
+        verifyLinearTakeRollback(d);
+        // The bypass switch is also available with the parameter pane collapsed.
+        // Exercise both dimensions of the target identity with duplicate inserts.
+        const auto asset=d.mixer[0].effects[0].asset;
+        d.mixer[1].effects.push_back({newId(),asset,{},0,true});
+        for(int bus:{0,1}){
+            app.stop();app.document_=d;app.history_=History{};
+            app.document_.mixer[bus].effects.push_back({newId(),asset,{},0,true});
+            app.loop_=false;app.pluginRecordOutput_=false;app.pluginWriteMode_=int(AutomationWriteMode::Latch);
+            app.engine_.setLoop(false);app.engine_.prepare(app.document_,base,48000,false);
+            app.preparedDocument_=std::make_shared<const Document>(app.document_);
+            app.playing_=app.enginePreviewing_=true;app.paused_=false;
+            std::array<float,512> pcm{};
+            app.engine_.process(pcm.data(),256);
+            app.startPluginAutomationTake(bus,0);
+            require(app.captureEffectAutomation(bus,0,PluginEditKind::Value,0,.32),"Cannot latch the bypass test parameter");
+            app.engine_.process(pcm.data(),256);
+            app.mixerWin_.open=true;app.mixerWin_.rect={250,70,1150,780};gui.bringToFront("mixer");
+            auto toggle=[&](int target,const char *number){
+                app.mixerSelection_=target;frame();frame();
+                auto point=textPoint(number);point.x-=28; // Checkbox left of the slot number.
+                click(point);
+            };
+            toggle(bus,"01");
+            require(app.pluginTake_ && app.document_.mixer[bus].effects[0].enabled,"Bypass invalidated the active take");
+            toggle(bus,"02");toggle(1-bus,"01");
+            const auto beforePause=app.document_;
+            require(app.pluginTake_ && !beforePause.mixer[bus].effects[1].enabled && !beforePause.mixer[1-bus].effects[0].enabled,
+                    "Recording blocked bypass on an unrelated slot");
+            app.pause();
+            require(app.document_.automation.size()==1 && app.document_.automation.front().channelId==d.mixer[bus].effects[0].id &&
+                    app.history_.undo(app.document_) && app.document_==beforePause,"Pause lost the take or undid a separate bypass edit");
+            app.mixerWin_.open=false;
+        }
+    }
+    for(int mode:{0,1,2}){
         app.stop();app.document_=Document{};app.history_=History{};
         auto &d=app.document_;d.bpm=120;d.tempo.clear();d.loopRange=true;d.loopStart=Beat(1,4);d.loopEnd=Beat(2);
         d.patterns[0].notes={{newId(),Beat{},Beat(4),Pitch{},1,d.channels[0].id}};
@@ -85,7 +262,7 @@ if(test=="effect-loop-take" || test=="effect-loop-take-isolated"){
         d.mixer[2].limiterEnabled=true;d.mixer[2].limiterLookaheadMs=10;
         const auto effectId=newId();d.mixer[0].effects={{effectId,pathToUtf8(std::filesystem::absolute(fixture)),{},0,true}};
         const auto baseline=d;
-        app.loop_=true;app.pluginWriteMode_=write?1:0;app.pluginRecordOutput_=false;
+        app.loop_=true;app.pluginWriteMode_=mode;app.pluginRecordOutput_=false;
         app.engine_.setLoop(true);app.engine_.prepare(d,base,48000,false,worker,512);
         app.preparedDocument_=std::make_shared<const Document>(d);app.playing_=app.enginePreviewing_=true;app.paused_=false;
         auto *effect=app.engine_.effect(0,0);require(effect && effect->supportsLiveParameter(0),"CLAP fixture missing gain control");
@@ -105,8 +282,8 @@ if(test=="effect-loop-take" || test=="effect-loop-take-isolated"){
             while(!predicate()){advance(256);require(std::chrono::steady_clock::now()<deadline,"Effect loop publication timed out");if(!isolated)std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         };
         auto gesture=[&](PluginEditKind kind,double value=0){
-            app.captureEffectAutomation(0,0,kind,0,value);
-            if(kind==PluginEditKind::Value)require(effect->setLiveParameter(0,value),"Effect host gesture rejected");
+            if(app.captureEffectAutomation(0,0,kind,0,value))
+                require(effect->setLiveParameter(0,value),"Effect host gesture rejected");
             require(app.pluginTake_ && !app.pluginTake_->failed(),"Effect host gesture failed");
         };
         auto arm=[&]{app.startPluginAutomationTake(0,0);require(app.pluginTake_ && app.pluginTake_->looping() && app.pluginTakeLatency_==latency,"Effect take could not arm");};
@@ -122,6 +299,7 @@ if(test=="effect-loop-take" || test=="effect-loop-take-isolated"){
         gesture(PluginEditKind::Begin);gesture(PluginEditKind::Value,.3);advance(256);
         require(app.engine_.position()<7000 && !app.pluginLoopPreviewEnd_,"Effect preview closed before delayed input crossed the seam");
         advance(512);gesture(PluginEditKind::End);
+        require(app.pluginTake_->readsParameter(0)==(mode==0),"Effect gesture released the wrong read policy");
         require(app.pluginLoopPreviewEnd_.has_value(),"Effect preview missed the completed delayed pass");
         until([&]{return app.pluginLoopPreview_->adoptions()>0;});
         require(app.document_==baseline && !app.preparedDocument_->automation.empty(),"Effect preview failed to adopt without committing");
@@ -140,7 +318,7 @@ if(test=="effect-loop-take" || test=="effect-loop-take-isolated"){
         const auto saved=app.document_;
         require(saved.automation.size()==1 && saved.automation[0].channelId==effectId && saved.patterns==baseline.patterns && *app.preparedDocument_==saved,"Effect Keep lost the target or changed notes");
         require(app.history_.undo(app.document_) && app.document_==baseline && app.history_.redo(app.document_) && app.document_==saved,"Effect Keep was not one Undo transaction");
-        const auto path=output/(write?"effect-loop-write.cwv":"effect-loop-touch.cwv");saveProject(saved,path);require(loadProject(path)==saved,"Effect loop take failed roundtrip");
+        const auto path=output/(mode==2?"effect-loop-latch.cwv":mode?"effect-loop-write.cwv":"effect-loop-touch.cwv");saveProject(saved,path);require(loadProject(path)==saved,"Effect loop take failed roundtrip");
         advance(256);arm();gesture(PluginEditKind::Begin);gesture(PluginEditKind::Value,.47);advance(1024);gesture(PluginEditKind::End);
         app.finishPluginAutomationTake(true);
         const auto committed=app.document_;
@@ -151,18 +329,129 @@ if(test=="effect-loop-take" || test=="effect-loop-take-isolated"){
             app.history_.undo(app.document_) && app.document_==saved && app.history_.redo(app.document_) && app.document_==committed,
             "Rejected final publication did not stop cleanly or preserve the committed edit");
         app.stop();
-        std::cout<<"EFFECT_LOOP_TAKE write="<<write<<" isolated="<<isolated<<" inputLatency="<<latency<<" earlyDiscard=1 preview=1 discard=1 keepUndoSave=1 previewFailureRecovery=1 finalFailureRecovery=1\n";
+        std::cout<<"EFFECT_LOOP_TAKE mode="<<mode<<" isolated="<<isolated<<" inputLatency="<<latency<<" earlyDiscard=1 preview=1 discard=1 keepUndoSave=1 previewFailureRecovery=1 finalFailureRecovery=1\n";
     }
     return 0;
 }
 if(test=="eq-loop-take"){
-    for(bool write:{false,true}){
+    {
+        Document d;
+        d.patterns[0].notes={{newId(),Beat{},Beat(4),Pitch{},1,d.channels[0].id}};
+        d.mixer[0].eqEnabled=true;d.mixer[0].eq[1].hz=440;
+        verifyLinearTakeRollback(d);
+
+        // Exercise both shortcut frames. The queued loop edit runs on the
+        // second frame and must not replace the result of the first one.
+        const auto path=output/"eq-take-save.cwv";
+        const EqAutomationTarget gain{0,1,EqParameter::GainDb};
+        app.document_=d;app.history_=History{};app.saveTo(path);
+        const auto saved=app.savedDocument_;
+        app.document_.bpm+=1;app.refreshSaveState();
+        const auto arm=[&]{
+            app.stop();app.loop_=app.document_.loopRange;app.pluginWriteMode_=0;
+            app.engine_.setLoop(app.loop_);app.engine_.prepare(app.document_,base,48000,false);
+            app.preparedDocument_=std::make_shared<const Document>(app.document_);
+            app.playing_=app.enginePreviewing_=true;
+            std::array<float,512> pcm{};app.engine_.process(pcm.data(),256);
+            app.startEqAutomationTake(0);
+        };
+        app.collectResources();
+        require(app.fileRequest_ && app.fileRequest_->kind==FileDialogKind::Folder,"Idle collection did not open a folder picker");
+        auto collect=std::move(app.fileRequest_->done);app.fileRequest_.reset();
+        arm();app.collectResources();collect(output);
+        require(!app.fileRequest_ && !app.exportFuture_.valid() && app.pluginTake_ && app.playing_,
+                "Collection opened or captured a project during an automation take");
+        app.captureEqAutomation(gain,PluginEditKind::End); // No matching Begin.
+        app.queueRecordingLoopRange({Beat(1),Beat(2)});
+        key(gui::Key::S,gui::ModCtrl);
+        const auto *invalid="Automation take invalid; no curves committed";
+        require(!app.pluginTake_ && !app.nextRecordingLoopRange_ && app.document_.loopStart==Beat(1) &&
+                app.status_.starts_with(app.L("Project not saved.")) && app.status_.find(app.L(invalid))!=std::string::npos &&
+                app.hasUnsavedChanges() && app.savedDocument_==saved && loadProject(path)==*saved,
+                "Ctrl+S masked a rejected automation take or overwrote the saved project");
+        arm();app.captureEqAutomation(gain,PluginEditKind::End);
+        app.queueRecordingLoopRange({Beat(2),Beat(3)});
+        key(gui::Key::Space);
+        require(!app.playing_ && !app.recordingOwnsTimeline() && !app.nextRecordingLoopRange_ &&
+                app.document_.loopStart==Beat(2) && app.document_.loopEnd==Beat(3) && app.status_==invalid,
+                "Space lost the take failure while applying the queued loop range");
+        arm();key(gui::Key::S,gui::ModCtrl);
+        require(!app.hasUnsavedChanges() && app.status_==app.L("Project saved.") && loadProject(path)==app.document_,
+                "A genuinely empty automation take blocked saving unrelated edits");
+        app.document_.automation={{newId(),"",eqAutomationKey(gain),true,true,{{newId(),Beat{},-6.}}}};
+        app.document_.automation.front().outsideArrangement=true;
+        const auto detached=app.document_;
+        arm();app.captureEqAutomation(gain,PluginEditKind::Value,6);key(gui::Key::S,gui::ModCtrl);
+        require(app.status_.starts_with(app.L("No automation recorded. Place the detached clips in the arrangement first.")) &&
+                app.document_==detached && loadProject(path)==detached,
+                "Saving a detached take lost the placement warning or modified the clip");
+        app.stop();
+    }
+    const auto eqGraphPoint=[&]{
+        frame();frame();
+        gui::Input input;bool found=false;
+        for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+            if(cmd.type==gui::DrawCmd::Circle && cmd.p2==4.5f && cmd.c0==gui.theme().clipColors[1]){
+                input.mouse={cmd.p0,cmd.p1};found=true;
+            }
+        require(found,"Could not locate the second EQ graph point");
+        return input;
+    };
+    // Holding a point and dragging vertically must not write frequency.
+    for(int mode:{0,2}){
+        app.stop();app.document_=Document{};app.history_=History{};
+        auto &d=app.document_;d.patterns[0].notes.clear();d.clips[0].length=Beat(4);
+        d.mixer[0].eqEnabled=true;
+        d.automation={{newId(),"","eq:0:1:hz",true,false,{{newId(),Beat{},500},{newId(),Beat(1),800}}}};
+        const auto frequency=d.automation.front();
+        app.loop_=false;app.pluginWriteMode_=mode;
+        app.engine_.setLoop(false);app.engine_.prepare(d,base,48000,false);
+        app.preparedDocument_=std::make_shared<const Document>(d);app.playing_=app.enginePreviewing_=true;app.paused_=false;
+        std::array<float,512> pcm{};
+        const auto advance=[&]{app.engine_.process(pcm.data(),256);};
+        advance();app.startEqAutomationTake(0);
+        app.mixerSelection_=app.builtinEffectTab_=0;app.builtinEffectsOpen_=true;
+        auto input=eqGraphPoint();
+        // Approach the point on both axes so the press frame has a delta.
+        auto approach=input;approach.mouse.x-=3;approach.mouse.y-=3;frame(approach);
+        input.buttons[0]=true;input.presses[0]=1;input.clickCount[0]=1;frame(input);
+        input.presses[0]=0;input.clickCount[0]=0;advance();frame(input);
+        require(app.eqDragBand_==1 && app.pluginTake_ && app.pluginTake_->finish(d,app.pluginAutomationBeat())==d,
+                "Stationary EQ graph press recorded a control");
+        if(mode==2)require(app.pluginTake_->readsParameter(3) && app.pluginTake_->readsParameter(4),
+                           "Stationary EQ graph press latched a control");
+        input.mouse.y-=16;advance();frame(input);
+        if(mode==2)require(app.pluginTake_->readsParameter(3) && !app.pluginTake_->readsParameter(4),
+                           "Vertical EQ drag must latch gain only");
+        advance();const auto releaseBeat=app.pluginAutomationBeat();
+        input.mouse.y-=16;input.buttons[0]=false;input.releases[0]=1;frame(input);advance();
+        // This second drag has no intermediate held frame at a new position.
+        const auto quickDrag=[&]{
+            auto point=eqGraphPoint();
+            point.buttons[0]=true;point.presses[0]=1;point.clickCount[0]=1;frame(point);
+            point.mouse.y+=48;point.buttons[0]=false;point.presses[0]=point.clickCount[0]=0;
+            point.releases[0]=1;frame(point);
+        };
+        quickDrag();const auto quickBeat=app.pluginAutomationBeat();advance();
+        app.finishPluginAutomationTake(true);
+        require(d.automation.size()==2 && d.automation[0]==frequency && d.automation[1].parameter=="eq:0:1:db",
+                "EQ graph drag overwrote an untouched frequency lane");
+        require(automationValueAtBeat(d.automation[1],releaseBeat,0)>10 &&
+                automationValueAtBeat(d.automation[1],quickBeat,0)<-5,
+                "EQ graph lost the last motion or a release-only drag");
+        if(mode==0){
+            app.stop();quickDrag();
+            require(d.mixer[0].eq[1].gainDb < -15,"Manual EQ graph lost the release position");
+        }
+        app.builtinEffectsOpen_=false;app.stop();
+    }
+    for(int mode:{0,1,2}){
         app.stop();app.document_=Document{};app.history_=History{};
         auto &d=app.document_;d.bpm=120;d.tempo.clear();d.loopRange=true;d.loopStart=Beat(1,4);d.loopEnd=Beat(1);
         d.patterns[0].notes.clear();d.clips[0].length=Beat(4);
         d.mixer[0].eqEnabled=true;d.mixer[2].limiterEnabled=true;d.mixer[2].limiterLookaheadMs=10;
         const auto baseline=d;
-        app.loop_=true;app.pluginWriteMode_=write?1:0;
+        app.loop_=true;app.pluginWriteMode_=mode;
         app.engine_.setLoop(true);app.engine_.prepare(d,base,48000,false);
         app.preparedDocument_=std::make_shared<const Document>(d);app.playing_=app.enginePreviewing_=true;app.paused_=false;
         const auto latency=app.engine_.eqInputLatencyFrames(0);require(latency==480,"EQ fixture requires 480 samples of input delay");
@@ -177,6 +466,7 @@ if(test=="eq-loop-take"){
         app.captureEqAutomation(gain,PluginEditKind::Begin);app.captureEqAutomation(gain,PluginEditKind::Value,6);
         advance(256);require(app.engine_.position()<7000 && !app.pluginLoopPreviewEnd_,"EQ preview closed the pass before delayed input crossed the boundary");
         advance(512);app.captureEqAutomation(gain,PluginEditKind::End);
+        require(app.pluginTake_->readsParameter(4)==(mode==0) && app.pluginTake_->readsParameter(3)==(mode!=1),"EQ gesture changed another band's read policy");
         require(app.pluginLoopPreviewEnd_ && !app.pluginTake_->failed(),"EQ pass was not captured after compensated wrap");
         until([&]{return app.pluginLoopPreview_->adoptions()>0;});
         require(app.document_==baseline && app.preparedDocument_->automation!=baseline.automation,"EQ preview did not adopt without editing the document");
@@ -189,9 +479,10 @@ if(test=="eq-loop-take"){
         until([&]{return !app.pluginLoopPreview_;});
         const auto saved=app.document_;require(saved.automation!=baseline.automation && *app.preparedDocument_==saved,"EQ Keep did not publish the final take");
         require(app.history_.undo(app.document_) && app.document_==baseline && app.history_.redo(app.document_) && app.document_==saved,"EQ Keep was not one Undo transaction");
-        const auto path=output/(write?"eq-loop-write.cwv":"eq-loop-touch.cwv");saveProject(saved,path);require(loadProject(path)==saved,"EQ loop take failed roundtrip");
+        if(mode==2)require(saved.automation.size()==1 && saved.automation[0].parameter==eqAutomationKey(gain),"Latch wrote untouched EQ parameters");
+        const auto path=output/(mode==2?"eq-loop-latch.cwv":mode?"eq-loop-write.cwv":"eq-loop-touch.cwv");saveProject(saved,path);require(loadProject(path)==saved,"EQ loop take failed roundtrip");
         app.stop();
-        std::cout<<"EQ_LOOP_TAKE write="<<write<<" inputLatency="<<latency<<" preview=1 discard=1 keepUndoSave=1\n";
+        std::cout<<"EQ_LOOP_TAKE mode="<<mode<<" inputLatency="<<latency<<" preview=1 discard=1 keepUndoSave=1\n";
     }
     return 0;
 }
@@ -455,8 +746,117 @@ if(test=="plugin-loop-native-parameter" || test=="plugin-loop-native-parameter-i
     }return 0;
 #endif
 }
+if(test=="plugin-clap-native-parameter-tail"){
+    const auto path=pathToUtf8(std::filesystem::absolute(fixture));
+    for(bool effect:{false,true}){
+        app.stop();app.document_=Document{};app.history_=History{};
+        auto &d=app.document_;d.bpm=120;d.tempo.clear();d.loopRange=false;
+        d.patterns[0].notes={{newId(),Beat{},Beat(4),Pitch{},1,d.channels[0].id}};
+        d.clips[0].length=Beat(4);
+        if(effect)d.mixer[0].effects={{newId(),path,{},0,true}};
+        else {d.channels[0].kind="clap";d.channels[0].asset=path;}
+        const auto target=effect?d.mixer[0].effects.front().id:d.channels[0].id;
+        app.loop_=false;app.channelIndex_=app.patternIndex_=0;app.pluginRecordOutput_=true;
+        app.pluginWriteMode_=int(AutomationWriteMode::Latch);
+        app.isolatePlugins_=app.isolatePluginsDraft_=true;
+        app.engine_.setLoop(false);app.engine_.prepare(d,base,48000,false,currentExecutable(),512);
+        app.preparedDocument_=std::make_shared<const Document>(d);
+        app.playing_=app.enginePreviewing_=true;app.paused_=false;
+        if(effect)app.startPluginAutomationTake(0,0);
+        else app.startPluginAutomationTake();
+        std::array<float,256> audio{};
+        // Pause with just half a bridge packet and no intervening GUI tick.
+        app.engine_.process(audio.data(),128);
+        app.engine_.stopProcessing();
+        require(!app.engine_.takePluginProcessingError(),"CLAP partial packet processing failed");
+        app.pause();
+        require(!app.pluginTake_ && app.paused_ && d.automation.size()==1 &&
+                d.automation.front().channelId==target && d.automation.front().parameter=="plugin:0" &&
+                std::any_of(d.automation.front().points.begin(),d.automation.front().points.end(),
+                            [](const auto &p){return std::abs(p.value-.8)<1e-9;}),
+                effect?"Pause lost the last isolated effect edit":"Pause lost the last isolated instrument edit");
+        require(app.history_.undo(d) && d.automation.empty(),"Pause did not commit exactly one undoable take");
+    }
+    return 0;
+}
 if(test=="plugin-native-parameter" || test=="plugin-native-parameter-isolated"){
     const bool isolated=test=="plugin-native-parameter-isolated";require(fixture.extension()==".vst3","VST3 native callback fixture required");app.stop();
+    if(!isolated){
+        // 2008 is inert in DSP but its setter synchronously performs edit 1002.
+        // Check the first block before any UI tick or lane can replay the edit.
+        alignas(std::atomic_ref<std::uint32_t>::required_alignment) std::uint32_t sharedGuard=latchGuardBit|4u;
+        auto probe=makePlugin(std::filesystem::absolute(fixture),48000,0,{});
+        constexpr auto firstLatch=latchGuardBit|1u,secondLatch=latchGuardBit|2u,thirdLatch=latchGuardBit|3u;
+        probe->setEditorReadGuard(firstLatch);
+        probe->setParameterTouchGuard(firstLatch);
+        require(probe->setAutomationParameter(1002,.75),"Cannot queue the old VST3 curve");
+        probe->setParameter(2007,0);
+        require(probe->parameterGestureActive(1002) && !probe->parameterLatched(1002,firstLatch),
+                "VST3 Begin acquired Latch before an accepted value");
+        require(probe->applyProjectParameter(2008,.375).has_value(),"Nested VST3 edit rejected");
+        probe->setParameter(2009,0);
+        require(!probe->parameterGestureActive(1002) && probe->parameterLatched(1002,firstLatch) &&
+                !probe->parameterLatched(2008,firstLatch),"Fast VST3 gesture lost its latch or latched the outer host edit");
+        const auto inner=directVst3ProjectEditSerial(*probe,1002);
+        const auto outer=directVst3ProjectEditSerial(*probe,2008);
+        std::array<float,512> pcm{},primary{},auxiliary{};
+        probe->render(pcm.data(),256);
+        // This native fixture also emits an inverted quarter-level auxiliary
+        // bus. Check the main attack and both terms of the stereo downmix.
+        const auto supplied=probe->copyOutputBus(0,primary.data(),256) &&
+                            probe->copyOutputBus(1,auxiliary.data(),256);
+        const auto attack=2*probe->latencyFrames();
+        require(supplied && !probe->takeProcessingError() && attack<pcm.size() &&
+                std::abs(primary[attack]-.0375)<1e-7 &&
+                std::abs(auxiliary[attack]+.25*.0375)<1e-7 &&
+                std::abs(pcm[attack]-.75*.0375)<1e-7,
+                "Nested VST3 edit did not reach the processor in its first block");
+        require(inner && outer==inner+1,"Nested VST3 edit lost its project serial");
+        const auto rendersGain=[&](double gain){
+            probe->render(pcm.data(),256);
+            return probe->copyOutputBus(0,primary.data(),256) && !probe->takeProcessingError() &&
+                   std::abs(primary[attack]-.1*gain)<1e-7;
+        };
+        // The editor has armed another take while an older audio block is
+        // still in flight. No UI poll occurs between either edit and render.
+        probe->setEditorReadGuard(secondLatch);
+        probe->setParameterTouchGuard(firstLatch);
+        require(!probe->parameterLatched(1002,secondLatch) && probe->setAutomationParameter(1002,.75) && rendersGain(.75),
+                "The previous VST3 latch leaked into a new take");
+        require(probe->setAutomationParameter(1002,.25),"Cannot queue VST3 curve before Value");
+        probe->setParameter(2008,.625);
+        require(!probe->parameterGestureActive(1002) && probe->parameterLatched(1002,secondLatch) &&
+                rendersGain(.625),"VST3 Value without Begin lost to the old curve");
+        probe->setParameterTouchGuard(secondLatch);
+        require(probe->setAutomationParameter(1002,.75) && rendersGain(.625),"VST3 Latch ended before a UI poll");
+        require(probe->setManualAutomationParameter(1002,.5) && rendersGain(.5),"VST3 Latch swallowed a host edit");
+        require(probe->sendMidiCC({2,7,64}) && rendersGain(64./127),"VST3 Latch swallowed mapped MIDI");
+        // An insert queues the next curve before updating its audio guard.
+        probe->setEditorReadGuard(0);
+        require(probe->setAutomationParameter(1002,.75),"VST3 rejected the first curve after Latch");
+        probe->setParameterTouchGuard(0);
+        require(rendersGain(.75),"The previous VST3 latch suppressed the first block after release");
+        // A worker can still be consuming an old packet after the editor
+        // receives its next token. Verify both queue and render checks.
+        probe->bindEditorReadGuard(&sharedGuard);
+        require(probe->setAutomationParameter(1002,.25),"Cannot queue the earlier worker curve");
+        probe->setParameter(2008,.375);
+        probe->setParameterTouchGuard(secondLatch);
+        require(probe->parameterLatched(1002,latchGuardBit|4u) && rendersGain(.375) &&
+                probe->setAutomationParameter(1002,.75) && rendersGain(.375),
+                "An old VST3 packet overwrote the shared editor's latch");
+        std::atomic_ref(sharedGuard).store(1,std::memory_order_release);
+        require(probe->setAutomationParameter(1002,.5) && rendersGain(.5),
+                "VST3 failed to resume the curve on switching to Touch");
+        probe->bindEditorReadGuard(nullptr);
+        probe->setEditorReadGuard(thirdLatch);
+        probe->setParameterTouchGuard(thirdLatch);
+        probe->deferEditorParameter(1002);
+        require(probe->applyProjectParameter(1002,.5).has_value() && probe->applyProjectParameter(2008,.375).has_value() &&
+                !probe->parameterLatched(1002,thirdLatch) && probe->setAutomationParameter(1002,.75) && rendersGain(.75),
+                "A deferred or host VST3 edit prematurely blocked the new curve");
+        probe->stopProcessing();
+    }
     auto seed=makePlugin(std::filesystem::absolute(fixture),48000,0,{});require(seed->sendMidiCC({2,7,127}),"Cannot seed native fixture");{std::array<float,2> pcm{};seed->render(pcm.data(),1);seed->stopProcessing();seed->mainThreadTick();}
     Document baseline;baseline.masterGain=1;baseline.bpm=120;baseline.tempo.clear();baseline.channels[0].gain=1;baseline.channels[0].kind="vst3";baseline.channels[0].asset=pathToUtf8(std::filesystem::absolute(fixture));baseline.channels[0].pluginState=capturePluginState(*seed);baseline.loopRange=false;
     auto &pattern=baseline.patterns[0];pattern.notes.clear();pattern.midiControls.clear();Note n;n.id="native-parameter-note";n.channelId=baseline.channels[0].id;n.midiChannel=2;n.start=Beat{};n.duration=Beat(4);n.pitch.value=431;n.velocity=1;pattern.notes.push_back(n);
@@ -529,36 +929,48 @@ if(test=="plugin-timeline-parameter" || test=="plugin-timeline-parameter-isolate
     auto &pattern=baseline.patterns[0];pattern.notes.clear();pattern.midiControls.clear();Note n;n.id="manual-ui-note";n.channelId=baseline.channels[0].id;n.midiChannel=2;n.start=Beat{};n.duration=Beat(2);n.pitch.value=431;n.velocity=1;pattern.notes.push_back(n);
     MidiControlEvent program;program.id="manual-ui-program";program.channelId=n.channelId;program.midiChannel=2;program.kind=MidiControlKind::ProgramChange;program.controller=127;program.at=Beat(100,24000);pattern.midiControls.push_back(program);baseline.clips[0].length=Beat(2);
     AutomationLane lane;lane.id="manual-ui-gain";lane.channelId=n.channelId;lane.parameter="plugin:0";lane.step=true;lane.points={{newId(),Beat{},.5},{newId(),Beat(3000,24000),.75}};baseline.automation={lane};
+    if(!native && !isolated)verifyLinearTakeRollback(baseline);
     auto panelFrame=[&](gui::Input input={}){clock+=1./30;gui.beginFrame(input,width,height,clock);gui::Rect window{10,10,600,880};if(gui.beginWindow("timeline-parameter","Plugin timeline",window)){
         app.channelSettingsState().pluginPage=3;
         Form form(gui,{20,40,550,830});app.pluginPanel(form);
     }gui.endWindow();gui.endFrame();};
-    for(int mode:{0,1}){
+    for(int mode:{0,1,2}){
         app.document_=baseline;app.channelIndex_=app.patternIndex_=0;app.history_=History{};app.loop_=false;app.pluginWriteMode_=mode;app.pluginRecordOutput_=native;app.isolatePlugins_=app.isolatePluginsDraft_=isolated;
         const auto worker=isolated?currentExecutable():std::filesystem::path{};app.engine_.setLoop(false);app.engine_.prepare(baseline,base,48000,false,worker,512);app.playing_=app.enginePreviewing_=true;app.preparedDocument_=std::make_shared<const Document>(baseline);
         auto unit=baseline;unit.automation[0].points.back().value=1;unit.automation[0].points.insert(unit.automation[0].points.begin()+1,{newId(),Beat(1,24000),1});auto reference=std::make_unique<AudioEngine>();reference->prepare(unit,base,48000,false,worker,512);require(app.engine_.hasPreparedProgramSource(0),"Timeline UI lacks private source");
         std::array<float,512> actual{},wanted{};unsigned compared=0;double error=0;
         auto advance=[&](unsigned frames,double gain,bool compare=true){for(unsigned at=0;at<frames;){const auto count=std::min(256u,frames-at);app.engine_.mainThreadTick();reference->mainThreadTick();app.engine_.process(actual.data(),count);reference->process(wanted.data(),count);require(!app.engine_.takePluginProcessingError() && !reference->takePluginProcessingError(),"Timeline UI monitoring failed");if(compare && at>=std::max(512u,unsigned((app.engine_.latencyFrames()+255)/256*256)))for(unsigned j=0;j<count*2;++j){error=std::max(error,std::abs(double(actual[j])-wanted[j]*gain));++compared;}at+=count;if(isolated)std::this_thread::sleep_for(std::chrono::milliseconds(3));}if(error>=4e-6)std::cerr<<"TIMELINE_UI mode="<<mode<<" position="<<app.engine_.position()<<" gain="<<gain<<" maxError="<<error<<" latency="<<app.engine_.latencyFrames()<<" referenceLatency="<<reference->latencyFrames()<<" status="<<app.status_<<std::endl;require(error<4e-6,"Host Touch/Write slider changed display without changing prepared timeline audio");};
         advance(1024,.5);app.startPluginAutomationTake();require(app.pluginTake_ && app.pluginTakeOutput_==native,"Cannot arm parameter recording");
-        if(mode)advance(1024,1); // Write must hear its initial values before any gesture.
+        require(app.pluginTake_->readsParameter(0)==(mode!=1),"Only Write may override a lane before the first gesture");
+        if(mode==1)advance(1024,1); // Write must hear its initial values before any gesture.
+        if(mode==2)advance(1024,.5);
         if(native){
             require(app.engine_.instrument(0)->logicalVoices()==0 && app.engine_.renderInstrument(0)->logicalVoices()>0,"Native editor was not tested independently of the audible note receiver");
-            auto *editor=app.engine_.instrument(0);editor->setParameter(1,0);editor->setParameter(2,.37);
+            auto *editor=app.engine_.instrument(0);
+            if(mode==2 && !isolated){
+                panelFrame();panelFrame();const auto label=textPoint("Gain");
+                const auto before=editor->parameterSnapshot()[0].value;
+                gui::Input mouse;mouse.mouse={20+150+370*.25f,label.y};panelFrame(mouse);
+                mouse.buttons[0]=true;mouse.presses[0]=1;panelFrame(mouse);
+                mouse.buttons[0]=false;mouse.presses[0]=0;mouse.releases[0]=1;panelFrame(mouse);panelFrame();
+                require(editor->parameterSnapshot()[0].value==before && app.pluginTake_->readsParameter(0),"Host slider bypassed the native automation recorder");
+            }
+            editor->setParameter(1,0);editor->setParameter(2,.37);
             for(unsigned pump=0;pump<16;++pump){advance(256,.5);app.pluginAutomationTick();if(!app.pluginTake_->readsParameter(0) && std::abs(editor->parameterSnapshot()[0].value-.37)<1e-9)break;}
             require(!app.pluginTake_->failed() && !app.pluginTake_->readsParameter(0),"CLAP request_callback/request_flush did not acquire native Touch/Write");advance(4096,.37);
             editor->setParameter(3,0);for(unsigned pump=0;pump<16;++pump){advance(256,.37);app.pluginAutomationTick();}
             require(!app.pluginTake_->failed(),"CLAP native End invalidated the recording");advance(1024,mode?.37:.75);
             app.finishPluginAutomationTake(true);require(!app.pluginTake_ && app.document_.automation!=baseline.automation,"CLAP native take was not committed");advance(1024,.75);
-            const auto saved=app.document_;const auto file=output/(mode?"clap-native-write.cwv":"clap-native-touch.cwv");saveProject(saved,file);require(loadProject(file)==saved,"CLAP native take failed save/reopen");require(app.history_.undo(app.document_) && app.document_.automation==baseline.automation,"CLAP native Undo failed");require(app.history_.redo(app.document_) && app.document_==saved,"CLAP native Redo failed");
+            const auto saved=app.document_;const auto file=output/(mode==2?"clap-native-latch.cwv":mode?"clap-native-write.cwv":"clap-native-touch.cwv");saveProject(saved,file);require(loadProject(file)==saved,"CLAP native take failed save/reopen");require(app.history_.undo(app.document_) && app.document_.automation==baseline.automation,"CLAP native Undo failed");require(app.history_.redo(app.document_) && app.document_==saved,"CLAP native Redo failed");
             reference->stopProcessing();app.engine_.stopProcessing();app.playing_=app.enginePreviewing_=false;
             std::cout<<"CLAP_NATIVE_PARAMETER isolated="<<isolated<<" mode="<<mode<<" compared="<<compared<<" maxError="<<error<<" mainCallbackAudioFlush=1 requiresProcess=1 keepUndoRedoSave=1 language="<<(language==Language::Chinese?"zh":"en")<<'\n';continue;
         }
         panelFrame();panelFrame();const auto label=textPoint("Gain");gui::Input mouse;mouse.mouse={20+150+370*.25f,label.y};panelFrame(mouse);mouse.buttons[0]=true;mouse.presses[0]=1;panelFrame(mouse);
         const auto parameter=app.engine_.instrument(0)->parameterSnapshot()[0];require(parameter.value>.1 && parameter.value<.4 && !app.pluginTake_->readsParameter(parameter.id),"Actual host slider did not begin parameter ownership");
         advance(4096,parameter.value);mouse.buttons[0]=false;mouse.presses[0]=0;mouse.releases[0]=1;panelFrame(mouse);panelFrame();advance(1024,mode?parameter.value:.75);
-        require(app.pluginTake_->readsParameter(parameter.id)==(mode==0),"Touch/Write released the wrong read policy");
+        require(app.pluginTake_->readsParameter(parameter.id)==(mode==0),"Host slider released the wrong read policy");
         app.finishPluginAutomationTake(true);require(!app.pluginTake_ && app.document_.automation!=baseline.automation,"Keep did not commit host parameter take");advance(1024,.75);
-        const auto saved=app.document_;const auto file=output/(mode?"write-timeline.cwv":"touch-timeline.cwv");saveProject(saved,file);require(loadProject(file)==saved,"Host timeline take failed save/reopen");
+        const auto saved=app.document_;const auto file=output/(mode==2?"latch-timeline.cwv":mode?"write-timeline.cwv":"touch-timeline.cwv");saveProject(saved,file);require(loadProject(file)==saved,"Host timeline take failed save/reopen");
         require(app.history_.undo(app.document_) && app.document_.automation==baseline.automation,"Host timeline take Undo failed");require(app.history_.redo(app.document_) && app.document_==saved,"Host timeline take Redo failed");
         reference->stopProcessing();app.engine_.stopProcessing();app.playing_=app.enginePreviewing_=false;
         std::cout<<"UI_TIMELINE_PARAMETER isolated="<<isolated<<" mode="<<mode<<" compared="<<compared<<" maxError="<<error<<" actualSlider=1 writeInitial=1 release=1 keepUndoRedoSave=1 language="<<(language==Language::Chinese?"zh":"en")<<'\n';

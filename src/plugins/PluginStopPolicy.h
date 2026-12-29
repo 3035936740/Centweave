@@ -20,6 +20,7 @@ public:
     }
     bool stopped() const noexcept {return state_==State::Stopped;}
 };
+bool resetStoppedClapInsert(IInstrument &) noexcept;
 void discardStoppedVst2Audio(IInstrument &) noexcept;
 void discardStoppedVst3Audio(IInstrument &) noexcept;
 StoppedRelease vst2StoppedRelease(const IInstrument &) noexcept;

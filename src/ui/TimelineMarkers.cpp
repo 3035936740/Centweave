@@ -31,13 +31,6 @@ const char *addMarkerTitle(std::string_view type) {
     return "Add text marker";
 }
 
-void syncMarkerRoot(Marker &marker) {
-    const double cents = marker.scaleGrid->scale.rootCents;
-    const int semitones = int(std::lround((cents + 900) / 100));
-    marker.scaleRoot = (semitones % 12 + 12) % 12;
-    marker.scaleRootOctave = 4 + (semitones-marker.scaleRoot)/12;
-    marker.scaleRootOffsetCents = cents - (semitones * 100 - 900);
-}
 void copyCurrentTuning(Marker &marker, const Document &document, bool useCurrentRoot = true) {
     marker.scaleId = currentTuning;
     const auto pattern = std::ranges::find(document.patterns, marker.patternId, &Pattern::id);
@@ -322,6 +315,7 @@ void AppShell::markerEditorPanel() {
                 marker.scaleId == customScale ? customLabel :
                 tuningScaleLabel(marker.scaleGrid->scale, marker.scaleGrid->edo, language_);
             const auto resetScaleView = [&](bool clearSource=true) {
+                if(clearSource)marker.midiUnisonKey.reset();
                 if(clearSource) {
                     marker.scaleBuildSource.reset();
                     draft.scaleBuilder={};
@@ -535,7 +529,8 @@ void AppShell::markerEditorPanel() {
                         draft.value.scaleId = scalaScale;
                         if(guide_.open && guide_.markerLesson==MarkerLesson::Scala)guide_.armed=true;
                         draft.value.scaleTemperament.clear();
-                        draft.value.scaleGrid = PatternPitchGrid{std::move(scale), document_.edo};
+                        draft.value.scaleGrid = importedScaleGrid(std::move(scale), document_.edo);
+                        draft.value.midiUnisonKey.reset();
                         draft.value.scaleBuildSource.reset();
                         draft.scaleBuilder={};
                         syncMarkerRoot(draft.value);
@@ -700,8 +695,7 @@ void AppShell::markerEditorPanel() {
                 const auto *mode = findMarkerScale(replacement.scaleId);
                 if (!mode) replacement.scaleTemperament.clear();
                 replacement.label = mode ? markerScaleName(*mode, language_ == Language::Chinese) :
-                    replacement.scaleGrid->scale.mode == "edo" ? equalDivisionName(replacement.scaleGrid->scale,replacement.scaleGrid->edo) :
-                    L(replacement.scaleGrid->scale.name.c_str());
+                    L(tuningDisplayName(replacement.scaleGrid->scale,replacement.scaleGrid->edo).c_str());
                 if(!replacement.scaleGrid->scale.keyboardMapping) {
                     const bool flats=replacement.keyboardMode==MarkerKeyboardMode::Custom && replacement.keyboardLayout?
                         replacement.keyboardLayout->preferFlats.value_or(flatNames_):flatNames_;

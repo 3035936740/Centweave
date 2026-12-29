@@ -29,6 +29,7 @@
 #include "core/EffectAutomationTarget.h"
 #include "plugins/PluginEventClock.h"
 #include "core/AutomationEdit.h"
+#include "ui/AutomationCurveDrawing.h"
 #include "core/TuningPresets.h"
 #include "core/Paths.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
@@ -54,6 +55,7 @@
 #include "../tools/RealtimeAllocationTrace.h"
 #include "mixer/BusEffects.h"
 #include "plugins/PluginHost.h"
+#include "plugins/PluginAutomationOrigin.h"
 #include "plugins/Vst2Mpe.h"
 #include "plugins/Vst3StatePolicy.h"
 #include "plugins/Vst3ProcessingPolicy.h"
@@ -62,6 +64,7 @@
 #include "project/ResourceRelink.h"
 #include <chrono>
 #include <complex>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -166,6 +169,8 @@ int main(int argc, char **argv) {
     if(argc>3 && std::string(argv[3])=="--input-monitor-only"){inputMonitoringTests(sine,out,inputPlugin);return failures?1:0;}
     if(argc>3 && std::string(argv[3])=="--playback-compiler-only"){playbackCompilerTests(inputPlugin);return failures?1:0;}
     if(selectedCase.starts_with("MIDI loop folding "))midiLoopRecordingTests();
+    if(selectedCase.starts_with("Builtin mixer automation ") || selectedCase.starts_with("Initial graph score "))
+        playbackCompilerTests(inputPlugin);
     if(selectedCase.starts_with("SF2 controlled source ") || selectedCase.starts_with("Sampler controlled source "))
         sourceSwapTests(out,sine,inputPlugin);
     if(selectedCase.empty()){
@@ -579,23 +584,73 @@ int main(int argc, char **argv) {
         check(h.undo(d) && d == before, "Undo");
         check(h.redo(d) && d == after, "Redo");
     });
+    test("every visible edit survives rolling history eviction", [] {
+        for(const std::size_t limit:{200u,400u,7u}){
+            History h;
+            if(limit!=200)h.setActionLimit(limit);
+            Document d;
+            const auto start=d.bpm;
+            for(std::size_t i=1;i<=2*limit+1;++i){
+                auto before=d;
+                d.bpm=start+i;
+                h.commit(std::move(before),d);
+                const auto kept=std::min(i,limit);
+                check(h.actions().size()==kept && h.undoSnapshots().size()==kept,"History cap mismatch");
+                check(h.stepsToAction(0)==1-std::ptrdiff_t(kept),"Oldest edit became unreachable");
+            }
+            for(std::size_t i=limit;i-->0;){
+                const auto steps=h.stepsToAction(i);
+                check(steps && (*steps==0 || h.undo(d,std::size_t(-*steps))) &&
+                      d.bpm==start+limit+2+i,"History row selected the wrong edit");
+            }
+            check(h.undo(d) && !h.undo(d) && d.bpm==start+limit+1,"Undo crossed evicted edits");
+            check(h.redo(d,limit) && !h.canRedo() && d.bpm==start+2*limit+1,"Redo lost latest edit");
+            check(h.undo(d,limit-1),"Could not return to oldest edit");
+            auto before=d;
+            d.referenceHz=443;
+            h.commit(before,d);
+            check(h.actions().size()==2 && !h.canRedo() && h.stepsToAction(0)==-1 &&
+                  h.undo(d) && d==before,"Branch retained stale future edits");
+        }
+    });
+    test("shorten history before the retained edits", [] {
+        for(const int undone:{0,2,8,10}){
+            History h;
+            Document d;
+            const auto start=d;
+            for(int i=1;i<=10;++i){
+                auto before=d;
+                d.bpm=start.bpm+i;
+                h.commit(before,d);
+            }
+            if(undone)check(h.undo(d,undone),"Failed to prepare redo");
+            h.setActionLimit(4);
+            check(h.actions().size()==4 && d.bpm==start.bpm+10-undone,"Resize moved the cursor");
+            const auto jump=h.stepsToAction(0);
+            check(jump && (*jump<0?h.undo(d,std::size_t(-*jump)):h.redo(d,std::size_t(*jump))) &&
+                  d.bpm==start.bpm+7,"Resize lost first retained edit");
+            check(h.undo(d) && !h.canUndo() && d.bpm==start.bpm+6,"Resize lost undo boundary");
+            check(h.returnToReset(d) && d==start && h.redo(d,5) && d.bpm==start.bpm+10,
+                  "Resized history did not survive reset and redo");
+        }
+    });
     test("last reset survives undo eviction and branching", [] {
         History h;
         Document d;
         const auto start=d;
-        for(int i=1;i<=140;++i){
+        for(int i=1;i<=212;++i){
             auto before=d;
             d.bpm=start.bpm+i;
             h.commit(std::move(before),d);
         }
         const auto end=d;
-        check(h.undoSnapshots().size()==128 && h.undo(d,4),"Snapshot budget changed");
+        check(h.undoSnapshots().size()==200 && h.undo(d,4),"Snapshot budget changed");
         check(h.returnToReset(d) && d==start && h.atReset() && !h.canUndo() && h.canRedo(),"Opening state expired");
-        check(!h.stepsToAction(10) && h.stepsToAction(11)==1 && h.stepsToAction(139)==129,"Expired states appeared reachable");
-        check(h.redo(d) && d.bpm==start.bpm+12 && h.actionApplied(11) && !h.actionApplied(12),"Wrong first retained redo");
-        check(h.redo(d,128) && d==end,"Reset lost the original redo chain");
+        check(h.stepsToAction(0)==2 && h.stepsToAction(199)==201 && !h.stepsToAction(200),"Reset lost retained steps");
+        check(h.redo(d) && d.bpm==start.bpm+12 && !h.actionApplied(0),"Wrong first retained redo");
+        check(h.redo(d,200) && d==end,"Reset lost the original redo chain");
         h.setActionLimit(1);
-        check(h.returnToReset(d) && d==start && h.stepsToAction(0)==129,"Limited log lost reset");
+        check(h.returnToReset(d) && d==start && h.stepsToAction(0)==2,"Limited log lost reset");
         d.bpm=77;
         h.commit(start,d);
         check(!h.canRedo() && h.stepsToAction(0)==0 && h.undo(d) && d==start,"Branch from reset kept old actions");
@@ -668,7 +723,8 @@ int main(int argc, char **argv) {
         auto json = documentJson(demoDocument());
         auto pos = json.find("\"formatVersion\": 27");
         check(pos!=std::string::npos,"Current format field missing");
-        json.replace(pos, 19, "\"formatVersion\": 99");
+        const int future=projectData(demoDocument(),true).at("formatVersion").get<int>()+1;
+        json.replace(pos, 19, "\"formatVersion\": "+std::to_string(future));
         mz_zip_archive zip{};
         auto path = out / "future.cwv";
         check(mz_zip_writer_init_file(&zip, path.string().c_str(), 0), "ZIP init");
@@ -1672,6 +1728,8 @@ int main(int argc, char **argv) {
         auto peak=[&]{double result=0;for(unsigned n=12000;n<24000;++n)result=std::max(result,double(std::abs(audio[n*2])));return result;};
         engine.process(audio.data(),24000);const auto automated=peak();
         check(engine.setEqAutomationRead(target,false) && engine.setEqLiveParameter(target,-6),"EQ gesture controls rejected");engine.process(audio.data(),24000);const auto manual=peak();near(automated/manual,std::pow(10.,12./20),.02,"EQ active gesture overwritten by curve");
+        d.mixer[2].gain=.5;engine.updateMix(d);engine.process(audio.data(),24000);
+        near(peak(),manual,.001,"Unrelated fader change overwrote the latched EQ value");
         check(engine.setEqAutomationRead({0,1,EqParameter::GainDb},false),"Independent EQ target rejected");
         check(engine.setEqAutomationRead(target,true),"EQ read resume rejected");engine.process(audio.data(),24000);near(peak(),automated,.001,"EQ release failed to restore curve");
         check(!engine.setEqAutomationRead({33,1,EqParameter::GainDb},false) && !engine.setEqAutomationRead({1,maxEqBands,EqParameter::GainDb},false) && !engine.setEqAutomationRead({1,1,static_cast<EqParameter>(99)},false),"Invalid EQ read target accepted");
@@ -2072,6 +2130,229 @@ int main(int argc, char **argv) {
         History history;auto undo=result;history.commit(changed,result);check(history.undo(undo) && undo==changed && history.redo(undo) && undo==result,"Take not one undo transaction");
         saveProject(result,out/"touch-take.cwv");check(loadProject(out/"touch-take.cwv")==result,"Touch take roundtrip lost");
     });
+    test("Touch waits for movement and preserves the previous loop pass", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.bpm=120;d.tempo.clear();
+        d.loopRange=true;d.loopStart=Beat{};d.loopEnd=Beat(4);
+        const auto channel=d.channels[0].id;
+        d.automation={{newId(),channel,"plugin:0",true,false,
+                       {{newId(),Beat{},0,AutomationShape::Smooth},{newId(),Beat(4),1}}}};
+        PluginAutomationTake take(d,channel,AutomationWriteMode::Touch,0,{{0,.2}},48000,
+                                  std::nullopt,std::pair{d.loopStart,d.loopEnd});
+        check(take.captureControl({PluginEditKind::Begin,0},.5) &&
+              take.captureControl({PluginEditKind::Value,0,.8},1) &&
+              take.captureControl({PluginEditKind::End,0},3),"First Touch gesture failed");
+        const auto first=take.snapshot(d,4);
+        near(automationValueAtBeat(first.automation.front(),.75,-1),
+             automationValueAtBeat(d.automation.front(),.75,-1),1e-10,"Touch anticipated the first movement");
+        check(take.captureControl({PluginEditKind::Begin,0},5) &&
+              take.captureControl({PluginEditKind::Value,0,.6},6) &&
+              take.captureControl({PluginEditKind::Value,0,.4},6.5) &&
+              take.captureControl({PluginEditKind::End,0},6.75),"Second Touch gesture failed");
+        const auto saved=take.finish(d,7);
+        const auto &lane=saved.automation.front();
+        near(automationValueAtBeat(lane,1.5,-1),.8,1e-10,"Stationary Touch overwrote the previous pass");
+        near(automationValueAtBeat(lane,2.25,-1),.5,1e-10,"Touch stopped interpolating inside a drag");
+        near(automationValueAtBeat(lane,2.9,-1),.8,1e-10,"Touch release lost the previous pass");
+        near(automationValueAtBeat(lane,3.5,-1),automationValueAtBeat(d.automation.front(),3.5,-1),1e-10,
+             "Touch release lost the original curved suffix");
+    });
+    test("Automation punches preserve untouched shape sections in playback and projects", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.bpm=120;d.tempo.clear();
+        const auto channel=d.channels[0].id;
+        const auto punch=[&](const Document &source,double begin,double end){
+            PluginAutomationTake take(source,channel,AutomationWriteMode::Latch,0,{{0,.1}});
+            check(take.capture({PluginEditKind::Begin,0},begin) &&
+                  take.capture({PluginEditKind::Value,0,.55},begin) &&
+                  take.capture({PluginEditKind::End,0},end),"Automation punch gesture failed");
+            return take.finish(source,end);
+        };
+        for(unsigned mode=0;mode<=unsigned(AutomationShape::Wave);++mode){
+            d.automation={{newId(),channel,"plugin:0",true,false,
+                           {{newId(),Beat{},0,AutomationShape(mode)},{newId(),Beat(10),1}}}};
+            auto once=punch(d,4,6);
+            auto twice=punch(once,7,8);
+            const auto file=out/"automation-section.cwv";
+            saveProject(twice,file);
+            auto loaded=loadProject(file);
+            check(loaded==twice && loaded.automation.front().points.size()<16,"Shape section lost or expanded into extra points");
+            const auto plan=compilePlayback(loaded,48000);
+            const auto &curve=plan.pluginAutomation.at(0).curve;
+            const auto &lane=loaded.automation.front();
+            for(int i=0;i<=1000;++i){
+                const double beat=i*.01;
+                if((beat>=4 && beat<=6) || (beat>=7 && beat<=8))continue;
+                const double expected=automationValueAtBeat(d.automation.front(),beat,-1);
+                near(automationValueAtBeat(lane,beat,-1),expected,1e-9,"Recording reshaped an untouched segment");
+                near(curve.valueAt(24000.*beat,-1),expected,1e-9,"Compiled curve lost the retained shape");
+            }
+            near(automationValueAtBeat(lane,5,-1),.55,1e-10,"Later recording changed an earlier take");
+            if(mode==unsigned(AutomationShape::Smooth)){
+                auto disabled=d;disabled.automation.front().enabled=false;
+                const auto enabled=punch(disabled,4,6);
+                near(automationValueAtBeat(enabled.automation.front(),8,-1),.896,1e-10,
+                     "A disabled lane lost its original curve after recording");
+                auto data=projectData(loaded,false);
+                check(data.at("formatVersion")==99 && projectData(d,false).at("formatVersion")<99,"Only partial curves need format 99");
+                data["automation"][0]["points"][0]["shapeSection"]={0.,1.001,0.,1.};
+                bool rejected=false;
+                try{(void)parseProjectData(data);}catch(const std::exception &){rejected=true;}
+                check(rejected,"Invalid automation section was accepted");
+                loaded.automation.front().points.front().value=.2;
+                near(automationValueAtBeat(loaded.automation.front(),0,-1),.2,1e-12,"Endpoint edit lost to shape metadata");
+                check(!loaded.automation.front().points[0].sectionTo(loaded.automation.front().points[1]),
+                      "Editing a guard point should release its old section");
+            }
+        }
+        AutomationPoint start{newId(),Beat{},0,AutomationShape::Pulse};
+        start.section=std::make_shared<const AutomationSection>(AutomationSection{.2,.8,0.,1.});
+        const AutomationPoint end{newId(),Beat(1),0};
+        std::vector<float> jumps;
+        visitAutomationPointSegment({0,0},{120,0},start,end,start.shape,[](double v){return float(v);},
+            [&](gui::Vec2 a,gui::Vec2 b){if(a.y!=b.y && a.x==b.x)jumps.push_back(a.x);});
+        check(jumps.size()==2,"A clipped pulse thumbnail lost a jump");
+        near(jumps[0],10,1e-4,"A clipped pulse rose at the wrong pixel");
+        near(jumps[1],110,1e-4,"A clipped pulse fell at the wrong pixel");
+        d.automation.front().points={{newId(),Beat(1,10),0,AutomationShape::Pulse},{newId(),Beat(9,10),1}};
+        const auto edge=punch(d,.15,.299999);
+        near(automationValueAtBeat(edge.automation.front(),.4,-1),1,1e-10,
+             "An off-grid punch at the quarter boundary lost the remaining pulse");
+        near(automationValueAtBeat(edge.automation.front(),.75,-1),0,1e-10,
+             "The remaining pulse did not end at the original beat");
+
+        // A 384-frame segment starting at beat 4. Its first quarter rounds
+        // down by 2.8e-14 after subtraction, despite landing on a control tick.
+        for(const auto shape:{AutomationShape::Pulse,AutomationShape::Stairs}){
+            d.automation.front().points={{newId(),Beat(4),0,shape},{newId(),Beat(502,125),1}};
+            const bool pulse=shape==AutomationShape::Pulse;
+            const auto verify=[&](const Document &score){
+                const auto plan=compilePlayback(score,48000);
+                const auto &curve=plan.pluginAutomation.at(0).curve;
+                const auto boundary=[&](unsigned frame,double before,double after){
+                    check(automationValueAtBeat(score.automation.front(),double(frame)/24000,-1)==after &&
+                          curve.valueAt(frame-1,-1)==before && curve.valueAt(frame,-1)==after &&
+                          curve.valueAt(frame+1,-1)==after,"Short automation quarter moved by a sample");
+                    constexpr unsigned delay=257;
+                    check(curve.valueAt(curve.controlFrameAt(frame+delay,delay),-1)==after,
+                          "Delayed automation missed the quarter tick");
+                };
+                boundary(96096,0,pulse?1.:.25);
+                boundary(96288,pulse?1.:.5,pulse?0.:.75);
+            };
+            verify(d);
+            verify(punch(d,4.006,4.010));
+            const auto cut=punch(d,4.002,4.003999);
+            check(automationValueAtBeat(cut.automation.front(),4.005,-1)==(pulse?1.:.25),
+                  "Punch ending at a quarter edge lost the retained section");
+        }
+    });
+    test("Automation recording can end at the last project beat", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.tempo.clear();
+        const auto channel=d.channels[0].id;
+        d.automation={{newId(),channel,"plugin:0",true,false,
+                       {{newId(),Beat(999998),0,AutomationShape::Smooth},{newId(),Beat(1000000),1}}}};
+        for(auto mode:{AutomationWriteMode::Touch,AutomationWriteMode::Latch}){
+            PluginAutomationTake take(d,channel,mode,999998,{{0,.1}});
+            check(take.capture({PluginEditKind::Begin,0},999999) &&
+                  take.capture({PluginEditKind::Value,0,.8},999999),"Final automation gesture rejected");
+            const auto early=take.finish(d,999999.999999);
+            const auto &guard=early.automation.front().points.back();
+            check(guard.at==Beat(1000000) && guard.value==1,"Last available guard was dropped");
+            const auto result=take.finish(d,1000000);
+            const auto &lane=result.automation.front();
+            check(lane.points.back().at==Beat(1000000) && lane.points.back().value==.8,
+                  "Right guard displaced the final recorded value");
+            near(automationValueAtBeat(lane,999998.5,-1),.15625,1e-9,"Final punch changed the earlier curve");
+        }
+    });
+    test("Editing automation points cannot revive an obsolete pulse section", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.tempo.clear();
+        const auto channel=d.channels[0].id;
+        d.automation={{newId(),channel,"plugin:0",true,false,
+                       {{newId(),Beat{},0,AutomationShape::Pulse},{newId(),Beat(8),1}}}};
+        const auto punch=[&](const Document &source,double start,double end){
+            PluginAutomationTake take(source,channel,AutomationWriteMode::Latch,0,{{0,.1}});
+            check(take.capture({PluginEditKind::Value,0,.55},start),"Pulse punch rejected");
+            return take.finish(source,end);
+        };
+        auto cut=punch(d,6.5,7);
+        const auto &original=cut.automation.front();
+        check(original.points.size()==6 && original.points[0].section && original.points[4].section &&
+              automationValueAtBeat(original,4,-1)==1,"Expected an intact pulse between equal guard levels");
+        auto edited=original;
+        setAutomationPointValue(edited,edited.points.begin()+1,0);
+        check(edited==original,"Reapplying the same value reset an intact section");
+        setAutomationPointValue(edited,edited.points.begin()+1,.2);
+        setAutomationPointValue(edited,edited.points.begin()+1,0);
+        check(!edited.points.front().section && automationValueAtBeat(edited,4,-1)==0 &&
+              edited.points[4]==original.points[4],"Editing a guard revived a pulse or changed its suffix");
+        edited=original;
+        insertAutomationPoint(edited,Beat(4),0);
+        check(automationValueAtBeat(edited,2,-1)==0 && edited.points[5]==original.points[4],
+              "Inserted point inherited a pulse from a different pair of endpoints");
+        edited=original;
+        eraseAutomationPoint(edited,edited.points.begin()+1);
+        check(!edited.points.front().section && edited.points[3]==original.points[4],
+              "Deleting a guard failed to isolate its incoming section");
+
+        // Older edits could leave a dormant section on a lone tail point.
+        cut.automation.front().points.resize(1);
+        const auto reopened=parseProjectData(projectData(cut,false));
+        const auto appended=punch(reopened,9,10);
+        const auto &lane=appended.automation.front();
+        check(automationValueAtBeat(lane,4,-1)==0 && automationValueAtBeat(lane,9.5,-1)==.55,
+              "Appending to an old project replayed a deleted pulse before the take");
+    });
+    test("Latch automation holds only changed parameters through release and loop passes", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.bpm=120;d.tempo.clear();
+        const auto channel=d.channels[0].id;
+        d.automation={{newId(),channel,"plugin:0",true,false,{{newId(),Beat{},0},{newId(),Beat(10),1}}},
+                      {newId(),channel,"plugin:1",true,true,{{newId(),Beat{},.3},{newId(),Beat(4),.9}}}};
+        PluginAutomationTake take(d,channel,AutomationWriteMode::Latch,0,{{0,.2},{1,.3}});
+        check(take.capture({PluginEditKind::Begin,1},0) && take.readsParameter(1) &&
+              take.capture({PluginEditKind::End,1},1) && take.finish(d,1)==d,"An untouched Latch changed playback");
+        check(take.capture({PluginEditKind::Begin,0},1) && take.readsParameter(0) &&
+              take.capture({PluginEditKind::Value,0,.8},2) && !take.readsParameter(0) &&
+              take.capture({PluginEditKind::End,0},3) && !take.touchingParameter(0) &&
+              !take.readsParameter(0) && take.readsParameter(1),"Latch release changed the read policy");
+        check(take.capture({PluginEditKind::Begin,0},4) && take.capture({PluginEditKind::Value,0,.4},5) &&
+              take.capture({PluginEditKind::Value,0,.6},6) && take.capture({PluginEditKind::End,0},6),"Second Latch gesture failed");
+        const auto result=take.finish(d,8);
+        check(result.automation.size()==2 && result.automation[1]==d.automation[1] && result.patterns==d.patterns,"Latch changed another target");
+        const auto &lane=result.automation[0];
+        near(automationValueAtBeat(lane,1.5,0),.15,1e-9,"Latch wrote before the first edit");
+        near(automationValueAtBeat(lane,4.9,0),.8,1e-9,"Latch interpolated through a released gesture");
+        near(automationValueAtBeat(lane,5.5,0),.5,1e-9,"Latch lost interpolation within a gesture");
+        near(automationValueAtBeat(lane,7,0),.6,1e-9,"Latch did not hold until Stop");
+        near(automationValueAtBeat(lane,9,0),.9,1e-9,"Latch overwrote the later curve");
+        take.invalidate();check(take.readsParameter(0),"Rejected Latch did not restore automation reads");
+        d.loopRange=true;d.loopStart=Beat{};d.loopEnd=Beat(4);
+        PluginAutomationTake loop(d,channel,AutomationWriteMode::Latch,0,{{0,.2}},48000,std::nullopt,std::pair{d.loopStart,d.loopEnd});
+        check(loop.capture({PluginEditKind::Value,0,.7},3),"Discrete Latch value was rejected");
+        const auto first=loop.snapshot(d,4);
+        check(loop.capture({PluginEditKind::Value,0,.4},5) && loop.snapshot(d,4)==first,"Future edit leaked into a completed pass");
+        const auto second=loop.snapshot(d,8);
+        near(automationValueAtBeat(second.automation[0],.5,0),.7,1e-9,"Latch lost its value at loop wrap");
+        near(automationValueAtBeat(second.automation[0],2,0),.4,1e-9,"Latch did not hold through the new pass");
+        check(loop.finish(d,8)==second,"Completed Latch preview did not match the committed curve");
+    });
+    test("Automation recording preserves detached clips without blocking other parameters", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.bpm=120;d.tempo.clear();
+        const auto channel=d.channels[0].id;
+        d.loopRange=true;d.loopStart=Beat{};d.loopEnd=Beat(4);
+        d.automation={{newId(),channel,"plugin:0",true,false,{{newId(),Beat{},.1},{newId(),Beat(3),.9}}}};
+        d.automation.front().outsideArrangement=true;
+        PluginAutomationTake take(d,channel,AutomationWriteMode::Latch,0,{{0,.2},{1,.3}},48000,std::nullopt,
+                                  std::pair{d.loopStart,d.loopEnd});
+        check(!take.skippedDetachedParameters(),"An untouched detached clip triggered a warning");
+        check(take.capture({PluginEditKind::Value,0,.7},1) && take.skippedDetachedParameters() &&
+              take.finish(d,2)==d,"A detached parameter alone changed the project");
+        check(take.capture({PluginEditKind::Value,1,.8},2),"A detached parameter blocked another edit");
+        const auto preview=take.snapshot(d,4);
+        check(preview.automation.size()==2 && preview.automation.front()==d.automation.front() &&
+              preview.automation.back().parameter=="plugin:1" && take.finish(d,4)==preview,
+              "Loop recording lost the detached asset or the active edit");
+        near(automationValueAtBeat(preview.automation.back(),3,0),.8,1e-9,"Recorded sibling parameter was inaudible");
+    });
     test("Automation preview snapshots are stable exclusive and nondestructive", [&] {
         auto d=demoDocument();d.channels[0].kind="clap";d.bpm=120;d.tempo.clear();d.loopRange=true;d.loopStart=Beat{};d.loopEnd=Beat(4);d.automation.clear();
         const auto window=std::pair{Beat{},Beat(4)};
@@ -2131,6 +2412,34 @@ int main(int argc, char **argv) {
         check(eqLane!=eqResult.automation.end(),"Loop EQ target identity lost");near(automationValueAtBeat(*eqLane,2.5,0),1500,0,"Loop EQ value was normalized as a plugin parameter");
         bool rejected=false;try{PluginAutomationTake invalid(d,d.channels[0].id,AutomationWriteMode::Write,2,{{0,.2}},48000,std::nullopt,std::pair{Beat(6),Beat(2)});}catch(...){rejected=true;}check(rejected,"Reversed loop accepted");
     });
+    test("A single tick at the loop end keeps the last insert automation sample", [&] {
+        Document d;d.bpm=10;d.loopRange=true;d.loopEnd=Beat(1);
+        constexpr unsigned rate=192000,boundary=6*rate;
+        const auto id=newId();
+        d.mixer[0].effects={{id,"tail.clap",{},0,true}};
+        d.automation={{newId(),id,"plugin:0",true,false,
+                       {{newId(),Beat{},.2,AutomationShape::Pulse},{newId(),Beat(2),.6}}}};
+        for(auto mode:{AutomationWriteMode::Touch,AutomationWriteMode::Latch,AutomationWriteMode::Write}){
+            const auto start=mode==AutomationWriteMode::Write?boundary-1:0u;
+            PluginAutomationTake take(d,id,mode,0,{{0,.2}},rate,std::nullopt,
+                                      std::pair{d.loopStart,d.loopEnd},start);
+            const auto at=take.beatAtFrame(boundary-1);
+            check(at==.999999 && take.capture({PluginEditKind::Begin,0},at) &&
+                  take.capture({PluginEditKind::Value,0,.9},at) && take.capture({PluginEditKind::End,0},at),
+                  "Last-sample insert gesture rejected");
+            const auto saved=take.finish(d,1);
+            check(saved!=d && saved==take.snapshot(d,1),"Last tick missing from the take or completed pass");
+            const auto loaded=parseProjectData(projectData(saved,false));
+            check(loaded==saved,"Last-tick insert edit lost on reload");
+            const auto plan=compilePlayback(loaded,rate);
+            const auto &curve=plan.pluginAutomation.at(0).curve;
+            const auto read=[&](unsigned frame){return curve.valueAt(curve.controlFrameAt(frame,0),-1);};
+            near(read(boundary-2),.6,1e-10,"Final tick anticipated the edit");
+            near(read(boundary-1),.9,1e-10,"Final sample missed the edited value");
+            near(read(boundary),.6,1e-10,"Final tick changed the exclusive loop end");
+            near(read(0),.2,1e-10,"Final tick leaked into the next pass");
+        }
+    });
     test("Effect automation takes preserve identity and reject replaced instances", [&] {
         auto d=demoDocument();const auto effectId=newId();
         d.mixer[0].effects.push_back({effectId,"fixture.clap","",0,true});
@@ -2170,6 +2479,78 @@ int main(int argc, char **argv) {
         auto changed=d;changed.mixer[2].eqEnabled=false;bool refused=false;try{touch.finish(changed,5);}catch(...){refused=true;}check(refused,"EQ bypass conflict committed");
         changed=d;changed.automation[0].step=true;refused=false;try{touch.finish(changed,5);}catch(...){refused=true;}check(refused,"EQ curve conflict committed");
         PluginAutomationTake invalid(d,"",AutomationWriteMode::Touch,0,{{3,1000}},48000,2);invalid.capture({PluginEditKind::Begin,3},1);check(!invalid.capture({PluginEditKind::Value,3,20001},1) && invalid.failed(),"Invalid EQ value recorded");
+    });
+    test("Write automation preserves idle intervals and interpolates only inside drags", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.automation.clear();
+        const auto channel=d.channels[0].id;
+        PluginAutomationTake write(d,channel,AutomationWriteMode::Write,1,{{0,.25}});
+        check(write.capture({PluginEditKind::Value,0,.8},3) &&
+              write.capture({PluginEditKind::Begin,0},4) &&
+              write.capture({PluginEditKind::Value,0,.4},5) &&
+              write.capture({PluginEditKind::Value,0,.6},6) &&
+              write.capture({PluginEditKind::End,0},7) &&
+              write.capture({PluginEditKind::Value,0,.1},8),"Write gesture rejected");
+        const auto saved=write.finish(d,9);
+        const auto &lane=saved.automation.at(0);
+        near(automationValueAtBeat(lane,2,0),.25,1e-12,"Write anticipated the first change");
+        near(automationValueAtBeat(lane,4.5,0),.8,1e-12,"Write interpolated before the first movement");
+        near(automationValueAtBeat(lane,5.5,0),.5,1e-12,"Write broke a continuous drag");
+        near(automationValueAtBeat(lane,7.9,0),.6,1e-12,"Write changed after release");
+        near(automationValueAtBeat(lane,8.5,0),.1,1e-12,"Write lost the last value");
+        d.loopRange=true;d.loopStart=Beat{};d.loopEnd=Beat(4);
+        PluginAutomationTake loop(d,channel,AutomationWriteMode::Write,0,{{0,.2}},48000,std::nullopt,std::pair{d.loopStart,d.loopEnd});
+        check(loop.capture({PluginEditKind::Value,0,.7},2),"Write before wrap failed");
+        const auto first=loop.snapshot(d,4);
+        check(loop.capture({PluginEditKind::Value,0,.9},6) && loop.snapshot(d,4)==first,"Write changed a completed preview");
+        const auto second=loop.finish(d,8);
+        near(automationValueAtBeat(second.automation.at(0),1,0),.7,1e-12,"Write anticipated a future loop edit");
+        near(automationValueAtBeat(second.automation.at(0),3,0),.9,1e-12,"Write lost an edit after wrap");
+        check(second==loop.snapshot(d,8),"Write preview and final pass differ");
+    });
+    test("Host Touch records wheel changes for plugin instruments inserts and EQ", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.automation.clear();d.mixer[1].eqEnabled=true;
+        PluginSlot effect;effect.id=newId();effect.asset="wheel.clap";d.mixer[1].effects.push_back(effect);
+        for(int kind=0;kind<3;++kind){
+            const auto channel=kind==0?d.channels[0].id:kind==1?effect.id:std::string{};
+            const auto param=kind==2?1u:77u;
+            const auto value=kind==2?-4.5:.6;
+            PluginAutomationTake take(d,channel,AutomationWriteMode::Touch,0,{{param,0.}},48000,kind==2?std::optional<std::size_t>(1):std::nullopt);
+            check(take.captureControl({PluginEditKind::Value,param,value},1) &&
+                  take.readsParameter(param) && !take.touchingParameter(param),"Single control change left Touch armed");
+            const auto saved=take.finish(d,2);
+            check(saved.automation.size()==1 && saved.automation[0].channelId==channel,"Wheel edit not recorded");
+            const auto &lane=saved.automation[0];
+            near(automationValueAtBeat(lane,1,0),value,1e-10,"Wheel edit lost");
+            near(automationValueAtBeat(lane,1.1,0),0,1e-10,"Touch remained latched after a wheel edit");
+            check(take.captureControl({PluginEditKind::Begin,param},2) &&
+                  take.captureControl({PluginEditKind::Value,param,value},2) &&
+                  !take.readsParameter(param) && take.captureControl({PluginEditKind::End,param},3),
+                  "Wheel handling interfered with the next drag");
+            near(automationValueAtBeat(take.finish(d,4).automation.at(0),2.5,0),value,1e-10,"Drag lost after a wheel edit");
+        }
+    });
+    test("Large plugin Touch and Latch listen to all controls without writing untouched lanes", [&] {
+        auto d=demoDocument();d.channels[0].kind="clap";d.automation.clear();
+        const auto channel=d.channels[0].id;
+        std::vector<std::pair<std::uint32_t,double>> controls;
+        for(unsigned i=0;i<pluginParameterCapacity;++i)controls.emplace_back(9876543u-37*i,.125);
+        const auto id=controls.back().first;
+        for(const auto mode:{AutomationWriteMode::Touch,AutomationWriteMode::Latch}){
+            PluginAutomationTake take(d,channel,mode,0,controls);
+            check(take.capture({PluginEditKind::Begin,id},1) && take.capture({PluginEditKind::Value,id,.7},1) &&
+                  take.capture({PluginEditKind::End,id},2),"Last parameter rejected in large plugin");
+            const auto saved=take.finish(d,3);
+            check(saved.automation.size()==1 && saved.automation[0].parameter=="plugin:"+std::to_string(id),
+                  "Wrong parameter or unused lanes recorded");
+            near(automationValueAtBeat(saved.automation[0],1.5,0),.7,1e-12,"Large plugin lost the recorded control");
+        }
+        auto rejects=[&](AutomationWriteMode mode){
+            try{PluginAutomationTake take(d,channel,mode,0,controls);}catch(const std::invalid_argument &){return true;}
+            return false;
+        };
+        check(rejects(AutomationWriteMode::Write),"Oversized initial Write batch accepted");
+        controls.back()=controls.front();
+        check(rejects(AutomationWriteMode::Touch),"Duplicate parameter accepted");
     });
     test("Write automation transaction handles armed targets and rejects incomplete takes", [&] {
         auto d=demoDocument();d.channels[0].kind="clap";
@@ -2269,6 +2650,77 @@ int main(int argc, char **argv) {
         d.automation[0].parameter="plugin:999";bool refused=false;try{AudioEngine invalid;invalid.prepare(d,path,48000);}catch(...){refused=true;}check(refused,"Unavailable plugin parameter silently ignored");
         d.automation[0].enabled=false;AudioEngine disabled;disabled.prepare(d,path,48000);
     });
+    test("CLAP native Latch retains a completed edit before the GUI drains feedback", [&] {
+        const auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
+        for(bool effect:{true,false}){
+            auto d=demoDocument();d.channels[0].kind="clap";d.channels[0].asset=pathToUtf8(path);
+            auto target=d.channels[0].id;
+            if(effect){
+                target=newId();
+                d.mixer[0].effects.push_back({target,pathToUtf8(path),{},0,true});
+            }
+            d.automation={{newId(),target,"plugin:0",true,false,{{newId(),Beat{},0},{newId(),Beat(8),0}}}};
+            AudioEngine engine;engine.prepare(d,path,48000);
+            auto control=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(GetModuleHandleW(path.c_str()),"cw_test_render"));
+            check(control,"Latch fixture missing");
+            struct Reset{unsigned (*control)(unsigned);~Reset(){control(0);}} reset{control};
+            auto arm=[&](bool enabled){
+                check(effect?engine.setEffectNativeTouchReadGuard(0,0,enabled,true):engine.setNativeTouchReadGuard(0,enabled,true),
+                      "Unable to arm Latch");
+            };
+            auto *receiver=effect?engine.effect(0,0):engine.instrument(0);
+            std::array<float,512> audio{};
+            auto audible=[&]{
+                engine.process(audio.data(),256);
+                check(!engine.takePluginProcessingError(),"Native Latch processing failed");
+                return std::any_of(audio.begin()+128,audio.end(),[](float value){return std::abs(value)>.001f;});
+            };
+            arm(true);
+            control(0);
+            check(!audible(),"Latch hid a curve before an edit");
+            control(32768|65536);
+            engine.process(audio.data(),32);
+            control(0);
+            check(!receiver->parameterGestureActive(0),"Latch left the physical gesture open");
+            check(audible() && audible(),effect?"Old effect curve replaced the released Latch value":
+                                                "Old instrument curve replaced the released Latch value");
+            PluginEditEvent event;
+            int edits=0;
+            while(receiver->popPluginEdit(event))if(event.kind==PluginEditKind::Value)++edits;
+            check(edits==1 && audible(),"Draining the queue changed Latch playback");
+            // No intervening audio callback between the end of one take and the next.
+            arm(false);arm(true);
+            audible();
+            check(!audible(),"Latch carried over into a new take");
+            control(8192|16384);engine.process(audio.data(),32);control(0);
+            audible();
+            check(!audible(),"DONT_RECORD feedback latched the curve");
+            arm(false);
+        }
+        // An editor can send a different value while the preceding block's
+        // native edit is still being restored. The plugin consumes incoming
+        // events *after* it has reported its new value to the host.
+        auto plugin=makeClap(path,48000,0);
+        auto control=reinterpret_cast<unsigned (*)(unsigned)>(GetProcAddress(GetModuleHandleW(path.c_str()),"cw_test_render"));
+        check(control,"Continuous Latch fixture missing");
+        struct Reset{unsigned (*control)(unsigned);~Reset(){control(0);}} reset{control};
+        std::array<float,256> audio{};
+        auto step=[&](unsigned flags){
+            control(flags);plugin->render(audio.data(),128);
+            check(!plugin->takeProcessingError(),"Consecutive Latch edits failed");
+        };
+        plugin->setParameterTouchGuard(latchGuardBit|3u);
+        check(plugin->setAutomationParameter(0,0),"Latch curve missing");
+        step(1024);step(32768|65536);step(0);
+        near(plugin->parameters()[0].value,.8,1e-12,"Previous restore replaced the next native Latch edit");
+        // An explicit user edit must remain authoritative.
+        plugin->setParameterTouchGuard(latchGuardBit|4u);
+        check(plugin->setAutomationParameter(0,0),"Second Latch curve missing");
+        step(1024);
+        check(plugin->setManualAutomationParameter(0,.375),"Manual Latch update rejected");
+        step(0);step(0);
+        near(plugin->parameters()[0].value,.375,1e-12,"Latch restore replaced a manual edit");
+    });
     test("CLAP native Touch suspends curve reads without a GUI tick", [&] {
         const auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
         auto d=demoDocument();d.channels[0].kind="clap";d.channels[0].asset=pathToUtf8(path);
@@ -2342,6 +2794,48 @@ int main(int argc, char **argv) {
         AudioEngine a,b;a.prepare(d,plugin,48000);b.prepare(d,plugin,48000);std::vector<float> audioB(8192);a.process(audio.data(),4096);
         for(unsigned cursor=0;cursor<4096;){const auto frames=std::min(37u,4096-cursor);b.process(audioB.data()+cursor*2,frames);cursor+=frames;}
         for(std::size_t i=0;i<audio.size();++i)near(audio[i],audioB[i],1e-6,"Effect curve depends on device block size");
+    });
+    test("Stopped seek and reset clear direct CLAP insert tails and preserve pending edits", [&] {
+        Document loop;
+        loop.bpm=120;loop.loopRange=true;loop.loopEnd=Beat(1,4);
+        auto &source=loop.channels[0];
+        source.kind="sampler";source.asset=pathToUtf8(std::filesystem::absolute(wav));source.mixer=1;
+        source.sampler.attack=source.sampler.decay=source.sampler.release=0;
+        loop.patterns[0].notes={{newId(),Beat(1,64),Beat(1),Pitch{},.5,source.id}};
+        for(unsigned bus:{1u,0u})loop.mixer[bus].effects.push_back({newId(),pathToUtf8(inputPlugin)});
+        loop.automation={{newId(),loop.mixer[0].effects[0].id,"plugin:0",true,true,{{newId(),Beat{},.25}}}};
+        auto removed=loop;removed.automation.clear();
+        AudioEngine engine;
+        engine.prepare(loop,out,48000);engine.setLoop(true);engine.setMidiLoopRecording(true);
+        auto *strip=engine.effect(1,0),*master=engine.effect(0,0);
+        check(strip && master && engine.effectInputLatencyFrames(0,0)==64 && engine.latencyFrames()==128,
+              "Expected two direct 64-frame CLAP delay lines");
+        engine.rememberEffectManualParameter(0,0,0,.625);
+        constexpr unsigned boundary=6000,frames=1024;
+        std::vector<float> first(2*boundary),replay(2*frames);
+        engine.process(first.data(),boundary);
+        check(std::any_of(first.end()-128,first.end(),[](float x){return std::abs(x)>.001f;}),
+              "Direct inserts were silent before the loop");
+        // Adopt the removal but stop before the delayed master can restore its manual gain.
+        check(engine.queuePlaybackUpdate(loop,removed,true),"Cannot queue master lane removal");
+        engine.process(replay.data(),1);
+        engine.stopProcessing();
+        check(!engine.hasUnappliedPlaybackUpdate() && engine.playbackUpdatePending() &&
+              !engine.takePlanRejection() && !engine.takePluginProcessingError(),"Missing pending master gain restore");
+        check(strip->setLiveParameter(0,.75),"Cannot queue stopped strip gain edit");
+        // The note starts at frame 375, leaving a silent lead even after the nonzero seek.
+        for(unsigned start:{97u,0u}){
+            if(start)engine.seek(start);else engine.reset();
+            engine.process(replay.data(),frames);
+            engine.stopProcessing();
+            check(engine.effect(1,0)==strip && engine.effect(0,0)==master && engine.latencyFrames()==128 &&
+                  !engine.playbackUpdatePending() && !engine.takePluginProcessingError(),"Stopped restart changed the graph or failed");
+            check(std::all_of(replay.begin(),replay.begin()+256,[](float x){return x==0;}),
+                  start?"Stopped seek leaked an old CLAP insert tail":"Reset leaked an old CLAP insert tail");
+            // The original strip/master gains were .5 and .25. Both edits must reach DSP.
+            for(unsigned i=256;i<replay.size();++i)
+                near(replay[i],first[2*start+i]*(.75*.625)/(.5*.25),2e-6,"Restart lost the strip edit or manual master gain");
+        }
     });
     test("Effect automation follows upstream latency and survives live note updates", [&] {
         const auto plugin=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
@@ -2853,6 +3347,44 @@ int main(int argc, char **argv) {
         check(engine.takePluginStateDirty() && !engine.takePluginStateDirty(),"Dirty aggregation failed or skipped a plugin");
         check(!engine.instrument(0)->takeStateDirty() && !engine.effect(0,0)->takeStateDirty(),"Dirty flag left unconsumed");
     });
+    test("Stopped remote editor hide preserves the queued gain until real audio resumes", [] {
+        for(bool opening:{false,true}){
+            auto remote=makeRemotePlugin(CW_APP_PATH,CW_EDITOR_LIFECYCLE_CLAP_PATH,48000,0);
+            using Result=PluginEditorOpenResult;
+            if(opening)check(remote->requestEditorOpen()==Result::Pending,"Cannot start asynchronous editor open");
+            else check(remote->showEditor() && remoteEditorVisible(*remote),"Remote fixture editor did not open");
+            check(remote->setLiveParameter(0,.25),"Remote gain edit rejected");
+            check(hideStoppedRemoteEditor(*remote) && !remoteEditorVisible(*remote),"Stopped editor stayed open");
+            if(opening)check(remote->pollEditorOpen()==Result::Failed,"Export left an editor request pending");
+
+            const auto checkGain=[&](double native,bool pending){
+                constexpr std::string_view prefix="cwv-plugin-state:";
+                const auto state=captureSuspendedProjectPluginState(*remote);
+                check(state.starts_with(prefix),"Missing remote project state");
+                const auto saved=nlohmann::json::parse(state.substr(prefix.size()));
+                const auto &gain=saved.at("parameters").at(0);
+                check(gain.at("id")==0 && gain.at("value")==.25 && gain.value("pending",false)==pending,
+                      "Remote edit was lost or acknowledged at the wrong time");
+                // TestClap serializes the DSP gain as a single double.
+                const auto bytes=decodePluginState(saved.at("native").get<std::string>());
+                check(bytes.size()==sizeof(native) && std::memcmp(bytes.data(),&native,sizeof(native))==0,
+                      "Native gain changed outside the first resumed audio block");
+            };
+            checkGain(.5,true);
+            remote->setPlaybackPreparation(true);
+            std::array<float,512> input{},audio{};
+            input.fill(.5f);
+            for(unsigned block=0;block<3;++block){
+                remote->setAudioInput(input.data());
+                remote->render(audio.data(),256);
+                check(!remote->takeProcessingError(),"Remote audio failed after hiding the editor");
+            }
+            remote->setPlaybackPreparation(false);
+            remote->stopProcessing();
+            near(audio[2*64],.125,1e-6,"Queued gain missed the first sample after the bridge and plugin delay");
+            checkGain(.25,false);
+        }
+    });
     test("CLAP immediate state save flushes queued parameters without rendering", [&] {
         auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";
         auto plugin=makeClap(path,48000,0);
@@ -2868,6 +3400,25 @@ int main(int argc, char **argv) {
         check(failed,"Requires-process pending value silently saved");
         control(0);std::array<float,512> audio{};plugin->render(audio.data(),256);state=plugin->saveState();
         restored->loadState(state);near(restored->parameters()[0].value,.37,1e-12,"Refused save lost pending parameter");
+
+        // A private bounce may prime an ordinary knob, but an effect which
+        // requires process() must consume the real lane's first event.
+        auto snapshot=captureSuspendedProjectPluginState(*restored);
+        const PluginAutomationOrigin origin{0,.42};
+        attachPluginAutomationOrigins(snapshot,std::span{&origin,1});
+        auto normal=makePlugin(path,48000,0,snapshot);
+        near(normal->parameters()[0].value,.42,1e-12,"Bounce skipped a flushable origin");
+        control(2048);
+        // Emulate a plugin whose program state ignores automation while
+        // get_value() still reports the last playback value at stop.
+        const std::string prefix="cwv-plugin-state:";
+        auto stopped=nlohmann::json::parse(snapshot.substr(prefix.size()));
+        stopped["parameters"][0]["value"]=.76;
+        auto restricted=makePlugin(path,48000,0,prefix+stopped.dump());
+        near(restricted->parameters()[0].value,.37,1e-12,"Bounce flushed a process-only parameter");
+        check(restricted->setAutomationParameter(0,.64),"Process-only first event rejected");
+        restricted->render(audio.data(),256);
+        near(restricted->parameters()[0].value,.64,1e-12,"Process-only first event lost");
     });
     test("CLAP requested parameter flush runs once on audio scope", [&] {
         auto path=std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path()/"CentweaveTestSynth.clap";

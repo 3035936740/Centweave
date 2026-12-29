@@ -102,8 +102,8 @@ void AppShell::startMidiRecording() {
                 // capture. Add only unseen targets; keep host edits in place and
                 // never resurrect a previously rejected Program or controller.
                 const auto merged=mergePluginInputDeviceHistory(*continued,midiControlInput_.generation(),history);
-                engine_.primePluginInputContinuation(channelIndex_,merged);
-            }else if(engine_.primePluginInputDeviceHistory(channelIndex_,history,midiControlInput_.generation()))midiError_="Unavailable historical plugin controls skipped; previous valid sound retained";
+                engine_.primePluginInputContinuation(channelIndex_,merged,inputPluginPool());
+            }else if(engine_.primePluginInputDeviceHistory(channelIndex_,history,midiControlInput_.generation(),{},inputPluginPool()))midiError_="Unavailable historical plugin controls skipped; previous valid sound retained";
             const auto initial=engine_.capturePluginInputContinuation(channelIndex_);
             if(!initial.controls.empty() || initial.origin!=document_.channels[channelIndex_].pluginState)
                 midiTakeInputState_=savePluginInputState(document_.channels[channelIndex_],initial);

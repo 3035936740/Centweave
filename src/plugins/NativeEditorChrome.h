@@ -8,6 +8,7 @@
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <atomic>
 #include <optional>
 #include <utility>
 
@@ -20,7 +21,8 @@ class NativeEditorChrome {
     static constexpr int commands = int(std::size(gui::presetMenuEntries));
     HWND menu_ = nullptr;
     PluginEditorAppearance appearance_;
-    PluginPresetAction action_ = PluginPresetAction::None;
+    // Only the intent crosses from the native window loop to the host GUI.
+    std::atomic<PluginPresetAction> action_{PluginPresetAction::None};
     int hover_ = HTNOWHERE, pressed_ = HTNOWHERE, selection_ = -1, menuPress_ = -1;
     bool active_ = false, captionRepaintPending_ = false;
     gui::Surface captionPixels_, menuPixels_;
@@ -274,10 +276,11 @@ class NativeEditorChrome {
     }
     void choose() {
         if (selection_ < 0 || selection_ >= commands || (!appearance_.presetsEnabled && selection_ != commands - 1)) return;
-        action_ = gui::presetMenuEntries[selection_].action;
+        const auto command = gui::presetMenuEntries[selection_].action;
         closeMenu();
-        if (action_ != PluginPresetAction::ShowName)
+        if (command != PluginPresetAction::ShowName)
             if (const auto owner = pluginEditorWindowOwner()) SetForegroundWindow(owner);
+        action_.store(command, std::memory_order_release);
     }
     static LRESULT CALLBACK popupProc(HWND popup, UINT message, WPARAM w, LPARAM l) {
         auto *self = reinterpret_cast<NativeEditorChrome *>(GetWindowLongPtrW(popup, GWLP_USERDATA));
@@ -388,7 +391,10 @@ public:
         if (menu_ && labelHeight() != oldLabelHeight) closeMenu();
         if (menu_) InvalidateRect(menu_, nullptr, FALSE);
     }
-    PluginPresetAction takeAction() noexcept {return std::exchange(action_, PluginPresetAction::None);}
+    PluginPresetAction takeAction() noexcept {
+        if (action_.load(std::memory_order_acquire) == PluginPresetAction::None) return PluginPresetAction::None;
+        return action_.exchange(PluginPresetAction::None, std::memory_order_acq_rel);
+    }
     void closeMenu() {
         const auto popup = std::exchange(menu_, nullptr);
         if (!popup) return;

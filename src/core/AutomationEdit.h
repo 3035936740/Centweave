@@ -3,9 +3,33 @@
 #include "core/Model.h"
 #include "core/BeatMath.h"
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <numeric>
 namespace cw {
+// A shape section belongs to two adjacent endpoints. Reusing it with
+// another neighbour can replay a Pulse even when both levels are equal.
+inline void clearIncomingAutomationSection(AutomationLane &lane, std::vector<AutomationPoint>::iterator point) {
+    if (point != lane.points.begin()) std::prev(point)->section.reset();
+}
+inline void setAutomationPointValue(AutomationLane &lane, std::vector<AutomationPoint>::iterator point, double value) {
+    if (point->value == value) return;
+    clearIncomingAutomationSection(lane, point);
+    point->section.reset();
+    point->value = value;
+}
+inline void eraseAutomationPoint(AutomationLane &lane, std::vector<AutomationPoint>::iterator point) {
+    clearIncomingAutomationSection(lane, point);
+    lane.points.erase(point);
+}
+inline auto insertAutomationPoint(AutomationLane &lane, Beat at, double value) {
+    const auto next = std::ranges::lower_bound(lane.points, at.value(), {}, [](const auto &p) { return p.at.value(); });
+    if (next != lane.points.end() && next->at.value() == at.value()) return next;
+    const auto point = lane.points.insert(next, {newId(), at, value});
+    clearIncomingAutomationSection(lane, point);
+    return point;
+}
+
 inline void eraseAutomationClipContent(Document &document, std::string_view id) {
     if (id.empty()) {
         document.tempo.clear();

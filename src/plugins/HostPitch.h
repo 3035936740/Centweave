@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -78,5 +79,5 @@ void prepareHostPitchOffline(IInstrument &plugin,unsigned count);
 bool setOfflineHostPitchCentre(IInstrument &plugin,double cents) noexcept;
 using HostPitchFactory = std::function<std::unique_ptr<IInstrument>()>;
 std::unique_ptr<IInstrument> makeHostPitchInstrument(double rate,const HostPitchConfig &config,
-    HostPitchFactory create,const std::string &originalState={});
+    HostPitchFactory create,const std::string &originalState={},const std::atomic<bool> *stop=nullptr);
 } // namespace cw

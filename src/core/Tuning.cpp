@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
+#include "core/EqualDivision.h"
 #include "core/TuningRatio.h"
 #include <algorithm>
 #include <limits>
@@ -120,6 +121,55 @@ std::string equalDivisionName(const TuningScale &scale,int divisions) {
     if (scale.equalPeriod.empty()) return count+" EDO";
     if (std::abs(scalePeriod(scale).cents-1200.*std::log2(3.))<1e-7) return count+" EDT";
     return count+" ED "+scale.equalPeriod+(scale.equalPeriod.find('/')==std::string::npos?" ¢":"");
+}
+namespace {
+double roundingAllowance(std::string_view token) {
+    // Ratios (including bare integers) are exact. For decimal cents, accept
+    // half the last printed unit, capped at two-place rounding. Keep the
+    // existing tolerance for tables with a one-unit error in the fourth place.
+    const auto dot=token.find('.');
+    if(dot==token.npos || token.find_first_of("/eE")!=token.npos)return 0.;
+    const auto digits=token.size()-dot-1;
+    if(digits==4)return .0001;
+    double error=.005;
+    for(std::size_t i=2;i<digits && i<10;++i)error*=.1;
+    return error;
+}
+}
+DivisionKind divisionKind(const TuningScale &scale,std::span<const double> positions) {
+    if(scale.keyboardMapping || !scale.periodic() || positions.size()<2)return DivisionKind::Unequal;
+    const auto n=positions.size()-1;
+    const bool native=scale.mode=="edo";
+    if(!native && scale.intervals.size()!=n)return DivisionKind::Unequal;
+    const double tritave=1200.*std::log2(3.);
+    const double period=positions.back();
+    // A stretched octave is a different period even when it is very close.
+    const bool octave=native?scale.equalPeriod.empty():std::abs(period-1200.)<1e-7;
+    const bool triple=std::abs(period-tritave)<=1e-9+(native?0.:roundingAllowance(scale.intervals.back()));
+    const double target=octave?1200.:triple?tritave:period;
+    if(!native)for(std::size_t i=1;i<n;++i) {
+        if(std::abs(positions[i]-target*i/n)>roundingAllowance(scale.intervals[i-1])+1e-9)
+            return DivisionKind::Unequal;
+    }
+    return octave?DivisionKind::Octave:triple?DivisionKind::Tritave:DivisionKind::Other;
+}
+static DivisionKind recognizedScalaDivision(const TuningScale &scale) {
+    const auto n=scale.intervals.size();
+    if(scale.mode!="scala" || scale.keyboardMapping || !scale.periodic() || n<5 || n>72)return DivisionKind::Unequal;
+    return divisionKind(scale,scaleCents(scale));
+}
+std::string tuningDisplayName(const TuningScale &scale,int edo) {
+    if(scale.mode=="edo")return equalDivisionName(scale,edo);
+    const auto n=scale.intervals.size();
+    switch(recognizedScalaDivision(scale)) {
+    case DivisionKind::Octave:return std::to_string(n)+" EDO";
+    case DivisionKind::Tritave:return std::to_string(n)+" EDT";
+    default:return scale.name;
+    }
+}
+PatternPitchGrid importedScaleGrid(TuningScale scale,int fallbackEdo) {
+    if(recognizedScalaDivision(scale)==DivisionKind::Octave)fallbackEdo=int(scale.intervals.size());
+    return {std::move(scale),fallbackEdo};
 }
 std::vector<double> scaleCents(const TuningScale &scale,int divisions) {
     if (scale.mode!="edo") return scaleCents(scale);

@@ -979,9 +979,17 @@ public:
             const auto i=(first+offset)%slots_.size();
             auto ready=Phase::Ready;
             if(slots_[i].phase.compare_exchange_strong(ready,Phase::Active,std::memory_order_acq_rel)){
+                const auto previous=current_.load(std::memory_order_acquire);
+                // Only an explicit rescan can change the published output
+                // layout. A refill can finish concurrently with this wrap.
+                // Claim it before looking at its immutable port identities.
+                if(!restartAtWrap && i!=preferred && descriptor_.kind=="vst3" &&
+                   !slots_[i].position->matchesVst3OutputLayout(*slots_[previous].position)){
+                    slots_[i].phase.store(Phase::Retired,std::memory_order_release);
+                    continue;
+                }
                 auto claimed=i;
                 loopRestartSlot_.compare_exchange_strong(claimed,SIZE_MAX,std::memory_order_acq_rel);
-                const auto previous=current_.load(std::memory_order_acquire);
                 if(restartAtWrap){
                     auto &incoming=*slots_[i].position;
                     const auto phase=restartCover_.phase.load(std::memory_order_acquire);
@@ -2545,13 +2553,33 @@ public:
             if(!handoffGate_.tryControlVisit())return;
             ControlVisit visit{handoffGate_};
             if(restart_.load(std::memory_order_acquire)!=Restart::AtLoop)return;
-            const auto index=loopRestartSlot_.load(std::memory_order_acquire);
+            auto index=loopRestartSlot_.load(std::memory_order_acquire);
             if(restartMayContinueOutgoing_ && !tickDeferredRestartOutgoing()){
                 if(index<slots_.size() && slots_[index].job)slots_[index].job->cancel();
                 restart_.store(Restart::Rebuild,std::memory_order_release);
                 return;
             }
             if(index>=slots_.size())return;
+            if(slots_[index].phase.load(std::memory_order_acquire)==Phase::Ready){
+                // Keep the old fallback until the preferred receiver can
+                // cover the first wrap. Now use the remaining pre-wrap time
+                // to prepare the *next* wrap with the same physical outputs.
+                // Never wait for this replay or change the preferred index.
+                if(descriptor_.kind!="vst3" || updating_)return;
+                const auto &layout=*slots_[index].position;
+                for(std::size_t i=0;i<slots_.size();++i){
+                    if(i==index)continue;
+                    auto &spare=slots_[i];
+                    auto phase=spare.phase.load(std::memory_order_acquire);
+                    if(phase==Phase::Ready){
+                        if(spare.position->matchesVst3OutputLayout(layout))return;
+                        if(!spare.phase.compare_exchange_strong(phase,Phase::Preparing,std::memory_order_acq_rel))return;
+                        spare.replaceCancelledRefill=false;
+                    }else if(phase!=Phase::Preparing)continue;
+                    index=i;
+                    break;
+                }
+            }
             auto &candidate=slots_[index];
             if(candidate.phase.load(std::memory_order_acquire)!=Phase::Preparing)return;
             // Only the control owner can access this candidate until Ready
@@ -2926,20 +2954,26 @@ public:
             // Audio can keep using this newly published spare during that load.
             if(loopReplayPreparing())return;
             if(loopEnabled() && descriptor_.kind=="vst3"){
+                // A delayed priority replay can complete after a warm spare
+                // covered the first wrap. Preserve that incoming layout even
+                // while the old one is still audible.
+                const auto preferred=loopRestartSlot_.load(std::memory_order_acquire);
                 const auto active=current_.load(std::memory_order_acquire);
-                const auto &layout=*slots_[active].position;
-                const auto matchesActive=[&](const Slot &slot){
+                const bool preferredReady=preferred<slots_.size() &&
+                    slots_[preferred].phase.load(std::memory_order_acquire)==Phase::Ready;
+                const auto &layout=*slots_[preferredReady?preferred:active].position;
+                const auto matchesLayout=[&](const Slot &slot){
                     return slot.position->matchesVst3OutputLayout(layout);
                 };
                 const bool replacementReady=std::any_of(slots_.begin(),slots_.end(),[&](const Slot &slot){
-                    return slot.phase.load(std::memory_order_acquire)==Phase::Ready && matchesActive(slot);
+                    return slot.phase.load(std::memory_order_acquire)==Phase::Ready && matchesLayout(slot);
                 });
                 if(replacementReady && current_.load(std::memory_order_acquire)==active){
                     // A rescan can leave a spare from the old bus layout in
                     // front of a matching spare. Refill it before the next wrap.
                     for(auto &slot:slots_){
                         auto ready=Phase::Ready;
-                        if(slot.phase.load(std::memory_order_acquire)==ready && !matchesActive(slot) &&
+                        if(slot.phase.load(std::memory_order_acquire)==ready && !matchesLayout(slot) &&
                            slot.phase.compare_exchange_strong(ready,Phase::Retired,std::memory_order_acq_rel)){
                             auto retired=std::size_t(&slot-slots_.data());
                             loopRestartSlot_.compare_exchange_strong(retired,SIZE_MAX,std::memory_order_acq_rel);
@@ -4130,13 +4164,14 @@ bool EngineProgramSources::tryAdoptLoopUpdate(EngineProgramLoopUpdate &update,bo
 }
 EngineProgramSources::EngineProgramSources(const Document &d,const RenderPlan &plan,std::span<const std::unique_ptr<IInstrument>> origins,
         const std::filesystem::path &asset,double rate,bool offline,std::atomic<std::uint64_t> &loopMode,
-        const std::filesystem::path &worker,std::uint32_t bridge,std::uint32_t directVst3Protection):impl_(std::make_unique<Impl>()){
+        const std::filesystem::path &worker,std::uint32_t bridge,std::uint32_t directVst3Protection,
+        std::uint32_t deferredMirrors):impl_(std::make_unique<Impl>()){
     impl_->loopMode=&loopMode;
     const auto replay=compileProgramClipReplayPlan(d,plan,rate);auto owned=replay.plan;const bool file=!std::filesystem::is_directory(asset);
     impl_->root=file?std::filesystem::absolute(asset).parent_path():std::filesystem::absolute(asset);if(file){impl_->overrideFile=std::filesystem::absolute(asset);impl_->overrideKind=d.channels[0].kind;impl_->overrideAsset=d.channels[0].asset;}
     impl_->rate=rate;impl_->offline=offline;impl_->worker=worker;impl_->bridge=bridge;
     if(!offline && worker.empty())impl_->directVst3Protection=directVst3Protection;
-    refreshManualMirrors(d.channels,origins);
+    refreshManualMirrors(d.channels,origins,deferredMirrors);
     std::uint32_t mask=0;for(const auto &r:plan.pluginProgramReceivers)mask|=std::uint32_t(1)<<r.channel;
     std::uint32_t existingBudget=0;
     if(!offline)for(const auto &origin:origins)existingBudget=std::max(existingBudget,origin->latencyFrames());
@@ -4256,11 +4291,13 @@ bool EngineProgramSources::setAutomationRead(std::size_t i,std::uint32_t id,bool
     if(loopUpdateBlocksReads(i))return false;
     finishNoteUpdate();auto *s=static_cast<TimelineSource *>(source(i));return s && s->setAutomationRead(id,enabled);
 }
-void EngineProgramSources::refreshManualMirrors(std::span<const Channel> channels,std::span<const std::unique_ptr<IInstrument>> origins){
+void EngineProgramSources::refreshManualMirrors(std::span<const Channel> channels,
+        std::span<const std::unique_ptr<IInstrument>> origins,std::uint32_t deferredMirrors){
     // Stopped device/control owner only. Build first, then publish atomically.
     std::array<std::shared_ptr<PreparedProgramPosition>,32> next;
     for(std::size_t i=0;i<std::min<std::size_t>({32,channels.size(),origins.size()});++i)
-        if(isPluginKind(channels[i].kind))next[i]=PreparedProgramPosition::manualMirror(i,*origins[i],impl_->rate);
+        if(!(deferredMirrors&(1u<<i)) && isPluginKind(channels[i].kind))
+            next[i]=PreparedProgramPosition::manualMirror(i,*origins[i],impl_->rate);
     for(std::size_t i=0;i<32;++i)swapManualMirror(i,next[i]);
 }
 void EngineProgramSources::swapManualMirror(std::size_t channel,std::shared_ptr<PreparedProgramPosition> &next)noexcept{

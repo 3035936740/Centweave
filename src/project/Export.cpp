@@ -6,6 +6,7 @@
 #include "core/MidiSysExProject.h"
 #include "core/ClipSourceWindow.h"
 #include "project/MidiWireExport.h"
+#include "project/MidiTuningPlan.h"
 #include "project/MidiClipWriter.h"
 #include "core/MidiTuning.h"
 #include "project/MidiExportProgram.h"
@@ -81,7 +82,6 @@ static void commitMidiFile(const Bytes &timing,const std::vector<Bytes> &tracks,
     cancelled();
     if(std::filesystem::exists(path))throw std::runtime_error("Output exists; choose a new filename");
     std::filesystem::rename(temp,path);
-    advanceMidiExport(progress,1.f);
 }
 // Retain the legacy merge when capture provenance is incomplete, and splice the
 // engine's prepared-plugin subsequences into their existing same-frame positions.
@@ -154,7 +154,7 @@ static std::vector<RenderPlan::PluginDispatch> midiExportDispatch(const RenderPl
 }
 static void exportMidiOnce(const Document &original,const std::filesystem::path &path,MidiExportReport *report,
     const std::atomic<bool> *cancel,std::atomic<float> *progress,MidiBendRange bendRange,
-    std::set<std::string> *requiredPreRoll=nullptr){
+    std::set<std::string> *requiredPreRoll=nullptr,MidiTuningPlan *tunings=nullptr){
     if(report)*report={};
     advanceMidiExport(progress,.04f);
     auto cancelled=[&]{if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");};
@@ -165,7 +165,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     if(std::any_of(d.patterns.begin(),d.patterns.end(),[](const auto &p){return !p.pluginInputStates.empty();})){
         bool originsOmitted=false;
         const auto projected=projectInitialHistoryToMidi(d,&originsOmitted);
-        exportMidiOnce(projected,path,report,cancel,progress,bendRange,requiredPreRoll);
+        exportMidiOnce(projected,path,report,cancel,progress,bendRange,requiredPreRoll,tunings);
         if(report)report->nativePresetsOmitted|=originsOmitted;
         return;
     }
@@ -273,7 +273,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     advanceMidiExport(progress,.36f);
     if(sourceWire){
         MidiExportReport result;std::vector<Bytes> tracks;
-        try{tracks=compileMidiWireTracks(d,plan,result,cancel,requiredPreRoll,progress,bendRange);}
+        try{tracks=compileMidiWireTracks(d,plan,result,cancel,requiredPreRoll,progress,bendRange,tunings);}
         catch(...){if(report)report->preRoll=std::move(result.preRoll);throw;}
         if(requiredPreRoll && !requiredPreRoll->empty()){
             if(report)report->preRoll=std::move(result.preRoll);
@@ -290,7 +290,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     auto audible=[&](std::size_t channel){const auto &c=d.channels.at(channel);return !channelMutedByMix(c.muted, c.solo, channelSolo);};
     // Look ahead over each runtime note's complete rendered pitch trajectory.
     // A fixed base key/range avoids retuning another voice or changing range mid-note.
-    struct Profile {double low=0,high=0,attack=0;int key=0,range=2;};
+    struct Profile {double low=0,high=0,attack=0;int key=0,range=2;double base=0;};
     std::unordered_map<std::uint64_t,Profile> profiles;
     auto midiPitch=[](double hz){if(!std::isfinite(hz) || hz<=0)throw std::runtime_error("Invalid MIDI export frequency");return 69+12*std::log2(hz/440);};
     for(const auto &e:plan.events)if(audible(e.channel) && e.on && !e.pitch && !e.expression && e.velocity>0){
@@ -298,7 +298,10 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     }
     for(const auto &e:plan.events)if(e.pitch){auto found=profiles.find(e.id);if(found==profiles.end())continue;auto &profile=found->second;const auto value=midiPitch(e.hz);profile.low=std::min(profile.low,value);profile.high=std::max(profile.high,value);}
     for(auto &[id,p]:profiles){
-        (void)id;cancelled();p.key=int(std::lround(std::clamp((p.low+p.high)*.5,0.,127.)));
+        cancelled();
+        const auto key=MidiTuningPlan::resolve(tunings,id,p.low,p.high);
+        p.key=key.number;
+        p.base=key.base;
         if(clip || tuningTable){
             if(!(p.low>=0 && p.high<128))
                 throw std::runtime_error("Absolute MIDI pitch must be in the range [0, 128).");
@@ -311,7 +314,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
                 if(span>127)throw std::runtime_error("MIDI 2.0 per-note bend exceeds 127 semitones.");
                 p.range=std::max(2,int(std::ceil(span)));
             }
-        }else p.range=bendRange.forTrajectory(p.key,p.low,p.high);
+        }else p.range=bendRange.forTrajectory(p.base,p.low,p.high);
     }
     // A (port, channel) owns its rack track for the entire file. Sharing a
     // port between tracks is safe because bank, bend and CC state never cross tracks.
@@ -324,7 +327,7 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
     std::size_t freshLane=0;
     using Address=std::tuple<std::size_t,std::uint64_t,unsigned>;
     auto address=[](std::size_t channel,MidiControlAddress source){return Address{channel,source.context,source.channel};};
-    struct Voice {std::size_t port;int channel,key,range;Address source{};bool down=true,sostenuto=false;double hz=440,pressure=-1,brightness=-1;int lastWheel=-1;std::uint16_t attack79=0;};
+    struct Voice {std::size_t port;int channel,key,range;Address source{};bool down=true,sostenuto=false;double hz=440,pressure=-1,brightness=-1;int lastWheel=-1;std::uint16_t attack79=0;double base=0;};
     struct Controllers {std::size_t port;int channel;std::vector<MidiControlCommand> history;unsigned sustain=0,sostenuto=0,rpnMsb=127,rpnLsb=127,nrpnMsb=127,nrpnLsb=127,dataMsb=0,dataLsb=0;bool nrpn=false;int masterPressure=-1,masterBrightness=-1;};
     // Ordered maps make controller fan-out deterministic across builds and exports.
     std::map<std::uint64_t,Voice> voices;
@@ -439,8 +442,8 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
             clipWriter.send(time,voice.port,*event);
             return;
         }
-        const auto value=MidiBendRange::wheel(target-voice.key,voice.range);
-        result.maximumPitchErrorCents=std::max(result.maximumPitchErrorCents,std::abs((voice.key+(double(value)-8192)*voice.range/8192-target)*100));
+        const auto value=MidiBendRange::wheel(target-voice.base,voice.range);
+        result.maximumPitchErrorCents=std::max(result.maximumPitchErrorCents,std::abs((voice.base+(double(value)-8192)*voice.range/8192-target)*100));
         // Continuous curves are sampled every audio block. On a held MIDI
         // lane only the changes in the 14-bit value need to go on the wire.
         if(!force && voice.lastWheel==value)return;
@@ -563,6 +566,8 @@ static void exportMidiOnce(const Document &original,const std::filesystem::path 
             if(e.velocity<=0)continue;
             const auto [port,channel]=allocate(e.channel);const auto &profile=profiles.at(e.id);
             Voice voice{port,channel,profile.key,profile.range,address(e.channel,e.midi),true,false,e.hz,e.pressure,e.brightness};
+            voice.base=profile.base;
+            if(tunings)tunings->record(e.id,time,port,channel);
             if(bulk){
                 voice.key=tables[port].assign(profile.key,*mts::pitchValue(profile.attack));
                 if(voice.key<0)throw std::runtime_error("More than 128 pitches on one MTS port. Choose real-time MTS instead.");
@@ -706,21 +711,61 @@ void exportMidi(const Document &original,const std::filesystem::path &path,MidiE
                 const std::atomic<bool> *cancel,bool audiblePreRoll,std::atomic<float> *progress){
     exportMidiForReceiver(original,path,{},report,cancel,audiblePreRoll,progress);
 }
-void exportMidiForReceiver(const Document &original,const std::filesystem::path &path,MidiBendRange bendRange,
-                           MidiExportReport *report,const std::atomic<bool> *cancel,bool audiblePreRoll,std::atomic<float> *progress){
+static void renderMidi(const Document &original,const std::filesystem::path &path,MidiBendRange bendRange,
+                       MidiExportReport *report,const std::atomic<bool> *cancel,bool audiblePreRoll,std::atomic<float> *progress,
+                       const std::filesystem::path &archive={},MidiTuningBundle bundle={}){
     if(report)*report={};
     bendRange.validate();
     if(cancel && cancel->load(std::memory_order_relaxed))throw std::runtime_error("MIDI export cancelled");
     advanceMidiExport(progress,.02f);
-    if(auto projected=projectClipPlayback(original)){exportMidiForReceiver(*projected,path,bendRange,report,cancel,audiblePreRoll,progress);return;}
-    if(!audiblePreRoll){exportMidiOnce(original,path,report,cancel,progress,bendRange);return;}
+    const auto projected=projectClipPlayback(original);
+    const auto &source=projected?*projected:original;
     std::set<std::string> expanded;
-    exportMidiOnce(original,path,report,cancel,progress,bendRange,&expanded);
-    if(expanded.empty())return;
+    std::optional<MidiTuningPlan> tunings;
+    const auto run=[&](const Document &score,std::set<std::string> *preRoll){
+        if(!archive.empty()){
+            validate(score);
+            try{tunings=planMidiTunings(score,cancel);}
+            catch(const PlaybackCompileCancelled &){throw std::runtime_error("MIDI export cancelled");}
+        }
+        exportMidiOnce(score,path,report,cancel,progress,bendRange,preRoll,tunings?&*tunings:nullptr);
+    };
+    run(source,audiblePreRoll?&expanded:nullptr);
     double lead=0;
-    const auto projected=projectMidiPreRoll(original,expanded,lead,cancel);
-    exportMidiOnce(projected,path,report,cancel,progress,bendRange);
-    if(report){report->expandedPreRollClips=expanded.size();report->preRollLeadBeats=lead;}
+    std::optional<Document> withLead;
+    if(!expanded.empty()){
+        withLead=projectMidiPreRoll(source,expanded,lead,cancel);
+        run(*withLead,nullptr);
+        if(report){report->expandedPreRollClips=expanded.size();report->preRollLeadBeats=lead;}
+    }
+    if(tunings)writeMidiTuningZip(withLead?*withLead:source,path,archive,*tunings,bundle,lead,cancel);
+    advanceMidiExport(progress,1.f);
+}
+void exportMidiForReceiver(const Document &original,const std::filesystem::path &path,MidiBendRange bendRange,
+                           MidiExportReport *report,const std::atomic<bool> *cancel,bool audiblePreRoll,std::atomic<float> *progress){
+    renderMidi(original,path,bendRange,report,cancel,audiblePreRoll,progress);
+}
+void exportMidiBundle(const Document &document,const std::filesystem::path &archive,MidiBendRange mode,
+                      MidiTuningBundle bundle,MidiExportReport *report,const std::atomic<bool> *cancel,
+                      bool audiblePreRoll,std::atomic<float> *progress){
+    if(report)*report={};
+    if(mode.format==MidiFileFormat::Pitch79)throw std::invalid_argument("Tuning packages require MIDI 1.0.");
+    // MTS would replace the receiver's external scale. All packages use
+    // mapped note numbers and residual wheels, including static MTS requests.
+    mode.validate();
+    mode.format=MidiFileFormat::Compatible;
+    if(std::filesystem::exists(archive))throw std::runtime_error("Output exists; choose a new filename");
+    const auto midi=archive.parent_path()/(newId()+".mid");
+    struct Cleanup {
+        std::filesystem::path file;
+        ~Cleanup(){std::error_code ec;std::filesystem::remove(file,ec);}
+    } cleanup{midi};
+    try {
+        renderMidi(document,midi,mode,report,cancel,audiblePreRoll,progress,archive,bundle);
+    } catch(...) {
+        if(report)report->completed=false;
+        throw;
+    }
 }
 bool exportProject(const Document &d, const std::filesystem::path &root,
                    const std::filesystem::path &out, const std::atomic<bool> *cancel,

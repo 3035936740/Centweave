@@ -28,6 +28,12 @@
 namespace cw {
 double automationShapeFraction(AutomationShape shape, double t) noexcept {
     t = std::clamp(t, 0., 1.);
+    // The same quarter boundary can round down after a punch or a change
+    // of time base. Use the same convention for guards and playback.
+    if(shape==AutomationShape::Stairs || shape==AutomationShape::Pulse){
+        const double boundary=std::round(t*4)*.25;
+        if(std::abs(t-boundary)<1e-14)t=boundary;
+    }
     switch (shape) {
     case AutomationShape::Hold: return 0;
     case AutomationShape::Smooth: return t * t * (3 - 2 * t);
@@ -53,6 +59,19 @@ double automationShapeFraction(AutomationShape shape, double t) noexcept {
 bool continuousAutomationShape(AutomationShape shape) noexcept {
     return shape != AutomationShape::Hold && shape != AutomationShape::Stairs && shape != AutomationShape::Pulse;
 }
+double AutomationSection::valueAt(AutomationShape shape,double fraction) const noexcept {
+    // Pulse returns to its low value before the following explicit knot.
+    if(fraction>=1 && end==1)return to;
+    const double t=std::lerp(begin,end,fraction);
+    return std::lerp(from,to,automationShapeFraction(shape,t));
+}
+const AutomationSection *AutomationPoint::sectionTo(const AutomationPoint &next) const noexcept {
+    // Ordinary endpoint edits take precedence over a previous recording.
+    if(!section || shape<AutomationShape::Smooth ||
+       std::abs(section->valueAt(shape,0)-value)>1e-10 ||
+       std::abs(section->valueAt(shape,1)-next.value)>1e-10)return nullptr;
+    return section.get();
+}
 double automationValueAtBeat(const AutomationLane &lane, double beat, double fallback) noexcept {
     if (!lane.enabled || lane.outsideArrangement || lane.points.empty() || !std::isfinite(beat)) return fallback;
     if (beat <= lane.points.front().at.value()) return lane.points.front().value;
@@ -62,7 +81,9 @@ double automationValueAtBeat(const AutomationLane &lane, double beat, double fal
     const auto &previous=*(next-1);
     const auto shape = previous.shape == AutomationShape::Inherit
         ? (lane.step ? AutomationShape::Hold : AutomationShape::Linear) : previous.shape;
-    const double fraction = (beat - previous.at.value()) / (next->at.value() - previous.at.value());
+    const auto *section=previous.sectionTo(*next);
+    const double fraction=automationBeatFraction(shape,beat,previous.at.value(),next->at.value(),section);
+    if(section)return section->valueAt(shape,fraction);
     return std::lerp(previous.value, next->value, automationShapeFraction(shape, fraction));
 }
 
@@ -627,6 +648,15 @@ void validate(const Document &d) {
         double previous = -1;
         for (auto &point : lane.points) {
             id(point.id);
+            if(point.section){
+                const auto &s=*point.section;
+                const auto validLevel=[&](double value){
+                    return std::isfinite(value) && (plugin ? value>=0 && value<=1 :
+                        eq && validEqAutomationValue(eq->parameter,value));
+                };
+                if(!(s.begin>=0 && s.begin<s.end && s.end<=1) || !validLevel(s.from) || !validLevel(s.to))
+                    throw std::invalid_argument("Invalid automation section");
+            }
             double at = point.at.value();
             if (!std::isfinite(at) || at < 0 || at > 1000000 || at <= previous ||
                 !std::isfinite(point.value) || point.shape > AutomationShape::Wave ||
@@ -645,6 +675,8 @@ void validate(const Document &d) {
             (!m.channelId.empty() && !channels.contains(m.channelId)) ||
             (!m.patternId.empty() && (m.channelId.empty() || !patterns.contains(m.patternId))))
             throw std::invalid_argument("Invalid marker");
+        if(m.midiUnisonKey && (m.type!="scale" || std::abs(std::int64_t(*m.midiUnisonKey))>1000000))
+            throw std::invalid_argument("Invalid scale MIDI anchor");
         if (m.type == "scale") {
             if (m.scaleId.empty() || m.scaleId.size() > 256 || !m.scaleGrid ||
                 m.scaleRoot < 0 || m.scaleRoot > 11 || m.scaleRootOctave < -96 || m.scaleRootOctave > 104 ||
@@ -1209,7 +1241,7 @@ HistoryAction describeEdit(const Document &before, const Document &after) {
 
 void History::reset(std::shared_ptr<const Document> opened) {
     undo_.clear();redo_.clear();actions_.clear();
-    firstAction_=position_=firstRedoAfterReset_=0;
+    firstAction_=position_=firstRedoAfterGap_=0;
     lastUndo_=false;
     resetDocument_=std::move(opened);
 }
@@ -1219,6 +1251,22 @@ void History::setActionLimit(std::size_t limit) {
         const auto excess=actions_.size()-limit;
         actions_.erase(actions_.begin(),actions_.begin()+excess);
         firstAction_+=excess;
+    }
+    trimSnapshots();
+}
+void History::trimSnapshots() {
+    const auto depth=actionLimit_?actionLimit_:hiddenUndoDepth_;
+    if(undo_.size()+redo_.size()<=depth)return;
+    // Evict the oldest edits first, preserving the opening state for Last reset.
+    if(!undo_.empty() && !resetDocument_)
+        resetDocument_=std::make_shared<Document>(std::move(undo_.front()));
+    while(!undo_.empty() && undo_.size()+redo_.size()>depth)undo_.pop_front();
+    if(redo_.size()>depth){
+        // The limit shrank while the cursor was before the retained edits.
+        // Keep their common baseline so the oldest edit can still be undone.
+        const auto end=(firstRedoAfterGap_?firstRedoAfterGap_-1:position_)+redo_.size();
+        firstRedoAfterGap_=end-depth;
+        redo_.resize(depth+1);
     }
 }
 void History::commit(const Document &before, const Document &after) {
@@ -1233,14 +1281,9 @@ void History::commitEntry(Document &&before,const Document &after){
     if(keep==actions_.capacity() && keep<actionLimit_)
         actions_.reserve(std::min(actionLimit_,std::max(std::size_t(8),keep*2)));
     undo_.push_back(std::move(before));
-    if(undo_.size()>128){
-        // Untitled projects have no saved snapshot. Pin their initial state
-        // only when the oldest normal undo entry would otherwise expire.
-        if(!resetDocument_)resetDocument_=std::make_shared<Document>(std::move(undo_.front()));
-        undo_.erase(undo_.begin());
-    }
-    firstRedoAfterReset_=0;
+    firstRedoAfterGap_=0;
     redo_.clear();lastUndo_=false;
+    trimSnapshots();
     if(actionLimit_){
         if(position_<firstAction_)firstAction_=position_;
         actions_.resize(keep);
@@ -1257,9 +1300,9 @@ void History::commitEntry(Document &&before,const Document &after){
 std::optional<std::ptrdiff_t> History::stepsToAction(std::size_t index) const noexcept {
     if(index>=actions_.size())return {};
     const auto target=firstAction_+index+1;
-    if(firstRedoAfterReset_){
-        if(target<firstRedoAfterReset_)return {};
-        const auto steps=target-firstRedoAfterReset_+1;
+    if(firstRedoAfterGap_){
+        if(target<firstRedoAfterGap_)return {};
+        const auto steps=target-firstRedoAfterGap_+1;
         if(steps<=redo_.size())return std::ptrdiff_t(steps);
         return {};
     }
@@ -1276,15 +1319,15 @@ bool History::returnToReset(Document &d) {
     if(atReset())return false;
     const auto oldest=position_-undo_.size();
     if(oldest && !resetDocument_)return false;
-    // Keep all available redo steps. A gap in expired history is crossed
-    // only by this explicit action, never by an ordinary Ctrl+Z.
+    // Keep the available redo chain. Don't reinsert an already expired
+    // cursor when a smaller limit has moved the window past it.
     redo_.reserve(redo_.size()+undo_.size()+bool(oldest));
     if(!undo_.empty())undo(d,undo_.size());
-    if(oldest){
+    if(oldest && !firstRedoAfterGap_){
         redo_.push_back(std::move(d));
-        firstRedoAfterReset_=oldest;
-        position_=0;
+        firstRedoAfterGap_=oldest;
     }
+    position_=0;
     if(resetDocument_ && (oldest || d!=*resetDocument_))d=*resetDocument_;
     lastUndo_=true;
     return true;
@@ -1303,13 +1346,14 @@ bool History::undo(Document &d, std::size_t steps) {
 }
 bool History::redo(Document &d, std::size_t steps) {
     if(!steps || steps>redo_.size())return false;
-    if(firstRedoAfterReset_){
+    if(firstRedoAfterGap_){
+        // The limit may have changed with the untitled project fully undone.
+        if(!resetDocument_)resetDocument_=std::make_shared<Document>(std::move(d));
         d=std::move(redo_.back());redo_.pop_back();
-        position_=firstRedoAfterReset_;
-        firstRedoAfterReset_=0;
+        position_=firstRedoAfterGap_;
+        firstRedoAfterGap_=0;
         --steps;
     }
-    if(steps>1)undo_.reserve(undo_.size()+steps);
     for(std::size_t i=0;i<steps;++i){
         undo_.push_back(std::move(d));
         d=std::move(redo_.back());
@@ -1324,7 +1368,7 @@ bool History::preserveSourceBoundary(const Document &current,const Channel &befo
         for(const auto &v:d.channels)if(v.id==c.id && v.kind==c.kind && v.asset==c.asset && v.preset==c.preset && v.bank==c.bank && v.pluginState==c.pluginState && v.sampler==c.sampler)return &v;
         return nullptr;
     };
-    auto patch=[&](std::vector<Document> &stack){
+    auto patch=[&](auto &stack){
         for(std::size_t i=stack.size();i-->0;){
             const auto &adjacent=i+1<stack.size()?stack[i+1]:current;
             if(matches(stack[i],before) && matches(adjacent,after)){
