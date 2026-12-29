@@ -776,7 +776,7 @@ void AppShell::channelRack() {
     const auto &runningScore=renderedTimeline();
     std::optional<double> patternPosition;
     if(playing_){
-        const double beat=playbackBeat();
+        const double beat=playheadBeat();
         const Clip *occurrence=nullptr;
         for(const auto &clip:runningScore.clips){
             if(clip.patternId!=pattern.id || clip.muted || !arrangementRowAudible(runningScore,clip.row))continue;
@@ -789,7 +789,7 @@ void AppShell::channelRack() {
             patternPosition=window.local+beat-window.origin;
         }
     }else if(auditioning_ && rollPreview_ && rollPreview_->patternId==pattern.id && auditionGraph_){
-        patternPosition=TempoMap(*auditionGraph_->score).beatAt(double(auditionEngine_.position())/
+        patternPosition=previewPlayhead_ ? *previewPlayhead_ : TempoMap(*auditionGraph_->score).beatAt(double(auditionEngine_.position())/
             (auditionDevice_?auditionDevice_->sampleRate():48000));
     }
     std::optional<std::size_t> deleteTrack, openRoll;
@@ -1576,9 +1576,19 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
                 auto &value=channel.sf2Tone.values[i];
                 g().knob("tone-knob",cell.takeTop(38).centered(34,34),value,control.min,control.max,0,
                     L(control.label),control.min<0?gui::KnobStyle::Bipolar:gui::KnobStyle::Unipolar,"%.2f",f.enabled());
-                g().label(cell.cutTop(38).takeTop(17),L(shortLabels[i]),t.text,t.smallFont,gui::Align::Center);
-                g().number("tone-value",cell.cutTop(56).takeTop(20).centered(std::min(80.f,width-4),19),
-                    value,control.min,control.max,control.step,control.step<1?"%.1f":"%.0f",f.enabled(),units[i],{0});
+                const auto toneLabel=cell.cutTop(38).takeTop(17);
+                // Reserve room for the full pitch unit and chevron on narrow knobs.
+                const auto field=cell.cutTop(56).takeTop(20).centered(std::min(112.f,width-8),19);
+                const auto caption=L(shortLabels[i]);
+                if(std::string_view(units[i])=="¢"){
+                    gui::Gui::Scope channelScope(g(),channel.id);
+                    pitchOffsetBox(offsetWidget("sf2"),caption,field,toneLabel.centered(field.w,17),value,
+                                   control.min,control.max,control.step,"%.2f",f.enabled(),units[i],0.,caption);
+                }else{
+                    g().label(toneLabel,caption,t.text,t.smallFont,gui::Align::Center);
+                    g().number("tone-value",field,value,control.min,control.max,control.step,
+                               control.step<1?"%.1f":"%.0f",f.enabled(),units[i],{0});
+                }
             }
         };
         card(f.row(108),"Envelope",0,4);
@@ -1827,7 +1837,8 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
             const Rect cell{parent.x+4+n*cellWidth,parent.y+117,cellWidth,80};
             int labelSize=t.smallFont;
             while(labelSize>9 && ui.font().measure(L(name),labelSize)>cell.w-3)--labelSize;
-            ui.label(cell.takeTop(16),L(name),t.text,labelSize,gui::Align::Center);
+            const bool isCents=std::string_view(name)=="Partial cents";
+            if(!isCents)ui.label(cell.takeTop(16),L(name),t.text,labelSize,gui::Align::Center);
             // Keep short attack times and near-unison ratios easy to dial.
             double position=std::asinh(v/scale);
             if(ui.knob("dial",cell.cutTop(17).takeTop(34).centered(34,34),position,
@@ -1836,7 +1847,12 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
                 v=position==std::asinh(reset/scale)?reset:std::clamp(scale*std::sinh(position),min,max);
                 edited=true;
             }
-            edited|=ui.number("value",cell.cutTop(53).takeTop(20).shrink(2,0),v,min,max,step,format,!busy,{},{reset});
+            const auto field=cell.cutTop(53).takeTop(20).shrink(2,0);
+            if(isCents){
+                gui::Gui::Scope index(ui,std::uint64_t(window.additivePartial));
+                edited|=pitchOffsetBox(offsetWidget("partial"),L(name),field,cell.takeTop(17).shrink(2,0),
+                                       v,min,max,step,format,!busy,{},reset,L("Partial"));
+            }else edited|=ui.number("value",field,v,min,max,step,format,!busy,{},{reset});
         };
         const AdditivePartial def;
         parameter(left,0,"Frequency ratio",p.ratio,.001,1024,.01,def.ratio,"%.6f",2);
@@ -2018,7 +2034,7 @@ void AppShell::channelSettings(Form &f, bool busy, std::size_t index, ChannelSet
                 if(settings.resamplingQuality)f.dim(L("Sinc: source step 1/256 to 256. Higher CPU and memory use."));
             }
             f.number(L("Root Hz"), settings.rootHz, .001, 192000, 1, "%.3f", "Hz", SamplerSettings{}.rootHz);
-            f.number(L("Fine cents"), settings.fineCents, -9600, 9600, 1, "%.2f", {}, SamplerSettings{}.fineCents);
+            pitchOffsetField(f,"Fine offset",settings.fineCents,-9600,9600,1,"%.2f","¢",SamplerSettings{}.fineCents);
             return;
         } else {
             f.heading(L("Sample processing"));

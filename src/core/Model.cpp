@@ -6,6 +6,8 @@
 #include "core/PedalAutomation.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
+#include "core/PitchLinkSnap.h"
+#include "core/RankScale.h"
 #include "core/ScaleAppearance.h"
 #include "core/MarkerScales.h"
 #include "core/NoteSlides.h"
@@ -257,7 +259,8 @@ void copyBuiltinEffects(const MixerStrip &source,MixerStrip &destination){
 }
 static void validateBuildSource(const std::optional<ScaleBuildSource> &source) {
     if (source && (source->method.empty()==source->preset.empty() ||
-        source->method.size()>128 || source->preset.size()>256 || source->inputs.size()>32 ||
+        source->method.size()>128 || source->preset.size()>256 ||
+        (source->inputs.size()>32 && !(source->method==rankScale::name && rankScale::validSize(source->inputs.size()))) ||
         (!source->preset.empty() && !source->inputs.empty()) ||
         std::ranges::any_of(source->inputs,[](const auto &text){return text.size()>1024*1024;})))
         throw std::invalid_argument("Invalid scale builder source");
@@ -280,7 +283,27 @@ static void validateTuningScale(const TuningScale &scale,double referenceHz) {
             throw std::runtime_error("Keyboard mapping has no playable keys");
     }
 }
+std::optional<double> TonnetzView::originCents() const {
+    if(note<0 || note>=12 || octave<0 || octave>10 || notation<0 || notation>2 ||
+       offset.empty() || offset.size()>512)return {};
+    const double base=(octave*12+note-57)*100.;
+    if(!notation) {
+        const auto interval=parseLinkInput(offset);
+        if(!interval || !interval->factors.empty())return {};
+        return base+interval->cents;
+    }
+    const auto ratio=notation==1?parsePitchLinkRatio(offset,false):parseMonzoRatio(offset);
+    if(!ratio)return {};
+    return base+pitchLinkCents({{*ratio}});
+}
 void validate(const Document &d) {
+    if(d.tonnetz!=TonnetzView{}) {
+        const auto &v=d.tonnetz;
+        const auto origin=v.originCents();
+        const double hz=origin?d.referenceHz*std::exp2(*origin/1200.):0.;
+        if(v.edo < -1 || v.edo>maxTuningDegrees || !(hz>=1e-6 && hz<=1e9) ||
+           !(v.tolerance>=0 && v.tolerance<=100))throw std::invalid_argument("Invalid Tonnetz settings");
+    }
     if (d.loopStart.value() < 0 || d.loopEnd.value() <= d.loopStart.value() ||
         d.loopEnd.value() > 1000000)
         throw std::invalid_argument("Invalid loop range");

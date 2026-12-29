@@ -5,6 +5,7 @@
 // playback-editing-device case runs only on a real playback endpoint.
 #include "ui/AppShell.h"
 #include "ui/ExampleProjects.h"
+#include "ui/PlayheadClock.h"
 #include "core/Paths.h"
 #include "core/RasterSettings.h"
 #include "project/Export.h"
@@ -1065,7 +1066,26 @@ struct GuideWalkthrough {
             app.beginMidiImport(path,std::nullopt);
             app.setMidiImportTuning(scaleFile);
             idle(3);picture("midi-tuning-song");
-            key(Key::Escape);
+            const auto offset=label("Offset"),unit=label("Cents"),anchor=label("Anchor key"),shortcut=label("Use first note");
+            check(!offset.empty() && !unit.empty() && !anchor.empty() && !shortcut.empty() &&
+                  std::abs(offset.cy()-unit.cy())<2 && std::abs(offset.cy()-anchor.cy())<2 &&
+                  std::abs(offset.cy()-shortcut.cy())<2,"misaligned MIDI offset or anchor controls");
+            if(std::ranges::find(app.themePacks_,"skeuomorphism",&ThemePack::id)!=app.themePacks_.end()){
+                const auto saved=app.uiThemeChoice_;
+                app.setUiTheme("skeuomorphism",false);
+                idle(3);picture("midi-tuning-wood");
+                app.setUiTheme(saved,false);
+                idle(3);
+            }
+            if(!fixture.empty()){
+                key(Key::Enter);
+                check(!app.midiImportDraft_ && doc.patterns.size()==original.patterns.size()+1,
+                      "paired arrangement import failed");
+                saveProject(doc,session/"tuned-song.cwv",base);
+                log<<id<<"\tarrangement tempo\t"<<doc.bpm<<std::endl;
+                key(Key::Z,gui::ModCtrl);
+                check(doc==original,"arrangement import undo failed");
+            }else key(Key::Escape);
             // A small logical viewport can occur on high-DPI screens. The
             // confirmation buttons must stay accessible while the form scrolls.
             resizeView(800,420);
@@ -1180,6 +1200,49 @@ struct GuideWalkthrough {
                   "D3 starting note did not update the marker");
             key(Key::Z,gui::ModCtrl);
             check(doc==original,"combined destination undo failed");
+            // A large root interval changes frequency, never the anchor key.
+            drop(path,center(app.rollGridRect_),false,scaleFile);
+            named("Cents");
+            picture("midi-unit-menu");
+            named("Frequency ratio");
+            const auto setRoot=[&](std::string token){
+                const auto field=label("Offset");
+                check(!field.empty(),"missing tuning offset editor");
+                click({field.x+112,field.cy()});
+                text(std::move(token));
+                check(app.midiImportDraft_.has_value(),"editing an offset submitted the import");
+            };
+            setRoot("3/0");
+            named("Import MIDI");
+            check(app.midiImportDraft_ && app.midiImportDraft_->offsetInput.invalid && doc==original,
+                  "invalid ratio imported an old offset");
+            setRoot("3/2");
+            named("Frequency ratio");
+            named("Monzo");
+            const double fifth=1200.*std::log2(1.5);
+            check(app.midiImportDraft_->offsetInput.text=="-1, 1, 0" &&
+                  std::abs(app.midiImportDraft_->rootOffset-fifth)<1e-8,"ratio to Monzo lost the fifth");
+            picture("midi-tuning-monzo");
+            setRoot("0, 1, 0");
+            named("Monzo");
+            named("Frequency ratio");
+            check(app.midiImportDraft_->offsetInput.text=="3/1","Monzo to ratio conversion failed");
+            named("Frequency ratio");
+            named("Cents");
+            check(std::abs(app.midiImportDraft_->rootOffset-(1200.+fifth))<1e-8,"ratio to cents was clamped");
+            named("Import MIDI");
+            check(!app.midiImportDraft_,"cannot import a 3/1 offset");
+            std::size_t shifted=0;
+            for(const auto &m:doc.markers)if(m.type=="scale"){
+                check(m.scaleRoot==7 && m.scaleRootOctave==5 && m.midiUnisonKey==60 &&
+                      std::abs(m.scaleRootOffsetCents-(fifth-700.))<1e-7 &&
+                      std::abs(m.scaleGrid->scale.rootCents-(300.+fifth))<1e-7,"root carry changed the MIDI mapping");
+                ++shifted;
+            }
+            check(shifted==lanes.size(),"not all channels received the exact offset");
+            key(Key::Z,gui::ModCtrl);
+            check(doc==original,"offset import undo failed");
+            log<<id<<"\tratio, Monzo and octave carry\t"<<shifted<<" instruments"<<std::endl;
             drop(kbm,center(app.rollGridRect_),false,path,scaleFile);
             check(app.midiImportDraft_->mapping && app.midiImportDraft_->mapping->middleKey==64 &&
                   app.midiImportDraft_->tuning==scale && doc==original,"KBM-first drop ignored a file");
@@ -1536,6 +1599,33 @@ struct GuideWalkthrough {
     }
     int timelineZoom(){
         idle(3);
+        id="playhead-clock";
+        for(unsigned block:{480u,1024u}){
+            MidiRecordingClock clock;
+            PlaybackCursorSnapshot cursor;
+            cursor.mode=PlaybackCursorMode::Playing;
+            cursor.sampleRate=48000;
+            cursor.callbackFrames=block;
+            constexpr std::uint64_t start=1000000000;
+            // Submit two buffers in a burst. The UI must follow the sample
+            // window under the paint timestamp, including the earlier block.
+            for(unsigned i=0;i<2;++i){
+                const auto at=start+std::uint64_t(i)*block*1000000000/48000;
+                clock.publish(i*block,block,48000,at,block*1000000000ull/48000,1e9/48000);
+            }
+            cursor.frame=block*2;
+            for(unsigned sample=0;sample<cursor.frame;sample+=37)
+                check(playheadFrame(cursor,clock.frameAt(start+sample*1000000000ull/48000))==sample,
+                      "playhead skipped or repeated a device time");
+            check(playheadFrame(cursor,-1)==cursor.frame && playheadFrame(cursor,cursor.frame+16)==cursor.frame,
+                  "playhead ran into a gap or past rendered audio");
+            cursor.loop=true;cursor.loopStart=1000;cursor.loopEnd=2000;
+            cursor.transportIteration=1000;cursor.frame=1030;
+            check(playheadFrame(cursor,1999)==1999 && playheadFrame(cursor,2000)==1000 &&
+                  playheadFrame(cursor,2011)==1011,"playhead jumped early at a loop");
+            cursor.mode=PlaybackCursorMode::Stopped;
+            check(playheadFrame(cursor,1999)==1030,"stopped cursor drifted");
+        }
         id="installed-examples";
         for(const auto file:examples::songs){
             const auto project=loadProject(base/"example"/file);
@@ -1550,6 +1640,47 @@ struct GuideWalkthrough {
         picture("example-order");
         named(examples::liszt);cleanPrompt();
         app.showPlaylist();idle(3);
+        const auto checkPlayhead=[&](bool roll) {
+            id=roll?"roll-playhead":"playlist-playhead";
+            auto &scale=roll?app.beatWidth_:app.playlistBeatWidth_;
+            auto &first=roll?app.firstBeat_:app.playlistFirstBeat_;
+            const auto savedScale=scale,savedFirst=first;
+            app.setPlaybackCursor(12);
+            scale=36;
+            // Pan a bar across a pixel. The triangle tip, ruler tick and
+            // idle line must share its center even at fractional offsets.
+            for(float offset:{216.f,216.25f,216.5f,216.875f}){
+                first=12.f-offset/scale;
+                idle();
+                const auto grid=roll?app.rollGridRect_:app.playlistDropRect_;
+                const float centerX=std::floor(grid.x+(12.f-first)*scale)+.5f;
+                bool tick=false,tip=false,line=false;
+                for(const auto *layer:ui.drawOrder())for(const auto &cmd:layer->commands()){
+                    if(cmd.type==gui::DrawCmd::Triangle && cmd.c0==ui.theme().playhead){
+                        const auto p=layer->points()[cmd.offset+2];
+                        if(std::abs(p.y-grid.y+2)<.01f && p.x==centerX)tip=true;
+                    }
+                    if(cmd.type!=gui::DrawCmd::Fill || cmd.rect.w!=1.f || cmd.rect.cx()!=centerX)continue;
+                    if(cmd.c0==ui.theme().rulerText && std::abs(cmd.rect.bottom()-grid.y)<.01f)tick=true;
+                    if(cmd.c0==(roll?gui::withAlpha(ui.theme().playhead,.55f):ui.theme().playhead) &&
+                       cmd.rect.y==grid.y && cmd.rect.h==grid.h)line=true;
+                }
+                check(tick && tip && line,"playhead triangle, ruler and vertical line are not centered");
+            }
+            picture(id);
+            const auto mode=app.playbackScroll_;
+            app.playbackScroll_=AppShell::PlaybackScroll::Continuous;
+            const auto grid=roll?app.rollGridRect_:app.playlistDropRect_;
+            const float anchor=104.f/grid.w;
+            for(int i=0;i<120;++i) {
+                const auto x=app.followPlaybackCursor(first,grid,437.3f,61.47+i*.03141,anchor);
+                check(x && *x==grid.x+104.f,"continuous follow moved the on-screen pointer");
+            }
+            app.playbackScroll_=mode;
+            scale=savedScale;first=savedFirst;
+            app.setPlaybackCursor(0);idle();
+        };
+        checkPlayhead(false);
         // Pan the actual Liszt tempo labels past both edges. Several points
         // have the same BPM, so identify the draw command by its origin too.
         const auto checkRulerEdges=[&](bool roll,int beat,const char *text,float zoom,bool tempo) {
@@ -1643,6 +1774,7 @@ struct GuideWalkthrough {
         // Keep the identically named clip flag out of the draw lists behind the roll.
         app.playlistFirstBeat_=0;
         app.showPianoRoll();idle(3);
+        checkPlayhead(true);
         id="pattern-bar-left-edge";
         checkRulerEdges(true,160,"81",6,false);
         rightEdge("pattern-right-edge","Local phrase",68,true,app.document_.markers.back().id);

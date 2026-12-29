@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/PitchLinkSnap.h"
+#include "core/PitchRatioInput.h"
 #include "core/BeatMath.h"
 #include "core/TuningMonzo.h"
 #include <array>
@@ -579,7 +580,7 @@ TuningRatio nearestPitchLinkRatio(double cents) {
     if(cents<0.)std::swap(ratio.numerator,ratio.denominator);
     return ratio;
 }
-std::optional<TuningRatio> parsePitchLinkRatio(std::string_view text,bool inverse) {
+static std::optional<TuningRatio> ratioFactor(std::string_view text) {
     const auto first=text.find_first_not_of(" \t");
     if(first==text.npos)return {};
     text=text.substr(first,text.find_last_not_of(" \t")-first+1);
@@ -598,8 +599,35 @@ std::optional<TuningRatio> parsePitchLinkRatio(std::string_view text,bool invers
         rational.append(fraction.size(),'0');
         ratio=parseTuningRatio(rational);
     }
-    if(ratio && inverse)std::swap(ratio->numerator,ratio->denominator);
     return ratio;
+}
+std::optional<TuningRatio> parsePitchLinkRatio(std::string_view text,bool inverse) {
+    auto sign=ratioProductSign(text);
+    if(sign.empty()) {
+        auto ratio=ratioFactor(text);
+        if(ratio && inverse)std::swap(ratio->numerator,ratio->denominator);
+        return ratio;
+    }
+    PitchLinkInterval product;
+    for(;;) {
+        // Bound the work for pasted input, which is parsed during live preview.
+        if(product.factors.size()>=256)return {};
+        const auto length=sign.empty()?text.size():std::size_t(sign.data()-text.data());
+        const auto factor=ratioFactor(text.substr(0,length));
+        if(!factor)return {};
+        product.factors.push_back(*factor);
+        if(sign.empty())break;
+        text.remove_prefix(length+sign.size());
+        sign=ratioProductSign(text);
+    }
+    // Cancel across factors before multiplying, including late cancellations
+    // that bring a wide intermediate product back into a single fraction.
+    PitchLinkInterval reduced;
+    append(reduced,product,inverse);
+    if(reduced.factors.empty())return TuningRatio{1,1};
+    if(reduced.factors.size()>1)reduced=reducedLink(reduced);
+    if(reduced.factors.size()!=1)return {};
+    return reduced.factors.front();
 }
 std::string pitchLinkLabel(const PitchLinkInterval &interval,bool arrows) {
     std::string label;

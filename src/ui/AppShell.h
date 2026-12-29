@@ -9,6 +9,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "ui/TuningBuildControls.h"
+#include "ui/PitchOffsetText.h"
 #include "core/PianoNoteTools.h"
 #include "core/AdaptiveJI.h"
 #include "core/AssetLibrary.h"
@@ -267,7 +268,7 @@ class AppShell {
     enum class PlaybackScroll { Off, Page, Continuous };
     PlaybackScroll playbackScroll_ = PlaybackScroll::Off;
     float playlistScrollAnchor_ = 0.f, rollScrollAnchor_ = 0.f;
-    void followPlaybackCursor(float &firstBeat, gui::Rect grid, float beatWidth, double cursor, float anchor);
+    std::optional<float> followPlaybackCursor(float &firstBeat, gui::Rect grid, float beatWidth, double cursor, float anchor);
     void drawAudioPerformance(gui::Rect);
     std::array<float,48> audioLoadHistory_{};
     std::size_t audioLoadHistoryNext_=0, audioLoadHistorySize_=0;
@@ -300,6 +301,25 @@ class AppShell {
         Beat at;
         std::string patternId, channelId, hitId;
     };
+    struct RootOffsetInput {
+        int mode=0;
+        std::string text;
+        std::optional<TuningRatio> exact;
+        int baseKey=0;
+        double appliedCents=0;
+        bool invalid=false;
+    };
+    bool rootOffsetField(Form &, RootOffsetInput &, int &note, int &octave, double &cents,
+                         bool marker, bool keyChanged, gui::Rect *tutorialTarget = nullptr);
+    struct OffsetWidget {RootOffsetInput input;std::uint64_t frame=0;};
+    std::unordered_map<gui::Id,OffsetWidget> offsetWidgets_;
+    RootOffsetInput &offsetWidget(std::string_view key);
+    bool pitchOffsetBox(RootOffsetInput &,std::string_view key,gui::Rect entry,gui::Rect modes,
+                        double &cents,double lo,double hi,double step,const char *format,bool enabled,
+                        std::string_view suffix,std::optional<double> reset={},std::string_view compactLabel={});
+    bool pitchOffsetField(Form &,const char *label,double &cents,double lo,double hi,double step,
+                          const char *format,std::string_view suffix={},std::optional<double> reset={},
+                          bool *invalid=nullptr);
     struct MarkerDraft {
         Marker value;
         std::string scopeChannel, error;
@@ -316,6 +336,7 @@ class AppShell {
         bool octaveLabelsOpen = false;
         bool keyboardEditorOpen=false;
         float keyboardEditorScroll=0.f,keyboardEditorContent=0.f;
+        RootOffsetInput rootInput;
     };
     std::optional<RulerMarkerTarget> rulerMarkerMenuTarget_;
     std::optional<MarkerDraft> markerDraft_;
@@ -394,7 +415,7 @@ class AppShell {
     void selectChannel(std::size_t index, bool useReusablePattern = true);
     bool noteInspectorOpen_ = false;
     int noteTransposeKind_=0;
-    std::array<std::string,2> noteTransposeAmounts_{"100","3/2"};
+    std::array<std::string,3> noteTransposeAmounts_{"100","3/2","-1, 1, 0"};
     std::string noteTransposeError_;
     void noteInspectorPanel();
     void midiEventPanel();
@@ -1657,6 +1678,7 @@ class AppShell {
     bool tuningPresetNoticeShown_ = false;
     int scaleRootClass_=0,scaleRootOctave_=4;
     double scaleRootOffset_=0;
+    RootOffsetInput tuningRootInput_, scaleRootInput_;
     float tuningScroll_ = 0;
     ScaleBuildDraft tuningBuilder_;
     void playlist();
@@ -1759,6 +1781,11 @@ class AppShell {
     bool tempoOpen_ = false;
     const Document &renderedTimeline() const noexcept;
     double playbackBeat() const;
+    // Shared only by the views painted in this frame. Editing and transport
+    // commands continue to use playbackBeat() and the engine position.
+    std::optional<double> songPlayhead_, previewPlayhead_;
+    double playheadBeat() const;
+    void samplePlayheads();
     double tempoEdit_ = 120, tempoEditBeat_ = 0;
     void automationPanel(gui::Rect area);
     void tempoAutomationCanvas(gui::Rect area, bool floating = false);
@@ -1789,6 +1816,8 @@ class AppShell {
         bool focus = true;
         std::optional<Beat> noteCurveAt;
         bool noteCurveVolume = false;
+        int notation = 0;
+        PitchOffsetText offsetText;
     };
     std::optional<AutomationValueDraft> automationValueDraft_;
     void beginAutomationValueEdit(std::string lane, std::string point, double value, double low, double high, const char *unit);
@@ -2090,6 +2119,9 @@ class AppShell {
     std::shared_ptr<const ScorePreviewScene> scorePreviewScene_;
     std::optional<ScorePreviewLayers> scorePreviewLayers_;
     ScorePreviewSettings scorePreviewSettings_;
+    std::optional<TonnetzView> tonnetzDraft_;
+    PitchOffsetText tonnetzOffsetText_;
+    void tonnetzControls(Form &);
     void openScorePreview();
     void scorePreviewPanel();
     void scoreChordAbout(Form &);
@@ -2142,6 +2174,7 @@ class AppShell {
         // Pitch of 1/1 and MIDI key alignment are independent.
         int rootNote = 0, rootOctave = 4;
         double rootOffset = 0.;
+        RootOffsetInput offsetInput;
         int anchorKey = 60, anchorDegree = 0, anchorOctave = 4;
         std::vector<std::string> degreeLabels;
         std::vector<double> degrees;

@@ -2,6 +2,7 @@
 #include "core/AutomationEdit.h"
 #include "ui/AppShell.h"
 #include "ui/TimelineRuler.h"
+#include "ui/IntervalControls.h"
 #include "gui/MenuAppearance.h"
 #include "ui/AutomationCurveDrawing.h"
 #include "ui/DragEdgeScroll.h"
@@ -218,22 +219,42 @@ void AppShell::automationValueEditPanel() {
     }
     bool open = true, applied = false;
     double value = 0;
+    const bool bend=draft.noteCurveAt && !draft.noteCurveVolume;
     if(g().beginModal("automation-point-value", L("Edit automation point value"), 370, 138, &open)) {
         const auto area = g().windowContent().shrink(12);
         gui::Row field(area.takeTop(24));
-        g().label(field.next(100), draft.unit);
+        g().label(field.next(bend?78.f:100.f),bend?L("Pitch bend"):draft.unit.c_str());
+        if(bend){
+            const IntervalControls units(g(),L("Cents"),L("Frequency ratio"));
+            const auto mode=units.select(g(),"bend-notation",field.fromRight(units.menuWidth),draft.notation);
+            if(mode!=draft.notation){
+                draft.offsetText.switchTo(draft.notation,draft.text,mode);
+                draft.focus=true;
+            }
+        }
         if(draft.focus) {g().focusSelectAll(g().id("value"));draft.focus = false;}
         const bool enter = g().keyDownAny(gui::Key::Enter);
-        g().textField("value", field.rest(), draft.text, {}, open, true);
+        g().textField("value",field.rest(),draft.text,draft.notation==1?"3/2":draft.notation==2?"-1, 1, 0":"",open,true);
         if(g().keyDownAny(gui::Key::Escape))open = false;
-        const auto end = draft.text.data() + draft.text.size();
-        const auto first = draft.text.starts_with('+') ? draft.text.data() + 1 : draft.text.data();
-        const auto result = std::from_chars(first, end, value);
-        const bool valid = result.ec == std::errc{} && result.ptr == end && std::isfinite(value) &&
-            value >= draft.low && value <= draft.high;
-        char range[64];
-        std::snprintf(range, sizeof(range), "%.8g - %.8g", draft.low, draft.high);
-        g().label(area.cutTop(28).takeTop(20), range, valid ? g().theme().textDim : g().theme().red);
+        bool valid=false;
+        if(draft.notation){
+            if(const auto ratio=offsetRatio(draft.notation,draft.text)){
+                value=pitchLinkCents({{*ratio}});
+                valid=true;
+            }
+        }else{
+            const auto end = draft.text.data() + draft.text.size();
+            const auto first = draft.text.starts_with('+') ? draft.text.data() + 1 : draft.text.data();
+            const auto result = std::from_chars(first, end, value);
+            valid=result.ec==std::errc{} && result.ptr==end;
+        }
+        valid=valid && std::isfinite(value) && value>=draft.low && value<=draft.high;
+        char range[96];
+        if(valid && draft.notation)std::snprintf(range,sizeof(range),"%+.8f ¢",value);
+        else std::snprintf(range,sizeof(range),"%.8g - %.8g%s",draft.low,draft.high,bend?" ¢":"");
+        const auto hint=area.cutTop(28).takeTop(20);
+        g().label(bend?hint.cutLeft(field.rest().x-hint.x):hint,range,
+                  valid ? g().theme().textDim : g().theme().red);
         gui::Row buttons(area.takeBottom(24));
         if(g().button(L("Cancel"), buttons.fromRight(84)))open = false;
         const bool confirmed = g().button(L("Apply"), buttons.fromRight(100), gui::ButtonStyle::Accent, valid);
@@ -968,7 +989,7 @@ void AppShell::automationPanel(gui::Rect area) {
         }
         if (previous.x < plot.right()) dl.hline(previous.x, plot.right(), previous.y, t.lcdText, 2);
     }
-    dl.vline(x(playbackBeat()), plot.y, plot.bottom(), t.playhead);
+    drawPlayheadLine(dl, plot, timelinePlayheadX(x(playheadBeat()), playing_), t.playhead);
     dl.popClip();
     if(guide_.open && !guide_.observed && guide_.wanted=="list-curve" && guide_.laneId==lane->id &&
        editable && plot.w>=20 && plot.h>=20) {
@@ -1253,7 +1274,7 @@ void AppShell::tempoAutomationCanvas(gui::Rect area, bool floating) {
         shape = tempoPointShape(*it);
     }
     if (previous.x < plot.right()) draw.hline(std::max(plot.x, previous.x), plot.right(), previous.y, theme.lcdText, 2);
-    draw.vline(x(playhead), plot.y, plot.bottom(), theme.playhead);
+    drawPlayheadLine(draw, plot, timelinePlayheadX(x(playheadBeat()), playing_), theme.playhead);
     draw.popClip();
     const auto press = g().behavior(widget, plot.grow(4), editable);
     if (press.hovered && automationPanWidget_ != widget) {

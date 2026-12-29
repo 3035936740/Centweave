@@ -16,6 +16,7 @@
 #include <limits>
 
 namespace cw {
+void tuningHeading(Form &,Language);
 inline bool edoDivisionsField(Form &form,int &edo,Language language) {
     return form.integer(localized("Divisions per period",language),edo,1,maxTuningDegrees,12);
 }

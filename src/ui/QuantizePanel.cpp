@@ -234,12 +234,16 @@ void AppShell::transposePanel() {
     if(f) {
         f->dim(L("Current track selection only. Transposition preserves timing, velocity, glide and pitch binding; no scale snapping."));
         f->dim(L("Nonzero transposition clears the old exact-ratio annotation."));
+        f->stretchNumericFields();
         f->integer(L("Semitones"),transposeSemitones_,-120,120);
-        f->number(L("Fine offset cents"),transposeCents_,-100,100,.1,"%.4f");
+        bool invalid=false;
+        pitchOffsetField(*f,"Fine offset",transposeCents_,-12100.-100.*transposeSemitones_,
+                         12100.-100.*transposeSemitones_,.1,"%.4f","¢",0.,&invalid);
         bool ready=false;
         std::optional<Document> next;
         try {
             const double cents=transposeSemitones_*100.+transposeCents_;
+            if(std::abs(cents)>12100.)throw std::invalid_argument("Out of range");
             next=document_;
             const auto changes=transposeNotes(next->patterns[patternIndex_],effectiveNoteSelection(),document_.channels[channelIndex_].id,cents,document_.referenceHz);
             validate(*next);
@@ -253,7 +257,7 @@ void AppShell::transposePanel() {
             });
             ready=changes>0;
         } catch(const std::exception &e) {f->warning(L(e.what()));}
-        f->pushDisabled(!ready);
+        f->pushDisabled(!ready || invalid);
         if(f->button(L("Apply transpose"),gui::ButtonStyle::Accent)) {auto before=document_;document_=std::move(*next);changed(before);transposeOpen_=false;}
         f->popDisabled();
         f->sameLine();

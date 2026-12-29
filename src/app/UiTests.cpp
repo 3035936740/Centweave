@@ -87,6 +87,8 @@ extern "C" HRESULT CW_TestWindowsOleHover(SDL_Window *, IDataObject *, POINTL, P
 extern "C" HRESULT CW_TestWindowsOleLeave(SDL_Window *);
 #endif
 #include "project/ProjectIO.h"
+#include "ui/TonnetzGrid.h"
+#include "ui/TonnetzInspect.h"
 #include "core/AudioLoopRecording.h"
 #include <nlohmann/json.hpp>
 #include <sndfile.h>
@@ -436,6 +438,169 @@ struct UiTests {
         return 0;
     }
 
+    static int checkTonnetzExport(const std::filesystem::path &base,const std::filesystem::path &output,
+                                   const std::filesystem::path &fixture) {
+        std::filesystem::create_directories(output);
+        Document score;
+        ScorePreviewSettings look;
+        look.colors=4;
+        look.intro=0;
+        look.outroFade=false;
+        look.width=960;
+        look.height=540;
+        look.fps=24;
+        look.range={0.,1.};
+        look.tonnetz={true,0,0,5,1,"5/4",2.5};
+        const auto root=*look.tonnetz.originCents();
+        for(double ratio:{1.,1.5,1.25,2.,1.75}){
+            Note note;
+            note.id=newId();
+            note.velocity=.25;
+            note.pitch=Pitch::relative(root+1200.*std::log2(ratio));
+            note.noteColor=unsigned(score.patterns.front().notes.size()+1);
+            score.patterns.front().notes.push_back(std::move(note));
+        }
+        const auto scene=makeScorePreview(std::move(score),{},look);
+        gui::Font font;
+        font.load(base/"resources/fonts/CentweaveSansSC-Regular.ttf");
+        gui::DrawList list;
+        drawScorePreview(list,font,{0,0,960,540},*scene,prepareScorePreviewLayers(*scene,look),look,0.);
+        gui::Surface image;
+        image.resize(look.width,look.height);
+        gui::ParallelRenderer renderer;
+        renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
+        gui::writePng(image,output/"first-frame.png");
+        std::atomic<bool> cancel{false};
+        std::atomic<float> progress{0.f};
+        ScorePreviewExportPlayback playback;
+        exportScorePreview(*scene,look,base,output/"tonnetz.mp4",cancel,progress,playback,ExportOptions{});
+        for(int edo:{17,24}){
+            Document equal;
+            equal.edo=edo;
+            look.tonnetz=TonnetzView{};
+            look.tonnetz.enabled=true;
+            const TonnetzGrid layout(edo);
+            for(int step:{0,layout.a,layout.b,-1}){
+                Note note;
+                note.id=newId();
+                note.pitch=Pitch::relative(-900.+1200.*step/edo);
+                note.noteColor=unsigned(equal.patterns.front().notes.size()+1);
+                note.velocity=.2;
+                equal.patterns.front().notes.push_back(std::move(note));
+            }
+            const auto tiled=makeScorePreview(std::move(equal),{},look);
+            const auto layers=prepareScorePreviewLayers(*tiled,look);
+            list.clear();
+            drawScorePreview(list,font,{0,0,960,540},*tiled,layers,look,0.);
+            require(std::ranges::count_if(list.commands(),[](const auto &cmd){
+                return cmd.type==gui::DrawCmd::Circle && cmd.p2>3.f;
+            })>30,"EDO did not repeat lit nodes across the canvas");
+            renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
+            gui::writePng(image,output/(std::to_string(edo)+"edo.png"));
+            if(edo==24){
+                const auto probe=[&](float x,float y){
+                    return inspectTonnetz(*tiled,layers,look,0.,{0,0,960,540},{x,y});
+                };
+                require(probe(240,270) && !probe(720,270),"A note crossed into a disconnected layer");
+                // (-1,0) has step 10 on layer 0, and 11 on layer 1.
+                // (1,1) = 22. Its copy in the odd layer should sound as -1.
+                const auto odd=probe(720+22.5f*1.5f,270-22.5f*.8660254f);
+                require(odd && std::abs(odd->cents+950.)<1e-7,"Wrong pitch at negative octave wrap");
+            }else{
+                progress=0;
+                exportScorePreview(*tiled,look,base,output/"17edo.mp4",cancel,progress,playback,ExportOptions{});
+            }
+        }
+        {
+            // Ratios beyond the numerical search ring are still exact. A
+            // known 11/9 or 7/4 cannot be reassigned to a nearby 5-limit dot.
+            Document ji;
+            ji.tuning={"just","JI",{"11/9","5/4","4/3","7/4","243/128","2/1"}};
+            for(double ratio:{11./9,1.25,4./3,1.75,243./128}){
+                Note n;
+                n.id=newId();
+                n.pitch=Pitch::relative(-900.+1200.*std::log2(ratio));
+                ji.patterns.front().notes.push_back(std::move(n));
+            }
+            look.tonnetz=TonnetzView{};
+            look.tonnetz.enabled=true;
+            look.tonnetz.edo=0;
+            look.tonnetz.tolerance=100.;
+            const auto test=makeScorePreview(std::move(ji),{},look);
+            const auto styles=prepareScorePreviewLayers(*test,look);
+            list.clear();
+            drawScorePreview(list,font,{0,0,960,540},*test,styles,look,0.);
+            require(std::string_view(list.textData()).find("Beyond 5-limit  2")!=std::string_view::npos,
+                    "Unrepresentable prime factors were silently projected");
+            constexpr float step=480.f/(1.732051f*TonnetzGrid::pitchSearchRadius+1.4f);
+            const auto at=[&](float i){return inspectTonnetz(*test,styles,look,0.,{0,0,960,540},{480+i*step,270});};
+            auto fourth=at(-1),outer=at(5);
+            require(fourth && fourth->detail.starts_with("4/3 ") && fourth->detail.find("+0 × 8ve")!=std::string::npos,
+                    "The octave count does not match the normalized ratio");
+            require(outer && outer->detail.starts_with("243/128 "),"Missing outer JI coordinate");
+            renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
+            gui::writePng(image,output/"exact-ji.png");
+        }
+        // Optional project from the paired MIDI + 17-EDO Scala import test.
+        // Ignore the pre-existing note used by midi-drops to check merging.
+        if(!fixture.empty()){
+            auto song=loadProject(fixture);
+            for(auto &pattern:song.patterns)
+                std::erase_if(pattern.notes,[](const Note &n){return !n.midiOrder;});
+            look.range={0.,4.};
+            look.tonnetz=TonnetzView{};
+            look.tonnetz.enabled=true;
+            const auto imported=makeScorePreview(std::move(song),{},look);
+            const auto styles=prepareScorePreviewLayers(*imported,look);
+            const auto frame=[&](double at){
+                list.clear();
+                drawScorePreview(list,font,{0,0,960,540},*imported,styles,look,at);
+                require(styles.tonnetzGrid && styles.tonnetzGrid->edo==17 &&
+                        styles.tonnetzGrid->layers==1,"Imported scale not followed during playback or silence");
+            };
+            frame(-.1);
+            frame(imported->duration+.1);
+            std::ofstream log(output/"mapped-voices.tsv");
+            log.precision(14);
+            log<<"time\tchannel\tcents\tdegree\ti\tj\n";
+            double previous=-1.;
+            std::array<bool,17> covered{};
+            for(const auto &bar:imported->notes){
+                if(bar.start!=previous)frame(previous=bar.start);
+                const double cents=1200.*std::log2(bar.source->pitch.hz(imported->score->referenceHz)/
+                                                   imported->score->referenceHz)+900.;
+                const int step=int(std::lround(cents*17/1200.));
+                const int degree=(step%17+17)%17;
+                const auto p=styles.tonnetzGrid->nodes[degree].p;
+                require((10*p.i+5*p.j-degree)%17==0,"Incorrect representative for imported pitch");
+                log<<bar.start<<'\t'<<bar.source->midiChannel<<'\t'<<cents<<'\t'<<degree<<'\t'<<p.i<<'\t'<<p.j<<'\n';
+                if(!covered[degree]){
+                    const auto hit=inspectTonnetz(*imported,styles,look,bar.start,{0,0,960,540},
+                        {480+22.5f*(p.i+.5f*p.j),270-22.5f*.8660254f*p.j});
+                    require(hit && hit->detail.starts_with(degree?std::to_string(degree)+" ":"1/1 "),
+                            "Expected 17-EDO cell not lit at note onset");
+                    covered[degree]=true;
+                }
+            }
+            require(std::ranges::all_of(covered,[](bool b){return b;}),"Incomplete 17-EDO example");
+            frame(35.);
+            renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
+            gui::writePng(image,output/"imported-35s.png");
+            // Score Preview defaults to a two-second leader. The displayed
+            // second and MIDI source time intentionally differ.
+            look.intro=ScorePreviewSettings{}.intro;
+            frame(35.4-look.intro);
+            renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
+            gui::writePng(image,output/"preview-35.4s.png");
+            look.intro=0;
+            frame(0.);
+            renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
+            gui::writePng(image,output/"imported-17edo.png");
+            progress=0;
+            exportScorePreview(*imported,look,base,output/"imported-17edo.mp4",cancel,progress,playback,ExportOptions{});
+        }
+        return 0;
+    }
     static int checkScorePitchCollection(const std::filesystem::path &base,const std::filesystem::path &output) {
         Document score;
         score.edo = 31;
@@ -473,6 +638,55 @@ struct UiTests {
             require(written.find("Tuning: ")==std::string::npos,"The chord overlay still displays the tuning caption");
             return written;
         };
+        require(!look.tonnetz.enabled && look.tonnetz.originCents()==-900.,"Unexpected initial Tonnetz");
+        for(int n:{12,24,31,34,72}){
+            TonnetzGrid grid(n);
+            require(grid.layers==(n==24?2:1) && grid.nodes.size()==n,"Incorrect Tonnetz coverage");
+            for(int i=0;i<n;++i){
+                const auto &v=grid.nodes[i];
+                require((v.layer+v.p.i*grid.a+v.p.j*grid.b-i)%n==0 &&
+                        grid.locate(1200.*(i-n)/n,0.).node==i,"Tonnetz layer or octave wrap incorrect");
+            }
+            require(grid.locate(600./n,100.).ambiguous,"Equidistant degrees must not resolve arbitrarily");
+        }
+        const TonnetzGrid pure(0);
+        for(auto [ratio,coordinate]:std::array<std::pair<double,TonnetzGrid::Point>,4>{{
+            {1.,{0,0}},{1.5,{1,0}},{1.25,{0,1}},{.8,{0,-1}}}}){
+            const auto match=pure.locate(1200.*std::log2(ratio),2.5);
+            require(match.node>=0 && pure.nodes[match.node].p==coordinate,"Wrong five-limit representative");
+        }
+        require(pure.locate(1200.*std::log2(1.75),2.5).node<0,"7/4 should be outside this lattice");
+        const TonnetzGrid twelve(12);
+        require(twelve.locate(-21.22,2.5).node<0 && twelve.locate(-21.22,25).node==0 &&
+                std::abs(twelve.locate(-21.22,25).error+21.22)<1e-8,"Offset residual lost");
+        look.tonnetz.enabled=true;
+        const auto atStart=overlayText(0.);
+        require(!look.showsKeyboard() && atStart.find("31 EDO")!=std::string::npos &&
+                atStart.find("3 / 4")!=std::string::npos && atStart.find("×2")!=std::string::npos,
+                "Tonnetz did not sample sounding notes, overlaps or tolerance");
+        const auto duplicate=inspectTonnetz(*scene,layers,look,0.,{0,0,960,540},
+                                              {480-3.5f*22.5f,270-.8660254f*22.5f});
+        require(duplicate && std::abs(duplicate->cents+900.)<1.e-7 &&
+                duplicate->detail.find("(-4, 1)")!=std::string::npos,"Wrong representative under the pointer");
+        require(overlayText(-.1).find("0 / 0")!=std::string::npos && overlayText(0.)==atStart,
+                "Tonnetz retained stale notes after a seek");
+        look.tonnetz={};
+        std::filesystem::create_directories(output);
+        auto project=*scene->score;
+        auto &net=project.tonnetz;
+        net={true,0,0,5,1,"5/4",2.5};
+        const auto expected=net.originCents();
+        require(expected && std::abs(440.*std::exp2(*expected/1200.)-654.063913)<1.e-6,
+                "Tonnetz normalized a large origin offset into the anchor");
+        for(int mode:{1,2}){
+            net.notation=mode;
+            net.offset=mode==1?"5/4":"[-2 0 1⟩";
+            require(net.originCents()==expected,"Ratio and Monzo origins disagree");
+            saveProject(project,output/"tonnetz.cwv");
+            require(loadProject(output/"tonnetz.cwv").tonnetz==net,"Tonnetz project round trip changed spelling");
+        }
+        net.notation=1;net.offset="5/0";
+        require(!net.originCents(),"Accepted an invalid Tonnetz offset");
         require(overlayText(0.).find("261.63 Hz") != std::string::npos,"Pitch collection must default to frequency");
         look.pitchCollectionFormat = CollectionNoteCents;
         look.flatPitchNames = true;
@@ -607,6 +821,79 @@ struct UiTests {
             frame();frame();
         };
         frame();frame();frame();
+        click("Tonnetz");
+        require(app.scorePreviewSettings_.tonnetz.enabled && findText("Lattice mapping") &&
+                !app.document_.tonnetz.enabled,"Opening Tonnetz should not edit the project");
+        app.scorePreviewPosition_=app.scorePreviewSettings_.intro+.08;
+        frame();frame();
+        gui::Surface screen;
+        screen.resize(1450,1330);
+        gui::ParallelRenderer renderer;
+        renderer.render(screen,ui.drawOrder(),1,ui.theme().desktop);
+        gui::writePng(screen,output/"tonnetz.png");
+        click("About",true);
+        require(findText("About Tonnetz") && findText("Patent val") && findText("5-limit") && findText("17 EDO"),
+                "Missing lattice help or XenWiki references");
+        renderer.render(screen,ui.drawOrder(),1,ui.theme().desktop);
+        gui::writePng(screen,output/"tonnetz-about.png");
+        gui::Input escape;
+        escape.keys.push_back({gui::Key::Escape,gui::ModNone,false});
+        frame(escape);frame();
+        app.configureUi(Language::Chinese,false,false);
+        frame();frame();
+        click("关于",true);
+        require(findText("关于音网") && findText("Lattice") && findText("72 EDO"),"Localized Tonnetz references missing");
+        renderer.render(screen,ui.drawOrder(),1,ui.theme().desktop);
+        gui::writePng(screen,output/"tonnetz-about-zh.png");
+        frame(escape);frame();
+        renderer.render(screen,ui.drawOrder(),1,ui.theme().desktop);
+        gui::writePng(screen,output/"tonnetz-zh.png");
+        app.configureUi(Language::English,false,false);
+        frame();frame();
+        const auto unit=[&](const char *next){
+            const char *names[]{"Cents","Frequency ratio","Monzo"};
+            click(names[app.tonnetzDraft_->notation],true);
+            click(next,true);
+            require(!ui.popupOpen(),"Tonnetz unit menu did not close");
+        };
+        unit("Frequency ratio");
+        require(app.tonnetzDraft_ && app.tonnetzDraft_->offset=="1/1","Unison ratio conversion failed");
+        app.tonnetzDraft_->offset="5/4";
+        frame();frame();
+        unit("Cents");
+        unit("Monzo");
+        require(app.tonnetzDraft_->offset=="-2, 0, 1","Exact ratio lost on the cents tab");
+        unit("Cents");
+        app.tonnetzDraft_->offset="317.27";
+        frame();frame();
+        unit("Frequency ratio");
+        require(app.tonnetzDraft_->offset.empty(),"An edited cents value inherited an unrelated ratio");
+        unit("Cents");
+        require(app.tonnetzDraft_->offset=="317.27","Inspecting another unit lost a manually typed offset");
+        unit("Monzo");
+        app.tonnetzDraft_->offset="-2, 0, 1";
+        frame();frame();
+        click("Apply");
+        require(app.document_.tonnetz.enabled && app.document_.tonnetz.notation==2 &&
+                app.document_.tonnetz.originCents()==app.scorePreviewSettings_.tonnetz.originCents(),
+                "Tonnetz apply lost the draft");
+        app.restoreHistory(false);
+        require(!app.document_.tonnetz.enabled && !app.scorePreviewSettings_.tonnetz.enabled,"Tonnetz undo failed");
+        app.restoreHistory(true);
+        require(app.document_.tonnetz.enabled && app.scorePreviewSettings_.tonnetz.enabled,"Tonnetz redo failed");
+        frame();frame();
+        click("Tonnetz");
+        for(int tab:{1,2}){
+            app.scorePreviewTab_=tab;
+            app.scorePreviewSettings_.particles=true;
+            frame();frame();
+            renderer.render(screen,ui.drawOrder(),1,ui.theme().desktop);
+            gui::writePng(screen,output/(tab==1?"effects-fields.png":"export-fields.png"));
+        }
+        app.scorePreviewTab_=0;
+        app.scorePreviewSettings_.particles=false;
+        app.scorePreviewPosition_=0;
+        frame();frame();
         click("Traditional mode");
         click("Microtonal analysis (deprecated)",true);
         require(app.scorePreviewSettings_.chordMode==MicrotonalChordMode &&
@@ -1105,10 +1392,76 @@ struct UiTests {
             shot("about-31.png");
             return 0;
         }
+        {
+            // Double-clicking a pitch-curve knot opens a text-only editor.
+            // A non-pitch point must keep its ordinary numeric input.
+            auto &pattern=app.document_.patterns.front();
+            Note point;
+            point.id=newId();
+            point.pitch=Pitch::relative(0.);
+            point.pitchCurve={{Beat{},0.}};
+            pattern.notes.push_back(point);
+            frame();frame();
+            app.beginAutomationValueEdit(pattern.id,point.id,0.,-25600.,25600.,"cent");
+            app.automationValueDraft_->noteCurveAt=Beat{};
+            frame();frame();
+            click(findText(l("Cents")));
+            click(findText(l("Frequency ratio")));
+            gui::Input type;
+            type.text="3/2*81/80";
+            frame(type);frame();
+            click(findText(l("Frequency ratio")));
+            click(findText("Monzo"));
+            require(app.automationValueDraft_ && app.automationValueDraft_->text=="-5, 5, -1",
+                    "Pitch automation point lost the entered product");
+            shot("curve-point-monzo.png");
+            click(findText(l("Apply")));
+            require(!app.automationValueDraft_ &&
+                    std::abs(pattern.notes.back().pitchCurve.front().cents-1200.*std::log2(243./160.))<1e-8,
+                    "Pitch automation did not store the interval in cents");
+            app.document_.patterns.front().notes.clear();
+            app.history_=History{};
+            frame();frame();
+        }
         app.tuningOpen_=true;
         frame();frame();frame();
         findText(l("Default"));
         findText(l("Tuning"));
+        const auto editOffset=[&](std::string value) {
+            auto at=findText(l(app.markerDraft_?"Root offset":"Tonic offset"));
+            at.x+=184.f;
+            click(at);
+            gui::Input select;select.mods=gui::ModCtrl;select.keys={{gui::Key::A,gui::ModCtrl,false}};
+            frame(select);
+            gui::Input input;input.text=std::move(value);frame(input);frame();
+            gui::Input enter;enter.keys={{gui::Key::Enter,0,false}};
+            frame(enter);frame();frame();
+        };
+        {
+            const auto saved=app.document_;
+            shot("tuning-origin.png");
+            const auto pickUnit=[&](const char *current,const char *next){
+                bool visible=false;
+                for(const auto *layer:gui.drawOrder())for(const auto &cmd:layer->commands())
+                    if(cmd.type==gui::DrawCmd::Text &&
+                       std::string_view(layer->textData()).substr(cmd.offset,cmd.count)==l(next))visible=true;
+                if(!visible)click(findText(l(current)));
+                click(findText(l(next)));
+            };
+            pickUnit("Cents","Frequency ratio");
+            editOffset("3/2*81/80");
+            const auto root=-900.+1200.*std::log2(243./160.);
+            require(std::abs(app.document_.tuning.rootCents-root)<1e-8,"Project ratio clipped to fine-tuning limits");
+            pickUnit("Frequency ratio","Monzo");
+            require(app.tuningRootInput_.text=="-5, 5, -1","Origin lost exact Monzo");
+            editOffset("-4, 4, -1");
+            require(std::abs(app.document_.tuning.rootCents+900.-1200.*std::log2(81./80.))<1e-8,
+                    "Editing the origin compounded the previous ratio");
+            shot("tuning-monzo.png");
+            app.document_=saved;
+            app.tuningRootInput_={};
+            frame();frame();
+        }
         const auto inputPeriod=[&](std::string value) {
             auto field=findText(l("Period / Equave"));field.x+=180.f;
             click(field);
@@ -1450,6 +1803,22 @@ struct UiTests {
         {
             app.markerDraft_=AppShell::MarkerDraft{marker};
             frame();frame();frame();
+            click(findText("Monzo"));
+            editOffset("-1, 1, 0");
+            require(app.markerDraft_ && app.markerDraft_->value.scaleRoot==7 &&
+                    std::abs(app.markerDraft_->value.scaleGrid->scale.rootCents+900.-1200.*std::log2(1.5))<1e-8,
+                    "Marker Monzo lost the fifth or applied the wrong octave");
+            click(findText(l("Frequency ratio")));
+            require(app.markerDraft_->rootInput.text=="3/2","Marker ratio was not restored");
+            shot("marker-root-ratio.png");
+            editOffset("1/0");
+            click(findText(l("Apply")));
+            require(app.markerDraft_ && app.markerDraft_->rootInput.invalid,"Invalid marker ratio accepted");
+            click(findText(l("Cancel")));
+        }
+        {
+            app.markerDraft_=AppShell::MarkerDraft{marker};
+            frame();frame();frame();
             app.markerDraft_->scaleBuilder.open=app.markerDraft_->scaleBuilder.initialize=true;
             frame();frame();
             findText("Pelog");
@@ -1620,6 +1989,51 @@ struct UiTests {
                                       ScaleBuildSource{"Equal temperament","",{"13","3"},false});
             require(!old.advanced && old.inputs==std::vector<std::string>{"13","3/1",""},
                     "Older scale inputs lost their period or missing defaults");
+        }
+        {
+            const std::vector<std::string> legacyInputs{"4/3","1","1","3/1","1"};
+            Marker rank{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=buildScale(1,legacyInputs)};
+            rank.scaleBuildSource=ScaleBuildSource{"Rank-2 temperament","",legacyInputs,false};
+            app.markerDraft_=AppShell::MarkerDraft{rank};
+            auto &draft=app.markerDraft_->scaleBuilder;
+            restoreScaleBuildControls(draft,*rank.scaleGrid,rank.scaleBuildSource);
+            draft.open=true;
+            frame();frame();frame();
+            require(draft.method==2 && draft.inputs==legacyInputs && draft.preview==rank.scaleGrid,
+                    "Legacy Rank-2 source lost its generator or non-octave period");
+            findText("Rank-N");
+            click(findText(l("Add scale generator")));
+            findText("Rank-3");
+            require(draft.inputs==std::vector<std::string>{"4/3","1","1","3/1","1","5/4","1","0"} &&
+                    draft.preview && draft.preview->scale.intervals.size()==6,
+                    "Adding a generator lost an existing axis or did not rebuild the preview");
+            shot("rank-n.png");
+            click(findText(l("Use scale")));
+            const auto &value=app.markerDraft_->value;
+            ScaleBuildDraft saved;
+            restoreScaleBuildControls(saved,*value.scaleGrid,value.scaleBuildSource);
+            require(value.scaleBuildSource && value.scaleBuildSource->method=="Rank-N" &&
+                    saved.inputs.size()==8 && saved.preview==buildScale(1,saved.inputs),
+                    "Rank-N marker did not retain the additional generator");
+            draft.open=true;
+            frame();frame();
+            click(findText(l("Add scale generator")));
+            click(findText(l("Add scale generator")));
+            findText("Rank-5");
+            click(findText(l("Use scale")));
+            findText("Rank-5");
+            app.markerDraft_->value.scaleRootOctave=3;
+            app.markerDraft_->value.scaleGrid->scale.rootCents=-2100.;
+            frame();frame();
+            click(findText(l("Apply")));
+            require(!app.markerDraft_ && timelineMarkerLabel(app.document_.markers.back())=="Rank-5 · C3",
+                    "The ruler showed the builder ID instead of the configured rank and tonic");
+            const auto rankPath=output/"rank-5.cwv";
+            saveProject(app.document_,rankPath);
+            const auto reopenedRank=loadProject(rankPath).markers.back();
+            require(timelineMarkerLabel(reopenedRank)=="Rank-5 · C3" &&
+                    reopenedRank.scaleBuildSource && reopenedRank.scaleBuildSource->method=="Rank-N",
+                    "Reopening a Rank-5 marker lost its label or its editable Rank-N recipe");
         }
         Marker generated{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=PatternPitchGrid{}};
         app.markerDraft_=AppShell::MarkerDraft{std::move(generated)};
@@ -2055,7 +2469,7 @@ struct UiTests {
         edoWheel.mouse=findText(l("Starting octave"));
         edoWheel.mouse.x+=180;
         frame(edoWheel);frame();
-        edoWheel.mouse=findText(l("Root offset (cents)"));
+        edoWheel.mouse=findText(l("Root offset"));
         edoWheel.mouse.x+=180;
         frame(edoWheel);frame();
         require(keyboardPattern.keyboardOrigin && keyboardPattern.keyboardOrigin->octave==5 &&
@@ -3111,6 +3525,9 @@ struct UiTests {
             frame(in);pointer(at,false,0,1);frame();frame();
         };
         checkGripCenters();
+        gui::Surface surface;
+        surface.resize(1440,900);
+        gui::ParallelRenderer renderer;
         for(bool tail:{false,true}) {
             const auto before=app.document_;
             const auto body=noteBody(notes[0]);
@@ -3121,7 +3538,7 @@ struct UiTests {
                     "Double-clicking an unconnected handle must open an uncommitted pitch link");
             const auto popupBounds=[&]() {
                 for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
-                    if(cmd.type==gui::DrawCmd::Fill && cmd.c0==gui.theme().menu && cmd.rect.w==347.f)
+                    if(cmd.type==gui::DrawCmd::Fill && cmd.c0==gui.theme().menu && cmd.rect.w==432.f)
                         return cmd.rect;
                 throw std::runtime_error("Pitch editor missing");
             };
@@ -3135,6 +3552,67 @@ struct UiTests {
             click(textAt(localized("Cancel",language)));
             require(!gui.popupOpen() && app.rollPitchLinkGesture_.source.empty() && app.document_==before,
                     "Cancel left a link gesture or modified a note");
+        }
+        {
+            auto &part=app.document_.patterns.front();
+            const auto before=part;
+            notes[0].pitch.value=440.;
+            setPitchLink(part,"a","b",{{{9,8}}},440.,{true,false});
+            const auto linked=part;
+            frame();frame();
+            const auto body=noteBody(notes[0]);
+            doublePort({body.right()-8.f,body.cy()});
+            const auto &editor=app.rollPitchLinkEditor_;
+            const auto tab=[&](const char *name){click(textAt(localized(name,language)));};
+            const auto editInterval=[&](const char *value){
+                click(textAt(editor.value));key(gui::Key::A,gui::ModCtrl);
+                gui::Input typed;typed.text=value;frame(typed);frame();
+            };
+            require(gui.popupOpen() && editor.value=="9/8","The existing link did not populate the ratio field");
+            tab("Cent interval");
+            require(editor.kind==1 && std::abs(std::stod(editor.value)-1200.*std::log2(9./8.))<1.e-9,
+                    "Cent view discarded the current 9/8");
+            textAt("440 Hz   →   495 Hz");
+            renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(surface,output/"pitch-link-cents.png");
+            tab("Monzo");
+            require(editor.value=="-3, 2, 0","Viewing cents lost the exact Monzo");
+            tab("Frequency ratio");
+            require(editor.value=="9/8","Switching back substituted a default fifth");
+            editInterval("3/2*81/80");
+            textAt("440 Hz   →   668.25 Hz");
+            renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+            gui::writePng(surface,output/"pitch-link-product.png");
+            tab("Monzo");
+            require(editor.value=="-5, 5, -1","Product did not convert to an exact Monzo");
+            tab("Frequency ratio");
+            require(editor.value=="243/160","Product did not simplify to the expected ratio");
+            editInterval("5/4");
+            tab("Cent interval");
+            require(std::abs(std::stod(editor.value)-1200.*std::log2(1.25))<1.e-9,
+                    "Cent view ignored an edited ratio");
+            tab("Monzo");
+            editInterval("-1, 1, 0");
+            tab("↓ Down");
+            tab("Cent interval");
+            require(editor.direction==1 && std::abs(std::stod(editor.value)+1200.*std::log2(1.5))<1.e-9,
+                    "Cent view lost the manually reversed Monzo");
+            tab("Frequency ratio");
+            require(editor.value=="2/3","Cent view lost the edited Monzo's exact direction");
+            tab("Cent interval");
+            editInterval("201.25");
+            tab("Frequency ratio");
+            require(editor.value.empty(),"Typed cents supplied a spurious ratio");
+            tab("Monzo");
+            require(editor.value.empty(),"Typed cents supplied a spurious Monzo");
+            tab("Apply");
+            require(gui.popupOpen() && part==linked,"An empty conversion changed the link");
+            tab("Cent interval");
+            require(editor.value=="201.25","Switching back lost the entered cents");
+            tab("Cancel");
+            require(!gui.popupOpen() && part==linked,"Switching interval units changed a saved link");
+            part=before;
+            frame();frame();
         }
         {
             PatternPitchGrid marked;
@@ -3328,9 +3806,6 @@ struct UiTests {
                std::abs(cmd.rect.x-guideAt.x)<.1f && std::abs(cmd.rect.cy()-guideAt.y)<.1f)
                 grayCell=std::abs(cmd.rect.w-std::max(3.f,float(app.lastNoteLength_*app.beatWidth_)-1.f))<.1f;
         require(grayCell && notes.size()==3,"Moving the cursor must show a gray cell at the snapped pitch");
-        gui::Surface surface;
-        surface.resize(1440,900);
-        gui::ParallelRenderer renderer;
         renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
         gui::writePng(surface,output/"pitch-link-snap.png");
         const Note below{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,205.,{}}};
@@ -3534,6 +4009,21 @@ struct UiTests {
         click(blankSource);click(blank);
         require(gui.popupOpen() && app.rollPitchLinkEditor_.draft && app.document_==beforeDraft &&
                 draftDashes(320.)>4,"Blank click must draw a dashed, uncommitted linked note");
+        click(textAt("Monzo"));
+        require(app.rollPitchLinkEditor_.value=="1, -1, 0" && draftDashes(320.)>4,
+                "Monzo switch lost the suggested 2/3");
+        click(textAt("1, -1, 0"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="-1, 1, 0";frame(ratioInput);frame();
+        require(app.rollPitchLinkEditor_.kind==2 && app.rollPitchLinkEditor_.direction==0,
+                "Editing a Monzo reverted to ratio or cents");
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"pitch-link-monzo.png");
+        click(textAt(localized("↓ Down",language)));
+        require(draftDashes(320.)>4,"Direction did not invert a Monzo exactly once");
+        click(textAt("-1, 1, 0"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="1, -1, 0";frame(ratioInput);frame();
+        click(textAt(localized("Frequency ratio",language)));
+        require(app.rollPitchLinkEditor_.value=="2/3","Monzo did not convert back to the exact ratio");
         click(textAt("2/3"));key(gui::Key::A,gui::ModCtrl);
         ratioInput.text="-23.46cent";frame(ratioInput);frame();
         require(app.rollPitchLinkEditor_.kind==1 && app.rollPitchLinkEditor_.direction==1,"Signed cents did not switch selectors");
@@ -3549,8 +4039,13 @@ struct UiTests {
         click(textAt(localized("Cancel",language)));
         require(!gui.popupOpen() && app.document_==beforeDraft && draftDashes(384.)==0,"Cancel left a new note behind");
         click(blankSource);click(blank);
+        click(textAt("Monzo"));
+        click(textAt("1, -1, 0"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="[-1 1 0⟩";frame(ratioInput);frame();
+        click(textAt(localized("↓ Down",language)));
         click(textAt(localized("Apply",language)));
         require(notes.size()==4 && notes.back().start==Beat(5) && notes.back().pitch.hz(440.)==320. &&
+                notes.back().pitchLinks.front().interval==parseLinkInput("2/3") &&
                 notes.back().pitchLinks.front().source=="c" && notes.back().pitchLinks.front().endpoints.sourceTail,
                 "Confirming did not create the linked note at the clicked beat");
         const auto withDraftNote=app.document_;
@@ -3597,6 +4092,13 @@ struct UiTests {
             frame();frame();
             doublePort(position(part.notes[1],9));
             require(gui.popupOpen() && app.rollPitchLinkEditor_.value==linkInput(originalMixed),"Lost original factors");
+            click(textAt(localized("Cent interval",language)));
+            require(std::abs(std::stod(app.rollPitchLinkEditor_.value)-pitchLinkCents(originalMixed))<1.e-9,
+                    "Mixed link omitted a factor or the cent offset");
+            click(textAt("Monzo"));
+            require(app.rollPitchLinkEditor_.value.empty(),"A cent offset was silently dropped from a Monzo");
+            click(textAt(localized("Frequency ratio",language)));
+            require(app.rollPitchLinkEditor_.value==linkInput(originalMixed),"Viewing cents changed the original factors");
             click(textAt("#12AB34"));key(gui::Key::A,gui::ModCtrl);
             gui::Input newColor;newColor.text="#010203";frame(newColor);frame();
             click(textAt(localized("Apply",language)));
@@ -3721,6 +4223,28 @@ struct UiTests {
         ratioInput.text="0/1";frame(ratioInput);frame();
         click(textAt(localized("↑ Up",language)));
         require(app.document_==ratioEdit && !app.noteTransposeError_.empty(),"Invalid property ratio must keep the selection unchanged");
+        app.selected_="c";
+        app.noteSelection_={"c","independent"};
+        frame();frame();
+        click(textAt("Monzo"));
+        click(textAt("-1, 1, 0"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="-1,,1";frame(ratioInput);frame();
+        click(textAt(localized("↑ Up",language)));
+        require(app.document_==ratioEdit,"An empty Monzo coordinate changed a note");
+        click(textAt("-1,,1"));key(gui::Key::A,gui::ModCtrl);
+        ratioInput.text="-1, 1, 0";frame(ratioInput);frame();
+        renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
+        gui::writePng(surface,output/"note-property-monzo.png");
+        click(textAt(localized("↑ Up",language)));
+        require(app.noteTransposeError_.empty() && std::abs(transposeNotes()[1].pitch.hz(440.)-480.)<1.e-8 &&
+                std::abs(transposeNotes()[2].pitch.hz(440.)-440.)<1.e-8 &&
+                transposeNotes()[1].pitchLinks==beforeTranspose.patterns.front().notes[1].pitchLinks,
+                "Monzo transpose lost the exact ratio or selection");
+        click(textAt(localized("↓ Down",language)));
+        require(std::abs(transposeNotes()[1].pitch.hz(440.)-320.)<1.e-8 &&
+                std::abs(transposeNotes()[2].pitch.hz(440.)-440.*2./3.)<1.e-8 &&
+                transposeNotes()[1].pitchLinks==ratioEdit.patterns.front().notes[1].pitchLinks,
+                "Downward Monzo transpose did not undo a fifth");
         // A 12-EDT key at 9@-3 can go down a fourth, but not a fifth, above the C0 floor.
         app.noteInspectorOpen_=false;
         app.rollPitchLinkMode_=true;
@@ -4144,10 +4668,14 @@ struct UiTests {
         app.linkSnap_=buildLinkSnap({.prompt=true,.ratios=false,.custom="5/4",.offerComma=true});
         click(handle(0));click(handle(3,26.f));awaitPath();
         require(gui.popupOpen() && app.linkAnalysis_.current.offers.choices.empty(),"A disconnected pitch was mistaken for an expectation");
-        click(textAt(localized("Optional, e.g. 81/64",language)));
+        click(textAt(localized("Optional, e.g. 81/64 or -6, 4, 0",language)));
         gui::Input expectedInput;expectedInput.text="81/64";frame(expectedInput);frame();awaitPath();
         require(app.linkAnalysis_.current.offers.choices.size()==1 &&
                 app.linkAnalysis_.current.offers.choices[0].sources==LinkExpectedRatio,"Expected ratio entry did not generate an alternative");
+        key(gui::Key::A,gui::ModCtrl);
+        expectedInput.text="-6, 4, 0";frame(expectedInput);frame();awaitPath();
+        require(app.rollPitchLinkEditor_.expected=="-6, 4, 0" && app.linkAnalysis_.current.offers.choices.size()==1 &&
+                app.linkAnalysis_.current.offers.choices[0].sources==LinkExpectedRatio,"Expected Monzo lost the 81/64 alternative");
         click(textAt(localized("Use this path",language)));
         click(textAt(localized("Cancel",language)));
         require(app.document_==compensated,"Cancel applied a manual expectation");
@@ -4628,6 +5156,17 @@ struct UiTests {
             require(app.pianoToolsOpen_ && app.pianoTool_==PianoNoteTool::Random,
                     "Alt+R did not open Randomize");
             screenshot("randomize.png");
+            app.pianoToolsOpen_=false;frame();
+            app.openPianoTool(PianoNoteTool::Limit,false);frame();frame();
+            screenshot("limit.png");
+            app.pianoToolsOpen_=false;frame();
+            app.selected_=app.document_.patterns.front().notes.front().id;
+            app.noteSelection_={app.selected_};
+            app.showPanel("transpose",app.transposeOpen_);frame();frame();
+            screenshot("transpose.png");
+            app.transposeOpen_=false;frame();
+            app.showPanel("expression",app.expressionEditorOpen_);frame();frame();
+            screenshot("expression.png");
             report["passed"]=true;
         }catch(const std::exception &error){report["passed"]=false;report["error"]=error.what();}
         std::ofstream(output/"piano-note-tools.json") << report.dump(2) << '\n';
@@ -22226,6 +22765,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
     if (test == "sf3-drop") return runSoundFontDrop(base,output,language,fixture);
     if (test == "midi-drops") return runMidiDrops(base,output,language,fixture);
     if (test == "rack-switch") return UiTests::checkRackSwitch(base,output);
+    if (test == "tonnetz-export") return UiTests::checkTonnetzExport(base,output,fixture);
     if (test == "score-pitch-collection") return UiTests::checkScorePitchCollection(base,output);
     if (test == "score-note-colors") return UiTests::checkScoreNoteColors(base,output,true);
     if (test == "audio-export-parity") return UiTests::checkAudioExportParity(base,output,fixture);

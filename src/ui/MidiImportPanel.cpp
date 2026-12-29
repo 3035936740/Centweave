@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
 #include "ui/BeginnerGuide.h"
+#include "ui/IntervalControls.h"
 #include "ui/ExampleProjects.h"
 #include "ui/RollMarkerTimeline.h"
 #include "core/ArrangementRows.h"
@@ -91,6 +92,7 @@ void AppShell::setMidiImportTuning(const std::filesystem::path &path) {
     draft.rootNote=draft.anchorDegree=0;
     draft.rootOctave=draft.anchorOctave=4;
     draft.rootOffset=0.;
+    draft.offsetInput={};
     draft.anchorKey=60;
     draft.degreeLabels.clear();
     draft.degrees.clear();
@@ -150,7 +152,7 @@ void AppShell::midiImportPanel() {
     const float errorHeight=draft.error.empty()?0.f:g().wrappedHeight(570,draft.error)+12.f;
     // Match Form's five-pixel gaps. Keep the actions fixed when the window is short.
     const float sourceHeight=31.f+27+54+(targeted?0:27)+27+(splitOption?27:0);
-    const float tuningHeight=28.f+30+(draft.tuning?30:0)+(manual?121:hasMapping?59:0);
+    const float tuningHeight=28.f+30+(draft.tuning?30:0)+(manual?129:hasMapping?59:0);
     const float bodyHeight=(teaching?70:0)+sourceHeight+tuningHeight+errorHeight;
     if(g().beginModal("midi-file-import", L("Import MIDI data"), 648, bodyHeight+88, &open)) {
         const auto &theme=g().theme();
@@ -249,22 +251,31 @@ void AppShell::midiImportPanel() {
                 g().label(area.shrink(10,5).takeBottom(22),L("Notes on unmapped keys are kept muted."),theme.textDim);
             }else if(draft.mappingFile.empty()){
                 const auto &names=pitchClassChoices(rollKeyboard_.preferFlats.value_or(flatNames_));
-                const auto area=form.row(116);
+                const auto area=form.row(124);
                 const float half=std::floor((area.w-8)/2);
                 const auto column=[&](gui::Rect box,const char *title) {
                     g().panel(box,theme.panelAlt,theme.border,3);
                     const auto inner=box.shrink(10,8);
                     g().label(inner.takeTop(18),title,theme.accent);
+                    g().dl().hline(inner.x,inner.right(),inner.bottom()-26,theme.separator);
                     return inner;
                 };
                 const auto root=column(area.takeLeft(half),L("Tuning root (1/1)"));
                 const auto midi=column(area.cutLeft(half+8),L("MIDI starting degree"));
+                // Share both column edges across the cards. The offset unit
+                // and the anchor shortcut sit beside the fields they affect.
+                const IntervalControls units(g(),L("Cents"),L("Frequency ratio"));
+                const float captionW=std::max({textWidth("Note name"),textWidth("Degree"),
+                                               textWidth("Offset"),textWidth("Anchor key")})+3;
+                const float tail=std::max({units.menuWidth,textWidth("Use first note")+18,
+                                           textWidth("Octave")+52,100.f});
                 const auto pitchRow=[&](gui::Rect col,const char *label,const char *key,int &index,
                                         const auto &items,const char *octaveKey,int &octave) {
-                    gui::Row row(col.cutTop(23).takeTop(23));
-                    g().label(row.next(66),label);
-                    const auto oct=row.fromRight(46);
-                    const auto octLabel=row.fromRight(std::max(52.f,textWidth("Octave")));
+                    gui::Row row(col.cutTop(24).takeTop(23));
+                    g().label(row.next(captionW),label);
+                    const auto end=row.fromRight(tail);
+                    const auto oct=end.takeRight(46);
+                    const auto octLabel=end.cutRight(52);
                     g().combo(key,row.rest(),index,items,true,{},0);
                     g().label(octLabel,L("Octave"),theme.textDim,0,gui::Align::Right);
                     g().integer(octaveKey,oct,octave,-1,10);
@@ -272,15 +283,22 @@ void AppShell::midiImportPanel() {
                 const int oldOctave=draft.rootOctave;
                 pitchRow(root,L("Note name"),"root-note",draft.rootNote,names,"root-octave",draft.rootOctave);
                 if(draft.anchorOctave==oldOctave)draft.anchorOctave=draft.rootOctave;
-                gui::Row offset(root.cutTop(51).takeTop(23));
-                g().label(offset.next(66),L("Offset"));
-                g().number("root-offset",offset.rest(),draft.rootOffset,-100.,100.,.01,"%+.4f",true," cent",{0.});
+                gui::Row offset(root.cutTop(52).takeTop(23));
+                g().label(offset.next(captionW),L("Offset"));
+                const auto mode=offset.fromRight(tail);
+                const int key=draft.rootOctave*12+draft.rootNote;
+                pitchOffsetBox(draft.offsetInput,"root-offset",offset.rest(),mode,
+                               draft.rootOffset,(-12-key)*100.-100.,(131-key)*100.+100.,.01,"%+.4f",true,{},0.);
+                if(draft.rootOffset<(-12-key)*100.-100. || draft.rootOffset>(131-key)*100.+100.)
+                    draft.offsetInput.invalid=true;
+                else if(!draft.offsetInput.mode)draft.offsetInput.invalid=false;
 
                 pitchRow(midi,L("Degree"),"start-degree",draft.anchorDegree,draft.degreeLabels,"degree-octave",draft.anchorOctave);
-                gui::Row anchor(midi.cutTop(51).takeTop(23));
-                g().label(anchor.next(66),L("Anchor key"));
-                g().integer("anchor-key",anchor.next(62),draft.anchorKey,0,127,true,{},{60.});
-                if(g().button(L("Use first note"),anchor.rest())){
+                gui::Row anchor(midi.cutTop(52).takeTop(23));
+                g().label(anchor.next(captionW),L("Anchor key"));
+                const auto firstNote=anchor.fromRight(tail);
+                g().integer("anchor-key",anchor.rest(),draft.anchorKey,0,127,true,{},{60.});
+                if(g().button(L("Use first note"),firstNote)){
                     const ImportedMidi::Note *first=nullptr;
                     for(std::size_t i=0;i<draft.midi->tracks.size();++i){
                         if(draft.track && std::size_t(draft.track)!=i+1)continue;
@@ -297,10 +315,20 @@ void AppShell::midiImportPanel() {
                     g().label(readout.takeLeft(120),key,theme.textDim);
                     g().label(readout.cutLeft(120),hz,theme.textBright,0,gui::Align::Right);
                 };
-                frequency(root,"1/1  ·  "+names[draft.rootNote]+std::to_string(draft.rootOctave),draft.rootCents());
-                const auto anchorName=names[draft.anchorKey%12]+std::to_string(draft.anchorKey/12-1);
-                frequency(midi,"MIDI "+std::to_string(draft.anchorKey)+"  ·  "+anchorName,
-                    draft.rootCents()+draft.degrees[draft.anchorDegree]+(draft.anchorOctave-draft.rootOctave)*draft.degrees.back());
+                const auto typed=offsetRatio(draft.offsetInput.mode,draft.offsetInput.text);
+                if(draft.offsetInput.invalid){
+                    const auto reason=typed || !draft.offsetInput.mode?"Out of range":draft.offsetInput.text.empty()?
+                        "No exact conversion. Enter a new interval or switch back.":"Enter cents, a positive ratio or a Monzo.";
+                    caption(root.takeBottom(21),L(reason),theme.red);
+                }else{
+                    // Preview the same interval in both cards while typing. The
+                    // actual key map is committed only on confirmation.
+                    const double preview=draft.rootCents()+(typed?pitchLinkCents({{*typed}})-draft.rootOffset:0.);
+                    frequency(root,"1/1  ·  "+names[draft.rootNote]+std::to_string(draft.rootOctave),preview);
+                    const auto anchorName=names[draft.anchorKey%12]+std::to_string(draft.anchorKey/12-1);
+                    frequency(midi,"MIDI "+std::to_string(draft.anchorKey)+"  ·  "+anchorName,
+                        preview+draft.degrees[draft.anchorDegree]+(draft.anchorOctave-draft.rootOctave)*draft.degrees.back());
+                }
             }
         }
         if(!draft.error.empty())form.warning(draft.error);
@@ -310,7 +338,7 @@ void AppShell::midiImportPanel() {
         if(g().button(L("Cancel"), actions.fromRight(90)))open = false;
         if(!fileRequest_ && g().key(gui::Key::Escape))open = false;
         const bool allowed = !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid() &&
-            !fileRequest_ && (draft.tuningFile.empty() || draft.tuning) && (draft.mappingFile.empty() || draft.mapping) &&
+            !fileRequest_ && (!manual || !draft.offsetInput.invalid) && (draft.tuningFile.empty() || draft.tuning) && (draft.mappingFile.empty() || draft.mapping) &&
             std::ranges::any_of(draft.channels, [](bool channelEnabled) {return channelEnabled;});
         const auto submit=actions.fromRight(128);
         const bool clicked = g().button(L("Import MIDI"), submit, gui::ButtonStyle::Accent, allowed);
@@ -385,7 +413,10 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
     std::optional<midi_import::KeyTuning> tuning;
     if(scale){
         if(draft.mapping)scale->keyboardMapping=draft.mapping;
-        if(!scale->keyboardMapping)scale->rootCents=draft.rootCents();
+        if(!scale->keyboardMapping){
+            if(draft.offsetInput.invalid)throw std::runtime_error("Enter cents, a positive ratio or a Monzo.");
+            scale->rootCents=draft.rootCents();
+        }
         tuning.emplace(*scale,draft.unisonKey());
     }
     std::vector<unsigned> counts(midi.tracks.size());
@@ -441,15 +472,20 @@ void AppShell::applyMidiImport(const MidiImportDraft &draft) {
             marker.label=tuningDisplayName(*scale,marker.scaleGrid->edo);
             if(scale->keyboardMapping)syncMarkerRoot(marker);
             else{
-                marker.scaleRoot=draft.rootNote;
+                // Only the marker's spelling is restricted to a fine offset.
+                // Preserve the original MIDI key alignment across octave carries.
+                const auto baseKey=draft.rootOctave*12+draft.rootNote;
+                const int shift=std::abs(draft.rootOffset)<=100.?0:int(std::lround(draft.rootOffset/100.));
+                const int key=std::clamp(baseKey+shift,-12,131);
+                marker.scaleRoot=(key+12)%12;
                 marker.midiUnisonKey=draft.unisonKey();
-                marker.scaleRootOctave=draft.rootOctave;
-                marker.scaleRootOffsetCents=draft.rootOffset;
+                marker.scaleRootOctave=(key-marker.scaleRoot)/12;
+                marker.scaleRootOffsetCents=draft.rootOffset-(key-baseKey)*100.;
                 marker.label+=" · "+pitchClassChoices(rollKeyboard_.preferFlats.value_or(flatNames_))[marker.scaleRoot]+
                               std::to_string(marker.scaleRootOctave);
-                if(draft.rootOffset!=0.){
+                if(marker.scaleRootOffsetCents!=0.){
                     char offset[40];
-                    std::snprintf(offset,sizeof(offset)," %+.6g¢",draft.rootOffset);
+                    std::snprintf(offset,sizeof(offset)," %+.6g¢",marker.scaleRootOffsetCents);
                     marker.label+=offset;
                 }
             }

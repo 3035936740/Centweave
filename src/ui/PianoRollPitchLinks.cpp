@@ -3,6 +3,8 @@
 #include "ui/BeginnerGuide.h"
 #include "gui/MenuAppearance.h"
 #include "ui/AppearanceColorField.h"
+#include "ui/MonzoPreview.h"
+#include "core/PitchRatioInput.h"
 #include "ui/RollMarkerTimeline.h"
 #include "core/BeatMath.h"
 #include "core/TuningRatio.h"
@@ -34,6 +36,27 @@ void drawDraftOutline(gui::DrawList &draw,gui::Rect rect,gui::Rect grid,gui::Rgb
 
 std::string intervalText(const PitchLinkInterval &interval) {
     return interval.factors.empty()?commaCents(interval.cents):pitchLinkLabel(interval,false);
+}
+bool descending(const PitchLinkInterval &interval) {
+    if(interval.downAtUnison)return true;
+    if(interval.factors.size()==1 && !interval.cents)
+        return interval.factors.front().numerator<interval.factors.front().denominator;
+    return pitchLinkCents(interval)<0;
+}
+std::optional<TuningRatio> exactRatio(const PitchLinkInterval &interval) {
+    if(interval.factors.empty() || interval.cents)return {};
+    if(interval.factors.size()==1)return interval.factors.front();
+    const auto reduced=reducedLink(interval);
+    if(reduced.factors.size()>1)return {};
+    return reduced.factors.empty()?TuningRatio{1,1}:reduced.factors.front();
+}
+std::string intervalFieldText(const PitchLinkInterval &interval,int kind) {
+    if(kind==1)return linkInput({{},pitchLinkCents(interval)});
+    // Only exact factors can supply a ratio or a Monzo. Never infer one
+    // from cents, even if the value happens to be close to a simple ratio.
+    if(kind==0 && !interval.factors.empty())return linkInput(interval);
+    if(auto ratio=exactRatio(interval))return monzoInput(*ratio);
+    return {};
 }
 std::string commaEquation(const PitchLinkInterval &original,const LinkCompensation &item) {
     const auto delta=item.measured?"  "+commaCents(item.cents):" × "+pitchLinkLabel(item.correction,false);
@@ -1407,30 +1430,30 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         const auto found=std::ranges::find(target.pitchLinks,source,&PitchLink::source);
         return found==target.pitchLinks.end()?nullptr:&*found;
     };
+    // Keep the interval underlying each generated field until the user edits
+    // it. Switching through cents must not discard exact factors or offsets.
+    const auto showInterval=[](PitchLinkEditor &editor,int kind,std::optional<PitchLinkInterval> interval) {
+        editor.original=std::move(interval);
+        editor.kind=editor.initialKind=kind;
+        editor.initialDirection=editor.original && descending(*editor.original);
+        editor.value=editor.initialValue=editor.original?intervalFieldText(*editor.original,kind):std::string{};
+    };
     const auto startEditor=[&](const Note &target,const Note &source,PitchLinkEndpoints endpoints,
-                               bool newNote,const PitchLinkInterval *suggested=nullptr) {
+                               bool newNote,const PitchLinkInterval &suggested) {
         auto &editor=rollPitchLinkEditor_;
-        editor={.source=source.id,.target=target.id,.value="3/2",.endpoints=endpoints};
+        editor={.source=source.id,.target=target.id,.endpoints=endpoints};
         if(newNote)editor.draft=target;
         editor.bypass=gui.alt();
         editor.desiredHz=desiredHz>0?desiredHz:target.pitch.hz(document_.referenceHz);
         const auto *edge=newNote?nullptr:existingEdge(target,source.id);
-        const auto *interval=edge?&edge->interval:suggested;
-        if(interval){
-            editor.original=*interval;
-            editor.kind=interval->factors.empty()?1:0;
-            editor.direction=interval->downAtUnison || (interval->factors.size()==1 && !interval->cents ?
-                interval->factors.front().numerator<interval->factors.front().denominator : pitchLinkCents(*interval)<0);
-            editor.value=linkInput(*interval);
-        }
+        const auto &interval=edge?edge->interval:suggested;
+        showInterval(editor,interval.factors.empty()?1:0,interval);
+        editor.direction=editor.initialDirection;
         if(edge && edge->arrowColor){
             char hex[8];
             std::snprintf(hex,sizeof(hex),"#%06X",unsigned(*edge->arrowColor));
             editor.arrowColor=hex;
         }
-        editor.initialValue=editor.value;
-        editor.initialKind=editor.kind;
-        editor.initialDirection=editor.direction;
         gesture={};
         gui.openPopup("pitch-link-editor");
     };
@@ -1528,7 +1551,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             desiredHz=hz*1.5;
             const auto snapped=snapAt(hz,desiredHz,draft.start.value(),gesture.marker);
             draft.pitch.value=std::clamp(pitchLinkedFrequency(hz,snapped.interval),range.low,range.high);
-            startEditor(draft,*portNote,{portTail,false},true,&snapped.interval);
+            startEditor(draft,*portNote,{portTail,false},true,snapped.interval);
             if(!snapWarning.empty())rollPitchLinkEditor_.error=snapWarning;
         }
         consumed=true;
@@ -1554,7 +1577,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     }
     if(chosen){
         const auto *a=findNote(chosen->first),*b=findNote(chosen->second);
-        if(a && b)if(auto *edge=existingEdge(*b,a->id))startEditor(*b,*a,edge->endpoints,false);
+        if(a && b)if(auto *edge=existingEdge(*b,a->id))startEditor(*b,*a,edge->endpoints,false,edge->interval);
         consumed=true;
     }
     if(!consumed && pending && ((pick && (left || right)) || dropped)) {
@@ -1572,7 +1595,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             // editor. A hard conflict still fails the live check in commitLink.
             if(options.prompt || existing || (alternatives && (alternatives->conflict || !alternatives->choices.empty())) ||
                (!snapWarning.empty() && !snappedToCandidate)){
-                startEditor(target,*pending,existing?existing->endpoints:endpoints,!destination,&*suggestion);
+                startEditor(target,*pending,existing?existing->endpoints:endpoints,!destination,*suggestion);
                 if(dropAlternative && !existing)rollPitchLinkEditor_.chosen=*dropAlternative;
                 if(!pulseDraft && !snapWarning.empty())rollPitchLinkEditor_.error=snapWarning;
             }else{
@@ -1581,7 +1604,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                     commitLink(from,target.id,destination?nullptr:&target,endpoints,&*suggestion,{});
                 } catch(const std::invalid_argument &error) {
                     const auto &source=*std::ranges::find(pattern.notes,from,&Note::id);
-                    startEditor(target,source,endpoints,!destination,&*suggestion);
+                    startEditor(target,source,endpoints,!destination,*suggestion);
                     rollPitchLinkEditor_.error=L(error.what());
                 }
                 gui.requestRedraw();
@@ -1591,7 +1614,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         consumed=true;
     } else if(!consumed && pick && edgeHit && (left || right)) {
         if(const auto *source=findNote(edgeHit->source))
-            startEditor(*edgeTarget,*source,edgeHit->endpoints,false);
+            startEditor(*edgeTarget,*source,edgeHit->endpoints,false,edgeHit->interval);
         consumed=true;
     } else if(!consumed && pick && left && portNote) {
         gesture={portNote->id,portTail,false,gui.down(0)?std::optional{probe}:std::nullopt};
@@ -1602,7 +1625,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         consumed=true;
     }
     if(consumed && !gui.isPopupOpen("link-choices"))gui.requestRedraw();
-    const float popupWidth=std::min(dynamicLinks && !savedEditor.bypass?458.f:347.f,gui.screen().w-8.f);
+    const float popupWidth=std::min(dynamicLinks && !savedEditor.bypass?458.f:432.f,gui.screen().w-8.f);
     if(!gui.beginPopup("pitch-link-editor",{},popupWidth,0,gui::Side::Floating)) {
         rollPitchLinkEditor_.draft.reset();
         // While linking, Ctrl owns the endpoint lock, not the roll's selection cursor.
@@ -1618,16 +1641,29 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         return true;
     }
     const auto *old=editor.draft?nullptr:existingEdge(*target,editor.source);
-    const auto intervalFromEditor=[&] {
-        if(editor.original && editor.value==editor.initialValue && editor.kind==editor.initialKind) {
+    const auto ratioText=[&] {
+        return editor.value.find('/')!=std::string::npos || !ratioProductSign(editor.value).empty();
+    };
+    const auto parseEditorInput=[&]()->std::optional<PitchLinkInterval>{
+        if(editor.kind!=2 || ratioText() ||
+           editor.value.find('c')!=std::string::npos || editor.value.ends_with("¢"))
+            return parseLinkInput(editor.value);
+        if(auto ratio=parseMonzoRatio(editor.value))return PitchLinkInterval{{*ratio}};
+        return {};
+    };
+    const auto unchangedField=[&] {
+        return editor.original && editor.value==editor.initialValue && editor.kind==editor.initialKind;
+    };
+    const auto intervalFromEditor=[&]()->std::optional<PitchLinkInterval> {
+        if(unchangedField()) {
             if(editor.direction==editor.initialDirection)return *editor.original;
             return directedLink(*editor.original,editor.direction!=0);
         }
-        const auto parsed=parseLinkInput(editor.value);
-        if(!parsed)throw std::invalid_argument(L("Enter cents or a positive integer ratio."));
-        return directedLink(*parsed,editor.direction!=0);
+        if(auto parsed=parseEditorInput())return directedLink(std::move(*parsed),editor.direction!=0);
+        return {};
     };
-    const std::array<std::string_view,2> kinds{L("Frequency ratio"),L("Cent interval")},directions{L("↑ Up"),L("↓ Down")};
+    const std::array<std::string_view,3> kinds{L("Frequency ratio"),L("Cent interval"),"Monzo"};
+    const std::array<std::string_view,2> directions{L("↑ Up"),L("↓ Down")};
     const auto title=gui.menuRow(23);
     gui.dl().fill(title,theme.panelInset);
     gui.label(title.cutLeft(6),L("Pitch Linking"),theme.textBright);
@@ -1643,38 +1679,47 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             restore=gui.button(L("Restore linked pitch"),row.takeRight(142).takeTop(22));
     }
     const auto choices=gui.menuRow(28).shrink(0,2);
-    const int kind=gui.segmented("kind",choices.takeLeft(choices.w*.48f),kinds,editor.kind);
+    const float labelWidth=std::max(gui.font().measure(kinds[0],theme.fontSize),gui.font().measure(kinds[1],theme.fontSize));
+    const float directionWidth=std::clamp(choices.w-10.f-3.f*(std::ceil(labelWidth)+9.f),108.f,143.f);
+    const int kind=gui.segmented("kind",choices.cutRight(directionWidth+10),kinds,editor.kind);
     if(kind!=editor.kind) {
-        editor.kind=kind;
-        editor.chosen.reset();
-        editor.value=kind==0?"3/2":"100";
+        showInterval(editor,kind,intervalFromEditor());
+        if(editor.value.empty())editor.chosen.reset();
         editor.error.clear();
     }
-    const int direction=gui.segmented("direction",choices.takeRight(choices.w*.48f),directions,editor.direction);
+    const int direction=gui.segmented("direction",choices.takeRight(directionWidth),directions,editor.direction);
     if(direction!=editor.direction) {
         editor.direction=direction;
         editor.chosen.reset();
         editor.error.clear();
     }
     const auto intervalField=gui.menuRow(28).shrink(0,2);
-    if(gui.textField("interval",intervalField,editor.value,"5/4, 100c")){
+    const auto hint=editor.value.empty() && unchangedField()?
+        L("No exact conversion. Enter a new interval or switch back."):
+        editor.kind==2?"-1, 1, 0":editor.kind==1?"100c":"5/4";
+    if(gui.textField("interval",intervalField,editor.value,hint)){
+        editor.original.reset();
         editor.error.clear();
         editor.chosen.reset();
-        if(auto value=parseLinkInput(editor.value)){
-            editor.kind=value->factors.empty()?1:0;
-            editor.direction=editor.kind?value->cents<0:
-                value->factors.front().numerator<value->factors.front().denominator;
+        if(auto value=parseEditorInput()){
+            editor.kind=value->factors.empty()?1:ratioText()?0:2;
+            editor.direction=descending(*value);
         }
     }
     const auto destinationIndex=editor.draft?std::optional<std::size_t>{}:indexOf(target);
     const auto sourceIndex=*indexOf(source);
     const bool usingPaths=offerPaths && !editor.bypass;
     bool pathConflict=false,invalidGoal=false,staleChoice=false;
-    std::optional<PitchLinkInterval> input;
-    try {
-        input=intervalFromEditor();
-        targetHz=pitchLinkedFrequency(sourceHz,*input);
-    } catch(const std::invalid_argument &) {}
+    // An unavailable representation keeps its source for switching back,
+    // but the empty field cannot preview or apply that hidden interval.
+    const auto input=editor.value.empty()?std::nullopt:intervalFromEditor();
+    if(input)targetHz=pitchLinkedFrequency(sourceHz,*input);
+    if(editor.kind==2 && !editor.value.empty()){
+        monzoPreview(gui,gui.menuRow(20),input?exactRatio(*input):std::nullopt,L("Enter integer exponents, e.g. -1, 1, 0."));
+    } else if(input && !ratioProductSign(editor.value).empty()) {
+        if(const auto ratio=exactRatio(*input))
+            gui.label(gui.menuRow(20),"= "+linkInput({{*ratio}})+"   ·   "+commaCents(pitchLinkCents(*input)),theme.accent);
+    }
     const auto manualGoal=[&]()->std::optional<PitchLinkInterval> {
         const auto parsed=parseLinkInput(editor.expected);
         if(!parsed || parsed->factors.empty())return {};
@@ -1727,13 +1772,13 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 if(gui.hoverable(goalRow))gui.tooltip(route);
             } else {
                 gui.label(goalRow.takeLeft(116),L("Expected ratio"),theme.textDim,theme.smallFont);
-                if(gui.textField("expected-ratio",goalRow.cutLeft(116),editor.expected,L("Optional, e.g. 81/64"))) {
+                if(gui.textField("expected-ratio",goalRow.cutLeft(116),editor.expected,L("Optional, e.g. 81/64 or -6, 4, 0"))) {
                     editor.chosen.reset();
                     editor.error.clear();
                     alternativesFor(*input);
                 }
                 invalidGoal=!editor.expected.empty() && !manualGoal();
-                if(invalidGoal)gui.label(gui.menuRow(22),L("Enter a positive integer ratio or leave blank."),theme.red,theme.smallFont);
+                if(invalidGoal)gui.label(gui.menuRow(22),L("Enter a positive ratio or Monzo, or leave blank."),theme.red,theme.smallFont);
             }
         }
         if(state.pending) {
@@ -1779,8 +1824,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     appearanceColorField(gui,colorRow.cutLeft(115),"link-color",editor.arrowColor,language_);
     const auto rgb=appearanceColor(editor.arrowColor);
     const bool validColor=editor.arrowColor.empty() || rgb.has_value();
-    const bool styleOnly=old && !editor.chosen && editor.value==editor.initialValue && editor.kind==editor.initialKind &&
-        editor.direction==editor.initialDirection && editor.endpoints==old->endpoints;
+    const bool styleOnly=old && !editor.chosen && input==old->interval && editor.endpoints==old->endpoints;
     if(!validColor)gui.label(gui.menuRow(22),L("Enter a color as #RRGGBB."),theme.red);
     const bool outside=!styleOnly && !range.contains(targetHz);
     if(editor.draft) {
@@ -1805,7 +1849,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                         message,theme.red,theme.smallFont);
     }
     const bool canApply=validColor && !outside && !invalidGoal && !staleChoice && !pathConflict &&
-                        (!editor.chosen || usingPaths) && (styleOnly || !editor.value.empty());
+                        (!editor.chosen || usingPaths) && (styleOnly || (editor.kind==2?input.has_value():!editor.value.empty()));
     const auto controls=gui.menuRow(29).shrink(0,2);
     const auto cancelButton=old?controls.cutLeft(114).takeLeft(100):controls.takeLeft(100);
     const bool previewCents=centsPractice && old && editor.kind==1 && editor.value=="100c";
@@ -1822,7 +1866,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         }
     } else if(gui.button(L("Apply"),controls.takeRight(100),gui::ButtonStyle::Accent,canApply)) {
         try {
-            auto interval=styleOnly?PitchLinkInterval{}:intervalFromEditor();
+            if(!input)throw std::invalid_argument(L("Enter cents, a positive ratio or a Monzo."));
+            auto interval=*input;
             if(editor.chosen) {
                 const auto &live=alternativesFor(interval,true);
                 const auto match=std::ranges::find(live.choices,*editor.chosen);

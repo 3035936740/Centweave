@@ -85,13 +85,20 @@ void AppShell::expressionEditorPanel(){
             if(press.rightClicked && !blocked){const auto index=nearest();if(index>=0){prepareCurveEdit();auto before=document_;eraseNoteCurvePoint(*note,type,std::size_t(index));expressionPoint_=-1;changed(std::move(before));}}
             f->pushDisabled(bool(expressionBefore_));
             f->number(L("Relative beat"),expressionBeat_,0,1000000,.25,"%.6f");
-            f->number(L(type==NoteCurveType::Pitch?"Value / cents":"Value / normalized"),expressionValue_,-1e6,1e6,type==NoteCurveType::Pitch?1:.01,"%.6f");
+            bool invalidPitch=false;
+            if(type==NoteCurveType::Pitch)
+                pitchOffsetField(*f,"Value",expressionValue_,-1e6,1e6,1,"%.6f","¢",0.,&invalidPitch);
+            else f->number(L("Value / normalized"),expressionValue_,-1e6,1e6,.01,"%.6f");
             auto commit=[&](auto command){prepareCurveEdit();auto before=document_;if(command())changed(std::move(before));else status_="Invalid curve point or curve capacity reached.";};
+            f->pushDisabled(invalidPitch);
             if(f->button(L("Add point")))commit([&]{const auto ok=insertNoteCurvePoint(*note,type,Beat::fromDouble(expressionBeat_),expressionValue_);if(ok)expressionPoint_=-1;return ok;});
+            f->popDisabled();
+            f->sameLine();
+            f->pushDisabled(invalidPitch || expressionPoint_<0);
+            if(f->button(L("Apply point")))commit([&]{return setNoteCurvePoint(*note,type,std::size_t(expressionPoint_),Beat::fromDouble(expressionBeat_),expressionValue_);});
+            f->popDisabled();
             f->sameLine();
             f->pushDisabled(expressionPoint_<0);
-            if(f->button(L("Apply point")))commit([&]{return setNoteCurvePoint(*note,type,std::size_t(expressionPoint_),Beat::fromDouble(expressionBeat_),expressionValue_);});
-            f->sameLine();
             if(f->button(L("Remove point")))commit([&]{const auto ok=eraseNoteCurvePoint(*note,type,std::size_t(expressionPoint_));expressionPoint_=-1;return ok;});
             f->popDisabled();
             f->sameLine();

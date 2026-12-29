@@ -1316,19 +1316,24 @@ void AppShell::drawAudioPerformance(Rect panel) {
     else if(g().hoverable(tracks))g().hint(L("Instrument tracks rendered in the latest audio callback."));
 }
 
-void AppShell::followPlaybackCursor(float &firstBeat, Rect grid, float beatWidth, double cursor, float anchor) {
+std::optional<float> AppShell::followPlaybackCursor(float &firstBeat, Rect grid, float beatWidth, double cursor, float anchor) {
     if (playbackScroll_ == PlaybackScroll::Off || grid.empty() || g().anyActive() ||
         g().dragging() || g().focusLost() || g().modalOpen() || g().popupOpen() ||
-        g().wheel().x || g().wheel().y) return;
+        g().wheel().x || g().wheel().y) return {};
     for (int button = 0; button < 3; ++button)
-        if (g().pressed(button) || g().down(button) || g().released(button)) return;
+        if (g().pressed(button) || g().down(button) || g().released(button)) return {};
 
     const double visibleBeats = grid.w / beatWidth;
-    if (playbackScroll_ == PlaybackScroll::Continuous)
-        firstBeat = float(std::max(0., cursor - anchor * visibleBeats));
-    else if (cursor + .5 / beatWidth < firstBeat || cursor >= firstBeat + .94 * visibleBeats)
-        firstBeat = float(std::max(0., cursor));
     g().requestRedraw(1. / 60);
+    if (playbackScroll_ == PlaybackScroll::Continuous) {
+        const auto left=cursor-anchor*visibleBeats;
+        firstBeat=float(std::max(0.,left));
+        // Do not project back through the rounded scroll offset. It can
+        // alternate between adjacent pixel columns at a fixed anchor.
+        if(left>=0)return grid.x+anchor*grid.w;
+    } else if (cursor + .5 / beatWidth < firstBeat || cursor >= firstBeat + .94 * visibleBeats)
+        firstBeat = float(std::max(0., cursor));
+    return {};
 }
 
 void AppShell::toolbar(Rect r) {

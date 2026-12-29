@@ -4,6 +4,10 @@
 
 namespace cw {
 std::optional<PitchLinkInterval> parseLinkInput(std::string_view);
+// In a dedicated Monzo field a single integer is the exponent of 2.
+// In mixed interval fields bare numbers keep their usual meaning in cents.
+std::optional<TuningRatio> parseMonzoRatio(std::string_view);
+std::string monzoInput(TuningRatio);
 PitchLinkInterval reducedLink(const PitchLinkInterval &);
 std::string linkInput(const PitchLinkInterval &);
 PitchLinkInterval directedLink(PitchLinkInterval,bool down);

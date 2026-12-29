@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/Form.h"
+#include "ui/IntervalControls.h"
 #include <iostream>
 #include <array>
 #include <stdexcept>
@@ -18,6 +19,24 @@ int main(int argc,char **argv){try{
         std::optional<gui::Vec2> field;
         for(const auto *list:g.drawOrder())for(const auto &c:list->commands())if(c.type==gui::DrawCmd::Text){const auto shown=std::string_view(list->textData()).substr(c.offset,c.count);check(shown.find("...")==std::string_view::npos && shown.find("##")==std::string_view::npos,"Form label is truncated or exposes widget ID");if(shown=="440.00" && c.rect.y<rows[0].bottom())field=gui::Vec2{c.rect.cx(),c.rect.cy()};}
         check(field.has_value(),"Wrapped form numeric field missing");gui::Input click;click.mouse=*field;draw(click);click.buttons[0]=true;click.presses[0]=1;click.clickCount[0]=2;draw(click);click.buttons[0]=false;click.presses[0]=0;click.releases[0]=1;draw(click);gui::Input typed;typed.text="442";draw(typed);gui::Input enter;enter.keys.push_back({gui::Key::Enter,0,false});draw(enter);check(value==442,"Wrapped form numeric control is not interactive");++cases;
+    }
+    for(bool chinese:{false,true})for(float width:{210.f,300.f,434.f,594.f,640.f,860.f}){
+        g.beginFrame({},width+20,300,30);
+        const IntervalControls controls(g,chinese?"音分":"Cents",chinese?"频率比":"Frequency ratio");
+        Form form(g,{10,10,width,280},130);
+        const auto time=form.numberRow("Time");
+        const auto [value,selector]=controls.besideNumber(form.numberRow("Pitch"),form.area().right());
+        check(value.x==time.x && value.w>=44 && selector.w>=22,"Interval field or selector is inaccessible");
+        check(value.right()+controls.gap==selector.x && selector.right()<=form.area().right(),
+              "Interval controls overlap or overflow the row");
+        if(width>=594)
+            check(value.w==time.w,"Pitch and time fields do not align");
+        if(width==594)
+            check((selector.w==controls.tabsWidth)==chinese,"Unit layout ignored the translated label width");
+        form.stretchNumericFields();
+        const auto stretched=controls.besideNumber(form.numberRow("Offset"),form.area().right());
+        check(stretched.units.right()==form.area().right(),"Stretched unit field left an empty margin");
+        g.endFrame();
     }
     {
         std::string text, other;

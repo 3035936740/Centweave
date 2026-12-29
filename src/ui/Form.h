@@ -18,6 +18,7 @@ class Form {
     void indent(float px);
     gui::Rect row(float height);            // full-width custom row
     gui::Rect controlRow(float height = 24); // aligned with labeled controls
+    gui::Rect numberRow(std::string_view label); // same value bounds as number()
     gui::Rect inlineItem(float width, float height = 24);
     void stretchNumericFields() noexcept {stretchNumericFields_=true;}
     // A final inline button/checkbox row has not passed through flushInline().

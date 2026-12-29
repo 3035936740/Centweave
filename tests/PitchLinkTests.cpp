@@ -36,9 +36,30 @@ void snapOptions(const std::filesystem::path &output) {
     require(parseLinkInput("3")==PitchLinkInterval{{},3.} &&
             parseLinkInput("23.46c")==PitchLinkInterval{{},23.46} &&
             parseLinkInput("-23.46")==PitchLinkInterval{{},-23.46},"Implicit cents or decimal parsing failed");
+    for(auto text:{"-1, 1, 0","-1 1 0","[-1 1 0⟩","[-1 1>","[−1，+1，0]","  -1,1  0  "})
+        require(parseMonzoRatio(text)==TuningRatio{3,2} && parseLinkInput(text)==parseLinkInput("3/2"),
+                "Monzo failed to produce an exact fifth");
+    require(parseMonzoRatio("1")==TuningRatio{2,1} && parseLinkInput("1")==PitchLinkInterval{{},1.} &&
+            parseMonzoRatio("0,0,0")==TuningRatio{1,1} && parseMonzoRatio("1 -1 0")==TuningRatio{2,3} &&
+            parseMonzoRatio("-2,0,0,1")==TuningRatio{7,4} && parseMonzoRatio("-4,4,-1")==TuningRatio{81,80} &&
+            monzoInput({6,5})=="1, 1, -1" && monzoInput({3,2})=="-1, 1, 0" &&
+            parseMonzoRatio(monzoInput({37,32}))==TuningRatio{37,32},
+            "Monzo direction, prime positions or round trip failed");
+    for(auto text:{"","  ","[]","-1,,1","-1, ,1",",1","-1,1,","[1 2","1 2>","-1.0,1","1,-",
+                   "+-1,1","1-1","1/2,1","1,2c","1,1e3","64,0","62,2","-99999999999999,1"})
+        require(!parseMonzoRatio(text),"Invalid or overflowing Monzo accepted");
     for(auto text:{"","0/1","-2/3","1/-1","0/0","1/0","1.5/2","NaN","inf","Infinity","1e999",
                    "1e9cent","1/2/3","18446744073709551616/1","--1","12Hz"})
         require(!parseLinkInput(text),"Unsafe interval accepted");
+    for(auto text:{"3/2*81/80"," 3/2 × 81/80 ","3/2＊9/8*9/10","1.5*1.0125"})
+        require(parseLinkInput(text)==parseLinkInput("243/160"),"Pitch-link product was not reduced exactly");
+    require(parsePitchLinkRatio("3/2*81/80",true)==TuningRatio{160,243} &&
+            parseLinkInput("2/3*3/2")==parseLinkInput("1/1") &&
+            parseLinkInput("18446744073709551615/1*2/1*1/18446744073709551615")==parseLinkInput("2/1"),
+            "Product direction, unison or late cancellation failed");
+    for(auto text:{"*3/2","3/2*","3/2**81/80","3/2*0/1","3/2*1/0","3/2*1/2/3","3/2*10c",
+                   "18446744073709551615/1*2/1"})
+        require(!parsePitchLinkRatio(text,false),"Invalid or oversized product accepted");
     const auto down=parseLinkInput("4/5").value();
     require(directedLink(down,true)==down && directedLink(down,false)==parseLinkInput("5/4") &&
             directedLink({{},-12.},false).cents==12.,"Direction applied twice");
@@ -1036,6 +1057,9 @@ void projectAndPlayback(const std::filesystem::path &output,const std::filesyste
     const auto reopened=loadProject(path);
     require(reopened==saved,"Project round trip changed pitch links");
     auto complex=saved;
+    setPitchLink(complex.patterns.front(),"a","b",parseLinkInput("3/2*81/80").value(),reference);
+    saveProject(complex,output/"product-link.cwv");
+    require(loadProject(output/"product-link.cwv")==complex,"Pitch-link product changed on disk");
     const PitchLinkInterval mixed{{{5,4},{6,5},{9007199254740993ULL,9007199254740992ULL}},-1.54};
     setPitchLink(complex.patterns.front(),"a","b",mixed,reference);
     saveProject(complex,output/"mixed-link.cwv");

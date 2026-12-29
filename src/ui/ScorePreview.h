@@ -65,6 +65,7 @@ struct ScorePreviewRange {
 };
 struct ScorePreviewSettings {
     ScorePreviewRange range;
+    TonnetzView tonnetz;
     int width = 1440, height = 1080, fps = 30;
     int style = 1, palette = 0, colors = 0, preset = 0;
     int marker = scorePreviewNoMarker, line = 0, ripple = scorePreviewNoHitEffect, animation = 0, grade = 0;
@@ -109,7 +110,7 @@ struct ScorePreviewSettings {
     bool bloom = false, transition = false, volumeFadeIn = false, outroFade = true, shake = false, fisheye = false;
     bool noteSink = true, highlightPlayingNotes = true, dimPlayedNotes = false;
     bool particles = false, accelerateFisheye = true;
-    bool showsKeyboard() const {return keyboard && !fisheye;}
+    bool showsKeyboard() const {return keyboard && !fisheye && !tonnetz.enabled;}
     int distortion=0; // Pincushion, Barrel
     double lensStrength=.35;
     int particleMode=0,particleDirection=1,particleAmount=120;
@@ -135,6 +136,7 @@ struct ScorePreviewSoundtrack {
     Document playbackDocument(double length) const;
 };
 
+struct TonnetzSources;
 struct ScorePreviewScene {
     struct NoteBar {
         double start, end, midi;
@@ -168,6 +170,7 @@ struct ScorePreviewScene {
         std::vector<std::pair<double,std::size_t>> changes; // Pattern-local beats, same clock as master pitch.
     };
     std::vector<ChordTuning> microTunings;
+    std::vector<int> tonnetzDivisions; // Exact octave grids, parallel to microTunings.
     std::vector<TuningLane> tuningLanes;
     std::vector<std::vector<const Pattern::MasterPitchEvent *>> bendLanes{{}};
     TempoMap tempo;
@@ -197,7 +200,10 @@ struct ScorePreviewScene {
 
 struct ScorePreviewLens;
 gui::Vec2 scoreLensSource(gui::Vec2,gui::Rect,const ScorePreviewSettings &);
+struct TonnetzGrid;
 struct ScorePreviewLayers {
+    mutable std::shared_ptr<const TonnetzGrid> tonnetzGrid;
+    mutable std::shared_ptr<const TonnetzSources> tonnetzSources;
     mutable std::shared_ptr<ScorePreviewLens> lens;
     // Each preview or export builds its own lazy notation cache.
     mutable std::shared_ptr<KeyboardRows> keyboardRows;

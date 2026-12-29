@@ -89,6 +89,19 @@ struct ChannelPanelTests {
             input.buttons[0]=true;input.presses[0]=1;input.clickCount[0]=1;frame(input);
             input.buttons[0]=false;input.presses[0]=0;input.releases[0]=1;frame(input);idle();
         };
+        const auto typeInterval=[&](gui::Vec2 field,std::string value){
+            click(field);
+            gui::Input select;
+            select.mods=gui::ModCtrl;
+            select.keys={{gui::Key::A,gui::ModCtrl,false}};
+            frame(select);
+            gui::Input type;
+            type.text=std::move(value);
+            frame(type);
+            gui::Input enter;
+            enter.keys={{gui::Key::Enter,0,false}};
+            frame(enter);idle();
+        };
         auto &d=app.document_;
         auto &source=d.channels.front();
         const auto module=std::string("resources/preset-plugins/windows-x64/");
@@ -105,6 +118,21 @@ struct ChannelPanelTests {
             shot("soundfont-tone");
             click(point("Sound and preset"));
             check(d==tone,"Switching SoundFont tabs edited the patch");
+            click(point("Sound parameters"));
+            const auto depth=point("LFO Depth");
+            click(depth);
+            click(point("Frequency ratio"));
+            typeInterval({depth.x,depth.y+19},"81/80");
+            auto expected=tone.channels.front().sf2Tone;
+            expected.values[5]=1200.*std::log2(81./80.);
+            check(std::abs(source.sf2Tone.values[5]-expected.values[5])<1e-8,
+                  "SoundFont depth ratio was lost");
+            shot("soundfont-ratio");
+            click(depth);click(point("Monzo"));
+            check(!find("-4, 4, -1").empty(),"SoundFont depth lost the exact interval");
+            shot("soundfont-monzo");
+            typeInterval({depth.x,depth.y+19},"0, 0, 0");
+            check(source.sf2Tone==tone.channels.front().sf2Tone,"Changing depth affected another SoundFont value");
             app.closeChannelSettings(0);
             source.kind="sampler";source.name="120-crossed";source.asset="resources/samples/Drum-Loops/120-crossed.wav";
             app.openChannelSettings(0);
@@ -144,6 +172,14 @@ struct ChannelPanelTests {
             shot("drum-pads");
             const auto first=readDrumKit(d.channels.back().pluginState);
             check(first==exampleDrumKit(),"Did not load the example kit");
+            const auto pitch=point("Pitch (cents)");
+            click(pitch);click(point("Monzo"));
+            typeInterval({pitch.x,pitch.y+61},"-1, 1, 0");
+            check(std::abs(readDrumKit(d.channels.back().pluginState).pads[w.drumPad].cents-
+                           1200.*std::log2(1.5))<1e-8,"Drum pad lost the Monzo offset");
+            shot("drum-pad-monzo");
+            typeInterval({pitch.x,pitch.y+61},"0, 0, 0");
+            check(readDrumKit(d.channels.back().pluginState)==first,"Monzo changed another pad or parameter");
             const auto press=hit(1);
             gui::Input input;
             input.mouse=press;frame(input);

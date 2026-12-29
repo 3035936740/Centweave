@@ -3,6 +3,9 @@
 
 #include "analysis/ChordDictionary.h"
 #include "core/Paths.h"
+#include "core/PitchLinkSnap.h"
+#include "ui/TonnetzInspect.h"
+#include "ui/TonnetzGrid.h"
 #include "instruments/BuiltinFactory.h"
 #include <SDL3/SDL_misc.h>
 #include <algorithm>
@@ -82,6 +85,14 @@ std::shared_ptr<const Document> AppShell::scorePreviewProjectInput(bool starting
     if (std::ranges::all_of(document_.channels, isBuiltinInstrument) &&
         std::ranges::all_of(document_.mixer, [](const auto &bus) { return bus.effects.empty(); })) {
         if (scorePreviewProject_ && *scorePreviewProject_ == document_) return scorePreviewProject_;
+        if(scorePreviewProject_ && scorePreviewProject_->tonnetz!=document_.tonnetz){
+            // Match the cached playback snapshot without touching the live project.
+            auto snapshot=std::make_shared<Document>(document_);
+            snapshot->tonnetz=scorePreviewProject_->tonnetz;
+            if(*scorePreviewProject_==*snapshot)return scorePreviewProject_;
+            snapshot->tonnetz=document_.tonnetz;
+            return snapshot;
+        }
         return std::make_shared<const Document>(document_);
     }
 
@@ -95,7 +106,12 @@ std::shared_ptr<const Document> AppShell::scorePreviewProjectInput(bool starting
     }
     checkPluginCapture();
     auto snapshot = stoppedAudioSnapshot(editable);
-    if (scorePreviewProject_ && *scorePreviewProject_ == snapshot) return scorePreviewProject_;
+    if(scorePreviewProject_){
+        const auto view=snapshot.tonnetz;
+        snapshot.tonnetz=scorePreviewProject_->tonnetz;
+        if(*scorePreviewProject_==snapshot)return scorePreviewProject_;
+        snapshot.tonnetz=view;
+    }
     return std::make_shared<const Document>(std::move(snapshot));
 }
 
@@ -164,6 +180,8 @@ void AppShell::pollScorePreviewLoad() {
                 scorePreviewTreeScroll_ = 0;
                 scorePreviewViewPan_ = {};
                 scorePreviewSettings_.range={};
+                scorePreviewSettings_.tonnetz=midi?TonnetzView{}:document_.tonnetz;
+                tonnetzDraft_.reset();
                 scorePreviewSettings_.patternOrder.clear();
                 scorePreviewSettings_.instrumentOrder.clear();
                 scorePreviewSettings_.instruments.clear();
@@ -614,6 +632,160 @@ void AppShell::scoreChordDetails(Form &form, bool activeFrame) {
     if (!scoreChordEditError_.empty()) form.warning(scoreChordEditError_);
 }
 
+// Pasting a complete origin in the offset field is optional. Keep the
+// current octave when the supplied anchor has no octave of its own.
+static void pastedTonnetzOrigin(TonnetzView &v) {
+    std::string_view text=v.offset;
+    const auto trim=[&]{
+        const auto first=text.find_first_not_of(" \t");
+        text=first==text.npos?std::string_view{}:text.substr(first);
+    };
+    trim();
+    if(text.empty())return;
+    const int letter=std::toupper(static_cast<unsigned char>(text.front()))-'A';
+    if(letter<0 || letter>=7)return;
+    constexpr int notes[]={9,11,0,2,4,5,7};
+    int note=notes[letter],octave=v.octave;
+    text.remove_prefix(1);
+    if(text.starts_with('#') || text.starts_with("♯")){++note;text.remove_prefix(text.front()=='#'?1:3);}
+    else if(text.starts_with('b') || text.starts_with("♭")){--note;text.remove_prefix(text.front()=='b'?1:3);}
+    if(!text.empty() && std::isdigit(static_cast<unsigned char>(text.front()))){
+        const auto [p,ec]=std::from_chars(text.data(),text.data()+text.size(),octave);
+        if(ec!=std::errc{} || octave>10)return;
+        text.remove_prefix(p-text.data());
+    }
+    trim();
+    if(text.starts_with('+')){
+        text.remove_prefix(1);
+        trim();
+        if(text.empty())return;
+    }
+    const int key=octave*12+note;
+    if(key<0 || key>=132)return;
+    auto trial=v;
+    trial.note=key%12;
+    trial.octave=key/12;
+    trial.offset=text.empty()?"0":std::string(text);
+    trial.notation=text.starts_with('[') || text.find(',')!=text.npos ? 2 : text.find('/')!=text.npos?1:0;
+    if(trial.originCents())v=std::move(trial);
+}
+
+void AppShell::tonnetzControls(Form &form) {
+    auto &ui=form.gui();
+    gui::Gui::Scope scope(ui,"tonnetz");
+    auto &view=scorePreviewSettings_.tonnetz;
+    // Neither auditioning this view nor applying a visual-only edit should
+    // stop the transport, rebuild the plugin graph or retune a note.
+    const auto save=[&]{
+        if(scorePreviewMidi_ || view==document_.tonnetz)return;
+        auto before=document_;
+        document_.tonnetz=view;
+        history_.commit(std::move(before),document_);
+        historyFollowLatest_=true;
+        editCommitted_=true;
+        extensionEvent("project.changed");
+        refreshSaveState();
+        try{recoveryWriter_.submit(document_,storageDirectory(StorageLocation::Recovery)/"recovery.cwv");}
+        catch(const std::exception &e){status_=e.what();}
+    };
+    const auto toggleRow=form.row(22);
+    const auto about=toggleRow.takeRight(std::max(58.f,ui.font().measure(L("About"),ui.fontSize())+14.f));
+    if(ui.checkbox(L("Tonnetz"),toggleRow.cutRight(about.w+6),view.enabled,form.enabled())){
+        tonnetzDraft_.reset();
+        if(!view.enabled && document_.tonnetz.enabled)save();
+    }
+    if(ui.button(L("About"),about,ButtonStyle::Flat,true,L("About Tonnetz")))ui.openPopup("about-net");
+    if(ui.beginPopup("about-net",about,std::min(496.f,ui.width()-8))){
+        const auto paragraph=[&](const char *text){
+            const auto area=ui.menuRow(ui.wrappedHeight(ui.popupContent().w-20,text)+7).shrink(6,2);
+            ui.textWrapped(area,text,ui.theme().text);
+        };
+        ui.menuLabel(L("About Tonnetz"));
+        if(view.enabled && scorePreviewLayers_ && scorePreviewLayers_->tonnetzGrid){
+            const auto &grid=*scorePreviewLayers_->tonnetzGrid;
+            if(grid.edo){
+                char summary[192];
+                std::snprintf(summary,sizeof(summary),"%d EDO     A = +%d     B = +%d     A − B = %+d",
+                              grid.edo,grid.a,grid.b,grid.a-grid.b);
+                ui.label(ui.menuRow(25).shrink(6,0),summary,ui.theme().accent);
+                std::snprintf(summary,sizeof(summary),"%s   %d / %d      %s   %d      %s   %d",L("Axis cycles"),
+                              grid.cycle(grid.a),grid.cycle(grid.b),L("Layers"),grid.layers,
+                              L("Classes per layer"),grid.edo/grid.layers);
+                paragraph(summary);
+            }else ui.label(ui.menuRow(25).shrink(6,0),L("5-limit JI"),ui.theme().accent);
+        }
+        paragraph(L("The ring marks 1/1. Repeated dots show the same pitch class. Octave doublings share a dot and count separately."));
+        ui.menuSeparator();
+        paragraph(L("EDO uses the patent val. A (right) is the step count for 3/2 and B (upper right) for 5/4. The lower right step is A − B."));
+        paragraph(L("In N-EDO, step S returns after N / gcd(N, S) moves. The two axes together form gcd(N, A, B) layers. Layer L starts L steps above 1/1."));
+        ui.menuSeparator();
+        paragraph(L("5-limit JI uses the exponents of 3 and 5 in the reduced ratio to 1/1. Octaves are equivalent. Other prime factors are outside this plane."));
+        paragraph(L("Without a verified ratio, JI matches by pitch within four hexagonal steps of the origin. Ties remain ambiguous. Zoom never changes this search."));
+        ui.menuSeparator();
+        ui.menuLabel(L("Theory references · Xenharmonic Wiki"));
+        const auto links=[&](std::initializer_list<std::pair<const char*,const char*>> pages){
+            auto line=ui.menuRow(25).shrink(4,1);
+            const float width=line.w/float(pages.size());
+            for(const auto &[label,page]:pages){
+                const std::string url=std::string("https://en.xen.wiki/w/")+page;
+                if(ui.button(label,line.takeLeft(width-2),ButtonStyle::Flat,true,url) && !SDL_OpenURL(url.c_str()))
+                    ui.setClipboard(url);
+                line.x+=width;
+            }
+        };
+        links({{"Lattice","Lattice"},{"Patent val","Patent_val"},{"Monzo","Monzo"},{"5-limit","5-limit"}});
+        links({{"17 EDO","17edo"},{"24 EDO","24edo"},{"34 EDO","34edo"},{"36 EDO","36edo"},{"72 EDO","72edo"}});
+        ui.endPopup();
+    }
+    if(!view.enabled)return;
+    if(!tonnetzDraft_){tonnetzDraft_=view;tonnetzOffsetText_={};}
+    auto &v=*tonnetzDraft_;
+    int mapping=v.edo<0?0:v.edo==0?1:2;
+    if(form.combo(L("Lattice mapping"),mapping,{L("Follow EDO"),L("5-limit JI"),"EDO"}))
+        v.edo=mapping==0?-1:mapping==1?0:12;
+    if(v.edo>0)form.integer("EDO",v.edo,1,maxTuningDegrees);
+    form.combo(L("Starting note"),v.note,pitchClassChoices());
+    form.integer(L("Octave"),v.octave,0,10,4);
+    int mode=v.notation;
+    if(form.combo(L("Offset unit"),mode,{L("Cents"),L("Frequency ratio"),"Monzo"}))
+        tonnetzOffsetText_.switchTo(v.notation,v.offset,mode);
+    if(form.textField(L("Offset"),v.offset,v.notation==0?"+21.22":v.notation==1?"5/4":"-2, 0, 1")){
+        tonnetzOffsetText_={};
+        pastedTonnetzOrigin(v);
+    }
+    const auto origin=v.originCents();
+    const auto &source=scorePreviewScene_ && scorePreviewScene_->score?*scorePreviewScene_->score:document_;
+    double ref=source.referenceHz;
+    if(scorePreviewScene_)if(auto lane=referenceAutomation(source)){
+        const auto t=std::max(0.,scorePreviewPosition_-scorePreviewSettings_.intro-scorePreviewSettings_.offset);
+        ref=automationValueAtBeat(*lane,scorePreviewScene_->tempo.beatAt(t),ref);
+    }
+    const auto hz=origin?ref*std::exp2(*origin/1200.):0.;
+    const auto baseHz=origin?source.referenceHz*std::exp2(*origin/1200.):0.;
+    const bool valid=hz>=1e-6 && hz<=1e9 && baseHz>=1e-6 && baseHz<=1e9;
+    if(valid){
+        char readout[128];
+        std::snprintf(readout,sizeof(readout),"%s%d  %+.6f ¢   ·   %.6f Hz",pitchClassName(v.note,flatNames_),v.octave,
+                      *origin-(v.octave*12+v.note-57)*100.,hz);
+        form.dim(readout);
+    }else if(v.offset.empty() && v.notation)form.wrapped(L("No exact conversion. Enter a new interval or switch back."));
+    else form.warning(L("Enter a valid origin interval."));
+    form.number(L("Match tolerance"),v.tolerance,0,100,.1,"%.2f","¢",2.5);
+    const auto row=form.row(24);
+    const float third=(row.w-10)/3;
+    if(ui.button(L("Reset"),row.takeLeft(third))){
+        v=TonnetzView{};
+        tonnetzOffsetText_={};
+        v.enabled=true;
+    }
+    if(ui.button(L("Cancel"),row.cutLeft(third+5).takeLeft(third))){v=view;tonnetzOffsetText_={};}
+    if(ui.button(L("Apply"),row.takeRight(third),ButtonStyle::Accent,valid)){
+        view=v;
+        save();
+    }
+    form.spacing(6);
+}
+
 void AppShell::scorePreviewPanel() {
     pollScorePreviewLoad();
     if (scorePreviewSeek_.valid()) {
@@ -851,21 +1023,27 @@ void AppShell::scorePreviewPanel() {
     const auto zoom = [&](const char *key, Icon icon, const char *hint) {
         return ui.iconButton(key, icon, stageTools.fromRight(21), false, L(hint), hasScore && !busy);
     };
-    if (zoom("score-pitch-zoom-in", Icon::Plus, "Increase pitch zoom")) scalePitch(1.2);
-    if (zoom("score-pitch-zoom-out", Icon::Minus, "Decrease pitch zoom")) scalePitch(1. / 1.2);
-    ui.icon(stageTools.fromRight(17).centered(13, 13), Icon::Transpose, theme.textDim);
-    ui.separator(stageTools.fromRight(6).shrink(0, 5), true);
-    if (zoom("score-zoom-in", Icon::Plus, "Zoom in")) scaleTime(1.2);
-    if (zoom("score-zoom-out", Icon::Minus, "Zoom out")) scaleTime(1. / 1.2);
-    ui.icon(stageTools.fromRight(17).centered(13, 13), Icon::TimeStretch, theme.textDim);
-    ui.separator(stageTools.fromRight(6).shrink(0, 5), true);
-    if (zoom("score-reset-view", Icon::Home, "Restore default view")) {
-        const ScorePreviewSettings defaults;
-        look.spanSeconds = defaults.spanSeconds;
-        look.pitchZoom = defaults.pitchZoom;
-        scorePreviewViewPan_ = {};
-        scorePreviewViewDragging_ = false;
-        ui.requestRedraw();
+    if(look.tonnetz.enabled){
+        if(zoom("net-zoom-in",Icon::Plus,"Zoom in"))scalePitch(1.2);
+        if(zoom("net-zoom-out",Icon::Minus,"Zoom out"))scalePitch(1./1.2);
+        if(zoom("net-zoom-reset",Icon::Home,"Restore default view"))look.pitchZoom=1.;
+    }else{
+        if (zoom("score-pitch-zoom-in", Icon::Plus, "Increase pitch zoom")) scalePitch(1.2);
+        if (zoom("score-pitch-zoom-out", Icon::Minus, "Decrease pitch zoom")) scalePitch(1. / 1.2);
+        ui.icon(stageTools.fromRight(17).centered(13, 13), Icon::Transpose, theme.textDim);
+        ui.separator(stageTools.fromRight(6).shrink(0, 5), true);
+        if (zoom("score-zoom-in", Icon::Plus, "Zoom in")) scaleTime(1.2);
+        if (zoom("score-zoom-out", Icon::Minus, "Zoom out")) scaleTime(1. / 1.2);
+        ui.icon(stageTools.fromRight(17).centered(13, 13), Icon::TimeStretch, theme.textDim);
+        ui.separator(stageTools.fromRight(6).shrink(0, 5), true);
+        if (zoom("score-reset-view", Icon::Home, "Restore default view")) {
+            const ScorePreviewSettings defaults;
+            look.spanSeconds = defaults.spanSeconds;
+            look.pitchZoom = defaults.pitchZoom;
+            scorePreviewViewPan_ = {};
+            scorePreviewViewDragging_ = false;
+            ui.requestRedraw();
+        }
     }
     auto caption = scorePreviewName_.empty() ? std::string(L("Current project")) : scorePreviewName_;
     if (soundtrack) caption += " · " + pathToUtf8(soundtrack->source.filename());
@@ -908,7 +1086,9 @@ void AppShell::scorePreviewPanel() {
         const bool modifiedWheel = ui.ctrl() || ui.alt() || ui.shift();
         if (!busy && ui.hoverable(canvas) && (modifiedWheel ? scroll : wheel.y)) {
             const double factor = std::pow(1.15, std::clamp(scroll, -8.f, 8.f));
-            if (ui.ctrl()) {
+            if(look.tonnetz.enabled){
+                scalePitch(factor);
+            }else if (ui.ctrl()) {
                 if (track) scaleTime(factor);
                 else scalePitch(factor);
             } else if (ui.alt()) {
@@ -919,7 +1099,7 @@ void AppShell::scorePreviewPanel() {
             ui.consumeWheel();
             ui.requestRedraw();
         }
-        if (busy || ui.focusLost() || !ui.down(2)) scorePreviewViewDragging_ = false;
+        if (look.tonnetz.enabled || busy || ui.focusLost() || !ui.down(2)) scorePreviewViewDragging_ = false;
         else if (ui.pressed(2) && ui.hoverable(canvas)) scorePreviewViewDragging_ = true;
         if (scorePreviewViewDragging_) {
             const auto delta = ui.mouseDelta();
@@ -929,7 +1109,7 @@ void AppShell::scorePreviewPanel() {
         }
         scorePreviewViewPan_.x = std::clamp(scorePreviewViewPan_.x, -.9f, .9f);
         scorePreviewViewPan_.y = std::clamp(scorePreviewViewPan_.y, -.9f, .9f);
-        if (!look.showsKeyboard() && look.playhead && !scorePreviewViewDragging_) {
+        if (!look.tonnetz.enabled && !look.showsKeyboard() && look.playhead && !scorePreviewViewDragging_) {
             const double position = track ? look.horizontalStrike : look.verticalStrike;
             const float x = canvas.x + canvas.w * float(position / 100. + scorePreviewViewPan_.x);
             const float y = canvas.y + canvas.h * float(position / 100. + scorePreviewViewPan_.y);
@@ -950,6 +1130,27 @@ void AppShell::scorePreviewPanel() {
                          look.offset,
                          overlayFont(look.showChords, look.chordFont), &scoreChordCache_,
                          scorePreviewMidi_ ? &scoreMidiChordAnnotations_ : &document_.chordAnnotations);
+        if(look.tonnetz.enabled && !busy && !scorePreviewPlaying_ && ui.hoverable(canvas)){
+            const auto at=displayPosition()-look.intro;
+            if(at>=0)if(const auto hit=inspectTonnetz(*scorePreviewScene_,*scorePreviewLayers_,look,at-look.offset,
+                                                     canvas,scoreLensSource(ui.mouse(),canvas,look))){
+                ui.tooltip(hit->detail+"\n"+L("Click to use this pitch as the origin, then Apply."));
+                if(ui.pressed(0)){
+                    TonnetzView next=look.tonnetz;
+                    const int key=std::clamp(int(std::lround(hit->cents/100.))+57,0,131);
+                    next.note=key%12;
+                    next.octave=key/12;
+                    next.notation=0;
+                    next.offset=linkInput({{},hit->cents-(key-57)*100.});
+                    tonnetzDraft_=std::move(next);
+                    tonnetzOffsetText_={};
+                    scorePreviewTab_=0;
+                    scorePreviewStyleScroll_[0]=0;
+                    scorePreviewShowInspector_=true;
+                    scorePreviewPreferTree_=false;
+                }
+            }
+        }
         ui.dl().stroke(canvas.grow(1), theme.border);
         ui.dl().stroke(canvas.grow(2), gui::withAlpha(theme.borderLight, .45f));
     } else {
@@ -1194,6 +1395,7 @@ void AppShell::scorePreviewPanel() {
         const auto used = height > 0 ? height : estimates[scorePreviewTab_];
         const auto origin = ui.beginScroll("score-settings", view, used, scroll);
         Form form(ui, {origin.x + 3, origin.y + 3, view.w - (used > view.h ? 16.f : 6.f), 10000}, view.w * .48f);
+        form.stretchNumericFields();
         if (scorePreviewTab_ == 0) {
             const auto presetNames = scorePreviewPresetNames();
             std::vector<std::string> presets;
@@ -1208,65 +1410,68 @@ void AppShell::scorePreviewPanel() {
             if (form.combo(L("Track color set"), look.palette, palettes)) scorePreviewLayers_.reset();
             form.spacing(6);
             form.heading(L("View"));
-            form.combo(L("Playback layout"), look.style, {L("Full piano"), L("Track mode"), L("Rising notes")});
-            const auto teachKeyboard=[&](const char *instruction,bool number=false){
-                if(!guideKeyboard || guide_.layer)return;
-                auto target=form.lastRect();
-                if(number)target=target.cutLeft(view.w*.48f).takeLeft(120);
-                if(target.y<view.y || target.bottom()>view.bottom()){
-                    scroll=std::max(0.f,scroll+target.cy()-view.cy());
-                    ui.requestRedraw();
-                    return;
+            tonnetzControls(form);
+            if(!look.tonnetz.enabled || guideKeyboard){
+                form.combo(L("Playback layout"), look.style, {L("Full piano"), L("Track mode"), L("Rising notes")});
+                const auto teachKeyboard=[&](const char *instruction,bool number=false){
+                    if(!guideKeyboard || guide_.layer)return;
+                    auto target=form.lastRect();
+                    if(number)target=target.cutLeft(form.labelWidth());
+                    if(target.y<view.y || target.bottom()>view.bottom()){
+                        scroll=std::max(0.f,scroll+target.cy()-view.cy());
+                        ui.requestRedraw();
+                        return;
+                    }
+                    guide_.armed=number;
+                    guide_.prompt=instruction;
+                    guideMark("score-tabs",target);
+                };
+                if(look.fisheye){
+                    bool off=false;
+                    form.pushDisabled(true);
+                    form.checkbox(L("Show keyboard"),off);
+                    form.popDisabled();
+                    if(form.button(L("Turn off fisheye to show keyboard"))){
+                        look.fisheye=false;
+                        look.keyboard=true;
+                    }
+                    if(look.fisheye)teachKeyboard("Turn off fisheye to show keyboard");
+                }else{
+                    form.checkbox(L("Show keyboard"), look.keyboard);
+                    if(!look.keyboard)teachKeyboard("Click Show keyboard. A row of keys will appear beside the moving notes.");
                 }
-                guide_.armed=number;
-                guide_.prompt=instruction;
-                guideMark("score-tabs",target);
-            };
-            if(look.fisheye){
-                bool off=false;
-                form.pushDisabled(true);
-                form.checkbox(L("Show keyboard"),off);
+                if(look.showsKeyboard()){
+                    form.checkbox(L("Custom keyboard EDO"),look.customKeyboardEdo);
+                    if(!look.customKeyboardEdo)teachKeyboard("Tick Custom keyboard EDO. A number field appears just below it.");
+                    if(look.customKeyboardEdo){
+                        form.integer(L("Keyboard EDO"),look.keyboardEdo,1,maxTuningDegrees,12);
+                        if(guideKeyboard && look.keyboardEdo==31)guide_.observed=true;
+                        else teachKeyboard("Double-click Keyboard EDO, enter 31 and press Enter. Look at the spacing of the keys in the preview.",true);
+                        auto root=look.previewOrigin().value_or(KeyboardOrigin{});
+                        if(!look.previewOrigin() && look.keyboardLayout.pattern==KeyPattern::WhiteDegrees)root.octave=0;
+                        if(keyboardOriginFields(form,root))look.customOrigin=root;
+                        if(look.customOrigin && form.smallButton(L("Reset keyboard origin")))look.customOrigin.reset();
+                    }else {
+                        const int edo=look.previewGrid(scorePreviewScene_?*scorePreviewScene_->score:document_).edo;
+                        form.valueRow(L("Keyboard layout"),std::to_string(edo)+" EDO");
+                    }
+                    if(form.button(L("Keyboard configuration...")))showPanel("roll-keyboard-config",keyboardConfigOpen_);
+                }
+                form.checkbox(L("Show playhead"), look.playhead);
+                form.pushDisabled(look.showsKeyboard() && look.style != 1);
+                form.slider(L("Playhead position"), look.style == 1 ? look.horizontalStrike : look.verticalStrike,
+                            0., 100., "%.0f%%");
                 form.popDisabled();
-                if(form.button(L("Turn off fisheye to show keyboard"))){
-                    look.fisheye=false;
-                    look.keyboard=true;
-                }
-                if(look.fisheye)teachKeyboard("Turn off fisheye to show keyboard");
-            }else{
-                form.checkbox(L("Show keyboard"), look.keyboard);
-                if(!look.keyboard)teachKeyboard("Click Show keyboard. A row of keys will appear beside the moving notes.");
+                form.spacing(6);
+                form.heading(L("Notes"));
+                form.combo(L("Line style"), look.line, {
+                    L("Solid"), L("Gradient"), L("Outline"), L("Brush"), L("Dashed line"), L("Dotted line"),
+                    L("Double rail"), L("Capsule"), L("Tapered line"), L("Chevrons"), L("Stair step"),
+                    L("Wave ribbon"), L("Center stripe"), L("End caps"), L("Pulse train"), L("Hatched line")});
+                form.checkbox(L("Rounded notes"), look.rounded);
+                form.slider(L("MIDI width"), look.noteWidth, 8., 400., "%.0f%%");
+                form.slider(L("MIDI depth"), look.depth, 0., 100., "%.0f");
             }
-            if(look.showsKeyboard()){
-                form.checkbox(L("Custom keyboard EDO"),look.customKeyboardEdo);
-                if(!look.customKeyboardEdo)teachKeyboard("Tick Custom keyboard EDO. A number field appears just below it.");
-                if(look.customKeyboardEdo){
-                    form.integer(L("Keyboard EDO"),look.keyboardEdo,1,maxTuningDegrees,12);
-                    if(guideKeyboard && look.keyboardEdo==31)guide_.observed=true;
-                    else teachKeyboard("Double-click Keyboard EDO, enter 31 and press Enter. Look at the spacing of the keys in the preview.",true);
-                    auto root=look.previewOrigin().value_or(KeyboardOrigin{});
-                    if(!look.previewOrigin() && look.keyboardLayout.pattern==KeyPattern::WhiteDegrees)root.octave=0;
-                    if(keyboardOriginFields(form,root))look.customOrigin=root;
-                    if(look.customOrigin && form.smallButton(L("Reset keyboard origin")))look.customOrigin.reset();
-                }else {
-                    const int edo=look.previewGrid(scorePreviewScene_?*scorePreviewScene_->score:document_).edo;
-                    form.valueRow(L("Keyboard layout"),std::to_string(edo)+" EDO");
-                }
-                if(form.button(L("Keyboard configuration...")))showPanel("roll-keyboard-config",keyboardConfigOpen_);
-            }
-            form.checkbox(L("Show playhead"), look.playhead);
-            form.pushDisabled(look.showsKeyboard() && look.style != 1);
-            form.slider(L("Playhead position"), look.style == 1 ? look.horizontalStrike : look.verticalStrike,
-                        0., 100., "%.0f%%");
-            form.popDisabled();
-            form.spacing(6);
-            form.heading(L("Notes"));
-            form.combo(L("Line style"), look.line, {
-                L("Solid"), L("Gradient"), L("Outline"), L("Brush"), L("Dashed line"), L("Dotted line"),
-                L("Double rail"), L("Capsule"), L("Tapered line"), L("Chevrons"), L("Stair step"),
-                L("Wave ribbon"), L("Center stripe"), L("End caps"), L("Pulse train"), L("Hatched line")});
-            form.checkbox(L("Rounded notes"), look.rounded);
-            form.slider(L("MIDI width"), look.noteWidth, 8., 400., "%.0f%%");
-            form.slider(L("MIDI depth"), look.depth, 0., 100., "%.0f");
             if (form.combo(L("Color mode"), look.colors, {L("Instrument palette"), L("Pattern palette"),
                            L("Project colors"), L("Single color"), L("Piano roll note colors")}))
                 scorePreviewLayers_.reset();

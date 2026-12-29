@@ -120,7 +120,9 @@ void AppShell::pianoToolsPanel(){
     const auto item=std::ranges::find_if(tools,[&](const auto &entry){return entry.tool==pianoTool_ && !entry.immediate;});
     if(item==std::end(tools))return;
     auto f=dialog("piano-note-tool",L(item->name),pianoToolsOpen_,480);
+    bool invalidOffset=false;
     if(f){
+        f->stretchNumericFields();
         auto &s=pianoToolSettings_;
         const auto &pattern=document_.patterns[patternIndex_];
         const auto targets=pianoToolTargets(pattern,effectiveNoteSelection(),pianoToolChannel_);
@@ -128,8 +130,8 @@ void AppShell::pianoToolsPanel(){
         const auto gate=[&]{f->slider(L("Gate / percent"),s.gate,1.,200.,"%.0f%%");};
         const auto seed=[&]{f->integer(L("Random seed"),s.seed,0,1000000);};
         const auto pitchRange=[&]{
-            f->number(L("Lowest pitch / cents from A4"),s.lowest,-9000,8400,1,"%+.2f","c");
-            f->number(L("Highest pitch / cents from A4"),s.highest,-9000,8400,1,"%+.2f","c");
+            pitchOffsetField(*f,"Lowest pitch vs A4",s.lowest,-9000,8400,1,"%+.2f","¢",{},&invalidOffset);
+            pitchOffsetField(*f,"Highest pitch vs A4",s.highest,-9000,8400,1,"%+.2f","¢",{},&invalidOffset);
             const auto label=[&](double cents){
                 const auto name=describePitch(document_.referenceHz*std::exp2(cents/1200.),document_.referenceHz,flatNames_);
                 return name.name+" · "+name.frequency;
@@ -143,7 +145,7 @@ void AppShell::pianoToolsPanel(){
             f->slider(L("Volume offset"),s.volume,randomize?0.:-100.,100.,"%+.0f%%");
             f->slider(L("Pressure offset"),s.pressure,randomize?0.:-100.,100.,"%+.0f%%");
             f->slider(L("Brightness offset"),s.brightness,randomize?0.:-100.,100.,"%+.0f%%");
-            f->number(L("Pitch offset / cents"),s.pitch,randomize?0.:-2400.,2400.,1,"%+.2f","c");
+            pitchOffsetField(*f,"Pitch offset",s.pitch,randomize?0.:-2400.,2400.,1,"%+.2f","¢",0.,&invalidOffset);
         };
         switch(pianoTool_){
         case PianoNoteTool::Articulate:
@@ -181,7 +183,7 @@ void AppShell::pianoToolsPanel(){
         case PianoNoteTool::Limit:
             pitchRange();
             f->number(L("Semitones"),s.transpose,-120,120,1,"%+.0f");
-            f->number(L("Fine offset cents"),s.fine,-1200,1200,1,"%+.2f","c");
+            pitchOffsetField(*f,"Fine offset",s.fine,-1200,1200,1,"%+.2f","¢",0.,&invalidOffset);
             f->combo(L("Align to project tuning"),s.snap,{L("Off"),L("Nearest"),L("Above"),L("Below")});
             break;
         case PianoNoteTool::Flip:
@@ -238,7 +240,7 @@ void AppShell::pianoToolsPanel(){
         f->valueRow(L("Target notes"),std::to_string(targets.size()));
         if(f->button(L("Reset")))openPianoTool(pianoTool_);
         f->sameLine();
-        f->pushDisabled(pattern.audioClip.has_value() ||
+        f->pushDisabled(invalidOffset || pattern.audioClip.has_value() ||
             (targets.empty() && !(pianoTool_==PianoNoteTool::Random && s.generate)));
         if(f->button(L("Apply"),gui::ButtonStyle::Accent))applyPianoTool();
         f->popDisabled();

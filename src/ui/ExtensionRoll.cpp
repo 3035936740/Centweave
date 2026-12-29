@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
 #include "ui/RollMarkerTimeline.h"
+#include "ui/TimelineRuler.h"
 #include "core/NotePaste.h"
 #include "extensions/WorkspaceExtensions.h"
 #include <algorithm>
@@ -136,7 +137,7 @@ void AppShell::extensionRollEditor(Rect area) {
     const auto &channel=document_.channels[channelIndex_];
     auto &notes=pattern.notes;
     const auto reference=document_.referenceHz;
-    const auto projectBeat=playbackBeat();
+    const auto projectBeat=playheadBeat();
     const auto *clip=rollArrangementClip(document_,pattern.id,channel.id,clipSelection_,projectBeat,playing_);
     const auto timeline=rollArrangementWindow(clip,projectBeat);
     const double projectToRoll=timeline.local-timeline.origin;
@@ -148,6 +149,8 @@ void AppShell::extensionRollEditor(Rect area) {
     const double cursor=previewHere && auditionGraph_
         ? TempoMap(*auditionGraph_->score).beatAt(double(auditionEngine_.position())/
             (auditionDevice_?auditionDevice_->sampleRate():48000.))
+        : patternCursorHere?patternAnchor:playbackBeat()+projectToRoll;
+    const double visualBeat=previewHere?previewPlayhead_.value_or(cursor)
         : patternCursorHere?patternAnchor:projectBeat+projectToRoll;
     const bool rangeHere=rollTimeRange_ && rollTimeRange_->patternId==pattern.id;
     const auto songRange=editorSongRange(pattern);
@@ -184,10 +187,11 @@ void AppShell::extensionRollEditor(Rect area) {
     rollDragScrollTime_=ui.time();
     if(rollViewDrag_)ui.setCursor(rollViewDrag_->cursor());
     if(viewInput && (overGrid || overRuler))scrollRollView(grid,minimumPitchSpan);
+    std::optional<float> lockedX;
     if(running && !ui.down() && rollRangeButton_<0 && !rollViewDrag_ &&
        rollPanSpeed_.x==0.f && rollPanSpeed_.y==0.f && !arrowPan.x && !arrowPan.y &&
        !ui.pressed(2) && !ui.released(2))
-        followPlaybackCursor(firstBeat_,grid,beatWidth_,cursor,rollScrollAnchor_);
+        lockedX=followPlaybackCursor(firstBeat_,grid,beatWidth_,visualBeat,rollScrollAnchor_);
     const auto beatAt=[&](float x){return firstBeat_+double(x-grid.x)/beatWidth_;};
     const auto xOf=[&](double beat){return grid.x+float((beat-firstBeat_)*beatWidth_);};
     const auto snapTime=[&](double beat) {
@@ -229,10 +233,11 @@ void AppShell::extensionRollEditor(Rect area) {
     }
     extensions_->drawRollSurface(rollEditorId_,"roll.editor.canvas",ui,grid,state);
     ui.dl().pushClip(grid);
-    const float cursorX=xOf(cursor), anchorX=xOf(anchorBeat);
+    const float cursorX=lockedX.value_or(xOf(visualBeat));
+    const float anchorX=rangeHere || patternCursorHere || playbackAnchor_ ? xOf(anchorBeat) : cursorX;
     if(std::abs(anchorX-cursorX)>1.f)
-        ui.dl().vline(anchorX,grid.y,grid.bottom(),gui::withAlpha(theme.playhead,.55f));
-    ui.dl().vline(cursorX,grid.y,grid.bottom(),running?theme.playhead:gui::withAlpha(theme.playhead,.65f),running?2.f:1.f);
+        drawPlayheadLine(ui.dl(),grid,anchorX,gui::withAlpha(theme.playhead,.55f));
+    drawPlayheadLine(ui.dl(),grid,cursorX,running?theme.playhead:gui::withAlpha(theme.playhead,.65f),running?2.f:1.f);
     ui.dl().popClip();
 
     ui.dl().pushClip(ruler);

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/ScaleBuilder.h"
+#include "core/RankScale.h"
 #include "core/JustScaleGenerator.h"
 #include "core/TuningMonzo.h"
 #include <algorithm>
@@ -65,7 +66,7 @@ constexpr regular::Preset regularPresets[]{
 };
 
 constexpr ScaleBuilderSpec specs[]{
-    {"Equal temperament",equalFields},{"Rank-2 temperament",rankFields},
+    {"Equal temperament",equalFields},{rankScale::name,rankFields},
     {"Harmonic series segment",seriesFields},{"Subharmonic series segment",seriesFields},
     {"Enumerate chord",chordFields},{"Stack steps",stepsFields},{"Combination product set",cpsFields},
     {"Moment of symmetry scale",mosFields},{"Historical temperament",historicalFields},
@@ -75,6 +76,11 @@ constexpr ScaleBuilderSpec specs[]{
     {"Regular temperament",regularFields},{"Custom JI generator",ji::fields},
 };
 enum Method {Equal,Rank,Harmonics,Subharmonics,Chord,Steps,Cps,Mos,Historical,Euler,Lattice,Sequence,Shell,Sv3,Fokker,Regular};
+
+bool validInputCount(std::size_t method,std::size_t size) {
+    if(method==Rank)return rankScale::validSize(size);
+    return method<std::size(specs) && size==specs[method].fields.size();
+}
 
 [[noreturn]] void invalid(const char *message) {throw std::invalid_argument(message);}
 void checkSize(std::size_t size) {
@@ -215,11 +221,39 @@ std::vector<Interval> periodic(std::vector<Interval> notes,Interval period,int r
     }
     return output;
 }
-std::vector<Interval> ranked(Interval step,int up,int down,Interval period,int repeats) {
-    if(up%repeats || down%repeats)invalid("Each generator count must be divisible by the number of periods.");
-    checkSize(std::size_t(up+down+repeats));
-    std::vector<Interval> notes;
-    for(int i=-down/repeats;i<=up/repeats;++i)notes.push_back(power(step,i));
+struct Generator {
+    Interval step;
+    int up,down;
+};
+std::vector<Generator> rankGenerators(std::span<const std::string> values,int repeats) {
+    std::vector<Generator> axes;
+    for(std::size_t row=0;row<rankScale::generators(values.size());++row){
+        const auto i=rankScale::offset(row);
+        const int up=integer(values[i+1],0,degreeLimit),down=integer(values[i+2],0,degreeLimit);
+        if(up%repeats || down%repeats)invalid("Each generator count must be divisible by the number of periods.");
+        axes.push_back({checkedInterval(values[i]),up/repeats,down/repeats});
+    }
+    return axes;
+}
+// One generator is the period. Enumerate a finite box on the remaining
+// axes before folding it into that period and merging coincident pitches.
+std::vector<Interval> ranked(const std::vector<Generator> &axes,Interval period,int repeats=1) {
+    std::size_t size=repeats;
+    for(const auto &axis:axes){
+        size*=std::size_t(axis.up+axis.down+1);
+        checkSize(size);
+    }
+    std::vector<Interval> notes{{}};
+    for(const auto &axis:axes){
+        if(!axis.up && !axis.down)continue;
+        std::vector<Interval> expanded;
+        expanded.reserve(notes.size()*std::size_t(axis.up+axis.down+1));
+        for(int n=-axis.down;n<=axis.up;++n){
+            const auto offset=power(axis.step,n);
+            for(auto note:notes)expanded.push_back(compose(note,offset));
+        }
+        notes=std::move(expanded);
+    }
     return periodic(std::move(notes),period,repeats);
 }
 std::vector<Interval> interpolate(const std::vector<Interval> &notes,int divisions) {
@@ -319,21 +353,15 @@ std::vector<Interval> combinations(const std::vector<Interval> &factors,int coun
 }
 std::vector<Interval> lattice(const std::vector<Interval> &basis,const std::vector<std::string_view> &up,
                              const std::vector<std::string_view> &down,Interval period) {
-    if((!up.empty() && up.size()!=basis.size()) || (!down.empty() && down.size()!=basis.size()) || basis.size()>32)
+    if((!up.empty() && up.size()!=basis.size()) || (!down.empty() && down.size()!=basis.size()) || basis.size()>rankScale::maxGenerators)
         invalid("Give one lattice count per generator (up to 32 generators).");
-    std::vector<Interval> notes{{}};
+    std::vector<Generator> axes;
     for(std::size_t i=0;i<basis.size();++i){
         const int above=up.empty()?1:integer(up[i],0,degreeLimit);
         const int below=down.empty()?0:integer(down[i],0,degreeLimit);
-        checkSize(notes.size()*std::size_t(above+below+1));
-        std::vector<Interval> expanded;
-        for(int n=-below;n<=above;++n){
-            const auto offset=power(basis[i],n);
-            for(auto note:notes)expanded.push_back(compose(note,offset));
-        }
-        notes=std::move(expanded);
+        axes.push_back({basis[i],above,below});
     }
-    return periodic(std::move(notes),period);
+    return ranked(axes,period);
 }
 struct AlignedHarmonic {
     Interval pitch;
@@ -438,10 +466,9 @@ std::vector<Interval> regularScale(std::span<const std::string> values) {
     const auto tuning=regular::tuning(*preset,values);
     const auto octave=ratio(2,1);
     const auto fifth=cents(tuning.fifthCents);
-    // Reuse the C++ counterparts of Scale Workshop's rank2 and parallelotope.
     if(preset->rank==2)
-        return ranked(fifth,integer(values[regular::FifthsUp],0,degreeLimit),
-                      integer(values[regular::FifthsDown],0,degreeLimit),octave,1);
+        return ranked({{fifth,integer(values[regular::FifthsUp],0,degreeLimit),
+                      integer(values[regular::FifthsDown],0,degreeLimit)}},octave);
     return lattice({fifth,cents(tuning.thirdCents)},
                    {values[regular::FifthsUp],values[regular::ThirdsUp]},
                    {values[regular::FifthsDown],values[regular::ThirdsDown]},octave);
@@ -465,8 +492,10 @@ std::vector<Interval> generate(Method method,std::span<const std::string> value)
         return notes;
     }
     case Regular:return regularScale(value);
-    case Rank:return ranked(checkedInterval(value[0]),integer(value[1],0,degreeLimit),integer(value[2],0,degreeLimit),
-                            equave(value[3]),integer(value[4],1,degreeLimit));
+    case Rank:{
+        const int repeats=integer(value[rankScale::repeats],1,degreeLimit);
+        return ranked(rankGenerators(value,repeats),equave(value[rankScale::period]),repeats);
+    }
     case Harmonics:
     case Subharmonics:{
         const auto low=integer(value[0],1,1000000000),high=integer(value[1],low+1,low+1000);
@@ -496,7 +525,7 @@ std::vector<Interval> generate(Method method,std::span<const std::string> value)
             if(std::trunc(amount)==amount)return compose(pure,power(comma,int(amount)));
             return cents(pure.cents+amount*comma.cents);
         };
-        if(distribution.empty())return ranked(tempered(value[2]),up,down,period,1);
+        if(distribution.empty())return ranked({{tempered(value[2]),up,down}},period);
         if(int(distribution.size())!=up+down)invalid("Give one comma fraction per step in the historical generator chain.");
         std::vector<Interval> steps;
         for(auto token:distribution)steps.push_back(tempered(token));
@@ -717,7 +746,7 @@ void analyzeMapping(ScaleAnalysis &out,const regular::Preset &preset,std::string
 
 ScaleAnalysis scaleBuildAnalysis(std::size_t method,std::span<const std::string> v,
                                  const PatternPitchGrid &grid,std::string_view probe) {
-    if (method>=std::size(specs) || v.size()!=specs[method].fields.size())
+    if (!validInputCount(method,v.size()))
         invalid("Invalid scale builder parameters.");
     const auto &scale=grid.scale;
     const auto pitches=scaleCents(scale,grid.edo);
@@ -743,9 +772,16 @@ ScaleAnalysis scaleBuildAnalysis(std::size_t method,std::span<const std::string>
         out.emplace_back("Selected degrees",count+" / "+v[0]);
         if (scale.mode!="edo") out.emplace_back("Step size",analysisNumber(pitches.back()/parseNumber<int>(v[0]))+" ¢");
         break;
-    case Rank:
-        out.emplace_back("Generator chain","−"+v[2]+" … +"+v[1]+"   ·   "+analysisNumber(checkedInterval(v[0]).cents)+" ¢");
+    case Rank:{
+        const auto axes=rankGenerators(v,integer(v[rankScale::repeats],1,degreeLimit));
+        for(std::size_t i=0;i<axes.size();++i){
+            const auto &axis=axes[i];
+            out.emplace_back("Generator chain","G"+std::to_string(i+1)+"   ·   −"+std::to_string(axis.down)+
+                " … +"+std::to_string(axis.up)+"   ·   "+analysisNumber(axis.step.cents)+" ¢");
+        }
+        out.emplace_back("Distinct degrees",count);
         break;
+    }
     case Harmonics: case Subharmonics:
         out.emplace_back("Partial range",method==Harmonics?v[0]+" → "+v[1]:v[1]+" → "+v[0]);
         break;
@@ -815,7 +851,8 @@ PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> valu
             migrated.emplace_back(field.label=="Structure"?"periodic":field.initial);
         return buildScale(method,migrated,referenceHz);
     }
-    if (values.size()!=fields.size()) invalid("Invalid scale builder parameters.");
+    if (!validInputCount(method,values.size()))
+        invalid("Invalid scale builder parameters.");
     for(const auto &value:values)if(value.size()>65536)invalid("Scale builder input is too large.");
     if(specs[method].name=="Custom JI generator")return generateJustScale(values,referenceHz);
     if(method==Equal && trim(values[2]).empty()){
@@ -840,8 +877,9 @@ PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> valu
 
     PatternPitchGrid result;
     const auto &spec=specs[method];
-    result.scale.name=method==Regular?std::string(regular::findPreset(values[regular::PresetId])->name)
-                                     :std::string(spec.name);
+    if(method==Rank)result.scale.name=rankScale::displayName(values.size());
+    else if(method==Regular)result.scale.name=regular::findPreset(values[regular::PresetId])->name;
+    else result.scale.name=spec.name;
     result.scale.mode="scala";
     for(auto note:notes){
         if(note.numerator)result.scale.intervals.push_back(std::to_string(note.numerator)+"/"+std::to_string(note.denominator));

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/CustomMarkerScale.h"
 #include "core/MarkerScales.h"
+#include "core/RankScale.h"
 #include "core/ScaleAppearance.h"
 #include "core/TuningMonzo.h"
 #include "project/ProjectIO.h"
@@ -19,6 +20,14 @@ constexpr std::string_view currentTuning = "current";
 constexpr std::string_view customScale = "custom";
 constexpr std::string_view tuningPreset = "tuning";
 constexpr std::string_view scalaScale = "scala";
+
+// Prefer the configured rank even when the generated pitches match an EDO.
+std::string markerTuningName(const Marker &marker) {
+    const auto &source=marker.scaleBuildSource;
+    if(source && (source->method==rankScale::name || source->method==rankScale::legacyName))
+        return rankScale::displayName(source->inputs.size());
+    return tuningDisplayName(marker.scaleGrid->scale,marker.scaleGrid->edo);
+}
 
 double markerRootCents(const Marker &marker) {
     return marker.scaleId != customScale && marker.scaleGrid ? marker.scaleGrid->scale.rootCents :
@@ -313,7 +322,10 @@ void AppShell::markerEditorPanel() {
             const auto preview = building ? std::string(L("Scale builder")) :
                 mode ? modeLabel(*mode) : marker.scaleId == currentTuning ? currentLabel :
                 marker.scaleId == customScale ? customLabel :
-                tuningScaleLabel(marker.scaleGrid->scale, marker.scaleGrid->edo, language_);
+                [&] {
+                    const auto name=markerTuningName(marker);
+                    return bilingualLabel(name,L(name.c_str()));
+                }();
             const auto resetScaleView = [&](bool clearSource=true) {
                 if(clearSource)marker.midiUnisonKey.reset();
                 if(clearSource) {
@@ -336,7 +348,7 @@ void AppShell::markerEditorPanel() {
                     v.size()>=3 && v[0]=="3/2" && v[1]=="81/80" && v[2]=="-1/4";
             }
             const bool findBuilder=exercise && !draft.scaleBuilder.open && !guideApply;
-            form.heading(L("Tuning system"));
+            tuningHeading(form,language_);
             if(form.beginCombo(L("Preset scales"), preview, popupWidth)) {
                 if(form.option(currentLabel, !building && marker.scaleId == currentTuning)) {
                     copyCurrentTuning(marker, document_);
@@ -461,14 +473,18 @@ void AppShell::markerEditorPanel() {
             const auto rootRow=form.lastRect();
             const bool octaveChanged = form.integer(L("Starting octave"),marker.scaleRootOctave,0,10,0);
             const auto octaveRow=form.lastRect();
-            const bool offsetChanged = form.number(L("Root offset (cents)"), marker.scaleRootOffsetCents,
-                -100, 100, .1, "%+.4f", "cent", 0);
+            gui::Rect offsetTarget{};
+            const bool offsetChanged=rootOffsetField(form,draft.rootInput,marker.scaleRoot,marker.scaleRootOctave,
+                                                     marker.scaleRootOffsetCents,true,rootChanged || octaveChanged,
+                                                     teachOrigin?&offsetTarget:nullptr);
             if(teachOrigin) {
-                const auto row=marker.scaleRoot!=0 ? rootRow : marker.scaleRootOctave!=4 ? octaveRow : form.lastRect();
+                const auto target=marker.scaleRoot!=0 ? rootRow.cutLeft(form.labelWidth()) :
+                                  marker.scaleRootOctave!=4 ? octaveRow.cutLeft(form.labelWidth()) : offsetTarget;
                 guideApply=marker.scaleRoot==0 && marker.scaleRootOctave==4 && std::abs(marker.scaleRootOffsetCents-50.)<.0001;
-                if(!guideApply)guideMarkerCue(row.cutLeft(form.labelWidth()),marker.scaleRoot!=0 ?
+                if(!guideApply)guideMarkerCue(target,marker.scaleRoot!=0 ?
                     "Click Starting note and choose C." : marker.scaleRootOctave!=4 ?
-                    "Double-click Starting octave, type 4 and press Enter." :
+                    "Double-click Starting octave, type 4 and press Enter." : draft.rootInput.mode ?
+                    "Select Cents for the root offset." :
                     "Double-click Root offset, type 50 and press Enter.");
             }
             form.popDisabled();
@@ -663,7 +679,8 @@ void AppShell::markerEditorPanel() {
         gui::Row buttons(footer.takeBottom(24), 8);
         if(g().button(L("Cancel"), buttons.fromRight(86), gui::ButtonStyle::Normal, open))open = false;
         const auto applyBox=buttons.fromRight(96);
-        apply = open && (g().button(L("Apply"), applyBox, gui::ButtonStyle::Accent) || enter);
+        const bool validOffset=!draft.rootInput.invalid;
+        apply = open && (g().button(L("Apply"), applyBox, gui::ButtonStyle::Accent,validOffset) || (enter && validOffset));
         if(guided) {
             if(!guide_.markerPrompt)guideMarkerCue(applyBox,
                 guideApply && lesson==MarkerLesson::Edt?"12 EDT is ready. Keep the origin unchanged and click Apply.":
@@ -695,7 +712,7 @@ void AppShell::markerEditorPanel() {
                 const auto *mode = findMarkerScale(replacement.scaleId);
                 if (!mode) replacement.scaleTemperament.clear();
                 replacement.label = mode ? markerScaleName(*mode, language_ == Language::Chinese) :
-                    L(tuningDisplayName(replacement.scaleGrid->scale,replacement.scaleGrid->edo).c_str());
+                    L(markerTuningName(replacement).c_str());
                 if(!replacement.scaleGrid->scale.keyboardMapping) {
                     const bool flats=replacement.keyboardMode==MarkerKeyboardMode::Custom && replacement.keyboardLayout?
                         replacement.keyboardLayout->preferFlats.value_or(flatNames_):flatNames_;

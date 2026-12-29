@@ -109,8 +109,12 @@ void AppShell::spectralMaskPanel(){
         auto cells=[&]{return std::array<unsigned,4>{std::min(mask.width-1,unsigned(std::floor(std::min(selection[0],selection[2])*mask.width))),std::min(mask.height-1,unsigned(std::floor(std::min(selection[1],selection[3])*mask.height))),std::max(1u,std::min(mask.width,unsigned(std::ceil(std::max(selection[0],selection[2])*mask.width)))),std::max(1u,std::min(mask.height,unsigned(std::ceil(std::max(selection[1],selection[3])*mask.height))))};};
         if(f->button(L("Fill selection"))){auto c=cells();c[2]=std::max(c[2],c[0]+1);c[3]=std::max(c[3],c[1]+1);fillSpectralMask(mask,c[0],c[1],c[2],c[3],int(std::llround(spectralMaskBrushDb_*100)));commitSpectralMask();}f->sameLine();
         if(f->button(L("Erase selection"))){auto c=cells();c[2]=std::max(c[2],c[0]+1);c[3]=std::max(c[3],c[1]+1);fillSpectralMask(mask,c[0],c[1],c[2],c[3],0);commitSpectralMask();}
-        f->number(L("Move time / s"),spectralMaskMoveSeconds_,-600,600,.01,"%.4f");f->number(L("Move pitch / cents"),spectralMaskMoveCents_,-9600,9600,10,"%.1f");
+        f->number(L("Move time / s"),spectralMaskMoveSeconds_,-600,600,.01,"%.4f");
+        bool invalidPitch=false;
+        pitchOffsetField(*f,"Move pitch",spectralMaskMoveCents_,-9600,9600,10,"%.1f","¢",0.,&invalidPitch);
+        f->pushDisabled(invalidPitch);
         if(f->button(L("Move mask selection"))){auto c=cells();c[2]=std::max(c[2],c[0]+1);c[3]=std::max(c[3],c[1]+1);const auto rawX=spectralMaskMoveSeconds_/mask.durationSeconds*mask.width,rawY=spectralMaskMoveCents_/1200*std::log(2.)/std::log(mask.maximumHz/mask.minimumHz)*mask.height;if(!std::isfinite(rawX) || !std::isfinite(rawY) || std::abs(rawX)>mask.width || std::abs(rawY)>mask.height)throw std::runtime_error("Moved spectral selection is outside mask");const auto dx=int(std::llround(rawX)),dy=int(std::llround(rawY));moveSpectralMask(mask,c[0],c[1],c[2],c[3],dx,dy);for(unsigned i:{0u,2u})selection[i]+=double(dx)/mask.width;for(unsigned i:{1u,3u})selection[i]+=double(dy)/mask.height;commitSpectralMask();}
+        f->popDisabled();
         f->popDisabled();
         if(f->button(L("Undo"))){restoreHistory(false);spectralMaskWork_.reset();g().requestRedraw(0);endDialog("spectral-mask",f,700);return;}f->sameLine();
         if(f->button(L("Redo"))){restoreHistory(true);spectralMaskWork_.reset();g().requestRedraw(0);endDialog("spectral-mask",f,700);return;}f->sameLine();

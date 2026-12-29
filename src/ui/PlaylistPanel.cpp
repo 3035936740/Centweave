@@ -1145,7 +1145,7 @@ void AppShell::channelAudioClipRollButton(Form &form,const Channel &channel,bool
         const auto center=channel.sampler.tempoSync?-channel.sampler.fineCents:0.;
         const double low=std::max(center-limit,1200.*std::log2(1e-6/channel.sampler.rootHz));
         const double high=std::min(center+limit,1200.*std::log2(1e9/channel.sampler.rootHz));
-        if(form.number(L("Audio clip pitch"),cents,low,high,1,"%.2f","cent",0.)){
+        if(pitchOffsetField(form,"Audio clip pitch",cents,low,high,1,"%.2f","cent",0.)){
             const auto hz=std::clamp(channel.sampler.rootHz*std::exp2(cents/1200.),1e-6,1e9);
             note.pitch.value=note.pitch.binding==PitchBinding::RelativeToReference?
                 std::log2(hz/document_.referenceHz):hz;
@@ -1981,19 +1981,21 @@ void AppShell::playlistEditor(Rect area, bool front) {
     }
     if (cursorScrolled) g().requestRedraw(1. / 60);
 
-    const double cursor = playbackBeat();
+    const double cursor = playheadBeat();
     const bool rulerInteracting=cursorCaptured || playlistRangeButton_>=0 ||
         ((g().pressed(0) || g().pressed(1)) && g().hoverable(rulerRect));
     const bool zoomFollowing = playing_ && playbackScroll_ == PlaybackScroll::Continuous &&
         playlistViewDrag_ && playlistViewDrag_->kind == ViewDrag::HorizontalZoom;
+    std::optional<float> lockedX;
     if (zoomFollowing) {
         zoomTime(playlistBeatWidth_, cursor, playlistScrollAnchor_ * grid.w);
+        if(playlistFirstBeat_>0)lockedX=grid.x+playlistScrollAnchor_*grid.w;
         g().requestRedraw(1. / 60);
     } else if (playing_ && !rulerInteracting && !playlistViewDrag_ && !playlistNavigation_.horizontalActive() &&
                playlistPanSpeed_.x == 0.f && playlistPanSpeed_.y == 0.f &&
                !arrowPan.x && !arrowPan.y && !playlistEraseSweep_ && !followClip && !playlistOwnsClipDrop_ &&
                (!automationVisible_ || (automationGraphView_.panSpeed.x == 0.f && automationGraphView_.arrowSpeed.x == 0.f)))
-        followPlaybackCursor(playlistFirstBeat_, grid, playlistBeatWidth_, cursor, playlistScrollAnchor_);
+        lockedX=followPlaybackCursor(playlistFirstBeat_, grid, playlistBeatWidth_, cursor, playlistScrollAnchor_);
 
     const auto rawBeatAt = [&](float px) {
         return double(playlistFirstBeat_) + (px - grid.x) / double(playlistBeatWidth_);
@@ -2692,7 +2694,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
             if(guide_.wanted=="list-pedal") {
                 // Track the actual reading position, including scrolled and partially visible clips.
                 const float w=std::min(90.f,visible.w);
-                const float cx=std::clamp(x(playbackBeat()),visible.x+w*.5f,visible.right()-w*.5f);
+                const float cx=std::clamp(x(cursor),visible.x+w*.5f,visible.right()-w*.5f);
                 guideMark("list-pedal",{cx-w*.5f,visible.y,w,visible.h});
             }
         }
@@ -2882,11 +2884,13 @@ void AppShell::playlistEditor(Rect area, bool front) {
     drawPatternLayer(false);
     drawAutomationLayer(false);
     if(moving)g().setCursor(gui::Cursor::Move);
-    const float cx = x(cursor);
-    const float anchorX = x(playbackAnchor_.value_or(cursor));
-    if(std::abs(anchorX-cx)>1)
-        dl.vline(anchorX, grid.y, grid.bottom(), gui::withAlpha(t.playhead, .55f));
-    dl.vline(cx, grid.y, grid.bottom(), t.playhead, playing_ ? 2.f : 1.f);
+    const float cx = lockedX.value_or(x(cursor));
+    const float anchorX = playbackAnchor_ ? x(*playbackAnchor_) : cx;
+    const float cursorCenter = timelinePlayheadX(cx, playing_);
+    const float anchorCenter = playbackAnchor_ ? timelinePlayheadX(anchorX) : cursorCenter;
+    if(std::abs(anchorCenter-cursorCenter)>=1)
+        drawPlayheadLine(dl, grid, anchorCenter, gui::withAlpha(t.playhead, .55f));
+    drawPlayheadLine(dl, grid, cursorCenter, t.playhead, playing_ ? 2.f : 1.f);
     dl.popClip();
     if(eraseAutomation) {
         removePlaylistAutomation(*eraseAutomation);
@@ -2990,7 +2994,7 @@ void AppShell::playlistEditor(Rect area, bool front) {
     }
     const auto [markerHit, markerCaptured]=rulerMarkers(rulerRect,document_.markers,false,playlistFirstBeat_,playlistBeatWidth_,
         [&](double at){return beatAt(x(at));});
-    dl.triangle({anchorX - 6, rulerRect.bottom() - 10}, {anchorX + 6, rulerRect.bottom() - 10}, {anchorX, rulerRect.bottom() - 2}, t.playhead);
+    dl.triangle({anchorCenter - 6, rulerRect.bottom() - 10}, {anchorCenter + 6, rulerRect.bottom() - 10}, {anchorCenter, rulerRect.bottom() - 2}, t.playhead);
     dl.popClip();
     // ----- ruler input: left seeks, modified left drag selects, right click marks
     const auto rulerPress = g().behavior(g().id("playlist-ruler"), rulerRect, !markerCaptured);

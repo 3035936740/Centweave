@@ -2,10 +2,13 @@
 #include "ui/AppShell.h"
 #include "ui/TuningControls.h"
 #include "core/ScaleBuilder.h"
+#include "core/RankScale.h"
 #include "core/JustScaleGenerator.h"
 #include "core/TuningRatio.h"
 #include "core/WorkshopPresets.h"
 #include "gui/MenuAppearance.h"
+#include <array>
+#include <bit>
 #include <charconv>
 #include <cstdio>
 #include <sstream>
@@ -14,6 +17,63 @@
 
 namespace cw {
 namespace {
+bool rankFields(Form &form,std::vector<std::string> &values,Language language) {
+    const auto l=[&](const char *key){return localized(key,language);};
+    auto &g=form.gui();
+    const gui::Gui::Scope scope(g,"rank-generators");
+    const auto count=rankScale::generators(values.size());
+    const auto title=form.row(24);
+    const float addWidth=g.font().measure(l("Add scale generator"),g.fontSize())+24;
+    const auto add=title.takeRight(addWidth);
+    const bool append=g.button(l("Add scale generator"),add,gui::ButtonStyle::Normal,
+                               form.enabled() && count<rankScale::maxGenerators);
+    const auto rankLabel=title.takeLeft(76);
+    g.label(rankLabel,rankScale::displayName(values.size()),g.theme().accent);
+    if(g.hoverable(rankLabel))g.tooltip(l("Rank counts independent generators, including the period. The displayed rank counts the configured axes. Coincident pitches merge."));
+    g.label(title.cutLeft(76).cutRight(addWidth+6),l(R"(Examples   3/2   ·   700c   ·   18\31)"),g.theme().textDim);
+    const float width=std::min(134.f,std::floor((form.width()-74.f)*.29f));
+    const auto cells=[&](gui::Rect row) {
+        const auto controls=row.cutLeft(38).cutRight(30);
+        return std::array{controls.cutRight(2*width+10),
+                          controls.cutRight(width+5).takeRight(width),controls.takeRight(width)};
+    };
+    const auto header=cells(form.row(17));
+    g.label(header[0],l("Generator interval"),g.theme().textDim);
+    g.label(header[1],l("Generators up"),g.theme().textDim);
+    g.label(header[2],l("Generators down"),g.theme().textDim);
+    bool changed=false;
+    for(std::size_t row=0;row<count;++row) {
+        const gui::Gui::Scope rowScope(g,std::uint64_t(row));
+        const auto rect=form.row(24);
+        const auto fields=cells(rect);
+        const auto i=rankScale::offset(row);
+        g.label(rect.takeLeft(36),"G"+std::to_string(row+1),g.theme().accent);
+        if(g.textField("interval",fields[0],values[i],"3/2",form.enabled()))changed=true;
+        if(g.textField("up",fields[1],values[i+1],"0",form.enabled()))changed=true;
+        if(g.textField("down",fields[2],values[i+2],"0",form.enabled()))changed=true;
+        if(g.iconButton("remove",gui::Icon::Trash,rect.takeRight(24),false,l("Remove generator"),
+                        form.enabled() && count>1)) {
+            // G1 precedes the saved period fields. Promote G2 when removing G1.
+            const auto start=values.begin()+rankScale::offset(std::max<std::size_t>(1,row));
+            if(!row)std::copy_n(start,rankScale::stride,values.begin());
+            values.erase(start,start+rankScale::stride);
+            return true;
+        }
+    }
+    if(append) {
+        std::string next;
+        for(int prime:tuningPrimes()) {
+            if(prime<5)continue;
+            const auto candidate=std::to_string(prime)+"/"+std::to_string(std::bit_floor(unsigned(prime)));
+            if(std::ranges::find(values,candidate)==values.end()){next=candidate;break;}
+        }
+        const auto up=values[rankScale::repeats];
+        values.insert(values.end(),{next,up,"0"});
+        changed=true;
+    }
+    return changed;
+}
+
 bool regularFields(Form &form,std::vector<std::string> &values,
                    std::span<const ScaleBuilderField> fields,Language language,bool advanced) {
     const auto l=[&](const char *label){return localized(label,language);};
@@ -221,6 +281,13 @@ void tuningAbout(gui::Gui &g,gui::Rect anchor,Language language) {
     g.menuLabel(l("Centweave tuning tools"));
     paragraph("Build and import pitch grids for note editing. Supported input files are Scala SCL, AnaMark TUN and SonicWeave SWI.");
     paragraph("Scale Workshop presets provide fixed pitch collections. Maqam, jins and makam practice can use pitches and phrases that vary by context.");
+    if(g.beginMenu("Rank-N",true,350)) {
+        paragraph("Rank counts independent generators, including the period. The displayed rank counts the configured axes. Coincident pitches merge.");
+        paragraph("Try 3/2 and 5/4 with the default period of 2/1. Set each range independently. Change the period in Advanced.");
+        link("Rank and codimension","https://en.xen.wiki/w/Rank");
+        link("Rank-3 scale","https://en.xen.wiki/w/Rank-3_scale");
+        g.endMenu();
+    }
     g.menuSeparator();
     if (g.beginMenu(l("Custom note names"), true, 350)) {
         paragraph("Expand Octave labels to replace the number. For example, setting 5 to ⑤ displays C⑤.");
@@ -334,6 +401,16 @@ void periodSummary(Form &form,const PatternPitchGrid &grid,Language language) {
     }
 }
 }
+void tuningHeading(Form &form,Language language) {
+    auto &ui=form.gui();
+    const auto row=form.row(24);
+    const auto label=localized("About tuning tools",language);
+    const auto about=row.takeRight(std::max(64.f,ui.font().measure(label,ui.fontSize())+20.f));
+    ui.label(row.cutRight(about.w+6),localized("Tuning system",language),ui.theme().accent);
+    ui.dl().hline(row.x,row.right(),row.bottom()-1,ui.theme().separator);
+    if(ui.button(label,about,gui::ButtonStyle::Flat))ui.togglePopup("about-tuning-tools");
+    tuningAbout(ui,about,language);
+}
 std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBuildDraft &draft,
     const PatternPitchGrid &current,ScaleAppearance &appearance,std::optional<ScaleBuildSource> &source,bool forMarker) {
     const auto language=language_;
@@ -344,13 +421,8 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
     const auto buttonWidth=[&](std::string_view label){
         return std::max(64.f,g.font().measure(label,g.fontSize())+24.f);
     };
-    const auto aboutLabel=l("About tuning tools");
-    const auto header=form.row(24);
-    const auto about=header.takeRight(buttonWidth(aboutLabel));
-    if(g.button(aboutLabel,about,gui::ButtonStyle::Flat))g.togglePopup("about-tuning-tools");
-    tuningAbout(g,about,language);
     if(!draft.open)return {};
-    g.label(header.takeLeft(150),l("Scale builder"),g.theme().accent,g.fontSize());
+    form.heading(l("Scale builder"));
 
     const auto methods=scaleBuilderSpecs();
     const auto &presets=workshopPresets();
@@ -459,6 +531,8 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
                 needsBuild=true;
         } else if(regular) {
             if(regularFields(form,draft.inputs,method->fields,language,advanced))needsBuild=true;
+        } else if(method->name==rankScale::name && !advanced) {
+            if(rankFields(form,draft.inputs,language))needsBuild=true;
         } else for(std::size_t i=0;i<method->fields.size();++i) {
             const auto name=method->fields[i].label;
             if(periodIndex==i || name=="Structure" || advancedField(name)!=advanced)continue;
@@ -624,7 +698,9 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
     } else if(draft.preview){
         const auto &grid=*draft.preview;
         const auto count=grid.scale.mode=="edo"?std::size_t(grid.edo):grid.scale.intervals.size()+!grid.scale.periodic();
-        const auto name=grid.scale.mode=="edo"?equalDivisionName(grid.scale,grid.edo):grid.scale.name;
+        const auto name=method && method->name==rankScale::name?
+            rankScale::displayName(draft.inputs.size()):
+            grid.scale.mode=="edo"?equalDivisionName(grid.scale,grid.edo):grid.scale.name;
         const auto summary=std::string(l(name.c_str()))+" · "+std::to_string(count)+" "+l(grid.scale.periodic()?"Scale steps":"Pitches");
         if(left.w>0.f){
             const auto caption=l("Scale preview");
@@ -685,10 +761,14 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
 
 void restoreScaleBuildControls(ScaleBuildDraft &draft,const PatternPitchGrid &grid,
                                const std::optional<ScaleBuildSource> &source) {
+    const auto methodName=[](std::string_view name) {
+        return name==rankScale::legacyName?rankScale::name:name;
+    };
     if (source && !source->method.empty()) {
         const auto methods=scaleBuilderSpecs();
-        const auto method=std::ranges::find(methods,source->method,&ScaleBuilderSpec::name);
-        if (method==methods.end() || source->inputs.size()>method->fields.size()) return;
+        const auto method=std::ranges::find(methods,methodName(source->method),&ScaleBuilderSpec::name);
+        if (method==methods.end() || (source->inputs.size()>method->fields.size() &&
+            !(method->name==rankScale::name && rankScale::validSize(source->inputs.size())))) return;
         draft.method=int(method-methods.begin())+1;
         draft.inputs=source->inputs;
         // Positional sources predate some optional trailing fields. Never
@@ -722,7 +802,7 @@ void restoreScaleBuildControls(ScaleBuildDraft &draft,const PatternPitchGrid &gr
         draft.method=1;
         draft.inputs={std::to_string(grid.edo),scalePeriod(grid.scale).token,""};
         draft.preview=grid;
-    } else if (const auto method=std::ranges::find(methods,grid.scale.name,&ScaleBuilderSpec::name);
+    } else if (const auto method=std::ranges::find(methods,methodName(grid.scale.name),&ScaleBuilderSpec::name);
                grid.scale.mode=="scala" && method!=methods.end()) {
         draft.method=int(method-methods.begin())+1;
         draft.inputs.resize(method->fields.size());

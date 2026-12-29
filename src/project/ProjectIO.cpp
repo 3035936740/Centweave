@@ -9,6 +9,7 @@
 #include "project/ProjectIO.h"
 #include "project/BundledAssets.h"
 #include "core/ScaleAppearance.h"
+#include "core/RankScale.h"
 #include "core/TuningRatio.h"
 #include "core/PitchLinks.h"
 #include "core/AdaptiveJI.h"
@@ -494,7 +495,8 @@ static constexpr int keyboardOriginProjectVersion=96;
 static constexpr int hostPitchProjectVersion=97;
 static constexpr int drumKitProjectVersion=98;
 static constexpr int automationSectionProjectVersion=99;
-static constexpr int newestProjectVersion=automationSectionProjectVersion;
+static constexpr int tonnetzProjectVersion=100;
+static constexpr int newestProjectVersion=tonnetzProjectVersion;
 static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
                               const std::optional<ScaleBuildSource> &source) {
     if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
@@ -522,6 +524,7 @@ static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if(d.tonnetz!=TonnetzView{})return tonnetzProjectVersion;
     for(const auto &lane:d.automation)
         if(std::ranges::any_of(lane.points,[](const auto &point){return bool(point.section);}))
             return automationSectionProjectVersion;
@@ -704,6 +707,11 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
     j["automation"] = json::array();
     if(!d.automationClipOrder.empty())j["automationClipOrder"]=d.automationClipOrder;
     if(!d.tempoAutomationName.empty())j["tempoAutomationName"]=d.tempoAutomationName;
+    if(d.tonnetz!=TonnetzView{}) {
+        const auto &v=d.tonnetz;
+        j["tonnetz"]={{"enabled",v.enabled},{"edo",v.edo},{"note",v.note},{"octave",v.octave},
+                      {"notation",v.notation},{"offset",v.offset},{"tolerance",v.tolerance}};
+    }
     if (!d.chordAnnotations.empty()) {
         auto &saved = j["chordAnnotations"] = json::object();
         for (const auto &[key, value] : d.chordAnnotations) {
@@ -1114,6 +1122,17 @@ static Document parseProjectDataImpl(json j,const Document *before) {
         d.tempoAutomationEnabled=j.at("tempoAutomationEnabled").get<bool>();
     }
     d.tempoAutomationName=j.value("tempoAutomationName",std::string{});
+    if(auto it=j.find("tonnetz");it!=j.end()){
+        if(version<tonnetzProjectVersion || !it->is_object())throw std::runtime_error("Invalid Tonnetz settings");
+        const auto integer=[&](const char *name){
+            const auto &value=it->at(name);
+            if(!value.is_number_integer() || value.get<double>() < -1 || value.get<double>()>maxTuningDegrees)
+                throw std::runtime_error("Invalid Tonnetz setting");
+            return value.get<int>();
+        };
+        d.tonnetz={it->at("enabled").get<bool>(),integer("edo"),integer("note"),integer("octave"),
+                   integer("notation"),it->at("offset").get<std::string>(),it->at("tolerance").get<double>()};
+    }
     if (j.contains("chordAnnotations")) {
         const auto &saved = j.at("chordAnnotations");
         if (version < chordAnnotationProjectVersion || !saved.is_object() || saved.size() > 65536)
@@ -1696,6 +1715,16 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             if (x.contains("scaleGrid")) m.scaleGrid = readPitchGrid(x.at("scaleGrid"), true);
             if (x.contains("scaleAppearance") || x.contains("scaleBuildSource"))
                 readScaleSettings(x,m.scaleGrid ? &*m.scaleGrid : nullptr,m.appearance,m.scaleBuildSource);
+            // Early Rank-N builds stored the method ID in the ruler label.
+            // Only replace that prefix, keeping the original pitch spelling and offset.
+            if (m.scaleBuildSource && m.scaleBuildSource->method==rankScale::name &&
+                rankScale::validSize(m.scaleBuildSource->inputs.size())) {
+                const auto title=rankScale::displayName(m.scaleBuildSource->inputs.size());
+                if (m.label==rankScale::name || m.label.starts_with("Rank-N · "))
+                    m.label.replace(0,rankScale::name.size(),title);
+                if (m.scaleGrid && m.scaleGrid->scale.name==rankScale::name)
+                    m.scaleGrid->scale.name=title;
+            }
             m.equalRows=x.value("equalRows",false);
             m.scaleSpelling = x.value("scaleSpelling", std::string{});
             if (!x.contains("scaleRootOctave") && m.type == "scale" && m.scaleId != "custom" && m.scaleGrid) {

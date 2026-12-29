@@ -17,6 +17,7 @@
 #include "core/PatternEdit.h"
 #include "ui/AppShell.h"
 #include "ui/NoteColors.h"
+#include "ui/MonzoPreview.h"
 #include "ui/TimelineRuler.h"
 #include "ui/ExampleProjects.h"
 #include "ui/FirstBarGuide.h"
@@ -1562,7 +1563,7 @@ void AppShell::rollEditor(Rect area) {
     const auto channelId = channel.id;
     const auto &keyLabels = channel.keyLabels;
     // Use the same occurrence for the ruler, markers, cursor and reference notes.
-    const auto globalBeat = playbackBeat();
+    const auto globalBeat = playheadBeat();
     const auto *placement = rollArrangementClip(document_, pattern.id, channelId, clipSelection_, globalBeat, playing_);
     const auto &occurrenceId=placement?placement->id:clipSelection_;
     const auto marks=rollMarkers(document_,pattern.id,channelId,occurrenceId,globalBeat);
@@ -1862,19 +1863,23 @@ void AppShell::rollEditor(Rect area) {
     const double cursorBeat = previewHere && auditionGraph_
         ? TempoMap(*auditionGraph_->score).beatAt(double(auditionEngine_.position()) /
             (auditionDevice_ ? auditionDevice_->sampleRate() : 48000))
+        : patternCursorHere ? patternAnchor : playbackBeat() + toSource;
+    const double visualBeat = previewHere ? previewPlayhead_.value_or(cursorBeat)
         : patternCursorHere ? patternAnchor : globalBeat + toSource;
     const bool running = playing_ || (previewHere && auditioning_);
     const bool rulerInteracting=g().isActive(rulerSeekId) || rollRangeButton_>=0 ||
         ((g().pressed(0) || g().pressed(1)) && g().hoverable(rulerRect));
     const bool zoomFollowing = running && playbackScroll_ == PlaybackScroll::Continuous &&
         rollViewDrag_ && rollViewDrag_->kind == ViewDrag::HorizontalZoom;
+    std::optional<float> lockedX;
     if (zoomFollowing) {
-        zoomRollTime(beatWidth_, cursorBeat, rollScrollAnchor_ * width);
+        zoomRollTime(beatWidth_, visualBeat, rollScrollAnchor_ * width);
+        if(firstBeat_>0)lockedX=grid.x+rollScrollAnchor_*width;
         g().requestRedraw(1. / 60);
     } else if (running && !rulerInteracting && !timeDrag && !rollVelocityStroke_ && !rollViewDrag_ &&
                !rollNavigation_.horizontalActive() &&
                rollPanSpeed_.x == 0.f && rollPanSpeed_.y == 0.f && !arrowPan.x && !arrowPan.y)
-        followPlaybackCursor(firstBeat_, grid, beatWidth_, cursorBeat, rollScrollAnchor_);
+        lockedX=followPlaybackCursor(firstBeat_, grid, beatWidth_, visualBeat, rollScrollAnchor_);
 
     const auto referenceLog=std::log2(rowReference);
     const auto positionOf=[&](double hz,const TuningSnapGrid *axis) {
@@ -1913,7 +1918,7 @@ void AppShell::rollEditor(Rect area) {
     const auto freqAt=[&](float py){return frequencyAt(py,baseAxis?&*baseAxis:nullptr);};
     if(!running && (g().down(0) || g().pressed(1)) && (g().hoverable(grid) || g().hoverable(rulerRect)))
         keyboardEditBeat_=firstBeat_+(mouse.x-grid.x)/beatWidth_;
-    const double keyBeat=running?cursorBeat:std::clamp(keyboardEditBeat_,double(firstBeat_),double(firstBeat_+width/beatWidth_));
+    const double keyBeat=running?visualBeat:std::clamp(keyboardEditBeat_,double(firstBeat_),double(firstBeat_+width/beatWidth_));
     const bool tuningKeys=tunedAt(keyBeat);
     auto *keyRows=drumKeys?nullptr:tuningKeys || (rollNotation_!=RollNotation::TwelveTone &&
         rollNotation_!=RollNotation::Automatic && !frequencyView())?&rowsAt(keyBeat):nullptr;
@@ -1944,7 +1949,7 @@ void AppShell::rollEditor(Rect area) {
         const auto &score = previewHere && auditionGraph_ ? *auditionGraph_->score : renderedTimeline();
         auto owner = previewHere && auditionGraph_ ? auditionGraph_->score : preparedDocument_;
         if (owner.get() != &score) owner.reset();
-        const double scoreBeat = previewHere ? cursorBeat : globalBeat;
+        const double scoreBeat = previewHere ? visualBeat : globalBeat;
         const auto source = std::ranges::find(score.patterns, pattern.id, &Pattern::id);
         const auto sourceChannel = std::ranges::find(score.channels, channelId, &Channel::id);
         const auto &playbackEngine = previewHere ? auditionEngine_ : engine_;
@@ -3195,15 +3200,16 @@ void AppShell::rollEditor(Rect area) {
         g().setCursor(gui::Cursor::Crosshair);
     }
     // ----- playhead and selection box
-    const float cursorX=xOf(cursorBeat);
-    const float anchorX = xOf(rangeHere && !(previewHere && rollPreview_->wholePattern) ? rollTimeRange_->start
-        : patternCursorHere ? patternAnchor
-        : playbackAnchor_ ? *playbackAnchor_ + toSource : cursorBeat);
-    if(std::abs(anchorX-cursorX)>1)
-        dl.vline(anchorX, grid.y, grid.bottom(), withAlpha(t.playhead, .55f));
+    const float cursorX=lockedX.value_or(timelinePlayheadX(xOf(visualBeat),running));
+    const float anchorX = rangeHere && !(previewHere && rollPreview_->wholePattern)
+        ? timelinePlayheadX(xOf(rollTimeRange_->start))
+        : patternCursorHere ? timelinePlayheadX(xOf(patternAnchor))
+        : playbackAnchor_ ? timelinePlayheadX(xOf(*playbackAnchor_ + toSource)) : cursorX;
+    if(std::abs(anchorX-cursorX)>=1)
+        drawPlayheadLine(dl, grid, anchorX, withAlpha(t.playhead, .55f));
     const bool frontCursor=running && manualLinkMode();
     if(!frontCursor)
-        dl.vline(cursorX, grid.y, grid.bottom(), running ? t.playhead : withAlpha(t.playhead, .55f), running ? 2.f : 1.f);
+        drawPlayheadLine(dl, grid, cursorX, running ? t.playhead : withAlpha(t.playhead, .55f), running ? 2.f : 1.f);
     if(selectionBox && g().down(0))dl.stroke(selectionBox->intersect(grid),t.selectionBorder);
     if(selecting_ && !g().down(0)) {
         rollDragScrollVelocity_=rollDragTimeScrollVelocity_=0;
@@ -3984,9 +3990,8 @@ void AppShell::rollEditor(Rect area) {
       linkBox,clickLink);
     if(frontCursor){
         dl.pushClip(grid);
-        const float x=std::round(cursorX);
-        dl.vline(x-2,grid.y,grid.bottom(),withAlpha(t.panelDark,.52f),4.f);
-        dl.vline(x-1,grid.y,grid.bottom(),withAlpha(t.playhead,.90f),2.f);
+        drawPlayheadLine(dl,grid,cursorX,withAlpha(t.panelDark,.52f),4.f);
+        drawPlayheadLine(dl,grid,cursorX,withAlpha(t.playhead,.90f),2.f);
         dl.popClip();
     }
     if(linkHandled)return;
@@ -5019,20 +5024,26 @@ void AppShell::inspector(Form &f) {
         }
     }
     f.spacing(3);
-    f.heading(L("Transpose selected"));
-    const auto transposeRow=f.row(25);
-    const std::array<std::string_view,2> units{L("Cents"),L("Pitch ratio")};
-    const int unit=g().segmented("note-transpose-unit",transposeRow.takeLeft(144),units,noteTransposeKind_);
+    const auto transposeHeading=f.row(23);
+    const std::array<std::string_view,3> units{L("Cents"),L("Pitch ratio"),"Monzo"};
+    const auto unitWidth=std::max(std::floor((transposeHeading.w-12)*.5f),
+                                 3.f*(std::ceil(g().font().measure(units[1],t.fontSize))+10.f));
+    g().label(transposeHeading.cutRight(unitWidth+6),L("Transpose selected"),t.accent);
+    const int unit=g().segmented("note-transpose-unit",transposeHeading.takeRight(unitWidth),units,noteTransposeKind_);
+    const auto transposeRow=f.row(23);
     if(unit!=noteTransposeKind_) {
         noteTransposeKind_=unit;
         noteTransposeError_.clear();
     }
     auto &amount=noteTransposeAmounts_[noteTransposeKind_];
-    if(g().textField("note-transpose-amount",transposeRow.cutLeft(151).cutRight(137),amount,
-                     noteTransposeKind_==0?"100":"3/2"))
+    const bool monzo=noteTransposeKind_==2;
+    if(g().textField("note-transpose-amount",transposeRow.cutRight(122),amount,
+                     monzo?"-1, 1, 0":noteTransposeKind_==0?"100":"3/2"))
         noteTransposeError_.clear();
-    const bool raise=g().button(L("↑ Up"),transposeRow.cutRight(67).takeRight(63));
-    const bool lower=g().button(L("↓ Down"),transposeRow.takeRight(63));
+    const auto monzoValue=monzo?parseMonzoRatio(amount):std::optional<TuningRatio>{};
+    const bool raise=g().button(L("↑ Up"),transposeRow.cutRight(60).takeRight(56),gui::ButtonStyle::Normal,!monzo || monzoValue.has_value());
+    const bool lower=g().button(L("↓ Down"),transposeRow.takeRight(56),gui::ButtonStyle::Normal,!monzo || monzoValue.has_value());
+    if(monzo)monzoPreview(g(),f.row(19),monzoValue,L("Enter integer exponents, e.g. -1, 1, 0."));
     if(!noteTransposeError_.empty())f.warning(noteTransposeError_);
 
     f.spacing(3);
@@ -5103,8 +5114,13 @@ void AppShell::inspector(Form &f) {
         for (auto *note : targets) note->pan = panPercent / 100.;
     const auto [glide, glideTime] = columns();
     double glideCents=n->glideCents, glideBeats=n->glideBeats;
-    if(field("Glide cents", glide, glideCents, -9600, 9600, 1, defaults.glideCents, "%.6g"))
-        shiftValue(&Note::glideCents,glideCents,-9600.,9600.);
+    {
+        gui::Gui::Scope scope(g(),n->id);
+        g().label(glide.takeTop(17).cutRight(101),L("Glide"),t.textDim,t.smallFont);
+        if(pitchOffsetBox(offsetWidget("glide"),L("Cents"),glide.cutTop(18).takeTop(22),
+                          glide.takeTop(18).takeRight(99),glideCents,-9600,9600,1,"%.6g",true,"¢",defaults.glideCents))
+            shiftValue(&Note::glideCents,glideCents,-9600.,9600.);
+    }
     if(field("Glide beats", glideTime, glideBeats, .001, 100000, .125, defaults.glideBeats, "%.6g"))
         shiftValue(&Note::glideBeats,glideBeats,.001,100000.);
     if(hz >= 24000)f.warning(L("Above Nyquist at 48 kHz: stored, but not played."));
@@ -5131,6 +5147,10 @@ void AppShell::inspector(Form &f) {
                 if(error!=std::errc{} || end!=value.data()+value.size() || !std::isfinite(interval.cents) || interval.cents<0.)
                     throw std::invalid_argument("Enter a finite, nonnegative cent value.");
                 if(lower)interval.cents=-interval.cents;
+            } else if(monzo) {
+                auto ratio=monzoValue.value();
+                if(lower)std::swap(ratio.numerator,ratio.denominator);
+                interval.factors.push_back(ratio);
             } else {
                 const auto ratio=parsePitchLinkRatio(value,lower);
                 if(!ratio)throw std::invalid_argument("Enter a positive frequency ratio.");

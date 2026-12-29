@@ -102,9 +102,12 @@ bool Form::checkbox(std::string_view label, bool &value, std::optional<bool> def
     const float w = g_.font().measure(shown(label), g_.fontSize()) + 26;
     return g_.checkbox(label, inlineItem(w, 22), value, enabled(), {}, {defaultValue});
 }
+Rect Form::numberRow(std::string_view label) {
+    const auto field=labeledRow(label,22,enabled()?g_.theme().text:g_.theme().textDisabled);
+    return stretchNumericFields_ ? field : field.takeLeft(180);
+}
 bool Form::number(std::string_view label, double &value, double lo, double hi, double step, const char *format, std::string_view suffix, std::optional<double> defaultValue) {
-    const Rect r=labeledRow(label,22,enabled()?g_.theme().text:g_.theme().textDisabled);
-    return g_.number(label,stretchNumericFields_ ? r : r.takeLeft(180),value,lo,hi,step,format,enabled(),suffix,{defaultValue});
+    return g_.number(label,numberRow(label),value,lo,hi,step,format,enabled(),suffix,{defaultValue});
 }
 bool Form::integer(std::string_view label, int &value, int lo, int hi, std::optional<int> defaultValue,
                    std::span<const int> allowedValues) {

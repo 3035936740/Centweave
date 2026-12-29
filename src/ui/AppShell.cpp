@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
 #include "ui/ExampleProjects.h"
+#include "ui/PlayheadClock.h"
 #include "gui/MenuAppearance.h"
 #include "project/BundledAssets.h"
 #include "extensions/WorkspaceExtensions.h"
@@ -1095,6 +1096,25 @@ double AppShell::playbackBeat() const {
                ? TempoMap(renderedTimeline()).beatAt(double(engine_.position()) /
                                             (device_ ? device_->sampleRate() : 48000))
                : seekBeat_;
+}
+double AppShell::playheadBeat() const {
+    return playing_ && songPlayhead_ ? *songPlayhead_ : playbackBeat();
+}
+void AppShell::samplePlayheads() {
+    songPlayhead_.reset();
+    previewPlayhead_.reset();
+    const bool preview=rollPreview_ && auditioning_ && auditionGraph_;
+    if(!playing_ && !preview)return;
+    const auto now=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto sample=[&](const AudioEngine &engine,const Document &score)->std::optional<double> {
+        const auto cursor=engine.playbackCursorSnapshot();
+        if(!cursor || !(cursor->sampleRate>0))return {};
+        const auto frame=playheadFrame(*cursor,engine.midiEventFrameAt(now,true));
+        return TempoMap(score).beatAt(double(frame)/cursor->sampleRate);
+    };
+    if(playing_)songPlayhead_=sample(engine_,renderedTimeline());
+    if(preview)previewPlayhead_=sample(auditionEngine_,*auditionGraph_->score);
 }
 void AppShell::rememberStoppedPlayback(std::uint64_t frame,double rate,const Document &rendered) {
     // A draft tempo must not reinterpret the stopped graph's sample position.
@@ -2916,6 +2936,10 @@ static bool pluginSourcesChanged(const Document &from,const Document &to) {
 }
 #endif
 void AppShell::finishHistoryRestore(const Document &before,bool redo) {
+    if(!scorePreviewMidi_ && before.tonnetz!=document_.tonnetz){
+        scorePreviewSettings_.tonnetz=document_.tonnetz;
+        tonnetzDraft_.reset();
+    }
     extensionEvent("project.changed");
     // Button/menu undo owns its transaction just like keyboard undo. Do not
     // let the generic end-of-frame edit detector commit the restoration and
@@ -3609,6 +3633,7 @@ void AppShell::draw(gui::Gui &gui) {
     }
     if (themeDirty_) applyTheme();
     tick();
+    samplePlayheads();
     if(!editingAudio && audioGraphEdit_ && audioGraphEdit_->pitchRead)
         gui.deferInputToModal("audio-graph-edit");
     // Keep polling the modal and plugin owners at full speed. The inert

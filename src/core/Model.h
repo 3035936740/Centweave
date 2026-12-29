@@ -648,6 +648,16 @@ using ChordAnnotations = std::vector<std::pair<std::string, ChordAnnotation>>;
 inline auto chordAnnotationPosition(auto &annotations, std::string_view key) {
     return std::ranges::lower_bound(annotations,key,{},&ChordAnnotations::value_type::first);
 }
+// A view origin, independent of the tuning grid and its keyboard mapping.
+struct TonnetzView {
+    bool enabled=false;
+    int edo=-1; // -1 follows the active EDO, 0 selects the five-limit lattice.
+    int note=0, octave=4, notation=0; // C..B, physical octave, cents/ratio/Monzo
+    std::string offset="0";
+    double tolerance=2.5;
+    std::optional<double> originCents() const;
+    bool operator==(const TonnetzView &) const = default;
+};
 struct Document {
     static constexpr std::size_t maxTempoPoints = 4096;
     static constexpr double minBpm = 1, maxBpm = 65535;
@@ -680,6 +690,7 @@ struct Document {
     std::vector<SpectralMaskEdit> spectralMasks;
     std::vector<std::string> rackGroups;
     ChordAnnotations chordAnnotations;
+    TonnetzView tonnetz;
     std::vector<std::pair<std::string,std::string>> extensionSettings; // Extension ID and canonical JSON, sorted by ID.
     StoredScaleAppearance appearance;
     std::optional<ScaleBuildSource> scaleBuildSource;

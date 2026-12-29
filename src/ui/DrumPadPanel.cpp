@@ -278,12 +278,18 @@ void AppShell::drumPadPanel(Form &f,bool busy,std::size_t index,ChannelSettingsW
     const auto dial=[&](Rect cell,const char *titleText,double &value,double lo,double hi,double step,
                          double reset,const char *format){
         gui::Gui::Scope scope(ui,titleText);
-        ui.label(cell.takeTop(18),L(titleText),t.textDim,t.smallFont,Align::Center);
+        const bool isPitch=std::string_view(titleText)=="Pitch (cents)";
+        if(!isPitch)ui.label(cell.takeTop(18),L(titleText),t.textDim,t.smallFont,Align::Center);
         const auto pos=cell.cutTop(18).cutBottom(24);
         const auto dim=std::min(40.f,pos.h);
         edited|=ui.knob("dial",pos.centered(dim,dim),value,lo,hi,reset,L(titleText),
                          lo<0?gui::KnobStyle::Bipolar:gui::KnobStyle::Unipolar,nullptr,!busy);
-        edited|=ui.number("amount",cell.takeBottom(20).shrink(3,0),value,lo,hi,step,format,!busy,{},{reset});
+        const auto field=cell.takeBottom(20).shrink(3,0);
+        if(isPitch){
+            gui::Gui::Scope index(ui,std::uint64_t(w.drumPad));
+            edited|=pitchOffsetBox(offsetWidget("drum-pad"),L(titleText),field,cell.takeTop(18).shrink(3,0),
+                                   value,lo,hi,step,format,!busy,{},reset,L("Pitch"));
+        }else edited|=ui.number("amount",field,value,lo,hi,step,format,!busy,{},{reset});
     };
     if(w.drumPage==0){
         const auto sampleArea=inner.cutTop(22).takeTop(78);

@@ -9,6 +9,16 @@
 #include <type_traits>
 
 namespace cw {
+// Ruler ticks and grid lines occupy [floor(x), floor(x) + 1). Use the
+// center of that column for a stationary pointer. Preserve subpixel motion.
+inline float timelinePlayheadX(float x, bool moving = false) {
+    return moving ? x : std::floor(x) + .5f;
+}
+
+inline void drawPlayheadLine(gui::DrawList &draw, gui::Rect grid, float center, gui::Rgba ink, float width = 1.f) {
+    draw.vline(center - width * .5f, grid.y, grid.bottom(), ink, width);
+}
+
 // Keep major lines on the same bars when panning. This only affects drawing,
 // never the snap interval, editing positions or playback.
 inline int timelineStride(double pixels, float minimum) {

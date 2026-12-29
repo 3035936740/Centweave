@@ -431,7 +431,8 @@ void AppShell::keyboardConfigMenu() {
 bool AppShell::keyboardOriginFields(Form &form,KeyboardOrigin &origin) {
     const bool note=form.combo(L("Starting note"),origin.note,pitchClassChoices(flatNames_,rollKeyboard_.bothNames),0);
     const bool octave=form.integer(L("Starting octave"),origin.octave,0,10,4);
-    const bool offset=form.number(L("Root offset (cents)"),origin.offsetCents,-100.,100.,.1,"%+.4f","cent",0.);
+    const bool offset=rootOffsetField(form,offsetWidget("keyboard-origin"),origin.note,origin.octave,
+                                      origin.offsetCents,true,note || octave);
     return note || octave || offset;
 }
 void AppShell::keyboardConfigPanel() {

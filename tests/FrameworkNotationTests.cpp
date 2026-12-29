@@ -250,6 +250,64 @@ void checkScalePeriods() {
     require(history.undo(doc) && doc==before && history.redo(doc) && doc.tuning==built.scale &&
             doc.patterns.front().pitchGrid==tritave,"Period history did not round-trip");
 }
+void checkRankScales() {
+    using namespace cw;
+    const auto close=[](double a,double b) {return std::abs(a-b)<1e-8;};
+    using Inputs=std::vector<std::string>;
+    const auto build=[](const Inputs &v){return buildScale(1,v);};
+    const auto rejects=[&](const Inputs &v) {
+        try {build(v);} catch(const std::invalid_argument &){return true;}
+        return false;
+    };
+    require(scaleBuilderSpecs()[1].name=="Rank-N" &&
+            build({"3/2","5","1","2/1","1"}).scale.intervals==
+                Inputs{"9/8","81/64","4/3","3/2","27/16","243/128","2/1"},
+            "The default two-generator chain changed");
+    const Inputs rank3{"3/2","1","0","2/1","1","5/4","1","0"};
+    const auto grid=build(rank3);
+    require(grid.scale.intervals==Inputs{"5/4","3/2","15/8","2/1"} &&
+            scaleBuildAnalysis(1,rank3,grid).size()==3,"Rank-3 is missing the mixed generator or analysis");
+    require(build({"3/2","1","0","2/1","1","5/4","0","1"}).scale.intervals==
+            Inputs{"6/5","3/2","8/5","2/1"},"Downward generator changed another axis");
+    require(build({"5/4","1","0","3/1","1","7/4","1","0","11/8","1","0"}).scale.intervals==
+            Inputs{"385/384","5/4","11/8","55/32","7/4","35/16","77/32","3/1"},
+            "Rank-4 fixed the period or the first generator to an octave or fifth");
+    require(build({"3/2","2","0","2/1","2","5/4","2","0"}).scale.intervals==
+            Inputs{"5/4","3/2","15/8","2/1","5/2","3/1","15/4","4/1"},
+            "Rank-N repeated the wrong generator range");
+    const auto folded=scaleCents(build({"700c","1","0","2/1","1","5\\12","1","0"}).scale);
+    require(folded.size()==4 && close(folded[1],500.) && close(folded[2],700.) && close(folded[3],1200.),
+            "Equivalent combinations did not merge at the period");
+    require(rejects({"3/2","2","0","2/1","2","5/4","1","0"}) &&
+            rejects({"3/2","1","0","2/1","1","5/4","2"}) &&
+            rejects({"3/2","91","0","2/1","1","5/4","90","0"}),
+            "Uneven repeats, partial rows or an oversized generator box were accepted");
+    Inputs large=rank3;
+    for(int row=2;row<32;++row)large.insert(large.end(),{"7/4","0","0"});
+    Document saved;
+    saved.tuning=build(large).scale;
+    saved.scaleBuildSource=ScaleBuildSource{"Rank-N","",large,false};
+    const auto loaded=parseProjectData(projectData(saved,false));
+    require(loaded.scaleBuildSource==saved.scaleBuildSource && build(loaded.scaleBuildSource->inputs).scale==saved.tuning &&
+            saved.tuning.name=="Rank-33" && saved.tuning.intervals==grid.scale.intervals,
+            "Rank-N source lost rows after reopening");
+    const Inputs rank5{"3/2","5","1","2/1","1","5/4","1","0","7/4","1","0","11/8","1","0"};
+    Marker marker{.id=newId(),.type="scale",.label="Rank-N · C3 +12.5¢",.scaleId="tuning",.scaleGrid=build(rank5)};
+    require(marker.scaleGrid->scale.name=="Rank-5" && marker.scaleGrid->scale.intervals.size()==56,
+            "The four generator rows and period did not produce Rank-5");
+    marker.scaleBuildSource=ScaleBuildSource{"Rank-N","",rank5,false};
+    marker.scaleGrid->scale.name="Rank-N";
+    marker.scaleRootOctave=3;
+    marker.scaleRootOffsetCents=12.5;
+    marker.scaleGrid->scale.rootCents=-2087.5;
+    saved.markers.push_back(marker);
+    const auto migrated=parseProjectData(projectData(saved,false)).markers.back();
+    require(migrated.label=="Rank-5 · C3 +12.5¢" && migrated.scaleGrid->scale.name=="Rank-5" &&
+            migrated.scaleBuildSource==marker.scaleBuildSource,"Old Rank-N marker lost its rank, root or offset");
+    large.insert(large.end(),{"11/8","1","0"});
+    require(rejects(large),"Excess generator rows were accepted");
+}
+
 void checkAdvancedScales() {
     using namespace cw;
     const auto defaults=[](std::size_t i) {
@@ -923,6 +981,7 @@ int main() try {
     using namespace cw;
     checkScalaRecognition();
     checkScalePeriods();
+    checkRankScales();
     checkAdvancedScales();
     checkJustGenerator();
     checkKeyboardRows();

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/PitchLinkSnap.h"
+#include "core/PitchRatioInput.h"
 #include "core/TuningMonzo.h"
 #include <algorithm>
 #include <charconv>
@@ -63,10 +64,64 @@ template<class Fn> void tokens(std::string text,bool primes,Fn accept) {
 }
 }
 
+std::optional<TuningRatio> parseMonzoRatio(std::string_view text) {
+    text=trimmed(text);
+    if(text.starts_with('[')){
+        text.remove_prefix(1);
+        if(text.ends_with('>') || text.ends_with(']'))text.remove_suffix(1);
+        else if(text.ends_with("⟩") || text.ends_with("〉"))text.remove_suffix(3);
+        else return {};
+        text=trimmed(text);
+    }
+    if(text.empty())return {};
+    const auto &primes=tuningPrimes();
+    PrimeMonzo powers;
+    std::size_t index=0;
+    while(!text.empty()){
+        if(index>=primes.size())return {};
+        const bool negative=text.starts_with('-') || text.starts_with("−");
+        if(text.starts_with("−"))text.remove_prefix(3);
+        else if(negative || text.starts_with('+'))text.remove_prefix(1);
+        unsigned magnitude=0;
+        const auto [end,ec]=std::from_chars(text.data(),text.data()+text.size(),magnitude);
+        if(ec!=std::errc{} || magnitude>63)return {};
+        if(magnitude)powers.emplace(primes[index],negative?-int(magnitude):int(magnitude));
+        ++index;
+        text.remove_prefix(std::size_t(end-text.data()));
+        if(text.empty())break;
+        const auto rest=trimmed(text);
+        const bool spaced=rest.size()!=text.size();
+        text=rest;
+        if(text.starts_with(','))text.remove_prefix(1);
+        else if(text.starts_with("，"))text.remove_prefix(3);
+        else if(!spaced)return {};
+        text=trimmed(text);
+        // A missing coordinate would shift every following prime.
+        if(text.empty())return {};
+    }
+    return monzoRatio(powers);
+}
+
+std::string monzoInput(TuningRatio ratio) {
+    const auto powers=tuningMonzo(ratio);
+    if(!powers)return {};
+    const int last=powers->empty()?5:std::max(5,powers->rbegin()->first);
+    std::string result;
+    for(int p:tuningPrimes()){
+        if(p>last)break;
+        if(!result.empty())result+=", ";
+        const auto it=powers->find(p);
+        result+=it==powers->end()?"0":std::to_string(it->second);
+    }
+    return result;
+}
+
 std::optional<PitchLinkInterval> parseLinkInput(std::string_view text) {
     text=trimmed(text);
-    if(text.find('/')!=text.npos){
-        const auto ratio=parseTuningRatio(text);
+    const bool vector=text.starts_with('[') || text.find(',')!=text.npos || text.find("，")!=text.npos ||
+        (text.find_first_of(" \t")!=text.npos && text.find_first_not_of("0123456789+- \t")==text.npos);
+    if(vector || text.find('/')!=text.npos || !ratioProductSign(text).empty()){
+        const auto ratio=vector?parseMonzoRatio(text):parsePitchLinkRatio(text,false);
         if(!ratio || std::abs(std::log2(ratio->value()))>std::log2(1e15))return {};
         return PitchLinkInterval{{*ratio}};
     }

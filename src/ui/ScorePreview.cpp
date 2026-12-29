@@ -1,6 +1,9 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/MidiTuning.h"
 #include "ui/ScorePreview.h"
+#include "ui/TonnetzMapping.h"
+#include <map>
+#include "ui/TonnetzInspect.h"
 #include "ui/NoteColors.h"
 #include "ui/PitchSymbols.h"
 #include "analysis/ChordDictionary.h"
@@ -175,7 +178,7 @@ void drawChordText(gui::DrawList &draw, gui::Font &font, gui::Rect area, std::ve
 
 template<class Visit>
 void visitChordNotes(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
-                     const ScorePreviewSettings &look, double seconds, Visit visit) {
+                     const ScorePreviewSettings &look, double seconds, Visit visit, bool useChordTracks=true) {
     if (seconds < 0) return;
     const auto first = std::ranges::upper_bound(scene.maxEnds, seconds);
     for (std::size_t i = std::size_t(first - scene.maxEnds.begin()); i < scene.notes.size(); ++i) {
@@ -185,8 +188,8 @@ void visitChordNotes(const ScorePreviewScene &scene, const ScorePreviewLayers &l
         const auto [patternIndex, channelIndex] = scene.groupSources[note.group];
         const auto &channel = scene.score->channels[channelIndex];
         if (channel.muted || (!look.soloInstruments.empty() && !look.soloInstruments.contains(channel.id))) continue;
-        if (look.chordTracks.empty() && isPercussion(channel)) continue;
-        if (!look.chordTracks.empty()) {
+        if ((!useChordTracks || look.chordTracks.empty()) && isPercussion(channel)) continue;
+        if (useChordTracks && !look.chordTracks.empty()) {
             const auto group = look.chordTracks.find(scene.score->patterns[patternIndex].id);
             if (group == look.chordTracks.end() || !group->second.contains(channel.id)) continue;
         }
@@ -204,8 +207,25 @@ std::uint64_t chordOccurrence(std::string_view placement, std::string_view chann
     return (hash ^ repeat) * 1099511628211ull;
 }
 
+gui::Rgba notePaint(const ScorePreviewScene::NoteBar &note,const ScorePreviewLayers::Style &style,
+                    const ScorePreviewSettings &look) {
+    // A manual piano roll mark wins over the group swatch.
+    const auto color=look.colors == 4 && note.source ? rollNoteColor(note.source->noteColor, style.color)
+        : (style.useNoteColor && note.rgb ? note.rgb | 0xff000000u : style.color);
+    return look.grade ? gui::mix(color,scorePreviewGrades[look.grade].second,
+                                 look.grade==3?.72f:look.grade<4?.22f:.45f) : color;
+}
+std::size_t previewTuningAt(const ScorePreviewScene &scene,const ScorePreviewScene::NoteBar &bar,double beat) {
+    const auto &lane=scene.tuningLanes[bar.tuningLane];
+    const double at=bar.source->start.value()+(beat-bar.originBeat);
+    const auto next=std::upper_bound(lane.changes.begin(),lane.changes.end(),at,
+        [](double pos,const auto &change){return pos<change.first;});
+    return next==lane.changes.begin()?lane.initial:std::prev(next)->second;
+}
+
 std::vector<ChordVoice> soundingChordVoices(const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
-                                          const ScorePreviewSettings &look, double seconds) {
+                                          const ScorePreviewSettings &look, double seconds,
+                                          std::vector<const ScorePreviewScene::NoteBar *> *bars=nullptr) {
     const double beat = scene.tempo.beatAt(std::max(0.,seconds));
     const auto &score = *scene.score;
     const auto *reference = referenceAutomation(score);
@@ -217,12 +237,10 @@ std::vector<ChordVoice> soundingChordVoices(const ScorePreviewScene &scene, cons
         const double elapsed = std::max(0.,beat-bar.originBeat);
         const double base = hzToCents(note.pitch.hz(score.referenceHz),score.referenceHz);
         const double cents = base + referenceCents + soundingPitchOffset(note,elapsed,scene.bendLanes[bar.bendLane]);
-        const auto &lane = scene.tuningLanes[bar.tuningLane];
-        const auto next = std::upper_bound(lane.changes.begin(),lane.changes.end(),note.start.value()+elapsed,
-            [](double at, const auto &change) {return at < change.first;});
-        const auto index = next == lane.changes.begin() ? lane.initial : std::prev(next)->second;
+        const auto index=previewTuningAt(scene,bar,bar.originBeat+elapsed);
         voices.push_back({cents,base,&scene.microTunings[index],bar.occurrence,referenceCents});
-    });
+        if(bars)bars->push_back(&bar);
+    },!bars);
     return voices;
 }
 
@@ -559,6 +577,7 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
         });
         if (found != scene->microTunings.end()) return std::size_t(found-scene->microTunings.begin());
         scene->microTunings.emplace_back(scale,edo,score.referenceHz);
+        scene->tonnetzDivisions.push_back(tonnetzDivisions(scene->microTunings.back()));
         return scene->microTunings.size()-1;
     };
     microTuning(score.tuning,score.edo);
@@ -887,6 +906,370 @@ static void drawScoreParticles(gui::DrawList &dl,gui::Rect box,const ScorePrevie
     }
 }
 
+namespace {
+// In rests, consult the same channel-local marker lanes as sounding notes.
+// Use the last onset (the first upcoming onset for lead-in) so seeking into a
+// rest gives the same grid as continuous playback. Never use the last frame.
+static int followTonnetz(const ScorePreviewScene &scene,const ScorePreviewLayers &layers,
+                         const ScorePreviewSettings &look,double seconds,std::span<const ChordVoice> voices) {
+    if(look.tonnetz.edo>=0)return look.tonnetz.edo;
+    if(scene.tonnetzDivisions.empty())return 0;
+    int edo=-1;
+    if(!voices.empty()){
+        for(const auto &v:voices){
+            if(!v.tuning)return 0;
+            const int n=scene.tonnetzDivisions[v.tuning-scene.microTunings.data()];
+            if(edo>=0 && edo!=n)return 0;
+            edo=n;
+        }
+        return edo;
+    }
+    const double beat=scene.tempo.beatAt(std::max(0.,seconds));
+    double chosen=0.;
+    for(std::size_t g=0;g<scene.groupNotes.size();++g){
+        const auto &group=scene.groupNotes[g];
+        if(group.empty() || !layers.groups[g].color)continue;
+        const auto &channel=scene.score->channels[scene.groupSources[g].channel];
+        if(channel.muted || isPercussion(channel) ||
+           (!look.soloInstruments.empty() && !look.soloInstruments.contains(channel.id)))continue;
+        const auto next=std::upper_bound(group.begin(),group.end(),seconds,[&](double time,const auto &item){
+            return time<scene.notes[item.index].start;
+        });
+        const auto &bar=scene.notes[(next==group.begin()?next:std::prev(next))->index];
+        const int n=scene.tonnetzDivisions[previewTuningAt(scene,bar,beat)];
+        const bool better=edo<0 || (chosen>seconds ? bar.start<chosen : bar.start<=seconds && bar.start>chosen);
+        if(better){chosen=bar.start;edo=n;}
+        else if(chosen==bar.start && edo!=n)edo=0;
+    }
+    return edo<0?scene.tonnetzDivisions.front():edo;
+}
+
+struct TonnetzLayout {
+    gui::Rect box;
+    int size,columns,layers;
+    float band,w,h,step;
+    TonnetzLayout(gui::Rect area,const TonnetzGrid &mesh,double zoom):box(area) {
+        size=std::max(10,int(15*std::min(box.w/960.f,box.h/540.f)));
+        band=size*2.f;
+        layers=mesh.layers;
+        columns=std::clamp(int(std::lround(std::sqrt(layers*box.w/box.h))),1,layers);
+        w=box.w/columns;
+        h=std::max(1.f,box.h-(mesh.edo?0.f:2*band))/((mesh.layers+columns-1)/columns);
+        const float fit=std::min(w/(2*mesh.radius+1.4f),h/(1.732051f*mesh.radius+1.4f));
+        // Density is relative to the frame, not the physical monitor. Keep all
+        // canonical representatives in frame at the initial zoom if possible.
+        const float spacing=std::min(std::min(box.w,box.h)/24.f,fit);
+        const float floor=std::max(5.f,std::sqrt(box.w*box.h/12500.f));
+        step=std::max(floor,(mesh.edo?spacing:fit)*float(zoom));
+    }
+    gui::Rect pane(int layer) const {
+        const int row=layer/columns;
+        const float width=box.w/std::min(columns,layers-row*columns);
+        return {box.x+width*(layer%columns),box.y+h*row,width,h};
+    }
+    gui::Vec2 point(gui::Vec2 c,int i,int j) const {
+        return {c.x+step*(i+.5f*j),c.y-.8660254f*step*j};
+    }
+    gui::Vec2 point(TonnetzGrid::Point p) const {
+        return point({box.cx(),box.cy()},p.i,p.j);
+    }
+    bool visible(TonnetzGrid::Point p) const {
+        const auto xy=point(p);
+        return box.shrink(.31f*step,band+.31f*step).contains(xy);
+    }
+    int pick(const TonnetzGrid &mesh,gui::Vec2 mouse,TonnetzGrid::Point &cell) const {
+        if(mesh.edo){
+            for(int layer=0;layer<mesh.layers;++layer){
+                const auto area=pane(layer);
+                if(!area.contains(mouse))continue;
+                const int j=int(std::lround((area.cy()-mouse.y)/(.8660254f*step)));
+                const int i=int(std::lround((mouse.x-area.cx())/step-j*.5f));
+                const auto p=point({area.cx(),area.cy()},i,j);
+                if(std::hypot(p.x-mouse.x,p.y-mouse.y)>step*.38f)return -1;
+                cell={i,j};
+                return mesh.degree(layer,i,j);
+            }
+        }else{
+            cell.j=int(std::lround((box.cy()-mouse.y)/(.8660254f*step)));
+            cell.i=int(std::lround((mouse.x-box.cx())/step-cell.j*.5f));
+            const auto p=point(cell);
+            if(visible(cell) && std::hypot(p.x-mouse.x,p.y-mouse.y)<=step*.31f)return 0;
+        }
+        return -1;
+    }
+};
+struct TonnetzLight {
+    gui::Rgba color=0;
+    int count=0;
+    double error=0,attack=0;
+};
+// The three line families are independent of tuning. Draw entire strokes,
+// then only visit visible vertices. No point or edge cache grows with time.
+void drawPeriodicTonnetz(gui::DrawList &dl,gui::Font &font,const TonnetzGrid &mesh,
+                         const TonnetzLayout &layout,const std::vector<TonnetzLight> &active,
+                         gui::Rgba ink,gui::Rgba accent,float opacity,bool bloom) {
+    using namespace gui;
+    const float s=layout.step;
+    const float weight=std::clamp(s*.032f,.6f,1.6f);
+    const auto wire=withAlpha(ink,.19f*opacity);
+    const auto idle=withAlpha(ink,.89f*opacity);
+    const float dot=std::clamp(s*.047f,.5f,2.8f);
+    for(int layer=0;layer<mesh.layers;++layer){
+        const auto area=layout.pane(layer);
+        const Vec2 c{area.cx(),area.cy()};
+        dl.pushClip(area);
+        const int rows=int(std::ceil(area.h/(1.7320508f*s)))+1;
+        const int half=int(std::ceil(.5f*area.w/s))+1;
+        const auto point=[&](int i,int j){return layout.point(c,i,j);};
+        for(int j=-rows;j<=rows;++j){
+            const int shift=j/2;
+            dl.line(point(-half-shift,j),point(half-shift,j),wire,weight);
+        }
+        const int extent=half+(rows+1)/2;
+        for(int i=-extent;i<=extent;++i){
+            dl.line(point(i,-rows),point(i,rows),wire,weight);
+            dl.line(point(i+rows,-rows),point(i-rows,rows),wire,weight);
+        }
+        const auto light=[&](int i,int j)->const TonnetzLight & {
+            return active[mesh.degree(layer,i,j)];
+        };
+        // Trace intervals underneath their endpoints. A simultaneous triad
+        // outlines a face only if the three vertices represent distinct classes.
+        for(int j=-rows;j<=rows;++j)for(int x=-half;x<=half;++x){
+            const int i=x-j/2;
+            const auto &a=light(i,j);
+            if(!a.count)continue;
+            const auto p=point(i,j);
+            for(int k=0;k<3;++k){
+                const auto [u,v]=TonnetzGrid::directions[k];
+                const auto &b=light(i+u,j+v);
+                if(!b.count || &a==&b)continue;
+                const auto q=point(i+u,j+v);
+                if(k<2){
+                    const auto [du,dv]=TonnetzGrid::directions[k+1];
+                    const auto &other=light(i+du,j+dv);
+                    if(other.count && &other!=&a && &other!=&b)
+                        dl.triangle(p,q,point(i+du,j+dv),withAlpha(a.color,.18f*opacity));
+                }
+                dl.line(p,q,withAlpha(mix(a.color,b.color,.5f),.72f*opacity),weight*1.8f);
+            }
+        }
+        for(int j=-rows;j<=rows;++j)for(int x=-half;x<=half;++x){
+            const int i=x-j/2;
+            const auto p=point(i,j);
+            if(!area.grow(.5f*s).contains(p))continue;
+            const auto &a=light(i,j);
+            if(a.count){
+                const float radius=s*(.133f+.035f*float(a.attack));
+                if(bloom)dl.circle(p,radius*2.3f,withAlpha(a.color,.09f*opacity));
+                dl.circle(p,radius*1.55f,withAlpha(a.color,.18f*opacity));
+                dl.circle(p,radius,withAlpha(a.color,opacity));
+                dl.circle(p,radius*.48f,withAlpha(mix(a.color,ink,.4f),opacity));
+            }else dl.circle(p,dot,idle);
+        }
+        if(!layer){
+            dl.ring(c,s*.255f,withAlpha(accent,.97f*opacity),weight*1.5f);
+            dl.ring(c,s*.359f,withAlpha(accent,.58f*opacity),weight);
+        }
+        if(mesh.layers>1){
+            dl.stroke(area,withAlpha(ink,.42f*opacity));
+            // Keep the layer index clear of the common pitch-axis legend.
+            const auto label=area.shrink(6,0).cutTop(layout.band+3).takeTop(layout.size*1.45f).takeLeft(3.f*layout.size);
+            dl.roundFill(label,layout.size*.28f,withAlpha(ink,.12f*opacity));
+            dl.textIn(font,label,"L"+std::to_string(layer),withAlpha(ink,opacity),layout.size,Align::Center);
+        }
+        dl.popClip();
+    }
+}
+
+}
+std::optional<TonnetzHit> inspectTonnetz(const ScorePreviewScene &scene,const ScorePreviewLayers &layers,
+                                         const ScorePreviewSettings &look,double seconds,gui::Rect box,gui::Vec2 mouse) {
+    const auto origin=look.tonnetz.originCents();
+    if(!origin || !layers.tonnetzGrid || seconds<0 || !scene.score)return {};
+    const auto &mesh=*layers.tonnetzGrid;
+    const TonnetzLayout layout(box,mesh,look.pitchZoom);
+    TonnetzGrid::Point cell;
+    const auto index=layout.pick(mesh,mouse,cell);
+    if(index<0)return {};
+    std::vector<const ScorePreviewScene::NoteBar *> bars;
+    const auto voices=soundingChordVoices(scene,layers,look,seconds,&bars);
+    std::optional<TonnetzHit> hit;
+    for(std::size_t i=0;i<voices.size();++i){
+        const auto &v=voices[i];
+        const double pitch=v.cents-v.globalCents;
+        const auto match=tonnetzPosition(mesh,layers.tonnetzSources.get(),v,*bars[i]->source,*origin,look.tonnetz.tolerance);
+        if(!match.matched() || (mesh.edo?match.degree!=index:match.cell!=cell))continue;
+        const auto [pattern,channel]=scene.groupSources[bars[i]->group];
+        if(!hit){
+            auto label=mesh.edo?mesh.nodes[index].label:TonnetzGrid::ratioLabel(cell);
+            label+="   ("+std::to_string(cell.i)+", "+std::to_string(cell.j)+")";
+            if(mesh.layers>1)label+="   L"+std::to_string(mesh.nodes[index].layer);
+            hit=TonnetzHit{std::move(label),pitch};
+        }
+        // Count octaves relative to the displayed class, not its screen copy.
+        const double folded=mesh.edo?mesh.nodes[index].cents:TonnetzGrid::classCents(cell);
+        const auto cycle=std::llround((pitch-*origin-match.error-folded)/1200.);
+        char values[192];
+        std::snprintf(values,sizeof(values),"   %.3f s   %.6f Hz   %+.4fc   Δ %+.3fc   %s   %+.0f × 8ve",seconds,
+                      scene.score->referenceHz*std::exp2(v.cents/1200.),pitch-*origin,match.error,
+                      mesh.edo?"EDO":match.kind==TonnetzPosition::Exact?"JI":"By pitch",double(cycle));
+        hit->detail+="\n"+scene.score->patterns[pattern].name+" / "+scene.score->channels[channel].name+values;
+    }
+    return hit;
+}
+
+// The grid cache contains only geometry. All lighting, errors and counts are
+// evaluated from this frame's pitches, including after seeking or offline render.
+static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const ScorePreviewScene &scene,
+                        const ScorePreviewLayers &layers,const ScorePreviewSettings &look,double seconds,
+                        gui::Rgba background,gui::Rgba accent,float opacity) {
+    using namespace gui;
+    const auto &view=look.tonnetz;
+    const auto origin=view.originCents();
+    if(!origin || !scene.score)return;
+    std::vector<const ScorePreviewScene::NoteBar *> bars;
+    const auto voices=soundingChordVoices(scene,layers,look,seconds,&bars);
+    const int edo=followTonnetz(scene,layers,look,seconds,voices);
+    auto contrast=[](Rgba c)->Rgba{return 3*red(c)+6*green(c)+blue(c)>1420?0xff121c29u:0xffedf4ffu;};
+    const auto ink=contrast(background);
+    auto tint=[opacity](Rgba c,float a=1.f){return withAlpha(c,a*opacity);};
+    if(view.edo<0 && !edo){
+        layers.tonnetzGrid.reset();
+        dl.textIn(font,box,"Select EDO or 5-limit JI",tint(ink),std::max(10,int(box.h*.03f)),Align::Center);
+        return;
+    }
+    if(!layers.tonnetzGrid || layers.tonnetzGrid->edo!=edo)
+        layers.tonnetzGrid=std::make_shared<TonnetzGrid>(edo);
+    const auto &mesh=*layers.tonnetzGrid;
+    const TonnetzLayout layout(box,mesh,look.pitchZoom);
+    std::vector<TonnetzLight> active(edo);
+    using Cell=TonnetzGrid::Point;
+    std::map<Cell,TonnetzLight> pure;
+    if(!edo){
+        auto &sources=layers.tonnetzSources;
+        if(!sources || sources->score!=scene.score.get() || sources->view!=view)
+            sources=std::make_shared<TonnetzSources>(*scene.score,view);
+        for(const auto &v:mesh.nodes)if(layout.visible(v.p))pure.emplace(v.p,TonnetzLight{});
+    }
+    int outside=0,ambiguous=0,higher=0,offscreen=0,byPitch=0;
+    for(std::size_t i=0;i<voices.size();++i){
+        const auto &v=voices[i];
+        const auto match=tonnetzPosition(mesh,layers.tonnetzSources.get(),v,*bars[i]->source,*origin,view.tolerance);
+        if(!match.matched()){
+            if(match.kind==TonnetzPosition::Ambiguous)++ambiguous;
+            else if(match.kind==TonnetzPosition::HigherPrime)++higher;
+            else ++outside;
+            continue;
+        }
+        if(!edo){
+            if(match.kind==TonnetzPosition::Pitch)++byPitch;
+            if(!layout.visible(match.cell)){++offscreen;continue;}
+        }
+        auto &light=edo?active[match.degree]:pure[match.cell];
+        if(!light.count++)light.color=notePaint(*bars[i],layers.groups[bars[i]->group],look);
+        if(std::abs(match.error)>std::abs(light.error))light.error=match.error;
+        light.attack=std::max(light.attack,std::exp(-12.*(seconds-bars[i]->start)));
+    }
+    const int size=layout.size;
+    const float band=layout.band,step=layout.step;
+    if(edo){
+        drawPeriodicTonnetz(dl,font,mesh,layout,active,ink,accent,opacity,look.bloom);
+        const auto strip=withAlpha(background,.81f*opacity);
+        dl.gradient(box.takeTop(band*1.6f),strip,withAlpha(background,0.f));
+        dl.gradient(box.takeBottom(band*1.6f),withAlpha(background,0.f),strip);
+    }else{
+        const float r=step*.31f,stroke=std::max(.8f,step*.018f);
+        // The numerical candidate set stays fixed. Proven ratios may add
+        // cells anywhere in the visible plane, including beyond that set.
+        for(const auto &[cell,light]:pure){
+            const auto neighbor=[&](int k){
+                const auto [di,dj]=TonnetzGrid::directions[k];
+                return pure.find({cell.i+di,cell.j+dj});
+            };
+            const auto p=layout.point(cell);
+            for(int k=0;k<3;++k){
+                const auto a=neighbor(k);
+                if(a==pure.end())continue;
+                const auto q=layout.point(a->first);
+                const bool lit=light.count && a->second.count;
+                if(lit && k<2){
+                    const auto b=neighbor(k+1);
+                    if(b!=pure.end() && b->second.count)
+                        dl.triangle(p,q,layout.point(b->first),tint(light.color,.24f));
+                }
+                dl.line(p,q,lit?tint(mix(light.color,a->second.color,.5f)):tint(ink,.23f),lit?stroke*2:stroke);
+            }
+        }
+        for(const auto &[cell,light]:pure){
+            const auto p=layout.point(cell);
+            const auto ratio=TonnetzGrid::ratioLabel(cell);
+            const bool root=!cell.i && !cell.j;
+            const auto color=light.count?light.color:mix(background,ink,.08f);
+            if(light.count && look.bloom)dl.circle(p,r*1.44f,tint(color,.16f));
+            dl.circle(p,r,tint(color));
+            if(root || !light.count)dl.ring(p,r,tint(root?accent:ink,root?1.f:.32f),stroke);
+            if(root)dl.ring(p,r+stroke*2.6f,tint(accent),stroke*1.3f);
+            const int px=std::min(size,int(r*2.8f/std::max(3,int(ratio.size()))));
+            const auto text=tint(contrast(color),light.count?1.f:.83f);
+            const auto slash=ratio.find('/');
+            if(px<10 && slash!=std::string::npos && r>=11){
+                const auto label=std::string_view(ratio);
+                const int small=std::clamp(int(r*.66f),8,size);
+                dl.textIn(font,{p.x-r,p.y-r*.93f,r*2,r*.86f},label.substr(0,slash),text,small,Align::Center);
+                dl.hline(p.x-r*.57f,p.x+r*.57f,p.y,text);
+                dl.textIn(font,{p.x-r,p.y+r*.07f,r*2,r*.86f},label.substr(slash+1),text,small,Align::Center);
+            }else if(px>=8)dl.textIn(font,{p.x-r,p.y-r,r*2,r*2},ratio,text,px,Align::Center);
+            if(light.count && step>=28){
+                std::string tag;
+                if(light.count>1)tag="×"+std::to_string(light.count);
+                if(std::abs(light.error)>=.005){
+                    char deviation[40];
+                    std::snprintf(deviation,sizeof(deviation)," %+.2fc",light.error);
+                    tag+=deviation;
+                }
+                if(!tag.empty())dl.textIn(font,{p.x-step*.5f,p.y+r+stroke,step,step*.26f},tag,tint(ink),
+                                         std::min(size,int(step*.19f)),Align::Center);
+            }
+        }
+    }
+    const auto axes=edo?std::to_string(edo)+" EDO     → +"+std::to_string(mesh.a)+"     ↗ +"+std::to_string(mesh.b):
+                        "5-limit JI     → 3/2     ↗ 5/4";
+    auto legend=[&](Rect line,const std::string &text){
+        if(edo){
+            const float width=std::min(line.w,font.measure(text,size)+size*2);
+            dl.roundFill(line.centered(width,1.55f*size),size*.38f,tint(background,.91f));
+        }
+        dl.textIn(font,line,text,tint(ink,.88f),size,Align::Center);
+    };
+    legend(box.takeTop(band),axes);
+    double reference=scene.score->referenceHz;
+    if(auto lane=referenceAutomation(*scene.score))
+        reference=automationValueAtBeat(*lane,scene.tempo.beatAt(std::max(0.,seconds)),reference);
+    char status[150];
+    std::snprintf(status,sizeof(status),"1/1   %.3f Hz     •     %d / %d",reference*std::exp2(*origin/1200.),
+                  int(voices.size())-outside-ambiguous-higher,int(voices.size()));
+    std::string caption=status;
+    if(edo)for(int k=0,shown=0;k<edo && shown<3;++k){
+        const auto &lit=active[k];
+        if(lit.count<2 && std::abs(lit.error)<.005)continue;
+        ++shown;
+        caption+="     "+mesh.nodes[k].label;
+        if(lit.count>1)caption+=" ×"+std::to_string(lit.count);
+        if(std::abs(lit.error)>=.005){
+            char deviation[32];
+            std::snprintf(deviation,sizeof(deviation)," %+.2fc",lit.error);
+            caption+=deviation;
+        }
+    }
+    if(byPitch)caption+="     By pitch  "+std::to_string(byPitch);
+    if(higher)caption+="     Beyond 5-limit  "+std::to_string(higher);
+    if(outside)caption+="     Out of grid  "+std::to_string(outside);
+    if(offscreen)caption+="     Off screen  "+std::to_string(offscreen);
+    if(ambiguous)caption+="     Ambiguous  "+std::to_string(ambiguous);
+    legend(box.takeBottom(band),caption);
+}
+
 void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, const ScorePreviewScene &scene, const ScorePreviewLayers &layers,
                       const ScorePreviewSettings &look, double seconds, gui::Font *titleFont,
                       gui::Vec2 viewPan, double midiOffset, gui::Font *chordFont, ScoreChordCache *chordCache,
@@ -964,10 +1347,6 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
         if (track) dl.vline(at, plot.y, plot.bottom(), color, weight);
         else dl.hline(plot.x, plot.right(), at, color, weight);
     };
-    const auto grade = [&](Rgba color) {
-        if (!look.grade) return color;
-        return mix(color, scorePreviewGrades[look.grade].second, look.grade == 3 ? .72f : look.grade < 4 ? .22f : .45f);
-    };
     dl.pushClip(box);
     dl.gradient(box, background, darken(background, .38f));
     if (look.backdrop) {
@@ -978,6 +1357,9 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
         dl.fill(box, withAlpha(background, .25f));
     }
     if(look.particles)drawScoreParticles(dl,box,look,presentationSeconds);
+    if(look.tonnetz.enabled){
+        drawTonnetz(dl,font,box,scene,layers,look,seconds,background,accent,midiOpacity);
+    }else{
     dl.pushClip(plot);
     for (int key = firstKey-firstKey%grid.edo; key <= lastKey; key+=grid.edo) {
         if(key<firstKey)continue;
@@ -1007,12 +1389,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     const float pitchCenter = track ? plot.cy() + viewPan.y * plot.h : plot.cx() + viewPan.x * plot.w;
     const auto drawNote = [&](std::size_t i, const ScorePreviewLayers::Style &style, float timeScale, float pitchScale) {
         const auto &note = scene.notes[i];
-        // A manual piano roll mark wins over the group swatch. Unmarked
-        // notes retain their instrument color, including any user override.
-        const auto baseColor = look.colors == 4 && note.source
-            ? rollNoteColor(note.source->noteColor, style.color)
-            : (style.useNoteColor && note.rgb ? note.rgb | 0xff000000u : style.color);
-        const auto color = grade(baseColor);
+        const auto color = notePaint(note,style,look);
         const double age = seconds - note.start;
         const double duration = note.end - note.start;
         const bool active = age >= 0 && age < duration;
@@ -1513,6 +1890,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
         }
     }
     dl.popClip();
+    }
     dl.popClip();
     if(lens)lens->composite(output,screen,look);
     output.pushClip(screen);

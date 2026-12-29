@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/JustScaleGenerator.h"
+#include "core/RankScale.h"
 #include "core/TuningRatio.h"
 #include "core/WartNotation.h"
 #include <bit>
@@ -359,7 +360,7 @@ PatternPitchGrid generateJustScale(Inputs in,double referenceHz) {
     if(mode==JiMode::Harmonics || mode==JiMode::Fifths) {
         const auto specs=scaleBuilderSpecs();
         const bool series=mode==JiMode::Harmonics;
-        const auto method=std::ranges::find(specs,series?"Harmonic series segment":"Rank-2 temperament",&ScaleBuilderSpec::name);
+        const auto method=std::ranges::find(specs,series?"Harmonic series segment":rankScale::name,&ScaleBuilderSpec::name);
         std::vector<std::string> args;
         if(series) {
             const int partial=number<int>(in[ji::Partial],1,1000000);
