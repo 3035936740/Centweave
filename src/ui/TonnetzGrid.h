@@ -26,7 +26,13 @@ struct TonnetzGrid {
     int radius=1;
     static constexpr int pitchSearchRadius=4;
     static constexpr std::array<Point,6> directions{{{1,0},{0,1},{-1,1},{-1,0},{0,-1},{1,-1}}};
-    explicit TonnetzGrid(int divisions):edo(divisions) {
+    static Point patent(int n) {
+        // The 3/2 and 5/4 axes come from one Val. Their difference must
+        // not be rounded independently, including for a custom Val.
+        return {int(std::lround(n*std::log2(3.)))-n,int(std::lround(n*std::log2(5.)))-2*n};
+    }
+    explicit TonnetzGrid(int divisions):TonnetzGrid(divisions,patent(divisions)) {}
+    TonnetzGrid(int divisions,Point axes):edo(divisions),a(axes.i),b(axes.j) {
         if(edo<0)throw std::invalid_argument("Resolve the Tonnetz tuning first");
         generate();
         for(const auto &v:nodes)radius=std::max(radius,v.p.radius());
@@ -66,11 +72,6 @@ private:
             }
             return;
         }
-        // Patent val <N round(N log2 3) round(N log2 5)] applied to
-        // [-1 1 0> and [-2 0 1>. The diagonal is their difference,
-        // never an independently rounded 6/5 or 5/3.
-        a=int(std::lround(edo*std::log2(3.)))-edo;
-        b=int(std::lround(edo*std::log2(5.)))-2*edo;
         layers=std::gcd(edo,std::gcd(a,b));
         // Breadth-first traversal. All parents of a shell are processed
         // before its children so lexicographic ties are settled in time.

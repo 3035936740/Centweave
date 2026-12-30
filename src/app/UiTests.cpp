@@ -56,6 +56,8 @@
 #include "app/WindowTextInput.h"
 #include "app/PluginRestartWake.h"
 #include "ui/AppShell.h"
+#include "ui/NominalControls.h"
+#include <ranges>
 #include "engine/PatternSourceSlot.h"
 #include "ui/MuseScoreGeneral.h"
 #include "project/InstrumentKeyLabelIO.h"
@@ -415,7 +417,7 @@ struct UiTests {
                 require(hasColor(list,0xffab45cd),"Unmarked notes lost the instrument override");
                 for(unsigned i=1;i<=Note::colorCount;++i)
                     require(hasColor(list,AppShell::noteColor(i,gui::Theme{}))==(mode==4),
-                            "Score preview does not honor the selected piano roll color mode");
+                            "Music visualization does not honor the selected piano roll color mode");
             }
             return 0;
         }
@@ -509,6 +511,16 @@ struct UiTests {
             }else{
                 progress=0;
                 exportScorePreview(*tiled,look,base,output/"17edo.mp4",cancel,progress,playback,ExportOptions{});
+                auto keys=look;
+                keys.tonnetz.enabled=false;keys.keyboard=true;
+                keys.keyboardNotation=PitchNotation::Kud;
+                keys.range={0.,.5};
+                for(bool show:{false,true}) {
+                    keys.showKeyNames=show;
+                    progress=0;
+                    exportScorePreview(*tiled,keys,base,output/(show?"keys-on.mp4":"keys-off.mp4"),
+                                       cancel,progress,playback,ExportOptions{});
+                }
             }
         }
         {
@@ -541,6 +553,7 @@ struct UiTests {
             renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
             gui::writePng(image,output/"exact-ji.png");
         }
+#include "../../tests/NominalTonnetzUiCase.h"
         // Optional project from the paired MIDI + 17-EDO Scala import test.
         // Ignore the pre-existing note used by midi-drops to check merging.
         if(!fixture.empty()){
@@ -586,7 +599,7 @@ struct UiTests {
             frame(35.);
             renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
             gui::writePng(image,output/"imported-35s.png");
-            // Score Preview defaults to a two-second leader. The displayed
+            // Music Visualization defaults to a two-second leader. The displayed
             // second and MIDI source time intentionally differ.
             look.intro=ScorePreviewSettings{}.intro;
             frame(35.4-look.intro);
@@ -601,6 +614,7 @@ struct UiTests {
         }
         return 0;
     }
+#include "../../tests/ScorePianoUiCase.h"
     static int checkScorePitchCollection(const std::filesystem::path &base,const std::filesystem::path &output) {
         Document score;
         score.edo = 31;
@@ -664,6 +678,16 @@ struct UiTests {
         require(!look.showsKeyboard() && atStart.find("31 EDO")!=std::string::npos &&
                 atStart.find("3 / 4")!=std::string::npos && atStart.find("×2")!=std::string::npos,
                 "Tonnetz did not sample sounding notes, overlaps or tolerance");
+        require(!look.noteSink,"Notes should not sink by default");
+        for(int flags=0;flags<4;++flags) {
+            look.tonnetz.showAxes=(flags&1)!=0;
+            look.tonnetz.showStats=(flags&2)!=0;
+            const auto text=overlayText(0.);
+            require((text.find("31 EDO")!=std::string::npos)==look.tonnetz.showAxes &&
+                    (text.find("3 / 4")!=std::string::npos)==look.tonnetz.showStats &&
+                    (text.find("×2")!=std::string::npos)==look.tonnetz.showStats &&
+                    text.find("1/1   ")!=std::string::npos,"Tonnetz legend switches");
+        }
         const auto duplicate=inspectTonnetz(*scene,layers,look,0.,{0,0,960,540},
                                               {480-3.5f*22.5f,270-.8660254f*22.5f});
         require(duplicate && std::abs(duplicate->cents+900.)<1.e-7 &&
@@ -705,8 +729,15 @@ struct UiTests {
         look.chordMode = MicrotonalChordMode;
         overlayText(0.);
         look.keyboard=true;
-        overlayText(0.);
+        look.showChords=false;
+        require(!look.showKeyNames && overlayText(0.).empty(),"Key names are not hidden by default");
         require(layers.keyboardRows && layers.keyboardRows->count()==31,"Preview ignored project EDO");
+        look.showKeyNames=true;
+        require(!overlayText(0.).empty(),"Project EDO key names did not appear");
+        look.showKeyNames=false;
+        look.pitchLabels=AllPitchLabels;
+        require(!overlayText(0.).empty(),"Hiding key names hid the playing notes' own labels");
+        look.pitchLabels=NoPitchLabels;
         look.rollEdo=PatternPitchGrid{TuningScale{},19};
         look.keyboardLayout.pattern=KeyPattern::WhiteDegrees;
         overlayText(0.);
@@ -715,6 +746,7 @@ struct UiTests {
         look.customKeyboardEdo=true;
         look.keyboardLayout.pattern=KeyPattern::Natural;
         std::filesystem::create_directories(output);
+        look.piano.enabled=false; // Inspect unshaded key faces independent of the lighting pass.
         for(int edo:{12,17})for(int style:{0,1,2}){
             look.keyboardEdo=edo;
             look.style=style;
@@ -731,11 +763,16 @@ struct UiTests {
                 if(length>=extent-.01f || length<extent*.25f)continue;
                 if(edo==12 && cmd.c0!=look.keys.black)continue;
                 ++shortKeys;
-                if(style==1)require(cmd.rect.x==0 && cmd.rect.right()<cmd.clip.right(),"Horizontal keyboard was mirrored");
-                else if(style==2)require(cmd.rect.y==0 && cmd.rect.bottom()<cmd.clip.bottom(),"Rising black key not anchored at the top");
-                else require(std::abs(cmd.rect.bottom()-540)<.01f && cmd.rect.y>cmd.clip.y,"Full piano black key not anchored at the bottom");
+                if(style==1)require(std::abs(cmd.rect.right()-cmd.clip.right())<.01f && cmd.rect.x>cmd.clip.x,"Horizontal black key must face the note area");
+                else if(style==2)require(std::abs(cmd.rect.bottom()-cmd.clip.bottom())<.01f && cmd.rect.y>cmd.clip.y,"Rising black key must touch the strike line");
+                else require(cmd.rect.y==cmd.clip.y && cmd.rect.bottom()<cmd.clip.bottom(),"Full piano black key must touch the strike line");
             }
             require(shortKeys>0,"Missing short keys in the preview");
+            require(overlayText(0.).empty(),"Hidden key names survived a layout or EDO change");
+            look.showKeyNames=true;
+            look.pitchZoom=style==1?1.:3.;
+            require(!overlayText(0.).empty(),"Missing key names in a zoomed keyboard layout");
+            look.pitchZoom=1.;look.showKeyNames=false;
             gui::Surface image;image.resize(960,540);
             gui::ParallelRenderer renderer;
             renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
@@ -743,6 +780,18 @@ struct UiTests {
         }
 
         look.style=1;
+        look.keyboardEdo=17;
+        look.keyboardNotation=PitchNotation::Kud;
+        look.showKeyNames=true;
+        for(bool flats:{false,true}){
+            look.flatPitchNames=flats;
+            const auto names=overlayText(0.);
+            const auto &key=layers.keyboardRows->row(1);
+            require(key.name==(flats?"D♭4":"C^4") && names.find(displayPitch(font,key,key.name))!=names.npos,
+                    "Visible keyboard lost its EDO spelling or accidentals");
+        }
+        look.showKeyNames=false;look.flatPitchNames=false;look.showChords=true;
+        look.keyboardNotation=PitchNotation::Automatic;
         look.keyboardEdo=12;
         look.customOrigin=KeyboardOrigin{2,3,75.25};
         overlayText(0.);
@@ -791,7 +840,7 @@ struct UiTests {
         app.configureUi(Language::English,false,false);
         app.scorePreviewScene_=scene;
         app.scorePreviewOpen_=true;
-        require(!app.scorePreviewSettings_.fisheye,"Score preview should start without fisheye");
+        require(!app.scorePreviewSettings_.fisheye,"Music visualization should start without fisheye");
         app.scorePreviewSettings_.showChords=true;
         app.dialogRects_["score-preview"]={20,55,1400,1240};
         gui::Gui ui(font);
@@ -813,7 +862,7 @@ struct UiTests {
         };
         const auto click=[&](std::string_view label,bool last=false) {
             const auto point=findText(label,last);
-            if(!point)throw std::runtime_error("Missing score preview control: "+std::string(label));
+            if(!point)throw std::runtime_error("Missing music visualization control: "+std::string(label));
             gui::Input input;
             input.mouse=*point;frame(input);
             input.buttons[0]=true;input.presses[0]=1;frame(input);
@@ -821,9 +870,61 @@ struct UiTests {
             frame();frame();
         };
         frame();frame();frame();
+        require(findText("Music Visualization") && !app.scorePreviewSettings_.showKeyNames,
+                "Visualization title or default key name switch is incorrect");
+        click("Show keyboard");click("Show key names");
+        require(app.scorePreviewSettings_.showKeyNames,"Key names control did not switch on");
+        const ScorePreviewKeyboard neutral;
+        require(app.scorePreviewSettings_.keys.white==neutral.white && app.scorePreviewSettings_.keys.black==neutral.black,
+                "Editor theme tinted the piano materials");
+        click("Show keyboard");click("Show keyboard");
+        require(app.scorePreviewSettings_.showKeyNames,"Temporarily hiding the keyboard lost its labels setting");
+        app.configureUi(Language::Chinese,false,false);
+        frame();frame();
+        require(findText("音乐可视化") && findText("显示键名"),"Localized window title or key names switch missing");
+        {
+            gui::Surface view;view.resize(1450,1330);
+            gui::ParallelRenderer painter;
+            painter.render(view,ui.drawOrder(),1,ui.theme().desktop);
+            gui::writePng(view,output/"key-names-zh.png");
+        }
+        click("显示键名");
+        require(!app.scorePreviewSettings_.showKeyNames,"Key names control did not switch off");
+        app.scorePreviewSettings_.style=1;
+        frame();frame();
+        click("钢琴特效…");
+        require(app.scorePreviewTab_==1 && findText("琴键立体感") && findText("音符立体感") &&
+                findText("击键粒子") && findText("随击键点亮"),
+                "Missing horizontal piano effect controls");
+        click("开启钢琴特效");
+        require(!app.scorePreviewSettings_.piano.enabled && !findText("击键粒子") && findText("音符立体感"),
+                "Piano switch also disabled the separate note relief control");
+        require(app.scorePreviewSettings_.keys.white==ui.theme().keyWhite &&
+                app.scorePreviewSettings_.keys.black==ui.theme().keyBlack,"Unlit keyboard lost the theme palette");
+        click("开启钢琴特效");
+        click("击键粒子");
+        require(!app.scorePreviewSettings_.piano.sparks && !findText("粒子寿命"),"Strike particles switch failed");
+        click("击键粒子");
+        {
+            gui::Surface view;view.resize(1450,1330);
+            gui::ParallelRenderer painter;
+            painter.render(view,ui.drawOrder(),1,ui.theme().desktop);
+            gui::writePng(view,output/"piano-controls-zh.png");
+        }
+        app.scorePreviewTab_=0;
+        app.scorePreviewSettings_.style=1;
+        frame();frame();
+        click("显示键盘");
+        app.configureUi(Language::English,false,false);
+        frame();frame();
         click("Tonnetz");
         require(app.scorePreviewSettings_.tonnetz.enabled && findText("Lattice mapping") &&
                 !app.document_.tonnetz.enabled,"Opening Tonnetz should not edit the project");
+        click("Sounding pitch");click("Marker spelling",true);
+        require(app.tonnetzDraft_->spelling && !findText("Lattice mapping") && !findText("Match tolerance"),
+                "Spelling view retained pitch matching controls");
+        click("Marker spelling");click("Sounding pitch",true);
+        require(!app.tonnetzDraft_->spelling && findText("Lattice mapping"),"Could not restore actual pitch view");
         app.scorePreviewPosition_=app.scorePreviewSettings_.intro+.08;
         frame();frame();
         gui::Surface screen;
@@ -903,7 +1004,7 @@ struct UiTests {
                 "Dismissing the notice must keep microtonal analysis active");
         gui::Rect bar{};
         for(const auto *list:ui.drawOrder())for(const auto &cmd:list->commands())
-            if(cmd.type==gui::DrawCmd::RoundFill && cmd.rect.w>1000 && cmd.rect.h==7)bar=cmd.rect;
+            if(cmd.type==gui::DrawCmd::Fill && cmd.c0==ui.theme().scrollTrack && cmd.rect.w>1000 && cmd.rect.h==7)bar=cmd.rect;
         require(!bar.empty(),"Missing preview time bar");
         const auto drag=[&](float from,float to,unsigned mods=0,int button=0){
             gui::Input input;
@@ -3397,7 +3498,7 @@ struct UiTests {
         return 0;
     }
     static int checkPitchLinking(const std::filesystem::path &base,const std::filesystem::path &output,
-                                 Language language,bool light) {
+                                 Language language,bool light,bool nominalCase=false) {
         std::filesystem::create_directories(output);
         {
             const auto defaults=std::make_unique<AppShell>(base,output/("default-user-data-"+newId()),false);
@@ -3528,6 +3629,7 @@ struct UiTests {
         gui::Surface surface;
         surface.resize(1440,900);
         gui::ParallelRenderer renderer;
+#include "../../tests/NominalUiCase.h"
         for(bool tail:{false,true}) {
             const auto before=app.document_;
             const auto body=noteBody(notes[0]);
@@ -9851,7 +9953,7 @@ struct UiTests {
                     "Initial MIDI bend preference or preview mapping changed");
             require(preview.channels.size()==2 && preview.patterns.size()==2 &&
                     preview.patterns[0].midiControls.size()==2 && preview.patterns[1].midiControls.size()==1 &&
-                    preview.bpm==150 && meterAt(preview,0).numerator==3,"Score preview merged ports or lost the conductor track");
+                    preview.bpm==150 && meterAt(preview,0).numerator==3,"Music visualization merged ports or lost the conductor track");
             app.document_=Document{};
             app.channelIndex_=app.patternIndex_=0;
             const auto applyFile=[&](std::optional<std::size_t> target){
@@ -9903,7 +10005,7 @@ struct UiTests {
                 return p.notes.size()==1 && p.notes.front().start==Beat(1,2) && p.notes.front().duration==Beat(1)
                     && std::abs(p.notes.front().pitch.value*1200.-25.)<.1;
             };
-            require(checkClip(clipPreview.patterns.front()),"MIDI 2.0 score preview lost pitch or timing");
+            require(checkClip(clipPreview.patterns.front()),"MIDI 2.0 music visualization lost pitch or timing");
             for(auto target:{std::optional<std::size_t>{},std::optional<std::size_t>{0}}) {
                 app.document_=Document{};app.channelIndex_=app.patternIndex_=0;
                 app.beginMidiImport(clipPath,target,true);
@@ -9912,7 +10014,7 @@ struct UiTests {
                 require(checkClip(app.document_.patterns.back()),"MIDI 2.0 import lost pitch or timing");
                 validate(app.document_);
             }
-            std::cout<<"PASS MIDI 2.0 score preview, arrangement and rack import\n";
+            std::cout<<"PASS MIDI 2.0 music visualization, arrangement and rack import\n";
             std::cout<<"PASS MIDI export UI: actual output button, 96 voices / 7 private ports and SysEx source-channel repeated Clips / 2 isolated ports, reports, receiver warnings and unchanged projects\n";return 0;
         }
         if(test=="musescore-general"){
@@ -22708,6 +22810,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
 #endif
     if (test == "note-control-lanes") return UiTests::checkNoteControls(base, output, language, light);
     if (test == "piano-note-tools") return UiTests::checkPianoNoteTools(base,output,language,light);
+    if (test == "nominal-intervals") return UiTests::checkPitchLinking(base,output,language,light,true);
     if (test == "pitch-linking") return UiTests::checkPitchLinking(base,output,language,light);
     if (test == "release-update" || test == "release-update-live") {
         using Status = ReleaseCheck::Status;
@@ -22768,6 +22871,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
     if (test == "midi-drops") return runMidiDrops(base,output,language,fixture);
     if (test == "rack-switch") return UiTests::checkRackSwitch(base,output);
     if (test == "tonnetz-export") return UiTests::checkTonnetzExport(base,output,fixture);
+    if (test == "score-piano" || test == "score-piano-export") return UiTests::checkScorePiano(base,output,test=="score-piano-export");
     if (test == "score-pitch-collection") return UiTests::checkScorePitchCollection(base,output);
     if (test == "score-note-colors") return UiTests::checkScoreNoteColors(base,output,true);
     if (test == "audio-export-parity") return UiTests::checkAudioExportParity(base,output,fixture);

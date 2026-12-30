@@ -24,6 +24,7 @@ struct Graph {
     // IDs and intervals borrow from the pattern or snapshot for this traversal.
     std::unordered_map<std::string_view,std::size_t> ids;
     std::vector<Edge> edges;
+    std::vector<PitchLinkInterval> mapped;
     std::vector<std::vector<Arc>> neighbors;
     bool hasOffsets=false;
     template<class Score>
@@ -38,15 +39,25 @@ struct Graph {
         for(std::size_t i=0;i<p.notes.size();++i)for(std::size_t j=0;j<p.notes[i].pitchLinks.size();++j) {
             const auto found=ids.find(p.notes[i].pitchLinks[j].source);
             if(found==ids.end() || found->second==i)throw std::invalid_argument("Invalid pitch link endpoints.");
-            hasOffsets|=p.notes[i].pitchLinks[j].interval.cents!=0.;
+            const auto &link=p.notes[i].pitchLinks[j];
+            const auto *interval=&link.interval;
+            if(link.nominal) {
+                if(mapped.empty())mapped.reserve(count);
+                interval=&mapped.emplace_back(resolvedInterval(link));
+            }
+            hasOffsets|=interval->cents!=0. || interval->factors.empty();
             const auto edge=edges.size();
-            edges.push_back({found->second,i,j,&p.notes[i].pitchLinks[j].interval});
+            edges.push_back({found->second,i,j,interval});
             neighbors[found->second].push_back({i,edge,false});
             neighbors[i].push_back({found->second,edge,true});
         }
     }
     const PitchLinkInterval &interval(std::size_t index) const {
         return *edges[index].interval;
+    }
+    bool measured(std::size_t index) const {
+        const auto &i=interval(index);
+        return i.cents!=0. || i.factors.empty();
     }
     std::size_t id(std::string_view name) const {
         const auto it=ids.find(name);
@@ -84,7 +95,7 @@ struct Tree {
         const auto visit=[&](std::size_t start) {
             for(auto i=start;i<nodes.size();++i)
                 for(const auto arc:g.neighbors[nodes[i]])
-                    if(arc.edge!=skip && parent[arc.other]==none && (!exactFirst || !g.interval(arc.edge).cents))
+                    if(arc.edge!=skip && parent[arc.other]==none && (!exactFirst || !g.measured(arc.edge)))
                         attach(nodes[i],arc);
         };
         visit(0);
@@ -171,7 +182,7 @@ void Tree::prepareRatios(const Graph &g) {
     PitchLinkInterval work;
     for(const auto node:nodes) {
         const auto arc=path[node];
-        if(node==parent[node] || g.interval(arc.edge).cents!=0.) {
+        if(node==parent[node] || g.measured(arc.edge)) {
             prefixes[node]={node,{}};
         } else {
             const auto &prior=prefixes[parent[node]];
@@ -244,7 +255,7 @@ PitchLinkInterval between(const Graph &graph,const Tree &tree,std::size_t from,s
     PitchLinkInterval result;
     const auto appendArc=[&](Arc arc,bool inverse) {
         const auto &interval=graph.interval(arc.edge);
-        if(includesCents && interval.cents!=0.)*includesCents=true;
+        if(includesCents && graph.measured(arc.edge))*includesCents=true;
         result.cents+=inverse?-interval.cents:interval.cents;
         for(auto factor:interval.factors) {
             if(inverse)std::swap(factor.numerator,factor.denominator);
@@ -271,7 +282,7 @@ void checkInterval(const PitchLinkInterval &interval) {
 void checkClosure(const Graph &graph,const Tree &tree,const Edge &edge,const PitchLinkInterval &interval) {
     const double error=pitchLinkCents(interval)-(tree.cents[edge.target]-tree.cents[edge.source]);
     if(std::abs(error)<=tolerance) {
-        if(interval.cents!=0.)return;
+        if(interval.cents!=0. || interval.factors.empty())return;
         PitchLinkPath expected;
         if(tree.prepared) {
             const auto &a=tree.prefixes[edge.source],&b=tree.prefixes[edge.target];
@@ -329,7 +340,7 @@ void storeTransposedPitch(Pitch &pitch,double frequency,double reference) {
 bool matches(const Pattern &pattern,const Edge &edge,double reference) {
     const auto &source=pattern.notes[edge.source],&target=pattern.notes[edge.target];
     const double cents=1200.*(std::log2(target.pitch.hz(reference))-std::log2(source.pitch.hz(reference)));
-    return std::abs(cents-pitchLinkCents(target.pitchLinks[edge.index].interval))<=tolerance;
+    return std::abs(cents-pitchLinkCents(*edge.interval))<=tolerance;
 }
 
 struct Components {
@@ -347,6 +358,21 @@ struct Components {
         return true;
     }
 };
+// A table link depends on its source row. Any independent return path
+// makes that input cyclic. Contract other edges first, then test all table
+// edges in one pass, including reverse constraints between the same notes.
+void checkTableCycles(const Pattern &pattern,const Graph &graph) {
+    if(graph.mapped.empty())return;
+    const auto table=[&](const Edge &e) {
+        const auto &rule=pattern.notes[e.target].pitchLinks[e.index].nominal;
+        return rule && rule->table.has_value();
+    };
+    if(!std::ranges::any_of(graph.edges,table))return;
+    Components components(pattern.notes.size());
+    for(const auto &e:graph.edges)if(!table(e))components.join(e.source,e.target);
+    for(const auto &e:graph.edges)if(table(e) && !components.join(e.source,e.target))
+        throw std::invalid_argument("Freeze a table edge before closing a cycle.");
+}
 }
 
 std::vector<std::size_t> pitchLinkComponents(const Pattern &pattern) {
@@ -438,7 +464,7 @@ PitchLinkPaths::PitchLinkPaths(const PitchLinkSnapshot &pattern,std::size_t from
         const auto &prior=steps_[step.parent];
         const auto arc=tree.path[node];
         const auto &edge=graph.interval(arc.edge);
-        step.includesCents=prior.includesCents || edge.cents!=0.;
+        step.includesCents=prior.includesCents || graph.measured(arc.edge);
         step.offset=prior.offset+(arc.inverse?-edge.cents:edge.cents);
         step.prefix=extendRatio(prior.prefix,edge,arc.inverse,work);
         if(step.prefix.stored())continue;
@@ -656,6 +682,9 @@ void selectPitchLinkAnchors(Pattern &pattern) {
     const Graph graph(pattern);
     Components components(pattern.notes.size());
     for(const auto edge:graph.edges)components.join(edge.source,edge.target);
+    std::vector<bool> nominal(pattern.notes.size());
+    for(const auto &edge:graph.edges)if(pattern.notes[edge.target].pitchLinks[edge.index].nominal)
+        nominal[components.root(edge.source)]=true;
     std::vector<std::size_t> best(pattern.notes.size(),none);
     std::vector<std::size_t> degree(pattern.notes.size());
     for(std::size_t i=0;i<graph.neighbors.size();++i) {
@@ -666,7 +695,8 @@ void selectPitchLinkAnchors(Pattern &pattern) {
         auto &candidate=best[components.root(i)];
         const auto priority=[&](std::size_t index) {
             const auto &note=pattern.notes[index];
-            return std::tuple{degree[index],note.pitchLinkAnchor};
+            return std::tuple{nominal[components.root(index)] && note.pitchLinkAnchor,
+                              nominal[components.root(index)] && note.pitchLinks.empty(),degree[index],note.pitchLinkAnchor};
         };
         if(candidate==none || priority(i)>priority(candidate) ||
            (priority(i)==priority(candidate) && pattern.notes[i].id<pattern.notes[candidate].id))
@@ -676,7 +706,7 @@ void selectPitchLinkAnchors(Pattern &pattern) {
 }
 
 void setPitchLink(Pattern &pattern,std::string_view source,std::string_view target,
-                  PitchLinkInterval interval,double reference,PitchLinkEndpoints endpoints) {
+                  PitchLinkInterval interval,double reference,PitchLinkEndpoints endpoints,std::optional<NominalLink> nominal) {
     checkInterval(interval);
     for(auto &factor:interval.factors) {
         const auto common=std::gcd(factor.numerator,factor.denominator);
@@ -693,19 +723,27 @@ void setPitchLink(Pattern &pattern,std::string_view source,std::string_view targ
     const Graph graph(next);
     const auto from=graph.id(source);
     Tree sourceTree(graph);
-    sourceTree.reset(graph,from,none,interval.cents==0.);
+    const auto effective=nominal?PitchLinkInterval{{},nominal->mappedCents+interval.cents}:interval;
+    sourceTree.reset(graph,from,none,!nominal && interval.cents==0.);
     if(sourceTree.parent[to]!=none) {
-        checkClosure(graph,sourceTree,{from,to,0},interval);
+        if(nominal && nominal->table)throw std::invalid_argument("Freeze a table edge before closing a cycle.");
+        checkClosure(graph,sourceTree,{from,to,0},effective);
     } else {
         const Tree targetTree(graph,to);
-        const double base=pitchLinkedFrequency(next.notes[from].pitch.hz(reference),interval);
+        if(nominal) {
+            for(auto node:targetTree.nodes)next.notes[node].pitchLinkAnchor=false;
+            if(!std::ranges::any_of(sourceTree.nodes,[&](auto n){return next.notes[n].pitchLinkAnchor;}))
+                next.notes[from].pitchLinkAnchor=true;
+        }
+        const double base=pitchLinkedFrequency(next.notes[from].pitch.hz(reference),effective);
         for(const auto node:targetTree.nodes)
             setHz(next.notes[node],base*std::exp2(targetTree.cents[node]/1200.));
     }
     // Linked notes carry an absolute base pitch for the existing playback engine.
     for(const auto node:sourceTree.nodes)if(next.notes[node].pitch.binding!=PitchBinding::AbsoluteHz)
         setHz(next.notes[node],next.notes[node].pitch.hz(reference));
-    incoming.push_back({std::string(source),std::move(interval),endpoints,color});
+    incoming.push_back({std::string(source),std::move(interval),endpoints,color,std::move(nominal)});
+    if(sourceTree.parent[to]!=none && !graph.mapped.empty())checkTableCycles(next,Graph(next));
     selectPitchLinkAnchors(next);
     // Keep note storage stable for editor references to the active pattern.
     for(std::size_t i=0;i<next.notes.size();++i)pattern.notes[i]=std::move(next.notes[i]);
@@ -725,6 +763,7 @@ void remapPitchLinks(Note &note,const std::function<std::string(std::string_view
 void validatePitchLinks(const Pattern &pattern,double reference) {
     if(!hasPitchLinks(pattern))return;
     const Graph graph(pattern);
+    checkTableCycles(pattern,graph);
     std::vector<bool> visited(pattern.notes.size());
     std::unordered_set<std::string_view> sources;
     for(const auto &note:pattern.notes) {
@@ -755,6 +794,45 @@ void validatePitchLinks(const Pattern &pattern,double reference) {
     for(std::size_t i=0;i<anchors.notes.size();++i)
         if(pattern.notes[i].pitchLinkAnchor!=anchors.notes[i].pitchLinkAnchor)
             throw std::invalid_argument("Invalid pitch link anchor.");
+}
+
+// Retune only components containing nominal edges. A direct pitch edit can
+// translate such a component without replacing the authored interval by a residual.
+void solveNominalComponents(Pattern &pattern,double reference,const Pattern *before) {
+    const Graph graph(pattern);
+    if(graph.mapped.empty())return;
+    std::unordered_map<std::string_view,const Note *> old;
+    if(before)for(const auto &n:before->notes)old.emplace(n.id,&n);
+    std::vector<bool> visited(pattern.notes.size());
+    Tree tree(graph);
+    for(const auto &edge:graph.edges) {
+        if(visited[edge.target] || !pattern.notes[edge.target].pitchLinks[edge.index].nominal)continue;
+        tree.reset(graph,edge.source,none,true);
+        std::size_t root=edge.source;
+        std::optional<std::size_t> moved;
+        for(auto i:tree.nodes) {
+            visited[i]=true;
+            const auto &n=pattern.notes[i];
+            if(n.pitchLinkAnchor)root=i;
+            if(auto prior=old.find(n.id);prior!=old.end() && prior->second->pitch!=n.pitch &&
+               (!moved || n.pitchLinkAnchor))moved=i;
+        }
+        if(moved)root=*moved;
+        const auto anchor=pattern.notes[root].pitch.hz(reference);
+        for(auto i:tree.nodes) {
+            for(const auto arc:graph.neighbors[i])if(!arc.inverse &&
+                (tree.parent[i]==i || tree.path[i].edge!=arc.edge) &&
+                (tree.parent[arc.other]==arc.other || tree.path[arc.other].edge!=arc.edge)) {
+                tree.prepareRatios(graph);
+                checkClosure(graph,tree,graph.edges[arc.edge],graph.interval(arc.edge));
+            }
+            if(i==root)continue;
+            const auto delta=tree.cents[i]-tree.cents[root];
+            const auto hz=anchor*std::exp2(delta/1200.);
+            auto &note=pattern.notes[i];
+            if(std::abs(1200.*std::log2(note.pitch.hz(reference)/hz))>1.e-9)setHz(note,hz);
+        }
+    }
 }
 
 void reconcilePitchLinks(Pattern &pattern,const Pattern &before,double reference) {
@@ -799,7 +877,7 @@ void reconcilePitchLinks(Pattern &pattern,const Pattern &before,double reference
     // Property edits can change several pitches at once. Keep every edited
     // pitch and record the residual on each affected edge, including cycles.
     for(const auto edge:graph.edges) {
-        if(matches(pattern,edge,reference))continue;
+        if(pattern.notes[edge.target].pitchLinks[edge.index].nominal || matches(pattern,edge,reference))continue;
         const auto from=pattern.notes[edge.source].pitch.hz(reference);
         const auto to=pattern.notes[edge.target].pitch.hz(reference);
         if(!supportedFrequency(from) || !supportedFrequency(to))
@@ -816,8 +894,8 @@ bool restoreLinkedPitch(Pattern &pattern,std::string_view target,std::string_vie
     auto &incoming=pattern.notes[to].pitchLinks;
     auto link=std::ranges::find(incoming,source,&PitchLink::source);
     if(link==incoming.end() || !canRestoreLinkedPitch(*link))return false;
-    auto exact=link->interval;
-    exact.cents=0.;
+    auto exact=resolvedInterval(*link);
+    exact.cents=link->nominal?link->nominal->mappedCents:0.;
     const double hz=pitchLinkedFrequency(pattern.notes[graph.id(source)].pitch.hz(reference),exact);
     if(!supportedFrequency(hz))
         throw std::invalid_argument("A linked pitch is outside the supported frequency range.");
@@ -854,7 +932,7 @@ bool transposePitchSelection(Pattern &pattern,std::span<const std::string_view> 
     for(const auto edge:graph.edges) {
         if(!moved.crosses(edge))continue;
         auto &link=next.notes[edge.target].pitchLinks[edge.index];
-        link.interval=shiftedInterval(link.interval,shift,moved.selected[edge.source]);
+        if(!link.nominal)link.interval=shiftedInterval(link.interval,shift,moved.selected[edge.source]);
     }
     pattern=std::move(next);
     return true;
@@ -895,6 +973,7 @@ bool movePitchLinkedSelection(Pattern &pattern,const Pattern &before,std::span<c
     for(const auto &[index,start]:positions)pattern.notes[index].start=start;
     const PitchLinkInterval shift{{},1200.*std::log2(ratio)};
     for(const auto edge:graph.edges)if(moved.crosses(edge)) {
+        if(before.notes[edge.target].pitchLinks[edge.index].nominal)continue;
         const auto &original=before.notes[edge.target].pitchLinks[edge.index].interval;
         pattern.notes[edge.target].pitchLinks[edge.index].interval=ratio==1.?original:
             shiftedInterval(original,shift,moved.selected[edge.source]);

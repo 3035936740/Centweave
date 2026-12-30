@@ -30,7 +30,10 @@ constexpr char microtonalDeprecationLimits[] =
     "Even exact frequencies can support several chord names. The root, spelling and harmonic function depend on context. MIDI rounding, pitch bends and the selected tolerance can also change the suggested match.";
 }
 
-static ScorePreviewKeyboard scoreKeyboardStyle(const gui::Theme &t) {
+static ScorePreviewKeyboard scoreKeyboardStyle(const gui::Theme &t,bool piano) {
+    // The piano uses the same neutral materials in the UI and in the movie.
+    // Keep themed editor keys when the user switches off piano effects.
+    if(piano)return {};
     return {t.keyWhite, t.keyBlack, t.keyWhiteDown, t.keyBlackDown, t.keyEdge};
 }
 
@@ -320,7 +323,7 @@ void AppShell::startScorePreviewExport(std::filesystem::path output) {
         if (scorePreviewMidi_) stopForAudioExport();
         const auto source = scorePreviewScene_;
         auto settings = scorePreviewSettings_;
-        settings.keys = scoreKeyboardStyle(g().theme());
+        settings.keys = scoreKeyboardStyle(g().theme(),settings.piano.enabled);
         settings.flatPitchNames = flatNames_;
         settings.width &= ~1;
         settings.height &= ~1;
@@ -695,7 +698,7 @@ void AppShell::tonnetzControls(Form &form) {
         if(!view.enabled && document_.tonnetz.enabled)save();
     }
     if(ui.button(L("About"),about,ButtonStyle::Flat,true,L("About Tonnetz")))ui.openPopup("about-net");
-    if(ui.beginPopup("about-net",about,std::min(496.f,ui.width()-8))){
+    if(ui.beginPopup("about-net",about,std::min(600.f,ui.width()-8))){
         const auto paragraph=[&](const char *text){
             const auto area=ui.menuRow(ui.wrappedHeight(ui.popupContent().w-20,text)+7).shrink(6,2);
             ui.textWrapped(area,text,ui.theme().text);
@@ -712,16 +715,18 @@ void AppShell::tonnetzControls(Form &form) {
                               grid.cycle(grid.a),grid.cycle(grid.b),L("Layers"),grid.layers,
                               L("Classes per layer"),grid.edo/grid.layers);
                 paragraph(summary);
-            }else ui.label(ui.menuRow(25).shrink(6,0),L("5-limit JI"),ui.theme().accent);
+            }else ui.label(ui.menuRow(25).shrink(6,0),grid.edo==0 && view.spelling?L("Marker spelling"):L("5-limit JI"),ui.theme().accent);
         }
         paragraph(L("The ring marks 1/1. Repeated dots show the same pitch class. Octave doublings share a dot and count separately."));
         ui.menuSeparator();
-        paragraph(L("EDO uses the patent val. A (right) is the step count for 3/2 and B (upper right) for 5/4. The lower right step is A − B."));
+        paragraph(L("Follow EDO uses shared Val axes when available. Manual EDO uses the patent val. A is 3/2, B is 5/4, and the lower right is A − B."));
         paragraph(L("In N-EDO, step S returns after N / gcd(N, S) moves. The two axes together form gcd(N, A, B) layers. Layer L starts L steps above 1/1."));
         ui.menuSeparator();
         paragraph(L("5-limit JI uses the exponents of 3 and 5 in the reduced ratio to 1/1. Octaves are equivalent. Other prime factors are outside this plane."));
         paragraph(L("Without a verified ratio, JI matches by pitch within four hexagonal steps of the origin. Ties remain ambiguous. Zoom never changes this search."));
         ui.menuSeparator();
+        if(view.spelling || (tonnetzDraft_ && tonnetzDraft_->spelling))
+            paragraph(L("Marker spelling follows confirmed ratios and links at note onset. = means unison at different positions. ? shows alternative paths. Unaligned voices need a common origin."));
         ui.menuLabel(L("Theory references · Xenharmonic Wiki"));
         const auto links=[&](std::initializer_list<std::pair<const char*,const char*>> pages){
             auto line=ui.menuRow(25).shrink(4,1);
@@ -735,15 +740,23 @@ void AppShell::tonnetzControls(Form &form) {
         };
         links({{"Lattice","Lattice"},{"Patent val","Patent_val"},{"Monzo","Monzo"},{"5-limit","5-limit"}});
         links({{"17 EDO","17edo"},{"24 EDO","24edo"},{"34 EDO","34edo"},{"36 EDO","36edo"},{"72 EDO","72edo"}});
+        links({{"Val","Val"},{"Meantone","Meantone"},{"Marvel","Marvel"},{"Odd limit","Odd_limit"}});
         ui.endPopup();
     }
     if(!view.enabled)return;
     if(!tonnetzDraft_){tonnetzDraft_=view;tonnetzOffsetText_={};}
     auto &v=*tonnetzDraft_;
-    int mapping=v.edo<0?0:v.edo==0?1:2;
-    if(form.combo(L("Lattice mapping"),mapping,{L("Follow EDO"),L("5-limit JI"),"EDO"}))
-        v.edo=mapping==0?-1:mapping==1?0:12;
-    if(v.edo>0)form.integer("EDO",v.edo,1,maxTuningDegrees);
+    form.checkbox(L("Show tuning and axes"),v.showAxes,true);
+    form.checkbox(L("Show voice statistics"),v.showStats,true);
+    int position=v.spelling?1:0;
+    if(form.combo(L("Position source"),position,{L("Sounding pitch"),L("Marker spelling")}))
+        v.spelling=position!=0;
+    if(!v.spelling) {
+        int mapping=v.edo<0?0:v.edo==0?1:2;
+        if(form.combo(L("Lattice mapping"),mapping,{L("Follow EDO"),L("5-limit JI"),"EDO"}))
+            v.edo=mapping==0?-1:mapping==1?0:12;
+        if(v.edo>0)form.integer("EDO",v.edo,1,maxTuningDegrees);
+    }
     form.combo(L("Starting note"),v.note,pitchClassChoices());
     form.integer(L("Octave"),v.octave,0,10,4);
     int mode=v.notation;
@@ -770,7 +783,7 @@ void AppShell::tonnetzControls(Form &form) {
         form.dim(readout);
     }else if(v.offset.empty() && v.notation)form.wrapped(L("No exact conversion. Enter a new interval or switch back."));
     else form.warning(L("Enter a valid origin interval."));
-    form.number(L("Match tolerance"),v.tolerance,0,100,.1,"%.2f","¢",2.5);
+    if(!v.spelling)form.number(L("Match tolerance"),v.tolerance,0,100,.1,"%.2f","¢",2.5);
     const auto row=form.row(24);
     const float third=(row.w-10)/3;
     if(ui.button(L("Reset"),row.takeLeft(third))){
@@ -814,14 +827,14 @@ void AppShell::scorePreviewPanel() {
     // Leave the monitor button accessible when the transport wraps to two rows.
     auto &window = dialogRect("score-preview", std::min(1270.f, ui.width() - 24),
                               std::clamp(workspace_.h - 16.f,410.f,750.f));
-    if (!ui.beginWindow("score-preview", L("Score Preview"), window, &scorePreviewOpen_,
+    if (!ui.beginWindow("score-preview", L("Music Visualization"), window, &scorePreviewOpen_,
                         gui::WindowCanMaximize, Icon::Monitor, {690, 410})) {
         ui.endWindow();
         if (!scorePreviewOpen_) pauseScorePreview();
         return;
     }
     auto &look = scorePreviewSettings_;
-    look.keys = scoreKeyboardStyle(theme);
+    look.keys = scoreKeyboardStyle(theme,look.piano.enabled);
     look.flatPitchNames = flatNames_;
     if(look.keyboard){
         if(look.keyboardLayout!=rollKeyboard_)look.keyboardLayout=rollKeyboard_;
@@ -962,11 +975,11 @@ void AppShell::scorePreviewPanel() {
             [this](const auto &path) { startScorePreviewExport(path); });
     }
     const auto about = actions.fromRight(30);
-    if (ui.iconButton("score-about-button", Icon::Info, about, false, L("About Score Preview"), !busy))
+    if (ui.iconButton("score-about-button", Icon::Info, about, false, L("About Music Visualization"), !busy))
         ui.openPopup("score-about");
     if (ui.beginPopup("score-about", about, 338, 132)) {
         const auto card = ui.popupContent().shrink(12, 9);
-        ui.label(card.takeTop(23), L("About Score Preview"), theme.textBright, theme.titleFont);
+        ui.label(card.takeTop(23), L("About Music Visualization"), theme.textBright, theme.titleFont);
         ui.label(card.cutTop(26).takeTop(20), "Centweave " CW_APP_VERSION " · MIT", theme.textDim);
         ui.label(card.cutTop(52).takeTop(21), L("Design reference"), theme.text);
         if (ui.button("VIDI STUDIO", card.cutTop(79).takeTop(24).takeLeft(118))) {
@@ -981,7 +994,7 @@ void AppShell::scorePreviewPanel() {
     const auto inspectButton=actions.fromRight(30);
     if(guideKeyboard)guide_.armed=false;
     if(!inspectorVisible() && (guideKeyboard || guideEffects || guiding("score-export"))){
-        guide_.prompt="Click the gear at the top of Score Preview to show the settings on the right.";
+        guide_.prompt="Click the gear at the top of Music Visualization to show the settings on the right.";
         guideMark(guide_.wanted,inspectButton);
     }
     if (ui.iconButton("score-show-inspector", Icon::Gear, inspectButton, inspectorVisible(),
@@ -1063,24 +1076,25 @@ void AppShell::scorePreviewPanel() {
     };
     if (scorePreviewLoad_ || scorePreviewSeek_.valid()) {
         const auto card = stage.centered(std::min(300.f, stage.w - 20.f), 74);
-        ui.dl().roundFill(card, 6, theme.panelAlt);
+        ui.panel(card,theme.panelAlt,theme.border);
         ui.label(card.takeTop(53), L(scorePreviewSeek_.valid() ? "Positioning score playback..." :
             scorePreviewLoad_->replacement && !scorePreviewLoad_->replacement->empty() ? "Preparing replacement audio..." :
-            scorePreviewLoad_->midi.empty() ? "Preparing score preview audio..." : "Loading MIDI and preparing audio..."),
+            scorePreviewLoad_->midi.empty() ? "Preparing music visualization audio..." : "Loading MIDI and preparing audio..."),
                  theme.textBright, 0, gui::Align::Center);
         const auto bar = card.cutTop(52).cutBottom(16).shrink(20, 0);
         const auto now = std::chrono::steady_clock::now();
         const auto start = scorePreviewLoad_ ? scorePreviewLoad_->startAfter : std::chrono::steady_clock::time_point{};
         const auto elapsed = std::max(0., std::chrono::duration<double>(now - start).count() + .1);
         const float phase = float(1. - std::abs(1. - std::fmod(elapsed * 1.8, 2.)));
-        ui.dl().roundFill(bar, 3, theme.panelInset);
-        ui.dl().roundFill({bar.x + bar.w * .70f * phase, bar.y, bar.w * .30f, bar.h}, 3, theme.accent);
+        ui.dl().fill(bar,theme.panelInset);
+        ui.dl().fill({bar.x + bar.w * .70f * phase, bar.y, bar.w * .30f, bar.h},theme.accent);
     } else if (hasScore) {
         const auto bounds = stage.shrink(9);
         const double aspect = double(look.width) / look.height;
         const float width = std::min(bounds.w, float(bounds.h * aspect));
         const auto canvas = bounds.centered(width, float(width / aspect));
         const bool track = look.style == 1;
+        const bool fixedStrike = !track && look.showsKeyboard();
         const auto wheel = ui.wheel();
         const float scroll = wheel.y ? wheel.y : wheel.x;
         const bool modifiedWheel = ui.ctrl() || ui.alt() || ui.shift();
@@ -1094,7 +1108,7 @@ void AppShell::scorePreviewPanel() {
             } else if (ui.alt()) {
                 if (track) scalePitch(factor);
                 else scaleTime(factor);
-            } else if (ui.shift()) scorePreviewViewPan_.x += scroll * .055f;
+            } else if (ui.shift() || fixedStrike) scorePreviewViewPan_.x += scroll * .055f;
             else scorePreviewViewPan_.y += wheel.y * .055f;
             ui.consumeWheel();
             ui.requestRedraw();
@@ -1104,7 +1118,7 @@ void AppShell::scorePreviewPanel() {
         if (scorePreviewViewDragging_) {
             const auto delta = ui.mouseDelta();
             scorePreviewViewPan_.x += delta.x / canvas.w;
-            scorePreviewViewPan_.y += delta.y / canvas.h;
+            if(!fixedStrike)scorePreviewViewPan_.y += delta.y / canvas.h;
             ui.setCursor(gui::Cursor::Move);
         }
         scorePreviewViewPan_.x = std::clamp(scorePreviewViewPan_.x, -.9f, .9f);
@@ -1167,8 +1181,8 @@ void AppShell::scorePreviewPanel() {
             gui::Gui::Scope colorScope(ui,std::uint64_t(++slot));
             const auto cell=swatches.next(21);
             const auto state=ui.behavior(ui.id("choose-color"),cell);
-            ui.dl().roundFill(cell.shrink(1),4,candidate);
-            if(state.hovered || candidate==current)ui.dl().roundStroke(cell,4,theme.textBright,1.2f);
+            ui.dl().fill(cell.shrink(1),candidate);
+            if(state.hovered || candidate==current)ui.dl().stroke(cell,theme.textBright,1.2f);
             if(state.clicked){
                 char hex[8];
                 std::snprintf(hex,sizeof(hex),"#%06X",unsigned(candidate&0xffffff));
@@ -1244,7 +1258,7 @@ void AppShell::scorePreviewPanel() {
             gui::Gui::Scope scope(ui, pattern.id);
             const auto header = rows.next(28);
             bool selected = !scorePreviewExcluded_.contains(pattern.id);
-            if (ui.hoverable(header)) ui.dl().roundFill(header, 3, theme.hover);
+            if (ui.hoverable(header)) ui.dl().fill(header,theme.hover);
             ui.dl().hline(header.x, header.right(), header.bottom(), gui::withAlpha(theme.separator, .65f));
             if (selected) ui.dl().fill(header.takeLeft(2).shrink(0, 5), theme.accent);
             gui::Row items(header.shrink(3, 2), 3);
@@ -1283,7 +1297,7 @@ void AppShell::scorePreviewPanel() {
                 const auto &channel = channels[index];
                 gui::Gui::Scope channelScope(ui, channel.id);
                 const auto child = rows.next(26).cutLeft(14);
-                ui.dl().roundFill(child, 3, theme.panel);
+                ui.dl().fill(child,theme.panel);
                 gui::Row row(child.shrink(3, 2), 3);
                 const auto group = look.instruments.find(pattern.id);
                 const ScorePreviewInstrument *pref = nullptr;
@@ -1300,9 +1314,9 @@ void AppShell::scorePreviewPanel() {
                 const auto color = scorePreviewInstrumentColor(look.colors == 1 ? i : index, look,
                                                                pref ? std::string_view(pref->color) : std::string_view{});
                 const auto swatchState = ui.behavior(ui.id("midi-color-swatch"), swatch);
-                ui.dl().circle({swatch.cx(), swatch.cy()}, 6.f, visible ? color : gui::mix(color, theme.panelDark, .65f));
+                ui.panel(swatch.centered(13,13),visible?color:gui::mix(color,theme.panelDark,.65f),theme.border);
                 if (swatchState.hovered) {
-                    ui.dl().ring({swatch.cx(), swatch.cy()}, 8.f, theme.accent);
+                    ui.dl().stroke(swatch.centered(17,17),theme.accent);
                     ui.tooltip(L("MIDI note color"));
                 }
                 if (swatchState.clicked) ui.openPopup("score-note-color");
@@ -1389,7 +1403,7 @@ void AppShell::scorePreviewPanel() {
         const std::array estimates{
             620.f + (look.showsKeyboard() ? (look.customKeyboardEdo?190.f:81.f) : 0.f) + (look.showTitle ? 178.f : 0.f) + (scorePreviewAdvanced_ ? 100.f : 0.f) +
                 (look.showChords ? (look.chordMode == MicrotonalChordMode ? 240.f : look.chordMode == PitchCollectionMode ? 202.f : 175.f) : 0.f),
-            450.f, 500.f + (scorePreviewInfo_ ? 70.f : 0.f)};
+            477.f + (look.showsKeyboard() ? (look.piano.enabled ? 389.f : 57.f) : 0.f), 500.f + (scorePreviewInfo_ ? 70.f : 0.f)};
         auto &scroll = scorePreviewStyleScroll_[std::size_t(scorePreviewTab_)];
         auto &height = scorePreviewOptionsHeight_[std::size_t(scorePreviewTab_)];
         const auto used = height > 0 ? height : estimates[scorePreviewTab_];
@@ -1412,7 +1426,14 @@ void AppShell::scorePreviewPanel() {
             form.heading(L("View"));
             tonnetzControls(form);
             if(!look.tonnetz.enabled || guideKeyboard){
-                form.combo(L("Playback layout"), look.style, {L("Full piano"), L("Track mode"), L("Rising notes")});
+                const bool wasTrack = look.style == 1;
+                if (form.combo(L("Playback layout"), look.style, {L("Full piano"), L("Track mode"), L("Rising notes")}) &&
+                    wasTrack != (look.style == 1)) {
+                    // A pitch pan must never turn into a time offset when
+                    // switching between horizontal and vertical keyboards.
+                    scorePreviewViewPan_ = wasTrack ? gui::Vec2{-scorePreviewViewPan_.y,0.f}
+                                                   : gui::Vec2{0.f,-scorePreviewViewPan_.x};
+                }
                 const auto teachKeyboard=[&](const char *instruction,bool number=false){
                     if(!guideKeyboard || guide_.layer)return;
                     auto target=form.lastRect();
@@ -1441,6 +1462,8 @@ void AppShell::scorePreviewPanel() {
                     if(!look.keyboard)teachKeyboard("Click Show keyboard. A row of keys will appear beside the moving notes.");
                 }
                 if(look.showsKeyboard()){
+                    form.sameLine();
+                    form.checkbox(L("Show key names"),look.showKeyNames,false);
                     form.checkbox(L("Custom keyboard EDO"),look.customKeyboardEdo);
                     if(!look.customKeyboardEdo)teachKeyboard("Tick Custom keyboard EDO. A number field appears just below it.");
                     if(look.customKeyboardEdo){
@@ -1456,6 +1479,12 @@ void AppShell::scorePreviewPanel() {
                         form.valueRow(L("Keyboard layout"),std::to_string(edo)+" EDO");
                     }
                     if(form.button(L("Keyboard configuration...")))showPanel("roll-keyboard-config",keyboardConfigOpen_);
+                    form.sameLine();
+                    if(form.button(L("Piano effects..."))) {
+                        scorePreviewTab_=1;
+                        scorePreviewStyleScroll_[1]=0;
+                        ui.requestRedraw();
+                    }
                 }
                 form.checkbox(L("Show playhead"), look.playhead);
                 form.pushDisabled(look.showsKeyboard() && look.style != 1);
@@ -1645,12 +1674,41 @@ void AppShell::scorePreviewPanel() {
                 if (form.combo(L(label), displayed, choices))
                     value = displayed == 0 ? none : displayed - (displayed <= none ? 1 : 0);
             };
+            if(look.showsKeyboard()) {
+                auto &fx=look.piano;
+                const ScorePianoEffects defaults;
+                form.heading(L("Piano effects"));
+                form.checkbox(L("Enable piano effects"),fx.enabled,defaults.enabled);
+                if(fx.enabled) {
+                    form.checkbox(L("Note highlights"),fx.highlights,defaults.highlights);
+                    form.slider(L("Key size"),look.keyboardHeight,4.,25.,"%.0f%%",11.);
+                    form.slider(L("Key relief"),fx.relief,0.,100.,"%.0f%%",defaults.relief);
+                    form.slider(L("Key travel"),fx.travel,0.,100.,"%.0f%%",defaults.travel);
+                    form.slider(L("Key lighting"),fx.light,0.,100.,"%.0f%%",defaults.light);
+                    form.combo(L("Light color"),fx.color,colorChoices(scorePreviewBloomColors),defaults.color);
+                    form.pushDisabled(!look.playhead);
+                    form.combo(L("Strike light strip"),fx.rail,{L("Off"),L("Steady light"),L("Key accents")},defaults.rail);
+                    form.popDisabled();
+                    form.slider(L("Vignette"),fx.vignette,0.,100.,"%.0f%%",defaults.vignette);
+                    form.checkbox(L("Strike particles"),fx.sparks,defaults.sparks);
+                    if(ui.hoverable(form.lastRect()))ui.tooltip(L("Particles start at the playhead. Stronger strikes send them farther and make them brighter."));
+                    if(fx.sparks) {
+                        form.slider(L("Emission rate"),fx.density,1.,120.,"%.0f",defaults.density);
+                        form.slider(L("Particle lifetime"),fx.lifetime,.1,2.,"%.2f s",defaults.lifetime);
+                        form.slider(L("Particle reach"),fx.height,2.,60.,"%.0f%%",defaults.height);
+                        form.slider(L("Strike particle size"),fx.size,.3,3.,"%.1f",defaults.size);
+                    }
+                }
+                form.spacing(6);
+            }
             form.heading(L("Notes"));
+            if(!look.tonnetz.enabled)
+                form.slider(L("Note relief"),look.noteRelief,0.,100.,"%.0f%%",100.);
             comboWithNoneFirst("Note marker", look.marker, scorePreviewMarkers, scorePreviewNoMarker);
             comboWithNoneFirst("Trigger effect", look.ripple, scorePreviewHitEffects, scorePreviewNoHitEffect);
             if(ui.hoverable(form.lastRect()))ui.tooltip(L("Hit particles burst at the playhead each time a note begins."));
             form.combo(L("Animation"), look.animation, {L("Scroll"), L("Pulse")});
-            form.checkbox(L("Sink notes at playhead"), look.noteSink);
+            form.checkbox(L("Sink notes at playhead"), look.noteSink, false);
             form.checkbox(L("Dim played notes"), look.dimPlayedNotes);
             form.checkbox(L("Highlight playing notes"), look.highlightPlayingNotes);
             form.spacing(6);
@@ -1703,8 +1761,7 @@ void AppShell::scorePreviewPanel() {
                 ui.textField("particle-color",colorRow.cutLeft(form.labelWidth()).cutRight(28),look.particleColor,
                              "#RRGGBB",true,false,"#FFFFFF");
                 const auto pick=ui.behavior(ui.id("particle-swatch"),swatch);
-                ui.dl().circle({swatch.cx(),swatch.cy()},7,color);
-                ui.dl().ring({swatch.cx(),swatch.cy()},8,pick.hovered?theme.accent:theme.border);
+                ui.panel(swatch.centered(18,18),color,pick.hovered?theme.accent:theme.border);
                 if(pick.clicked)ui.openPopup("score-particle-color");
                 if(ui.beginPopup("score-particle-color",swatch,207,108)){
                     colorPicker(L("Particle color"),color,look.particleColor,"#FFFFFF");
@@ -1794,7 +1851,7 @@ void AppShell::scorePreviewPanel() {
     const auto timeline = strip.shrink(14, 0).cutTop(5).takeTop(30);
     const auto seek = timeline.cutTop(13);
     const auto bar = seek.cutTop(4).centered(seek.w, 7);
-    ui.dl().roundFill(bar, 3, theme.scrollTrack);
+    ui.dl().fill(bar,theme.scrollTrack);
     if (displayDuration > 0.) {
         const int ticks = displayDuration < 8 ? 2 : timeline.w >= 960 ? 8 : 4;
         for (int tick = 0; tick <= ticks; ++tick) {
@@ -1874,8 +1931,9 @@ void AppShell::scorePreviewPanel() {
             ui.dl().fill({left,seek.y,right-left,seek.h},gui::withAlpha(theme.accent,.12f));
             ui.dl().hline(left,right,seek.y,gui::withAlpha(theme.accent,.66f));
         }
-        if(x>left)ui.dl().roundFill({left,bar.y,x-left,bar.h},3,theme.accentDim);
-        ui.dl().circle({x,bar.cy()},scrub.hovered || scrub.held?5.2f:4.4f,theme.accent);
+        if(x>left)ui.dl().fill({left,bar.y,x-left,bar.h},theme.accentDim);
+        const float grip=scrub.hovered || scrub.held?5.f:4.f;
+        ui.panel({std::round(x)-grip,bar.y-2.f,2*grip,bar.h+4.f},theme.accent,theme.border);
         if(showRange){
             for(const bool start:{true,false}){
                 const float at=start?left:right;
@@ -1887,7 +1945,7 @@ void AppShell::scorePreviewPanel() {
                 std::snprintf(text,sizeof(text),"%.3f s   –   %.3f s    (%.3f s)",crop.start,crop.end,crop.length());
                 const auto area=timeline.centered(std::min(270.f,timeline.w),21);
                 const gui::Rect bubble{area.x,timeline.y-22,area.w,area.h};
-                ui.panel(bubble,theme.panelAlt,theme.accent,3);
+                ui.panel(bubble,theme.panelAlt,theme.accent);
                 ui.label(bubble,text,theme.text,theme.smallFont,gui::Align::Center);
             }
         }
@@ -1933,7 +1991,7 @@ void AppShell::scorePreviewPanel() {
         }
     } else {
         const auto editClock = ui.behavior(ui.id("score-clock"), clock, hasScore && !busy);
-        ui.panel(clock, theme.field, editClock.hovered ? theme.fieldFocus : theme.fieldBorder, 3);
+        ui.panel(clock, theme.field, editClock.hovered ? theme.fieldFocus : theme.fieldBorder);
         ui.label(clock, scoreTime(displayPosition()) + " / " + scoreTime(displayDuration),
                  theme.fieldText, theme.fontSize, gui::Align::Center);
         if (editClock.hovered) {

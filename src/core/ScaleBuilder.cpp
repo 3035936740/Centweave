@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/ScaleBuilder.h"
 #include "core/RankScale.h"
+#include "core/PitchLinkSnap.h"
 #include "core/JustScaleGenerator.h"
 #include "core/TuningMonzo.h"
 #include <algorithm>
@@ -160,6 +161,12 @@ Interval power(Interval value,std::int64_t exponent) {
 }
 Interval parseInterval(std::string_view text) {
     text=trim(text);
+    if(text.starts_with('[') || text.find(',')!=text.npos || text.find("，")!=text.npos ||
+       (text.find_first_of(" \t")!=text.npos && text.find_first_not_of("0123456789+- \t")==text.npos)) {
+        const auto parsed=parseMonzoRatio(text);
+        if(!parsed)invalid("Invalid generator Monzo.");
+        return ratio(parsed->numerator,parsed->denominator);
+    }
     const auto slash=text.find('/');
     const auto ed=text.find('\\');
     if(ed!=text.npos){
@@ -170,6 +177,11 @@ Interval parseInterval(std::string_view text) {
             invalid("Invalid equal-division interval.");
         const auto period=open==text.npos?1200.:parseInterval(text.substr(open+1,text.size()-open-2)).cents;
         return cents(period*steps/divisions);
+    }
+    if(text.find('*')!=text.npos || text.find("×")!=text.npos) {
+        const auto parsed=parsePitchLinkRatio(text,false);
+        if(!parsed)invalid("Invalid generator ratio.");
+        return ratio(parsed->numerator,parsed->denominator);
     }
     if(slash!=text.npos)
         return ratio(parseNumber<std::uint64_t>(text.substr(0,slash)),parseNumber<std::uint64_t>(text.substr(slash+1)));
@@ -619,6 +631,14 @@ std::vector<Interval> generate(Method method,std::span<const std::string> value)
 namespace regular {
 std::span<const Preset> presets() {return regularPresets;}
 
+// Coordinates are in physical octaves, fifths and (Marvel) major thirds.
+// https://en.xen.wiki/w/Meantone#Septimal_meantone  https://en.xen.wiki/w/Marvel
+std::vector<std::vector<int>> mapping(const Preset &preset) {
+    if(preset.id=="marvel")return {{1,1,2,1},{0,1,0,2},{0,0,1,2}};
+    if(preset.primeLimit==7)return {{1,1,0,-3},{0,1,4,10}};
+    return {{1,1,0},{0,1,4}};
+}
+
 const Preset *findPreset(std::string_view id) {
     const auto choices=presets();
     const auto found=std::ranges::find(choices,id,&Preset::id);
@@ -704,14 +724,9 @@ void analyzeMos(ScaleAnalysis &out,std::span<const std::string> v,double period)
 }
 
 void analyzeMapping(ScaleAnalysis &out,const regular::Preset &preset,std::string_view probe) {
-    // Rows count octaves, fifths and (Marvel only) major thirds for each prime.
-    // https://en.xen.wiki/w/Marvel and https://en.xen.wiki/w/Septimal_meantone
-    using Row=std::array<int,4>;
     constexpr std::array primes{2,3,5,7};
-    const bool marvel=preset.rank==3;
-    const std::array rows=marvel?std::array{Row{1,1,2,1},Row{0,1,0,2},Row{0,0,1,2}}
-                                :std::array{Row{1,1,0,-3},Row{0,1,4,10},Row{}};
-    const int width=preset.primeLimit==7?4:3;
+    const auto rows=regular::mapping(preset);
+    const int width=int(rows.front().size());
     out.emplace_back("Rank / prime basis",std::to_string(preset.rank)+(width==4?"   ·   2.3.5.7":"   ·   2.3.5"));
     std::string mapping;
     for (int i=0;i<preset.rank;++i) {
@@ -918,5 +933,32 @@ PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> valu
     }
     (void)scaleCents(result.scale);
     return result;
+}
+bool rankScale::Recipe::supportsOctaveRtt() const {
+    return fitsPreset(2);
+}
+bool rankScale::Recipe::fitsPreset(std::size_t rows) const {
+    return rows==axes.size() && periods==1 && std::abs(periodCents-1200.)<=1.e-7 &&
+           std::all_of(axes.begin()+1,axes.end(),[](const Axis &g) {return g.cents>0. && g.cents<1200.;});
+}
+std::optional<rankScale::Recipe> rankScale::verifiedRecipe(const Marker &marker) {
+    const auto &source=marker.scaleBuildSource;
+    if(!source || (source->method!=name && source->method!=legacyName) || !validSize(source->inputs.size()) ||
+       !marker.scaleGrid || marker.scaleGrid->scale.mode!="scala" || !marker.scaleGrid->scale.periodic())return {};
+    const auto &v=source->inputs;
+    try {
+        // Imported or manually edited scales can retain a stale recipe. Compare
+        // the intervals, leaving the root, key map and appearance independent.
+        if(buildScale(Rank,v).scale.intervals!=marker.scaleGrid->scale.intervals)return {};
+        const int count=integer(v[repeats],1,degreeLimit);
+        const auto p=equave(v[period]);
+        const auto axis=[](const Interval &u,int up=0,int down=0) {
+            return Axis{u.cents,u.numerator?std::optional{TuningRatio{u.numerator,u.denominator}}:std::nullopt,up,down};
+        };
+        Recipe r{int(generators(v.size()))+1,count,p.cents,checkedInterval(v.front()).cents,{axis(p)}};
+        if(!r.axes.front().ratio && std::abs(p.cents-1200.)<1.e-8)r.axes.front().ratio=TuningRatio{2,1};
+        for(const auto &g:rankGenerators(v,count))r.axes.push_back(axis(g.step,g.up,g.down));
+        return r;
+    } catch(const std::invalid_argument &) {return {};}
 }
 } // namespace cw

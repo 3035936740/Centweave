@@ -115,7 +115,7 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     click(point("Next step"));
     require(app.guide_.step==1 && !app.guide_.observed,"Step navigation did not reset input");
     click(point("Beginner guide"));
-    click(point("Score preview and video"));
+    click(point("Music visualization and video"));
     require(!app.guide_.launcher.empty() && app.guide_.cue==app.guide_.launcher,"Missing toolbar preview cue");
     snapshot("monitor.png");
     click({app.guide_.cue.cx(),app.guide_.cue.cy()});

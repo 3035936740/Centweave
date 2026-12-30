@@ -934,7 +934,8 @@ int runApp(int argc, char **argv) {
                        std::string_view(argv[2])=="plugin-auto-pitch" ||
                        std::string_view(argv[2]).starts_with("plugin-program-preset-host-pitch") ||
                        std::string_view(argv[2])=="beginner-guide" || std::string_view(argv[2])=="keyboard-fifths" ||
-                       std::string_view(argv[2])=="guide-walkthrough" || std::string_view(argv[2])=="timeline-zoom"))
+                       std::string_view(argv[2])=="guide-walkthrough" || std::string_view(argv[2])=="timeline-zoom" ||
+                       std::string_view(argv[2])=="roll"))
                         language=cw::Language(cw::readLanguagePack(base/"resources/language-packs/ja.json").translations);
                     else language=locale=="zh"?cw::Language::Chinese:cw::Language::English;
                 }

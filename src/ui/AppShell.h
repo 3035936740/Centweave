@@ -63,6 +63,11 @@ namespace cw {
 namespace extensions { class WorkspaceExtensions; }
 namespace pitchTest { struct Test; }
 struct ImportedMidi;
+struct NominalMarkerDraft;
+struct NominalChangeReview;
+struct NominalLinkDraft;
+struct NominalGridCache;
+class NominalCandidates;
 struct SampleFileInfo;
 #ifdef _WIN32
 class PluginGraphInputGuard;
@@ -337,7 +342,17 @@ class AppShell {
         bool keyboardEditorOpen=false;
         float keyboardEditorScroll=0.f,keyboardEditorContent=0.f;
         RootOffsetInput rootInput;
+        std::shared_ptr<NominalMarkerDraft> mappingPage;
+        std::optional<IntervalMapping> proposedMapping;
+        std::shared_ptr<NominalChangeReview> review;
     };
+    void openMappingPage(MarkerDraft &,PatternPitchGrid);
+    void mappingPage(MarkerDraft &);
+    void finishMarkerMapping(Document &,Marker &,const MarkerDraft &);
+    bool reviewMappingChange(Document &,MarkerDraft &,bool direct=false,bool preview=false);
+    void mappingReview(MarkerDraft &);
+    std::shared_ptr<NominalGridCache> nominalGridCache_;
+    const NominalCandidates *markerCandidates(const Marker *);
     std::optional<RulerMarkerTarget> rulerMarkerMenuTarget_;
     std::optional<MarkerDraft> markerDraft_;
     struct ChannelRenameDraft {
@@ -1227,6 +1242,9 @@ class AppShell {
         std::string period, error;
         double hz=0;
         std::vector<LinkCandidate> rows;
+        struct Spelling { TuningRatio ratio; std::string label; };
+        std::map<int,Spelling> spellings;
+        std::shared_ptr<const NominalCandidates> mapping;
         float scroll=0, formScroll=0, formHeight=0;
         int selected=0;
     } linkPreview_;
@@ -1276,10 +1294,13 @@ class AppShell {
         // Shift reuses the displayed interval, including free (unsnapped) cents.
         std::optional<PitchLinkInterval> previous;
         bool previousSnapped=false;
+        bool previousMarker=false;
         std::string previousWarning;
         std::optional<LinkMarkerGrid> marker;
         bool linked=false;
         bool targetTail=false;
+        std::string gridMarker;
+        std::optional<double> gridTarget;
     } rollPitchLinkGesture_;
     struct PitchLinkEditor {
         std::string source, target, value, error, arrowColor, initialValue;
@@ -1293,6 +1314,7 @@ class AppShell {
         std::optional<LinkMarkerGrid> marker;
         double desiredHz=0.;
         bool bypass=false;
+        std::shared_ptr<NominalLinkDraft> nominal;
     } rollPitchLinkEditor_;
     bool painting_ = false, erasing_ = false;
     double paintNext_ = 0;
@@ -1424,7 +1446,7 @@ class AppShell {
     void completeProjectAction();
     void resolveProjectAction(SaveChoice, const std::filesystem::path & = {});
     void projectGuardPanel();
-    void saveTo(const std::filesystem::path &);
+    void saveTo(const std::filesystem::path &,bool fixedCopy=false);
     bool takeProjectPluginDirty();
     void capturePluginStates(bool saving=false);
     void captureStoppedPluginStates(StoppedGraphCapture *staged,bool *capturedDirty=nullptr);
@@ -1639,6 +1661,12 @@ class AppShell {
         gui::Vec2 from{},to{}; // first beat and lowest pitch, at unchanged magnification
     };
     std::optional<RollReferencePan> rollReferencePan_;
+    // The selected note owns only the roll viewport, independently of the pan's lifetime.
+    struct RollReferenceFocus {
+        std::string noteId,clipId;
+        PlaybackScroll mode;
+    };
+    std::optional<RollReferenceFocus> rollReferenceFocus_;
     bool editRollPitchLinks(RollPitchRange range,Pattern &,std::string_view channel,gui::Rect grid,
                             std::size_t noteLayer,const std::unordered_set<std::string_view> &linkedNotes,
                             std::span<const std::size_t> visible,

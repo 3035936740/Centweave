@@ -45,8 +45,14 @@ struct ScorePreviewInstrument {
     bool visible = true;
     std::string color;
 };
+struct ScorePianoEffects {
+    bool enabled=true, highlights=true, sparks=true;
+    int color=0, rail=2; // Off, steady, key accents on a straight line
+    double relief=100, travel=75, light=80, vignette=40;
+    double density=48, lifetime=.85, height=20, size=1.1;
+};
 struct ScorePreviewKeyboard {
-    gui::Rgba white = 0xffdee2e4, black = 0xff24282c, whiteDown = 0xfff7b05c, blackDown = 0xffc47a2c;
+    gui::Rgba white = 0xfff5f7fb, black = 0xff090c14, whiteDown = 0xfff7b05c, blackDown = 0xffc47a2c;
     gui::Rgba edge = 0xff969ea3;
 };
 // Presentation seconds, including the silent intro. A zero right edge follows
@@ -79,13 +85,15 @@ struct ScorePreviewSettings {
     int quality = 2;
     static constexpr double defaultNoteWidth = 200.;
     double spanSeconds = 7, noteWidth = defaultNoteWidth, keyboardHeight = 11, depth = 0;
+    double noteRelief = 100;
     double pitchZoom = 1;
     double horizontalStrike = 46, verticalStrike = 88, intro = 2, offset = 0;
     double introFadeSeconds = 0, outroFadeSeconds = 8, titleAnimationSeconds = 1.5;
     std::string title, titleColor = "#F4F7FF", background = "#000000", accent = "#70DCCE";
     std::shared_ptr<const gui::Texture> backdrop;
     ScorePreviewKeyboard keys;
-    bool customKeyboardEdo = false;
+    ScorePianoEffects piano;
+    bool customKeyboardEdo = false, showKeyNames = false;
     int keyboardEdo = 12;
     std::optional<PatternPitchGrid> rollEdo;
     std::optional<KeyboardOrigin> rollOrigin,customOrigin;
@@ -108,7 +116,7 @@ struct ScorePreviewSettings {
     bool flatPitchNames = false;
     bool keyboard = false, rounded = false, playhead = true, showTitle = false;
     bool bloom = false, transition = false, volumeFadeIn = false, outroFade = true, shake = false, fisheye = false;
-    bool noteSink = true, highlightPlayingNotes = true, dimPlayedNotes = false;
+    bool noteSink = false, highlightPlayingNotes = true, dimPlayedNotes = false;
     bool particles = false, accelerateFisheye = true;
     bool showsKeyboard() const {return keyboard && !fisheye && !tonnetz.enabled;}
     int distortion=0; // Pincushion, Barrel

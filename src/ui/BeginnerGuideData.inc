@@ -203,7 +203,7 @@ const Chapter chapters[] = {
         {"midi-import",Gesture::Left,"Import a MIDI file",
          "Click Import practice MIDI for False Testament. To import your own MIDI or MIDI 2.0 file, drop it on the playlist at the desired beat, or on a channel to use that instrument."},
     }},
-    {Icon::Monitor,examples::indexOf(examples::demo),"Score preview and video",{
+    {Icon::Monitor,examples::indexOf(examples::demo),"Music visualization and video",{
         {"score-source-project",Gesture::Left,"Visualize the project",
          "Click Current project in the upper left. Look for the list of patterns on the left and the colored notes in the middle. Click Current project again to refresh after editing notes."},
         {"score-pattern",Gesture::Left,"Check which notes appear",

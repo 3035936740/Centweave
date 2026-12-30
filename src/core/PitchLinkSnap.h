@@ -49,7 +49,7 @@ struct LinkSnapSettings {
 enum LinkSource : unsigned {
     LinkPreset=1, LinkCustom=2, LinkPrime=4, LinkOdd=8, LinkSubgroup=16,
     LinkPowers=32, LinkCentGrid=64, LinkScaleMarker=128, LinkRecent=256,
-    LinkExistingPath=512, LinkExpectedRatio=1024, LinkPeriodReturn=2048, LinkEarlierReturn=4096
+    LinkExistingPath=512, LinkExpectedRatio=1024, LinkPeriodReturn=2048, LinkEarlierReturn=4096, LinkGenerator=8192
 };
 struct LinkCandidate {
     double cents;

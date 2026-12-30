@@ -2,6 +2,7 @@
 #pragma once
 #include "analysis/MicrotonalChords.h"
 #include "core/EqualDivision.h"
+#include "core/NominalSpelling.h"
 #include "core/PitchLinkSnap.h"
 #include "ui/TonnetzGrid.h"
 #include <span>
@@ -103,7 +104,7 @@ inline std::optional<RatioClass> scaleClass(const ChordTuning &t,double note,dou
 }
 } // namespace tonnetz_detail
 
-// Only for the JI view. Resolve explicitly authored relationships once for
+// Resolve explicitly authored relationships and per-onset mappings once for
 // this immutable score and origin. Never search the entire score per frame.
 struct TonnetzSources {
     using Class=tonnetz_detail::RatioClass;
@@ -113,13 +114,40 @@ struct TonnetzSources {
     std::optional<TuningRatio> offset;
     std::unordered_map<const Note*,Class> linked;
 
-    TonnetzSources(const Document &doc,const TonnetzView &v)
-        :score(&doc),view(v),origin(v.originCents().value()),anchor(origin) {
+    SpellingIndex spellings;
+
+    TonnetzSources(const Document &doc,const TonnetzView &v,std::span<const SpellingOccurrence> requests={})
+        :score(&doc),view(v),origin(v.originCents().value()),anchor(origin),
+         spellings(indexSpellings(doc,v,requests)) {
         if(v.notation){
             anchor=(v.octave*12+v.note-57)*100.;
             offset=v.notation==1?parsePitchLinkRatio(v.offset,false):parseMonzoRatio(v.offset);
         }
-        for(const auto &part:doc.patterns)indexLinks(part);
+        if(!v.spelling && v.edo<=0)for(const auto &part:doc.patterns)indexLinks(part);
+    }
+    const SpelledPitch *spelling(const ChordVoice &voice) const {
+        const auto it=spellings.find(voice.occurrence);
+        return it==spellings.end()?nullptr:&it->second;
+    }
+    // An explicit EDO is always a patent reference. In Follow mode two
+    // occurrences with different step images must not share a lattice.
+    std::optional<TonnetzGrid::Point> axes(int n,std::span<const ChordVoice> voices) const {
+        const auto patent=TonnetzGrid::patent(n);
+        if(view.edo>=0 || !n)return patent;
+        std::optional<TonnetzGrid::Point> common;
+        for(const auto &v:voices) {
+            auto axis=patent;
+            const auto *p=spelling(v);
+            const auto *m=p?p->onsetMapping:nullptr;
+            if(m && m->kind==MappingKind::Edo && m->divisions==n) {
+                const auto a=std::ranges::find(m->basis,3),b=std::ranges::find(m->basis,5);
+                if(a==m->basis.end() || b==m->basis.end())return {};
+                axis={m->val[a-m->basis.begin()]-n,m->val[b-m->basis.begin()]-2*n};
+            }
+            if(common && *common!=axis)return {};
+            common=axis;
+        }
+        return common.value_or(patent);
     }
     std::optional<Class> resolve(const Note &note,const ChordVoice &voice) const {
         using namespace tonnetz_detail;
@@ -163,7 +191,7 @@ private:
                 graph[it->second].push_back({&n,interval.factors,1});
                 graph[&n].push_back({it->second,interval.factors,-1});
             };
-            for(const auto &link:n.pitchLinks)add(link.source,link.interval);
+            for(const auto &link:n.pitchLinks)if(!link.nominal)add(link.source,link.interval);
             if(!n.diagramRatio.empty())if(auto r=parseTuningRatio(n.diagramRatio))add(n.diagramParent,{{*r}});
         }
         std::vector<const Note*> queue;
@@ -189,18 +217,36 @@ private:
 };
 
 struct TonnetzPosition {
-    enum Kind { Pitch, Exact, Ambiguous, Outside, HigherPrime };
+    enum Kind { Pitch, Exact, Ambiguous, Outside, HigherPrime, Spelling, Unaligned };
     Kind kind=Outside;
     int degree=-1;
     TonnetzGrid::Point cell;
     double error=0.;
-    bool matched() const {return kind==Pitch || kind==Exact;}
+    bool matched() const {return kind==Pitch || kind==Exact || kind==Spelling;}
 };
+inline std::optional<TonnetzGrid::Point> spellingCell(const PrimeMonzo &identity) {
+    TonnetzGrid::Point cell;
+    for(const auto &[p,e]:identity) {
+        if(p==3)cell.i=e;
+        else if(p==5)cell.j=e;
+        else if(p!=2 && e)return {};
+    }
+    return cell;
+}
 inline TonnetzPosition tonnetzPosition(const TonnetzGrid &grid,const TonnetzSources *sources,
                                        const ChordVoice &voice,const Note &note,double origin,double tolerance) {
     using Pos=TonnetzPosition;
     const auto delta=voice.cents-voice.globalCents-origin;
     if(!grid.edo && sources){
+        if(sources->view.spelling) {
+            const auto *spelling=sources->spelling(voice);
+            if(!spelling || spelling->state==SpelledPitch::Missing)return {Pos::Outside};
+            if(spelling->state==SpelledPitch::Unaligned)return {Pos::Unaligned};
+            if(spelling->state==SpelledPitch::Ambiguous)return {Pos::Ambiguous};
+            const auto cell=spellingCell(spelling->relative);
+            if(!cell)return {Pos::HigherPrime};
+            return {Pos::Spelling,-1,*cell,spelling->deviation};
+        }
         if(const auto r=sources->resolve(note,voice)){
             if(!r->fiveLimit())return {Pos::HigherPrime};
             const double cents=1200.*(r->p.i*std::log2(1.5)+r->p.j*std::log2(1.25));

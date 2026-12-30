@@ -30,7 +30,7 @@ bool rankFields(Form &form,std::vector<std::string> &values,Language language) {
     const auto rankLabel=title.takeLeft(76);
     g.label(rankLabel,rankScale::displayName(values.size()),g.theme().accent);
     if(g.hoverable(rankLabel))g.tooltip(l("Rank counts independent generators, including the period. The displayed rank counts the configured axes. Coincident pitches merge."));
-    g.label(title.cutLeft(76).cutRight(addWidth+6),l(R"(Examples   3/2   ·   700c   ·   18\31)"),g.theme().textDim);
+    g.label(title.cutLeft(76).cutRight(addWidth+6),R"(3/2   ·   700c   ·   18\31   ·   [-1 1 0⟩)",g.theme().textDim);
     const float width=std::min(134.f,std::floor((form.width()-74.f)*.29f));
     const auto cells=[&](gui::Rect row) {
         const auto controls=row.cutLeft(38).cutRight(30);

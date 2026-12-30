@@ -2,7 +2,7 @@
 // Included by the headless piano-roll test, with its real input and renderer.
 {
     const auto navigate=[&](const Document &doc,const Clip &from,const Clip &to,const Note &note,
-                            double shown,bool capture=false,bool interrupt=false) {
+                            double shown,bool capture=false,bool interrupt=false,AppShell::PlaybackScroll follow=AppShell::PlaybackScroll::Off) {
         app.document_=doc;
         app.patternIndex_=std::size_t(std::ranges::find(doc.patterns,from.patternId,&Pattern::id)-doc.patterns.begin());
         const auto &sourceId=from.channelId.empty()?doc.patterns.at(app.patternIndex_).notes.at(0).channelId:from.channelId;
@@ -15,6 +15,14 @@
         const float midi=float(69+12*std::log2(note.pitch.hz(doc.referenceHz)/doc.referenceHz));
         app.lowMidi_=midi-8.5f;app.highMidi_=midi+8.5f;
         app.beatWidth_=100;app.firstBeat_=float(shown-3);
+        if(follow!=AppShell::PlaybackScroll::Off){
+            app.headlessAudio_=true;app.loop_=false;app.patternTransport_=false;
+            app.playlistWin_.open=true;app.playlistFirstBeat_=0;app.playlistScrollAnchor_=0;
+            app.playbackScroll_=follow;app.rollScrollAnchor_=0;
+            app.seekBeat_=from.start.value()-from.sourceOffset.value()+app.firstBeat_;
+            app.play();
+            require(app.playing_,"Reference test did not start transport");
+        }
         frame();frame();
         const auto grid=app.rollGridRect_;
         gui::Input pointer;
@@ -51,6 +59,13 @@
                 for(int i=0;i<10;++i)frame(pointer);
                 require(app.beatWidth_>100 && app.firstBeat_==manual && app.document_==doc,
                         "Reference pan overrode a manual zoom");
+                if(follow!=AppShell::PlaybackScroll::Off){
+                    app.setPlaybackCursor(to.start.value()+1.);
+                    frame();frame();
+                    require(app.playing_ && std::abs(app.firstBeat_-1.f)<.05f,
+                            "A manual seek did not resume cursor follow");
+                    app.stop();app.playbackScroll_=AppShell::PlaybackScroll::Off;
+                }
                 return;
             }
             frame(pointer);frame(pointer);
@@ -73,9 +88,38 @@
                std::abs(cmd.rect.x-left)<1.5 && app.rollGridRect_.contains(cmd.rect.cx(),cmd.rect.cy()) &&
                cmd.clip.contains(cmd.rect.cx(),cmd.rect.cy()))visible=true;
         require(visible,"The selected source note is not visible in the destination roll");
+        if(follow!=AppShell::PlaybackScroll::Off){
+            // Four beats put the playing cursor just inside the next repetition.
+            // Continuous and page scrolling would both leave the selected note.
+            const auto first=app.firstBeat_;
+            const auto startFrame=app.engine_.position();
+            app.playlistFirstBeat_=0;
+            std::array<float,512> pcm{};
+            for(int i=0;i<60;++i){
+                for(int j=0;j<6;++j)app.engine_.process(pcm.data(),256);
+                app.engine_.process(pcm.data(),64);
+                frame(pointer);
+                require(std::abs(app.firstBeat_-first)*app.beatWidth_<.5f,
+                        follow==AppShell::PlaybackScroll::Continuous?"Continuous follow pulled back after the pan":
+                                                                    "Page follow pulled back after the pan");
+            }
+            require(app.playing_ && app.engine_.position()==startFrame+96000 &&
+                    app.playbackScroll_==follow && app.selected_==note.id,
+                    "Reference focus changed playback, follow mode or selection");
+            require(app.playlistFirstBeat_>300,"Focusing a note suspended playlist follow");
+            if(!fixture.empty() && follow==AppShell::PlaybackScroll::Continuous)shot("roll-reference-follow");
+            gui::Input clear;clear.mouse=pointer.mouse;
+            clear.keys.push_back({gui::Key::Escape,gui::ModNone,false});
+            frame(clear);frame();frame();
+            require(app.selected_.empty() && app.firstBeat_<1 && app.playing_,
+                    "Clearing reference selection did not resume cursor follow");
+            app.stop();
+            app.playbackScroll_=AppShell::PlaybackScroll::Off;
+        }
         require(app.document_==doc,"Reference jump changed the arrangement");
     };
-    const auto jump=[&](double sourceStart,double trim,double phase,int cycle,double noteBeat,double anchorTrim,bool interrupt=false) {
+    const auto jump=[&](double sourceStart,double trim,double phase,int cycle,double noteBeat,double anchorTrim,bool interrupt=false,
+                        AppShell::PlaybackScroll follow=AppShell::PlaybackScroll::Off) {
         Document doc;
         auto second=doc.channels.front();
         second.id=newId();second.name="Source instrument";
@@ -95,7 +139,7 @@
         clip.channelScoped=true;clip.channelId=second.id;
         doc.clips.push_back(clip);
         const auto shown=sourceStart+8*cycle-phase+noteBeat-trim-240+anchorTrim;
-        navigate(doc,doc.clips.front(),doc.clips.back(),part.notes.front(),shown,false,interrupt);
+        navigate(doc,doc.clips.front(),doc.clips.back(),part.notes.front(),shown,false,interrupt,follow);
     };
     jump(304,0,0,0,7.25,0);           // later pattern
     jump(304,0,0,0,7.25,0,true);      // manual zoom interrupts the glide
@@ -111,6 +155,9 @@
         doc.patterns.front().notes.push_back(Note{.id=newId(),.start=Beat(4),.channelId=other.id});
         navigate(doc,doc.clips.front(),doc.clips.front(),doc.patterns.front().notes.front(),4);
     }
+    jump(304,0,0,3,7.25,0,false,AppShell::PlaybackScroll::Continuous);
+    jump(304,0,0,3,7.25,0,false,AppShell::PlaybackScroll::Page);
+    jump(304,0,0,3,7.25,0,true,AppShell::PlaybackScroll::Continuous);
     // Optionally replay the reported pair against the supplied example without
     // baking a particular user's instrument or note IDs into the interaction.
     if(fixture.filename()=="Overclocked-Reason.cwv"){

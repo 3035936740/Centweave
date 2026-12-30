@@ -69,8 +69,12 @@ public:
     std::vector<std::size_t> route(std::size_t target) const;
 };
 
+inline PitchLinkInterval resolvedInterval(const PitchLink &link) {
+    return link.nominal?PitchLinkInterval{{},link.nominal->mappedCents+link.interval.cents}:link.interval;
+}
 void setPitchLink(Pattern &,std::string_view source,std::string_view target,
-                  PitchLinkInterval,double referenceHz,PitchLinkEndpoints = {});
+                  PitchLinkInterval,double referenceHz,PitchLinkEndpoints = {},std::optional<NominalLink> = {});
+void solveNominalComponents(Pattern &,double referenceHz,const Pattern *before=nullptr);
 void removePitchLink(Pattern &,std::string_view source,std::string_view target);
 void selectPitchLinkAnchors(Pattern &);
 inline bool canRestoreLinkedPitch(const PitchLink &link) {

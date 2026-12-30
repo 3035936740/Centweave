@@ -6,6 +6,7 @@
 #include "core/TuningMonzo.h"
 #include "project/ProjectIO.h"
 #include "ui/AppShell.h"
+#include "ui/NominalControls.h"
 #include "ui/BeginnerGuide.h"
 #include "ui/RollMarkerTimeline.h"
 #include "ui/TuningControls.h"
@@ -141,9 +142,17 @@ std::pair<std::string, bool> AppShell::rulerMarkers(gui::Rect ruler, std::span<c
         if(markerDrag_ && !g().down(0)) {
             auto marker = std::ranges::find(document_.markers, markerDrag_->markerId, &Marker::id);
             if(g().released(0) && target && marker != document_.markers.end() && marker->at != *target) {
-                const auto before = document_;
-                marker->at = *target;
-                changed(before);
+                if(marker->type=="scale" && std::ranges::any_of(document_.patterns,hasNominalLinks)) {
+                    auto next=document_;
+                    next.markers[std::size_t(marker-document_.markers.begin())].at=*target;
+                    MarkerDraft draft{*marker,marker->channelId,{},true};
+                    if(reviewMappingChange(next,draft,true))markerDraft_=std::move(draft);
+                    else {auto before=std::move(document_);document_=std::move(next);changed(before);}
+                } else {
+                    const auto before = document_;
+                    marker->at = *target;
+                    changed(before);
+                }
             }
             cancelMarkerDrag();
         }
@@ -232,9 +241,14 @@ void AppShell::markerEditorPanel() {
         markerDraft_.reset();
         return;
     }
+    if(draft.review){mappingReview(draft);return;}
+    if(draft.mappingPage){mappingPage(draft);return;}
     if(draft.remove) {
-        const auto before = document_;
-        document_.markers.erase(original);
+        auto next=document_;
+        next.markers.erase(next.markers.begin()+(original-document_.markers.begin()));
+        if(marker.type=="scale" && reviewMappingChange(next,draft,true))return;
+        auto before=std::move(document_);
+        document_=std::move(next);
         markerDraft_.reset();
         changed(before);
         g().requestRedraw();
@@ -256,7 +270,7 @@ void AppShell::markerEditorPanel() {
     const float guideHeight=guided?78.f:0.f;
     const float height = errorHeight + guideHeight + (scaleMarker ? scaleHeight + 88.f : scopeHeight + (section ? 124.f :
         148.f + (useCustomNumerator ? 27.f : 0.f) + (useCustomDenominator ? 27.f : 0.f)));
-    bool open = true, apply = false, guideApply=false;
+    bool open = true, apply = false, guideApply=false, previewMapping=false;
     if(g().beginModal("timeline-marker", L(scaleMarker ? "Scale and tuning" : draft.editing ? "Edit marker" : addMarkerTitle(marker.type)),
                      scaleMarker ? 680.f : 450.f, height, &open)) {
         if(g().key(gui::Key::Escape))open = false;
@@ -635,6 +649,15 @@ void AppShell::markerEditorPanel() {
             else
                 form.checkbox(L("Snap to scale"), marker.scaleSnap, false);
             form.checkbox(L("Fold to scale"), marker.scaleFold, false);
+            const auto &mapping=marker.mapping.get();
+            const auto *scheme=draft.proposedMapping?&*draft.proposedMapping:findMapping(document_,mapping.scheme);
+            std::string summary=L(mapping.use==MappingUse::Inherit?"Inherit":mapping.use==MappingUse::Links?
+                                  "Use for nominal links":mapping.use==MappingUse::Labels?"Labels only":"Off");
+            if(scheme)summary+="   ·   "+std::string(L(scheme->name.c_str()));
+            if(g().button(summary+"   …",form.numberRow(L("Interval mapping")),gui::ButtonStyle::Normal,form.enabled()))
+                try {
+                    openMappingPage(draft,custom?customMarkerScaleGrid(customPreset(marker,draft.customName)):intervalPitchGrid(marker));
+                } catch(const std::exception &e){draft.error=L(e.what());}
         }
         if(scopeChoice) {
             bool trackOnly = !marker.channelId.empty();
@@ -680,7 +703,10 @@ void AppShell::markerEditorPanel() {
         if(g().button(L("Cancel"), buttons.fromRight(86), gui::ButtonStyle::Normal, open))open = false;
         const auto applyBox=buttons.fromRight(96);
         const bool validOffset=!draft.rootInput.invalid;
-        apply = open && (g().button(L("Apply"), applyBox, gui::ButtonStyle::Accent,validOffset) || (enter && validOffset));
+        if(scaleMarker && !guided && (marker.mapping.get().active() || !document_.intervalMappings.empty()))
+            previewMapping=g().button(L("Review affected links"),buttons.next(188),gui::ButtonStyle::Normal,validOffset);
+        apply = open && (g().button(L("Apply"), applyBox, gui::ButtonStyle::Accent,validOffset) ||
+                         (enter && validOffset) || previewMapping);
         if(guided) {
             if(!guide_.markerPrompt)guideMarkerCue(applyBox,
                 guideApply && lesson==MarkerLesson::Edt?"12 EDT is ready. Keep the origin unchanged and click Apply.":
@@ -709,6 +735,7 @@ void AppShell::markerEditorPanel() {
                 if(replacement.scaleId == customScale)
                     replacement.scaleGrid = customMarkerScaleGrid(customPreset(replacement, draft.customName));
                 else replacement.scaleSpelling.clear();
+                finishMarkerMapping(next,replacement,draft);
                 const auto *mode = findMarkerScale(replacement.scaleId);
                 if (!mode) replacement.scaleTemperament.clear();
                 replacement.label = mode ? markerScaleName(*mode, language_ == Language::Chinese) :
@@ -733,8 +760,9 @@ void AppShell::markerEditorPanel() {
                 replacement.id = newId();
                 next.markers.push_back(std::move(replacement));
             }
+            if(scaleMarker && reviewMappingChange(next,draft,false,previewMapping))return;
             validate(next);
-            if(next.markers != document_.markers) {
+            if(next.markers != document_.markers || next.intervalMappings!=document_.intervalMappings) {
                 auto before = std::move(document_);
                 document_ = std::move(next);
                 changed(before);

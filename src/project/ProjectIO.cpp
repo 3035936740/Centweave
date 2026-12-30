@@ -12,6 +12,8 @@
 #include "core/RankScale.h"
 #include "core/TuningRatio.h"
 #include "core/PitchLinks.h"
+#include "core/IntervalMapping.h"
+#include "project/IntervalMappingIO.h"
 #include "core/AdaptiveJI.h"
 #include "project/InstrumentKeyLabelIO.h"
 #include "core/KeyboardRows.h"
@@ -496,7 +498,7 @@ static constexpr int hostPitchProjectVersion=97;
 static constexpr int drumKitProjectVersion=98;
 static constexpr int automationSectionProjectVersion=99;
 static constexpr int tonnetzProjectVersion=100;
-static constexpr int newestProjectVersion=tonnetzProjectVersion;
+static constexpr int newestProjectVersion=rankMappingVersion;
 static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
                               const std::optional<ScaleBuildSource> &source) {
     if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
@@ -524,6 +526,14 @@ static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if(hasIntervalMappings(d)) {
+        for(const auto &m:d.intervalMappings)if(!m.rankRatios.empty())return rankMappingVersion;
+        for(const auto &mark:d.markers)if(mark.mapping.get().followRankGenerator) {
+            const auto *m=findMapping(d,mark.mapping.get().scheme);
+            if(m && m->generators.size()>2)return rankMappingVersion;
+        }
+        return intervalMappingVersion;
+    }
     if(d.tonnetz!=TonnetzView{})return tonnetzProjectVersion;
     for(const auto &lane:d.automation)
         if(std::ranges::any_of(lane.points,[](const auto &point){return bool(point.section);}))
@@ -671,6 +681,7 @@ static int requiredProjectVersion(const Document &d){
 }
 nlohmann::json projectData(const Document &d, bool currentSchema) {
     validate(d);
+    if(hasIntervalMappings(d))validateResolvedLinks(d);
     json j = {{"formatVersion", currentSchema ? newestProjectVersion : requiredProjectVersion(d)},
               {"bpm", d.bpm},
               {"referenceHz", d.referenceHz},
@@ -710,8 +721,10 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
     if(d.tonnetz!=TonnetzView{}) {
         const auto &v=d.tonnetz;
         j["tonnetz"]={{"enabled",v.enabled},{"edo",v.edo},{"note",v.note},{"octave",v.octave},
-                      {"notation",v.notation},{"offset",v.offset},{"tolerance",v.tolerance}};
+                      {"notation",v.notation},{"offset",v.offset},{"tolerance",v.tolerance},
+                      {"showAxes",v.showAxes},{"showStats",v.showStats}};
     }
+    saveIntervalMappings(j,d);
     if (!d.chordAnnotations.empty()) {
         auto &saved = j["chordAnnotations"] = json::object();
         for (const auto &[key, value] : d.chordAnnotations) {
@@ -965,6 +978,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                     links.push_back({{"source",link.source},{"target",n.id},{"factors",std::move(factors)},
                                      {"cents",std::abs(link.interval.cents)},{"down",link.interval.cents<0. ||
                                        (link.interval.factors.empty() && link.interval.downAtUnison)}});
+                    if(link.nominal)saveNominalLink(links.back(),*link.nominal);
                     if(link.arrowColor)links.back()["arrowColor"]=*link.arrowColor;
                     if(link.endpoints.sourceTail)links.back()["sourceTail"]=true;
                     if(link.endpoints.targetTail)links.back()["targetTail"]=true;
@@ -1035,6 +1049,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
                 if(m.keyboardReferenceEdo)saved["keyboardReferenceEdo"]=m.keyboardReferenceEdo;
             }
         }
+        if(m.mapping)saveMarkerMapping(saved,m.mapping.get());
         j["markers"].push_back(std::move(saved));
     }
     return j;
@@ -1132,7 +1147,10 @@ static Document parseProjectDataImpl(json j,const Document *before) {
         };
         d.tonnetz={it->at("enabled").get<bool>(),integer("edo"),integer("note"),integer("octave"),
                    integer("notation"),it->at("offset").get<std::string>(),it->at("tolerance").get<double>()};
+        d.tonnetz.showAxes=it->value("showAxes",true);
+        d.tonnetz.showStats=it->value("showStats",true);
     }
+    readIntervalMappings(j,d,version);
     if (j.contains("chordAnnotations")) {
         const auto &saved = j.at("chordAnnotations");
         if (version < chordAnnotationProjectVersion || !saved.is_object() || saved.size() > 65536)
@@ -1557,6 +1575,7 @@ static Document parseProjectDataImpl(json j,const Document *before) {
                             }
                             link.interval.factors.push_back({numerator,denominator});
                         }
+                        readNominalLink(entry,link,version);
                         note.pitchLinks.push_back(std::move(link));
                     }
                 }
@@ -1639,15 +1658,17 @@ static Document parseProjectDataImpl(json j,const Document *before) {
                 p.notes.back().slide = NoteSlide{slide->at("target").get<std::string>(), AutomationShape(shape.get<unsigned>())};
             }
         }
-        if(before) {
+        if(before && !hasNominalLinks(p)) {
             const auto prior=std::ranges::find(before->patterns,p.id,&Pattern::id);
             if(prior!=before->patterns.end()) {
                 reconcilePitchLinks(p,*prior,d.referenceHz);
                 reconcileAdaptive(p,*prior,d.referenceHz);
             }
         }
-        validatePitchLinks(p,d.referenceHz);
-        validateAdaptive(p,d.referenceHz);
+        if(!hasNominalLinks(p)) {
+            validatePitchLinks(p,d.referenceHz);
+            validateAdaptive(p,d.referenceHz);
+        }
         d.patterns.push_back(std::move(p));
     }
     for (auto &x : j.at("clips"))
@@ -1752,6 +1773,12 @@ static Document parseProjectDataImpl(json j,const Document *before) {
                 throw std::runtime_error("Invalid marker keyboard reference EDO.");
             m.keyboardReferenceEdo=x.at("keyboardReferenceEdo").get<int>();
         }
+        readMarkerMapping(x,m,version);
+        if(version<rankMappingVersion && m.mapping.get().followRankGenerator) {
+            const auto *resource=findMapping(d,m.mapping.get().scheme);
+            if(resource && resource->generators.size()>2)
+                throw std::runtime_error("Following multiple generators requires CWV 102.");
+        }
         d.markers.push_back(std::move(m));
     }
     if (version >= 3) {
@@ -1843,6 +1870,24 @@ static Document parseProjectDataImpl(json j,const Document *before) {
     if (version<scaleSettingsProjectVersion && requiresScaleSettingsVersion(d))
         throw std::runtime_error("Custom equal divisions require project format 93");
     validate(d);
+    // Nominal links need the complete placement and marker timeline. Resolve
+    // these only after loading all scopes, never as isolated exact ratios.
+    if(hasIntervalMappings(d)) {
+        if(before)for(auto &p:d.patterns)if(hasNominalLinks(p)) {
+            auto old=std::ranges::find(before->patterns,p.id,&Pattern::id);
+            if(old!=before->patterns.end()) {
+                for(auto &n:p.notes)for(auto &edge:n.pitchLinks)if(edge.nominal && edge.nominal->binding!=NominalBinding::Fixed) {
+                    const auto prior=std::ranges::find(old->notes,n.id,&Note::id);
+                    if(prior==old->notes.end())continue;
+                    const auto link=std::ranges::find(prior->pitchLinks,edge.source,&PitchLink::source);
+                    if(link!=prior->pitchLinks.end() && link->nominal)edge.nominal->mappedCents=link->nominal->mappedCents;
+                }
+                reconcilePitchLinks(p,*old,d.referenceHz);
+            }
+        }
+        refreshNominalLinks(d,before,nullptr,!before);
+        for(const auto &p:d.patterns)if(hasNominalLinks(p))validateAdaptive(p,d.referenceHz);
+    }
     return d;
 }
 Document parseProjectData(json data) {

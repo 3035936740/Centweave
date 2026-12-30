@@ -139,7 +139,7 @@ Centweave 参考 [Adaptive just intonation](https://en.xen.wiki/w/Adaptive_just_
 | 分析与约束 | 新增 `src/core/AdaptiveJI.h`、`src/core/AdaptiveJI.cpp` 的 `analyzeAdaptive`、`Analysis::chord`、`extend`、`checkDrift`，以及 `src/core/AdaptiveLayer.cpp` 的应用、校验、转换和引用维护 |
 | 精确路径与音程空间 | `src/core/PitchLinks.h`、`src/core/PitchLinks.cpp` 的连通分量、比例音分和标签，`src/core/PitchLinkSnap.h`、`src/core/PitchLinkSnap.cpp` 的 `LinkCompensationQuery`、标记路径、词典和配置 |
 | 数据和编辑 | `src/core/Model.h`、`src/core/Model.cpp`、`src/core/NoteCopy.h`、`src/core/NoteSlice.h`、`src/core/PatternClone.h`、`src/project/ProjectIO.cpp` |
-| 播放和表情 | `src/core/NotePitchCurve.h`、`src/core/PedalAutomation.h`、`src/engine/MidiPlayback.cpp`、`src/engine/PlaybackCurves.cpp`、`src/project/MidiTuning.cpp`。谱面预览沿用 `soundingPitchOffset` |
+| 播放和表情 | `src/core/NotePitchCurve.h`、`src/core/PedalAutomation.h`、`src/engine/MidiPlayback.cpp`、`src/engine/PlaybackCurves.cpp`、`src/project/MidiTuning.cpp`。音乐可视化沿用 `soundingPitchOffset` |
 | 编辑界面 | 新增 `src/ui/AdaptiveRoll.cpp`，修改 `src/ui/AppShell.h`、`src/ui/AppShell.cpp`、`src/ui/PianoRoll.cpp`、`src/ui/PianoRollPitchLinks.cpp` 和 `src/gui/Gui.h`、`src/gui/Gui.cpp` |
 | 关于与语言 | `src/ui/Workspace.cpp`、`src/core/Localization.cpp`、`resources/language-packs/ja.json` |
 | 构建与验证 | `CMakeLists.txt`、新增 `tests/AdaptiveTests.cpp`、`tests/PitchLinkTests.cpp`、`src/app/UiTests.cpp` |

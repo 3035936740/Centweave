@@ -51,6 +51,11 @@ struct Font::Impl {
             face = &forCodepoint(baselineChar,index);
             if (index) return {face,index,true};
         }
+        // Keep Monzo/Val text intact when a bundled face lacks mathematical angle brackets.
+        if (!index && (cp == 0x27e8 || cp == 0x27e9)) {
+            face = &forCodepoint(cp == 0x27e8 ? 0x3008 : 0x3009,index);
+            if (!index) face = &forCodepoint(cp == 0x27e8 ? '<' : '>',index);
+        }
         if (!index && cp != ' ') index = stbtt_FindGlyphIndex(&face->info,0x25a1);
         return {face,index};
     }

@@ -41,7 +41,7 @@ const char *panelFor(std::string_view target) {
     if(target.starts_with("list-"))return "Playlist";
     if(target.starts_with("mix-"))return "Mixer";
     if(target.starts_with("rack-"))return "Channel rack";
-    if(target.starts_with("score-"))return "Score Preview";
+    if(target.starts_with("score-"))return "Music Visualization";
     if(target=="link-advanced")return "Piano roll";
     if(target=="keyboard")return "Keyboard configuration...";
     return nullptr;
@@ -1106,7 +1106,7 @@ void AppShell::guidePanel() {
         }
     } else if(target.starts_with("score-") && (scorePreviewLoad_ || scorePreviewSeek_.valid()) && front) {
         gesture=Gesture::View;
-        caption=L("Score Preview");
+        caption=L("Music Visualization");
         status=L("Preparing audio");
         message=L("Wait until the preview loads. Then you can refresh the notes in the current project.");
         if(target!="score-source-project")cue=Cue::None;

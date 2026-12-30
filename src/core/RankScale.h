@@ -1,10 +1,27 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include "core/TuningRatio.h"
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
+namespace cw {struct Marker;}
 namespace cw::rankScale {
+// Read the actual recipe, never infer a temperament from a scale name or note count.
+struct Axis {
+    double cents;
+    std::optional<TuningRatio> ratio;
+    int up=0,down=0;
+};
+struct Recipe {
+    int rank,periods;
+    double periodCents,firstGenerator;
+    std::vector<Axis> axes; // period, then G1, G2, ...
+    bool supportsOctaveRtt() const;
+    bool fitsPreset(std::size_t rows) const;
+};
+std::optional<Recipe> verifiedRecipe(const Marker &);
 inline constexpr std::string_view name="Rank-N";
 inline constexpr std::string_view legacyName="Rank-2 temperament";
 // Keep the old five positional fields intact. Each additional generator

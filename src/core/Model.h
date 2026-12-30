@@ -7,6 +7,7 @@
 #include "core/Sf2ToneSettings.h"
 #include "core/KeyboardLayout.h"
 #include "core/TuningRatio.h"
+#include "core/IntervalTypes.h"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -83,6 +84,7 @@ struct PitchLink {
     PitchLinkInterval interval;
     PitchLinkEndpoints endpoints;
     std::optional<std::uint32_t> arrowColor; // RGB, empty follows the theme.
+    std::optional<NominalLink> nominal;
     bool operator==(const PitchLink &) const = default;
 };
 // AJI is a non-destructive performance layer. Positions are local to the
@@ -378,6 +380,7 @@ struct Marker {
     // Virtual MIDI key of degree zero for a relative scale. It can be
     // outside the keyboard when an arbitrary degree/period is anchored.
     std::optional<int> midiUnisonKey;
+    StoredMarkerMapping mapping;
     bool arrangementGlobal() const noexcept { return patternId.empty() && channelId.empty(); }
     bool operator==(const Marker &) const = default;
 };
@@ -655,6 +658,8 @@ struct TonnetzView {
     int note=0, octave=4, notation=0; // C..B, physical octave, cents/ratio/Monzo
     std::string offset="0";
     double tolerance=2.5;
+    bool spelling=false;
+    bool showAxes=true,showStats=true;
     std::optional<double> originCents() const;
     bool operator==(const TonnetzView &) const = default;
 };
@@ -691,6 +696,7 @@ struct Document {
     std::vector<std::string> rackGroups;
     ChordAnnotations chordAnnotations;
     TonnetzView tonnetz;
+    std::vector<IntervalMapping> intervalMappings;
     std::vector<std::pair<std::string,std::string>> extensionSettings; // Extension ID and canonical JSON, sorted by ID.
     StoredScaleAppearance appearance;
     std::optional<ScaleBuildSource> scaleBuildSource;

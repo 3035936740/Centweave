@@ -4,6 +4,7 @@
 
 - [世界律制与音型网格 · World tunings](WORLD_TUNING.md) — 选择律制，在不同片段使用不同音高网格。
 - [自适应纯律与音差补偿 · Adaptive JI](adaptive-ji.zh-CN.md) — 预览和声关系，判断何时补偿音差，恢复原音高。
+- [MIDI 与律制文件 · MIDI and tuning files](midi-tunings.zh-CN.md) — 导入音阶和键盘映射，导出含律制文件的 MIDI 压缩包。
 - [插件兼容与校准 · Plugin compatibility](plugin-compatibility/README.md) — 核对弯音范围、逐键补偿和特定插件的兼容条件。
 
 ## 工具与扩展 · Tools and extensions
@@ -11,6 +12,10 @@
 - [MusicBoxDesigner 文件转换 · Interchange](MUSICBOX_INTERCHANGE.md)
 - [主题与语言包 · Customization packs](CUSTOMIZATION_PACKS.md)
 - [工作区扩展 · Workspace extensions](WORKSPACE_EXTENSIONS.md)
+
+## 设计提案 · Design proposals
+
+- [音程映射与近似频率比 · Nominal intervals and ratio matching](nominal-intervals-guide.zh-CN.md) — 标记网格、纯律与奇数极限、RTT 生成元、同音异比和音网拼写。另见 [v1.1 设计评审稿](nominal-intervals.zh-CN.md)。
 
 ## 版本日志 · Release notes
 

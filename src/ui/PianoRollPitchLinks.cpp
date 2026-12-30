@@ -4,6 +4,7 @@
 #include "gui/MenuAppearance.h"
 #include "ui/AppearanceColorField.h"
 #include "ui/MonzoPreview.h"
+#include "ui/NominalPitchEditor.h"
 #include "core/PitchRatioInput.h"
 #include "ui/RollMarkerTimeline.h"
 #include "core/BeatMath.h"
@@ -504,6 +505,16 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
     const auto period=usePeriod && scale.periodic()?scalePeriod(scale).token:std::string{};
     const double hz=selected?note->pitch.hz(document_.referenceHz):document_.referenceHz;
     const bool newMarker=mark?mark->scaleGrid!=state.marker:state.marker.has_value();
+    std::shared_ptr<const NominalCandidates> mapping;
+    MappingView view;
+    if(mark && enabled && s.markers && !s.only && !document_.intervalMappings.empty()) {
+        const auto play=playheadBeat();
+        const auto *clip=rollArrangementClip(document_,pattern.id,channel,clipSelection_,play,playing_ && !rollReferenceFocus_);
+        const auto window=rollArrangementWindow(clip,play);
+        const auto *active=view.at(document_,pattern.id,channel,beat,window.origin+beat-window.local);
+        if(active && active->mapping.get().snap.autoLabel && markerCandidates(active))
+            mapping=nominalGridCache_->candidates;
+    }
     // Dynamic paths are not part of the generated space or its cache key.
     auto previewSettings=s;
     previewSettings.offerComma=previewSettings.highlightComma=false;
@@ -511,13 +522,14 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
     if(s.adaptiveMode)previewSettings.cents=false;
     previewSettings.adaptiveMode=false;
     previewSettings.adaptive={};
-    if(!state.inputs || *state.inputs!=previewSettings || newMarker || state.period!=period || state.hz!=hz){
+    if(!state.inputs || *state.inputs!=previewSettings || newMarker || state.mapping!=mapping || state.period!=period || state.hz!=hz){
         state.inputs=std::move(previewSettings);
         state.period=period;
         state.hz=hz;
         state.marker=mark?mark->scaleGrid:std::nullopt;
         state.error.clear();
         state.rows.clear();
+        state.spellings.clear();state.mapping=mapping;
         linkSettingsError_.clear();
         try {
             auto cache=buildLinkSnap(*state.inputs);
@@ -525,6 +537,23 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
             std::optional<LinkMarkerGrid> axis;
             if(s.markers && state.marker)axis.emplace(document_,*state.marker);
             state.rows=linkPreview(cache,hz,axis?&*axis:nullptr,recentLinks_);
+            // Decorate only marker hits. Keep the sounding cents and the
+            // original snapping candidate independent of its nominal label.
+            if(mapping) {
+                const double base=hzToCents(hz,document_.referenceHz);
+                for(int i=0;i<int(state.rows.size());++i) {
+                    const auto &row=state.rows[i];
+                    if(!(row.sources&LinkScaleMarker) || !row.interval.factors.empty() ||
+                       !mapping->grid().contains(base+row.cents))continue;
+                    const auto hit=mapping->identify(base,base+row.cents);
+                    if(hit.choices.empty())continue;
+                    const auto &choice=hit.choices[hit.automatic().value_or(0)];
+                    const auto ratio=choice.ratio;
+                    std::string label=displayedRatio(ratio,hit.delta,choice.named());
+                    if(hit.choices.size()>1)label+=" (+"+std::to_string(hit.choices.size()-1)+")";
+                    state.spellings.emplace(i,LinkPreviewState::Spelling{ratio,std::move(label)});
+                }
+            }
             if(!s.off && state.rows.empty() && !cache.missingPeriod && !s.markers)
                 state.error=s.recentEnabled && recentLinks_.empty()?"No recent intervals.":"No candidates match these limits.";
             const auto first=std::ranges::lower_bound(state.rows,0.,{},&LinkCandidate::cents);
@@ -590,14 +619,19 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
         const Rect r{start.x,start.y+i*rowHeight,list.w-(rowHeight*state.rows.size()>list.h?10.f:0.f),rowHeight};
         if(i%2)ui.dl().fill(r,gui::withAlpha(t.text,.034f));
         if(ui.selectable("##candidate",r,i==state.selected))state.selected=i;
-        cells(Rect{r.x,r.y,list.w-10,r.h}.shrink(13,0),c.interval.factors.empty()?"—":linkInput(c.interval),
+        const auto spelling=state.spellings.find(i);
+        cells(Rect{r.x,r.y,list.w-10,r.h}.shrink(13,0),spelling!=state.spellings.end()?spelling->second.label:
+              c.interval.factors.empty()?"—":linkInput(c.interval),
               number(c.cents),linkSourceNames(c.sources,true),c.foldedSources?L("Yes"):"—");
     }
     ui.endScroll();
     if(!state.rows.empty()){
         const auto &c=state.rows[state.selected];
         const auto &v=c.interval;
-        const bool exact=v.factors.size()==1 && v.cents==0;
+        const auto spelling=state.spellings.find(state.selected);
+        const bool mapped=spelling!=state.spellings.end();
+        const bool exact=mapped || (v.factors.size()==1 && v.cents==0);
+        const auto ratio=mapped?spelling->second.ratio:exact?v.factors.front():TuningRatio{1,1};
         const auto detail=body.takeBottom(detailHeight);
         ui.pushClip(detail);
         ui.dl().hline(detail.x,detail.right(),detail.y,t.border);
@@ -608,10 +642,10 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
             ui.label(r.cutTop(18),value,pos==0?t.accent:t.textBright,15);
             if(ui.hoverable(r))ui.tooltip(value);
         };
-        stat(0,"Frequency ratio",v.factors.empty()?"—":linkInput(v));
+        stat(0,"Frequency ratio",mapped?spelling->second.label:v.factors.empty()?"—":linkInput(v));
         stat(1,"Cents",number(c.cents)+" ¢");
-        stat(2,"Tenney height",exact?number(tenneyHeight(v.factors.front())):"—");
-        const auto monzo=exact?linkMonzoText(v.factors.front()):"—";
+        stat(2,"Tenney height",exact?number(tenneyHeight(ratio)):"—");
+        const auto monzo=exact?linkMonzoText(ratio):"—";
         const auto details=[&](float top,const char *key,const std::string &value){
             const auto r=metrics.cutTop(top).takeTop(23);
             const float labelWidth=std::min(76.f,r.w*.26f);
@@ -1027,6 +1061,40 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         const auto pos=point(n,false);
         reserve({pos.x-2,pos.y-9,float(n.duration.value()*beatWidth_)+4,18});
     }
+    std::optional<RollArrangementWindow> occurrence;
+    MappingView mappings;
+    const auto mappingMarker=[&](double local)->const Marker * {
+        if(document_.intervalMappings.empty())return nullptr;
+        if(!occurrence) {
+            const auto beat=playheadBeat();
+            const auto *clip=rollArrangementClip(document_,pattern.id,channel,clipSelection_,beat,playing_ && !rollReferenceFocus_);
+            occurrence=rollArrangementWindow(clip,beat);
+        }
+        return mappings.at(document_,pattern.id,channel,local,occurrence->origin+local-occurrence->local);
+    };
+    // Labels-only markers annotate existing fixed-cent edges as well as
+    // the drag preview. Never reinterpret a typed ratio or retune an edge.
+    const Marker *captionMarker=nullptr;
+    std::shared_ptr<NominalGridCache> captionCache;
+    const auto linkCaption=[&](const PitchLink &edge,const Note &from,const Note &to) {
+        const bool arrows=currentLabelArrows();
+        if(!edge.nominal && edge.interval.factors.empty()) {
+            const auto *mark=mappingMarker(to.start.value());
+            if(mark && mark->mapping.get().use==MappingUse::Labels && mark->mapping.get().snap.autoLabel) {
+                if(captionMarker!=mark) {
+                    captionMarker=mark;
+                    captionCache=markerCandidates(mark)?nominalGridCache_:nullptr;
+                }
+                if(captionCache) {
+                    const double ref=document_.referenceHz;
+                    const auto origin=hzToCents(from.pitch.hz(ref),ref);
+                    auto label=captionCache->fixedLinkLabel(origin,origin+edge.interval.cents,arrows);
+                    if(!label.empty())return label;
+                }
+            }
+        }
+        return nominalLabel(edge,arrows);
+    };
     // Resolve collisions before clipping, so entering the viewport cannot
     // move a label to the opposite side of its leader.
     const auto layout=grid.grow(128.f);
@@ -1048,7 +1116,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                            rollLinkCrosses(*linkBox,bend,b)))
                 rollLinks_.selected[note.id].insert(source->id);
             if(clipped)continue;
-            const auto label=manualLinkMode()?pitchLinkLabel(link.interval,currentLabelArrows()):std::string{};
+            const auto label=manualLinkMode()?linkCaption(link,*source,note):std::string{};
             const float w=gui.font().measure(label,theme.smallFont)+8;
             float centerX=(bend.x+b.x)*.5f;
             if(a.y==b.y && top.x==a.x){
@@ -1196,6 +1264,45 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         if(result.missingMarker)snapWarning=L("No active scale marker at the target beat.");
         return result;
     };
+    const Marker *dropMarker=nullptr;
+    std::optional<NominalSnapResult> gridDrop;
+    bool invalidGrid=false;
+    std::string nominalHint;
+    const auto gridSnap=[&](double sourceHz,double desired,double beat) {
+        dropMarker=mappingMarker(beat);
+        const bool strict=dropMarker && dropMarker->mapping.get().use==MappingUse::Links && dropMarker->mapping.get().snap.gridOnly;
+        if(gui.alt()) {
+            if(strict)nominalHint=L("Grid bypassed");
+            gesture.gridTarget.reset();return false;
+        }
+        if(!strict) {
+            if(!dropMarker && !gesture.gridMarker.empty()) {
+                invalidGrid=true;nominalHint=L("No active scale marker at the target beat.");
+            } else if(!gesture.gridMarker.empty()) {
+                gesture.gridMarker.clear();gesture.gridTarget.reset();gesture.previous.reset();
+            }
+            return false;
+        }
+        if(gesture.gridMarker!=dropMarker->id) {
+            gesture.gridMarker=dropMarker->id;gesture.gridTarget.reset();gesture.previousSnapped=false;
+        }
+        const double ref=document_.referenceHz;
+        const auto source=hzToCents(sourceHz,ref);
+        const auto pointer=hzToCents(desired,ref);
+        const auto *cache=markerCandidates(dropMarker);
+        if(cache)gridDrop=cache->nearest(source,pointer,linkSnap_.distance,linkSnap_.hysteresis,gesture.gridTarget);
+        invalidGrid=!gridDrop || !gridDrop->snapped;
+        if(invalidGrid) {
+            nominalHint=!cache && nominalGridCache_ && !nominalGridCache_->error.empty()?nominalGridCache_->error:L("No eligible marker degree.");
+            suggestion=PitchLinkInterval{{},pointer-source};
+            gesture.gridTarget.reset();return true;
+        }
+        nominalHint=nominal_ui::spellingSuggestion(*gridDrop,cache->mapping().divisions,language_);
+        suggestion=PitchLinkInterval{{},gridDrop->delta};
+        gesture.gridTarget=gridDrop->target;snappedToCandidate=true;
+        gesture.previous=suggestion;gesture.previousSnapped=true;gesture.previousWarning.clear();
+        return true;
+    };
     // Keep previewing across the ruler, keys and control lane. The drop
     // still requires a real hit inside the grid.
     std::optional<gui::Rect> pulseDraft;
@@ -1212,32 +1319,54 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         desiredHz=destination?destination->pitch.hz(reference):cursorNote.pitch.hz(reference);
         const double targetBeat=destination?destination->start.value():cursorNote.start.value();
         std::optional<PitchLinkInterval> markerGoal;
-        if(horizontalOnly) {
+        const auto heldHz=horizontalOnly && gesture.previous?pitchLinkedFrequency(sourceHz,*gesture.previous):desiredHz;
+        const bool strict=gridSnap(sourceHz,heldHz,targetBeat);
+        bool markerHit=horizontalOnly && gesture.previousMarker;
+        if(!strict && horizontalOnly) {
             if(gesture.previous)suggestion=gesture.previous;
             else suggestion=PitchLinkInterval{{{1,1}}};
             snappedToCandidate=gesture.previousSnapped;
             snapWarning=gesture.previousWarning;
-        } else {
+        } else if(!strict) {
             auto snapped=snapAt(sourceHz,desiredHz,targetBeat,gesture.marker);
             markerGoal=std::move(snapped.markerTarget);
             snappedToCandidate=snapped.snapped;
+            markerHit=(snapped.sources&LinkScaleMarker) &&
+                (snapped.sources==LinkScaleMarker || snapped.interval.factors.empty());
+            if(snapped.snapped && !snapped.sources && gesture.previousSnapped)markerHit=gesture.previousMarker;
             suggestion=std::move(snapped.interval);
             if(!heldAtSource) {
                 gesture.previous=suggestion;
                 gesture.previousSnapped=snappedToCandidate;
+                gesture.previousMarker=markerHit;
                 gesture.previousWarning=snapWarning;
             }
         }
         const double suggestedHz=pitchLinkedFrequency(sourceHz,*suggestion);
-        if(horizontalOnly) {
+        if(!strict && !gui.alt() && !invalidGrid && dropMarker && dropMarker->mapping.get().active() &&
+           dropMarker->mapping.get().snap.autoLabel) {
+            const auto targetCents=hzToCents(suggestedHz,reference);
+            if(const auto *cache=markerCandidates(dropMarker);cache && cache->grid().contains(targetCents)) {
+                auto identified=cache->identify(hzToCents(sourceHz,reference),targetCents);
+                if(!identified.choices.empty()) {
+                    nominalHint=nominal_ui::spellingSuggestion(identified,cache->mapping().divisions,language_);
+                    // A regular marker snap used to preview the ratio here but
+                    // discard it before both direct commit and editor creation.
+                    if(markerHit && snappedToCandidate && options.markers && !options.off && !options.only &&
+                       dropMarker->mapping.get().use==MappingUse::Links)
+                        gridDrop=std::move(identified);
+                }
+            }
+        }
+        if(horizontalOnly && !strict) {
             desiredHz=suggestedHz;
             if(offerPaths && options.markers)
                 markerGoal=snapAt(sourceHz,desiredHz,targetBeat,gesture.marker).markerTarget;
         }
-        if(offerPaths && !heldAtSource && (destination || markerGoal || gesture.linked || !linkReference_.empty())) {
+        if(!strict && offerPaths && !heldAtSource && (destination || markerGoal || gesture.linked || !linkReference_.empty())) {
             alternatives=&analyzeLink(pattern,*indexOf(pending),indexOf(destination),*suggestion,markerGoal,{},rollPitchSnapMarkerAt(snapMarkers,targetBeat));
         }
-        const bool outside=!range.contains(suggestedHz);
+        const bool outside=invalidGrid || !range.contains(suggestedHz);
         // Pin only the preview. The exact interval remains the input to the editor and commit.
         cursorNote.pitch.value=std::clamp(suggestedHz,range.low,range.high);
         if(!destination && !endLocked){
@@ -1263,13 +1392,13 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         if(!destination)draw.circle(end,2.6f,outside?theme.red:theme.accent);
         // A snapped beat or pitch may already be beyond the last visible
         // cell. Pin the readout, leaving the actual target coordinates intact.
-        const auto label=pitchLinkLabel(*suggestion,currentLabelArrows());
+        const auto label=nominalHint.empty()?pitchLinkLabel(*suggestion,currentLabelArrows()):nominalHint;
         const float width=std::min(gui.font().measure(label,theme.smallFont)+10.f,grid.w);
         const float captionY=tile.y-18.f>=grid.y?tile.y-18.f:tile.bottom()+2.f;
         const gui::Rect caption{std::clamp(tile.x,grid.x,std::max(grid.x,grid.right()-width)),
                                 std::clamp(captionY,grid.y,std::max(grid.y,grid.bottom()-16.f)),width,16.f};
         draw.roundFill(caption,2.f,gui::withAlpha(theme.panelDark,.94f));
-        draw.text(gui.font(),caption.x+5.f,caption.y+2.f,label,theme.textBright,theme.smallFont,caption.w-10.f);
+        draw.text(gui.font(),caption.x+5.f,caption.y+2.f,label,invalidGrid?theme.red:theme.textBright,theme.smallFont,caption.w-10.f);
         if(alternatives && (!alternatives->choices.empty() || alternatives->conflict)) {
             if(!destination && !alternatives->choices.empty()) {
                 pulseDraft=tile;
@@ -1446,7 +1575,35 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         editor.bypass=gui.alt();
         editor.desiredHz=desiredHz>0?desiredHz:target.pitch.hz(document_.referenceHz);
         const auto *edge=newNote?nullptr:existingEdge(target,source.id);
-        const auto &interval=edge?edge->interval:suggested;
+        auto interval=edge?edge->interval:suggested;
+        auto &edit=*(editor.nominal=std::make_shared<NominalLinkDraft>());
+        const auto *active=mappingMarker(target.start.value());
+        if(active && active->mapping.get().use==MappingUse::Links && !editor.bypass && !edge) {
+            edit.gridBound=active->mapping.get().snap.gridOnly;
+            // A disabled auto-label still filters the drop. The authored
+            // result stays in fixed cents even with the editor prompt on.
+            edit.requireRatio=active->mapping.get().snap.requireRatio && active->mapping.get().snap.autoLabel;
+        }
+        if(edge && edge->nominal) {
+            const auto &old=*edge->nominal;
+            edit.enabled=true;edit.original=old;
+            edit.primary=old.primary;edit.binding=int(old.binding);edit.table=old.table;
+            edit.scheme=old.scheme;edit.gridBound=old.gridBound;
+            edit.correction=interval.cents;interval.cents=0.;
+            edit.displayedCents=old.mappedCents+edit.correction;
+        } else if(!edge && gridDrop && gridDrop->snapped && dropMarker && active==dropMarker &&
+                  active->mapping.get().snap.autoLabel && !gridDrop->choices.empty()) {
+            auto *m=findMapping(document_,active->mapping.get().scheme);
+            if(m && (!m->table() || gridDrop->table)) {
+                // Inheritance is read-only. Never write a row preference to
+                // the parent marker or to an unbound local marker.
+                const auto owner=std::ranges::find(document_.markers,active->id,&Marker::id);
+                if(owner!=document_.markers.end() && owner->mapping.get().active())edit.markerId=active->id;
+                edit.snap=gridDrop;edit.choosing=true;
+                edit.showAlternatives=active->mapping.get().snap.showAlternatives;
+                if(auto choice=gridDrop->automatic())interval=*nominal_ui::choose(edit,int(*choice));
+            }
+        }
         showInterval(editor,interval.factors.empty()?1:0,interval);
         editor.direction=editor.initialDirection;
         if(edge && edge->arrowColor){
@@ -1461,8 +1618,9 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     // Copy IDs before growing the note vector. A color-only edit skips the graph solver.
     const auto commitLink=[&](std::string sourceId,std::string targetId,const Note *draft,
                               PitchLinkEndpoints endpoints,const PitchLinkInterval *interval,
-                              std::optional<std::uint32_t> color,bool compensated=false) {
-        if(interval) {
+                              std::optional<std::uint32_t> color,bool compensated=false,
+                              std::optional<NominalLink> nominal={},const NominalLinkDraft *preference=nullptr) {
+        if(interval && !nominal) {
             const auto *source=findNote(sourceId);
             if(!source)throw std::invalid_argument("Missing pitch link source.");
             range.check(pitchLinkedFrequency(source->pitch.hz(document_.referenceHz),*interval));
@@ -1473,16 +1631,39 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             auto note=*draft;
             note.id=targetId=newId();
             pattern.notes.push_back(std::move(note));
+            byId.clear();
         }
         try {
             if(interval) {
-                setPitchLink(pattern,sourceId,targetId,*interval,document_.referenceHz,endpoints);
+                if(nominal) {
+                    setNominalLink(document_,pattern,sourceId,targetId,*interval,*nominal,endpoints);
+                    const auto &placed=*std::ranges::find(pattern.notes,targetId,&Note::id);
+                    range.check(placed.pitch.hz(document_.referenceHz));
+                } else setPitchLink(pattern,sourceId,targetId,*interval,document_.referenceHz,endpoints);
                 if(dynamicLinks)validatePitchLinks(pattern,document_.referenceHz);
                 // Changing an existing edge can move its whole branch, including notes off screen.
                 const auto &original=before.patterns[patternIndex_].notes;
                 for(std::size_t i=0;i<original.size();++i)
                     if(original[i].pitch!=notes[i].pitch)
                         range.check(notes[i].pitch.hz(document_.referenceHz));
+                // Manual entry or a selected compensation can change the
+                // previewed row. Re-check the actual endpoints on commit.
+                if(preference && preference->gridBound && !preference->original) {
+                    const auto &from=*std::ranges::find(pattern.notes,sourceId,&Note::id);
+                    const auto &to=*std::ranges::find(pattern.notes,targetId,&Note::id);
+                    const auto *active=mappingMarker(to.start.value());
+                    const auto *cache=markerCandidates(active);
+                    const double x=hzToCents(to.pitch.hz(document_.referenceHz),document_.referenceHz);
+                    if(!cache || !cache->grid().contains(x))
+                        throw std::invalid_argument("Outside the target grid. Hold Alt when placing for free pitch.");
+                    if(cache->settings().snap.requireRatio) {
+                        const double src=hzToCents(from.pitch.hz(document_.referenceHz),document_.referenceHz);
+                        const auto hit=cache->identify(src,x);
+                        if(hit.choices.empty() || (cache->mapping().table() && !hit.table))
+                            throw std::invalid_argument("Only eligible grid rows can be used here.");
+                    }
+                }
+                if(nominal && preference)nominal_ui::storePreference(document_,*preference);
             }
         } catch(...) {
             auto &original=before.patterns[patternIndex_].notes;
@@ -1505,7 +1686,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         if(!interval)saved.endpoints=endpoints;
         if(draft)syncRollArrangement(before);
         if(interval) {
-            if(!compensated)rememberLink(*interval);
+            if(!compensated && !nominal)rememberLink(*interval);
             rollRevealPitch_=targetId;
         }
         selected_=targetId;
@@ -1549,9 +1730,11 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             }
             const double hz=portNote->pitch.hz(document_.referenceHz);
             desiredHz=hz*1.5;
-            const auto snapped=snapAt(hz,desiredHz,draft.start.value(),gesture.marker);
-            draft.pitch.value=std::clamp(pitchLinkedFrequency(hz,snapped.interval),range.low,range.high);
-            startEditor(draft,*portNote,{portTail,false},true,snapped.interval);
+            const bool strict=gridSnap(hz,desiredHz,draft.start.value());
+            const auto value=strict?*suggestion:snapAt(hz,desiredHz,draft.start.value(),gesture.marker).interval;
+            draft.pitch.value=std::clamp(pitchLinkedFrequency(hz,value),range.low,range.high);
+            startEditor(draft,*portNote,{portTail,false},true,value);
+            if(invalidGrid)rollPitchLinkEditor_.error=nominalHint;
             if(!snapWarning.empty())rollPitchLinkEditor_.error=snapWarning;
         }
         consumed=true;
@@ -1565,7 +1748,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             if(!a || !b)continue;
             if(auto *edge=existingEdge(*b,from)){
                 auto label="#"+std::to_string(a-notes.data()+1)+" → #"+std::to_string(b-notes.data()+1)+
-                    "   "+pitchLinkLabel(edge->interval,currentLabelArrows());
+                    "   "+linkCaption(*edge,*a,*b);
                 auto item=gui.popupContent().takeTop(gui::menuItemHeight);
                 item.y=gui.menuCursor();
                 if(gui.menuItem(label))chosen.emplace(from,to);
@@ -1590,10 +1773,25 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             const auto &target=destination?*destination:cursorCell->first;
             const PitchLinkEndpoints endpoints{gesture.tail,gesture.targetTail};
             const auto *existing=destination?existingEdge(target,pending->id):nullptr;
+            if(invalidGrid) {
+                status_=nominalHint;gesture={};gui.requestRedraw();return true;
+            }
+            bool chooseSpelling=false;
+            auto value=*suggestion;
+            std::optional<NominalLink> nominal;
+            if(gridDrop && gridDrop->snapped && dropMarker && !existing && dropMarker->mapping.get().snap.autoLabel) {
+                const auto *m=findMapping(document_,dropMarker->mapping.get().scheme);
+                if(!gridDrop->choices.empty() && m && (!m->table() || gridDrop->table)) {
+                    if(const auto index=gridDrop->automatic()) {
+                        nominal=nominal_ui::gridRule(*gridDrop,*index,dropMarker->mapping.get().snap.gridOnly);
+                        value=PitchLinkInterval{{gridDrop->choices[*index].ratio}};
+                    } else chooseSpelling=true;
+                }
+            }
             if(!snapWarning.empty())status_=snapWarning;
             // Pending work never delays a normal drop or opens a speculative
             // editor. A hard conflict still fails the live check in commitLink.
-            if(options.prompt || existing || (alternatives && (alternatives->conflict || !alternatives->choices.empty())) ||
+            if(chooseSpelling || options.prompt || existing || (alternatives && (alternatives->conflict || !alternatives->choices.empty())) ||
                (!snapWarning.empty() && !snappedToCandidate)){
                 startEditor(target,*pending,existing?existing->endpoints:endpoints,!destination,*suggestion);
                 if(dropAlternative && !existing)rollPitchLinkEditor_.chosen=*dropAlternative;
@@ -1601,7 +1799,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             }else{
                 const auto from=pending->id;
                 try {
-                    commitLink(from,target.id,destination?nullptr:&target,endpoints,&*suggestion,{});
+                    commitLink(from,target.id,destination?nullptr:&target,endpoints,&value,{},false,nominal);
+                    if(gridDrop && !nominal)status_=L("Fixed grid interval. It will not follow tuning changes.");
                 } catch(const std::invalid_argument &error) {
                     const auto &source=*std::ranges::find(pattern.notes,from,&Note::id);
                     startEditor(target,source,endpoints,!destination,*suggestion);
@@ -1641,14 +1840,19 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         return true;
     }
     const auto *old=editor.draft?nullptr:existingEdge(*target,editor.source);
+    if(!editor.nominal)editor.nominal=std::make_shared<NominalLinkDraft>();
+    auto &nominalEdit=*editor.nominal;
     const auto ratioText=[&] {
         return editor.value.find('/')!=std::string::npos || !ratioProductSign(editor.value).empty();
     };
     const auto parseEditorInput=[&]()->std::optional<PitchLinkInterval>{
+        auto text=std::string_view(editor.value);
+        if(text.starts_with("~"))text.remove_prefix(1);
+        if(text.starts_with("≈"))return {};
         if(editor.kind!=2 || ratioText() ||
-           editor.value.find('c')!=std::string::npos || editor.value.ends_with("¢"))
-            return parseLinkInput(editor.value);
-        if(auto ratio=parseMonzoRatio(editor.value))return PitchLinkInterval{{*ratio}};
+           text.find('c')!=std::string::npos || text.ends_with("¢"))
+            return parseLinkInput(text);
+        if(auto ratio=parseMonzoRatio(text))return PitchLinkInterval{{*ratio}};
         return {};
     };
     const auto unchangedField=[&] {
@@ -1674,22 +1878,33 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     bool restore=false;
     if(old) {
         const auto row=gui.menuRow(25);
-        gui.label(row,pitchLinkLabel(old->interval,currentLabelArrows()),theme.accent);
+        gui.label(row,linkCaption(*old,*source,*target),theme.accent);
         if(canRestoreLinkedPitch(*old))
             restore=gui.button(L("Restore linked pitch"),row.takeRight(142).takeTop(22));
+    }
+    if(const auto value=nominal_ui::choiceFields(gui,nominalEdit,language_)) {
+        showInterval(editor,value->factors.empty()?1:0,*value);
+        editor.direction=editor.initialDirection;editor.error.clear();editor.chosen.reset();
     }
     const auto choices=gui.menuRow(28).shrink(0,2);
     const float labelWidth=std::max(gui.font().measure(kinds[0],theme.fontSize),gui.font().measure(kinds[1],theme.fontSize));
     const float directionWidth=std::clamp(choices.w-10.f-3.f*(std::ceil(labelWidth)+9.f),108.f,143.f);
     const int kind=gui.segmented("kind",choices.cutRight(directionWidth+10),kinds,editor.kind);
     if(kind!=editor.kind) {
-        showInterval(editor,kind,intervalFromEditor());
+        if(kind==1 && nominalEdit.enabled) {
+            const auto cents=nominalEdit.displayedCents;
+            nominal_ui::invalidateChoice(nominalEdit);
+            nominalEdit.enabled=false;
+            showInterval(editor,kind,cents?std::optional<PitchLinkInterval>({{},*cents}):std::nullopt);
+            editor.direction=editor.initialDirection;
+        } else showInterval(editor,kind,intervalFromEditor());
         if(editor.value.empty())editor.chosen.reset();
         editor.error.clear();
     }
     const int direction=gui.segmented("direction",choices.takeRight(directionWidth),directions,editor.direction);
     if(direction!=editor.direction) {
         editor.direction=direction;
+        nominal_ui::invalidateChoice(nominalEdit);
         editor.chosen.reset();
         editor.error.clear();
     }
@@ -1698,6 +1913,11 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         L("No exact conversion. Enter a new interval or switch back."):
         editor.kind==2?"-1, 1, 0":editor.kind==1?"100c":"5/4";
     if(gui.textField("interval",intervalField,editor.value,hint)){
+        nominal_ui::invalidateChoice(nominalEdit);
+        if(editor.value.starts_with("~")) {
+            nominalEdit.enabled=true;
+            editor.value.erase(0,1);
+        }
         editor.original.reset();
         editor.error.clear();
         editor.chosen.reset();
@@ -1708,12 +1928,23 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     }
     const auto destinationIndex=editor.draft?std::optional<std::size_t>{}:indexOf(target);
     const auto sourceIndex=*indexOf(source);
-    const bool usingPaths=offerPaths && !editor.bypass;
+    const bool showMapping=nominalEdit.enabled || (!document_.intervalMappings.empty() && editor.kind!=1 && !editor.bypass);
+    const bool wasNominal=nominalEdit.enabled;
+    if(showMapping)nominal_ui::modeFields(gui,nominalEdit,language_);
+    if(wasNominal!=nominalEdit.enabled){editor.chosen.reset();editor.error.clear();}
+    const bool usingPaths=offerPaths && !editor.bypass && (!nominalEdit.choosing || nominalEdit.confirmed);
     bool pathConflict=false,invalidGoal=false,staleChoice=false;
     // An unavailable representation keeps its source for switching back,
     // but the empty field cannot preview or apply that hidden interval.
-    const auto input=editor.value.empty()?std::nullopt:intervalFromEditor();
-    if(input)targetHz=pitchLinkedFrequency(sourceHz,*input);
+    auto input=editor.value.empty()?std::nullopt:intervalFromEditor();
+    if(input && nominalEdit.enabled)input->cents+=nominalEdit.correction;
+    const auto resolved=nominal_ui::preview(gui,document_,pattern,*source,*target,
+        mappingMarker(source->start.value()),mappingMarker(target->start.value()),nominalEdit,input,editor.bypass,language_,
+        [&](const Marker *mark)->std::shared_ptr<const NominalCandidates> {
+            return markerCandidates(mark)?nominalGridCache_->candidates:nullptr;
+        });
+    const auto &actual=resolved.actual;
+    if(actual)targetHz=pitchLinkedFrequency(sourceHz,*actual);
     if(editor.kind==2 && !editor.value.empty()){
         monzoPreview(gui,gui.menuRow(20),input?exactRatio(*input):std::nullopt,L("Enter integer exponents, e.g. -1, 1, 0."));
     } else if(input && !ratioProductSign(editor.value).empty()) {
@@ -1733,9 +1964,9 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         }
         return analyzeLink(pattern,sourceIndex,destinationIndex,value,marked,manualGoal(),rollPitchSnapMarkerAt(snapMarkers,target->start.value()),refresh);
     };
-    if(usingPaths && input) {
+    if(usingPaths && actual) {
         auto &state=linkAnalysis_;
-        const auto &offers=alternativesFor(*input);
+        const auto &offers=alternativesFor(*actual);
         const auto &current=state.current;
         if(state.knownTarget && current.paths) {
             const auto &paths=*current.paths;
@@ -1775,7 +2006,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 if(gui.textField("expected-ratio",goalRow.cutLeft(116),editor.expected,L("Optional, e.g. 81/64 or -6, 4, 0"))) {
                     editor.chosen.reset();
                     editor.error.clear();
-                    alternativesFor(*input);
+                    alternativesFor(*actual);
                 }
                 invalidGoal=!editor.expected.empty() && !manualGoal();
                 if(invalidGoal)gui.label(gui.menuRow(22),L("Enter a positive ratio or Monzo, or leave blank."),theme.red,theme.smallFont);
@@ -1799,7 +2030,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             gui.panel(box,selected?theme.selection:theme.panelInset,selected?theme.accent:theme.border);
             const auto inner=box.shrink(9,5);
             const auto first=inner.takeTop(24);
-            const auto formula=commaEquation(*input,item);
+            const auto formula=commaEquation(*actual,item);
             gui.label(first.cutRight(138),formula,theme.textBright);
             if(gui.hoverable(first.cutRight(138)))gui.tooltip(formula);
             if(gui.checkbox(L("Use this path"),first.takeRight(132),selected)) {
@@ -1824,7 +2055,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     appearanceColorField(gui,colorRow.cutLeft(115),"link-color",editor.arrowColor,language_);
     const auto rgb=appearanceColor(editor.arrowColor);
     const bool validColor=editor.arrowColor.empty() || rgb.has_value();
-    const bool styleOnly=old && !editor.chosen && input==old->interval && editor.endpoints==old->endpoints;
+    const bool styleOnly=old && !editor.chosen && input==old->interval && resolved.rule==old->nominal && editor.endpoints==old->endpoints;
     if(!validColor)gui.label(gui.menuRow(22),L("Enter a color as #RRGGBB."),theme.red);
     const bool outside=!styleOnly && !range.contains(targetHz);
     if(editor.draft) {
@@ -1842,13 +2073,14 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     char pair[96];
     std::snprintf(pair,sizeof pair,"%.5g Hz   →   %.5g Hz",sourceHz,targetHz);
     gui.label(frequencyRow,pair,theme.textDim);
-    const std::string_view message=outside?L("Pitch outside the piano roll. Choose a smaller interval."):std::string_view(editor.error);
+    const std::string_view message=!resolved.error.empty()?std::string_view(resolved.error):
+        outside?L("Pitch outside the piano roll. Choose a smaller interval."):std::string_view(editor.error);
     if(!message.empty()) {
         const auto width=gui.popupContent().w;
         gui.textWrapped(gui.menuRow(gui.wrappedHeight(width,message,theme.smallFont)+6),
                         message,theme.red,theme.smallFont);
     }
-    const bool canApply=validColor && !outside && !invalidGoal && !staleChoice && !pathConflict &&
+    const bool canApply=resolved.error.empty() && validColor && !outside && !invalidGoal && !staleChoice && !pathConflict &&
                         (!editor.chosen || usingPaths) && (styleOnly || (editor.kind==2?input.has_value():!editor.value.empty()));
     const auto controls=gui.menuRow(29).shrink(0,2);
     const auto cancelButton=old?controls.cutLeft(114).takeLeft(100):controls.takeLeft(100);
@@ -1869,13 +2101,15 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             if(!input)throw std::invalid_argument(L("Enter cents, a positive ratio or a Monzo."));
             auto interval=*input;
             if(editor.chosen) {
-                const auto &live=alternativesFor(interval,true);
+                if(!actual)throw std::invalid_argument("Path changed. Review again.");
+                const auto &live=alternativesFor(*actual,true);
                 const auto match=std::ranges::find(live.choices,*editor.chosen);
                 if(match==live.choices.end())throw std::invalid_argument("Path changed. Review again.");
-                interval=match->product;
+                if(resolved.rule)interval.cents=pitchLinkCents(match->product)-resolved.rule->mappedCents;
+                else interval=match->product;
             }
             commitLink(editor.source,editor.target,editor.draft?&*editor.draft:nullptr,
-                       editor.endpoints,styleOnly?nullptr:&interval,rgb,editor.chosen.has_value());
+                       editor.endpoints,styleOnly?nullptr:&interval,rgb,editor.chosen.has_value(),resolved.rule,&nominalEdit);
             editor.draft.reset();
             gui.closePopup();
         } catch(const std::exception &error) {

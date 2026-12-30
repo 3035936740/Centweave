@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/MidiTuning.h"
 #include "ui/ScorePreview.h"
+#include "ui/ScorePiano.h"
 #include "ui/TonnetzMapping.h"
 #include <map>
 #include "ui/TonnetzInspect.h"
@@ -653,7 +654,7 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
         if (part.arrangementOnly || excluded.contains(part.id) || placedPatterns.contains(part.id) || !patternHasEvents(part))
             continue;
         const double length = patternPlaybackLength(score, part);
-        if (endBeat + length > 1000000.) throw std::runtime_error("Score preview exceeds the project timeline.");
+        if (endBeat + length > 1000000.) throw std::runtime_error("Music visualization exceeds the project timeline.");
         score.clips.push_back(Clip{.id = newId(), .patternId = part.id, .start = Beat::fromDouble(endBeat),
             .length = Beat::fromDouble(length), .row = score.arrangementSoloRows.empty()?0:*score.arrangementSoloRows.begin()});
         endBeat += length;
@@ -689,7 +690,7 @@ std::shared_ptr<const ScorePreviewScene> makeScorePreview(Document score,
             const auto &note = *instance.note;
             const auto receiver = clip.channelId.empty() ? std::string_view(note.channelId) : std::string_view(clip.channelId);
             if (note.muted || note.velocity <= 0 || !clip.includesChannel(note.channelId)) continue;
-            if (scene->notes.size() >= 1000000) throw std::runtime_error("Score preview exceeds one million note instances.");
+            if (scene->notes.size() >= 1000000) throw std::runtime_error("Music visualization exceeds one million note instances.");
             const auto channelBends = bends[index]->find(note.channelId);
             const auto bendLane = channelBends == bends[index]->end() ? 0 : channelBends->second[note.midiChannel];
             const double cents = soundingPitchOffset(note,instance.elapsed,scene->bendLanes[bendLane]);
@@ -1002,6 +1003,7 @@ struct TonnetzLight {
     gui::Rgba color=0;
     int count=0;
     double error=0,attack=0;
+    bool candidate=false,unison=false;
 };
 // The three line families are independent of tuning. Draw entire strokes,
 // then only visit visible vertices. No point or edge cache grows with time.
@@ -1075,13 +1077,20 @@ void drawPeriodicTonnetz(gui::DrawList &dl,gui::Font &font,const TonnetzGrid &me
             dl.stroke(area,withAlpha(ink,.42f*opacity));
             // Keep the layer index clear of the common pitch-axis legend.
             const auto label=area.shrink(6,0).cutTop(layout.band+3).takeTop(layout.size*1.45f).takeLeft(3.f*layout.size);
-            dl.roundFill(label,layout.size*.28f,withAlpha(ink,.12f*opacity));
+            dl.fill(label,withAlpha(ink,.12f*opacity));
             dl.textIn(font,label,"L"+std::to_string(layer),withAlpha(ink,opacity),layout.size,Align::Center);
         }
         dl.popClip();
     }
 }
 
+}
+static std::string spelledInterval(const PrimeMonzo &monzo) {
+    if(auto r=monzoRatio(monzo))
+        return std::to_string(r->numerator)+"/"+std::to_string(r->denominator);
+    std::string label;
+    for(const auto &[p,e]:monzo)label+=(label.empty()?"":" * ")+std::to_string(p)+"^"+std::to_string(e);
+    return label;
 }
 std::optional<TonnetzHit> inspectTonnetz(const ScorePreviewScene &scene,const ScorePreviewLayers &layers,
                                          const ScorePreviewSettings &look,double seconds,gui::Rect box,gui::Vec2 mouse) {
@@ -1099,7 +1108,10 @@ std::optional<TonnetzHit> inspectTonnetz(const ScorePreviewScene &scene,const Sc
         const auto &v=voices[i];
         const double pitch=v.cents-v.globalCents;
         const auto match=tonnetzPosition(mesh,layers.tonnetzSources.get(),v,*bars[i]->source,*origin,look.tonnetz.tolerance);
-        if(!match.matched() || (mesh.edo?match.degree!=index:match.cell!=cell))continue;
+        const auto *spelled=layers.tonnetzSources?layers.tonnetzSources->spelling(v):nullptr;
+        const bool candidate=look.tonnetz.spelling && spelled && spelled->state==SpelledPitch::Ambiguous &&
+            (spellingCell(spelled->relative)==cell || spellingCell(spelled->alternative)==cell);
+        if(!candidate && (!match.matched() || (mesh.edo?match.degree!=index:match.cell!=cell)))continue;
         const auto [pattern,channel]=scene.groupSources[bars[i]->group];
         if(!hit){
             auto label=mesh.edo?mesh.nodes[index].label:TonnetzGrid::ratioLabel(cell);
@@ -1109,12 +1121,27 @@ std::optional<TonnetzHit> inspectTonnetz(const ScorePreviewScene &scene,const Sc
         }
         // Count octaves relative to the displayed class, not its screen copy.
         const double folded=mesh.edo?mesh.nodes[index].cents:TonnetzGrid::classCents(cell);
-        const auto cycle=std::llround((pitch-*origin-match.error-folded)/1200.);
+        const auto position=match.kind==TonnetzPosition::Spelling?v.baseCents:pitch;
+        const auto cycle=std::llround((position-*origin-match.error-folded)/1200.);
         char values[192];
+        const auto milli=[](double x){return std::abs(x)<.0005?0.:x;};
         std::snprintf(values,sizeof(values),"   %.3f s   %.6f Hz   %+.4fc   Δ %+.3fc   %s   %+.0f × 8ve",seconds,
-                      scene.score->referenceHz*std::exp2(v.cents/1200.),pitch-*origin,match.error,
-                      mesh.edo?"EDO":match.kind==TonnetzPosition::Exact?"JI":"By pitch",double(cycle));
-        hit->detail+="\n"+scene.score->patterns[pattern].name+" / "+scene.score->channels[channel].name+values;
+                      scene.score->referenceHz*std::exp2(v.cents/1200.),pitch-*origin,milli(match.error),
+                      mesh.edo?"EDO":match.kind==TonnetzPosition::Exact?"JI":
+                      match.kind==TonnetzPosition::Spelling?"Spelling":"By pitch",double(cycle));
+        hit->detail+="\n"+scene.score->patterns[pattern].name+" / "+scene.score->channels[channel].name;
+        if(!candidate)hit->detail+=values;
+        if(!spelled)continue;
+        if(spelled->state==SpelledPitch::Ambiguous) {
+            hit->detail+="   ?  "+spelledInterval(spelled->relative)+"  /  "+spelledInterval(spelled->alternative);
+        } else if(spelled->state==SpelledPitch::Known) {
+            std::snprintf(values,sizeof(values),"    %+.3fc    Δ JI %+.3fc    Δ play %+.3fc",
+                          milli(v.baseCents-*origin),milli(spelled->deviation),milli(pitch-v.baseCents));
+            const bool tempered=spelled->nominal && std::abs(spelled->deviation)>ratioEqualityCents;
+            hit->detail+="\n    "+std::string(tempered?"~":"")+spelledInterval(spelled->relative);
+            if(!spelled->scheme.empty())hit->detail+="   "+std::string(spelled->scheme);
+            hit->detail+=values;
+        }
     }
     return hit;
 }
@@ -1130,34 +1157,56 @@ static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const Sc
     if(!origin || !scene.score)return;
     std::vector<const ScorePreviewScene::NoteBar *> bars;
     const auto voices=soundingChordVoices(scene,layers,look,seconds,&bars);
-    const int edo=followTonnetz(scene,layers,look,seconds,voices);
+    const int edo=view.spelling?0:followTonnetz(scene,layers,look,seconds,voices);
     auto contrast=[](Rgba c)->Rgba{return 3*red(c)+6*green(c)+blue(c)>1420?0xff121c29u:0xffedf4ffu;};
     const auto ink=contrast(background);
     auto tint=[opacity](Rgba c,float a=1.f){return withAlpha(c,a*opacity);};
-    if(view.edo<0 && !edo){
+    auto &sources=layers.tonnetzSources;
+    if(!edo || !scene.score->intervalMappings.empty()){
+        if(!sources || sources->score!=scene.score.get() || sources->view!=view) {
+            std::vector<SpellingOccurrence> requests;
+            if(view.spelling || !scene.score->intervalMappings.empty()) {
+                requests.reserve(scene.notes.size());
+                for(const auto &bar:scene.notes)
+                    requests.push_back({scene.groupSources[bar.group].pattern,bar.source,bar.originBeat,bar.occurrence});
+            }
+            sources=std::make_shared<TonnetzSources>(*scene.score,view,requests);
+        }
+    }else sources.reset();
+    if(!view.spelling && view.edo<0 && !edo){
         layers.tonnetzGrid.reset();
         dl.textIn(font,box,"Select EDO or 5-limit JI",tint(ink),std::max(10,int(box.h*.03f)),Align::Center);
         return;
     }
-    if(!layers.tonnetzGrid || layers.tonnetzGrid->edo!=edo)
-        layers.tonnetzGrid=std::make_shared<TonnetzGrid>(edo);
+    const auto axes=sources?sources->axes(edo,voices):std::optional{TonnetzGrid::patent(edo)};
+    if(!axes) {
+        layers.tonnetzGrid.reset();
+        dl.textIn(font,box,"No common Val axes   ·   Select EDO or spelling",tint(ink),std::max(10,int(box.h*.03f)),Align::Center);
+        return;
+    }
+    if(!layers.tonnetzGrid || layers.tonnetzGrid->edo!=edo ||
+       layers.tonnetzGrid->a!=axes->i || layers.tonnetzGrid->b!=axes->j)
+        layers.tonnetzGrid=std::make_shared<TonnetzGrid>(edo,*axes);
     const auto &mesh=*layers.tonnetzGrid;
     const TonnetzLayout layout(box,mesh,look.pitchZoom);
     std::vector<TonnetzLight> active(edo);
     using Cell=TonnetzGrid::Point;
     std::map<Cell,TonnetzLight> pure;
-    if(!edo){
-        auto &sources=layers.tonnetzSources;
-        if(!sources || sources->score!=scene.score.get() || sources->view!=view)
-            sources=std::make_shared<TonnetzSources>(*scene.score,view);
-        for(const auto &v:mesh.nodes)if(layout.visible(v.p))pure.emplace(v.p,TonnetzLight{});
-    }
-    int outside=0,ambiguous=0,higher=0,offscreen=0,byPitch=0;
+    if(!edo)for(const auto &v:mesh.nodes)if(layout.visible(v.p))pure.emplace(v.p,TonnetzLight{});
+    int outside=0,ambiguous=0,higher=0,offscreen=0,byPitch=0,unaligned=0;
+    std::map<double,Cell> sounding;
     for(std::size_t i=0;i<voices.size();++i){
         const auto &v=voices[i];
         const auto match=tonnetzPosition(mesh,layers.tonnetzSources.get(),v,*bars[i]->source,*origin,view.tolerance);
         if(!match.matched()){
-            if(match.kind==TonnetzPosition::Ambiguous)++ambiguous;
+            if(match.kind==TonnetzPosition::Ambiguous) {
+                ++ambiguous;
+                if(view.spelling)if(auto p=sources->spelling(v)) {
+                    for(const auto *identity:{&p->relative,&p->alternative})
+                        if(auto cell=spellingCell(*identity);cell && layout.visible(*cell))pure[*cell].candidate=true;
+                }
+            }
+            else if(match.kind==TonnetzPosition::Unaligned)++unaligned;
             else if(match.kind==TonnetzPosition::HigherPrime)++higher;
             else ++outside;
             continue;
@@ -1165,6 +1214,13 @@ static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const Sc
         if(!edo){
             if(match.kind==TonnetzPosition::Pitch)++byPitch;
             if(!layout.visible(match.cell)){++offscreen;continue;}
+            if(view.spelling) {
+                const double pitch=v.cents-v.globalCents;
+                const auto it=sounding.lower_bound(pitch-mappingPrecision);
+                if(it!=sounding.end() && it->first<=pitch+mappingPrecision) {
+                    if(it->second!=match.cell)pure[it->second].unison=pure[match.cell].unison=true;
+                }else sounding.emplace_hint(it,pitch,match.cell);
+            }
         }
         auto &light=edo?active[match.degree]:pure[match.cell];
         if(!light.count++)light.color=notePaint(*bars[i],layers.groups[bars[i]->group],look);
@@ -1210,6 +1266,12 @@ static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const Sc
             dl.circle(p,r,tint(color));
             if(root || !light.count)dl.ring(p,r,tint(root?accent:ink,root?1.f:.32f),stroke);
             if(root)dl.ring(p,r+stroke*2.6f,tint(accent),stroke*1.3f);
+            if(light.candidate || light.unison) {
+                const auto badge=Rect{p.x+r*.48f,p.y-r*1.42f,r,r};
+                dl.circle({badge.cx(),badge.cy()},r*.48f,tint(light.unison?accent:ink,.92f));
+                dl.textIn(font,badge,light.unison?"=":"?",tint(contrast(light.unison?accent:ink)),
+                          std::max(8,int(r*.86f)),Align::Center);
+            }
             const int px=std::min(size,int(r*2.8f/std::max(3,int(ratio.size()))));
             const auto text=tint(contrast(color),light.count?1.f:.83f);
             const auto slash=ratio.find('/');
@@ -1233,22 +1295,30 @@ static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const Sc
             }
         }
     }
-    const auto axes=edo?std::to_string(edo)+" EDO     → +"+std::to_string(mesh.a)+"     ↗ +"+std::to_string(mesh.b):
-                        "5-limit JI     → 3/2     ↗ 5/4";
+    auto signedAxis=[](int k){return (k>=0?"+":"")+std::to_string(k);};
+    const auto heading=edo?std::to_string(edo)+" EDO"+
+                              (*axes!=TonnetzGrid::patent(edo)?" · Val":view.edo>0 && sources?" · Patent":"")+
+                              "     → "+signedAxis(mesh.a)+"     ↗ "+signedAxis(mesh.b):
+                        view.spelling?"Spelling     → 3/2     ↗ 5/4     = Unison":"5-limit JI     → 3/2     ↗ 5/4";
     auto legend=[&](Rect line,const std::string &text){
         if(edo){
             const float width=std::min(line.w,font.measure(text,size)+size*2);
-            dl.roundFill(line.centered(width,1.55f*size),size*.38f,tint(background,.91f));
+            dl.fill(line.centered(width,1.55f*size),tint(background,.91f));
         }
         dl.textIn(font,line,text,tint(ink,.88f),size,Align::Center);
     };
-    legend(box.takeTop(band),axes);
+    if(view.showAxes)legend(box.takeTop(band),heading);
     double reference=scene.score->referenceHz;
     if(auto lane=referenceAutomation(*scene.score))
         reference=automationValueAtBeat(*lane,scene.tempo.beatAt(std::max(0.,seconds)),reference);
     char status[150];
+    if(!view.showStats) {
+        std::snprintf(status,sizeof(status),"1/1   %.3f Hz",reference*std::exp2(*origin/1200.));
+        legend(box.takeBottom(band),status);
+        return;
+    }
     std::snprintf(status,sizeof(status),"1/1   %.3f Hz     •     %d / %d",reference*std::exp2(*origin/1200.),
-                  int(voices.size())-outside-ambiguous-higher,int(voices.size()));
+                  int(voices.size())-outside-ambiguous-higher-unaligned,int(voices.size()));
     std::string caption=status;
     if(edo)for(int k=0,shown=0;k<edo && shown<3;++k){
         const auto &lit=active[k];
@@ -1264,7 +1334,8 @@ static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const Sc
     }
     if(byPitch)caption+="     By pitch  "+std::to_string(byPitch);
     if(higher)caption+="     Beyond 5-limit  "+std::to_string(higher);
-    if(outside)caption+="     Out of grid  "+std::to_string(outside);
+    if(unaligned)caption+="     Unaligned  "+std::to_string(unaligned);
+    if(outside)caption+=(view.spelling?"     Unspelled  ":"     Out of grid  ")+std::to_string(outside);
     if(offscreen)caption+="     Off screen  "+std::to_string(offscreen);
     if(ambiguous)caption+="     Ambiguous  "+std::to_string(ambiguous);
     legend(box.takeBottom(band),caption);
@@ -1310,7 +1381,10 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
         keys > 0 ? (rising ? 0.f : 1.f) : float(look.verticalStrike / 100.);
     const float spanPixels = track ? plot.w : plot.h;
     const float pixelsPerSecond = spanPixels / float(look.spanSeconds);
-    const float timePan = track ? viewPan.x : viewPan.y;
+    // With an upper or lower keyboard, "now" is fixed at the key edge.
+    // An old scroll offset (including one from the track layout) cannot
+    // move either the notes or the light strip away from that edge.
+    const float timePan = track ? viewPan.x : keys > 0 ? 0.f : viewPan.y;
     const float strike = (track ? plot.x : plot.y) + spanPixels * (strikeFraction + timePan);
     const float direction = track || rising ? 1.f : -1.f;
     const double before = look.spanSeconds * (direction > 0 ? strikeFraction : 1 - strikeFraction);
@@ -1331,11 +1405,29 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     const double step=12./grid.edo;
     const auto midiFor=[&](double key){return root+key*step;};
     const auto keyFor=[&](double midi){return int(std::floor((midi-root)/step+.5));};
-    const int firstKey=keyFor(low-.5),lastKey=keyFor(high+.5);
-    const float thickness = std::max(.8f, cell * float(std::min(1.,step)) * float(look.noteWidth / 100.) * .46f);
+    auto &rows=layers.keyboardRows;
+    if(!keyboard.empty()) {
+        const ScaleAppearance appearance;
+        const auto notation=look.keyboardLayout.pattern==KeyPattern::WhiteDegrees?PitchNotation::Degree:look.keyboardNotation;
+        if(!rows || !rows->matches(grid,appearance,look.keyboardLayout,scene.score->referenceHz,notation,look.flatPitchNames,tonic))
+            rows=std::make_shared<KeyboardRows>(*scene.score,grid,appearance,look.keyboardLayout,notation,look.flatPitchNames,tonic);
+    }
+    const bool pianoView=!keyboard.empty();
+    const bool pianoFx=pianoView && look.piano.enabled;
+    const float pitchSpan=(track?plot.h:plot.w)*float(look.pitchZoom);
+    piano::Keyboard lights(dl,look.piano,keyboard,track,rising,strike,unit,midiOpacity);
+    piano::KeySpacing pianoSpacing;
+    if(pianoView && grid.edo==12 && look.keyboardLayout.pattern==KeyPattern::Natural)
+        pianoSpacing.prepare(*rows,keyFor(low),keyFor(high));
+    const int firstKey=keyFor(pianoSpacing.physical()?low:low-.5),lastKey=keyFor(pianoSpacing.physical()?high:high+.5);
+    // C and C# are half a white key apart. Keep a visible gap between
+    // adjacent default-width bars after projecting to a physical keyboard.
+    const float pitchWidth=pianoSpacing.physical()?pianoSpacing.whiteWidth(pitchSpan)*.5f:
+                           cell*float(std::min(1.,step));
+    const float thickness = std::max(.8f, pitchWidth * float(look.noteWidth / 100.) * .46f);
     const float shake = look.shake ? 2.5f * unit * std::sin(float(seconds * 13)) : 0.f;
     const auto pitch = [&](double midi) {
-        float f = float((midi - low + .5) / pitches);
+        float f = pianoSpacing.physical()?pianoSpacing.fraction((midi-root)/step):float((midi - low + .5) / pitches);
         f = .5f + (f - .5f) * float(look.pitchZoom);
         return (track ? plot.bottom() - f * plot.h : plot.x + f * plot.w) + shake + (track ? viewPan.y * plot.h : viewPan.x * plot.w);
     };
@@ -1371,7 +1463,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
                         look.spanSeconds <= 48 ? 1. : look.spanSeconds <= 96 ? 2. : 4.;
     for (double at = std::max(0., std::ceil(firstTime / tick) * tick); at < lastTime; at += tick)
         timeLine(time(at), withAlpha(ink, .055f), 1);
-    if (look.playhead) timeLine(strike, withAlpha(accent, keys > 0 && !track ? .85f : .40f), std::max(1.f, unit));
+    if (look.playhead && !(pianoFx && look.piano.rail)) timeLine(strike, withAlpha(accent, keys > 0 && !track ? .85f : .40f), std::max(1.f, unit));
 
     constexpr double hitSeconds = .42;
     constexpr double markerAttack = .18, markerRelease = .22;
@@ -1384,7 +1476,8 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     const float depth = layers.frontToBack.size() > 1 ? float(look.depth / 100.) : 0.f;
     const double reach = 1. / (1. - .9 * depth);
     const double firstNoteTime = std::min(firstTime, seconds + (firstTime - seconds) * reach);
-    const double firstHitTime = hasMarker ? std::min(firstNoteTime, seconds - markerRelease) : firstNoteTime;
+    const double hitTail = std::max(hasMarker?markerRelease:0.,pianoFx?lights.tail():0.);
+    const double firstHitTime = std::min(firstNoteTime, seconds - hitTail);
     const double lastNoteTime = std::max(lastTime, seconds + (lastTime - seconds) * reach);
     const float pitchCenter = track ? plot.cy() + viewPan.y * plot.h : plot.cx() + viewPan.x * plot.w;
     const auto drawNote = [&](std::size_t i, const ScorePreviewLayers::Style &style, float timeScale, float pitchScale) {
@@ -1401,6 +1494,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
             drop = float(press * (1. - release) * (1. - release)) * 9.f * unit * pitchScale;
         }
         float center = keyboard.empty() ? std::lerp(pitchCenter, pitch(note.midi), pitchScale) : pitch(note.midi);
+        if(rising)drop=-drop;
         if (track) {
             // Keep the press animation inside a narrow EDO key.
             if(!keyboard.empty()){
@@ -1409,14 +1503,16 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
             }
             center+=drop;
         }
+        if(pianoFx && age>=0)
+            lights.strike(keyFor(note.midi),center,color,note.source?note.source->velocity:.75,age,duration,std::uint32_t(i));
         if (active || (age >= 0 && ((triggerEnabled && age < hitSeconds) ||
                                    (hasMarker && age < duration + markerRelease))))
             hits.push_back({center, color, i, age, duration, drop, pitchScale, active});
         if (note.end <= firstNoteTime) return;
-        const float a = time(std::max(firstNoteTime, note.start), timeScale);
-        const float b = time(std::min(lastNoteTime, note.end), timeScale);
-        const float start = std::min(a, b) + (track ? 0.f : drop);
-        const float length = std::max(1.f, std::abs(b - a));
+        const float onset = time(std::max(firstNoteTime, note.start), timeScale);
+        const float release = time(std::min(lastNoteTime, note.end), timeScale);
+        const float start = std::min(onset, release) + (track ? 0.f : drop);
+        const float length = std::max(1.f, std::abs(release - onset));
         const float grow = look.animation == 1 && !past ?
             1.f + .37f * float(std::exp(-5. * std::abs(seconds - note.start))) : 1.f;
         const float width = std::max(.65f, thickness * grow * pitchScale);
@@ -1426,10 +1522,13 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
         const bool dim = past && look.dimPlayedNotes;
         const auto faceColor = active && look.highlightPlayingNotes ? lighten(color, .47f) : color;
         const auto barColor = noteAlpha(faceColor, dim ? .45f : .90f);
-        if (look.bloom && !dim) {
+        if(pianoFx && !dim && (look.piano.highlights || look.bloom)) {
+            const auto tint=look.bloom && look.bloomColor ? scorePreviewBloomColors[look.bloomColor].second : color;
+            lights.noteGlow(bar,radius,tint,active,look.bloom);
+        } else if (look.bloom && !dim) {
             const auto glow = look.bloomColor ? scorePreviewBloomColors[look.bloomColor].second : color;
-            dl.roundFill(bar.grow(std::max(1.f, 4 * unit)), radius + 2 * unit, noteAlpha(glow, .12f));
-            dl.roundFill(bar.grow(std::max(.5f, 2 * unit)), radius + unit, noteAlpha(glow, .17f));
+            dl.roundFill(bar.grow(std::max(1.f, 4 * unit)), look.rounded ? radius + 2 * unit : 0.f, noteAlpha(glow, .12f));
+            dl.roundFill(bar.grow(std::max(.5f, 2 * unit)), look.rounded ? radius + unit : 0.f, noteAlpha(glow, .17f));
         }
         const auto at = [&](float x, float y) { return point(start + x, center + y * width); };
         const auto band = [&](float x, float y, float w, float h) {
@@ -1437,6 +1536,21 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
                            Rect{center + y * width, start + x, h * width, w};
         };
         const float lineWeight = std::max(.7f, width * .22f);
+        const float amount = float(look.noteRelief * .01);
+        const piano::NoteRelief relief(dl,barColor,amount,unit,track);
+        const bool showStart = note.start >= firstNoteTime;
+        const bool showEnd = note.end <= lastNoteTime;
+        const auto finishBody = [&](Rect area,float r) {
+            relief.face(area,r,0,direction>0?showStart:showEnd,direction>0?showEnd:showStart);
+        };
+        const auto block = [&](Rect area,float r=0.f) {
+            dl.roundFill(area,r,barColor);
+            relief.face(area,r);
+        };
+        const auto line = [&](Vec2 a,Vec2 b,float weight) {
+            dl.line(a,b,barColor,weight);
+            relief.line(a,b,weight);
+        };
         const auto drawRepeated = [&](float spacing, auto draw) {
             const int count = std::clamp(int(std::ceil(length / spacing)), 1, 36);
             const float stride = length / float(count);
@@ -1448,25 +1562,32 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
             const auto tail = noteAlpha(darken(faceColor, .24f), dim ? .45f : .90f);
             if (!track) {
                 dl.roundGradient(bar, radius, rising ? head : tail, rising ? tail : head);
+                finishBody(bar,radius);
                 break;
             }
             const int segments = std::clamp(int(std::ceil(length / std::max(2.f, 6.f * unit))), 1, 28);
-            for (int i = 0; i < segments; ++i) {
-                const float from = start + length * float(i) / float(segments);
-                const float to = start + length * float(i + 1) / float(segments);
-                const auto tint = mix(head, tail, (float(i) + .5f) / float(segments));
-                const Rect slice{from, bar.y, to - from, bar.h};
-                if (radius > 0) {
-                    dl.pushClip(slice);
-                    dl.roundFill(bar, radius, tint);
-                    dl.popClip();
-                } else dl.fill(slice, tint);
+            // Use a shared pixel boundary for adjoining slices. Drawing
+            // fractional rectangles separately double-blends their edges
+            // with the background, making a comb of travelling dark lines.
+            float from = bar.x - 1.f;
+            for (int part = 0; part < segments; ++part) {
+                const float to = part + 1 == segments ? bar.right() + 1.f :
+                    start + length * float(part + 1) / float(segments);
+                const auto tint = mix(head, tail, (float(part) + .5f) / float(segments));
+                dl.pushClip({from, bar.y - 1.f, to - from, bar.h + 2.f});
+                dl.roundFill(bar, radius, tint);
+                dl.popClip();
+                from = to;
             }
+            finishBody(bar,radius);
             break;
         }
-        case 2:
-            dl.roundStroke(bar, radius, barColor, std::min(width, std::max(.8f, 1.4f * unit)));
+        case 2: {
+            const float weight=std::min(width,std::max(.8f,1.4f*unit));
+            dl.roundStroke(bar,radius,barColor,weight);
+            relief.face(bar,radius,weight);
             break;
+        }
         case 3: {
             const float stride = std::max({2.f, 3.4f * unit, length / 72.f});
             const float anchor = std::min(time(note.start, timeScale), time(note.end, timeScale)) + (track ? 0.f : drop);
@@ -1484,49 +1605,57 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
                 const auto d = point(from, center + width * edgeNoise(segment, 71));
                 dl.triangle(a, b, c, barColor);
                 dl.triangle(a, c, d, barColor);
+                relief.ribbon(a,b,c,d);
                 from = to;
             }
             break;
         }
         case 4: // Dashed line
             drawRepeated(std::max(9 * unit, 3 * width), [&](float x, float stride) {
-                dl.roundFill(band(x, -.35f, stride * .68f, .7f), radius * .6f, barColor);
+                block(band(x, -.35f, stride * .68f, .7f),radius * .6f);
             });
             break;
         case 5: // Dotted line
             drawRepeated(std::max(5 * unit, 1.65f * width), [&](float x, float stride) {
-                dl.circle(at(x + stride * .5f, 0), std::min(stride * .4f, width * .36f), barColor);
+                const auto p=at(x+stride*.5f,0);
+                const float r=std::min(stride*.4f,width*.36f);
+                dl.circle(p,r,barColor);
+                relief.dot(p,r);
             });
             break;
         case 6: // Double rail
-            dl.fill(band(0, -.5f, length, .23f), barColor);
-            dl.fill(band(0, .27f, length, .23f), barColor);
+            for(float y:{-.5f,.27f}) {
+                const auto rail=band(0,y,length,.23f);
+                dl.fill(rail,barColor);
+                finishBody(rail,0.f);
+            }
             break;
         case 7: // Capsule
-            dl.roundFill(bar, std::min(width, length) * .5f, barColor);
+            block(bar,std::min(width,length)*.5f);
             break;
         case 8: { // Tapered line, growing toward the note end
             const float front = track || rising ? 0.f : length;
             const float back = length - front;
             const auto a = at(front, 0), b = at(back, -.5f), c = at(back, .5f);
             dl.triangle(a, b, c, barColor);
+            relief.ribbon(a,b,c,a);
             break;
         }
         case 9: // Chevrons
             drawRepeated(std::max(7 * unit, 2.2f * width), [&](float x, float stride) {
                 const float a = x + stride * (track || rising ? .16f : .84f);
                 const float b = x + stride * (track || rising ? .84f : .16f);
-                dl.line(at(a, -.42f), at(b, 0), barColor, lineWeight);
-                dl.line(at(b, 0), at(a, .42f), barColor, lineWeight);
+                line(at(a, -.42f), at(b, 0), lineWeight);
+                line(at(b, 0), at(a, .42f), lineWeight);
             });
             break;
         case 10: { // Stair step
             const float step = length / 3;
-            dl.line(at(0, .35f), at(step, .35f), barColor, lineWeight);
-            dl.line(at(step, .35f), at(step, 0), barColor, lineWeight);
-            dl.line(at(step, 0), at(2 * step, 0), barColor, lineWeight);
-            dl.line(at(2 * step, 0), at(2 * step, -.35f), barColor, lineWeight);
-            dl.line(at(2 * step, -.35f), at(length, -.35f), barColor, lineWeight);
+            line(at(0, .35f), at(step, .35f), lineWeight);
+            line(at(step, .35f), at(step, 0), lineWeight);
+            line(at(step, 0), at(2 * step, 0), lineWeight);
+            line(at(2 * step, 0), at(2 * step, -.35f), lineWeight);
+            line(at(2 * step, -.35f), at(length, -.35f), lineWeight);
             break;
         }
         case 11: // Wave ribbon
@@ -1535,7 +1664,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
                 for (int i = 1; i <= 8; ++i) {
                     const float t = float(i) / 8;
                     const auto next = at(x + stride * t, .35f * std::sin(6.2831853f * t));
-                    dl.line(previous, next, barColor, std::max(.85f, width * .44f));
+                    line(previous, next, std::max(.85f, width * .44f));
                     previous = next;
                 }
             });
@@ -1543,27 +1672,42 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
         case 12: // Center stripe
             dl.roundFill(bar, radius, noteAlpha(darken(faceColor, .32f), dim ? .45f : .90f));
             dl.fill(band(0, -.15f, length, .30f), noteAlpha(lighten(faceColor, .3f), dim ? .45f : .90f));
+            finishBody(bar,radius);
             break;
         case 13: { // End caps
             const float cap = std::min(length * .35f, std::max(1.f, width * .28f));
-            dl.fill(band(0, -.10f, length, .20f), barColor);
-            dl.fill(band(0, -.5f, cap, 1), barColor);
-            dl.fill(band(length - cap, -.5f, cap, 1), barColor);
+            block(band(0, -.10f, length, .20f));
+            block(band(0, -.5f, cap, 1));
+            block(band(length - cap, -.5f, cap, 1));
             break;
         }
         case 14: // Pulse train
-            dl.fill(band(0, -.10f, length, .20f), barColor);
+            block(band(0, -.10f, length, .20f));
             drawRepeated(std::max(8 * unit, 2.5f * width), [&](float x, float stride) {
-                dl.fill(band(x + stride * .18f, -.48f, stride * .34f, .96f), barColor);
+                block(band(x + stride * .18f, -.48f, stride * .34f, .96f));
             });
             break;
         case 15: // Hatched line
             drawRepeated(std::max(4 * unit, 1.35f * width), [&](float x, float stride) {
-                dl.line(at(x + stride * .12f, .46f), at(x + stride * .76f, -.46f), barColor, lineWeight);
+                line(at(x + stride * .12f, .46f), at(x + stride * .76f, -.46f), lineWeight);
             });
             break;
         default:
-            dl.roundFill(bar, radius, barColor);
+            if(pianoFx && look.piano.highlights) {
+                // Blend out the flat glint as the bevel takes its place.
+                const auto head=noteAlpha(lighten(faceColor,.18f),dim?.45f:1.f);
+                const auto edge=noteAlpha(lighten(faceColor,.8f),(dim?.10f:.36f)*(1.f-amount));
+                if(radius>0) {
+                    dl.roundGradient(bar,radius,rising || track?head:barColor,rising || track?barColor:head);
+                    dl.roundStroke(bar,radius,edge,std::max(.7f,.8f*unit));
+                } else {
+                    dl.gradient(bar,rising || track?head:barColor,rising || track?barColor:head);
+                    const float bevel=std::min(std::max(.6f,unit*.8f),width*.20f);
+                    if(width>=5.f)dl.fill(track?bar.takeTop(bevel):bar.takeLeft(bevel),edge);
+                    if(length>bevel*2)dl.fill(track?bar.takeLeft(bevel):rising?bar.takeTop(bevel):bar.takeBottom(bevel),edge);
+                }
+            } else dl.roundFill(bar, radius, barColor);
+            finishBody(bar,radius);
             break;
         }
         if (!active) return;
@@ -1579,7 +1723,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
             const double margin = (14.f * unit + 3.f) / (pixelsPerSecond * timeScale);
             const double groupFirst = std::max(firstNoteTime, seconds + std::min(0., (firstTime - seconds) / timeScale) - margin);
             const double groupLast = std::min(lastNoteTime, seconds + std::max(0., (lastTime - seconds) / timeScale) + margin);
-            const double groupFirstHit = hasMarker ? std::min(groupFirst, seconds - markerRelease) : groupFirst;
+            const double groupFirstHit = std::min(groupFirst, seconds - hitTail);
             const auto &group = scene.groupNotes[*layer];
             auto it = std::ranges::upper_bound(group, groupFirstHit, {}, &ScorePreviewScene::GroupNote::maxEnd);
             for (; it != group.end(); ++it) {
@@ -1598,59 +1742,113 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
             if (note.end > firstHitTime && style.color) drawNote(i, style, 1.f, 1.f);
         }
     }
+    if(pianoFx) {
+        lights.particles(plot);
+        // Vignetting belongs to the background, never the white key bed.
+        lights.vignette(box);
+    }
     dl.popClip();
 
     if (!keyboard.empty()) {
         const auto &style = look.keys;
-        dl.pushClip(keyboard);
-        dl.fill(keyboard, style.white);
-        const auto keyRect = [&](float a, float b, float fraction) {
-            const float start = std::min(a, b), size = std::abs(a - b);
-            if (track) return Rect{keyboard.x, start, keyboard.w * fraction, size};
-            return Rect{start, rising ? keyboard.y : keyboard.bottom() - keyboard.h * fraction, size, keyboard.h * fraction};
+        const auto keyRect = [&](float a,float b,float fraction) {return lights.face(a,b,fraction);};
+        // At reduced zoom or after a pan, the white backing must stop at
+        // the last key. Include the front surface below short accidentals.
+        const auto extent=[&](int key,float side) {
+            if(!pianoSpacing.physical())return pitch(midiFor(key+side*.5));
+            return pitch(midiFor(key))+side*(track?-.5f:.5f)*pianoSpacing.whiteWidth(pitchSpan);
         };
-        auto &rows=layers.keyboardRows;
-        const ScaleAppearance appearance;
-        const auto notation=look.keyboardLayout.pattern==KeyPattern::WhiteDegrees?PitchNotation::Degree:look.keyboardNotation;
-        if(!rows || !rows->matches(grid,appearance,look.keyboardLayout,scene.score->referenceHz,notation,look.flatPitchNames,tonic))
-            rows=std::make_shared<KeyboardRows>(*scene.score,grid,appearance,look.keyboardLayout,notation,look.flatPitchNames,tonic);
-        const auto grey=mix(style.white,style.black,.48f);
+        const auto bed=keyRect(extent(firstKey,-1),extent(lastKey,1),1.f).intersect(keyboard);
+        dl.pushClip(bed);
+        dl.fill(bed,style.white);
+        const auto grey=mix(style.white,style.black,pianoFx?.18f:.31f);
         // Group subpixel keys on very dense keyboards, retaining every hit.
-        const int stride=std::max(1,int(std::floor(.75/std::max(.00001,cell*step))));
-        for(int key=firstKey;key<=lastKey;key+=stride){
+        const int stride=pianoSpacing.physical()?1:std::max(1,int(std::floor(.75/std::max(.00001,cell*step))));
+        // White keys span the full front edge. Paint the short keys over
+        // their neighbours only on a conventional twelve-tone piano.
+        const int passes=pianoSpacing.physical()?2:1;
+        for(int layer=0;layer<passes;++layer)for(int key=firstKey;key<=lastKey;key+=stride){
             const int limit=std::min(lastKey+1,key+stride);
-            const float a=pitch(midiFor(key-.5)),b=pitch(midiFor(limit-.5));
+            float a,b;
+            if(pianoSpacing.physical()) {
+                const bool shortKey=rows->row(key).face==KeyFace::Black;
+                if(shortKey!=(layer==1))continue;
+                const float half=pianoSpacing.whiteWidth(pitchSpan)*(shortKey?.278f:.5f);
+                const float x=pitch(midiFor(key));
+                a=x-half;b=x+half;
+                if(half>=1.f) {
+                    a=std::round(a);
+                    b=shortKey?a+std::round(2*half):std::round(b);
+                }
+            } else {
+                a=pitch(midiFor(key-.5));b=pitch(midiFor(limit-.5));
+            }
             if(keyRect(a,b,1.f).intersect(keyboard).empty())continue;
             int index=key;
             for(;index<limit && !lit.contains(index);++index){}
             const bool active=index!=limit;
-            const auto &row=rows->row(active?index:key);
+            if(!active)index=key;
+            const auto &row=rows->row(index);
             if(row.background)dl.fill(keyRect(a,b,1.f),0xff000000u|*row.background);
             if(row.greyShoulder){
                 const auto &s=*row.greyShoulder;
-                dl.fill(keyRect(a,b,s.width),s.color?0xff000000u|*s.color:grey);
+                lights.shoulder(keyRect(a,b,s.width),s.color?0xff000000u|*s.color:grey);
             }
             const auto face=keyRect(a,b,row.width);
             const bool black=row.face==KeyFace::Black;
             auto idle=black?style.black:row.face==KeyFace::Grey?grey:style.white;
             if(row.faceColor)idle=0xff000000u|*row.faceColor;
-            if(row.groupShade>=0)idle=0xff000000u|std::uint32_t(row.groupShade)*0x010101u;
-            const auto color=active?mix(idle,black?style.blackDown:style.whiteDown,midiOpacity):idle;
-            dl.fill(face,color);
-            if(std::abs(a-b)>=3.f || row.periodBoundary){
-                const auto edge=row.periodBoundary || row.groupBoundary?style.edge:withAlpha(style.edge,.45f);
-                if(track)dl.hline(keyboard.x,keyboard.right(),std::floor(std::max(a,b)),edge);
-                else dl.vline(std::floor(std::max(a,b)),keyboard.y,keyboard.bottom(),edge);
+            Rgba layerColor=0;
+            if(row.groupShade>=0 && !row.faceColor) {
+                const auto shade=0xff000000u|std::uint32_t(row.groupShade)*0x010101u;
+                if(pianoFx && row.face==KeyFace::White)layerColor=shade;
+                else idle=shade;
             }
-            if(face.h>=11 && face.w>=12){
-                const int size=std::clamp(int(std::min(face.h-2,13.f*unit)),9,22);
-                const auto label=displayPitch(font,row,row.name);
-                const auto textColor=299*red(color)+587*green(color)+114*blue(color)>=128000?0xff171922u:0xfff7f7f7u;
-                if(font.measure(label,size)+3<=face.w)
-                    dl.textIn(font,face.shrink(1,0),label,textColor,size,Align::Center);
+            const auto color=active?mix(idle,black?style.blackDown:style.whiteDown,midiOpacity):idle;
+            const float keySize=std::abs(a-b);
+            const auto pressure=lights.press(index);
+            auto keyColor=color;
+            if(pianoFx && (keySize>=1.f || layerColor))
+                keyColor=lights.key(face,look.piano.light>0?idle:color,black,pressure,layerColor,pianoSpacing.physical() && black);
+            else dl.fill(face,color);
+            if(pianoSpacing.physical()) {
+                if(!black)lights.divide(std::max(a,b),keySize,0xff778295);
+            } else if(keySize>=1.8f || row.periodBoundary) {
+                const auto edge=row.periodBoundary || row.groupBoundary?style.edge:withAlpha(style.edge,.72f);
+                lights.divide(std::max(a,b),keySize,edge);
+            }
+            if(look.showKeyNames && face.h>=11 && face.w>=8){
+                auto textArea=face;
+                if(pianoSpacing.physical() && !black) {
+                    // The upper part of a white key is shared with its black neighbours.
+                    const auto overlap=[&](int k){
+                        const auto &nearby=rows->row(k);
+                        return nearby.face==KeyFace::Black?nearby.width:0.f;
+                    };
+                    const auto covered=std::max(overlap(key-1),overlap(key+1))*(track?keyboard.w:keyboard.h);
+                    textArea=track?face.cutRight(covered):rising?face.cutBottom(covered):face.cutTop(covered);
+                    if(textArea.h<11 || textArea.w<8)continue;
+                }
+                int size=std::clamp(int(std::min(textArea.h-2,13.f*unit)),9,22);
+                auto label=displayPitch(font,row,row.name);
+                const float room=textArea.w-2.f;
+                // Compact a narrow vertical key by omitting only a known
+                // octave suffix. Never cut off an accidental or an arrow.
+                if(!track && row.spelling.nominal && row.name==row.spelling.name &&
+                   font.measure("C#4",size)>room) {
+                    const auto octave=std::to_string(row.spelling.period);
+                    if(label.size()>octave.size() && label.ends_with(octave))label.resize(label.size()-octave.size());
+                }
+                if(const float width=font.measure(label,size);width>room && size>9)
+                    size=std::max(9,int(size*room/width));
+                const auto textColor=299*red(keyColor)+587*green(keyColor)+114*blue(keyColor)>=128000?0xff171922u:0xfff7f7f7u;
+                if(font.measure(label,size)<=room)
+                    dl.textIn(font,textArea.shrink(1,0),label,textColor,size,Align::Center);
             }
         }
+        if(pianoFx)lights.front();
         dl.popClip();
+        if(pianoFx)lights.seam(look.playhead,accent);
     }
 
     dl.pushClip(box);
@@ -1885,7 +2083,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
             const float w = font.measure(label, size) + 8 * unit;
             const Rect area = track ? Rect{center.x + rad + 3 * unit, center.y - size * 1.6f, w, float(size + 4)} :
                 Rect{center.x - w * .5f, center.y - size * 1.6f - rad, w, float(size + 4)};
-            dl.roundFill(area, 3 * unit, noteAlpha(background, .92f));
+            dl.fill(area,noteAlpha(background,.92f));
             dl.textIn(font, area, label, noteAlpha(light), size, Align::Center);
         }
     }

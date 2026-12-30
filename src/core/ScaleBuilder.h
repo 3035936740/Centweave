@@ -30,6 +30,7 @@ struct Tuning {
 };
 
 std::span<const Preset> presets();
+std::vector<std::vector<int>> mapping(const Preset &);
 const Preset *findPreset(std::string_view id);
 std::vector<std::string> defaultInputs(const Preset &preset);
 Tuning tuning(const Preset &preset, std::span<const std::string> values);

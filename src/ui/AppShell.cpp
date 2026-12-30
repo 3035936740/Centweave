@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "core/IntervalMapping.h"
 #include "ui/ExampleProjects.h"
 #include "ui/PlayheadClock.h"
 #include "gui/MenuAppearance.h"
@@ -741,6 +742,7 @@ void AppShell::stop(std::uint64_t *stoppedFrame, StopReason reason,std::vector<P
                     bool keepPreparedMidi) {
     auto context=joinForStop(reason,keepPreparedMidi);
     if(!context)return;
+    if(reason==StopReason::Normal)rollReferenceFocus_.reset();
     try{
         const bool commit=reason!=StopReason::PluginRestart;
         closePatternPluginEditors(commit,context->keepEditor);
@@ -2358,7 +2360,13 @@ bool AppShell::takeProjectPluginDirty() {
         (auditionStateEditable() || patternSourceMask_ || !patternPluginEditors_.empty());
     return mainDirty || auditionDirty;
 }
-void AppShell::saveTo(const std::filesystem::path &path) {
+void AppShell::saveTo(const std::filesystem::path &path,bool fixedCopy) {
+    if(fixedCopy && !projectPath_.empty()) {
+        const auto current=pathFromUtf8(projectPath_);
+        std::error_code ec;
+        if(path.lexically_normal()==current.lexically_normal() || std::filesystem::equivalent(path,current,ec))
+            throw std::invalid_argument(L("Choose another file for the fixed-interval copy."));
+    }
     const auto take=(pluginTake_ || pluginLoopPreview_)?pause():TakeResult::None;
     if(take==TakeResult::Failed || pluginTake_ || pluginLoopPreview_){
         const auto reason=take==TakeResult::Failed?status_.c_str():"Stop recording before saving plugin state";
@@ -2368,6 +2376,11 @@ void AppShell::saveTo(const std::filesystem::path &path) {
     applyQueuedRecordingLoopRange();
     if(takeProjectPluginDirty())pluginStateUnsaved_=true;
     capturePluginStates(true);
+    if(fixedCopy) {
+        saveProject(fixedIntervalCopy(document_),path,base_);
+        status_=L("Saved a copy with fixed intervals. The open project keeps its mappings.");
+        return;
+    }
     auto snapshot = std::make_shared<const Document>(document_);
     saveProject(*snapshot, path, base_);
     savedDocument_ = std::move(snapshot);
@@ -2838,9 +2851,10 @@ static void reconcileEditedPitchLinks(const Document &before,Document &after) {
         const auto old=std::ranges::find(before.patterns,pattern.id,&Pattern::id);
         if(old!=before.patterns.end()) {
             reconcilePitchLinks(pattern,*old,after.referenceHz);
-            reconcileAdaptive(pattern,*old,after.referenceHz);
+            if(!hasNominalLinks(pattern))reconcileAdaptive(pattern,*old,after.referenceHz);
         }
     }
+    if(hasIntervalMappings(after))refreshNominalLinks(after,&before);
 }
 
 void AppShell::changed(const Document &before) {

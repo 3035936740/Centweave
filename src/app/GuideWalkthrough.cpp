@@ -717,7 +717,7 @@ struct GuideWalkthrough {
         check(app.scorePreviewError_.empty(),app.scorePreviewError_);
     }
     void score(){
-        begin(13,"Score preview and video");
+        begin(13,"Music visualization and video");
         step("score-source-project");reveal();previewReady();
         if(!done()){hit();previewReady();}
         check(app.scorePreviewScene_ && !app.scorePreviewMidi_,"current project not displayed");next();

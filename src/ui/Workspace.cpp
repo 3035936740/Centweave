@@ -1058,6 +1058,13 @@ void AppShell::menuBar(Rect r) {
         }
         if(guide_.open)guideMark("menu/Save as...",{});
         if(g().menuItem(L("Save as..."), "Ctrl+Shift+S"))saveProjectAs();
+        if((!document_.intervalMappings.empty() || document_.tonnetz.spelling ||
+            std::ranges::any_of(document_.markers,[](const Marker &m){return bool(m.mapping);})) &&
+           g().menuItem(L("Save fixed-interval copy..."))) {
+            requestFile(FileDialogKind::ProjectSave,[this](const std::filesystem::path &path) {
+                try {saveTo(path,true);} catch(const std::exception &e){status_=e.what();}
+            });
+        }
         g().menuSeparator();
         if(guide_.open)guideMark("menu/Export",{});
         if(g().menuItem(L("Export"), "Ctrl+R", false, !exportFuture_.valid() || exportRenderActive_, Icon::Export))openExportSettings();
@@ -1175,7 +1182,7 @@ void AppShell::menuBar(Rect r) {
         g().menuSeparator();
         if(g().menuItem(L("Tap tempo"), {}, false, true, Icon::Tempo))
             showPanel("tap-tempo", tapTempoOpen_);
-        if(g().menuItem(L("Score Preview"), {}, scorePreviewOpen_, true, Icon::Monitor)) openScorePreview();
+        if(g().menuItem(L("Music Visualization"), {}, scorePreviewOpen_, true, Icon::Monitor)) openScorePreview();
         if(g().menuItem(L("Detect audio tempo..."), {}, false, !audioTempoJob_.valid(), Icon::Wave))
             requestFile(FileDialogKind::AudioFile, [this](const std::filesystem::path &file) { startAudioTempo(file, nullptr, false); });
         if(guide_.open)guideMark("menu/Record audio",{});
@@ -1679,7 +1686,7 @@ void AppShell::toolbar(Rect r) {
         {"win-mixer", Icon::Mixer, "Mixer (F9)", mixerWin_.open, 4},
         {"win-browser", Icon::Browser, "Browser (F8)", browserVisible_, 3},
         {"win-roll", Icon::PianoRoll, "Piano roll (F7)", rollWin_.open, 2},
-        {"win-score-preview", Icon::Monitor, "Score Preview", scorePreviewOpen_, 5},
+        {"win-score-preview", Icon::Monitor, "Music Visualization", scorePreviewOpen_, 5},
         {"win-rack", Icon::ChannelRack, "Channel rack (F6)", rackWin_.open, 1},
         {"win-playlist", Icon::Playlist, "Playlist (F5)", playlistWin_.open, 0},
     };
@@ -1741,6 +1748,13 @@ void AppShell::statusBar(Rect r) {
         ? autoPitchStatus() : std::string{};
     const std::string message = (playbackCompileTicket_ || engine_.playbackUpdatePending()) ? L("Preparing playback update...") :
         !pitch.empty() ? pitch : L(status_.c_str());
+    if(rollReferenceFocus_ && rollWin_.open && g().isWindowFront("roll") && !pluginFailure_ &&
+       !exportFuture_.valid() && playbackCompileError_.empty()) {
+        const auto hint=L("Roll follow paused · Esc to resume");
+        const float w=g().font().measure(hint,t.smallFont)+4;
+        if(row.remaining()>=w+row.gap+g().font().measure(message,t.smallFont))
+            g().label(row.fromRight(w),hint,t.accent,t.smallFont,gui::Align::Right);
+    }
     const Rect text = row.rest();
     g().label(text, message, t.text, t.smallFont);
     if(!playbackCompileError_.empty() && g().hoverable(text))g().tooltip(playbackCompileError_);
