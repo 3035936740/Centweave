@@ -3,6 +3,7 @@
 #include "ui/RollMarkerTimeline.h"
 #include "ui/TimelineRuler.h"
 #include "core/NotePaste.h"
+#include "core/Fjs.h"
 #include "extensions/WorkspaceExtensions.h"
 #include <algorithm>
 #include <cmath>
@@ -63,7 +64,10 @@ void AppShell::extensionRollAction(std::string_view action,const extensions::Jso
             group.push_back(note);ids.insert(note.id);
             start=std::min(start,note.start.value());end=std::max(end,note.start.value()+note.duration.value());
         }
-        if(action=="roll.copy")noteClipboard_=std::move(group);
+        if(action=="roll.copy") {
+            reconcileFjsOrigins(group,pattern);
+            noteClipboard_=std::move(group);
+        }
         else if(!ids.empty()){keyboardOff();rollEditorAuditionUntil_=0;playRollRange({pattern.id,start,end},false,&ids);}
         return;
     }

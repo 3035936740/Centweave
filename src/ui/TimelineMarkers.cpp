@@ -127,7 +127,8 @@ std::pair<std::string, bool> AppShell::rulerMarkers(gui::Rect ruler, std::span<c
     }
     const auto x = [&](double at) {return ruler.x + float(at - firstBeat) * beatWidth;};
     const bool teaching=guide_.open && roll && guide_.wanted=="roll-ruler" &&
-        (guide_.markerLesson==MarkerLesson::Keys || guide_.markerLesson==MarkerLesson::Scala);
+        (guide_.markerLesson==MarkerLesson::Keys || guide_.markerLesson==MarkerLesson::Scala ||
+         guide_.markerLesson==MarkerLesson::Constraints);
     gui::Rect badge{};
     auto hit = drawTimelineMarkers(g(), ruler, markers, x, roll,
                                    target ? std::string_view(markerDrag_->markerId) : std::string_view{}, target, L("Arrangement"),
@@ -654,7 +655,10 @@ void AppShell::markerEditorPanel() {
             std::string summary=L(mapping.use==MappingUse::Inherit?"Inherit":mapping.use==MappingUse::Links?
                                   "Use for nominal links":mapping.use==MappingUse::Labels?"Labels only":"Off");
             if(scheme)summary+="   ·   "+std::string(L(scheme->name.c_str()));
-            if(g().button(summary+"   …",form.numberRow(L("Interval mapping")),gui::ButtonStyle::Normal,form.enabled()))
+            const auto mappingBox=form.numberRow(L("Interval mapping"));
+            if(lesson==MarkerLesson::Constraints && !guide_.armed)
+                guideMarkerCue(mappingBox,"Click the value beside Interval mapping. Scroll down past Fold to scale if needed.");
+            if(g().button(summary+"   …",mappingBox,gui::ButtonStyle::Normal,form.enabled()))
                 try {
                     openMappingPage(draft,custom?customMarkerScaleGrid(customPreset(marker,draft.customName)):intervalPitchGrid(marker));
                 } catch(const std::exception &e){draft.error=L(e.what());}
@@ -700,7 +704,10 @@ void AppShell::markerEditorPanel() {
         if (!draft.error.empty())
             g().textWrapped(content.takeBottom(70).takeTop(28), draft.error, g().theme().red, g().theme().smallFont);
         gui::Row buttons(footer.takeBottom(24), 8);
-        if(g().button(L("Cancel"), buttons.fromRight(86), gui::ButtonStyle::Normal, open))open = false;
+        const auto cancelBox=buttons.fromRight(86);
+        if(lesson==MarkerLesson::Constraints && guide_.armed)
+            guideMarkerCue(cancelBox,"Click Cancel to close the marker and keep the original tuning.");
+        if(g().button(L("Cancel"), cancelBox, gui::ButtonStyle::Normal, open))open = false;
         const auto applyBox=buttons.fromRight(96);
         const bool validOffset=!draft.rootInput.invalid;
         if(scaleMarker && !guided && (marker.mapping.get().active() || !document_.intervalMappings.empty()))
@@ -714,7 +721,7 @@ void AppShell::markerEditorPanel() {
                 lesson==MarkerLesson::Scala && guide_.armed?"Check the imported rows. Edit pitch names or colors if you like. Click Apply to keep this marker.":
                 "Click Apply to save this marker on the ruler.");
             const auto spot=guide_.cue;
-            const bool atFooter=spot==applyBox;
+            const bool atFooter=spot==applyBox || spot==cancelBox;
             if(!atFooter && !guide_.popupCue && !g().down() && !g().popupOpen() &&
                guide_.lastMarkerPrompt!=guide_.markerPrompt &&
                (spot.y<viewport.y || spot.bottom()>viewport.bottom())) {
@@ -778,6 +785,7 @@ void AppShell::markerEditorPanel() {
     }
     if(!open) {
         if(guided)guide_.lastMarkerPrompt=nullptr;
+        if(guided && guide_.markerLesson==MarkerLesson::Constraints && guide_.armed && !apply)guide_.observed=true;
         if(guided && guide_.markerLesson==MarkerLesson::Scala)guide_.armed=false;
         markerDraft_.reset();
         g().requestRedraw();

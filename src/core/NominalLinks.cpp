@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/IntervalMapping.h"
+#include "core/Fjs.h"
 #include "core/RankMapping.h"
 #include "core/AdaptiveJI.h"
 #include "core/BeatMath.h"
@@ -130,10 +131,12 @@ bool hasIntervalMappings(const Document &d) {
            std::ranges::any_of(d.markers,[](const Marker &m){return bool(m.mapping);}) ||
            std::ranges::any_of(d.patterns,hasNominalLinks);
 }
-std::string nominalLabel(const PitchLink &link,bool arrows) {
-    if(!link.nominal)return pitchLinkLabel(link.interval,arrows);
+std::string nominalLabel(const PitchLink &link,bool arrows,bool expandFjs) {
+    auto label=expandFjs?fjsExpression(link.interval,arrows):std::string{};
+    if(label.empty())label=pitchLinkLabel(link.interval,arrows);
+    if(!link.nominal)return label;
     const bool exact=std::abs(pitchLinkCents({link.interval.factors})-link.nominal->mappedCents)<=ratioEqualityCents;
-    return (exact?"":"~")+pitchLinkLabel(link.interval,arrows)+(link.nominal->binding==NominalBinding::Fixed?" *":"");
+    return (exact?"":"~")+label+(link.nominal->binding==NominalBinding::Fixed?" *":"");
 }
 void validateIntervalMappings(const Document &d) {
     if(d.intervalMappings.size()>4096)fail("Too many interval mappings.");
@@ -323,6 +326,21 @@ void refreshNominalLinks(Document &d,const Document *before,NominalImpact *impac
            d.intervalMappings==before->intervalMappings && d.clips==before->clips)continue;
         auto &p=staged.emplace_back(i,original).second;
         const NoteIndex index(&p),previous(impact?old:nullptr);
+        // A review can contain different notes at precisely the same Hz.
+        // Name them by their graph paths and stable pattern row, never by
+        // quantizing the pitch. Resolve at most once per affected pattern.
+        std::optional<FjsIndex> names;
+        const auto describe=[&](const Note &note) {
+            auto text="#"+std::to_string(1+(&note-p.notes.data()));
+            if(p.fjs.enabled) {
+                if(!names)names.emplace(p);
+                if(const auto *value=names->find(note.id);value && value->spelling) {
+                    text+="  "+fjsText(*value->spelling);
+                    if(value->other)text+=" / "+fjsText(*value->other);
+                }
+            }
+            return text;
+        };
         try {
             for(auto &to:p.notes) {
                 int primary=0;
@@ -339,7 +357,9 @@ void refreshNominalLinks(Document &d,const Document *before,NominalImpact *impac
                         const auto *prior=priorEdge(previous,to,link.source);
                         const auto was=prior?pitchLinkCents(resolvedInterval(*prior)):rule.mappedCents+link.interval.cents;
                         const auto next=resolution.image.cents+link.interval.cents;
-                        if(std::abs(was-next)>1.e-9)impact->changes.push_back({p.name,link.source,to.id,was,next,resolution.instances});
+                        if(std::abs(was-next)>1.e-9)impact->changes.push_back({p.name,link.source,to.id,was,next,
+                            resolution.instances,linkInput(link.interval),rule.binding,
+                            describe(*index.byId.at(link.source))+" → "+describe(to)});
                     }
                     rule.mappedCents=resolution.image.cents;
                 }
@@ -347,6 +367,23 @@ void refreshNominalLinks(Document &d,const Document *before,NominalImpact *impac
             reportClosure(d,p,index,impact);
             if(!loading)solveNominalComponents(p,d.referenceHz,remapping?nullptr:old);
             validatePitchLinks(p,d.referenceHz);
+            // A pure or frozen downstream link may move as a whole even
+            // though its interval was untouched. Review the solved pitches.
+            if(impact && old)for(const auto &to:p.notes)if(const auto *prior=previous.get(to.id)) {
+                const auto a=prior->pitch.hz(before->referenceHz),b=to.pitch.hz(d.referenceHz);
+                if(std::abs(1200.*std::log2(b/a))<=ratioEqualityCents)continue;
+                const auto ch=std::ranges::find(d.channels,to.channelId,&Channel::id);
+                auto &change=impact->pitches.emplace_back(NominalImpact::PitchChange{p.name,to.channelId,to.id,a,b,{},
+                    describe(to)+"    ·    "+(ch==d.channels.end()?to.channelId:ch->name)});
+                if(to.pitchLinks.empty() || std::ranges::none_of(to.pitchLinks,[](const PitchLink &l){
+                    return l.nominal && l.nominal->binding!=NominalBinding::Fixed;
+                })) {
+                    for(const auto &pos:placements(d,p,to)) {
+                        if(change.instances.size()>=64)break;
+                        change.instances.push_back(instanceText(pos));
+                    }
+                }
+            }
             for(auto &to:p.notes)for(auto &link:to.pitchLinks)if(link.nominal) {
                 auto &rule=*link.nominal;
                 if(rule.gridBound)checkGrid(grids,p,to,absPitch(to,d.referenceHz));
@@ -392,18 +429,22 @@ bool checkNominalChanges(Document &draft,const Document &before,NominalImpact &i
     catch(const std::exception &e){++impact.conflicts;impact.issues.push_back(e.what());}
     return !impact.conflicts;
 }
+void checkNominalGrid(const Document &d,const Pattern &p,const Note &target,double targetHz) {
+    GridIndex grids(d);
+    checkGrid(grids,p,target,hzToCents(targetHz,d.referenceHz));
+}
 void setNominalLink(Document &d,Pattern &p,std::string_view source,std::string_view target,
-                    PitchLinkInterval interval,NominalLink rule,PitchLinkEndpoints endpoints) {
+                    PitchLinkInterval interval,NominalLink rule,PitchLinkEndpoints endpoints,bool keepTarget) {
     const auto *a=noteById(p,source),*b=noteById(p,target);
     if(!a || !b)fail("Missing nominal link endpoint.");
     GridIndex grids(d);
     const auto res=resolveIndexed(grids,p,*a,*b,interval,rule);
     rule.mappedCents=res.image.cents;
-    if(rule.gridBound)checkGrid(grids,p,*b,absPitch(*a,d.referenceHz)+rule.mappedCents+interval.cents);
+    if(rule.gridBound)checkGrid(grids,p,*b,keepTarget?absPitch(*b,d.referenceHz):absPitch(*a,d.referenceHz)+rule.mappedCents+interval.cents);
     const auto targetIndex=std::size_t(b-p.notes.data());
     const bool primary=rule.primary;
     const std::string sourceId(source);
-    setPitchLink(p,source,target,std::move(interval),d.referenceHz,endpoints,std::move(rule));
+    setPitchLink(p,source,target,std::move(interval),d.referenceHz,endpoints,std::move(rule),keepTarget);
     if(primary)for(auto &link:p.notes[targetIndex].pitchLinks)if(link.nominal && link.source!=sourceId)link.nominal->primary=false;
 }
 void freezeNominalLinks(Document &d,const Document &before,bool conflictsOnly) {
@@ -498,6 +539,10 @@ Document fixedIntervalCopy(const Document &d) {
         validatePitchLinks(p,d.referenceHz);
     }
     copy.intervalMappings.clear();copy.tonnetz.spelling=false;
+    for(auto &p:copy.patterns) {
+        p.fjs={};
+        for(auto &n:p.notes)n.fjsOrigin={};
+    }
     for(auto &marker:copy.markers)marker.mapping={};
     return copy;
 }

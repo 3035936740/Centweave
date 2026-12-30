@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/PianoNoteTools.h"
 #include "core/NoteSlice.h"
+#include "core/Fjs.h"
 #include "core/NoteSlides.h"
 #include <algorithm>
 #include <iterator>
@@ -102,6 +103,11 @@ void applyPianoNoteTool(Pattern &pattern,const Document &document,std::string_vi
         if(pattern.notes[i].channelId==channel && ids.contains(pattern.notes[i].id))selected.push_back(i);
     if(selected.empty() && !(tool==PianoNoteTool::Random && s.generate))return;
     const auto &notes=pattern.notes;
+    std::optional<FjsIndex> names;
+    if((tool==PianoNoteTool::Glue || tool==PianoNoteTool::Chop || tool==PianoNoteTool::Claw ||
+        tool==PianoNoteTool::Arpeggiate || tool==PianoNoteTool::Flam) &&
+       std::ranges::any_of(notes,[](const Note &n){return bool(n.fjsOrigin);}))
+        names.emplace(pattern);
     std::ranges::sort(selected,[&](std::size_t a,std::size_t b){
         return std::tuple{notes[a].start.value(),hz(notes[a]),a}<std::tuple{notes[b].start.value(),hz(notes[b]),b};
     });
@@ -176,6 +182,7 @@ void applyPianoNoteTool(Pattern &pattern,const Document &document,std::string_vi
                 const auto boundary=origin+(i+1)*step;
                 if(boundary<finish-minLength){
                     auto [head,remainder]=splitRollNote(tail,boundary,reference);
+                    if(names && !i)remainder.fjsOrigin=names->detached(tail);
                     tail=std::move(remainder);
                     if(piece)*piece=std::move(head);else add(std::move(head));
                 }else{
@@ -197,12 +204,19 @@ void applyPianoNoteTool(Pattern &pattern,const Document &document,std::string_vi
         break;
     case PianoNoteTool::Glue:{
         std::map<std::tuple<double,unsigned,double,double,bool>,std::size_t> prior;
+        // Equal pitches can have distinct incoming identities or anchor
+        // different groups. Merging such attacks loses the next retuning.
+        std::unordered_set<std::string_view> mapped;
+        for(const auto &n:notes)for(const auto &link:n.pitchLinks)if(link.nominal) {
+            mapped.insert(link.source);
+            mapped.insert(n.id);
+        }
         for(auto index:selected){
             const auto &note=notes[index];
             // Expression and linked notes have meaningful attack/release edges.
             if(note.slide || note.glideCents || !note.pitchCurve.empty() || !note.volumeCurve.empty() ||
                !note.pressureCurve.empty() || !note.brightnessCurve.empty() || note.midiKeyRelease ||
-               note.sampleOffsetSeconds)continue;
+               note.sampleOffsetSeconds || (names && !names->find(note.id)->origin.empty()) || mapped.contains(note.id))continue;
             const auto key=std::tuple{hz(note),note.midiChannel,note.velocity,note.pan,note.muted};
             const auto [it,inserted]=prior.try_emplace(key,index);
             if(inserted)continue;
@@ -230,6 +244,7 @@ void applyPianoNoteTool(Pattern &pattern,const Document &document,std::string_vi
                 }
                 if(s.order==3)pick=std::uniform_int_distribution<std::size_t>(0,pitches-1)(random);
                 auto note=notes[selected[begin+pick%count]];
+                if(names)note.fjsOrigin=names->detached(note,int(pick/count));
                 newAttack(note);
                 note.start=Beat::fromDouble(at);
                 resize(note,std::min(finish-at,step*gate));
@@ -243,6 +258,7 @@ void applyPianoNoteTool(Pattern &pattern,const Document &document,std::string_vi
     case PianoNoteTool::Flam:
         for(auto index:selected){
             auto grace=notes[index];
+            if(names)grace.fjsOrigin=names->detached(grace);
             newAttack(grace);
             const auto onset=grace.start.value();
             const auto delay=std::clamp(s.spacing,minLength,step);

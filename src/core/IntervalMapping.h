@@ -132,7 +132,17 @@ struct NominalImpact {
         std::string pattern,source,target;
         double before=0.,after=0.;
         std::vector<std::string> instances;
+        std::string interval;
+        NominalBinding binding=NominalBinding::TargetOnset;
+        std::string description; // Display only. Never a replacement for either note ID.
     };
+    struct PitchChange {
+        std::string pattern,channel,id;
+        double beforeHz,afterHz;
+        std::vector<std::string> instances;
+        std::string description;
+    };
+    std::vector<PitchChange> pitches;
     int frozen=0,followed=0,conflicts=0;
     std::vector<Change> changes;
     std::vector<std::string> issues;
@@ -141,7 +151,8 @@ struct NominalImpact {
 };
 bool hasNominalLinks(const Pattern &);
 void setNominalLink(Document &,Pattern &,std::string_view source,std::string_view target,
-                    PitchLinkInterval,NominalLink,PitchLinkEndpoints={});
+                    PitchLinkInterval,NominalLink,PitchLinkEndpoints={},bool keepTarget=false);
+void checkNominalGrid(const Document &,const Pattern &,const Note &target,double targetHz);
 void freezeNominalLinks(Document &,const Document &before,bool conflictsOnly=false);
 void splitNominalPlacements(Document &draft,std::string_view pattern);
 void refreshNominalLinks(Document &,const Document *before=nullptr,NominalImpact *impact=nullptr,bool loading=false);
@@ -149,5 +160,5 @@ void validateIntervalMappings(const Document &);
 void validateResolvedLinks(const Document &);
 bool checkNominalChanges(Document &draft,const Document &before,NominalImpact &);
 Document fixedIntervalCopy(const Document &);
-std::string nominalLabel(const PitchLink &,bool arrows=true);
+std::string nominalLabel(const PitchLink &,bool arrows=true,bool expandFjs=false);
 } // namespace cw

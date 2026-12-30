@@ -5,6 +5,7 @@
 #include "core/ScaleBuilder.h"
 #include "core/ReferenceTemperaments.h"
 #include "core/RankMapping.h"
+#include "core/RttConstraints.h"
 #include "core/WartNotation.h"
 #include <bit>
 #include <charconv>
@@ -153,6 +154,10 @@ void validateMapping(const IntervalMapping &m) {
     const auto validRow=[&](const auto &row){
         return row.size()==m.basis.size() && std::ranges::all_of(row,[](int k){return std::abs(std::int64_t(k))<=1000000;});
     };
+    if(m.constraints) {
+        rtt::validate(m);
+        return;
+    }
     if(m.kind==MappingKind::Edo) {
         if(!m.rankRatios.empty() || m.divisions<1 || m.divisions>maxTuningDegrees || !validRow(m.val) || m.val[0]!=m.divisions ||
            !m.matrix.empty() || !m.generators.empty() || !m.preset.empty() ||

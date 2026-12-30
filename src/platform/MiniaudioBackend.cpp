@@ -2,6 +2,7 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "platform/MiniaudioBackend.h"
 #include "engine/AudioEngine.h"
+#include "engine/IntervalMonitor.h"
 #include "engine/AudioRecorder.h"
 #include "engine/AudioInputBridge.h"
 #include "plugins/PluginRenderPipeline.h"
@@ -198,6 +199,7 @@ struct MiniaudioBackend::Impl {
     std::atomic<std::uint32_t> playbackLeadInFrames{0};
     std::atomic<unsigned> requestedClick{0};
     ClickPulse previewClick;
+    IntervalMonitor intervals;
     bool clickInProgress=false;
     std::uint64_t previewStallNs=50000000;
     static std::uint64_t now() noexcept {return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
@@ -485,6 +487,7 @@ struct MiniaudioBackend::Impl {
         // Independent of the mixer analyzer's selected insert. Tap the final stereo callback.
         const auto tap = self.outputTap.source();
         if (tap.bus == 0) self.outputTap.write(tap, static_cast<const float *>(output), frames);
+        self.intervals.mix(static_cast<float *>(output),frames,device->sampleRate);
         if(self.observer)self.observer->leave(static_cast<float *>(output),frames);
         const auto delivered=now();
         if(processed){
@@ -859,9 +862,17 @@ void MiniaudioBackend::previewMetronomeClick(bool accent) {
         throw;
     }
 }
-void MiniaudioBackend::stopMetronomePreview() {
+void MiniaudioBackend::stopPreviewOnly() {
     if(running() && impl_->clickOnly.load(std::memory_order_acquire))stop();
 }
+void MiniaudioBackend::previewInterval(double root,double target) {
+    const double limit=.49*sampleRate();
+    if(!(root>0. && root<limit && target>0. && target<limit))
+        throw std::invalid_argument("Outside the audition frequency range.");
+    if(!running())startPlayback(true);
+    impl_->intervals.play(root,target);
+}
+void MiniaudioBackend::releaseInterval() noexcept {impl_->intervals.release();}
 void MiniaudioBackend::startPlayback(bool clickOnly,[[maybe_unused]] bool transport) {
     bool resume=false;
 #if defined(MA_HAS_WASAPI)
@@ -880,6 +891,7 @@ void MiniaudioBackend::startPlayback(bool clickOnly,[[maybe_unused]] bool transp
     impl_->clickOnly.store(clickOnly,std::memory_order_release);
     bool starting=!ma_device_is_started(&impl_->device);
     if(starting || resume){
+        impl_->intervals.resetForStart();
 #if defined(CW_WIN64_PLUGIN_CONTEXT) && defined(MA_HAS_WASAPI)
         bool useMixWorker=!clickOnly && !impl_->input && impl_->context.callbacks.onDeviceStop==Impl::stopOnWorker &&
                           impl_->engine->hasCompensatedDeviceWork();
@@ -998,6 +1010,7 @@ void MiniaudioBackend::releaseIdleTransport(){
 #endif
 }
 bool MiniaudioBackend::stop() {
+    releaseInterval();
 #if defined(MA_HAS_WASAPI)
     if(impl_->transportStop.valid()){
         const auto result=impl_->transportStop.get();

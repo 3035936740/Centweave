@@ -78,7 +78,9 @@ class MiniaudioBackend {
     std::uint32_t playbackLeadIn() const noexcept;
     void holdPlayback(bool held) noexcept; // Keep the device running without advancing the engine.
     void previewMetronomeClick(bool accent);
-    void stopMetronomePreview();
+    void previewInterval(double root,double target);
+    void releaseInterval() noexcept;
+    void stopPreviewOnly();
     bool running() const;
     // Last completed block, from callback entry through both delivery and DSP.
     double callbackLoadPercent() const noexcept;

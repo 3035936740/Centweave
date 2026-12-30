@@ -4,6 +4,8 @@
 #include "core/NotePaste.h"
 #include "core/DrumKit.h"
 #include "core/NoteCopy.h"
+#include "core/Fjs.h"
+#include "ui/FjsControls.h"
 #include "engine/PatternSourceSlot.h"
 #include "core/NoteCurveEdit.h"
 #include "core/NotePitchCurve.h"
@@ -1509,6 +1511,7 @@ void AppShell::rollEditor(Rect area) {
     const auto &t = g().theme();
     auto &pattern = document_.patterns[patternIndex_];
     auto &notes = pattern.notes;
+    updateFjsCache(pattern);
     const auto &channel = document_.channels[channelIndex_];
     const bool drumKeys = generalDrums(channel,base_);
     // A newly selected kit normally lives an octave or two below the
@@ -2638,18 +2641,28 @@ void AppShell::rollEditor(Rect area) {
         rollSelectionBeat_=firstBeat_+double(origin.x-grid.x)/beatWidth_;
         rollSelectionRow_=highMidi_-double(origin.y-grid.y)/height*(highMidi_-lowMidi_);
         const auto modifiers=g().leftPressMods();
+        const bool ctrl=modifiers & gui::ModCtrl;
+        const bool shift=modifiers & gui::ModShift;
+        // Latch the target on press. Releasing Alt before the mouse must
+        // not turn a link marquee into a note selection (or vice versa).
+        const bool pitchBox=linkMode && !rollSlideMode_;
+        const bool selectEdges=linkMode && (rollSlideMode_ || (ctrl && (modifiers & gui::ModAlt)));
         if(linkMode) {
             rollSlideSource_.clear();
             rollPitchLinkGesture_={};
-            rollLinks_.begin(pattern.id,channelId,rollSlideMode_,modifiers & gui::ModShift,modifiers & gui::ModCtrl);
+            if(selectEdges)rollLinks_.begin(pattern.id,channelId,rollSlideMode_,shift,ctrl);
+            else rollLinks_={};
         }
-        rollSelectionToggle_=(modifiers & (gui::ModCtrl | gui::ModShift)) == (gui::ModCtrl | gui::ModShift);
-        rollSelectionBase_=(modifiers & gui::ModShift)?effectiveNoteSelection():std::unordered_set<std::string>{};
+        rollSelectionToggle_=ctrl && (shift || pitchBox);
+        rollSelectionBase_=shift && !(pitchBox && selectEdges)?effectiveNoteSelection():std::unordered_set<std::string>{};
+        if(pitchBox && selectEdges)noteSelection_.clear();
+        else if(pitchBox && ctrl)noteSelection_=effectiveNoteSelection();
         selected_.clear();
     } else if(!selecting_ && (press.pressed || (inside && g().pressed(1) && !rollSlideMode_)))rollLinks_={};
     std::optional<Rect> selectionBox;
+    const bool selectingLinks=selecting_ && linkMode && !rollLinks_.pattern.empty();
+    const bool pitchLinksOnly=selectingLinks && !rollSlideMode_;
     if(selecting_) {
-        noteSelection_=rollSelectionBase_;
         const float x=std::clamp(mouse.x,grid.x,grid.right());
         const float y=std::clamp(mouse.y,grid.y,grid.bottom());
         const auto origin=selectionOrigin();
@@ -2658,8 +2671,10 @@ void AppShell::rollEditor(Rect area) {
             selectionBox=Rect{std::min(origin.x,x),std::min(origin.y,y),std::max(1.f,width),std::max(1.f,height)};
             if(g().down(0))dl.fill(selectionBox->intersect(grid),t.selection);
         }
+        // Ctrl-click toggles one note. A real box starts afresh unless
+        // Shift was held, matching normal piano-roll box selection.
+        if(selectionBox || !manualLinkMode() || !rollSelectionToggle_)noteSelection_=rollSelectionBase_;
     }
-    const bool selectingLinks=selecting_ && linkMode && !rollLinks_.pattern.empty();
     const auto linkBox=selectingLinks?selectionBox:std::nullopt;
     const bool clickLink=selectingLinks && !selectionBox && !g().down(0) && grid.contains(mouse);
     const bool previewLinks=selectingLinks && !rollLinks_.selected.empty();
@@ -2954,7 +2969,7 @@ void AppShell::rollEditor(Rect area) {
         if (band.h<=0) return;
         const Rect r{left, band.y, std::max(3.f, right - left - 1), band.h};
         if(practice.extra && !draft && i==practice.mistake)guideMark("roll-first",r.intersect(grid));
-        if(!draft && !ghost && selectionBox && selectionBox->overlaps(r))noteSelection_.insert(n.id);
+        if(!draft && !ghost && !pitchLinksOnly && selectionBox && selectionBox->overlaps(r))noteSelection_.insert(n.id);
         if(offscreen){
             if(manualLinkMode())pitchLinkCenters.emplace(&n,r.cy());
             return;
@@ -3047,7 +3062,9 @@ void AppShell::rollEditor(Rect area) {
             dl.line({left, r.cy()}, {tx, ty}, withAlpha(t.accent, ghost ? .4f : .95f), 2);
             dl.circle({tx, ty}, 3, withAlpha(t.accent, ghost ? .4f : .95f));
         }
-        if(r.w > 14 && (r.h >= 9 || separateOffsets)) {
+        if(pattern.fjs.enabled && !ghost && !draft && !drumKeys) {
+            drawFjsLabel(n,showTriangle?r.takeLeft(handle.x-r.x):r,n.muted?t.text:t.noteText);
+        } else if(r.w > 14 && (r.h >= 9 || separateOffsets)) {
             auto text = noteLabelAt(n, noteHz, framework ? &*framework : nullptr);
             int size = int(std::clamp(r.h - 2, 8.f, float(t.smallFont)));
             const bool linkGrips=!draft && !ghost && manualLinkMode();
@@ -3325,6 +3342,21 @@ void AppShell::rollEditor(Rect area) {
         dl.line(rollSlice_->origin,mouse,t.accent,2);
         g().setCursor(gui::Cursor::Crosshair);
     }
+    // The draft belongs to the spelling dialog, never to the live note or
+    // hit-test list. Project its solved pitch through the same axis as notes.
+    if(fjsDraft_ && fjsDraft_->result && fjsDraft_->candidate && fjsDraft_->pattern==pattern.id &&
+       fjsDraft_->target.channelId==channelId) {
+        const auto &target=fjsDraft_->target;
+        const double beat=target.start.value();
+        const float y=yAt(fjsDraft_->candidate->targetHz,beat),x=xOf(beat);
+        const float right=std::max(x+4.f,xOf(beat+target.duration.value())-1.f);
+        if(y>=grid.y && y<grid.bottom() && right>=grid.x && x<grid.right()) {
+            dl.hline(grid.x,grid.right(),y,withAlpha(t.accent,.36f));
+            dl.fill({x,y-3.f,right-x,6.f},withAlpha(t.accent,.38f));
+            dl.stroke({x,y-3.f,right-x,6.f},t.accent);
+        }
+    }
+
     // ----- playhead and selection box
     const float cursorX=lockedX.value_or(timelinePlayheadX(xOf(visualBeat),running));
     const float anchorX = rangeHere && !(previewHere && rollPreview_->wholePattern)
@@ -3339,11 +3371,11 @@ void AppShell::rollEditor(Rect area) {
     if(selectionBox && g().down(0))dl.stroke(selectionBox->intersect(grid),t.selectionBorder);
     if(selecting_ && !g().down(0)) {
         rollDragScrollVelocity_=rollDragTimeScrollVelocity_=0;
-        if(!selectionBox && hit>=0) {
+        if(!selectionBox && hit>=0 && !pitchLinksOnly) {
             const auto &id=notes[std::size_t(hit)].id;
             lastNoteVelocity_=notes[std::size_t(hit)].velocity;
             if(!rollSelectionToggle_ || !noteSelection_.erase(id))noteSelection_.insert(id);
-        }
+        } else if(!selectionBox && manualLinkMode())noteSelection_=rollSelectionBase_;
         selecting_=false;
         rollSelectionBase_.clear();
         if(!noteSelection_.empty())selected_=*noteSelection_.begin();
@@ -4308,7 +4340,7 @@ void AppShell::rollEditor(Rect area) {
         const auto text = describePitch(hz, document_.referenceHz, flatNames_);
         char detail[96];
         std::snprintf(detail, sizeof(detail), "%s  |  %.6f Hz  |  %.0f%%", text.name.c_str(), hz, n.velocity * 100);
-        g().hint(detail);
+        if(!pattern.fjs.enabled || drumKeys)g().hint(detail);
         if (pitchLinkHandleHovered) {
             g().setCursor(gui::Cursor::Hand);
             g().hint(L("Click or drag either end of a note to link it."));
@@ -4382,6 +4414,7 @@ void AppShell::rollEditor(Rect area) {
         if(canSplit(note,beat)){
             try{
                 auto [left,right]=splitRollNote(note,beat,document_.referenceHz);
+                if(hasFjs(pattern))right.fjsOrigin=FjsIndex(pattern).detached(note);
                 if(trimClick) {
                     right.id=left.id;
                     note=left.duration.value()>=right.duration.value()?std::move(left):std::move(right);
@@ -4413,10 +4446,13 @@ void AppShell::rollEditor(Rect area) {
                 // Resolve every expression slice before publishing any of them.
                 std::vector<std::pair<Note,Note>> parts;
                 parts.reserve(sliceCuts.size());
+                std::optional<FjsIndex> names;
+                if(hasFjs(pattern))names.emplace(pattern);
                 auto selection=noteSelection_;
                 for(const auto &[index,beat]:sliceCuts) {
                     const auto &note=notes[index];
-                    const auto &split=parts.emplace_back(splitRollNote(note,beat,document_.referenceHz));
+                    auto &split=parts.emplace_back(splitRollNote(note,beat,document_.referenceHz));
+                    if(names)split.second.fjsOrigin=names->detached(note);
                     if(selection.contains(note.id) || note.id==selected_)selection.insert(split.second.id);
                 }
                 notes.reserve(notes.size()+parts.size());
@@ -4443,6 +4479,7 @@ void AppShell::rollEditor(Rect area) {
         copy.diagramInterval.reset();
         copy.diagramRatio.clear();
         copy.pitchLinks.clear();
+        copy.fjsOrigin={};
         copy.adaptive={};
         copy.pitchLinkAnchor=false;
         return copy;
@@ -4548,8 +4585,14 @@ void AppShell::rollEditor(Rect area) {
             const auto firstCopy = notes.size();
             std::unordered_map<std::string, std::string> ids;
             ids.reserve(copies.size());
+            std::vector<Note> namedCopies;
+            if(std::ranges::any_of(notes,[](const Note &n){return bool(n.fjsOrigin);})) {
+                for(const auto original:copies)namedCopies.push_back(notes[original]);
+                reconcileFjsOrigins(namedCopies,pattern);
+            }
             for(const auto original:copies) {
                 auto copy=detachedCopy(notes[original]);
+                if(!namedCopies.empty())copy.fjsOrigin=namedCopies[notes.size()-firstCopy].fjsOrigin;
                 copy.slide = notes[original].slide;
                 copy.diagramParent=notes[original].diagramParent;
                 copy.diagramInterval=notes[original].diagramInterval;
@@ -4951,6 +4994,7 @@ void AppShell::rollSelectionShortcuts(double pointerBeat,double cursorBeat) {
         std::vector<Note> copied;
         for(const auto &note : notes)
             if(note.channelId == channelId && selection.contains(note.id))copied.push_back(note);
+        reconcileFjsOrigins(copied,document_.patterns[patternIndex_]);
         if(!cut || !copied.empty())noteClipboard_ = std::move(copied);
         if(cut && !noteClipboard_.empty()) {
             std::unordered_set<std::string> ids;
@@ -5140,7 +5184,8 @@ void AppShell::inspector(Form &f) {
         auto restored=link;
         restored.interval.cents=0.;
         const auto row=f.row(26);
-        g().label(row.cutLeft(158),nominalLabel(restored,currentLabelArrows()),t.accent,t.smallFont);
+        g().label(row.cutLeft(158),nominalLabel(restored,currentLabelArrows(),
+                  pattern.fjs.enabled && pattern.fjs.expandExpressions),t.accent,t.smallFont);
         const bool restore=g().button(L("Restore linked pitch"),row.takeLeft(150).takeTop(23));
         if(restore) {
             try {

@@ -81,6 +81,8 @@ struct ControlMenu {
     bool commitDragOnRelease = false;
     // Live sliders keep reporting while held and include a final pointer move.
     bool sampleDragEnd = false;
+    // Signed offsets with a separate numeric readout use a zero-centred track.
+    bool bipolarTrack = false;
 };
 
 // Row/column helpers for explicit layouts.
@@ -221,6 +223,8 @@ class Gui {
     // ----- hints, tooltips, cursor
     void hint(std::string_view text);
     const std::string &hintText() const {return hint_;}
+    // Lower priority than hovered controls, independent of the previous frame.
+    void fallbackHint(std::string_view text) {if(nextHint_.empty())hint(text);}
     void tooltip(std::string_view text);
     void setCursor(Cursor cursor) {cursor_ = cursor;}
     Cursor cursor() const {return cursor_;}
@@ -243,7 +247,9 @@ class Gui {
     bool isPopupOpen(std::string_view key) const;
     bool popupOpen() const {return !openPopups_.empty();}
     // height 0 sizes the popup to its menu items.
-    bool beginPopup(std::string_view key, Rect anchor, float width, float height = 0, Side side = Side::Below);
+    // A cursor popup may opt into a draggable title at the top left of its content.
+    bool beginPopup(std::string_view key, Rect anchor, float width, float height = 0, Side side = Side::Below,
+                    Vec2 dragArea = {});
     void endPopup();
     void closePopup();
     void closeAllPopups();

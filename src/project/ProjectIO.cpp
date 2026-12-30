@@ -12,6 +12,7 @@
 #include "core/RankScale.h"
 #include "core/TuningRatio.h"
 #include "core/PitchLinks.h"
+#include "core/Fjs.h"
 #include "core/IntervalMapping.h"
 #include "project/IntervalMappingIO.h"
 #include "core/AdaptiveJI.h"
@@ -498,7 +499,7 @@ static constexpr int hostPitchProjectVersion=97;
 static constexpr int drumKitProjectVersion=98;
 static constexpr int automationSectionProjectVersion=99;
 static constexpr int tonnetzProjectVersion=100;
-static constexpr int newestProjectVersion=rankMappingVersion;
+static constexpr int newestProjectVersion=notationVersion;
 static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
                               const std::optional<ScaleBuildSource> &source) {
     if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
@@ -526,6 +527,8 @@ static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    if(std::ranges::any_of(d.intervalMappings,[](const auto &m){return m.constraints.has_value();}) ||
+       std::ranges::any_of(d.patterns,hasFjs))return notationVersion;
     if(hasIntervalMappings(d)) {
         for(const auto &m:d.intervalMappings)if(!m.rankRatios.empty())return rankMappingVersion;
         for(const auto &mark:d.markers)if(mark.mapping.get().followRankGenerator) {
@@ -893,6 +896,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
         validateAdaptive(p,d.referenceHz);
         std::map<std::string_view,std::size_t> recipes;
         json jp = {{"id", p.id}, {"name", p.name}, {"notes", json::array()}};
+        saveFjs(jp,p);
         if (p.arrangementOnly) jp["arrangementOnly"] = true;
         if(p.clipColor)jp["clipColor"]=*p.clipColor;
         if(p.audioClip){
@@ -1658,6 +1662,7 @@ static Document parseProjectDataImpl(json j,const Document *before) {
                 p.notes.back().slide = NoteSlide{slide->at("target").get<std::string>(), AutomationShape(shape.get<unsigned>())};
             }
         }
+        readFjs(x,p,version);
         if(before && !hasNominalLinks(p)) {
             const auto prior=std::ranges::find(before->patterns,p.id,&Pattern::id);
             if(prior!=before->patterns.end()) {

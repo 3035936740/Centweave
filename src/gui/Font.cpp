@@ -39,8 +39,8 @@ struct Font::Impl {
     struct GlyphSource {
         const Face *face;
         int index;
-        bool subscript = false;
-        float scale(int size) const {return face->scale(size) * (subscript ? .68f : 1.f);}
+        float baselineShift = 0.f;
+        float scale(int size) const {return face->scale(size) * (baselineShift ? .68f : 1.f);}
     };
     GlyphSource glyphSource(std::uint32_t cp) const {
         int index = 0;
@@ -49,7 +49,14 @@ struct Font::Impl {
             // The bundled SC and JP faces lack Unicode subscripts. Prefer native glyphs when available.
             const auto baselineChar = cp == 0x208b ? '-' : '0' + (cp-0x2080);
             face = &forCodepoint(baselineChar,index);
-            if (index) return {face,index,true};
+            if (index) return {face,index,.14f};
+        }
+        // Fill only missing superscript digits. Unicode places 1, 2 and 3
+        // in Latin-1, outside the superscript block.
+        if (!index && (cp==0x2070 || (cp>=0x2074 && cp<=0x2079) || cp==0xb9 || cp==0xb2 || cp==0xb3)) {
+            const auto digit=cp==0xb9?1u:cp==0xb2?2u:cp==0xb3?3u:cp-0x2070;
+            face=&forCodepoint('0'+digit,index);
+            if (index) return {face,index,-.37f};
         }
         // Keep Monzo/Val text intact when a bundled face lacks mathematical angle brackets.
         if (!index && (cp == 0x27e8 || cp == 0x27e9)) {
@@ -153,7 +160,7 @@ const Glyph &Font::glyph(std::uint32_t cp, int size, int subpixel) {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     stbtt_GetGlyphBitmapBoxSubpixel(&face.info, index, s, s, shift, 0, &x0, &y0, &x1, &y1);
     if(x1 > x0 && y1 > y0 && cp != ' ') {
-        g.x0 = std::int16_t(x0);g.y0 = std::int16_t(y0 + (source.subscript ? std::lround(size * .14f) : 0));
+        g.x0 = std::int16_t(x0);g.y0 = std::int16_t(y0 + std::lround(size * source.baselineShift));
         g.w = std::uint16_t(x1 - x0);g.h = std::uint16_t(y1 - y0);
         g.offset = std::uint32_t(d.bitmaps.size());
         d.bitmaps.resize(d.bitmaps.size() + std::size_t(g.w) * g.h);

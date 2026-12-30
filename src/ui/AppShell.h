@@ -64,6 +64,9 @@ namespace extensions { class WorkspaceExtensions; }
 namespace pitchTest { struct Test; }
 struct ImportedMidi;
 struct NominalMarkerDraft;
+struct FjsUi;
+struct FjsJob;
+struct FjsDraft;
 struct NominalChangeReview;
 struct NominalLinkDraft;
 struct NominalGridCache;
@@ -212,7 +215,7 @@ class AppShell {
         More, Quantizer, Apply, NoChanges, CancelEmpty, Palette, Swatch,
         Move, Resize, Erase, Inspect, VelocityLane, Velocity
     };
-    enum class MarkerLesson { None, Origin, Across, Keys, Build, Edt, Meantone, Scala };
+    enum class MarkerLesson { None, Origin, Across, Keys, Build, Edt, Meantone, Scala, Constraints };
     enum class SettingsCue { Output, Input, ApplyAudio, RefreshMidi, MidiDevice, ConnectMidi, Theme, Locations, Close };
     struct GuideState {
         bool open = false, helpOpen = false, observed = false, position = false;
@@ -348,6 +351,14 @@ class AppShell {
     };
     void openMappingPage(MarkerDraft &,PatternPitchGrid);
     void mappingPage(MarkerDraft &);
+    void rttEditor(MarkerDraft &);
+    void useRttDraft(MarkerDraft &,bool review);
+    enum class IntervalSource { None, Draft, Original };
+    bool intervalButton(gui::Rect area,IntervalSource source,bool enabled=true);
+    void auditionInterval(double sourceHz,double targetHz,IntervalSource source=IntervalSource::Draft);
+    void releaseIntervalAudition();
+    IntervalSource intervalSource_=IntervalSource::None;
+    double intervalAuditionUntil_=0.;
     void finishMarkerMapping(Document &,Marker &,const MarkerDraft &);
     bool reviewMappingChange(Document &,MarkerDraft &,bool direct=false,bool preview=false);
     void mappingReview(MarkerDraft &);
@@ -1202,6 +1213,9 @@ class AppShell {
     bool rollDegreeNumbers_ = false;
     LinkSnapCache linkSnap_=buildLinkSnap({});
     LinkSnapSettings linkDraft_;
+    FjsSettings linkFjsDraft_;
+    bool linkFjsResume_=false;
+    std::shared_ptr<FjsDraft> linkFjsPending_;
     bool adaptiveMode() const {return rollPitchLinkMode_ && linkSnap_.settings.adaptiveMode;}
     bool manualLinkMode() const {return rollPitchLinkMode_ && !linkSnap_.settings.adaptiveMode;}
     struct AdaptivePreview {
@@ -1253,6 +1267,21 @@ class AppShell {
     std::vector<LinkCandidate> recentLinks_;
     std::vector<std::pair<std::string,std::string>> linkChoices_;
     void linkSnapSettings(gui::Rect);
+    std::shared_ptr<FjsUi> fjsUi_;
+    std::shared_ptr<FjsJob> fjsJob_;
+    std::shared_ptr<FjsDraft> fjsDraft_;
+    std::string fjsQuickPattern_,fjsQuickOrigin_;
+    FjsName fjsQuickName_;
+    bool fjsQuickNominal_=false;
+    void beginFjsEdit(Pattern &,std::string source,const Note *target=nullptr,bool create=false);
+    void beginFjsLink(Pattern &,std::string source,const Note &target,bool create,PitchLinkEndpoints,bool unison=false);
+    void fjsDialog();
+    void previewFjsLink(FjsDraft &,const Pattern &);
+    void acceptFjsLink(FjsDraft &,Pattern &);
+    void applyFjsSettings(Pattern &,const FjsSettings &,const FjsDraft *details);
+    void updateFjsCache(const Pattern &);
+    void drawFjsLabel(const Note &,gui::Rect,gui::Rgba);
+    void commitFjsMetadata(Document before);
     void rememberLink(const PitchLinkInterval &);
     // One in-flight calculation. Its snapshot and result own all data, so
     // cancelling a gesture or undoing an edit never has to wait for the worker.
@@ -1435,7 +1464,7 @@ class AppShell {
     std::shared_ptr<const Document> savedDocument_;
     bool documentUnsaved_ = true;
     bool hasUnsavedChanges() const {return documentUnsaved_ || pluginStateUnsaved_ || !panelCommits_.empty();}
-    void refreshSaveState() {documentUnsaved_ = !savedDocument_ || !(document_ == *savedDocument_);}
+    void refreshSaveState() {fjsUi_.reset();documentUnsaved_ = !savedDocument_ || !(document_ == *savedDocument_);}
     enum class ProjectAction {None, Close, New, Demo, Open, Import};
     std::unique_ptr<Document> pendingImportedProject_;
     enum class SaveChoice {Save, Discard, Cancel};

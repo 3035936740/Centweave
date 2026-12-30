@@ -28,7 +28,7 @@ Write **C♯5 + 32 cents** in the Piano Roll, or enter **431 Hz** in the Frequen
 
 Open **Beginner guide → First session** and click **Open example**. Follow the arrows to play and stop the song, then double-click a clip to see its notes. Choose **Make your first loop** to write a short piece. Save your current work before opening an exercise. Press **Ctrl + Shift + S** to save a practice copy of an example.
 
-You can jump straight to a topic such as microtonal editing, automation or recording. In **Help → Keyboard and mouse shortcuts**, search by key or action. Try “quantize” to compare quick edits with the preview.
+You can jump straight to a topic such as microtonal editing, automation or recording. In **Help → Keyboard and mouse shortcuts**, search by key, action or category. Try `Ctrl+Alt` for link selection, or `FJS`, `RTT` and `Tonnetz` for their keyboard and mouse controls.
 
 - **Built-in resources** — Press **F8** and expand **Preset plugins**, **SoundFonts** or **Samples**. Drag an instrument to a channel, an effect to a mixer strip or a sample to the playlist. Click a sample to audition it. The search box also looks inside collapsed folders. Click the star to save a favorite. [Sample credits](resources/samples/README.md).
 - **22 EDO** — Under **File → Example songs**, choose `Flight-of-the-Bumblebee-22EDO-zhenlige.cwv` below the Liszt example. Press **F7** to see the opening tuning marker. The marker and scale-building lessons use this project at A4 = 440 Hz.
@@ -64,6 +64,11 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | Set a custom snap interval in either editor | Time grid → Custom |
 | Pan the roll | Drag with the middle mouse button |
 | Toggle the Piano Roll | F7 |
+| Locate a ghost note | Double-right-click it to reveal the note in its source pattern and instrument |
+| Select notes or links in Pitch Linking | Hold Ctrl for notes or Ctrl + Alt for links. Click to toggle a single item or drag to select a group. |
+| Create a unison link | Drag a handle into empty space and hold Shift on release. FJS keeps the source spelling. |
+| Choose an FJS spelling | Arrow keys select silently, Enter confirms and Esc cancels. Drag the title bar to move the picker. |
+| Adjust an RTT draft | Left and Right change the interval by 0.01 cent. Press Enter for exact input or Ctrl + Z to undo a draft edit. |
 | Delete one note | Left-click it, then press Delete, or right-click the note |
 | Save or Save As | Ctrl + S or Ctrl + Shift + S |
 | Edit a RasterTone sound | Click **+** in the Channel Rack and choose **RasterTone**. Click the channel name, drag across the waveform and hold a key below to listen. New channels open on **Custom tone** with **Extension line** selected. |
@@ -139,6 +144,9 @@ Use **P** to draw a clip, **B** to paint, **D** to delete, **E** to select, **C*
 - **Right Shift + left-click** splits a note. **Right Shift + right-click** splits and removes the shorter piece. **Ctrl + Left Alt + wheel** adjusts the velocity of the note under the pointer.
 
 #### Pitch Linking
+
+- Open the gear and select **Note spelling → FJS**. **Interval space** supplies the modifier primes. Enable **Common ratios** to list simple ratios first. By default, ratios refer to the original spelling origin. Turn on **Expand expressions** to see the factors in a ratio such as `40/27 = 3/2*80/81`.
+- In a scale marker, open **Interval mapping → Common mappings** and choose **Build from constraints** at the end of the list. Click **Audition draft** for about four seconds of audio, or click the lit button again to stop early.
 
 - Click or drag from a note handle to another note or an empty spot. Links apply immediately by default. Double-click an unused handle to preview a linked note at the start (left) or end (right) of the source. Click **Apply** to create it. Double-click a connected handle to edit a link, choosing one if several share the handle. The gear beside **Pitch Linking** can enable **Open editor when linking**.
 - Click a handle and move the pointer, or hold the handle and drag. Move past a grid edge to scroll. The wheel scrolls pitch. Shift + wheel or a horizontal wheel scrolls time. Release a drag inside the grid to link, or release outside the grid or press Esc to cancel.

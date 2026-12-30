@@ -226,14 +226,34 @@ static int checkScorePiano(const std::filesystem::path &base,const std::filesyst
         look.style=1;
         frame(.4,(tag+"-horizontal.png").c_str());
     }
-    look.style=0;
     look.pitchZoom=.5;
-    for(int edo:{12,17,31}) {
+    for(int edo:{12,17,31})for(int layout:{0,1,2}) {
+        look.style=layout;
         look.keyboardEdo=edo;
-        const auto wide=frame(-.25);
-        const auto sample=[&](int x){return gui::red(wide[(surface.height-4)*surface.width+x]);};
-        require(sample(15)<40 && sample(surface.width-16)<40 && sample(surface.width/2+3)>120,
-                "Extra white surface outside the zoomed-out keyboard");
+        const bool track=layout==1;
+        const auto length=track?surface.height:surface.width;
+        for(float shift:{0.f,-2.375f,3.125f}) {
+            const auto tag="extended-"+std::to_string(edo)+"-"+std::to_string(layout)+".png";
+            const auto wide=frame(-.25,shift<0?tag.c_str():nullptr,track?gui::Vec2{0,shift}:gui::Vec2{shift,0});
+            for(int start:{3,length/2-24,length-51}) {
+                int white=0,dark=0;
+                for(int i=start;i<start+48;++i) {
+                    const int front=track?i*surface.width+4:(layout==2?4:surface.height-5)*surface.width+i;
+                    const int back=track?i*surface.width+int(surface.width*.085):
+                        (layout==2?int(surface.height*.085):int(surface.height*.915))*surface.width+i;
+                    white+=gui::red(wide[front])>105;
+                    dark+=gui::red(wide[back])<125;
+                }
+                require(white>=18 && dark>=2,"Panned piano must show both key faces across the viewport");
+            }
+        }
+    }
+    look.keyboardEdo=maxTuningDegrees;
+    look.pitchZoom=.275;
+    for(float shift:{0.f,-128.f,128.f}) {
+        gui::DrawList denseKeys;
+        drawScorePreview(denseKeys,font,{0,0,float(surface.width),float(surface.height)},*scene,layers,look,-.25,nullptr,{shift,0});
+        require(denseKeys.commands().size()<std::size_t(surface.width)*32,"Key drawing exceeded the visible pixel budget");
     }
     look=saved;
     surface.resize(look.width,look.height);

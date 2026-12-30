@@ -315,13 +315,29 @@ bool Gui::slider(std::string_view key, Rect r, double &value, double lo, double 
         controlResetMenu(sid, r, enabled && menu.defaultValue.has_value(), menu.createAutomation))
         value = std::clamp(*menu.defaultValue, lo, hi);
     const auto &t = theme_;
-    dl().fill(r, t.field);
     const float n = float(std::clamp(toNorm(value), 0., 1.));
-    const Rect fill{r.x + 1, r.y + 1, std::round((r.w - 2) * n), r.h - 2};
-    dl().gradient(fill, enabled ? mix(t.accentDim, t.panelLight, .35f) : t.panelDark, enabled ? t.accentDim : t.panelDark);
-    dl().fill({fill.right() - 2, r.y + 1, 2, r.h - 2}, enabled ? t.accent : t.textDisabled);
-    dl().stroke(r, p.hovered ? t.borderLight : t.fieldBorder);
-    dl().textIn(font_, r.shrink(4, 0), format(fmt, value), enabled ? t.textBright : t.textDisabled, t.smallFont, Align::Center);
+    if(menu.bipolarTrack && lo<0. && hi>0. && r.w>=12) {
+        const float cy=std::round(r.cy());
+        const Rect track{r.x+2,cy-3,trackWidth,6};
+        const float zero=std::round(track.x+trackWidth*float(toNorm(0.)));
+        const float x=std::round(track.x+trackWidth*n);
+        dl().fill(track,t.field);
+        dl().stroke(track,t.fieldBorder);
+        for(const float f:{.25f,.75f})dl().vline(std::round(track.x+trackWidth*f),cy-4,cy+4,t.borderLight);
+        if(zero!=x)dl().fill({std::min(x,zero),cy-2,std::abs(x-zero),4},enabled?t.accent:t.textDisabled);
+        dl().vline(zero,cy-8,cy+8,t.textDim);
+        const Rect thumb{std::clamp(x-4,r.x,r.right()-8),cy-8,8,16};
+        dl().gradient(thumb,enabled?t.buttonHoverTop:t.panelLight,enabled?t.buttonBottom:t.panelDark);
+        dl().stroke(thumb,enabled && (p.hovered || p.held)?t.accent:t.fieldBorder);
+        dl().vline(x,cy-5,cy+5,enabled?t.accent:t.textDisabled);
+    } else {
+        dl().fill(r, t.field);
+        const Rect fill{r.x + 1, r.y + 1, std::round((r.w - 2) * n), r.h - 2};
+        dl().gradient(fill, enabled ? mix(t.accentDim, t.panelLight, .35f) : t.panelDark, enabled ? t.accentDim : t.panelDark);
+        dl().fill({fill.right() - 2, r.y + 1, 2, r.h - 2}, enabled ? t.accent : t.textDisabled);
+        dl().stroke(r, p.hovered ? t.borderLight : t.fieldBorder);
+        dl().textIn(font_, r.shrink(4, 0), format(fmt, value), enabled ? t.textBright : t.textDisabled, t.smallFont, Align::Center);
+    }
     const bool preview=menu.commitDragOnRelease && p.held && !p.released && isActive(sid);
     return !preview && value != before;
 }

@@ -454,7 +454,7 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     app.selected_.clear();
     app.noteSelection_.clear();
     const auto beforeAdaptive=app.document_;
-    go(8,9);
+    go(8,10);
     click(aim());click(aim());
     require(ui.popupOpen() && app.linkDraft_.adaptiveMode && !app.guide_.observed,
             "Adaptive JI segment did not point to Apply");
@@ -752,6 +752,17 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     require(app.document_==beforeSearch,"Shortcut search modified the document");
     click(point("Clear"));
     require(app.shortcutsSearch_.empty(),"Clearing shortcut search did not work");
+    const auto findShortcut=[&](const char *query,const char *action,const char *file) {
+        click(point("Search keys or actions"));type(query);
+        require(point(action).y>0,"Missing shortcut action");
+        snapshot(file);
+        click(point("Clear"));
+    };
+    findShortcut("Ctrl + Alt","Box-select pitch links, leaving notes out","keys-links.png");
+    findShortcut("FJS","Select a candidate without auditioning","keys-fjs.png");
+    findShortcut("RTT","Nudge the selected interval by 0.01 cent","keys-rtt.png");
+    findShortcut("Tonnetz","Zoom the Tonnetz lattice","keys-tonnetz.png");
+    require(app.document_==beforeSearch,"Searching mouse gestures changed the project");
     app.setUiLanguage("ja",false);frame();frame();
     click(point("Search keys or actions"));type("Ctrl+wheel");
     snapshot("keys-ja.png");
@@ -913,8 +924,28 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     doubleClick(aim());replaceField("31");
     require(app.scorePreviewSettings_.keyboardEdo==31 && app.guide_.observed,
             "The preview did not use the guided EDO");
+    {
+        // Open this step directly on an existing project with Tonnetz saved on.
+        const auto saved=app.document_.tonnetz;
+        auto &view=app.scorePreviewSettings_.tonnetz;
+        app.document_.tonnetz.enabled=true;
+        view=app.document_.tonnetz;
+        app.tonnetzDraft_=view;
+        app.tonnetzDraft_->showStats=!view.showStats;
+        const auto draft=app.tonnetzDraft_;
+        const auto actions=app.history_.actions().size();
+        go(13,6);
+        click(aim());
+        require(!view.enabled && !app.guide_.observed && app.document_.tonnetz.enabled,
+                "Tonnetz comparison saved a temporary change");
+        click(aim());
+        require(app.guide_.observed && view==app.document_.tonnetz && app.tonnetzDraft_==draft &&
+                app.history_.actions().size()==actions,"Tonnetz comparison lost settings or changed history");
+        view=app.document_.tonnetz=saved;
+        app.tonnetzDraft_.reset();
+    }
     const auto originalFisheye=app.scorePreviewSettings_.fisheye;
-    go(13,5);
+    go(13,8);
     click(aim());frame();
     snapshot("preview-fx.png");
     require(app.scorePreviewTab_==1 && !app.guide_.observed,"Opening FX must not complete Fisheye");
@@ -946,7 +977,7 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     require(app.scorePreviewPlaying_ && !app.guide_.observed,"Preview did not play");
     click(aim());
     require(!app.scorePreviewPlaying_ && app.scorePreviewPosition_==0 && app.guide_.observed,"Preview did not stop");
-    go(13,6);
+    go(13,9);
     for(int i=0;i<3 && !app.fileRequest_;++i)click(aim());
     require(app.fileRequest_ && app.scorePreviewTab_==2 && !app.guide_.observed,"Missing video export options");
     click(point("Cancel"));
@@ -1172,7 +1203,7 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     click(aim());
     require(!ui.popupOpen() && app.guide_.observed && app.document_==beforePreview,
             "Cents preview failed to cancel without changing notes");
-    go(8,10);
+    go(8,11);
     for(int i=0;i<2 && (!app.rollSlideMode_ || app.rollTool_!=AppShell::RollTool::Draw);++i)click(aim());
     snapshot("slide-grip.png");
     click(aim());

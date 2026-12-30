@@ -73,7 +73,8 @@ inline PitchLinkInterval resolvedInterval(const PitchLink &link) {
     return link.nominal?PitchLinkInterval{{},link.nominal->mappedCents+link.interval.cents}:link.interval;
 }
 void setPitchLink(Pattern &,std::string_view source,std::string_view target,
-                  PitchLinkInterval,double referenceHz,PitchLinkEndpoints = {},std::optional<NominalLink> = {});
+                  PitchLinkInterval,double referenceHz,PitchLinkEndpoints = {},std::optional<NominalLink> = {},
+                  bool keepTarget=false);
 void solveNominalComponents(Pattern &,double referenceHz,const Pattern *before=nullptr);
 void removePitchLink(Pattern &,std::string_view source,std::string_view target);
 void selectPitchLinkAnchors(Pattern &);

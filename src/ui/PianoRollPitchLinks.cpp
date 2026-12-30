@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "ui/FjsControls.h"
 #include "ui/BeginnerGuide.h"
 #include "gui/MenuAppearance.h"
 #include "ui/AppearanceColorField.h"
@@ -664,9 +665,15 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
 void AppShell::linkSnapSettings(gui::Rect anchor) {
     auto &ui=g();
     constexpr auto popup="link-snap-options";
+    if(linkFjsResume_) {
+        linkFjsResume_=false;
+        ui.openPopup(popup);
+    }
     if(!ui.isPopupOpen(popup))guideMark("link-advanced",anchor);
     if(ui.iconButton("link-settings",gui::Icon::Gear,anchor,ui.isPopupOpen(popup),L("Pitch linking settings"))) {
         linkDraft_=linkSnap_.settings;
+        linkFjsDraft_=document_.patterns[patternIndex_].fjs;
+        linkFjsPending_.reset();
         linkAdvanced_=false;
         linkPreview_={};
         ui.togglePopup(popup);
@@ -679,7 +686,10 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
         const auto center=ui.screen().centered(width,height);
         anchor={center.x,center.y-1,0,0};
     }
-    if(!ui.beginPopup(popup,anchor,width,height))return;
+    if(!ui.beginPopup(popup,anchor,width,height)) {
+        if(!fjsDraft_)linkFjsPending_.reset();
+        return;
+    }
     auto &s=linkDraft_;
     const auto &theme=ui.theme();
     const auto row=[&]{return ui.menuRow(25).shrink(3,1);};
@@ -695,7 +705,8 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
     const bool adaptive=guide_.lesson=="link-adaptive";
     const bool manualLesson=guide_.open && !guide_.observed && (guide_.linkGestureLesson() || guide_.wanted=="roll-link");
     const bool custom=guide_.lesson=="link-custom";
-    const bool advanced=teaching && !adaptive && !custom;
+    const bool teachFjs=teaching && guide_.lesson=="link-fjs";
+    const bool advanced=teaching && !adaptive && !custom && !teachFjs;
     const bool inlineGuide=expanded && teaching;
     const float guideHeight=inlineGuide?44.f:0.f;
     if(!expanded){
@@ -733,7 +744,22 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
                 ui.number("smooth-time",line.cutLeft(185),a.smoothMs,1.,60000.,1.);
             }
             ui.menuSeparator();
-        }else ui.checkbox(L("Open editor when linking"),row(),s.prompt);
+        }else {
+            const std::array<std::string_view,2> views{L("Standard names"),"FJS"};
+            const auto view=row();
+            ui.label(view.takeLeft(130),L("Note spelling"),theme.textDim);
+            auto &fjs=linkFjsDraft_;
+            fjs.enabled=ui.segmented("link-fjs",view.cutLeft(130),views,fjs.enabled?1:0)==1;
+            const auto editor=row();
+            ui.checkbox(L("Open editor when linking"),fjs.enabled?editor.takeLeft(180):editor,s.prompt);
+            if(fjs.enabled){
+                const auto box=editor.cutLeft(186);
+                ui.checkbox(L("Expand expressions"),box,fjs.expandExpressions);
+                if(ui.hoverable(box))ui.tooltip(L("Ratios are relative to the FJS origin. Expand only to see how the Pythagorean interval and FJS corrections combine, e.g. 40/27 = 3/2 * 80/81. Pitch stays unchanged."));
+            }
+            if(teachFjs && !fjs.enabled)guidePopupCue(view.cutLeft(130).cutLeft((view.w-130)*.5f),
+                "Choose FJS under Note spelling. The controls below change with this choice.");
+        }
         const auto freePitch=row();
         ui.checkbox(L("Off (free pitch)"),freePitch,s.off);
         if(teaching && s.off)guidePopupCue(freePitch,"Clear Off (free pitch) to enable snapping.");
@@ -760,7 +786,7 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
             const auto modesRow=row();
             s.only=ui.segmented("custom-mode",modesRow,modes,s.only?1:0)==1;
             if(teaching && custom && !s.only)guidePopupCue(modesRow.takeRight(modesRow.w*.5f),"Choose Custom only.");
-            if(advanced && s.only)guidePopupCue(modesRow.takeLeft(modesRow.w*.5f),"Click Append intervals to unlock the other sources.");
+            if((advanced || teachFjs) && s.only)guidePopupCue(modesRow.takeLeft(modesRow.w*.5f),"Click Append intervals to unlock the other sources.");
         }
         const auto lists=row();
         if(!s.off) {
@@ -776,15 +802,39 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
         }
         if(ui.button(L("Clear custom list"),lists.takeRight(151))){s.custom.clear();s.only=false;}
         const auto advancedRow=row();
-        if(advanced)guidePopupCue(advancedRow.takeLeft(140),"Click Advanced to open Interval space.");
-        ui.checkbox(L("Advanced"),advancedRow,linkAdvanced_);
-        ui.label(row(),s.adaptiveMode?L("Select notes to preview adaptive tuning."):
-                  L("Alt temporarily bypasses interval snapping."),theme.textDim,theme.smallFont);
+        if(!s.adaptiveMode && linkFjsDraft_.enabled) {
+            const auto half=(advancedRow.w-6)*.5f;
+            if(advanced || (teachFjs && !guide_.armed))guidePopupCue(advancedRow.takeLeft(half),"Click Interval space.");
+            if(ui.button(L("Interval space"),advancedRow.takeLeft(half)))linkAdvanced_=true;
+            auto &pattern=document_.patterns[patternIndex_];
+            const auto &source=noteSelection_.size()==1?*noteSelection_.begin():selected_;
+            const auto it=source.empty() || noteSelection_.size()>1?pattern.notes.end():
+                std::ranges::find(pattern.notes,source,&Note::id);
+            const bool canName=it!=pattern.notes.end() &&
+                it->channelId==document_.channels[channelIndex_].id && !rollEditorActive() && !fjsDraft_;
+            if(ui.button(L("Edit FJS origin"),advancedRow.takeRight(half),gui::ButtonStyle::Normal,
+                         canName,L("Select a note to set a spelling origin. Alt keeps ordinary linking."))) {
+                beginFjsEdit(pattern,source);
+                fjsDraft_->fromLinkSettings=true;
+                if(linkFjsPending_ && linkFjsPending_->source==source)fjsDraft_->name=linkFjsPending_->name;
+                ui.closePopup();
+            }
+            ui.label(row(),L("FJS modifiers follow Interval space."),theme.textDim,theme.smallFont);
+        } else {
+            if(advanced)guidePopupCue(advancedRow.takeLeft(140),"Click Advanced to open Interval space.");
+            ui.checkbox(L("Advanced"),advancedRow,linkAdvanced_);
+            ui.label(row(),s.adaptiveMode?L("Select notes to preview adaptive tuning."):
+                      L("Alt temporarily bypasses interval snapping."),theme.textDim,theme.smallFont);
+        }
     }else{
         const auto back=heading.takeLeft(80).shrink(0,7);
-        if(teaching && (!advanced || s.adaptiveMode || s.off || s.only))
+        if(teachFjs)guidePopupCue(back,"FJS uses the same ratio sources. For example, subgroup 2.3.7.11 offers 7 and 11 as modifiers. Click Back.");
+        else if(teaching && (!advanced || s.adaptiveMode || s.off || s.only))
             guidePopupCue(back,"Click Back to return to the main pitch settings.");
-        if(ui.button("##back",back,gui::ButtonStyle::Flat))linkAdvanced_=false;
+        if(ui.button("##back",back,gui::ButtonStyle::Flat)){
+            linkAdvanced_=false;
+            if(teachFjs)guide_.armed=true;
+        }
         ui.icon(back.takeLeft(21).centered(13,13),gui::Icon::ChevronLeft,theme.textDim);
         ui.label(back.cutLeft(23),L("Back"),theme.text);
         ui.separator(heading.cutLeft(81).takeLeft(1).shrink(0,12),true);
@@ -839,13 +889,16 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
     const auto actions=expanded?footer.shrink(0,9):row();
     const auto cancel=expanded?actions.cutRight(125).takeRight(105):actions.cutLeft(127).takeLeft(100);
     if(ui.button(L("Reset"),actions.takeLeft(100),expanded?gui::ButtonStyle::Flat:gui::ButtonStyle::Normal)){
-        s={};linkSettingsError_.clear();
+        s={};linkFjsDraft_.enabled=false;linkFjsDraft_.expandExpressions=false;
+        linkFjsPending_.reset();linkSettingsError_.clear();
     }
     if(ui.button(L("Cancel"),cancel)){linkSettingsError_.clear();ui.closePopup();}
     const bool ready=teaching && !guide_.popupCue && (!advanced || expanded);
     if(ui.button(L("Apply"),actions.takeRight(115),gui::ButtonStyle::Accent)){
         try{
             applySettings(buildLinkSnap(s));
+            auto &pattern=document_.patterns[patternIndex_];
+            if(!s.adaptiveMode)applyFjsSettings(pattern,linkFjsDraft_,linkFjsPending_.get());
             if(ready && !adaptive)guide_.observed=true;
             ui.closePopup();
         }catch(const std::exception &e){linkSettingsError_=e.what();}
@@ -854,6 +907,7 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
     // after the checkbox. Place the pointer on top of the final popup layer.
     if(ready)guidePopupCue(actions.takeRight(115),adaptive?
         "Click Apply to switch tools. The pitches of your notes have not changed.":
+        teachFjs?"Click Apply. FJS uses the original link origin, even when you continue from a modified note.":
         "Check the preview, then click Apply to keep these settings.");
     else if(manualLesson && !s.adaptiveMode)guidePopupCue(actions.takeRight(115),"Click Apply, then turn on Pitch Linking.");
     else if(teaching && guide_.popupCue && guide_.layer==&ui.dl() && !guide_.target.empty())
@@ -883,6 +937,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                                  std::span<const Marker> snapMarkers,const Note *hit,bool left,bool right,
                                  bool editable,bool followPointer,bool &handleHovered,
                                  std::optional<gui::Rect> linkBox,bool clickLink) {
+    if(fjsDraft_)return true;
     const bool manual=manualLinkMode() || hasPitchLinks(pattern);
     if(!manual && !adaptiveMode())return false;
     auto &gui=g();
@@ -1093,7 +1148,9 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 }
             }
         }
-        return nominalLabel(edge,arrows);
+        const bool expand=pattern.fjs.enabled && pattern.fjs.expandExpressions;
+        if(expand && fjsUi_)return fjsUi_->expandedLabel(edge,arrows);
+        return nominalLabel(edge,arrows,expand);
     };
     // Resolve collisions before clipping, so entering the viewport cannot
     // move a label to the opposite side of its leader.
@@ -1116,7 +1173,14 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                            rollLinkCrosses(*linkBox,bend,b)))
                 rollLinks_.selected[note.id].insert(source->id);
             if(clipped)continue;
-            const auto label=manualLinkMode()?linkCaption(link,*source,note):std::string{};
+            // Only the canvas describes the target relative to the spelling
+            // origin. The editor and edge picker still identify the actual link.
+            std::string label;
+            if(manualLinkMode()){
+                if(pattern.fjs.enabled && fjsUi_)
+                    label=fjsUi_->originLabel(note,link,currentLabelArrows(),pattern.fjs.expandExpressions);
+                if(label.empty())label=linkCaption(link,*source,note);
+            }
             const float w=gui.font().measure(label,theme.smallFont)+8;
             float centerX=(bend.x+b.x)*.5f;
             if(a.y==b.y && top.x==a.x){
@@ -1213,7 +1277,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                     theme.smallFont,gui::Align::Center);
     }
     if(edgeHit) {
-        gui.hint(L("Ctrl+drag to select links. Ctrl+click to toggle a link. Delete unlinks without deleting notes."));
+        gui.hint(L("Ctrl selects notes. Ctrl+Alt selects links. Click to toggle or drag to select a group."));
         if(clickLink)rollLinks_.click(edgeHit->source,edgeTarget->id);
     }
     const auto &options=linkSnap_.settings;
@@ -1309,6 +1373,9 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     const LinkCompensation *dropAlternative=nullptr;
     const LinkCompensations *alternatives=nullptr;
     double desiredHz=0;
+    // Free pitch and custom-only links keep the ordinary snap semantics.
+    // A spelling must never replace an explicitly requested cents interval.
+    const bool fjsPicker=pattern.fjs.enabled && !gui.alt() && (horizontalOnly || (!options.off && !options.only));
     const bool heldAtSource=gesture.press && gui.down(0) && destination==pending;
     if(!moving && pending && (pick || followPointer) && (destination!=pending || heldAtSource)) {
         const gui::Vec2 at{std::clamp(probe.x,grid.x,grid.right()),std::clamp(probe.y,grid.y,grid.bottom())};
@@ -1320,9 +1387,37 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         const double targetBeat=destination?destination->start.value():cursorNote.start.value();
         std::optional<PitchLinkInterval> markerGoal;
         const auto heldHz=horizontalOnly && gesture.previous?pitchLinkedFrequency(sourceHz,*gesture.previous):desiredHz;
-        const bool strict=gridSnap(sourceHz,heldHz,targetBeat);
+        const bool fjsDrop=fjsPicker &&
+            (!destination || std::ranges::find(destination->pitchLinks,pending->id,&PitchLink::source)==destination->pitchLinks.end());
+        const bool strict=!fjsDrop && gridSnap(sourceHz,heldHz,targetBeat);
         bool markerHit=horizontalOnly && gesture.previousMarker;
-        if(!strict && horizontalOnly) {
+        if(fjsDrop && horizontalOnly) {
+            // Shift repeats the source, even after hovering over a different
+            // key. A tempered key number cannot recover its FJS modifiers.
+            desiredHz=sourceHz;
+            suggestion=PitchLinkInterval{{{1,1}}};
+            auto name=fjsKeyName(fjsKey(sourceHz,reference),flatNames_);
+            if(fjsUi_ && fjsUi_->index) {
+                if(const auto *source=fjsUi_->index->find(pending->id);source && source->spelling)
+                    name=*source->spelling;
+            } else if(pending->fjsOrigin)name=*pending->fjsOrigin.name;
+            nominalHint=displayFjsName(gui.font(),name);
+        } else if(fjsDrop) {
+            desiredHz=heldHz;
+            const int key=fjsKey(desiredHz,reference);
+            const auto hz=destination?desiredHz:reference*std::exp2((key-69)/12.);
+            suggestion=PitchLinkInterval{.cents=hzToCents(hz,sourceHz)};
+            nominalHint=displayFjsName(gui.font(),fjsKeyName(key,flatNames_));
+            if(destination && fjsUi_ && fjsUi_->index) {
+                if(const auto *target=fjsUi_->index->find(destination->id);target && target->spelling)
+                    nominalHint=displayFjsName(gui.font(),*target->spelling);
+            }
+            if(!heldAtSource) {
+                gesture.previous=suggestion;
+                gesture.previousMarker=gesture.previousSnapped=false;
+                gesture.previousWarning.clear();
+            }
+        } else if(!strict && horizontalOnly) {
             if(gesture.previous)suggestion=gesture.previous;
             else suggestion=PitchLinkInterval{{{1,1}}};
             snappedToCandidate=gesture.previousSnapped;
@@ -1343,7 +1438,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             }
         }
         const double suggestedHz=pitchLinkedFrequency(sourceHz,*suggestion);
-        if(!strict && !gui.alt() && !invalidGrid && dropMarker && dropMarker->mapping.get().active() &&
+        if(!fjsDrop && !strict && !gui.alt() && !invalidGrid && dropMarker && dropMarker->mapping.get().active() &&
            dropMarker->mapping.get().snap.autoLabel) {
             const auto targetCents=hzToCents(suggestedHz,reference);
             if(const auto *cache=markerCandidates(dropMarker);cache && cache->grid().contains(targetCents)) {
@@ -1358,12 +1453,12 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 }
             }
         }
-        if(horizontalOnly && !strict) {
+        if(horizontalOnly && !strict && !fjsDrop) {
             desiredHz=suggestedHz;
             if(offerPaths && options.markers)
                 markerGoal=snapAt(sourceHz,desiredHz,targetBeat,gesture.marker).markerTarget;
         }
-        if(!strict && offerPaths && !heldAtSource && (destination || markerGoal || gesture.linked || !linkReference_.empty())) {
+        if(!fjsDrop && !strict && offerPaths && !heldAtSource && (destination || markerGoal || gesture.linked || !linkReference_.empty())) {
             alternatives=&analyzeLink(pattern,*indexOf(pending),indexOf(destination),*suggestion,markerGoal,{},rollPitchSnapMarkerAt(snapMarkers,targetBeat));
         }
         const bool outside=invalidGrid || !range.contains(suggestedHz);
@@ -1773,6 +1868,15 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             const auto &target=destination?*destination:cursorCell->first;
             const PitchLinkEndpoints endpoints{gesture.tail,gesture.targetTail};
             const auto *existing=destination?existingEdge(target,pending->id):nullptr;
+            if(fjsPicker && !existing) {
+                // Let an RTT marker distinguish pitches within the same
+                // visual semitone. Free drops snap inside beginFjsLink.
+                if(!destination)cursorCell->first.pitch.value=desiredHz;
+                beginFjsLink(pattern,pending->id,target,!destination,endpoints,horizontalOnly);
+                gesture={};
+                gui.requestRedraw();
+                return true;
+            }
             if(invalidGrid) {
                 status_=nominalHint;gesture={};gui.requestRedraw();return true;
             }

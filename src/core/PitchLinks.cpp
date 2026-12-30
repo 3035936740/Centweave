@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/PitchLinkSnap.h"
+#include "core/Fjs.h"
+#include "core/LinkComponents.h"
 #include "core/PitchRatioInput.h"
 #include "core/BeatMath.h"
 #include "core/TuningMonzo.h"
@@ -343,21 +345,7 @@ bool matches(const Pattern &pattern,const Edge &edge,double reference) {
     return std::abs(cents-pitchLinkCents(*edge.interval))<=tolerance;
 }
 
-struct Components {
-    std::vector<std::size_t> parent,size;
-    explicit Components(std::size_t n):parent(n),size(n,1) {std::iota(parent.begin(),parent.end(),0);}
-    std::size_t root(std::size_t i) {
-        while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
-        return i;
-    }
-    bool join(std::size_t a,std::size_t b) {
-        a=root(a);b=root(b);
-        if(a==b)return false;
-        if(size[a]<size[b])std::swap(a,b);
-        parent[b]=a;size[a]+=size[b];
-        return true;
-    }
-};
+using Components=LinkComponents;
 // A table link depends on its source row. Any independent return path
 // makes that input cyclic. Contract other edges first, then test all table
 // edges in one pass, including reverse constraints between the same notes.
@@ -706,7 +694,8 @@ void selectPitchLinkAnchors(Pattern &pattern) {
 }
 
 void setPitchLink(Pattern &pattern,std::string_view source,std::string_view target,
-                  PitchLinkInterval interval,double reference,PitchLinkEndpoints endpoints,std::optional<NominalLink> nominal) {
+                  PitchLinkInterval interval,double reference,PitchLinkEndpoints endpoints,std::optional<NominalLink> nominal,
+                  bool keepTarget) {
     checkInterval(interval);
     for(auto &factor:interval.factors) {
         const auto common=std::gcd(factor.numerator,factor.denominator);
@@ -730,14 +719,21 @@ void setPitchLink(Pattern &pattern,std::string_view source,std::string_view targ
         checkClosure(graph,sourceTree,{from,to,0},effective);
     } else {
         const Tree targetTree(graph,to);
-        if(nominal) {
-            for(auto node:targetTree.nodes)next.notes[node].pitchLinkAnchor=false;
-            if(!std::ranges::any_of(sourceTree.nodes,[&](auto n){return next.notes[n].pitchLinkAnchor;}))
-                next.notes[from].pitchLinkAnchor=true;
+        const auto &fixed=keepTarget?targetTree:sourceTree;
+        const auto &moving=keepTarget?sourceTree:targetTree;
+        if(nominal || keepTarget) {
+            for(auto node:moving.nodes)next.notes[node].pitchLinkAnchor=false;
+            if(!std::ranges::any_of(fixed.nodes,[&](auto n){return next.notes[n].pitchLinkAnchor;}))
+                next.notes[keepTarget?to:from].pitchLinkAnchor=true;
         }
-        const double base=pitchLinkedFrequency(next.notes[from].pitch.hz(reference),effective);
-        for(const auto node:targetTree.nodes)
-            setHz(next.notes[node],base*std::exp2(targetTree.cents[node]/1200.));
+        // The edge itself stays directed from source to target (including
+        // target-onset mapping). Only the side translated by the solve changes.
+        const double base=keepTarget?next.notes[to].pitch.hz(reference)/pitchLinkedFrequency(1.,effective):
+            pitchLinkedFrequency(next.notes[from].pitch.hz(reference),effective);
+        for(const auto node:moving.nodes)
+            setHz(next.notes[node],base*std::exp2(moving.cents[node]/1200.));
+        if(keepTarget)for(const auto node:fixed.nodes)if(next.notes[node].pitch.binding!=PitchBinding::AbsoluteHz)
+            setHz(next.notes[node],next.notes[node].pitch.hz(reference));
     }
     // Linked notes carry an absolute base pitch for the existing playback engine.
     for(const auto node:sourceTree.nodes)if(next.notes[node].pitch.binding!=PitchBinding::AbsoluteHz)
@@ -745,6 +741,11 @@ void setPitchLink(Pattern &pattern,std::string_view source,std::string_view targ
     incoming.push_back({std::string(source),std::move(interval),endpoints,color,std::move(nominal)});
     if(sourceTree.parent[to]!=none && !graph.mapped.empty())checkTableCycles(next,Graph(next));
     selectPitchLinkAnchors(next);
+    if(std::ranges::any_of(pattern.notes,[](const Note &n){return bool(n.fjsOrigin);})) {
+        const FjsIndex prior(pattern);
+        const auto *fixed=prior.find(pattern.notes[keepTarget?to:from].id);
+        reconcileFjsOrigins(next.notes,pattern,fixed?fixed->origin:std::string{});
+    }
     // Keep note storage stable for editor references to the active pattern.
     for(std::size_t i=0;i<next.notes.size();++i)pattern.notes[i]=std::move(next.notes[i]);
 }
@@ -867,8 +868,16 @@ void reconcilePitchLinks(Pattern &pattern,const Pattern &before,double reference
                 if(found==remaining.end())continue;
                 if(!first){first=node;continue;}
                 const auto &source=before.notes[*first].id;
-                if(connected.join(remaining.at(source),found->second))
-                    pattern.notes[found->second].pitchLinks.push_back({source,between(old,tree,*first,node)});
+                if(connected.join(remaining.at(source),found->second)) {
+                    bool measured=false;
+                    auto interval=between(old,tree,*first,node,&measured);
+                    // A cancelled exact product is still 1/1. Conversely two
+                    // cancelling cent offsets must not invent a rational path.
+                    if(!measured && interval.factors.empty())interval.factors.push_back({1,1});
+                    if(measured && !interval.cents && !interval.factors.empty())
+                        interval=PitchLinkInterval{{},pitchLinkCents(interval)};
+                    pattern.notes[found->second].pitchLinks.push_back({source,std::move(interval)});
+                }
             }
         }
     }
@@ -886,6 +895,7 @@ void reconcilePitchLinks(Pattern &pattern,const Pattern &before,double reference
         interval.cents+=1200.*std::log2(to/from)-pitchLinkCents(interval);
         interval.downAtUnison=false;
     }
+    reconcileFjsOrigins(pattern.notes,before);
 }
 
 bool restoreLinkedPitch(Pattern &pattern,std::string_view target,std::string_view source,double reference) {

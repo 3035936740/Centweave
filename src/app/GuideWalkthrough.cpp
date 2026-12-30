@@ -6,6 +6,8 @@
 #include "ui/AppShell.h"
 #include "ui/ExampleProjects.h"
 #include "ui/PlayheadClock.h"
+#include "ui/NominalControls.h"
+#include "ui/RttEditor.h"
 #include "core/Paths.h"
 #include "core/RasterSettings.h"
 #include "project/Export.h"
@@ -529,7 +531,21 @@ struct GuideWalkthrough {
         check(last.at!=beat && last.scaleBuildSource && last.scaleBuildSource->method=="Historical temperament","wrong temperament or marker");next();
         step("marker-scala");ruler();marker("Click Import tuning file");chooseFile();
         check(app.markerDraft_->value.scaleGrid && app.markerDraft_->value.scaleGrid->scale.intervals.front()=="9/8","missing Scala intervals");
-        marker("Check the imported rows");next(true);
+        marker("Check the imported rows");next();
+        step("marker-rtt");const auto original=app.document_;
+        ruler();marker("Click the value beside Interval mapping");
+        if(prompt().starts_with("Choose Labels"))marker("Choose Labels");
+        marker("Open Common mappings");
+        if(prompt().starts_with("Scroll the menu"))scroll(-100);
+        picture("constraints-menu");
+        marker("Choose Build from constraints");
+        check(app.markerDraft_->mappingPage->rtt!=nullptr,"constraints item did not open editor");
+        marker("Start from pure JI");marker("Click Lock octave");
+        const auto &locks=app.markerDraft_->mappingPage->rtt->draft.constraints->locks;
+        check(locks.size()==1 && locks.front().interval=="2/1","octave lock missed");
+        picture("constraints-audition");marker("Click Audition draft");
+        marker("Compare the actual cents");marker("Click Cancel to leave");marker("Click Cancel to close");
+        check(!app.markerDraft_ && app.document_==original,"RTT exercise changed the project");next(true);
     }
     void snapSettings() {
         reveal();
@@ -584,6 +600,15 @@ struct GuideWalkthrough {
         step("link-prime");snapSettings();check(guide().comparedThree,"prime comparison skipped");next();
         step("link-generator");snapSettings();next();
         step("link-comma");snapSettings();next();
+        step("link-fjs");
+        const auto beforeFjs=app.document_.patterns[app.patternIndex_].notes;
+        reveal();hit();picture("fjs-mode");
+        check(prompt().starts_with("Choose FJS"),"FJS segment not marked");hit();
+        check(prompt()=="Click Interval space.","missing FJS interval space cue");picture("fjs-interval-space");hit();
+        check(app.linkAdvanced_ && prompt().starts_with("FJS uses"),"missing shared source cue");hit();hit();
+        const auto &practice=app.document_.patterns[app.patternIndex_];
+        check(practice.fjs.enabled && !practice.fjs.expandExpressions && practice.notes==beforeFjs,
+              "setting FJS changed notes or enabled expression expansion");next();
         step("link-adaptive");snapSettings();
         if(guide().wanted=="roll-group"){
             for(int k=0;k<4 && guide().rollCue!=RollCue::Marquee;k++)hit();
@@ -736,6 +761,19 @@ struct GuideWalkthrough {
         step("score-tabs");
         for(int k=0;k<6 && !guide().armed;k++)hit();
         twice();text("31");check(app.scorePreviewSettings_.keyboardEdo==31 && app.scorePreviewSettings_.customKeyboardEdo,"EDO not changed");next();
+        const auto compare=[&](const char *name,const bool &value){
+            step(name);
+            const bool previous=value;
+            for(int k=0;k<6 && value==previous;++k)hit();
+            check(value!=previous && !guide().observed,"switch did not change");
+            picture(std::string(name)+"-changed");
+            hit();check(value==previous,"switch not restored");next();
+        };
+        compare("score-key-names",app.scorePreviewSettings_.showKeyNames);
+        const auto original=app.document_;
+        compare("score-tonnetz",app.scorePreviewSettings_.tonnetz.enabled);
+        check(original==app.document_,"Tonnetz preview changed the project");
+        compare("score-piano",app.scorePreviewSettings_.piano.enabled);
         step("score-effects");const auto lens=app.scorePreviewSettings_.fisheye;
         for(int k=0;k<4 && app.scorePreviewSettings_.fisheye==lens;k++)hit();
         check(app.scorePreviewSettings_.fisheye!=lens,"fisheye not toggled");hit();
@@ -1861,6 +1899,115 @@ struct GuideWalkthrough {
         app.showPlaylist();idle(3);
         picture("short-bars");
         check(!label("6401").empty(),"ruler stopped early or skipped the meter change");
+        id="tap-tempo";
+        if(std::ranges::find(app.themePacks_,"skeuomorphism",&ThemePack::id)!=app.themePacks_.end())
+            app.setUiTheme("skeuomorphism",false);
+        app.tapTempoMeter_=5; // 6/8
+        app.showPanel("tap-tempo",app.tapTempoOpen_);idle(3);
+        const auto tap=label("Tap beat");
+        check(!tap.empty(),"missing tap tempo target");
+        const auto pad=[&] {
+            for(const auto *list:ui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Gradient && cmd.rect.h==124 && cmd.rect.contains(center(tap)))
+                    return cmd.rect;
+            return Rect{};
+        };
+        const auto background=pad();
+        check(!background.empty(),"tap pad must have a square background");
+        gui::Input press;press.mouse=center(tap);
+        frame(press);
+        check(pad()==background,"tap tempo hover changed the pad");
+        press.buttons[0]=true;press.presses[0]=1;frame(press);
+        check(pad()==background,"tap tempo press changed the pad");
+        picture("tap-tempo-pressed");
+        gui::Input release;release.mouse=center(tap);release.releases[0]=1;frame(release);
+        check(pad()==background,"tap tempo release changed the pad");
+        for(int i=0;i<2;++i) {
+            idle(13);frame(press);frame(release);
+        }
+        frame({});
+        check(pad()==background && app.tempoTaps_.size()==3 && std::abs(app.tappedBpm_-120.)<.001,
+              "tap tempo geometry or 6/8 timing changed");
+        picture("tap-tempo-released");
+        return 0;
+    }
+    // Opt-in hardware regression. Observe and silence only this test's output,
+    // never the user's system audio. Drive the real buttons across GUI ticks.
+    int intervalAuditionDevice(){
+        cleanPrompt();
+        check(app.device_ && !app.device_->duplex() && !app.device_->running(),"idle playback device required");
+        auto &device=*app.device_;
+        const auto rate=unsigned(device.sampleRate());
+        deviceProbe=std::make_unique<DeviceProbe>(deviceStart,app.engine_,rate);
+        deviceProbe->mute=true;
+        device.attachObserver(deviceProbe.get(),MiniaudioBackend::ObserverScope::PcmOnly);
+        auto &marker=app.markerDraft_.emplace();
+        marker.value.type="scale";
+        marker.value.scaleGrid=PatternPitchGrid{.edo=12};
+        app.openMappingPage(marker,*marker.value.scaleGrid);
+        marker.mappingPage->rtt=std::make_shared<RttEditor>(rtt::pure());
+        idle(4);
+        const auto hold=[&](int ms){
+            const auto end=DeviceClock::now()+std::chrono::milliseconds(ms);
+            do {idle(1);} while(DeviceClock::now()<end);
+        };
+        named("Audition draft");
+        hold(1500);
+        check(device.running() && !label("Stop preview").empty(),"idle tempo panel cut off the draft");
+        waitFor([&]{return !device.running();},"interval device not released",5);
+        const auto &capture=*deviceProbe;
+        std::ofstream report(out/"audition.tsv");
+        report<<"rate\t"<<rate<<'\n';
+        const auto verifyDuration=[&](const char *name,std::size_t start) {
+            // Read samples only after the playback callback has stopped.
+            check(!device.running() && !capture.overflow,"invalid interval capture");
+            std::size_t first=capture.filled,last=0,previous=0;
+            for(auto i=start;i<capture.filled;i+=2)if(std::abs(capture.samples[i])>.001f) {
+                if(previous)check(i-previous<rate*.1,"silence in the middle of an interval");
+                first=std::min(first,i);
+                previous=last=i;
+            }
+            check(last>first,"silent interval preview");
+            const auto duration=double(last-first)/(2*rate);
+            report<<name<<"\t"<<duration<<'\n';
+            check(duration>3.97 && duration<4.04,"truncated preview on device");
+        };
+        verifyDuration("RTT",0);
+        named("Audition draft");hold(170);named("Original");hold(170);
+        check(device.running() && app.intervalSource_==AppShell::IntervalSource::Original,"A/B switch stopped device");
+        named("Stop preview");hold(150);
+        check(!device.running(),"stop preview left output running");
+        named("Audition draft");named("Cancel");hold(150);
+        check(!device.running() && !marker.mappingPage->rtt,"cancel left a draft sounding");
+        app.markerDraft_.reset();idle(3);
+        {
+            auto &pattern=app.document_.patterns.at(app.patternIndex_);
+            auto &channel=app.document_.channels.at(app.channelIndex_);
+            Note root{.id=newId(),.pitch={PitchBinding::AbsoluteHz,220.,{}},.channelId=channel.id};
+            pattern.notes.push_back(root);
+            pattern.fjs.enabled=true;
+            const auto original=app.document_;
+            Note cell{.start=Beat(1),.pitch={PitchBinding::AbsoluteHz,330.,{}},.channelId=channel.id};
+            app.beginFjsLink(pattern,root.id,cell,true,{});idle(3);
+            key(Key::Down);
+            check(!device.running(),"moving through compact FJS choices sounded a note");
+            named("Advanced");idle(3);key(Key::Down);
+            check(!device.running(),"moving through advanced FJS choices sounded a note");
+            const auto start=capture.filled;
+            named("Audition draft");hold(1500);
+            check(device.running() && !label("Stop preview").empty(),"FJS draft stopped prematurely");
+            waitFor([&]{return !device.running();},"FJS preview device not released",5);
+            verifyDuration("FJS",start);
+            named("Audition draft");key(Key::Escape);hold(150);
+            check(!device.running() && !app.fjsDraft_ && app.document_==original,"FJS cancel changed the pattern or kept sounding");
+            pattern.notes.pop_back();pattern.fjs.enabled=false;
+        }
+        app.play();hold(150);
+        check(app.playing_ && device.running(),"transport failed to start");
+        const auto position=app.engine_.position();
+        app.auditionInterval(220.,330.);hold(180);app.releaseIntervalAudition();hold(160);
+        check(device.running() && app.playing_ && app.engine_.position()>position,"releasing preview stopped transport");
+        app.stop();
         return 0;
     }
     int run(){
@@ -1889,11 +2036,15 @@ struct GuideWalkthrough {
         score();
         analysis();
         files();
-        check(completed==103,"incomplete traversal");
+        check(completed==108,"incomplete traversal");
         check(!missingPointers,std::to_string(missingPointers)+" missing or misaligned guide arrows, see actions.tsv");
         return 0;
     }
 };
+int runIntervalAuditionDevice(const fs::path &base,const fs::path &output,Language language) {
+    fs::create_directories(output);
+    return std::make_unique<GuideWalkthrough>(base,fs::absolute(output),language,true)->intervalAuditionDevice();
+}
 int runDevicePlaybackEditing(const fs::path &base,const fs::path &output,Language language) {
     fs::create_directories(output);
     return std::make_unique<GuideWalkthrough>(base,fs::absolute(output),language,true)->devicePlaybackEditing();

@@ -10,6 +10,22 @@ namespace cw {
 // Schemes are project resources. The marker owns its spelling choices and
 // snap preferences, never a generated list of candidate approximations.
 enum class MappingKind { Edo, Regular, Table, Subgroup, OddLimit };
+enum class RttLockKind { Current, Pure, Entered };
+struct RttLock {
+    std::string interval;
+    RttLockKind kind=RttLockKind::Current;
+    double cents=0.;
+    std::string expression; // Entered value, including EDO fractions.
+    bool operator==(const RttLock &) const=default;
+};
+struct RttConstraints {
+    // Keep each authored equation, including dependent equations, for removal.
+    std::vector<std::string> commas;
+    std::vector<RttLock> locks;
+    std::vector<std::string> watches;
+    std::string preserve="3/2";
+    bool operator==(const RttConstraints &) const=default;
+};
 struct IntervalMapping {
     std::string id, name;
     MappingKind kind=MappingKind::Edo;
@@ -25,6 +41,7 @@ struct IntervalMapping {
     // The mapping basis can contain extra primes needed by an authored
     // generator. Only search the subgroup the user actually selected.
     std::vector<int> rankSearchBasis;
+    std::optional<RttConstraints> constraints;
     const std::vector<int> &searchBasis() const {return rankSearchBasis.empty()?basis:rankSearchBasis;}
     bool table() const {return kind!=MappingKind::Edo && kind!=MappingKind::Regular;}
     bool operator==(const IntervalMapping &) const=default;

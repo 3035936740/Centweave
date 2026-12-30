@@ -150,7 +150,7 @@ target_sources(centweave_core PRIVATE src/core/FrameworkNotation.cpp src/core/Wa
 target_sources(centweave_core PRIVATE src/core/ExternalTuning.cpp src/core/ScaleBuilder.cpp src/core/JustScaleGenerator.cpp src/core/WorkshopPresets.cpp)
 target_sources(centweave_core PRIVATE src/core/PianoNoteTools.cpp src/core/PitchLinks.cpp src/core/PitchLinkSnap.cpp
  src/core/IntervalMapping.cpp src/core/RankMapping.cpp src/core/NominalLinks.cpp src/core/NominalSnap.cpp
- src/core/NominalSpelling.cpp src/project/IntervalMappingIO.cpp
+ src/core/NominalSpelling.cpp src/project/IntervalMappingIO.cpp src/core/Fjs.cpp src/core/RttConstraints.cpp
     src/core/AdaptiveLayer.cpp src/core/AdaptiveJI.cpp)
 target_sources(centweave_core PRIVATE src/plugins/Vst2Host.cpp)
 set_property(SOURCE src/plugins/Vst2Host.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/reuse/openmpt_vst2")
@@ -215,6 +215,7 @@ endif()
 set(CW_UI_SOURCES src/ui/AudioCompPanel.cpp src/ui/AppShell.cpp src/ui/Workspace.cpp src/ui/ChannelRack.cpp src/ui/RasterTonePanel.cpp src/ui/PluginPanel.cpp src/ui/PianoRoll.cpp src/ui/ExtensionRoll.cpp src/ui/TuningPanel.cpp src/ui/QuantizePanel.cpp src/ui/PlaylistPanel.cpp src/ui/ArrangementColor.cpp src/ui/PlaylistSlice.cpp src/ui/MixerPanel.cpp src/ui/BuiltinEffectsPanel.cpp src/ui/AssetBrowser.cpp src/ui/AutomationPanel.cpp src/ui/TempoPanel.cpp src/ui/TimelineMarkers.cpp src/ui/AudioSettingsPanel.cpp src/ui/LatencyCalibrationPanel.cpp src/ui/InputMonitoringPanel.cpp src/ui/RecordingPanel.cpp src/ui/RecordingRecoveryPanel.cpp src/ui/ResourcePanel.cpp src/ui/ExportMasteringPanel.cpp src/ui/SpectrumPanel.cpp src/ui/SpectralRegionPanel.cpp src/ui/SpectralMaskPanel.cpp src/ui/ExpressionEditor.cpp src/ui/MidiPanel.cpp src/ui/MidiImportPanel.cpp src/ui/MidiRecordingPanel.cpp src/ui/MidiEventPanel.cpp src/ui/PluginAutomationRecording.cpp src/ui/PlaybackUpdates.cpp src/ui/TuningImport.cpp src/ui/FileDialog.cpp src/ui/Form.cpp)
 add_executable(Centweave src/app/Main.cpp src/app/UiTests.cpp src/app/GuideUiTests.cpp src/app/PresentationProbe.cpp ${CW_UI_SOURCES} src/platform/MiniaudioBackend.cpp ${CW_PLATFORM_APP_SOURCES})
 target_sources(Centweave PRIVATE src/ui/NominalControls.cpp src/ui/PianoRollPitchLinks.cpp src/ui/AdaptiveRoll.cpp src/ui/BeginnerGuide.cpp src/ui/ShortcutHelp.cpp)
+target_sources(Centweave PRIVATE src/ui/FjsControls.cpp src/ui/RttEditor.cpp src/ui/RttEditorState.cpp)
 target_sources(Centweave PRIVATE src/app/AutoPitchUiTests.cpp)
 target_sources(Centweave PRIVATE src/app/ChannelPanelTests.cpp)
 target_sources(Centweave PRIVATE src/ui/AudioGraphEdit.cpp src/app/AudioGraphEditTests.cpp)
@@ -587,6 +588,12 @@ target_compile_options(centweave_nominal_tests PRIVATE "$<$<CXX_COMPILER_ID:MSVC
 target_link_libraries(centweave_nominal_tests PRIVATE centweave_core)
 add_test(NAME nominal_intervals COMMAND centweave_nominal_tests "${CMAKE_BINARY_DIR}/test-output/nominal-intervals")
 set_tests_properties(nominal_intervals PROPERTIES LABELS centweave TIMEOUT 40)
+add_executable(centweave_fjs_rtt_tests tests/FjsRttTests.cpp src/ui/RttEditorState.cpp)
+target_compile_options(centweave_fjs_rtt_tests PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+target_link_libraries(centweave_fjs_rtt_tests PRIVATE centweave_core)
+add_test(NAME fjs_rtt COMMAND centweave_fjs_rtt_tests
+ "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/calibrated-sine.sf2" "${CMAKE_BINARY_DIR}/test-output/fjs-rtt")
+set_tests_properties(fjs_rtt PROPERTIES LABELS centweave TIMEOUT 40)
 add_executable(centweave_pitch_link_tests tests/PitchLinkTests.cpp)
 target_compile_options(centweave_pitch_link_tests PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
 target_link_libraries(centweave_pitch_link_tests PRIVATE centweave_core)
@@ -696,6 +703,8 @@ foreach(cw_ui_test smoke layout transport roll playlist mixer dialogs arrangemen
  set_tests_properties(gui_${cw_ui_test} PROPERTIES LABELS centweave TIMEOUT 60)
 endforeach()
 add_test(NAME gui_nominal_intervals COMMAND Centweave --ui-test nominal-intervals "${CMAKE_BINARY_DIR}/test-output/ui/nominal-intervals" --language zh)
+add_test(NAME gui_fjs_rtt COMMAND Centweave --ui-test fjs-rtt "${CMAKE_BINARY_DIR}/test-output/ui/fjs-rtt" --language zh)
+set_tests_properties(gui_fjs_rtt PROPERTIES LABELS centweave TIMEOUT 60)
 add_test(NAME gui_pitch_linking COMMAND Centweave --ui-test pitch-linking "${CMAKE_BINARY_DIR}/test-output/ui/pitch-linking" --language zh)
 set_tests_properties(gui_nominal_intervals gui_pitch_linking PROPERTIES LABELS centweave TIMEOUT 60)
 foreach(cw_mask_language en zh)

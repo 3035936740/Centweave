@@ -2,6 +2,7 @@
 // Workspace chrome: menu bar, transport toolbar, hint/status bars, floating
 // window layout, shared dialog frame and project/export flows.
 #include "ui/AppShell.h"
+#include "core/Fjs.h"
 #include "project/MidiTuningBundle.h"
 #include "ui/ExampleProjects.h"
 #include "ui/MuseScoreGeneral.h"
@@ -1058,9 +1059,10 @@ void AppShell::menuBar(Rect r) {
         }
         if(guide_.open)guideMark("menu/Save as...",{});
         if(g().menuItem(L("Save as..."), "Ctrl+Shift+S"))saveProjectAs();
-        if((!document_.intervalMappings.empty() || document_.tonnetz.spelling ||
+        const bool named=std::ranges::any_of(document_.patterns,hasFjs);
+        if((!document_.intervalMappings.empty() || document_.tonnetz.spelling || named ||
             std::ranges::any_of(document_.markers,[](const Marker &m){return bool(m.mapping);})) &&
-           g().menuItem(L("Save fixed-interval copy..."))) {
+           g().menuItem(L(named?"Save fixed copy without FJS...":"Save fixed-interval copy..."))) {
             requestFile(FileDialogKind::ProjectSave,[this](const std::filesystem::path &path) {
                 try {saveTo(path,true);} catch(const std::exception &e){status_=e.what();}
             });
@@ -1552,9 +1554,19 @@ void AppShell::toolbar(Rect r) {
             return column.cutTop(parameterCaption);
         };
         const auto meterCaption = L("Time signature");
-        const Rect meterBox = parameterValue(std::max(58.f, std::ceil(g().font().measure(meterCaption, 10)) + 4.f), meterCaption);
+        const Rect meterBox = parameterValue(std::max(70.f, std::ceil(g().font().measure(meterCaption, 10)) + 4.f), meterCaption);
         const bool meterEditable = !recordingOwnsTimeline() && !recordingOpen_ && !exportFuture_.valid();
-        if(g().button(std::string(meterTitle) + "##meter", meterBox, gui::ButtonStyle::Normal, meterEditable, L("Time signature"))) {
+        // Match the adjacent numeric field, but keep the entire meter a single popup target.
+        const auto meterHit=g().behavior(g().id("meter"),meterBox,meterEditable);
+        const bool meterOpen=g().isPopupOpen("meter-popup") || meterHit.clicked;
+        g().dl().fill(meterBox,t.lcd);
+        g().dl().stroke(meterBox,meterOpen?t.accent:meterHit.hovered?t.borderLight:t.fieldBorder);
+        g().dl().textIn(g().font(),meterBox.cutLeft(5).cutRight(17),meterTitle,
+                        meterEditable?t.lcdText:t.textDisabled,t.fontSize,gui::Align::Center);
+        g().icon(meterBox.takeRight(20).centered(12,12),gui::Icon::ChevronDown,
+                 !meterEditable?t.textDisabled:meterOpen?t.accent:t.textDim);
+        if(meterHit.hovered)g().hint(meterCaption);
+        if(meterHit.clicked) {
             // "Apply at cursor" still edits the arrangement at the fixed cursor.
             const auto editMeter = meterAt(document_, seekBeat_);
             meterNumeratorText_ = std::to_string(editMeter.numerator);
@@ -1671,16 +1683,6 @@ void AppShell::toolbar(Rect r) {
     // Narrow windows keep the primary transport/editing controls on row one;
     // feedback and window navigation occupy row two without overlapping hits.
     float right = r.right() - 8;
-    {
-        const float peak = engine_.peak();
-        const Rect meter{right - 92, auxiliaryY + 3, 92, 12};
-        g().meter(meter, peak, peak, false);
-        std::string device = device_ ? printf1("%.0f Hz", device_->sampleRate()) + " / " + std::to_string(device_->period()) : std::string(L("No audio device"));
-        g().label({right - 140, auxiliaryY + 18, 140, 14}, device, t.textDim, 10, gui::Align::Right);
-        const auto tuning=tuningDisplayName(document_.tuning,document_.edo);
-        g().label({right - 140, auxiliaryY + 30, 140, 14}, tuning, t.textDim, 10, gui::Align::Right);
-        right -= 150;
-    }
     struct Toggle {const char *key;Icon icon;const char *hint;bool on;int action;};
     const Toggle toggles[] = {
         {"win-mixer", Icon::Mixer, "Mixer (F9)", mixerWin_.open, 4},
@@ -1690,6 +1692,21 @@ void AppShell::toolbar(Rect r) {
         {"win-rack", Icon::ChannelRack, "Channel rack (F6)", rackWin_.open, 1},
         {"win-playlist", Icon::Playlist, "Playlist (F5)", playlistWin_.open, 0},
     };
+    {
+        // Reserve the actual control widths before sizing the device readout.
+        // On a single row the CPU panel must clear the Save button.
+        const float left=compact?hintBox.right()+6:x;
+        const float reserved=32.f*std::size(toggles)+performancePanelWidth_+9+(midiInput_?26:0);
+        const float width=std::clamp(right-left-reserved-10,92.f,140.f);
+        const float peak = engine_.peak();
+        const Rect meter{right - 92, auxiliaryY + 3, 92, 12};
+        g().meter(meter, peak, peak, false);
+        std::string device = device_ ? printf1("%.0f Hz", device_->sampleRate()) + " / " + std::to_string(device_->period()) : std::string(L("No audio device"));
+        g().label({right - width, auxiliaryY + 18, width, 14}, device, t.textDim, 10, gui::Align::Right);
+        const auto tuning=tuningDisplayName(document_.tuning,document_.edo);
+        g().label({right - width, auxiliaryY + 30, width, 14}, tuning, t.textDim, 10, gui::Align::Right);
+        right -= width + 10;
+    }
     for(const auto &toggle : toggles) {
         right -= 32;
         const Rect box{right, auxiliaryY + (h - 30) * .5f, 30, 30};

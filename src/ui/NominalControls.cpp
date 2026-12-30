@@ -1,6 +1,8 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
+#include "ui/BeginnerGuide.h"
 #include "ui/NominalControls.h"
+#include "ui/RttEditor.h"
 #include "core/ScaleBuilder.h"
 #include "core/PitchLinks.h"
 #include "core/RankMapping.h"
@@ -10,6 +12,21 @@
 #include <stdexcept>
 
 namespace cw {
+std::string mappingDiagnostic(const char *message,const Language &language) {
+    const auto tr=[&](const char *key){return localized(key,language);};
+    const std::string_view text(message);
+    constexpr std::string_view conflict="Conflicting RTT constraint: ",missing="Missing prime ",in=" in mapping basis ";
+    if(text.starts_with(conflict))
+        return std::string(tr("Conflicting RTT constraint"))+"  "+std::string(text.substr(conflict.size()));
+    const auto pos=text.find(in);
+    if(text.starts_with(missing) && pos!=text.npos) {
+        auto basis=text.substr(pos+in.size());
+        if(basis.ends_with('.'))basis.remove_suffix(1);
+        return std::string(tr("Missing prime"))+" "+std::string(text.substr(missing.size(),pos-missing.size()))+
+            "   ·   "+tr("Mapping basis")+"  "+std::string(basis);
+    }
+    return tr(message);
+}
 std::string mappingCents(double cents,bool sign,int decimals) {
     if(std::abs(cents)<.5*std::pow(10.,-decimals))cents=0.;
     char value[96];
@@ -123,6 +140,7 @@ IntervalMapping mappingFor(const Marker &marker,const NominalMarkerDraft &page) 
         const auto presets=regular::presets();
         const auto refs=referenceTemperaments();
         if(index>=presets.size()+refs.size()) {
+            if(page.constrained)return *page.constrained;
             if(page.original && page.original->kind==MappingKind::Regular)return *page.original;
             throw std::invalid_argument("Unknown regular temperament preset.");
         }
@@ -157,6 +175,7 @@ std::span<const LinkCandidate> extraChoices(const LinkSnapCache &snap) {
 void setMatchDefaults(NominalMarkerDraft &page);
 void selectMethod(NominalMarkerDraft &page,const IntervalMapping &m,bool automatic) {
     page.method=automatic?Auto:modeOf(m);
+    if(m.constraints)page.constrained=m;
     page.snapEdited=true;
     page.primeEdited=true;
     if(!m.rankRatios.empty()) {
@@ -425,7 +444,7 @@ void rankFallback(Form &form,NominalMarkerDraft &page,Language lang) {
         } else setMatchDefaults(page);
     }
 }
-void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Language lang) {
+void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Language lang,const auto &cue) {
     auto L=[&](const char *s){return localized(s,lang);};
     auto &s=page.settings;
     auto &snap=s.snap;
@@ -440,9 +459,35 @@ void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Lan
     for(const auto &p:regular::presets())methods.push_back("RTT  ·  "+std::string(L(std::string(p.name).c_str())));
     for(const auto &p:referenceTemperaments())methods.push_back("RTT  ·  "+std::string(p.name));
     int chosen=page.method-(!showRank && page.method>=RTT?2:0);
-    if(chosen>=int(methods.size()) && page.original)methods.push_back("RTT  ·  "+page.original->name);
+    if(page.constrained)methods.push_back(page.constrained->name);
+    else if(chosen>=int(methods.size()) && page.original)methods.push_back("RTT  ·  "+page.original->name);
     const int previous=page.method;
-    if(form.combo(L("Common mappings"),chosen,methods,0)) {
+    // The last entry opens a draft. It never becomes a mapping method.
+    const auto builder=int(methods.size());
+    methods.emplace_back(L("Build from constraints..."));
+    // Capture the actual row after scrolling. The index depends on the
+    // marker's recipe, saved mapping and the number of available presets.
+    auto &ui=form.gui();
+    const auto mappingsLabel=L("Common mappings");
+    const auto field=form.numberRow(mappingsLabel);
+    bool changed=ui.controlResetMenu(mappingsLabel,field,form.enabled());
+    if(changed)chosen=0;
+    else if(ui.beginCombo(mappingsLabel,field,chosen>=0 && chosen<int(methods.size())?methods[chosen]:"",0,form.enabled())) {
+        for(int i=0;i<int(methods.size());++i) {
+            gui::Gui::Scope scope(ui,std::uint64_t(i));
+            const auto option=ui.menuRow(22);
+            if(ui.selectable(methods[i],option,i==chosen)) {chosen=i;changed=true;ui.closePopup();}
+            if(i==builder)cue(option,true);
+        }
+        ui.endCombo();
+    } else cue(field,false);
+    if(changed && chosen==builder) {
+        std::optional<IntervalMapping> seed;
+        try {seed=mappingFor(marker,page);} catch(const std::exception &) {}
+        page.rtt=std::make_shared<RttEditor>(std::move(seed));
+        if(page.original)page.rtt->original=page.original;
+        form.gui().requestRedraw();
+    } else if(changed) {
         page.method=chosen+(!showRank && chosen>=Generators?2:0);
         switchMethod(page,previous);
         page.scroll=0.f;
@@ -488,12 +533,13 @@ void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Lan
     try {
         const auto m=mappingFor(marker,page);
         form.heading(L("Active mapping"));
-        std::string detail=std::string(L(m.name.c_str()))+"    ·    ";
+        std::string detail=std::string(m.constraints?"RTT":L(m.name.c_str()))+"    ·    ";
         if(oddMatch(page))detail+=std::string(L("Odd parts up to"))+" "+std::to_string(snap.oddLimit);
         else detail+=mappingNumbers(m.searchBasis(),".");
         if(m.kind==MappingKind::Regular)detail+="    ·    Rank-"+std::to_string(m.generators.size());
         const auto grid=MappingGrid(page.grid,440.);
-        if(grid.period>0.)detail+="    ·    "+mappingCents(grid.period);
+        if(m.constraints)detail+="    ·    2/1 = "+mappingCents(rankScale::mappedOctave(m),false,6);
+        else if(grid.period>0.)detail+="    ·    "+mappingCents(grid.period);
         form.wrapped(detail);
         if(page.primeSubset.empty() && !oddMatch(page) && snap.primeLimit<m.searchBasis().back()) {
             form.dim(std::string(L("Candidate prime limit"))+"   "+std::to_string(snap.primeLimit));
@@ -565,7 +611,7 @@ void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Lan
             }
             if(page.method==Matrix)form.dim(L("Verified integer matrix · follows the scale generators"));
             else for(std::size_t i=0;i<m.matrix.size();++i) {
-                auto label=page.rank?(i?"G"+std::to_string(i):"P"):"G"+std::to_string(i+1);
+                auto label=page.rank && !m.constraints?(i?"G"+std::to_string(i):"P"):"G"+std::to_string(i+1);
                 if(!i || automatic || !preset)label+="    "+mappingCents(m.generators[i],false,5);
                 form.valueRow(label,"<"+mappingNumbers(m.matrix[i])+"]");
             }
@@ -778,8 +824,40 @@ void degreeTable(Form &form,NominalMarkerDraft &page,Language lang) {
     }
 }
 } // namespace
+void AppShell::useRttDraft(MarkerDraft &draft,bool review) {
+    auto page=*draft.mappingPage;
+    auto &editor=*page.rtt;
+    auto &s=page.settings;
+    page.method=modeOf(editor.draft);
+    page.constrained=editor.draft;
+    page.basis=mappingNumbers(editor.draft.basis,".");
+    s.automatic=false;s.followRankGenerator=false;
+    s.snap.preferredByRow.clear();s.snap.preferredByStep.clear();
+    if(!page.primeEdited)s.snap.primeLimit=editor.draft.basis.back();
+    page.previewDirty=true;page.preview.reset();page.scroll=0.;page.error.clear();
+    auto proposed=prepareMapping(draft.value,page,s);
+    if(review) {
+        auto next=document_;
+        auto marker=draft.value;
+        marker.scaleGrid=page.grid;
+        marker.mapping.set(s);
+        auto trial=draft;trial.proposedMapping=std::move(proposed);
+        if(!trial.editing)marker.id=newId();
+        finishMarkerMapping(next,marker,trial);
+        auto existing=std::ranges::find(next.markers,marker.id,&Marker::id);
+        if(existing==next.markers.end())next.markers.push_back(std::move(marker));
+        else *existing=std::move(marker);
+        auto &impact=editor.impact.emplace();
+        checkNominalChanges(next,document_,impact);
+    } else {
+        page.rtt.reset();
+        *draft.mappingPage=std::move(page);
+    }
+    g().requestRedraw();
+}
 void AppShell::mappingPage(MarkerDraft &draft) {
     auto &page=*draft.mappingPage;
+    if(page.rtt){rttEditor(draft);return;}
     auto &s=page.settings;
     auto &ui=g();
     bool open=true,apply=false;
@@ -794,6 +872,7 @@ void AppShell::mappingPage(MarkerDraft &draft) {
             form.wrapped(L("Off disables mapping here. Inherit uses the preceding mapping on this grid. Labels only shows ratios. Nominal links also let you confirm a ratio for a link."));
             form.wrapped(L("In 12 EDO, a major third spans 400 cents. A pure 5/4 spans 386.314 cents. ≈5/4 is a suggestion and ~5/4 is a confirmed spelling. Both keep the grid interval at 400 cents."));
             form.heading(L("Choosing a mapping"));
+            form.wrapped(L("RTT constraints change nominal links. Tempering removes an interval from the mapping. Locks fix the tuning without changing rank. The keyboard grid stays as written."));
             form.wrapped(L("A Monzo lists prime exponents. A Val maps those primes to steps. For multiple generators, an RTT matrix maps each prime to generator counts."));
             form.wrapped(L("Rank-N Auto uses generator ratios or Monzos first. For missing identities, tolerance limits the error in cents. A JI subgroup restricts prime factors. Odd limit bounds the odd parts of the reduced numerator and denominator."));
             form.wrapped(L("Preview candidates, then check degree spellings before applying. Several ratios can map to the same step."));
@@ -809,6 +888,12 @@ void AppShell::mappingPage(MarkerDraft &draft) {
             link("Monzo","Monzo",98);
             link("Odd limit","Odd_limit",110);
             link("Just intonation","Just_intonation",132);
+            gui::Row rttLinks(form.row(26));
+            links=rttLinks;
+            link("Comma basis","Comma_basis",138);
+            link("Meantone","Meantone",120);
+            link("Quarter-comma meantone","Quarter-comma_meantone",196);
+            link("Tuning map","Tuning_map",134);
             ui.endScroll(true);
             if(page.aboutHeight!=form.used()){page.aboutHeight=form.used();ui.requestRedraw();}
             gui::Row footer(content.takeBottom(24));
@@ -818,13 +903,20 @@ void AppShell::mappingPage(MarkerDraft &draft) {
         if(!open){page.showAbout=false;ui.requestRedraw();}
         return;
     }
-    const auto height=s.active()?std::clamp(page.height+168.f+(page.error.empty()?0.f:28.f),410.f,610.f):206.f;
+    const bool teaching=guide_.open && guide_.markerLesson==MarkerLesson::Constraints && !guide_.observed;
+    const float banner=teaching?70.f:0.f;
+    const auto height=banner+(s.active()?std::clamp(page.height+168.f+(page.error.empty()?0.f:28.f),page.tab==0?338.f:410.f,610.f):206.f);
     if(ui.beginModal("timeline-marker",L("Interval mapping"),700,height,&open)) {
         if(ui.key(gui::Key::Escape))open=false;
-        const auto content=ui.windowContent().shrink(12);
+        const auto bounds=ui.windowContent().shrink(12);
+        const auto content=bounds.cutTop(banner);
+        if(teaching)guideMarkerHeader(bounds.takeTop(banner),false);
         const std::string_view modes[]{L("Off"),L("Inherit"),L("Labels only"),L("Use for nominal links")};
         const auto priorUse=s.use;
         s.use=MappingUse(ui.segmented("mapping-use",content.takeTop(26),modes,int(s.use)));
+        if(teaching && !guide_.armed && s.use!=MappingUse::Labels)
+            guideMarkerCue(content.takeTop(26).cutLeft(content.w*.5f).takeLeft(content.w*.25f),
+                           "Choose Labels only to explore ratios without retuning the notes.");
         if(s.use!=priorUse)page.previewDirty=true;
         if(s.use!=priorUse && s.use==MappingUse::Links && !page.snapEdited &&
            (subgroupMatch(page) || oddMatch(page) || page.method==Matrix))s.snap.gridOnly=true;
@@ -836,6 +928,8 @@ void AppShell::mappingPage(MarkerDraft &draft) {
         } else {
             const std::string_view tabs[]{L("Mapping"),L("Candidate limits"),L("Degree spellings")};
             const int tab=ui.segmented("mapping-tabs",view.takeTop(24),tabs,page.tab);
+            if(teaching && !guide_.armed && tab!=0)
+                guideMarkerCue(view.takeTop(24).takeLeft(view.w/3),"Choose Mapping to see the preset list.");
             if(page.tab!=tab) {page.tab=tab;page.scroll=0.;page.error.clear();page.previewDirty=true;}
             view=view.cutTop(35);
             const auto origin=ui.beginScroll("mapping-fields",view,page.height,page.scroll,0,nullptr,false);
@@ -844,7 +938,12 @@ void AppShell::mappingPage(MarkerDraft &draft) {
             Form form(ui,area,158);
             form.stretchNumericFields();
             ui.pushId(std::uint64_t(page.tab));
-            if(page.tab==0)mappingOptions(form,page,draft.value,language_);
+            if(page.tab==0)mappingOptions(form,page,draft.value,language_,[&](gui::Rect box,bool menu){
+                if(!teaching || guide_.armed || s.use!=MappingUse::Labels)return;
+                if(!menu && box.y<view.y && !ui.down()){page.scroll=0;ui.requestRedraw();}
+                guideMarkerCue(box,menu?"Choose Build from constraints at the very bottom. This opens a separate draft.":
+                                        "Open Common mappings. The last entry opens the RTT editor.",menu);
+            });
             else if(page.tab==1)mappingSearch(form,page,language_);
             else try {
                 // Previewing a different basis must not discard an earlier choice.
@@ -867,7 +966,8 @@ void AppShell::mappingPage(MarkerDraft &draft) {
         if(!page.error.empty())ui.label(content.takeBottom(66).takeTop(26),page.error,ui.theme().red);
         ui.dl().hline(footer.x,footer.right(),footer.y,ui.theme().separator);
         gui::Row buttons(footer.takeBottom(24));
-        if(ui.button(L("Cancel"),buttons.fromRight(90)))open=false;
+        const auto cancelBox=buttons.fromRight(90);
+        if(ui.button(L("Cancel"),cancelBox))open=false;
         apply=ui.button(L("Use mapping"),buttons.fromRight(137),gui::ButtonStyle::Accent,open);
         if(s.active() && page.tab!=2 && ui.button(L("Preview candidates"),buttons.next(170))) {
             page.error.clear();page.tab=2;page.scroll=0.f;page.previewDirty=true;
@@ -890,6 +990,12 @@ void AppShell::mappingPage(MarkerDraft &draft) {
                 ui.setClipboard(url);
         }
         if(s.active() && page.tab==2)ui.label(buttons.rest(),L("≈ suggestion    ~ confirmed"),ui.theme().textDim);
+        if(teaching) {
+            if(guide_.armed)guideMarkerCue(cancelBox,"Click Cancel to leave Interval mapping without applying the practice settings.");
+            if(!guide_.popupCue && !guide_.cue.empty())markerGuideArrow(ui,guide_.cue);
+            if(guide_.markerPrompt)ui.textWrapped(bounds.takeTop(banner).cutTop(27).cutBottom(5),
+                L(guide_.markerPrompt),ui.theme().text,ui.theme().smallFont);
+        }
     }
     ui.endModal();
     if(apply)try {
@@ -914,7 +1020,7 @@ bool AppShell::reviewMappingChange(Document &next,MarkerDraft &draft,bool direct
     if(!preview && !std::ranges::any_of(next.patterns,hasNominalLinks))return false;
     NominalImpact impact;
     checkNominalChanges(next,document_,impact);
-    if(!preview && !impact.conflicts && impact.changes.empty())return false;
+    if(!preview && !impact.conflicts && impact.changes.empty() && impact.pitches.empty())return false;
     draft.review=std::make_shared<NominalChangeReview>(NominalChangeReview{document_,std::move(next),std::move(impact),direct});
     g().requestRedraw();
     return true;
@@ -939,10 +1045,18 @@ void AppShell::mappingReview(MarkerDraft &draft) {
         for(const auto &change:impact.changes) {
             form.separator();
             form.valueRow(change.pattern,mappingCents(change.before,false,6)+"    →    "+mappingCents(change.after,false,6));
-            form.dim(change.source+" → "+change.target);
+            const auto binding=change.binding==NominalBinding::SourceOnset?"Source onset":
+                change.binding==NominalBinding::Scheme?"Project mapping":"Target onset";
+            form.dim(change.interval+"    ·    "+L(binding)+"    ·    "+change.description);
             for(const auto &where:change.instances)form.dim(where);
         }
-        if(!impact.conflicts && impact.changes.empty())form.dim(L("No remaining pitch changes."));
+        if(!impact.pitches.empty())form.heading(std::string(L("Affected pitches"))+"  ·  "+std::to_string(impact.pitches.size()));
+        for(const auto &change:impact.pitches) {
+            form.valueRow(change.pattern,std::to_string(change.beforeHz)+" Hz    →    "+std::to_string(change.afterHz)+" Hz");
+            form.dim(change.description);
+            for(const auto &where:change.instances)form.dim(where);
+        }
+        if(!impact.conflicts && impact.changes.empty() && impact.pitches.empty())form.dim(L("No remaining pitch changes."));
         ui.endScroll();
         if(review.height!=form.used()){review.height=form.used();ui.requestRedraw();}
         gui::Row actions(content.takeBottom(25));

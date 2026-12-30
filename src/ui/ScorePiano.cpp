@@ -47,21 +47,32 @@ void Keyboard::Stamp::paint(DrawList &list,Rect rect,const std::uint8_t *data,in
 void KeySpacing::prepare(KeyboardRows &rows,int first,int last) {
     if(last<=first)return;
     first_=first;
-    centers_.reserve(last-first+1);
+    // Store one octave and the first center of the next. Extrapolating
+    // the last pair of keys would lose the E-F and B-C spacings.
     float count=0;
-    for(int k=first;k<=last;++k) {
-        const bool black=rows.row(k).face==KeyFace::Black;
-        if(black && k==first)count=.5f;
-        centers_.push_back(count+(black?0.f:.5f));
+    for(int i=0;i<13;++i) {
+        const bool black=rows.row(first+i).face==KeyFace::Black;
+        if(black && !i)count=.5f;
+        centers_[i]=count+(black?0.f:.5f);
         if(!black)count+=1;
     }
-    whites_=centers_.back()+.5f;
+    period_=centers_.back()-centers_.front();
+    if(period_>0)whites_=float(center(last)+.5);
 }
 
-float KeySpacing::fraction(double key) const {
+double KeySpacing::center(double key) const {
     const double k=key-first_;
-    const auto i=std::clamp(int(std::floor(k)),0,int(centers_.size())-2);
-    return std::lerp(centers_[i],centers_[i+1],float(k-i))/whites_;
+    const double octave=std::floor(k/12.);
+    const double degree=k-12.*octave;
+    const int i=std::clamp(int(degree),0,11);
+    return octave*period_+std::lerp(double(centers_[i]),double(centers_[i+1]),degree-i);
+}
+
+int KeySpacing::keyAtOrBelow(double fraction) const {
+    const double x=fraction*whites_;
+    const double octave=std::floor((x-centers_.front())/period_);
+    const auto end=std::upper_bound(centers_.begin(),centers_.end(),x-octave*period_);
+    return first_+int(octave)*12+int(end-centers_.begin())-1;
 }
 
 NoteRelief::NoteRelief(DrawList &list,Rgba ink,float amount,float unit,bool horizontal)

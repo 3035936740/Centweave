@@ -9,10 +9,11 @@
 namespace cw {
 namespace {
 enum Scope { All, Project, Windows, BothEditors, Navigation, Playlist, Roll, RollTools,
-             Linking, Automation, Rack, Preview, Typing, Text, Count };
+             Linking, FjsKeys, RttKeys, Automation, Rack, Preview, Typing, Text, Count };
 constexpr std::array<const char *,Count> scopes{
     "All shortcuts","Project and playback","Workspace windows","Shared editing tools","Timeline navigation",
     "Playlist and clips","Piano roll and notes","Piano roll processing","Pitch links and slides",
+    "FJS spellings","RTT constraints",
     "Automation and tempo","Channel rack and mixer","Preview controls","Typing piano keys","Text and numbers"
 };
 struct Entry { Scope scope; const char *keys, *description; };
@@ -20,10 +21,15 @@ constexpr Entry entries[]{
 #include "ui/ShortcutEntries.inc"
 };
 
-std::string searchable(std::string_view value) {
+std::string searchable(std::string_view value,bool chord=false) {
     std::string s;
+    bool gap=false;
     for(unsigned char ch:value) {
-        if(ch==' ' || ch=='+' || ch=='\t')continue;
+        // Ignore spacing in "Ctrl + Alt" but keep word boundaries in actions.
+        // Otherwise a search for RTT also matches "insert to ...".
+        if(ch==' ' || ch=='\t') {gap=!chord && !s.empty();continue;}
+        if(chord && ch=='+')continue;
+        if(gap) {s+=' ';gap=false;}
         s+=char(ch>='A' && ch<='Z'?ch+32:ch);
     }
     return s;
@@ -53,6 +59,7 @@ void AppShell::shortcutHelpPanel() {
         shortcutsScroll_=0;
     }
     const auto needle=searchable(shortcutsSearch_);
+    const auto chord=searchable(shortcutsSearch_,true);
     const auto view=body.cutTop(60);
     const float width=view.w-14,keysWidth=std::clamp(width*.38f,142.f,253.f);
     struct Line {const char *keys,*label;float y,h;};
@@ -62,9 +69,10 @@ void AppShell::shortcutHelpPanel() {
     for(const auto &e:entries) {
         if(shortcutsSection_ && shortcutsSection_!=e.scope)continue;
         const auto *keys=L(e.keys),*label=L(e.description);
-        if(!needle.empty() && searchable(keys).find(needle)==std::string::npos &&
-            searchable(e.keys).find(needle)==std::string::npos && searchable(label).find(needle)==std::string::npos &&
-            searchable(e.description).find(needle)==std::string::npos && searchable(labels[e.scope]).find(needle)==std::string::npos)continue;
+        if(!needle.empty() && (chord.empty() || (searchable(keys,true).find(chord)==std::string::npos &&
+            searchable(e.keys,true).find(chord)==std::string::npos)) && searchable(label).find(needle)==std::string::npos &&
+            searchable(e.description).find(needle)==std::string::npos && searchable(labels[e.scope]).find(needle)==std::string::npos &&
+            searchable(scopes[e.scope]).find(needle)==std::string::npos)continue;
         if(last!=e.scope) {
             lines.push_back({nullptr,L(scopes[e.scope]),height,30});
             height+=30;

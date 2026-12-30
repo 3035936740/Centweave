@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "gui/Canvas.h"
+#include <array>
 #include <map>
 #include <optional>
 
@@ -12,13 +13,15 @@ namespace piano {
 // The conventional piano has seven equal white keys per octave. Use a
 // continuous piecewise projection for the falling notes and the keys alike.
 class KeySpacing {
-    std::vector<float> centers_;
+    std::array<float,13> centers_{};
     int first_=0;
-    float whites_=0;
+    float whites_=0,period_=0;
+    double center(double key) const;
 public:
     void prepare(KeyboardRows &rows,int first,int last);
-    bool physical() const {return !centers_.empty();}
-    float fraction(double key) const;
+    bool physical() const {return whites_>0;}
+    double fraction(double key) const {return center(key)/whites_;}
+    int keyAtOrBelow(double fraction) const;
     float whiteWidth(float span) const {return span/whites_;}
 };
 

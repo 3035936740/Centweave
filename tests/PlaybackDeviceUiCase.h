@@ -17,7 +17,7 @@ struct DeviceProbe final : AudioCallbackObserver {
     std::vector<float> samples;
     std::size_t used=0,filled=0;
     double entered=0;
-    bool active=false,overflow=false;
+    bool active=false,overflow=false,mute=false;
     DeviceProbe(DeviceClock::time_point start,const AudioEngine &e,unsigned rate):
         origin(start),engine(e),blocks(40000),samples(2ULL*rate*90){}
     double now() const noexcept {
@@ -34,6 +34,7 @@ struct DeviceProbe final : AudioCallbackObserver {
             maximum=std::max(maximum,std::abs(stereo[i]));
         }
         std::copy_n(stereo,n,samples.data()+filled);
+        if(mute)std::fill_n(stereo,n,0.f);
         filled+=n;
         blocks[used++]={entered,now(),engine.position(),frames,active,maximum};
     }

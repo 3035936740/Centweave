@@ -580,7 +580,11 @@ void Gui::layoutPopup(PopupState &p) {
         r.y = p.movedTo ? p.movedTo->y : (height_-h)*.5f;
         r.y = std::max(2.f, r.y);
         break;
-    case Side::Cursor: r.x = p.cursorAt.x;r.y = p.cursorAt.y;break;
+    case Side::Cursor: {
+        const auto at=p.movedTo.value_or(p.cursorAt);
+        r.x=at.x;r.y=std::max(2.f,at.y);
+        break;
+    }
     case Side::Below: break;
     }
     if(r.bottom() > height_ - 2) {
@@ -594,7 +598,7 @@ void Gui::layoutPopup(PopupState &p) {
     r.x = std::max(2.f, r.x);
     p.rect = {std::round(r.x), std::round(r.y), std::round(r.w), std::round(r.h)};
 }
-bool Gui::beginPopup(std::string_view key, Rect anchor, float width, float height, Side side) {
+bool Gui::beginPopup(std::string_view key, Rect anchor, float width, float height, Side side, Vec2 dragArea) {
     const Id pid = id(key);
     const auto at = std::find(openPopups_.begin(), openPopups_.end(), pid);
     if(at == openPopups_.end())return false;
@@ -609,8 +613,9 @@ bool Gui::beginPopup(std::string_view key, Rect anchor, float width, float heigh
     stack_.push_back(&l);
     popupStack_.push_back(pid);
     idStack_.push_back(pid);
-    if(side==Side::Floating) {
-        const auto title=p.rect.takeTop(23.f+popupPadding);
+    if(side==Side::Floating || (side==Side::Cursor && dragArea.x>0 && dragArea.y>0)) {
+        const auto title=side==Side::Floating ? p.rect.takeTop(23.f+popupPadding) :
+            p.rect.takeTop(std::max(0.f,popupPadding+dragArea.y-p.scroll)).takeLeft(popupPadding+dragArea.x);
         const auto drag=behavior(id("floating-title"),title);
         if(drag.pressed) {l.grab=input_.mouse;l.startRect=p.rect;}
         if(drag.hovered || drag.held)setCursor(Cursor::Move);
@@ -636,7 +641,7 @@ void Gui::endPopup() {
     if (menuHook && p.height <= 0) menuHook(p.menuKey);
     if(p.height <= 0) {
         const float measured=p.cursor-p.rect.y+popupPadding+p.scroll;
-        if(p.side==Side::Floating && p.measured!=measured)requestRedraw(0);
+        if((p.side==Side::Floating || p.side==Side::Cursor) && p.measured!=measured)requestRedraw(0);
         p.measured=measured;
         p.rect.h = std::min(p.measured,std::min(popupMaxHeight,std::max(8.f,height_-4)));
         if(p.rect.bottom() > height_ - 2)p.rect.y = std::max(2.f, height_ - 2 - p.rect.h);

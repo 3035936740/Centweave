@@ -64,7 +64,10 @@ struct LinkSnapCache {
     std::vector<LinkCandidate> fixed, unprojected;
     std::string periodKey;
     bool missingPeriod=false;
+    // Derived from the exact candidates. Never serialized as another setting.
+    std::vector<int> correctionPrimes;
 };
+std::vector<int> linkCorrectionPrimes(const LinkSnapCache &,std::span<const LinkCandidate> recent={});
 LinkSnapCache buildLinkSnap(const LinkSnapSettings &);
 void selectLinkPeriod(LinkSnapCache &,const TuningScale &);
 std::string linkMonzoText(TuningRatio);

@@ -1,6 +1,8 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "project/IntervalMappingIO.h"
 #include "core/IntervalMapping.h"
+#include "core/Fjs.h"
+#include "core/RttConstraints.h"
 #include <nlohmann/json.hpp>
 namespace cw {
 using nlohmann::json;
@@ -8,6 +10,7 @@ namespace {
 constexpr std::array kinds{"edo","regular","table","subgroup","oddLimit"};
 constexpr std::array uses{"off","inherit","labels","links"};
 constexpr std::array bindings{"targetOnset","sourceOnset","scheme","fixed"};
+constexpr std::array lockKinds{"current","pure","entered"};
 std::string ratioText(TuningRatio r){return std::to_string(r.numerator)+"/"+std::to_string(r.denominator);}
 }
 void saveIntervalMappings(json &j,const Document &d) {
@@ -21,6 +24,16 @@ void saveIntervalMappings(json &j,const Document &d) {
             if(!m.wart.empty())item["wart"]=m.wart;
         } else if(m.kind==MappingKind::Regular) {
             item["preset"]=m.preset;item["matrix"]=m.matrix;item["generators"]=m.generators;
+            if(m.constraints) {
+                const auto &c=*m.constraints;
+                auto &out=item["constraints"]={{"preserve",c.preserve},{"watches",c.watches},
+                    {"commas",json::array()},{"locks",json::array()}};
+                for(const auto &raw:c.commas)
+                    out["commas"].push_back({{"interval",raw},{"coordinates",rtt::interval(m.basis,raw)}});
+                for(const auto &lock:c.locks)
+                    out["locks"].push_back({{"interval",lock.interval},{"coordinates",rtt::interval(m.basis,lock.interval)},
+                        {"kind",lockKinds.at(std::size_t(lock.kind))},{"cents",lock.cents},{"expression",lock.expression}});
+            }
         }
         if(!m.rankSearchBasis.empty())item["rankSearchBasis"]=m.rankSearchBasis;
         for(const auto &axis:m.rankRatios)
@@ -64,7 +77,7 @@ void saveNominalLink(json &j,const NominalLink &r) {
 
 namespace cw {
 namespace {
-void expect(bool ok){if(!ok)throw std::runtime_error("Invalid interval mapping data (CWV 101/102).");}
+void expect(bool ok){if(!ok)throw std::runtime_error("Invalid interval mapping or FJS data (CWV 101-103).");}
 void checkVersion(int version){expect(version>=intervalMappingVersion);}
 int number(const json &v) {
     expect(v.is_number_integer() && v>=-1000000 && v<=1000000);
@@ -89,6 +102,39 @@ TuningRatio readRatio(const json &v) {
     return *ratio;
 }
 }
+void saveFjs(json &j,const Pattern &p) {
+    if(!hasFjs(p))return;
+    validateFjs(p);
+    auto &s=j["fjs"]={{"notation","standard-v1"},{"enabled",p.fjs.enabled},{"primes",p.fjs.primes},
+                      {"expandExpressions",p.fjs.expandExpressions},
+                      {"origins",json::object()}};
+    for(const auto &n:p.notes)if(n.fjsOrigin) {
+        const auto &a=*n.fjsOrigin.name;
+        s["origins"][n.id]={{"letter",a.letter},{"accidental",a.accidental},{"octave",a.octave},
+            {"upper",a.upper},{"lower",a.lower}};
+    }
+}
+void readFjs(const json &j,Pattern &p,int version) {
+    const auto f=j.find("fjs");
+    if(f==j.end())return;
+    expect(version>=notationVersion && f->at("notation")=="standard-v1");
+    p.fjs.enabled=f->at("enabled").get<bool>();
+    p.fjs.expandExpressions=f->value("expandExpressions",false);
+    const auto &primes=f->at("primes");
+    expect(primes.is_array() && primes.size()<=tuningPrimes().size());
+    p.fjs.primes.clear();
+    for(const auto &v:primes)p.fjs.primes.push_back(number(v));
+    const auto &origins=f->at("origins");
+    expect(origins.is_object() && origins.size()<=p.notes.size());
+    std::size_t found=0;
+    for(auto &n:p.notes)if(auto a=origins.find(n.id);a!=origins.end()) {
+        n.fjsOrigin.name=std::make_shared<const FjsName>(FjsName{number(a->at("letter")),number(a->at("accidental")),
+            number(a->at("octave")),a->at("upper").get<std::string>(),a->at("lower").get<std::string>()});
+        ++found;
+    }
+    expect(found==origins.size());
+    validateFjs(p);
+}
 void readIntervalMappings(const json &j,Document &d,int version) {
     if(auto it=j.find("tonnetz");it!=j.end() && it->contains("positionSource")) {
         checkVersion(version);
@@ -112,6 +158,26 @@ void readIntervalMappings(const json &j,Document &d,int version) {
         }
         if(auto a=v.find("generators");a!=v.end()) {
             expect(a->is_array() && a->size()<=128);m.generators=a->get<std::vector<double>>();
+        }
+        if(const auto a=v.find("constraints");a!=v.end()) {
+            expect(version>=notationVersion && m.kind==MappingKind::Regular);
+            RttConstraints c;
+            c.preserve=a->at("preserve");
+            const auto &w=a->at("watches");
+            expect(w.is_array() && w.size()<=32);
+            c.watches=w.get<std::vector<std::string>>();
+            for(const auto key:{"commas","locks"}) {
+                const auto &rows=a->at(key);
+                expect(rows.is_array() && rows.size()<=128);
+                for(const auto &row:rows) {
+                    const std::string raw=row.at("interval");
+                    expect(rtt::interval(m.basis,raw)==ints(row.at("coordinates")));
+                    if(std::string_view(key)=="commas")c.commas.push_back(raw);
+                    else c.locks.push_back({raw,enumValue<RttLockKind>(row.at("kind"),lockKinds),
+                        row.at("cents").get<double>(),row.at("expression").get<std::string>()});
+                }
+            }
+            m.constraints=std::move(c);
         }
         if(auto a=v.find("rankSearchBasis");a!=v.end()) {
             expect(version>=rankMappingVersion && a->is_array() && !a->empty());

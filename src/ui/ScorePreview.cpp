@@ -1419,18 +1419,37 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     piano::KeySpacing pianoSpacing;
     if(pianoView && grid.edo==12 && look.keyboardLayout.pattern==KeyPattern::Natural)
         pianoSpacing.prepare(*rows,keyFor(low),keyFor(high));
-    const int firstKey=keyFor(pianoSpacing.physical()?low:low-.5),lastKey=keyFor(pianoSpacing.physical()?high:high+.5);
     // C and C# are half a white key apart. Keep a visible gap between
     // adjacent default-width bars after projecting to a physical keyboard.
     const float pitchWidth=pianoSpacing.physical()?pianoSpacing.whiteWidth(pitchSpan)*.5f:
                            cell*float(std::min(1.,step));
     const float thickness = std::max(.8f, pitchWidth * float(look.noteWidth / 100.) * .46f);
     const float shake = look.shake ? 2.5f * unit * std::sin(float(seconds * 13)) : 0.f;
-    const auto pitch = [&](double midi) {
-        float f = pianoSpacing.physical()?pianoSpacing.fraction((midi-root)/step):float((midi - low + .5) / pitches);
-        f = .5f + (f - .5f) * float(look.pitchZoom);
-        return (track ? plot.bottom() - f * plot.h : plot.x + f * plot.w) + shake + (track ? viewPan.y * plot.h : viewPan.x * plot.w);
+    const double pan=shake+(track?double(viewPan.y)*plot.h:double(viewPan.x)*plot.w);
+    const auto project = [&](double midi,double offset) {
+        const double f=pianoSpacing.physical()?pianoSpacing.fraction((midi-root)/step):(midi-low+.5)/pitches;
+        return float((track?plot.cy():plot.cx())+(track?-pitchSpan:pitchSpan)*(f-.5)+offset);
     };
+    const auto pitch=[&](double midi){return project(midi,pan);};
+
+    // The song fixes the initial scale, not the ends of the keyboard.
+    // Invert just the viewport, with room for partially visible white keys.
+    // Far beyond representable Hz keep only the repeating key geometry.
+    const double octavePixels=pianoSpacing.physical()?pitchSpan*(pianoSpacing.fraction(12)-pianoSpacing.fraction(0)):12.*cell;
+    const bool distant=pianoView && std::abs(pan)>512.*octavePixels;
+    const double keyPan=distant?std::remainder(pan,octavePixels):pan;
+    const auto keyPitch=[&](double k){return project(midiFor(k),keyPan);};
+    const auto keyAt=[&](double fraction) {
+        if(pianoSpacing.physical())return pianoSpacing.keyAtOrBelow(fraction);
+        return keyFor(low-.5+fraction*pitches);
+    };
+    const double middle=.5+(track?keyPan:-keyPan)/pitchSpan;
+    const double radiusKeys=.5/look.pitchZoom;
+    const int stride=pianoSpacing.physical()?1:std::max(1,int(std::floor(.75/std::max(.00001,cell*step))));
+    // Anchor subpixel batches to the tonic, so a pan never regroups keys.
+    const auto batch=[&](int key){return stride==1?key:int(std::floor(double(key)/stride))*stride;};
+    const int firstKey=pianoView?batch(keyAt(middle-radiusKeys)-2):keyFor(low-.5);
+    const int lastKey=pianoView?keyAt(middle+radiusKeys)+2:keyFor(high+.5);
     const auto time = [&](double at, float scale = 1.f) {
         return strike + direction * float(at - seconds) * pixelsPerSecond * scale;
     };
@@ -1455,7 +1474,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     dl.pushClip(plot);
     for (int key = firstKey-firstKey%grid.edo; key <= lastKey; key+=grid.edo) {
         if(key<firstKey)continue;
-        const float p = pitch(midiFor(key));
+        const float p = keyPitch(key);
         if (track) dl.hline(plot.x, plot.right(), p, withAlpha(ink, .08f));
         else dl.vline(p, plot.y, plot.bottom(), withAlpha(ink, .10f));
     }
@@ -1472,7 +1491,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     const bool triggerEnabled = look.ripple != scorePreviewNoHitEffect;
     struct Hit { float center; Rgba color; std::size_t note; double age, duration; float drop, scale; bool active; };
     std::vector<Hit> hits;
-    std::unordered_set<int> lit;
+    std::unordered_map<int,int> lit;
     const float depth = layers.frontToBack.size() > 1 ? float(look.depth / 100.) : 0.f;
     const double reach = 1. / (1. - .9 * depth);
     const double firstNoteTime = std::min(firstTime, seconds + (firstTime - seconds) * reach);
@@ -1711,7 +1730,11 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
             break;
         }
         if (!active) return;
-        if(!keyboard.empty())lit.insert(keyFor(note.midi));
+        if(pianoView && !distant) {
+            const int key=keyFor(note.midi);
+            const auto [it,added]=lit.try_emplace(batch(key),key);
+            if(!added)it->second=std::min(it->second,key);
+        }
     };
     if (midiOpacity > 0 && depth > 0) {
         // Each group is already chronological. Paint from back to front without sorting notes per frame.
@@ -1752,43 +1775,39 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
     if (!keyboard.empty()) {
         const auto &style = look.keys;
         const auto keyRect = [&](float a,float b,float fraction) {return lights.face(a,b,fraction);};
-        // At reduced zoom or after a pan, the white backing must stop at
-        // the last key. Include the front surface below short accidentals.
-        const auto extent=[&](int key,float side) {
-            if(!pianoSpacing.physical())return pitch(midiFor(key+side*.5));
-            return pitch(midiFor(key))+side*(track?-.5f:.5f)*pianoSpacing.whiteWidth(pitchSpan);
-        };
-        const auto bed=keyRect(extent(firstKey,-1),extent(lastKey,1),1.f).intersect(keyboard);
-        dl.pushClip(bed);
-        dl.fill(bed,style.white);
+        dl.pushClip(keyboard);
+        dl.fill(keyboard,style.white);
         const auto grey=mix(style.white,style.black,pianoFx?.18f:.31f);
-        // Group subpixel keys on very dense keyboards, retaining every hit.
-        const int stride=pianoSpacing.physical()?1:std::max(1,int(std::floor(.75/std::max(.00001,cell*step))));
+        // Unlabelled faces repeat. Avoid caching new row descriptors for
+        // each octave crossed, and never construct an infinite frequency.
+        const auto rowAt=[&](int index) -> const PitchRowDescriptor & {
+            if(!look.showKeyNames || distant || std::abs(index)>900*grid.edo)
+                index=(index%grid.edo+grid.edo)%grid.edo;
+            return rows->row(index);
+        };
         // White keys span the full front edge. Paint the short keys over
         // their neighbours only on a conventional twelve-tone piano.
         const int passes=pianoSpacing.physical()?2:1;
         for(int layer=0;layer<passes;++layer)for(int key=firstKey;key<=lastKey;key+=stride){
-            const int limit=std::min(lastKey+1,key+stride);
             float a,b;
             if(pianoSpacing.physical()) {
-                const bool shortKey=rows->row(key).face==KeyFace::Black;
+                const bool shortKey=rowAt(key).face==KeyFace::Black;
                 if(shortKey!=(layer==1))continue;
                 const float half=pianoSpacing.whiteWidth(pitchSpan)*(shortKey?.278f:.5f);
-                const float x=pitch(midiFor(key));
+                const float x=keyPitch(key);
                 a=x-half;b=x+half;
                 if(half>=1.f) {
                     a=std::round(a);
                     b=shortKey?a+std::round(2*half):std::round(b);
                 }
             } else {
-                a=pitch(midiFor(key-.5));b=pitch(midiFor(limit-.5));
+                a=keyPitch(key-.5);b=keyPitch(key+stride-.5);
             }
             if(keyRect(a,b,1.f).intersect(keyboard).empty())continue;
-            int index=key;
-            for(;index<limit && !lit.contains(index);++index){}
-            const bool active=index!=limit;
-            if(!active)index=key;
-            const auto &row=rows->row(index);
+            const auto hit=lit.find(key);
+            const bool active=hit!=lit.end();
+            const int index=active?hit->second:key;
+            const auto &row=rowAt(index);
             if(row.background)dl.fill(keyRect(a,b,1.f),0xff000000u|*row.background);
             if(row.greyShoulder){
                 const auto &s=*row.greyShoulder;
@@ -1806,7 +1825,7 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
             }
             const auto color=active?mix(idle,black?style.blackDown:style.whiteDown,midiOpacity):idle;
             const float keySize=std::abs(a-b);
-            const auto pressure=lights.press(index);
+            const auto pressure=distant?piano::Press{}:lights.press(index);
             auto keyColor=color;
             if(pianoFx && (keySize>=1.f || layerColor))
                 keyColor=lights.key(face,look.piano.light>0?idle:color,black,pressure,layerColor,pianoSpacing.physical() && black);
@@ -1817,12 +1836,12 @@ void drawScorePreview(gui::DrawList &output, gui::Font &font, gui::Rect screen, 
                 const auto edge=row.periodBoundary || row.groupBoundary?style.edge:withAlpha(style.edge,.72f);
                 lights.divide(std::max(a,b),keySize,edge);
             }
-            if(look.showKeyNames && face.h>=11 && face.w>=8){
+            if(look.showKeyNames && row.index==index && !distant && face.h>=11 && face.w>=8){
                 auto textArea=face;
                 if(pianoSpacing.physical() && !black) {
                     // The upper part of a white key is shared with its black neighbours.
                     const auto overlap=[&](int k){
-                        const auto &nearby=rows->row(k);
+                        const auto &nearby=rowAt(k);
                         return nearby.face==KeyFace::Black?nearby.width:0.f;
                     };
                     const auto covered=std::max(overlap(key-1),overlap(key+1))*(track?keyboard.w:keyboard.h);

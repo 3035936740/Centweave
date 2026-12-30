@@ -57,6 +57,8 @@
 #include "app/PluginRestartWake.h"
 #include "ui/AppShell.h"
 #include "ui/NominalControls.h"
+#include "ui/FjsControls.h"
+#include "ui/RttEditor.h"
 #include <ranges>
 #include "engine/PatternSourceSlot.h"
 #include "ui/MuseScoreGeneral.h"
@@ -105,6 +107,7 @@ int runPluginTransportTest(const std::filesystem::path &,const std::filesystem::
 int runChannelPanelTest(const std::filesystem::path &,const std::filesystem::path &,Language,std::string_view);
 int runPlaybackEditing(const std::filesystem::path &,const std::filesystem::path &,Language);
 int runDevicePlaybackEditing(const std::filesystem::path &,const std::filesystem::path &,Language);
+int runIntervalAuditionDevice(const std::filesystem::path &,const std::filesystem::path &,Language);
 int runTimelineZoom(const std::filesystem::path &,const std::filesystem::path &,Language);
 int runGuideWalkthrough(const std::filesystem::path &,const std::filesystem::path &,Language);
 int runSoundFontDrop(const std::filesystem::path &,const std::filesystem::path &,Language,const std::filesystem::path &);
@@ -3498,7 +3501,7 @@ struct UiTests {
         return 0;
     }
     static int checkPitchLinking(const std::filesystem::path &base,const std::filesystem::path &output,
-                                 Language language,bool light,bool nominalCase=false) {
+                                 Language language,bool light,bool nominalCase=false,bool fjsCase=false) {
         std::filesystem::create_directories(output);
         {
             const auto defaults=std::make_unique<AppShell>(base,output/("default-user-data-"+newId()),false);
@@ -4505,34 +4508,47 @@ struct UiTests {
         const auto highBody=noteBody(currentNotes()[1]);
         const float middle=(lowBody.cy()+highBody.cy())*.5f;
         const gui::Vec2 boxStart{lowBody.x-10,middle-4},boxEnd{lowBody.x+4.3f*app.beatWidth_,middle+4};
-        const auto linkSelect=[&](gui::Vec2 from,gui::Vec2 to,unsigned mods=gui::ModCtrl) {
+        const auto linkSelect=[&](gui::Vec2 from,gui::Vec2 to,unsigned mods=gui::ModCtrl,bool releaseAlt=false) {
             gui::Input input;
             input.mods=mods;
             input.mouse=from;input.buttons[0]=true;input.presses[0]=1;frame(input);
+            if(releaseAlt)input.mods&=~gui::ModAlt;
             input.mouse=to;input.presses[0]=0;frame(input);
             input.buttons[0]=false;input.releases[0]=1;frame(input);
             frame();
         };
         const gui::Vec2 firstLine{(lowBody.x+highBody.x)*.5f+9,middle};
-        linkSelect({boxStart.x,highBody.y-6},{boxEnd.x,lowBody.bottom()+5});
+        constexpr unsigned edges=gui::ModCtrl|gui::ModAlt;
+        const gui::Vec2 topLeft{boxStart.x,highBody.y-6},bottomRight{boxEnd.x,lowBody.bottom()+5};
+        linkSelect(topLeft,bottomRight);
+        require(app.effectiveNoteSelection()==std::unordered_set<std::string>{"a","b","c"} &&
+                app.rollLinks_.selected.empty() && !gui.popupOpen(),"Ctrl box selected links instead of notes");
+        const gui::Vec2 notePoint{lowBody.cx(),lowBody.cy()};
+        linkSelect(notePoint,notePoint);
+        require(app.effectiveNoteSelection()==std::unordered_set<std::string>{"b","c"} &&
+                app.rollLinks_.selected.empty(),"Ctrl-click did not toggle a linked note");
+        linkSelect(notePoint,notePoint,edges);
+        require(app.effectiveNoteSelection().empty() && app.rollLinks_.selected.empty(),
+                "Ctrl+Alt selected a note when no link was hit");
+        linkSelect(topLeft,bottomRight,edges,true);
         require(app.rollLinks_.contains("a","b") && app.effectiveNoteSelection().empty() && !gui.popupOpen(),
-                "A box touching both notes and links must select only links");
-        linkSelect(boxStart,{firstLine.x+15,boxEnd.y});
+                "Ctrl+Alt box lost its link target on early Alt release");
+        linkSelect(boxStart,{firstLine.x+15,boxEnd.y},edges);
         require(app.rollLinks_.contains("a","b") && !app.rollLinks_.contains("c","b"),
                 "A small selection box should not include the next link");
-        linkSelect({firstLine.x+80,boxStart.y},boxEnd,gui::ModCtrl|gui::ModShift);
+        linkSelect({firstLine.x+80,boxStart.y},boxEnd,edges|gui::ModShift);
         require(app.rollLinks_.contains("a","b") && app.rollLinks_.contains("c","b"),
                 "Shift did not extend the link selection");
-        linkSelect(boxStart,boxEnd);
+        linkSelect(boxStart,boxEnd,edges);
         require(app.rollLinks_.contains("a","b") && app.rollLinks_.contains("c","b") &&
                 !app.rollLinks_.contains("c","d") && app.effectiveNoteSelection().empty(),
                 "The box must select only the crossed pitch links, including a shared target");
-        linkSelect(firstLine,firstLine);
+        linkSelect(firstLine,firstLine,edges);
         require(!app.rollLinks_.contains("a","b") && app.rollLinks_.contains("c","b") && !gui.popupOpen(),
-                "Ctrl-click did not toggle one shared pitch link");
-        linkSelect(firstLine,firstLine);
+                "Ctrl+Alt-click did not toggle one shared pitch link");
+        linkSelect(firstLine,firstLine,edges);
         require(app.rollLinks_.contains("a","b") && app.rollLinks_.contains("c","b"),
-                "Ctrl-click did not add a second link");
+                "Ctrl+Alt-click did not add a second link");
         renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
         gui::writePng(surface,output/"pitch-link-multi-select.png");
         {
@@ -4556,7 +4572,7 @@ struct UiTests {
                 "Shift+C did not select matching pitch links");
             key(gui::Key::Z,gui::ModCtrl);
             require(app.document_==connections,"Link color undo failed");
-            linkSelect(boxStart,{firstLine.x+15,boxEnd.y});
+            linkSelect(boxStart,{firstLine.x+15,boxEnd.y},edges);
             click({r.right()-51,r.y+gui::windowTitle::frame+gui::windowTitle::height+16});
             click(*swatch);
             for(auto &link:colored.patterns.front().notes[1].pitchLinks)
@@ -4564,7 +4580,7 @@ struct UiTests {
             require(app.document_==colored,"Recoloring one link changed its sibling");
             key(gui::Key::Z,gui::ModCtrl);
             app.rollNoteColor_=0;
-            linkSelect(boxStart,boxEnd);
+            linkSelect(boxStart,boxEnd,edges);
         }
         key(gui::Key::Delete);
         require(currentNotes().size()==4 && currentNotes()[1].pitchLinks.empty() &&
@@ -9390,6 +9406,7 @@ struct UiTests {
             app.spectrumOpen_ = false;
             frame(); frame();
             const auto meterCaption = textPoint(localized("Time signature",language));
+            shot("meter-display");
             click({meterCaption.x, meterCaption.y + 19});
             shot("meter-popup");
             const auto numerator = fieldOnRow(localized("Numerator",language), gui::DrawCmd::Fill);
@@ -22811,6 +22828,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
     if (test == "note-control-lanes") return UiTests::checkNoteControls(base, output, language, light);
     if (test == "piano-note-tools") return UiTests::checkPianoNoteTools(base,output,language,light);
     if (test == "nominal-intervals") return UiTests::checkPitchLinking(base,output,language,light,true);
+    if (test == "fjs-rtt") return UiTests::checkPitchLinking(base,output,language,light,false,true);
     if (test == "pitch-linking") return UiTests::checkPitchLinking(base,output,language,light);
     if (test == "release-update" || test == "release-update-live") {
         using Status = ReleaseCheck::Status;
@@ -22865,6 +22883,7 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
     if (test == "beginner-guide") return runBeginnerGuideTest(base,output,language);
     if (test == "playback-editing") return runPlaybackEditing(base,output,language);
     if (test == "playback-editing-device") return runDevicePlaybackEditing(base,output,language);
+    if (test == "interval-audition-device") return runIntervalAuditionDevice(base,output,language);
     if (test == "timeline-zoom") return runTimelineZoom(base,output,language);
     if (test == "guide-walkthrough") return runGuideWalkthrough(base,output,language);
     if (test == "sf3-drop") return runSoundFontDrop(base,output,language,fixture);

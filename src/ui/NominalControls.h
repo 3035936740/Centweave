@@ -1,15 +1,19 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/IntervalMapping.h"
+#include "core/Localization.h"
 #include "core/RankScale.h"
 
 namespace cw {
+struct RttEditor;
 // Separate UI drafts from the persisted scheme and from the active snap
 // cache. Cancelling a dialog must never modify the project's spelling table.
 struct NominalMarkerDraft {
     PatternPitchGrid grid;
     MarkerMapping settings;
     std::optional<IntervalMapping> original;
+    std::shared_ptr<RttEditor> rtt;
+    std::optional<IntervalMapping> constrained;
     std::optional<rankScale::Recipe> rank;
     int method=0,tab=0,row=0,page=0;
     std::string basis="2.3.5.7",val,wart,ratio,error,subset,primeSubset;
@@ -81,6 +85,7 @@ struct NominalGridCache {
     std::string error;
 };
 std::string mappingCents(double,bool sign=false,int decimals=3);
+std::string mappingDiagnostic(const char *message,const Language &);
 std::string nominalRatio(TuningRatio);
 std::string displayedRatio(TuningRatio,double actualCents,bool confirmed);
 } // namespace cw

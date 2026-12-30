@@ -693,9 +693,34 @@ void AppShell::tonnetzControls(Form &form) {
     };
     const auto toggleRow=form.row(22);
     const auto about=toggleRow.takeRight(std::max(58.f,ui.font().measure(L("About"),ui.fontSize())+14.f));
-    if(ui.checkbox(L("Tonnetz"),toggleRow.cutRight(about.w+6),view.enabled,form.enabled())){
+    const auto toggle=toggleRow.cutRight(about.w+6);
+    const auto step=guide_.wanted;
+    const bool guiding=guide_.open && !guide_.observed;
+    const bool tryNet=guiding && step=="score-tonnetz";
+    const bool keyboard=guiding && (step=="score-tabs" || step=="score-key-names" ||
+                                    step=="score-piano" || step=="score-effects");
+    const bool toggled=ui.checkbox(L("Tonnetz"),toggle,view.enabled,form.enabled());
+    // The guide compares two views. Don't commit a temporary switch to the
+    // project or discard pending edits to the lattice when revealing the keys.
+    if(toggled && !tryNet && !keyboard){
         tonnetzDraft_.reset();
         if(!view.enabled && document_.tonnetz.enabled)save();
+    }
+    if(!guide_.layer && (tryNet || (keyboard && view.enabled))) {
+        if(toggle.y<ui.clip().y || toggle.bottom()>ui.clip().bottom()){
+            auto &scroll=scorePreviewStyleScroll_[0];
+            scroll=std::max(0.f,scroll+toggle.cy()-ui.clip().cy());
+            ui.requestRedraw();
+        }else {
+            guideMark(step,toggle);
+            guide_.prompt=!tryNet?"Turn off Tonnetz to return to the piano keyboard.":
+                view.enabled?"The lit nodes show sounding pitches. Open About for the axes and layers, then clear Tonnetz.":
+                             "Tick Tonnetz to see the same music as a pitch lattice. Leave the mapping controls unchanged.";
+            if(tryNet && toggled) {
+                if(guide_.armed)guide_.observed=true;
+                else guide_.armed=true;
+            }
+        }
     }
     if(ui.button(L("About"),about,ButtonStyle::Flat,true,L("About Tonnetz")))ui.openPopup("about-net");
     if(ui.beginPopup("about-net",about,std::min(600.f,ui.width()-8))){
@@ -989,11 +1014,15 @@ void AppShell::scorePreviewPanel() {
         }
         ui.endPopup();
     }
-    const bool guideKeyboard=guiding("score-tabs");
+    const bool guideKeys=guiding("score-key-names");
+    const bool guidePiano=guiding("score-piano");
+    const bool guideKeyboard=guiding("score-tabs") || guideKeys || guidePiano;
     const bool guideEffects=guiding("score-effects");
+    const bool guideStyle=guiding("score-tonnetz") || guiding("score-tabs") || guideKeys ||
+        (guidePiano && (scorePreviewTab_!=1 || !look.showsKeyboard())) || (guideEffects && look.tonnetz.enabled);
     const auto inspectButton=actions.fromRight(30);
-    if(guideKeyboard)guide_.armed=false;
-    if(!inspectorVisible() && (guideKeyboard || guideEffects || guiding("score-export"))){
+    if(guiding("score-tabs"))guide_.armed=false;
+    if(!inspectorVisible() && (guideStyle || guidePiano || guideEffects || guiding("score-export"))){
         guide_.prompt="Click the gear at the top of Music Visualization to show the settings on the right.";
         guideMark(guide_.wanted,inspectButton);
     }
@@ -1121,8 +1150,10 @@ void AppShell::scorePreviewPanel() {
             if(!fixedStrike)scorePreviewViewPan_.y += delta.y / canvas.h;
             ui.setCursor(gui::Cursor::Move);
         }
-        scorePreviewViewPan_.x = std::clamp(scorePreviewViewPan_.x, -.9f, .9f);
-        scorePreviewViewPan_.y = std::clamp(scorePreviewViewPan_.y, -.9f, .9f);
+        // Keep the time axis bounded. A visible piano can scroll in
+        // either pitch direction regardless of the song's note range.
+        if(track || !look.showsKeyboard())scorePreviewViewPan_.x = std::clamp(scorePreviewViewPan_.x, -.9f, .9f);
+        if(!track || !look.showsKeyboard())scorePreviewViewPan_.y = std::clamp(scorePreviewViewPan_.y, -.9f, .9f);
         if (!look.tonnetz.enabled && !look.showsKeyboard() && look.playhead && !scorePreviewViewDragging_) {
             const double position = track ? look.horizontalStrike : look.verticalStrike;
             const float x = canvas.x + canvas.w * float(position / 100. + scorePreviewViewPan_.x);
@@ -1383,11 +1414,11 @@ void AppShell::scorePreviewPanel() {
         const std::array tabNames{L("Visual style"), L("FX"), L("Export")};
         for (int tab = 0; tab != int(tabNames.size()); ++tab) {
             const auto cell = tabs.next((content.w - 8) / 3);
-            if(tab==0 && guideKeyboard && scorePreviewTab_!=0){
-                guide_.prompt="Click Visual style on the right. The keyboard controls are below Playback layout.";
-                guideMark("score-tabs",cell);
+            if(tab==0 && guideStyle && scorePreviewTab_!=0 && !guide_.layer){
+                guide_.prompt="Click Visual style on the right and find the View section.";
+                guideMark(guide_.wanted,cell);
             }
-            if(tab==1 && guideEffects && scorePreviewTab_!=1){
+            if(tab==1 && guideEffects && !guideStyle && scorePreviewTab_!=1){
                 guide_.prompt="Click FX on the right. The Fisheye switch is under Camera.";
                 guideMark("score-effects",cell);
             }
@@ -1410,6 +1441,23 @@ void AppShell::scorePreviewPanel() {
         const auto origin = ui.beginScroll("score-settings", view, used, scroll);
         Form form(ui, {origin.x + 3, origin.y + 3, view.w - (used > view.h ? 16.f : 6.f), 10000}, view.w * .48f);
         form.stretchNumericFields();
+        const auto guideSetting=[&](gui::Rect target,const char *instruction){
+            if(guide_.layer)return;
+            if(target.y<view.y || target.bottom()>view.bottom()){
+                scroll=std::max(0.f,scroll+target.cy()-view.cy());
+                ui.requestRedraw();
+                return;
+            }
+            guide_.prompt=instruction;
+            guideMark(guide_.wanted,target);
+        };
+        const auto compareSwitch=[&](bool changed,const char *first,const char *restore){
+            guideSetting(form.lastRect(),guide_.armed?restore:first);
+            if(changed){
+                if(guide_.armed)guide_.observed=true;
+                else guide_.armed=true;
+            }
+        };
         if (scorePreviewTab_ == 0) {
             const auto presetNames = scorePreviewPresetNames();
             std::vector<std::string> presets;
@@ -1425,7 +1473,7 @@ void AppShell::scorePreviewPanel() {
             form.spacing(6);
             form.heading(L("View"));
             tonnetzControls(form);
-            if(!look.tonnetz.enabled || guideKeyboard){
+            if(!look.tonnetz.enabled){
                 const bool wasTrack = look.style == 1;
                 if (form.combo(L("Playback layout"), look.style, {L("Full piano"), L("Track mode"), L("Rising notes")}) &&
                     wasTrack != (look.style == 1)) {
@@ -1438,14 +1486,8 @@ void AppShell::scorePreviewPanel() {
                     if(!guideKeyboard || guide_.layer)return;
                     auto target=form.lastRect();
                     if(number)target=target.cutLeft(form.labelWidth());
-                    if(target.y<view.y || target.bottom()>view.bottom()){
-                        scroll=std::max(0.f,scroll+target.cy()-view.cy());
-                        ui.requestRedraw();
-                        return;
-                    }
-                    guide_.armed=number;
-                    guide_.prompt=instruction;
-                    guideMark("score-tabs",target);
+                    if(guiding("score-tabs"))guide_.armed=number;
+                    guideSetting(target,instruction);
                 };
                 if(look.fisheye){
                     bool off=false;
@@ -1463,13 +1505,15 @@ void AppShell::scorePreviewPanel() {
                 }
                 if(look.showsKeyboard()){
                     form.sameLine();
-                    form.checkbox(L("Show key names"),look.showKeyNames,false);
+                    const bool namesChanged=form.checkbox(L("Show key names"),look.showKeyNames,false);
+                    if(guideKeys)compareSwitch(namesChanged,"Toggle Show key names. Zoom in if the labels are too small.",
+                                              "Check the key labels, then click Show key names again to restore the setting.");
                     form.checkbox(L("Custom keyboard EDO"),look.customKeyboardEdo);
-                    if(!look.customKeyboardEdo)teachKeyboard("Tick Custom keyboard EDO. A number field appears just below it.");
+                    if(guiding("score-tabs") && !look.customKeyboardEdo)teachKeyboard("Tick Custom keyboard EDO. A number field appears just below it.");
                     if(look.customKeyboardEdo){
                         form.integer(L("Keyboard EDO"),look.keyboardEdo,1,maxTuningDegrees,12);
-                        if(guideKeyboard && look.keyboardEdo==31)guide_.observed=true;
-                        else teachKeyboard("Double-click Keyboard EDO, enter 31 and press Enter. Look at the spacing of the keys in the preview.",true);
+                        if(guiding("score-tabs") && look.keyboardEdo==31)guide_.observed=true;
+                        else if(guiding("score-tabs"))teachKeyboard("Double-click Keyboard EDO, enter 31 and press Enter. Look at the spacing of the keys in the preview.",true);
                         auto root=look.previewOrigin().value_or(KeyboardOrigin{});
                         if(!look.previewOrigin() && look.keyboardLayout.pattern==KeyPattern::WhiteDegrees)root.octave=0;
                         if(keyboardOriginFields(form,root))look.customOrigin=root;
@@ -1485,6 +1529,7 @@ void AppShell::scorePreviewPanel() {
                         scorePreviewStyleScroll_[1]=0;
                         ui.requestRedraw();
                     }
+                    if(guidePiano)guideSetting(form.lastRect(),"Click Piano effects beside Keyboard configuration to open the FX tab.");
                 }
                 form.checkbox(L("Show playhead"), look.playhead);
                 form.pushDisabled(look.showsKeyboard() && look.style != 1);
@@ -1678,7 +1723,9 @@ void AppShell::scorePreviewPanel() {
                 auto &fx=look.piano;
                 const ScorePianoEffects defaults;
                 form.heading(L("Piano effects"));
-                form.checkbox(L("Enable piano effects"),fx.enabled,defaults.enabled);
+                const bool pianoChanged=form.checkbox(L("Enable piano effects"),fx.enabled,defaults.enabled);
+                if(guidePiano)compareSwitch(pianoChanged,"Toggle Enable piano effects and compare the shape and depth of the keys.",
+                                           "Click Enable piano effects again to restore the original look.");
                 if(fx.enabled) {
                     form.checkbox(L("Note highlights"),fx.highlights,defaults.highlights);
                     form.slider(L("Key size"),look.keyboardHeight,4.,25.,"%.0f%%",11.);
@@ -1724,21 +1771,9 @@ void AppShell::scorePreviewPanel() {
             form.heading(L("Camera"));
             form.checkbox(L("Shake"), look.shake);
             const bool changedFisheye=form.checkbox(L("Fisheye"), look.fisheye);
-            if(guideEffects && !guide_.layer){
-                const auto target=form.lastRect();
-                if(target.y<view.y || target.bottom()>view.bottom()){
-                    scroll=std::max(0.f,scroll+target.cy()-view.cy());
-                    ui.requestRedraw();
-                }else {
-                    guideMark("score-effects",target);
-                    guide_.prompt=guide_.armed?"Compare the spacing between notes. Click Fisheye again to restore the original view.":
-                        "Click Fisheye once. The keyboard hides and the note paths curve near the edges.";
-                    if(changedFisheye){
-                        if(guide_.armed)guide_.observed=true;
-                        else guide_.armed=true;
-                    }
-                }
-            }
+            if(guideEffects && !guide_.layer)compareSwitch(changedFisheye,
+                "Click Fisheye once. The keyboard hides and the note paths curve near the edges.",
+                "Compare the spacing between notes. Click Fisheye again to restore the original view.");
             if(look.fisheye){
                 form.combo(L("Lens distortion"),look.distortion,{L("Pincushion"),L("Barrel")},0);
                 form.slider(L("Lens strength"),look.lensStrength,0.,1.,"%.2f",.35);

@@ -3,6 +3,7 @@
 #include "core/PitchRatioInput.h"
 #include "core/TuningMonzo.h"
 #include <algorithm>
+#include <bitset>
 #include <charconv>
 #include <cstdio>
 #include <fstream>
@@ -407,7 +408,60 @@ void project(LinkSnapCache &cache,const ScalePeriod *period) {
     }
     mergeCandidates(cache.choices);
 }
+
+// 2 and 3 spell the letter, accidentals and octave. Only higher primes
+// produce FJS modifiers. Never infer them from cents or a tempered Hz value.
+using PrimeSet=std::bitset<maxRatioPresetPrime+1>;
+void collectPrimes(PrimeSet &seen,const PitchLinkInterval &interval) {
+    if(interval.cents!=0. || interval.factors.empty())return;
+    // Most generated candidates are already reduced and inside the prime table.
+    const auto &factor=interval.factors.front();
+    if(interval.factors.size()==1 && factor.numerator<=maxRatioPresetPrime && factor.denominator<=maxRatioPresetPrime) {
+        const auto record=[&](int prime,int) {if(prime>3)seen.set(prime);return true;};
+        visitTuningFactors(factor.numerator,record);
+        visitTuningFactors(factor.denominator,record);
+        return;
+    }
+    // Recent links can contain products. Cancel factors before offering
+    // modifiers and discard the whole candidate if its basis is unsupported.
+    PrimeMonzo total;
+    for(const auto &part:interval.factors) {
+        auto m=tuningMonzo(part);
+        if(!m)return;
+        auto next=combineMonzos(std::move(total),*m);
+        if(!next)return;
+        total=std::move(*next);
+    }
+    for(const auto &[prime,exponent]:total)if(prime>3 && exponent)seen.set(prime);
+}
+std::vector<int> primeList(const PrimeSet &seen) {
+    std::vector<int> out;
+    out.reserve(seen.count());
+    for(int p:tuningPrimes())if(seen.test(p))out.push_back(p);
+    return out;
+}
+void updateCorrectionPrimes(LinkSnapCache &cache) {
+    const auto &s=cache.settings;
+    // Common ratios may improve ordering, but must not bring 5 back
+    // into a 2.3.7.11 subgroup. Additional explicit sources are additive.
+    const bool explicitSpace=s.primeEnabled || s.oddEnabled || s.subgroupEnabled || s.powersEnabled;
+    PrimeSet seen;
+    for(const auto &row:cache.choices) {
+        if(explicitSpace && !(row.sources & ~unsigned(LinkPreset)))continue;
+        collectPrimes(seen,row.interval);
+    }
+    cache.correctionPrimes=primeList(seen);
+}
 } // namespace
+
+std::vector<int> linkCorrectionPrimes(const LinkSnapCache &cache,std::span<const LinkCandidate> recent) {
+    const auto &s=cache.settings;
+    if(s.off || s.only || !s.recentEnabled || recent.empty())return cache.correctionPrimes;
+    PrimeSet seen;
+    for(int p:cache.correctionPrimes)seen.set(p);
+    for(const auto &row:recent)collectPrimes(seen,row.interval);
+    return primeList(seen);
+}
 
 std::string linkMonzoText(TuningRatio r) {
     const auto m=tuningMonzo(r);
@@ -439,6 +493,7 @@ void selectLinkPeriod(LinkSnapCache &cache,const TuningScale &scale) {
     const auto period=missing?ScalePeriod{}:scalePeriod(scale);
     cache.choices=cache.fixed;
     project(cache,missing?nullptr:&period);
+    updateCorrectionPrimes(cache);
     cache.periodKey=key;
     cache.missingPeriod=missing;
 }
@@ -498,6 +553,7 @@ LinkSnapCache buildLinkSnap(const LinkSnapSettings &s) {
             throw std::invalid_argument("Select a snap source or choose Off.");
         mergeCandidates(pool);
     }
+    if(cache.unprojected.empty())updateCorrectionPrimes(cache);
     return cache;
 }
 

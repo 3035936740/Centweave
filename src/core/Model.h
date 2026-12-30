@@ -8,6 +8,7 @@
 #include "core/KeyboardLayout.h"
 #include "core/TuningRatio.h"
 #include "core/IntervalTypes.h"
+#include "core/FjsTypes.h"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -150,6 +151,7 @@ struct Note {
     std::vector<PitchLink> pitchLinks;
     bool pitchLinkAnchor=false;
     AdaptiveLayer adaptive;
+    FjsOrigin fjsOrigin; // Not the audio solver's anchor. Travels with this note's ID.
     bool operator==(const Note &) const = default;
 };
 struct SampleProcessing {
@@ -465,6 +467,7 @@ struct Pattern {
     }
     StoredScaleAppearance appearance;
     std::optional<ScaleBuildSource> scaleBuildSource;
+    FjsSettings fjs;
     bool operator==(const Pattern &) const = default;
 };
 struct Clip {

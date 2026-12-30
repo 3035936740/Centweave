@@ -2,6 +2,7 @@
 #pragma once
 #include "core/BeatMath.h"
 #include "core/NoteCopy.h"
+#include "core/Fjs.h"
 #include <unordered_set>
 namespace cw {
 // Append one exact selection span; leave source notes and other tracks untouched.
@@ -29,6 +30,7 @@ inline std::vector<std::string> duplicateNotes(Pattern &pattern,
         auto end=combineBeat(note.start,note.duration,1);
         if(end.value()>1000000) throw std::invalid_argument("Invalid note repeat range");
     }
+    reconcileFjsOrigins(copies,pattern);
     renewNoteIds(copies);
     for(const auto &note:copies)ids.push_back(note.id);
     auto candidate=pattern;

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 // Uses the same real piano-roll events and software renderer as pitch-linking.
-if(nominalCase) {
+if(nominalCase || fjsCase) {
     auto L=[&](const char *s){return localized(s,language);};
     const auto shot=[&](const char *name) {
         renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
@@ -18,6 +18,7 @@ if(nominalCase) {
     };
     const auto select=[&](const char *name){click(locate(L(name),true));frame();};
     auto &doc=app.document_;
+#include "FjsRttUiCase.h"
     notes.resize(1);notes[0].pitch.value=440.;
     app.lowMidi_=65;app.highMidi_=82;app.rollPitchLinkLabelArrows_=false;
     Marker marker{.id="test-tuning",.type="scale",.label="31 EDO",.scaleId="tuning",.scaleRoot=9,

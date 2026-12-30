@@ -107,7 +107,7 @@ void edoAndRoundTrip(const std::filesystem::path &dir) {
     close(cents(changed,5),1600.,"frozen interval still follows the source");
     saved["formatVersion"]=100;
     reject([&]{parseProjectData(saved);});
-    saved["formatVersion"]=103;
+    saved["formatVersion"]=104; // First unsupported version after Standard FJS and RTT constraints.
     reject([&]{parseProjectData(saved);});
     saved["formatVersion"]=101;
     saved["intervalMappings"][0]["val"][0]=15;

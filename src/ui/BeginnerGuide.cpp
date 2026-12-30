@@ -290,6 +290,7 @@ void AppShell::guideGo(int section,int step) {
     state.markerLesson=target=="marker-build"?MarkerLesson::Build:
         target=="marker-edt"?MarkerLesson::Edt:target=="marker-meantone"?MarkerLesson::Meantone:
         target=="marker-keys"?MarkerLesson::Keys:target=="marker-scala"?MarkerLesson::Scala:
+        target=="marker-rtt"?MarkerLesson::Constraints:
         target=="marker-options" || target=="roll-ruler"?MarkerLesson::Origin:
         target=="list-ruler" && chapter.steps[step].menuItem=="scale"?MarkerLesson::Across:MarkerLesson::None;
     if(target.starts_with("marker-") && target!="marker-options")state.wanted="roll-ruler";
@@ -815,6 +816,8 @@ void AppShell::guidePanel() {
                       "Click Edit marker to open the highlighted scale.":"Click Scale and tuning in the menu.");
     } else if(state.lesson=="list-section" && state.observed)
         success("Look for your label on the ruler. Drag the label to move it or right-click to edit or delete it.");
+    else if(state.markerLesson==MarkerLesson::Constraints && state.observed)
+        success("Draft closed. Use tuning returns a result to Interval mapping. To save it, choose Use mapping and then Apply on the marker.");
     else if(state.markerLesson==MarkerLesson::Scala && state.observed)
         success("Your scale is on the ruler. Right-click it to edit. Export the pitches as Scala and save colors separately with Export preset.");
     else if(state.markerLesson!=MarkerLesson::None && state.observed)
@@ -827,7 +830,7 @@ void AppShell::guidePanel() {
         if(!state.observed) {
             cue=Cue::Project;
             if(busy)message=L("Wait for the instruments to load. You do not need to click again.");
-        } else if(rollWin_.open && front)success("MIDI imported. Check the notes in the piano roll. Ctrl+Z undoes the import.");
+        } else if(rollWin_.open && front)success("Check the notes in the piano roll. Ctrl+Z undoes the import. With a scale file, each imported instrument gets a marker at beat zero. Without a KBM, check the root and starting key before importing.");
         else message=L("MIDI imported. Click the piano roll button or press F7 to check the notes.");
     } else if(target=="roll-practice" || target=="roll-fifths") {
         gesture=Gesture::Left;
@@ -1009,7 +1012,7 @@ void AppShell::guidePanel() {
         }
         if(state.observed)success(browseSample?
             "Preview stopped. The project is unchanged. Next, import a waveform into the playlist.":
-            "The edit is back. The latest edit is at the bottom. Last reset returns to the state when you opened the project.");
+            "The latest edit is at the bottom. Older edits drop off as you reach your history limit. Last reset still returns to the opening state.");
         else if(target=="browser-show")message=L("Click the folder in the top toolbar or press F8 to show the sidebar.");
         else if(blockingPanel) {
             guideCloseButton(dialogRects_.at(blockingPanel));
@@ -1114,6 +1117,9 @@ void AppShell::guidePanel() {
         success("The preview now shows 31 keys per octave. Clear Custom keyboard EDO to follow the project again.");
     } else if(target.starts_with("score-") && state.observed) {
         success(target=="score-pattern"?"The pattern is back to its original setting. Its notes in the project were never edited.":
+                target=="score-key-names"?"Key names are back to their original setting. The keyboard layout determines the spellings.":
+                target=="score-tonnetz"?"The original Tonnetz setting is restored. Switching views keeps the pitches unchanged.":
+                target=="score-piano"?"Piano effects restored. Try Key travel for the press depth and Strike particles for the impact.":
                 target=="score-effects"?"The fisheye setting is restored. The effect changes only the picture.":
                 target=="score-transport"?"The preview is back at the start. Use the small speaker to mute just the preview.":
                 target=="score-source-midi"?"Current project is back. Use Open MIDI again to preview a different file.":
@@ -1132,6 +1138,8 @@ void AppShell::guidePanel() {
             gesture=Gesture::View;
             caption=L("Keyboard preview");
         } else gesture=Gesture::Left;
+    } else if(state.lesson=="link-fjs" && state.observed) {
+        success("Drag a dot to a key row. Choose a spelling with the arrow keys, then press Enter. Esc discards the provisional origin. Later links keep the first origin.");
     } else if(state.lesson.starts_with("link-") && !state.observed) {
         if(state.prompt)message=L(state.prompt);
         else message=L("Click the gear beside Pitch Linking to open its settings.");
@@ -1167,7 +1175,7 @@ void AppShell::guidePanel() {
         message=L("Return to the first step of this lesson and start a blank practice project. This protects your own notes.");
     } else if(state.lesson.starts_with("export-")) {
         if(state.observed)success(state.lesson=="export-midi"?
-            "MIDI saved. Check Last MIDI export for ports and tuning error. To share samples too, use File → Collect resources.":
+            "Check ports and tuning error in Last MIDI export. In a MIDI 1.0 tuning ZIP, mapped keys carry the scale. Drawn bends and slides remain. See timing.txt for tuning changes.":
             "Your WAV is ready. Check Exported file and play it back. Keep the .cwv file to edit the song later.");
         else if(exportRenderActive_){
             cue=Cue::None;
@@ -1379,7 +1387,7 @@ void AppShell::guidePanel() {
         }
     }
     else if(state.linkGestureLesson() && state.observed){
-        if(target=="roll-port")success("The arrow now joins these notes. The number on the line is the interval you just made.");
+        if(target=="roll-port")success("The number on the link is its interval. Hold Ctrl to select notes or Ctrl+Alt to select links. Click to toggle one item or drag a box around several.");
         else if(target=="roll-create-link")success("A new note and its line appeared together. Ctrl+Z removes both.");
         else if(target=="roll-linked")success("The arrow now reads 5/4. Play the pair, or use Ctrl+Z to restore its previous interval.");
         else success("The preview is closed. Cancel keeps the old interval. Unlink removes just the line.");
@@ -1486,14 +1494,22 @@ void AppShell::guidePanel() {
     const bool overview=done && (midi || (target=="roll-link" && patternIndex_<document_.patterns.size() &&
                         document_.patterns[patternIndex_].id==examples::chainId));
     const float defaultWidth=std::clamp(ui.width()*.5f-22,378.f,438.f);
-    auto &win=overview?dialogRect("guide-fifths",defaultWidth,240):dialogRect(guideKey,defaultWidth,336);
+    auto &regular=dialogRect(guideKey,defaultWidth,336);
+    // A selection starts at the top-left corner, not at the centre. On a
+    // small display use the shorter instructions if no corner can fit the
+    // full panel without swallowing part of the drag.
+    const auto clearance=spot.grow(5);
+    const bool compactDrag=!local && state.rollCue==RollCue::Marquee && !spot.empty() &&
+        std::max(clearance.x,ui.width()-clearance.right())<regular.w &&
+        std::max(clearance.y,ui.height()-clearance.bottom())<regular.h;
+    const bool brief=overview || compactDrag;
+    auto &win=brief?dialogRect("guide-fifths",defaultWidth,240):regular;
     const auto avoid=overview?rollGridRect_:state.avoid;
     const bool obstructs=(!local || overview) && !avoid.empty() && win.overlaps(avoid);
     // Keep related settings and preview values visible as well as the actual
     // button. A single step can open several different panels.
     // A marquee starts in a corner. Keep the entire gesture outside the
     // floating window, including its draggable resize border.
-    const auto clearance=spot.grow(5);
     const bool coversTarget=!local && !spot.empty() && win.overlaps(clearance);
     // A drag has two distinct cues. Avoid the destination too, even while the
     // mouse is held by the ruler or clip, but never fight a drag of this panel.
@@ -1531,7 +1547,7 @@ void AppShell::guidePanel() {
     }
     win.x=std::clamp(win.x,0.f,std::max(0.f,ui.width()-win.w));
     win.y=std::clamp(win.y,0.f,std::max(0.f,ui.height()-win.h));
-    if(!ui.beginWindow(guideKey,L("Beginner guide"),win,&state.open,gui::WindowFloatingTool,Icon::Info,{378,overview?230.f:294.f})) {
+    if(!ui.beginWindow(guideKey,L("Beginner guide"),win,&state.open,gui::WindowFloatingTool,Icon::Info,{378,brief?230.f:294.f})) {
         ui.endWindow();
         return;
     }
@@ -1553,7 +1569,7 @@ void AppShell::guidePanel() {
     const auto last=state.step+1==int(steps.size());
     const auto nextLabel=L(last?"Finish lesson":"Next step");
     const auto projectLabel=L(browseSample?"Show practice WAV":midi?"Import practice MIDI":scratch?(state.step==0?"New empty":"Save as..."):"Open example");
-    if(!overview) {
+    if(!brief) {
         const auto info=body.takeTop(32);
         ui.dl().roundFill(info,2,gui::withAlpha(t.panelInset,.84f));
         if(done || gesture==Gesture::View || cue==Cue::None)
@@ -1563,7 +1579,7 @@ void AppShell::guidePanel() {
         ui.label(info.cutLeft(37).takeLeft(info.w*.55f),instruction,t.textBright,t.fontSize+1);
         ui.label(info.takeRight(info.w*.45f-9).cutRight(7),status,t.accent,t.fontSize,gui::Align::Right);
     }
-    const auto view=overview?body:body.cutTop(40);
+    const auto view=brief?body:body.cutTop(40);
     const auto size=t.fontSize+1;
     const auto height=ui.wrappedHeight(view.w-12,message,size)+6;
     const auto origin=ui.beginScroll("instructions",view,height,state.scroll);

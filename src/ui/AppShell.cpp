@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "ui/AppShell.h"
 #include "core/IntervalMapping.h"
+#include "core/Fjs.h"
 #include "ui/ExampleProjects.h"
 #include "ui/PlayheadClock.h"
 #include "gui/MenuAppearance.h"
@@ -26,6 +27,7 @@
 #include "plugins/PluginLoadBatch.h"
 #include "plugins/RemoteInstrument.h"
 #include "engine/PatternSourceSlot.h"
+#include "engine/IntervalMonitor.h"
 #include "core/PluginAutomationTarget.h"
 #include "project/Export.h"
 #include "project/ProjectIO.h"
@@ -2378,7 +2380,9 @@ void AppShell::saveTo(const std::filesystem::path &path,bool fixedCopy) {
     capturePluginStates(true);
     if(fixedCopy) {
         saveProject(fixedIntervalCopy(document_),path,base_);
-        status_=L("Saved a copy with fixed intervals. The open project keeps its mappings.");
+        status_=L(std::ranges::any_of(document_.patterns,hasFjs)?
+            "Saved a fixed copy without FJS or mappings. The open project is unchanged.":
+            "Saved a copy with fixed intervals. The open project keeps its mappings.");
         return;
     }
     auto snapshot = std::make_shared<const Document>(document_);
@@ -2857,6 +2861,19 @@ static void reconcileEditedPitchLinks(const Document &before,Document &after) {
     if(hasIntervalMappings(after))refreshNominalLinks(after,&before);
 }
 
+void AppShell::commitFjsMetadata(Document before) {
+    // View and naming changes have no audible component. Keep transport,
+    // pending automation, live voices and plugin instances untouched.
+    if(before==document_)return;
+    history_.commit(std::move(before),document_);
+    historyFollowLatest_=true;
+    editCommitted_=true;
+    extensionEvent("project.changed");
+    refreshSaveState();
+    try {recoveryWriter_.submit(document_,storageDirectory(StorageLocation::Recovery) / "recovery.cwv");}
+    catch(const std::exception &ex){status_=ex.what();}
+    g().requestRedraw();
+}
 void AppShell::changed(const Document &before) {
     linkAnalysis_={};
     invalidateAdaptive();
@@ -2950,6 +2967,9 @@ static bool pluginSourcesChanged(const Document &from,const Document &to) {
 }
 #endif
 void AppShell::finishHistoryRestore(const Document &before,bool redo) {
+    releaseIntervalAudition();
+    fjsDraft_.reset();
+    fjsQuickPattern_.clear();
     if(!scorePreviewMidi_ && before.tonnetz!=document_.tonnetz){
         scorePreviewSettings_.tonnetz=document_.tonnetz;
         tonnetzDraft_.reset();
@@ -2962,7 +2982,7 @@ void AppShell::finishHistoryRestore(const Document &before,bool redo) {
     reconcileDocumentEditors(before);
     midiInputHistory_.prune(before,document_);
     refreshSaveState();
-    updatePlaybackAfterEdit(before);
+    if(!fjsMetadataOnly(before,document_))updatePlaybackAfterEdit(before);
 #ifdef _WIN64
     // A compatible live replacement already has a compiler handoff. When
     // history stopped the transport, prepare the new receivers before Play
@@ -3560,8 +3580,42 @@ void AppShell::tick() {
     resumeStoppedMonitor();
     if(autoPitch_)pollAutoPitch();
 }
+bool AppShell::intervalButton(gui::Rect area,IntervalSource source,bool enabled) {
+    const bool listening=intervalSource_==source;
+    const auto label=listening?"Stop preview":source==IntervalSource::Original?"Original":"Audition draft";
+    if(!g().button(L(label),area,listening?gui::ButtonStyle::Accent:gui::ButtonStyle::Normal,enabled || listening))return false;
+    if(!listening)return true;
+    releaseIntervalAudition();
+    return false;
+}
+void AppShell::auditionInterval(double sourceHz,double targetHz,IntervalSource source) {
+    if(latencyProbe_ || audioExportActive())return;
+    if(!device_) {
+        if(!headlessAudio_)status_=L("No audio device. WAV export is available.");
+        return;
+    }
+    try {
+        device_->previewInterval(sourceHz,targetHz);
+        intervalSource_=source;
+        intervalAuditionUntil_=g().time()+IntervalMonitor::durationSeconds+.1;
+        g().requestRedraw();
+    } catch(const std::exception &e){status_=L(e.what());}
+}
+void AppShell::releaseIntervalAudition() {
+    if(intervalSource_==IntervalSource::None)return;
+    intervalSource_=IntervalSource::None;
+    if(device_)device_->releaseInterval();
+    intervalAuditionUntil_=g().time()+.05;
+    g().requestRedraw();
+}
 void AppShell::draw(gui::Gui &gui) {
     g_ = &gui;
+    if(intervalAuditionUntil_) {
+        if(gui.time()>=intervalAuditionUntil_) {
+            intervalSource_=IntervalSource::None;
+            intervalAuditionUntil_=0.;
+        } else gui.requestRedraw(intervalAuditionUntil_-gui.time());
+    }
     // Reserve input before polling, including the frame that retires the job.
     // A queued click or Space during completion must not reach the workspace.
     const bool rendering=audioExportActive();
@@ -3611,6 +3665,8 @@ void AppShell::draw(gui::Gui &gui) {
     gui.setControlMenuLabels(L("Reset to default"), L("Create automation clip"));
     applyQueuedRecordingLoopRange();
     if(g().focusLost()){
+        releaseIntervalAudition();
+        fjsDraft_.reset();
         cancelMarkerDrag();
         rollPlacement_.reset();
         keyboardOff();
@@ -3760,6 +3816,7 @@ void AppShell::draw(gui::Gui &gui) {
         channelSettingsPanel();
         typingPianoKeyboard();
         roll();
+        if(fjsDraft_)fjsDialog();
         adaptivePanel();
         noteInspectorPanel();
         midiEventPanel();

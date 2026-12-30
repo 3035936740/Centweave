@@ -211,7 +211,7 @@ void AppShell::tempoToolsPanels() {
             }
             const auto [numerator,denominator]=tapMeters[std::size_t(tapTempoMeter_)];
             const auto pad = f.row(124);
-            if (ui.button("##tap-pad", pad, ButtonStyle::Flat, true, L("Tap on each beat"))) {
+            if (ui.button("##tap-pad", pad, ButtonStyle::Flat, true, L("Tap on each beat"), 0.f)) {
                 const auto now = g().time();
                 if (tempoTaps_.empty() || now - tempoTaps_.back() > 3.) {
                     tempoTaps_.clear();
@@ -248,7 +248,10 @@ void AppShell::tempoToolsPanels() {
 
             const auto card = gui::mix(theme.panel, theme.field, .55f);
             const auto border = gui::mix(theme.border, theme.accent, hover ? .46f : .16f);
-            draw.roundGradient(pad, 8, gui::mix(card, theme.buttonTop, hover ? .28f : .16f), card);
+            // The flat button also paints on hover/press. Keep both layers
+            // square and animate only the circular target, never the card.
+            draw.gradient(pad, gui::mix(card, theme.buttonTop, hover ? .28f : .16f), card);
+            draw.stroke(pad, theme.border);
             const auto readout = pad.cutLeft(16).cutRight(120);
             ui.label(readout.cutTop(10).takeTop(22), "BPM", theme.textDim, theme.smallFont);
             ui.label(readout.cutTop(30).takeTop(48), tappedBpm_ ? bpmText(tappedBpm_, "%.2f") : "—",
@@ -257,8 +260,8 @@ void AppShell::tempoToolsPanels() {
             const float marksY = readout.bottom() - 27;
             const float step=std::min(13.f,readout.w/numerator);
             for (int i=0;i<numerator;++i) {
-                draw.roundFill({readout.x+i*step,marksY,step-3,3},1.5f,
-                               unsigned(i)<tapTempoBeat_ ? theme.accent : gui::mix(theme.border,card,.22f));
+                draw.fill({readout.x+i*step,marksY,step-3,3},
+                          unsigned(i)<tapTempoBeat_ ? theme.accent : gui::mix(theme.border,card,.22f));
             }
 
             const gui::Vec2 target{pad.right() - 61, pad.cy()};
@@ -277,12 +280,12 @@ void AppShell::tempoToolsPanels() {
             const auto apply = controls.fromRight(143);
             const auto reset = controls.fromRight(54);
             const auto adjust = controls.rest().takeLeft(114);
-            draw.roundFill(adjust, 4, theme.field);
-            draw.roundStroke(adjust, 4, theme.border);
-            if (ui.button("−##tap-fine-down", adjust.takeLeft(26), ButtonStyle::Flat, tappedBpm_ > 0, "− 0.1 BPM"))
+            draw.fill(adjust, theme.field);
+            if (ui.button("−##tap-fine-down", adjust.takeLeft(26), ButtonStyle::Flat, tappedBpm_ > 0, "− 0.1 BPM", 0.f))
                 tappedBpm_ = std::max(1., tappedBpm_ - .1);
-            if (ui.button("+##tap-fine-up", adjust.takeRight(26), ButtonStyle::Flat, tappedBpm_ > 0, "+ 0.1 BPM"))
+            if (ui.button("+##tap-fine-up", adjust.takeRight(26), ButtonStyle::Flat, tappedBpm_ > 0, "+ 0.1 BPM", 0.f))
                 tappedBpm_ += .1;
+            draw.stroke(adjust, theme.border);
             ui.label(adjust.shrink(26, 0), "0.1 BPM", theme.textDim, theme.smallFont, gui::Align::Center);
             if (ui.button(L("Reset"), reset, ButtonStyle::Flat, !tempoTaps_.empty())) {
                 tempoTaps_.clear();
@@ -297,7 +300,9 @@ void AppShell::tempoToolsPanels() {
     }
     if(!tapTempoOpen_) {
         tapPadHeldSince_.reset();
-        if(device_)device_->stopMetronomePreview();
+        // Tap tempo and the FJS/RTT interval monitor share a preview-only
+        // output. Wait for both clients, including the monitor release ramp.
+        if(device_ && !intervalAuditionUntil_)device_->stopPreviewOnly();
     }
 
     if (!audioTempoDraft_) return;
