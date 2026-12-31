@@ -7586,6 +7586,7 @@ void AudioEngine::reset() {
     cancelRealtimeMidi();realtimeMidi_->cancel=false;realtimeMidi_->failed=false;realtimeMidi_->blocked=false;realtimeMidi_->clearTiming();
     pendingPreviewFirst_=pendingPreviewCount_=0;latePreviewEvents_=0;droppedPreviewEvents_=0;
     auditionOnly_ = false;
+    rollPreviewHeadroom_ = false;
     event_ = 0;resetPrefetchCursor(0);
     position_ = 0;loopOffset_=0;capturePosition_=0;midiLoopRecording_=false;
     sf2RecordingLoopStart_.reset();renderCursor_->clearCompletedSf2Loops();
@@ -11841,6 +11842,13 @@ void AudioEngine::renderBlockAt(float *output,std::uint32_t frames,std::uint64_t
         float peak = 0;
         for (std::size_t i = 0; i < std::size_t(frames) * 2; ++i)
             peak = std::max(peak, std::abs(output[i]));
+        // Reserve 12 dB for overlapping plugin releases on the standalone
+        // keyboard monitor. Keep velocity, pitch and the insert chain intact.
+        if(rollPreviewHeadroom_.load(std::memory_order_relaxed) && auditionOnly_.load(std::memory_order_relaxed)) {
+            const float gain=peak>3.8f?.95f/peak:.25f;
+            for(std::size_t i=0;i<std::size_t(frames)*2;++i)output[i]*=gain;
+            peak*=gain;
+        }
         peak_.store(peak, std::memory_order_relaxed);
         return;
     }

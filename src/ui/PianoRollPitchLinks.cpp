@@ -7,6 +7,7 @@
 #include "ui/MonzoPreview.h"
 #include "ui/NominalPitchEditor.h"
 #include "core/PitchRatioInput.h"
+#include "core/PluginFormat.h"
 #include "ui/RollMarkerTimeline.h"
 #include "core/BeatMath.h"
 #include "core/TuningRatio.h"
@@ -1178,8 +1179,11 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             // origin. The editor and edge picker still identify the actual link.
             std::string label;
             if(manualLinkMode()){
-                if(pattern.fjs.enabled && fjsUi_)
-                    label=fjsUi_->originLabel(note,link,currentLabelArrows(),pattern.fjs.expandExpressions);
+                if(pattern.fjs.enabled && fjsUi_ && fjsUi_->index) {
+                    const auto *pitch=fjsUi_->index->find(note.id);
+                    if(const auto *root=pitch?findNote(pitch->origin):nullptr)
+                        label=fjsUi_->originLabel(note,link,*root,document_.referenceHz,currentLabelArrows(),pattern.fjs.expandExpressions);
+                }
                 if(label.empty())label=linkCaption(link,*source,note);
             }
             const float w=gui.font().measure(label,theme.smallFont)+8;
@@ -1321,8 +1325,9 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             axis.reset();
             gesture.previous.reset();
         }
+        const auto &prior=gesture.cycledInterval?gesture.cycleAnchor:gesture.previous;
         auto result=snapLink(linkSnap_,sourceHz,desiredHz,axis?&*axis:nullptr,
-                        gui.alt(),gesture.previousSnapped && gesture.previous?&*gesture.previous:nullptr,recentLinks_);
+                        gui.alt(),gesture.previousSnapped && prior?&*prior:nullptr,recentLinks_);
         if(!options.off && !options.only && !gui.alt() && linkSnap_.choices.empty() && !options.cents &&
            !options.markers && snapWarning.empty() && (!options.recentEnabled || recentLinks_.empty()))
             snapWarning=options.recentEnabled?L("No recent intervals."):L("No candidates match these limits.");
@@ -1377,12 +1382,28 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     // Free pitch and custom-only links keep the ordinary snap semantics.
     // A spelling must never replace an explicitly requested cents interval.
     const bool fjsPicker=pattern.fjs.enabled && !gui.alt() && (horizontalOnly || (!options.off && !options.only));
-    const bool canCycle=fjsPicker && pending && !moving && !destination && !horizontalOnly && pick &&
+    const bool canCycle=pending && !moving && !destination && !horizontalOnly && pick &&
                         gui.isWindowFront("roll") && !gui.textEntryActive();
-    const bool tabHeld=canCycle && !gui.ctrl() && gui.keyHeld(gui::Key::Tab);
-    if(gesture.tabDraft && !tabHeld)gesture.tabDraft->tabRepeatAt=0.;
+    int presses=0;
+    if(canCycle && !gui.ctrl() && !gui.alt()) {
+        while(gui.key(gui::Key::Tab,gui::ModNone,false))++presses;
+        if(gui.keyHeld(gui::Key::Tab)) {
+            // Ignore OS repeat speed. Advance at most one held step per frame.
+            constexpr double delay=.48, ramp=1.6, slow=.16, fast=.065;
+            if(presses) {
+                gesture.tabPressedAt=gui.time();
+                gesture.tabRepeatAt=gui.time()+delay;
+            } else if(gesture.tabRepeatAt>0. && gui.time()>=gesture.tabRepeatAt) {
+                const auto progress=std::clamp((gui.time()-gesture.tabPressedAt-delay)/ramp,0.,1.);
+                gesture.tabRepeatAt=gui.time()+std::lerp(slow,fast,progress);
+                presses=1;
+            }
+            if(gesture.tabRepeatAt>gui.time())gui.requestRedraw(gesture.tabRepeatAt-gui.time());
+        } else gesture.tabRepeatAt=0.;
+    } else gesture.tabRepeatAt=0.;
     std::optional<FjsName> directName;
     bool directReady=false;
+    bool validTone=true;
     std::string tabHint;
     const bool heldAtSource=gesture.press && gui.down(0) && destination==pending;
     if(!moving && pending && (pick || followPointer) && (destination!=pending || heldAtSource)) {
@@ -1417,34 +1438,24 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             suggestion=PitchLinkInterval{.cents=hzToCents(hz,sourceHz)};
             nominalHint=displayFjsName(gui.font(),fjsKeyName(key,flatNames_));
             if(canCycle) {
-                int presses=0;
-                while(gui.key(gui::Key::Tab,gui::ModNone,false))++presses;
-                // Ignore OS repeat speed. Advance at most one held step per frame.
-                const auto due=gesture.tabDraft?gesture.tabDraft->tabRepeatAt:0.;
-                const bool repeat=!presses && tabHeld && due>0. && gui.time()>=due;
-                if(presses || gesture.tabDraft)cycleFjs(pattern,*pending,cursorNote,repeat?1:presses);
+                cycleFjs(pattern,*pending,cursorNote,presses);
+                validTone=false;
                 if(const auto &draft=gesture.tabDraft;draft && draft->selected) {
-                    if(tabHeld) {
-                        constexpr double delay=.48, ramp=1.6, slow=.16, fast=.065;
-                        if(presses) {
-                            draft->tabPressedAt=gui.time();
-                            draft->tabRepeatAt=gui.time()+delay;
-                        } else if(repeat) {
-                            const auto progress=std::clamp((gui.time()-draft->tabPressedAt-delay)/ramp,0.,1.);
-                            draft->tabRepeatAt=gui.time()+std::lerp(slow,fast,progress);
-                        }
-                        if(draft->tabRepeatAt>gui.time())gui.requestRedraw(draft->tabRepeatAt-gui.time());
-                    }
                     nominalHint=displayFjsName(gui.font(),*draft->selected);
                     const auto count=draft->spellings.size()*(1+2*draft->primes.size());
                     if(draft->candidate && draft->error.empty()) {
                         suggestion=PitchLinkInterval{.cents=hzToCents(draft->candidate->targetHz,sourceHz)};
-                        directName=draft->selected;
-                        directReady=draft->routes.size()<=1;
+                        validTone=true;
+                        if(gesture.direct) {
+                            directName=draft->selected;
+                            directReady=draft->routes.size()<=1;
+                        }
                     }
-                    tabHint=std::to_string(gesture.tabIndex+1)+"/"+std::to_string(count);
-                    if(teachCycle)guide_.armed=true;
-                    if(!directReady)tabHint=std::string(L("Review on drop"))+"  "+tabHint;
+                    if(gesture.direct) {
+                        tabHint=std::to_string(gesture.tabIndex+1)+"/"+std::to_string(count);
+                        if(teachCycle)guide_.armed=true;
+                        if(!directReady)tabHint=std::string(L("Review on drop"))+"  "+tabHint;
+                    } else tabHint=L("Tab to cycle");
                 } else tabHint=L("Tab to cycle");
             }
             if(destination && fjsUi_ && fjsUi_->index) {
@@ -1463,6 +1474,33 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             snapWarning=gesture.previousWarning;
         } else if(!strict) {
             auto snapped=snapAt(sourceHz,desiredHz,targetBeat,gesture.marker);
+            // Keep ordinary cycling local to this snap. A new location
+            // always resumes the normal nearest-candidate search.
+            if(!canCycle || !snapped.snapped || gesture.cycleBeat!=targetBeat ||
+               gesture.cycleAnchor!=snapped.interval || (gesture.cycledInterval && linkSnap_.distance>0. &&
+               std::abs(gesture.cycledInterval->cents-hzToCents(desiredHz,sourceHz))>linkSnap_.distance))
+                gesture.cycledInterval.reset();
+            if(canCycle && snapped.snapped && presses) {
+                const double centre=pitchLinkCents(snapped.interval);
+                const double pointer=hzToCents(desiredHz,sourceHz);
+                auto choices=linkPreview(linkSnap_,sourceHz,gesture.marker?&*gesture.marker:nullptr,recentLinks_,centre);
+                std::erase_if(choices,[&](const auto &choice) {
+                    return std::abs(choice.cents-centre)>50. ||
+                        (linkSnap_.distance>0. && std::abs(choice.cents-pointer)>linkSnap_.distance) ||
+                        !range.contains(pitchLinkedFrequency(sourceHz,choice.interval));
+                });
+                if(!choices.empty()) {
+                    const auto current=gesture.cycledInterval?gesture.cycledInterval->cents:centre;
+                    const auto next=std::ranges::upper_bound(choices,current+1.e-8,{},&LinkCandidate::cents);
+                    gesture.cycledInterval=choices[(next-choices.begin()+presses-1)%choices.size()];
+                    gesture.cycleBeat=targetBeat;
+                    gesture.cycleAnchor=snapped.interval;
+                }
+            }
+            if(gesture.cycledInterval) {
+                snapped.interval=gesture.cycledInterval->interval;
+                snapped.sources=gesture.cycledInterval->sources;
+            }
             markerGoal=std::move(snapped.markerTarget);
             snappedToCandidate=snapped.snapped;
             markerHit=(snapped.sources&LinkScaleMarker) &&
@@ -1501,6 +1539,34 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             alternatives=&analyzeLink(pattern,*indexOf(pending),indexOf(destination),*suggestion,markerGoal,{},rollPitchSnapMarkerAt(snapMarkers,targetBeat));
         }
         const bool outside=invalidGrid || !range.contains(suggestedHz);
+        if(pick && gui.isWindowFront("roll") && !gui.textEntryActive() && !heldAtSource &&
+           !outside && validTone && !gui.focusLost()) {
+            gesture.previewVisible=true;
+            if((presses || gesture.previewHz!=suggestedHz) && (!keyboardId_ || keyboardId_==linkPreviewId_)) {
+                gesture.previewHz=suggestedHz;
+                if(device_ || headlessAudio_) {
+                    // Bound mouse glissandi without dropping the final target.
+                    // Explicit Tab steps always get their own attack.
+                    const bool plugin=channelIndex_<document_.channels.size() &&
+                                      isPluginKind(document_.channels[channelIndex_].kind);
+                    if(plugin && !presses && linkPreviewId_ && gui.time()<nextLinkAttack_) {
+                        gesture.previewHz=keyboardHz_;
+                        gui.requestRedraw(nextLinkAttack_-gui.time());
+                    } else {
+                        keyboardOn(suggestedHz,pending->velocity>0.?pending->velocity:.75,true);
+                        linkPreviewId_=keyboardId_;
+                        linkPreviewUntil_=0.;
+                        // A direct synth renders its release tails inside the
+                        // device deadline. Leave more room there, and ease
+                        // back to the held-Tab cadence under callback pressure.
+                        const auto *output=keyboardMain_?device_.get():auditionDevice_.get();
+                        const double load=output?output->callbackLoadPercent():0.;
+                        const double gap=isolatePlugins_?.032:.050;
+                        nextLinkAttack_=gui.time()+std::lerp(gap,.065,std::clamp((load-6.)/16.,0.,1.));
+                    }
+                }
+            }
+        }
         // Pin only the preview. The exact interval remains the input to the editor and commit.
         cursorNote.pitch.value=std::clamp(suggestedHz,range.low,range.high);
         if(!destination && !endLocked){
@@ -1537,7 +1603,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             draw.textIn(gui.font(),caption.takeLeft(nameWidth),label,theme.textBright,theme.smallFont,gui::Align::Center);
             const auto counter=caption.cutLeft(nameWidth);
             draw.circle({counter.x,counter.cy()},1.f,theme.textDim);
-            draw.textIn(gui.font(),counter,tabHint,gesture.tabDraft?theme.accent:theme.textDim,theme.smallFont,gui::Align::Center);
+            draw.textIn(gui.font(),counter,tabHint,gesture.direct?theme.accent:theme.textDim,theme.smallFont,gui::Align::Center);
             if(directReady)draw.stroke(tile,theme.accent);
         } else {
             draw.roundFill(caption,2.f,gui::withAlpha(theme.panelDark,.94f));
@@ -1685,7 +1751,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                     if(teachCycle) {
                         if(!pattern.fjs.enabled || options.off || options.only)
                             guide_.prompt="Return to the previous step. Enable FJS, turn off free pitch and choose Append intervals.";
-                        else if(gesture.tabDraft)
+                        else if(gesture.direct)
                             guide_.prompt="Tap Tab to advance. Hold it to speed up, then release Tab to stop. Press Esc to try manual entry.";
                         else if(!guide_.armed)
                             guide_.prompt=pending?"Move to the circle without placing the note. Press Tab once to see the first spelling and its number.":

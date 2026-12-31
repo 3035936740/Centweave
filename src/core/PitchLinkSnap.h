@@ -125,7 +125,7 @@ LinkSnapResult snapLink(const LinkSnapCache &,double source,double desired,const
                         bool bypass,const PitchLinkInterval *previous=nullptr,
                         std::span<const LinkCandidate> recent={});
 std::vector<LinkCandidate> linkPreview(const LinkSnapCache &,double sourceHz,const LinkMarkerGrid *,
-                                       std::span<const LinkCandidate> recent={});
+                                       std::span<const LinkCandidate> recent={},std::optional<double> cycleCentre={});
 std::string linkRecipe(const LinkSnapSettings &,std::span<const LinkCandidate> recent={});
 LinkSnapSettings readLinkRecipe(std::string_view,std::vector<LinkCandidate> *recent=nullptr);
 void saveLinkSnap(const std::filesystem::path &,const LinkSnapSettings &);

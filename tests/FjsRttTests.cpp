@@ -544,6 +544,15 @@ void fragments() {
     setPitchLink(p,"c","d",{{{3,2}}},440.);
     setFjsOrigin(p,"a",{});
     auto before=p;
+    movePitchLinkedNote(p,before,"c",Beat{},std::exp2(-20./1200.),440.);
+    reconcilePitchLinks(p,before,440.);
+    check(FjsIndex(p).find("d")->origin=="a" && label(p,"c")=="C [4]" && !p.notes[2].fjsOrigin,
+          "Residual broke a written spelling path");
+    // Older files may explicitly name both ends of an offset ratio.
+    p.notes[2].fjsOrigin.name=std::make_shared<const FjsName>(FjsName{1,0,4});
+    validateFjs(p);
+    check(label(p,"c")=="D [4]" && FjsIndex(p).find("b")->origin=="a","Independent legacy origins merged");
+    p=before;
     auto duplicates=duplicateNotes(p,{"b","c","d"},"piano");
     check(duplicates.size()==3 && label(p,duplicates.at(0))=="E^5 [4]" && label(p,duplicates.at(2))=="G [4]","partial duplicate");
     p=before;

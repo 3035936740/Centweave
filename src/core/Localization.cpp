@@ -1266,6 +1266,7 @@ const char *localized(const char *english, const Language &language) {
         {"Tab uses Interval space. Manual and compound corrections can use other primes. Turn off Pitch Linking to see the marker names again.", "Tab 候选跟随「音程空间」。手填和复合修正可以使用子集外的修正质数。关闭音高关联后，音名跟随音律标记。"},
         {"Press Tab over empty space for direct placement. Tap again to cycle. Release the mouse or click to place.", "连到空白处时按 Tab 进入直接落音，再按逐项循环。松开鼠标或单击落音。"},
         {"Hold Tab", "长按 Tab"},
+        {"Move to preview the target pitch. Tab cycles nearby intervals or FJS spellings and plays each choice.", "连线时移动鼠标试听目标音。按 Tab 切换并试听附近的音程或 FJS 拼写。"},
         {"After a short delay, cycling speeds up to a steady maximum. Release Tab to keep the current spelling.", "稍等约半秒，快切会从慢到快，达到上限后匀速切换。松开 Tab 停在当前拼写。"},
         {"For manual FJS entry, choose the letter and accidental under the list. Enter 11 in Upper and 5 in Lower for a combined correction.", "手动填写 FJS 时，在列表下方选择字母和升降号。例如上标填 11、下标填 5，可组合修正。"},
         {"Manual entry and compound corrections allow primes outside Interval space. Press Enter to confirm.", "手填和复合修正允许使用「音程空间」子集外的修正质数。按回车确认。"},

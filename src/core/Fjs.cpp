@@ -106,12 +106,16 @@ void addCommas(const PrimeMonzo &identity,std::int64_t &a,std::int64_t &b,int si
     }
 }
 bool carriesName(const PitchLink &edge) {
-    return !edge.interval.factors.empty() && (edge.nominal || edge.interval.cents==0.);
+    return !edge.interval.factors.empty();
+}
+bool offsetRatio(const PitchLink &edge) {
+    return !edge.nominal && edge.interval.cents!=0. && carriesName(edge);
 }
 // Saving a pattern, moving an origin or checking a split needs component
 // membership, not the spelling and alternate paths for every note.
-LinkComponents spellingGroups(std::span<const Note> notes) {
+template<class N>LinkComponents spellingGroups(std::span<const N> notes) {
     LinkComponents groups(notes.size());
+    std::vector<std::pair<std::size_t,std::size_t>> offsets;
     std::unordered_map<std::string_view,std::size_t> ids;
     ids.reserve(notes.size());
     for(std::size_t i=0;i<notes.size();++i)ids.emplace(notes[i].id,i);
@@ -122,7 +126,19 @@ LinkComponents spellingGroups(std::span<const Note> notes) {
         // Unsupported rational factors are spelling boundaries here too.
         try {(void)linkMonzo(edge.interval);}
         catch(const std::invalid_argument &) {continue;}
-        groups.join(i,source->second);
+        if(offsetRatio(edge))offsets.emplace_back(i,source->second);
+        else groups.join(i,source->second);
+    }
+    // Dragging a note changes the residual, not its written ratio. Older
+    // projects can already have separate named roots on either side of
+    // such edges. Never merge those names or depend on note ordering.
+    if(!offsets.empty()) {
+        auto connected=groups;
+        for(auto [a,b]:offsets)connected.join(a,b);
+        std::vector<unsigned> roots(notes.size());
+        for(std::size_t i=0;i<notes.size();++i)
+            if(notes[i].fjsOrigin)++roots[connected.root(i)];
+        for(auto [a,b]:offsets)if(roots[connected.root(a)]<=1)groups.join(a,b);
     }
     return groups;
 }
@@ -271,6 +287,7 @@ template<class N>void FjsIndex::build(std::span<const N> notes) {
         ids.emplace(notes[i].id,i);
         nodes.push_back(&values_[notes[i].id]);
     }
+    std::optional<LinkComponents> groups;
     for(std::size_t i=0;i<notes.size();++i) {
         const auto &note=notes[i];
         const auto primary=std::ranges::find_if(note.pitchLinks,[](const PitchLink &l){return l.nominal && l.nominal->primary;});
@@ -278,6 +295,10 @@ template<class N>void FjsIndex::build(std::span<const N> notes) {
             const auto it=ids.find(link.source);
             if(it==ids.end() || !carriesName(link))continue;
             const auto j=it->second;
+            if(offsetRatio(link)) {
+                if(!groups)groups=spellingGroups(notes);
+                if(groups->root(i)!=groups->root(j))continue;
+            }
             const auto slot=ratios.size();
             try {ratios.push_back(linkMonzo(link.interval));}
             catch(const std::invalid_argument &) {nodes[i]->unsupported=true;continue;}
@@ -389,7 +410,7 @@ void validateFjs(const Pattern &pattern) {
         ++roots;
     }
     if(roots<2)return;
-    auto groups=spellingGroups(pattern.notes);
+    auto groups=spellingGroups(std::span<const Note>(pattern.notes));
     std::vector<bool> named(pattern.notes.size());
     for(std::size_t i=0;i<pattern.notes.size();++i)if(pattern.notes[i].fjsOrigin) {
         const auto root=groups.root(i);
@@ -402,7 +423,7 @@ void setFjsOrigin(Pattern &pattern,const std::string &id,const FjsName &name) {
     (void)valid;
     const auto item=std::ranges::find(pattern.notes,id,&Note::id);
     if(item==pattern.notes.end())throw std::invalid_argument("The FJS origin note is missing.");
-    auto groups=spellingGroups(pattern.notes);
+    auto groups=spellingGroups(std::span<const Note>(pattern.notes));
     const auto origin=groups.root(std::size_t(item-pattern.notes.begin()));
     const auto value=std::make_shared<const FjsName>(name);
     for(std::size_t i=0;i<pattern.notes.size();++i)if(groups.root(i)==origin)
@@ -415,7 +436,7 @@ void reconcileFjsOrigins(std::span<Note> notes,const Pattern &before,std::string
     if(notes.size()==before.notes.size() && std::ranges::equal(notes,before.notes,[](const Note &a,const Note &b) {
         return a.id==b.id && a.fjsOrigin==b.fjsOrigin && a.pitchLinks==b.pitchLinks;
     }))return;
-    auto groups=spellingGroups(notes);
+    auto groups=spellingGroups(std::span<const Note>(notes));
     std::optional<FjsIndex> previous;
     std::unordered_map<std::size_t,Note*> roots,seeds;
     for(std::size_t i=0;i<notes.size();++i)if(notes[i].fjsOrigin) {

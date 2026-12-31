@@ -1397,7 +1397,7 @@ void AppShell::guidePanel() {
     } else if((state.linkGestureLesson() || target=="roll-link") && state.prompt) {
         message=L(state.prompt);
         if(state.popupCue || !manualLinkMode())gesture=Gesture::Left;
-        else if(target=="roll-fjs" && rollPitchLinkGesture_.tabDraft) {
+        else if(target=="roll-fjs" && rollPitchLinkGesture_.direct) {
             gesture=Gesture::View;
             caption="Tab / Esc";
         } else if(target=="roll-fjs" && !state.armed) {

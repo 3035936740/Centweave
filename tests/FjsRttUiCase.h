@@ -3,6 +3,46 @@
 if(fjsCase) {
     const auto &pattern=[&]() -> Pattern & {return doc.patterns.front();};
     const auto nearHz=[](double got,double expected){return std::abs(got-expected)<1.e-8;};
+    {
+        const auto saved=pattern();
+        auto &p=pattern();
+        p.fjs.enabled=true;
+        p.notes.clear();
+        for(const auto *id:{"origin","from","to","next"})
+            p.notes.push_back(Note{.id=id,.start=Beat(1+int(p.notes.size())),.pitch={PitchBinding::AbsoluteHz,329.62755691287015,{}}});
+        const std::string origin="origin",from="from",to="to",next="next";
+        setFjsOrigin(p,origin,{2,0,4});
+        setFjsOrigin(p,to,{2,0,4});
+        setPitchLink(p,origin,from,{{{16,9}}},doc.referenceHz);
+        setPitchLink(p,to,next,{{{81,64}}},doc.referenceHz);
+        const auto hz=p.notes[2].pitch.hz(doc.referenceHz);
+        const auto neighbour=p.notes[3].pitch.hz(doc.referenceHz);
+        setPitchLink(p,from,to,{{{9,16}}},doc.referenceHz);
+        app.rollPitchLinkLabelArrows_=false;
+        app.refreshSaveState();frame();frame();
+        locate("1/1",true);shot("return-to-origin");
+        const auto before=p;
+        movePitchLinkedNote(p,before,to,Beat{},std::exp2(-61.5959/1200.),doc.referenceHz);
+        reconcilePitchLinks(p,before,doc.referenceHz);
+        validatePitchLinks(p,doc.referenceHz);validateFjs(p);
+        const auto copy=output/"moved-return.cwv";
+        saveProject(doc,copy);
+        pattern()=loadProject(copy).patterns.front();
+        const FjsIndex index(pattern());
+        require(index.find(to)->origin==origin && index.find(next)->origin==origin &&
+                nearHz(pattern().notes[2].pitch.hz(doc.referenceHz),hz*std::exp2(-61.5959/1200.)) &&
+                nearHz(pattern().notes[3].pitch.hz(doc.referenceHz),neighbour),
+                "Moving a return note split the FJS chain or moved its neighbour");
+        app.refreshSaveState();frame();frame();
+        locate("1/1 -61.5959",false);locate("81/64",true);shot("moved-return");
+        const auto moved=pattern();
+        removePitchLink(pattern(),from,to);
+        reconcilePitchLinks(pattern(),moved,doc.referenceHz);
+        require(FjsIndex(pattern()).find(next)->origin==to,"Disconnect did not rebase the FJS fragment");
+        pattern()=saved;
+        app.rollPitchLinkLabelArrows_=true;
+        app.refreshSaveState();frame();frame();
+    }
     const auto begin=[&](const Note &a,const Note &b) {
         const auto source=noteBody(a),target=noteBody(b);
         click({source.x+8,source.cy()});
@@ -269,8 +309,12 @@ if(fjsCase) {
             in.keys.push_back({gui::Key::Tab,0,false});frame(in);
             in.keys.clear();frame(in);
         };
+        app.headlessAudio_=true;
         click(grip);pointer(to,false,0,0);pointer(to,false,0,0);
         locate(L("Tab to cycle"),true);
+        auto previewId=checkLinkInstrument(to,app.rollPitchLinkGesture_.previewHz,0);
+        require(app.rollPitchLinkGesture_.previewHz>0. && !app.rollPitchLinkGesture_.direct,
+                "Hover did not preview the FJS base spelling before direct placement");
         for(int i=0;i<=21;++i) {
             tab(false);
             const int group=i%21/7,row=i%7;
@@ -278,8 +322,11 @@ if(fjsCase) {
             if(row)(row%2?expected.upper:expected.lower)=row<=2?"5":row<=4?"7":"11";
             locate(displayFjsName(font,expected),true);
             locate(std::to_string(i%21+1)+"/21",true);
-            require(!app.fjsDraft_ && doc==noOrigin && !app.intervalAuditionUntil_,
-                    "Tab opened the picker, played sound or edited the document");
+            const auto &gesture=app.rollPitchLinkGesture_;
+            require(!app.fjsDraft_ && doc==noOrigin && gesture.direct && gesture.tabDraft->candidate &&
+                    nearHz(gesture.previewHz,gesture.tabDraft->candidate->targetHz),
+                    "Tab preview differs from the candidate or edited the document");
+            previewId=checkLinkInstrument(to,gesture.tabDraft->candidate->targetHz,previewId);
             if(!i)shot("tab-first");
             if(i==20)shot("tab-last");
         }
@@ -312,10 +359,12 @@ if(fjsCase) {
         time+=.2;frame(hold);locate("12/21",true);
         time+=.08;frame(hold);locate("12/21",true);
         hold.heldKeys={};frame(hold);
-        require(!app.fjsDraft_ && doc==noOrigin && !app.intervalAuditionUntil_,
-                "Held Tab opened the picker, played sound or edited the document");
+        require(!app.fjsDraft_ && doc==noOrigin && app.rollPitchLinkGesture_.previewHz>0.,
+                "Held Tab lost the preview or edited the document");
         key(gui::Key::Escape);
         require(doc==noOrigin && app.rollPitchLinkGesture_.source.empty(),"Escape retained Tab state");
+        require(!app.keyboardId_ && !app.linkPreviewId_,"Escape kept the FJS preview playing");
+        app.headlessAudio_=false;
         pointer(grip,false,0,0);pointer(grip,true,1,0);pointer(to,true,0,0);
         tab(true);tab(true);
         const FjsName expected{1,1,4,"5"};

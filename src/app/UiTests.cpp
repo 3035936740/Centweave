@@ -3632,7 +3632,8 @@ struct UiTests {
         return 0;
     }
     static int checkPitchLinking(const std::filesystem::path &base,const std::filesystem::path &output,
-                                 Language language,bool light,bool nominalCase=false,bool fjsCase=false) {
+                                 Language language,bool light,bool nominalCase=false,bool fjsCase=false,
+                                 std::string_view deviceCase={},const std::filesystem::path &devicePlugin={}) {
         std::filesystem::create_directories(output);
         {
             const auto defaults=std::make_unique<AppShell>(base,output/("default-user-data-"+newId()),false);
@@ -3760,6 +3761,28 @@ struct UiTests {
             frame(in);pointer(at,false,0,1);frame();frame();
         };
         checkGripCenters();
+        if(!deviceCase.empty()) {
+            const auto &fixture=devicePlugin;
+#include "../../tests/PitchLinkDeviceCase.h"
+        }
+        const auto checkLinkInstrument=[&](gui::Vec2 at,double hz,std::uint64_t lastId) {
+            if(!app.keyboardSf2PendingChannel_.empty() && app.keyboardSf2Load_) {
+                app.keyboardSf2Load_->future.wait();
+                pointer(at,false,0,0);
+            }
+            require(app.linkPreviewId_ && app.linkPreviewId_!=lastId && app.linkPreviewId_==app.keyboardId_ &&
+                    std::abs(app.keyboardHz_-hz)<1.e-8 && !app.intervalAuditionUntil_ &&
+                    app.auditioning_ && app.auditionChannel_==app.document_.channels[app.channelIndex_].id &&
+                    app.linkPreviewUntil_>time,"Link preview did not trigger the selected instrument");
+            std::array<float,1024> pcm{};
+            double energy=0.;
+            for(int i=0;i<4;++i) {
+                app.auditionEngine_.process(pcm.data(),512);
+                for(float v:pcm)energy+=v*v;
+            }
+            require(energy>0.,"Silent instrument preview");
+            return app.linkPreviewId_;
+        };
         gui::Surface surface;
         surface.resize(1440,900);
         gui::ParallelRenderer renderer;
@@ -3961,6 +3984,30 @@ struct UiTests {
             frame();frame();
         }
         std::cout<<"PASS pitch link click and hold previews, edge scroll, wheel, cancel and off-screen source\n";
+        {
+            const auto before=app.document_;
+            const auto settings=app.linkSnap_.settings;
+            app.linkSnap_=buildLinkSnap({.only=true,.custom="5/4,81/64"});
+            app.headlessAudio_=true;
+            click(position(notes[0],9));
+            const auto at=position(Note{.start=Beat(4),.pitch={PitchBinding::AbsoluteHz,320.,{}}},2);
+            pointer(at,false,0,0);
+            require(std::abs(app.rollPitchLinkGesture_.previewHz-320.)<1.e-8,"Wrong ratio before ordinary Tab");
+            auto lastId=checkLinkInstrument(at,320.,0);
+            time+=.4;pointer(at,false,0,0);pointer(at,false,0,0);
+            require(!app.keyboardId_ && !app.linkPreviewId_,"Stationary hover retriggered the instrument");
+            for(double hz:{324.,320.}) {
+                gui::Input tab;tab.mouse=at;tab.keys.push_back({gui::Key::Tab,0,false});frame(tab);
+                pointer(at,false,0,0);
+                require(std::abs(app.rollPitchLinkGesture_.previewHz-hz)<1.e-8 && before==app.document_,
+                        "Ordinary Tab lost its selected ratio or changed the score");
+                lastId=checkLinkInstrument(at,hz,lastId);
+            }
+            key(gui::Key::Escape);
+            require(!app.rollPitchLinkGesture_.previewHz && !app.keyboardId_,"Cancelled link kept playing");
+            app.headlessAudio_=false;
+            app.linkSnap_=buildLinkSnap(settings);
+        }
         // Shift locks the last displayed interval, even for an unsnapped pitch.
         for(bool held:{true,false}) {
             const auto before=app.document_;
@@ -3971,6 +4018,9 @@ struct UiTests {
             const auto at=position(Note{.start=Beat(4),.pitch={PitchBinding::AbsoluteHz,320.,{}}},2);
             pointer(at,held,0,0);
             const auto interval=app.rollPitchLinkGesture_.previous;
+            require(interval && std::abs(app.rollPitchLinkGesture_.previewHz-
+                    pitchLinkedFrequency(notes[0].pitch.hz(440.),*interval))<1.e-8,
+                    "Ordinary link preview did not follow the proposed interval");
             require(interval && (held?interval->factors==std::vector<TuningRatio>{{5,4}}:interval->factors.empty()),
                     "Missing ratio or free-cent preview before Shift");
             gui::Input lock;
@@ -22961,6 +23011,8 @@ int runUiTest(const std::filesystem::path &base, const std::filesystem::path &ou
     if (test == "nominal-intervals") return UiTests::checkPitchLinking(base,output,language,light,true);
     if (test == "fjs-rtt") return UiTests::checkPitchLinking(base,output,language,light,false,true);
     if (test == "pitch-linking") return UiTests::checkPitchLinking(base,output,language,light);
+    if(test=="pitch-link-device" || test=="pitch-link-device-direct" || test=="pitch-link-device-soft")
+        return UiTests::checkPitchLinking(base,output,language,light,false,false,test,fixture);
     if (test == "release-update" || test == "release-update-live") {
         using Status = ReleaseCheck::Status;
         if (test == "release-update-live") {

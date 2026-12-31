@@ -1798,6 +1798,7 @@
     "Tab uses Interval space. Manual and compound corrections can use other primes. Turn off Pitch Linking to see the marker names again.": "Tab の候補は音程空間に従います。手入力と複合補正では他の素数も使えます。ピッチリンクを切ると音律マーカーの音名に戻ります。",
     "Press Tab over empty space for direct placement. Tap again to cycle. Release the mouse or click to place.": "空白へリンク中に Tab で直接入力に切り替えます。押すたびに次の候補へ移り、マウスを離すかクリックして確定します。",
     "Hold Tab": "Tab 長押し",
+    "Move to preview the target pitch. Tab cycles nearby intervals or FJS spellings and plays each choice.": "リンク中にマウスを動かして目標音を試聴します。Tab で近くの音程または FJS の音名を切り替えて試聴します。",
     "After a short delay, cycling speeds up to a steady maximum. Release Tab to keep the current spelling.": "少し待つと切り替えが徐々に速くなり、上限で一定になります。Tab を離すとその表記で止まります。",
     "For manual FJS entry, choose the letter and accidental under the list. Enter 11 in Upper and 5 in Lower for a combined correction.": "FJS の手入力では一覧の下で音名と変化記号を選びます。上付きに 11、下付きに 5 を入力すると補正を組み合わせられます。",
     "Manual entry and compound corrections allow primes outside Interval space. Press Enter to confirm.": "手入力と複合補正では音程空間の範囲外の素数を使えます。Enter で確定します。",

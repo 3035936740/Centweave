@@ -101,6 +101,7 @@
     {RollTools,"Alt+X","Scale note levels"},
     {RollTools,"Alt+O","Open the LFO tool"},
     {Linking,"Left drag","Drag a link dot onto another dot to connect, or into empty space to create a linked note."},
+    {Linking,"Tab","Move to preview the target pitch. Tab cycles nearby intervals or FJS spellings and plays each choice."},
     {Linking,"Double left click","Open the pitch link editor on a connected dot"},
     {Linking,"Ctrl + left click","Toggle one note in pitch linking mode"},
     {Linking,"Ctrl + left drag","Box-select notes, leaving pitch links out"},

@@ -25,7 +25,7 @@ struct FjsUi {
     std::map<LabelKey,std::string> expressions;
     std::string expandedLabel(const PitchLink &,bool arrows);
     std::unordered_map<std::string,TuningRatio> originRatios;
-    std::string originLabel(const Note &,const PitchLink &,bool arrows,bool expand);
+    std::string originLabel(const Note &,const PitchLink &,const Note &root,double reference,bool arrows,bool expand);
     explicit FjsUi(const Pattern &p):data(p.notes.data()),size(p.notes.size()),pattern(p.id),
         named(std::ranges::any_of(p.notes,[](const Note &n){return bool(n.fjsOrigin);})){}
 };
@@ -50,7 +50,6 @@ struct FjsDraft {
     bool compact=false,pickerOpened=false,allSpellings=false,unison=false;
     bool followAvailable=false,ambiguous=false,prefer=false;
     double largest=0.,dropHz=0.;
-    double tabPressedAt=0.,tabRepeatAt=0.;
     std::string channel;
     bool manualTarget=false;
     int exponentPage=0,bank=0,page=0,route=0;

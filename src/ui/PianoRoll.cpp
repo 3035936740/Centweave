@@ -4109,7 +4109,8 @@ void AppShell::rollEditor(Rect area) {
             if(keyButton.pressed || (activeKey_>=0 && key!=activeKey_))auditionKey(key,velocity);
         }
     }
-    if(keyboardId_ && typingPianoKey_ == Key::None && !keyButton.held && !g().down(0) && !rollRightAudition_)keyboardOff();
+    if(keyboardId_ && keyboardId_!=linkPreviewId_ && typingPianoKey_ == Key::None &&
+       !keyButton.held && !g().down(0) && !rollRightAudition_)keyboardOff();
 
     const bool rightPress=inside && g().pressed(1) && !dragging_ && !selecting_ && !erasing_ && !slicing;
     if(rightPress && g().down(2)) {

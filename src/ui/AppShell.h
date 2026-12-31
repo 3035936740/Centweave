@@ -900,6 +900,9 @@ class AppShell {
     History history_;
 #ifdef _WIN64
     NativeSourceStaging nativeSourceStaging_{&replacementThreads_};
+    // Preview cancellation must never invalidate a pending playback edit.
+    NativeSourceStaging keyboardStaging_{&replacementThreads_};
+    std::shared_ptr<PreparedPluginSource> keyboardSource_;
 #else
     NativeSourceStaging nativeSourceStaging_;
 #endif
@@ -1337,6 +1340,13 @@ class AppShell {
         std::string gridMarker;
         std::optional<double> gridTarget;
         std::shared_ptr<FjsDraft> tabDraft;
+        bool direct=false;
+        double previewHz=0.;
+        bool previewVisible=false;
+        double tabPressedAt=0.,tabRepeatAt=0.;
+        std::optional<LinkCandidate> cycledInterval;
+        std::optional<PitchLinkInterval> cycleAnchor;
+        double cycleBeat=0.;
         int tabIndex=0;
     } rollPitchLinkGesture_;
     struct PitchLinkEditor {
@@ -2224,6 +2234,10 @@ class AppShell {
     std::optional<Sf2KeyboardLoad> keyboardSf2Load_;
     std::string keyboardSf2PendingChannel_;
     std::uint64_t keyboardId_ = 0, previewCounter_ = 1;
+    std::uint64_t linkPreviewId_ = 0;
+    double linkPreviewUntil_ = 0.;
+    double nextLinkAttack_ = 0.;
+    bool keyboardRollKey_ = false;
     double keyboardHz_ = 0;
     double keyboardVelocity_ = .8;
     std::size_t keyboardChannel_ = 0;

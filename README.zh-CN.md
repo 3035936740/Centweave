@@ -69,6 +69,7 @@
 | 跳到幽灵音符的来源 | 双击幽灵音符上的鼠标右键，定位到来源模式和乐器中的该音符 |
 | 音高关联中选择音符或连线 | 按住 Ctrl 选音符，Ctrl + Alt 选连线。单击切换选中状态，左键拖动框选 |
 | 创建同音关联 | 从端点拖到空白处，按住 Shift 松开鼠标。FJS 保留原拼写 |
+| 连线试听 | 移动鼠标，用当前乐器试听目标音。在空白处按 Tab，常规模式切换试听附近的吸附音程，FJS 模式切换试听不同拼写。候选框内的方向键仍静默选择 |
 | 在 FJS 候选框中选音 | 方向键静默选择，Enter 确认，Esc 取消。可拖动标题栏移开候选框 |
 | FJS 快切 | 从端点拖到空白处，按 Tab 进入直接落音，再按逐项切换。长按约半秒后逐渐加速至上限。松开 Tab 停在当前项，松开鼠标或单击写入，Esc 取消 |
 | FJS 手动填写 | 拖到空白处，不按 Tab，松开鼠标。在候选框底部选音名、填上下标，按 Enter 确认 |
@@ -282,7 +283,12 @@ macOS 需要安装 Xcode Command Line Tools 和 GLib，然后运行 `./build.sh`
 
 Centweave 自有代码采用 [MIT](LICENSE)，版权为 **Copyright (c) 2026 BingAlpha**。第三方组件和资源保留各自的许可，详见 [第三方声明](THIRD_PARTY_NOTICES.md) 与 [许可证目录](LICENSES/)。
 
-感谢 BioHazard 开源 MusicBoxDesigner 项目，为本项目提供参考和可复用的技术资源。预设音色库中的 Upright Piano KW 来自 FreePats，采用 CC0 1.0。
+## 贡献与致谢
+
+- [MotureS](https://github.com/MotureS) 提出了[音程映射](docs/nominal-intervals-guide.zh-CN.md)方案，先选定纯律比例子集，再从中筛选与目标音程的偏差在指定容差以内的比例。
+- [真理哥（zhenlige）](https://github.com/zhenlige) 改编并提供了 [22 EDO 版《野蜂飞舞》示例工程](example/Flight-of-the-Bumblebee-22EDO-zhenlige.cwv)。
+- BioHazard 开源了 MusicBoxDesigner，为本项目提供了参考和可复用的技术资源。
+- FreePats 提供了预设音色库中的 Upright Piano KW，采用 CC0 1.0 许可。
 
 ## TODO: 未测试
 

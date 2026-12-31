@@ -1394,6 +1394,23 @@ void pitchTransport(const char *workerPath,const char *modulePath){
         validate(d);
         auto engine=std::make_unique<AudioEngine>();
         if(!remote && mode==HostPitchMode::Resample){
+            // Identical plugin input, including a non-12-EDO pitch. The monitor
+            // margin must be a stereo level change only, after host tuning.
+            const auto monitor=[&](bool protect) {
+                auto synth=std::make_unique<AudioEngine>();
+                synth->prepare(d,path.parent_path(),48000,false,worker);
+                synth->setAuditionOnly(true);
+                synth->setRollPreviewHeadroom(protect);
+                require(synth->previewNote(AudioEngine::keyboardPreviewBit|1,0,442.5,.75,true),
+                        "Microtonal keyboard preview rejected");
+                auto audio=pitchRender(*synth,24000);
+                synth->stopProcessing();
+                return audio;
+            };
+            const auto normal=monitor(false),protectedPcm=monitor(true);
+            pitchWindow(protectedPcm,6000,18000,442.5);
+            for(std::size_t i=0;i<normal.size();++i)
+                require(protectedPcm[i]==normal[i]*.25f,"Monitor altered the plugin waveform");
             engine->prepare(d,path.parent_path(),48000,false,worker);
             engine->setAuditionOnly(true);
             const auto key=AudioEngine::keyboardPreviewBit;

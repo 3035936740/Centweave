@@ -213,9 +213,9 @@ std::string FjsUi::expandedLabel(const PitchLink &link,bool arrows) {
     if(expressions.size()<2048)expressions.emplace(key,text);
     return text;
 }
-std::string FjsUi::originLabel(const Note &note,const PitchLink &edge,bool arrows,bool expand) {
+std::string FjsUi::originLabel(const Note &note,const PitchLink &edge,const Note &origin,double reference,bool arrows,bool expand) {
     // No guessing from Hz, and no loss of an RTT deviation or competing path.
-    if(!index || edge.nominal || edge.interval.cents!=0. || edge.interval.factors.empty() ||
+    if(!index || edge.nominal || edge.interval.factors.empty() ||
        note.pitchLinks.size()!=1)return {};
     auto it=originRatios.find(note.id);
     if(it==originRatios.end()) {
@@ -232,7 +232,12 @@ std::string FjsUi::originLabel(const Note &note,const PitchLink &edge,bool arrow
     }
     PitchLink relative;
     relative.interval.factors.push_back(it->second);
-    return expand?expandedLabel(relative,arrows):pitchLinkLabel(relative.interval,arrows);
+    auto label=expand?expandedLabel(relative,arrows):pitchLinkLabel(relative.interval,arrows);
+    // Use the same reference for both terms. A moved middle note changes
+    // two edge residuals, which cancel again at the next unmoved note.
+    const double offset=hzToCents(note.pitch.hz(reference),origin.pitch.hz(reference))-pitchLinkCents(relative.interval);
+    if(std::abs(offset)>1.e-7)label+=" "+pitchLinkLabel(PitchLinkInterval{.cents=offset},arrows);
+    return label;
 }
 void AppShell::updateFjsCache(const Pattern &pattern) {
     // Do not destroy an unfinished async future on edit or pattern switch:
@@ -563,7 +568,9 @@ void AppShell::cycleFjs(Pattern &p,const Note &source,const Note &target,int pre
         if(moved)gesture.tabIndex=0;
         const int rows=1+2*int(e.primes.size());
         const int count=rows*int(e.spellings.size());
-        gesture.tabIndex=(gesture.tabIndex+presses-int(fresh && presses>0))%count;
+        // Hover resolves the base spelling too, but only Tab opts into direct placement.
+        gesture.tabIndex=(gesture.tabIndex+presses-int(!gesture.direct && presses>0))%count;
+        if(presses)gesture.direct=true;
         e.selected=singleCorrection(e.spellings[gesture.tabIndex/rows],e.primes,gesture.tabIndex%rows);
         // Resolve only this candidate. Leave solving and committing the
         // graph to the actual drop, even for large modifier palettes.

@@ -579,6 +579,31 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
         if (!auditionDevice_ && !headlessAudio_)
             auditionDevice_ = std::make_unique<MiniaudioBackend>(auditionEngine_, audioSettings_);
         if(auditioning_ && auditionChannel_==source.id){keyboardChannel_=auditionChannelIndex_;return;}
+        const auto rate=auditionDevice_?auditionDevice_->sampleRate():48000;
+        const auto bridge=auditionDevice_?auditionDevice_->pluginBridgeFrames():512;
+        const auto worker=pluginWorkerExecutable();
+        InitialGraphPlugin instrument;
+#ifdef _WIN64
+        if(deferHeldKey && keyboardRollKey_ && !headlessAudio_ && isPluginKind(source.kind) &&
+           !reusableKeyboardChannel(rate,bridge,worker)) {
+            // The SDK owner constructs the receiver. While it opens, keep just
+            // the latest key and do not interrupt the existing audio graph.
+            if(!keyboardSource_ || keyboardSource_->descriptor.id!=source.id ||
+               !sameInstrumentSource(keyboardSource_->descriptor,source) || keyboardSource_->root!=base_ ||
+               keyboardSource_->worker!=worker || keyboardSource_->rate!=rate || keyboardSource_->bridgeFrames!=bridge)
+                keyboardSource_=keyboardStaging_.request(source,base_,rate,false,worker,bridge);
+            const auto phase=keyboardSource_->phase.load(std::memory_order_acquire);
+            if(phase==PreparedPluginSource::Phase::Pending){
+                previewOpen_.heldChannel=source.id;
+                if(g_)g().requestRedraw(.01);
+                return;
+            }
+            auto ready=std::move(keyboardSource_);
+            if(phase!=PreparedPluginSource::Phase::Ready)
+                throw std::runtime_error(ready->error.empty()?"Plugin audition cancelled":ready->error);
+            instrument={source.id,ready->claim()};
+        }
+#endif
         // A project preload leaves pending driver events for the first MIDI tick.
         detachMidiAudio(sources.empty());
         auditioning_=false;
@@ -588,9 +613,6 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
             auditionGraph_.reset();
             throw std::runtime_error("Audio stop failed; check device connection.");
         }
-        const auto rate=auditionDevice_?auditionDevice_->sampleRate():48000;
-        const auto bridge=auditionDevice_?auditionDevice_->pluginBridgeFrames():512;
-        const auto worker=pluginWorkerExecutable();
         if(const auto channel=reusableKeyboardChannel(rate,bridge,worker)){
             resetKeyboardAudio(auditionEngine_,*channel);
             if(auditionGraph_->range)auditionEngine_.updateMix(document_);
@@ -625,7 +647,7 @@ void AppShell::prepareKeyboardAudition(std::unique_ptr<IInstrument> preloadedSf2
             preview.masterGain = document_.masterGain;
             preview.patterns[0].notes.clear();
             auditionEngine_.prepare(preview, base_, rate, false, worker, bridge,
-                                    false, directVst3PlaybackProtectionFrames, false, std::move(preloadedSf2), {}, sources);
+                                    false, directVst3PlaybackProtectionFrames, false, std::move(preloadedSf2), std::move(instrument), sources);
             auditionGraph_=AuditionGraph{std::make_shared<const Document>(std::move(preview)),base_,worker,
                 auditionEngine_.playbackGeneration(),false};
         }
@@ -685,13 +707,24 @@ void AppShell::sendKeyboardNote() {
     }
     prepareKeyboardAudition(std::move(preloaded),{},{},true);
     if(!previewOpen_.heldChannel.empty())return;
-    if (!(keyboardMain_ ? engine_ : auditionEngine_)
-            .previewNote(keyboardId_, keyboardChannel_, keyboardHz_, keyboardVelocity_, true))
+    auto &receiver=keyboardMain_?engine_:auditionEngine_;
+    receiver.setRollPreviewHeadroom(keyboardRollKey_ && !playing_ && !rollPreview_ && !inputSession_ &&
+                                    isPluginKind(document_.channels[channelIndex_].kind));
+    if (!receiver.previewNote(keyboardId_, keyboardChannel_, keyboardHz_, keyboardVelocity_, true))
         throw std::runtime_error("Audition queue is full");
     status_ = "Keyboard audition; release to stop the note.";
 }
 
 void AppShell::pollKeyboardSf2() {
+#ifdef _WIN64
+    if(keyboardSource_ && (previewOpen_.heldChannel.empty() || !keyboardId_ || !keyboardRollKey_ ||
+       channelIndex_>=document_.channels.size() || keyboardSource_->descriptor.id!=document_.channels[channelIndex_].id ||
+       playing_ || rollPreview_)){
+        keyboardStaging_.cancelUnclaimed();
+        keyboardSource_.reset();
+    }
+    keyboardStaging_.pump();
+#endif
     if(!rollWin_.open && keyboardSf2PendingChannel_.empty() && previewOpen_.heldChannel.empty())return;
     try {
         if(!previewOpen_.heldChannel.empty()){
@@ -715,9 +748,7 @@ void AppShell::pollKeyboardSf2() {
     } catch (const std::exception &error) {
         keyboardSf2PendingChannel_.clear();
         keyboardId_ = 0;
-        keyboardHz_ = 0;
-        activeKey_ = -1;
-        typingPianoKey_ = gui::Key::None;
+        keyboardOff();
         status_ = error.what();
     }
 }
@@ -725,7 +756,7 @@ void AppShell::pollKeyboardSf2() {
 void AppShell::keyboardOn(double hz, double velocity, bool rollKey) {
     if(audioExportActive() || latencyProbe_ || (rollPreview_ && !auditioning_))return;
     try {
-        // Only join successive hits from the piano roll's key strip. Typing,
+        // Join consecutive key-strip hits and pitch-link previews. Typing,
         // note editing, MIDI input and timeline playback use independent gates.
         if(rollKey && keyboardId_ && keyboardHz_!=hz && velocity>0. && typingPianoKey_==gui::Key::None &&
            !playing_ && !rollPreview_ && !inputSession_ && !pluginFailure_ &&
@@ -747,6 +778,7 @@ void AppShell::keyboardOn(double hz, double velocity, bool rollKey) {
         }
         keyboardOff();
         if (velocity <= 0.) return;
+        keyboardRollKey_=rollKey;
         if (!device_ && !headlessAudio_)
             throw std::runtime_error("No audio device. WAV export is available.");
         keyboardId_ = AudioEngine::keyboardPreviewBit | previewCounter_++;
@@ -765,11 +797,15 @@ void AppShell::keyboardOn(double hz, double velocity, bool rollKey) {
     } catch (const std::exception &error) {
         keyboardSf2PendingChannel_.clear();
         keyboardId_ = 0;
-        keyboardHz_ = 0;
+        keyboardOff();
         status_ = error.what();
     }
 }
 void AppShell::keyboardOff() {
+    linkPreviewId_=0;
+    linkPreviewUntil_=0.;
+    nextLinkAttack_=0.;
+    keyboardRollKey_=false;
     typingPianoKey_ = gui::Key::None;
     if (!keyboardSf2PendingChannel_.empty() || !previewOpen_.heldChannel.empty()) {
         previewOpen_.heldChannel.clear();

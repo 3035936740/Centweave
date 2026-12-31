@@ -936,19 +936,26 @@ LinkSnapResult snapLink(const LinkSnapCache &cache,double source,double desired,
 // The two live grids are infinite or depend on the source note. Preview a
 // neighborhood of the source, without imposing that window on snapping.
 std::vector<LinkCandidate> linkPreview(const LinkSnapCache &cache,double source,const LinkMarkerGrid *marker,
-                                       std::span<const LinkCandidate> recent) {
-    auto items=cache.choices;
+                                       std::span<const LinkCandidate> recent,std::optional<double> cycleCentre) {
+    // For Tab, visit the neighbourhood of the current snap instead of
+    // copying the entire ratio space and sampling live grids at unison.
+    auto first=cache.choices.begin(),last=cache.choices.end();
+    if(cycleCentre) {
+        first=std::ranges::lower_bound(cache.choices,*cycleCentre-50.,{},&LinkCandidate::cents);
+        last=std::ranges::upper_bound(cache.choices,*cycleCentre+50.,{},&LinkCandidate::cents);
+    }
+    std::vector<LinkCandidate> items(first,last);
     const auto &s=cache.settings;
     if(s.off || s.only)return items;
     if(s.recentEnabled)items.insert(items.end(),recent.begin(),recent.end());
     if(s.cents)for(int i=-24;i<=24;++i) {
-        const double c=i*cache.step;
+        const double c=(std::round(cycleCentre.value_or(0.)/cache.step)+i)*cache.step;
         if(std::isfinite(c))items.push_back({c,{{},c},LinkCentGrid});
     }
     if(s.markers && marker) {
         const auto &scale=marker->grid.scale;
         const auto &grid=marker->snap;
-        const int center=grid.rowIndex(source);
+        const int center=grid.rowIndex(source*std::exp2(cycleCentre.value_or(0.)/1200.));
         for(int row=center-24;row<=center+24;++row) {
             if((!scale.periodic() || scale.keyboardMapping) &&
                (row<0 || row>=grid.rowCount(marker->grid.edo)))continue;

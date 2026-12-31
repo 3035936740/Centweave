@@ -941,6 +941,7 @@ class AudioEngine {
         unsigned retriggerFrames=0;
     } slideHistory_;
     std::atomic<bool> previewPanic_{false}, auditionOnly_{false};
+    std::atomic<bool> rollPreviewHeadroom_{false};
     // Audio-owned storage fits a full batch from both 256-slot ingress queues.
     using PendingPreviewStorage=std::array<PreviewEvent,512>;
     std::unique_ptr<PendingPreviewStorage> pendingPreview_=std::make_unique<PendingPreviewStorage>();
@@ -1333,7 +1334,11 @@ class AudioEngine {
     std::uint64_t latePreviewEvents() const noexcept {return latePreviewEvents_.load(std::memory_order_relaxed);}
     std::uint64_t droppedPreviewEvents() const noexcept {return droppedPreviewEvents_.load(std::memory_order_relaxed);}
     void setAuditionOnly(bool value) {
+        rollPreviewHeadroom_.store(false,std::memory_order_relaxed);
         auditionOnly_.store(value, std::memory_order_relaxed);
+    }
+    void setRollPreviewHeadroom(bool enabled) noexcept {
+        rollPreviewHeadroom_.store(enabled,std::memory_order_relaxed);
     }
 
     void selectMixerTap(unsigned bus, MixerTapPoint point = MixerTapPoint::Eq) noexcept {mixerTap_.select(bus, point);}

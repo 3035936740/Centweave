@@ -69,6 +69,7 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | Locate a ghost note | Double-right-click it to reveal the note in its source pattern and instrument |
 | Select notes or links in Pitch Linking | Hold Ctrl for notes or Ctrl + Alt for links. Click to toggle a single item or drag to select a group. |
 | Create a unison link | Drag a handle into empty space and hold Shift on release. FJS keeps the source spelling. |
+| Preview a link | Move the pointer to hear the target pitch on the current instrument. Over empty space, Tab plays each nearby snap interval in regular mode or each spelling in FJS. Arrow keys in the picker select silently. |
 | Choose an FJS spelling | Arrow keys select silently, Enter confirms and Esc cancels. Drag the title bar to move the picker. |
 | Cycle FJS spellings | Drag a handle into empty space. Press Tab for direct placement, then tap to cycle. Hold for about half a second to start repeating, gradually speeding up to a steady maximum. Release Tab to stop, release the mouse or click to place, or press Esc to cancel. |
 | Enter an FJS spelling manually | Drag into empty space and release without pressing Tab. Fill in the bottom row of the picker and press Enter. |
@@ -287,7 +288,12 @@ The Workbench is a bundled Lua extension. Manage it from **Basic settings → Ex
 
 Centweave's own code is licensed under [MIT](LICENSE), **Copyright (c) 2026 BingAlpha**. Third-party components and resources retain their own licenses. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [license directory](LICENSES/).
 
-Thanks to BioHazard for open-sourcing MusicBoxDesigner and providing a reference and reusable tools. The bundled Upright Piano KW is from FreePats and is available under CC0 1.0.
+## Contributions and acknowledgments
+
+- [MotureS](https://github.com/MotureS) proposed an [interval mapping](docs/nominal-intervals-guide.zh-CN.md) method that selects a subset of just intonation ratios and keeps those within a specified tolerance of the target interval.
+- [真理哥 (zhenlige)](https://github.com/zhenlige) arranged *Flight of the Bumblebee* in 22 EDO and contributed the [example project](example/Flight-of-the-Bumblebee-22EDO-zhenlige.cwv).
+- BioHazard open-sourced MusicBoxDesigner, providing a reference and reusable tools for Centweave.
+- FreePats provided the bundled Upright Piano KW sound bank under CC0 1.0.
 
 ## TODO: Hardware verification
 

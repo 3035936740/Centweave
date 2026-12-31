@@ -3526,7 +3526,10 @@ void AppShell::tick() {
             status_=error+" Playback stopped; edits retained.";
         }else if(patternLoopEdit_->settled())patternLoopEdit_.reset();
     }else editorFrame.poll([&]{auditionEngine_.mainThreadTick();});
-    pollKeyboardSf2();
+    // A newly loaded receiver must see this frame's Escape/drop and latest
+    // pointer position before it can play a pending link.
+    if(!linkPreviewId_ || (previewOpen_.heldChannel.empty() && keyboardSf2PendingChannel_.empty()))
+        pollKeyboardSf2();
     if (auditionEngine_.takePluginStateDirty() && (auditionStateEditable() || patternSourceMask_ || !patternPluginEditors_.empty())) pluginStateUnsaved_ = true;
     if (auditionEngine_.takePluginProcessingError()){const auto reason=auditionEngine_.processingErrorReason();nativeMidiFailure_=reason.starts_with("SF2 ") || reason.starts_with("Sampler ") || reason.starts_with("RasterTone ");handlePluginFailure();status_=reason;}
     if(const auto requests=auditionEngine_.takePluginRestartRequests();requests){
@@ -3610,6 +3613,10 @@ void AppShell::releaseIntervalAudition() {
 }
 void AppShell::draw(gui::Gui &gui) {
     g_ = &gui;
+    rollPitchLinkGesture_.previewVisible=false;
+    if(linkPreviewId_ && keyboardId_==linkPreviewId_ &&
+       ((linkPreviewUntil_ && gui.time()>=linkPreviewUntil_) || audioExportActive() || latencyProbe_))
+        keyboardOff();
     if(intervalAuditionUntil_) {
         if(gui.time()>=intervalAuditionUntil_) {
             intervalSource_=IntervalSource::None;
@@ -3699,7 +3706,7 @@ void AppShell::draw(gui::Gui &gui) {
             if(!gui.keyHeld(typingPianoKey_))keyboardOff();
         }else if(rollEditorAuditionUntil_>0.){
             if(gui.time()>=rollEditorAuditionUntil_){keyboardOff();rollEditorAuditionUntil_=0.;}
-        }else if(gui.released(rollRightAudition_?1:0))keyboardOff();
+        }else if(!linkPreviewId_ && gui.released(rollRightAudition_?1:0))keyboardOff();
     }
     if (themeDirty_) applyTheme();
     tick();
@@ -3995,6 +4002,17 @@ void AppShell::draw(gui::Gui &gui) {
     if(exportCapture_ || (freezeWorkspace && audioExportActive()))
         exportBackdrop_={gui.snapshotWorkspace(),gui.width(),gui.height(),bool(exportCapture_)};
     audioExportModal();
+    if(!rollPitchLinkGesture_.previewVisible)rollPitchLinkGesture_.previewHz=0.;
+    else if(linkPreviewId_ && (!previewOpen_.heldChannel.empty() || !keyboardSf2PendingChannel_.empty()))
+        pollKeyboardSf2();
+    if(linkPreviewId_ && linkPreviewId_==keyboardId_) {
+        if(!rollPitchLinkGesture_.previewVisible)keyboardOff();
+        else if(keyboardSf2PendingChannel_.empty() && previewOpen_.heldChannel.empty()) {
+            // Count the gate from note-on, excluding a cold SoundFont or device start.
+            if(!linkPreviewUntil_)linkPreviewUntil_=gui.time()+.36;
+            gui.requestRedraw(linkPreviewUntil_-gui.time());
+        }
+    }
     if(audioGraphEdit_ && audioGraphEdit_->backdrop.empty()){
         audioGraphEdit_->backdrop=gui.snapshotWorkspace();
         gui.requestRedraw(0);
