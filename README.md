@@ -70,7 +70,7 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | Select notes or links in Pitch Linking | Hold Ctrl for notes or Ctrl + Alt for links. Click to toggle a single item or drag to select a group. |
 | Create a unison link | Drag a handle into empty space and hold Shift on release. FJS keeps the source spelling. |
 | Choose an FJS spelling | Arrow keys select silently, Enter confirms and Esc cancels. Drag the title bar to move the picker. |
-| Place an FJS note directly | Drag a handle into empty space. Press Tab once for the base spelling, then tap to cycle or hold for about half a second to repeat. Release the mouse to commit or press Esc to cancel. |
+| Place an FJS note directly | Drag a handle into empty space. Press Tab once for the base spelling, then tap to cycle. Hold Tab for about half a second to start cycling. The speed increases to a fixed maximum. Release Tab to stop on a spelling. Release the mouse to commit or press Esc to cancel. |
 | Adjust an RTT draft | Left and Right change the interval by 0.01 cent. Press Enter for exact input or Ctrl + Z to undo a draft edit. |
 | Delete one note | Left-click it, then press Delete, or right-click the note |
 | Save or Save As | Ctrl + S or Ctrl + Shift + S |

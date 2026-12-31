@@ -294,10 +294,24 @@ if(fjsCase) {
         time+=.3;frame(hold);locate("2/21",true);
         hold.keys.clear();
         time+=.2;frame(hold);locate("3/21",true);shot("tab-held");
-        time+=.15;frame(hold);locate("4/21",true);
+        time+=.08;frame(hold);locate("3/21",true);
+        time+=.06;frame(hold);locate("4/21",true);
         time+=.7;frame(hold);locate("5/21",true);
+        time+=.10;frame(hold);locate("6/21",true);
+        time+=.9;frame(hold);locate("7/21",true);
+        time+=.05;frame(hold);locate("8/21",true);
+        time+=2.;frame(hold);locate("9/21",true);
+        time+=.03;frame(hold);locate("9/21",true);
+        time+=.01;frame(hold);locate("10/21",true);
         hold.heldKeys={};frame(hold);
-        time+=.6;frame(hold);locate("5/21",true);
+        time+=.6;frame(hold);locate("10/21",true);
+        hold.heldKeys[std::size_t(gui::Key::Tab)]=true;
+        hold.keys.push_back({gui::Key::Tab,0,false});
+        frame(hold);hold.keys.clear();
+        time+=.3;frame(hold);locate("11/21",true);
+        time+=.2;frame(hold);locate("12/21",true);
+        time+=.08;frame(hold);locate("12/21",true);
+        hold.heldKeys={};frame(hold);
         require(!app.fjsDraft_ && doc==noOrigin && !app.intervalAuditionUntil_,
                 "Held Tab opened the picker, played sound or edited the document");
         key(gui::Key::Escape);

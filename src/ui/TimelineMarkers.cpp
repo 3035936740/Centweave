@@ -128,7 +128,7 @@ std::pair<std::string, bool> AppShell::rulerMarkers(gui::Rect ruler, std::span<c
     const auto x = [&](double at) {return ruler.x + float(at - firstBeat) * beatWidth;};
     const bool teaching=guide_.open && roll && guide_.wanted=="roll-ruler" &&
         (guide_.markerLesson==MarkerLesson::Keys || guide_.markerLesson==MarkerLesson::Scala ||
-         guide_.markerLesson==MarkerLesson::Constraints);
+         guide_.markerLesson==MarkerLesson::Disable || guide_.markerLesson==MarkerLesson::Constraints);
     gui::Rect badge{};
     auto hit = drawTimelineMarkers(g(), ruler, markers, x, roll,
                                    target ? std::string_view(markerDrag_->markerId) : std::string_view{}, target, L("Arrangement"),
@@ -722,6 +722,10 @@ void AppShell::markerEditorPanel() {
         const auto cancelBox=buttons.fromRight(86);
         if(lesson==MarkerLesson::Constraints && guide_.armed)
             guideMarkerCue(cancelBox,"Click Cancel to close the marker and keep the original tuning.");
+        if(lesson==MarkerLesson::Disable && !guide_.markerPrompt)
+            guideMarkerCue(cancelBox,guide_.armed?
+                "Apply hides this degree in every period and skips it when snapping. Click Cancel to leave the marker unchanged.":
+                "No enabled degree is visible. Scroll the table or cancel and try a repeating scale without a keyboard map.");
         if(g().button(L("Cancel"), cancelBox, gui::ButtonStyle::Normal, open))open = false;
         const auto applyBox=buttons.fromRight(96);
         const bool validOffset=!draft.rootInput.invalid;
@@ -802,6 +806,10 @@ void AppShell::markerEditorPanel() {
     if(!open) {
         if(guided)guide_.lastMarkerPrompt=nullptr;
         if(guided && guide_.markerLesson==MarkerLesson::Constraints && guide_.armed && !apply)guide_.observed=true;
+        if(guided && guide_.markerLesson==MarkerLesson::Disable) {
+            guide_.observed=guide_.armed;
+            guide_.armed=false;
+        }
         if(guided && guide_.markerLesson==MarkerLesson::Scala)guide_.armed=false;
         markerDraft_.reset();
         g().requestRedraw();
@@ -864,8 +872,16 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
         if(target==AppearanceTarget::Marker)disabled=&markerDraft_->value.disabledDegrees;
         if(target==AppearanceTarget::MarkerBuilder)disabled=&markerDraft_->scaleBuilder.disabledDegrees;
     }
+    const bool teachDisable=disabled && target==AppearanceTarget::Marker && guide_.open &&
+        guide_.markerLesson==MarkerLesson::Disable && !guide_.armed;
+    const auto before=teachDisable?disabled->size():0;
+    gui::Rect toggle;
     tuningDegreeTable(form,grid.scale,grid.edo,document_.referenceHz,scroll,148,language_,
-                      &appearance,degreeNotation?&*degreeNotation:nullptr,disabled);
+                      &appearance,degreeNotation?&*degreeNotation:nullptr,disabled,teachDisable?&toggle:nullptr);
+    if(teachDisable) {
+        if(disabled->size()>before)guide_.armed=true;
+        else if(!toggle.empty())guideMarkerCue(toggle,"Tick Disable on this row. The root and period stay available.");
+    }
     const auto strip=form.row(24);
     const bool compact=strip.w<590;
     gui::Row buttons(strip,6);

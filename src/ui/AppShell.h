@@ -215,7 +215,7 @@ class AppShell {
         More, Quantizer, Apply, NoChanges, CancelEmpty, Palette, Swatch,
         Move, Resize, Erase, Inspect, VelocityLane, Velocity
     };
-    enum class MarkerLesson { None, Origin, Across, Keys, Build, Edt, Meantone, Scala, Constraints };
+    enum class MarkerLesson { None, Origin, Across, Keys, Build, Edt, Meantone, Scala, Disable, Constraints };
     enum class SettingsCue { Output, Input, ApplyAudio, RefreshMidi, MidiDevice, ConnectMidi, Theme, Locations, Close };
     struct GuideState {
         bool open = false, helpOpen = false, observed = false, position = false;
@@ -242,7 +242,7 @@ class AppShell {
         bool comparedThree=false, gainMenu=false, curvePoint=false;
         bool needsLinkExample=false;
         bool linkGestureLesson() const {
-            return open && (wanted=="roll-port" || wanted=="roll-create-link" ||
+            return open && (wanted=="roll-port" || wanted=="roll-create-link" || wanted=="roll-fjs" ||
                             wanted=="roll-linked" || wanted=="roll-link-cents");
         }
         const char *prompt=nullptr;

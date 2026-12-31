@@ -986,7 +986,8 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     const Note *portNote=nullptr;
     const bool practice=guide_.linkGestureLesson() && !guide_.observed && manualLinkMode();
     const bool joinPair=practice && guide_.wanted=="roll-port";
-    const bool createNote=practice && guide_.wanted=="roll-create-link";
+    const bool teachCycle=practice && guide_.wanted=="roll-fjs";
+    const bool createNote=practice && (guide_.wanted=="roll-create-link" || teachCycle);
     const bool centsPractice=practice && guide_.wanted=="roll-link-cents";
     bool portTail=false;
     float portDistance=7.f;
@@ -1424,7 +1425,14 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 if(presses || gesture.tabDraft)cycleFjs(pattern,*pending,cursorNote,repeat?1:presses);
                 if(const auto &draft=gesture.tabDraft;draft && draft->selected) {
                     if(tabHeld) {
-                        if(presses || repeat)draft->tabRepeatAt=gui.time()+(presses?.48:.14);
+                        constexpr double delay=.48, ramp=1.6, slow=.16, fast=.065;
+                        if(presses) {
+                            draft->tabPressedAt=gui.time();
+                            draft->tabRepeatAt=gui.time()+delay;
+                        } else if(repeat) {
+                            const auto progress=std::clamp((gui.time()-draft->tabPressedAt-delay)/ramp,0.,1.);
+                            draft->tabRepeatAt=gui.time()+std::lerp(slow,fast,progress);
+                        }
                         if(draft->tabRepeatAt>gui.time())gui.requestRedraw(draft->tabRepeatAt-gui.time());
                     }
                     nominalHint=displayFjsName(gui.font(),*draft->selected);
@@ -1435,6 +1443,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                         directReady=draft->routes.size()<=1;
                     }
                     tabHint=std::to_string(gesture.tabIndex+1)+"/"+std::to_string(count);
+                    if(teachCycle)guide_.armed=true;
                     if(!directReady)tabHint=std::string(L("Review on drop"))+"  "+tabHint;
                 } else tabHint=L("Tab to cycle");
             }
@@ -1673,6 +1682,16 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                                     "You picked the first dot. Click the highlighted destination once. Esc cancels."):
                         (joinPair?"Hold the left button on the boxed dot. Drag to the circled dot and release.":
                                   "Drag this dot to the empty circle. The outline previews the new note before you release.");
+                    if(teachCycle) {
+                        if(!pattern.fjs.enabled || options.off || options.only)
+                            guide_.prompt="Return to the previous step. Enable FJS, turn off free pitch and choose Append intervals.";
+                        else if(gesture.tabDraft)
+                            guide_.prompt="Tap Tab to advance. Hold it to speed up, then release Tab to stop. Press Esc to try manual entry.";
+                        else if(!guide_.armed)
+                            guide_.prompt=pending?"Move to the circle without placing the note. Press Tab once to see the first spelling and its number.":
+                                "Click the dot once. Move to the circle without clicking again.";
+                        else guide_.prompt="Drag the dot to the empty circle and release without Tab to open the spelling picker.";
+                    }
                     if(!pending){
                         const auto u=std::clamp(float(std::fmod(gui.time(),1.7)/1.25),0.f,1.f);
                         const auto ink=gui::rgba(255,223,153);

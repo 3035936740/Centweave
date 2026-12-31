@@ -50,7 +50,7 @@ struct FjsDraft {
     bool compact=false,pickerOpened=false,allSpellings=false,unison=false;
     bool followAvailable=false,ambiguous=false,prefer=false;
     double largest=0.,dropHz=0.;
-    double tabRepeatAt=0.;
+    double tabPressedAt=0.,tabRepeatAt=0.;
     std::string channel;
     bool manualTarget=false;
     int exponentPage=0,bank=0,page=0,route=0;

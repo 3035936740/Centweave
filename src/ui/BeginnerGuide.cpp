@@ -290,7 +290,7 @@ void AppShell::guideGo(int section,int step) {
     state.markerLesson=target=="marker-build"?MarkerLesson::Build:
         target=="marker-edt"?MarkerLesson::Edt:target=="marker-meantone"?MarkerLesson::Meantone:
         target=="marker-keys"?MarkerLesson::Keys:target=="marker-scala"?MarkerLesson::Scala:
-        target=="marker-rtt"?MarkerLesson::Constraints:
+        target=="marker-disable"?MarkerLesson::Disable:target=="marker-rtt"?MarkerLesson::Constraints:
         target=="marker-options" || target=="roll-ruler"?MarkerLesson::Origin:
         target=="list-ruler" && chapter.steps[step].menuItem=="scale"?MarkerLesson::Across:MarkerLesson::None;
     if(target.starts_with("marker-") && target!="marker-options")state.wanted="roll-ruler";
@@ -818,6 +818,8 @@ void AppShell::guidePanel() {
         success("Look for your label on the ruler. Drag the label to move it or right-click to edit or delete it.");
     else if(state.markerLesson==MarkerLesson::Constraints && state.observed)
         success("Draft closed. Use tuning returns a result to Interval mapping. To save it, choose Use mapping and then Apply on the marker.");
+    else if(state.markerLesson==MarkerLesson::Disable && state.observed)
+        success("Hidden degrees keep their original positions in the tuning. Existing notes keep their pitch. Save the selection with the project or an appearance preset.");
     else if(state.markerLesson==MarkerLesson::Scala && state.observed)
         success("Your scale is on the ruler. Right-click it to edit. Export the pitches as Scala and save colors separately with Export preset.");
     else if(state.markerLesson!=MarkerLesson::None && state.observed)
@@ -1388,13 +1390,20 @@ void AppShell::guidePanel() {
     }
     else if(state.linkGestureLesson() && state.observed){
         if(target=="roll-port")success("The number on the link is its interval. Hold Ctrl to select notes or Ctrl+Alt to select links. Click to toggle one item or drag a box around several.");
+        else if(target=="roll-fjs")success("Tab uses Interval space. Manual and compound corrections can use other primes. Turn off Pitch Linking to see the marker names again.");
         else if(target=="roll-create-link")success("A new note and its line appeared together. Ctrl+Z removes both.");
         else if(target=="roll-linked")success("The arrow now reads 5/4. Play the pair, or use Ctrl+Z to restore its previous interval.");
         else success("The preview is closed. Cancel keeps the old interval. Unlink removes just the line.");
     } else if((state.linkGestureLesson() || target=="roll-link") && state.prompt) {
         message=L(state.prompt);
         if(state.popupCue || !manualLinkMode())gesture=Gesture::Left;
-        else if(!rollPitchLinkGesture_.source.empty()){
+        else if(target=="roll-fjs" && rollPitchLinkGesture_.tabDraft) {
+            gesture=Gesture::View;
+            caption="Tab / Esc";
+        } else if(target=="roll-fjs" && !state.armed) {
+            if(rollPitchLinkGesture_.source.empty())gesture=Gesture::Left;
+            else {gesture=Gesture::View;caption="Tab";}
+        } else if(!rollPitchLinkGesture_.source.empty()){
             caption=L(ui.down()?"Release here":"Click here");
             if(!ui.down())gesture=Gesture::Left;
         }

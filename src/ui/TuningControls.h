@@ -254,7 +254,7 @@ inline constexpr float editableDegreeRowHeight=24;
 inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, double referenceHz,
                               float &scroll, float height, Language language,
                               ScaleAppearance *appearance=nullptr, const FrameworkNotation *notation=nullptr,
-                              std::vector<int> *disabled=nullptr) {
+                              std::vector<int> *disabled=nullptr,gui::Rect *disableCue=nullptr) {
     using gui::Rect;
     auto &g = form.gui();
     const auto &t = g.theme();
@@ -304,7 +304,10 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
             const auto at=std::ranges::lower_bound(*disabled,int(i));
             bool off=at!=disabled->end() && *at==int(i);
             g.pushId(int(i));
-            if(g.checkbox("##disable-degree",{list.x+width+toggleWidth*.5f-7,y,16,rowH},off,form.enabled())) {
+            const gui::Rect toggle{list.x+width+toggleWidth*.5f-7,y,16,rowH};
+            if(disableCue && disableCue->empty() && !off && y>=list.y && toggle.bottom()<=list.bottom())
+                *disableCue=toggle;
+            if(g.checkbox("##disable-degree",toggle,off,form.enabled())) {
                 if(off)disabled->insert(at,int(i));
                 else disabled->erase(at);
             }

@@ -838,7 +838,7 @@ bool modifierRow(Gui &ui,Rect box,FjsName &name,const Language &language) {
     return ui.textField("fjs-lower",row.rest(),name.lower,"7") || changed;
 }
 // This last row is an editor, never an automatic or Tab-cycle candidate.
-bool manualTargetRow(Gui &ui,Rect box,FjsDraft &e,const Language &language,bool &write) {
+bool manualTargetRow(Gui &ui,Rect box,FjsDraft &e,const Language &language,bool &write,Rect *upperCue=nullptr) {
     const auto L=[&](const char *key){return localized(key,language);};
     const auto &t=ui.theme();
     auto name=e.manualTarget && e.selected?*e.selected:e.base;
@@ -882,8 +882,12 @@ bool manualTargetRow(Gui &ui,Rect box,FjsDraft &e,const Language &language,bool 
         }
         if(ui.textField(id,area,text,compact?label:""))changed=true;
     };
+    // Leave room for the tutorial arrow without covering the accidental.
+    if(compact && upperCue)row.next(24.f);
     const float half=(row.remaining()-(compact?4.f:6.f))*.5f;
-    field("fjs-target-upper",row.next(half),name.upper,L("Upper"));
+    const auto upper=row.next(half);
+    if(upperCue)*upperCue=compact?upper:upper.cutLeft(54);
+    field("fjs-target-upper",upper,name.upper,L("Upper"));
     field("fjs-target-lower",row.rest(),name.lower,L("Lower"));
     if(!changed)return false;
     if(!e.allSpellings && e.base!=baseOf(name)) {
@@ -926,6 +930,17 @@ void AppShell::fjsDialog() {
         try {acceptFjsLink(e,p);close();return;}
         catch(const std::exception &ex) {e.error=L(ex.what());e.result.reset();}
     }
+    Rect upperCue;
+    const bool teaching=guide_.open && guide_.wanted=="roll-fjs" && e.create;
+    const auto guideManual=[&](Rect upper,Rect cancelBox,bool closing) {
+        if(!teaching || (ui.popupOpen() && !e.compact) ||
+           ui.isPopupOpen("fjs-target-letter"))return;
+        if(e.manualTarget && e.candidate && e.selected && !e.selected->upper.empty()) {
+            guidePopupCue(cancelBox,"Check the spelling, ratio and Hz. Enter writes the link. For this exercise click Cancel.");
+            if(closing)guide_.observed=guide_.armed;
+        } else if(!upper.empty())
+            guidePopupCue(upper,"Choose a letter and accidental. Type 11 in Upper. Leave Lower blank or enter 5. Do not press Enter yet.");
+    };
     // Ordinary blank drops need only the spelling. Keep the full editor
     // for retunes, shared clips, mapping routes and compound modifiers.
     if(e.compact) {
@@ -984,7 +999,7 @@ void AppShell::fjsDialog() {
             releaseIntervalAudition();write=false;
         }
         ui.menuSeparator();
-        if(manualTargetRow(ui,row(26),e,language_,write)) {
+        if(manualTargetRow(ui,row(26),e,language_,write,teaching?&upperCue:nullptr)) {
             releaseIntervalAudition();
             previewFjsLink(e,p);
             ui.requestRedraw();
@@ -1000,11 +1015,14 @@ void AppShell::fjsDialog() {
         }
         ui.menuSeparator();
         Row footer(row());
-        if(ui.button(L("Cancel"),footer.fromRight(64)))cancel=true;
+        const auto cancelBox=footer.fromRight(64);
+        if(ui.button(L("Cancel"),cancelBox))cancel=true;
+        if(teaching && e.manualTarget && e.candidate)footer.fromRight(22.f);
         if(ui.button(L("Advanced"),footer.fromRight(78)))advanced=true;
         if(e.result && !e.dirty) {
             if(ui.button(L("Write link"),footer.rest(),accent))write=true;
         } else ui.label(footer.rest(),L("Arrows select · Enter confirms"),t.textDim,t.smallFont);
+        guideManual(upperCue,cancelBox,cancel || write);
         bool done=false;
         if(write && !cancel && !advanced && e.result && !e.dirty) {
             if(e.pitchChanges || e.bindings || e.labelChanges>std::size_t(e.needOrigin))advanced=true;
@@ -1051,7 +1069,9 @@ void AppShell::fjsDialog() {
         if(keys && ui.key(Key::Escape,ModNone,false))open=false;
         const auto buttons=content.takeBottom(26);
         Row actions(buttons);
-        if(ui.button(L("Cancel"),actions.fromRight(88)))open=false;
+        const auto cancelBox=actions.fromRight(88);
+        if(ui.button(L("Cancel"),cancelBox))open=false;
+        if(teaching)actions.fromRight(22.f);
         const auto apply=actions.fromRight(138);
         if(ui.button(L("FJS rules"),actions.next(95),flat))SDL_OpenURL("https://misotanni.github.io/fjs/en/rules.html");
         if(origin) {
@@ -1213,7 +1233,7 @@ void AppShell::fjsDialog() {
                     ui.label(actual,option.error.empty()?hzText(option.targetHz):L("Unavailable"),ink,0,Align::Right);
                 }
                 if(picked) {e.manualTarget=false;select(*picked,true);}
-                if(!e.unison && manualTargetRow(ui,form.row(24),e,language_,enter)) {
+                if(!e.unison && manualTargetRow(ui,form.row(24),e,language_,enter,&upperCue)) {
                     releaseIntervalAudition();
                     previewFjsLink(e,p);
                     ui.requestRedraw();
@@ -1310,6 +1330,7 @@ void AppShell::fjsDialog() {
             if(!e.create && intervalButton(actions.fromRight(86),IntervalSource::Original))
                 auditionInterval(srcHz,e.dropHz,IntervalSource::Original);
             accept=(ui.button(L("Write link"),apply,active,bool(e.result)) || enter) && bool(e.result);
+            if(!upperCue.empty())guideManual(upperCue.intersect(view),cancelBox,!open || accept);
         }
     }
     ui.endModal();

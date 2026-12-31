@@ -211,7 +211,7 @@ struct GuideWalkthrough {
         click(center(r));
     }
     void key(Key k,unsigned mods=0) {
-        const char *name=k==Key::Enter?"Enter":k==Key::Escape?"Esc":k==Key::Space?"Space":
+        const char *name=k==Key::Enter?"Enter":k==Key::Escape?"Esc":k==Key::Tab?"Tab":k==Key::Space?"Space":
             k==Key::A?"A":k==Key::N?"N":k==Key::P?"P":k==Key::C?"C":k==Key::Z?"Z":"?";
         trace(std::string("key ")+(mods==gui::ModCtrl?"Ctrl+":mods==gui::ModShift?"Shift+":"")+name,mouse);
         gui::Input in;in.mouse=mouse;in.mods=mods;in.keys.push_back({k,mods,false});frame(in);idle();
@@ -532,6 +532,10 @@ struct GuideWalkthrough {
         step("marker-scala");ruler();marker("Click Import tuning file");chooseFile();
         check(app.markerDraft_->value.scaleGrid && app.markerDraft_->value.scaleGrid->scale.intervals.front()=="9/8","missing Scala intervals");
         marker("Check the imported rows");next();
+        step("marker-disable");const auto beforeDisable=app.document_;
+        ruler();picture("disable-degree");marker("Tick Disable");
+        check(app.markerDraft_ && app.markerDraft_->value.disabledDegrees.size()==1,"degree checkbox missed");
+        marker("Apply hides");check(app.document_==beforeDisable,"degree practice changed the marker");next();
         step("marker-rtt");const auto original=app.document_;
         ruler();marker("Click the value beside Interval mapping");
         if(prompt().starts_with("Choose Labels"))marker("Choose Labels");
@@ -609,6 +613,16 @@ struct GuideWalkthrough {
         const auto &practice=app.document_.patterns[app.patternIndex_];
         check(practice.fjs.enabled && !practice.fjs.expandExpressions && practice.notes==beforeFjs,
               "setting FJS changed notes or enabled expression expansion");next();
+        step("roll-fjs");const auto beforeCycle=app.document_;
+        hit();hover(aim());key(Key::Tab);
+        check(guide().armed && app.rollPitchLinkGesture_.tabDraft,"Tab cue missed the empty row");
+        check(!label("Tab / Esc").empty(),"Tab preview still prompts for a mouse click");
+        picture("fjs-cycle");key(Key::Escape);follow();
+        check(prompt().starts_with("Choose a letter"),"manual FJS field not marked");
+        picture("fjs-manual");hit();text("11",false);
+        check(prompt().starts_with("Check the spelling"),"manual correction did not resolve");
+        picture("fjs-manual-result");hit();
+        check(!app.fjsDraft_ && app.document_==beforeCycle,"FJS practice changed notes");next();
         step("link-adaptive");snapSettings();
         if(guide().wanted=="roll-group"){
             for(int k=0;k<4 && guide().rollCue!=RollCue::Marquee;k++)hit();
@@ -2036,7 +2050,7 @@ struct GuideWalkthrough {
         score();
         analysis();
         files();
-        check(completed==108,"incomplete traversal");
+        check(completed==110,"incomplete traversal");
         check(!missingPointers,std::to_string(missingPointers)+" missing or misaligned guide arrows, see actions.tsv");
         return 0;
     }

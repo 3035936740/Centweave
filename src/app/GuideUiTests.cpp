@@ -454,7 +454,7 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     app.selected_.clear();
     app.noteSelection_.clear();
     const auto beforeAdaptive=app.document_;
-    go(8,10);
+    go(8,11);
     click(aim());click(aim());
     require(ui.popupOpen() && app.linkDraft_.adaptiveMode && !app.guide_.observed,
             "Adaptive JI segment did not point to Apply");
@@ -760,6 +760,9 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     };
     findShortcut("Ctrl + Alt","Box-select pitch links, leaving notes out","keys-links.png");
     findShortcut("FJS","Select a candidate without auditioning","keys-fjs.png");
+    findShortcut("Hold Tab","Hold Tab","keys-tab.png");
+    findShortcut("manual FJS","Left click","keys-manual.png");
+    findShortcut("restore a scale degree","Left click","keys-degree.png");
     findShortcut("RTT","Nudge the selected interval by 0.01 cent","keys-rtt.png");
     findShortcut("Tonnetz","Zoom the Tonnetz lattice","keys-tonnetz.png");
     require(app.document_==beforeSearch,"Searching mouse gestures changed the project");
@@ -1203,7 +1206,7 @@ int runBeginnerGuideTest(const std::filesystem::path &base, const std::filesyste
     click(aim());
     require(!ui.popupOpen() && app.guide_.observed && app.document_==beforePreview,
             "Cents preview failed to cancel without changing notes");
-    go(8,11);
+    go(8,12);
     for(int i=0;i<2 && (!app.rollSlideMode_ || app.rollTool_!=AppShell::RollTool::Draw);++i)click(aim());
     snapshot("slide-grip.png");
     click(aim());
