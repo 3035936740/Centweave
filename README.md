@@ -70,7 +70,9 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | Select notes or links in Pitch Linking | Hold Ctrl for notes or Ctrl + Alt for links. Click to toggle a single item or drag to select a group. |
 | Create a unison link | Drag a handle into empty space and hold Shift on release. FJS keeps the source spelling. |
 | Choose an FJS spelling | Arrow keys select silently, Enter confirms and Esc cancels. Drag the title bar to move the picker. |
-| Place an FJS note directly | Drag a handle into empty space. Press Tab once for the base spelling, then tap to cycle. Hold Tab for about half a second to start cycling. The speed increases to a fixed maximum. Release Tab to stop on a spelling. Release the mouse to commit or press Esc to cancel. |
+| Cycle FJS spellings | Drag a handle into empty space. Press Tab for direct placement, then tap to cycle. Hold for about half a second to start repeating, gradually speeding up to a steady maximum. Release Tab to stop, release the mouse or click to place, or press Esc to cancel. |
+| Enter an FJS spelling manually | Drag into empty space and release without pressing Tab. Fill in the bottom row of the picker and press Enter. |
+| Hide or restore a scale degree | Right-click the marker → Edit marker → check or clear Disable on that row → Apply. |
 | Adjust an RTT draft | Left and Right change the interval by 0.01 cent. Press Enter for exact input or Ctrl + Z to undo a draft edit. |
 | Delete one note | Left-click it, then press Delete, or right-click the note |
 | Save or Save As | Ctrl + S or Ctrl + Shift + S |
@@ -85,6 +87,7 @@ When you open a project, Centweave prepares its SoundFonts, instruments, enabled
 | Area | What's available |
 | --- | --- |
 | **Notes and tuning** | The Piano Roll shows note names and cents, and the Frequency Roll shows Hz. Use per-note slides and expression, ghost notes, separate time and pitch snap, just intonation, historical temperaments, world tuning presets, and Scala `.scl` / `.kbm`. Each pattern can have its own pitch grid. |
+| **Microtonal editing** | In [Pitch Linking](#pitch-linking), cycle FJS spellings with Tab or enter modifiers by hand. [Tuning markers](#timeline-markers-and-custom-scales) let you hide individual degrees from the grid and snapping without retuning existing notes. |
 | **Arrangement and projects** | Arrange patterns and audio clips in the Playlist. Set loop regions, time signatures, mode markers, and tempo changes. Undo, project recovery, and asset collection are built in. |
 | **Instruments** | Assign the bundled CC0 piano, an SF2 or SF3 SoundFont, a WAV sampler, Drum Pads, RasterTone, the additive synthesizer, or a third-party plugin to each instrument track. Exchange additive presets as `.cwa` files and drum kits as `.cwkit` files. |
 | **Mixing and plugins** | Use dB faders, pan, buses, EQ, sidechain compression, delay, reverb, limiting, and effect chains. Host VST3 and CLAP instruments and effects, and record and edit parameter automation. Per-note tuning depends on the plugin's expression support. |
@@ -148,8 +151,15 @@ Use **P** to draw a clip, **B** to paint, **D** to delete, **E** to select, **C*
 
 #### Pitch Linking
 
-- Open the gear and select **Note spelling → FJS**. **Interval space** sets the modifier primes for automatic suggestions and Tab cycling. Enable **Common ratios** to list simple ratios first. By default, ratios refer to the original spelling origin. Turn on **Expand expressions** to see the factors in a ratio such as `40/27 = 3/2*80/81`.
-- To spell a note manually, choose a letter and accidental in the bottom row of the picker, then enter the superscript and subscript. Selecting D𝄫 or D𝄪 above preserves the double accidental below. Manual entry and **Advanced → Compound** accept valid primes outside the selected subset. For example, you can enter G♭¹¹₅ with only 5 and 7 enabled without adding 11 to automatic suggestions.
+Turn on **Pitch Linking**, open the gear beside it and choose **Note spelling → FJS**. Drag a note handle to an empty key row, then choose how to place the note. To practice, open **Beginner guide → Microtonal · Links and slides → Cycle and enter FJS spellings**.
+
+- **Cycle with Tab.** The first press keeps the base spelling and shows its position in the list. With modifier primes 5, 7 and 11, D♯ shows `1/21`. Tap again for D♯⁵, D♯₅ and the remaining D♯ variants, followed by the E♭ and F𝄫 groups. After F𝄫₁₁ the list wraps to D♯. Hold Tab to speed up, release it to stop, then release the mouse to place the note. Direct placement lasts for this link only.
+- **Enter a spelling manually.** Release the mouse without pressing Tab to open the picker. In the bottom row, choose G and ♭, type `11` in **Upper** and `5` in **Lower**, then press Enter for **G♭¹¹₅**. Leave unused fields blank. Choosing D𝄫 or D𝄪 above selects the corresponding double accidental below.
+
+**Interval space** limits automatic suggestions and Tab cycling. With only 5 and 7 enabled, manual entry and **Advanced → Compound** still accept 11 without adding it to the list. **Follow mapping** still applies the current mapping constraints. Enable **Common ratios** to list simple ratios first in the picker.
+
+Successive links keep the original FJS origin. Turn on **Expand expressions** to see the factors in a ratio such as `40/27 = 3/2*80/81`. Turning off Pitch Linking restores the grid's note names and preserves existing spellings and links.
+
 - In a scale marker, open **Interval mapping → Common mappings** and choose **Build from constraints** at the end of the list. Click **Audition draft** for about four seconds of audio, or click the lit button again to stop early.
 
 - Click or drag from a note handle to another note or an empty spot. Links apply immediately by default. Double-click an unused handle to preview a linked note at the start (left) or end (right) of the source. Click **Apply** to create it. Double-click a connected handle to edit a link, choosing one if several share the handle. The gear beside **Pitch Linking** can enable **Open editor when linking**.
@@ -185,8 +195,9 @@ See the [Adaptive JI and comma compensation guide (Chinese)](docs/adaptive-ji.zh
 - A tuning marker with **Interval mapping** enabled keeps known Rank-N generator ratios and uses tolerance matching for unknown intervals. Choose **Rank-N · RTT matrix** to map primes explicitly. The saved link follows tuning changes even when its current ratio is exact.
 - For a [Rank-3 scale](https://en.xen.wiki/w/Rank-3_scale), set G1 to `3/2` and G2 to `5/4`, both with one step up and zero down. Combining the two gives `1/1`, `5/4`, `3/2` and `15/8` within the octave. The displayed rank counts the period and the rows. The [mathematical rank](https://en.xen.wiki/w/Rank) can be lower if generators are dependent. Coincident pitches merge.
 - Use up to 32 rows and 8192 combinations before merging. For multiple periods, each up and down count is a total across all periods and must divide evenly between them.
-- Check **Disable** in a tuning marker's degree table to remove a pitch from the Piano Roll grid and pitch snapping. Disabling degree 9 (900¢) in 12 EDO leaves 800¢ and 1000¢ adjacent. Existing notes keep their pitch. Uncheck the box to restore the degree. This works on periodic scales without a separate keyboard map. The root and period boundary stay fixed.
-- Choose **Microtonal keyboard → Custom → Keyboard reference** to select 5–72 EDO. For example, audition 17 EDO on the left keyboard while keeping the roll grid and pitch snapping in 12 EDO. Choose **Follow marker tuning** to restore the original keyboard. The selection is saved with the marker.
+- **Disable a degree.** Right-click a tuning marker, choose **Edit marker**, check **Disable** in the degree table and click **Apply**. This skips the degree in every period covered by the marker. Existing notes keep their pitch. Clear the box and apply to restore the degree. This works on periodic scales without a separate keyboard map. The root and period boundary stay fixed. Try **Beginner guide → Microtonal · Build a scale → Disable a scale degree**.
+- **Grid and snapping.** Disable degree 9 (900¢) in 12 EDO and the grid jumps from 800¢ to 1000¢. In 31 EDO starting on C, hiding `D^` leaves 30 rows per octave. The other notes keep their 31 EDO pitches.
+- **Keyboard reference.** Choose **Microtonal keyboard → Custom → Keyboard reference** to select 5–72 EDO. **Follow marker tuning** preserves the names and key styles of the remaining degrees. With a different division count, the left keyboard auditions the chosen EDO and hides only keys that coincide exactly with disabled degrees. The grid and snapping still follow the marker. The selection is saved with it.
 - Projects store disabled degrees per marker. Reuse the list by importing an appearance preset on the same scale or loading a custom scale from a `.cws` file in the marker editor. Import replaces the list. Older presets with no disabled degrees enable all rows.
 - Right-click the Playlist or Piano Roll ruler to add a text, meter, or scale marker. Drag a marker badge left or right to move it, or right-click it to edit or remove it. Hold Alt while moving a marker to bypass time snap. The meter editor accepts custom numerators and denominators such as `7/12`.
 - Playlist markers apply across tracks by default and can target one instrument track. Inherited badges in the roll are prefixed with **Arrangement**. Local roll markers appear along the bottom of their clips in the Playlist. A local meter or scale overrides inherited markers of the same type from that point onward.
