@@ -63,6 +63,103 @@ if(fjsCase) {
                 "The FJS picker did not inherit the 7-limit");
         key(gui::Key::Escape);frame();
     }
+    {
+        const auto before=doc;
+        const FjsName target{4,-1,4,"7","5"};
+        const auto openManual=[&] {
+            Note cell{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,392.,{}}};
+            app.beginFjsLink(pattern(),"a",cell,true,{});frame();frame();
+            click(locate("\uE260",true));frame();
+            require(app.fjsDraft_ && app.fjsDraft_->selected==FjsName{4,-1,4},
+                    "The manual flat did not select G flat");
+        };
+        const auto typeModifier=[&](std::string text) {
+            gui::Input in;in.text=std::move(text);in.textOwner=gui.focused();frame(in);frame();
+        };
+        openManual();
+        click(locate(L("Upper"),true));typeModifier("7");
+        key(gui::Key::Left);
+        require(app.fjsDraft_->selected==FjsName{4,-1,4,"7"},"Editing moved to a suggested spelling");
+        click(locate(L("Lower"),true));typeModifier("5");
+        const auto &draft=*app.fjsDraft_;
+        require(draft.result && draft.selected==target && draft.candidate &&
+                draft.candidate->edge==fjsInterval(*draft.sourceIdentity,fjsIdentity(target)) && doc==before,
+                "Manual upper and lower modifiers did not preview the exact spelling");
+        shot("manual-compact");
+        key(gui::Key::Enter);frame();
+        require(!app.fjsDraft_ && pattern().notes.size()==4 &&
+                FjsIndex(pattern()).find(pattern().notes.back().id)->spelling==target,
+                "Manual spelling did not survive compact entry");
+        key(gui::Key::Z,gui::ModCtrl);frame();
+        require(doc==before,"Manual spelling did not undo in one step");
+        openManual();
+        click(locate(L("Upper"),true));typeModifier("7");
+        select("Advanced");frame();frame();
+        require(app.fjsDraft_ && !app.fjsDraft_->compact && app.fjsDraft_->selected==FjsName{4,-1,4,"7"},
+                "Advanced lost the manual entry");
+        auto lowerAt=locate(L("Lower"),true);lowerAt.x+=49;
+        click(lowerAt);typeModifier("2");
+        require(!app.fjsDraft_->result && !app.fjsDraft_->error.empty(),"Invalid modifier retained a stale link");
+        key(gui::Key::A,gui::ModCtrl);typeModifier("5");
+        require(app.fjsDraft_->result && app.fjsDraft_->selected==target,"Cannot correct a manual modifier");
+        shot("manual-advanced");
+        key(gui::Key::Enter);frame();
+        require(!app.fjsDraft_ && FjsIndex(pattern()).find(pattern().notes.back().id)->spelling==target,
+                "Advanced manual spelling did not commit");
+        key(gui::Key::Z,gui::ModCtrl);frame();
+        require(doc==before,"Undo did not restore the original pattern");
+        for(const int accidental:{-2,2}) {
+            const bool flat=accidental<0;
+            Note cell{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,flat?523.25113:329.62756,{}}};
+            app.beginFjsLink(pattern(),"a",cell,true,{});frame();frame();
+            const FjsName doubleName{1,accidental,flat?5:4};
+            click(locate(displayFjsName(font,doubleName),true));frame();
+            const auto symbol=flat?"\uE264":"\uE263";
+            locate(symbol,true);
+            shot(flat?"double-flat":"double-sharp");
+            click(locate("\uE261",true));frame();
+            require(app.fjsDraft_->selected && app.fjsDraft_->selected->accidental==0,"Cannot select natural");
+            click(locate(symbol,true));frame();
+            click(locate(L("Upper"),true));typeModifier("7");
+            require(app.fjsDraft_->result && app.fjsDraft_->selected==FjsName{1,accidental,doubleName.octave,"7"},
+                    "Manual entry lost the double sign from the spelling tab");
+            select("Cancel");frame();
+            require(!app.fjsDraft_ && doc==before,"Cancelling double accidental changed the pattern");
+        }
+        // The 7-limit controls suggestions, not explicit target modifiers.
+        const FjsName outside{4,-1,4,"11","5"};
+        for(bool compound:{false,true}) {
+            openManual();
+            click(locate(L("Lower"),true));typeModifier("5");
+            if(compound) {
+                select("Advanced");frame();frame();
+                select("Compound");frame();frame();
+                click(locate("5, 13",true));
+            } else click(locate(L("Upper"),true));
+            typeModifier("11");
+            const auto &manual=*app.fjsDraft_;
+            require(manual.compound==compound && manual.selected==outside && manual.result &&
+                    manual.candidate && manual.candidate->edge==fjsInterval(*manual.sourceIdentity,fjsIdentity(outside)),
+                    "The suggestion palette blocked a manually entered 11");
+            shot(compound?"compound-11":"manual-11");
+            select("Write link");frame();
+            require(!app.fjsDraft_ && pattern().notes.size()==4 &&
+                    FjsIndex(pattern()).find(pattern().notes.back().id)->spelling==outside,
+                    "An explicit 11 did not survive commit");
+            key(gui::Key::Z,gui::ModCtrl);frame();
+            require(doc==before && linkCorrectionPrimes(app.linkSnap_)==std::vector<int>{5,7},
+                    "Manual entry altered the suggestion palette or undo state");
+        }
+        Note cell{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,392.,{}}};
+        for(int i=0;i<=5;++i) {
+            app.cycleFjs(pattern(),pattern().notes.front(),cell,1);
+            const auto &cycle=app.rollPitchLinkGesture_.tabDraft;
+            require(cycle && cycle->selected && cycle->primes==std::vector<int>{5,7} &&
+                    cycle->selected->upper!="11" && cycle->selected->lower!="11",
+                    "Tab picked up an explicit 11");
+        }
+        app.rollPitchLinkGesture_={};
+    }
     gear();select("Interval space");frame();frame();
     select("Prime limit");select("Prime subgroup");app.linkDraft_.subgroup="2.3.7.11";frame();frame();
     select("Apply");frame();
@@ -156,6 +253,73 @@ if(fjsCase) {
         repeatWithShift(7,third);
         key(gui::Key::Z,gui::ModCtrl);
         doc=noOrigin;app.refreshSaveState();frame();frame();
+    }
+    {
+        // Tab follows each written spelling even when the combined picker
+        // sorts by ratio. The first Tab must be visible without a name change.
+        const auto saved=app.linkSnap_.settings;
+        auto settings=saved;
+        settings.subgroup="2.3.5.7.11";
+        app.linkSnap_=buildLinkSnap(settings);
+        const auto from=noteBody(pattern().notes.front());
+        const gui::Vec2 grip{from.x+8,from.cy()};
+        const auto to=position(Note{.start=Beat(5),.pitch={PitchBinding::AbsoluteHz,311.12698,{}}},2);
+        const auto tab=[&](bool held) {
+            gui::Input in;in.mouse=to;in.buttons[0]=held;
+            in.keys.push_back({gui::Key::Tab,0,false});frame(in);
+            in.keys.clear();frame(in);
+        };
+        click(grip);pointer(to,false,0,0);pointer(to,false,0,0);
+        locate(L("Tab to cycle"),true);
+        for(int i=0;i<=21;++i) {
+            tab(false);
+            const int group=i%21/7,row=i%7;
+            FjsName expected{1+group,group==0?1:-group,4};
+            if(row)(row%2?expected.upper:expected.lower)=row<=2?"5":row<=4?"7":"11";
+            locate(displayFjsName(font,expected),true);
+            locate(std::to_string(i%21+1)+"/21",true);
+            require(!app.fjsDraft_ && doc==noOrigin && !app.intervalAuditionUntil_,
+                    "Tab opened the picker, played sound or edited the document");
+            if(!i)shot("tab-first");
+            if(i==20)shot("tab-last");
+        }
+        // Only an actual key-down starts the delay. Ignore early OS repeats
+        // and never catch up several steps after a slow frame.
+        gui::Input hold;
+        hold.mouse=to;
+        hold.heldKeys[std::size_t(gui::Key::Tab)]=true;
+        hold.keys.push_back({gui::Key::Tab,0,false});
+        frame(hold);locate("2/21",true);
+        hold.keys.front().repeat=true;
+        time+=.3;frame(hold);locate("2/21",true);
+        hold.keys.clear();
+        time+=.2;frame(hold);locate("3/21",true);shot("tab-held");
+        time+=.15;frame(hold);locate("4/21",true);
+        time+=.7;frame(hold);locate("5/21",true);
+        hold.heldKeys={};frame(hold);
+        time+=.6;frame(hold);locate("5/21",true);
+        require(!app.fjsDraft_ && doc==noOrigin && !app.intervalAuditionUntil_,
+                "Held Tab opened the picker, played sound or edited the document");
+        key(gui::Key::Escape);
+        require(doc==noOrigin && app.rollPitchLinkGesture_.source.empty(),"Escape retained Tab state");
+        pointer(grip,false,0,0);pointer(grip,true,1,0);pointer(to,true,0,0);
+        tab(true);tab(true);
+        const FjsName expected{1,1,4,"5"};
+        locate(displayFjsName(font,expected),true);shot("tab-drag");
+        pointer(to,false,0,1);frame();frame();
+        require(!app.fjsDraft_ && pattern().notes.size()==4 &&
+                FjsIndex(pattern()).find(pattern().notes.back().id)->spelling==expected,
+                "Tab drag did not commit the selected spelling directly");
+        key(gui::Key::Z,gui::ModCtrl);frame();
+        require(doc==noOrigin,"Undo did not remove the provisional Tab origin");
+        click(grip);pointer(to,false,0,0);tab(false);
+        click(to);frame();frame();
+        require(!app.fjsDraft_ && pattern().notes.size()==4 &&
+                FjsIndex(pattern()).find(pattern().notes.back().id)->spelling==FjsName{1,1,4},
+                "Click placement did not start a new cycle on D sharp");
+        key(gui::Key::Z,gui::ModCtrl);frame();
+        require(doc==noOrigin,"Undo did not restore click placement");
+        app.linkSnap_=buildLinkSnap(saved);
     }
     {
         // Prime 13 used to be in a second group, excluding 13/8 from the
@@ -387,6 +551,32 @@ if(fjsCase) {
                   .scaleGrid=PatternPitchGrid{.edo=12},.scaleRootOctave=4};
     doc.markers={marker};
     const auto untouched=doc;
+    {
+        frame();frame();
+        const auto noteText=[&](const Note &note) {
+            const auto box=noteBody(note);
+            std::string text;
+            for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands())
+                if(cmd.type==gui::DrawCmd::Text && box.contains(cmd.rect.x+1,cmd.rect.cy()))
+                    text+=std::string_view(list->textData()).substr(cmd.offset,cmd.count);
+            return text;
+        };
+        std::vector<std::string> spellings;
+        for(const auto &note:pattern().notes)spellings.push_back(noteText(note));
+        require(!spellings[0].empty() && !spellings[1].empty() && spellings[2].ends_with("Hz"),
+                "Expected linked spellings and an unnamed frequency while linking");
+        select("Pitch Linking");
+        require(!app.rollPitchLinkMode_ && doc==untouched,"Leaving linking changed the pattern");
+        shot("05-marker-names");
+        auto &rows=app.keyboardRowsFor(nullptr,&doc.markers.front());
+        for(const auto &note:pattern().notes)
+            require(noteText(note)==displayPitch(font,rows,note.pitch.hz(doc.referenceHz)),
+                    "Leaving FJS linking did not restore the marker's note labels");
+        select("Pitch Linking");
+        require(app.manualLinkMode() && doc==untouched,"Resuming linking changed the pattern");
+        for(std::size_t i=0;i<spellings.size();++i)
+            require(noteText(pattern().notes[i])==spellings[i],"Resuming linking lost an FJS spelling");
+    }
     app.markerDraft_=AppShell::MarkerDraft{marker,{}, {},true};
     frame();frame();frame();
     click(locate(std::string(L("Off"))+"   …"));frame();frame();

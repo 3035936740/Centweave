@@ -62,6 +62,12 @@ bool commonRatios(const LinkSnapSettings &settings) {
 FjsName baseOf(const FjsName &name) {
     return {name.letter,name.accidental,name.octave};
 }
+// Tab follows the written rows in each spelling tab, independently of
+// sorting in the combined picker. Never merge names by sounding pitch.
+FjsName singleCorrection(FjsName base,const std::vector<int> &primes,int row) {
+    if(row>0)(row%2?base.upper:base.lower)=std::to_string(primes[(row-1)/2]);
+    return base;
+}
 // Rank the directed edge, not the distance from the origin or the pitch
 // produced by the current temperament. A mapped unison can have many names.
 auto ratioPriority(const FjsChoice &option,const LinkSnapCache &cache) {
@@ -347,8 +353,14 @@ void AppShell::drawFjsLabel(const Note &note,Rect rect,Rgba color) {
 }
 void AppShell::beginFjsEdit(Pattern &pattern,std::string id,const Note *target,bool create) {
     if(fjsDraft_)return;
+    auto draft=std::make_shared<FjsDraft>();
+    initFjsDraft(*draft,pattern,id,target,create);
+    fjsDraft_=std::move(draft);
+    rollPitchLinkGesture_={};
+    g().requestRedraw();
+}
+void AppShell::initFjsDraft(FjsDraft &draft,Pattern &pattern,const std::string &id,const Note *target,bool create) {
     const auto &note=lookupNote(pattern,id);
-    auto &draft=*(fjsDraft_=std::make_shared<FjsDraft>());
     draft.pattern=pattern.id;
     draft.channel=document_.channels[channelIndex_].id;
     draft.source=id;
@@ -369,8 +381,6 @@ void AppShell::beginFjsEdit(Pattern &pattern,std::string id,const Note *target,b
     draft.ambiguous=prior->ambiguous();
     if(prior->other)draft.advice=details(g().font(),*prior);
     for(const auto &clip:document_.clips)if(clip.patternId==pattern.id)++draft.placements;
-    rollPitchLinkGesture_={};
-    g().requestRedraw();
 }
 
 
@@ -432,45 +442,53 @@ void suggestTarget(FjsDraft &e,const Pattern &pattern,const Document &doc,bool f
     e.dirty=true;
 }
 }
-void AppShell::beginFjsLink(Pattern &p,std::string id,const Note &target,bool create,PitchLinkEndpoints ends,bool unison) {
+void AppShell::setFjsDrop(FjsDraft &e,const Pattern &p,const Note &target,bool unison) {
+    const bool create=e.create;
+    e.marker.reset();
+    e.strict=e.follow=e.followAvailable=false;
+    e.dropHz=target.pitch.hz(document_.referenceHz);
+    if(create) {
+        e.target.id=newId();
+        e.target.fjsOrigin={};e.target.pitchLinks.clear();
+        e.target.pitchLinkAnchor=false;e.target.adaptive={};
+    }
+    const auto beat=playheadBeat();
+    const auto *clip=rollArrangementClip(document_,p.id,target.channelId,clipSelection_,beat,playing_ && !rollReferenceFocus_);
+    const auto occurrence=rollArrangementWindow(clip,beat);
+    const auto local=target.start.value();
+    MappingView mappings;
+    e.edo=document_.edo;
+    if(const auto *mark=mappings.at(document_,p.id,target.channelId,local,occurrence.origin+local-occurrence.local)) {
+        e.marker=*mark;
+        const auto &mapping=mark->mapping.get();
+        e.follow=e.followAvailable=mapping.use==MappingUse::Links;
+        e.strict=mapping.active() && mapping.snap.gridOnly;
+        if(mark->scaleGrid)e.edo=mappingEdo(intervalPitchGrid(*mark));
+    }
+    if(!linkSnap_.unprojected.empty()) {
+        const auto *grid=e.marker && e.marker->scaleGrid?&*e.marker->scaleGrid:patternTuningGrid(document_,p);
+        selectLinkPeriod(linkSnap_,grid?grid->scale:document_.tuning);
+    }
+    e.primes=linkCorrectionPrimes(linkSnap_,recentLinks_);
+    e.unison=create && unison;
+    if(e.unison) {
+        e.dropHz=lookupNote(p,e.source).pitch.hz(document_.referenceHz);
+        e.target.pitch={PitchBinding::AbsoluteHz,e.dropHz,{}};
+    } else if(create && !e.follow) {
+        const int key=fjsKey(e.dropHz,document_.referenceHz);
+        e.dropHz=document_.referenceHz*std::exp2((key-69)/12.);
+        e.target.pitch={PitchBinding::AbsoluteHz,e.dropHz,{}};
+    }
+}
+
+void AppShell::beginFjsLink(Pattern &p,std::string id,const Note &target,bool create,PitchLinkEndpoints ends,bool unison,
+                            std::optional<FjsName> direct) {
     if(fjsDraft_)return;
     try {
         beginFjsEdit(p,id,&target,create);
         auto &e=*fjsDraft_;
         e.endpoints=ends;
-        e.dropHz=target.pitch.hz(document_.referenceHz);
-        if(create) {
-            e.target.id=newId();
-            e.target.fjsOrigin={};e.target.pitchLinks.clear();
-            e.target.pitchLinkAnchor=false;e.target.adaptive={};
-        }
-        const auto beat=playheadBeat();
-        const auto *clip=rollArrangementClip(document_,p.id,target.channelId,clipSelection_,beat,playing_ && !rollReferenceFocus_);
-        const auto occurrence=rollArrangementWindow(clip,beat);
-        const auto local=target.start.value();
-        MappingView mappings;
-        e.edo=document_.edo;
-        if(const auto *mark=mappings.at(document_,p.id,target.channelId,local,occurrence.origin+local-occurrence.local)) {
-            e.marker=*mark;
-            const auto &mapping=mark->mapping.get();
-            e.follow=e.followAvailable=mapping.use==MappingUse::Links;
-            e.strict=mapping.active() && mapping.snap.gridOnly;
-            if(mark->scaleGrid)e.edo=mappingEdo(intervalPitchGrid(*mark));
-        }
-        if(!linkSnap_.unprojected.empty()) {
-            const auto *grid=e.marker && e.marker->scaleGrid?&*e.marker->scaleGrid:patternTuningGrid(document_,p);
-            selectLinkPeriod(linkSnap_,grid?grid->scale:document_.tuning);
-        }
-        e.primes=linkCorrectionPrimes(linkSnap_,recentLinks_);
-        e.unison=create && unison;
-        if(e.unison) {
-            e.dropHz=lookupNote(p,e.source).pitch.hz(document_.referenceHz);
-            e.target.pitch={PitchBinding::AbsoluteHz,e.dropHz,{}};
-        } else if(create && !e.follow) {
-            const int key=fjsKey(e.dropHz,document_.referenceHz);
-            e.dropHz=document_.referenceHz*std::exp2((key-69)/12.);
-            e.target.pitch={PitchBinding::AbsoluteHz,e.dropHz,{}};
-        }
+        setFjsDrop(e,p,target,unison);
         if(!e.ambiguous) {
             if(e.needOrigin) {
                 // Provisional only. acceptFjsLink commits this together with
@@ -493,6 +511,17 @@ void AppShell::beginFjsLink(Pattern &p,std::string id,const Note &target,bool cr
             }
             suggestTarget(e,p,document_,flatNames_,commonRatios(linkSnap_.settings));
             e.compact=create && !linkSnap_.settings.prompt && !e.followAvailable && !e.strict && e.placements<=1;
+            if(create && direct) {
+                // Revalidate against the final drop and use the normal transaction.
+                const auto base=baseOf(*direct);
+                if(std::ranges::find(e.spellings,base)==e.spellings.end())return;
+                e.allSpellings=false;e.base=base;e.selected=*direct;
+                previewFjsLink(e,p);
+                e.fastCommit=e.result && e.routes.size()<=1 && !e.pitchChanges && !e.bindings &&
+                    e.labelChanges<=std::size_t(e.needOrigin);
+                if(!e.fastCommit)e.compact=false;
+                return;
+            }
             if(create && !linkSnap_.settings.prompt && !e.origin.empty() && e.origin==fjsQuickOrigin_ && p.id==fjsQuickPattern_ &&
                e.follow==fjsQuickNominal_ && e.spellings.size()==1) {
                 auto name=e.base;
@@ -508,7 +537,43 @@ void AppShell::beginFjsLink(Pattern &p,std::string id,const Note &target,bool cr
     }
 }
 
-void AppShell::previewFjsLink(FjsDraft &e,const Pattern &p) {
+void AppShell::cycleFjs(Pattern &p,const Note &source,const Note &target,int presses) {
+    auto &gesture=rollPitchLinkGesture_;
+    auto &draft=gesture.tabDraft;
+    try {
+        const auto ref=document_.referenceHz;
+        const auto key=fjsKey(target.pitch.hz(ref),ref);
+        const bool fresh=!draft || draft->view!=fjsUi_;
+        if(fresh) {
+            draft=std::make_shared<FjsDraft>();
+            initFjsDraft(*draft,p,source.id,&target,true);
+            if(draft->ambiguous) {draft.reset();return;}
+            if(draft->needOrigin)draft->sourceIdentity=fjsIdentity(draft->name);
+        }
+        auto &e=*draft;
+        const bool moved=fresh || fjsKey(e.dropHz,ref)!=key;
+        const bool remap=!document_.intervalMappings.empty() &&
+            (e.target.start!=target.start || (e.follow && e.dropHz!=target.pitch.hz(ref)));
+        if(!moved && !remap && !presses)return;
+        if(moved || remap) {
+            e.target=target;
+            setFjsDrop(e,p,target,false);
+            suggestTarget(e,p,document_,flatNames_,false);
+        }
+        if(moved)gesture.tabIndex=0;
+        const int rows=1+2*int(e.primes.size());
+        const int count=rows*int(e.spellings.size());
+        gesture.tabIndex=(gesture.tabIndex+presses-int(fresh && presses>0))%count;
+        e.selected=singleCorrection(e.spellings[gesture.tabIndex/rows],e.primes,gesture.tabIndex%rows);
+        // Resolve only this candidate. Leave solving and committing the
+        // graph to the actual drop, even for large modifier palettes.
+        previewFjsLink(e,p,true);
+    } catch(const std::exception &ex) {
+        status_=L(ex.what());draft.reset();
+    }
+}
+
+void AppShell::previewFjsLink(FjsDraft &e,const Pattern &p,bool previewOnly) {
     const bool refresh=e.dirty || e.options.empty();
     e.candidate.reset();e.result.reset();e.error.clear();e.changes.clear();e.routes.clear();
     e.pitchChanges=e.labelChanges=e.bindings=0;
@@ -526,12 +591,14 @@ void AppShell::previewFjsLink(FjsDraft &e,const Pattern &p) {
             option.name=name;
             try {
                 const auto to=fjsIdentity(name);
-                // Restrict the target's accidental only. Factors from the source
-                // must still cancel, even when absent from the offer palette.
-                for(auto [prime,exponent]:to)
-                    if(exponent && prime>3 && !std::ranges::binary_search(primes,prime) &&
-                       !(e.unison && to==*e.sourceIdentity))
-                        throw std::invalid_argument("Enable this prime in Interval space.");
+                // The palette limits suggestions and automatic reuse, never a
+                // written target or factors inherited from the source.
+                const bool explicitTarget=selected && (e.manualTarget || e.compound);
+                if(!explicitTarget && !(e.unison && to==*e.sourceIdentity)) {
+                    for(auto [prime,exponent]:to)
+                        if(exponent && prime>3 && !std::ranges::binary_search(primes,prime))
+                            throw std::invalid_argument("Enable this prime in Interval space.");
+                }
                 option.offset=pureCents(to)-pureCents(fjsIdentity(baseOf(name)));
                 option.edge=fjsInterval(*e.sourceIdentity,to);
                 double ratio=0.;
@@ -568,18 +635,13 @@ void AppShell::previewFjsLink(FjsDraft &e,const Pattern &p) {
         };
         // Selecting another row only needs to solve its own route. The
         // unmodified spelling appears once, not once per bank of primes.
-        if(refresh) {
+        if(refresh && !previewOnly) {
             e.options.clear();
             const int total=1+2*int(primes.size());
             const int first=e.bank*choicesPerSpelling;
             const auto add=[&](const FjsName &base) {
                 for(int i=first;i<std::min(total,first+choicesPerSpelling);++i) {
-                    auto n=base;
-                    if(i>0) {
-                        auto &modifier=i%2?n.upper:n.lower;
-                        modifier=std::to_string(primes[(i-1)/2]);
-                    }
-                    e.options.push_back(make(n,false));
+                    e.options.push_back(make(singleCorrection(base,primes,i),false));
                 }
             };
             if(!e.compound && !e.unison) {
@@ -593,11 +655,12 @@ void AppShell::previewFjsLink(FjsDraft &e,const Pattern &p) {
         e.page=std::clamp(e.page,0,std::max(0,(int(e.options.size())-1)/pageRows));
         if(!e.selected)return;
         const auto selected=std::ranges::find(e.options,*e.selected,&FjsChoice::name);
-        if(selected!=e.options.end())e.page=int(selected-e.options.begin())/pageRows;
-        if(e.allSpellings)e.base=baseOf(*e.selected);
+        if(!e.manualTarget && selected!=e.options.end())e.page=int(selected-e.options.begin())/pageRows;
+        if(e.allSpellings && !e.manualTarget)e.base=baseOf(*e.selected);
         e.candidate=make(*e.selected,true);
         const auto &choice=*e.candidate;
         if(!choice.error.empty()){e.error=choice.error;return;}
+        if(previewOnly)return;
         Pattern next=e.group;
         if(e.needOrigin)setFjsOrigin(next,e.source,e.name);
         if(e.create)next.notes.push_back(e.target);
@@ -715,9 +778,9 @@ bool spellingTabs(Gui &ui,Rect box,FjsDraft &e,const Language &language) {
     if(pick==selected || pick<0 || pick>=count)return false;
     e.allSpellings=allowAll && pick==0;
     if(!e.allSpellings)e.base=e.spellings[pick-int(allowAll)];
-    if(e.compound && e.selected) {
+    if((e.compound || (e.manualTarget && !e.allSpellings)) && e.selected) {
         e.selected->letter=e.base.letter;e.selected->accidental=e.base.accidental;e.selected->octave=e.base.octave;
-    } else e.selected.reset();
+    } else {e.manualTarget=false;e.selected.reset();}
     if(!e.compound)e.bank=0;
     e.route=e.page=0;
     e.dirty=true;
@@ -738,7 +801,7 @@ bool optionPages(Gui &ui,Rect box,FjsDraft &e,int primes) {
     const int to=at+(next?1:-1);
     e.bank=to/perBank;
     e.page=to%perBank;
-    if(!e.compound){e.selected.reset();e.route=0;}
+    if(!e.compound){e.manualTarget=false;e.selected.reset();e.route=0;}
     e.dirty=true;
     return true;
 }
@@ -773,6 +836,65 @@ bool modifierRow(Gui &ui,Rect box,FjsName &name,const Language &language) {
     bool changed=ui.textField("fjs-upper",row.next(w),name.upper,"5, 13");
     ui.label(row.next(76),L("Lower"),ui.theme().textDim,0,Align::Right);
     return ui.textField("fjs-lower",row.rest(),name.lower,"7") || changed;
+}
+// This last row is an editor, never an automatic or Tab-cycle candidate.
+bool manualTargetRow(Gui &ui,Rect box,FjsDraft &e,const Language &language,bool &write) {
+    const auto L=[&](const char *key){return localized(key,language);};
+    const auto &t=ui.theme();
+    auto name=e.manualTarget && e.selected?*e.selected:e.base;
+    const bool compact=e.compact;
+    Row row(box,compact?4.f:6.f);
+    if(!compact)ui.label(row.next(70),L("Manual"),e.manualTarget?t.accent:t.textDim);
+    constexpr std::array<std::string_view,7> letters{"C","D","E","F","G","A","B"};
+    bool changed=ui.combo("fjs-target-letter",row.next(compact?45.f:70.f),name.letter,letters);
+    const bool symbols=ui.font().hasPitchSymbols();
+    // Only offer double signs belonging to this letter in the spelling tabs.
+    // Keep the sign available when switching away and back on the same row.
+    const std::array<std::string_view,5> signs{symbols?"\uE264":"bb",symbols?"\uE260":"b",
+        symbols?"\uE261":"–",symbols?"\uE262":"#",symbols?"\uE263":"##"};
+    const auto available=[&](int accidental) {
+        return name.accidental==accidental || std::ranges::any_of(e.spellings,[&](const FjsName &option) {
+            return option.letter==name.letter && option.accidental==accidental;
+        });
+    };
+    if(changed && std::abs(name.accidental)==2)name.accidental=0;
+    const int low=available(-2)?-2:-1,high=available(2)?2:1;
+    const int current=name.accidental>=low && name.accidental<=high?name.accidental-low:-1;
+    const auto choices=std::span(signs).subspan(low+2,high-low+1);
+    const int sign=ui.segmented("fjs-target-sign",row.next((compact?90.f:108.f)+18.f*(high-low-2)),choices,current);
+    if(sign!=current) {name.accidental=sign+low;changed=true;}
+    if(changed) {
+        // B sharp and C can be on the same key in different written octaves.
+        for(const auto &item:e.spellings)
+            if(item.letter==name.letter && item.accidental==name.accidental) {
+                name.octave=item.octave;break;
+            }
+    }
+    if(!compact) {
+        ui.label(row.next(54),L("Octave"),t.textDim,0,Align::Right);
+        if(ui.integer("fjs-target-octave",row.next(58),name.octave,-100000,100000))changed=true;
+    }
+    const auto field=[&](const char *id,Rect area,std::string &text,const char *label) {
+        if(ui.focused()==ui.id(id) && ui.key(Key::Enter,ModNone,false))write=true;
+        if(!compact) {
+            ui.label(area.takeLeft(48),label,t.textDim,0,Align::Right);
+            area=area.cutLeft(54);
+        }
+        if(ui.textField(id,area,text,compact?label:""))changed=true;
+    };
+    const float half=(row.remaining()-(compact?4.f:6.f))*.5f;
+    field("fjs-target-upper",row.next(half),name.upper,L("Upper"));
+    field("fjs-target-lower",row.rest(),name.lower,L("Lower"));
+    if(!changed)return false;
+    if(!e.allSpellings && e.base!=baseOf(name)) {
+        e.base=baseOf(name);
+        e.bank=e.page=0;
+        e.dirty=true;
+    }
+    e.manualTarget=true;
+    e.selected=std::move(name);
+    e.route=0;
+    return true;
 }
 std::string changeSummary(const FjsDraft &e,const Language &language) {
     const auto L=[&](const char *key){return localized(key,language);};
@@ -826,18 +948,19 @@ void AppShell::fjsDialog() {
         notation(ui,title.next(65),fjsSpelling(*e.sourceIdentity),t.accent,true);
         ui.label(title.next(18),"→",t.textDim);
         if(e.needOrigin && ui.button(L("Edit FJS origin"),title.fromRight(editWidth),ButtonStyle::Flat)) {
-            advanced=true;e.confirmOrigin=false;e.selected.reset();e.result.reset();
+            advanced=true;e.confirmOrigin=false;e.manualTarget=false;e.selected.reset();e.result.reset();
         }
         notation(ui,title.rest(),e.selected.value_or(e.base),t.textBright,true);
         if(e.spellings.size()>1 && spellingTabs(ui,row(),e,language_))releaseIntervalAudition();
         if(e.dirty)previewFjsLink(e,p);
-        auto pick=keyboardChoice(ui,e);
+        const bool keys=!ui.textEntryActive() && !ui.isPopupOpen("fjs-target-letter");
+        auto pick=keys?keyboardChoice(ui,e):std::optional<FjsName>{};
         ui.menuSeparator();
-        bool write=ui.key(Key::Enter,ModNone,false);
+        bool write=keys && ui.key(Key::Enter,ModNone,false);
         for(const auto &option:visibleOptions(e)) {
             const auto line=row();
             const auto &name=option.name;
-            const bool chosen=e.selected==name;
+            const bool chosen=!e.manualTarget && e.selected==name;
             ui.pushId(fjsText(name));
             if(ui.button("##pick",line,chosen?accent:ButtonStyle::Flat,option.error.empty(),option.error)) {
                 pick=name;write=true;
@@ -851,6 +974,7 @@ void AppShell::fjsDialog() {
         }
         if(pick) {
             releaseIntervalAudition();
+            e.manualTarget=false;
             e.selected=*pick;
             previewFjsLink(e,p);
             ui.requestRedraw();
@@ -859,7 +983,21 @@ void AppShell::fjsDialog() {
         if((n>3 || e.options.size()>pageRows) && optionPages(ui,row(),e,n)) {
             releaseIntervalAudition();write=false;
         }
-        if(!e.error.empty())ui.label(row(),e.error,t.red,t.smallFont);
+        ui.menuSeparator();
+        if(manualTargetRow(ui,row(26),e,language_,write)) {
+            releaseIntervalAudition();
+            previewFjsLink(e,p);
+            ui.requestRedraw();
+        }
+        if(!e.error.empty()) {
+            const auto issue=row(40);
+            ui.textWrapped(issue,e.error,t.red,t.smallFont);
+        } else if(e.manualTarget && e.candidate) {
+            Row cells(row().shrink(6,0));
+            notation(ui,cells.next(73),e.candidate->name,t.accent,true);
+            ui.label(cells.next(96),linkInput(e.candidate->edge),t.textBright,t.smallFont);
+            ui.label(cells.rest(),hzText(e.candidate->targetHz),t.textBright,t.smallFont,Align::Right);
+        }
         ui.menuSeparator();
         Row footer(row());
         if(ui.button(L("Cancel"),footer.fromRight(64)))cancel=true;
@@ -883,7 +1021,19 @@ void AppShell::fjsDialog() {
     const bool choose=e.link && !origin;
     // Fit the visible bank. Expand below it for up to two changed notes
     // and let the existing scroll view handle larger reviews.
-    const auto &primes=e.primes;
+    // Extend only the compound editor's exponent controls. Keep e.primes
+    // unchanged for suggestion generation, Tab and automatic reuse.
+    auto primes=e.primes;
+    if(e.compound && e.selected) {
+        try {
+            for(auto [prime,power]:fjsIdentity(*e.selected))
+                if(prime>3 && power && !std::ranges::binary_search(e.primes,prime))
+                    primes.push_back(prime);
+        } catch(const std::invalid_argument &) {
+            // A partial product is diagnosed by the link preview.
+        }
+        e.bank=std::min(e.bank,std::max(0,(int(primes.size())-1)/3));
+    }
     const int visible=std::clamp(int(primes.size())-3*e.bank,0,3);
     const int rows=std::min(pageRows,(1+2*int(primes.size()))*(e.allSpellings?int(e.spellings.size()):1));
     const float tableHeight=e.compound?72.f+31.f*visible:29.f+26.f*rows;
@@ -897,7 +1047,7 @@ void AppShell::fjsDialog() {
                      choose?650.f:570.f,choose?targetHeight:267.f,&open)) {
         const auto content=ui.windowContent().shrink(12);
         const bool keys=!ui.keyboardCaptured() && !ui.popupOpen();
-        const bool enter=keys && ui.key(Key::Enter,ModNone,false);
+        bool enter=keys && ui.key(Key::Enter,ModNone,false);
         if(keys && ui.key(Key::Escape,ModNone,false))open=false;
         const auto buttons=content.takeBottom(26);
         Row actions(buttons);
@@ -972,7 +1122,7 @@ void AppShell::fjsDialog() {
                 e.follow=false;e.prefer=false;e.route=0;e.dirty=true;
             }
             if(e.needOrigin && ui.button(L("Edit FJS origin"),top.rest(),flat)) {
-                e.confirmOrigin=false;e.selected.reset();e.result.reset();releaseIntervalAudition();
+                e.confirmOrigin=false;e.manualTarget=false;e.selected.reset();e.result.reset();releaseIntervalAudition();
             }
             if(!e.needOrigin && e.follow && scheme)ui.label(top.rest(),scheme->name,t.textDim,t.smallFont);
             const auto view=content.cutTop(44).cutBottom(78);
@@ -985,7 +1135,7 @@ void AppShell::fjsDialog() {
             const auto drop=spell.fromRight(180);
             spellingTabs(ui,spell.rest(),e,language_);
             ui.label(drop,L("Drop pitch")+std::string("   ")+hzText(e.dropHz),t.textDim,t.smallFont,Align::Right);
-            if(nameRow(ui,form.row(24),e.base,language_)) {
+            if((e.compound || e.unison) && nameRow(ui,form.row(24),e.base,language_)) {
                 if(!e.compound)e.bank=0;
                 e.allSpellings=false;e.page=e.route=0;e.dirty=true;
                 if(e.selected) {
@@ -999,6 +1149,8 @@ void AppShell::fjsDialog() {
             const std::array<std::string_view,2> modes{L("Single"),L("Compound")};
             const bool compound=ui.segmented("fjs-modifier-mode",tools.next(204),modes,e.compound?1:0)==1;
             if(compound!=e.compound) {
+                if(e.selected)e.base=baseOf(*e.selected);
+                e.manualTarget=!compound && e.selected && (!e.selected->upper.empty() || !e.selected->lower.empty());
                 e.compound=compound;e.allSpellings=false;e.bank=e.page=0;e.dirty=true;
             }
             if(!e.unison)optionPages(ui,tools.next(134),e,int(primes.size()));
@@ -1017,7 +1169,7 @@ void AppShell::fjsDialog() {
             };
             if(!e.compound) {
                 if(keys) {
-                    if(auto next=keyboardChoice(ui,e))select(*next,false);
+                    if(auto next=keyboardChoice(ui,e)) {e.manualTarget=false;select(*next,false);}
                 }
                 const auto columns=[](Rect box) {
                     Row row(box.shrink(12,0),20);
@@ -1040,7 +1192,7 @@ void AppShell::fjsDialog() {
                     const auto &option=choices[i];
                     const auto rect=table.cutTop(24+i*26.f).takeTop(26);
                     if(i%2)ui.dl().fill(rect,withAlpha(t.text,.045f));
-                    const bool chosen=e.selected==option.name;
+                    const bool chosen=!e.manualTarget && e.selected==option.name;
                     ui.pushId(fjsText(option.name));
                     if(ui.button("##choose",rect,chosen?active:flat,true,
                            option.error.empty()?L("Click to audition. Enter commits."):option.error))picked=option.name;
@@ -1060,7 +1212,12 @@ void AppShell::fjsDialog() {
                     }
                     ui.label(actual,option.error.empty()?hzText(option.targetHz):L("Unavailable"),ink,0,Align::Right);
                 }
-                if(picked)select(*picked,true);
+                if(picked) {e.manualTarget=false;select(*picked,true);}
+                if(!e.unison && manualTargetRow(ui,form.row(24),e,language_,enter)) {
+                    releaseIntervalAudition();
+                    previewFjsLink(e,p);
+                    ui.requestRedraw();
+                }
             } else {
                 auto choice=e.selected.value_or(e.base);
                 if(modifierRow(ui,form.row(25),choice,language_))select(choice,false);

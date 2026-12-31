@@ -31,26 +31,55 @@ bool rankFields(Form &form,std::vector<std::string> &values,Language language) {
     g.label(rankLabel,rankScale::displayName(values.size()),g.theme().accent);
     if(g.hoverable(rankLabel))g.tooltip(l("Rank counts independent generators, including the period. The displayed rank counts the configured axes. Coincident pitches merge."));
     g.label(title.cutLeft(76).cutRight(addWidth+6),R"(3/2   ·   700c   ·   18\31   ·   [-1 1 0⟩)",g.theme().textDim);
-    const float width=std::min(134.f,std::floor((form.width()-74.f)*.29f));
+    const auto &t=g.theme();
+    const float width=std::clamp(std::floor((form.width()-68.f)*.15f),60.f,94.f);
     const auto cells=[&](gui::Rect row) {
-        const auto controls=row.cutLeft(38).cutRight(30);
-        return std::array{controls.cutRight(2*width+10),
-                          controls.cutRight(width+5).takeRight(width),controls.takeRight(width)};
+        gui::Row controls(row.cutLeft(36).cutRight(29),6);
+        const auto down=controls.fromRight(width),up=controls.fromRight(width);
+        const auto actual=controls.fromRight(88);
+        const auto input=controls.next(std::min(154.f,controls.remaining()*.42f));
+        return std::array{input,controls.rest(),actual,up,down};
     };
-    const auto header=cells(form.row(17));
-    g.label(header[0],l("Generator interval"),g.theme().textDim);
-    g.label(header[1],l("Generators up"),g.theme().textDim);
-    g.label(header[2],l("Generators down"),g.theme().textDim);
+    const auto head=form.row(21);
+    g.dl().fill(head,t.panelDark);
+    const auto header=cells(head);
+    const char *titles[]{"Generator interval","Cent offsets","Actual cents","Generators up","Generators down"};
+    for(int j=0;j<5;++j)g.label(header[j],l(titles[j]),t.textDim,t.smallFont,gui::Align::Center);
     bool changed=false;
     for(std::size_t row=0;row<count;++row) {
         const gui::Gui::Scope rowScope(g,std::uint64_t(row));
-        const auto rect=form.row(24);
+        const auto band=form.row(29);
+        g.dl().fill(band,row%2?t.panelAlt:t.panelInset);
+        const auto rect=band.shrink(0,3);
         const auto fields=cells(rect);
         const auto i=rankScale::offset(row);
-        g.label(rect.takeLeft(36),"G"+std::to_string(row+1),g.theme().accent);
-        if(g.textField("interval",fields[0],values[i],"3/2",form.enabled()))changed=true;
-        if(g.textField("up",fields[1],values[i+1],"0",form.enabled()))changed=true;
-        if(g.textField("down",fields[2],values[i+2],"0",form.enabled()))changed=true;
+        g.label(rect.takeLeft(36),"G"+std::to_string(row+1),t.accent,0,gui::Align::Center);
+        auto interval=values[i].substr(0,values[i].find('~'));
+        if(g.textField("interval",fields[0],interval,"3/2",form.enabled())) {
+            values[i]=interval;changed=true;
+        }
+        try {
+            auto axis=rankScale::generatorSetting(values[i]);
+            if(g.slider("trim",fields[1],axis.trim,-50.,50.,"%+.6f",form.enabled(),false,
+                        {.defaultValue=0.,.sampleDragEnd=true,.bipolarTrack=true})) {
+                char digits[48];
+                const auto end=std::to_chars(digits,digits+sizeof digits,axis.trim).ptr;
+                values[i]=axis.base;
+                if(axis.trim!=0.)values[i]+="~"+std::string(digits,end);
+                changed=true;
+            }
+            char value[48];
+            std::snprintf(value,sizeof value,"%.5f¢",axis.baseCents+axis.trim);
+            g.label(fields[2],value,axis.trim==0.?t.textBright:t.accent,t.smallFont,gui::Align::Center);
+            if(g.hoverable(fields[1])) {
+                std::snprintf(value,sizeof value,"%+.6f¢",axis.trim);
+                g.tooltip(value);
+            }
+        } catch(const std::invalid_argument &) {
+            g.label(fields[2],"—",t.textDim,0,gui::Align::Center);
+        }
+        if(g.textField("up",fields[3],values[i+1],"0",form.enabled()))changed=true;
+        if(g.textField("down",fields[4],values[i+2],"0",form.enabled()))changed=true;
         if(g.iconButton("remove",gui::Icon::Trash,rect.takeRight(24),false,l("Remove generator"),
                         form.enabled() && count>1)) {
             // G1 precedes the saved period fields. Promote G2 when removing G1.
@@ -434,7 +463,8 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
             (!current.scale.equalPeriod.empty() || (forMarker && current.edo!=12))))
             restoreScaleBuildControls(draft,current,source);
         if (source && !source->method.empty() && draft.inputs.empty()) draft.useCurrent=true;
-        if (!source && (hasScaleAppearance(appearance) || !current.scale.periodic()) && !draft.method)draft.useCurrent=true;
+        if (!source && (hasScaleAppearance(appearance) || !current.scale.periodic() ||
+            (forMarker && !markerDraft_->value.disabledDegrees.empty())) && !draft.method)draft.useCurrent=true;
         if (draft.method==0 && source && !source->preset.empty() && current.scale.periodic())
             draft.fixedPeriod=scalePeriod(current.scale).token;
     }
@@ -650,8 +680,12 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
             grid.scale.rootCents=hzToCents(presets[draft.preset].baseFrequency,referenceHz);
         if (!draft.appearanceGrid || *draft.appearanceGrid!=grid) {
             const auto &previous=draft.appearanceGrid?*draft.appearanceGrid:current;
-            if(!draft.appearanceGrid)draft.appearance=appearance;
+            if(!draft.appearanceGrid) {
+                draft.appearance=appearance;
+                if(forMarker)draft.disabledDegrees=markerDraft_->value.disabledDegrees;
+            }
             if(!sameAppearanceLayout(AppearancePitchGrid(previous,referenceHz),AppearancePitchGrid(grid,referenceHz))) {
+                draft.disabledDegrees.clear();
                 if (previous.scale.keyboardMapping || grid.scale.keyboardMapping ||
                     previous.scale.periodic()!=grid.scale.periodic() || previous.scale.partialIds!=grid.scale.partialIds)
                     draft.appearance.degrees.clear();
@@ -722,6 +756,7 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
     form.separator();
     if(restore){
         draft={};
+        if(forMarker)markerDraft_->value.disabledDegrees.clear();
         source.reset();appearance={};
         return PatternPitchGrid{TuningScale{.rootCents=rootCents},12};
     }
@@ -737,6 +772,7 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
         }
     }
     PatternPitchGrid result=std::move(*draft.preview);
+    if(forMarker)markerDraft_->value.disabledDegrees=draft.disabledDegrees;
     appearance=std::move(draft.appearance);
     // Editing the current grid's labels must preserve its recipe and marker identity.
     if (!method && draft.useCurrent && result==current) {

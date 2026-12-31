@@ -10,6 +10,7 @@ struct ScaleBuildDraft {
     float degreeScroll=0;
     std::string fixedPeriod; // Only for editing a preset/import with no generator field
     ScaleAppearance appearance;
+    std::vector<int> disabledDegrees;
     std::optional<PatternPitchGrid> appearanceGrid;
     int method=0;
     std::size_t preset=0;

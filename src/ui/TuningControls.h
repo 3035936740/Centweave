@@ -253,7 +253,8 @@ inline bool tuningMaqamField(Form &form, TuningScale &tuning, const MaqamChoice 
 inline constexpr float editableDegreeRowHeight=24;
 inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, double referenceHz,
                               float &scroll, float height, Language language,
-                              ScaleAppearance *appearance=nullptr, const FrameworkNotation *notation=nullptr) {
+                              ScaleAppearance *appearance=nullptr, const FrameworkNotation *notation=nullptr,
+                              std::vector<int> *disabled=nullptr) {
     using gui::Rect;
     auto &g = form.gui();
     const auto &t = g.theme();
@@ -267,7 +268,8 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
     g.inset(box);
     const Rect head{box.x + 1, box.y + 1, box.w - 2, rowH};
     const Rect list{box.x + 1, head.bottom(), box.w - 2, box.h - rowH - 2};
-    const float width = list.w - (float(count) * rowH > list.h + .5f ? 10.f : 0.f);
+    const float toggleWidth=disabled?std::max(44.f,g.font().measure(localized("Disable",language),t.smallFont)+10.f):0.f;
+    const float width = list.w - (float(count) * rowH > list.h + .5f ? 10.f : 0.f)-toggleWidth;
     constexpr float plainColumns[] = {0, .14f, .47f, .72f, 1};
     constexpr float namedColumns[] = {0,.075f,.22f,.42f,.58f,.74f,.87f,1};
     constexpr float boundedColumns[] = {0,.15f,.28f,.46f,.60f,.74f,.87f,1};
@@ -279,6 +281,7 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
     const char *headers[] = {tuning.keyboardMapping?"MIDI key":tuning.periodic()?"Degree":tuning.partialIds?"Partial ID":"Pitch ID",
                              tuning.keyboardMapping?"Pitch":"Ratio / cents", "Cents", "Hz"};
     g.dl().fill(head, t.panelDark);
+    if(disabled)g.label({list.x+width,head.y,toggleWidth,rowH},localized("Disable",language),t.textDim,t.smallFont,gui::Align::Center);
     for(int c = 0; c < 4; ++c) {
         const int column=c>=2 && appearance?c+3:c;
         g.label(cellRect(column, head.y), localized(headers[c], language), t.textDim, t.smallFont);
@@ -295,8 +298,18 @@ inline void tuningDegreeTable(Form &form, const TuningScale &tuning, int edo, do
     for(std::size_t i = std::size_t(scroll / rowH); i < count; ++i) {
         const float y = origin.y + float(i) * rowH;
         if(y >= list.bottom())break;
-        if(i % 2)g.dl().fill({list.x, y, width, rowH}, t.hover);
+        if(i % 2)g.dl().fill({list.x, y, width+toggleWidth, rowH}, t.hover);
         const bool boundary=tuning.periodic() && !tuning.keyboardMapping && i+1==count;
+        if(disabled && i && !boundary) {
+            const auto at=std::ranges::lower_bound(*disabled,int(i));
+            bool off=at!=disabled->end() && *at==int(i);
+            g.pushId(int(i));
+            if(g.checkbox("##disable-degree",{list.x+width+toggleWidth*.5f-7,y,16,rowH},off,form.enabled())) {
+                if(off)disabled->insert(at,int(i));
+                else disabled->erase(at);
+            }
+            g.popId();
+        }
         const int degree=tuning.periodic()?int(i):tuning.pitchIds.at(i);
         const auto *mapped=tuning.keyboardMapping?&mapping[i]:nullptr;
         const double cents=mapped?hzToCents(mapped->second,tuning.keyboardMapping->referenceHz):

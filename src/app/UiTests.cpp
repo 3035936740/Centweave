@@ -16,6 +16,7 @@
 #include "core/MarkerScales.h"
 #include "core/PedalAutomation.h"
 #include "core/ScaleBuilder.h"
+#include "core/RankScale.h"
 #include "core/JustScaleGenerator.h"
 #include "core/WorkshopPresets.h"
 #include "ui/RollMarkerTimeline.h"
@@ -1393,7 +1394,9 @@ struct UiTests {
         gui::Font font;
         font.load(base/"resources/fonts"/(language.external()?"CentweaveSansJP-Regular.ttf":"CentweaveSansSC-Regular.ttf"));
         gui::Gui gui(font);
-        auto owner=std::make_unique<AppShell>(base,output/"user-data",false);
+        // Check factory defaults on each run, then reopen the same saved settings within this run.
+        const auto workshopData=output/("workshop-user-data-"+newId());
+        auto owner=std::make_unique<AppShell>(base,workshopData,false);
         auto &app=*owner;
         app.configureUi(language,light,false);
         if(language.external())app.setUiLanguage("ja",false);
@@ -1409,9 +1412,9 @@ struct UiTests {
         };
         const auto l=[&](const char *key){return std::string_view(localized(key,language));};
         const auto appearancePresetTitle=l(language==Language::English ? "Preset" : "Appearance preset");
-        const auto findText=[&](std::string_view value, bool allowEllipsis=false){
+        const auto findText=[&](std::string_view value, bool allowEllipsis=false,float below=-1.f){
             for(const auto *list:gui.drawOrder())for(const auto &cmd:list->commands()) {
-                if(cmd.type!=gui::DrawCmd::Text)continue;
+                if(cmd.type!=gui::DrawCmd::Text || cmd.rect.cy()<=below)continue;
                 const auto drawn=std::string_view(list->textData()).substr(cmd.offset,cmd.count);
                 if(drawn==value || (allowEllipsis && drawn.size()>4 && drawn.ends_with("…") &&
                                     value.starts_with(drawn.substr(0,drawn.size()-std::string_view("…").size()))))
@@ -1475,7 +1478,7 @@ struct UiTests {
             findText("Gb");shot("gb-22.png");
             changePreference("Show enharmonic names");
             findText("Gb/F#");shot("paired-22.png");
-            require(readKeyboardLayout(output/"user-data"/"roll-keyboard.json")==app.rollKeyboard_,
+            require(readKeyboardLayout(workshopData/"roll-keyboard.json")==app.rollKeyboard_,
                     "Custom origin and dual preference did not survive saving");
             changePreference("Prefer sharps");
             toggle();
@@ -1907,6 +1910,124 @@ struct UiTests {
         {
             app.markerDraft_=AppShell::MarkerDraft{marker};
             frame();frame();frame();
+            app.markerDraft_->scaleDegreeScroll=7*24;
+            frame();frame();
+            auto toggle=findText(l("Disable"));toggle.y+=3*24;
+            click(toggle);
+            const auto filtered=app.markerDraft_->value;
+            require(filtered.disabledDegrees==std::vector<int>{9},"Marker checkbox did not disable degree nine");
+            shot("disabled-900.png");
+            click(toggle);
+            require(app.markerDraft_->value.disabledDegrees.empty(),"Marker degree could not be restored");
+            auto &keys=app.markerDraft_->value;
+            keys.disabledDegrees={11};
+            keys.keyboardMode=MarkerKeyboardMode::Custom;
+            keys.keyboardLayout=KeyboardLayout{};
+            keys.keyboardLayout->tuning=true;
+            app.markerDraft_->keyboardEditorOpen=true;
+            frame();frame();frame();
+            auto &natural=app.keyboardRowsFor(nullptr,&keys);
+            require(natural.count()==11 && natural.automaticKeyboardEdo()==12 &&
+                    natural.compatibleReferenceEdo()==12 && natural.row(1).face==KeyFace::Black &&
+                    natural.row(10).degree==10 && natural.row(11).degree==0 && natural.row(11).period==1,
+                    "Disabling B changed the original keyboard spelling or the period");
+            shot("disabled-b-keyboard.png");
+            auto referenceField=findText(l("Keyboard reference"));
+            referenceField.x+=195;
+            click(referenceField);
+            // The read-only marker tuning above the dropdown has the same caption.
+            click(findText("12 EDO",false,referenceField.y));
+            require(keys.keyboardReferenceEdo==12,"Disabled B prevented selecting the 12-EDO keyboard");
+            keys.disabledDegrees={9};
+            frame();frame();
+            auto &mapped=app.keyboardRowsFor(nullptr,&keys);
+            require(mapped.activeReferenceEdo()==12 && mapped.row(9).degree==10 &&
+                    mapped.row(9).face==KeyFace::Black && mapped.row(-1).degree==11 &&
+                    mapped.visibleIndex(10)==9 && std::abs(mapped.row(9).frequency-standardHz(70))<1e-7,
+                    "Filtered keyboard changed the key after the disabled degree");
+            shot("disabled-a-keyboard-reference.png");
+            click(referenceField);
+            shot("keyboard-reference-options.png");
+            click(findText("17 EDO"));
+            require(keys.keyboardReferenceEdo==17,"Could not choose an independent EDO keyboard");
+            auto &nativeKeys=app.keyboardRowsFor(nullptr,&keys);
+            auto &edoKeys=app.keyboardFaceRowsFor(nativeKeys,&keys);
+            require(edoKeys.count()==17 && edoKeys.activeReferenceEdo()==17 &&
+                    std::abs(hzToCents(edoKeys.row(1).frequency,edoKeys.row(0).frequency)-1200./17)<1e-7 &&
+                    nativeKeys.count()==11 && nativeKeys.row(9).degree==10 && keys.scaleGrid->edo==12,
+                    "Independent EDO changed the marker grid or lost its keyboard");
+            shot("keyboard-reference-17.png");
+            click(referenceField);
+            click(findText("31 EDO"));
+            require(keys.keyboardReferenceEdo==31 &&
+                    app.keyboardFaceRowsFor(app.keyboardRowsFor(nullptr,&keys),&keys).count()==31,
+                    "Switching EDO did not refresh the keyboard");
+            click(referenceField);
+            click(findText(l("Follow marker tuning")));
+            require(!keys.keyboardReferenceEdo &&
+                    app.keyboardFaceRowsFor(app.keyboardRowsFor(nullptr,&keys),&keys).count()==11,
+                    "Following the tuning did not restore the marker keyboard");
+            // C-based 31 EDO: D^ is degree 6. Only an exactly coincident
+            // reference key (e.g. degree 12 of 62 EDO) should disappear.
+            keys.scaleGrid=PatternPitchGrid{TuningScale{},31};
+            keys.keyboardLayout->preferFlats=false;
+            keys.keyboardNotation=PitchNotation::Kud;
+            keys.disabledDegrees.clear();
+            auto &full=app.keyboardRowsFor(nullptr,&keys);
+            const auto below=full.row(5),upD=full.row(6),above=full.row(7);
+            require(upD.spelling.name=="D^4" && std::abs(hzToCents(upD.frequency,full.row(0).frequency)-7200./31)<1e-7,
+                    "Unexpected D-up position on the 31-EDO keyboard");
+            keys.disabledDegrees={6};
+            for(int edo:{0,31,12,17,62,31,0}) {
+                keys.keyboardReferenceEdo=edo;
+                auto &rows=app.keyboardRowsFor(nullptr,&keys);
+                auto &face=app.keyboardFaceRowsFor(rows,&keys);
+                require(rows.count()==30 && rows.row(5).name==below.name && rows.row(6).name==above.name &&
+                        rows.row(5).frequency==below.frequency && rows.row(6).frequency==above.frequency &&
+                        rows.row(-24).degree==7 && rows.row(36).degree==7 &&
+                        std::abs(hzToCents(rows.grid.nearest(upD.frequency),upD.frequency))>38.,
+                        "Hiding D-up changed a neighbour or retained a 31-EDO snap point");
+                if(!edo || edo==31)require(&face==&rows,"31-EDO reference lost the marker mask");
+                else if(edo==62)require(face.count()==61 && face.row(11).degree==11 && face.row(12).degree==13,
+                                        "62-EDO keyboard did not hide the coincident D-up pitch");
+                else require(face.count()==edo && face.row(6).degree==6,
+                             "D-up hid an unrelated reference key");
+            }
+            frame();frame();
+            shot("disabled-d-up-31.png");
+            keys.disabledDegrees.clear();
+            require(app.keyboardRowsFor(nullptr,&keys).row(6).name==upD.name,"D-up did not return");
+            click(findText(l("Done")));
+            click(findText(l("Cancel")));frame();
+            Document example;
+            example.markers.push_back(filtered);
+            example.markers.back().keyboardMode=MarkerKeyboardMode::Custom;
+            example.markers.back().keyboardLayout=KeyboardLayout{};
+            example.markers.back().keyboardReferenceEdo=17;
+            const auto path=output/"disabled-900.cwv";
+            saveProject(example,path);
+            const auto loaded=loadProject(path);
+            require(loaded.markers==example.markers,"Project lost disabled marker degrees");
+            const auto active=rollPitchSnapMarkers(loaded,loaded.patterns.front(),loaded.channels.front().id,{},0.);
+            const auto &grid=*active.at(0).scaleGrid;
+            const auto positions=scaleCents(grid.scale,grid.edo);
+            require(positions.size()==12 && positions[8]==800. && positions[9]==1000. && positions.back()==1200.,
+                    "Disabling a degree redistributed the remaining intervals");
+            const TuningSnapGrid rows(loaded,&grid);
+            require(rows.rowCount(grid.edo)==11 && std::abs(rows.nearest(440.)-440.)>1.,
+                    "Disabled A is still a snap target");
+            const auto preset=output/"disabled-900.json";
+            saveScaleAppearancePreset(preset,*filtered.scaleGrid,filtered.appearance,filtered.disabledDegrees);
+            std::vector<int> restored;
+            loadScaleAppearancePreset(preset,*filtered.scaleGrid,&restored);
+            require(restored==filtered.disabledDegrees,"Preset lost disabled degrees");
+            saveScaleAppearancePreset(preset,*marker.scaleGrid,marker.appearance);
+            loadScaleAppearancePreset(preset,*marker.scaleGrid,&restored);
+            require(restored.empty(),"Legacy preset did not re-enable all degrees");
+        }
+        {
+            app.markerDraft_=AppShell::MarkerDraft{marker};
+            frame();frame();frame();
             click(findText("Monzo"));
             editOffset("-1, 1, 0");
             require(app.markerDraft_ && app.markerDraft_->value.scaleRoot==7 &&
@@ -2112,18 +2233,22 @@ struct UiTests {
                     draft.preview && draft.preview->scale.intervals.size()==6,
                     "Adding a generator lost an existing axis or did not rebuild the preview");
             shot("rank-n.png");
+            draft.inputs[0]="4/3~-2.5";
+            draft.preview=buildScale(1,draft.inputs);
+            frame();frame();
             click(findText(l("Use scale")));
             const auto &value=app.markerDraft_->value;
             ScaleBuildDraft saved;
             restoreScaleBuildControls(saved,*value.scaleGrid,value.scaleBuildSource);
             require(value.scaleBuildSource && value.scaleBuildSource->method=="Rank-N" &&
-                    saved.inputs.size()==8 && saved.preview==buildScale(1,saved.inputs),
+                    saved.inputs.size()==8 && saved.inputs[0]=="4/3~-2.5" && saved.preview==buildScale(1,saved.inputs),
                     "Rank-N marker did not retain the additional generator");
             draft.open=true;
             frame();frame();
             click(findText(l("Add scale generator")));
             click(findText(l("Add scale generator")));
             findText("Rank-5");
+            draft.disabledDegrees={1,3};
             click(findText(l("Use scale")));
             findText("Rank-5");
             app.markerDraft_->value.scaleRootOctave=3;
@@ -2135,8 +2260,14 @@ struct UiTests {
             const auto rankPath=output/"rank-5.cwv";
             saveProject(app.document_,rankPath);
             const auto reopenedRank=loadProject(rankPath).markers.back();
+            const auto recipe=rankScale::verifiedRecipe(reopenedRank);
+            require(reopenedRank.disabledDegrees==std::vector<int>{1,3} && recipe &&
+                    recipe->axes.at(1).ratio==TuningRatio{4,3} &&
+                    std::abs(recipe->axes[1].cents-(1200.*std::log2(4./3.)-2.5))<1e-8,
+                    "Rank-N marker lost its degree mask, generator ratio or trim");
             require(timelineMarkerLabel(reopenedRank)=="Rank-5 · C3" &&
-                    reopenedRank.scaleBuildSource && reopenedRank.scaleBuildSource->method=="Rank-N",
+                    reopenedRank.scaleBuildSource && reopenedRank.scaleBuildSource->method=="Rank-N" &&
+                    reopenedRank.scaleBuildSource->inputs.front()=="4/3~-2.5",
                     "Reopening a Rank-5 marker lost its label or its editable Rank-N recipe");
         }
         Marker generated{.id=newId(),.type="scale",.scaleId="tuning",.scaleGrid=PatternPitchGrid{}};
@@ -2391,7 +2522,7 @@ struct UiTests {
             shot("keyboard-melodic-13.png");
             click(findText(l("Fifth-chain notation")));
             frame();
-            require(currentSharp()==-3 && readKeyboardLayout(output/"user-data"/"roll-keyboard.json").fifthChain &&
+            require(currentSharp()==-3 && readKeyboardLayout(workshopData/"roll-keyboard.json").fifthChain &&
                     app.rollNotation_==originalNotation && activeKeyboard()==13,"Fifth-chain switch changed the grid or was not saved");
             shot("keyboard-fifths-13.png");
             click(findText(l("Limit arrow bases on the fifth chain")));frame();
@@ -2409,7 +2540,7 @@ struct UiTests {
             };
             click(findText(l("Up a fifth")));frame();
             checkCounts(0,11);
-            require(readKeyboardLayout(output/"user-data"/"roll-keyboard.json").arrowBases==FifthRange{0,0,11}
+            require(readKeyboardLayout(workshopData/"roll-keyboard.json").arrowBases==FifthRange{0,0,11}
                     && currentSharp()==-3,"Shifting the base range changed the wart or failed to persist");
             shot("keyboard-fifths-bases.png");
             click(findText(l("Down a fifth")));frame();
@@ -2427,7 +2558,7 @@ struct UiTests {
             require(!app.rollKeyboard_.arrowBases,"Could not restore automatic bases");
             click(findText(l("Melodic notation")));
             frame();
-            require(currentSharp()==1 && !readKeyboardLayout(output/"user-data"/"roll-keyboard.json").fifthChain &&
+            require(currentSharp()==1 && !readKeyboardLayout(workshopData/"roll-keyboard.json").fifthChain &&
                     std::abs(hzToCents(pattern.notes.front().pitch.hz(app.document_.referenceHz),expected))<.001,
                     "Restoring melodic spelling changed tuning or failed to persist");
             pattern.keyboardFallback->edo=34;
@@ -2612,7 +2743,7 @@ struct UiTests {
         click(findText(l("Load keyboard layout...")));
         require(app.rollKeyboard_.tuning && app.rollKeyboard_.keys.at(2).name=="custom{oct}" &&
                 app.rollKeyboard_.keys.at(2).background=="#665544","Keyboard layout file did not restore the edited key");
-        const auto restoredApp=std::make_unique<AppShell>(base,output/"user-data",false);
+        const auto restoredApp=std::make_unique<AppShell>(base,workshopData,false);
         require(restoredApp->rollKeyboard_==app.rollKeyboard_,"Keyboard preferences did not survive restart");
         shot("keyboard-config.png");
         click(findText(l("Restore defaults")));
@@ -2623,7 +2754,7 @@ struct UiTests {
         frame();frame();
         click(findText(l("Sharps (C#)")));
         click(findText(l("Show enharmonic names")));
-        require(app.rollKeyboard_.bothNames && std::make_unique<AppShell>(base,output/"user-data",false)->rollKeyboard_.bothNames,
+        require(app.rollKeyboard_.bothNames && std::make_unique<AppShell>(base,workshopData,false)->rollKeyboard_.bothNames,
                 "General settings did not apply and persist enharmonic names");
         app.basicSettingsOpen_=false;
         const auto jiPreset=std::ranges::find(tuningPresets(),"19-tone JI (figure 5.4.6)",&TuningPreset::name);

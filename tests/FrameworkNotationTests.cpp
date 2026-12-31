@@ -41,6 +41,22 @@ void checkScalaRecognition() {
                 tuningDisplayName(scale,12)==std::to_string(n)+" EDO","Rounded EDO disagrees across views");
         require(grid.scale==scale && parseScala(serializeScala(grid.scale,n))==scale,
                 "Recognizing a Scala keyboard rewrote its source intervals");
+        Marker marker{.type="scale",.scaleId="tuning",.scaleGrid=grid,.disabledDegrees={1,n-1}};
+        KeyboardRows masked(doc,grid,{},{},PitchNotation::Automatic,false);
+        masked.setMarkerMask(doc,&marker);
+        require(masked.count()==n-2 && masked.compatibleReferenceEdo()==n && masked.automaticKeyboardEdo()==n,
+                "Disabled degrees changed the keyboard reference");
+        for(int i=-n;i<=n;++i) {
+            const auto &original=rows.row(i);
+            if(original.degree==1 || original.degree==n-1)continue;
+            const auto &visible=masked.row(masked.visibleIndex(i));
+            require(visible.degree==original.degree && visible.period==original.period &&
+                    visible.frequency==original.frequency && visible.face==original.face && visible.name==original.name,
+                    "Filtering changed a surviving key's identity");
+        }
+        marker.disabledDegrees.clear();
+        masked.setMarkerMask(doc,&marker);
+        require(masked.count()==n && masked.row(1).degree==1,"Re-enabled degree was still hidden");
     }
     const auto tritave=rounded(13,2,true);
     KeyboardRows lambda(doc,importedScaleGrid(tritave,12),{},{},PitchNotation::Automatic,false);
@@ -1008,6 +1024,18 @@ int main() try {
     require(customMarkerScaleGrid({"Custom", "C D G", 0, 0., 0}).scale.rootCents == -5700. &&
             customMarkerScaleGrid({"Custom", "A B E", 9, 11.57, 4}).scale.rootCents == 11.57,
             "A custom scale must use the chosen octave and offset");
+    {
+        const auto path=std::filesystem::temp_directory_path()/(newId()+"-mask.cws");
+        CustomMarkerScale preset{"Five notes","C D E G A"};
+        preset.disabledDegrees={1,4};
+        saveCustomMarkerScale(path,preset);
+        require(loadCustomMarkerScale(path).disabledDegrees==preset.disabledDegrees,
+                "Disabled degrees must survive a custom scale round trip");
+        preset.disabledDegrees.clear();
+        saveCustomMarkerScale(path,preset);
+        require(loadCustomMarkerScale(path).disabledDegrees.empty(),"Legacy custom scale retained disabled degrees");
+        std::filesystem::remove(path);
+    }
     for (const auto &[original, limit] : std::array{
              std::pair{justScale(), 5}, std::pair{chromaticColorJustScale(), 13},
              std::pair{chromaticJustFifths(), 3}, std::pair{chain,3}}) {

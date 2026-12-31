@@ -1,6 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
 #include "core/Model.h"
+#include "core/DisabledDegrees.h"
 #include "core/TuningPresets.h"
 #include <algorithm>
 #include <charconv>
@@ -21,6 +22,7 @@ struct CustomMarkerScale {
     int rootOctave = 4;
     int primeLimit = 0;
     std::string period;
+    std::vector<int> disabledDegrees;
 };
 
 inline PatternPitchGrid customMarkerScaleGrid(const CustomMarkerScale &preset) {
@@ -140,17 +142,22 @@ inline CustomMarkerScale loadCustomMarkerScale(const std::filesystem::path &path
     CustomMarkerScale preset{value.at("name"), value.at("notes"), value.at("root"), value.at("rootOffsetCents"), value.value("rootOctave",4)};
     preset.primeLimit=value.value("primeLimit",0);
     preset.period=value.value("period",std::string{});
-    customMarkerScaleGrid(preset);
+    const auto grid=customMarkerScaleGrid(preset);
+    preset.disabledDegrees=readDisabledDegrees(value,&grid);
     return preset;
 }
 
 inline void saveCustomMarkerScale(const std::filesystem::path &path, const CustomMarkerScale &preset) {
-    customMarkerScaleGrid(preset);
+    const auto grid=customMarkerScaleGrid(preset);
     auto temporary = path;
     temporary += "." + newId() + ".tmp";
     try {
         nlohmann::json data{{"format", "centweave-scale"}, {"version", 1}, {"name", preset.name},
                                   {"notes", preset.notes}, {"root", preset.rootClass}, {"rootOffsetCents", preset.rootOffsetCents}, {"rootOctave",preset.rootOctave}};
+        if(!preset.disabledDegrees.empty()) {
+            data["disabledDegrees"]=preset.disabledDegrees;
+            readDisabledDegrees(data,&grid);
+        }
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         if (preset.primeLimit) data["primeLimit"]=preset.primeLimit;
         if (!preset.period.empty()) data["period"]=preset.period;

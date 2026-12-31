@@ -334,7 +334,8 @@ KeyboardRows &AppShell::keyboardRowsFor(const PatternPitchGrid *base,const Marke
     const auto &appearance=marker?marker->appearance:!base?document_.appearance.get():
         pattern.pitchGrid && base==&*pattern.pitchGrid?pattern.appearance.get():empty;
     const PatternPitchGrid *marked=nullptr;
-    if(marker) {
+    if(marker && !marker->disabledDegrees.empty())marked=active;
+    else if(marker) {
         const auto source=std::ranges::find(document_.markers,marker->id,&Marker::id);
         if(source!=document_.markers.end() && source->scaleGrid)marked=&*source->scaleGrid;
     }
@@ -352,15 +353,55 @@ KeyboardRows &AppShell::keyboardRowsFor(const PatternPitchGrid *base,const Marke
         project.scale.rootCents=(12-69)*100.;
         active=&project;
     }
-    if(numbered && marked && marker->keyboardMode!=MarkerKeyboardMode::Custom)
+    if(numbered && marked && marker->disabledDegrees.empty() && marker->keyboardMode!=MarkerKeyboardMode::Custom)
         active=marked;
     const auto notation=numbered?PitchNotation::Degree:custom?marker->keyboardNotation:rollNotation_;
     const int referenceEdo=custom?marker->keyboardReferenceEdo:0;
     auto &model=rollRows_[marker?marker->id:std::string{}];
     if(!model || !model->matches(*active,appearance,layout,document_.referenceHz,notation,flatNames_,tonic,marked,referenceEdo))
         model=std::make_unique<KeyboardRows>(document_,*active,appearance,layout,notation,flatNames_,tonic,marked,nullptr,referenceEdo);
+    model->setMarkerMask(document_,marker);
     return *model;
 }
+// Equal counts use the existing degree-for-degree spelling on the real pitches.
+// A different EDO has its own keys. Keep this model out of rowsAt() so its
+// frequencies never become the marker's edit, snap, or playback coordinates.
+KeyboardRows &AppShell::keyboardFaceRowsFor(KeyboardRows &native,const Marker *marker) {
+    if(!marker || marker->keyboardMode!=MarkerKeyboardMode::Custom || !marker->keyboardLayout ||
+       !marker->scaleGrid || !marker->keyboardReferenceEdo || !native.compatibleReferenceEdo() ||
+       marker->keyboardReferenceEdo==native.tuningSize())return native;
+    const int edo=marker->keyboardReferenceEdo;
+    const auto &layout=*marker->keyboardLayout;
+    const auto notation=layout.pattern==KeyPattern::WhiteDegrees?PitchNotation::Degree:marker->keyboardNotation;
+    const auto &original=*marker->scaleGrid;
+    PatternPitchGrid reference;
+    reference.edo=edo;
+    reference.scale.rootCents=original.scale.rootCents;
+    const int tonic=int(std::lround(69.+(original.scale.rootCents-marker->scaleRootOffsetCents)/100.));
+    static const ScaleAppearance plain;
+    auto &keys=markerReferenceKeys_;
+    if(!keys || !keys->matches(reference,plain,layout,document_.referenceHz,notation,flatNames_,tonic,nullptr,edo))
+        keys=std::make_unique<KeyboardRows>(document_,reference,plain,layout,notation,flatNames_,tonic,nullptr,nullptr,edo);
+    if(marker->disabledDegrees.empty())keys->setMarkerMask(document_,nullptr);
+    else {
+        // Exclude coincident disabled pitches only. Never drop a neighbouring
+        // key just because two grids have similar steps or share an index.
+        Marker mask;
+        mask.scaleGrid=reference;
+        const auto positions=original.scale.mode=="edo"?std::vector<double>{}:scaleCents(original.scale);
+        for(int degree:marker->disabledDegrees) {
+            const double cents=original.scale.mode=="edo"?1200.*degree/original.edo:
+                positions.at(degree);
+            const auto step=std::llround(cents*edo/1200.);
+            const int id=int((step%edo+edo)%edo);
+            if(id && std::abs(cents-1200.*step/edo)<1e-7)mask.disabledDegrees.push_back(id);
+        }
+        std::ranges::sort(mask.disabledDegrees);
+        keys->setMarkerMask(document_,&mask);
+    }
+    return *keys;
+}
+
 const PatternPitchGrid *AppShell::rollKeyboardBase(const Pattern &pattern) const {
     if(rollKeyboard_.tuning && pattern.keyboardFallback)return &*pattern.keyboardFallback;
     const auto *grid=patternTuningGrid(document_,pattern);
@@ -380,7 +421,7 @@ bool AppShell::tuningKeyboardFor(const PatternPitchGrid *base,const Marker *mark
     if(marker) {
         if(marker->keyboardMode!=MarkerKeyboardMode::Automatic)
             return marker->keyboardMode!=MarkerKeyboardMode::Off;
-        if(rollKeyboard_.pattern==KeyPattern::WhiteDegrees)return true;
+        if(!marker->disabledDegrees.empty() || rollKeyboard_.pattern==KeyPattern::WhiteDegrees)return true;
         const auto &grid=*marker->scaleGrid;
         if(!grid.scale.periodic())return rollKeyboard_.tuning;
         if(!grid.scale.keyboardMapping && std::abs(scalePeriod(grid.scale).cents-1200.)>1e-7)return true;
@@ -466,7 +507,7 @@ void AppShell::keyboardConfigPanel() {
                     const auto &pattern=document_.patterns[patternIndex_];
                     const auto markers=rollKeyboardMarkers(pattern,document_.channels[channelIndex_].id);
                     const auto *marker=rollPitchSnapMarkerAt(markers,keyboardEditBeat_);
-                    const int edo=keyboardRowsFor(rollKeyboardBase(pattern),marker).automaticKeyboardEdo();
+                    const int edo=keyboardFaceRowsFor(keyboardRowsFor(rollKeyboardBase(pattern),marker),marker).automaticKeyboardEdo();
                     keyboardAboutEdo_=edo>=5 && edo<=72?edo:12;
                     keyboardConfigPage_=3;
                 }
@@ -555,22 +596,41 @@ void AppShell::keyboardConfigPanel() {
         const auto markers=rollKeyboardMarkers(patternData,document_.channels[channelIndex_].id);
         const auto *base=rollKeyboardBase(patternData);
         const auto *marker=rollPitchSnapMarkerAt(markers,keyboardEditBeat_);
+        const auto faceRows=[&]() -> KeyboardRows & {return keyboardFaceRowsFor(keyboardRowsFor(base,marker),marker);};
         std::optional<Marker> previewMarker;
         if(draft) {
             previewMarker=draft->value;
-            previewMarker->scaleGrid=markerPitchSnapGrid(draft->value);
+            if(draft->value.disabledDegrees.empty())previewMarker->scaleGrid=markerPitchSnapGrid(draft->value);
             marker=previewMarker->scaleGrid?&*previewMarker:nullptr;
             auto &model=keyboardRowsFor(base,marker);
             const auto *grid=marker?&*marker->scaleGrid:base;
             const auto &scale=grid?grid->scale:document_.tuning;
-            const auto tuningName=tuningDisplayName(scale,model.count());
+            const auto tuningName=tuningDisplayName(scale,model.tuningSize());
             f->valueRow(L(marker?"Marker tuning":"Current tuning"),L(tuningName.c_str()));
-            const int available=marker?model.compatibleReferenceEdo():0;
-            if(available) {
-                int pick=model.activeReferenceEdo()?1:0;
-                if(f->combo(L("Keyboard reference"),pick,{L("Follow marker tuning"),std::to_string(available)+" EDO"},0)) {
-                    draft->value.keyboardReferenceEdo=previewMarker->keyboardReferenceEdo=pick?available:0;
-                    edited=true;
+            if(marker && model.compatibleReferenceEdo()) {
+                const int current=marker->keyboardReferenceEdo;
+                const auto follow=L("Follow marker tuning");
+                const auto caption=current?std::to_string(current)+" EDO":std::string(follow);
+                if(f->beginCombo(L("Keyboard reference"),caption,350)) {
+                    int next=current;
+                    if(f->option(follow,current==0))next=0;
+                    g().menuSeparator();
+                    for(int first=5;first<=72;first+=5) {
+                        const auto row=g().menuRow(22);
+                        const float width=row.w/5;
+                        for(int i=0;i<5 && first+i<=72;++i) {
+                            const int n=first+i;
+                            if(g().selectable(std::to_string(n)+" EDO",{row.x+i*width,row.y,width,row.h},n==current)) {
+                                next=n;
+                                g().closePopup();
+                            }
+                        }
+                    }
+                    f->endCombo();
+                    if(next!=current) {
+                        draft->value.keyboardReferenceEdo=previewMarker->keyboardReferenceEdo=next;
+                        edited=true;
+                    }
                 }
             }
         }
@@ -601,7 +661,7 @@ void AppShell::keyboardConfigPanel() {
         const auto mode=draft?draft->value.keyboardNotation:rollNotation_;
         if((mode==RollNotation::TwelveTone || mode==RollNotation::Automatic || mode==RollNotation::Kud) &&
            (draft || !marker || marker->keyboardMode!=MarkerKeyboardMode::Custom) &&
-           (draft || tuningKeyboardFor(base,marker)) && keyboardRowsFor(base,marker).hasSpellingChoice()) {
+           (draft || tuningKeyboardFor(base,marker)) && faceRows().hasSpellingChoice()) {
             const std::array<std::string_view,2> choices{L("Melodic notation"),L("Fifth-chain notation")};
             const auto line=f->row(25);
             g().label(line.takeLeft(f->labelWidth()-8),L("Spelling"));
@@ -622,7 +682,7 @@ void AppShell::keyboardConfigPanel() {
         }
         if((draft || !marker || marker->keyboardMode!=MarkerKeyboardMode::Custom) &&
            (draft || tuningKeyboardFor(base,marker))) {
-            if(const auto chain=keyboardRowsFor(base,marker).fifthChain()) {
+            if(const auto chain=faceRows().fifthChain()) {
                 const bool flats=layoutSettings.preferFlats.value_or(flatNames_);
                 edited|=fifthControls(*f,language_,*chain,flats,pitchClassChoices(flats,layoutSettings.bothNames),
                                       layoutSettings.arrowBases);
@@ -669,14 +729,15 @@ void AppShell::keyboardConfigPanel() {
         referenceLayout.bothNames=layoutSettings.bothNames;
         std::optional<KeyboardRows> referenceRows;
         if(!tuningKeyboard)referenceRows.emplace(document_,referenceGrid,ScaleAppearance{},referenceLayout,referenceNotation,flatNames_);
-        auto &rows=referenceRows?*referenceRows:keyboardRowsFor(base,marker);
+        auto &rows=referenceRows?*referenceRows:faceRows();
         const bool groupedKeys=rows.row(0).layer>=0;
         const auto &theme=g().theme();
         f->spacing(8);
         if(tuningKeyboard && !draft) {
             // The active marker can override the layout selected above.
             const auto &scale=marker?marker->scaleGrid->scale:base?base->scale:document_.tuning;
-            const auto name=tuningDisplayName(scale,rows.count());
+            const auto name=rows.activeReferenceEdo()?std::to_string(rows.activeReferenceEdo())+" EDO":
+                tuningDisplayName(scale,rows.tuningSize());
             f->valueRow(L("Keyboard preview"),std::string(L("Tuning keyboard"))+" · "+L(name.c_str()));
         } else f->heading(L("Keyboard preview"));
         const auto tray=f->row(68);
@@ -693,19 +754,20 @@ void AppShell::keyboardConfigPanel() {
         }
         g().inset(tray);
         const auto strip=tray.shrink(5,5);
-        int shown=std::min(rows.count(),16);
+        int shown=std::min(rows.count(),rows.activeReferenceEdo()?std::max(16,int(strip.w/26)):16);
         if(rows.resolved()==PitchNotation::Degree) {
             // Leave room for the period suffix even on two- and three-digit degrees.
-            const auto label=std::to_string(rows.count()-1)+"@0";
+            const auto label=std::to_string(rows.tuningSize()-1)+"@0";
             const float keyWidth=g().font().measure(label,theme.smallFont)+10.f;
             shown=std::clamp(int(strip.w/keyWidth),1,shown);
         }
         // A repeated accidental or a second spelling can be wider than a
         // 1/16 key. Fit the visible range, keeping the selected key in view.
         const bool showChain=layoutSettings.arrowBases && rows.fifthChain();
+        const int selectedRow=rows.visibleIndex(std::clamp(keyboardDegree_,0,rows.tuningSize()-1));
         if(showChain) {
             float required=0;
-            const int start=std::clamp(keyboardDegree_-shown/2,0,rows.count()-shown);
+            const int start=std::clamp(selectedRow-shown/2,0,rows.count()-shown);
             for(int i=0;i<shown;++i) {
                 const auto &row=rows.row(start+i);
                 const auto label=displayPitch(g().font(),row,row.name);
@@ -721,10 +783,10 @@ void AppShell::keyboardConfigPanel() {
             }
             if(required)shown=std::clamp(int(strip.w/required),1,shown);
         }
-        const int first=std::clamp(keyboardDegree_-shown/2,0,rows.count()-shown);
+        const int first=std::clamp(selectedRow-shown/2,0,rows.count()-shown);
         for(int i=0;i<shown;++i) {
-            const int degree=i+first;
-            const auto &row=rows.row(degree);
+            const auto &row=rows.row(i+first);
+            const int degree=row.degree;
             const float keyWidth=strip.w/shown;
             const gui::Rect key{strip.x+i*keyWidth,strip.y,keyWidth-2,strip.h};
             g().dl().fill(key,keyboardGridColor(row));

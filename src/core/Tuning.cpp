@@ -242,6 +242,26 @@ TuningScale parseScala(const std::string &text) {
     scaleCents(scale);
     return scale;
 }
+PatternPitchGrid Marker::rollGrid() const {
+    auto result=scaleGrid.value();
+    auto &scale=result.scale;
+    if(disabledDegrees.empty() || !scale.periodic() || scale.keyboardMapping)return result;
+    const auto cents=scaleCents(scale,result.edo);
+    std::vector<std::string> kept;
+    for(int i=1;i<int(cents.size());++i) {
+        if(i+1<int(cents.size()) && std::ranges::binary_search(disabledDegrees,i))continue;
+        if(scale.mode!="edo")kept.push_back(scale.intervals[i-1]);
+        else if(i+1==int(cents.size()))kept.push_back(scale.equalPeriod.empty()?"2/1":scale.equalPeriod);
+        else {
+            std::ostringstream token;token.imbue(std::locale::classic());
+            token<<std::fixed<<std::setprecision(17)<<cents[i];
+            kept.push_back(token.str());
+        }
+    }
+    scale.mode="scala";scale.intervals=std::move(kept);scale.equalPeriod.clear();
+    scale.originalRatioIntervals.clear();scale.selectedPrimeLimit=0;
+    return result;
+}
 std::string serializeScala(const Document &d) {
     return serializeScala(d.tuning, d.edo);
 }

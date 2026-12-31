@@ -8,6 +8,9 @@
 
 namespace cw {struct Marker;}
 namespace cw::rankScale {
+// The optional cent trim is stored alongside the unchanged written generator.
+struct GeneratorSetting { std::string base; double baseCents=0., trim=0.; };
+GeneratorSetting generatorSetting(std::string_view token);
 // Read the actual recipe, never infer a temperament from a scale name or note count.
 struct Axis {
     double cents;

@@ -120,6 +120,7 @@
     {FjsKeys,"Left click","Choose FJS in the Pitch Linking gear. Interval space sets the modifier primes."},
     {FjsKeys,"Left drag","Drag a link dot to an empty key row to choose a spelling. Later links keep the first origin."},
     {FjsKeys,"Shift + left drag","Drag a link dot to empty space for a unison with the same spelling"},
+    {FjsKeys,"Tab","Link to empty space and press Tab for direct placement. Tap to step through spellings or hold to cycle after a short delay. Release the mouse or click to place."},
     {FjsKeys,"Left / Right / Up / Down","Select a candidate without auditioning"},
     {FjsKeys,"Enter","Confirm the selected spelling"},
     {FjsKeys,"Esc","Cancel the link and discard an unconfirmed origin"},

@@ -819,7 +819,7 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
                 if(linkFjsPending_ && linkFjsPending_->source==source)fjsDraft_->name=linkFjsPending_->name;
                 ui.closePopup();
             }
-            ui.label(row(),L("FJS modifiers follow Interval space."),theme.textDim,theme.smallFont);
+            ui.label(row(),L("Interval space limits suggestions and Tab only."),theme.textDim,theme.smallFont);
         } else {
             if(advanced)guidePopupCue(advancedRow.takeLeft(140),"Click Advanced to open Interval space.");
             ui.checkbox(L("Advanced"),advancedRow,linkAdvanced_);
@@ -1376,6 +1376,13 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
     // Free pitch and custom-only links keep the ordinary snap semantics.
     // A spelling must never replace an explicitly requested cents interval.
     const bool fjsPicker=pattern.fjs.enabled && !gui.alt() && (horizontalOnly || (!options.off && !options.only));
+    const bool canCycle=fjsPicker && pending && !moving && !destination && !horizontalOnly && pick &&
+                        gui.isWindowFront("roll") && !gui.textEntryActive();
+    const bool tabHeld=canCycle && !gui.ctrl() && gui.keyHeld(gui::Key::Tab);
+    if(gesture.tabDraft && !tabHeld)gesture.tabDraft->tabRepeatAt=0.;
+    std::optional<FjsName> directName;
+    bool directReady=false;
+    std::string tabHint;
     const bool heldAtSource=gesture.press && gui.down(0) && destination==pending;
     if(!moving && pending && (pick || followPointer) && (destination!=pending || heldAtSource)) {
         const gui::Vec2 at{std::clamp(probe.x,grid.x,grid.right()),std::clamp(probe.y,grid.y,grid.bottom())};
@@ -1408,6 +1415,29 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
             const auto hz=destination?desiredHz:reference*std::exp2((key-69)/12.);
             suggestion=PitchLinkInterval{.cents=hzToCents(hz,sourceHz)};
             nominalHint=displayFjsName(gui.font(),fjsKeyName(key,flatNames_));
+            if(canCycle) {
+                int presses=0;
+                while(gui.key(gui::Key::Tab,gui::ModNone,false))++presses;
+                // Ignore OS repeat speed. Advance at most one held step per frame.
+                const auto due=gesture.tabDraft?gesture.tabDraft->tabRepeatAt:0.;
+                const bool repeat=!presses && tabHeld && due>0. && gui.time()>=due;
+                if(presses || gesture.tabDraft)cycleFjs(pattern,*pending,cursorNote,repeat?1:presses);
+                if(const auto &draft=gesture.tabDraft;draft && draft->selected) {
+                    if(tabHeld) {
+                        if(presses || repeat)draft->tabRepeatAt=gui.time()+(presses?.48:.14);
+                        if(draft->tabRepeatAt>gui.time())gui.requestRedraw(draft->tabRepeatAt-gui.time());
+                    }
+                    nominalHint=displayFjsName(gui.font(),*draft->selected);
+                    const auto count=draft->spellings.size()*(1+2*draft->primes.size());
+                    if(draft->candidate && draft->error.empty()) {
+                        suggestion=PitchLinkInterval{.cents=hzToCents(draft->candidate->targetHz,sourceHz)};
+                        directName=draft->selected;
+                        directReady=draft->routes.size()<=1;
+                    }
+                    tabHint=std::to_string(gesture.tabIndex+1)+"/"+std::to_string(count);
+                    if(!directReady)tabHint=std::string(L("Review on drop"))+"  "+tabHint;
+                } else tabHint=L("Tab to cycle");
+            }
             if(destination && fjsUi_ && fjsUi_->index) {
                 if(const auto *target=fjsUi_->index->find(destination->id);target && target->spelling)
                     nominalHint=displayFjsName(gui.font(),*target->spelling);
@@ -1488,12 +1518,22 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         // A snapped beat or pitch may already be beyond the last visible
         // cell. Pin the readout, leaving the actual target coordinates intact.
         const auto label=nominalHint.empty()?pitchLinkLabel(*suggestion,currentLabelArrows()):nominalHint;
-        const float width=std::min(gui.font().measure(label,theme.smallFont)+10.f,grid.w);
+        const float nameWidth=gui.font().measure(label,theme.smallFont)+10.f;
+        const float width=std::min(nameWidth+(tabHint.empty()?0.f:gui.font().measure(tabHint,theme.smallFont)+10.f),grid.w);
         const float captionY=tile.y-18.f>=grid.y?tile.y-18.f:tile.bottom()+2.f;
         const gui::Rect caption{std::clamp(tile.x,grid.x,std::max(grid.x,grid.right()-width)),
                                 std::clamp(captionY,grid.y,std::max(grid.y,grid.bottom()-16.f)),width,16.f};
-        draw.roundFill(caption,2.f,gui::withAlpha(theme.panelDark,.94f));
-        draw.text(gui.font(),caption.x+5.f,caption.y+2.f,label,invalidGrid?theme.red:theme.textBright,theme.smallFont,caption.w-10.f);
+        if(!tabHint.empty() && width>nameWidth) {
+            draw.fill(caption,gui::withAlpha(theme.panelDark,.96f));
+            draw.textIn(gui.font(),caption.takeLeft(nameWidth),label,theme.textBright,theme.smallFont,gui::Align::Center);
+            const auto counter=caption.cutLeft(nameWidth);
+            draw.circle({counter.x,counter.cy()},1.f,theme.textDim);
+            draw.textIn(gui.font(),counter,tabHint,gesture.tabDraft?theme.accent:theme.textDim,theme.smallFont,gui::Align::Center);
+            if(directReady)draw.stroke(tile,theme.accent);
+        } else {
+            draw.roundFill(caption,2.f,gui::withAlpha(theme.panelDark,.94f));
+            draw.text(gui.font(),caption.x+5.f,caption.y+2.f,label,invalidGrid?theme.red:theme.textBright,theme.smallFont,caption.w-10.f);
+        }
         if(alternatives && (!alternatives->choices.empty() || alternatives->conflict)) {
             if(!destination && !alternatives->choices.empty()) {
                 pulseDraft=tile;
@@ -1540,6 +1580,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
         }
         if(outside)gui.tooltip(L("Pitch outside the piano roll. Choose a smaller interval."));
         else if(!pulseDraft && !snapWarning.empty())gui.tooltip(snapWarning);
+        else if(directReady)gui.hint(L("Direct drop"));
         else gui.hint(L("Hold Shift to lock pitch. Choose a note or click empty space to add a linked note."));
     }
     if(offerPaths && linkAnalysis_.flashAt>=0.) {
@@ -1872,7 +1913,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 // Let an RTT marker distinguish pitches within the same
                 // visual semitone. Free drops snap inside beginFjsLink.
                 if(!destination)cursorCell->first.pitch.value=desiredHz;
-                beginFjsLink(pattern,pending->id,target,!destination,endpoints,horizontalOnly);
+                beginFjsLink(pattern,pending->id,target,!destination,endpoints,horizontalOnly,directName);
                 gesture={};
                 gui.requestRedraw();
                 return true;

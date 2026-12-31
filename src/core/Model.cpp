@@ -713,6 +713,14 @@ void validate(const Document &d) {
                 throw std::invalid_argument("Invalid marker temperament");
             validateTuningScale(m.scaleGrid->scale,d.referenceHz);
             validateScaleAppearance(m.appearance,*m.scaleGrid);
+            if(!m.disabledDegrees.empty()) {
+                const auto &grid=*m.scaleGrid;
+                const int count=grid.scale.mode=="edo"?grid.edo:int(grid.scale.intervals.size());
+                if(!grid.scale.periodic() || grid.scale.keyboardMapping || m.disabledDegrees.front()<=0 ||
+                   m.disabledDegrees.back()>=count ||
+                   std::adjacent_find(m.disabledDegrees.begin(),m.disabledDegrees.end(),std::greater_equal<int>{})!=m.disabledDegrees.end())
+                    throw std::invalid_argument("Invalid disabled scale degrees");
+            }
             if(m.keyboardReferenceEdo && (m.keyboardReferenceEdo<5 || m.keyboardReferenceEdo>72 || !m.keyboardLayout))
                 throw std::invalid_argument("Invalid marker keyboard reference EDO");
             if(m.keyboardMode==MarkerKeyboardMode::Custom && !m.keyboardLayout)
@@ -731,7 +739,7 @@ void validate(const Document &d) {
                 throw std::invalid_argument("Invalid scale builder source");
             validateBuildSource(m.scaleBuildSource);
         } else if (!m.scaleId.empty() || m.scaleRoot != 0 || m.scaleRootOctave != 4 || m.scaleRootOffsetCents != 0 ||
-                   m.scaleFold || m.scaleSnap || m.scaleGrid || !m.scaleSpelling.empty() || !m.scaleTemperament.empty() ||
+                   m.scaleFold || m.scaleSnap || m.scaleGrid || !m.disabledDegrees.empty() || !m.scaleSpelling.empty() || !m.scaleTemperament.empty() ||
                    hasScaleAppearance(m.appearance) || m.scaleBuildSource || m.equalRows ||
                    m.keyboardMode!=MarkerKeyboardMode::Automatic || m.keyboardLayout || m.keyboardReferenceEdo) {
             throw std::invalid_argument("Scale settings require a scale marker");

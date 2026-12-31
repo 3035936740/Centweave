@@ -1514,6 +1514,8 @@ void AppShell::rollEditor(Rect area) {
     updateFjsCache(pattern);
     const auto &channel = document_.channels[channelIndex_];
     const bool drumKeys = generalDrums(channel,base_);
+    // The pattern remembers the spelling preference even outside the linking tool.
+    const bool showFjsLabels = manualLinkMode() && pattern.fjs.enabled && !drumKeys;
     // A newly selected kit normally lives an octave or two below the
     // melodic view. Only reframe on entry or when requested from a pad.
     if(channel.kind=="drumpad"){
@@ -1623,7 +1625,10 @@ void AppShell::rollEditor(Rect area) {
     if (!drumKeys && scale.equalRows)baseAxis.emplace(document_,pitchGrid);
     std::unordered_map<const Marker *,TuningSnapGrid> markerAxes;
     for (const auto *marker:scaleChanges)
-        if (!drumKeys && marker->equalRows)markerAxes.try_emplace(marker,document_,&*marker->scaleGrid);
+        if (!drumKeys && marker->equalRows) {
+            const auto active=marker->rollGrid();
+            markerAxes.try_emplace(marker,document_,&active);
+        }
     const auto markerAxisAt=[&](double beat) -> const TuningSnapGrid * {
         if (markerAxes.empty())return nullptr;
         const auto next=std::ranges::upper_bound(scaleChanges,beat+1e-8,{},[](const Marker *marker){return marker->at.value();});
@@ -1970,7 +1975,8 @@ void AppShell::rollEditor(Rect area) {
     const double keyBeat=running?visualBeat:std::clamp(keyboardEditBeat_,double(firstBeat_),double(firstBeat_+width/beatWidth_));
     const bool tuningKeys=tunedAt(keyBeat);
     auto *keyRows=drumKeys?nullptr:tuningKeys || (rollNotation_!=RollNotation::TwelveTone &&
-        rollNotation_!=RollNotation::Automatic && !frequencyView())?&rowsAt(keyBeat):nullptr;
+        rollNotation_!=RollNotation::Automatic && !frequencyView())?
+        &keyboardFaceRowsFor(rowsAt(keyBeat),keyboardMarkerAt(keyBeat)):nullptr;
     const auto *keyAxis=axisAt(keyBeat);
     auto keyForHz = [&](double hz) {return int(std::round(69 + 12 * std::log2(hz / rowReference)));};
     const auto rollBounds=rollPitchRange(drumKeys);
@@ -2143,7 +2149,7 @@ void AppShell::rollEditor(Rect area) {
         }
     };
     const auto drawTuningRows=[&](double beat,Rect region,bool keyboardFace) {
-        auto &model=rowsAt(beat);
+        auto &model=keyboardFace?*keyRows:rowsAt(beat);
         const auto *axis=axisAt(beat);
         const auto *family=selectiveScaleFamily(keyboardMarkerAt(beat));
         // Snap and fold can reduce the active keyboard to only the marked
@@ -2356,7 +2362,7 @@ void AppShell::rollEditor(Rect area) {
     std::vector<MarkerDisplayRows> markerRows;
     markerRows.reserve(snapMarkers.size());
     for (const auto &marker : snapMarkers)
-        markerRows.push_back({marker.scaleFold ? marker.scaleGrid : markerChromaticGrid(marker), {}});
+        markerRows.push_back({marker.scaleFold || !marker.disabledDegrees.empty() ? marker.scaleGrid : markerChromaticGrid(marker), {}});
     const auto displayRows = [&](const Marker *snapMarker,const TuningSnapGrid *axis) -> const MarkerPitchCells * {
         if (snapMarker) {
             auto &rows = markerRows[std::size_t(snapMarker - snapMarkers.data())];
@@ -2404,8 +2410,9 @@ void AppShell::rollEditor(Rect area) {
         const double end=std::min(endBeat,i+1<scaleChanges.size()?scaleChanges[i+1]->at.value():endBeat);
         if(start>=end)continue;
         const auto *axis=axisAt(start);
+        const auto activeGrid=marker->rollGrid();
         const auto degrees=tuningGrid(document_,frequencyAt(grid.bottom(),axis)/pitchPadding,
-                                     frequencyAt(grid.y,axis)*pitchPadding,&*marker->scaleGrid);
+                                     frequencyAt(grid.y,axis)*pitchPadding,&activeGrid);
         const bool highlightFamily=selectiveScaleFamily(marker) && !marker->scaleFold;
         const auto drawHighlights = [&](double from, double to, const Marker *snapMarker) {
             if(tunedAt(from))return;
@@ -2460,7 +2467,7 @@ void AppShell::rollEditor(Rect area) {
                 } else drawBasePitchLines(x, edgeX);
                 return;
             }
-            const TuningSnapGrid markerTuning(document_,&*marker->scaleGrid);
+            const TuningSnapGrid markerTuning(document_,&activeGrid);
             for (const double degree:degrees) {
                 if (const auto color=background(degree)) {
                     const bool styled=marker->appearance.frameworkBackground || *color!=withAlpha(t.accent,.12f);
@@ -3062,7 +3069,7 @@ void AppShell::rollEditor(Rect area) {
             dl.line({left, r.cy()}, {tx, ty}, withAlpha(t.accent, ghost ? .4f : .95f), 2);
             dl.circle({tx, ty}, 3, withAlpha(t.accent, ghost ? .4f : .95f));
         }
-        if(pattern.fjs.enabled && !ghost && !draft && !drumKeys) {
+        if(showFjsLabels && !ghost && !draft) {
             drawFjsLabel(n,showTriangle?r.takeLeft(handle.x-r.x):r,n.muted?t.text:t.noteText);
         } else if(r.w > 14 && (r.h >= 9 || separateOffsets)) {
             auto text = noteLabelAt(n, noteHz, framework ? &*framework : nullptr);
@@ -3392,7 +3399,8 @@ void AppShell::rollEditor(Rect area) {
     if(tuningKeys) {
         const auto *marker=keyboardMarkerAt(keyBeat);
         const auto &current=marker?marker->scaleGrid->scale:keyboardBase?keyboardBase->scale:scale;
-        const auto tuningName=tuningDisplayName(current,keyRows->count());
+        const auto tuningName=keyRows->activeReferenceEdo()?std::to_string(keyRows->activeReferenceEdo())+" EDO":
+            tuningDisplayName(current,keyRows->tuningSize());
         const auto tuningHeader=navigationRow.takeLeft(keyboard);
         dl.fill(tuningHeader,t.panelDark);
         g().label(tuningHeader.cutLeft(3).cutRight(3),tuningName,t.accent,t.smallFont);
@@ -4340,7 +4348,7 @@ void AppShell::rollEditor(Rect area) {
         const auto text = describePitch(hz, document_.referenceHz, flatNames_);
         char detail[96];
         std::snprintf(detail, sizeof(detail), "%s  |  %.6f Hz  |  %.0f%%", text.name.c_str(), hz, n.velocity * 100);
-        if(!pattern.fjs.enabled || drumKeys)g().hint(detail);
+        if(!showFjsLabels)g().hint(detail);
         if (pitchLinkHandleHovered) {
             g().setCursor(gui::Cursor::Hand);
             g().hint(L("Click or drag either end of a note to link it."));

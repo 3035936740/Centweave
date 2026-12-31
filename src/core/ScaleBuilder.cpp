@@ -237,13 +237,18 @@ struct Generator {
     Interval step;
     int up,down;
 };
+Interval rankStep(std::string_view token) {
+    if(token.find('~')==token.npos)return checkedInterval(token);
+    const auto setting=rankScale::generatorSetting(token);
+    return setting.trim==0.?checkedInterval(setting.base):cents(setting.baseCents+setting.trim);
+}
 std::vector<Generator> rankGenerators(std::span<const std::string> values,int repeats) {
     std::vector<Generator> axes;
     for(std::size_t row=0;row<rankScale::generators(values.size());++row){
         const auto i=rankScale::offset(row);
         const int up=integer(values[i+1],0,degreeLimit),down=integer(values[i+2],0,degreeLimit);
         if(up%repeats || down%repeats)invalid("Each generator count must be divisible by the number of periods.");
-        axes.push_back({checkedInterval(values[i]),up/repeats,down/repeats});
+        axes.push_back({rankStep(values[i]),up/repeats,down/repeats});
     }
     return axes;
 }
@@ -934,6 +939,14 @@ PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> valu
     (void)scaleCents(result.scale);
     return result;
 }
+rankScale::GeneratorSetting rankScale::generatorSetting(std::string_view token) {
+    const auto sep=token.find('~');
+    const auto base=token.substr(0,sep);
+    const double initial=checkedInterval(base).cents;
+    const double delta=sep==token.npos?0.:parseNumber<double>(token.substr(sep+1));
+    if(std::abs(delta)>50. || std::abs(initial+delta)>120000.)invalid("Scale builder interval is out of range.");
+    return {std::string(base),initial,delta};
+}
 bool rankScale::Recipe::supportsOctaveRtt() const {
     return fitsPreset(2);
 }
@@ -955,9 +968,16 @@ std::optional<rankScale::Recipe> rankScale::verifiedRecipe(const Marker &marker)
         const auto axis=[](const Interval &u,int up=0,int down=0) {
             return Axis{u.cents,u.numerator?std::optional{TuningRatio{u.numerator,u.denominator}}:std::nullopt,up,down};
         };
-        Recipe r{int(generators(v.size()))+1,count,p.cents,checkedInterval(v.front()).cents,{axis(p)}};
+        Recipe r{int(generators(v.size()))+1,count,p.cents,rankStep(v.front()).cents,{axis(p)}};
         if(!r.axes.front().ratio && std::abs(p.cents-1200.)<1.e-8)r.axes.front().ratio=TuningRatio{2,1};
-        for(const auto &g:rankGenerators(v,count))r.axes.push_back(axis(g.step,g.up,g.down));
+        for(const auto &g:rankGenerators(v,count)) {
+            // The offset changes the sounding size, not the nominal generator.
+            const auto &input=v[offset(r.axes.size()-1)];
+            auto generator=axis(g.step,g.up,g.down);
+            if(const auto sep=input.find('~');sep!=input.npos)
+                generator.ratio=axis(checkedInterval(input.substr(0,sep))).ratio;
+            r.axes.push_back(generator);
+        }
         return r;
     } catch(const std::invalid_argument &) {return {};}
 }

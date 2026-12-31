@@ -55,7 +55,12 @@ public:
     const PitchRowDescriptor &at(double hz) {return row(grid.rowIndex(hz));}
     std::string label(double hz);
     PitchNotation resolved() const {return resolved_;}
-    int count() const {return size_;}
+    // Row coordinates skip disabled pitches. Notation and keyboard layouts
+    // always use the original, complete period.
+    int count() const {return grid.rowCount(size_);}
+    int tuningSize() const {return size_;}
+    void setMarkerMask(const Document &,const Marker *);
+    int visibleIndex(int index) const;
     int compatibleReferenceEdo() const;
     int activeReferenceEdo() const {return activeReferenceEdo_;}
     int automaticKeyboardEdo() const {
@@ -69,6 +74,8 @@ public:
     TuningSnapGrid grid;
 private:
     PatternPitchGrid pitch_;
+    std::optional<TuningSnapGrid> fullGrid_;
+    std::vector<int> disabledDegrees_;
     ScaleAppearance appearance_;
     AppearancePitchGrid names_;
     std::optional<PatternPitchGrid> markedPitch_;

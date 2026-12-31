@@ -9,6 +9,7 @@
 #include "project/ProjectIO.h"
 #include "project/BundledAssets.h"
 #include "core/ScaleAppearance.h"
+#include "core/DisabledDegrees.h"
 #include "core/RankScale.h"
 #include "core/TuningRatio.h"
 #include "core/PitchLinks.h"
@@ -88,16 +89,22 @@ ScaleAppearance readScaleAppearance(const json &data, const PatternPitchGrid *gr
 }
 }
 
-void saveScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &grid,const ScaleAppearance &appearance) {
+void saveScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &grid,const ScaleAppearance &appearance,
+                               const std::vector<int> &disabledDegrees) {
     validateScaleAppearance(appearance,grid);
     const AppearancePitchGrid layout(grid,440.);
-    savePresetData({{"format","Centweave preset"},{"version",1},{"target","scale-appearance"},
-                    {"project",{{"mapped",layout.mapped()},{"keys",layout.keys()},
-                                {"bounded",!grid.scale.periodic()},{"partialIds",grid.scale.partialIds},
-                                {"positions",layout.positions()},{"appearance",scaleAppearanceData(appearance)}}}},path);
+    json data={{"mapped",layout.mapped()},{"keys",layout.keys()},
+               {"bounded",!grid.scale.periodic()},{"partialIds",grid.scale.partialIds},
+               {"positions",layout.positions()},{"appearance",scaleAppearanceData(appearance)}};
+    if(!disabledDegrees.empty()) {
+        data["disabledDegrees"]=disabledDegrees;
+        readDisabledDegrees(data,&grid);
+    }
+    savePresetData({{"format","Centweave preset"},{"version",1},{"target","scale-appearance"},{"project",data}},path);
 }
 
-ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &grid) {
+ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &grid,
+                                         std::vector<int> *disabledDegrees) {
     std::error_code error;
     const auto status=std::filesystem::status(path,error);
     if (error==std::errc::no_such_file_or_directory || status.type()==std::filesystem::file_type::not_found)
@@ -120,6 +127,7 @@ ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,cons
         throw std::invalid_argument("This preset uses a different pitch grid.");
     auto appearance=readScaleAppearance(data.at("appearance"),&grid);
     validateScaleAppearance(appearance,grid);
+    if(disabledDegrees)*disabledDegrees=readDisabledDegrees(data,&grid);
     return appearance;
 }
 namespace {
@@ -1040,6 +1048,7 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
             if(m.scaleRootOctave!=4)saved["scaleRootOctave"]=m.scaleRootOctave;
             if(m.midiUnisonKey)saved["midiUnisonKey"]=*m.midiUnisonKey;
             saved["scaleFold"] = m.scaleFold;
+            if(!m.disabledDegrees.empty())saved["disabledDegrees"]=m.disabledDegrees;
             if(m.scaleSnap)saved["scaleSnap"]=true;
             saved["scaleGrid"] = {{"scale", scaleJson(m.scaleGrid->scale)}, {"edo", m.scaleGrid->edo}};
             if (!m.scaleSpelling.empty()) saved["scaleSpelling"] = m.scaleSpelling;
@@ -1721,7 +1730,7 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             if (m.type == "scale" || !std::has_single_bit(unsigned(m.denominator)) ||
                 x.contains("patternId") || x.contains("channelId") || x.contains("scaleId") ||
                 x.contains("scaleRoot") || x.contains("scaleRootOffsetCents") || x.contains("scaleRootOctave") ||
-                x.contains("scaleFold") || x.contains("scaleGrid") || x.contains("scaleSpelling") ||
+                x.contains("scaleFold") || x.contains("scaleGrid") || x.contains("scaleSpelling") || x.contains("disabledDegrees") ||
                 x.contains("scaleAppearance") || x.contains("scaleBuildSource") || x.value("equalRows",false))
                 throw std::runtime_error("Scoped, scale and fractional meter markers require project format 52");
         } else {
@@ -1739,6 +1748,7 @@ static Document parseProjectDataImpl(json j,const Document *before) {
             }
             m.scaleFold = x.value("scaleFold", false);
             if (x.contains("scaleGrid")) m.scaleGrid = readPitchGrid(x.at("scaleGrid"), true);
+            m.disabledDegrees=readDisabledDegrees(x,m.scaleGrid?&*m.scaleGrid:nullptr);
             if (x.contains("scaleAppearance") || x.contains("scaleBuildSource"))
                 readScaleSettings(x,m.scaleGrid ? &*m.scaleGrid : nullptr,m.appearance,m.scaleBuildSource);
             // Early Rank-N builds stored the method ID in the ruler label.

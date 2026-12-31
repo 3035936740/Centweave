@@ -17,6 +17,8 @@ Document parseProjectData(nlohmann::json);
 Document parseEditedProjectData(nlohmann::json,const Document &before);
 nlohmann::json loadPresetData(const std::filesystem::path &);
 void savePresetData(const nlohmann::json &, const std::filesystem::path &);
-void saveScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &,const ScaleAppearance &);
-ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &);
+void saveScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &,const ScaleAppearance &,
+                               const std::vector<int> &disabledDegrees={});
+ScaleAppearance loadScaleAppearancePreset(const std::filesystem::path &path,const PatternPitchGrid &,
+                                         std::vector<int> *disabledDegrees=nullptr);
 } // namespace cw

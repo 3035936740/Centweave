@@ -390,6 +390,25 @@ bool KeyboardRows::matches(const PatternPitchGrid &p,const ScaleAppearance &a,co
            tonic_==tonic && pitch_==p && appearance_==a && layout_==layout &&
            (marked?markedPitch_ && *markedPitch_==*marked:!markedPitch_);
 }
+void KeyboardRows::setMarkerMask(const Document &doc,const Marker *marker) {
+    if(!marker || marker->disabledDegrees.empty()) {
+        if(!fullGrid_)return;
+        grid=std::move(*fullGrid_);
+        fullGrid_.reset();
+        disabledDegrees_.clear();
+    } else {
+        if(disabledDegrees_==marker->disabledDegrees)return;
+        const auto visible=marker->rollGrid();
+        TuningSnapGrid filtered(doc,&visible);
+        if(!fullGrid_)fullGrid_.emplace(std::move(grid));
+        grid=std::move(filtered);
+        disabledDegrees_=marker->disabledDegrees;
+    }
+    rows_.clear();
+}
+int KeyboardRows::visibleIndex(int index) const {
+    return fullGrid_?grid.rowIndex(fullGrid_->rowFrequency(index)):index;
+}
 int KeyboardRows::compatibleReferenceEdo() const {
     return size_>=5 && size_<=72 && octavePeriod(pitch_.scale,names_)?size_:0;
 }
@@ -401,10 +420,12 @@ bool KeyboardRows::hasSpellingChoice() const {
 int KeyboardRows::sharpSteps() const {
     return backend_?backend_->sharpSteps():0;
 }
-PitchRowDescriptor KeyboardRows::makeRow(int index) const {
+PitchRowDescriptor KeyboardRows::makeRow(int visibleIndex) const {
     PitchRowDescriptor r;
+    const auto &source=fullGrid_?*fullGrid_:grid;
+    const int index=fullGrid_?source.rowIndex(grid.rowFrequency(visibleIndex)):visibleIndex;
     r.index=index;r.degree=pitch_.scale.periodic()?wrap(index,size_):index;r.period=(index-r.degree)/size_;
-    r.frequency=grid.rowFrequency(index);r.cents=hzToCents(r.frequency,reference_);
+    r.frequency=source.rowFrequency(index);r.cents=hzToCents(r.frequency,reference_);
     std::tie(r.lower,r.upper)=grid.rowBounds(r.frequency);
     r.periodBoundary=pitch_.scale.periodic() && r.degree==0;
     const auto ref=describePitch(r.frequency,reference_,flats_);
@@ -510,7 +531,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
        r.face==KeyFace::Black && !r.faceColor) {
         PitchRowDescriptor previous;
         previous.index=index-1;
-        previous.frequency=grid.rowFrequency(previous.index);
+        previous.frequency=source.rowFrequency(previous.index);
         backend_->spell(previous,false);
         const auto shade=previous.spelling.natural?0u:std::uint32_t(std::lround(255.*blackKeyShadeStep));
         r.faceColor=shade*0x010101u;
@@ -539,6 +560,7 @@ PitchRowDescriptor KeyboardRows::makeRow(int index) const {
             r.faceColor=shade*0x010101u;
         }
     }
+    r.index=visibleIndex;
     return r;
 }
 const PitchRowDescriptor &KeyboardRows::row(int index) {

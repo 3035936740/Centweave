@@ -383,6 +383,9 @@ struct Marker {
     // outside the keyboard when an arbitrary degree/period is anchored.
     std::optional<int> midiUnisonKey;
     StoredMarkerMapping mapping;
+    // Interior degrees hidden in the piano roll, indexed in the original period.
+    std::vector<int> disabledDegrees;
+    PatternPitchGrid rollGrid() const;
     bool arrangementGlobal() const noexcept { return patternId.empty() && channelId.empty(); }
     bool operator==(const Marker &) const = default;
 };

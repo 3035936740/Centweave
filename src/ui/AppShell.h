@@ -1119,6 +1119,7 @@ class AppShell {
     using RollNotation = PitchNotation;
     KeyboardLayout rollKeyboard_{};
     std::unordered_map<std::string,std::unique_ptr<KeyboardRows>> rollRows_;
+    std::unique_ptr<KeyboardRows> markerReferenceKeys_;
     bool keyboardConfigOpen_=false;
     int keyboardDegree_=0,keyboardLayer_=0,keyboardConfigPage_=0;
     int keyboardAboutEdo_=12;
@@ -1129,6 +1130,7 @@ class AppShell {
     bool keyboardOriginFields(Form &,KeyboardOrigin &);
     void storeKeyboardConfig();
     KeyboardRows &keyboardRowsFor(const PatternPitchGrid *base,const Marker *marker);
+    KeyboardRows &keyboardFaceRowsFor(KeyboardRows &native,const Marker *marker);
     std::vector<Marker> rollKeyboardMarkers(const Pattern &,std::string_view channel);
     const PatternPitchGrid *rollKeyboardBase(const Pattern &) const;
     bool tuningKeyboardFor(const PatternPitchGrid *base,const Marker *marker);
@@ -1274,9 +1276,13 @@ class AppShell {
     FjsName fjsQuickName_;
     bool fjsQuickNominal_=false;
     void beginFjsEdit(Pattern &,std::string source,const Note *target=nullptr,bool create=false);
-    void beginFjsLink(Pattern &,std::string source,const Note &target,bool create,PitchLinkEndpoints,bool unison=false);
+    void initFjsDraft(FjsDraft &,Pattern &,const std::string &,const Note *,bool);
+    void setFjsDrop(FjsDraft &,const Pattern &,const Note &,bool unison);
+    void cycleFjs(Pattern &,const Note &,const Note &,int presses);
+    void beginFjsLink(Pattern &,std::string source,const Note &target,bool create,PitchLinkEndpoints,bool unison=false,
+                      std::optional<FjsName> direct={});
     void fjsDialog();
-    void previewFjsLink(FjsDraft &,const Pattern &);
+    void previewFjsLink(FjsDraft &,const Pattern &,bool previewOnly=false);
     void acceptFjsLink(FjsDraft &,Pattern &);
     void applyFjsSettings(Pattern &,const FjsSettings &,const FjsDraft *details);
     void updateFjsCache(const Pattern &);
@@ -1330,6 +1336,8 @@ class AppShell {
         bool targetTail=false;
         std::string gridMarker;
         std::optional<double> gridTarget;
+        std::shared_ptr<FjsDraft> tabDraft;
+        int tabIndex=0;
     } rollPitchLinkGesture_;
     struct PitchLinkEditor {
         std::string source, target, value, error, arrowColor, initialValue;

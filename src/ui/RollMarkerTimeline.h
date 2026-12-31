@@ -66,7 +66,7 @@ inline std::vector<Marker> rollMarkers(const Document &document, std::string_vie
         auto &target = mark.patternId.empty() ? global : result;
         if (!pitchSnapOnly) {
             target.push_back(mark);
-        } else if (auto grid = markerPitchSnapGrid(mark)) {
+        } else if (auto grid = mark.disabledDegrees.empty()?markerPitchSnapGrid(mark):mark.scaleGrid) {
             Marker candidate=mark;
             candidate.scaleGrid=std::move(grid);
             if(!acceptPitchGrid || acceptPitchGrid(candidate))target.push_back(std::move(candidate));
@@ -117,7 +117,12 @@ inline std::vector<Marker> rollMarkers(const Document &document, std::string_vie
 inline std::vector<Marker> rollPitchSnapMarkers(const Document &document, const Pattern &pattern,
                                                  std::string_view channel, std::string_view selectedClip,
                                                  double cursor) {
-    return rollMarkers(document, pattern.id, channel, selectedClip, cursor, true);
+    // The keyboard needs the full tuning for spelling. Only the snap list
+    // substitutes a reduced grid for the original marker.
+    auto markers=rollMarkers(document, pattern.id, channel, selectedClip, cursor, true);
+    for(auto &marker:markers)
+        if(!marker.disabledDegrees.empty())marker.scaleGrid=marker.rollGrid();
+    return markers;
 }
 
 inline const Marker *rollPitchSnapMarkerAt(std::span<const Marker> markers, double beat) {

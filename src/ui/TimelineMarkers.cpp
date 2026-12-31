@@ -344,6 +344,7 @@ void AppShell::markerEditorPanel() {
             const auto resetScaleView = [&](bool clearSource=true) {
                 if(clearSource)marker.midiUnisonKey.reset();
                 if(clearSource) {
+                    marker.disabledDegrees.clear();
                     marker.scaleBuildSource.reset();
                     draft.scaleBuilder={};
                 }
@@ -521,7 +522,18 @@ void AppShell::markerEditorPanel() {
                         auto &draft = *markerDraft_;
                         try {
                             auto preset = loadCustomMarkerScale(path);
-                            draft.value.scaleGrid=customMarkerScaleGrid(preset);
+                            auto grid=customMarkerScaleGrid(preset);
+                            if(!draft.appearanceGrid || !sameAppearanceLayout(AppearancePitchGrid(*draft.appearanceGrid,document_.referenceHz),
+                                                                            AppearancePitchGrid(grid,document_.referenceHz))) {
+                                auto labels=std::move(draft.value.appearance.octaveLabels);
+                                draft.value.appearance={};
+                                draft.value.appearance.octaveLabels=std::move(labels);
+                                draft.appearanceDegree=0;
+                            }
+                            draft.appearanceGrid=grid;
+                            draft.value.scaleGrid=std::move(grid);
+                            draft.value.disabledDegrees=std::move(preset.disabledDegrees);
+                            draft.scaleBuilder={};
                             draft.value.scaleRoot = preset.rootClass;
                             draft.value.scaleRootOctave = preset.rootOctave;
                             draft.value.scaleRootOffsetCents = preset.rootOffsetCents;
@@ -534,6 +546,7 @@ void AppShell::markerEditorPanel() {
                 if(g().button(L("Save custom scale..."), files.rest(), gui::ButtonStyle::Normal, open)) {
                     try {
                         auto preset = customPreset(marker, draft.customName);
+                        preset.disabledDegrees=marker.disabledDegrees;
                         customMarkerScaleGrid(preset);
                         requestFile(FileDialogKind::CustomScaleSave, [this, preset=std::move(preset)](const auto &path) {
                             try {
@@ -619,6 +632,7 @@ void AppShell::markerEditorPanel() {
                     }
                     if (limitChanged && draft.appearanceGrid) {
                         const AppearancePitchGrid previous(*draft.appearanceGrid,document_.referenceHz);
+                        if(!sameAppearanceLayout(layout,previous))marker.disabledDegrees.clear();
                         auto overrides=std::move(marker.appearance.degrees);
                         marker.appearance.degrees.clear();
                         for (auto &[index,style] : overrides) {
@@ -629,6 +643,7 @@ void AppShell::markerEditorPanel() {
                         }
                         draft.appearanceDegree=0;
                     } else if (draft.appearanceGrid && !sameAppearanceLayout(layout,AppearancePitchGrid(*draft.appearanceGrid,document_.referenceHz))) {
+                        marker.disabledDegrees.clear();
                         auto octaveLabels = std::move(marker.appearance.octaveLabels);
                         marker.appearance = {};
                         marker.appearance.octaveLabels = std::move(octaveLabels);
@@ -759,6 +774,7 @@ void AppShell::markerEditorPanel() {
                     }
                 }
             }
+            if(!scaleMarker)replacement.disabledDegrees.clear();
             if(draft.editing) {
                 if(replacement.numerator != original->numerator || replacement.denominator != original->denominator)
                     replacement.grouping.clear();
@@ -843,8 +859,13 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
             degreeNotation->setArrowBases(*layout.arrowBases);
     }
     form.spacing(4);
+    std::vector<int> *disabled=nullptr;
+    if(markerDraft_ && grid.scale.periodic() && !grid.scale.keyboardMapping) {
+        if(target==AppearanceTarget::Marker)disabled=&markerDraft_->value.disabledDegrees;
+        if(target==AppearanceTarget::MarkerBuilder)disabled=&markerDraft_->scaleBuilder.disabledDegrees;
+    }
     tuningDegreeTable(form,grid.scale,grid.edo,document_.referenceHz,scroll,148,language_,
-                      &appearance,degreeNotation?&*degreeNotation:nullptr);
+                      &appearance,degreeNotation?&*degreeNotation:nullptr,disabled);
     const auto strip=form.row(24);
     const bool compact=strip.w<590;
     gui::Row buttons(strip,6);
@@ -855,17 +876,28 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
     const auto exportButton=buttons.fromRight(buttonWidth(exportLabel));
     const auto importButton=buttons.fromRight(buttonWidth(importLabel));
     const auto clearButton=buttons.fromRight(buttonWidth(clearLabel));
-    if (g().button(clearLabel,clearButton,gui::ButtonStyle::Normal,open && hasScaleAppearance(appearance)))
+    if (g().button(clearLabel,clearButton,gui::ButtonStyle::Normal,open && (hasScaleAppearance(appearance) || (disabled && !disabled->empty())))) {
         appearance={};
+        if(disabled)disabled->clear();
+    }
     if (g().button(importLabel,importButton,gui::ButtonStyle::Normal,open,L("Import appearance preset...")))
         requestFile(FileDialogKind::ScaleAppearanceOpen,[this,grid,target](const auto &path) {
             if (target!=AppearanceTarget::TuningBuilder && !markerDraft_) return;
             try {
-                auto preset=loadScaleAppearancePreset(path,grid);
-                if (target==AppearanceTarget::Marker) markerDraft_->value.appearance=std::move(preset);
+                std::vector<int> degrees;
+                auto preset=loadScaleAppearancePreset(path,grid,&degrees);
+                if (target==AppearanceTarget::Marker) {
+                    if(markerDraft_->appearanceGrid!=grid)return;
+                    markerDraft_->value.appearance=std::move(preset);
+                    markerDraft_->value.disabledDegrees=std::move(degrees);
+                    markerDraft_->scaleBuilder.appearanceGrid.reset();
+                }
                 else {
                     auto &builder=target==AppearanceTarget::TuningBuilder?tuningBuilder_:markerDraft_->scaleBuilder;
-                    if (builder.open && builder.appearanceGrid==grid) builder.appearance=std::move(preset);
+                    if (builder.open && builder.appearanceGrid==grid) {
+                        builder.appearance=std::move(preset);
+                        if(target==AppearanceTarget::MarkerBuilder)builder.disabledDegrees=std::move(degrees);
+                    }
                 }
                 if (markerDraft_) markerDraft_->error.clear();
             } catch(const std::exception &e) {
@@ -874,9 +906,9 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
             }
         });
     if (g().button(exportLabel,exportButton,gui::ButtonStyle::Normal,open,L("Export appearance preset...")))
-        requestFile(FileDialogKind::ScaleAppearanceSave,[this,grid,appearance](const auto &path) {
+        requestFile(FileDialogKind::ScaleAppearanceSave,[this,grid,appearance,degrees=disabled?*disabled:std::vector<int>{}](const auto &path) {
             try {
-                saveScaleAppearancePreset(path,grid,appearance);
+                saveScaleAppearancePreset(path,grid,appearance,degrees);
                 if (markerDraft_) markerDraft_->error.clear();
                 status_=L("Scale appearance preset saved.");
             } catch(const std::exception &e) {
