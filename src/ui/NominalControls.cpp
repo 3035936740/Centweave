@@ -1,4 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "ui/SubgroupFields.h"
+#include "core/WartNotation.h"
 #include "ui/AppShell.h"
 #include "ui/BeginnerGuide.h"
 #include "ui/NominalControls.h"
@@ -16,6 +18,10 @@ std::string mappingDiagnostic(const char *message,const Language &language) {
     const auto tr=[&](const char *key){return localized(key,language);};
     const std::string_view text(message);
     constexpr std::string_view conflict="Conflicting RTT constraint: ",missing="Missing prime ",in=" in mapping basis ";
+    for(const auto *key:{"Dependent subgroup basis","Unsupported prime in subgroup","Interval outside subgroup"}) {
+        const std::string prefix=std::string(key)+": ";
+        if(text.starts_with(prefix))return std::string(tr(key))+"  "+std::string(text.substr(prefix.size()));
+    }
     if(text.starts_with(conflict))
         return std::string(tr("Conflicting RTT constraint"))+"  "+std::string(text.substr(conflict.size()));
     const auto pos=text.find(in);
@@ -84,7 +90,7 @@ std::vector<std::string> ratioFields(const rankScale::Identities &ratios) {
     return fields;
 }
 void setMatrix(NominalMarkerDraft &page,const IntervalMapping &m) {
-    page.rankBasis=mappingNumbers(m.basis,".");
+    page.rankBasis=basisText(m);
     page.rttIdentities=ratioFields(m.rankRatios);
     page.matrix.clear();
     for(const auto &row:m.matrix)page.matrix.push_back(mappingNumbers(row));
@@ -107,16 +113,32 @@ void initRankEditor(NominalMarkerDraft &page) {
 }
 std::vector<int> candidatePrimes(const NominalMarkerDraft &page) {
     if(page.primeSubset.find_first_not_of(" \t")==std::string::npos)return {};
-    return parseMappingNumbers(page.primeSubset);
+    return RationalBasis::parse(page.primeSubset)->primes;
 }
-std::vector<int> expandedBasis(const NominalMarkerDraft &page) {
-    auto basis=parseMappingNumbers(page.basis);
-    if(page.method!=Explicit && page.method!=Wart)
-        for(int p:candidatePrimes(page)) {
-            auto at=std::ranges::lower_bound(basis,p);
-            if(at==basis.end() || *at!=p)basis.insert(at,p);
+std::shared_ptr<const RationalBasis> expandedBasis(const NominalMarkerDraft &page) {
+    auto text=page.basis;
+    if(trimBasis(text).empty()) {
+        std::size_t width=4;
+        if(page.method==Explicit && !page.val.empty())width=parseMappingNumbers(page.val).size();
+        else {
+            const auto limit=std::max(7,page.settings.snap.primeLimit);
+            width=std::min<std::size_t>(128,std::ranges::upper_bound(tuningPrimes(),limit)-tuningPrimes().begin());
+            if(page.method==Wart)if(const auto w=parseWart(page.wart))width=std::max(width,w->steps.size());
         }
-    return basis;
+        text=defaultSubgroup(width);
+    }
+    auto b=RationalBasis::parse(text);
+    // Only an implicit basis may grow to cover a candidate filter. In
+    // particular, a request for 2.3.7 must never acquire a column for 5.
+    if(page.method!=Explicit && page.method!=Wart && trimBasis(page.basis).empty()) {
+        auto primes=b->primes;
+        for(int p:candidatePrimes(page)) {
+            auto at=std::ranges::lower_bound(primes,p);
+            if(at==primes.end() || *at!=p)primes.insert(at,p);
+        }
+        if(primes!=b->primes)b=RationalBasis::parse(mappingNumbers(primes,"."));
+    }
+    return b;
 }
 IntervalMapping mappingFor(const Marker &marker,const NominalMarkerDraft &page) {
     const int n=mappingEdo(page.grid);
@@ -125,15 +147,18 @@ IntervalMapping mappingFor(const Marker &marker,const NominalMarkerDraft &page) 
     if(page.method==Matrix || generated(page)) {
         if(!page.rank)throw std::invalid_argument("The Rank-N recipe no longer matches the grid.");
         if(page.method==Matrix) {
+            if(page.matrix.empty())throw std::invalid_argument("Invalid temperament matrix or generators.");
             std::vector<std::vector<int>> rows;
             for(const auto &row:page.matrix)rows.push_back(parseMappingNumbers(row));
+            const auto b=RationalBasis::parse(trimBasis(page.rankBasis).empty()?defaultSubgroup(rows.at(0).size()):page.rankBasis);
             return rankScale::temperament(*page.rank,rankScale::parseIdentities(page.rttIdentities),
-                                          parseMappingNumbers(page.rankBasis),std::move(rows));
+                                          b->primes,std::move(rows),subgroupKey(*b));
         }
         auto labels=page.method==Auto?rankScale::Identities(page.rank->axes.size()):
                      rankScale::parseIdentities(page.identities);
+        const auto b=oddMatch(page)?nullptr:expandedBasis(page);
         return rankScale::generatorMapping(*page.rank,std::move(labels),
-            oddMatch(page)?mappingPrimes(511):expandedBasis(page),oddMatch(page));
+            b?b->primes:mappingPrimes(511),oddMatch(page),b?subgroupKey(*b):std::string{});
     }
     if(page.method>=RTT) {
         const auto index=std::size_t(page.method-RTT);
@@ -157,14 +182,22 @@ IntervalMapping mappingFor(const Marker &marker,const NominalMarkerDraft &page) 
     }
     // The prime and odd ceilings are search filters. Reducing a ceiling
     // must not remove an existing manual spelling from the mapping basis.
-    const auto basis=page.method==Odd?mappingPrimes(511):expandedBasis(page);
-    // A generator and a period define a grid, not a unique map of primes.
-    // Do not infer a Val even when the finite rank chain happens to be an EDO.
-    if(subgroupMatch(page) || page.method==Odd || page.method==Table || (page.method==Auto && !n))
-        return tableMapping(subgroupMatch(page)?MappingKind::Subgroup:page.method==Odd?MappingKind::OddLimit:MappingKind::Table,basis);
-    if(page.method==Explicit)return edoMapping(n,basis,{},parseMappingNumbers(page.val));
-    if(page.method==Wart && page.wart.empty())throw std::invalid_argument("Enter a Wart for this EDO.");
-    return edoMapping(n,basis,page.method==Wart?page.wart:std::string_view{});
+    if(page.method==Odd)return tableMapping(MappingKind::OddLimit,mappingPrimes(511));
+    const auto b=expandedBasis(page);
+    if(subgroupMatch(page) || page.method==Table || (page.method==Auto && !n)) {
+        IntervalMapping m;
+        m.kind=subgroupMatch(page)?MappingKind::Subgroup:MappingKind::Table;
+        m.name=subgroupMatch(page)?"JI subgroup":"Degree table";
+        m.basis=b->primes;m.subgroup=subgroupKey(*b);
+        validateMapping(m);
+        return m;
+    }
+    if(page.method==Explicit)return subgroupEdo(n,*b,{},parseMappingNumbers(page.val));
+    if(page.method==Wart) {
+        if(page.wart.empty())throw std::invalid_argument("Enter a Wart for this EDO.");
+        return subgroupEdo(n,*b,page.wart,{},page.basisWarts);
+    }
+    return subgroupEdo(n,*b);
 }
 } // namespace
 
@@ -186,10 +219,11 @@ void selectMethod(NominalMarkerDraft &page,const IntervalMapping &m,bool automat
     }
     if(!automatic && m.kind==MappingKind::Regular && !page.settings.followRankGenerator)
         page.generators=m.generators;
-    page.basis=m.kind==MappingKind::OddLimit?"2.3.5.7":mappingNumbers(m.searchBasis(),".");
+    page.basis=m.kind==MappingKind::OddLimit?"2.3.5.7":basisText(m);
     page.val=mappingNumbers(m.val);
-    page.wart=m.wart;
-    page.primeSubset=mappingNumbers(page.settings.snap.primeSubset,".");
+    page.wart=m.wart;page.basisWarts=m.basisWarts;
+    page.primeSubset=page.settings.snap.subgroupSubset.empty()?mappingNumbers(page.settings.snap.primeSubset,"."):
+                     page.settings.snap.subgroupSubset;
     page.subset.clear();
     for(auto ratio:page.settings.snap.ratioSubset) {
         if(!page.subset.empty())page.subset+=" ";
@@ -203,16 +237,17 @@ IntervalMapping prepareMapping(const Marker &marker,const NominalMarkerDraft &pa
     s.automatic=page.method==Auto;
     if(page.method==Matrix)s.followRankGenerator=true;
     s.snap.primeSubset=candidatePrimes(page);
+    s.snap.subgroupSubset=s.snap.primeSubset.empty()?"":subgroupKey(*RationalBasis::parse(page.primeSubset));
     s.snap.ratioSubset=parseRatioSubset(page.subset);
     m.id=s.scheme;
     reconcileSpellings(s,page.grid);
-    if(page.original && (m.basis!=page.original->basis || m.searchBasis()!=page.original->searchBasis() ||
+    if(page.original && (m.basis!=page.original->basis || m.subgroup!=page.original->subgroup || m.searchBasis()!=page.original->searchBasis() ||
                          m.val!=page.original->val || m.kind!=page.original->kind)) {
         s.snap.preferredByStep.clear();s.snap.preferredByRow.clear();
         for(auto &row:s.spellings) {
             const auto outside=[&](TuningRatio r) {
                 const auto v=tuningMonzo(r);
-                return !v || !monzoCoordinates(*v,m.basis);
+                return !v || !mappingCoordinates(m,*v);
             };
             if(outside(row.primary) || std::ranges::any_of(row.aliases,outside))row.pending=true;
         }
@@ -240,6 +275,7 @@ void AppShell::openMappingPage(MarkerDraft &draft,PatternPitchGrid grid) {
         page.settings.automatic=true;
         page.settings.snap.maxDeviationCents.reset();
         if(page.rank)setMatchDefaults(page);
+        else if(mappingEdo(page.grid))page.basis.clear();
     }
     if(page.method==Matrix || page.method==Generators)initRankEditor(page);
     if(page.settings.active())reconcileSpellings(page.settings,page.grid);
@@ -344,7 +380,7 @@ int matchFamily(const NominalMarkerDraft &page,int method) {
 void setMatchDefaults(NominalMarkerDraft &page) {
     auto &s=page.settings.snap;
     const bool odd=oddMatch(page);
-    // Prime subgroups and odd limits answer different questions. The latter
+    // Subgroups and odd limits answer different questions. The latter
     // should not accidentally retain the previous subgroup's prime ceiling.
     if(!odd)page.basis="2.3.5.7.11";
     page.primeEdited=false;
@@ -372,7 +408,7 @@ void switchMethod(NominalMarkerDraft &page,int previous) {
     } else {
         const GridSnap plain;
         page.primeEdited=false;
-        page.basis="2.3.5.7";
+        page.basis=mappingEdo(page.grid)?"":"2.3.5.7";
         s.primeLimit=plain.primeLimit;s.oddLimit=plain.oddLimit;
         s.recognitionCents=plain.recognitionCents;
     }
@@ -393,11 +429,11 @@ void rankInputs(Form &form,NominalMarkerDraft &page,Language lang) {
         return;
     }
     if(matrix) {
-        if(form.textField(L("Prime basis"),page.rankBasis,"2.3.5.7") && !page.primeEdited)try {
-            const auto basis=parseMappingNumbers(page.rankBasis);
+        if(subgroupField(form,L("Subgroup"),page.rankBasis,page.boundRank,0,nullptr,nullptr,&page.matrix) && !page.primeEdited)try {
+            const auto basis=RationalBasis::parse(page.rankBasis)->primes;
             if(basis.back()>=2 && basis.back()<=maxRatioPresetPrime)page.settings.snap.primeLimit=basis.back();
         } catch(const std::invalid_argument &) {}
-        form.wrapped(L("Columns follow the prime basis. Each row counts steps along P or one generator."));
+        form.wrapped(L("Columns follow the subgroup basis. Each row counts steps along P or one generator."));
     } else form.wrapped(L("Blank uses the original ratio. Enter a ratio or Monzo to name a cents axis without retuning it."));
     const auto cells=[&](gui::Rect row) {
         const auto control=row.cutLeft(form.labelWidth());
@@ -422,7 +458,7 @@ void rankInputs(Form &form,NominalMarkerDraft &page,Language lang) {
     }
     if(!matrix)return;
     if(form.button(L("Derive from axes")))try {
-        setMatrix(page,rankScale::independentMapping(r,rankScale::parseIdentities(fields)));
+        setMatrix(page,rankScale::independentMapping(r,rankScale::parseIdentities(fields),page.rankBasis));
         page.error.clear();
     } catch(const std::invalid_argument &e) {page.error=L(e.what());}
     form.sameLine();
@@ -448,7 +484,7 @@ void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Lan
     auto L=[&](const char *s){return localized(s,lang);};
     auto &s=page.settings;
     auto &snap=s.snap;
-    std::vector<std::string> methods{L("Automatic"),"Patent Val",L("Explicit Val"),L("Wart notation"),
+    std::vector<std::string> methods{L("Automatic"),L("Patent Val"),L("Explicit Val"),L("Wart notation"),
         L("JI subgroup · tolerance"),L("Odd limit · tolerance"),L("Degree table · manual")};
     // Only show the two recipe-specific choices for a Rank-N scale.
     const bool showRank=page.rank || page.method==Generators || page.method==Matrix;
@@ -496,7 +532,7 @@ void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Lan
             snap.primeLimit=rule.basis.back();
         } catch(const std::invalid_argument &) {} // An incomplete Val is handled below.
         if(page.method==Explicit && page.val.empty())try {
-            page.val=mappingNumbers(edoMapping(mappingEdo(page.grid),parseMappingNumbers(page.basis)).val);
+            page.val=mappingNumbers(expandedBasis(page)->val(mappingEdo(page.grid)));
         } catch(const std::invalid_argument &) {}
         if(page.method==Wart && page.wart.empty())page.wart=std::to_string(mappingEdo(page.grid));
     }
@@ -511,9 +547,10 @@ void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Lan
         if(generated(page))rankFallback(form,page,lang);
     }
     if(page.method<RTT && page.method!=Matrix && !oddMatch(page) && !(page.method==Auto && regularSource(marker))) {
-        if(form.textField(L("Prime basis"),page.basis,"2.3.5.7") && !page.primeEdited) {
+        if(subgroupField(form,L("Subgroup"),page.basis,page.boundBasis,mappingEdo(page.grid),
+                         &page.basisWarts,&page.val) && !page.primeEdited) {
             try {
-                const auto primes=parseMappingNumbers(page.basis);
+                const auto primes=expandedBasis(page)->primes;
                 if(!primes.empty() && primes.back()>=2 && primes.back()<=maxRatioPresetPrime)
                     snap.primeLimit=primes.back();
             } catch(const std::invalid_argument &) {} // The live preview explains incomplete input.
@@ -531,19 +568,23 @@ void mappingOptions(Form &form,NominalMarkerDraft &page,const Marker &marker,Lan
     if(page.method==Explicit)form.textField("Val",page.val,"<31 49 72 87]");
     if(page.method==Wart)form.textField("Wart",page.wart,"12d");
     try {
+        if(page.method==Wart)wartFields(form,page.basis,page.basisWarts);
         const auto m=mappingFor(marker,page);
         form.heading(L("Active mapping"));
         std::string detail=std::string(m.constraints?"RTT":L(m.name.c_str()))+"    ·    ";
         if(oddMatch(page))detail+=std::string(L("Odd parts up to"))+" "+std::to_string(snap.oddLimit);
-        else detail+=mappingNumbers(m.searchBasis(),".");
+        else detail+=basisText(m);
         if(m.kind==MappingKind::Regular)detail+="    ·    Rank-"+std::to_string(m.generators.size());
         const auto grid=MappingGrid(page.grid,440.);
-        if(m.constraints)detail+="    ·    2/1 = "+mappingCents(rankScale::mappedOctave(m),false,6);
+        if(m.constraints) {
+            if(mappingCoordinates(m,{{2,1}}))detail+="    ·    2/1 = "+mappingCents(rankScale::mappedOctave(m),false,6);
+        }
         else if(grid.period>0.)detail+="    ·    "+mappingCents(grid.period);
         form.wrapped(detail);
+        if(!m.subgroup.empty() && !m.val.empty())valErrors(form,*RationalBasis::parse(m.subgroup),m.divisions,m.val);
         if(page.primeSubset.empty() && !oddMatch(page) && snap.primeLimit<m.searchBasis().back()) {
             form.dim(std::string(L("Candidate prime limit"))+"   "+std::to_string(snap.primeLimit));
-            if(form.button(L("Use the full prime basis"))) {
+            if(form.button(L("Use the full basis"))) {
                 snap.primeLimit=m.searchBasis().back();page.primeEdited=false;
             }
         }
@@ -645,8 +686,8 @@ void mappingSearch(Form &form,NominalMarkerDraft &page,Language lang) {
     auto &s=page.settings.snap;
     form.heading(L("Candidate limits"));
     const bool odd=oddMatch(page),subgroup=subgroupMatch(page);
-    form.textField(L("Prime subset"),page.primeSubset,"2.3.7.11");
-    form.wrapped(L("Replaces the prime limit. Start with 2 and list primes in ascending order. Leave blank to use the limit."));
+    form.textField(L("Subgroup filter"),page.primeSubset,"2.3.25.7.13/11");
+    form.wrapped(L("Replaces the prime limit. Enter independent ratios in order or leave blank to use the limit."));
     const bool subset=page.primeSubset.find_first_not_of(" \t")!=std::string::npos;
     form.pushDisabled(subset);
     if(odd) {
@@ -693,8 +734,8 @@ void rememberDegree(NominalMarkerDraft &page,int degree,TuningRatio ratio,bool a
     auto item=std::ranges::find_if(rows,[&](const auto &r){return !r.pending && r.degree==degree;});
     if(degree==0 && ratio!=TuningRatio{1,1} && !alias)throw std::invalid_argument("The root must be 1/1.");
     const auto monzo=tuningMonzo(ratio);
-    if(!monzo || !page.preview || !monzoCoordinates(*monzo,page.preview->mapping().basis))
-        throw std::invalid_argument("Degree spelling outside the selected prime basis.");
+    if(!monzo || !page.preview || !mappingCoordinates(page.preview->mapping(),*monzo))
+        throw std::invalid_argument("Degree spelling outside the selected subgroup.");
     if(item!=rows.end() && !confirmedDegree(page.preview->settings(),degree)) {
         item->pending=true;
         item=rows.end();
@@ -830,7 +871,7 @@ void AppShell::useRttDraft(MarkerDraft &draft,bool review) {
     auto &s=page.settings;
     page.method=modeOf(editor.draft);
     page.constrained=editor.draft;
-    page.basis=mappingNumbers(editor.draft.basis,".");
+    page.basis=basisText(editor.draft);
     s.automatic=false;s.followRankGenerator=false;
     s.snap.preferredByRow.clear();s.snap.preferredByStep.clear();
     if(!page.primeEdited)s.snap.primeLimit=editor.draft.basis.back();
@@ -874,7 +915,7 @@ void AppShell::mappingPage(MarkerDraft &draft) {
             form.heading(L("Choosing a mapping"));
             form.wrapped(L("RTT constraints change nominal links. Tempering removes an interval from the mapping. Locks fix the tuning without changing rank. The keyboard grid stays as written."));
             form.wrapped(L("A Monzo lists prime exponents. A Val maps those primes to steps. For multiple generators, an RTT matrix maps each prime to generator counts."));
-            form.wrapped(L("Rank-N Auto uses generator ratios or Monzos first. For missing identities, tolerance limits the error in cents. A JI subgroup restricts prime factors. Odd limit bounds the odd parts of the reduced numerator and denominator."));
+            form.wrapped(L("Rank-N Auto uses generator ratios or Monzos first. For missing identities, tolerance limits the error in cents. A JI subgroup allows integer products of its basis ratios and their inverses. Odd limit bounds the odd parts of the reduced numerator and denominator."));
             form.wrapped(L("Preview candidates, then check degree spellings before applying. Several ratios can map to the same step."));
             form.heading("XenWiki");
             gui::Row links(form.row(26));
@@ -982,7 +1023,7 @@ void AppShell::mappingPage(MarkerDraft &draft) {
                 if(m.kind==MappingKind::Regular)topic=m.preset.empty()?"Temperament_mapping_matrix":temperamentWikiPage(m.preset);
                 else if(m.kind==MappingKind::OddLimit)topic="Odd_limit";
                 else if(generated(page))topic="Generator";
-                else if(m.kind==MappingKind::Subgroup)topic="11-limit";
+                else if(m.kind==MappingKind::Subgroup || !m.subgroup.empty())topic="Just_intonation_subgroup";
                 else if(m.table())topic="Just_intonation";
             }catch(const std::exception &) {}
             const auto url=std::string("https://en.xen.wiki/w/")+topic;

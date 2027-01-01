@@ -2204,6 +2204,7 @@ class AppShell {
     std::optional<ScorePreviewLayers> scorePreviewLayers_;
     ScorePreviewSettings scorePreviewSettings_;
     std::optional<TonnetzView> tonnetzDraft_;
+    std::string tonnetzBound_,appearanceBound_,jiBound_;
     PitchOffsetText tonnetzOffsetText_;
     void tonnetzControls(Form &);
     void openScorePreview();

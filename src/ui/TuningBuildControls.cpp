@@ -1,4 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "ui/SubgroupFields.h"
+#include "core/ScaleAppearance.h"
 #include "ui/AppShell.h"
 #include "ui/TuningControls.h"
 #include "core/ScaleBuilder.h"
@@ -166,7 +168,7 @@ void regularSummary(Form &form,std::span<const std::string> values,Language lang
     form.dim(mapping);
 }
 
-bool justGeneratorFields(Form &form,std::vector<std::string> &v,Language language,double rootHz,bool advanced) {
+bool justGeneratorFields(Form &form,std::vector<std::string> &v,Language language,double rootHz,bool advanced,std::string &jiBound) {
     const auto l=[&](const char *s){return localized(s,language);};
     const auto label=[&](ji::Field field){return l(ji::fields[field].label.data());};
     bool changed=false;
@@ -219,14 +221,28 @@ bool justGeneratorFields(Form &form,std::vector<std::string> &v,Language languag
             }
         }
         if(mode==JiMode::Free)field(ji::Ratios);
-        if(mode==JiMode::Subgroup)field(ji::Subgroup);
+        if(mode==JiMode::Subgroup)field(ji::Subgroup,"2.3.25.7.13/11");
         if(mode==JiMode::Fifths)integer(ji::Down,0,int(std::clamp(value(ji::Size,13),1.,double(maxTuningDegrees)))-1);
         if(mode==JiMode::Harmonics)integer(ji::Partial,1,1000000);
         return changed;
     }
     char hz[40];std::snprintf(hz,sizeof(hz),"%.4f Hz",rootHz);
     field(ji::Frequency,hz);
-    if(mode==JiMode::Ringer || mode==JiMode::Detemper)field(ji::Val,l("Patent val"));
+    if(mode==JiMode::Ringer || mode==JiMode::Detemper) {
+        std::vector<int> counts;
+        try {
+            if(!v[ji::ValWarts].empty())counts=parseMappingNumbers(v[ji::ValWarts]);
+            const bool explicitVal=v[ji::Val].starts_with('<');
+            if(subgroupField(form,label(ji::ValBasis),v[ji::ValBasis],jiBound,int(std::clamp(value(ji::Size,12),1.,256.)),
+                             &counts,explicitVal?&v[ji::Val]:nullptr)) {
+                changed=true;
+                if(explicitVal && !v[ji::Val].starts_with('<'))v[ji::Val]="<"+v[ji::Val]+"]";
+            }
+            field(ji::Val,l("Patent val"));
+            if(!v[ji::Val].starts_with('<') && wartFields(form,v[ji::ValBasis],counts))changed=true;
+            v[ji::ValWarts]=mappingNumbers(counts);
+        } catch(const std::invalid_argument &error) {form.warning(l(error.what()));}
+    }
     if(mode==JiMode::Neji)integer(ji::Denominator,0,1000000);
     const bool fixed=mode==JiMode::Neji && value(ji::Denominator,0)>0;
     if(mode==JiMode::Prime || mode==JiMode::Subgroup || mode==JiMode::Ringer || (grid && !fixed))
@@ -557,7 +573,7 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
     const auto fields=[&](bool advanced) {
         if(!method)return;
         if(just) {
-            if(justGeneratorFields(form,draft.inputs,language,referenceHz*std::exp2(rootCents/1200.),advanced))
+            if(justGeneratorFields(form,draft.inputs,language,referenceHz*std::exp2(rootCents/1200.),advanced,jiBound_))
                 needsBuild=true;
         } else if(regular) {
             if(regularFields(form,draft.inputs,method->fields,language,advanced))needsBuild=true;
@@ -604,13 +620,13 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
             draft.error.clear();
             needsBuild=true;
         }
-        const bool structureField=method && method->fields.back().label=="Structure" &&
+        const bool structureField=method && (just || method->fields.back().label=="Structure") &&
             (!just || draft.inputs[ji::Mode]==jiModes[int(JiMode::Harmonics)]) &&
             (method->name!="Concordance shell" || draft.inputs[5]=="1");
         const bool currentSet=!method && draft.useCurrent && !current.scale.periodic();
         if (structureField) {
             if (just || method->name=="Harmonic series segment" || method->name=="Subharmonic series segment")
-                choice("Structure",draft.inputs.back(),{"aperiodic","periodic"});
+                choice("Structure",just?draft.inputs[ji::Structure]:draft.inputs.back(),{"aperiodic","periodic"});
             else choice("Structure",draft.inputs.back(),{"finite","periodic"});
         } else form.valueRow(l("Structure"),l(currentSet?
             (current.scale.structure==ScaleStructure::Finite?"finite":"aperiodic"):"periodic"));
@@ -622,11 +638,11 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
                                integerEquave?"2":just?"2/1":"2/1, 11/9, 347.408 cents"))needsBuild=true;
             if(teaching && edt && input!="3/1")
                 guideMarkerCue(form.lastRect().cutLeft(form.labelWidth()),"Click Period / Equave. Press Ctrl+A, type 3/1 and press Enter.");
-            if (structureField && draft.inputs.back()!="periodic")
+            if (structureField && (just?draft.inputs[ji::Structure]:draft.inputs.back())!="periodic")
                 form.dim(l("The last pitch is playable. Pitches do not repeat."));
             else form.wrapped(l("The scale period also defines pitch class equivalence here. An octave is always 2/1 (1200 cents)."),
                          g.theme().textDim);
-        } else if (currentSet || (structureField && draft.inputs.back()!="periodic"))
+        } else if (currentSet || (structureField && (just?draft.inputs[ji::Structure]:draft.inputs.back())!="periodic"))
             form.dim(l("The last pitch is playable. Pitches do not repeat."));
         else form.dim(l("The construction determines the repeat interval."));
         fields(true);
@@ -695,8 +711,12 @@ std::optional<PatternPitchGrid> AppShell::tuningBuildControls(Form &form,ScaleBu
                 }
                 const auto naming=frameworkAppearanceGrid(grid);
                 if(!naming)draft.appearance.frameworkBackground=draft.appearance.frameworkNotes=draft.appearance.frameworkDegrees=false;
-                if(!naming || naming->scale.mode!="edo" || !edoNotationVal(naming->edo,draft.appearance.wart))
-                    draft.appearance.wart.clear();
+                bool valid=false;
+                try {valid=naming && naming->scale.mode=="edo" && edoNotationVal(naming->edo,keyboardWart(naming->edo,draft.appearance));}
+                catch(const std::invalid_argument &) {}
+                if(!valid) {
+                    draft.appearance.wart.clear();draft.appearance.wartBasis.clear();draft.appearance.basisWarts.clear();
+                }
             }
             draft.appearanceGrid=grid;
         }

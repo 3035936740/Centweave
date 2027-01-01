@@ -74,4 +74,32 @@
                     {480+(pt.i+.5f*pt.j)*22.5f,270-.8660254f*pt.j*22.5f});
     require(hit && hit->detail.find("~5/4")!=std::string::npos && hit->detail.find("~81/64")!=std::string::npos,
             "A11 sounding mode dropped one voice");
+    look.tonnetz.valMode=TonnetzValMode::Custom;
+    look.tonnetz.valText="12 18 28";
+    frame(0.);
+    require(cache.tonnetzGrid && cache.tonnetzGrid->layers==2 && cache.tonnetzGrid->cycle(6)==2,
+            "Custom Val did not rebuild layers");
+    look.tonnetz.valMode=TonnetzValMode::Patent;
+    look.tonnetz.valText.clear();
+    frame(0.);
+    require(cache.tonnetzGrid && cache.tonnetzGrid->layers==1 && cache.tonnetzGrid->a==7,
+            "Patent Val kept custom layers");
+    look.tonnetz.valMode=TonnetzValMode::Wart;
+    look.tonnetz.valText="17c";
+    frame(0.);
+    require(!cache.tonnetzGrid,"Incompatible Wart returned a stale lattice");
+    look.tonnetz.valMode=TonnetzValMode::Marker;
+    look.tonnetz.valText.clear();
+    auto edited=chord;
+    edited.intervalMappings.front()=edoMapping(12,{2,3,5,7},"",{12,18,28,34});
+    edited.intervalMappings.front().id=scheme.id;
+    refreshNominalLinks(edited,&chord);
+    const auto mappedScene=makeScorePreview(edited,{},look);
+    const auto mappedLayers=prepareScorePreviewLayers(*mappedScene,look);
+    for(double t:{0.,1.2,-.1}){
+        list.clear();
+        drawScorePreview(list,font,{0,0,960,540},*mappedScene,mappedLayers,look,t);
+        require(mappedLayers.tonnetzGrid && mappedLayers.tonnetzGrid->layers==2,
+                "Marker Val dropped on playback or rest");
+    }
 }

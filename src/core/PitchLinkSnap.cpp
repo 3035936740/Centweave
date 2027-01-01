@@ -1,4 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/Subgroup.h"
 #include "core/PitchLinkSnap.h"
 #include "core/PitchRatioInput.h"
 #include "core/TuningMonzo.h"
@@ -234,6 +235,7 @@ class RatioSpace {
     const LinkSnapSettings &s;
     Bounds bounds;
     Candidates pool;
+    std::shared_ptr<const RationalBasis> subgroup;
     int work=0;
     void visit() {
         if(++work>300000 || pool.size()>=65536)throw std::invalid_argument(tooMany);
@@ -249,7 +251,8 @@ class RatioSpace {
     void lattice(std::span<const int> basis,unsigned source,TuningRatio ratio={1,1}) {
         visit();
         const bool skip=bounds.low<=0 && bounds.high>=0;
-        if(skip || basis.empty())pool.push_back(rational(ratio,source));
+        if((skip || basis.empty()) && (source!=LinkSubgroup || subgroup->standard ||
+           subgroup->coordinates(*tuningMonzo(ratio))))pool.push_back(rational(ratio,source));
         const auto remaining=bounds.height-tenneyHeight(ratio);
         for(std::size_t i=0;i<basis.size();++i) {
             const auto p=std::uint64_t(basis[i]);
@@ -344,16 +347,8 @@ public:
             lattice(std::span(primes.begin(),std::upper_bound(primes.begin(),primes.end(),limit)),LinkPrime);
         }
         if(s.subgroupEnabled) {
-            std::vector<int> basis;
-            tokens(s.subgroup,true,[&](auto word){
-                const int p=integer(word,2,maxRatioPresetPrime);
-                if(!isTuningPrime(p) || std::ranges::find(basis,p)!=basis.end())
-                    throw std::invalid_argument("Enter distinct primes, e.g. 2.3.7.");
-                basis.push_back(p);
-            });
-            if(basis.empty())throw std::invalid_argument("Enter distinct primes, e.g. 2.3.7.");
-            std::ranges::sort(basis);
-            lattice(basis,LinkSubgroup);
+            subgroup=RationalBasis::parse(s.subgroup);
+            lattice(subgroup->primes,LinkSubgroup);
         }
         if(s.oddEnabled)oddSpace();
         if(s.powersEnabled)powers();
@@ -502,10 +497,11 @@ LinkSnapCache buildLinkSnap(const LinkSnapSettings &s) {
     LinkSnapCache cache;
     cache.settings=s;
     validateAdaptiveSettings(s.adaptive);
-    if(s.custom.size()>16384 || s.subgroup.size()>256 || s.generators.size()>12)
+    if(s.custom.size()>16384 || s.subgroup.size()>2048 || s.generators.size()>12)
         throw std::invalid_argument("Snap list too long.");
     if(s.reduction!="none" && s.reduction!="octave" && s.reduction!="period")
         throw std::invalid_argument("Unsupported pitch link preset.");
+    if(s.subgroupEnabled && !s.only && !s.off)cache.settings.subgroup=RationalBasis::parse(s.subgroup)->text;
     if(s.off)return cache;
     if(s.offerComma || (s.adaptiveMode && s.adaptive.comma!=AdaptiveComma::Preserve)) {
         cache.maxComma=centValue(trimmed(s.maxComma)).value_or(-1.);

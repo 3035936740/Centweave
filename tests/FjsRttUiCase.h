@@ -201,7 +201,7 @@ if(fjsCase) {
         app.rollPitchLinkGesture_={};
     }
     gear();select("Interval space");frame();frame();
-    select("Prime limit");select("Prime subgroup");app.linkDraft_.subgroup="2.3.7.11";frame();frame();
+    select("Prime limit");select("Subgroup");app.linkDraft_.subgroup="2.3.7.11";frame();frame();
     select("Apply");frame();
     require(linkCorrectionPrimes(app.linkSnap_)==std::vector<int>{7,11},"Excluded 5 returned via Common ratios");
     gear();select("Interval space");frame();frame();
@@ -398,6 +398,16 @@ if(fjsCase) {
                 std::ranges::count(draft.options,FjsName{4,1,4},&FjsChoice::name)==1 &&
                 std::ranges::any_of(draft.options,[](const FjsChoice &c){return c.edge==PitchLinkInterval{{{13,8}}};}),
                 "Fourth prime was missing from the comparison or repeated the base name");
+        key(gui::Key::Escape);frame();
+        settings.subgroup="2.3.25.7.13/11";
+        app.linkSnap_=buildLinkSnap(settings);
+        app.beginFjsLink(pattern(),"a",cell,true,{});
+        frame();frame();
+        const auto &mixed=app.fjsDraft_->options;
+        require(std::ranges::any_of(mixed,[](const auto &o){return o.name.upper=="25";}) &&
+                std::ranges::any_of(mixed,[](const auto &o){return o.name.upper=="13" && o.name.lower=="11";}) &&
+                std::ranges::none_of(mixed,[](const auto &o){return o.name.upper=="5" || o.name.lower=="5";}),
+                "FJS split a rational correction");
         key(gui::Key::Escape);frame();
         settings.subgroup="2.3.5.11";
         app.linkSnap_=buildLinkSnap(settings);
@@ -677,6 +687,27 @@ if(fjsCase) {
     select("Cancel");frame();frame();
     app.setUiTheme(previousTheme,false);frame();frame();
     checkCancel();
+    {
+        auto &work=*app.markerDraft_->mappingPage;
+        const auto saved=work.basis;
+        work.basis="2.3.5^2.7.13/11";
+        openRtt();
+        select("Copy current RTT");frame();frame();
+        auto &editor=*work.rtt;
+        require(editor.basis=="2.3.25.7.13/11" && editor.draft.matrix.front().size()==5 &&
+                editor.original && nearHz(editor.current("25/16"),mapInterval(*editor.original,{{2,-4},{5,2}}).cents),
+                "RTT copy changed the rational basis or its tuning");
+        locate("25/16",true);locate("13/11",true);shot("06-subgroup-copy");
+        select("Reset tuning to JI");frame();frame();
+        require(editor.basis=="2.3.25.7.13/11" && nearHz(editor.current("25/16"),1200.*std::log2(25./16)),
+                "Reset replaced the subgroup");
+        editor.basis="2.3.5.25";select("Update basis");frame();frame();
+        require(!editor.error.empty() && editor.draft.subgroup=="2.3.25.7.13/11","Dependent basis committed");
+        editor.basis="3.5.7";select("Update basis");frame();frame();
+        require(editor.draft.subgroup=="3.5.7" && rtt::inspect(editor.draft).rank==3,"Octaveless subgroup");
+        select("Cancel");frame();frame();
+        work.basis=saved;
+    }
     select("Use for nominal links");frame();frame();
     openRtt();
     auto &page=*app.markerDraft_->mappingPage;

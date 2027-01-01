@@ -49,12 +49,16 @@ json scaleAppearanceData(const ScaleAppearance &a) {
                  {"backgroundEnabled",a.backgroundEnabled},{"degreesEnabled",a.degreesEnabled},
                  {"noteColorsEnabled",a.noteColorsEnabled}};
     if (!a.octaveLabels.empty()) data["octaveLabels"] = a.octaveLabels;
+    if(!a.wartBasis.empty())data["wartBasis"]=a.wartBasis;
+    if(!a.basisWarts.empty())data["basisWarts"]=a.basisWarts;
     if (!a.wart.empty() || a.frameworkDegrees || a.frameworkNotes || a.frameworkBackground) data["wart"] = a.wart;
     return data;
 }
 
 ScaleAppearance readScaleAppearance(const json &data, const PatternPitchGrid *grid) {
     ScaleAppearance result;
+    result.wartBasis=data.value("wartBasis",std::string{});
+    result.basisWarts=data.value("basisWarts",std::vector<int>{});
     result.wart=data.value("wart",std::string{});
     result.frameworkBackground=data.value("frameworkBackground",false);
     result.frameworkDegrees=data.value("frameworkDegrees",false);
@@ -507,7 +511,7 @@ static constexpr int hostPitchProjectVersion=97;
 static constexpr int drumKitProjectVersion=98;
 static constexpr int automationSectionProjectVersion=99;
 static constexpr int tonnetzProjectVersion=100;
-static constexpr int newestProjectVersion=notationVersion;
+static constexpr int newestProjectVersion=subgroupVersion;
 static void saveScaleSettings(json &owner,const ScaleAppearance &appearance,
                               const std::optional<ScaleBuildSource> &source) {
     if (hasScaleAppearance(appearance)) owner["scaleAppearance"]=scaleAppearanceData(appearance);
@@ -535,6 +539,12 @@ static bool usesMixerBoost(const Document &d){
     return d.masterGain>2 || std::ranges::any_of(d.mixer,[](const MixerStrip &strip){return strip.gain>2;});
 }
 static int requiredProjectVersion(const Document &d){
+    const auto newRecipe=[](const auto &source){return source && source->method=="Custom JI generator" && source->inputs.size()>17;};
+    if(!d.tonnetz.valBasis.empty() || !d.appearance.get().wartBasis.empty() || newRecipe(d.scaleBuildSource) ||
+       std::ranges::any_of(d.intervalMappings,[](const auto &m){return !m.subgroup.empty();}) ||
+       std::ranges::any_of(d.patterns,[&](const auto &p){return !p.appearance.get().wartBasis.empty() || newRecipe(p.scaleBuildSource);}) ||
+       std::ranges::any_of(d.markers,[&](const auto &m){return !m.appearance.wartBasis.empty() || newRecipe(m.scaleBuildSource) ||
+            !m.mapping.get().snap.subgroupSubset.empty();}))return subgroupVersion;
     if(std::ranges::any_of(d.intervalMappings,[](const auto &m){return m.constraints.has_value();}) ||
        std::ranges::any_of(d.patterns,hasFjs))return notationVersion;
     if(hasIntervalMappings(d)) {
@@ -734,6 +744,13 @@ nlohmann::json projectData(const Document &d, bool currentSchema) {
         j["tonnetz"]={{"enabled",v.enabled},{"edo",v.edo},{"note",v.note},{"octave",v.octave},
                       {"notation",v.notation},{"offset",v.offset},{"tolerance",v.tolerance},
                       {"showAxes",v.showAxes},{"showStats",v.showStats}};
+        if(v.valMode) {
+            constexpr std::array names{"marker","patent","wart","custom"};
+            j["tonnetz"]["valMode"]=names.at(std::size_t(*v.valMode));
+            if(!v.valBasis.empty())j["tonnetz"]["valBasis"]=v.valBasis;
+            if(!v.basisWarts.empty())j["tonnetz"]["basisWarts"]=v.basisWarts;
+            if(v.hasValInput())j["tonnetz"]["valText"]=v.valText;
+        }
     }
     saveIntervalMappings(j,d);
     if (!d.chordAnnotations.empty()) {
@@ -1162,6 +1179,20 @@ static Document parseProjectDataImpl(json j,const Document *before) {
                    integer("notation"),it->at("offset").get<std::string>(),it->at("tolerance").get<double>()};
         d.tonnetz.showAxes=it->value("showAxes",true);
         d.tonnetz.showStats=it->value("showStats",true);
+        if(it->contains("valMode")) {
+            const auto mode=it->at("valMode").get<std::string>();
+            if(mode=="marker")d.tonnetz.valMode=TonnetzValMode::Marker;
+            else if(mode=="patent")d.tonnetz.valMode=TonnetzValMode::Patent;
+            else if(mode=="wart")d.tonnetz.valMode=TonnetzValMode::Wart;
+            else if(mode=="custom")d.tonnetz.valMode=TonnetzValMode::Custom;
+            else throw std::runtime_error("Invalid Tonnetz Val mode");
+        }
+        if(it->contains("valBasis") || it->contains("basisWarts")) {
+            if(version<subgroupVersion)throw std::runtime_error("Invalid Tonnetz subgroup version");
+            d.tonnetz.valBasis=it->at("valBasis").get<std::string>();
+            d.tonnetz.basisWarts=it->value("basisWarts",std::vector<int>{});
+        }
+        d.tonnetz.valText=it->value("valText",std::string{});
     }
     readIntervalMappings(j,d,version);
     if (j.contains("chordAnnotations")) {

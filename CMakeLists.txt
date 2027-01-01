@@ -149,7 +149,7 @@ target_sources(centweave_core PRIVATE src/plugins/HostPitchDsp.cpp src/plugins/H
 target_sources(centweave_core PRIVATE src/core/FrameworkNotation.cpp src/core/WartNotation.cpp src/core/KeyboardRows.cpp)
 target_sources(centweave_core PRIVATE src/core/ExternalTuning.cpp src/core/ScaleBuilder.cpp src/core/JustScaleGenerator.cpp src/core/WorkshopPresets.cpp)
 target_sources(centweave_core PRIVATE src/core/PianoNoteTools.cpp src/core/PitchLinks.cpp src/core/PitchLinkSnap.cpp
- src/core/IntervalMapping.cpp src/core/RankMapping.cpp src/core/NominalLinks.cpp src/core/NominalSnap.cpp
+ src/core/Subgroup.cpp src/core/IntervalMapping.cpp src/core/RankMapping.cpp src/core/NominalLinks.cpp src/core/NominalSnap.cpp
  src/core/NominalSpelling.cpp src/project/IntervalMappingIO.cpp src/core/Fjs.cpp src/core/RttConstraints.cpp
     src/core/AdaptiveLayer.cpp src/core/AdaptiveJI.cpp)
 target_sources(centweave_core PRIVATE src/plugins/Vst2Host.cpp)

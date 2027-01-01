@@ -1,4 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "ui/SubgroupFields.h"
+#include "core/WartNotation.h"
 #include "ui/AppShell.h"
 
 #include "analysis/ChordDictionary.h"
@@ -733,18 +735,19 @@ void AppShell::tonnetzControls(Form &form) {
             const auto &grid=*scorePreviewLayers_->tonnetzGrid;
             if(grid.edo){
                 char summary[192];
-                std::snprintf(summary,sizeof(summary),"%d EDO     A = +%d     B = +%d     A − B = %+d",
+                std::snprintf(summary,sizeof(summary),"%d EDO     A = %+d     B = %+d     A − B = %+d",
                               grid.edo,grid.a,grid.b,grid.a-grid.b);
                 ui.label(ui.menuRow(25).shrink(6,0),summary,ui.theme().accent);
-                std::snprintf(summary,sizeof(summary),"%s   %d / %d      %s   %d      %s   %d",L("Axis cycles"),
-                              grid.cycle(grid.a),grid.cycle(grid.b),L("Layers"),grid.layers,
+                std::snprintf(summary,sizeof(summary),"%s   %d / %d / %d      %s   %d      %s   %d",L("Axis cycles"),
+                              grid.cycle(grid.a),grid.cycle(grid.b),grid.cycle(grid.a-grid.b),L("Layers"),grid.layers,
                               L("Classes per layer"),grid.edo/grid.layers);
                 paragraph(summary);
             }else ui.label(ui.menuRow(25).shrink(6,0),grid.edo==0 && view.spelling?L("Marker spelling"):L("5-limit JI"),ui.theme().accent);
         }
         paragraph(L("The ring marks 1/1. Repeated dots show the same pitch class. Octave doublings share a dot and count separately."));
         ui.menuSeparator();
-        paragraph(L("Follow EDO uses shared Val axes when available. Manual EDO uses the patent val. A is 3/2, B is 5/4, and the lower right is A − B."));
+        paragraph(L("Val changes only the lattice. Blank uses prime order. A and B use the first two non-octave columns, reduced by octaves. In 2.3.25 they are 3/2 and 25/16."));
+        paragraph(L("Follow tuning markers uses their shared EDO Val, or the patent val when none is set. In 17 EDO the patent val maps 5/4 to step 5. Wart 17c or Val 17 27 40 maps it to step 6."));
         paragraph(L("In N-EDO, step S returns after N / gcd(N, S) moves. The two axes together form gcd(N, A, B) layers. Layer L starts L steps above 1/1."));
         ui.menuSeparator();
         paragraph(L("5-limit JI uses the exponents of 3 and 5 in the reduced ratio to 1/1. Octaves are equivalent. Other prime factors are outside this plane."));
@@ -765,7 +768,7 @@ void AppShell::tonnetzControls(Form &form) {
         };
         links({{"Lattice","Lattice"},{"Patent val","Patent_val"},{"Monzo","Monzo"},{"5-limit","5-limit"}});
         links({{"17 EDO","17edo"},{"24 EDO","24edo"},{"34 EDO","34edo"},{"36 EDO","36edo"},{"72 EDO","72edo"}});
-        links({{"Val","Val"},{"Meantone","Meantone"},{"Marvel","Marvel"},{"Odd limit","Odd_limit"}});
+        links({{"Val","Val"},{"Wart","Wart_notation"},{"Meantone","Meantone"},{"Marvel","Marvel"},{"Odd limit","Odd_limit"}});
         ui.endPopup();
     }
     if(!view.enabled)return;
@@ -776,11 +779,84 @@ void AppShell::tonnetzControls(Form &form) {
     int position=v.spelling?1:0;
     if(form.combo(L("Position source"),position,{L("Sounding pitch"),L("Marker spelling")}))
         v.spelling=position!=0;
+    bool valValid=true;
     if(!v.spelling) {
+        const auto *grid=scorePreviewLayers_?scorePreviewLayers_->tonnetzGrid.get():nullptr;
+        const int current=grid?grid->edo:0;
         int mapping=v.edo<0?0:v.edo==0?1:2;
         if(form.combo(L("Lattice mapping"),mapping,{L("Follow EDO"),L("5-limit JI"),"EDO"}))
-            v.edo=mapping==0?-1:mapping==1?0:12;
+            v.edo=mapping==0?-1:mapping==1?0:current>0?current:12;
         if(v.edo>0)form.integer("EDO",v.edo,1,maxTuningDegrees);
+        if(v.edo!=0) {
+            const int n=v.edo>0?v.edo:view.edo<0?current:0;
+            int choice=int(v.effectiveValMode());
+            if(form.combo(L("Val mapping"),choice,{L("Follow markers"),L("Patent Val"),L("Wart notation"),L("Custom Val")})){
+                const auto previous=v.valColumns();
+                std::vector<int> previousRow;
+                if(!trimBasis(v.valBasis).empty() && n>0 && previous && previous->front()==n &&
+                   v.valMode==TonnetzValMode::Wart)
+                    previousRow=RationalBasis::parse(v.valBasis)->val(n,trimBasis(v.valText),v.basisWarts);
+                v.valMode=TonnetzValMode(choice);
+                v.valText.clear();v.basisWarts.clear();
+                if(v.valMode==TonnetzValMode::Marker)v.valBasis.clear();
+                if(n>0 && v.hasValInput()){
+                    v.valText=std::to_string(n);
+                    if(v.valMode==TonnetzValMode::Custom){
+                        auto axes=TonnetzGrid::patent(n);
+                        if(previous && previous->front()==n)axes={(*previous)[1]-n,(*previous)[2]-2*n};
+                        else if(current==n)axes={grid->a,grid->b};
+                        v.valText+=" "+std::to_string(n+axes.i)+" "+std::to_string(2*n+axes.j);
+                        if(!v.valBasis.empty())try {
+                            const auto b=RationalBasis::parse(v.valBasis);
+                            v.valText=mappingNumbers(previousRow.empty()?b->val(n):previousRow);
+                        } catch(const std::invalid_argument &) {}
+                    }
+                }
+            }
+            if(v.valMode==TonnetzValMode::Patent) {
+                subgroupField(form,L("Subgroup"),v.valBasis,tonnetzBound_,n);
+                if(!trimBasis(v.valBasis).empty())try {
+                    const auto b=RationalBasis::parse(v.valBasis);
+                    const auto values=b->val(n>0?n:12);
+                    std::string labels;
+                    const auto axes=subgroupAxes(*b,values,&labels);
+                    if(n>0) {
+                        form.dim("Val   "+mappingNumbers(values));
+                        form.dim("A / B    "+labels+"   ·   "+L("Layers")+" "+std::to_string(std::gcd(n,std::gcd(axes[1],axes[2]))));
+                        valErrors(form,*b,n,values);
+                    }
+                } catch(const std::invalid_argument &error) {form.warning(L(error.what()));valValid=false;}
+            }
+            if(v.hasValInput()){
+                const bool wart=v.valMode==TonnetzValMode::Wart;
+                subgroupField(form,L("Subgroup"),v.valBasis,tonnetzBound_,n,&v.basisWarts,wart?nullptr:&v.valText);
+                form.textField(wart?"Wart":"Val",v.valText,wart?"17c":"17 27 40");
+                if(!trimBasis(v.valBasis).empty())try {
+                    if(wart)wartFields(form,v.valBasis,v.basisWarts);
+                    const auto b=RationalBasis::parse(v.valBasis);
+                    const auto parsed=parseWart(trimBasis(v.valText));
+                    const auto values=wart?b->val(parsed?parsed->divisions:0,trimBasis(v.valText),v.basisWarts):
+                        parseMappingNumbers(v.valText);
+                    std::string labels;
+                    const auto octave=subgroupAxes(*b,values,&labels)[0];
+                    form.dim("A / B    "+labels);
+                    valErrors(form,*b,octave,values);
+                } catch(const std::invalid_argument &error) {form.warning(L(error.what()));valValid=false;}
+                const auto row=v.valColumns();
+                valValid=valValid && row && (!n || n==row->front());
+                if(!row && !trimBasis(v.valBasis).empty())form.warning(L("Check the subgroup, Val width and octave."));
+                else if(!row)form.warning(wart?L("Enter octave Wart notation, e.g. 17c."):L("Enter the images of 2, 3 and 5, e.g. 17 27 40."));
+                else if(!valValid)form.warning(L("The first Val column must match the EDO."));
+                else {
+                    const auto [oct,three,five]=*row;
+                    const int a=three-oct,b=five-2*oct;
+                    char summary[160];
+                    std::snprintf(summary,sizeof(summary),"A %+d    B %+d    A − B %+d    ·    %s %d",
+                                  a,b,a-b,L("Layers"),std::gcd(oct,std::gcd(a,b)));
+                    form.dim(summary);
+                }
+            }
+        }
     }
     form.combo(L("Starting note"),v.note,pitchClassChoices());
     form.integer(L("Octave"),v.octave,0,10,4);
@@ -817,7 +893,21 @@ void AppShell::tonnetzControls(Form &form) {
         v.enabled=true;
     }
     if(ui.button(L("Cancel"),row.cutLeft(third+5).takeLeft(third))){v=view;tonnetzOffsetText_={};}
-    if(ui.button(L("Apply"),row.takeRight(third),ButtonStyle::Accent,valid)){
+    if(ui.button(L("Apply"),row.takeRight(third),ButtonStyle::Accent,valid && valValid)){
+        if((v.spelling || !v.edo) && v.hasValInput()){
+            const auto hidden=v.valColumns();
+            if(!hidden || (v.edo>0 && hidden->front()!=v.edo)){
+                v.valMode.reset();
+                v.valText.clear();v.valBasis.clear();v.basisWarts.clear();
+            }
+        }
+        if(!v.valBasis.empty())try {
+            v.valBasis=trimBasis(v.valBasis).empty()?"":RationalBasis::parse(v.valBasis)->text;
+            if(v.valMode==TonnetzValMode::Patent && !v.valBasis.empty()) {
+                const auto b=RationalBasis::parse(v.valBasis);
+                subgroupAxes(*b,b->val(v.edo>0?v.edo:12));
+            }
+        } catch(const std::invalid_argument &error) {form.warning(L(error.what()));return;}
         view=v;
         save();
     }

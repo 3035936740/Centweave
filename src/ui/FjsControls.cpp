@@ -64,8 +64,48 @@ FjsName baseOf(const FjsName &name) {
 }
 // Tab follows the written rows in each spelling tab, independently of
 // sorting in the combined picker. Never merge names by sounding pitch.
-FjsName singleCorrection(FjsName base,const std::vector<int> &primes,int row) {
-    if(row>0)(row%2?base.upper:base.lower)=std::to_string(primes[(row-1)/2]);
+using Modifiers=std::vector<std::pair<std::string,std::string>>;
+Modifiers automaticModifiers(const LinkSnapCache &cache,const std::vector<int> &primes) {
+    Modifiers result;
+    const auto &s=cache.settings;
+    if(!s.subgroupEnabled || s.off || s.only) {
+        for(int p:primes)result.emplace_back(std::to_string(p),"");
+        return result;
+    }
+    const auto basis=RationalBasis::parse(s.subgroup);
+    // FJS splits the 2,3 spelling from the higher-prime correction.
+    // Keep the two sides of each correction together (25, 13/11, ...).
+    for(auto m:basis->columns) {
+        m.erase(2);m.erase(3);
+        if(m.empty() || !std::ranges::all_of(m,[&](auto term){return std::ranges::binary_search(primes,term.first);}))continue;
+        const auto r=monzoRatio(m);
+        if(!r)continue;
+        const auto side=[](auto n){return n==1?std::string{}:std::to_string(n);};
+        std::pair item{side(r->numerator),side(r->denominator)};
+        if(std::ranges::find(result,item)==result.end())result.push_back(item);
+    }
+    if(s.primeEnabled || s.oddEnabled || s.powersEnabled || s.recentEnabled || !s.custom.empty()) {
+        for(int p:primes) {
+            const std::pair item{std::to_string(p),std::string{}};
+            if(std::ranges::find(result,item)!=result.end())continue;
+            if(std::ranges::binary_search(basis->primes,p)) {
+                const bool separate=std::ranges::any_of(cache.choices,[&](const LinkCandidate &row){
+                    if(!(row.sources & ~unsigned(LinkSubgroup|LinkPreset)))return false;
+                    for(auto r:row.interval.factors)if(!(r.numerator%p) || !(r.denominator%p))return true;
+                    return false;
+                });
+                if(!separate)continue;
+            }
+            result.push_back(item);
+        }
+    }
+    return result;
+}
+FjsName singleCorrection(FjsName base,const Modifiers &items,int row) {
+    if(row>0) {
+        const auto &[up,down]=items[(row-1)/2];
+        base.upper=row%2?up:down;base.lower=row%2?down:up;
+    }
     return base;
 }
 // Rank the directed edge, not the distance from the origin or the pitch
@@ -119,7 +159,7 @@ double pureCents(const PrimeMonzo &m) {
     return result*1200.;
 }
 double projected(const PrimeMonzo &m,int edo,const IntervalMapping *val) {
-    if(val && !val->table() && monzoCoordinates(m,val->basis))return mapInterval(*val,m).cents;
+    if(val && !val->table() && mappingCoordinates(*val,m))return mapInterval(*val,m).cents;
     if(edo<1)return pureCents(m);
     double steps=0.;
     for(auto [p,e]:m)steps+=e*std::round(edo*std::log2(double(p)));
@@ -422,7 +462,7 @@ void suggestTarget(FjsDraft &e,const Pattern &pattern,const Document &doc,bool f
     // the other spellings of the key. Never infer an identity from a tie.
     bool merge=common && !e.compound;
     if(e.follow && val && val->kind==MappingKind::Regular && rankScale::mappedOctave(*val)>1.e-6 &&
-       std::ranges::binary_search(val->basis,3) && monzoCoordinates(*e.sourceIdentity,val->basis)) {
+       mappingCoordinates(*val,{{2,-1},{3,1}}) && mappingCoordinates(*val,*e.sourceIdentity)) {
         auto mapped=suggest(projected(*e.sourceIdentity,e.edo,val)+delta,e.edo,val,flats);
         // Once the temperament separates these keys, keep the nearest
         // mapped spelling in focus. The other names are still selectable.
@@ -475,6 +515,7 @@ void AppShell::setFjsDrop(FjsDraft &e,const Pattern &p,const Note &target,bool u
         selectLinkPeriod(linkSnap_,grid?grid->scale:document_.tuning);
     }
     e.primes=linkCorrectionPrimes(linkSnap_,recentLinks_);
+    e.corrections=automaticModifiers(linkSnap_,e.primes);
     e.unison=create && unison;
     if(e.unison) {
         e.dropHz=lookupNote(p,e.source).pitch.hz(document_.referenceHz);
@@ -566,12 +607,12 @@ void AppShell::cycleFjs(Pattern &p,const Note &source,const Note &target,int pre
             suggestTarget(e,p,document_,flatNames_,false);
         }
         if(moved)gesture.tabIndex=0;
-        const int rows=1+2*int(e.primes.size());
+        const int rows=1+2*int(e.corrections.size());
         const int count=rows*int(e.spellings.size());
         // Hover resolves the base spelling too, but only Tab opts into direct placement.
         gesture.tabIndex=(gesture.tabIndex+presses-int(!gesture.direct && presses>0))%count;
         if(presses)gesture.direct=true;
-        e.selected=singleCorrection(e.spellings[gesture.tabIndex/rows],e.primes,gesture.tabIndex%rows);
+        e.selected=singleCorrection(e.spellings[gesture.tabIndex/rows],e.corrections,gesture.tabIndex%rows);
         // Resolve only this candidate. Leave solving and committing the
         // graph to the actual drop, even for large modifier palettes.
         previewFjsLink(e,p,true);
@@ -644,11 +685,11 @@ void AppShell::previewFjsLink(FjsDraft &e,const Pattern &p,bool previewOnly) {
         // unmodified spelling appears once, not once per bank of primes.
         if(refresh && !previewOnly) {
             e.options.clear();
-            const int total=1+2*int(primes.size());
+            const int total=1+2*int(e.corrections.size());
             const int first=e.bank*choicesPerSpelling;
             const auto add=[&](const FjsName &base) {
                 for(int i=first;i<std::min(total,first+choicesPerSpelling);++i) {
-                    e.options.push_back(make(singleCorrection(base,primes,i),false));
+                    e.options.push_back(make(singleCorrection(base,e.corrections,i),false));
                 }
             };
             if(!e.compound && !e.unison) {
@@ -1001,7 +1042,7 @@ void AppShell::fjsDialog() {
             previewFjsLink(e,p);
             ui.requestRedraw();
         }
-        const auto n=int(e.primes.size());
+        const auto n=int(e.corrections.size());
         if((n>3 || e.options.size()>pageRows) && optionPages(ui,row(),e,n)) {
             releaseIntervalAudition();write=false;
         }
@@ -1060,7 +1101,7 @@ void AppShell::fjsDialog() {
         e.bank=std::min(e.bank,std::max(0,(int(primes.size())-1)/3));
     }
     const int visible=std::clamp(int(primes.size())-3*e.bank,0,3);
-    const int rows=std::min(pageRows,(1+2*int(primes.size()))*(e.allSpellings?int(e.spellings.size()):1));
+    const int rows=std::min(pageRows,(1+2*int(e.corrections.size()))*(e.allSpellings?int(e.spellings.size()):1));
     const float tableHeight=e.compound?72.f+31.f*visible:29.f+26.f*rows;
     const float reviewHeight=e.result?25.f*std::min<std::size_t>(2,e.changes.size())+
         (e.create && (e.labelChanges || e.bindings || e.pitchChanges || e.placements>1)?27.f:0.f):0.f;
@@ -1180,7 +1221,7 @@ void AppShell::fjsDialog() {
                 e.manualTarget=!compound && e.selected && (!e.selected->upper.empty() || !e.selected->lower.empty());
                 e.compound=compound;e.allSpellings=false;e.bank=e.page=0;e.dirty=true;
             }
-            if(!e.unison)optionPages(ui,tools.next(134),e,int(primes.size()));
+            if(!e.unison)optionPages(ui,tools.next(134),e,int(e.compound?primes.size():e.corrections.size()));
             if(!e.create) {
                 if(ui.button(L("Keep target"),tools.fromRight(110),e.keepTarget?active:plain,!e.targetOrigin.empty() && e.targetOrigin!=e.origin) && !e.keepTarget){e.keepTarget=true;e.dirty=true;}
                 if(ui.button(L("Keep source"),tools.fromRight(110),!e.keepTarget?active:plain) && e.keepTarget){e.keepTarget=false;e.dirty=true;}

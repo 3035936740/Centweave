@@ -865,6 +865,7 @@ PatternPitchGrid buildScale(std::size_t method,std::span<const std::string> valu
     const auto fields=specs[method].fields;
     // Old positional recipes had an implicit repeat at the final interval.
     if ((method==Mos && values.size()==6) ||
+        (specs[method].name=="Custom JI generator" && (values.size()==ji::Structure || values.size()==ji::ValBasis)) ||
         (fields.back().label=="Structure" && values.size()+1==fields.size())) {
         std::vector<std::string> migrated(values.begin(),values.end());
         for (auto field:fields.subspan(values.size()))

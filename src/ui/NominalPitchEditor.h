@@ -129,7 +129,7 @@ inline bool bindingFields(gui::Gui &ui,const Document &d,NominalLinkDraft &edit,
         if(ui.beginCombo("scheme",ui.menuRow(27).shrink(0,2),current?current->name:L("Choose a project mapping"))) {
             for(const auto &m:d.intervalMappings)if(!m.table()) {
                 gui::Gui::Scope key(ui,m.id);
-                if(ui.selectable(m.name+"  ·  "+mappingNumbers(m.basis,".")+"    "+m.id.substr(0,6),ui.menuRow(24),edit.scheme==m.id)) {
+                if(ui.selectable(m.name+"  ·  "+basisText(m)+"    "+m.id.substr(0,6),ui.menuRow(24),edit.scheme==m.id)) {
                     edit.scheme=m.id;edit.table.reset();changed=true;ui.closePopup();
                 }
             }

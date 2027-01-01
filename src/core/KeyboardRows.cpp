@@ -1,4 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/ScaleAppearance.h"
 #include "core/KeyboardRows.h"
 #include "project/ProjectIO.h"
 #include <nlohmann/json.hpp>
@@ -242,7 +243,10 @@ KeyboardRows::KeyboardRows(const Document &doc,const PatternPitchGrid &pitch,con
     const bool uniformOctave=division==DivisionKind::Octave;
     if(referenceEdo && referenceEdo==compatibleReferenceEdo())activeReferenceEdo_=referenceEdo_;
     octaveEdo_=activeReferenceEdo_?activeReferenceEdo_:uniformOctave?size_:0;
-    const std::string_view wart=appearance.wart.empty()?defaultKeyboardWart(size_):appearance.wart;
+    auto wart=std::string(defaultKeyboardWart(size_));
+    if(!appearance.wart.empty() || !appearance.wartBasis.empty())try {
+        wart=keyboardWart(octaveEdo_,appearance);
+    } catch(const std::invalid_argument &) {wart=appearance.wart;}
     // The spelling tables stop at 72 EDO. Larger equal divisions still have native rows.
     const auto val=automaticKeyboardEdo() && octaveEdo_<=72
         ?edoNotationVal(octaveEdo_,wart):std::nullopt;
@@ -414,7 +418,7 @@ int KeyboardRows::compatibleReferenceEdo() const {
 }
 
 bool KeyboardRows::hasSpellingChoice() const {
-    return !activeReferenceEdo_ && appearance_.wart.empty() && !appearance_.frameworkNotes && !appearance_.frameworkDegrees &&
+    return !activeReferenceEdo_ && appearance_.wart.empty() && appearance_.wartBasis.empty() && !appearance_.frameworkNotes && !appearance_.frameworkDegrees &&
            defaultKeyboardStaff(automaticKeyboardEdo())!=KeyboardStaff::FifthChain;
 }
 int KeyboardRows::sharpSteps() const {

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #pragma once
+#include "core/Subgroup.h"
 #include "core/PitchLinkSnap.h"
 #include "core/TuningMonzo.h"
 #include <cmath>
@@ -15,6 +16,10 @@ std::string mappingNumbers(std::span<const int>,std::string_view separator=" ");
 int mappingEdo(const PatternPitchGrid &);
 IntervalMapping edoMapping(int divisions,std::vector<int> basis={2,3,5,7},std::string_view wart={},
                            std::vector<int> explicitVal={});
+IntervalMapping subgroupEdo(int n,const RationalBasis &,std::string_view wart={},
+                            std::vector<int> explicitVal={},std::vector<int> warts={});
+std::string basisText(const IntervalMapping &);
+std::optional<std::vector<int>> mappingCoordinates(const IntervalMapping &,const PrimeMonzo &);
 IntervalMapping regularMapping(std::string_view preset,std::span<const std::string> params={});
 IntervalMapping tableMapping(MappingKind,std::vector<int> basis);
 PatternPitchGrid intervalPitchGrid(const Marker &);

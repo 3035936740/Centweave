@@ -6,6 +6,8 @@
 #include "core/PedalAutomation.h"
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/Model.h"
+#include "core/IntervalMapping.h"
+#include "core/WartNotation.h"
 #include "core/PitchLinkSnap.h"
 #include "core/RankScale.h"
 #include "core/ScaleAppearance.h"
@@ -283,6 +285,39 @@ static void validateTuningScale(const TuningScale &scale,double referenceHz) {
             throw std::runtime_error("Keyboard mapping has no playable keys");
     }
 }
+std::optional<std::array<int,3>> TonnetzView::valColumns() const {
+    if(valText.size()>2048)return {};
+    std::string_view text=valText;
+    const auto first=text.find_first_not_of(" \t");
+    if(first==text.npos)return {};
+    text=text.substr(first,text.find_last_not_of(" \t")-first+1);
+    std::vector<int> row;
+    if(!trimBasis(valBasis).empty())try {
+        const auto b=RationalBasis::parse(valBasis);
+        if(valMode==TonnetzValMode::Wart) {
+            const auto w=parseWart(text);
+            if(!w || w->divisions>maxTuningDegrees)return {};
+            row=b->val(w->divisions,text,basisWarts);
+            if(subgroupAxes(*b,row)[0]!=w->divisions)return {};
+        } else if(valMode==TonnetzValMode::Custom && basisWarts.empty())row=parseMappingNumbers(text);
+        if(std::ranges::any_of(row,[](int x){return x < -1000000 || x>1000000;}))return {};
+        const auto [n,a,c]=subgroupAxes(*b,row);
+        if(n>maxTuningDegrees)return {};
+        return std::array{n,a+n,c+2*n};
+    } catch(const std::invalid_argument &){return {};}
+    if(!basisWarts.empty())return {};
+    if(valMode==TonnetzValMode::Wart) {
+        auto w=parseWart(text,3);
+        if(!w || w->steps[0]!=w->divisions)return {};
+        row=std::move(w->steps);
+    }else if(valMode==TonnetzValMode::Custom) {
+        try {row=parseMappingNumbers(text);}
+        catch(const std::invalid_argument &){return {};}
+    }
+    if(row.size()<3 || row[0]<1 || row[0]>maxTuningDegrees ||
+       std::ranges::any_of(row,[](int x){return x < -1000000 || x>1000000;}))return {};
+    return std::array{row[0],row[1],row[2]};
+}
 std::optional<double> TonnetzView::originCents() const {
     if(note<0 || note>=12 || octave<0 || octave>10 || notation<0 || notation>2 ||
        offset.empty() || offset.size()>512)return {};
@@ -299,6 +334,14 @@ std::optional<double> TonnetzView::originCents() const {
 void validate(const Document &d) {
     if(d.tonnetz!=TonnetzView{}) {
         const auto &v=d.tonnetz;
+        const auto columns=v.valColumns();
+        if(v.valMode==TonnetzValMode::Patent && !v.valBasis.empty()) {
+            const auto b=RationalBasis::parse(v.valBasis);
+            subgroupAxes(*b,b->val(v.edo>0?v.edo:12));
+        }
+        if(v.hasValInput()?(!columns || (v.edo>0 && columns->front()!=v.edo)):
+           (!v.valText.empty() || (!v.valBasis.empty() && v.valMode!=TonnetzValMode::Patent) || !v.basisWarts.empty()))
+            throw std::invalid_argument("Invalid Tonnetz Val");
         const auto origin=v.originCents();
         const double hz=origin?d.referenceHz*std::exp2(*origin/1200.):0.;
         if(v.edo < -1 || v.edo>maxTuningDegrees || !(hz>=1e-6 && hz<=1e9) ||

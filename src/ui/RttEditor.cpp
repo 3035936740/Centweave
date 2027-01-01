@@ -13,28 +13,22 @@ std::vector<std::string> controls(const IntervalMapping &m) {
     std::vector<std::string> result;
     std::set<rtt::Row> seen;
     const auto add=[&](const std::string &s) {
-        if(seen.insert(rtt::interval(m.basis,s)).second)result.push_back(s);
+        if(seen.insert(rtt::coordinates(m,s)).second)result.push_back(s);
     };
-    for(int p:m.basis)add(rtt::axis(p));
-    if(std::ranges::binary_search(m.basis,3) && std::ranges::binary_search(m.basis,5))add("6/5");
+    for(const auto &token:rtt::axes(m))add(token);
+    if(mappingCoordinates(m,{{2,1}}))add("2/1");
+    if(mappingCoordinates(m,{{2,-1},{3,1}}))add("3/2");
+    if(mappingCoordinates(m,{{2,1},{3,1},{5,-1}}))add("6/5");
     for(const auto &w:m.constraints->watches)add(w);
     for(const auto &l:m.constraints->locks)add(l.interval);
     return result;
 }
 std::string axesSummary(const IntervalMapping &m) {
     std::string text;
-    for(auto prime:{2,3,5,7})if(std::ranges::binary_search(m.basis,prime)) {
-        const auto token=rtt::axis(prime);
+    for(const auto &token:rtt::axes(m)) {
         if(!text.empty())text+="     ";
-        text+=token+"  "+mappingCents(rtt::value(m,rtt::interval(m.basis,token)),false,4);
+        text+=token+"  "+mappingCents(rtt::mapped(m,rtt::coordinates(m,token)),false,4);
     }
-    return text;
-}
-std::string ratioLabel(const IntervalMapping &m,const std::string &text) {
-    auto monzo=rtt::interval(m.basis,text);
-    PrimeMonzo powers;
-    for(std::size_t i=0;i<monzo.size();++i)if(monzo[i])powers[m.basis[i]]=monzo[i];
-    if(auto r=monzoRatio(powers))return nominalRatio(*r);
     return text;
 }
 }
@@ -54,7 +48,7 @@ void AppShell::rttEditor(MarkerDraft &marker) {
     // Use a fixed, audible reference for A/B irrespective of the marker's
     // display octave. A monitor pair is never added to the score.
     const auto listen=[&](const IntervalMapping &m,IntervalSource source=IntervalSource::Draft) {
-        const auto cents=rtt::value(m,rtt::interval(m.basis,e.selected));
+        const auto cents=rtt::mapped(m,rtt::coordinates(m,e.selected));
         const auto base=document_.referenceHz*.5;
         auditionInterval(base,base*std::exp2(cents/1200.),source);
     };
@@ -82,7 +76,6 @@ void AppShell::rttEditor(MarkerDraft &marker) {
         const auto content=bounds.cutTop(banner);
         if(teaching)guideMarkerHeader(bounds.takeTop(banner),false);
         const auto snapshot=e.draft;
-        const auto &basis=snapshot.basis;
         const auto &rules=*snapshot.constraints;
         const auto status=rtt::inspect(snapshot);
         const auto rows=controls(snapshot);
@@ -110,7 +103,9 @@ void AppShell::rttEditor(MarkerDraft &marker) {
             ui.label(satisfied.cutLeft(13),L("Satisfied"),theme.textDim);
         }
         if(ui.button(L("From pure JI"),pureBox,plain,!busy))attempt([&] {
-            e.store(rtt::pure());e.select("3/2");e.scroll=0.;updated();
+            e.store(rtt::pureSubgroup(e.basis));
+            if(mappingCoordinates(e.draft,{{2,-1},{3,1}}))e.select("3/2");
+            e.scroll=0.;updated();
             if(teaching)guide_.unchanged=true;
         });
         if(teaching && !guide_.unchanged && !guide_.armed)
@@ -135,22 +130,19 @@ void AppShell::rttEditor(MarkerDraft &marker) {
         Form form(ui,area,130.f);
         {
             Row line(form.row(25));
-            ui.label(line.next(87),L("Prime basis"),theme.textDim);
+            ui.label(line.next(87),L("Subgroup"),theme.textDim);
             const auto resetBox=line.fromRight(133),octaveBox=line.fromRight(123),updateBox=line.fromRight(110);
-            ui.textField("rtt-basis",line.rest(),e.basis,"2.3.5",!busy);
+            ui.textField("rtt-basis",line.rest(),e.basis,"2.3.25.7.13/11",!busy);
             if(ui.button(L("Update basis"),updateBox,plain,!busy))attempt([&] {
-                auto c=rules;
-                auto primes=parseMappingNumbers(e.basis);
-                if(!std::ranges::binary_search(primes,3) && c.preserve=="3/2")c.preserve.clear();
-                store(rtt::solve(snapshot,c,{},std::move(primes)));
+                store(rtt::rebase(snapshot,e.basis));
             });
             if(ui.button(L("Reset tuning to JI"),resetBox,plain,!busy))attempt([&] {
-                auto m=rtt::pure(basis);
+                auto m=rtt::pureSubgroup(basisText(snapshot));
                 m.constraints->watches=rules.watches;
                 store(std::move(m));
             });
-            const bool canLockOctave=std::ranges::none_of(rules.locks,[&](const auto &l){
-                return rtt::interval(basis,l.interval)==rtt::interval(basis,"2/1");
+            const bool canLockOctave=mappingCoordinates(snapshot,{{2,1}}) && std::ranges::none_of(rules.locks,[&](const auto &l){
+                return rtt::coordinates(snapshot,l.interval)==rtt::coordinates(snapshot,"2/1");
             });
             if(teaching && !guide_.armed && canLockOctave) {
                 if(octaveBox.y<view.y && !ui.down()){e.scroll=0.f;ui.requestRedraw();}
@@ -186,8 +178,8 @@ void AppShell::rttEditor(MarkerDraft &marker) {
         auto classified=rules;
         Column body(table.cutTop(26),0);
         for(const auto &token:rows) {
-            const auto m=rtt::interval(basis,token);
-            const auto cents=rtt::value(snapshot,m),ji=rtt::just(basis,m);
+            const auto m=rtt::coordinates(snapshot,token);
+            const auto cents=rtt::mapped(snapshot,m),ji=rtt::pureCents(snapshot,m);
             const auto selected=e.selected==token;
             const bool available=rtt::movable(status,m),independent=rtt::movable(directions,m);
             if(independent) {
@@ -197,7 +189,7 @@ void AppShell::rttEditor(MarkerDraft &marker) {
                 try {directions=rtt::inspect(tagged);}
                 catch(const std::exception &) {directions.directions.clear();}
             }
-            const auto lock=std::ranges::find_if(rules.locks,[&](const RttLock &l){return rtt::interval(basis,l.interval)==m;});
+            const auto lock=std::ranges::find_if(rules.locks,[&](const RttLock &l){return rtt::coordinates(snapshot,l.interval)==m;});
             const auto line=body.next(lineHeight);
             if(selected) {
                 draw.fill(line,mix(theme.panelAlt,theme.accent,.14f));
@@ -206,14 +198,14 @@ void AppShell::rttEditor(MarkerDraft &marker) {
             draw.hline(line.x,line.right(),line.y,theme.separator);
             const auto [name,slider,number,delta,state]=columns(line.shrink(0,4));
             ui.pushId(token);
-            if(ui.button(ratioLabel(snapshot,token),name,selected?active:flat,!busy,token)) {
+            if(ui.button(rtt::ratioLabel(snapshot,token),name,selected?active:flat,!busy,token)) {
                 if(!selected)releaseIntervalAudition();
                 e.select(token);e.precise=false;ui.requestRedraw();
             }
             // The range includes both 700c and a pure fifth with a 21.506c
             // sharp major third. Do not move the range during a gesture.
             const auto &initial=e.gesture?*e.gesture:snapshot;
-            const auto offset=rtt::value(initial,m)-ji;
+            const auto offset=rtt::mapped(initial,m)-ji;
             const auto range=std::max(32.,std::ceil(std::abs(offset)/16.)*16.+8.);
             double deviation=std::abs(cents-ji)<1.e-10?0.:cents-ji;
             const bool adjusted=ui.slider("tuning",slider,deviation,-range,range,"%+.5f",available,false,
@@ -243,7 +235,7 @@ void AppShell::rttEditor(MarkerDraft &marker) {
         }
         draw.stroke(table,theme.border);
         if(e.gesture && !ui.down())e.endDrag(false);
-        const bool hasFifth=std::ranges::binary_search(basis,3);
+        const bool hasFifth=mappingCoordinates(snapshot,{{2,-1},{3,1}}).has_value();
         const auto inspector=form.row(hasFifth?70.f:52.f);
         draw.fill(inspector,theme.panelDark);
         draw.stroke(inspector,theme.border);
@@ -255,16 +247,16 @@ void AppShell::rttEditor(MarkerDraft &marker) {
             ui.label(r.takeLeft(89),L(label),theme.textDim);
             return Row(r.cutLeft(94));
         };
-        if(e.draft.basis==basis) {
-            const auto m=rtt::interval(basis,e.selected);
-            const auto actual=e.current(e.selected),just=rtt::just(basis,m);
+        if(e.draft.basis==snapshot.basis && e.draft.subgroup==snapshot.subgroup) {
+            const auto m=rtt::coordinates(snapshot,e.selected);
+            const auto actual=e.current(e.selected),just=rtt::pureCents(snapshot,m);
             const bool tune=rtt::movable(status,m) && !busy;
             if(!editing && tune && !ui.popupOpen()) {
                 const int steps=int(ui.key(Key::Right))-int(ui.key(Key::Left));
                 if(steps)attempt([&]{store(rtt::solve(snapshot,rules,rtt::Adjustment{e.selected,actual+steps*.01}));});
                 if(ui.key(Key::Enter,ModNone,false)) {e.precise=true;e.focus=true;}
             }
-            const auto name=ratioLabel(snapshot,e.selected);
+            const auto name=rtt::ratioLabel(snapshot,e.selected);
             const auto ratioBox=readout.centered(122,44).takeTop(24);
             ui.label(ratioBox,name,theme.accent,ui.font().measure(name,18)>ratioBox.w?theme.fontSize:18,Align::Center);
             if(ui.hoverable(readout))ui.tooltip(name);
@@ -279,7 +271,7 @@ void AppShell::rttEditor(MarkerDraft &marker) {
             });
             const auto newLock=[&](RttLockKind kind) {
                 auto c=rules;
-                std::erase_if(c.locks,[&](const auto &l){return rtt::interval(basis,l.interval)==m;});
+                std::erase_if(c.locks,[&](const auto &l){return rtt::coordinates(snapshot,l.interval)==m;});
                 c.locks.push_back({e.selected,kind,kind==RttLockKind::Pure?just:typed(),
                                    kind==RttLockKind::Entered?e.value:""});
                 store(rtt::solve(snapshot,c));
@@ -293,7 +285,7 @@ void AppShell::rttEditor(MarkerDraft &marker) {
 
         if(hasFifth) {
             auto presets=editFields(editArea.cutBottom(7).takeBottom(25),"Fifth presets");
-            const auto fifth=rtt::interval(basis,"3/2");
+            const auto fifth=rtt::coordinates(snapshot,"3/2");
             const bool tune=!busy && rtt::movable(status,fifth);
             const auto option=[&](Rect area,const char *name,double cents) {
                 if(ui.button(name,area,plain,tune,mappingCents(cents,false,8)))attempt([&] {
@@ -317,11 +309,12 @@ void AppShell::rttEditor(MarkerDraft &marker) {
             ui.label(entry.next(121),L("Temper a comma"),theme.accent);
             const auto extra=entry.fromRight(107),add=entry.fromRight(121);
             const auto intervalWidth=std::floor((entry.remaining()-92)*.53f);
-            ui.textField("comma",entry.next(intervalWidth),e.interval,"81/80   [−4 4 −1]",!busy);
-            if(ui.button(L("Add slider"),extra,plain,!busy))attempt([&] {
-                const auto monzo=rtt::interval(basis,e.interval);
+            const bool syntonic=mappingCoordinates(snapshot,{{2,-4},{3,4},{5,-1}}).has_value();
+            ui.textField("comma",entry.next(intervalWidth),e.interval,syntonic?"81/80   [−4 4 −1]":L("Ratio / Monzo"),!busy);
+            if(ui.button(L("Add slider"),extra,plain,!busy && !e.interval.empty()))attempt([&] {
+                const auto monzo=rtt::coordinates(snapshot,e.interval);
                 auto c=rules;
-                for(const auto &s:rows)if(rtt::interval(basis,s)==monzo) {e.select(s);return;}
+                for(const auto &s:rows)if(rtt::coordinates(snapshot,s)==monzo) {e.select(s);return;}
                 c.watches.push_back(e.interval);
                 auto next=snapshot;next.constraints=std::move(c);
                 rtt::validate(next);e.selected=e.interval;store(std::move(next));
@@ -344,10 +337,10 @@ void AppShell::rttEditor(MarkerDraft &marker) {
                 auto c=rules;
                 c.commas.push_back(e.interval);c.preserve=preserve;
                 std::optional<rtt::Adjustment> hold;
-                if(!preserve.empty())hold=rtt::Adjustment{preserve,rtt::value(snapshot,rtt::interval(basis,preserve))};
+                if(!preserve.empty())hold=rtt::Adjustment{preserve,rtt::mapped(snapshot,rtt::coordinates(snapshot,preserve))};
                 return rtt::solve(snapshot,c,hold);
             };
-            if(ui.button(L("Temper"),add,plain,!busy))attempt([&] {
+            if(ui.button(L("Temper"),add,plain,!busy && !e.interval.empty()))attempt([&] {
                 auto next=tempered(rules.preserve);
                 const bool redundant=next.matrix.size()==snapshot.matrix.size();
                 store(std::move(next));
@@ -363,8 +356,8 @@ void AppShell::rttEditor(MarkerDraft &marker) {
                 if(ui.hoverable(preview) && ui.font().measure(text,theme.smallFont)>preview.w)ui.tooltip(text);
             };
             if(!busy && !e.interval.empty())try {
-                const auto key=rtt::interval(basis,e.interval);
-                const auto size=rtt::value(snapshot,key);
+                const auto key=rtt::coordinates(snapshot,e.interval);
+                const auto size=rtt::mapped(snapshot,key);
                 if(std::abs(size)>ratioEqualityCents || std::ranges::any_of(snapshot.matrix,[&](const auto &row){return mapMonzo(row,key).value()!=0;})) {
                     auto sample=tempered(rules.preserve);
                     describe(std::string(L("Preview"))+"   "+axesSummary(sample),theme.textDim);
@@ -372,7 +365,7 @@ void AppShell::rttEditor(MarkerDraft &marker) {
             } catch(const std::exception &ex) {describe(explain(ex.what()),theme.yellow);}
         }
         if(e.showMatrix) {
-            form.valueRow(L("Prime basis"),mappingNumbers(basis,"."));
+            form.valueRow(L("Subgroup"),basisText(snapshot));
             for(std::size_t j=0;j<snapshot.matrix.size();++j)
                 form.valueRow("G"+std::to_string(j+1)+"   "+mappingCents(snapshot.generators[j],false,6),
                               "<"+mappingNumbers(snapshot.matrix[j])+"]");
@@ -454,7 +447,7 @@ void AppShell::rttEditor(MarkerDraft &marker) {
         const auto &original=e.original && !e.original->table()?*e.original:snapshot;
         bool canCompare=false;
         if(e.original && !e.original->table())try {
-            (void)rtt::interval(original.basis,e.selected);canCompare=true;
+            (void)rtt::coordinates(original,e.selected);canCompare=true;
         } catch(const std::invalid_argument &) {}
         ui.label(monitor.next(123),std::to_string(int(std::round(document_.referenceHz*.5)))+" Hz  ·  "+e.selected,theme.textBright,0,Align::Center);
         if(intervalButton(monitor.next(92),IntervalSource::Original,canCompare))attempt([&]{listen(original,IntervalSource::Original);});

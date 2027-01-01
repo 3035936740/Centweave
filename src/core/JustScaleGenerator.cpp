@@ -1,4 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/IntervalMapping.h"
 #include "core/JustScaleGenerator.h"
 #include "core/RankScale.h"
 #include "core/TuningRatio.h"
@@ -68,13 +69,14 @@ std::vector<TuningRatio> ratioList(const std::string &text,TuningRatio period) {
 
 struct Basis {
     int limit=maxRatioPresetPrime;
-    std::set<int> subgroup;
+    std::shared_ptr<const RationalBasis> subgroup;
     std::vector<int> columns;
     bool explicitVal=false;
     bool unrestricted=false;
     double stepsPerOctave=0;
     std::optional<int> column(int prime) const {
-        if(prime>limit || (!subgroup.empty() && !subgroup.contains(prime)))return {};
+        if(prime>limit || (subgroup && !std::ranges::binary_search(subgroup->primes,prime)))return {};
+        if(subgroup)return 0; // prune integers by support only, then map the complete ratio
         if(!columns.empty()) {
             const auto &primes=tuningPrimes();
             const auto index=std::ranges::lower_bound(primes,prime)-primes.begin();
@@ -99,6 +101,12 @@ struct Basis {
     std::optional<std::int64_t> map(TuningRatio r) const {
         const auto n=mapInteger(r.numerator),d=mapInteger(r.denominator);
         if(!n || !d)return {};
+        if(subgroup) {
+            const auto m=tuningMonzo(r);
+            const auto x=m?subgroup->coordinates(*m):std::nullopt;
+            if(!x)return {};
+            return columns.empty()?std::optional<std::int64_t>{0}:mapMonzo(*x,columns);
+        }
         return *n-*d;
     }
 };
@@ -111,14 +119,7 @@ Basis basisFor(Inputs in,JiMode mode,int size,TuningRatio period) {
         basis.limit=number<int>(limit,2,maxRatioPresetPrime);
         if(!isTuningPrime(basis.limit))invalid("Select a prime limit.");
     }
-    if(mode==JiMode::Subgroup) {
-        for(const auto &word:words(in[ji::Subgroup])) {
-            const int p=number<int>(word,2,maxRatioPresetPrime);
-            if(!isTuningPrime(p))invalid("The subgroup must contain only primes.");
-            basis.subgroup.insert(p);
-        }
-        if(basis.subgroup.empty())invalid("The subgroup must contain only primes.");
-    }
+    if(mode==JiMode::Subgroup)basis.subgroup=RationalBasis::parse(in[ji::Subgroup]);
     const bool mapped=mode==JiMode::Detemper || mode==JiMode::Ringer;
     basis.unrestricted=!mapped && mode!=JiMode::Prime && mode!=JiMode::Subgroup &&
                        (limit.empty() || limit=="Auto");
@@ -137,6 +138,25 @@ Basis basisFor(Inputs in,JiMode mode,int size,TuningRatio period) {
             if(!parsed)invalid("Use a wart or a val row such as <12 19 28].");
             basis.columns=parsed->steps;
             basis.stepsPerOctave=parsed->divisions;
+        }
+    }
+    if(mapped && in.size()>ji::ValBasis && !trimBasis(in[ji::ValBasis]).empty()) {
+        basis.subgroup=RationalBasis::parse(in[ji::ValBasis]);
+        const auto counts=in.size()>ji::ValWarts && !trimBasis(in[ji::ValWarts]).empty()?
+            parseMappingNumbers(in[ji::ValWarts]):std::vector<int>{};
+        if(!counts.empty() && counts.size()!=basis.subgroup->ratios.size())invalid("Invalid number of subgroup columns.");
+        if(basis.explicitVal) {
+            if(basis.columns.size()!=basis.subgroup->columns.size())invalid("Invalid number of subgroup columns.");
+        } else if(val.empty() && period!=octave) {
+            for(const auto &r:basis.subgroup->ratios) {
+                const double exact=basis.stepsPerOctave*std::log2(r.value());
+                if(!std::isfinite(exact) || std::abs(exact)>1000000.)invalid("Invalid subgroup Val.");
+                const int nearest=int(std::round(exact)),k=counts.empty()?0:counts[basis.columns.size()];
+                if(k<0 || k>128)invalid("Invalid subgroup Wart count.");
+                basis.columns.push_back(nearest+(exact>=nearest?1:-1)*(k%2?(k+1)/2:-k/2));
+            }
+        } else {
+            basis.columns=basis.subgroup->val(int(basis.stepsPerOctave),val,counts);
         }
     }
     const auto mappedPeriod=basis.map(period);
@@ -163,7 +183,10 @@ std::vector<Candidate> candidates(int bound,TuningRatio period,const Basis &basi
         for(int i=1;i<=bound;++i)maps[i]=basis.mapInteger(i);
         for(int d=1;d<bound;++d)if(maps[d]) {
             for(int n=d+1;n<=bound && double(n)/d<period.value();++n) {
-                if(maps[n] && std::gcd(n,d)==1)add({unsigned(n),unsigned(d)},*maps[n]-*maps[d]);
+                if(!maps[n] || std::gcd(n,d)!=1)continue;
+                const TuningRatio ratio{unsigned(n),unsigned(d)};
+                if(!basis.subgroup)add(ratio,*maps[n]-*maps[d]);
+                else if(auto image=basis.map(ratio))add(ratio,*image);
             }
         }
         for(TuningRatio r:required) {
@@ -345,7 +368,7 @@ std::vector<TuningRatio> harmonicApproximation(Inputs in,int size,TuningRatio pe
 } // namespace
 
 PatternPitchGrid generateJustScale(Inputs in,double referenceHz) {
-    if(in.size()!=std::size(ji::fields) && in.size()!=ji::Structure)invalid("Invalid scale builder parameters.");
+    if(in.size()!=std::size(ji::fields) && in.size()!=ji::Structure && in.size()!=ji::ValBasis)invalid("Invalid scale builder parameters.");
     const auto mode=jiMode(in[ji::Mode]);
     PatternPitchGrid grid;
     grid.scale.mode="just";

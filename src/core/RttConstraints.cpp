@@ -29,6 +29,42 @@ std::string_view trimmed(std::string_view s) {
     return start==s.npos?std::string_view{}:s.substr(start,s.find_last_not_of(" \t")-start+1);
 }
 int shift(int p) {return p==2?0:std::bit_width(unsigned(p))-1;}
+using Basis=RationalBasis;
+std::shared_ptr<const Basis> domain(const IntervalMapping &m) {
+    auto b=Basis::parse(basisText(m));
+    if(b->columns.size()>16)fail("Use 1 to 16 independent subgroup elements.");
+    return b;
+}
+Row inBasis(const Basis &b,std::string_view text);
+double pureValue(const Basis &b,const Row &row) {
+    const auto m=b.expand(row);
+    if(!m)fail("Invalid interval coordinates.");
+    double value=0.;
+    for(const auto &[p,e]:*m)value+=e*std::log2(double(p));
+    return 1200.*value;
+}
+// Keep the traditional musical control axes (O, 3/2, 5/4, ...) when
+// 2 is an explicit column. Otherwise use the actual ratios as coordinates.
+struct Frame {
+    std::size_t octave;
+    Row shifts;
+    explicit Frame(const Basis &b):octave(std::ranges::find(b.names,"2")-b.names.begin()),shifts(b.names.size()) {
+        if(octave==shifts.size())return;
+        for(std::size_t i=0;i<shifts.size();++i)if(i!=octave) {
+            const auto r=b.ratios[i];
+            // Compare integers to avoid crossing a power of two when
+            // a large numerator or denominator rounds to double.
+            int k=int(std::bit_width(r.numerator))-int(std::bit_width(r.denominator));
+            if(k>=0 ? r.numerator<(r.denominator<<k) : (r.numerator<<-k)<r.denominator)--k;
+            if(shiftRatio(r,-k))shifts[i]=k;
+        }
+    }
+    Row axis(std::size_t j) const {
+        Row row(shifts.size());row[j]=1;
+        if(octave<row.size())row[octave]-=shifts[j];
+        return row;
+    }
+};
 Matrix identity(std::size_t n) {
     Matrix result(n,Row(n));
     for(std::size_t i=0;i<n;++i)result[i][i]=1;
@@ -68,10 +104,10 @@ Row combine(const Row &u,const Row &v,Integer a,Integer b) {
 struct Lattice {
     Matrix rows,dual;
     explicit Lattice(std::size_t n):rows(identity(n)),dual(identity(n)){}
-    explicit Lattice(const Row &basis):Lattice(basis.size()) {
-        for(std::size_t j=1;j<basis.size();++j) {
-            rows[0][j]=shift(basis[j]);
-            dual[j][0]=-shift(basis[j]);
+    explicit Lattice(const Frame &f):Lattice(f.shifts.size()) {
+        for(std::size_t j=0;j<f.shifts.size();++j)if(f.shifts[j]) {
+            rows[f.octave][j]=f.shifts[j];
+            dual[j][f.octave]=-f.shifts[j];
         }
     }
     bool cut(const Row &k) {
@@ -109,10 +145,10 @@ void checkSize(const RttConstraints &c) {
     if(c.commas.size()>128 || c.locks.size()>128 || c.watches.size()>32 || c.preserve.size()>4096)
         fail("Too many RTT equations or interval rows.");
 }
-double lockTarget(const Row &basis,const Row &m,const RttLock &l) {
+double lockTarget(const Basis &basis,const Row &m,const RttLock &l) {
     if(l.expression.size()>128 || !std::isfinite(l.cents) || std::abs(l.cents)>120000.)
         fail("Invalid RTT lock value.");
-    if(l.kind==RttLockKind::Pure)return just(basis,m);
+    if(l.kind==RttLockKind::Pure)return pureValue(basis,m);
     if(l.kind==RttLockKind::Entered)return parseCents(l.expression);
     if(l.kind!=RttLockKind::Current)fail("Invalid RTT lock type.");
     return l.cents;
@@ -122,20 +158,22 @@ struct System {
     Status status;
     Matrix kernels,locks;
     Point targets;
-    System(const Row &basis,const RttConstraints &c):lattice(basis) {
+    System(const Basis &basis,const RttConstraints &c):lattice(Frame(basis)) {
         checkSize(c);
-        if(!c.preserve.empty())interval(basis,c.preserve);
-        for(const auto &w:c.watches)interval(basis,w);
+        if(!c.preserve.empty())inBasis(basis,c.preserve);
+        for(const auto &w:c.watches)inBasis(basis,w);
         for(const auto &item:c.commas) {
-            kernels.push_back(interval(basis,item));
+            kernels.push_back(inBasis(basis,item));
             status.redundantCommas.push_back(!lattice.cut(kernels.back()));
         }
-        if(std::ranges::none_of(lattice.rows,[](const auto &row){return row[0]!=0;}))
+        const auto octave=basis.coordinates({{2,1}});
+        if(octave && std::ranges::none_of(lattice.rows,[&](const auto &row){return dot(row,*octave)!=0;}))
             fail("These commas would collapse the octave.");
+        if(lattice.rows.empty())fail("These commas would collapse the subgroup.");
         status.rank=int(lattice.rows.size());
         Lattice remaining=lattice;
         for(const auto &l:c.locks) {
-            const auto &m=locks.emplace_back(interval(basis,l.interval));
+            const auto &m=locks.emplace_back(inBasis(basis,l.interval));
             const auto target=lockTarget(basis,m,l);
             if(std::abs(target-l.cents)>tolerance)fail("RTT lock and expression disagree.");
             if(std::abs(target)>tolerance && std::ranges::none_of(lattice.rows,[&](const auto &r){return dot(r,m)!=0;}))
@@ -151,23 +189,32 @@ struct System {
 // Scrolling, hidden rows, equivalent watches and generator changes have no
 // effect on the objective. A gesture passes its press-time point as start.
 struct Projection {
-    const Row &basis;
+    Frame frame;
     Lattice available;
     Point x;
     std::vector<Point> normals;
-    explicit Projection(const Row &b,const IntervalMapping &start):basis(b),available(b),x(b.size()) {
-        for(std::size_t j=0;j<b.size();++j) {
-            auto it=std::ranges::find(start.basis,b[j]);
-            if(it==start.basis.end() || start.table())x[j]=1200.*(std::log2(double(b[j]))-shift(b[j]));
+    explicit Projection(const Basis &b,const IntervalMapping &start):
+        frame(b),available(frame),x(b.columns.size()) {
+        for(std::size_t j=0;j<x.size();++j) {
+            const auto row=frame.axis(j);
+            const auto monzo=b.expand(row);
+            if(!monzo)fail("Invalid interval coordinates.");
+            // Rebase by interval identity. An absent prime may still be
+            // part of a mapped composite, e.g. 25/16 in 2.3.25.
+            const auto old=start.table()?std::nullopt:mappingCoordinates(start,*monzo);
+            if(old)x[j]=mapped(start,*old);
             else {
-                Row row(start.basis.size());row[it-start.basis.begin()]=1;row[0]-=shift(b[j]);
-                x[j]=value(start,row);
+                // If the new basis adds an octave, retain any unshifted
+                // column already present in the old, octaveless subgroup.
+                const auto raw=start.table()?std::nullopt:mappingCoordinates(start,b.columns[j]);
+                x[j]=raw?mapped(start,*raw)-1200.*frame.shifts[j]:pureValue(b,row);
             }
         }
     }
     double at(const Row &m) const {
         double result=0.;
-        for(std::size_t j=0;j<x.size();++j)result+=m[j]*(x[j]+shift(basis[j])*x[0]);
+        const double octave=frame.octave<x.size()?x[frame.octave]:0.;
+        for(std::size_t j=0;j<x.size();++j)result+=m[j]*(x[j]+frame.shifts[j]*octave);
         return result;
     }
     void impose(const Row &m,double target,const std::string &label) {
@@ -179,7 +226,7 @@ struct Projection {
             return;
         }
         Point normal(m.begin(),m.end());
-        for(std::size_t j=1;j<m.size();++j)normal[0]+=m[j]*shift(basis[j]);
+        if(frame.octave<m.size())normal[frame.octave]+=double(dot(m,frame.shifts));
         // Reorthogonalized Gram-Schmidt. Rank above was decided with integers.
         for(int pass=0;pass<2;++pass)for(const auto &u:normals) {
             const double amount=dot(u,normal);
@@ -199,22 +246,25 @@ void verify(const IntervalMapping &m,const System &system) {
         fail("RTT equations and the stored mapping disagree.");
     for(double g:m.generators)if(!std::isfinite(g) || std::abs(g)>120000.)
         fail("Invalid RTT generator size.");
-    const double octave=value(m,interval(m.basis,"2/1"));
-    if(!(octave>=1. && octave<=120000.))fail("The mapped octave must be positive and in range.");
+    if(const auto coords=domain(m)->coordinates({{2,1}})) {
+        const double octave=mapped(m,*coords);
+        if(!(octave>=1. && octave<=120000.))fail("The mapped octave must be positive and in range.");
+    }
     for(const auto &k:system.kernels)
         for(const auto &row:m.matrix)if(dot(row,k)!=0)fail("The RTT mapping does not temper the comma.");
     for(std::size_t i=0;i<system.locks.size();++i)
-        if(std::abs(value(m,system.locks[i])-system.targets[i])>tolerance)
+        if(std::abs(mapped(m,system.locks[i])-system.targets[i])>tolerance)
             fail("RTT tuning does not satisfy a saved lock.");
 }
-std::string formatKernel(const Row &basis,const Row &row) {
-    PrimeMonzo exponents;
-    for(std::size_t i=0;i<row.size();++i)if(row[i])exponents.emplace(basis[i],row[i]);
+std::string formatKernel(const Basis &basis,const Row &row) {
+    const auto full=basis.expand(row);
+    if(!full)fail("Invalid interval coordinates.");
+    const auto &exponents=*full;
     if(auto r=monzoRatio(exponents))return std::to_string(r->numerator)+"/"+std::to_string(r->denominator);
     Row expanded;
     for(int prime:tuningPrimes()) {
-        if(prime>basis.back())break;
-        expanded.push_back(exponents[prime]);
+        if(prime>basis.primes.back())break;
+        expanded.push_back(exponents.contains(prime)?exponents.at(prime):0);
     }
     return "["+mappingNumbers(expanded)+"]";
 }
@@ -224,8 +274,9 @@ std::string axis(int p) {
     if(p<2 || p>maxRatioPresetPrime)fail("Invalid prime.");
     return std::to_string(p)+"/"+std::to_string(1<<shift(p));
 }
-Row interval(const Row &basis,std::string_view input) {
-    checkBasis(basis);
+namespace {
+Row inBasis(const Basis &b,std::string_view input) {
+    const auto &basis=b.primes;
     const auto raw=trimmed(input);
     if(raw.empty() || input.size()>4096)fail("Enter a positive ratio or a Monzo.");
     PrimeMonzo exponents;
@@ -269,7 +320,32 @@ Row interval(const Row &basis,std::string_view input) {
     }
     for(auto [p,e]:exponents)if(e && !std::ranges::binary_search(basis,p))
         fail("Missing prime "+std::to_string(p)+" in mapping basis "+mappingNumbers(basis,".")+".");
-    return monzoCoordinates(exponents,basis).value();
+    auto x=b.coordinates(exponents);
+    if(!x)fail("Interval outside subgroup: "+b.text);
+    for(int e:*x)checked(e);
+    return *x;
+}
+}
+Row interval(const Row &basis,std::string_view input) {
+    checkBasis(basis);
+    return inBasis(*Basis::parse(mappingNumbers(basis,".")),input);
+}
+Row coordinates(const IntervalMapping &m,std::string_view input) {
+    return inBasis(*domain(m),input);
+}
+double pureCents(const IntervalMapping &m,const Row &row) {
+    return pureValue(*domain(m),row);
+}
+std::vector<std::string> axes(const IntervalMapping &m) {
+    const auto b=domain(m);
+    Frame f(*b);
+    std::vector<std::string> result;
+    for(std::size_t i=0;i<b->names.size();++i)result.push_back(formatKernel(*b,f.axis(i)));
+    return result;
+}
+std::string ratioLabel(const IntervalMapping &m,std::string_view text) {
+    const auto b=domain(m);
+    return formatKernel(*b,inBasis(*b,text));
 }
 double parseCents(std::string_view input) {
     auto text=trimmed(input);
@@ -304,6 +380,15 @@ double just(const Row &basis,const Row &m) {
     return 1200.*cents;
 }
 double value(const IntervalMapping &m,const Row &row) {
+    if(!m.subgroup.empty()) {
+        if(row.size()!=m.basis.size())fail("Invalid number of subgroup columns.");
+        PrimeMonzo monzo;
+        for(std::size_t i=0;i<row.size();++i)if(row[i])monzo[m.basis[i]]=row[i];
+        return mapInterval(m,monzo).cents;
+    }
+    return mapped(m,row);
+}
+double mapped(const IntervalMapping &m,const Row &row) {
     if(m.kind==MappingKind::Edo && m.divisions>0)return 1200.*double(dot(m.val,row))/m.divisions;
     if(m.kind!=MappingKind::Regular || m.generators.size()!=m.matrix.size())
         fail("This is not a linear RTT mapping.");
@@ -315,75 +400,100 @@ double value(const IntervalMapping &m,const Row &row) {
 bool movable(const Status &status,const Row &row) {
     return std::ranges::any_of(status.directions,[&](const Row &r){return dot(r,row)!=0;});
 }
-IntervalMapping pure(Row basis) {
-    checkBasis(basis);
-    IntervalMapping start;
-    start.kind=MappingKind::Table;
-    start.basis=std::move(basis);
-    RttConstraints settings;
-    if(!std::ranges::binary_search(start.basis,3))settings.preserve.clear();
-    return solve(start,settings);
-}
-IntervalMapping solve(const IntervalMapping &start,const RttConstraints &c,std::optional<Adjustment> drag,Row basis) {
-    if(basis.empty())basis=start.basis;
-    checkBasis(basis);
+namespace {
+IntervalMapping solveOn(const IntervalMapping &start,const RttConstraints &c,std::optional<Adjustment> drag,
+                        const Basis &basis,bool ordered) {
+    if(basis.columns.size()>16)fail("Use 1 to 16 independent subgroup elements.");
     const System system(basis,c);
     Projection project(basis,start);
     for(std::size_t i=0;i<c.locks.size();++i)project.impose(system.locks[i],system.targets[i],c.locks[i].interval);
     for(std::size_t i=0;i<c.commas.size();++i)project.impose(system.kernels[i],0.,c.commas[i]);
-    if(drag)project.impose(interval(basis,drag->interval),drag->cents,drag->interval);
+    if(drag)project.impose(inBasis(basis,drag->interval),drag->cents,drag->interval);
     IntervalMapping result;
     result.id=start.id;
     result.kind=MappingKind::Regular;
-    result.name="RTT · "+mappingNumbers(basis,".")+" · Rank-"+std::to_string(system.status.rank);
-    result.basis=basis;
+    result.name="RTT · "+basis.text+" · Rank-"+std::to_string(system.status.rank);
+    result.basis=basis.primes;
+    if(ordered || !basis.standard || basis.primes.front()!=2)result.subgroup=basis.text;
     result.constraints=c;
     result.matrix=system.lattice.rows;
     for(const auto &d:system.lattice.dual)result.generators.push_back(project.at(d));
     verify(result,system);
     // Recheck the floating solution against the authored rows, independently
     // of the integer changes of basis. Do not commit an ill-conditioned fit.
-    for(std::size_t j=0;j<result.basis.size();++j) {
-        Row e(result.basis.size());e[j]=1;
-        if(std::abs(value(result,e)-project.at(e))>tolerance)fail("The RTT system is ill-conditioned.");
+    for(std::size_t j=0;j<basis.columns.size();++j) {
+        Row e(basis.columns.size());e[j]=1;
+        if(std::abs(mapped(result,e)-project.at(e))>tolerance)fail("The RTT system is ill-conditioned.");
     }
-    if(drag && std::abs(value(result,interval(result.basis,drag->interval))-drag->cents)>tolerance)
+    if(drag && std::abs(mapped(result,inBasis(basis,drag->interval))-drag->cents)>tolerance)
         fail("The RTT system is ill-conditioned.");
     return result;
+}
+void checkPreserve(RttConstraints &c,const Basis &b) {
+    if(c.preserve=="3/2" && !b.coordinates({{2,-1},{3,1}}))c.preserve.clear();
+}
+}
+IntervalMapping pureSubgroup(std::string_view text) {
+    const auto b=Basis::parse(trimBasis(text).empty()?"2.3.5":text);
+    IntervalMapping start;
+    start.kind=MappingKind::Table;
+    RttConstraints settings;
+    checkPreserve(settings,*b);
+    return solveOn(start,settings,{},*b,false);
+}
+IntervalMapping pure(Row basis) {
+    checkBasis(basis);
+    return pureSubgroup(mappingNumbers(basis,"."));
+}
+IntervalMapping solve(const IntervalMapping &start,const RttConstraints &c,std::optional<Adjustment> drag,Row basis) {
+    if(basis.empty())return solveOn(start,c,drag,*domain(start),!start.subgroup.empty());
+    checkBasis(basis);
+    return solveOn(start,c,drag,*Basis::parse(mappingNumbers(basis,".")),false);
+}
+IntervalMapping rebase(const IntervalMapping &start,std::string_view text) {
+    if(!start.constraints)fail("Missing RTT constraints.");
+    const auto b=Basis::parse(trimBasis(text).empty()?"2.3.5":text);
+    auto settings=*start.constraints;
+    checkPreserve(settings,*b);
+    return solveOn(start,settings,{},*b,false);
 }
 IntervalMapping adopt(const IntervalMapping &source) {
     validateMapping(source);
     if(source.constraints)return source;
     if(source.table())fail("A degree table has no linear RTT kernel. Start a separate JI draft.");
-    checkBasis(source.basis);
-    Lattice kernel(source.basis.size());
+    const auto basis=domain(source);
+    Lattice kernel(basis->columns.size());
     const bool edo=source.kind==MappingKind::Edo;
     if(edo)kernel.cut(source.val);
     else for(const auto &row:source.matrix)if(!kernel.cut(row))
         fail("Cannot losslessly edit a rank-deficient mapping.");
     RttConstraints settings;
-    if(!std::ranges::binary_search(source.basis,3))settings.preserve.clear();
-    for(const auto &row:kernel.rows)settings.commas.push_back(formatKernel(source.basis,row));
-    if(edo || source.rankRatios.empty())
-        settings.locks.push_back({"2/1",RttLockKind::Pure,1200.,{}});
+    checkPreserve(settings,*basis);
+    for(const auto &row:kernel.rows)settings.commas.push_back(formatKernel(*basis,row));
+    if(const auto oct=basis->coordinates({{2,1}});oct && (edo || source.rankRatios.empty())) {
+        const double cents=mapped(source,*oct);
+        if(std::abs(cents-1200.)<=tolerance)settings.locks.push_back({"2/1",RttLockKind::Pure,1200.,{}});
+        else settings.locks.push_back({"2/1",RttLockKind::Current,cents,{}});
+    }
     auto draft=solve(source,settings);
-    for(int p:source.basis) {
-        const auto row=interval(source.basis,axis(p));
-        if(std::abs(value(draft,row)-value(source,row))>tolerance)
+    for(std::size_t i=0;i<basis->columns.size();++i) {
+        Row row(basis->columns.size());row[i]=1;
+        if(std::abs(mapped(draft,row)-mapped(source,row))>tolerance)
             fail("Cannot transfer this mapping without changing its tuning.");
     }
     return draft;
 }
 Status inspect(const IntervalMapping &m) {
     if(!m.constraints)fail("Missing RTT constraints.");
-    checkBasis(m.basis);
-    return System(m.basis,*m.constraints).status;
+    return System(*domain(m),*m.constraints).status;
 }
 void validate(const IntervalMapping &m) {
     if(!m.constraints || m.kind!=MappingKind::Regular || !m.preset.empty() || !m.rankRatios.empty() ||
        !m.rankSearchBasis.empty() || m.divisions || !m.wart.empty() || !m.val.empty())
         fail("Invalid RTT constraint mapping.");
-    checkBasis(m.basis);
-    verify(m,System(m.basis,*m.constraints));
+    if(m.subgroup.empty())checkBasis(m.basis);
+    const auto b=domain(m);
+    if(b->primes!=m.basis || (!m.subgroup.empty() && b->text!=m.subgroup))fail("Invalid subgroup mapping.");
+    verify(m,System(*b,*m.constraints));
 }
 }

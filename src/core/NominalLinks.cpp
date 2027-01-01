@@ -193,6 +193,7 @@ LinkResolution resolveIndexed(GridIndex &grids,const Pattern &p,const Note &from
                 fail("Degree tables require a marker with confirmed scale rows.");
             for(auto [prime,e]:monzo)if(e && !std::ranges::binary_search(m.basis,prime))
                 fail("Missing prime "+std::to_string(prime)+" in mapping basis "+mappingNumbers(m.basis,".")+".");
+            if(!mappingCoordinates(m,monzo))fail("Interval outside subgroup: "+basisText(m));
             const auto &grid=grids.get(*pitchMarker);
             if(!rule.table)fail("Confirm the source and destination degrees.");
             auto row=grid.match(base);

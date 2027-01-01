@@ -74,7 +74,7 @@ if(nominalCase || fjsCase) {
     require(draft.settings.snap.recognitionCents==2.5,"EDO should keep its separate tolerance");
     select("Candidate limits");
     draft.primeSubset="2.3.7.11";frame();frame();
-    locate(L("Prime subset"));shot("limits");
+    locate(L("Subgroup filter"));shot("limits");
     select("Preview candidates");frame();frame();
     require(draft.preview && std::ranges::any_of(draft.rows,[](const auto &row){
         return std::ranges::any_of(row.choices,[](const auto &c){return c.ratio==TuningRatio{11,8};});

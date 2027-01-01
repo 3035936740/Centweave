@@ -19,6 +19,8 @@ void saveIntervalMappings(json &j,const Document &d) {
     auto &list=j["intervalMappings"]=json::array();
     for(const auto &m:d.intervalMappings) {
         json item={{"id",m.id},{"name",m.name},{"kind",kinds.at(std::size_t(m.kind))},{"basis",m.basis}};
+        if(!m.subgroup.empty())item["subgroup"]=m.subgroup;
+        if(!m.basisWarts.empty())item["basisWarts"]=m.basisWarts;
         if(m.kind==MappingKind::Edo) {
             item["divisions"]=m.divisions;item["equave"]="2/1";item["val"]=m.val;
             if(!m.wart.empty())item["wart"]=m.wart;
@@ -29,9 +31,9 @@ void saveIntervalMappings(json &j,const Document &d) {
                 auto &out=item["constraints"]={{"preserve",c.preserve},{"watches",c.watches},
                     {"commas",json::array()},{"locks",json::array()}};
                 for(const auto &raw:c.commas)
-                    out["commas"].push_back({{"interval",raw},{"coordinates",rtt::interval(m.basis,raw)}});
+                    out["commas"].push_back({{"interval",raw},{"coordinates",rtt::coordinates(m,raw)}});
                 for(const auto &lock:c.locks)
-                    out["locks"].push_back({{"interval",lock.interval},{"coordinates",rtt::interval(m.basis,lock.interval)},
+                    out["locks"].push_back({{"interval",lock.interval},{"coordinates",rtt::coordinates(m,lock.interval)},
                         {"kind",lockKinds.at(std::size_t(lock.kind))},{"cents",lock.cents},{"expression",lock.expression}});
             }
         }
@@ -57,6 +59,7 @@ void saveMarkerMapping(json &j,const MarkerMapping &s) {
         {"showAlternatives",x.showAlternatives},{"includeSources",x.includeSources},{"primeLimit",x.primeLimit},
         {"oddLimit",x.oddLimit},{"maxTenneyHeight",x.maxTenneyHeight},{"recognitionCents",x.recognitionCents}};
     if(x.maxDeviationCents)snap["maxDeviationCents"]=*x.maxDeviationCents;
+    if(!x.subgroupSubset.empty())snap["subgroupSubset"]=x.subgroupSubset;
     if(!x.primeSubset.empty())snap["primeSubset"]=x.primeSubset;
     for(auto r:x.ratioSubset)snap["ratioSubset"].push_back(ratioText(r));
     for(auto [k,r]:x.preferredByStep)snap["preferredByStep"][std::to_string(k)]=ratioText(r);
@@ -148,6 +151,11 @@ void readIntervalMappings(const json &j,Document &d,int version) {
         IntervalMapping m;
         m.id=v.at("id");m.name=v.value("name",m.id);
         m.kind=enumValue<MappingKind>(v.at("kind"),kinds);m.basis=ints(v.at("basis"));
+        if(v.contains("subgroup") || v.contains("basisWarts")) {
+            expect(version>=subgroupVersion);
+            m.subgroup=v.at("subgroup");
+            if(v.contains("basisWarts"))m.basisWarts=ints(v.at("basisWarts"));
+        }
         if(v.contains("divisions"))m.divisions=number(v.at("divisions"));
         if(m.kind==MappingKind::Edo)expect(v.at("equave")=="2/1");
         if(v.contains("val"))m.val=ints(v.at("val"));
@@ -171,7 +179,7 @@ void readIntervalMappings(const json &j,Document &d,int version) {
                 expect(rows.is_array() && rows.size()<=128);
                 for(const auto &row:rows) {
                     const std::string raw=row.at("interval");
-                    expect(rtt::interval(m.basis,raw)==ints(row.at("coordinates")));
+                    expect(rtt::coordinates(m,raw)==ints(row.at("coordinates")));
                     if(std::string_view(key)=="commas")c.commas.push_back(raw);
                     else c.locks.push_back({raw,enumValue<RttLockKind>(row.at("kind"),lockKinds),
                         row.at("cents").get<double>(),row.at("expression").get<std::string>()});
@@ -225,6 +233,10 @@ void readMarkerMapping(const json &j,Marker &marker,int version) {
         snap.gridOnly=x.value("gridOnly",false);snap.autoLabel=x.value("autoLabel",true);
         snap.requireRatio=x.value("requireRatio",false);snap.showAlternatives=x.value("showAlternatives",true);
         snap.includeSources=x.value("includeSources",true);
+        if(x.contains("subgroupSubset")) {
+            expect(version>=subgroupVersion);
+            snap.subgroupSubset=x.at("subgroupSubset");
+        }
         if(auto primes=x.find("primeSubset");primes!=x.end()) {
             if(!primes->is_array() || primes->size()>128)throw std::invalid_argument("Invalid prime subset.");
             for(const auto &p:*primes)snap.primeSubset.push_back(number(p));

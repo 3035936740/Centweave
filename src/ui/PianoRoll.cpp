@@ -145,7 +145,7 @@ AppearanceVisual appearanceVisual(const Marker &marker,double reference,bool fla
     const auto &style=marker.appearance;
     if (const auto naming=(style.frameworkBackground || style.frameworkNotes || style.frameworkDegrees)?frameworkAppearanceGrid(pitch):std::nullopt) {
         const auto tonic=int(std::lround(69.+(pitch.scale.rootCents-marker.scaleRootOffsetCents)/100.));
-        visual.notation.emplace(naming->scale,naming->scale.mode=="edo"?naming->edo:0,reference,flats,tonic,style.wart);
+        visual.notation.emplace(naming->scale,naming->scale.mode=="edo"?naming->edo:0,reference,flats,tonic,keyboardWart(naming->edo,style));
     }
     return visual;
 }

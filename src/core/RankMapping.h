@@ -7,15 +7,15 @@ namespace cw::rankScale {
 using Identities=std::vector<std::optional<TuningRatio>>;
 Identities parseIdentities(std::span<const std::string> fields);
 Identities resolveAxes(const Recipe &,const Identities &overrides);
-IntervalMapping generatorMapping(const Recipe &,Identities overrides,std::vector<int> basis,bool odd);
+IntervalMapping generatorMapping(const Recipe &,Identities overrides,std::vector<int> basis,bool odd,std::string subgroup={});
 IntervalMapping temperament(const Recipe &,Identities labels,std::vector<int> basis,
-                            std::vector<std::vector<int>> rows);
+                            std::vector<std::vector<int>> rows,std::string subgroup={});
 void followPreset(IntervalMapping &,const Recipe &);
 void validateAxes(const IntervalMapping &);
 void validateRecipe(const IntervalMapping &,const Recipe &,bool follow);
 // Suggest a matrix only for a complete and invertible JI basis.
 // With extra prime columns the user must supply a mapping or choose a preset.
-IntervalMapping independentMapping(const Recipe &,const Identities &labels);
+IntervalMapping independentMapping(const Recipe &,const Identities &labels,std::string_view subgroup={});
 double mappedOctave(const IntervalMapping &);
 
 struct Identity {

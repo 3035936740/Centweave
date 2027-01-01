@@ -1,5 +1,7 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
 #include "core/IntervalMapping.h"
+#include "core/Fjs.h"
+#include "core/ScaleAppearance.h"
 #include "core/PatternClone.h"
 #include "core/MarkerScales.h"
 #include "core/ScaleBuilder.h"
@@ -51,6 +53,85 @@ Document make(int n) {
 void link(Document &d,std::string_view from,std::string_view to,std::string_view token,NominalLink binding={}) {
     setNominalLink(d,d.patterns[0],from,to,*parseLinkInput(token),binding);
 }
+void rationalSubgroups(const std::filesystem::path &dir) {
+    const auto b=RationalBasis::parse(" 2 . 3 . 5^2 . 7 . 26/22 ");
+    check(b->text=="2.3.25.7.13/11" && b->primes==std::vector<int>{2,3,5,7,11,13},"Basis normalization");
+    check(RationalBasis::parse("2.3.5^3.7")->text=="2.3.125.7","Integer power");
+    for(auto bad:{"","2..3","2.  .3","2.3.","2.3.0","2.-5","2.3.13/0","2.3.7/7","2.3.5^0","2.3.5^999999999",
+                  "2.3.5.25","2.3.9.5","2.3.5.15","2.3.11.13.13/11","2.3.5^2.25","2.3.3","2.3.2^64"})
+        reject([&]{RationalBasis::parse(bad);});
+    for(auto text:{"1/1","3/2","25/16","25/24","625/512","13/11","11/13","39/22","169/121"}) {
+        const auto r=*parseTuningRatio(text);
+        const auto x=b->coordinates(*tuningMonzo(r));
+        check(x && monzoRatio(b->expand(*x).value())==r,text);
+    }
+    for(auto text:{"5/4","6/5","125/64","13/8","11/8","169/11","143/128","17/16"})
+        check(!b->coordinates(*tuningMonzo(*parseTuningRatio(text))),text);
+    for(auto text:{"13/8","11/8","13/11"})
+        check(RationalBasis::parse("2.3.11.13/11")->coordinates(*tuningMonzo(*parseTuningRatio(text))).has_value(),text);
+    check(!RationalBasis::parse("2.9.5")->coordinates({{3,1}}) &&
+          !RationalBasis::parse("2.3.35")->coordinates({{5,1}}),"Unsaturated lattice");
+    const auto direct=*tuningMonzo({25,16});
+    const auto x=b->coordinates(direct).value();
+    check(x==std::vector<int>{-4,0,1,0,0} && fjsSpelling(*b->expand(x))==fjsSpelling(direct) &&
+          fjsIdentity(fjsSpelling(direct))==direct,"FJS must use ordinary Monzos");
+    check(b->val(17)==std::vector<int>{17,27,79,48,4} &&
+          RationalBasis::parse("2.3.13/11")->val(12)==std::vector<int>{12,19,3},"Patent Val rounded prime factors");
+    const auto interval=*tuningMonzo({25,24});
+    auto step=[&](const IntervalMapping &m){return mapInterval(m,interval).coordinates.at(0);};
+    check(step(edoMapping(17,{2,3,5}))==0 && step(edoMapping(17,{2,3,5},"17c"))==2 &&
+          step(subgroupEdo(17,*RationalBasis::parse("2.3.25")))==1,"Three different images of 25/24");
+    reject([&]{mapInterval(subgroupEdo(17,*b),*tuningMonzo({5,4}));},"outside");
+    reject([&]{subgroupEdo(17,*b,"17ef");});
+    const std::vector<int> warts{0,0,1,0,1};
+    auto wart=subgroupEdo(17,*b,"17",{},warts);
+    check(wart.val==std::vector<int>{17,27,78,48,5},"Second nearest Wart");
+    const auto reordered=RationalBasis::parse("13/11.2.7.25.3");
+    const auto w=reordered->rebind(*b,warts,std::vector<int>(5));
+    const auto val=reordered->rebind(*b,wart.val,reordered->val(17));
+    check(w==std::vector<int>{1,0,0,1,0} && val==subgroupEdo(17,*reordered,"17",{},w).val &&
+          step(subgroupEdo(17,*reordered,{},val))==0,"Column reordering");
+    const rankScale::Recipe recipe{2,1,1200.,700.,{{1200.,TuningRatio{2,1}},{700.,TuningRatio{3,2}}}};
+    auto rank=rankScale::temperament(recipe,rankScale::Identities(2),b->primes,
+                                     {{1,1,4,3,0},{0,1,1,0,0}},b->text);
+    check(mapInterval(rank,interval).coordinates==std::vector<std::int64_t>{0,0},"Rank-N column indexing");
+    const rankScale::Recipe third{3,1,1200.,700.,{{1200.,TuningRatio{2,1}},{700.,TuningRatio{3,2}},{775.,TuningRatio{25,16}}}};
+    const auto derived=rankScale::independentMapping(third,rankScale::Identities(3),"25.3.2");
+    check(derived.matrix==std::vector<std::vector<int>>{{4,1,1},{0,1,0},{1,0,0}} &&
+          rankScale::mappedOctave(derived)==1200.,"Derive reordered rational Rank-N matrix");
+    reject([&]{auto wrong=rank;wrong.matrix[1].push_back(1);validateMapping(wrong);});
+    auto doc=make(17);
+    auto &m=doc.intervalMappings.front();
+    m=subgroupEdo(17,*b);m.id="scheme";
+    auto settings=doc.markers.front().mapping.get();
+    settings.snap.primeLimit=13;settings.snap.maxDeviationCents.reset();
+    settings.snap.subgroupSubset=b->text;settings.snap.primeSubset=b->primes;
+    doc.markers.front().mapping.set(settings);
+    const auto snap=NominalCandidates(*doc.markers.front().scaleGrid,440.,m,settings);
+    const auto hit=[&](int k,TuningRatio r) {
+        return std::ranges::any_of(snap.identify(0.,1200.*k/17).choices,[&](const auto &c){return c.ratio==r;});
+    };
+    check(hit(1,{25,24}) && hit(4,{13,11}) && !hit(5,{5,4}),"Nominal candidate subgroup");
+    link(doc,"a","b","25/24");
+    setPitchLink(doc.patterns.front(),"a","c",*parseLinkInput("5/4"),440.);
+    close(cents(doc,1),1200./17,"Subgroup nominal link");
+    close(cents(doc,2),1200.*std::log2(1.25),"Exact link changed");
+    rank.id="rank";wart.id="wart";
+    doc.intervalMappings.push_back(rank);doc.intervalMappings.push_back(wart);
+    doc.tonnetz.enabled=true;doc.tonnetz.edo=17;doc.tonnetz.valMode=TonnetzValMode::Wart;
+    doc.tonnetz.valBasis=b->text;doc.tonnetz.valText="17";doc.tonnetz.basisWarts=warts;
+    doc.markers[0].appearance.wart="17";doc.markers[0].appearance.wartBasis=b->text;
+    doc.markers[0].appearance.basisWarts=warts;
+    const auto data=projectData(doc,false);
+    check(data.at("formatVersion")==104,"Missing subgroup version");
+    saveProject(doc,dir/"subgroup-17.cwv");
+    check(loadProject(dir/"subgroup-17.cwv")==doc,"Subgroup project round trip");
+    auto corrupt=data;corrupt["intervalMappings"][0]["subgroup"]="2.3.5.25";
+    reject([&]{parseProjectData(corrupt);});
+    corrupt=data;corrupt["formatVersion"]=103;
+    reject([&]{parseProjectData(corrupt);});
+    std::cout<<"Ordered rational subgroups, JI, Wart, Val, FJS, Rank-N and project round trip passed\n";
+}
 void edoAndRoundTrip(const std::filesystem::path &dir) {
     Document legacy;
     const auto version=projectData(legacy,false).at("formatVersion").get<int>();
@@ -62,6 +143,14 @@ void edoAndRoundTrip(const std::filesystem::path &dir) {
     check(parseProjectData(oldNet)==legacy,"Legacy Tonnetz legends default on");
     legacy.tonnetz.showStats=false;
     check(parseProjectData(projectData(legacy,false))==legacy,"Independent Tonnetz settings");
+    for(auto mode:{TonnetzValMode::Marker,TonnetzValMode::Patent,TonnetzValMode::Wart,TonnetzValMode::Custom}) {
+        auto copy=legacy;
+        copy.tonnetz.valMode=mode;
+        copy.tonnetz.edo=17;
+        if(mode==TonnetzValMode::Wart)copy.tonnetz.valText="17c";
+        if(mode==TonnetzValMode::Custom)copy.tonnetz.valText="17 27 40";
+        check(parseProjectData(projectData(copy,false))==copy,"Val settings not preserved");
+    }
     auto d=make(12);
     auto &p=d.patterns.front();
     link(d,"a","b","5/4");
@@ -107,7 +196,7 @@ void edoAndRoundTrip(const std::filesystem::path &dir) {
     close(cents(changed,5),1600.,"frozen interval still follows the source");
     saved["formatVersion"]=100;
     reject([&]{parseProjectData(saved);});
-    saved["formatVersion"]=104; // First unsupported version after Standard FJS and RTT constraints.
+    saved["formatVersion"]=105; // First unsupported version after rational subgroups.
     reject([&]{parseProjectData(saved);});
     saved["formatVersion"]=101;
     saved["intervalMappings"][0]["val"][0]=15;
@@ -801,6 +890,24 @@ void spelling() {
     check(pair==Point{6,4} && TonnetzGrid(12,*pair).layers==2 && TonnetzGrid(12).layers==1,"A10 wrong custom layers");
     context.view.edo=12;
     check(context.axes(12,voices)==Point{7,4},"A10 manual reference");
+    context.view.valMode=TonnetzValMode::Marker;
+    check(!context.axes(12,voices) && context.axes(12,std::span(voices).last(1))==Point{6,4},
+          "Manual EDO cannot follow marker Val");
+    context.view.edo=-1;
+    context.view.valMode=TonnetzValMode::Patent;
+    check(context.axes(12,voices)==Point{7,4},"Patent Val did not override mixed markers");
+    context.view.valMode=TonnetzValMode::Custom;
+    context.view.valText="12 19 29";
+    check(context.axes(12,voices)==Point{7,5},"Custom Val did not override mixed markers");
+    auto &sparse=mixed.intervalMappings.back();
+    sparse=edoMapping(12,{2,3,7},"",{12,19,28});sparse.id="alt";
+    view.valMode=TonnetzValMode::Marker;
+    const TonnetzSources distinct(mixed,view,repeats);
+    check(distinct.axes(12,std::span(voices).last(1))==Point{7,4} && !distinct.axes(12,voices),
+          "A10 merged 7/4 with 5/4 just because the Val used identical steps");
+    sparse=subgroupEdo(12,*RationalBasis::parse("2.3.25"));sparse.id="alt";
+    check(TonnetzSources(mixed,view,repeats).axes(12,std::span(voices).last(1))==Point{7,8},
+          "A10 missing composite marker axis");
     std::cout<<"A03-A04 A08-A10: relative spelling, ambiguity, common anchor, multiple axes and prime cancellation passed\n";
 }
 void scope() {
@@ -861,7 +968,7 @@ int main(int argc,char **argv) {
     try {
         if(argc!=2)throw std::runtime_error("Need output directory");
         std::filesystem::create_directories(argv[1]);
-        snapping();cycles();referenceMappings();matchingDefaults();rankMatching();rankNMatching();exactNominalLabel();inheritedGrid();manyRankLinks();edoAndRoundTrip(argv[1]);scope();tableTests();spelling();
+        rationalSubgroups(argv[1]);snapping();cycles();referenceMappings();matchingDefaults();rankMatching();rankNMatching();exactNominalLabel();inheritedGrid();manyRankLinks();edoAndRoundTrip(argv[1]);scope();tableTests();spelling();
         return 0;
     } catch(const std::exception &e){std::cerr<<e.what()<<"\n";return 1;}
 }

@@ -331,6 +331,8 @@ struct ScaleAppearance {
     static constexpr int firstOctave = 0, lastOctave = 10;
     std::map<int, std::string> octaveLabels;
     std::string wart;
+    std::string wartBasis;
+    std::vector<int> basisWarts;
     bool operator==(const ScaleAppearance &) const = default;
 };
 // MSVC map moves may allocate. Keep document swap noexcept for mixer rollback
@@ -657,6 +659,7 @@ using ChordAnnotations = std::vector<std::pair<std::string, ChordAnnotation>>;
 inline auto chordAnnotationPosition(auto &annotations, std::string_view key) {
     return std::ranges::lower_bound(annotations,key,{},&ChordAnnotations::value_type::first);
 }
+enum class TonnetzValMode { Marker, Patent, Wart, Custom };
 // A view origin, independent of the tuning grid and its keyboard mapping.
 struct TonnetzView {
     bool enabled=false;
@@ -666,6 +669,18 @@ struct TonnetzView {
     double tolerance=2.5;
     bool spelling=false;
     bool showAxes=true,showStats=true;
+    // Older views followed mappings for automatic EDO only.
+    std::optional<TonnetzValMode> valMode;
+    std::string valText;
+    std::string valBasis;
+    std::vector<int> basisWarts;
+    TonnetzValMode effectiveValMode() const {
+        return valMode.value_or(edo>0?TonnetzValMode::Patent:TonnetzValMode::Marker);
+    }
+    bool hasValInput() const {
+        return valMode==TonnetzValMode::Wart || valMode==TonnetzValMode::Custom;
+    }
+    std::optional<std::array<int,3>> valColumns() const;
     std::optional<double> originCents() const;
     bool operator==(const TonnetzView &) const = default;
 };

@@ -13,18 +13,22 @@ bool allowedPrimes(const PrimeMonzo &v,const IntervalMapping &m,const GridSnap &
     if(!s.primeSubset.empty())return monzoCoordinates(v,s.primeSubset).has_value();
     return (v.empty() || v.rbegin()->first<=s.primeLimit) && monzoCoordinates(v,m.searchBasis()).has_value();
 }
-bool allowed(TuningRatio r,const IntervalMapping &m,const GridSnap &s) {
+bool allowed(TuningRatio r,const IntervalMapping &m,const GridSnap &s,bool fold=true) {
     if(!r.numerator || !r.denominator)return false;
+    auto pitchClass=r;
     if(r.value()<1. || r.value()>=2.) {
         const auto reduced=shiftRatio(r,-int(std::floor(std::log2(r.value()))));
         if(!reduced)return false;
-        r=*reduced;
+        pitchClass=*reduced;
+        if(fold)r=*reduced;
     }
-    if(!s.ratioSubset.empty() && r!=TuningRatio{1,1} && std::ranges::find(s.ratioSubset,r)==s.ratioSubset.end())return false;
+    if(!s.ratioSubset.empty() && pitchClass!=TuningRatio{1,1} && std::ranges::find(s.ratioSubset,pitchClass)==s.ratioSubset.end())return false;
     if(oddPart(r.numerator)>std::uint64_t(s.oddLimit) ||
        oddPart(r.denominator)>std::uint64_t(s.oddLimit) || tenneyHeight(r)>s.maxTenneyHeight+1.e-9)return false;
     const auto monzo=tuningMonzo(r);
-    return monzo && allowedPrimes(*monzo,m,s);
+    return monzo && allowedPrimes(*monzo,m,s) &&
+        (m.subgroup.empty() || RationalBasis::parse(m.subgroup)->coordinates(*monzo)) &&
+        (s.subgroupSubset.empty() || RationalBasis::parse(s.subgroupSubset)->coordinates(*monzo));
 }
 std::vector<TuningRatio> degreeRatios(const MarkerMapping &s,int i) {
     std::vector<TuningRatio> out;
@@ -75,6 +79,18 @@ NominalCandidates::NominalCandidates(const PatternPitchGrid &g,double reference,
         if(!r.numerator || !r.denominator)return;
         const auto divisor=std::gcd(r.numerator,r.denominator);
         r.numerator/=divisor;r.denominator/=divisor;
+        if(!octaveCents_) {
+            // Without 2/1, octave copies need their own membership check.
+            // Start with the odd parts, then enumerate only representable shifts.
+            const TuningRatio base{oddPart(r.numerator),oddPart(r.denominator)};
+            const int extent=std::ranges::binary_search(m.basis,2)?
+                std::min(63,int(std::floor(filter.maxTenneyHeight-tenneyHeight(base)+1.e-9))):0;
+            for(int k=-extent;k<=extent;++k)if(auto actual=shiftRatio(base,k);actual && allowed(*actual,m,filter,false)) {
+                ratios[{actual->numerator,actual->denominator}]|=flags;
+                if(ratios.size()>65536)throw std::invalid_argument("Too many nominal candidates. Lower the search limits.");
+            }
+            return;
+        }
         const auto reduced=shiftRatio(r,-int(std::floor(std::log2(r.value()))));
         if(reduced && allowed(*reduced,m,filter))ratios[{reduced->numerator,reduced->denominator}]|=flags;
     };
@@ -100,6 +116,10 @@ NominalCandidates::NominalCandidates(const PatternPitchGrid &g,double reference,
         const auto ji=justCents(ratio);
         const auto cents=m.table()?ji:mapInterval(m,*tuningMonzo(ratio)).cents;
         if(octaveCents_==1200. && filter.maxDeviationCents && std::abs(cents-ji)>*filter.maxDeviationCents+1.e-8)continue;
+        if(!octaveCents_) {
+            octave_.push_back({ratio,flags,ji,cents});
+            continue;
+        }
         // Index by mapped position, including a custom Val that crosses the seam.
         const auto cycle=std::floor(cents/octaveCents_);
         if(std::abs(cycle)>126)continue;
@@ -130,7 +150,8 @@ NominalSnapResult NominalCandidates::identify(double source,double target) const
         // an explicit choice of which primes may appear in suggestions.
         if((c.sources&LinkGenerator) && !s.primeSubset.empty()) {
             const auto v=tuningMonzo(c.ratio);
-            if(!v || !allowedPrimes(*v,mapping_,s))return;
+            if(!v || !allowedPrimes(*v,mapping_,s) ||
+               (!s.subgroupSubset.empty() && !RationalBasis::parse(s.subgroupSubset)->coordinates(*v)))return;
         }
         if(!(c.sources&LinkGenerator) && s.maxDeviationCents && std::abs(c.deviation())>*s.maxDeviationCents+1.e-8)return;
         if(preferred)c.preferred=c.ratio==*preferred;
@@ -174,12 +195,13 @@ NominalSnapResult NominalCandidates::identify(double source,double target) const
     // Never replace an exact product that overflowed the display ratio
     // with a simpler, unrelated suggestion.
     const bool authored=table && paths_ && (knownRoute || !out.choices.empty());
-    const double cycle=std::floor(delta/octaveCents_);
+    const double cycle=octaveCents_?std::floor(delta/octaveCents_):0.;
     if(!authored && std::abs(cycle)<=126)for(int j=-1;j<=1;++j) {
+        if(!octaveCents_ && j)continue;
         const int n=int(cycle)+j;
         const auto center=delta-octaveCents_*n;
         const double tolerance=s.recognitionCents+1.e-8;
-        if(center+tolerance<0 || center-tolerance>octaveCents_)continue;
+        if(octaveCents_ && (center+tolerance<0 || center-tolerance>octaveCents_))continue;
         auto it=std::ranges::lower_bound(octave_,center-tolerance,{},&NominalCandidate::mapped);
         for(;it!=octave_.end() && it->mapped<=center+tolerance;++it) {
             auto ratio=shiftRatio(it->ratio,n);

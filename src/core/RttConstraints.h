@@ -12,6 +12,15 @@ struct Status {
     Matrix directions; // Integer directions left after all permanent constraints.
 };
 struct Adjustment {std::string interval;double cents;};
+// These rows are coordinates in the ordered mapping basis. The text
+// parser always interprets a literal Monzo in standard prime order.
+Row coordinates(const IntervalMapping &,std::string_view);
+double mapped(const IntervalMapping &,const Row &);
+double pureCents(const IntervalMapping &,const Row &);
+std::vector<std::string> axes(const IntervalMapping &);
+std::string ratioLabel(const IntervalMapping &,std::string_view);
+IntervalMapping pureSubgroup(std::string_view);
+IntervalMapping rebase(const IntervalMapping &,std::string_view);
 Row interval(const Row &basis,std::string_view ratioOrMonzo);
 double parseCents(std::string_view value);
 double just(const Row &basis,const Row &monzo);

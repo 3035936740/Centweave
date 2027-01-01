@@ -40,7 +40,7 @@ void checkPresetAxes(const IntervalMapping &m,const Recipe &r) {
     // A declared generator may be a different representative of the same
     // tempered interval. Check its image, not the literal ratio or size.
     for(std::size_t i=0;i<r.axes.size();++i)if(const auto &id=r.axes[i].ratio) {
-        const auto exponents=monzoCoordinates(factors(*id),m.basis);
+        const auto exponents=mappingCoordinates(m,factors(*id));
         if(!exponents || !unitImage(m,*exponents,i))
             fail("Generator ratios or order disagree with the preset. Check the axes or edit a custom matrix.");
     }
@@ -74,8 +74,10 @@ Identities resolveAxes(const Recipe &r,const Identities &overrides) {
     for(std::size_t i=0;i<result.size();++i)if(!result[i])result[i]=r.axes[i].ratio;
     return result;
 }
-IntervalMapping generatorMapping(const Recipe &r,Identities overrides,std::vector<int> basis,bool odd) {
-    auto m=tableMapping(odd?MappingKind::OddLimit:MappingKind::Subgroup,basis);
+IntervalMapping generatorMapping(const Recipe &r,Identities overrides,std::vector<int> basis,bool odd,std::string subgroup) {
+    IntervalMapping m;
+    m.kind=odd?MappingKind::OddLimit:MappingKind::Subgroup;
+    m.basis=basis;m.subgroup=std::move(subgroup);
     // The prime/odd/height filters govern suggestions, not authored identities.
     // Include their columns without increasing the user's fallback search ceiling.
     includePrimes(m.basis,resolveAxes(r,overrides));
@@ -85,8 +87,9 @@ IntervalMapping generatorMapping(const Recipe &r,Identities overrides,std::vecto
     validateMapping(m);
     return m;
 }
-IntervalMapping temperament(const Recipe &r,Identities labels,std::vector<int> basis,std::vector<std::vector<int>> rows) {
+IntervalMapping temperament(const Recipe &r,Identities labels,std::vector<int> basis,std::vector<std::vector<int>> rows,std::string subgroup) {
     IntervalMapping m;
+    m.subgroup=std::move(subgroup);
     m.name="Rank-"+std::to_string(r.rank)+" RTT";
     m.kind=MappingKind::Regular;
     m.basis=std::move(basis);
@@ -106,6 +109,10 @@ void followPreset(IntervalMapping &m,const Recipe &r) {
 }
 double mappedOctave(const IntervalMapping &m) {
     if(m.kind!=MappingKind::Regular)return 1200.;
+    if(!m.subgroup.empty()) {
+        if(!mappingCoordinates(m,{{2,1}}))return 0.;
+        return mapInterval(m,{{2,1}}).cents;
+    }
     double result=0.;
     for(std::size_t i=0;i<m.matrix.size();++i)result+=m.generators[i]*m.matrix[i][0];
     return result;
@@ -126,8 +133,8 @@ void validateAxes(const IntervalMapping &m) {
             if(regular)fail("Supply a ratio or Monzo for every RTT axis.");
             continue;
         }
-        const auto exponents=monzoCoordinates(factors(*id),m.basis);
-        if(!exponents)fail("Generator ratio outside the prime basis.");
+        const auto exponents=mappingCoordinates(m,factors(*id));
+        if(!exponents)fail("Generator ratio outside the subgroup.");
         if(regular && !unitImage(m,*exponents,j))
             fail("The matrix must map each generator ratio to its own unit vector.");
     }
@@ -136,8 +143,8 @@ void validateAxes(const IntervalMapping &m) {
 }
 void validateRecipe(const IntervalMapping &m,const Recipe &r,bool follow) {
     if(!m.rankRatios.empty()) {
-        for(const auto &id:resolveAxes(r,m.rankRatios))if(id && !monzoCoordinates(factors(*id),m.basis))
-            fail("Generator ratio outside the prime basis.");
+        for(const auto &id:resolveAxes(r,m.rankRatios))if(id && !mappingCoordinates(m,factors(*id)))
+            fail("Generator ratio outside the subgroup.");
     }
     if(!follow)return;
     checkSize(r,m.generators.size());
@@ -149,41 +156,29 @@ void validateRecipe(const IntervalMapping &m,const Recipe &r,bool follow) {
         if(std::abs(m.generators[i]-r.axes[i].cents)>1.e-7)
             fail(r.rank==2?"Rank-2 generator changed. Review the interval mapping.":"Rank-N generators changed. Review the interval mapping.");
 }
-IntervalMapping independentMapping(const Recipe &r,const Identities &labels) {
+IntervalMapping independentMapping(const Recipe &r,const Identities &labels,std::string_view subgroup) {
     const auto ids=resolveAxes(r,labels);
-    std::vector<int> basis{2};
-    includePrimes(basis,ids);
+    std::vector<int> support{2};
+    includePrimes(support,ids);
+    const auto b=RationalBasis::parse(trimBasis(subgroup).empty()?mappingNumbers(support,"."):std::string(subgroup));
     const auto n=ids.size();
-    if(n!=basis.size())fail("Provide independent axes or enter the RTT matrix explicitly.");
-    // For a square basis only, propose the integer inverse. The final
-    // acceptance test in validateAxes uses exact integer arithmetic.
-    std::vector<std::vector<double>> a(n,std::vector<double>(2*n,0.));
-    for(std::size_t j=0;j<n;++j) {
-        if(!ids[j])fail("Supply a ratio or Monzo for every RTT axis.");
-        const auto x=monzoCoordinates(factors(*ids[j]),basis);
-        for(std::size_t i=0;i<n;++i)a[i][j]=(*x)[i];
-        a[j][n+j]=1.;
+    if(n!=b->columns.size())fail("Provide independent axes or enter the RTT matrix explicitly.");
+    std::string names;
+    for(const auto &id:ids) {
+        if(!id)fail("Supply a ratio or Monzo for every RTT axis.");
+        if(!names.empty())names+='.';
+        names+=std::to_string(id->numerator)+"/"+std::to_string(id->denominator);
     }
-    for(std::size_t k=0;k<n;++k) {
-        auto pivot=k;
-        for(auto i=k+1;i<n;++i)if(std::abs(a[i][k])>std::abs(a[pivot][k]))pivot=i;
-        if(std::abs(a[pivot][k])<1.e-10)fail("Provide independent axes or enter the RTT matrix explicitly.");
-        std::swap(a[pivot],a[k]);
-        const auto divisor=a[k][k];
-        for(auto &x:a[k])x/=divisor;
-        for(std::size_t i=0;i<n;++i)if(i!=k) {
-            const auto factor=a[i][k];
-            for(std::size_t j=0;j<n*2;++j)a[i][j]-=a[k][j]*factor;
-        }
-    }
+    // Solve for each basis element in the generator lattice. validateAxes
+    // checks the converse, so both directions must have integral coordinates.
+    const auto axes=RationalBasis::parse(names);
     std::vector<std::vector<int>> rows(n,std::vector<int>(n));
-    for(std::size_t i=0;i<n;++i)for(std::size_t j=0;j<n;++j) {
-        const auto x=a[i][n+j];
-        if(!std::isfinite(x) || std::abs(x)>1.e6 || std::abs(x-std::round(x))>1.e-6)
-            fail("No integral mapping for these axes. Check the prime basis.");
-        rows[i][j]=int(std::round(x));
+    for(std::size_t j=0;j<n;++j) {
+        const auto x=axes->coordinates(b->columns[j]);
+        if(!x)fail("No integral mapping for these axes. Check the subgroup basis.");
+        for(std::size_t i=0;i<n;++i)rows[i][j]=(*x)[i];
     }
-    return temperament(r,ids,std::move(basis),std::move(rows));
+    return temperament(r,ids,b->primes,std::move(rows),b->standard && b->primes.front()==2?"":b->text);
 }
 
 Paths::Paths(const Recipe &r,const PatternPitchGrid &g,const IntervalMapping &m)

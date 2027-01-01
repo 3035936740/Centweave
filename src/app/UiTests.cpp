@@ -515,6 +515,19 @@ struct UiTests {
             }else{
                 progress=0;
                 exportScorePreview(*tiled,look,base,output/"17edo.mp4",cancel,progress,playback,ExportOptions{});
+                auto wart=look;
+                wart.tonnetz.valMode=TonnetzValMode::Wart;
+                wart.tonnetz.valText="17c";
+                list.clear();
+                drawScorePreview(list,font,{0,0,960,540},*tiled,layers,wart,0.);
+                require(layers.tonnetzGrid && layers.tonnetzGrid->a==10 && layers.tonnetzGrid->b==6,
+                        "17c retained stale patent axes");
+                const auto p=layers.tonnetzGrid->nodes[5].p;
+                const auto hit=inspectTonnetz(*tiled,layers,wart,0.,{0,0,960,540},
+                           {480+22.5f*(p.i+.5f*p.j),270-22.5f*.8660254f*p.j});
+                require(hit && hit->detail.starts_with("5 "),"17c moved the sounding pitch");
+                progress=0;
+                exportScorePreview(*tiled,wart,base,output/"17c.mp4",cancel,progress,playback,ExportOptions{});
                 auto keys=look;
                 keys.tonnetz.enabled=false;keys.keyboard=true;
                 keys.keyboardNotation=PitchNotation::Kud;
@@ -615,6 +628,16 @@ struct UiTests {
             gui::writePng(image,output/"imported-17edo.png");
             progress=0;
             exportScorePreview(*imported,look,base,output/"imported-17edo.mp4",cancel,progress,playback,ExportOptions{});
+            look.tonnetz.valMode=TonnetzValMode::Wart;
+            look.tonnetz.valText="17c";
+            frame(35.4);
+            require(styles.tonnetzGrid->a==10 && styles.tonnetzGrid->b==6,"Imported 17c axes");
+            renderer.render(image,std::array<const gui::DrawList *,1>{&list},1,0xff000000u);
+            gui::writePng(image,output/"imported-17c.png");
+            look.tonnetz.valMode=TonnetzValMode::Custom;
+            look.tonnetz.valText="17 27 40";
+            frame(35.4);
+            require(styles.tonnetzGrid->a==10 && styles.tonnetzGrid->b==6,"Imported explicit Val axes");
         }
         return 0;
     }
@@ -936,6 +959,35 @@ struct UiTests {
         gui::ParallelRenderer renderer;
         renderer.render(screen,ui.drawOrder(),1,ui.theme().desktop);
         gui::writePng(screen,output/"tonnetz.png");
+        click("Follow markers");click("Wart notation",true);
+        require(app.tonnetzDraft_->valMode==TonnetzValMode::Wart && findText("Wart"),
+                "Missing independent Wart input");
+        app.tonnetzDraft_->valText="17c";
+        frame();frame();
+        click("Apply");
+        require(!app.document_.tonnetz.enabled && !app.scorePreviewSettings_.tonnetz.valMode,
+                "Applied incompatible 17c to a 31-EDO scene");
+        app.tonnetzDraft_->valText="31c";
+        frame();frame();
+        renderer.render(screen,ui.drawOrder(),1,ui.theme().desktop);
+        gui::writePng(screen,output/"tonnetz-wart.png");
+        app.tonnetzDraft_->valText="31";
+        app.tonnetzDraft_->valBasis="2.3.5^2";
+        frame();frame();
+        require(findText("Subgroup") && findText("Wart · 25") && app.tonnetzDraft_->valColumns().has_value(),
+                "Mixed Wart did not offer a 25 column");
+        renderer.render(screen,ui.drawOrder(),1,ui.theme().desktop);
+        gui::writePng(screen,output/"tonnetz-subgroup.png");
+        click("Wart notation");click("Custom Val",true);
+        require(app.tonnetzDraft_->valText=="31 49 144","Custom Val did not use whole rational columns");
+        app.tonnetzDraft_->valBasis.clear();
+        require(app.tonnetzDraft_->valMode==TonnetzValMode::Custom,"Missing custom Val option");
+        click("Custom Val");click("Patent Val",true);
+        require(app.tonnetzDraft_->valMode==TonnetzValMode::Patent && app.tonnetzDraft_->valText.empty(),
+                "Patent Val kept an explicit input");
+        click("Patent Val");click("Follow markers",true);
+        require(app.tonnetzDraft_->valMode==TonnetzValMode::Marker && !app.document_.tonnetz.enabled,
+                "Draft Val changed the project before Apply");
         click("About",true);
         require(findText("About Tonnetz") && findText("Patent val") && findText("5-limit") && findText("17 EDO"),
                 "Missing lattice help or XenWiki references");
@@ -980,6 +1032,7 @@ struct UiTests {
         frame();frame();
         click("Apply");
         require(app.document_.tonnetz.enabled && app.document_.tonnetz.notation==2 &&
+                app.document_.tonnetz.valMode==TonnetzValMode::Marker &&
                 app.document_.tonnetz.originCents()==app.scorePreviewSettings_.tonnetz.originCents(),
                 "Tonnetz apply lost the draft");
         app.restoreHistory(false);
@@ -4168,7 +4221,7 @@ struct UiTests {
         require(app.linkDraft_.generators.size()==2,"Could not add a second generator");
         click(textAt(localized("Prime limit",language)));
         click(textAt(localized("Odd limit",language)));
-        click(textAt(localized("Prime subgroup",language)));
+        click(textAt(localized("Subgroup",language)));
         require(previewHas({3,2},LinkPrime|LinkSubgroup|LinkOdd|LinkPowers),"Preview lost a rule origin");
         renderer.render(surface,gui.drawOrder(),1,gui.theme().desktop);
         gui::writePng(surface,output/"pitch-link-generators.png");

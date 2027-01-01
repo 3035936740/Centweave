@@ -104,6 +104,25 @@ IntervalMapping edoMapping(int n,std::vector<int> basis,std::string_view wart,st
     validateMapping(m);
     return m;
 }
+std::string basisText(const IntervalMapping &m) {
+    return m.subgroup.empty()?mappingNumbers(m.searchBasis(),"."):m.subgroup;
+}
+std::optional<std::vector<int>> mappingCoordinates(const IntervalMapping &m,const PrimeMonzo &v) {
+    if(m.subgroup.empty() || (m.table() && !m.rankRatios.empty()))return monzoCoordinates(v,m.basis);
+    return RationalBasis::parse(m.subgroup)->coordinates(v);
+}
+IntervalMapping subgroupEdo(int n,const RationalBasis &b,std::string_view wart,std::vector<int> explicitVal,std::vector<int> counts) {
+    if(std::ranges::all_of(counts,[](int x){return !x;}))counts.clear();
+    if(b.standard && b.primes.front()==2 && counts.empty() && (wart.empty() || b.primes.back()<=101))
+        return edoMapping(n,b.primes,wart,std::move(explicitVal));
+    if(!explicitVal.empty() && (!wart.empty() || !counts.empty()))invalid("Specify either a Wart or an explicit Val.");
+    IntervalMapping m;
+    m.divisions=n;m.basis=b.primes;m.subgroup=b.text;m.wart=wart;m.basisWarts=std::move(counts);
+    m.name=std::to_string(n)+" EDO · "+(!wart.empty()?std::string(wart):explicitVal.empty()?"Patent Val":"Val");
+    m.val=explicitVal.empty()?b.val(n,wart,m.basisWarts):std::move(explicitVal);
+    validateMapping(m);
+    return m;
+}
 IntervalMapping regularMapping(std::string_view id,std::span<const std::string> params) {
     if(auto *p=referenceTemperament(id)) {
         if(!params.empty())invalid("Invalid scale builder parameters.");
@@ -143,26 +162,36 @@ IntervalMapping tableMapping(MappingKind kind,std::vector<int> basis) {
     return m;
 }
 void validateMapping(const IntervalMapping &m) {
-    checkBasis(m.basis);
+    const auto group=m.subgroup.empty()?nullptr:RationalBasis::parse(m.subgroup);
+    const auto width=group?group->columns.size():m.basis.size();
+    if(group) {
+        if(group->text!=m.subgroup || group->primes!=m.searchBasis() || !m.preset.empty() ||
+           (m.kind==MappingKind::Regular && m.rankRatios.empty() && !m.constraints))invalid("Invalid subgroup mapping.");
+    } else checkBasis(m.basis);
+    if(!m.basisWarts.empty() && (!group || m.wart.empty()))invalid("Invalid subgroup Wart count.");
     if(!m.rankSearchBasis.empty()) {
-        checkBasis(m.rankSearchBasis);
+        if(!group)checkBasis(m.rankSearchBasis);
+        else if(!std::ranges::is_sorted(m.basis))invalid("Invalid Rank-N search basis.");
         if(!m.table() || m.rankRatios.empty() || !std::ranges::includes(m.basis,m.rankSearchBasis))
             invalid("Invalid Rank-N search basis.");
     }
+    if(m.basis.size()>128)invalid("Too many mapping columns.");
     if(m.name.size()>512 || m.id.size()>256 || m.wart.size()>128 || m.preset.size()>128)
         invalid("Invalid interval mapping name.");
     const auto validRow=[&](const auto &row){
-        return row.size()==m.basis.size() && std::ranges::all_of(row,[](int k){return std::abs(std::int64_t(k))<=1000000;});
+        return row.size()==width && std::ranges::all_of(row,[](int k){return std::abs(std::int64_t(k))<=1000000;});
     };
     if(m.constraints) {
         rtt::validate(m);
         return;
     }
     if(m.kind==MappingKind::Edo) {
-        if(!m.rankRatios.empty() || m.divisions<1 || m.divisions>maxTuningDegrees || !validRow(m.val) || m.val[0]!=m.divisions ||
+        const auto octave=mappingCoordinates(m,{{2,1}});
+        if(!m.rankRatios.empty() || m.divisions<1 || m.divisions>maxTuningDegrees || !validRow(m.val) ||
+           !octave || mapMonzo(*octave,m.val)!=m.divisions ||
            !m.matrix.empty() || !m.generators.empty() || !m.preset.empty() ||
-           (!m.wart.empty() && m.val!=wartSteps(m.divisions,m.basis,m.wart)))
-            invalid("Invalid Val. Its first column must equal the octave divisions.");
+           (!m.wart.empty() && m.val!=(group?group->val(m.divisions,m.wart,m.basisWarts):wartSteps(m.divisions,m.basis,m.wart))))
+            invalid("Invalid Val. It must map 2/1 to the octave divisions.");
         return;
     }
     if(m.divisions || !m.val.empty() || !m.wart.empty())invalid("Unexpected EDO mapping fields.");
@@ -173,7 +202,7 @@ void validateMapping(const IntervalMapping &m) {
             if(m.matrix!=regular::mapping(*spec) || m.basis!=mappingPrimes(spec->primeLimit))
                 invalid("The matrix does not match the selected RTT preset.");
         } else if(!m.preset.empty())invalid("Unknown regular temperament preset.");
-        if(m.matrix.size()<2 || m.matrix.size()>m.basis.size() || m.generators.size()!=m.matrix.size() ||
+        if(m.matrix.size()<2 || m.matrix.size()>width || m.generators.size()!=m.matrix.size() ||
            !std::ranges::all_of(m.matrix,validRow))
             invalid("Invalid temperament matrix or generators.");
         const bool custom=!m.rankRatios.empty();
@@ -219,8 +248,8 @@ MappingImage mapInterval(const IntervalMapping &m,const PrimeMonzo &monzo) {
     for(const auto &[p,e]:monzo)if(e && !std::ranges::binary_search(m.basis,p))
         invalid("Missing prime "+std::to_string(p)+" in mapping basis "+mappingNumbers(m.basis,".")+".");
     if(m.table())invalid("This mapping requires a confirmed source and destination degree.");
-    const auto exponents=monzoCoordinates(monzo,m.basis);
-    if(!exponents)invalid("Invalid mapping basis.");
+    const auto exponents=mappingCoordinates(m,monzo);
+    if(!exponents)invalid("Interval outside subgroup: "+basisText(m));
     MappingImage result;
     const auto add=[&](const auto &row,double size) {
         const auto k=mapMonzo(*exponents,row);
@@ -344,11 +373,15 @@ void validateMappingSettings(const MarkerMapping &s,const PatternPitchGrid &g,co
        (!m.table() && !snap.preferredByRow.empty()))invalid("Invalid nominal snap limits.");
     const auto validateRatio=[&](TuningRatio r) {
         const auto exponents=tuningMonzo(r);
-        if(!exponents || std::gcd(r.numerator,r.denominator)!=1 || !monzoCoordinates(*exponents,m.basis))
-            invalid("Degree spelling outside the selected prime basis.");
+        if(!exponents || std::gcd(r.numerator,r.denominator)!=1 || !mappingCoordinates(m,*exponents))
+            invalid("Degree spelling outside the selected subgroup.");
     };
+    if(!snap.subgroupSubset.empty()) {
+        const auto sub=RationalBasis::parse(snap.subgroupSubset);
+        if(sub->text!=snap.subgroupSubset || sub->primes!=snap.primeSubset)invalid("Invalid subgroup filter.");
+    }
     if(!snap.primeSubset.empty()) {
-        checkBasis(snap.primeSubset);
+        if(snap.subgroupSubset.empty())checkBasis(snap.primeSubset);
         if(!std::ranges::includes(m.searchBasis(),snap.primeSubset))
             invalid("The mapping must cover every selected prime.");
     }

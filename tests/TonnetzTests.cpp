@@ -3,11 +3,66 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 using namespace cw;
 namespace {
 void check(bool condition,const char *message) {
     if(!condition)throw std::runtime_error(message);
+}
+void independentVals() {
+    using Point=TonnetzGrid::Point;
+    TonnetzView v;
+    const auto axes=[&](int n){return TonnetzSources::independentAxes(v,n);};
+    v.valMode=TonnetzValMode::Patent;
+    check(axes(17)==Point{10,5},"17 patent");
+    v.valBasis="2.3.25";
+    check(axes(17)==Point{10,11},"Independent subgroup Patent Val");
+    v.valMode=TonnetzValMode::Wart;
+    v.valBasis="2.3.5^2";v.valText="17";
+    check(axes(17)==Point{10,11},"25/16 axis must use 79 minus four octaves");
+    v.basisWarts={0,0,1};
+    check(axes(17)==Point{10,10} && TonnetzGrid(17,*axes(17)).cycle(0)==1,"Mixed Wart unison axis");
+    v.basisWarts.clear();v.valText="17c";
+    check(!axes(17),"c cannot bind to 25");
+    v.valMode=TonnetzValMode::Custom;v.valText="17 27 79";
+    check(axes(17)==Point{10,11},"Custom subgroup");
+    v.valBasis="2.3.13/11";v.valText="12 18 28";
+    check(axes(12)==Point{6,28} && TonnetzGrid(12,*axes(12)).layers==2,"Subgroup layers");
+    v.valMode=TonnetzValMode::Wart;v.valBasis.clear();
+    v.valText="17c";
+    check(axes(17)==Point{10,6} && !axes(12),"17c octave guard");
+    v.valText="17cc";
+    check(axes(17)==Point{10,4},"repeated Wart");
+    for(auto bad:{"17a","17c?","0","-12","9999999999",""}){
+        v.valText=bad;
+        check(!axes(17),"Invalid wart accepted");
+    }
+    v.valMode=TonnetzValMode::Custom;
+    v.valText=" ⟨17 27 40] ";
+    check(axes(17)==Point{10,6} && !axes(12),"Bracketed Val");
+    for(auto bad:{"17 27","17 27 ?","17 27 -2147483648","17 27 1000001"}){
+        v.valText=bad;check(!axes(17),"Invalid Val accepted");
+    }
+    for(auto [text,n,a,b,layers]:std::array{
+        std::tuple{"17,27,40",17,10,6,1},std::tuple{"12 18 28",12,6,4,2},
+        std::tuple{"24 38 55",24,14,7,1},std::tuple{"12 8 24",12,-4,0,4},
+        std::tuple{"12 12 24",12,0,0,12}}) {
+        v.valText=text;
+        check(axes(n)==Point{a,b},"Custom Val axes");
+        TonnetzGrid g(n,*axes(n));
+        check(g.layers==layers,"Custom Val layers");
+        for(int stride:{a,b,a-b}){
+            int k=1;
+            while(k*stride%n)++k;
+            check(g.cycle(stride)==k,"Custom Val cycle");
+        }
+        for(int i=0;i<n;++i){
+            const auto &node=g.nodes[i];
+            check(node.layer==i%layers && g.degree(node.layer,node.p.i,node.p.j)==i,"Wrong coset");
+            check(g.degree(node.layer,node.p.i+1,node.p.j-1)==(i+a-b+n)%n,"Wrong diagonal");
+        }
+    }
 }
 void cycles() {
     // Independent of the renderer. Count distinct classes by walking both
@@ -158,6 +213,7 @@ void pure(){
 int main() {
     try {
         recognition();
+        independentVals();
         pure();
         cycles();
         std::cout<<"Tonnetz: EDO 1..8192, axis periods, components, JI provenance and bends passed\n";

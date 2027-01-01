@@ -1,4 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "ui/SubgroupFields.h"
 #include "core/CustomMarkerScale.h"
 #include "core/MarkerScales.h"
 #include "core/RankScale.h"
@@ -836,8 +837,18 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
     const bool active=appearance.frameworkDegrees || appearance.frameworkNotes || appearance.frameworkBackground;
     bool validMapping=true;
     if (edoNotation && active) {
+        subgroupField(form,L("Subgroup"),appearance.wartBasis,appearanceBound_,notationGrid->edo,&appearance.basisWarts);
         form.textField(L("Wart notation"),appearance.wart,std::to_string(notationGrid->edo));
-        const auto val=edoNotationVal(notationGrid->edo,appearance.wart);
+        std::optional<WartVal> val;
+        try {
+            wartFields(form,appearance.wartBasis,appearance.basisWarts);
+            val=edoNotationVal(notationGrid->edo,keyboardWart(notationGrid->edo,appearance));
+            if(val && !trimBasis(appearance.wartBasis).empty()) {
+                const auto b=RationalBasis::parse(appearance.wartBasis);
+                val->steps=b->val(notationGrid->edo,appearance.wart,appearance.basisWarts);
+                valErrors(form,*b,notationGrid->edo,val->steps);
+            }
+        } catch(const std::invalid_argument &error) {form.warning(L(error.what()));val.reset();}
         validMapping=val.has_value();
         if (val) {
             std::string row;
@@ -845,13 +856,18 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
                 if (!row.empty()) row+=" ";
                 row+=std::to_string(step);
             }
-            form.wrapped("Val  <"+row+"]    3/2 = "+std::to_string(val->fifth())+" "+L("steps")+
-                         "    ♯ = "+std::to_string(val->sharpness())+" "+L("steps"));
+            const auto keyboard=edoNotationVal(notationGrid->edo,keyboardWart(notationGrid->edo,appearance));
+            form.wrapped("Val  <"+row+"]    3/2 = "+std::to_string(keyboard->fifth())+" "+L("steps")+
+                         "    ♯ = "+std::to_string(keyboard->sharpness())+" "+L("steps"));
             if (target!=AppearanceTarget::Marker && val->steps.size()>=3) {
                 // Show how the active val treats the syntonic comma, including
                 // nonzero images in temperaments which keep these pitches distinct.
                 static const auto syntonic=monzoCoordinates(*tuningMonzo({81,80}),std::array{2,3,5});
-                const auto image=mapMonzo(*syntonic,std::span(val->steps).first(3));
+                auto image=mapMonzo(*syntonic,std::span(val->steps).first(3));
+                if(!trimBasis(appearance.wartBasis).empty()){
+                    const auto x=RationalBasis::parse(appearance.wartBasis)->coordinates(*tuningMonzo({81,80}));
+                    image=x?mapMonzo(*x,val->steps):std::nullopt;
+                }
                 if (image)form.dim("81/80   [−4  4  −1⟩   →   "+std::to_string(*image)+" "+L("steps"));
             }
         } else form.warning(L("Enter a wart for this EDO with the same octave mapping."));
@@ -862,7 +878,7 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
             *markerDraft_->value.keyboardLayout:rollKeyboard_;
         degreeNotation.emplace(notationGrid->scale,notationGrid->scale.mode=="edo"?notationGrid->edo:0,
                                document_.referenceHz,layout.preferFlats.value_or(flatNames_),69+int(std::lround(
-                                   (grid.scale.rootCents-rootOffset)/100.)),appearance.wart);
+                                   (grid.scale.rootCents-rootOffset)/100.)),keyboardWart(notationGrid->edo,appearance));
         if(edoNotation && notationGrid->edo>=8 && notationGrid->edo<=72 && layout.arrowBases)
             degreeNotation->setArrowBases(*layout.arrowBases);
     }
@@ -945,7 +961,7 @@ void AppShell::scaleAppearanceFields(Form &form,const PatternPitchGrid &grid,Sca
         const auto applyPreset=[&](bool enabled) {
             appearance.frameworkDegrees=enabled;
             appearance.frameworkBackground=appearance.frameworkNotes=enabled && !edoNotation;
-            if (!enabled) appearance.wart.clear();
+            if (!enabled) {appearance.wart.clear();appearance.wartBasis.clear();appearance.basisWarts.clear();}
         };
         if (form.option(L("None"),uniform && !presetActive))applyPreset(false);
         if (form.option(L(notationName),uniform && presetActive))applyPreset(true);

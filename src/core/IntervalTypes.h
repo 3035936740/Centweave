@@ -33,6 +33,9 @@ struct IntervalMapping {
     int divisions=0;
     std::vector<int> val;
     std::string wart, preset;
+    // Ordered rational columns replace prime coordinates. basis then indexes support only.
+    std::string subgroup;
+    std::vector<int> basisWarts;
     std::vector<std::vector<int>> matrix;
     std::vector<double> generators;
     // In a Rank-N table, a blank entry uses the scale axis as written.
@@ -64,6 +67,7 @@ struct GridSnap {
     // Optional intersection with a user-selected set of octave classes.
     // Empty means unrestricted. This never changes an authored identity.
     std::vector<int> primeSubset;
+    std::string subgroupSubset;
     std::vector<TuningRatio> ratioSubset;
     std::map<int,TuningRatio> preferredByStep;
     // A table choice is contextual. From, to and period displacement

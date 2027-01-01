@@ -2,6 +2,7 @@
 #pragma once
 #include "analysis/MicrotonalChords.h"
 #include "core/EqualDivision.h"
+#include "core/IntervalMapping.h"
 #include "core/NominalSpelling.h"
 #include "core/PitchLinkSnap.h"
 #include "ui/TonnetzGrid.h"
@@ -129,25 +130,52 @@ struct TonnetzSources {
         const auto it=spellings.find(voice.occurrence);
         return it==spellings.end()?nullptr:&it->second;
     }
-    // An explicit EDO is always a patent reference. In Follow mode two
-    // occurrences with different step images must not share a lattice.
+    static std::optional<TonnetzGrid::Point> markerAxes(int n,const IntervalMapping *m,std::string *labels=nullptr) {
+        if(!m || m->kind!=MappingKind::Edo) {
+            if(labels)*labels="3/2   5/4";
+            return TonnetzGrid::patent(n);
+        }
+        if(m->divisions!=n || m->val.size()<3)return {};
+        if(m->subgroup.empty() && m->basis.size()>=3 && m->basis[0]==2 && m->basis[1]==3 && m->basis[2]==5) {
+            if(labels)*labels="3/2   5/4";
+            return TonnetzGrid::Point{m->val[1]-n,m->val[2]-2*n};
+        }
+        try {
+            const auto [oct,a,b]=subgroupAxes(*RationalBasis::parse(basisText(*m)),m->val,labels);
+            if(oct!=n)return {};
+            return TonnetzGrid::Point{a,b};
+        } catch(const std::invalid_argument &){return {};}
+    }
+    static std::optional<TonnetzGrid::Point> independentAxes(const TonnetzView &v,int n) {
+        if(n && v.valMode==TonnetzValMode::Patent && !v.valBasis.empty())try {
+            const auto b=RationalBasis::parse(v.valBasis);
+            const auto axes=subgroupAxes(*b,b->val(n));
+            return TonnetzGrid::Point{axes[1],axes[2]};
+        } catch(const std::invalid_argument &){return {};}
+        if(!n || !v.hasValInput())return TonnetzGrid::patent(n);
+        const auto row=v.valColumns();
+        if(!row || row->front()!=n)return {};
+        return TonnetzGrid::Point{(*row)[1]-n,(*row)[2]-2*n};
+    }
+    // A fixed Val overrides all onset mappings. In marker mode, do not
+    // combine different axis intervals even if their step images coincide.
     std::optional<TonnetzGrid::Point> axes(int n,std::span<const ChordVoice> voices) const {
-        const auto patent=TonnetzGrid::patent(n);
-        if(view.edo>=0 || !n)return patent;
+        if(!n || view.effectiveValMode()!=TonnetzValMode::Marker)return independentAxes(view,n);
         std::optional<TonnetzGrid::Point> common;
+        const IntervalMapping *previous=nullptr;
+        std::string sharedLabels;
         for(const auto &v:voices) {
-            auto axis=patent;
             const auto *p=spelling(v);
-            const auto *m=p?p->onsetMapping:nullptr;
-            if(m && m->kind==MappingKind::Edo && m->divisions==n) {
-                const auto a=std::ranges::find(m->basis,3),b=std::ranges::find(m->basis,5);
-                if(a==m->basis.end() || b==m->basis.end())return {};
-                axis={m->val[a-m->basis.begin()]-n,m->val[b-m->basis.begin()]-2*n};
-            }
-            if(common && *common!=axis)return {};
+            const auto *mapping=p?p->onsetMapping:nullptr;
+            if(common && mapping==previous)continue;
+            std::string labels;
+            const auto axis=markerAxes(n,mapping,&labels);
+            if(!axis || (common && (*common!=*axis || labels!=sharedLabels)))return {};
+            previous=mapping;
+            sharedLabels=std::move(labels);
             common=axis;
         }
-        return common.value_or(patent);
+        return common.value_or(TonnetzGrid::patent(n));
     }
     std::optional<Class> resolve(const Note &note,const ChordVoice &voice) const {
         using namespace tonnetz_detail;

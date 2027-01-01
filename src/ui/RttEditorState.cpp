@@ -5,6 +5,7 @@
 namespace cw {
 RttEditor::RttEditor(std::optional<IntervalMapping> source):original(std::move(source)),draft(rtt::pure()) {
     if(original)try {
+        if(!original->subgroup.empty())draft=rtt::pureSubgroup(original->subgroup);
         copy=rtt::adopt(*original);
         if(original->kind==MappingKind::Regular)draft=*copy;
     } catch(const std::invalid_argument &e) {readOnly=e.what();}
@@ -28,7 +29,7 @@ void RttEditor::recall(bool forward) {
     resetUi();
 }
 double RttEditor::current(const std::string &row) const {
-    return rtt::value(draft,rtt::interval(draft.basis,row));
+    return rtt::mapped(draft,rtt::coordinates(draft,row));
 }
 void RttEditor::select(const std::string &row) {
     const double cents=current(row);
@@ -38,9 +39,10 @@ void RttEditor::select(const std::string &row) {
     selected=row;
 }
 void RttEditor::resetUi() {
-    basis=mappingNumbers(draft.basis,".");
+    basis=basisText(draft);
+    if(interval=="81/80" && !mappingCoordinates(draft,{{2,-4},{3,4},{5,-1}}))interval.clear();
     try {select(selected);}
-    catch(const std::invalid_argument &){select("2/1");}
+    catch(const std::invalid_argument &){select(rtt::axes(draft).front());}
     notice.clear();error.clear();impact.reset();precise=false;
 }
 void RttEditor::startDrag(std::string row) {

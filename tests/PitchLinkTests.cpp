@@ -203,6 +203,18 @@ void generatedSpace(const std::filesystem::path &output) {
     s.oddEnabled=false;s.subgroupEnabled=true;s.subgroup="2.3.7";s.reduction="none";
     cache=buildLinkSnap(s);
     require(has(cache.choices,{7,6},LinkSubgroup) && !has(cache.choices,{5,4},LinkSubgroup),"Noncontinuous basis ignored");
+    s.subgroup="2.3.5^2.7.26/22";
+    cache=buildLinkSnap(s);
+    require(cache.settings.subgroup=="2.3.25.7.13/11" && has(cache.choices,{25,24},LinkSubgroup) &&
+            has(cache.choices,{13,11},LinkSubgroup) && !has(cache.choices,{5,4},LinkSubgroup) &&
+            !has(cache.choices,{11,8},LinkSubgroup) && !has(cache.choices,{13,8},LinkSubgroup),
+            "Rational subgroup split its columns or filtered the numerator separately");
+    s.subgroup="2;3，5^2.7.26/22";
+    saveLinkSnap(output/"subgroup.json",s);
+    require(loadLinkSnap(output/"subgroup.json").settings==cache.settings,"Subgroup preset round trip");
+    s.subgroup="2.3.5.25";invalid(s);
+    require(has(cache.choices,{13,11},LinkSubgroup),"Invalid subgroup replaced the active snapshot");
+    s.subgroup="2.3.7";
     s.subgroupEnabled=false;s.powersEnabled=true;s.height="32";
     cache=buildLinkSnap(s);
     require(cache.choices.size()==25 && has(cache.choices,{531441,4096},LinkPowers) &&

@@ -4,6 +4,7 @@
 #include "core/EqualDivision.h"
 #include "core/TuningRatio.h"
 #include "core/WartNotation.h"
+#include "core/Subgroup.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -81,7 +82,7 @@ inline std::optional<std::uint32_t> appearanceColor(std::string_view value) {
 inline bool hasScaleAppearance(const ScaleAppearance &a) {
     return a.frameworkBackground || a.frameworkDegrees || a.frameworkNotes || !a.degrees.empty() ||
         !a.backgroundEnabled || !a.degreesEnabled || !a.noteColorsEnabled || !a.octaveLabels.empty() ||
-        !a.wart.empty();
+        !a.wart.empty() || !a.wartBasis.empty() || !a.basisWarts.empty();
 }
 
 class AppearancePitchGrid {
@@ -190,11 +191,31 @@ inline std::optional<PatternPitchGrid> frameworkAppearanceGrid(const PatternPitc
     return {};
 }
 
+// Framework notation uses only the octave and fifth. Convert the image of
+// 3/2 to its equivalent b wart, never reinterpret column two as prime 3.
+inline std::string keyboardWart(int edo,const ScaleAppearance &a) {
+    if(trimBasis(a.wartBasis).empty()) {
+        if(!a.basisWarts.empty())throw std::invalid_argument("Invalid subgroup Wart count.");
+        return a.wart;
+    }
+    const auto b=RationalBasis::parse(a.wartBasis);
+    const auto values=b->val(edo,a.wart,a.basisWarts);
+    const auto octave=b->coordinates({{2,1}}),three=b->coordinates({{3,1}});
+    if(!octave || mapMonzo(*octave,values)!=edo || !three)
+        throw std::invalid_argument("Keyboard notation needs 2/1 and 3/2 in the subgroup.");
+    const auto image=mapMonzo(*three,values);
+    const double exact=edo*std::log2(3.);
+    if(!image || std::abs(*image-exact)>64.)throw std::invalid_argument("The fifth is out of range.");
+    const int nearest=int(std::round(exact)),offset=(int(*image)-nearest)*(exact>=nearest?1:-1);
+    const auto result=std::to_string(edo)+std::string(offset>0?2*offset-1:-2*offset,'b');
+    if(!edoNotationVal(edo,result))throw std::invalid_argument("The fifth is out of range.");
+    return result;
+}
 inline void validateScaleAppearance(const ScaleAppearance &appearance, const PatternPitchGrid &grid) {
     if (!hasScaleAppearance(appearance)) return;
-    if (!appearance.wart.empty()) {
+    if (!appearance.wart.empty() || !appearance.wartBasis.empty() || !appearance.basisWarts.empty()) {
         const auto naming=frameworkAppearanceGrid(grid);
-        if (!naming || naming->scale.mode!="edo" || !edoNotationVal(naming->edo,appearance.wart))
+        if (!naming || naming->scale.mode!="edo" || !edoNotationVal(naming->edo,keyboardWart(naming->edo,appearance)))
             throw std::invalid_argument("Enter a wart for this EDO with the same octave mapping.");
     }
     if ((appearance.frameworkBackground || appearance.frameworkDegrees || appearance.frameworkNotes) &&

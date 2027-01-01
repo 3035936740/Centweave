@@ -912,8 +912,11 @@ namespace {
 // Use the last onset (the first upcoming onset for lead-in) so seeking into a
 // rest gives the same grid as continuous playback. Never use the last frame.
 static int followTonnetz(const ScorePreviewScene &scene,const ScorePreviewLayers &layers,
-                         const ScorePreviewSettings &look,double seconds,std::span<const ChordVoice> voices) {
-    if(look.tonnetz.edo>=0)return look.tonnetz.edo;
+                         const ScorePreviewSettings &look,double seconds,std::span<const ChordVoice> voices,
+                         const ScorePreviewScene::NoteBar *&rest) {
+    const int fixed=look.tonnetz.edo;
+    if(fixed>=0 && (!voices.empty() || !fixed || look.tonnetz.effectiveValMode()!=TonnetzValMode::Marker ||
+                    scene.score->intervalMappings.empty()))return fixed;
     if(scene.tonnetzDivisions.empty())return 0;
     int edo=-1;
     if(!voices.empty()){
@@ -939,10 +942,10 @@ static int followTonnetz(const ScorePreviewScene &scene,const ScorePreviewLayers
         const auto &bar=scene.notes[(next==group.begin()?next:std::prev(next))->index];
         const int n=scene.tonnetzDivisions[previewTuningAt(scene,bar,beat)];
         const bool better=edo<0 || (chosen>seconds ? bar.start<chosen : bar.start<=seconds && bar.start>chosen);
-        if(better){chosen=bar.start;edo=n;}
+        if(better){chosen=bar.start;edo=n;rest=&bar;}
         else if(chosen==bar.start && edo!=n)edo=0;
     }
-    return edo<0?scene.tonnetzDivisions.front():edo;
+    return fixed>0?fixed:edo<0?scene.tonnetzDivisions.front():edo;
 }
 
 struct TonnetzLayout {
@@ -1157,11 +1160,14 @@ static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const Sc
     if(!origin || !scene.score)return;
     std::vector<const ScorePreviewScene::NoteBar *> bars;
     const auto voices=soundingChordVoices(scene,layers,look,seconds,&bars);
-    const int edo=view.spelling?0:followTonnetz(scene,layers,look,seconds,voices);
+    const ScorePreviewScene::NoteBar *rest=nullptr;
+    const int edo=view.spelling?0:followTonnetz(scene,layers,look,seconds,voices,rest);
     auto contrast=[](Rgba c)->Rgba{return 3*red(c)+6*green(c)+blue(c)>1420?0xff121c29u:0xffedf4ffu;};
     const auto ink=contrast(background);
     auto tint=[opacity](Rgba c,float a=1.f){return withAlpha(c,a*opacity);};
     auto &sources=layers.tonnetzSources;
+    // Keep authored spellings available to the inspector even when only the
+    // geometry is overridden by an independent Val.
     if(!edo || !scene.score->intervalMappings.empty()){
         if(!sources || sources->score!=scene.score.get() || sources->view!=view) {
             std::vector<SpellingOccurrence> requests;
@@ -1178,10 +1184,22 @@ static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const Sc
         dl.textIn(font,box,"Select EDO or 5-limit JI",tint(ink),std::max(10,int(box.h*.03f)),Align::Center);
         return;
     }
-    const auto axes=sources?sources->axes(edo,voices):std::optional{TonnetzGrid::patent(edo)};
+    auto axes=sources?sources->axes(edo,voices):TonnetzSources::independentAxes(view,edo);
+    // In a rest, use the same lane and beat that supplied the EDO. Otherwise
+    // a custom marker would briefly revert to patent between successive notes.
+    if(rest && sources && edo && view.effectiveValMode()==TonnetzValMode::Marker){
+        const auto &doc=*scene.score;
+        const auto &pattern=doc.patterns[scene.groupSources[rest->group].pattern];
+        const double beat=scene.tempo.beatAt(std::max(0.,seconds));
+        const auto *rule=mappingLocation(doc,pattern.id,rest->source->channelId,
+                              rest->source->start.value()+beat-rest->originBeat,beat).rule;
+        axes=TonnetzSources::markerAxes(edo,rule && rule->mapping.get().active()?
+                                           findMapping(doc,rule->mapping.get().scheme):nullptr);
+    }
     if(!axes) {
         layers.tonnetzGrid.reset();
-        dl.textIn(font,box,"No common Val axes   ·   Select EDO or spelling",tint(ink),std::max(10,int(box.h*.03f)),Align::Center);
+        dl.textIn(font,box,view.hasValInput()?"Val does not match "+std::to_string(edo)+" EDO":
+                  "No common Val axes   ·   Select Patent Val or spelling",tint(ink),std::max(10,int(box.h*.03f)),Align::Center);
         return;
     }
     if(!layers.tonnetzGrid || layers.tonnetzGrid->edo!=edo ||
@@ -1296,8 +1314,14 @@ static void drawTonnetz(gui::DrawList &dl,gui::Font &font,gui::Rect box,const Sc
         }
     }
     auto signedAxis=[](int k){return (k>=0?"+":"")+std::to_string(k);};
-    const auto heading=edo?std::to_string(edo)+" EDO"+
-                              (*axes!=TonnetzGrid::patent(edo)?" · Val":view.edo>0 && sources?" · Patent":"")+
+    const auto valLabel=[&]()->std::string{
+        if(!view.valBasis.empty() && view.valBasis.size()<=32)return " · "+view.valBasis;
+        if(view.valMode==TonnetzValMode::Wart && view.valText.size()<=16)return " · "+view.valText;
+        if(view.hasValInput())return " · Val";
+        if(view.valMode==TonnetzValMode::Patent)return " · Patent";
+        return *axes!=TonnetzGrid::patent(edo)?" · Marker":"";
+    };
+    const auto heading=edo?std::to_string(edo)+" EDO"+valLabel()+
                               "     → "+signedAxis(mesh.a)+"     ↗ "+signedAxis(mesh.b):
                         view.spelling?"Spelling     → 3/2     ↗ 5/4     = Unison":"5-limit JI     → 3/2     ↗ 5/4";
     auto legend=[&](Rect line,const std::string &text){

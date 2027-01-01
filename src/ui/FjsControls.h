@@ -43,6 +43,7 @@ struct FjsChoice {
 struct FjsDraft {
     std::string pattern,source,origin,error;
     std::vector<int> primes;
+    std::vector<std::pair<std::string,std::string>> corrections;
     FjsName name,base;
     bool link=false,create=false,needOrigin=false,confirmOrigin=false;
     bool follow=false,strict=false,keepTarget=false,compound=false,quick=false;

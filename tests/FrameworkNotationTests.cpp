@@ -1,4 +1,5 @@
 // Copyright (c) 2026 BingAlpha. SPDX-License-Identifier: MIT
+#include "core/Subgroup.h"
 #include "core/FrameworkNotation.h"
 #include "analysis/MicrotonalChords.h"
 #include "core/ScaleBuilder.h"
@@ -925,6 +926,25 @@ void checkJustGenerator() {
             }
         }
     }
+    input=defaults;
+    input[ji::Mode]="Custom Subgroup JI";
+    const auto legacy=build();
+    input.resize(ji::ValBasis);
+    require(build()==legacy,"Old JI recipe changed");
+    input=defaults;input[ji::Mode]="Custom Subgroup JI";
+    input[ji::Subgroup]="2.3.5^2.7.13/11";
+    const auto b=RationalBasis::parse(input[ji::Subgroup]);
+    for(const auto &r:build().intervals)
+        require(b->coordinates(*tuningMonzo(*parseTuningRatio(r))).has_value(),"JI basis split");
+    input[ji::Mode]="Detempering";input[ji::Size]="17";input[ji::Bound]="256";
+    input[ji::ValBasis]="2.3.25.7.13/11";input[ji::Required]="25/24 13/11";
+    input[ji::Deviation]="120";input[ji::Val]="<17 27 79 48 4]";
+    const auto explicitScale=build();
+    require(explicitScale.intervals.at(0)=="25/24" && explicitScale.intervals.at(3)=="13/11","Detempering subgroup");
+    input[ji::Val]="17";
+    require(build()==explicitScale,"Wart and explicit Val disagree");
+    input[ji::Val]="17ef";
+    require(rejected(),"Wart letters split 13/11");
     input=defaults;
     input[ji::Mode]="Free JI";
     input[ji::Frequency]="256";

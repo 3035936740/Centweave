@@ -20,7 +20,8 @@ struct NominalMarkerDraft {
     // Only explicit RTT choices own an override. Automatic follows the builder.
     std::vector<double> generators;
     std::vector<std::string> identities,rttIdentities,matrix;
-    std::string rankBasis;
+    std::string rankBasis,boundBasis,boundRank;
+    std::vector<int> basisWarts;
     bool oddFallback=false;
     bool showAbout=false;
     float aboutScroll=0.f,aboutHeight=450.f;
@@ -30,7 +31,7 @@ struct NominalMarkerDraft {
         double tolerance;
         bool primeEdited;
     };
-    std::optional<MatchOptions> matches[3]; // Val/RTT, prime subgroup, odd limit
+    std::optional<MatchOptions> matches[3]; // Val/RTT, subgroup, odd limit
     bool snapEdited=false,previewDirty=true,primeEdited=false;
     bool ambiguous=false,limitDeviation=false;
     double deviation=15.;

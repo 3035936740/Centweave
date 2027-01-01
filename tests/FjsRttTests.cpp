@@ -2,6 +2,7 @@
 #include "core/Fjs.h"
 #include "core/PitchLinkSnap.h"
 #include "core/RttConstraints.h"
+#include "core/RankMapping.h"
 #include "core/IntervalMapping.h"
 #include "core/NoteDuplicate.h"
 #include "core/PianoNoteTools.h"
@@ -115,7 +116,68 @@ IntervalMapping meantone(double fifth=700.) {
     c.commas={"81/80"};
     return rtt::solve(m,c,rtt::Adjustment{"3/2",fifth});
 }
+void subgroupConstraints() {
+    const auto b=RationalBasis::parse("2.3.5^2.7.13/11");
+    const auto retained=[](const IntervalMapping &source) {
+        auto copy=rtt::adopt(source);
+        validateMapping(copy);
+        check(copy.subgroup==source.subgroup && copy.basis==source.basis,"RTT lost ordered basis");
+        for(const auto &col:RationalBasis::parse(basisText(source))->columns)
+            nearValue(mapInterval(copy,col).cents,mapInterval(source,col).cents,"RTT changed a basis tuning");
+        return copy;
+    };
+    const auto patent=retained(subgroupEdo(17,*b));
+    check(rtt::inspect(patent).rank==1 && rtt::inspect(patent).free==0,"Val constraints");
+    nearValue(mapInterval(patent,ratio("25/24")).cents,1200./17,"25/24 must stay one step");
+    reject([&]{rtt::coordinates(patent,"5/4");},"outside");
+    check(rtt::coordinates(patent,"[-4 0 2]")==rtt::Row{-4,0,1,0,0},"Prime Monzo vs subgroup");
+    retained(subgroupEdo(17,*b,"17",{},{0,0,1,0,1}));
+    retained(subgroupEdo(17,*RationalBasis::parse("13/11.2.7.25.3"),{},{4,17,48,79,27}));
+    const rankScale::Recipe recipe{2,1,1200.,700.,{{1200.,TuningRatio{2,1}},{700.,TuningRatio{3,2}}}};
+    retained(rankScale::temperament(recipe,rankScale::Identities(2),b->primes,
+        {{1,1,4,3,0},{0,1,1,0,0}},b->text));
+    auto m=rtt::pureSubgroup(b->text);
+    auto c=*m.constraints;
+    c.watches={"25/24","[-4 0 2]"};
+    c.locks={{"2/1",RttLockKind::Pure,1200.,{}},{"13/11",RttLockKind::Entered,286.125,"286.125"}};
+    c.commas={"25/24"};
+    m=rtt::solve(m,c,rtt::Adjustment{"3/2",698.246813579});
+    nearValue(mapInterval(m,ratio("25/16")).cents,698.246813579,"Composite comma constraint");
+    nearValue(mapInterval(m,ratio("13/11")).cents,286.125,"Fractional lock");
+    reject([&]{rtt::rebase(m,"2.3.25.7");});
+    auto next=rtt::rebase(m,"13/11.25.3.2.7");
+    for(const auto &col:b->columns)nearValue(mapInterval(next,col).cents,mapInterval(m,col).cents,"reordered tuning");
+    auto sub=rtt::pureSubgroup("2.3.11.13/11");
+    nearValue(mapInterval(sub,ratio("13/8")).cents,1200.*std::log2(13./8),"Shared prime");
+    sub=rtt::pureSubgroup("6.3.5");
+    auto rules=*sub.constraints;rules.commas={"2/1"};
+    reject([&]{rtt::solve(sub,rules);},"octave");
+    auto nonOct=rtt::pureSubgroup("3.5.7");
+    reject([&]{rtt::coordinates(nonOct,"2/1");});
+    check(rtt::inspect(nonOct).free==3,"No implicit octave");
+    PatternPitchGrid grid{.edo=12};
+    MarkerMapping setting{.use=MappingUse::Labels,.scheme="nonOct"};
+    nonOct.id="nonOct";
+    reconcileSpellings(setting,grid);
+    NominalCandidates candidates(grid,440.,nonOct,setting);
+    const auto test=candidates.identify(0.,1200.*std::log2(5./3));
+    check(!test.choices.empty() && test.choices.front().ratio==TuningRatio{5,3} &&
+          candidates.identify(0.,1200.).choices.empty(),"Invented octave copies");
+    auto fourth=rtt::pureSubgroup("4.3.5");
+    setting.scheme=fourth.id="fourth";
+    NominalCandidates limited(grid,440.,fourth,setting);
+    check(!limited.identify(0.,2400.).choices.empty() && limited.identify(0.,1200.).choices.empty(),
+          "4/1 was mistaken for an octave generator");
+    Document d;
+    auto copied=patent;copied.id="copied";
+    next.id="sub";d.intervalMappings={next,nonOct,copied};
+    auto data=projectData(d,false);
+    check(data.at("formatVersion")==104 && parseProjectData(data)==d,"Rational constraints project round trip");
+    data["intervalMappings"][0]["constraints"]["commas"][0]["coordinates"][0]=42;
+    reject([&]{parseProjectData(data);});
+}
 void solveCases() {
+    subgroupConstraints();
     auto m=rtt::pure();
     auto status=rtt::inspect(m);
     check(status.rank==3 && status.free==3,"initial freedom");

@@ -259,7 +259,7 @@ std::string AppShell::linkSourceNames(unsigned mask,bool compact) const {
     };
     add(LinkPrime,"Prime limit");
     add(LinkOdd,"Odd limit");
-    add(LinkSubgroup,"Prime subgroup");
+    add(LinkSubgroup,"Subgroup");
     add(LinkPowers,"Generator powers");
     add(LinkCustom,"Custom");
     add(LinkPreset,"Common ratios");
@@ -360,9 +360,9 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
         limit(column(limits,0),"Prime limit",s.primeEnabled,s.prime,{3,5,7,11,13,17,19,23,29,31});
         limit(column(limits,1),"Odd limit",s.oddEnabled,s.odd,{3,5,7,9,11,13,15,17,19,21,23});
         const auto group=row();
-        ui.checkbox(L("Prime subgroup"),column(group,0),s.subgroupEnabled);
-        if(generator && s.subgroupEnabled)hint(column(group,0),"Clear Prime subgroup.");
-        ui.textField("basis",column(group,1),s.subgroup,"2.3.7",s.subgroupEnabled);
+        ui.checkbox(L("Subgroup"),column(group,0),s.subgroupEnabled);
+        if(generator && s.subgroupEnabled)hint(column(group,0),"Clear Subgroup.");
+        ui.textField("basis",column(group,1),s.subgroup,"2.3.25.7.13/11",s.subgroupEnabled);
         const auto axes=row();
         const auto powers=column(axes,0).takeLeft(ui.font().measure(L("Generator powers"),t.fontSize)+24);
         ui.checkbox(L("Generator powers"),powers,s.powersEnabled);
@@ -578,7 +578,7 @@ void AppShell::linkGeneratorPanel(gui::Rect area) {
     auto body=preview.shrink(1).cutTop(42);
     if(!state.error.empty() || !enabled || s.markers || s.cents || usePeriod) {
         std::string info;
-        if(!state.error.empty())info=L(state.error.c_str());
+        if(!state.error.empty())info=mappingDiagnostic(state.error.c_str(),language_);
         else if(s.off)info=L("Off (free pitch)");
         else if(s.only)info=L("Custom only");
         else {
@@ -879,7 +879,7 @@ void AppShell::linkSnapSettings(gui::Rect anchor) {
         }catch(const std::exception &e){linkSettingsError_=e.what();}
     }
     if(!linkSettingsError_.empty()){
-        const auto msg=L(linkSettingsError_.c_str());
+        const auto msg=mappingDiagnostic(linkSettingsError_.c_str(),language_);
         const auto error=expanded?footer.cutLeft(110).cutRight(250).shrink(4,6):
             ui.menuRow(ui.wrappedHeight(ui.popupContent().w,msg,theme.smallFont)+6);
         ui.textWrapped(error,msg,theme.red,theme.smallFont);
@@ -1442,7 +1442,7 @@ bool AppShell::editRollPitchLinks(RollPitchRange range,Pattern &pattern,std::str
                 validTone=false;
                 if(const auto &draft=gesture.tabDraft;draft && draft->selected) {
                     nominalHint=displayFjsName(gui.font(),*draft->selected);
-                    const auto count=draft->spellings.size()*(1+2*draft->primes.size());
+                    const auto count=draft->spellings.size()*(1+2*draft->corrections.size());
                     if(draft->candidate && draft->error.empty()) {
                         suggestion=PitchLinkInterval{.cents=hzToCents(draft->candidate->targetHz,sourceHz)};
                         validTone=true;
